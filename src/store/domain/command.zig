@@ -1822,7 +1822,6 @@ pub const StopSession = struct {
         const key = t.input.key;
         const session = t.input.session;
         const kind = t.input.kind();
-        if (t.input.incoming != null and !t.recipient.local_store) return .{ .done = .{ .reply = .conflict } };
         switch (try classify(mutation_answer.SessionStopRejection, &t.saved, kind, session, &t.input.digest)) {
             .fresh => {},
             .conflict => return .{ .done = .{ .reply = .conflict } },
@@ -1957,7 +1956,6 @@ pub const AcknowledgeDelivery = struct {
             peer.checkTarget(r, mail, &t.target);
             return .{ .round = .evidence };
         }
-        if (!t.target.local_store) return error.CorruptStore;
         const accepted = switch (try classify(mutation_answer.SessionStopRejection, &t.receipt, .session_stop, mail.target(), &mail.digest())) {
             .accepted => true,
             .fresh => if (t.target.present and !t.target.effects) return .{ .done = false } else false,

@@ -1671,6 +1671,47 @@ test "TPR-4 every reader refuses a call whose subject is no Session ID or whose 
     inline for (comptime std.meta.tags(CallDamage)) |damage| inline for (comptime std.meta.tags(CallReader)) |reader| try store_testing.forEachEngine(Damaged(damage, reader).run);
 }
 
+fn stopRelay163() history.Start {
+    @setEvalBranchQuota(100_000);
+    return .{ .format = 163, .sql = history.FormatSql.neutral(
+        "UPDATE session SET parent_ref='d8mv7p' WHERE session_ref='rhvzwc';" ++
+            "UPDATE session SET parent_ref='rhvzwc' WHERE session_ref='brhkcj';" ++
+            "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,cause_position,applied_at,outcome) VALUES" ++
+            "(901001,'brhkcj','d8mv7p','stop',501,1,'applied')," ++
+            "(901002,'rhvzwc','d8mv7p','stop',501,0,NULL)," ++
+            "(901003,'brhkcj','d8mv7p','stop',502,0,NULL);",
+    ) };
+}
+
+test "schema 164 stop delivery replays a seeded receipt on relay and applies the next cause" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const start = comptime stopRelay163();
+            var storage: Store = undefined;
+            try history.openAt(case, &storage, &tmp, std.testing.io, &start);
+            defer storage.close() catch unreachable;
+            const first = (try storage.nextDelivery()).?;
+            try std.testing.expectEqualStrings("rhvzwc", first.target());
+            try std.testing.expect(storage.receiveStop(&first, .{}) == .applied);
+            try std.testing.expect(try storage.acknowledgeDelivery(&first, .{}));
+            const relay = (try storage.nextDelivery()).?;
+            try std.testing.expectEqualStrings("rhvzwc", relay.row.sender_ref.slice());
+            try std.testing.expectEqualStrings("brhkcj", relay.target());
+            try std.testing.expectEqual(@as(u64, 501), relay.row.cause_position.get());
+            try std.testing.expect(storage.receiveStop(&relay, .{}) == .replayed);
+            try std.testing.expect(try storage.acknowledgeDelivery(&relay, .{}));
+            const pending = (try storage.nextDelivery()).?;
+            try std.testing.expectEqualStrings("brhkcj", pending.target());
+            try std.testing.expectEqual(@as(u64, 502), pending.row.cause_position.get());
+            try std.testing.expect(storage.receiveStop(&pending, .{}) == .applied);
+            try std.testing.expect(try storage.acknowledgeDelivery(&pending, .{}));
+            try std.testing.expect(try storage.nextDelivery() == null);
+        }
+    }.run);
+}
+
 test "stop delivery resumes at every commit boundary and replay cannot cut off fresh input" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

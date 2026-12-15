@@ -334,7 +334,7 @@ test "production turn preserves skipped continuation preference through actual S
                 pub fn modelPreparationOpen(self: *@This()) bool {
                     return self.preparation_open;
                 }
-                pub fn deliverPeerWork(_: *@This()) error{Fence}!bool {
+                pub fn deliverOnePeerMessage(_: *@This()) error{Fence}!bool {
                     return false;
                 }
                 pub fn recoverUncertainAction(_: *@This()) error{Fence}!bool {
