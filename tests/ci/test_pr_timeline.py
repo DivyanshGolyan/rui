@@ -441,25 +441,24 @@ class TimelineTest(unittest.TestCase):
             calls.append((method, path))
             return [comment] * 100 if len(calls) == 1 else [dict(comment, original_commit_id="new", html_url="second")]
 
-        with patch.object(timeline, "github", api), patch("sys.argv", ["pr_timeline.py", "--repeat-findings", "42"]), \
-                contextlib.redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(timeline.main(), 0)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(timeline.main(["--repeat-findings", "42"], api), 0)
         self.assertEqual(calls, [("GET", f"repos/{timeline.REPO}/pulls/42/comments?sort=created&direction=asc&per_page=100&page={page}")
                                  for page in (1, 2)])
         self.assertEqual(json.loads(output.getvalue()), [{"path": "a.zig", "first": "first", "second": "second"}])
 
     def test_repeat_findings_distinguishes_no_pair_from_unavailable_history(self):
-        for failed in (False, True):
-            with self.subTest(failed=failed), patch.object(timeline, "github", return_value=[],
-                    side_effect=ValueError("missing page") if failed else None), \
-                    patch("sys.argv", ["pr_timeline.py", "--repeat-findings", "42"]), \
-                    contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as errors:
-                self.assertEqual(timeline.main(), int(failed))
-                if failed:
-                    self.assertIn("missing page", errors.getvalue())
-                    self.assertEqual(output.getvalue(), "")
-                else:
-                    self.assertEqual(json.loads(output.getvalue()), [])
+        def unavailable(method, path):
+            raise ValueError("missing page")
+
+        args = ["--repeat-findings", "42"]
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(timeline.main(args, lambda method, path: []), 0)
+        self.assertEqual(json.loads(output.getvalue()), [])
+        with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(timeline.main(args, unavailable), 1)
+        self.assertIn("missing page", errors.getvalue())
+        self.assertEqual(output.getvalue(), "")
 
     def test_help_names_the_red_main_record(self):
         with patch("sys.argv", ["pr_timeline.py", "--help"]), contextlib.redirect_stdout(io.StringIO()) as output, \

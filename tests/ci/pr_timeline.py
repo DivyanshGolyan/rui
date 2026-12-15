@@ -329,25 +329,25 @@ def table(report):
     print(f"Red-main source: {report['red_main_source']}")
 
 
-def main():
+def main(argv=None, api=github):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--since", type=date.fromisoformat, metavar="YYYY-MM-DD")
     mode.add_argument("--repeat-findings", type=int, metavar="PR")
     parser.add_argument("--pr", type=int, action="append", default=[])
     parser.add_argument("--format", choices=("table", "json"))
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         if args.repeat_findings is not None:
             if args.pr or args.format == "table" or args.repeat_findings < 1:
                 parser.error("--repeat-findings takes one positive PR number and returns JSON")
             path = f"repos/{REPO}/pulls/{args.repeat_findings}/comments?sort=created&direction=asc"
-            print(json.dumps(repeat_findings(pages(github, path)), indent=2))
+            print(json.dumps(repeat_findings(pages(api, path)), indent=2))
             return 0
         since = args.since.isoformat()
-        rows = collect(github, since, args.pr)
+        rows = collect(api, since, args.pr)
         until = datetime.now(timezone.utc).isoformat()
-        red = red_main(github, until)
+        red = red_main(api, until)
         report = {"since": since, "as_of": utc(until), "release_source": "releases API published_at + REST compare ancestry",
                   "red_main_source": f"open/closed {RED_MAIN_LABEL!r} issues, "
                                      f"recorded from {RED_MAIN_KNOWN_FROM}; earlier days are unknown",
