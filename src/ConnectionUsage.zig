@@ -68,17 +68,20 @@ pub fn nameAccount(self: *Self, name: connection.Name, epoch: u64, account: []co
 }
 
 pub fn record(self: *Self, observation: provider.AllowanceObservation) void {
-    const reading = readingOf(observation);
+    self.recordReading(observation.provider, observation.epoch, observation.seen, readingOf(observation));
+}
+
+pub fn recordReading(self: *Self, name: connection.Name, epoch: u64, seen: i64, reading: Reading) void {
     const state = self.state.lock(self.io);
     defer self.state.unlock(self.io);
-    var kept: Kept = state.latest.get(observation.provider) orelse if (any(reading)) Kept{ .epoch = observation.epoch } else return;
-    if (kept.epoch != observation.epoch) return;
+    var kept: Kept = state.latest.get(name) orelse if (any(reading)) Kept{ .epoch = epoch } else return;
+    if (kept.epoch != epoch) return;
     kept.observed = true;
-    if (any(reading) and (kept.reading == null or kept.seen <= observation.seen)) {
+    if (any(reading) and (kept.reading == null or kept.seen <= seen)) {
         kept.reading = reading;
-        kept.seen = observation.seen;
+        kept.seen = seen;
     }
-    state.latest.set(observation.provider, kept) catch {};
+    state.latest.set(name, kept) catch {};
 }
 
 pub fn fact(self: *Self, name: connection.Name) Fact {
@@ -135,7 +138,9 @@ test "CM-67 a connection's reading keeps the last readable windows and ignores a
     try std.testing.expectEqual(@as(?Reading, null), usage.fact(connection.Name.parse("codex").?).reading);
     usage.record(observed("work", 20, 20, week, .{}));
     try std.testing.expectEqual(@as(u64, 40), usage.fact(work).reading.?.observed_at);
-    usage.record(observed("work", 40, 40, week, .{}));
+    usage.recordReading(work, 0, 39, .{ .observed_at = 50, .primary = first.primary, .secondary = null });
+    try std.testing.expectEqualDeep(later, usage.fact(work).reading.?);
+    usage.recordReading(work, 0, 40, first);
     try std.testing.expectEqual(@as(?Window, null), usage.fact(work).reading.?.secondary);
 }
 
@@ -192,9 +197,7 @@ test "ACC-1 a connection's account and reading are one fact of its owner epoch: 
     try std.testing.expectEqualDeep(Fact{}, usage.fact(work));
     usage.nameAccount(work, 2, "bob@example.com");
     try std.testing.expectEqualDeep(Fact{}, usage.fact(work));
-    var bob = observed("work", 40, 40, .{}, .{});
-    bob.epoch = 2;
-    usage.record(bob);
+    usage.recordReading(work, 2, 40, .{ .observed_at = 40, .primary = null, .secondary = null });
     const fact_b = usage.fact(work);
     try std.testing.expectEqualStrings("bob@example.com", fact_b.account.slice());
     try std.testing.expectEqual(@as(?Reading, null), fact_b.reading);
