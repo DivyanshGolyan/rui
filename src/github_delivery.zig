@@ -51,7 +51,7 @@ test "GitHub delivery bounds escaped text without modifying the matched payload"
     defer storage.deinit();
     const arena = storage.allocator();
     const letters: [4095]u8 = @splat('a');
-    const body: []const u8 = &(letters ++ "🦋");
+    const body: []const u8 = letters ++ "🦋";
     const raw = try std.json.Stringify.valueAlloc(arena, .{ .event = "issue_comment", .comment = .{ .body = body } }, .{});
     const full = try std.json.parseFromSliceLeaky(Value, arena, raw, .{});
     const encoded = try encode(arena, .{ .payload = full, .end = .until_matched }, 8192);

@@ -37,13 +37,16 @@ def variants(schemas, node):
 
 def lookup(schemas, root, path):
     nodes = [root]
+    required = True
     for part in path.split('.'):
-        nodes = [child for node in nodes for variant in variants(schemas, node)
-                 if (child := variant.get('properties', {}).get(part))]
-    return [leaf for node in nodes for leaf in variants(schemas, node)]
+        parents = [variant for node in nodes for variant in variants(schemas, node)]
+        required = required and all(part in parent.get('required', ()) and
+                                    'null' not in parent.get('type', ()) for parent in parents)
+        nodes = [child for parent in parents if (child := parent.get('properties', {}).get(part))]
+    return [leaf for node in nodes for leaf in variants(schemas, node)], required
 
 
-def field(path, leaves):
+def field(path, leaves, required=False):
     kinds = set()
     for leaf in leaves:
         kind = leaf['type']
@@ -55,6 +58,8 @@ def field(path, leaves):
     result = f'.path = "{path}", .kind = .{kinds.pop()}'
     if nullable:
         result += ', .nullable = true'
+    if required:
+        result += ', .required = true'
     if all('enum' in leaf for leaf in leaves):
         values = sorted({v for leaf in leaves for v in leaf['enum'] if v is not None})
         if values:
@@ -67,30 +72,32 @@ def generate(document, observed=OBSERVED):
     schemas = document['components']['schemas']
     lines = ['const std = @import("std");', '', 'pub const Field = struct {',
              '    path: []const u8,', '    kind: enum { string, integer, boolean },',
-             '    nullable: bool = false,', '    values: []const []const u8 = &.{},',
+             '    nullable: bool = false,', '    required: bool = false,', '    values: []const []const u8 = &.{},',
              '};', '', 'pub fn fields(event: []const u8) ?[]const Field {']
     for event, (actions, paths) in sorted(observed.items()):
         roots = {}
         if event == 'reaction':
-            roots[event] = {'properties': {'reaction': schemas['reaction']}}
+            roots[event] = {'required': ['reaction'], 'properties': {'reaction': schemas['reaction']}}
         else:
             for action in actions.split() or ['']:
                 key = (event + ('_' + action if action else '')).replace('_', '-')
                 schema = document['webhooks'][key]['post']['requestBody']['content']['application/json']['schema']
-                if action and not any(action in x.get('enum', []) for x in lookup(schemas, schema, 'action')):
+                if action and not any(action in x.get('enum', []) for x in lookup(schemas, schema, 'action')[0]):
                     raise ValueError(key)
                 roots[key] = schema
         lines.append(f'    if (std.mem.eql(u8, event, "{event}")) return &.{{')
         if actions:
-            lines.append(field('action', [{'type': 'string', 'enum': actions.split()}]))
+            lines.append(field('action', [{'type': 'string', 'enum': actions.split()}], required=True))
         for path in paths.split():
             leaves = []
+            required = True
             for key, root in roots.items():
-                matches = lookup(schemas, root, path)
+                matches, present = lookup(schemas, root, path)
+                required = required and present
                 if not matches:
                     raise ValueError(f'{key} has no field {path}')
                 leaves.extend(matches)
-            lines.append(field(path, leaves))
+            lines.append(field(path, leaves, required))
         lines.append('    };')
     return '\n'.join(lines + ['    return null;', '}', ''])
 
