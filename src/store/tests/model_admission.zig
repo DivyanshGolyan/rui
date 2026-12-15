@@ -146,6 +146,39 @@ test "tool continuation selection leaves a ready Turn with queued input to messa
     }.run);
 }
 
+test "a continuation a survey found waiting is admitted before one that became ready after that survey, whatever their Store keys" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const calls = [_]TestingCall{.{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
+            const later_session = try configureTestSessionAsk(&storage, "later-config");
+            const waiting_session = try configureTestSessionAsk(&storage, "waiting-config");
+            try submitTestMessage(&storage, &tmp, "later-start", "later-start", later_session.slice(), "start");
+            const later = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            try submitTestMessage(&storage, &tmp, "waiting-start", "waiting-start", waiting_session.slice(), "start");
+            const waiting = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            try std.testing.expect(later.operation_id < waiting.operation_id);
+
+            try settleCallsForTesting(&storage, &tmp, waiting, "waiting-output", &calls);
+            _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
+            try settleCallsForTesting(&storage, &tmp, later, "later-output", &calls);
+            _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
+
+            const first = (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
+            const second = (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
+            const order = [2]u64{ first.turn_id, second.turn_id };
+            if (case.rerun) {
+                try std.testing.expect(order[0] != order[1]);
+                try std.testing.expect(order[0] == waiting.turn_id or order[1] == waiting.turn_id);
+            } else try std.testing.expectEqual([2]u64{ waiting.turn_id, later.turn_id }, order);
+        }
+    }.run);
+}
+
 test "each transition that lets a Turn continue without input makes it selectable" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
