@@ -707,7 +707,8 @@ pub const Runner = enum {
 
     pub fn of(tool: *const Record) Runner {
         if (ownerRunner(tool.owner)) |runner| return runner;
-        return storedRunner(tool.name) orelse default_runner;
+        const active = builtIn(tool.name) orelse return default_runner;
+        return built_in_rows.get(active).runner;
     }
 };
 
@@ -793,7 +794,7 @@ pub const sql = struct {
         comptime {
             @setEvalBranchQuota(200_000);
             var names: []const u8 = "";
-            for (stored_rows) |row| {
+            for (built_in_rows.values) |row| {
                 if (row.runner != runner) continue;
                 names = names ++ (if (names.len == 0) "" else ",") ++ "'" ++ row.record.name ++ "'";
             }

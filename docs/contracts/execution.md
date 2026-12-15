@@ -37,7 +37,11 @@ A pattern matches when all its fields match. A list of scalar alternatives accep
 Delivery filters apply before text truncation. The final resolution identifies natural termination or an `until` match.
 A missing item in an account-visible list can reflect a change in visibility. A failed request alone cannot prove deletion.
 PR watches follow the latest head and report only workflow runs Rui can attribute to that PR.
-Sessions with an old `watch_github_pr` grant require an explicit grant for `watch_github`.
+
+Retiring a built-in tool does not grant another tool to existing Sessions. Past calls keep their original names and arguments.
+Unstarted Actions for a retired tool settle with `This tool was removed.` without running, including those awaiting approval.
+The Host does not repeat interrupted watches. Recovery marks their outcome indeterminate.
+Existing Sessions need an explicit grant for `watch_github` if their saved set only included `watch_github_pr`.
 
 Permission Mode persists per Session across client disconnect, Host restart and reuse until explicitly changed.
 Concurrent multi-client use of one Session is not an intended V1 pattern and has no coordination guarantee or per-client grant, so authority never couples to connection lifetime.
