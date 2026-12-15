@@ -347,17 +347,59 @@ pub const Case = struct {
     rerun: bool = false,
 };
 
+pub const history_rows = if (@import("unit_test_options").pr_ci) 512 else 10_000;
+
+pub const HistoryStats = enum {
+    stale,
+    analyzed,
+
+    pub fn beforeSeed(storage: *Store) !void {
+        if (storage.engine != .mysql) return;
+        errdefer restore(storage);
+        try mysql_testing.historyStatistics(storage, true);
+        try mysql_testing.analyzeTables(storage);
+    }
+
+    pub fn restore(storage: *Store) void {
+        if (storage.engine == .mysql) mysql_testing.historyStatistics(storage, false) catch @panic("failed to restore table statistics defaults");
+    }
+
+    pub fn apply(stats: HistoryStats, storage: *Store) !void {
+        if (stats == .stale) return;
+        switch (storage.engine) {
+            .sqlite => try sqlite.exec(storage.sqliteDatabase(), "ANALYZE"),
+            .mysql => try mysql_testing.analyzeTables(storage),
+        }
+    }
+};
+
+pub const WorkBound = struct {
+    ceiling: u64,
+    allowance: u64,
+
+    pub fn check(bound: WorkBound, case: *const Case, stats: HistoryStats, name: []const u8, small: u64, large: u64) !void {
+        std.debug.print("work {s} {s} rerun={} {s} {d} -> {d}\n", .{ @tagName(case.engine), @tagName(stats), case.rerun, name, small, large });
+        try std.testing.expect(small > 0 and large > 0);
+        try std.testing.expect(@max(small, large) <= bound.ceiling);
+        try std.testing.expect(large <= small + bound.allowance);
+    }
+};
+
 pub const ReadWork = struct {
     storage: *Store = undefined,
     engine: Engine = undefined,
     before: u64 = 0,
+    reconnects: u64 = 0,
     steps: u64 = 0,
 
     pub fn begin(self: *ReadWork, case: *const Case, storage: *Store) !void {
         self.* = .{ .storage = storage, .engine = case.engine };
         switch (self.engine) {
             .sqlite => sqlite.c.sqlite3_progress_handler(storage.sqliteDatabase(), 1, progress, self),
-            .mysql => self.before = try mysql_testing.handlerReads(storage),
+            .mysql => {
+                self.reconnects = storage.engine.mysql.state.testing_shape.reconnects;
+                self.before = try mysql_testing.handlerReads(storage);
+            },
         }
     }
 
@@ -367,7 +409,11 @@ pub const ReadWork = struct {
                 self.cancel();
                 break :blk self.steps;
             },
-            .mysql => (try mysql_testing.handlerReads(self.storage)) - self.before,
+            .mysql => blk: {
+                const reads = try mysql_testing.handlerReads(self.storage);
+                if (self.reconnects != self.storage.engine.mysql.state.testing_shape.reconnects) break :blk reads;
+                break :blk reads - self.before;
+            },
         };
     }
 

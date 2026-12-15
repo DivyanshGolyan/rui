@@ -238,6 +238,9 @@ fn pickedSelection(heads: *const rsql.HeadsRead, kind: ModelAdmissionKind, gate:
 }
 
 pub const Probe = if (@import("builtin").is_test) struct {
+    pub const pressure = pressure_oracle;
+    pub const derive = insert_operation;
+
     heads: rsql.HeadsRead = .{},
     decoded: SelectedRow = undefined,
     context_found: store_access.Found = .missing,
@@ -478,13 +481,14 @@ fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position:
     const pending_rule = if (batch_first) |first| queued_input_sql ++ " AND m.admission_id>=" ++ first else runnable_eligibility_sql;
     const aggregate = if (classify) "CASE WHEN @count_where(c.form<>0)=0 THEN coalesce(sum(c.byte_length),0) END" else "coalesce(sum(c.byte_length),0)";
     const later = "max(" ++ usage_position ++ "," ++ frontier ++ ")";
+    const non_indexed_usage_filter = "i.session_position+0>" ++ usage_position;
     const terms = .{
         historyBytesSql(session, usage_position, aggregate),
-        "(" ++ history_floor_domain.item_bytes_sql ++ " " ++
-            "WHERE i.session_ref=" ++ session ++ " AND i.session_position>=max(" ++ usage_position ++ "+1,coalesce((SELECT max(anchor.session_position) " ++
-            "FROM model_call b @index(model_call_admission) CROSS JOIN model_output_item anchor @index(model_output_compaction_anchor) ON anchor.operation_id=b.operation_id AND anchor.session_ref=b.session_ref " ++
-            "WHERE b.session_ref=" ++ session ++ " AND b.purpose=1 AND " ++ store_schema.resolutionIs("b.resolution_code", .compacted) ++ " AND b.admission_position=" ++ frontier ++ " AND anchor.item_kind=" ++ compaction_writer.itemKindSql("b", null) ++ "),0)))",
-        "(SELECT coalesce(sum(c.byte_length),0) FROM model_call o @index(model_call_context_history) " ++
+        "(" ++ history_floor_domain.history_item_bytes_sql ++ " " ++
+            "WHERE i.session_ref=" ++ session ++ " AND " ++ non_indexed_usage_filter ++ " AND i.session_position>=max(" ++ usage_position ++ "+1,coalesce((SELECT max(anchor.session_position) " ++
+            "FROM model_call b @index(model_call_admission) LEFT JOIN model_output_item anchor @index(model_output_compaction_anchor) ON anchor.operation_id=b.operation_id AND anchor.session_ref=b.session_ref AND anchor.item_kind=" ++ compaction_writer.itemKindSql("b", null) ++ " " ++
+            "WHERE b.session_ref=" ++ session ++ " AND b.purpose=1 AND " ++ store_schema.resolutionIs("b.resolution_code", .compacted) ++ " AND b.admission_position=" ++ frontier ++ "),0)))",
+        "(SELECT coalesce(sum(c.byte_length),0) FROM model_call o @sqlite_index(model_call_context_history) " ++
             "CROSS JOIN model_output_item tool_call ON tool_call.operation_id=o.operation_id AND tool_call.session_ref=o.session_ref AND tool_call.item_kind=3 " ++
             content_domain.Field.joinStored("c", "tool_call.rejection_content_id") ++ "WHERE o.session_ref=" ++ session ++ " AND o.admission_position>=" ++ result_admission ++ " " ++
             "AND " ++ store_schema.oneOf("o.resolution_code", &accepted_resolutions) ++ " AND tool_call.acceptance_position>" ++ later ++ ")",
@@ -1402,19 +1406,16 @@ const project_instructions = rsql.Write(.{
 
 const inserted_effort = operation_effort.Derived("selected_revision", "batch.position", "batch.history_floor", "batch.reasoning_effort");
 
-const prior_on_binding = "FROM model_call first JOIN session_revision first_revision ON first_revision.session_ref=first.session_ref AND first_revision.revision=first.settings_revision " ++
-    "WHERE first.session_ref=selected_revision.session_ref AND " ++ replay_wire.sameBindingSql(replay_wire.revisionSide("first_revision"), replay_wire.revisionSide("selected_revision"));
-
 const insert_operation = rsql.Write(.{
     .loop_debt = true,
     .sql = "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
         "admission_position,purpose,compaction_trigger,output_reservation,reasoning_effort,history_floor,history_level,history_dropped,attempt_ordinal,retry_due_at_ms,attempt_at,tool_set_id,context_window,output_limit,effort_source_revision,previous_reasoning_effort,effort_update,previous_effort_override,import_ordinal,starting_effort) " ++
         "SELECT batch.operation_id,batch.turn_id,batch.session,batch.revision,batch.cutoff,batch.position,batch.compaction,batch.compaction_trigger,batch.output_reservation,batch.reasoning_effort,batch.history_floor,batch.history_level,batch.history_dropped,1,0,@now,batch.tool_set_id," ++
         model_facts_domain.contextWindowSql("batch.model", "batch.shipped_context_window", "batch.unlisted_context_window") ++ "," ++ model_facts_domain.outputLimitSql("batch.model", "batch.shipped_output_limit", "batch.unlisted_output_limit") ++ "," ++
-        inserted_effort.source_revision ++ "," ++ inserted_effort.previous ++ "," ++ inserted_effort.update ++ "," ++ inserted_effort.override ++ ",batch.import_ordinal," ++
-        "CASE WHEN EXISTS(SELECT 1 " ++ prior_on_binding ++ ") THEN (SELECT first.reasoning_effort " ++ prior_on_binding ++ " ORDER BY first.admission_position LIMIT 1) ELSE batch.reasoning_effort END " ++
+        inserted_effort.source_revision ++ "," ++ inserted_effort.previous ++ "," ++ inserted_effort.openingUpdate("batch.import_ordinal", "selected_state.context_base_operation") ++ "," ++ inserted_effort.override ++ ",batch.import_ordinal," ++
+        inserted_effort.starting ++ " " ++
         "FROM @rows(?1) batch JOIN session_revision selected_revision ON selected_revision.session_ref=batch.session AND selected_revision.revision=batch.revision " ++
-        "JOIN session selected_session ON selected_session.session_ref=selected_revision.session_ref",
+        "JOIN session_state selected_state ON selected_state.session_ref=selected_revision.session_ref",
     .Args = rsql.RowList(struct {
         operation_id: u64,
         turn_id: u64,

@@ -2870,6 +2870,208 @@ const ModelOracle = struct {
     }
 };
 
+test "model admission work stays bounded for one and sixteen Sessions with covered history" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for (std.enums.values(store_testing.HistoryStats)) |stats| {
+                const small = try measure(case, stats, 10);
+                const large = try measure(case, stats, store_testing.history_rows);
+                const bounds: [2]store_testing.WorkBound = switch (case.engine) {
+                    .sqlite => .{ .{ .ceiling = 5_500, .allowance = 256 }, .{ .ceiling = 60_000, .allowance = 1_024 } },
+                    .mysql => .{ .{ .ceiling = 512, .allowance = 128 }, .{ .ceiling = 4_096, .allowance = 512 } },
+                };
+                for (bounds, small, large, [_][]const u8{ "single", "sixteen" }) |bound, a, b, name| try bound.check(case, stats, name, a, b);
+            }
+        }
+
+        fn measure(case: *store_testing.Case, stats: store_testing.HistoryStats, history: usize) ![2]u64 {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var sessions: [16]Session = undefined;
+            var first: [16]AttemptBinding = undefined;
+            try ModelOracle.seed(&storage, &tmp, &sessions, &first);
+            try store_testing.HistoryStats.beforeSeed(&storage);
+            defer store_testing.HistoryStats.restore(&storage);
+            try store_testing.exec(&storage, "UPDATE model_call SET admission_position=100000 WHERE operation_id=?1", .{first[0].operation_id});
+            try store_testing.exec(&storage, "UPDATE session_state SET next_position=100001 WHERE session_ref=?1", .{sessions[0].slice()});
+            try store_testing.exec(&storage, failed_purpose_operations_sql, .{ history, first[0].operation_id });
+            try store_testing.reloadIdentities(&storage);
+            try stats.apply(&storage);
+            for (first) |binding| try shared_fixtures.settleMessagesForTesting(&storage, &tmp, binding, 1, false, null);
+            const mapped = try @import("../../os/pages.zig").Mapped(ModelOracle.Preparation).map();
+            defer mapped.unmap();
+            const preparation = mapped.value;
+            preparation.init();
+            defer preparation.deinit();
+            storage.testing_head_oracle = false;
+            var work: [2]u64 = undefined;
+            for ([_]usize{ 16, 1, 16 }, 0..) |width, pass| {
+                var out: [16]ModelOracle.Admission = undefined;
+                for (sessions[0..width], 0..) |session, i| try ModelOracle.submit(&storage, &tmp, session, "bounded", 16 * pass + i);
+                _ = try storage.dispatchWork(false, .fromFree(width, true));
+                var done: usize = 0;
+                var cost: u64 = 0;
+                var calls: usize = 0;
+                while (done < width) : (calls += 1) {
+                    try std.testing.expect(calls < 128);
+                    var counter: store_testing.ReadWork = .{};
+                    try counter.begin(case, &storage);
+                    defer counter.cancel();
+                    const count = try storage.admitModels(.message, .{}, null, preparation, out[done..width]);
+                    cost += try counter.finish();
+                    try std.testing.expect(count != 0 or preparation.pending());
+                    if (!case.rerun) try std.testing.expectEqual(width, count);
+                    done += count;
+                }
+                try std.testing.expectEqual(width, done);
+                try std.testing.expect(!preparation.pending());
+                if (pass != 0) work[pass - 1] = cost;
+                for (out[0..done]) |admitted| {
+                    try ModelOracle.checkBinding(&storage, admitted);
+                    if (pass != 2) try shared_fixtures.settleMessagesForTesting(&storage, &tmp, admitted.permit.binding, 1, false, null);
+                }
+            }
+            return work;
+        }
+    }.run);
+}
+
+fn MeasuredWrite(comptime S: type) type {
+    return struct {
+        const Self = @This();
+        pub const Guards = error{};
+        rows: S.Args.Buffer = .{},
+
+        pub fn step(self: *Self, r: anytype, _: u32) !shared_fixtures.TestingAsk {
+            r.writeCount(S, self.rows.args(), self.rows.count);
+            return .commit;
+        }
+
+        fn write(self: *Self, storage: *Store, session: change_ring.Id) !void {
+            const entry = try store_core.enter(storage, .none);
+            defer entry.release();
+            try shared_fixtures.touchForTesting(storage, &session);
+            return entry.finish(store_core.Ordinary.none, shared_fixtures.TestingScript(Self).run(&entry, self));
+        }
+
+        fn measure(case: *const store_testing.Case, storage: *Store, row: S.Args.Row) !u64 {
+            var self: Self = .{};
+            self.rows.add(row);
+            var work: store_testing.ReadWork = .{};
+            try work.begin(case, storage);
+            defer work.cancel();
+            try storage.queue().write(write, .{ &self, storage, row.session });
+            return work.finish();
+        }
+    };
+}
+
+test "model admission work for pressure and effort stays within the history budget" {
+    try store_testing.forEachEngine(struct {
+        const Pressure = MeasuredWrite(model_admission_domain.Probe.pressure);
+        const Derive = MeasuredWrite(model_admission_domain.Probe.derive);
+        const Costs = struct { calls: u64, covered: u64, anchor: u64, missing: u64, derive: u64 };
+
+        fn run(case: *store_testing.Case) !void {
+            for (std.enums.values(store_testing.HistoryStats)) |stats| {
+                const small = try measure(case, stats, 10);
+                const large = try measure(case, stats, store_testing.history_rows);
+                const flat: store_testing.WorkBound = switch (case.engine) {
+                    .sqlite => .{ .ceiling = 1_600, .allowance = 128 },
+                    .mysql => .{ .ceiling = 1_200, .allowance = 128 },
+                };
+                const per_item: u64 = switch (case.engine) {
+                    .sqlite => 70,
+                    .mysql => 12,
+                };
+                const linear: store_testing.WorkBound = .{
+                    .ceiling = flat.ceiling + per_item * store_testing.history_rows,
+                    .allowance = flat.allowance + per_item * (store_testing.history_rows - 10),
+                };
+                try flat.check(case, stats, "calls", small.calls, large.calls);
+                const covered: store_testing.WorkBound = switch (case.engine) {
+                    .sqlite => flat,
+                    .mysql => .{ .ceiling = flat.ceiling + 4 * store_testing.history_rows, .allowance = flat.allowance + 4 * (store_testing.history_rows - 10) },
+                };
+                try covered.check(case, stats, "covered", small.covered, large.covered);
+                try linear.check(case, stats, "anchor", small.anchor, large.anchor);
+                try linear.check(case, stats, "missing", small.missing, large.missing);
+                try flat.check(case, stats, "derive", small.derive, large.derive);
+            }
+        }
+
+        fn measure(case: *store_testing.Case, stats: store_testing.HistoryStats, n: u64) !Costs {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "bytes-config");
+            const id = session.slice()[0..change_ring.id_bytes].*;
+            try submitTestMessage(&storage, &tmp, "bytes-input", "input", session.slice(), "data");
+            const first = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            const tool_set = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM model_call", .{});
+            const content = try store_testing.queryU64(&storage, "SELECT content_id FROM admission", .{});
+            const bytes = try store_testing.queryU64(&storage, "SELECT byte_length FROM content WHERE content_id=?1", .{content});
+            try std.testing.expect(bytes > 0);
+            try store_testing.HistoryStats.beforeSeed(&storage);
+            defer store_testing.HistoryStats.restore(&storage);
+            try store_testing.exec(&storage, "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,purpose,output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
+                "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<?1) " ++
+                "SELECT i+100,?2,?3,1,1,100+2*i,i=?1,0,1,CASE WHEN i=?1 THEN 'compacted' ELSE 'answer' END,1,?4,10000 FROM seq", .{ n, first.turn_id, session.slice(), tool_set });
+            try stats.apply(&storage);
+            storage.testing_head_oracle = false;
+            const frontier = 100 + 2 * n;
+            var row: model_admission_domain.Probe.pressure.Args.Row = .{ .session = id, .covered = frontier, .frontier = frontier, .results = frontier, .first = 1, .cutoff = 1, .uncovered = 0 };
+            _ = try Pressure.measure(case, &storage, row);
+            const calls = try Pressure.measure(case, &storage, row);
+            try store_testing.exec(&storage, "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,extras_content_id,part_count) " ++
+                "SELECT operation_id,0,session_ref,admission_position+1,CASE WHEN purpose=1 THEN 4 ELSE 1 END,1,zeroblob(32),0,?1,0 FROM model_call WHERE operation_id>100", .{content});
+            try stats.apply(&storage);
+            row.uncovered = bytes;
+            _ = try Pressure.measure(case, &storage, row);
+            const covered = try Pressure.measure(case, &storage, row);
+            row.covered = 100;
+            const anchor = try Pressure.measure(case, &storage, row);
+            row.frontier = 0;
+            row.uncovered = bytes * n;
+            const missing = try Pressure.measure(case, &storage, row);
+            try store_testing.exec(&storage, "UPDATE session_state SET context_base_operation=?1,context_base_position=?2,next_position=?3", .{ n + 100, frontier, frontier + 2 });
+            var insertion: model_admission_domain.Probe.derive.Args.Row = .{
+                .session = id,
+                .operation_id = n + 101,
+                .turn_id = first.turn_id,
+                .position = frontier + 2,
+                .revision = 1,
+                .cutoff = 1,
+                .compaction = false,
+                .compaction_trigger = null,
+                .output_reservation = 0,
+                .reasoning_effort = .low,
+                .history_floor = null,
+                .history_level = null,
+                .history_dropped = null,
+                .model = .{ .bytes = "model-a" },
+                .shipped_context_window = 10000,
+                .unlisted_context_window = 10000,
+                .tool_set_id = tool_set,
+                .shipped_output_limit = 1000,
+                .unlisted_output_limit = 1000,
+                .import_ordinal = null,
+            };
+            _ = try Derive.measure(case, &storage, insertion);
+            insertion.operation_id += 1;
+            insertion.position += 1;
+            const derive = try Derive.measure(case, &storage, insertion);
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND previous_reasoning_effort='low' AND coalesce(starting_effort,'')=coalesce((SELECT reasoning_effort FROM model_call ORDER BY admission_position LIMIT 1),'')", .{insertion.operation_id}));
+            return .{ .calls = calls, .covered = covered, .anchor = anchor, .missing = missing, .derive = derive };
+        }
+    }.run);
+}
+
 test "model admission oracle commits sixteen then one in serial order with contiguous message positions" {
     try store_testing.forEachEngine(ModelOracle.wide);
 }
