@@ -30,7 +30,6 @@ const Invalid = error{UnsupportedTarget};
 const Parts = std.mem.SplitIterator(u8, .scalar);
 const invalid = error.UnsupportedTarget;
 
-/// Borrows url. A tree URL needs an exact branch lookup for the entire suffix.
 pub fn parse(url: []const u8) Invalid!Target {
     const prefix = "https://github.com/";
     if (!std.mem.startsWith(u8, url, prefix)) return invalid;
