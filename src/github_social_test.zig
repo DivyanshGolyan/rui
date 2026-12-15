@@ -166,3 +166,48 @@ test "GitHub social pagination accepts repository aliases only for the named rep
     const other_repo = Client{ .pages = &.{ page, last, .{ .path = api, .body = "{\"id\":45,\"full_name\":\"a/b\"}" } } };
     try std.testing.expectError(error.InvalidLink, observe(a, other_repo, target, "pull_request_review_comment", null));
 }
+
+fn child(comptime n: Text) Text {
+    return "{\"number\":" ++ n ++ ",\"html_url\":\"https://github.com/a/b/issues/" ++ n ++ "\",\"title\":\"ticket\",\"state\":\"open\",\"body\":null,\"assignees\":[]}";
+}
+
+test "GitHub social repository page shifts never open older children after a checkpoint or an empty poll" {
+    const sample = @import("github_sample.zig");
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const args = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"until":[{"event":"issues","match":{"action":"opened"}}]}
+    , .{});
+    const sub = (try @import("github_selector.zig").parse(a, args, .repository)).ok;
+    const target = try parse(web);
+    const path = api ++ "/issues?state=all&sort=created&direction=desc&per_page=100&page=";
+    const next = "<https://api.github.com" ++ path ++ "2>; rel=\"next\"";
+    const mixed =
+        \\{"number":9,"pull_request":{},"state":"open","body":null,"assignees":[],"title":"PR","html_url":"https://github.com/a/b/pull/9"}
+    ;
+    const initial = Client{ .pages = &.{.{ .path = path ++ "1", .body = "[" ++ (comptime child("8")) ++ "," ++ open ++ "]", .link = next }} };
+    const baseline = try observe(a, initial, target, "issues", null);
+    const shifted = resource(path ++ "1", "[" ++ open ++ "," ++ (comptime child("6")) ++ "]");
+    const moved = try observe(a, shifted, target, "issues", baseline);
+    try expect(!(try sample.compare(a, sub, baseline, moved)).active);
+    const empty = try observe(a, resource(path ++ "1", "[]"), target, "issues", moved);
+    try expect(!(try sample.compare(a, sub, moved, empty)).active);
+    const bytes = try std.json.Stringify.valueAlloc(a, empty, .{});
+    const restored = try std.json.parseFromSliceLeaky([]const sample.Observation, a, bytes, .{});
+    const older = try observe(a, shifted, target, "issues", restored);
+    try expect(!(try sample.compare(a, sub, restored, older)).active);
+    const fresh = Client{ .pages = &.{
+        .{ .path = path ++ "1", .body = "[" ++ (comptime child("10")) ++ "," ++ mixed ++ "]", .link = next },
+        .{ .path = path ++ "2", .body = "[" ++ open ++ "]" },
+    } };
+    const current = try observe(a, fresh, target, "issues", older);
+    const changes = try sample.compare(a, sub, older, current);
+    try expect(changes.deliveries.items.len == 1);
+    const opened = changes.deliveries.items[0];
+    try expect(opened.end == .until_matched);
+    try expect(opened.payload.object.get("issue").?.object.get("number").?.integer == 10);
+    const initially_empty = try observe(a, resource(path ++ "1", "[]"), target, "issues", null);
+    const first_child = try observe(a, resource(path ++ "1", "[" ++ open ++ "]"), target, "issues", initially_empty);
+    try expect((try sample.compare(a, sub, initially_empty, first_child)).deliveries.items.len == 1);
+}

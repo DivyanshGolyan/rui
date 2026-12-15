@@ -145,22 +145,34 @@ fn repository(source: Source, client: anytype, comptime T: type) ![]const Observ
     const path = try fmt(arena, "{s}/{s}?state=all&sort=created&direction=desc", .{ source.base, if (T == Pull) "pulls" else "issues" });
     var pages = try Pages.init(arena, source.target, path);
     var result: std.ArrayList(Observation) = .empty;
+    var known: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    var newest: u64 = 0;
+    var checkpoint: ?Observation = null;
+    for (source.previous orelse &.{}) |old| {
+        const entity = old.payload.object.get(if (T == Pull) "pull_request" else "issue").?;
+        const number: u64 = @intCast(entity.object.get("number").?.integer);
+        try known.put(arena, number, {});
+        if (number > newest) {
+            newest = number;
+            checkpoint = old;
+        }
+    }
     while (try pages.next(T, client)) |rows| {
-        var overlap = false;
+        var reached_prior = false;
         for (rows) |row| {
             if (T == Issue and row.pull_request != null) continue;
             if (row.number == 0 or !std.ascii.eqlIgnoreCase(row.html_url, try source.parentUrl(row.number, T == Pull))) return invalid;
-            const item = if (T == Issue) try source.issueItem(row, false) else try pullItem(source, row);
-            if (source.previous) |previous| {
-                for (previous) |old| if (eql(item.identity, old.identity)) {
-                    overlap = true;
-                    break;
-                };
+            if (row.number <= newest) {
+                reached_prior = true;
+                if (!known.contains(row.number)) continue;
             }
+            if (row.number >= newest) checkpoint = null;
+            const item = if (T == Issue) try source.issueItem(row, false) else try pullItem(source, row);
             try result.append(arena, item);
         }
-        if (overlap or (source.previous == null and result.items.len > 0)) break;
+        if (reached_prior or (source.previous == null and result.items.len > 0)) break;
     }
+    if (checkpoint) |old| try result.append(arena, old);
     return result.items;
 }
 
