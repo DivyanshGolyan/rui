@@ -32,6 +32,8 @@ HERE = Path(__file__).resolve().parent
 
 OWNERSHIP = HERE / "mysql_ownership" / "MysqlOwnership.tla"
 BACKGROUND = HERE / "background_delivery" / "BackgroundDelivery.tla"
+SESSION = BACKGROUND.with_name("SessionDelivery.tla")
+PEER = ("Proof", "Causal", "OnlyActivity", "Once", "PairOrder", "OrdinaryInput")
 HOST_LINK = HERE / "host_link" / "HostLink.tla"
 COHORT = HERE / "cohort_group" / "CohortGroup.tla"
 DELIVERY = ("DeliveredAtMostOnce", "ResolvedOnce", "CreditsHeld")
@@ -44,8 +46,8 @@ CHECKS = (
      SAFETY, ("RerunOnlyUnsaved",)),
     ("background delivery, #1550", BACKGROUND, "Pr1550.cfg",
      DELIVERY + ("StopWins",), ()),
-    ("background delivery, owed stop checked", BACKGROUND, "OwedStopChecked.cfg",
-     DELIVERY + ("StopWins",), ()),
+    *((f"Session delivery, {case}", SESSION, case + ".cfg", PEER + DELIVERY + ("StopWins",), ())
+      for case in ("Local", "Relay", "Siblings", "Twice", "Close", "Orphan", "Import", "Archive")),
     ("background delivery, app calls", BACKGROUND, "AppCalls.cfg",
      DELIVERY + ("StopWins", "ClaimedOnce", "NoLiveCutOff"), ()),
     ("host link, every change read", HOST_LINK, "HostLink.cfg",
@@ -62,8 +64,16 @@ MUTATIONS = (
     (OWNERSHIP, "BreakSettleEpoch", "ExactLock.cfg", "SavedMeansSaved"),
     (OWNERSHIP, "BreakGroupArm", "ExactLock.cfg", "NoGapInSavedWork"),
     (OWNERSHIP, "BreakRedoCheck", "ExactLock.cfg", "SavedOnce"),
-    (BACKGROUND, "BreakStoppedCheck", "OwedStopChecked.cfg", "StopWins"),
-    (BACKGROUND, "BreakResolvedGuard", "OwedStopChecked.cfg", "ResolvedOnce"),
+    (SESSION, "BreakStoppedCheck", "Local.cfg", "StopWins"),
+    (SESSION, "BreakForward", "Relay.cfg", "a temporal property"),
+    (SESSION, "BreakOrder", "Import.cfg", "PairOrder"),
+    (SESSION, "BreakDedup", "Twice.cfg", "Once"),
+    (SESSION, "BreakRefuse", "Import.cfg", "a temporal property"),
+    (SESSION, "BreakGone", "Relay.cfg", "a temporal property"),
+    (SESSION, "BreakQuiet", "Close.cfg", "OnlyActivity"),
+    (SESSION, "BreakWake", "Close.cfg", "OrdinaryInput"),
+    (SESSION, "BreakProof", "Archive.cfg", "Proof"),
+    (BACKGROUND, "BreakResolvedGuard", "Pr1550.cfg", "ResolvedOnce"),
     (BACKGROUND, "BreakClaimOnce", "AppCalls.cfg", "ClaimedOnce"),
     (BACKGROUND, "BreakOpenLineCheck", "AppCalls.cfg", "NoLiveCutOff"),
     (HOST_LINK, "BreakForgetDuringRead", "HostLinkCaughtUp.cfg", "NoForgottenChange"),
@@ -108,6 +118,8 @@ def config_text(spec, config, invariants, switch=None, properties=True):
 
 def run(spec, config, invariants, *, jar, switch=None, properties=True):
     with tempfile.TemporaryDirectory() as scratch:
+        if spec == SESSION:
+            (Path(scratch) / BACKGROUND.name).write_text(BACKGROUND.read_text())
         (Path(scratch) / spec.name).write_text(spec.read_text())
         (Path(scratch) / f"{spec.stem}.cfg").write_text(config_text(spec, config, invariants, switch, properties))
         result = subprocess.run(

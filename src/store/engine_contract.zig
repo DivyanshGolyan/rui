@@ -360,7 +360,7 @@ fn planLostRead(case: *store_testing.Case) !void {
     try std.testing.expectEqual(positions, try store_testing.queryU64(&storage, "SELECT sum(next_position) FROM session_state", .{}));
 }
 
-const PlanState = enum { ready, declined, deleted_before, deleted_between, same, bash_closed, arguments_gone, stop_owed };
+const PlanState = enum { ready, declined, deleted_before, deleted_between, same, bash_closed, arguments_gone, in_transit };
 const plan_width = rsql.HeadsRead.capacity + 1;
 
 const DatingFixture = struct {
@@ -407,10 +407,13 @@ const BashFixture = struct {
     fn arrange(seed: *PlanSnapshot, storage: *Store, states: []const PlanState, inputs: []T.Input) !void {
         for (states, inputs, 0..) |state, input, i| switch (state) {
             .arguments_gone => try store_testing.handDelete(storage, "DELETE FROM content WHERE content_id=?1", .{seed.arguments[i]}),
-            .stop_owed => {
+            .in_transit => {
                 const target: []const u8 = &input.session;
                 const source: []const u8 = &seed.sessions[plan_width - 1];
-                try store_testing.exec(storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,cause_position) VALUES (?3,?1,?2,'stop',999)", .{ target, source, @as(u64, 900000 + i) });
+                try store_testing.attach(storage, source, target);
+                var key: [48]u8 = undefined;
+                var stop = try completeSessionStop(try std.fmt.bufPrint(&key, "in-transit-{d}", .{i}), source);
+                try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             },
             else => {},
         };
@@ -424,10 +427,10 @@ const BashFixture = struct {
         const verdict = std.meta.activeTag(answer.verdict);
         const repeated = states[0] == .same and input.id == seed.actions[1];
         switch (state) {
-            .stop_owed, .arguments_gone, .deleted_before, .deleted_between => try std.testing.expect(verdict == .gone),
+            .arguments_gone, .deleted_before, .deleted_between => try std.testing.expect(verdict == .gone),
             .declined, .bash_closed => try std.testing.expect(verdict == .declined or (verdict == .gone and repeated)),
             .same => try std.testing.expect(verdict == .committed or verdict == .gone),
-            .ready => try std.testing.expect(verdict == .committed or (verdict == .gone and repeated)),
+            .ready, .in_transit => try std.testing.expect(verdict == .committed or (verdict == .gone and repeated)),
         }
         if (answer.verdict == .committed) {
             const launch = answer.verdict.committed;
@@ -686,8 +689,8 @@ test "Bash cohort oracle compares triples starting with missing arguments" {
     try store_testing.forEachEngineWith(.{BashCases{ .triples = .arguments_gone }}, bashPlanOracle);
 }
 
-test "Bash cohort oracle compares triples starting with an owed stop" {
-    try store_testing.forEachEngineWith(.{BashCases{ .triples = .stop_owed }}, bashPlanOracle);
+test "Bash cohort oracle compares triples starting with a stop in transit" {
+    try store_testing.forEachEngineWith(.{BashCases{ .triples = .in_transit }}, bashPlanOracle);
 }
 
 test "Bash cohort oracle compares boundary widths and two calls in one Session" {
@@ -3005,13 +3008,14 @@ fn coreTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     var stop = try completeSessionStop("budget-core-stop", session.slice());
     try std.testing.expect(replies.keep(storage.stopSession(&stop, .{})) == .accepted);
     meter.start();
-    const owed = (try replies.keep(storage.nextOwedStop())).?;
-    try meter.stop(.nextOwedStop);
-    var owed_stop: protocol.SessionStopCommand = .{ .key = owed.key };
-    try owed_stop.session.set(owed.session.slice());
+    const owed = (try replies.keep(storage.nextDelivery())).?;
+    try meter.stop(.nextDelivery);
     meter.start();
-    try std.testing.expect(replies.keep(storage.stopOwedSession(&owed_stop, .{})) == .accepted);
-    try meter.stop(.stopOwedSession);
+    try std.testing.expect(replies.keep(storage.receiveStop(&owed, .{})) == .applied);
+    try meter.stop(.receiveStop);
+    meter.start();
+    try std.testing.expect(try replies.keep(storage.acknowledgeDelivery(&owed, .{})));
+    try meter.stop(.acknowledgeDelivery);
     const ending = (try replies.keep(storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }))).?.ending;
     meter.start();
     try std.testing.expect(try replies.keep(storage.deliverChildEnding(ending.turn_id, .{})));
