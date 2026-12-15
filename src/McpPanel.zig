@@ -52,7 +52,7 @@ const Snapshot = std.json.Parsed(Reply);
 const Operation = enum { list, get, add, update, disable, enable, reload, remove, sign_in, sign_out };
 const View = union(enum) { list, detail, tools: Panel.KeyList, edit: *form.Draft, confirm: Operation };
 const Action = union(enum) {
-    server: usize,
+    server,
     add,
     review,
     advanced,
@@ -133,8 +133,17 @@ fn show(self: *Self, view: View) void {
     }
 }
 
+const Availability = enum { ready, refreshing, waiting };
+
+fn availability(self: *const Self) Availability {
+    return switch (self.pending orelse return .ready) {
+        .list, .get => .refreshing,
+        else => .waiting,
+    };
+}
+
 pub fn back(self: *Self) bool {
-    if (self.pending) |op| if (op != .get and op != .list) return true;
+    if (self.availability() == .waiting) return true;
     switch (self.view) {
         .list => return false,
         .detail => {
@@ -191,6 +200,7 @@ pub fn refreshDue(self: *Self, ctx: *vxfw.EventContext, now: u64) void {
     if (self.last_read == null) self.last_read = now;
     if (now -| last < @as(u64, if (self.link != null) 2 else 5)) return;
     self.last_read = now;
+    ctx.redraw = true;
     self.ask(if (self.view == .detail) .get else .list);
 }
 
@@ -213,6 +223,7 @@ pub fn receive(self: *Self, result: anyerror![]const u8) void {
     defer if (!kept) snapshot.deinit();
     const reply = snapshot.value;
     if (reply.@"error") |message| {
+        if (op == .get) self.show(.list);
         self.problem.set(message) catch {
             self.notice = "Host refused this request. Check the server settings.";
             return;
@@ -223,26 +234,22 @@ pub fn receive(self: *Self, result: anyerror![]const u8) void {
     switch (op) {
         .list, .reload => {
             if (self.view == .detail) return self.ask(.get);
-            const index = self.panel.selectedIndex();
-            const prior = self.servers();
-            if (self.count != 0 and index < prior.len) self.name.set(prior[index].name) catch return self.invalidName();
+            if (self.count == 0 or self.servers().len == 0) self.restore_action = .server else self.rememberSelection();
             if (self.list) |old| old.deinit();
             self.list = snapshot;
             kept = true;
-            self.refreshFrame();
-            if (prior.len == 0) self.restore_action = null;
-            self.selectName();
         },
         .get => {
             if (reply.servers.len != 1 or !self.name.eql(reply.servers[0].name)) {
-                self.notice = "Server unavailable. Go back and Refresh.";
+                self.show(.list);
+                self.notice = "Server unavailable. Refresh the list.";
                 return;
             }
             if (self.detail) |old| old.deinit();
             self.detail = snapshot;
             kept = true;
             if (reply.servers[0].auth != .pending) self.clearLink();
-            self.refreshFrame();
+            self.rememberSelection();
         },
         .add, .update, .remove => {
             if (self.view == .edit) self.name.set(self.view.edit.editors[0].text()) catch return self.invalidName();
@@ -276,12 +283,12 @@ pub fn retireFrame(self: *Self) void {
     if (self.view == .tools) self.view.tools.retireFrame();
 }
 
-fn refreshFrame(self: *Self) void {
+fn rememberSelection(self: *Self) void {
     const at = self.panel.selectedIndex();
-    if (at < self.count) if (self.actions[at]) |action| {
-        if (action != .server) self.restore_action = action;
-    };
-    self.retireFrame();
+    if (at >= self.count) return;
+    self.restore_action = self.actions[at];
+    const action = self.restore_action orelse return;
+    if (action == .server) self.name.set(self.fields[at].label) catch self.invalidName();
 }
 
 fn invalidName(self: *Self) void {
@@ -290,12 +297,20 @@ fn invalidName(self: *Self) void {
 
 fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, at: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (at >= self.count or self.pending != null) return;
+    if (at >= self.count or self.availability() != .ready) return;
     const action = self.actions[at] orelse return;
     const backend = self.backend orelse return;
+    if (self.view == .detail) {
+        const server = self.selected() orelse return;
+        for (self.detailButtons(server)) |maybe| {
+            const offered = maybe orelse continue;
+            if (std.meta.eql(offered.action, action)) break;
+        } else return;
+    }
     switch (action) {
-        .server => |index| {
-            self.name.set(self.servers()[index].name) catch return self.invalidName();
+        .server => {
+            self.name.set(self.fields[at].label) catch return self.invalidName();
+            if (self.selected() == null) return;
             self.show(.detail);
             self.ask(.get);
         },
@@ -347,8 +362,9 @@ fn review(self: *Self) void {
 
 pub fn event(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     if (self.view == .tools) return self.view.tools.widget().handleEvent(ctx, input);
-    if (self.count == 0 or (self.pending != null and self.pending != .list and self.pending != .get)) return ctx.consumeAndRedraw();
+    if (self.count == 0 or self.availability() == .waiting) return ctx.consumeAndRedraw();
     const at = self.panel.selectedIndex();
+    defer if (self.restore_action != null) self.rememberSelection();
     const editor = if (self.view == .edit and at < self.view.edit.fields().len) &self.view.edit.editors[at] else null;
     if (input == .paste_start) self.pasting = true;
     if (self.pasting) {
@@ -389,7 +405,7 @@ fn button(self: *Self, label: []const u8, action: Action) void {
 
 fn drawList(self: *Self, ctx: vxfw.DrawContext, separator: []const u8) !void {
     for (self.servers(), 0..) |s, index| {
-        self.row(s.name, s.state(), .{ .server = index });
+        self.row(try ctx.arena.dupe(u8, s.name), s.state(), .server);
         if (ctx.max.size().width >= 64) {
             self.fields[index].value = try std.fmt.allocPrint(ctx.arena, "{s}{s}{s}{s}{d} tool{s}", .{ s.state(), separator, @tagName(s.transport), separator, s.tools, if (s.tools == 1) "" else "s" });
         }
@@ -406,21 +422,27 @@ fn drawDetail(self: *Self, ctx: vxfw.DrawContext, s: Server, separator: []const 
     self.row("Authentication", s.auth.label(), null);
     self.row("Tools", try std.fmt.allocPrint(ctx.arena, "{d} ready{s}{d} left out", .{ s.tools, separator, s.left_out }), null);
     self.row("", "", null);
-    if (self.link != null) {
-        self.button("Open browser", .browser);
-        self.button("Copy URL", .copy);
-    }
-    if (s.transport == .http) switch (s.auth.action()) {
-        .sign_in => if (s.enabled) self.button("Sign in", .{ .run = .sign_in }),
-        .sign_out => self.button("Sign out", .{ .confirm = .sign_out }),
-        .none => {},
+    for (self.detailButtons(s)) |maybe| if (maybe) |item| self.button(item.label, item.action);
+}
+
+const Button = struct { label: []const u8, action: Action };
+
+fn detailButtons(self: *const Self, s: Server) [9]?Button {
+    return .{
+        if (self.link != null) .{ .label = "Open browser", .action = .browser } else null,
+        if (self.link != null) .{ .label = "Copy URL", .action = .copy } else null,
+        if (s.transport == .http) switch (s.auth.action()) {
+            .sign_in => if (s.enabled) .{ .label = "Sign in", .action = .{ .run = .sign_in } } else null,
+            .sign_out => .{ .label = "Sign out", .action = .{ .confirm = .sign_out } },
+            .none => null,
+        } else null,
+        if (s.tool_names.len != 0) .{ .label = "View tools", .action = .tools } else null,
+        .{ .label = "Refresh", .action = .{ .run = .get } },
+        if (s.enabled) .{ .label = "Reload", .action = .{ .run = .reload } } else null,
+        if (s.config != null) .{ .label = "Edit", .action = .edit } else null,
+        if (s.enabled) .{ .label = "Disable", .action = .{ .run = .disable } } else .{ .label = "Enable", .action = .{ .run = .enable } },
+        .{ .label = "Remove", .action = .{ .confirm = .remove } },
     };
-    if (s.tool_names.len != 0) self.button("View tools", .tools);
-    self.button("Refresh", .{ .run = .get });
-    if (s.enabled) self.button("Reload", .{ .run = .reload });
-    if (s.config != null) self.button("Edit", .edit);
-    if (s.enabled) self.button("Disable", .{ .run = .disable }) else self.button("Enable", .{ .run = .enable });
-    self.button("Remove", .{ .confirm = .remove });
 }
 
 pub fn draw(self: *Self, ctx: vxfw.DrawContext, caps: Caps) std.mem.Allocator.Error!vxfw.Surface {
@@ -442,7 +464,7 @@ pub fn draw(self: *Self, ctx: vxfw.DrawContext, caps: Caps) std.mem.Allocator.Er
     switch (self.view) {
         .list => {
             try self.drawList(ctx, glyphs.of(caps.unicode).separator);
-            if (self.servers().len == 0) status = if (self.pending == .list) glyphs.text(caps.unicode, "Reading servers…") else "No MCP servers configured.";
+            if (self.servers().len == 0) status = "No MCP servers configured.";
         },
         .detail => if (self.selected()) |s| {
             try self.drawDetail(ctx, s, glyphs.of(caps.unicode).separator);
@@ -495,10 +517,9 @@ pub fn draw(self: *Self, ctx: vxfw.DrawContext, caps: Caps) std.mem.Allocator.Er
             self.button("Cancel", .cancel);
         },
     }
-    if (self.pending != null and self.pending != .get and self.pending != .list) status = glyphs.text(caps.unicode, "Waiting for the Host…");
     if (self.restore_action) |wanted| {
         self.restore_action = null;
-        for (self.actions[0..self.count], 0..) |action, i| {
+        if (wanted == .server) self.selectName() else for (self.actions[0..self.count], 0..) |action, i| {
             if (action != null and std.meta.eql(action.?, wanted)) {
                 self.panel.place(i);
                 break;
@@ -511,13 +532,31 @@ pub fn draw(self: *Self, ctx: vxfw.DrawContext, caps: Caps) std.mem.Allocator.Er
             break;
         };
     }
+    const progress: ?struct { value: []const u8, message: []const u8 } = switch (self.availability()) {
+        .ready => null,
+        .refreshing => .{ .value = glyphs.text(caps.unicode, "Refreshing…"), .message = "Actions paused during refresh." },
+        .waiting => .{ .value = "Busy", .message = glyphs.text(caps.unicode, "Waiting for the Host…") },
+    };
+    var header: ?[]const u8 = null;
+    status = self.notice orelse status;
+    if (progress) |busy| {
+        const selected_at = self.panel.selectedIndex();
+        if (width < ctx.stringWidth(busy.value)) {
+            header = busy.value;
+            status = null;
+        } else if (selected_at < self.count and self.actions[selected_at] != null) {
+            self.fields[selected_at].value = busy.value;
+            status = busy.message;
+        } else status = busy.value;
+    }
     self.panel.present(.{
-        .show_title = false,
+        .show_title = header != null,
+        .title = header orelse "",
         .top_rule = false,
         .unicode = caps.unicode,
         .style = .{ .ground = look.ground, .selection = look.selection, .hover = look.hover, .title = look.title, .quiet = look.quiet },
         .fields = self.fields[0..self.count],
-        .status = self.notice orelse status,
+        .status = status,
         .userdata = self,
         .on_activate = activate,
     });
@@ -532,6 +571,7 @@ const Driver = struct {
     page: Self = .{},
     arena: std.heap.ArenaAllocator = .init(std.testing.allocator),
     sent: ?[]const u8 = null,
+    requests: usize = 0,
     width: u16 = 40,
     opened: bool = false,
 
@@ -546,6 +586,7 @@ const Driver = struct {
     fn submit(raw: *anyopaque, bytes: []const u8) !void {
         const self: *Driver = @ptrCast(@alignCast(raw));
         if (self.sent) |prior| std.testing.allocator.free(prior);
+        self.requests += 1;
         self.sent = bytes;
     }
     fn openLink(raw: *anyopaque, link: []const u8) !void {
@@ -554,7 +595,9 @@ const Driver = struct {
     }
     fn frame(self: *Driver) ![]const u8 {
         const a = self.arena.allocator();
-        const surface = try self.page.draw(.{ .arena = a, .cell_arena = a, .min = .{ .width = self.width }, .max = .{ .width = self.width, .height = 24 }, .cell_size = .{} }, .{ .unicode = true });
+        var cells: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer cells.deinit();
+        const surface = try self.page.draw(.{ .arena = a, .cell_arena = cells.allocator(), .min = .{ .width = self.width }, .max = .{ .width = self.width, .height = 24 }, .cell_size = .{} }, .{ .unicode = true });
         var out: std.Io.Writer.Allocating = .init(a);
         for (0..surface.size.height) |y| {
             for (0..surface.size.width) |x| try out.writer.writeAll(surface.readCell(@intCast(x), @intCast(y)).char.grapheme);
@@ -566,9 +609,17 @@ const Driver = struct {
         var events = @import("testing/app_events.zig").Events.init(bytes);
         while (events.next()) |input| {
             _ = try self.frame();
-            var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = self.arena.allocator(), .cmds = .empty };
-            try self.page.event(&ctx, input);
+            try self.dispatch(input);
         }
+    }
+    fn dispatch(self: *Driver, input: vxfw.Event) !void {
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = self.arena.allocator(), .cmds = .empty };
+        try self.page.event(&ctx, input);
+    }
+    fn choose(self: *Driver, click: bool) !void {
+        if (!click) return self.dispatch(.{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+        const y = self.page.panel.fieldRow(self.page.panel.selectedIndex()) orelse return error.MissingRow;
+        try self.dispatch(.{ .mouse = .{ .button = .left, .type = .press, .row = @intCast(y), .col = 3, .mods = .{} } });
     }
     fn expectText(self: *Driver, text: []const u8) !void {
         const shown = try self.frame();
@@ -780,4 +831,154 @@ test "MCP panel keeps an incomplete URL editable without launching a process" {
     try std.testing.expectEqualStrings("{\"operation\":\"list\"}", drive.sent.?);
     try drive.keys("\t\t\r");
     try std.testing.expect(std.mem.find(u8, drive.sent.?, "\"url\":\"https://example.org\"") != null);
+}
+
+const both_servers = "{\"servers\":[" ++ docs ++ "," ++ local ++ "]}";
+const docs_only = "{\"servers\":[" ++ docs ++ "]}";
+const signed_in =
+    \\{"servers":[{"name":"docs","enabled":true,"transport":"http","status":"connected","auth":"signed_in","tools":0,"left_out":0}]}
+;
+
+test "MCP panel resolves the drawn name through reorder, removal and rapid navigation" {
+    for ([_]bool{ false, true }) |click| for (std.enums.values(enum { reorder, down, removed, repainted, survivor })) |scenario| {
+        var d: Driver = .{};
+        defer d.deinit();
+        d.start();
+        d.page.receive(both_servers);
+        try d.expectText("docs");
+        d.page.ask(.list);
+        const shrink = scenario == .removed or scenario == .repainted or scenario == .survivor;
+        d.page.receive(if (shrink) "{\"servers\":[" ++ local ++ "]}" else "{\"servers\":[" ++ local ++ "," ++ docs ++ "]}");
+        if (scenario == .repainted) try d.expectText("local");
+        if (scenario == .down or scenario == .survivor) try d.dispatch(.{ .key_press = .{ .codepoint = vaxis.Key.down } });
+        try d.choose(click);
+        if (scenario == .removed) {
+            try std.testing.expectEqual(@as(usize, 2), d.requests);
+            try d.expectText("local");
+            try d.choose(click);
+        }
+        try std.testing.expectEqualStrings(if (scenario == .reorder) "{\"operation\":\"get\",\"name\":\"docs\"}" else "{\"operation\":\"get\",\"name\":\"local\"}", d.sent.?);
+    };
+}
+
+test "MCP panel shows timed reads, permits movement and never replays held input" {
+    for ([_]bool{ false, true }) |detail| for ([_]bool{ false, true }) |fails| {
+        var d: Driver = .{};
+        defer d.deinit();
+        d.start();
+        d.page.receive(both_servers);
+        if (detail) {
+            try d.keys("\r");
+            d.page.receive(docs_only);
+        }
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = d.arena.allocator(), .cmds = .empty };
+        d.page.refreshDue(&ctx, 100);
+        _ = try d.frame();
+        ctx.redraw = false;
+        d.page.refreshDue(&ctx, 104);
+        try std.testing.expect(!ctx.redraw);
+        d.page.refreshDue(&ctx, 105);
+        try std.testing.expect(ctx.redraw);
+        try d.expectText("Refreshing");
+        const held = d.requests;
+        try d.choose(false);
+        try d.choose(true);
+        try d.dispatch(.{ .key_press = .{ .codepoint = vaxis.Key.down } });
+        if (fails) d.page.receive(error.HostAbsent) else d.page.receive(if (detail) docs_only else both_servers);
+        try std.testing.expectEqual(held, d.requests);
+        const done = try d.frame();
+        try std.testing.expect(std.mem.indexOf(u8, done, "Refreshing") == null);
+        if (fails) try std.testing.expect(std.mem.indexOf(u8, done, "Start the Host") != null);
+        try d.choose(false);
+        try std.testing.expectEqual(held + 1, d.requests);
+        try std.testing.expectEqualStrings(if (detail) "{\"operation\":\"get\",\"name\":\"docs\"}" else "{\"operation\":\"get\",\"name\":\"local\"}", d.sent.?);
+    };
+}
+
+test "MCP panel rejects retired detail actions and keeps confirmations bound through a held mutation" {
+    for ([_]bool{ false, true }) |click| for ([_]bool{ false, true }) |remove| {
+        var d: Driver = .{};
+        defer d.deinit();
+        d.start();
+        d.page.receive(both_servers);
+        try d.keys("\r");
+        d.page.receive(signed_in);
+        try d.expectText("Sign out");
+        d.page.ask(.get);
+        d.page.receive(docs_only);
+        try d.choose(click);
+        try d.expectText("Sign in");
+        try std.testing.expectEqual(@as(usize, 3), d.requests);
+        d.page.ask(.get);
+        d.page.receive(signed_in);
+        try d.expectText("Sign out");
+        if (remove) try d.keys("\t\t\t\t");
+        try d.choose(click);
+        try d.expectText("Cancel");
+        try d.expectText("docs");
+        try d.dispatch(.{ .key_press = .{ .codepoint = vaxis.Key.down } });
+        try d.choose(click);
+        try std.testing.expectEqualStrings(if (remove) "{\"operation\":\"remove\",\"name\":\"docs\"}" else "{\"operation\":\"sign_out\",\"name\":\"docs\"}", d.sent.?);
+        try d.expectText("Waiting for the Host");
+        try d.choose(false);
+        try d.choose(true);
+        try std.testing.expectEqual(@as(usize, 5), d.requests);
+        if (click) {
+            d.page.receive(error.HostAbsent);
+            try d.expectText("Start the Host");
+            try std.testing.expectEqual(@as(usize, 5), d.requests);
+        } else {
+            d.page.receive("{}");
+            try std.testing.expectEqualStrings(if (remove) "{\"operation\":\"list\"}" else "{\"operation\":\"get\",\"name\":\"docs\"}", d.sent.?);
+        }
+    };
+}
+
+test "MCP panel honors the drawn Remove button when detail actions shift" {
+    for ([_]bool{ false, true }) |click| {
+        var d: Driver = .{};
+        defer d.deinit();
+        d.start();
+        d.page.receive(both_servers);
+        try d.keys("\r");
+        d.page.receive(signed_in);
+        try d.keys("\t\t\t\t");
+        try d.expectText("Remove");
+        d.page.ask(.get);
+        d.page.receive(docs_only);
+        try d.choose(click);
+        try d.expectText("Cancel");
+        try d.expectText("docs");
+        try std.testing.expectEqual(@as(usize, 3), d.requests);
+    }
+}
+
+test "MCP panel retires detail controls on missing or mismatched server replies" {
+    for ([_][]const u8{ "{\"servers\":[]}", "{\"servers\":[" ++ local ++ "]}", "{\"error\":\"Gone\"}" }) |reply| {
+        var d: Driver = .{};
+        defer d.deinit();
+        d.start();
+        d.page.receive(both_servers);
+        try d.keys("\r");
+        d.page.receive(signed_in);
+        try d.expectText("Sign out");
+        d.page.ask(.get);
+        d.page.receive(reply);
+        try d.choose(false);
+        try std.testing.expectEqual(@as(usize, 3), d.requests);
+        try d.expectText("Add server");
+    }
+}
+
+test "MCP panel prioritizes a narrow refresh over the previous failure" {
+    var d: Driver = .{ .width = 20 };
+    defer d.deinit();
+    d.start();
+    d.page.receive(error.HostAbsent);
+    try d.expectText("Start the Host");
+    try d.keys("\t\r");
+    try d.expectText("Refreshing");
+    try std.testing.expectEqual(@as(usize, 2), d.requests);
+    d.page.receive(both_servers);
+    try d.expectText("docs");
 }
