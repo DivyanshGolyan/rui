@@ -1703,6 +1703,7 @@ test "native promotion Session stop reaches old background Actions through attac
                 const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try NativePromotion.finishModel(&storage, &tmp, continuation);
             }
+            try store_testing.drainPeerMail(&storage);
             var stop = try shared_fixtures.completeSessionStop("stop-root", root.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             try std.testing.expect((try storage.actionSupersededByStop(bindings[0])) != null);
@@ -2256,6 +2257,7 @@ test "background stop receipt excludes person peer and previously admitted final
                     }
                     const admissions = try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{child.slice()});
                     try std.testing.expect(admissions > 0);
+                    try store_testing.drainPeerMail(&storage);
                     var stop = try completeSessionStop("stop-parent", parent.slice());
                     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
                     const mail = (try storage.nextDelivery()).?;

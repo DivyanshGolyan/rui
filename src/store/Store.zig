@@ -1326,6 +1326,7 @@ pub const Store = struct {
     }
 
     pub fn receiveStop(self: *Store, mail: *const peer.Envelope, faults: Faults) peer.Receipt {
+        std.debug.assert(mail.row.kind == .stop);
         return self.queue().write(receiveStopHeld, .{ self, mail, faults });
     }
 
@@ -2411,6 +2412,7 @@ pub const Store = struct {
     }
 
     pub fn receiveEnding(self: *Store, mail: *const peer.Envelope, captured: ?*const skills_domain.MessageCapture, faults: Faults) !peer.Receipt {
+        std.debug.assert(mail.row.kind != .stop);
         return self.queue().write(receiveEndingHeld, .{ self, mail, captured, faults });
     }
 

@@ -98,6 +98,11 @@ test "a child ending with a gone endpoint answers gone once and later endings ru
         try testingStore(&storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
         const pair = try forwardPair(&storage, &tmp, .ending, "inbox-gone-ending");
+        const later = LinkPair{
+            .parent = try configureTestSession(&storage, "inbox-gone-later-parent"),
+            .child = try configureTestSession(&storage, "inbox-gone-later-child"),
+        };
+        try store_testing.attach(&storage, later.parent.slice(), later.child.slice());
         const picked = if (deletion == .after_pick) (try storage.nextDelivery()).? else null;
         if (gone == .target or gone == .both) try deleteSessionRow(&storage, pair.parent.slice());
         if (gone == .child or gone == .both) try deleteSessionRow(&storage, pair.child.slice());
@@ -117,7 +122,7 @@ test "a child ending with a gone endpoint answers gone once and later endings ru
         try std.testing.expectEqual(expected, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref=?1 AND position IS NOT NULL", .{pair.parent.slice()}));
         try std.testing.expectEqual(expected, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{pair.parent.slice()}));
         if (gone != .none) {
-            const later = try forwardPair(&storage, &tmp, .ending, "inbox-gone-later");
+            try settleChildAnswer(&storage, &tmp, "inbox-gone-later", later.child.slice());
             const next = (try storage.nextDelivery()).?;
             try std.testing.expectEqualStrings(later.parent.slice(), next.target());
             try std.testing.expectEqual(.applied, try storage.receiveEnding(&next, null, .{}));

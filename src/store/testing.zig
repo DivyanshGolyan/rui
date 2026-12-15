@@ -592,6 +592,16 @@ pub fn deliverChildEndingBound(storage: *Store, turn_id: u64, captured: ?*const 
     return receipt == .applied;
 }
 
+pub fn drainPeerMail(storage: *Store) !void {
+    while (try storage.nextDelivery()) |mail| switch (mail.row.kind) {
+        .stop => try deliverStop(storage, &mail),
+        .ending, .input, .event => {
+            try std.testing.expectEqual(.applied, try storage.receiveEnding(&mail, null, .{}));
+            try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
+        },
+    };
+}
+
 pub fn deliverStop(storage: *Store, mail: *const @import("domain/peer.zig").Envelope) !void {
     switch (storage.receiveStop(mail, .{})) {
         .applied, .replayed => {},

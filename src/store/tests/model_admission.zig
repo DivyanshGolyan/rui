@@ -683,7 +683,7 @@ test "the dispatch work read answers as each admission owner does, in every stat
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             try WorkParity.core(&storage);
             try std.testing.expect((try storage.nextDelivery()) != null);
-            try deliverStops(&storage);
+            try store_testing.drainPeerMail(&storage);
             try std.testing.expect((try storage.nextDelivery()) == null);
             try WorkParity.core(&storage);
         }
@@ -720,7 +720,7 @@ test "a context exhaustion stop leaves child input ready until receipt" {
             _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
             if (!case.rerun) try std.testing.expect(storage.identities().ready.trusted());
             try std.testing.expect((try storage.admitModelAttempt(.message, .{})) != null);
-            try deliverStops(&storage);
+            try store_testing.drainPeerMail(&storage);
             try std.testing.expect((try storage.admitModelAttempt(.message, .{})) == null);
         }
     }.run);
@@ -758,7 +758,7 @@ test "a child model handoff is superseded at stop receipt" {
             };
             var calls: usize = 0;
             try storage.withDispatchHandoff(binding, admitted.watch, try storage.durableTicket(), &calls, Launch.run);
-            try deliverStops(&storage);
+            try store_testing.drainPeerMail(&storage);
             try std.testing.expectError(error.SupersededByControl, storage.withDispatchHandoff(binding, admitted.watch, try storage.durableTicket(), &calls, Launch.run));
             try std.testing.expectEqual(@as(usize, 1), calls);
         }
@@ -869,17 +869,13 @@ test "two stops fan out one edge at a time across deep and wide idle families" {
                 try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             }
             try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox", .{}));
-            try deliverStops(&storage);
+            try store_testing.drainPeerMail(&storage);
             for (nodes) |node| {
                 try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE target_ref=?1 AND answer=1", .{node.slice()}));
                 try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE session_ref=?1 AND parent_caused=1", .{node.slice()}));
             }
         }
     }.run);
-}
-
-fn deliverStops(storage: *Store) !void {
-    while (try storage.nextDelivery()) |mail| try store_testing.deliverStop(storage, &mail);
 }
 
 fn agreedReadiness(storage: *Store, sessions: []const change_ring.Id, out: []?ready_set.Readiness) !void {
@@ -1144,7 +1140,7 @@ test "the plain reads and the readiness rule answer what the readiness statement
             var stop_parent = try completeSessionStop("parent-stop", parent.slice());
             try std.testing.expect(storage.stopSession(&stop_parent, .{}) == .accepted);
             for ([_]Session{ child, idle_child }) |owed| try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE target_ref=?1 AND answer IS NULL", .{owed.slice()}));
-            try deliverStops(&storage);
+            try store_testing.drainPeerMail(&storage);
 
             const sessions = [_]change_ring.Id{
                 idOf(lanes),     idOf(gone),       idOf(continuing), idOf(joining),   idOf(declining), idOf(asking), idOf(retrying),
@@ -1422,7 +1418,7 @@ test "the plain reads and the admission rule select what the scoped selection st
             try submitTestMessage(&storage, &tmp, "child-message", "child-message", child.slice(), "owed");
             try stop(&storage, parent, "parent-stop");
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE target_ref=?1 AND answer IS NULL", .{child.slice()}));
-            try deliverStops(&storage);
+            try store_testing.drainPeerMail(&storage);
 
             const importing = try configureTestSession(&storage, "importing");
             const source: history_import_domain.Source = .{ .system = "pi-durable", .version = "pi-durable-1.6.0", .id = "admission/conversation" };
