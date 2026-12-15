@@ -2153,6 +2153,31 @@ pub const Store = struct {
     }
 
     fn settleActionAttemptHeld(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: AttemptResult, faults: Faults) !ActionSettlement {
+        if (result.value == .text and result.agents_md.len == 0) {
+            var inputs = [1]action_domain.SettlePlan.Input{.{
+                .id = binding.action_id,
+                .session = binding.session,
+                .parent_operation_id = binding.parent_operation_id,
+                .turn_id = binding.turn_id,
+                .code = code,
+                .result = result.value.text,
+                .claimant = result.claimant,
+            }};
+            for (0..2) |_| {
+                const entry = try enter(self, .fromControl(faults.control_trace));
+                defer entry.release();
+                var answers: [1]transition.Plan(action_domain.SettlePlan).Answer = undefined;
+                _ = try entry.finish(error{}, transition.Plan(action_domain.SettlePlan).run(&entry, &inputs, &answers, .{ .cap = 1, .faults = faults }));
+                switch (answers[0].verdict) {
+                    .committed => |settled| return settled,
+                    .gone, .declined => return error.StaleActionAttemptBinding,
+                    .failed => |err| if (err == error.StopTextUnread and !inputs[0].stop_texts) {
+                        inputs[0].stop_texts = true;
+                    } else return err,
+                }
+            }
+            unreachable;
+        }
         comptime std.debug.assert(@sizeOf(content_parts.Saving) <= scratch_bytes and @alignOf(content_parts.Saving) <= scratch_align);
         const saving: *content_parts.Saving = @ptrCast(@alignCast(self.scratch(.action)));
         defer self.scratch_use = .none;

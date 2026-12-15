@@ -34,6 +34,7 @@ const turn_domain = @import("turn.zig");
 const forward_domain = @import("forward.zig");
 const session_inbox = @import("session_inbox.zig");
 const agents_md = @import("agents_md.zig");
+const store_schema = @import("../schema.zig");
 const ContentReference = content_domain.ContentReference;
 const Faults = store_core.Faults;
 
@@ -238,7 +239,7 @@ pub fn actionStopKeysSql(comptime action: []const u8, comptime operation: []cons
 /// and cost a keyed probe the same as a full scan unless the index is named.
 pub fn directStop(comptime action: []const u8) rules.Expr {
     return rules.of("(EXISTS(SELECT 1 FROM action_stop direct_stop WHERE direct_stop.target_action_id={action}.action_id) OR " ++
-        "EXISTS(SELECT 1 FROM command direct_command @index(command_action) WHERE direct_command.action_id={action}.action_id AND direct_command.kind=9 AND direct_command.accepted=1 AND direct_command.resolution_position IS NULL))", .{ .action = action });
+        "EXISTS(SELECT 1 FROM command direct_command @index(command_action) WHERE direct_command.action_id={action}.action_id AND direct_command.target={action}.session_ref AND direct_command.kind=9 AND direct_command.accepted=1 AND direct_command.resolution_position IS NULL))", .{ .action = action });
 }
 
 pub fn actionStopped(comptime action: []const u8, comptime operation: []const u8) rules.Expr {
@@ -1274,6 +1275,231 @@ pub const SettleAttempt = struct {
     pub fn committed(t: *const SettleAttempt) Result {
         return .{ .outcome = if (t.facts.?.stopped) .session_stop else .effect, .kept = t.kept };
     }
+};
+
+pub const SettlePlan = struct {
+    pub const Read = rsql.Read(.{
+        .sql = "SELECT k.id," ++ rsql.session_head_columns ++ ",operation.turn_id,action.background_position IS NOT NULL AS background," ++
+            attemptRunnerSql() ++ " AS runner," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++
+            rules.render(directStop("action")) ++ " AS direct_stop,action.sender_handle," ++
+            store_schema.resolutionIs("operation.resolution_code", .tool_proposals) ++ " AND NOT EXISTS(SELECT 1 FROM model_output_item tool_call " ++
+            "LEFT JOIN action_operation other ON other.parent_operation_id=tool_call.operation_id AND other.call_ordinal=tool_call.call_ordinal AND other.session_ref=action.session_ref " ++
+            "WHERE tool_call.operation_id=operation.operation_id AND tool_call.session_ref=action.session_ref AND tool_call.item_kind=3 " ++
+            "AND (other.action_id IS NULL OR other.action_id<>action.action_id) AND " ++ rules.render(tool_fulfillment.position("tool_call", "other")) ++ " IS NULL) AS group_complete," ++
+            rules.render(actionStopped("action", "operation")) ++ " AND EXISTS(SELECT 1 FROM turn t WHERE t.turn_id=operation.turn_id AND t.session_ref=action.session_ref AND t.outcome_code IS NULL " ++
+            "AND EXISTS(SELECT 1 FROM command stop WHERE stop.selected_turn_id=t.turn_id AND stop.target=action.session_ref) " ++
+            "AND NOT EXISTS(SELECT 1 FROM action_operation pending WHERE pending.parent_operation_id=t.operation_id AND pending.session_ref=action.session_ref AND pending.resolution_code IS NULL AND pending.action_id<>action.action_id)) AS completes_stop," ++
+            "s.parent_ref IS NOT NULL AND " ++ session_inbox.present("s.parent_ref") ++ " AS forwards,s.parent_ref,CASE WHEN NOT " ++ session_inbox.stopOwed("s.session_ref") ++ " THEN 0 END AS forward_delivered " ++
+            "FROM @rows(?1) k JOIN action_operation action ON action.session_ref=k.session AND action.action_id=k.id AND action.parent_operation_id=k.parent_operation_id " ++
+            "AND action." ++ action_attempted_sql ++ " AND action.resolution_code IS NULL " ++
+            "JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
+            "JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref",
+        .Args = rsql.RowList(struct { id: u64, session: change_ring.Id, parent_operation_id: u64 }),
+        .Row = struct {
+            id: u64,
+            head: rsql.SessionHead,
+            turn_id: rsql.Positive,
+            background: bool,
+            runner: ?tool_defs.Runner,
+            stopped: bool,
+            direct_stop: bool,
+            sender_handle: ?Bounded(32),
+            group_complete: bool,
+            completes_stop: bool,
+            forwards: bool,
+            parent_ref: ?Bounded(session_id.bytes),
+            forward_delivered: ?u64,
+        },
+        .cardinality = .each,
+    });
+    pub const lookups = .{content_domain.PlanLookup};
+    const counted: rsql.Expect = .{ .counted = .{ .otherwise = error.SetCountMiss } };
+    const final_key_prefix = "rui.core/action-final/";
+    const final_key_bytes = final_key_prefix.len + std.fmt.count("{d}", .{std.math.maxInt(u64)});
+    pub const writes = .{
+        rsql.Write(.{
+            .sql = "UPDATE action_operation SET resolution_code=r.code,resolution_content_id=r.content_id,acceptance_position=r.position,sender_handle=NULL,resolved_at=@now FROM @rows(?1) r " ++
+                "WHERE action_operation.action_id=r.id AND action_operation.parent_operation_id=r.parent_operation_id AND action_operation.session_ref=r.session " ++
+                "AND action_operation." ++ action_attempted_sql ++ " AND action_operation.resolution_code IS NULL",
+            .Args = rsql.RowList(struct { id: u64, session: change_ring.Id, parent_operation_id: u64, code: ActionResolutionCode, content_id: u64, position: u64 }),
+            .expect = counted,
+        }),
+        rsql.Write(.{
+            .sql = "INSERT INTO conversation_entry(session_ref,session_position,entry_kind,turn_id,source_operation_id,recorded_at) SELECT r.session,r.position,7,r.turn_id,r.operation,@now FROM @rows(?1) r",
+            .Args = rsql.RowList(struct { session: change_ring.Id, position: u64, turn_id: u64, operation: u64 }),
+            .expect = counted,
+        }),
+        rsql.Write(.{
+            .sql = std.fmt.comptimePrint("INSERT INTO command(command_key,kind,target,input_digest,primary_content_id,accepted,code,revision,created,command_seq) " ++
+                "SELECT r.command_key,{d},r.session,r.digest,r.content_id,1,'',0,0,r.seq FROM @rows(?1) r", .{@import("../command_replay.zig").codeOf(.message)}),
+            .Args = rsql.RowList(struct { session: change_ring.Id, command_key: rsql.RowText(final_key_bytes), digest: [32]u8, content_id: u64, seq: u64 }),
+            .expect = counted,
+        }),
+        rsql.Write(.{
+            .sql = std.fmt.comptimePrint("INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_action_id,source_kind) " ++
+                "SELECT r.admission_id,r.session,c.command_key,c.primary_content_id,r.position,@now,r.action_id,{d} FROM @rows(?1) r JOIN command c ON c.command_seq=r.seq AND c.target=r.session", .{@backingInt(@import("../../source_kind.zig").SourceKind.action_final)}),
+            .Args = rsql.RowList(struct { session: change_ring.Id, admission_id: u64, seq: u64, position: u64, action_id: u64 }),
+            .expect = counted,
+        }),
+        rsql.Write(.{
+            .sql = "UPDATE turn SET outcome_code='" ++ (turn_domain.TurnOutcome{ .cancelled = {} }).code() ++ "',outcome_content_id=NULL,outcome_position=r.position,outcome_at=@now," ++
+                "outcome_report_code=NULL,outcome_report_message=NULL,outcome_report_code_cut=0,outcome_report_message_cut=0 FROM @rows(?1) r " ++
+                "WHERE turn.turn_id=r.turn_id AND turn.session_ref=r.session AND turn.outcome_code IS NULL",
+            .Args = rsql.RowList(struct { session: change_ring.Id, turn_id: u64, position: u64 }),
+            .expect = counted,
+        }),
+        rsql.Write(.{
+            .sql = "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,message_delivered,suppress_message) " ++
+                "SELECT r.inbox_id,r.session,r.source,'ending',r.turn_id,NULL,r.delivered," ++
+                "CASE WHEN EXISTS(SELECT 1 FROM session archived WHERE archived.session_ref=r.session AND archived.archive_seq IS NOT NULL) THEN 1 ELSE 0 END FROM @rows(?1) r",
+            .Args = rsql.RowList(struct { session: change_ring.Id, source: change_ring.Id, inbox_id: u64, turn_id: u64, delivered: ?u64 }),
+            .expect = counted,
+        }),
+        store_access.HeadChange.Statement,
+    };
+
+    pub const Input = struct {
+        id: u64,
+        session: change_ring.Id,
+        parent_operation_id: u64,
+        turn_id: u64,
+        code: ActionResolutionCode,
+        result: []const u8,
+        claimant: ?*const [app_call.handle_bytes]u8 = null,
+        stop_texts: bool = false,
+    };
+    pub const Failure = error{ StaleActionAttemptBinding, SessionPositionExhausted, CorruptStore, StopTextUnread };
+    pub const Identities = struct { second: u64, admission_id: u64, command_seq: u64, inbox_id: u64 };
+    pub const Result = ActionSettlement;
+    pub const Effect = void;
+    const stop_runners = [_]tool_defs.Runner{ .bash, .read_image, .github_pr_watch, .timer, .app, .core };
+    const Keyed = content_domain.Interning(1 + 1 + stop_runners.len);
+    const Final = struct { position: u64, key: Bounded(final_key_bytes), digest: [32]u8 };
+    pub const Values = struct {
+        input: Input,
+        code: ActionResolutionCode,
+        contents: content_domain.Interning(1),
+        position: u64,
+        background: bool,
+        stopped: bool,
+        kept: bool,
+        group: ?u64,
+        final: ?Final,
+        close: ?struct { position: u64, parent: ?change_ring.Id, delivered: ?u64 },
+        claim: store_access.Positions,
+        sized: history_totals.Sized,
+
+        fn change(values: *const Values, ids: Identities) error{CorruptStore}!?store_access.HeadChange {
+            var claim = values.claim;
+            if (values.final != null) claim.event(.{ .input_admitted = .{ .admission = ids.admission_id, .at = ids.second, .weight = .{ .bytes = values.sized.bytes, .parts = @intFromBool(values.sized.part) } } });
+            if (values.close != null) claim.event(.turn_closed);
+            claim.event(.{ .continuation_recorded = .{ .turn = values.input.turn_id } });
+            return store_access.HeadChange.of(&claim);
+        }
+    };
+
+    fn keyed(input: *const Input) Keyed {
+        var texts: Keyed = .{};
+        _ = texts.add(input.result, false);
+        if (input.stop_texts) {
+            _ = texts.add(attempt_settlement.direct_stop_text, false);
+            for (stop_runners) |runner| _ = texts.add(runner.stoppedText(false, ""), false);
+        }
+        return texts;
+    }
+
+    pub fn lookupCounts(input: *const Input) [1]usize {
+        return .{keyed(input).len};
+    }
+
+    pub fn lookupKeys(input: *const Input, keys: *transition.Plan(@This()).LookupKeys) void {
+        keyed(input).keys(input.id, &keys[0]);
+    }
+
+    pub fn decide(row: *const Read.Row, input: Input, found: ?rsql.HeadsRead.Found, matches: transition.Plan(@This()).Matches) transition.Plan(@This()).Decision {
+        return settle(row, input, found, matches) catch |err| .{ .failed = err };
+    }
+
+    fn settle(row: *const Read.Row, input: Input, found: ?rsql.HeadsRead.Found, matches: transition.Plan(@This()).Matches) Failure!transition.Plan(@This()).Decision {
+        const facts: attempt_settlement.Facts = .{
+            .turn_id = row.turn_id.get(),
+            .runner = row.runner,
+            .held = if (row.sender_handle) |*held| held.slice() else null,
+            .stopped = row.stopped,
+            .direct_stop = row.direct_stop,
+        };
+        var values: Values = .{
+            .input = input,
+            .code = input.code,
+            .contents = .{},
+            .position = undefined,
+            .background = row.background,
+            .stopped = row.stopped,
+            .kept = true,
+            .group = null,
+            .final = null,
+            .close = null,
+            .claim = store_access.Positions.of(row.head, found),
+            .sized = undefined,
+        };
+        const text = switch (try attempt_settlement.settle(facts, input.turn_id, if (input.claimant) |handle| handle else null, input.result)) {
+            .as_reported => input.result,
+            .stopped => |replaced| replaced: {
+                values.code = .cancelled;
+                values.kept = false;
+                break :replaced replaced;
+            },
+        };
+        var texts = keyed(&input);
+        try texts.found(matches[0]);
+        const slot = for (texts.bytes[0..texts.len], 0..) |bytes, index| {
+            if (std.mem.eql(u8, bytes, text)) break index;
+        } else return error.StopTextUnread;
+        _ = values.contents.add(text, false);
+        values.contents.imports[0].found = texts.imports[slot].found;
+        const sized = values.contents.imports[0].sized();
+        values.sized = sized;
+        const claim = &values.claim;
+        values.position = try claim.take(1);
+        if (!row.background) claim.added(.{ .result = sized });
+        claim.event(.{ .call_answered = .{ .operation = input.parent_operation_id, .background = row.background, .attempted = true } });
+        if (!row.background) values.group = if (claim.claim.group(input.parent_operation_id)) |group| switch (group) {
+            .open => null,
+            .closed => |turn_id| turn_id,
+        } else if (row.group_complete) row.turn_id.get() else null;
+        if (row.background and !row.stopped) {
+            var final: Final = .{ .position = undefined, .key = .{}, .digest = undefined };
+            final.key.len = (std.fmt.bufPrint(&final.key.bytes, final_key_prefix ++ "{d}", .{input.id}) catch unreachable).len;
+            final.digest = content_string.digest(final.key.slice());
+            final.position = try claim.take(1);
+            values.final = final;
+        }
+        if (row.completes_stop) {
+            values.close = .{ .position = try claim.take(1), .parent = if (!row.forwards) null else if (row.parent_ref) |parent| (parent.slice()[0..change_ring.id_bytes].*) else return error.CorruptStore, .delivered = row.forward_delivered };
+        }
+        _ = try values.change(.{ .second = 1, .admission_id = 1, .command_seq = 1, .inbox_id = 1 });
+        return .{ .proceed = values };
+    }
+
+    pub fn rows(values: *const Values, ids: Identities) transition.Plan(@This()).Writes {
+        const input = &values.input;
+        const content_id = values.contents.ids[0];
+        return .{
+            .{ .id = input.id, .session = input.session, .parent_operation_id = input.parent_operation_id, .code = values.code, .content_id = content_id, .position = values.position },
+            if (values.group) |turn_id| .{ .session = input.session, .position = values.position, .turn_id = turn_id, .operation = input.parent_operation_id } else null,
+            if (values.final) |*final| .{ .session = input.session, .command_key = .{ .bytes = final.key.slice() }, .digest = final.digest, .content_id = content_id, .seq = ids.command_seq } else null,
+            if (values.final) |*final| .{ .session = input.session, .admission_id = ids.admission_id, .seq = ids.command_seq, .position = final.position, .action_id = input.id } else null,
+            if (values.close) |close| .{ .session = input.session, .turn_id = input.turn_id, .position = close.position } else null,
+            if (values.close) |close| if (close.parent) |parent| .{ .session = parent, .source = input.session, .inbox_id = ids.inbox_id, .turn_id = input.turn_id, .delivered = close.delivered } else null else null,
+            values.change(ids) catch unreachable,
+        };
+    }
+
+    pub fn result(values: Values) Result {
+        return .{ .outcome = if (values.stopped) .session_stop else .effect, .kept = values.kept };
+    }
+
+    pub fn effect(_: Input, _: Identities) Effect {}
 };
 
 const uncertain_actions = rsql.Read(.{
