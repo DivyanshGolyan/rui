@@ -1,20 +1,22 @@
 # Working on Rui
 
-Toolchain: Zig 0.17.1 and Python 3; Python CI tools and their tests live in tests/ci.
-Build with `zig build`. For quick local Debug runs, use `zig build test-logic-dev -Dtest-filter='<name>'` for logic or `zig build test-native-dev -Dtest-filter='<name>'` for native and Store tests.
-Verify portable tests with `zig build test-logic-only -Dtest-filter='<test name text>'` in ReleaseSafe, including the separate HTTP and URL suites that Debug skips. Use `test-native` or `test-store` for verification with the standard checks.
-The unit and Store tests that ran the functions your change edits: `python3 tests/ci/unit_reach.py touched`.
-Python tests: `python3 -m pytest -q tests/ci/<file>`.
-Before finishing: `python3 tests/ci/prepush.py`.
-Put tests beside the code they test, in the existing style.
+Use Zig 0.17.1 and Python 3. Build with `zig build`.
+Before changing `src/`, read [Shape before code](CODING_STANDARDS.md#shape-before-code).
+Put tests beside the code they exercise and follow the existing style.
+
+- Iterate in Debug with `zig build test-logic-dev -Dtest-filter='<name>'` or `zig build test-native-dev -Dtest-filter='<name>'` for native and Store tests.
+- Verify portable code with `zig build test-logic-only -Dtest-filter='<name>'` in ReleaseSafe, including HTTP and URL suites that Debug skips. Use `zig build test-native` or `zig build test-store` for standard native or Store checks.
+- Run `python3 tests/ci/unit_reach.py touched` for unit and Store tests covering edited functions. Test Python tools with `python3 -m pytest -q tests/ci/<file>`.
+- Run `python3 tests/ci/prepush.py` on the committed change before finishing. Report relevant skipped checks separately.
 
 Keep worktrees and handoff evidence under a persistent root. See [Preserve worktrees and handoff evidence](docs/agents/durable-worktrees.md).
 
-## Work the checks cannot see
+## Task guidance
 
-- **Review:** read [Review](CODING_STANDARDS.md#review), including when implementing findings. Reviews are read-only unless fixes are requested.
-- **Red CI:** use [rui-ci-triage](.claude/skills/rui-ci-triage/SKILL.md).
-- **Issue work:** read the live issue, discussion and dependencies, then [issue guidance](docs/agents/issue-tracker.md) and [triage labels](docs/agents/triage-labels.md). Follow the latest accepted decision.
+- **Review or fix findings** using [Review](CODING_STANDARDS.md#review). For repeat findings, compare the examples before patching. Reviews are read-only unless fixes are requested.
+- **Diagnose red CI** with [rui-ci-triage](.claude/skills/rui-ci-triage/SKILL.md).
+- **For issue work**, read the live issue, discussion and dependencies, then [issue guidance](docs/agents/issue-tracker.md) and [triage labels](docs/agents/triage-labels.md). Follow the latest accepted decision.
+- **After a CLI rename that changes help**, verify that [previous-release upgrade](tests/integration/previous_release_upgrade.py) still recognizes this build as newest. Promote checks this after merge.
 
 ## Authority
 
@@ -36,27 +38,20 @@ Rewording the command, handing it to another agent or using a credential the tas
 
 ## Code Review Rules
 
-[Review](CODING_STANDARDS.md#review) owns what a change must satisfy.
-This section owns only how Codex reports what it finds:
+Apply [Review](CODING_STANDARDS.md#review). Report findings in this order.
 
-- **Intent first.** Read the PR Goal and linked issue before the diff; report goal-level findings ahead of design and edge-case findings ([Review](CODING_STANDARDS.md#review)).
-- **One finding per class.** When two or more symptoms share a cause (a fact derived in two places, a rule with two owners, state synced instead of derived), report one finding at the owner and list every site.
-  Safe path: the correction Review leads with, one owner that every reader calls.
-- **Design before cases.** Report a departure from Review (duplicated authority, policy mixed with I/O in a shell, public surface that exposes representation) ahead of any single edge case it causes.
-- **Domain tests.** For an edge case in a combination of states, report once the missing test over the owner's whole domain and name the cases it must include.
-- **Added constraint notes.** `tests/ci/comments.py` prints each constraint note a change adds ([Comments](CODING_STANDARDS.md#comments)). When a note's fact is about Rui's own code rather than something outside Rui, report it as a finding: rename, extract or retype the code, or pin it with a test.
+1. **Intent.** Read the PR Goal and linked issue before the diff. Lead with anything that defeats the goal.
+2. **Design.** Report one finding per cause. Name the owner, every affected site and the simplest correction that removes the cause.
+3. **Cases.** For missing coverage, describe one test over the owner's domain and name the combinations it must cover.
 
-## Checks that still need judgment
-
-- After a CLI rename that changes help, verify [the previous-release upgrade check](tests/integration/previous_release_upgrade.py) still reads this build as the newest release. Promote checks this after merge.
+Check new [constraint notes](CODING_STANDARDS.md#comments) printed by `tests/ci/comments.py`.
+Report notes about Rui's own behavior and suggest a name, type, extraction or test that makes the fact clear.
 
 ## Status updates and reports
 
-Report progress, blockers and verification results relevant to the requested task.
-Include repository-wide health only when it affects that task or the user asks for it.
-Write a final report, handoff or brief for a reader who has not seen your tool calls, the files you opened or your reasoning.
-Lead with the result and what it depends on, in full sentences and the repository's own terms; define or drop any label coined during the work.
-Say of each claim whether you ran it, read it in source or inferred it, and name what is undone or unverified.
+Keep progress and blockers specific to the task. Include repository health only when relevant or requested.
+Write a self-contained final report or handoff in Rui's terms. Lead with the result and its dependencies.
+Distinguish what you ran, read and inferred. Name any remaining work or verification gaps.
 
 ## Landing
 

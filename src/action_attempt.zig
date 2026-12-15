@@ -94,9 +94,14 @@ pub fn admitBash(
     var admissions: store.BashAdmissions = .{ .outs = outs };
     const failed: ?anyerror = if (parts.store.admitBash(capacity, timeout_ms, parts.probes.storeFaults(.attempt_admission), &admissions)) null else |err| err;
     for (admissions.answered(), tokens, into) |answer, token, *admission| {
-        const own: store.BashAdmissions.Answer = if (failed) |err| (if (answer) |_| err else |member| member) else answer;
-        admission.* = attach(parts, token, labels, own);
+        admission.* = attach(parts, token, labels, memberAnswer(store.BashAdmissions.Answer, failed, answer));
     }
+}
+
+fn memberAnswer(comptime Answer: type, failed: ?anyerror, answer: Answer) Answer {
+    const err = failed orelse return answer;
+    const admitted = answer catch |member| return member;
+    return if (admitted) |committed| committed else err;
 }
 
 pub fn settleForBash(
@@ -385,6 +390,23 @@ fn admittedAttempt(fx: *Fixture) !Attempt {
         .attempt => |attempt| attempt,
         else => error.TestUnexpectedAdmission,
     };
+}
+
+test "a failed Bash cohort call keeps every committed member's admission and each member's own error, and answers the rest with the call's error" {
+    const Answer = anyerror!?u8;
+    const Row = struct { failed: ?anyerror, answer: Answer, want: Answer };
+    const rows = [_]Row{
+        .{ .failed = null, .answer = 7, .want = 7 },
+        .{ .failed = null, .answer = null, .want = null },
+        .{ .failed = null, .answer = error.Member, .want = error.Member },
+        .{ .failed = error.Call, .answer = 7, .want = 7 },
+        .{ .failed = error.Call, .answer = null, .want = error.Call },
+        .{ .failed = error.Call, .answer = error.Member, .want = error.Member },
+    };
+    for (rows) |row| {
+        const got = memberAnswer(Answer, row.failed, row.answer);
+        if (row.want) |want| try std.testing.expectEqual(want, try got) else |err| try std.testing.expectError(err, got);
+    }
 }
 
 test "a declined admission answers each caller's turn: bash waits for work, a hosted call retries a busy or refused admission" {

@@ -1626,7 +1626,7 @@ fn testEntry(position: u64, bytes: []const u8) Entry {
 
 fn expectAnchor(window: *Window, feed: *Feed, expected: Feed.Anchor, tail: u64) !void {
     const entries = window.heights(test_layout);
-    const visible = feed.visible(entries, 1);
+    const visible = feed.visible(entries, 1, window.edges());
     try testing.expectEqualDeep(expected, feed.anchor);
     if (expected == .end) {
         try testing.expectEqual(tail, entries[visible.first].key.position);
@@ -2000,17 +2000,17 @@ test "feed_window byte and entry bounds retain three typical screens without pin
         try window.append(&.{entry});
     }
     const feed: Feed = .{ .anchor = .{ .at = .{ .key = .{ .position = 256 } } } };
-    const before = feed.visible(window.heights(typical), screen_rows);
-    const drops = feed.trim(window.heights(typical), screen_rows, 280);
+    const before = feed.visible(window.heights(typical), screen_rows, window.edges());
+    const drops = feed.trim(window.heights(typical), screen_rows, 280, window.edges());
     try testing.expect(drops.drop_front != 0 and drops.drop_back != 0);
     window.trim(drops.drop_front, drops.drop_back);
     const entries = window.heights(typical);
-    const after = feed.visible(entries, screen_rows);
+    const after = feed.visible(entries, screen_rows, window.edges());
     try testing.expectEqual(@as(u64, 256), entries[after.first].key.position);
     try testing.expectEqual(before.line, after.line);
     try testing.expectEqual(before.row, after.row);
     try testing.expectEqual(Feed.Need.none, feed.need(entries, screen_rows, window.edges()));
-    try testing.expectEqualDeep(Feed.Trim{}, feed.trim(entries, screen_rows, 280));
+    try testing.expectEqualDeep(Feed.Trim{}, feed.trim(entries, screen_rows, 280, window.edges()));
 }
 
 const TestScreen = struct {
@@ -2140,7 +2140,7 @@ test "feed_window heights at two widths match drawing and keep Document colours 
             try testing.expectEqualStrings("xy", screen.row(1, &buffer));
         }
         const feed: Feed = .{};
-        const visible = feed.visible(entries, 8);
+        const visible = feed.visible(entries, 8, window.edges());
         window.draw(visible, screen.window(width, 8), true, .{}, .{}, null);
         try testing.expectEqualStrings("tail", screen.row(7, &buffer));
     }
@@ -2853,12 +2853,12 @@ test "feed_window anchored keeps a pin on a step that folds away on its run's he
         try window.toggleGroup(.{ .position = 20 });
         const presentation: Presentation = .{};
         var feed: Feed = .{ .anchor = .{ .at = pin } };
-        const shown = feed.visible(window.anchored(&feed, layout, presentation), 4);
+        const shown = feed.visible(window.anchored(&feed, layout, presentation), 4, window.edges());
         try testing.expectEqualDeep(Feed.Anchor{ .at = pin }, feed.anchor);
         try testing.expectEqual(window.indexOf(pin.key).?, shown.first);
         try window.toggleGroup(.{ .position = 20 });
         const entries = window.anchored(&feed, layout, presentation);
-        const visible = feed.visible(entries, 4);
+        const visible = feed.visible(entries, 4, window.edges());
         try testing.expectEqual(Feed.Visible{ .first = 1 }, visible);
         if (pin.key.position != 20) try testing.expectEqualDeep(Feed.Anchor{ .at = .{ .key = .{ .position = 20 } } }, feed.anchor);
         var screen: TestScreen = .{};
