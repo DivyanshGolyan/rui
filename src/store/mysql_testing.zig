@@ -2264,18 +2264,27 @@ test "store.mysql live lone single writes send their COMMIT after their rows che
     try storage.close();
 }
 
-fn wideColumnReads(storage: *Store) !u64 {
+const WalkReads = struct { wide: u64, calls: u64 };
+
+fn walkReads(storage: *Store) !WalkReads {
+    return .{
+        .wide = try tableReads(storage, "'content','admission','model_output_page','turn','session_revision'"),
+        .calls = try tableReads(storage, "'model_call'"),
+    };
+}
+
+fn tableReads(storage: *Store, comptime tables: []const u8) !u64 {
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
     const observer = try connection();
     var buffer: [512]u8 = undefined;
     try observer.query(try std.fmt.bufPrint(&buffer, "SELECT COALESCE(SUM(COUNT_READ),0) AS value FROM performance_schema.table_io_waits_summary_by_table " ++
-        "WHERE OBJECT_SCHEMA='{s}' AND OBJECT_NAME IN ('content','admission','model_output_page','turn','session_revision')", .{database(storage)}));
+        "WHERE OBJECT_SCHEMA='{s}' AND OBJECT_NAME IN (" ++ tables ++ ")", .{database(storage)}));
     return readU64(observer);
 }
 
-test "store.mysql a cold history walk joins its wide columns for each page's rows only, however long the history" {
-    var costs: [2]u64 = undefined;
+test "store.mysql a cold history walk joins its wide columns and walks earlier calls for each page's rows only, however long the history" {
+    var costs: [2]WalkReads = undefined;
     for ([_]usize{ 24, 96 }, &costs) |turns, *cost| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -2296,7 +2305,7 @@ test "store.mysql a cold history walk joins its wide columns for each page's row
         view.open(&storage, current);
         defer view.close();
         while (!try view.validateOutputsStep()) {}
-        const before = try wideColumnReads(&storage);
+        const before = try walkReads(&storage);
         var position: u64 = 0;
         for (0..36) |index| {
             const entry = (try view.nextEntry(position)).?;
@@ -2309,8 +2318,10 @@ test "store.mysql a cold history walk joins its wide columns for each page's row
             try std.testing.expect(entry.position > position);
             position = entry.position;
         }
-        cost.* = try wideColumnReads(&storage) - before;
+        const after = try walkReads(&storage);
+        cost.* = .{ .wide = after.wide - before.wide, .calls = after.calls - before.calls };
     }
-    try std.testing.expect(costs[0] > 0);
-    try std.testing.expect(costs[1] <= costs[0] + 16);
+    try std.testing.expect(costs[0].wide > 0 and costs[0].calls > 0);
+    try std.testing.expect(costs[1].wide <= costs[0].wide + 16);
+    try std.testing.expect(costs[1].calls <= costs[0].calls + 16);
 }
