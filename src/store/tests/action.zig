@@ -1660,9 +1660,9 @@ test "a background Action alone leaves its Session and attached parent settled, 
             try expectWork(&storage, &tmp, child.slice(), "finished", true);
             try expectWork(&storage, &tmp, root.slice(), "working", true);
             const child_turn = try store_testing.queryU64(&storage, "SELECT max(turn_id) FROM turn WHERE session_ref=?1", .{child.slice()});
-            try std.testing.expect(try storage.deliverChildEnding(child_turn, .{}));
-            while (try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE kind IN ('approval','ending') AND position IS NULL AND applied_at=0", .{}) != 0) {
-                const forward = try store_testing.queryU64(&storage, "SELECT min(inbox_id) FROM session_inbox WHERE kind IN ('approval','ending') AND position IS NULL AND applied_at=0", .{});
+            try std.testing.expect(try store_testing.deliverChildEnding(&storage, child_turn, .{}));
+            while (try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE kind='approval' AND position IS NULL AND applied_at=0", .{}) != 0) {
+                const forward = try store_testing.queryU64(&storage, "SELECT min(inbox_id) FROM session_inbox WHERE kind='approval' AND position IS NULL AND applied_at=0", .{});
                 try std.testing.expect(try storage.deliverSessionForward(forward, .{}));
             }
             while (try storage.admitNextModelAttempt(.{})) |admitted| try NativePromotion.finishModel(&storage, &tmp, admitted.permit.binding);
@@ -1703,6 +1703,7 @@ test "native promotion Session stop reaches old background Actions through attac
                 const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try NativePromotion.finishModel(&storage, &tmp, continuation);
             }
+            try store_testing.drainPeerMail(&storage);
             var stop = try shared_fixtures.completeSessionStop("stop-root", root.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             try std.testing.expect((try storage.actionSupersededByStop(bindings[0])) != null);
@@ -2256,6 +2257,7 @@ test "background stop receipt excludes person peer and previously admitted final
                     }
                     const admissions = try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{child.slice()});
                     try std.testing.expect(admissions > 0);
+                    try store_testing.drainPeerMail(&storage);
                     var stop = try completeSessionStop("stop-parent", parent.slice());
                     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
                     const mail = (try storage.nextDelivery()).?;

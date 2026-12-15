@@ -5,11 +5,9 @@ pub const Capacity = @import("../../execution.zig").DispatchCapacity;
 const attempt = @import("../../attempt.zig");
 const attempt_settlement = @import("../../attempt_settlement.zig");
 const tool_presentation = @import("../../tool_presentation.zig");
-const turn_ending = @import("../../turn_ending.zig");
 const tool_proposal = @import("../../tool_proposal.zig");
 const workspace_path = @import("../../workspace_path.zig");
 const activity_read = @import("../../activity_read.zig");
-const outcome_code = @import("../../outcome_code.zig");
 const content_string = @import("../../content_string.zig");
 const tool_name = @import("../../tool_name.zig");
 const idempotency_key = @import("../../idempotency_key.zig");
@@ -32,7 +30,6 @@ const store_access = @import("../access.zig");
 const transition = @import("../transition.zig");
 const turn_domain = @import("turn.zig");
 const forward_domain = @import("forward.zig");
-const session_inbox = @import("session_inbox.zig");
 const agents_md = @import("agents_md.zig");
 const ContentReference = content_domain.ContentReference;
 const Faults = store_core.Faults;
@@ -475,19 +472,7 @@ pub const CoreActionInput = struct {
     arguments: ContentReference,
 };
 
-pub const OwedEnding = struct {
-    inbox_id: u64,
-    turn_id: u64,
-    gone: bool,
-    child: Bounded(session_id.bytes),
-    parent: Bounded(session_id.bytes),
-    ending: turn_ending.TurnEnding,
-    answer: ?ContentReference,
-    quiet: bool,
-};
-
 pub const CoreWork = union(enum) {
-    ending: OwedEnding,
     forward: u64,
     auto_deny: struct { action_id: u64, session: Bounded(session_id.max_reference_bytes) },
     action: CoreActionInput,
@@ -499,34 +484,6 @@ pub const CoreWork = union(enum) {
 };
 
 pub const unavailable_arguments_text = "Failed, not run: this call's arguments are no longer in the Store.";
-
-pub const ending_stop_sql = "EXISTS(SELECT 1 FROM command st WHERE st.selected_turn_id=e.source_id) AS stopped," ++
-    "(e.suppress_message=1 OR EXISTS(SELECT 1 FROM command st WHERE st.selected_turn_id=e.source_id AND st.parent_caused=1)) AS quiet";
-
-const owed_ending = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT e.inbox_id,e.source_id AS turn_id,e.source_ref AS child,e.target_ref AS parent," ++ session_inbox.present("e.target_ref") ++ " AS parent_present,child.session_ref IS NOT NULL AS child_present," ++
-        "t.outcome_code,t.outcome_content_id,c.byte_length,c.digest," ++ ending_stop_sql ++ " " ++
-        "FROM session_inbox e @index(session_inbox_open) LEFT JOIN turn t ON t.turn_id=e.source_id LEFT JOIN session child ON child.session_ref=t.session_ref AND child.session_ref=e.source_ref " ++
-        content_domain.Field.join("c", "t.outcome_content_id") ++
-        "WHERE e.applied_at=0 AND e.kind='ending' AND e.message_delivered=0 ORDER BY e.target_ref,e.inbox_id LIMIT 1",
-    .Args = struct {},
-    .Row = struct {
-        inbox_id: rsql.Positive,
-        turn_id: rsql.Positive,
-        child: Bounded(session_id.bytes),
-        parent: Bounded(session_id.bytes),
-        parent_present: bool,
-        child_present: bool,
-        outcome_code: ?Bounded(outcome_code.max_bytes),
-        outcome_content_id: ?rsql.Positive,
-        byte_length: ?u64,
-        digest: ?[32]u8,
-        stopped: bool,
-        quiet: bool,
-    },
-    .cardinality = .optional,
-});
 
 pub const CoreSelection = struct {
     links: WorkProbe = .{},
@@ -543,7 +500,6 @@ pub const CoreSelection = struct {
 };
 
 pub const WorkProbe = struct {
-    ending: owed_ending.Result = null,
     forward: forward_domain.next.Result = null,
     seen: ?u64 = null,
 
@@ -551,7 +507,6 @@ pub const WorkProbe = struct {
         probe.* = .{};
         if (a.store.links().quiet()) return;
         probe.seen = a.store.links().writes;
-        a.read(owed_ending, .{}, &probe.ending);
         a.read(forward_domain.next, .{}, &probe.forward);
     }
 
@@ -560,7 +515,7 @@ pub const WorkProbe = struct {
     }
 
     pub fn linked(probe: *const WorkProbe) bool {
-        return probe.ending != null or probe.forward != null;
+        return probe.forward != null;
     }
 };
 
@@ -577,27 +532,6 @@ pub fn nextCoreWork(a: anytype, capacity: Capacity, picks: ?*const Picks, missed
         missed.* = chosen.missed(selection.ready, selection.declined);
         if (missed.any()) return null;
     };
-    if (selection.links.ending) |owed| {
-        const gone = !owed.parent_present or !owed.child_present or owed.outcome_code == null;
-        var work: OwedEnding = .{
-            .inbox_id = owed.inbox_id.get(),
-            .turn_id = owed.turn_id.get(),
-            .gone = gone,
-            .child = owed.child,
-            .parent = owed.parent,
-            .ending = .done,
-            .answer = null,
-            .quiet = owed.quiet,
-        };
-        if (gone) return .{ .ending = work };
-        const outcome = try turn_domain.TurnOutcome.decode(owed.outcome_code.?.slice(), if (owed.outcome_content_id) |id| @intCast(id.get()) else null);
-        work.ending = outcome.ending(owed.stopped);
-        work.answer = switch (try outcome.answer(owed.byte_length, owed.digest)) {
-            .present => |found| .{ .length = found.length, .digest = found.digest },
-            .none, .unavailable => null,
-        };
-        return .{ .ending = work };
-    }
     if (selection.links.forward) |owed| return .{ .forward = owed.inbox_id.get() };
     if (selection.declined) |found| return .{ .auto_deny = .{ .action_id = found.action_id.get(), .session = found.session } };
     const found = if (selection.ready) |*row| row else return null;

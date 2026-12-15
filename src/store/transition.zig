@@ -132,6 +132,11 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             r.get().writer.store.noteAppCallWaits();
         }
 
+        pub fn peerChanged(r: *Self) void {
+            transacts("records a delivery receipt");
+            r.get().writer.peerChanged();
+        }
+
         pub fn obligationsChanged(r: *Self, head: rsql.SessionHead) void {
             transacts("changes obligations");
             r.get().writer.obligationsChanged(head);

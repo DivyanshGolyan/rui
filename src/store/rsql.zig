@@ -2278,8 +2278,8 @@ const Parser = struct {
         p.queries = p.queries ++ .{Query{ .id = opened.id, .parent = opened.parent, .sources = sources, .where = where }};
     }
 
-    fn writtenTable(table: []const u8) []const Source {
-        return &.{Source{ .table = table, .alias = table, .defined = false, .join = .first, .on = null }};
+    fn writtenTable(table: []const u8, index: ?[]const u8) []const Source {
+        return &.{Source{ .table = table, .index = index, .alias = table, .defined = false, .join = .first, .on = null }};
     }
 
     fn peek(p: *const Parser) Token {
@@ -2357,6 +2357,7 @@ const Parser = struct {
         else if (p.accept("UPDATE")) update: {
             const target = try p.tableName();
             if (p.fixture) p.bytes_columns = bytesColumns(target);
+            const index = try p.tableIndex(target, false);
             const opened = p.open();
             try p.expect("SET");
             var assigned: []const []const u8 = &.{};
@@ -2371,7 +2372,7 @@ const Parser = struct {
                 assigned = assigned ++ .{column};
                 if (!p.acceptSymbol(",")) break;
             }
-            var sources = writtenTable(target);
+            var sources = writtenTable(target, index);
             if (p.accept("FROM")) {
                 if (!std.mem.eql(u8, p.peek().text, "@rows")) return p.refuse("@rows");
                 sources = sources ++ .{try p.keyList(.cross)};
@@ -2384,7 +2385,7 @@ const Parser = struct {
             const target = try p.tableName();
             const opened = p.open();
             const where = try p.writtenWhere();
-            p.close(opened, writtenTable(target), where);
+            p.close(opened, writtenTable(target, null), where);
             break :delete .{ .delete = .{ .table = target, .where = where, .query = opened.id } };
         } else return p.refuse("SELECT, WITH, INSERT, UPDATE or DELETE");
         if (p.peek().kind != .end) return p.refuse("the end");
@@ -2517,17 +2518,19 @@ const Parser = struct {
         } else false;
         if (!defined and !isTable(written)) return p.refuseWith("rsql: no table named " ++ written);
         const alias = if (p.accept("AS")) try p.name() else if (p.peek().kind == .word and !isGrammarWord(p.peek().text)) p.next().text else written;
-        var index: ?[]const u8 = null;
-        if (p.peek().kind == .marker) {
-            if (!std.mem.eql(u8, p.next().text, "@index")) return p.refuseWith("rsql: only @index(name) follows a table");
-            try p.expectSymbol("(");
-            const named = try p.name();
-            try p.expectSymbol(")");
-            if (defined or !isIndexOf(written, named)) return p.refuseWith("rsql: @index names an index of its own table, and " ++ written ++ " has no index " ++ named);
-            index = named;
-        }
+        const index = try p.tableIndex(written, defined);
         const on: ?Expr = if (p.accept("ON")) try p.expr() else null;
         return .{ .table = written, .alias = alias, .defined = defined, .join = join, .index = index, .on = on };
+    }
+
+    fn tableIndex(p: *Parser, written: []const u8, defined: bool) Refused!?[]const u8 {
+        if (p.peek().kind != .marker) return null;
+        if (!std.mem.eql(u8, p.next().text, "@index")) return p.refuseWith("rsql: only @index(name) follows a table");
+        try p.expectSymbol("(");
+        const named = try p.name();
+        try p.expectSymbol(")");
+        if (defined or !isIndexOf(written, named)) return p.refuseWith("rsql: @index names an index of its own table, and " ++ written ++ " has no index " ++ named);
+        return named;
     }
 
     fn keyList(p: *Parser, join: Join) Refused!Source {
@@ -4847,6 +4850,14 @@ test "a reserved word is a keyword only in its own place, and a name anywhere el
     }) |sql| {
         try std.testing.expectEqual(@as(?[]const u8, null), comptime portabilityError(sql, reserved_names_checked));
     }
+}
+
+test "an UPDATE accepts only an index of its own table on both engines" {
+    const sql = "UPDATE session_inbox @index(session_inbox_source) SET message_delivered=1 WHERE target_ref=?1";
+    const S = Write(.{ .sql = sql, .Args = struct { target: []const u8 }, .expect = .{ .at_most = 1 } });
+    try std.testing.expectEqualStrings("UPDATE session_inbox INDEXED BY session_inbox_source SET updated_at=?2, message_delivered=1 WHERE target_ref=?1", S.sql);
+    try std.testing.expectEqualStrings("UPDATE session_inbox FORCE INDEX (session_inbox_source) SET message_delivered=1 WHERE target_ref=?", comptime mysqlRendering(sql).rendered.prepared());
+    try std.testing.expectEqualStrings("rsql: @index names an index of its own table, and session_inbox has no index turn_open", comptime statementError(.write, "UPDATE session_inbox @index(turn_open) SET message_delivered=1 WHERE target_ref=?1", struct { target: []const u8 }, void).?);
 }
 
 test "a typed statement renders @now after its Args, @session as its parameter and @index as INDEXED BY" {

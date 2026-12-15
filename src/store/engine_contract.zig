@@ -3014,16 +3014,16 @@ fn coreTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     try std.testing.expect(replies.keep(storage.receiveStop(&owed, .{})) == .applied);
     try meter.stop(.receiveStop);
     meter.start();
-    try std.testing.expect(try replies.keep(storage.acknowledgeDelivery(&owed, .{})));
-    try meter.stop(.acknowledgeDelivery);
-    const ending = (try replies.keep(storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }))).?.ending;
+    const receipt = (try storage.readReceipt(&owed)).?;
+    try meter.stop(.readReceipt);
     meter.start();
-    try std.testing.expect(try replies.keep(storage.deliverChildEnding(ending.turn_id, .{})));
-    try meter.stop(.deliverChildEnding);
-    const forward = (try replies.keep(storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }))).?.forward;
+    try std.testing.expect(try replies.keep(storage.recordReceipt(receipt, .{})));
+    try meter.stop(.recordReceipt);
+    const ending = (try replies.keep(storage.nextDelivery())).?;
     meter.start();
-    try std.testing.expect(try replies.keep(storage.deliverSessionForward(forward, .{})));
-    try meter.stop(.deliverSessionForward);
+    try std.testing.expect(try replies.keep(storage.receiveEnding(&ending, null, .{})) == .applied);
+    try meter.stop(.receiveEnding);
+    try std.testing.expect(try replies.keep(storage.acknowledgeDelivery(&ending, .{})));
 }
 
 fn stopTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testing.ReplyDigest) !void {
@@ -3059,6 +3059,8 @@ fn stopTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testi
 
 fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, replies: *store_testing.ReplyDigest) !void {
     const session = try replies.keep(configureTestSessionAsk(storage, "budget-tools"));
+    const parent = try replies.keep(configureTestSessionAsk(storage, "budget-tools-parent"));
+    try store_testing.attach(storage, parent.slice(), session.slice());
     try submitTestMessage(storage, tmp, "budget-tools-input", "budget-tools-key", session.slice(), "run");
     const first = (try replies.keep(storage.admitNextModelAttempt(.{}))).?.permit.binding;
     const arguments = "{\\\"description\\\":\\\"Disk usage\\\",\\\"cmd\\\":\\\"df -h\\\",\\\"timeout_ms\\\":null}";
@@ -3068,6 +3070,12 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
         .{ .item_id = "item-b", .name = "bash", .encoded_call_id = "call-b", .decoded_call_id = "call-b", .encoded_arguments = arguments, .decoded_arguments = decoded },
     };
     try settleCallsForTesting(storage, tmp, first, "budget-calls", &calls);
+    const forward = (try replies.keep(storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }))).?.forward;
+    meter.start();
+    try std.testing.expect(try replies.keep(storage.deliverSessionForward(forward, .{})));
+    try meter.stop(.deliverSessionForward);
+    const second = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.forward;
+    try std.testing.expect(try storage.deliverSessionForward(second, .{}));
     const allowed = try store_testing.queryU64(storage, "SELECT min(action_id) FROM action_operation", .{});
     const denied = try store_testing.queryU64(storage, "SELECT max(action_id) FROM action_operation", .{});
     meter.start();
@@ -3231,6 +3239,11 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     const binding = try replies.keep(storage.failedResponseBinding(session.slice(), continuation.operation_id, continuation.attempt_ordinal));
     try meter.stop(.failedResponseBinding);
     try std.testing.expectEqualDeep(continuation, binding);
+    try std.testing.expect(try store_testing.deliverChildEnding(storage, continuation.turn_id, .{}));
+    const cancel = try completeSessionStop("budget-tools-parent-stop", parent.slice());
+    try std.testing.expect(storage.stopSession(&cancel, .{}) == .accepted);
+    const mail = (try storage.nextDelivery()).?;
+    try store_testing.deliverStop(storage, &mail);
 }
 
 fn compactedTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, replies: *store_testing.ReplyDigest) !void {

@@ -5,7 +5,6 @@ const store_core = @import("Store.zig");
 const Store = store_core.Store;
 const rsql = @import("rsql.zig");
 const engine = @import("engine.zig");
-const forward = @import("domain/forward.zig");
 const sqlite = @import("sqlite.zig");
 const pass_plan = @import("pass_plan.zig");
 const write_batch = @import("write_batch.zig");
@@ -116,6 +115,11 @@ pub const Positions = struct {
         if (key != stored_key or set != stored_set) self.offer = .{ .key = key, .set = set };
     }
 
+    pub fn closed(self: *Positions, a: anytype, position: u64, turn_id: u64) void {
+        self.event(.turn_closed);
+        @import("domain/peer.zig").publish(a, &self.head.ref, position, turn_id, null);
+    }
+
     pub fn firstTaken(self: *const Positions) u64 {
         std.debug.assert(self.taken != 0);
         return self.head.next_position.get();
@@ -126,10 +130,6 @@ pub const Positions = struct {
         if (count > std.math.maxInt(i64) - first) return error.SessionPositionExhausted;
         self.taken += count;
         return first;
-    }
-
-    pub fn queueEnding(self: *Positions, a: anytype, turn_id: u64) !void {
-        try forward.queue(a, &self.head.ref, &self.head.ref, .ending, turn_id);
     }
 };
 
@@ -496,6 +496,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         opened_count: if (checks_calls) u8 else u0 = 0,
         obligation_heads: [if (reads_only or mode == .single) 0 else max_claims]rsql.SessionHead = undefined,
         obligation_count: u8 = 0,
+        peer_mail: bool = false,
         obligation_moved: bool = false,
         readiness_moved: bool = false,
         reconciling: bool = false,
@@ -868,6 +869,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 return err;
             };
             a.phase = .ended;
+            if (a.peer_mail) store_core.announce(a.store, .peer);
         }
 
         pub fn abandon(a: *Self, faults: store_core.Faults) Error!void {
@@ -998,6 +1000,10 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             }
             a.obligation_heads[a.obligation_count] = head;
             a.obligation_count += 1;
+        }
+
+        pub fn peerChanged(a: *Self) void {
+            a.peer_mail = true;
         }
 
         pub fn obligationsChanged(a: *Self, head: rsql.SessionHead) void {
@@ -1206,6 +1212,9 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 fn run(a: *Self, entry: *const Queued) Error!void {
                     const changed = try a.store.engine.stepWrite(entry.statement);
                     const held = checked == .host or try a.store.engine.stepRowGuard();
+                    if (comptime @hasDecl(S, "target") and std.mem.eql(u8, S.target, "session_outbox")) {
+                        if (changed != 0) a.peerChanged();
+                    }
                     const expected: pass_plan.Expect = switch (S.expect) {
                         .exact => |guard| .{ .exact = guard.rows },
                         .at_most => |rows| .{ .at_most = rows },
@@ -1275,41 +1284,6 @@ fn NamedErrors(comptime named: anytype) type {
     comptime var set: type = error{};
     inline for (named) |pair| set = set || @TypeOf(pair[1]);
     return set;
-}
-
-test "a Positions ending queues its forward from the session ref to the Turn" {
-    const Recorder = struct {
-        inbox_id: u64 = 0,
-        child: []const u8 = "",
-        kind: @import("domain/forward.zig").Kind = .approval,
-        source_id: u64 = 0,
-        from: []const u8 = "",
-
-        pub fn identity(self: *@This(), comptime column: anytype) !u64 {
-            _ = self;
-            _ = column;
-            return 7;
-        }
-
-        pub fn write(self: *@This(), comptime S: type, args: S.Args) void {
-            self.inbox_id = args.inbox_id;
-            self.child = args.child;
-            self.kind = args.kind;
-            self.source_id = args.source_id;
-            self.from = args.from;
-        }
-    };
-
-    var positions: Positions = .{ .head = .{ .ref = "abc123".*, .workspace_key = .of(1), .next_position = .of(1) } };
-    var recorder: Recorder = .{};
-    try positions.queueEnding(&recorder, 42);
-
-    try std.testing.expectEqual(@as(u64, 7), recorder.inbox_id);
-    try std.testing.expectEqualStrings("abc123", recorder.child);
-    try std.testing.expectEqualStrings("abc123", recorder.from);
-    try std.testing.expectEqual(.ending, recorder.kind);
-    try std.testing.expectEqual(@as(u64, 42), recorder.source_id);
-    try std.testing.expectEqual(@as([*]const u8, &positions.head.ref), recorder.from.ptr);
 }
 
 test "a Bash action started at binding leaves the same head as a later attempt" {
