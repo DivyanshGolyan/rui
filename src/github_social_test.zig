@@ -277,3 +277,55 @@ test "GitHub social repository classifies simultaneous PR transitions separately
     try expect(delivered.len == 1 and delivered[0].end == .until_matched);
     try equal("ready_for_review", delivered[0].payload.object.get("action").?.string);
 }
+
+test "GitHub social repository assignments use the previous issue with the same number" {
+    const sample = @import("github_sample.zig");
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const args = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"only":[{"event":"issues","match":{"action":"assigned"}}],"until":[{"event":"issues","match":{"action":"unassigned"}}]}
+    , .{});
+    const sub = (try @import("github_selector.zig").parse(a, args, .repository)).ok;
+    const target = try parse(web);
+    const path = api ++ "/issues?state=all&sort=created&direction=desc&per_page=100&page=1";
+    const prefix = "[" ++ (comptime child("8")) ++ ",";
+    const before = resource(path, prefix ++ open ++ "]");
+    const after = resource(path, prefix ++ assigned ++ "]");
+    const baseline = try observe(a, before, target, "issues", null);
+    const added = try observe(a, after, target, "issues", baseline);
+    const assignments = (try sample.compare(a, sub, baseline, added)).deliveries.items;
+    try expect(assignments.len == 1 and assignments[0].end == null);
+    try equal("assigned", assignments[0].payload.object.get("action").?.string);
+    const removed = try observe(a, before, target, "issues", added);
+    const removals = (try sample.compare(a, sub, added, removed)).deliveries.items;
+    try expect(removals.len == 1 and removals[0].end == .until_matched);
+    try equal("unassigned", removals[0].payload.object.get("action").?.string);
+}
+
+test "GitHub social repository edits of closed children cannot satisfy a future closure" {
+    const sample = @import("github_sample.zig");
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const args = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"only":["issues","pull_request"],"until":[{"event":"issues","match":{"action":"closed"}},{"event":"pull_request","match":{"action":"closed"}}]}
+    , .{});
+    const sub = (try @import("github_selector.zig").parse(a, args, .repository)).ok;
+    const target = try parse(web);
+    inline for (.{ false, true }) |pr| {
+        const event = if (pr) "pull_request" else "issues";
+        const path = api ++ (if (pr) "/pulls" else "/issues") ++ "?state=all&sort=created&direction=desc&per_page=100&page=1";
+        const active = comptime if (pr) pullChild("7", first, "false", "open") else open;
+        const ended = comptime if (pr) pullChild("7", first, "false", "closed") else closed;
+        const before = try observe(a, resource(path, "[" ++ active ++ "]"), target, event, null);
+        const baseline = try observe(a, resource(path, "[" ++ ended ++ "]"), target, event, before);
+        const closure = (try sample.compare(a, sub, before, baseline)).deliveries.items;
+        try expect(closure.len == 1 and closure[0].end == .until_matched);
+        const renamed = try std.mem.replaceOwned(u8, a, "[" ++ ended ++ "]", "\"title\":\"", "\"title\":\"new ");
+        const edited = try observe(a, Client{ .pages = &.{.{ .path = path, .body = renamed }} }, target, event, baseline);
+        const changes = (try sample.compare(a, sub, baseline, edited)).deliveries.items;
+        try expect(changes.len == 1 and changes[0].end == null);
+        try equal("edited", changes[0].payload.object.get("action").?.string);
+    }
+}

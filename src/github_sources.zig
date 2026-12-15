@@ -9,6 +9,10 @@ const Allocator = std.mem.Allocator;
 const Text = []const u8;
 
 pub const Checkpoint = struct {
+    pub fn active(self: Checkpoint) bool {
+        return running(self.rows) or running(self.runs orelse &.{});
+    }
+
     rows: []const Observation,
     runs: ?[]const Observation,
     workflow_state: ?@import("github_workflow_poll.zig").Checkpoint = null,
@@ -78,7 +82,7 @@ pub fn observe(arena: Allocator, client: anytype, target: Target, event: Text, p
     return @import("github_social.zig").observe(arena, client, target, event, previous);
 }
 
-pub fn running(rows: []const Observation) bool {
+fn running(rows: []const Observation) bool {
     for (rows) |row| {
         const event = row.payload.object.get("event").?.string;
         if (std.mem.eql(u8, event, "status")) {
@@ -172,5 +176,25 @@ test "GitHub workflow source preserves attribution across an empty run or job sa
         try std.testing.expectEqual(0, saved.rows.len);
         try std.testing.expectEqual(2, saved.workflow_state.?.rotation);
         try std.testing.expect(std.meta.eql(identity, saved.workflow_state.?.confirmed[0]));
+    }
+}
+
+test "GitHub job cadence includes parent runs even without active jobs" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const job: Observation = .{ .identity = "job", .payload = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"event":"workflow_job","workflow_job":{"status":"completed"}}
+    , .{}) };
+    for ([_][]const Observation{ &.{}, &.{job} }) |jobs| {
+        for ([_]bool{ false, true }) |active| {
+            const run: Observation = .{ .identity = "run", .payload = try std.json.parseFromSliceLeaky(std.json.Value, arena, if (active)
+                \\{"event":"workflow_run","workflow_run":{"status":"in_progress"}}
+            else
+                \\{"event":"workflow_run","workflow_run":{"status":"completed"}}
+            , .{}) };
+            const saved: Checkpoint = .{ .rows = jobs, .runs = &.{run} };
+            try std.testing.expectEqual(active, saved.active());
+        }
     }
 }

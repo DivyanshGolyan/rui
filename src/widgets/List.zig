@@ -21,6 +21,7 @@ pub fn List(comptime Target: type) type {
             tint_end: ?u16 = null,
         };
         pub const Row = struct {
+            marked: bool = false,
             lines: []const Line,
             group_start: bool = false,
             target: ?Target = null,
@@ -75,13 +76,14 @@ pub fn List(comptime Target: type) type {
         pub const Marker = struct { line: Line, target: ?Target = null };
         pub const Edges = struct { userdata: *const anyopaque, lineFn: *const fn (*const anyopaque, Edge, Range, Counts, std.mem.Allocator) std.mem.Allocator.Error!?Marker };
         pub const Looks = struct {
+            plain: ?vaxis.Style = null,
             cursor: vaxis.Style = .{},
             hover: vaxis.Style = .{},
             kept: vaxis.Style = .{},
 
             fn of(self: Looks, which: lit.Look) ?vaxis.Style {
                 return switch (which) {
-                    .plain => null,
+                    .plain => self.plain,
                     .cursor => self.cursor,
                     .hover => self.hover,
                     .kept => self.kept,
@@ -101,6 +103,7 @@ pub fn List(comptime Target: type) type {
         base_style: vaxis.Style = .{},
         kept: bool = false,
         looks: Looks = .{},
+        marked_looks: Looks = .{},
         indicator_style: ?vaxis.Style = null,
         indicator_align: @FieldType(vxfw.RichText, "text_align") = .left,
         group_spacing: u16 = 0,
@@ -222,7 +225,8 @@ pub fn List(comptime Target: type) type {
                 if (self.row == null) {
                     const row = try self.owner.rows.rowFn(self.owner.rows.userdata, self.index, arena);
                     std.debug.assert(row.lines.len > 0 and row.lines.len <= std.math.maxInt(u16));
-                    const shown = self.owner.looks.of(self.look(false));
+                    const looks = if (row.marked) self.owner.marked_looks else self.owner.looks;
+                    const shown = looks.of(self.look(false));
                     self.base_style = tinted(self.owner.base_style, shown);
                     const lines = try arena.alloc(Line, row.lines.len);
                     for (row.lines, lines) |line, *copy| {
@@ -255,7 +259,7 @@ pub fn List(comptime Target: type) type {
                     }
                 }
                 const pointed = self.look(true);
-                if (self.hovered) |range| if (pointed != self.look(false)) self.owner.tintCells(surface, range, pointed);
+                if (self.hovered) |range| if (pointed != self.look(false)) tintCells(surface, range, if (row.marked) self.owner.marked_looks.of(pointed) else self.owner.looks.of(pointed));
                 if (self.owner.padding == .sidebar and RowInset.contentWidth(surface.size.width) != 0) {
                     for (0..surface.size.height) |y| {
                         const start = y * surface.size.width;
@@ -522,16 +526,16 @@ pub fn List(comptime Target: type) type {
             if (marker.target != null and self.on_press != null) {
                 const rect: Hover.Rect = .{ .row = row, .width = surface.size.width };
                 try hover_targets.append(ctx.arena, rect);
-                if (self.hover.contains(rect)) self.tintCells(surface, .{ .start = 0, .end = surface.size.width }, lit.row(.{ .live = .{ .hovered = true } }));
+                if (self.hover.contains(rect)) tintCells(surface, .{ .start = 0, .end = surface.size.width }, self.looks.of(lit.row(.{ .live = .{ .hovered = true } })));
             }
             return .{ .origin = .{ .row = row, .col = 0 }, .surface = surface };
         }
 
-        fn tintCells(self: *const Self, surface: vxfw.Surface, range: Cells, pointed: lit.Look) void {
+        fn tintCells(surface: vxfw.Surface, range: Cells, style: ?vaxis.Style) void {
             for (0..surface.size.height) |y| {
                 for (range.start..range.end) |x| {
                     const cell = &surface.buffer[y * surface.size.width + x];
-                    cell.style = tinted(cell.style, self.looks.of(pointed));
+                    cell.style = tinted(cell.style, style);
                 }
             }
         }
