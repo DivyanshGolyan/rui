@@ -1898,6 +1898,7 @@ pub const AdmitModel = struct {
     const Self = @This();
     const Group = transition.Plan(Self);
     pub const Read = AdmissionRead;
+    pub const Reconcile = @import("session_obligation.zig").ReconcileSet;
     pub const writes = OpeningWrites.writes;
     pub const Guards = error{ SelectionChanged, ProjectionFailed, InstructionSelectionFailed, CompactionDue, CorruptStore };
     pub const Failure = Guards || error{SessionPositionExhausted};

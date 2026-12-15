@@ -491,7 +491,7 @@ pub fn Plan(comptime T: type) type {
             if (S == Head.AdmissionStatement) reconciles = true;
             if (@import("domain/session_obligation.zig").moves(S.sql)) changes = true;
         }
-        if (changes and !reconciles) @compileError("a plan cannot write an obligation input without reconciling Session obligations");
+        if (changes and (!reconciles or !@hasDecl(T, "Reconcile"))) @compileError("a plan cannot write an obligation input without reconciling Session obligations");
         break :blk changes;
     };
     comptime {
@@ -597,7 +597,8 @@ pub fn Plan(comptime T: type) type {
             } else try plan.read(entry, inputs, writer);
             if (builtin.is_test) if (options.testing) |hook| try hook.afterRead(hook.context, inputs);
             var counts: [T.writes.len]u64 = @splat(0);
-            var unknown: std.StaticBitSet(rsql.HeadsRead.capacity) = .empty;
+            var unknown: [rsql.HeadsRead.capacity]@import("../change_ring.zig").Id = undefined;
+            var pending: usize = 0;
             if (moves) plan.obligations = .{};
             for (inputs, 0..) |input, i| {
                 const answer = &plan.answers[i];
@@ -637,7 +638,10 @@ pub fn Plan(comptime T: type) type {
                                     switch (value.obligation()) {
                                         .unchanged => {},
                                         .changed => |change| plan.obligations.add(change),
-                                        .unknown => unknown.set(i),
+                                        .unknown => {
+                                            unknown[pending] = row.head.ref;
+                                            pending += 1;
+                                        },
                                     }
                                 }
                             }
@@ -656,12 +660,11 @@ pub fn Plan(comptime T: type) type {
             if (moves) {
                 const list = &plan.obligations;
                 if (list.count != 0) writer.writeCount(Head.ObligationStatement, list.args(), list.count);
-                var it = unknown.iterator(.{});
-                while (it.next()) |i| writer.obligationsChanged(plan.found[i].?.head);
             }
             if (writer.phase == .lazy) return false;
             if (options.before_commit) |fault| return fault;
             try writer.stepQueued();
+            if (moves) try T.Reconcile.run(writer, unknown[0..pending], Head.ObligationStatement);
             return true;
         }
 
