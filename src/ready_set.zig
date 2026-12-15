@@ -608,7 +608,7 @@ fn expectSameState(set: *const ReadySet, model: *const Model, rng: *SplitMix) !v
             var picks: [16]Pick = undefined;
             const oldest = set.oldestModels(kind, admitted, &picks);
             for (oldest) |pick| {
-                try std.testing.expectEqualDeep(left.pickModel(kind, admitted).?, pick);
+                try std.testing.expect(std.meta.eql(left.pickModel(kind, admitted).?, pick));
                 for (&left.rows, 0..) |*row, i| if (row.* != null and std.mem.eql(u8, &pick.session, &sessionId(i))) {
                     row.* = null;
                     break;
