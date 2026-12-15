@@ -200,6 +200,13 @@ pub const Engine = union(Kind) {
         };
     }
 
+    pub inline fn commitFits(e: *const Engine) bool {
+        return switch (e.*) {
+            .sqlite => true,
+            .mysql => |*s| s.commitFits(),
+        };
+    }
+
     pub inline fn appendCommit(e: *Engine) bool {
         return switch (e.*) {
             .sqlite => false,

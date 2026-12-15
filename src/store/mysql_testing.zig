@@ -1515,7 +1515,7 @@ test "store.mysql live a refusal after writes inside a held group rolls the grou
     try std.testing.expect(!storage.isFenced());
 }
 
-test "store.mysql live a write whose row check fails saves nothing, since its COMMIT waits for the check" {
+test "store.mysql live a write whose row check fails saves nothing, since its row guard stops the message before its COMMIT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -1527,6 +1527,22 @@ test "store.mysql live a write whose row check fails saves nothing, since its CO
     try std.testing.expectEqual(before + 2, queries.*);
     if (storage.engine.mysql.state.failure) |failure| try std.testing.expect(failure != error.FailedAfterCommit);
     try std.testing.expectEqual(@as(u64, 0), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000401", .{}));
+}
+
+test "store.mysql live a lone write whose COMMIT no longer fits after its guarded writes sends the COMMIT alone and saves" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try openLive(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    const queries = &storage.engine.mysql.state.connection.queries;
+    try storage.queue().write(insertTouching, .{ &storage, 9000405, 9000405 });
+    const before = queries.*;
+    try storage.queue().write(insertTouchingWithRoom, .{ &storage, 9000406, 9000405, Mysql.fence_bytes });
+    try std.testing.expectEqual(before + 2, queries.*);
+    try std.testing.expect(!storage.isFenced());
+    try std.testing.expect(!storage.engine.mysql.inTransaction());
+    try std.testing.expectEqual(@as(u64, 1), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000406", .{}));
 }
 
 test "store.mysql live a lone write saved with every answer lost still counts as a change" {
@@ -1616,6 +1632,13 @@ test "store.mysql live a lone write's COMMIT message carries the dispatch survey
     before = queries.*;
     _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
     try std.testing.expectEqual(before, queries.*);
+}
+
+fn insertTouchingWithRoom(storage: *Store, id: u64, other: u64, room: usize) !void {
+    const entry = try store_core.enter(storage, .none);
+    defer entry.release();
+    var insert: LiveInsert = .{ .storage = storage, .id = id, .touch = other, .room = room };
+    return insert.run(&entry, store_core.Ordinary.none);
 }
 
 fn insertWithRoom(storage: *Store, id: u64, room: usize) !void {

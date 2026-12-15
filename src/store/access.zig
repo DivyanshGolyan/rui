@@ -499,7 +499,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         obligation_moved: bool = false,
         readiness_moved: bool = false,
         reconciling: bool = false,
-        rides: enum { unasked, yes, no } = .unasked,
         taken: [if (reads_only or mode == .single) 0 else max_taken]u64 = @splat(0),
         taken_rows: [if (reads_only or mode == .single) 0 else max_taken]bool = @splat(false),
         taken_count: u64 = 0,
@@ -960,8 +959,8 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         fn bindCommit(a: *Self) bool {
-            if (a.failure != null or !store_core.commitsWithWrites(a.store, .committing)) return false;
-            if (a.store.engine.commitKeptOut()) a.pass();
+            if (a.failure != null or !store_core.commitsWithWrites(a.store)) return false;
+            if (a.store.engine.commitKeptOut() or !a.store.engine.commitFits()) a.pass();
             const slot = a.reserve() orelse return false;
             if (!a.store.engine.appendCommit()) return false;
             slot.* = .{ .statement = null, .run = runCommit, .target = .{ .none = {} } };
@@ -1090,8 +1089,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         fn guardRows(a: *Self, comptime S: type, target: @FieldType(Queued, "target")) bool {
-            if (a.rides == .unasked) a.rides = if (store_core.commitsWithWrites(a.store, .asked)) .yes else .no;
-            if (a.rides == .no) return false;
+            if (!write_batch.maybeCommitsWithWrites(a.store.batch, a.store.engine.commitArmed())) return false;
             return switch (S.expect) {
                 .exact => |guard| a.store.engine.guardRows("=", guard.rows),
                 .at_most => |rows| a.store.engine.guardRows("<=", rows),

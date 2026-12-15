@@ -432,14 +432,7 @@ const fence_guard = "DO JSON_EXTRACT(IF(ROW_COUNT()=1,'1',''),'$');";
 const guard_refused: u16 = 3141;
 
 fn stepFenceGuard(self: *Mysql) Failure!void {
-    switch (try self.next()) {
-        .ok => {},
-        .err => |err| {
-            const failed = self.serverError(err);
-            if (err.code != guard_refused) return failed;
-        },
-        else => return error.CorruptStore,
-    }
+    _ = try self.stepRowGuard();
 }
 
 // A write whose COMMIT rides its message states its row count the same way, so a count the Host would
@@ -896,6 +889,10 @@ pub fn appendCommit(self: *Mysql) bool {
     s.inline_commit = .buffered;
     s.entries_bound +|= 1;
     return true;
+}
+
+pub fn commitFits(self: *const Mysql) bool {
+    return fence_bytes + 8 <= self.state.connection.batchRoom();
 }
 
 pub fn markTail(self: *Mysql) void {
