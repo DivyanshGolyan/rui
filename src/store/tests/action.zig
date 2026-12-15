@@ -3213,6 +3213,42 @@ test "APV-10 Activity keeps Action values as received rows and, once applied, as
     }.run);
 }
 
+test "a direct Bash admission keeps the leading arguments bytes it imported, new or reused" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            const Arguments = enum { short, long, reused };
+            const long_arguments = "{\"cmd\":\"printf " ++ @as([3000]u8, @splat('x')) ++ "\"}";
+            const long_encoded = "{\\\"cmd\\\":\\\"printf " ++ @as([3000]u8, @splat('x')) ++ "\\\"}";
+            const short_encoded = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":5678}";
+            for (std.enums.values(Arguments)) |shape| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const decoded, const encoded = switch (shape) {
+                    .short, .reused => .{ shared_fixtures.launch_arguments, short_encoded },
+                    .long => .{ long_arguments, long_encoded },
+                };
+                const session = try shared_fixtures.configureTestSessionWithMode(&storage, "kept", "bypass");
+                try submitTestMessage(&storage, &tmp, "input", "message", session.slice(), if (shape == .reused) decoded else "run");
+                const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                const available = action_domain.Capacity.fromFree(1, false);
+                _ = try storage.dispatchWork(false, available);
+                var input: action_domain.ActionExecutionInput = undefined;
+                var head: action_domain.ArgumentsHead = .{};
+                head.keep(0, "stale");
+                _ = (try shared_fixtures.settleBashKeeping(&storage, &tmp, model, available, &input, &head, encoded, decoded)).?;
+                try std.testing.expectEqualStrings(decoded[0..@min(decoded.len, head.bytes.len)], head.of(input.runner.bash.arguments));
+                var other = input.runner.bash.arguments;
+                other.reference.digest[0] +%= 1;
+                try std.testing.expectEqual(0, head.of(other).len);
+            }
+        }
+    }.run);
+}
+
 test "direct and deferred Bash admissions refuse a reused argument stored as parts" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
