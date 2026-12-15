@@ -1760,7 +1760,7 @@ const Multi = struct {
     }
 
     fn begin(self: *Multi, state: *State, action: Action, effects: *Effects) !void {
-        if (self.pending) return state.say(.attention, "Selection action in progress.", .{});
+        if (self.remaining != 0) return state.say(.attention, "Selection action in progress.", .{});
         if (!admitHostRequest(state)) return;
         state.notice = null;
         const operation: Operation = switch (action) {
@@ -1850,12 +1850,7 @@ const Multi = struct {
 
     fn drain(self: *Multi, state: *State, effects: *Effects) void {
         while (self.remaining > 0) {
-            if (state.left) return;
-            if (!admitHostRequest(state)) {
-                self.remaining = 0;
-                self.retryable = false;
-                return;
-            }
+            if (state.left or state.holdsHost()) return;
             const target = &self.targets.items[self.remaining - 1];
             if (!target.retry and self.retrying) {
                 self.finish(true);
@@ -14536,5 +14531,40 @@ test "multi-select retry excludes newly pinned failed leaves and newly pinned br
         }
         for (reply.slice()) |effect| try std.testing.expect(effect != .archive);
         try std.testing.expect(!state.hasMarks());
+    }
+}
+
+test "multi-select upgrade preserves unsent requests for departure and resumes after refresh" {
+    const rows = [_]Listed{
+        session("a1b2c3", .{ .working = ago(1) }, .{}),
+        session("b2c3d4", .{ .working = ago(2) }, .{}),
+    };
+    for ([_]Action{ .bulk_archive, .bulk_pin, .bulk_stop }) |action| {
+        var state = try opened(&rows);
+        defer testRelease(&state);
+        for (rows) |row| {
+            state.cursor.selected = .{ .session = row.reference };
+            _ = try press(&state, .toggle_row);
+        }
+        const first = (try press(&state, action)).slice()[0];
+        const reply: Event = switch (first) {
+            .archive => |request| .{ .archive = .{ .request = request, .outcome = .{ .requested = .completed } } },
+            .pin => |request| .{ .pin = .{ .request = request, .outcome = .accepted } },
+            .stop => |ref| .{ .stop = .{ .reference = ref, .outcome = .stopped } },
+            else => return error.MissingAction,
+        };
+        _ = try step(&state, .start_upgrade);
+        try std.testing.expect(!hasEffect(try step(&state, reply), std.meta.activeTag(first)));
+        const ended = try step(&state, .{ .upgrade = .{ .ended = .{ .how = .{ .upgraded = .{ .version = .{ .schema = 61, .patch = 1 }, .restarted = true } }, .outcome = .compatible } } });
+        try std.testing.expect(!hasEffect(ended, std.meta.activeTag(first)));
+        var bytes: [max_departure_bytes]u8 = undefined;
+        var out = std.Io.Writer.fixed(&bytes);
+        try writeDeparture(&state, null, &out);
+        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "1 selected ") != null);
+        const resumed = try refresh(&state, .full, testToken(2), &rows);
+        const next = for (resumed.slice()) |effect| {
+            if (effect == std.meta.activeTag(first)) break effect;
+        } else return error.MissingAction;
+        try std.testing.expect(!std.meta.eql(first, next));
     }
 }
