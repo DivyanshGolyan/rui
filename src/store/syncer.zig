@@ -1,4 +1,5 @@
 const timing = @import("ticket_timing.zig");
+const cohort_max = @import("transition.zig").cohort_max;
 const builtin = @import("builtin");
 const std = @import("std");
 const os = @import("os");
@@ -25,8 +26,7 @@ pub const Syncer = struct {
     testing_fault: if (builtin.is_test) std.atomic.Value(bool) else void = if (builtin.is_test) .init(false) else {},
 
     const Shared = struct {
-        timed_ticket: Ticket = 0,
-        publication: ?timing.Publication = null,
+        watched: [cohort_max]Watched = @splat(.{}),
         requested: Ticket = 0,
         requested_version: u32 = 0,
         requested_generation: u64 = 0,
@@ -36,6 +36,11 @@ pub const Syncer = struct {
     };
 
     pub const State = enum { given_up, durable, pending };
+
+    const Watched = struct {
+        ticket: Ticket = 0,
+        publication: ?timing.Publication = null,
+    };
 
     pub fn init(io: std.Io, landed: Landed) Syncer {
         return .{ .io = io, .landed = landed };
@@ -96,14 +101,27 @@ pub const Syncer = struct {
         const given_up = shared.given_up;
         if (ticket > given_up.after and ticket <= given_up.through) return .given_up;
         const done = self.durable(ticket);
-        if (publication) |out| {
-            if (!done and shared.timed_ticket != ticket) {
-                shared.timed_ticket = ticket;
-                shared.publication = null;
-            }
-            out.* = if (ticket == shared.timed_ticket) shared.publication else null;
-        }
+        if (publication) |out| out.* = if (done) published(shared, ticket) else blk: {
+            watch(shared, ticket, self.done.raw);
+            break :blk null;
+        };
         return if (done) .durable else .pending;
+    }
+
+    fn watch(shared: *Shared, ticket: Ticket, done: Ticket) void {
+        var free: ?*Watched = null;
+        for (&shared.watched) |*entry| {
+            if (entry.ticket == ticket) return;
+            if (entry.ticket <= done and (free == null or entry.ticket < free.?.ticket)) free = entry;
+        }
+        if (free) |entry| entry.* = .{ .ticket = ticket };
+    }
+
+    fn published(shared: *const Shared, ticket: Ticket) ?timing.Publication {
+        for (shared.watched) |entry| {
+            if (entry.ticket == ticket) return entry.publication;
+        }
+        return null;
     }
 
     pub fn durable(self: *const Syncer, ticket: Ticket) bool {
@@ -185,8 +203,10 @@ pub const Syncer = struct {
         self.landed.durable(self.landed.context, generation);
         const shared = self.shared.lock(self.io);
         defer self.shared.unlock(self.io);
-        if (shared.timed_ticket > self.done.raw and shared.timed_ticket <= ticket)
-            shared.publication = .{ .group = group, .ready_ns = @intCast(std.Io.Clock.Timestamp.now(self.io, .awake).raw.nanoseconds) };
+        const ready_ns: u64 = @intCast(std.Io.Clock.Timestamp.now(self.io, .awake).raw.nanoseconds);
+        for (&shared.watched) |*entry| {
+            if (entry.ticket > self.done.raw and entry.ticket <= ticket) entry.publication = .{ .group = group, .ready_ns = ready_ns };
+        }
         if (ticket > self.done.raw) self.done.store(ticket, .release);
         self.synced.broadcast(self.io);
     }
@@ -336,6 +356,32 @@ test "a pending ticket keeps its first covering publication time across later gr
     try std.testing.expectEqual(null, ready);
     syncer.giveUpAsked();
     try std.testing.expectEqual(Syncer.State.given_up, syncer.stateWithTiming(next, &ready));
+}
+
+test "every parked ticket keeps the time of the publication that made it durable, read in any order" {
+    var recorder: Recorder = .{};
+    var syncer: Syncer = .init(std.testing.io, recorder.landed());
+    var ready: ?timing.Publication = null;
+    const first = syncer.askUncommitted(1);
+    try std.testing.expectEqual(Syncer.State.pending, syncer.stateWithTiming(first, &ready));
+    syncer.landGroup(.{ .other_queries = 1 });
+    const second = syncer.askUncommitted(2);
+    try std.testing.expectEqual(Syncer.State.pending, syncer.stateWithTiming(second, &ready));
+    syncer.landGroup(.{ .other_queries = 2 });
+    try std.testing.expectEqual(Syncer.State.durable, syncer.stateWithTiming(second, &ready));
+    try std.testing.expectEqual(2, ready.?.group.?.other_queries);
+    try std.testing.expectEqual(Syncer.State.durable, syncer.stateWithTiming(first, &ready));
+    try std.testing.expectEqual(1, ready.?.group.?.other_queries);
+    var parked: [cohort_max]Ticket = undefined;
+    for (&parked, 0..) |*ticket, generation| {
+        ticket.* = syncer.askUncommitted(3 + generation);
+        try std.testing.expectEqual(Syncer.State.pending, syncer.stateWithTiming(ticket.*, &ready));
+    }
+    syncer.landGroup(.{ .other_queries = 3 });
+    for (parked) |ticket| {
+        try std.testing.expectEqual(Syncer.State.durable, syncer.stateWithTiming(ticket, &ready));
+        try std.testing.expectEqual(3, ready.?.group.?.other_queries);
+    }
 }
 
 test "a ticket asked before its writes commit lands only when they do, and lands with every earlier one" {
