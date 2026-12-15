@@ -951,7 +951,12 @@ test "child ending receipt commits Activity and relay once and wakes only for in
                 try std.testing.expect(hop.row.kind == .event);
                 try std.testing.expectEqualStrings(ancestor.slice(), hop.target());
                 try std.testing.expectEqual(model.turn_id, hop.row.cause_position.get());
-                try std.testing.expect(try storage.receiveEnding(&hop, null, .{}) == .applied);
+                {
+                    const deferral = storage.queue().deferOnThisThread();
+                    defer deferral.end();
+                    try std.testing.expect(try storage.receiveEnding(&hop, null, .{}) == .applied);
+                    try expectPeerCommitReleased(&storage);
+                }
                 try std.testing.expect(try storage.receiveEnding(&hop, null, .{}) == .replayed);
                 try std.testing.expect(try storage.acknowledgeDelivery(&hop, .{}));
                 try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE kind='ending' AND source_id=?1 AND source_ref=?2 AND position IS NOT NULL", .{ model.turn_id, child.slice() }));
@@ -1856,15 +1861,15 @@ test "deferred stop commits release mail in pair order and each receipt selects 
             defer deferral.end();
             try std.testing.expect(try storage.nextDelivery() == null);
             try std.testing.expect(storage.stopSession(&first, .{}) == .accepted);
-            try released(&storage);
+            try expectPeerCommitReleased(&storage);
             const head = (try storage.nextDelivery()).?;
             try std.testing.expect(storage.stopSession(&second, .{}) == .accepted);
             try std.testing.expect(storage.receiveStop(&head, .{}) == .applied);
-            try released(&storage);
+            try expectPeerCommitReleased(&storage);
             const unacknowledged = (try storage.nextDelivery()).?;
             try std.testing.expectEqualStrings(head.key.slice(), unacknowledged.key.slice());
             try std.testing.expect(try storage.acknowledgeDelivery(&head, .{}));
-            try released(&storage);
+            try expectPeerCommitReleased(&storage);
             const later = (try storage.nextDelivery()).?;
             try std.testing.expect(later.row.outbox_id.get() > head.row.outbox_id.get());
             try submitTestMessage(&storage, &tmp, "intervening", "intervening", child.slice(), "new work");
@@ -1873,11 +1878,11 @@ test "deferred stop commits release mail in pair order and each receipt selects 
             try std.testing.expect(try storage.nextDelivery() == null);
             try std.testing.expect(try storage.admitNextModelAttempt(.{}) == null);
         }
-
-        fn released(storage: *Store) !void {
-            if (storage.engine == .mysql) try std.testing.expect(!storage.engine.mysql.inTransaction());
-        }
     }.run);
+}
+
+fn expectPeerCommitReleased(storage: *Store) !void {
+    if (storage.engine == .mysql) try std.testing.expect(!storage.engine.mysql.inTransaction());
 }
 
 test "a missing stop command answers gone without selecting fresh input in every receiver state" {

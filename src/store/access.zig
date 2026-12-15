@@ -1001,6 +1001,10 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.obligation_count += 1;
         }
 
+        pub fn peerChanged(a: *Self) void {
+            a.peer_mail = true;
+        }
+
         pub fn obligationsChanged(a: *Self, head: rsql.SessionHead) void {
             comptime std.debug.assert(transacts);
             a.touch(head, true);
@@ -1194,7 +1198,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 fn run(a: *Self, entry: *const Queued) Error!void {
                     const changed = try a.store.engine.stepWrite(entry.statement);
                     if (comptime @hasDecl(S, "target") and std.mem.eql(u8, S.target, "session_outbox")) {
-                        if (changed != 0) a.peer_mail = true;
+                        if (changed != 0) a.peerChanged();
                     }
                     const expected: pass_plan.Expect = switch (S.expect) {
                         .exact => |guard| .{ .exact = guard.rows },

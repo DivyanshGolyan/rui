@@ -950,7 +950,7 @@ pub const DeliverChildEnding = struct {
                 const parent = if (t.receiver) |*row| row else return .{ .done = .gone };
                 const payload = &mail.ending.?;
                 const turn = mail.row.cause_position.get();
-                try queueCommand(r, mail.key.slice(), .message, mail.target(), &mail.digest(), null, null, &.{ .accepted = true }, .{});
+                try DeliveryFacts.queueReceipt(r, mail);
                 r.obligationsChanged(parent.session);
                 if (mail.row.kind == .input) {
                     r.write(complete_ending, .{ .target = mail.target(), .turn = turn });
@@ -1871,7 +1871,7 @@ pub const StopSession = struct {
         const selection = SessionStopSelection{ .selected_turn_id = if (t.turn) |open| open.turn_id.get() else null, .admission_cutoff = found.admission_cutoff };
         const stop_position = try positions.take(1);
         const local_key = if (t.input.incoming) |mail| local: {
-            try queueCommand(r, key, kind, session, &t.input.digest, null, null, &t.answer, .{});
+            try DeliveryFacts.queueReceipt(r, mail);
             break :local mail.local_key.slice();
         } else key;
         const seq = try queueStop(r, local_key, kind, session, &t.input.digest, &t.answer, .{ .archived = if (t.input.archive) true else null }, .{ .session = head.*, .selected_turn_id = selection.selected_turn_id, .admission_cutoff = selection.admission_cutoff, .position = stop_position, .parent_caused = t.input.incoming != null, .action_cutoff = found.action_cutoff });
@@ -1956,9 +1956,17 @@ const DeliveryFacts = struct {
         peer.checkTarget(a, mail, &facts.target);
     }
 
+    fn kind(mail: *const peer.Envelope) cli_value.CommandKind {
+        return if (mail.row.kind == .stop) .session_stop else .message;
+    }
+
+    fn queueReceipt(r: anytype, mail: *const peer.Envelope) !void {
+        try queueCommand(r, mail.key.slice(), kind(mail), mail.target(), &mail.digest(), null, null, &.{ .accepted = true }, .{});
+        r.peerChanged();
+    }
+
     fn verdict(facts: *const DeliveryFacts, mail: *const peer.Envelope) !?peer.Receipt {
-        const kind: cli_value.CommandKind = if (mail.row.kind == .stop) .session_stop else .message;
-        return switch (try classify(mutation_answer.SessionStopRejection, &facts.receipt, kind, mail.target(), &mail.digest())) {
+        return switch (try classify(mutation_answer.SessionStopRejection, &facts.receipt, kind(mail), mail.target(), &mail.digest())) {
             .accepted => .replayed,
             .fresh => if (facts.target.canApply(mail)) null else .gone,
             .conflict, .rejected => .conflict,
