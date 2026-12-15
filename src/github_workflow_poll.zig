@@ -50,7 +50,7 @@ pub const State = struct {
         self.rotation = 0;
     }
 
-    fn identity(self: *const State, run: workflow.RunId) ?workflow.Identity {
+    pub fn identity(self: *const State, run: workflow.RunId) ?workflow.Identity {
         for (self.confirmed[0..self.len]) |entry| if (entry.run == run) return entry;
         return null;
     }
@@ -62,7 +62,7 @@ pub const State = struct {
         };
     }
 
-    fn remember(self: *State, entry: workflow.Identity) void {
+    pub fn remember(self: *State, entry: workflow.Identity) void {
         for (self.confirmed[0..self.len]) |*saved| if (saved.run == entry.run) {
             saved.* = entry;
             return;
@@ -196,13 +196,13 @@ pub fn sample(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, head: watc
     return .{ .coverage = .complete, .attribution_incomplete = attribution_incomplete, .current = current[0..current_len], .exact = exact[0..exact_len] };
 }
 
-pub const Proof = struct {
+const Proof = struct {
     pr: watch.PrKey,
     evidence: workflow.Evidence = .{},
     rollup_read: bool = false,
     candidates_read: bool = false,
 
-    pub fn attribute(self: *Proof, a: std.mem.Allocator, reader: anytype, run: workflow.Run, watched: workflow.Pull, owner: []const u8, saved: ?workflow.Identity) !workflow.Attribution {
+    fn attribute(self: *Proof, a: std.mem.Allocator, reader: anytype, run: workflow.Run, watched: workflow.Pull, owner: []const u8, saved: ?workflow.Identity) !workflow.Attribution {
         var decision = run.attribute(watched, saved, self.evidence);
         if (decision == .unavailable and decision.unavailable == .rollup and !self.rollup_read) {
             self.rollup_read = true;
