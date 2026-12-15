@@ -1675,7 +1675,7 @@ test "a request start reads the first history round from where its caller rememb
                 var memory: Memory = .{ .session = session.slice(), .resume_from = if (variant == .no_memory) null else remembered };
                 var view: TestingPage = undefined;
                 var settings: HistoricalSettings = undefined;
-                const start: historical_domain.Start = .{
+                const start: historical_domain.StartWhenIdle = .{
                     .view = view.pageFor(&storage),
                     .settings = &settings,
                     .remembered = .{ .context = &memory, .of = Memory.of },
