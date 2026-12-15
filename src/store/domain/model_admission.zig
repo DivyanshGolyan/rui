@@ -79,14 +79,6 @@ fn queuedInput(comptime message: []const u8) rules.Expr {
 }
 pub const queued_input_sql = rules.render(queuedInput("m"));
 
-const waiting_after_prepared = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT " ++ firstQueuedAfterSql("?1", "?2") ++ " AS next",
-    .Args = struct { session: []const u8, after: u64 },
-    .Row = struct { next: ?rsql.Positive },
-    .cardinality = .one,
-});
-
 pub fn firstQueuedAfterSql(comptime session: []const u8, comptime after: []const u8) []const u8 {
     return "(SELECT min(n.admission_id) FROM admission n WHERE n.session_ref=" ++ session ++ " AND n.admission_id>" ++ after ++ " AND " ++ rules.render(queuedInput("n")) ++ ")";
 }
@@ -126,7 +118,7 @@ fn admitsSql(comptime session_ref: []const u8, comptime provider: []const u8) []
 
 fn runnableCandidateSql(comptime eligibility: []const u8, comptime scope: []const u8) []const u8 {
     const index = if (scope.len == 0) " @index(admission_pending)" else "";
-    return "SELECT m.session_ref," ++ batch_end ++ " AS batch_end FROM admission m" ++ index ++ " WHERE " ++ scope ++
+    return " FROM admission m" ++ index ++ " WHERE " ++ scope ++
         admitsSql("m.session_ref", "(SELECT provider FROM session WHERE session_ref=m.session_ref)") ++ " AND " ++ eligibility ++
         " ORDER BY m.admission_id LIMIT 1";
 }
@@ -134,7 +126,7 @@ fn runnableCandidateSql(comptime eligibility: []const u8, comptime scope: []cons
 fn RunnableSelection(comptime eligibility: []const u8, comptime scope: []const u8, comptime Args: type) type {
     return rsql.Read(.{
         .loop_debt = true,
-        .sql = "WITH candidate AS (" ++ runnableCandidateSql(eligibility, scope) ++ ") " ++
+        .sql = "WITH candidate AS (SELECT m.session_ref," ++ batch_end ++ " AS batch_end" ++ runnableCandidateSql(eligibility, scope) ++ ") " ++
             "SELECT " ++ rsql.session_head_columns ++ ",min(m.admission_id) AS first_admission,max(m.admission_id) AS cutoff," ++
             firstQueuedAfterSql("chosen.session_ref", "chosen.batch_end") ++ " AS next_admission," ++
             "count(*) AS selected,max(m.retry_turn_id) IS NOT NULL AS session_retry," ++
@@ -193,22 +185,24 @@ pub fn retryWaitingSql(comptime session: []const u8) []const u8 {
         rules.render(store_schema.retryAllowanceOpen("waiting")) ++ " AND waiting.retry_due_at_ms>0)";
 }
 
-fn toolContinuationSql(comptime from: []const u8, comptime where: []const u8) []const u8 {
-    return "SELECT " ++ rsql.session_head_columns ++ ",active.first_admission_id AS first_admission,active.input_cutoff AS cutoff,NULL AS next_admission,0 AS selected,0 AS session_retry,0 AS skills,0 AS message_bytes,0 AS message_parts,0 AS skill_bytes,active.turn_id " ++
-        "FROM " ++ from ++ " JOIN session s ON s.session_ref=active.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
+const continuation_candidates = continuationCandidateSql("turn active @index(turn_open_operation)", "");
+const continuation_columns = "SELECT " ++ rsql.session_head_columns ++ ",active.first_admission_id AS first_admission,active.input_cutoff AS cutoff,NULL AS next_admission,0 AS selected,0 AS session_retry,0 AS skills,0 AS message_bytes,0 AS message_parts,0 AS skill_bytes,active.turn_id";
+
+fn continuationCandidateSql(comptime from: []const u8, comptime where: []const u8) []const u8 {
+    return " FROM " ++ from ++ " JOIN session s ON s.session_ref=active.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "WHERE " ++ where ++ continuation_ready_sql ++ " AND " ++ admitsSql("active.session_ref", "s.provider") ++ " ORDER BY active.operation_id LIMIT 1";
 }
 
 pub const tool_continuation_selection = rsql.Read(.{
     .loop_debt = true,
-    .sql = toolContinuationSql("turn active @index(turn_open_operation)", ""),
+    .sql = continuation_columns ++ continuation_candidates,
     .Args = struct {},
     .Row = Selection,
     .cardinality = .optional,
 });
 
 const tool_continuation_selection_in = rsql.Read(.{
-    .sql = toolContinuationSql("turn active", "active.session_ref=?1 AND "),
+    .sql = continuation_columns ++ continuationCandidateSql("turn active", "active.session_ref=?1 AND "),
     .Args = PickedSession,
     .Row = Selection,
     .cardinality = .optional,
@@ -218,7 +212,7 @@ const PickedSession = struct { session: []const u8 };
 
 fn pickedSelection(heads: *const rsql.HeadsRead, kind: ModelAdmissionKind, gate: connection_pause.Gate, context: *const SelectedRow, found: store_access.Found) error{CorruptStore}!?Selection {
     if (!found.get()) return null;
-    const head = heads.committed(&context.session.ref) orelse return error.CorruptStore;
+    const head = heads.committed(&context.head.ref) orelse return error.CorruptStore;
     const queue: admission_rule.Queue = .{
         .oldest = if (context.waiting_id) |first| .{ .admission = first.get(), .retry = context.first_retry == first } else null,
         .second = rsql.Positive.optional(context.waiting_second),
@@ -228,7 +222,7 @@ fn pickedSelection(heads: *const rsql.HeadsRead, kind: ModelAdmissionKind, gate:
     };
     const chosen = try session_facts.chosen(.of(kind, &queue, rsql.Positive.optional(context.waiting_id)), gate, head) orelse return null;
     return .{
-        .session = context.session,
+        .session = context.head,
         .first_admission = .of(chosen.first_admission),
         .cutoff = .of(chosen.cutoff),
         .next_admission = if (chosen.next) |next| .of(next) else null,
@@ -244,8 +238,8 @@ fn pickedSelection(heads: *const rsql.HeadsRead, kind: ModelAdmissionKind, gate:
 
 pub const Probe = if (@import("builtin").is_test) struct {
     heads: rsql.HeadsRead = .{},
-    context: SelectedRow = undefined,
-    context_found: store_access.Found = .pending,
+    decoded: SelectedRow = undefined,
+    context_found: store_access.Found = .missing,
     statement: runnable_selection.Result = null,
 
     pub const Answers = struct { plain: ?Selection, statement: ?Selection };
@@ -258,12 +252,22 @@ pub const Probe = if (@import("builtin").is_test) struct {
         }
         try reader.run();
         reader.readHeadsFor(.{ .heads_read = &probe.heads });
-        queuePicked(reader, kind, session, &probe.context, &probe.context_found);
+        var keys: AdmissionRead.Args.Buffer = .{};
+        keys.add(.{ .id = 0, .session = session.*, .continuation = kind == .tool_continuation });
+        var text: ?StoredContext.Text = null;
+        probe.decoded.context = &text;
+        reader.readEach(AdmissionRead, keys.args(), 2, probe);
         try reader.run();
     }
 
+    pub fn visit(probe: *Probe, row: *SelectedRow) bool {
+        std.debug.assert(row == &probe.decoded and probe.context_found == .missing);
+        probe.context_found = .found;
+        return true;
+    }
+
     pub fn answers(probe: *const Probe, kind: ModelAdmissionKind, gate: connection_pause.Gate) Answers {
-        return .{ .plain = pickedSelection(&probe.heads, kind, gate, &probe.context, probe.context_found) catch @panic("the picked Session's head is damaged"), .statement = probe.statement };
+        return .{ .plain = pickedSelection(&probe.heads, kind, gate, &probe.decoded, probe.context_found) catch @panic("the picked Session's head is damaged"), .statement = probe.statement };
     }
 } else struct {};
 
@@ -387,7 +391,7 @@ pub const CompactionRead = struct {
             },
             .compound_bytes => stage: {
                 const parts = pressure.?.total;
-                read.facts.uncovered_bytes = read.compound_bytes.uncovered_bytes - parts.manifest_bytes +| parts.text_bytes;
+                read.facts.uncovered_bytes = try parts.correctedBytes(read.compound_bytes.uncovered_bytes);
                 parts.apply(&read.facts, read.provider, read.model);
                 break :stage .done;
             },
@@ -467,13 +471,13 @@ fn historyBytesSql(comptime session: []const u8, comptime usage_position: []cons
         "WHERE e.session_ref=" ++ session ++ " AND e.entry_kind IN (1,2,4,5) AND e.session_position>" ++ usage_position ++ ")";
 }
 
-fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position: []const u8, comptime frontier: []const u8, comptime result_admission: []const u8, comptime cutoff: []const u8, comptime entries: ?[]const u8, comptime batch_first: ?[]const u8, comptime require_parts: ?[]const u8) []const u8 {
+fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position: []const u8, comptime frontier: []const u8, comptime result_admission: []const u8, comptime cutoff: []const u8, comptime batch_first: ?[]const u8, comptime classify: bool) []const u8 {
     const pending_prefix = " AND m.admission_id<=" ++ cutoff;
     const pending_rule = if (batch_first) |first| queued_input_sql ++ " AND m.admission_id>=" ++ first else runnable_eligibility_sql;
-    const aggregate = if (require_parts != null) "CASE WHEN @count_where(c.form<>0)=0 THEN coalesce(sum(c.byte_length),0) END" else "coalesce(sum(c.byte_length),0)";
+    const aggregate = if (classify) "CASE WHEN @count_where(c.form<>0)=0 THEN coalesce(sum(c.byte_length),0) END" else "coalesce(sum(c.byte_length),0)";
     const later = "max(" ++ usage_position ++ "," ++ frontier ++ ")";
     const terms = .{
-        entries orelse historyBytesSql(session, usage_position, aggregate),
+        historyBytesSql(session, usage_position, aggregate),
         "(" ++ history_floor_domain.item_bytes_sql ++ " " ++
             "WHERE i.session_ref=" ++ session ++ " AND i.session_position>=max(" ++ usage_position ++ "+1,coalesce((SELECT max(anchor.session_position) " ++
             "FROM model_call b @index(model_call_compaction_bases) CROSS JOIN model_output_item anchor @index(model_output_compaction_anchor) ON anchor.operation_id=b.operation_id AND anchor.session_ref=b.session_ref " ++
@@ -593,12 +597,13 @@ fn factsColumnsSql(comptime session: []const u8) []const u8 {
 }
 
 fn factsJoinsSql(comptime session: []const u8) []const u8 {
-    return tool_offer.lane_join_sql ++ "LEFT JOIN turn latest ON latest.turn_id=(SELECT t.turn_id FROM turn t @index(turn_session_latest) " ++
-        "WHERE t.session_ref=" ++ session ++ " ORDER BY t.turn_id DESC LIMIT 1) " ++
-        "LEFT JOIN model_call current ON current.operation_id=latest.operation_id " ++
+    return tool_offer.lane_join_sql ++ "LEFT JOIN turn latest ON latest.session_ref=" ++ session ++ " AND latest.turn_id=(SELECT t.turn_id FROM turn t @index(turn_session_latest) " ++
+        "WHERE t.session_ref=" ++ session ++ " ORDER BY t.session_ref,t.turn_id DESC LIMIT 1) " ++
+        "LEFT JOIN model_call current ON current.session_ref=" ++ session ++ " AND current.operation_id=latest.operation_id " ++
         "LEFT JOIN session_revision latest_revision ON latest_revision.session_ref=current.session_ref AND latest_revision.revision=current.settings_revision " ++
         "LEFT JOIN store catalog ON catalog.slot=1 " ++
-        "LEFT JOIN model_fact catalog_fact ON catalog_fact.generation=catalog.catalog_generation AND catalog_fact.model_id=s.model";
+        "LEFT JOIN model_fact catalog_fact ON catalog_fact.generation=catalog.catalog_generation AND catalog_fact.model_id=s.model" ++
+        history_floor_domain.inherited_joins_sql;
 }
 
 fn contextCtesSql(comptime scope: []const u8) []const u8 {
@@ -848,7 +853,8 @@ const context_oracle = rsql.Read(.{
 });
 
 const SelectedRow = struct {
-    session: rsql.SessionHead,
+    id: u64,
+    head: rsql.SessionHead,
     revision: rsql.Positive,
     provider: connection.Name,
     codec: provider_name.Codec,
@@ -890,65 +896,75 @@ const SelectedRow = struct {
     catalog_known: bool,
     catalog_context_window: ?u64,
     catalog_output_limit: ?u32,
-    context: ?StoredContext.Text,
+    context: *?StoredContext.Text,
     waiting_id: ?rsql.Positive,
     waiting_last: ?rsql.Positive,
     waiting_count: u64,
     first_retry: ?rsql.Positive,
     waiting_second: ?rsql.Positive,
+    owed_stop: bool,
+    after_prepared: ?rsql.Positive,
+    history_floor: ?rsql.Positive,
+    inherited_provider: ?connection.Name,
+    inherited_codec: ?provider_name.Codec,
+    inherited_model: ?Bounded(model_capability.max_model_bytes),
+    inherited_host: bool,
+
+    fn inheritedFloor(row: *const SelectedRow, request: replay_binding.Binding) ?u64 {
+        const floor = row.history_floor orelse return null;
+        const producer = replay_wire.bindingOf(replay_wire.wireOf(row.inherited_provider.?, row.inherited_codec.?), row.inherited_model.?.slice());
+        if (!replay_recipe.Base.replays(if (row.inherited_host) .host else .provider, producer, request)) return null;
+        return floor.get();
+    }
 };
 
-const no_range_sql = " AS waiting_id,NULL AS waiting_last,0 AS waiting_count,NULL AS first_retry,NULL AS waiting_second";
-
-fn selectedContextSql(comptime with: []const u8, comptime scope: []const u8, comptime waiting: []const u8) []const u8 {
-    return "WITH " ++ with ++ "context_session AS (" ++ scope ++ ")" ++
-        " SELECT " ++ rsql.session_head_columns ++ "," ++ factsColumnsSql("context.session_ref") ++ "," ++
-        "s_state.context," ++ waiting ++
-        " FROM context_session context JOIN session s ON s.session_ref=context.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref" ++ factsJoinsSql("context.session_ref");
+test "admission inherits only a floor the request can replay" {
+    const producer: StoredContext.Binding = .{ .provider = connection.Name.parse("codex").?, .codec = .@"openai-responses/2", .model = try .from("model-a") };
+    var other = producer;
+    other.model = try .from("model-b");
+    var row: SelectedRow = undefined;
+    row.history_floor = null;
+    try std.testing.expectEqual(null, row.inheritedFloor(producer.of()));
+    row.history_floor = .of(7);
+    row.inherited_provider = producer.provider;
+    row.inherited_codec = producer.codec;
+    row.inherited_model = producer.model;
+    row.inherited_host = false;
+    try std.testing.expectEqual(@as(?u64, 7), row.inheritedFloor(producer.of()));
+    try std.testing.expectEqual(null, row.inheritedFloor(other.of()));
+    row.inherited_host = true;
+    try std.testing.expectEqual(@as(?u64, 7), row.inheritedFloor(other.of()));
 }
 
-fn SelectedContext(comptime candidate_sql: []const u8) type {
-    return rsql.Read(.{
-        .loop_debt = true,
-        .sql = selectedContextSql("admission_selection AS (" ++ candidate_sql ++ "),", "SELECT s.session_ref FROM session s JOIN admission_selection chosen ON chosen.session_ref=s.session_ref", "NULL" ++ no_range_sql),
-        .Args = struct {},
-        .Row = SelectedRow,
-        .cardinality = .optional,
-    });
-}
-const selected_context = SelectedContext(runnableCandidateSql(runnable_eligibility_sql, ""));
-pub const selected_context_sql = selected_context.sql;
-const open_turn_context = SelectedContext(runnableCandidateSql(open_turn_eligibility_sql, ""));
-const tool_continuation_context = SelectedContext(tool_continuation_selection.made_from.sql);
-
-fn PickedContext(comptime scope: []const u8, comptime waiting: []const u8) type {
-    return rsql.Read(.{
-        .loop_debt = true,
-        .sql = selectedContextSql("", scope, waiting),
-        .Args = PickedSession,
-        .Row = SelectedRow,
-        .cardinality = .optional,
-    });
+fn selectedColumnsSql(comptime session: []const u8, comptime waiting: []const u8, comptime after: []const u8) []const u8 {
+    return rsql.session_head_columns ++ "," ++ factsColumnsSql(session) ++ ",s_state.context," ++ waiting ++ "," ++
+        @import("session_inbox.zig").stopOwed(session) ++ " AS owed_stop," ++ after ++ " AS after_prepared," ++ history_floor_domain.inherited_columns_sql;
 }
 
-const picked_continuation = PickedContext("SELECT s.session_ref FROM session s WHERE s.session_ref=?1", "CASE WHEN s_state.queue_first IS NOT NULL THEN " ++ session_facts.first_waiting_sql ++ " END" ++ no_range_sql);
-const picked_context = PickedContext(session_facts.waiting_range_sql, "context.waiting_id,context.waiting_last,context.waiting_count,context.first_retry," ++
-    "CASE WHEN context.first_retry=context.waiting_id THEN (SELECT min(m.admission_id) FROM admission m @index(admission_session_order) " ++
-    "WHERE m.session_ref=context.session_ref AND m.turn_id IS NULL AND m.admission_id>context.waiting_id) END AS waiting_second");
+const waiting_from_sql = " FROM admission m @index(admission_session_order) WHERE m.session_ref=s_state.session_ref AND m.turn_id IS NULL AND m.admission_id>=s_state.queue_first";
+const keyed_waiting_sql = "queued.admission_id AS waiting_id," ++
+    "CASE WHEN next_input.admission_id IS NULL THEN queued.admission_id ELSE (SELECT max(m.admission_id)" ++ waiting_from_sql ++ ") END AS waiting_last," ++
+    "CASE WHEN queued.admission_id IS NULL THEN 0 WHEN next_input.admission_id IS NULL THEN 1 ELSE (SELECT count(m.admission_id)" ++ waiting_from_sql ++ ") END AS waiting_count," ++
+    "CASE WHEN queued.retry_turn_id IS NOT NULL THEN queued.admission_id WHEN next_input.admission_id IS NOT NULL THEN (SELECT min(m.admission_id)" ++ waiting_from_sql ++ " AND m.retry_turn_id IS NOT NULL) END AS first_retry," ++
+    "next_input.admission_id AS waiting_second";
 
-fn queuePicked(reader: anytype, kind: ModelAdmissionKind, session: *const change_ring.Id, facts: *SelectedRow, found: *store_access.Found) void {
-    switch (kind) {
-        .tool_continuation => reader.readInto(picked_continuation, .{ .session = session }, facts, found),
-        .message, .open_turn_message => reader.readInto(picked_context, .{ .session = session }, facts, found),
-    }
-}
+const AdmissionRead = rsql.Read(.{
+    .loop_debt = true,
+    .sql = "SELECT k.id," ++ selectedColumnsSql("s.session_ref", keyed_waiting_sql, "CASE WHEN k.prepared_cutoff IS NOT NULL THEN " ++ firstQueuedAfterSql("s.session_ref", "k.prepared_cutoff") ++ " END") ++
+        " FROM @rows(?1) k JOIN session s ON s.session_ref=k.session JOIN session_state s_state ON s_state.session_ref=s.session_ref" ++
+        " LEFT JOIN admission queued ON queued.session_ref=s.session_ref AND queued.admission_id=(SELECT m.admission_id" ++ waiting_from_sql ++ " ORDER BY m.admission_id LIMIT 1)" ++
+        " LEFT JOIN admission next_input ON next_input.session_ref=s.session_ref AND next_input.admission_id=(SELECT m.admission_id" ++ waiting_from_sql ++ " AND m.admission_id>queued.admission_id AND k.continuation=0 ORDER BY m.admission_id LIMIT 1)" ++ factsJoinsSql("s.session_ref"),
+    .Args = rsql.RowList(struct { id: u64, session: change_ring.Id, prepared_cutoff: ?u64 = null, continuation: bool = false }),
+    .Row = SelectedRow,
+    .cardinality = .each,
+});
 
 const report_batch = "WITH batch AS (SELECT " ++ batch_end ++ " AS cutoff FROM admission m @index(admission_session_order) " ++
     "WHERE m.session_ref=?1 AND m.turn_id IS NULL AND m.admission_id>coalesce(" ++ rules.render(@import("command.zig").newestStopCutoff(rules.of("?1", .{}))) ++ ",0) ORDER BY m.admission_id LIMIT 1) ";
 const report_cutoff = "(SELECT cutoff FROM batch)";
 
 const context_bytes = rsql.Read(.{
-    .sql = report_batch ++ "SELECT " ++ uncoveredBytesUsingSql("?1", "?2", "?3", "?4", report_cutoff, null, null, "classify") ++ " AS uncovered_bytes",
+    .sql = report_batch ++ "SELECT " ++ uncoveredBytesUsingSql("?1", "?2", "?3", "?4", report_cutoff, null, true) ++ " AS uncovered_bytes",
     .Args = struct { session: []const u8, covered: u64, frontier: u64, results: u64 },
     .Row = struct { uncovered_bytes: ?u64 },
     .cardinality = .one,
@@ -956,7 +972,7 @@ const context_bytes = rsql.Read(.{
 pub const context_bytes_sql = context_bytes.sql;
 
 const context_compound_bytes = rsql.Read(.{
-    .sql = report_batch ++ "SELECT " ++ uncoveredBytesUsingSql("?1", "?2", "?3", "?4", report_cutoff, null, null, null) ++ " AS uncovered_bytes",
+    .sql = report_batch ++ "SELECT " ++ uncoveredBytesUsingSql("?1", "?2", "?3", "?4", report_cutoff, null, false) ++ " AS uncovered_bytes",
     .Args = context_bytes.Args,
     .Row = struct { uncovered_bytes: u64 },
     .cardinality = .one,
@@ -1033,6 +1049,11 @@ pub const PartsPressure = struct {
     astra_impossible: u64 = 0,
     gpt41_unknown: u64 = 0,
     gpt41_tokens: u64 = 0,
+
+    fn correctedBytes(self: PartsPressure, raw: u64) error{CorruptStore}!u64 {
+        if (raw < self.manifest_bytes) return error.CorruptStore;
+        return raw - self.manifest_bytes +| self.text_bytes;
+    }
 
     fn apply(self: PartsPressure, facts: *turn_policy.CompactionFacts, provider: connection.Name, model: []const u8) void {
         facts.unknown_images = self.unknown_images;
@@ -1176,7 +1197,7 @@ pub const PartsPressure = struct {
 
 pub const AdmissionPreparation = struct {
     kind: ?ModelAdmissionKind = null,
-    phase: enum { idle, candidate, weighing, ready } = .idle,
+    phase: enum { idle, weighing, ready } = .idle,
     read: PartsPressure.Read = undefined,
     selection: Selection = undefined,
     revision: u64 = 0,
@@ -1185,6 +1206,12 @@ pub const AdmissionPreparation = struct {
     resolution: ?Bounded(outcome_code.max_bytes) = null,
     floor: ?@import("../../os/pages.zig").Mapped(history_floor_domain.Preparation) = null,
     floor_operation: u64 = 0,
+    floor_session: change_ring.Id = undefined,
+
+    pub fn owner(self: *const AdmissionPreparation) change_ring.Id {
+        std.debug.assert(self.pending());
+        return if (self.floor != null) self.floor_session else self.read.session;
+    }
 
     pub fn init(self: *AdmissionPreparation) void {
         self.kind = null;
@@ -1210,17 +1237,17 @@ pub const AdmissionPreparation = struct {
         return self.pending() and self.phase != .weighing and (if (self.floor) |mapped| mapped.value.ready else true);
     }
 
-    fn capture(self: *AdmissionPreparation, kind: ModelAdmissionKind, selection: *const Selection, facts: *const SelectedRow, coverage: PartsPressure.Coverage) void {
+    fn capture(self: *AdmissionPreparation, kind: ModelAdmissionKind, candidate: AdmitModel.Candidate) void {
         self.deinit();
         self.kind = kind;
-        self.selection = selection.*;
-        self.revision = facts.revision.get();
-        self.latest_operation = if (facts.latest_operation) |op| op.get() else null;
-        self.latest_active = facts.latest_active;
-        self.resolution = facts.latest_resolution;
-        self.read.init(&selection.session.ref, coverage.covered, coverage.frontier, coverage.results, selection.cutoff.get());
-        self.read.boundary = facts.session.next_position.get();
-        self.read.rule = model_catalog.imageCostRule(facts.provider.slice(), facts.model.slice());
+        self.selection = candidate.selection;
+        self.revision = candidate.revision;
+        self.latest_operation = candidate.latest_operation;
+        self.latest_active = candidate.latest_active;
+        self.resolution = candidate.resolution;
+        self.read.init(&self.selection.session.ref, candidate.covered, candidate.frontier, candidate.results, self.selection.cutoff.get());
+        self.read.boundary = self.selection.session.next_position.get();
+        self.read.rule = candidate.rule;
         self.phase = .weighing;
     }
 
@@ -1239,38 +1266,50 @@ pub const AdmissionPreparation = struct {
     }
 };
 
-pub const Pressure = turn_policy.Pressure;
+const PressureKey = struct {
+    session: change_ring.Id,
+    covered: u64,
+    frontier: u64,
+    results: u64,
+    cutoff: u64,
+    first: u64,
+    prepared: bool = false,
 
-const within_pressure = rsql.Write(.{
+    fn read(key: *const PressureKey, entry: *const store_core.Entry) !Measurement {
+        var reader = store_access.Access(.read, error{}).open(entry);
+        defer reader.deinit();
+        var result: context_bytes.Result = undefined;
+        const args: candidate_bytes.Args = .{ .session = &key.session, .covered = key.covered, .frontier = key.frontier, .results = key.results, .cutoff = key.cutoff, .first = key.first };
+        if (key.prepared) reader.read(prepared_bytes, args, &result) else reader.read(candidate_bytes, args, &result);
+        try reader.run();
+        return .{ .key = key.*, .bytes = result.uncovered_bytes };
+    }
+};
+
+const Measurement = struct { key: PressureKey, bytes: ?u64 };
+
+const candidate_bytes = rsql.Read(.{
     .loop_debt = true,
-    .sql = "UPDATE session_state SET state_version=state_version WHERE session_ref=@session(?1) AND " ++
-        uncoveredBytesUsingSql("@session(?1)", "?2", "?3", "?4", "?6", null, "?7", "?5") ++ "<?5",
-    .Args = struct { session: rsql.SessionHead, covered: u64, frontier: u64, results: u64, limit: u64, cutoff: u64, first: u64 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CompactionDue } },
+    .sql = "SELECT " ++ uncoveredBytesUsingSql("?1", "?2", "?3", "?4", "?5", "?6", true) ++ " AS uncovered_bytes",
+    .Args = struct { session: []const u8, covered: u64, frontier: u64, results: u64, cutoff: u64, first: u64 },
+    .Row = context_bytes.Row,
+    .cardinality = .one,
 });
 
-const parts_corrected_history_sql = "(" ++ historyBytesSql("@session(?1)", "?2", "coalesce(sum(c.byte_length),0)") ++ "-?6+?7)";
-
-const within_compound_pressure = rsql.Write(.{
+const prepared_bytes = rsql.Read(.{
     .loop_debt = true,
-    .sql = "UPDATE session_state SET state_version=state_version WHERE session_ref=@session(?1) AND " ++
-        uncoveredBytesUsingSql("@session(?1)", "?2", "?3", "?4", "?8", parts_corrected_history_sql, "?9", null) ++ "<?5",
-    .Args = struct { session: rsql.SessionHead, covered: u64, frontier: u64, results: u64, limit: u64, manifest_bytes: u64, text_bytes: u64, cutoff: u64, first: u64 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CompactionDue } },
+    .sql = "SELECT " ++ uncoveredBytesUsingSql("?1", "?2", "?3", "?4", "?5", "?6", false) ++ " AS uncovered_bytes",
+    .Args = candidate_bytes.Args,
+    .Row = context_bytes.Row,
+    .cardinality = .one,
 });
 
 const pressure_oracle = rsql.Write(.{
-    .sql = "UPDATE session_state SET state_version=state_version WHERE session_ref=@session(?1) AND EXISTS(SELECT 1 FROM session touched_oracle WHERE touched_oracle.session_ref=@session(?1)) AND @same(" ++
-        uncoveredBytesUsingSql("@session(?1)", "?2", "?3", "?4", "?6", null, "?7", "plain") ++ ",?5)",
-    .Args = struct { session: rsql.SessionHead, covered: u64, frontier: u64, results: u64, uncovered: ?u64, cutoff: u64, first: u64 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+    .sql = "UPDATE session_state SET state_version=state_version FROM @rows(?1) batch WHERE session_state.session_ref=batch.session AND EXISTS(SELECT 1 FROM session touched_oracle WHERE touched_oracle.session_ref=batch.session) AND @same(" ++
+        uncoveredBytesUsingSql("batch.session", "batch.covered", "batch.frontier", "batch.results", "batch.cutoff", "batch.first", true) ++ ",batch.uncovered)",
+    .Args = rsql.RowList(struct { session: change_ring.Id, covered: u64, frontier: u64, results: u64, uncovered: ?u64, cutoff: u64, first: u64 }),
+    .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
 });
-
-const PressureGuard = union(enum) {
-    plain: within_pressure.Args,
-    parts: within_compound_pressure.Args,
-    decided: struct { args: within_pressure.Args, uncovered: ?u64 },
-};
 
 fn historyTotals(facts: *const SelectedRow) history_totals.Totals {
     return .{
@@ -1282,25 +1321,25 @@ fn historyTotals(facts: *const SelectedRow) history_totals.Totals {
     };
 }
 
-pub const within_pressure_sql = within_pressure.sql;
+pub const candidate_bytes_sql = candidate_bytes.sql;
 
 const insert_turn = rsql.Write(.{
     .sql = "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_content_id) " ++
-        "VALUES(?1,@session(?2),?3,?4,?5,NULL,NULL)",
-    .Args = struct { turn_id: u64, session: rsql.SessionHead, first_admission: u64, cutoff: u64, operation_id: u64 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+        "SELECT batch.turn_id,batch.session,batch.first_admission,batch.cutoff,batch.operation_id,NULL,NULL FROM @rows(?1) batch",
+    .Args = rsql.RowList(struct { turn_id: u64, session: change_ring.Id, first_admission: u64, cutoff: u64, operation_id: u64 }),
+    .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
 });
 
 const continue_turn = rsql.Write(.{
-    .sql = "UPDATE turn SET input_cutoff=?2,operation_id=?3 WHERE turn_id=?1 AND session_ref=@session(?4) AND outcome_code IS NULL",
-    .Args = struct { turn_id: u64, cutoff: u64, operation_id: u64, session: rsql.SessionHead },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.SelectionChanged } },
+    .sql = "UPDATE turn SET input_cutoff=batch.cutoff,operation_id=batch.operation_id FROM @rows(?1) batch WHERE turn.turn_id=batch.turn_id AND turn.session_ref=batch.session AND outcome_code IS NULL",
+    .Args = rsql.RowList(struct { turn_id: u64, cutoff: u64, operation_id: u64, session: change_ring.Id }),
+    .expect = .{ .counted = .{ .otherwise = error.SelectionChanged } },
 });
 
 const bind_admissions = rsql.Write(.{
     .loop_debt = true,
-    .sql = "UPDATE admission SET turn_id=?1 WHERE session_ref=@session(?2) AND admission_id<=?3 AND " ++ rules.render(queuedInput("admission")),
-    .Args = struct { turn_id: u64, session: rsql.SessionHead, cutoff: u64 },
+    .sql = "UPDATE admission SET turn_id=batch.turn_id FROM @rows(?1) batch WHERE admission.session_ref=batch.session AND admission_id<=batch.cutoff AND " ++ rules.render(queuedInput("admission")),
+    .Args = rsql.RowList(struct { turn_id: u64, session: change_ring.Id, cutoff: u64 }),
     .expect = .{ .counted = .{ .otherwise = error.SelectionChanged } },
 });
 
@@ -1308,41 +1347,52 @@ const entry_columns = "INSERT INTO conversation_entry(session_ref,entry_ordinal,
     "source_revision,source_operation_id,content_id,recorded_at) ";
 
 fn selectedBefore(comptime ahead: []const u8) rules.Expr {
-    return rules.of("prior.session_ref={ahead}.session_ref AND prior.turn_id=?2 AND prior.admission_id>=?4 AND prior.admission_id<{ahead}.admission_id", .{ .ahead = ahead });
+    return rules.of("prior.session_ref={ahead}.session_ref AND prior.turn_id=batch.turn_id AND prior.admission_id>=batch.first_admission AND prior.admission_id<{ahead}.admission_id", .{ .ahead = ahead });
 }
 
 const project_messages = rsql.Write(.{
     .loop_debt = true,
-    .sql = entry_columns ++ "SELECT m.session_ref," ++ lastOrdinalSql("@session(?1)") ++ "+row_number() OVER (ORDER BY m.admission_id)+" ++ prior_skills_sql ++ "," ++
-        "?3+row_number() OVER (ORDER BY m.admission_id)-1+" ++ prior_skills_sql ++ ",1,?2,m.admission_id,m.source_kind,NULL,NULL,m.content_id,@now " ++
-        "FROM admission m WHERE m.session_ref=@session(?1) AND m.turn_id=?2 AND m.admission_id>=?4 AND m.source_kind IS NOT NULL ORDER BY m.admission_id",
-    .Args = struct { session: rsql.SessionHead, turn_id: u64, position_base: u64, first_admission: u64 },
+    .sql = entry_columns ++ "SELECT batch.session," ++ lastOrdinalSql("m.session_ref") ++ "+1+" ++ prior_entries_sql ++ "," ++
+        "batch.position_base+" ++ prior_entries_sql ++ ",1,m.turn_id,m.admission_id,m.source_kind,NULL,NULL,m.content_id,@now " ++
+        "FROM @rows(?1) batch JOIN admission m ON m.session_ref=batch.session AND m.turn_id=batch.turn_id AND m.admission_id>=batch.first_admission AND m.source_kind IS NOT NULL",
+    .Args = rsql.RowList(struct { session: change_ring.Id, turn_id: u64, position_base: u64, first_admission: u64 }),
     .expect = .{ .counted = .{ .otherwise = error.ProjectionFailed } },
 });
-const prior_skills_sql = "(SELECT count(*) FROM admission prior JOIN context_capture k ON k.admission_id=prior.admission_id AND k.session_ref=prior.session_ref WHERE " ++ rules.render(selectedBefore("m")) ++ ")";
+
+test "SQL for a single admission binds the same Session and position as the set" {
+    const turn = comptime rsql.sqliteOne(insert_turn).?;
+    try std.testing.expect(std.mem.indexOf(u8, turn, "VALUES( ?1,?2,?3,?4,?5,NULL,NULL") != null);
+    const messages = comptime rsql.sqliteOne(project_messages).?;
+    try std.testing.expect(std.mem.indexOf(u8, messages, "SELECT ?1,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, messages, "?3+CASE WHEN m.admission_id=?4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, messages, "FROM admission m WHERE m.session_ref=?1 AND m.turn_id=?2") != null);
+    try std.testing.expect(comptime rsql.sqliteOne(project_skills) == null);
+}
+
+const prior_entries_sql = "CASE WHEN m.admission_id=batch.first_admission THEN 0 ELSE (SELECT count(*)+coalesce(sum((SELECT count(*) FROM context_capture k WHERE k.admission_id=prior.admission_id AND k.session_ref=prior.session_ref)),0) FROM admission prior WHERE " ++ rules.render(selectedBefore("m")) ++ " AND prior.source_kind IS NOT NULL) END";
 
 const project_skills = rsql.Write(.{
     .loop_debt = true,
     .sql = "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_skill_admission_id,source_skill_position,content_id,recorded_at) " ++
-        "SELECT owner.session_ref,owner.entry_ordinal+k.position,owner.session_position+k.position,4,?2,k.admission_id,k.position,k.content_id,@now " ++
-        "FROM admission m JOIN conversation_entry owner ON owner.session_ref=m.session_ref AND owner.source_admission_id=m.admission_id JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref " ++
-        "WHERE m.session_ref=@session(?1) AND m.turn_id=?2 AND m.admission_id>=?3 ORDER BY m.admission_id,k.position",
-    .Args = struct { session: rsql.SessionHead, turn_id: u64, first_admission: u64 },
+        "SELECT batch.session,owner.entry_ordinal+k.position,owner.session_position+k.position,4,batch.turn_id,k.admission_id,k.position,k.content_id,@now " ++
+        "FROM @rows(?1) batch JOIN admission m ON m.session_ref=batch.session JOIN conversation_entry owner ON owner.session_ref=m.session_ref AND owner.source_admission_id=m.admission_id JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref " ++
+        "WHERE m.turn_id=batch.turn_id AND m.admission_id>=batch.first_admission ORDER BY m.admission_id,k.position",
+    .Args = rsql.RowList(struct { session: change_ring.Id, turn_id: u64, first_admission: u64 }),
     .expect = .{ .counted = .{ .otherwise = error.ProjectionFailed } },
 });
 
-const project_agents_md = agents_md_domain.project(lastOrdinalSql("@session(?1)"));
+const project_agents_md = agents_md_domain.project(lastOrdinalSql("batch.session"));
 
 const project_instructions = rsql.Write(.{
     .loop_debt = true,
-    .sql = entry_columns ++ "SELECT r.session_ref," ++ lastOrdinalSql("@session(?1)") ++ "+row_number() OVER (ORDER BY r.revision)," ++
-        "?3+row_number() OVER (ORDER BY r.revision)-1,2,?2,NULL,NULL,r.revision,NULL,r.instructions_content_id,@now " ++
-        "FROM session_revision r WHERE " ++ session_facts.pendingInstructionsSql("@session(?1)", "?4") ++ " ORDER BY r.revision",
-    .Args = struct { session: rsql.SessionHead, turn_id: u64, position_base: u64, revision: u64 },
+    .sql = entry_columns ++ "SELECT batch.session," ++ lastOrdinalSql("batch.session") ++ "+row_number() OVER (PARTITION BY batch.session ORDER BY r.revision)," ++
+        "batch.position_base+row_number() OVER (PARTITION BY batch.session ORDER BY r.revision)-1,2,batch.turn_id,NULL,NULL,r.revision,NULL,r.instructions_content_id,@now " ++
+        "FROM @rows(?1) batch JOIN session_revision r ON " ++ session_facts.pendingInstructionsSql("batch.session", "batch.revision") ++ " ORDER BY r.revision",
+    .Args = rsql.RowList(struct { session: change_ring.Id, turn_id: u64, position_base: u64, revision: u64 }),
     .expect = .{ .counted = .{ .otherwise = error.InstructionSelectionFailed } },
 });
 
-const inserted_effort = operation_effort.Derived("selected_revision", "?6", "?11", "?10");
+const inserted_effort = operation_effort.Derived("selected_revision", "batch.position", "batch.history_floor", "batch.reasoning_effort");
 
 const prior_on_binding = "FROM model_call first JOIN session_revision first_revision ON first_revision.session_ref=first.session_ref AND first_revision.revision=first.settings_revision " ++
     "WHERE first.session_ref=selected_revision.session_ref AND " ++ replay_wire.sameBindingSql(replay_wire.revisionSide("first_revision"), replay_wire.revisionSide("selected_revision"));
@@ -1351,15 +1401,16 @@ const insert_operation = rsql.Write(.{
     .loop_debt = true,
     .sql = "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
         "admission_position,purpose,compaction_trigger,output_reservation,reasoning_effort,history_floor,history_level,history_dropped,attempt_ordinal,retry_due_at_ms,attempt_at,tool_set_id,context_window,output_limit,effort_source_revision,previous_reasoning_effort,effort_update,previous_effort_override,import_ordinal,starting_effort) " ++
-        "SELECT ?1,?2,selected_revision.session_ref,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,1,0,@now,?17," ++
-        model_facts_domain.contextWindowSql("?14", "?15", "?16") ++ "," ++ model_facts_domain.outputLimitSql("?14", "?18", "?19") ++ "," ++
-        inserted_effort.source_revision ++ "," ++ inserted_effort.previous ++ "," ++ inserted_effort.update ++ "," ++ inserted_effort.override ++ ",?20," ++
-        "CASE WHEN EXISTS(SELECT 1 " ++ prior_on_binding ++ ") THEN (SELECT first.reasoning_effort " ++ prior_on_binding ++ " ORDER BY first.admission_position LIMIT 1) ELSE ?10 END " ++
-        "FROM session_revision selected_revision JOIN session selected_session ON selected_session.session_ref=selected_revision.session_ref WHERE selected_revision.session_ref=@session(?3) AND selected_revision.revision=?4",
-    .Args = struct {
+        "SELECT batch.operation_id,batch.turn_id,batch.session,batch.revision,batch.cutoff,batch.position,batch.compaction,batch.compaction_trigger,batch.output_reservation,batch.reasoning_effort,batch.history_floor,batch.history_level,batch.history_dropped,1,0,@now,batch.tool_set_id," ++
+        model_facts_domain.contextWindowSql("batch.model", "batch.shipped_context_window", "batch.unlisted_context_window") ++ "," ++ model_facts_domain.outputLimitSql("batch.model", "batch.shipped_output_limit", "batch.unlisted_output_limit") ++ "," ++
+        inserted_effort.source_revision ++ "," ++ inserted_effort.previous ++ "," ++ inserted_effort.update ++ "," ++ inserted_effort.override ++ ",batch.import_ordinal," ++
+        "CASE WHEN EXISTS(SELECT 1 " ++ prior_on_binding ++ ") THEN (SELECT first.reasoning_effort " ++ prior_on_binding ++ " ORDER BY first.admission_position LIMIT 1) ELSE batch.reasoning_effort END " ++
+        "FROM @rows(?1) batch JOIN session_revision selected_revision ON selected_revision.session_ref=batch.session AND selected_revision.revision=batch.revision " ++
+        "JOIN session selected_session ON selected_session.session_ref=selected_revision.session_ref",
+    .Args = rsql.RowList(struct {
         operation_id: u64,
         turn_id: u64,
-        session: rsql.SessionHead,
+        session: change_ring.Id,
         revision: u64,
         cutoff: u64,
         position: u64,
@@ -1370,36 +1421,36 @@ const insert_operation = rsql.Write(.{
         history_floor: ?u64,
         history_level: ?u8,
         history_dropped: ?u64,
-        model: []const u8,
+        model: rsql.RowText(model_capability.max_model_bytes),
         shipped_context_window: u64,
         unlisted_context_window: u64,
         tool_set_id: u64,
         shipped_output_limit: u32,
         unlisted_output_limit: u32,
         import_ordinal: ?u64,
-    },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+    }),
+    .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
 });
 
 const reseed_effort = rsql.Write(.{
     .loop_debt = true,
-    .sql = "UPDATE session_state SET effort_binding=?3,effort_revision=coalesce((SELECT inserted.effort_source_revision FROM model_call inserted WHERE inserted.operation_id=?2 AND inserted.session_ref=@session(?1)),0)," ++
-        "effort_last=(SELECT inserted.reasoning_effort FROM model_call inserted WHERE inserted.operation_id=?2 AND inserted.session_ref=@session(?1))," ++
-        "effort_override=" ++ operation_effort.sourceOverrideSql("session_state.session_ref", "(SELECT inserted.effort_source_revision FROM model_call inserted WHERE inserted.operation_id=?2 AND inserted.session_ref=@session(?1))") ++ "," ++
-        "effort_first=(SELECT inserted.starting_effort FROM model_call inserted WHERE inserted.operation_id=?2 AND inserted.session_ref=@session(?1)) " ++
-        "WHERE session_ref=@session(?1)",
-    .Args = struct { session: rsql.SessionHead, operation_id: u64, binding: ?u64 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+    .sql = "UPDATE session_state SET effort_binding=batch.binding,effort_revision=coalesce((SELECT inserted.effort_source_revision FROM model_call inserted WHERE inserted.operation_id=batch.operation_id AND inserted.session_ref=batch.session),0)," ++
+        "effort_last=(SELECT inserted.reasoning_effort FROM model_call inserted WHERE inserted.operation_id=batch.operation_id AND inserted.session_ref=batch.session)," ++
+        "effort_override=" ++ operation_effort.sourceOverrideSql("session_state.session_ref", "(SELECT inserted.effort_source_revision FROM model_call inserted WHERE inserted.operation_id=batch.operation_id AND inserted.session_ref=batch.session)") ++ "," ++
+        "effort_first=(SELECT inserted.starting_effort FROM model_call inserted WHERE inserted.operation_id=batch.operation_id AND inserted.session_ref=batch.session) " ++
+        "FROM @rows(?1) batch WHERE session_state.session_ref=batch.session",
+    .Args = rsql.RowList(struct { session: change_ring.Id, operation_id: u64, binding: ?u64 }),
+    .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
 });
 
 const insert_known_operation = rsql.Write(.{
     .sql = "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
         "admission_position,purpose,compaction_trigger,output_reservation,reasoning_effort,history_floor,history_level,history_dropped,attempt_ordinal,retry_due_at_ms,attempt_at,tool_set_id,context_window,output_limit,effort_source_revision,previous_reasoning_effort,effort_update,previous_effort_override,import_ordinal,starting_effort) " ++
-        "VALUES(?1,?2,@session(?3),?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,1,0,@now,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
-    .Args = struct {
+        "SELECT batch.operation_id,batch.turn_id,batch.session,batch.revision,batch.cutoff,batch.position,batch.compaction,batch.compaction_trigger,batch.output_reservation,batch.reasoning_effort,batch.history_floor,batch.history_level,batch.history_dropped,1,0,@now,batch.tool_set_id,batch.context_window,batch.output_limit,batch.effort_source_revision,batch.previous_reasoning_effort,batch.effort_update,batch.previous_effort_override,batch.import_ordinal,batch.starting_effort FROM @rows(?1) batch",
+    .Args = rsql.RowList(struct {
         operation_id: u64,
         turn_id: u64,
-        session: rsql.SessionHead,
+        session: change_ring.Id,
         revision: u64,
         cutoff: u64,
         position: u64,
@@ -1419,8 +1470,8 @@ const insert_known_operation = rsql.Write(.{
         previous_effort_override: ?model_capability.ReasoningEffort,
         import_ordinal: ?u64,
         starting_effort: ?model_capability.ReasoningEffort,
-    },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+    }),
+    .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
 });
 
 pub const imported_opening = rsql.Read(.{
@@ -1498,7 +1549,7 @@ pub const Head = struct {
 
 const ImportedWindow = struct { first: u64, cutoff: u64, next: ?u64, bound: u64 };
 
-pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_set_id: u64, import_ordinal: u64, purpose: ImportedPurpose) !?Opened {
+pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_set_id: u64, import_ordinal: u64, purpose: ImportedPurpose, lists: *ImportLists) !?Opened {
     if (facts.open_turn != null and !facts.open_continues) return null;
     const window: ImportedWindow = switch (purpose) {
         .assistant => .{
@@ -1525,7 +1576,7 @@ pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_se
     const binds = purpose == .assistant;
     const model = facts.model.slice();
     const policy = model_capability.compactionPolicy(model, configuration_domain.compactsWith(facts.codec, facts.host_compacts), if (facts.compaction_trigger) |trigger| trigger.get() else null, facts.output_reservation);
-    return try queueOpen(r, &.{
+    const opening: Opening = .{
         .session = facts.session,
         .pending = if (binds) .{
             .instructions = facts.instructions,
@@ -1567,7 +1618,20 @@ pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_se
             .effort = .{ .derive = null },
             .limits = null,
         },
-    });
+    };
+    const turn_id = opening.turn orelse try r.identity(.turn_id);
+    const operation_id = try r.identity(.operation_id);
+    var writes = OpeningWrites.init();
+    const opened = try queueOpen(&writes, &opening, try r.positions(opening.session), turn_id, operation_id);
+    inline for (OpeningWrites.open, 0..) |S, i| {
+        const slot = comptime OpeningWrites.index(S);
+        if (writes.rows[slot]) |row| {
+            lists[i] = .{};
+            lists[i].add(row);
+            r.writeCount(S, .{ .rows = lists[i].args().rows }, writes.counts[slot]);
+        }
+    }
+    return opened;
 }
 
 pub const Opening = struct {
@@ -1627,11 +1691,59 @@ fn effortPlan(facts: *const SelectedRow) effort_facts.Plan {
 
 pub const Opened = struct { binding: AttemptBinding, position: u64 };
 
-pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
-    const session = opening.session;
-    const turn_id = opening.turn orelse try r.identity(.turn_id);
-    const operation_id = try r.identity(.operation_id);
-    const positions = try r.positions(session);
+pub const ImportLists = blk: {
+    var buffers: [OpeningWrites.open.len]type = undefined;
+    for (OpeningWrites.open, &buffers) |S, *Buffer| Buffer.* = rsql.RowListOf(S.Args.Row, 1).Buffer;
+    break :blk @Tuple(&buffers);
+};
+
+const OpeningWrites = struct {
+    const open = .{
+        insert_turn,    continue_turn,        project_agents_md, bind_admissions, project_messages,
+        project_skills, project_instructions, insert_operation,  reseed_effort,   insert_known_operation,
+    };
+    const oracle = if (@import("builtin").is_test) .{pressure_oracle} else .{};
+    pub const writes = oracle ++ open ++ .{store_access.HeadChange.AdmissionStatement};
+
+    opened: Opened = undefined,
+    rows: transition.WriteRows(writes) = undefined,
+    counts: [writes.len]u64 = @splat(0),
+
+    fn init() OpeningWrites {
+        var result: OpeningWrites = .{};
+        inline for (0..writes.len) |i| result.rows[i] = null;
+        return result;
+    }
+
+    fn index(comptime S: type) usize {
+        inline for (writes, 0..) |W, i| if (W == S) return i;
+        @compileError("missing admission statement " ++ S.text);
+    }
+
+    fn write(self: *OpeningWrites, comptime S: type, row: S.Args.Row) void {
+        self.writeCount(S, row, 1);
+    }
+
+    fn writeCount(self: *OpeningWrites, comptime S: type, row: S.Args.Row, count: u64) void {
+        const i = comptime index(S);
+        std.debug.assert(self.rows[i] == null);
+        self.rows[i] = row;
+        self.counts[i] = count;
+    }
+
+    pub fn collect(opening: *const Opening, weighed: ?pressure_oracle.Args.Row, head: ?rsql.HeadsRead.Found, turn_id: ?u64, operation_id: u64) !OpeningWrites {
+        var result = init();
+        if (comptime @import("builtin").is_test) if (weighed) |row| result.write(pressure_oracle, row);
+        var positions = store_access.Positions.of(opening.session, head);
+        result.opened = try queueOpen(&result, opening, &positions, opening.turn orelse turn_id orelse return error.CorruptStore, operation_id);
+        result.rows[writes.len - 1] = try store_access.HeadChange.of(&positions) orelse return error.CorruptStore;
+        result.counts[writes.len - 1] = 1;
+        return result;
+    }
+};
+
+fn queueOpen(r: *OpeningWrites, opening: *const Opening, positions: *store_access.Positions, turn_id: u64, operation_id: u64) !Opened {
+    const session = opening.session.ref;
     if (opening.offer) |offer| positions.writeOffer(offer.stored_key, offer.stored_set, offer.key, offer.set);
     if (opening.turn == null) {
         r.write(insert_turn, .{ .turn_id = turn_id, .session = session, .first_admission = opening.first_admission, .cutoff = opening.cutoff, .operation_id = operation_id });
@@ -1673,7 +1785,6 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
     }
     if (opening.pending.instructions != 0 or opening.pending.agents_md != 0) positions.event(.context_projected);
     const position = try positions.take(1);
-    positions.opened_call = operation_id;
     const values = &opening.operation;
     switch (values.effort) {
         .derive => |binding| {
@@ -1691,7 +1802,7 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
                 .history_floor = values.history_floor,
                 .history_level = values.history_level,
                 .history_dropped = values.history_dropped,
-                .model = values.model,
+                .model = .{ .bytes = values.model },
                 .shipped_context_window = values.shipped_context_window,
                 .unlisted_context_window = @import("../../product_defaults.zig").unlisted_context_window,
                 .tool_set_id = values.tool_set_id,
@@ -1727,29 +1838,27 @@ pub fn queueOpen(r: anytype, opening: *const Opening) !Opened {
                 .import_ordinal = values.import_ordinal,
                 .starting_effort = known.next.first,
             });
-            positions.effort = .{ .set = known.next };
         },
     }
-    positions.event(.{ .operation_opened = .{ .turn = turn_id, .operation = operation_id, .response = !values.compaction } });
+    positions.operationOpened(turn_id, operation_id, !values.compaction, values.effort);
     return .{ .binding = .{ .turn_id = turn_id, .operation_id = operation_id, .attempt_ordinal = 1 }, .position = position };
 }
 
-fn queueSelection(reader: anytype, kind: ModelAdmissionKind, found: *runnable_selection.Result, row: *SelectedRow, facts_found: *store_access.Found) void {
-    switch (kind) {
-        .message => {
-            reader.read(runnable_selection, .{}, found);
-            reader.readInto(selected_context, .{}, row, facts_found);
-        },
-        .open_turn_message => {
-            reader.read(open_turn_selection, .{}, found);
-            reader.readInto(open_turn_context, .{}, row, facts_found);
-        },
-        .tool_continuation => {
-            reader.read(tool_continuation_selection, .{}, found);
-            reader.readInto(tool_continuation_context, .{}, row, facts_found);
-        },
-    }
+const SurveyKey = struct { session: Bounded(change_ring.id_bytes) };
+
+fn SurveyRead(comptime sql: []const u8) type {
+    return rsql.Read(.{
+        .loop_debt = true,
+        .sql = sql,
+        .Args = struct {},
+        .Row = SurveyKey,
+        .cardinality = .optional,
+    });
 }
+
+const message_key = SurveyRead("SELECT m.session_ref AS session" ++ runnableCandidateSql(runnable_eligibility_sql, ""));
+const open_turn_key = SurveyRead("SELECT m.session_ref AS session" ++ runnableCandidateSql(open_turn_eligibility_sql, ""));
+pub const continuation_key = SurveyRead("SELECT active.session_ref AS session" ++ continuation_candidates);
 
 const WholeCheck = struct {
     disagrees: ?Disagrees = null,
@@ -1771,150 +1880,133 @@ const WholeCheck = struct {
 };
 
 pub const AdmitModel = struct {
-    pub const rounds = transition.rounds(.{
-        .select = .{ .always, error.RunnableSelectionFailed, .{
-            .{ selected_context, error.SessionReadFailed },
-            .{ open_turn_context, error.SessionReadFailed },
-            .{ tool_continuation_context, error.SessionReadFailed },
-            .{ picked_context, error.SessionReadFailed },
-            .{ picked_continuation, error.SessionReadFailed },
-        } },
-        .floor_facts = .{ .branch, error.CorruptStore },
-        .floor_page = .{ .paged, error.CorruptStore },
-        .dropped = .{ .branch, error.CorruptStore },
-        .inherited = .{ .branch, error.CorruptStore },
-        .offer_project = .{.branch},
-        .offer_lookup = .{.branch},
-        .offer_intern = .{.branch},
-    });
-    pub const round_budget = 2;
-    pub const commit: transition.Commit = .transaction;
-    pub const begin: ?rounds.At = .floor_facts;
-    pub const Input = struct {
-        entry: *const store_core.Entry,
-        kind: ModelAdmissionKind,
-        pressure: Pressure,
-        preparation: *AdmissionPreparation,
-        faults: Faults,
-        start: ?Starting,
-        scratch: *Scratch,
-        picked: ?*const change_ring.Id = null,
-    };
-    pub const Result = ?AttemptAdmission;
-    pub const Ordinary = store_core.Ordinary.none;
-    pub const Guards = error{ SelectionChanged, ProjectionFailed, InstructionSelectionFailed, CompactionDue };
-    pub const Declined = error{};
+    const Self = @This();
+    const Group = transition.Plan(Self);
+    pub const Read = AdmissionRead;
+    pub const Reconcile = @import("session_obligation.zig").ReconcileSet;
+    pub const writes = OpeningWrites.writes;
+    pub const Guards = error{ SelectionChanged, ProjectionFailed, InstructionSelectionFailed, CorruptStore };
+    pub const Failure = Guards || error{SessionPositionExhausted};
+    pub const Result = AttemptAdmission;
+    pub const Identities = struct { turn_id: ?u64, operation_id: u64 };
+    pub const Deferred = union(enum) { floor: u64, offer: tool_offer.Offered, pressure: Candidate, measure: PressureKey };
+    pub const ReadBuffer = ?StoredContext.Text;
+    pub const Context = error{CorruptStore}!Summary;
+    const Summary = struct {
+        snapshot: ?history_totals.Totals,
+        usage_tokens: ?u64,
+        coverage: ?struct { covered: u64, frontier: u64, results: u64 },
 
-    pub const Starting = struct { start: historical_domain.Start, selector: *const @FieldType(Store, "selector") };
-
-    pub const Scratch = struct {
-        model: @FieldType(SelectedRow, "model"),
-        wire: replay_binding.Wire,
-        request: historical_domain.SettingsRead,
-        read: union(enum) {
-            facts: SelectedRow,
-            floor: history_floor_domain.FloorSearch,
-            inherited: history_floor_domain.InheritedFloor,
-            offer: tool_offer.Freeze,
-        },
-    };
-
-    input: Input,
-    found: runnable_selection.Result = undefined,
-    owed_stop: action_domain.OwedStopOn = null,
-    facts_found: store_access.Found = undefined,
-    after_prepared: waiting_after_prepared.Result = undefined,
-    admitting: Admitting = undefined,
-    dropped: history_floor_domain.DroppedEntries = .{},
-    room: ?history_floor_domain.Choice = null,
-    floor: ?u64 = null,
-    offer: u64 = 0,
-    binding: AttemptBinding = undefined,
-    opened: bool = false,
-    missed: bool = false,
-
-    const Admitting = struct {
-        session: rsql.SessionHead,
-        pending: Pending,
-        revision: u64,
-        policy: model_capability.CompactionPolicy,
-        reasoning_effort: ?model_capability.ReasoningEffort,
-        shipped_context_window: u64,
-        shipped_output_limit: u32,
-        offer: tool_offer.Offered,
-        offer_key: u64,
-        offer_set: u64,
-        offer_oracle: bool,
-        compaction: bool,
-        weighed: ?PressureGuard,
-        effort: effort_facts.Plan,
-        limits: Limits,
-    };
-
-    pub fn step(t: *AdmitModel, r: *transition.Round(AdmitModel), ran: ?rounds.At) !transition.Next(AdmitModel) {
-        const at = ran orelse {
-            t.input.scratch.read = .{ .facts = undefined };
-            const facts = &t.input.scratch.read.facts;
-            if (t.input.picked) |session| {
-                action_domain.queueOwedStopOn(r, t.input.entry.store.links(), session, &t.owed_stop);
-                queuePicked(r, t.input.kind, session, facts, &t.facts_found);
-            } else queueSelection(r, t.input.kind, &t.found, facts, &t.facts_found);
-            const prepared = t.input.preparation;
-            if (prepared.phase == .ready) r.read(waiting_after_prepared, .{ .session = &prepared.selection.session.ref, .after = prepared.selection.cutoff.get() }, &t.after_prepared);
-            return .{ .round = .select };
-        };
-        switch (at) {
-            .select => {
-                const store = t.input.entry.store;
-                if (t.input.picked != null) t.found = if (t.owed_stop != null) null else try pickedSelection(store.headsRead(), t.input.kind, .of(store.servedSet(), store.connectionPauses()), &t.input.scratch.read.facts, t.facts_found);
-                return t.decide(r);
-            },
-            .floor_facts, .floor_page => {
-                const search = &t.input.scratch.read.floor;
-                if (try search.next(r)) return .{ .round = .floor_page };
-                const room = search.room() orelse return error.CorruptStore;
-                t.room = room.choice;
-                t.floor = room.choice.floor;
-                t.dropped.queue(r, search.operation, room);
-                return .{ .round = .dropped };
-            },
-            .dropped => return t.freeze(r),
-            .inherited => {
-                t.floor = t.input.scratch.read.inherited.floor(replay_wire.bindingOf(t.input.scratch.wire, t.input.scratch.model.slice()));
-                return t.freeze(r);
-            },
-            .offer_project => {
-                try t.input.scratch.read.offer.intern(r);
-                return .{ .round = .offer_lookup };
-            },
-            .offer_lookup => {
-                const offer = &t.input.scratch.read.offer;
-                t.offer = try offer.set(r);
-                if (offer.interning.inserted) return .{ .round = .offer_intern };
-                return t.queueAdmission(r);
-            },
-            .offer_intern => return t.queueAdmission(r),
+        fn decode(row: *const SelectedRow, heads: *const rsql.HeadsRead) Context {
+            const head = heads.find(&row.head.ref) orelse return error.CorruptStore;
+            const state = head.state orelse return error.CorruptStore;
+            const stored = try StoredContext.decode(if (row.context.*) |*text| text.slice() else null);
+            const request = replay_wire.bindingOf(replay_wire.wireOf(row.provider, row.codec), row.model.slice());
+            var compaction: turn_policy.CompactionFacts = .{
+                .trigger = null,
+                .compacts = false,
+                .context_changed = false,
+                .usage_tokens = null,
+                .uncovered_bytes = 0,
+                .output_reservation = 0,
+            };
+            const coverage = try takeContext(&compaction, &stored.row(!state.at_base, request), request, &row.head.ref);
+            return .{
+                .snapshot = if (stored.usage) |*usage| usage.totals else null,
+                .usage_tokens = compaction.usage_tokens,
+                .coverage = if (coverage) |value| .{ .covered = value.covered, .frontier = value.frontier, .results = value.results } else null,
+            };
         }
+    };
+
+    pub fn decodeInto(row: *Read.Row, buffer: *ReadBuffer) void {
+        row.context = buffer;
     }
 
-    fn decide(t: *AdmitModel, r: *transition.Round(AdmitModel)) !transition.Next(AdmitModel) {
-        const selection = if (t.found) |*value| value else {
-            t.missed = true;
-            if (t.input.picked != null) return .{ .done = null };
-            t.input.preparation.deinit();
-            return .{ .done = null };
+    pub fn retain(row: *Read.Row, member: Input) void {
+        member.context.* = Summary.decode(row, member.heads);
+        row.context = undefined;
+    }
+
+    const ChosenFloor = struct { operation: u64, choice: history_floor_domain.Choice, dropped: u64 };
+    pub const Input = struct {
+        id: u64,
+        session: change_ring.Id,
+        kind: ModelAdmissionKind,
+        heads: *const rsql.HeadsRead,
+        gate: connection_pause.Gate,
+        continuation: bool,
+        preparation: ?*const AdmissionPreparation,
+        context: *Context,
+        prepared_cutoff: ?u64,
+        measurement: ?*const Measurement = null,
+        floor: ?ChosenFloor = null,
+        offer: tool_offer.Stored = .{},
+        starting: ?*Starting = null,
+    };
+
+    pub const Starting = struct {
+        start: historical_domain.StartWhenIdle,
+        selector: *const @FieldType(Store, "selector"),
+        request: historical_domain.SettingsRead = undefined,
+    };
+
+    pub const Effect = void;
+    const Candidate = struct {
+        selection: Selection,
+        revision: u64,
+        latest_operation: ?u64,
+        latest_active: bool,
+        resolution: ?Bounded(outcome_code.max_bytes),
+        covered: u64,
+        frontier: u64,
+        results: u64,
+        rule: ?model_catalog.ImageCostRule,
+
+        fn of(selection: Selection, facts: *const SelectedRow, coverage: PartsPressure.Coverage) Candidate {
+            return .{
+                .selection = selection,
+                .revision = facts.revision.get(),
+                .latest_operation = rsql.Positive.optional(facts.latest_operation),
+                .latest_active = facts.latest_active,
+                .resolution = facts.latest_resolution,
+                .covered = coverage.covered,
+                .frontier = coverage.frontier,
+                .results = coverage.results,
+                .rule = model_catalog.imageCostRule(facts.provider.slice(), facts.model.slice()),
+            };
+        }
+    };
+    pub const Values = struct { opening: Opening, weighed: ?pressure_oracle.Args.Row };
+
+    pub fn input(store: *Store, kind: ModelAdmissionKind, session: change_ring.Id, id: u64, preparation: ?*const AdmissionPreparation, context: *Context) Input {
+        return .{
+            .id = id,
+            .session = session,
+            .kind = kind,
+            .gate = .of(store.servedSet(), store.connectionPauses()),
+            .heads = store.headsRead(),
+            .continuation = kind == .tool_continuation,
+            .preparation = preparation,
+            .context = context,
+            .prepared_cutoff = if (preparation) |slot| if (slot.phase == .ready) slot.selection.cutoff.get() else null else null,
         };
+    }
+
+    pub fn decide(facts: *const SelectedRow, member: Input, found: ?rsql.HeadsRead.Found) Group.Decision {
+        return choose(facts, member, found) catch |err| .{ .failed = err };
+    }
+
+    fn choose(facts: *const SelectedRow, member: Input, found: ?rsql.HeadsRead.Found) !Group.Decision {
+        if (facts.owed_stop) return .declined;
+        var selected = (try pickedSelection(member.heads, member.kind, member.gate, facts, .found)) orelse return .gone;
+        const selection = &selected;
         if (selection.cutoff.get() < selection.first_admission.get()) return error.CorruptStore;
-        const session_ref: []const u8 = &selection.session.ref;
+        const session_ref = &facts.head.ref;
         const first_admission = selection.first_admission.get();
-        if (!t.facts_found.get()) return error.CorruptStore;
-        const facts = &t.input.scratch.read.facts;
-        const head = t.input.entry.store.headsRead().find(&facts.session.ref) orelse return error.CorruptStore;
+        const head = found orelse return error.CorruptStore;
         const state = head.state orelse return error.CorruptStore;
         const pending = state.pending;
-        t.input.scratch.model = facts.model;
-        t.input.scratch.wire = replay_wire.wireOf(facts.provider, facts.codec);
-        if (facts.session.next_position != selection.session.next_position) return error.SelectionChanged;
         const compacts = configuration_domain.compactsWith(facts.codec, facts.host_compacts);
         const policy = model_capability.compactionPolicy(facts.model.slice(), compacts, if (facts.compaction_trigger) |trigger| trigger.get() else null, facts.output_reservation);
         var compaction: turn_policy.CompactionFacts = .{
@@ -1940,21 +2032,26 @@ pub const AdmitModel = struct {
             compaction.previous = previous_turn.of(try stored.latest(), first_admission, request);
         }
         var purpose = turn_policy.nextPurpose(compaction);
-        var weighed: ?PressureGuard = null;
+        var weighed: ?pressure_oracle.Args.Row = null;
         const request = replay_wire.bindingOf(replay_wire.wireOf(facts.provider, facts.codec), facts.model.slice());
-        const stored = try StoredContext.decode(if (facts.context) |*text| text.slice() else null);
-        if (try takeContext(&compaction, &stored.row(!state.at_base, request), request, session_ref)) |coverage| {
+        const stored = try member.context.*;
+        if (stored.coverage) |value| {
+            const coverage: PartsPressure.Coverage = .{ .session = session_ref, .covered = value.covered, .frontier = value.frontier, .results = value.results };
+            compaction.context_changed = true;
+            compaction.usage_tokens = stored.usage_tokens;
             purpose = turn_policy.nextPurpose(compaction);
-            const prepared = t.input.preparation;
-            switch (turn_policy.Weighing.of(purpose, turn_policy.compactingBytes(compaction), t.input.pressure, .{
-                .matching = prepared.matches(t.input.kind, selection, facts, coverage),
-                .ready = prepared.phase == .ready,
+            const slot = member.preparation;
+            var key: PressureKey = .{ .session = facts.head.ref, .covered = coverage.covered, .frontier = coverage.frontier, .results = coverage.results, .cutoff = selection.cutoff.get(), .first = first_admission };
+            const measured = member.measurement;
+            switch (turn_policy.Weighing.of(purpose, turn_policy.compactingBytes(compaction), .{
+                .matching = if (slot) |prepared| prepared.matches(member.kind, selection, facts, coverage) else false,
+                .ready = slot != null and slot.?.phase == .ready,
             })) {
                 .unguarded => {},
-                .compact => purpose = .compaction,
                 .prepared => {
+                    const prepared = slot.?;
                     selection.cutoff = prepared.selection.cutoff;
-                    selection.next_admission = t.after_prepared.next;
+                    selection.next_admission = facts.after_prepared;
                     selection.selected = prepared.selection.selected;
                     selection.skills = prepared.selection.skills;
                     selection.message_bytes = prepared.selection.message_bytes;
@@ -1963,175 +2060,245 @@ pub const AdmitModel = struct {
                     prepared.read.total.apply(&compaction, facts.provider, facts.model.slice());
                     switch (pressure_limit.Prepared.of(turn_policy.compactingBytes(compaction))) {
                         .compact => purpose = .compaction,
-                        .parts => |limit| weighed = .{ .parts = .{
-                            .session = facts.session,
-                            .covered = coverage.covered,
-                            .frontier = coverage.frontier,
-                            .results = coverage.results,
-                            .limit = limit,
-                            .manifest_bytes = prepared.read.total.manifest_bytes,
-                            .text_bytes = prepared.read.total.text_bytes,
-                            .cutoff = selection.cutoff.get(),
-                            .first = first_admission,
-                        } },
+                        .parts => |limit| {
+                            key.cutoff = selection.cutoff.get();
+                            key.prepared = true;
+                            if (measured == null or !std.meta.eql(measured.?.key, key)) return .{ .deferred = .{ .measure = key } };
+                            if (try prepared.read.total.correctedBytes(measured.?.bytes orelse return error.CorruptStore) >= limit) purpose = .compaction;
+                        },
                     }
                 },
                 .candidate => |limit| {
-                    prepared.capture(t.input.kind, selection, facts, coverage);
-                    prepared.phase = .candidate;
-                    const args: within_pressure.Args = .{
-                        .session = facts.session,
+                    const uncovered = history_totals.uncovered(historyTotals(facts), .{
                         .covered = coverage.covered,
                         .frontier = coverage.frontier,
-                        .results = coverage.results,
-                        .limit = limit,
-                        .cutoff = selection.cutoff.get(),
-                        .first = first_admission,
-                    };
-                    weighed = switch (history_totals.uncovered(historyTotals(facts), .{
-                        .covered = coverage.covered,
-                        .frontier = coverage.frontier,
-                        .snapshot = if (stored.usage) |*usage| usage.totals else null,
+                        .snapshot = stored.snapshot,
                     }, .{
                         .bytes = selection.message_bytes + selection.skill_bytes + pending.agents_md_bytes + pending.instructions_bytes +
                             (if (coverage.covered == 0) facts.baseline_instructions_bytes else 0),
                         .parts = selection.message_parts,
-                    })) {
-                        .unknown => .{ .plain = args },
-                        .parts => .{ .decided = .{ .args = args, .uncovered = null } },
-                        .bytes => |bytes| .{ .decided = .{ .args = args, .uncovered = bytes } },
+                    });
+                    const amount: ?u64 = switch (uncovered) {
+                        .unknown => if (measured != null and std.meta.eql(measured.?.key, key)) measured.?.bytes else return .{ .deferred = .{ .measure = key } },
+                        .parts => null,
+                        .bytes => |bytes| bytes,
                     };
+                    if (amount == null or amount.? >= limit) return .{ .deferred = .{ .pressure = Candidate.of(selection.*, facts, coverage) } };
+                    if (@import("builtin").is_test and uncovered == .bytes) weighed = .{ .session = key.session, .covered = key.covered, .frontier = key.frontier, .results = key.results, .uncovered = amount, .cutoff = key.cutoff, .first = key.first };
                 },
             }
         }
-        t.admitting = .{
-            .pending = if (purpose == .compaction) .{} else pending,
-            .session = facts.session,
-            .revision = facts.revision.get(),
-            .policy = policy,
-            .reasoning_effort = configuration_domain.effectiveReasoningEffort(facts),
-            .shipped_context_window = model_capability.contextWindow(model_catalog.shipped, facts.model.slice()),
-            .shipped_output_limit = model_capability.outputLimit(model_catalog.shipped, facts.model.slice()),
-            .limits = if (facts.catalog_known) .{
-                .context_window = facts.catalog_context_window orelse product_defaults.unlisted_context_window,
-                .output_limit = facts.catalog_output_limit orelse product_defaults.unlisted_output_limit,
-            } else .{
-                .context_window = model_capability.contextWindow(model_catalog.shipped, facts.model.slice()),
-                .output_limit = model_capability.outputLimit(model_catalog.shipped, facts.model.slice()),
-            },
-            .offer = .{
-                .allowed = facts.tool_set_id.get(),
-                .loaded = if (facts.loaded_tool_set_id) |id| id.get() else null,
-                .host = facts.host_tool_set_id,
-                .app = if (facts.app_tool_set_id) |id| id.get() else 0,
-            },
-            .offer_key = facts.offer_key,
-            .offer_set = facts.offer_set,
-            .offer_oracle = facts.offer_stale,
-            .compaction = purpose == .compaction,
-            .weighed = weighed,
-            .effort = effortPlan(facts),
-        };
+        var floor: ?u64 = null;
+        var deeper: ?ChosenFloor = null;
         switch (compaction_floor.of(purpose, compaction.previous)) {
             .deepen => {
                 const latest = (facts.latest_operation orelse return error.CorruptStore).get();
-                t.input.preparation.floor_operation = latest;
-                const prepared_floor = if (t.input.preparation.floor) |mapped| if (mapped.value.ready) &mapped.value.prepared.? else null else null;
-                t.input.scratch.read = .{ .floor = .{ .operation = latest, .prepared = prepared_floor } };
-                t.input.scratch.read.floor.start(r);
-                return .{ .round = .floor_facts };
+                if (member.floor == null or member.floor.?.operation != latest) return .{ .deferred = .{ .floor = latest } };
+                deeper = member.floor;
+                floor = deeper.?.choice.floor;
             },
-            .inherit => {
-                t.input.scratch.read = .{ .inherited = .{} };
-                t.input.scratch.read.inherited.queue(r, session_ref, selection.session.next_position.get());
-                return .{ .round = .inherited };
-            },
-            .none => return t.freeze(r),
+            .inherit => floor = facts.inheritedFloor(request),
+            .none => {},
         }
-    }
-
-    fn freeze(t: *AdmitModel, r: *transition.Round(AdmitModel)) !transition.Next(AdmitModel) {
-        const admitting = &t.admitting;
-        if (try admitting.offer.decided(admitting.offer_key, admitting.offer_set, admitting.offer_oracle)) |offer| {
-            t.offer = offer;
-            return t.queueAdmission(r);
-        }
-        t.input.scratch.read = .{ .offer = .{} };
-        t.input.scratch.read.offer.project(r, admitting.offer.allowed, admitting.offer.loaded, admitting.offer.app);
-        return .{ .round = .offer_project };
-    }
-
-    fn queueAdmission(t: *AdmitModel, r: *transition.Round(AdmitModel)) !transition.Next(AdmitModel) {
-        const selection = &t.found.?;
-        const admitting = &t.admitting;
-        const first_admission = selection.first_admission.get();
-        const selected = if (admitting.compaction and !selection.session_retry) 0 else selection.selected;
-        if (admitting.weighed) |guard| switch (guard) {
-            .plain => |args| r.write(within_pressure, args),
-            .parts => |args| r.write(within_compound_pressure, args),
-            .decided => |decided| {
-                const fits = if (decided.uncovered) |bytes| bytes < decided.args.limit else false;
-                if (comptime @import("builtin").is_test) {
-                    const args = decided.args;
-                    if (!fits) r.write(within_pressure, args);
-                    r.write(pressure_oracle, .{ .session = args.session, .covered = args.covered, .frontier = args.frontier, .results = args.results, .uncovered = decided.uncovered, .cutoff = args.cutoff, .first = args.first });
-                } else if (!fits) return error.CompactionDue;
-            },
+        const offered: tool_offer.Offered = .{
+            .allowed = facts.tool_set_id.get(),
+            .loaded = rsql.Positive.optional(facts.loaded_tool_set_id),
+            .host = facts.host_tool_set_id,
+            .app = rsql.Positive.optional(facts.app_tool_set_id) orelse 0,
         };
-        const opened = try queueOpen(r, &.{
-            .offer = .{ .stored_key = admitting.offer_key, .stored_set = admitting.offer_set, .key = admitting.offer.key(), .set = t.offer },
-            .session = admitting.session,
-            .pending = admitting.pending,
-            .turn = if (selection.turn_id) |existing| existing.get() else null,
+        const offer = try offered.decided(facts.offer_key, facts.offer_set, facts.offer_stale) orelse
+            if (member.offer.key == offered.key()) member.offer.set else return .{ .deferred = .{ .offer = offered } };
+        const compact = purpose == .compaction;
+        const window = model_capability.contextWindow(model_catalog.shipped, facts.model.slice());
+        const output = model_capability.outputLimit(model_catalog.shipped, facts.model.slice());
+        return .{ .proceed = .{ .weighed = weighed, .opening = .{
+            .offer = .{ .stored_key = facts.offer_key, .stored_set = facts.offer_set, .key = offered.key(), .set = offer },
+            .session = facts.head,
+            .pending = if (compact) .{} else pending,
+            .turn = rsql.Positive.optional(selection.turn_id),
             .retry_start = selection.session_retry and first_admission == selection.cutoff.get(),
             .first_admission = first_admission,
             .cutoff = selection.cutoff.get(),
-            .next = if (selection.next_admission) |next| next.get() else null,
-            .bound = selected,
+            .next = rsql.Positive.optional(selection.next_admission),
+            .bound = if (compact and !selection.session_retry) 0 else selection.selected,
             .project = !selection.session_retry,
             .skills = selection.skills,
             .weight = .{ .bytes = selection.message_bytes, .parts = selection.message_parts, .skill_bytes = selection.skill_bytes },
             .operation = .{
-                .revision = admitting.revision,
-                .compaction = admitting.compaction,
-                .compaction_trigger = admitting.policy.compaction_trigger,
-                .output_reservation = admitting.policy.output_reservation,
-                .reasoning_effort = admitting.reasoning_effort,
-                .history_floor = t.floor,
-                .history_level = if (t.room) |choice| choice.level else null,
-                .history_dropped = if (t.room != null) t.dropped.dropped() else null,
-                .model = t.input.scratch.model.slice(),
-                .shipped_context_window = admitting.shipped_context_window,
-                .tool_set_id = t.offer,
-                .shipped_output_limit = admitting.shipped_output_limit,
+                .revision = facts.revision.get(),
+                .compaction = compact,
+                .compaction_trigger = policy.compaction_trigger,
+                .output_reservation = policy.output_reservation,
+                .reasoning_effort = configuration_domain.effectiveReasoningEffort(facts),
+                .history_floor = floor,
+                .history_level = if (deeper) |chosen| chosen.choice.level else null,
+                .history_dropped = if (deeper) |chosen| chosen.dropped else null,
+                .model = facts.model.slice(),
+                .shipped_context_window = window,
+                .tool_set_id = offer,
+                .shipped_output_limit = output,
                 .import_ordinal = null,
-                .effort = admitting.effort,
-                .limits = admitting.limits,
+                .effort = effortPlan(facts),
+                .limits = if (facts.catalog_known) .{
+                    .context_window = facts.catalog_context_window orelse product_defaults.unlisted_context_window,
+                    .output_limit = facts.catalog_output_limit orelse product_defaults.unlisted_output_limit,
+                } else .{ .context_window = window, .output_limit = output },
             },
-        });
-        if (t.input.faults.attempt_before_commit) return error.InjectedAttemptCommitFailure;
-        t.binding = opened.binding;
-        if (t.input.start) |starting| if (starting.start.open(t.binding)) {
-            t.opened = true;
-            const request = &t.input.scratch.request;
-            request.* = .init(starting.start.view, starting.start.settings, starting.selector);
-            request.readAhead(starting.start, &admitting.session.ref);
-        };
-        return .commit;
+        } } };
     }
 
-    pub fn follow(t: *AdmitModel) ?*historical_domain.SettingsRead {
-        return if (t.opened) &t.input.scratch.request else null;
+    pub fn needsIdentity(values: *const Values, comptime name: []const u8) bool {
+        comptime std.debug.assert(std.mem.eql(u8, name, "turn_id"));
+        return values.opening.turn == null;
     }
 
-    pub fn committed(t: *const AdmitModel) Result {
-        const started = t.opened and t.input.start.?.start.view.read != null;
-        if (t.opened and !started) t.input.start.?.start.view.close();
-        return .{ .permit = .{ .binding = t.binding }, .watch = .{ .session = t.admitting.session.ref }, .request_started = started };
+    pub fn collect(values: *const Values, ids: Identities, head: ?rsql.HeadsRead.Found) !struct { rows: Group.Writes, counts: [writes.len]u64, result: Result, effect: Effect } {
+        const batch = try OpeningWrites.collect(&values.opening, values.weighed, head, ids.turn_id, ids.operation_id);
+        return .{ .rows = batch.rows, .counts = batch.counts, .effect = {}, .result = .{
+            .permit = .{ .binding = batch.opened.binding },
+            .watch = .{ .session = values.opening.session.ref },
+        } };
     }
 
-    pub fn failed(t: *AdmitModel) void {
-        if (t.opened) t.input.start.?.start.view.close();
+    pub fn follow(member: Input, answer: *const Group.Answer) ?*historical_domain.SettingsRead {
+        const starting = member.starting orelse return null;
+        if (answer.verdict != .committed or !starting.start.open(answer.verdict.committed.permit.binding)) return null;
+        starting.request = .init(starting.start.view, starting.start.settings, starting.selector);
+        starting.request.readAhead(starting.start, &member.session);
+        return &starting.request;
+    }
+
+    pub fn followed(maybe: ?*historical_domain.SettingsRead, answer: ?*Group.Answer) void {
+        const read = maybe orelse return;
+        const started = read.finishStart(answer != null);
+        if (answer) |saved| saved.verdict.committed.request_started = started;
+    }
+
+    pub fn survey(entry: *const store_core.Entry, kind: ModelAdmissionKind) !?change_ring.Id {
+        var reader = store_access.Access(.read, error{}).open(entry);
+        defer reader.deinit();
+        var key: ?SurveyKey = null;
+        switch (kind) {
+            .message => reader.read(message_key, .{}, &key),
+            .open_turn_message => reader.read(open_turn_key, .{}, &key),
+            .tool_continuation => reader.read(continuation_key, .{}, &key),
+        }
+        try store_access.runAs(&reader, error.RunnableSelectionFailed);
+        const found = key orelse return null;
+        if (found.session.len != change_ring.id_bytes) return error.CorruptStore;
+        return found.session.bytes;
+    }
+
+    fn chooseFloor(entry: *const store_core.Entry, session: change_ring.Id, operation: u64, slot: *AdmissionPreparation) !ChosenFloor {
+        slot.floor_operation = operation;
+        slot.floor_session = session;
+        const search = entry.store.reportScratch(history_floor_domain.FloorSearch);
+        search.* = .{ .operation = operation, .prepared = if (slot.floor) |mapped| if (mapped.value.ready) &mapped.value.prepared.? else null else null };
+        var reader = store_access.Access(.read, error{}).open(entry);
+        defer reader.deinit();
+        search.start(&reader);
+        try store_access.runAs(&reader, error.CorruptStore);
+        while (try search.next(&reader)) try store_access.runAs(&reader, error.CorruptStore);
+        const room = search.room() orelse return error.CorruptStore;
+        var dropped: history_floor_domain.DroppedEntries = .{};
+        dropped.queue(&reader, operation, room);
+        try store_access.runAs(&reader, error.CorruptStore);
+        return .{ .operation = operation, .choice = room.choice, .dropped = dropped.dropped() };
+    }
+
+    pub const Work = union(enum) {
+        select: struct { target: ?change_ring.Id = null, skip: ?change_ring.Id = null, offer: tool_offer.Stored = .{} },
+        freeze: struct { session: change_ring.Id, offered: tool_offer.Offered },
+    };
+    pub const Pass = union(enum) { done: usize, next: Work };
+
+    pub const FreezeOffer = struct {
+        pub fn run(entry: *const store_core.Entry, offered: tool_offer.Offered, faults: Faults) !tool_offer.Stored {
+            const freeze = entry.store.reportScratch(tool_offer.Freeze);
+            var reader = store_access.Access(.read, error{}).open(entry);
+            defer reader.deinit();
+            freeze.project(&reader, offered.allowed, offered.loaded, offered.app);
+            try reader.run();
+            try freeze.intern(&reader);
+            try reader.run();
+            var insert: InsertOffer = .{ .freeze = freeze };
+            const set = if (freeze.interning.saved) |found| found.tool_set_id.get() else try transition.run(entry, InsertOffer, &insert, faults);
+            return .{ .key = offered.key(), .set = set };
+        }
+    };
+
+    const InsertOffer = struct {
+        pub const rounds = transition.rounds(.{});
+        pub const begin: ?rounds.At = null;
+        pub const round_budget = 1;
+        pub const commit: transition.Commit = .transaction;
+        pub const Guards = error{CorruptStore};
+        pub const Declined = error{};
+        pub const Result = u64;
+
+        freeze: *tool_offer.Freeze,
+        set: u64 = undefined,
+
+        pub fn step(plan: *InsertOffer, writer: *transition.Round(InsertOffer), ran: ?rounds.At) !transition.Next(InsertOffer) {
+            std.debug.assert(ran == null);
+            plan.set = try plan.freeze.set(writer);
+            return .commit;
+        }
+
+        pub fn committed(plan: *const InsertOffer) u64 {
+            return plan.set;
+        }
+    };
+
+    pub const Stale = struct {
+        indices: transition.Selection = .{},
+        stopped: std.StaticBitSet(rsql.HeadsRead.capacity) = .empty,
+    };
+
+    pub fn admit(entry: *const store_core.Entry, inputs: []Input, slot: *AdmissionPreparation, faults: Faults, out: []Result, stale: *Stale) !Pass {
+        var answers: [rsql.HeadsRead.capacity]Group.Answer = undefined;
+        var options: Group.Options = .{ .faults = faults, .before_commit = if (faults.attempt_before_commit) error.InjectedAttemptCommitFailure else null };
+        const oldest = &inputs[0];
+        options.stop_on_first_deferred = oldest.preparation != null;
+        var measurement: Measurement = undefined;
+        while (true) {
+            const selected = try Group.run(entry, inputs, &answers, options);
+            options.cap = 1;
+            if (options.stop_on_first_deferred) switch (answers[0].verdict) {
+                .deferred => |reason| {
+                    switch (reason) {
+                        .pressure => |candidate| {
+                            slot.capture(oldest.kind, candidate);
+                            return .{ .done = 0 };
+                        },
+                        .measure => |key| {
+                            measurement = try key.read(entry);
+                            oldest.measurement = &measurement;
+                        },
+                        .floor => |operation| oldest.floor = try chooseFloor(entry, oldest.session, operation, slot),
+                        .offer => |offered| return .{ .next = .{ .freeze = .{ .session = oldest.session, .offered = offered } } },
+                    }
+                    continue;
+                },
+                .failed => |err| return err,
+                else => {},
+            };
+            var n: usize = 0;
+            for (selected.slice()) |i| switch (answers[i].verdict) {
+                .committed => |admission| {
+                    out[n] = admission;
+                    n += 1;
+                },
+                .failed => |err| return err,
+                .gone, .declined => {
+                    stale.indices.indices[stale.indices.len] = i;
+                    stale.indices.len += 1;
+                    if (answers[i].verdict == .declined) stale.stopped.set(i);
+                },
+                .deferred => {},
+            };
+            return .{ .done = n };
+        }
     }
 };
 
@@ -2460,7 +2627,7 @@ test "a stored context decodes what it encodes and treats no text as no usage an
 
 test "queued-input rules render the text the admission statements were built from" {
     try std.testing.expectEqualStrings("m.turn_id IS NULL AND NOT (EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=m.session_ref AND m.admission_id<=source_stop.admission_cutoff) OR EXISTS(SELECT 1 FROM session_inbox owed WHERE owed.applied_at=0 AND owed.kind='stop' AND owed.target_ref=m.session_ref))", comptime rules.render(queuedInput("m")));
-    try std.testing.expectEqualStrings("prior.session_ref=m.session_ref AND prior.turn_id=?2 AND prior.admission_id>=?4 AND prior.admission_id<m.admission_id", comptime rules.render(selectedBefore("m")));
+    try std.testing.expectEqualStrings("prior.session_ref=m.session_ref AND prior.turn_id=batch.turn_id AND prior.admission_id>=batch.first_admission AND prior.admission_id<m.admission_id", comptime rules.render(selectedBefore("m")));
 }
 
 test "CompactionRead advance at the bytes stage needs a parts-pressure read while the uncovered bytes are unknown" {

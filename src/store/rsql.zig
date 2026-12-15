@@ -394,33 +394,48 @@ pub fn RowListOf(comptime Item: type, comptime capacity: usize) type {
         pub const max = capacity;
         rows: []const u8,
 
-        pub const Buffer = struct {
-            bytes: [1 + width * capacity]u8 = undefined,
-            end: usize = 0,
-            count: usize = 0,
+        pub fn bufferBytes(n: usize) usize {
+            std.debug.assert(n <= capacity);
+            return 1 + width * n;
+        }
 
-            pub fn add(list: *Buffer, row: Item) void {
-                std.debug.assert(list.count < capacity);
-                var w = std.Io.Writer.fixed(list.bytes[list.end..]);
-                w.writeAll(if (list.count == 0) "[[" else ",[") catch unreachable;
-                inline for (fields.field_names, fields.field_types, 0..) |name, Field, i| {
-                    if (i != 0) w.writeByte(',') catch unreachable;
-                    const value = @field(row, name);
-                    if (comptime @typeInfo(Field) == .optional) {
-                        if (value) |present| writeRowValue(name, @TypeOf(present), present, &w) else w.writeAll("null") catch unreachable;
-                    } else writeRowValue(name, Field, value, &w);
+        pub const Buffer = Builder([bufferBytes(capacity)]u8);
+        pub const Slice = Builder([]u8);
+
+        fn Builder(comptime Storage: type) type {
+            return struct {
+                pub const Args = RowListOf(Item, capacity);
+                bytes: Storage = if (Storage == []u8) &.{} else undefined,
+                end: usize = 0,
+                count: usize = 0,
+
+                pub fn init(bytes: Storage) @This() {
+                    return .{ .bytes = bytes };
                 }
-                w.writeByte(']') catch unreachable;
-                list.end += w.end;
-                list.count += 1;
-            }
 
-            pub fn args(list: *Buffer) RowListOf(Item, capacity) {
-                std.debug.assert(list.count > 0);
-                list.bytes[list.end] = ']';
-                return .{ .rows = list.bytes[0 .. list.end + 1] };
-            }
-        };
+                pub fn add(list: *@This(), row: Item) void {
+                    std.debug.assert(bufferBytes(list.count + 1) <= list.bytes.len);
+                    var w = std.Io.Writer.fixed(list.bytes[list.end..]);
+                    w.writeAll(if (list.count == 0) "[[" else ",[") catch unreachable;
+                    inline for (fields.field_names, fields.field_types, 0..) |name, Field, i| {
+                        if (i != 0) w.writeByte(',') catch unreachable;
+                        const value = @field(row, name);
+                        if (comptime @typeInfo(Field) == .optional) {
+                            if (value) |present| writeRowValue(name, @TypeOf(present), present, &w) else w.writeAll("null") catch unreachable;
+                        } else writeRowValue(name, Field, value, &w);
+                    }
+                    w.writeByte(']') catch unreachable;
+                    list.end += w.end;
+                    list.count += 1;
+                }
+
+                pub fn args(list: *@This()) Args {
+                    std.debug.assert(list.count > 0);
+                    list.bytes[list.end] = ']';
+                    return .{ .rows = list.bytes[0 .. list.end + 1] };
+                }
+            };
+        }
     };
 }
 
@@ -523,6 +538,46 @@ fn rowMarker(comptime Args: type) ?ExpressionMarker {
     };
 }
 
+fn independentPlanKeys(comptime sql: []const u8) bool {
+    const tokens = tokenize(sql);
+    var i: usize = 0;
+    while (i < tokens.len) : (i += 1) {
+        const token = tokens[i];
+        if (token.isSymbol("(") and tokens[i + 1].is("SELECT")) {
+            i = closing(tokens, i);
+            continue;
+        }
+        if (token.is("LIMIT") or token.is("GROUP") or token.is("OVER") or token.is("DISTINCT")) return false;
+        if (token.kind == .marker and schema.named(&.{ "@count_where", "@max_where", "@list", "@json_list" }, token.text)) return false;
+        if ((token.is("COUNT") or token.is("SUM") or token.is("MIN") or token.is("MAX")) and isCall(tokens, i, tokens.len)) {
+            if (argumentRanges(tokens, i + 1, closing(tokens, i + 1)).len == 1) return false;
+        }
+    }
+    return true;
+}
+
+fn disjointUpdate(comptime read: type, comptime write: type) bool {
+    const statement = parse(write.text).accepted.statement;
+    if (statement != .update) return false;
+    for (.{ read.sql, read.mysql.prepared() }) |sql| {
+        for (tokenize(sql)) |token| {
+            if (token.kind != .word) continue;
+            for (statement_inputs.stamp_columns) |stamp| if (token.is(stamp)) return false;
+            for (statement.update.assigned) |column| if (token.is(column)) return false;
+        }
+    }
+    return true;
+}
+
+fn planReadError(comptime S: type, comptime writes: anytype, comptime tables: []const []const u8) ?[]const u8 {
+    if (cohortError(S, tables) == null) return null;
+    var affecting: []const []const u8 = &.{};
+    for (writes, tables) |W, table| {
+        if (!disjointUpdate(S, W)) affecting = affecting ++ .{table};
+    }
+    return cohortError(S, affecting);
+}
+
 pub fn checkPlanRead(comptime S: type, comptime writes: anytype) void {
     comptime {
         @setEvalBranchQuota(1_000_000);
@@ -534,17 +589,14 @@ pub fn checkPlanRead(comptime S: type, comptime writes: anytype) void {
         const id = root.results[0].value;
         if (parsed.uses[0] != 1 or id != .column or !std.mem.eql(u8, id.column.table orelse "", root.sources[0].alias) or !std.mem.eql(u8, id.column.name, "id"))
             @compileError("a plan returns the id of each key: " ++ S.text);
-        for (tokenize(S.text)) |token| {
-            if (token.is("LIMIT") or token.is("GROUP") or token.is("OVER") or token.is("DISTINCT"))
-                @compileError("a plan reads each key independently: " ++ S.text);
-        }
+        if (!independentPlanKeys(S.text)) @compileError("a plan reads each key independently: " ++ S.text);
         var written: [writes.len][]const u8 = undefined;
         for (writes, &written) |W, *table| {
-            if (!isRowList(W.Args) or W.expect != .counted or W.expect.counted.otherwise != error.SetCountMiss)
+            if (!isRowList(W.Args) or W.expect != .counted)
                 @compileError("plan writes count their @rows: " ++ W.text);
             table.* = targetOf(W.text);
         }
-        if (cohortError(S, &written)) |message| @compileError(message);
+        if (planReadError(S, writes, &written)) |message| @compileError(message);
         for (writes) |W| if (cohortError(W, &written)) |message| @compileError(message);
     }
 }
@@ -618,6 +670,60 @@ fn WriteFrom(comptime table: type, comptime spec: WriteSpec) type {
 
 const simple_debt_message = "rsql: a simple statement owes the per-call loop nothing; drop .loop_debt: ";
 const plan_debt_message = "rsql: .plan_debt names a simple statement's plan; a statement that is not simple owes its shape first, as .loop_debt: ";
+
+pub fn sqliteOne(comptime S: type) ?[:0]const u8 {
+    comptime {
+        if (S.kind != .write or !isRowList(S.Args)) return null;
+        const fields = @typeInfo(S.Args.Row).@"struct";
+        if (fields.field_names.len + @intFromBool(S.sqlite_uses_now) > max_parameters) return null;
+        const sql = stamped(.sqlite, sqliteColumns(S.made_from));
+        @setEvalBranchQuota(500 * sql.len + 100_000);
+        const tokens = tokenize(sql);
+        const from = for (tokens, 0..) |tok, i| {
+            if (tok.is("FROM") and std.mem.eql(u8, tokens[i + 1].text, "@rows")) break i;
+        } else return null;
+        const alias = tokens[from + 5];
+        const next = from + 6;
+        const insert = tokens[0].is("INSERT");
+        const values = insert and next == tokens.len;
+        if (insert and !values) {
+            if (next + 4 >= tokens.len or !tokens[next].is("JOIN") or !tokens[next + 3].is("ON")) return null;
+            for (tokens[next + 4 ..]) |token| if (token.is("JOIN") or token.is("WHERE") or token.is("GROUP") or token.is("LIMIT")) return null;
+        }
+        if (!insert and (next == tokens.len or !tokens[next].is("WHERE"))) return null;
+        const select = if (insert) closing(tokens, 3) + 1 else 0;
+        var text: []const u8 = "";
+        var start: usize = 0;
+        var used: [fields.field_names.len]bool = @splat(false);
+        var i: usize = 0;
+        while (i < tokens.len) : (i += 1) {
+            const token = tokens[i];
+            if (values and i == select) {
+                text = sql[0..token.start] ++ "VALUES(";
+                start = endOf(token);
+            } else if (i == from) {
+                text = text ++ sql[start..token.start];
+                if (insert and !values) {
+                    text = text ++ "FROM " ++ sql[tokens[next + 1].start..tokens[next + 3].start] ++ "WHERE";
+                    i = next + 3;
+                } else {
+                    if (values) text = text ++ ")";
+                    i = next - 1;
+                }
+                start = endOf(tokens[i]);
+            } else if (i + 2 < tokens.len and token.is(alias.text) and tokens[i + 1].isSymbol(".")) {
+                const column = tokens[i + 2];
+                const index = std.meta.fieldIndex(S.Args.Row, column.text) orelse return null;
+                used[index] = true;
+                text = text ++ sql[start..token.start] ++ std.fmt.comptimePrint("?{d}", .{index + 1});
+                start = endOf(column);
+                i += 2;
+            }
+        }
+        for (used) |bound| if (!bound) return null;
+        return renderStatement(text ++ sql[start..], S.Args.Row);
+    }
+}
 
 pub fn sqlitePlanSource(comptime S: type) [:0]const u8 {
     if (S.kind != .write or !isRowList(S.Args)) return S.sql;
@@ -1797,6 +1903,11 @@ fn parseAs(comptime sql: []const u8, comptime fixture: bool) Checked {
         @setEvalBranchQuota(1000 * sql.len + 20_000);
         var p: Parser = .{ .tokens = tokenize(sql), .fixture = fixture };
         const statement = p.statement() catch return .{ .refused = p.message };
+        for (p.partitions) |partition| {
+            const sources = p.queries[queryAt(p.queries, partition.query)].sources;
+            if (sources.len == 0 or !std.mem.eql(u8, sources[0].table, "@rows") or !std.mem.eql(u8, sources[0].alias, partition.alias))
+                return .{ .refused = "rsql: partition by the Session of the input rows" };
+        }
         if (readsWrittenTable(statement, p.queries)) return .{ .refused = written_read_message };
         var roles: Roles = @splat(.unknown);
         if (!fixture) p.bindRoles(statement, &roles) catch return .{ .refused = p.message };
@@ -2025,6 +2136,7 @@ const Column = struct { table: ?[]const u8, name: []const u8 };
 
 const Expr = union(enum) {
     column: Column,
+    limited: []const Column,
     parameter: usize,
     constant: []const u8,
     session: usize,
@@ -2141,6 +2253,7 @@ const Parser = struct {
     operands: []const Operand = &.{},
     scope: ?usize = null,
     next_query: usize = 0,
+    partitions: []const Partition = &.{},
     columns: []const Column = &.{},
     bytes_columns: []const []const u8 = &.{},
     fixture: bool = false,
@@ -2150,6 +2263,7 @@ const Parser = struct {
         if (p.unsimple == null) p.unsimple = what;
     }
 
+    const Partition = struct { query: usize, alias: []const u8 };
     const Opened = struct { id: usize, parent: ?usize };
 
     fn open(p: *Parser) Opened {
@@ -2570,8 +2684,13 @@ const Parser = struct {
             .symbol, .end => {
                 if (!p.acceptSymbol("(")) return p.refuse("an expression");
                 if (p.startsSelect()) {
-                    _ = try p.select();
+                    const start = p.at;
+                    const before = p.columns.len;
+                    const queries = p.queries.len;
+                    const selected = try p.select();
                     try p.expectSymbol(")");
+                    if (p.keys.len != 0 and selected.limit_one and p.queries.len == queries + 1 and selected.first.results.len == 1)
+                        return limitedValue(p.tokens[start..p.at], selected.first.sources, p.columns[before..]);
                     return .other;
                 }
                 const inner = try p.expr();
@@ -2635,9 +2754,15 @@ const Parser = struct {
     }
 
     fn window(p: *Parser, row_number: bool) Refused!void {
-        const refused = "rsql: the one window is row_number() OVER (ORDER BY ...), with no PARTITION BY or frame";
+        const refused = "rsql: row_number() orders rows without a frame, optionally partitioned by @rows.session";
         if (!row_number) return p.refuseWith(refused);
         try p.expectSymbol("(");
+        if (p.accept("PARTITION")) {
+            try p.expect("BY");
+            const key = try p.expr();
+            if (key != .column or key.column.table == null or !std.mem.eql(u8, key.column.name, "session") or p.scope == null) return p.refuseWith(refused);
+            p.partitions = p.partitions ++ .{Partition{ .query = p.scope.?, .alias = key.column.table.? }};
+        }
         if (!p.accept("ORDER")) return p.refuseWith(refused);
         try p.expect("BY");
         while (true) {
@@ -3055,6 +3180,30 @@ fn pinsOneRow(comptime core: anytype, comptime fixed_source: ?usize) bool {
     }
 }
 
+fn limitedValue(comptime tokens: []const Token, comptime local: []const Source, comptime columns: []const Column) Expr {
+    var ordered = false;
+    for (tokens) |token| {
+        if (token.kind == .marker and !std.mem.eql(u8, token.text, "@index")) return .other;
+        if (token.is("ORDER")) ordered = true;
+    }
+    if (!ordered) return .other;
+    var outer: []const Column = &.{};
+    for (columns) |column| {
+        const alias = column.table orelse return .other;
+        for (local) |source| {
+            if (std.mem.eql(u8, source.alias, alias)) break;
+        } else outer = outer ++ .{column};
+    }
+    return .{ .limited = outer };
+}
+
+fn pinnedColumn(comptime other: Column, comptime sources: []const Source, comptime pinned: []const bool, comptime index: usize) bool {
+    for (sources, pinned, 0..) |source, done, at| {
+        if (done and at != index and other.table != null and std.mem.eql(u8, other.table.?, source.alias)) return true;
+    }
+    return false;
+}
+
 fn fixes(comptime condition: Expr, comptime sources: []const Source, comptime pinned: []const bool, comptime index: usize, comptime column: []const u8) bool {
     if (condition != .equality) return false;
     const sides = condition.equality.*;
@@ -3062,8 +3211,10 @@ fn fixes(comptime condition: Expr, comptime sources: []const Source, comptime pi
         if (!names(side, sources, index, column)) continue;
         switch (sides[1 - which]) {
             .parameter, .session, .constant => return true,
-            .column => |other| for (sources, pinned, 0..) |source, done, at| {
-                if (done and at != index and other.table != null and std.mem.eql(u8, other.table.?, source.alias)) return true;
+            .column => |other| return pinnedColumn(other, sources, pinned, index),
+            .limited => |outer| {
+                for (outer) |other| if (!pinnedColumn(other, sources, pinned, index)) return false;
+                return true;
             },
             else => {},
         }
@@ -3333,7 +3484,7 @@ fn renderMysqlWithRoles(comptime text: []const u8, comptime roles: Roles, compti
         var renderer: MysqlRenderer = .{ .roles = roles, .rows = rows, .text = text, .tokens = tokens, .skips = skips };
         if (rows != null and tokens[0].is("UPDATE")) {
             const from = for (tokens, 0..) |token, i| {
-                if (token.is("FROM")) break i;
+                if (token.is("FROM") and i + 1 < tokens.len and std.mem.eql(u8, tokens[i + 1].text, "@rows")) break i;
             } else return .{ .refused = "an @rows update joins its list" };
             const where = for (tokens[from..], from..) |token, i| {
                 if (token.is("WHERE")) break i;
@@ -5083,7 +5234,7 @@ test "row_number() OVER (ORDER BY ...) is the one window" {
     const Turn = struct { session: []const u8 };
     const Numbered = struct { turn_id: u64, n: u64 };
     try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.read, "SELECT turn_id,row_number() OVER (ORDER BY turn_id DESC,operation_id) AS n FROM turn WHERE session_ref=?1", Turn, Numbered));
-    const window = "rsql: the one window is row_number() OVER (ORDER BY ...), with no PARTITION BY or frame";
+    const window = "rsql: row_number() orders rows without a frame, optionally partitioned by @rows.session";
     try std.testing.expectEqualStrings(window, comptime statementError(.read, "SELECT turn_id,row_number() OVER (PARTITION BY session_ref ORDER BY turn_id) AS n FROM turn WHERE session_ref=?1", Turn, Numbered).?);
     try std.testing.expectEqualStrings(window, comptime statementError(.read, "SELECT turn_id,row_number() OVER (ORDER BY turn_id ROWS UNBOUNDED PRECEDING) AS n FROM turn WHERE session_ref=?1", Turn, Numbered).?);
     try std.testing.expectEqualStrings(window, comptime statementError(.read, "SELECT turn_id,rank() OVER (ORDER BY turn_id) AS n FROM turn WHERE session_ref=?1", Turn, Numbered).?);
@@ -5283,7 +5434,7 @@ test "a copy's other refusals come from the rule that owns each" {
         struct { session: SessionHead, turn_id: u64, position_base: u64, first_admission: u64 },
         counted_copy,
     ).?);
-    const window = "rsql: the one window is row_number() OVER (ORDER BY ...), with no PARTITION BY or frame";
+    const window = "rsql: row_number() orders rows without a frame, optionally partitioned by @rows.session";
     inline for (comptime .{
         "row_number() OVER (PARTITION BY turn_id ORDER BY admission_id)",
         "row_number() OVER (ORDER BY admission_id ROWS UNBOUNDED PRECEDING)",
@@ -5527,6 +5678,9 @@ test "SH-205 plan rows keep the action key separate from the ordinal and pin eac
         .expect = .{ .counted = .{ .otherwise = error.SetCountMiss } },
     });
     comptime checkPlanRead(actions, .{guarded});
+    const one = comptime sqliteOne(guarded).?;
+    try std.testing.expect(std.mem.indexOf(u8, one, "updated_at=?4, attempt_ordinal=?3") != null);
+    try std.testing.expect(std.mem.endsWith(u8, one, "WHERE action_operation.action_id=?2 AND action_operation.session_ref=?1"));
     const mysql = comptime guarded.mysql.prepared();
     try std.testing.expect(std.mem.startsWith(u8, mysql, "UPDATE JSON_TABLE("));
     try std.testing.expect(std.mem.indexOf(u8, mysql, " STRAIGHT_JOIN action_operation ON ") != null);
@@ -5538,12 +5692,85 @@ test "SH-205 plan rows keep the action key separate from the ordinal and pin eac
     try std.testing.expectEqualStrings("[[0,\"012345\",42]]", list.args().rows);
 }
 
+test "row list slices fit the widest rows at every batch size" {
+    const List = RowListOf(struct { id: u64, value: ?i64 }, 4);
+    try std.testing.expect(List.Buffer.Args == List and List.Slice.Args == List);
+    var storage: [List.bufferBytes(List.max)]u8 = undefined;
+    for (1..List.max + 1) |n| {
+        const bytes = storage[0..List.bufferBytes(n)];
+        var list = List.Slice.init(bytes);
+        for (0..n) |_| list.add(.{ .id = std.math.maxInt(u64), .value = std.math.minInt(i64) });
+        try std.testing.expectEqual(n, list.count);
+        try std.testing.expectEqual(bytes.len, list.args().rows.len);
+        try std.testing.expect(bytes.ptr == list.args().rows.ptr);
+    }
+}
+
+test "row list slices and buffers encode the same prefixes" {
+    const List = RowListOf(struct { id: u64, value: ?u64 }, 3);
+    var storage: [List.bufferBytes(2)]u8 = undefined;
+    var slice = List.Slice.init(&storage);
+    var buffer: List.Buffer = .{};
+    for ([_]List.Row{ .{ .id = 1, .value = null }, .{ .id = 2, .value = 3 } }) |row| {
+        slice.add(row);
+        buffer.add(row);
+        try std.testing.expectEqualStrings(buffer.args().rows, slice.args().rows);
+    }
+    try std.testing.expectEqualStrings("[[1,null],[2,3]]", slice.args().rows);
+}
+
+test "a model projection numbers each input Session independently" {
+    const Args = RowList(struct { session: change_ring.Id });
+    const Row = struct { n: u64 };
+    const from = " ORDER BY m.admission_id) AS n FROM @rows(?1) r JOIN admission m ON m.session_ref=r.session";
+    const window = "SELECT row_number() OVER (PARTITION BY ";
+    try std.testing.expectEqual(null, comptime statementError(.read, window ++ "r.session" ++ from, Args, Row));
+    try std.testing.expectEqualStrings("rsql: partition by the Session of the input rows", comptime statementError(.read, window ++ "m.session" ++ from, Args, Row).?);
+}
+
 test "SH-205 a plan rejects a fan-out even when the join is pinned by Session" {
     const root = "SELECT k.id FROM @rows(?1) k JOIN session s ON s.session_ref=k.session";
     const one = comptime parse(root ++ " LEFT JOIN session_state x ON x.session_ref=s.session_ref").accepted.statement.select.first;
     const many = comptime parse(root ++ " LEFT JOIN session_inbox i ON i.target_ref=s.session_ref").accepted.statement.select.first;
     try std.testing.expect(comptime pinsOneRow(one, 0));
     try std.testing.expect(!comptime pinsOneRow(many, 0));
+}
+
+test "plan limits select a row per key only when the scalar depends on fixed sources" {
+    const root = "SELECT k.id FROM @rows(?1) k JOIN session s ON s.session_ref=k.session";
+    const join = root ++ " LEFT JOIN turn current ON current.session_ref=s.session_ref AND current.turn_id=";
+    const latest = "(SELECT t.turn_id FROM turn t WHERE t.session_ref=s.session_ref ORDER BY t.turn_id DESC LIMIT 1)";
+    const self = "(SELECT t.turn_id FROM turn t WHERE t.session_ref=s.session_ref AND t.turn_id=current.turn_id ORDER BY t.turn_id LIMIT 1)";
+    const range = "(SELECT t.turn_id FROM turn t WHERE t.session_ref=s.session_ref ORDER BY t.turn_id)";
+    try std.testing.expect(comptime pinsOneRow(parse(join ++ latest).accepted.statement.select.first, 0));
+    try std.testing.expect(!comptime pinsOneRow(parse(join ++ self).accepted.statement.select.first, 0));
+    try std.testing.expect(!comptime pinsOneRow(parse(join ++ range).accepted.statement.select.first, 0));
+    try std.testing.expect(comptime independentPlanKeys(join ++ latest));
+    try std.testing.expect(!comptime independentPlanKeys(join ++ latest ++ " LIMIT 1"));
+    try std.testing.expect(!comptime independentPlanKeys("SELECT k.id,count(*) FROM @rows(?1) k"));
+    try std.testing.expect(comptime independentPlanKeys("SELECT k.id,(SELECT count(*) FROM turn t WHERE t.session_ref=k.session) FROM @rows(?1) k"));
+}
+
+test "a plan can read another Session's lane only when every write leaves its inputs unchanged" {
+    const lane = Read(.{
+        .sql = "SELECT k.id,l.app_tool_set_id FROM @rows(?1) k JOIN session s ON s.session_ref=k.session LEFT JOIN session l ON l.session_ref=s.app_lane",
+        .Args = RowList(struct { id: u64, session: change_ring.Id }),
+        .Row = struct { id: u64, app_tool_set_id: ?u64 },
+        .cardinality = .each,
+    });
+    const update = struct {
+        fn of(comptime column: []const u8) type {
+            return Write(.{
+                .sql = "UPDATE session SET " ++ column ++ "=r.value FROM @rows(?1) r WHERE session.session_ref=r.session",
+                .Args = RowList(struct { session: change_ring.Id, value: ?u64 }),
+                .expect = .{ .counted = .{ .otherwise = error.SetCountMiss } },
+            });
+        }
+    };
+    const obligation = update.of("obligation_since");
+    const app = update.of("app_tool_set_id");
+    comptime checkPlanRead(lane, .{obligation});
+    try std.testing.expect(comptime planReadError(lane, .{ obligation, app }, &.{ "session", "session" }) != null);
 }
 
 test "a footprint pins a row by its owning Session column, through a parent row's reference, or by the key list, and never by a link column" {
