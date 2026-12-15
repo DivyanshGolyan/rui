@@ -1267,13 +1267,6 @@ pub const SettleAttempt = struct {
         return .saved;
     }
 
-    pub fn handOff(t: *SettleAttempt, admission: anytype) bool {
-        const found = if (t.facts) |*row| row else return false;
-        if (found.stopped or found.background) return false;
-        admission.input.picked = &found.session.ref;
-        return true;
-    }
-
     pub fn committed(t: *const SettleAttempt) Result {
         return .{ .outcome = if (t.facts.?.stopped) .session_stop else .effect, .kept = t.kept };
     }

@@ -20,18 +20,24 @@ pub fn decode(comptime T: type, arena: Allocator, response: transport.Response) 
 
 pub const Pages = struct {
     arena: Allocator,
-    target: Target,
     path: Text,
+    repository_end: usize,
     page: usize = 1,
     repository_id: ?u64 = null,
     done: bool = false,
 
     pub fn init(arena: Allocator, target: Target, path: Text) !Pages {
-        return .{ .arena = arena, .target = target, .path = path };
+        const rest = std.mem.cutPrefix(u8, path, "/repos/") orelse return error.InvalidTarget;
+        var parts = std.mem.splitScalar(u8, rest, '/');
+        const owner = parts.next() orelse return error.InvalidTarget;
+        const repo = parts.next() orelse return error.InvalidTarget;
+        if (!std.ascii.eqlIgnoreCase(owner, target.owner) or !std.ascii.eqlIgnoreCase(repo, target.repo)) return error.InvalidTarget;
+        const end = parts.index orelse return error.InvalidTarget;
+        return .{ .arena = arena, .path = path, .repository_end = "/repos/".len + end - 1 };
     }
 
     fn repositoryId(self: Pages, client: anytype) !u64 {
-        const path = try fmt(self.arena, "/repos/{s}/{s}", .{ self.target.owner, self.target.repo });
+        const path = self.path[0..self.repository_end];
         var reply: transport.Response = try client.get(self.arena, .{ .resource = path });
         defer reply.deinit(self.arena);
         const repo = try decode(struct { id: u64, full_name: Text }, self.arena, reply);
@@ -129,4 +135,17 @@ test "GitHub pages reject HTTP failures and malformed JSON without advancing" {
     try std.testing.expectError(error.RateLimited, pages.next(u8, Fixture{ .status = 429 }));
     try std.testing.expectError(invalid, pages.next(u8, Fixture{ .body = "[" }));
     try std.testing.expectEqual(1, (try pages.next(u8, Fixture{ .body = "[1]", .header = Fixture.named })).?.len);
+}
+
+test "GitHub pages reject conflicting repository inputs before named or numeric continuation" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const parse = @import("github_target.zig").parse;
+    const target = try parse("https://github.com/a/b");
+    for ([_]Text{ "/repos/a/c/issues", "/repos/a/bot/issues", "/repos/c/b/issues", "/repositories/44/issues" }) |path| {
+        try std.testing.expectError(error.InvalidTarget, Pages.init(a, target, path));
+    }
+    const other = try parse("https://github.com/a/c");
+    try std.testing.expectError(error.InvalidTarget, Pages.init(a, other, Fixture.path));
 }

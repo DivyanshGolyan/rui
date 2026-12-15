@@ -12,7 +12,7 @@ pub const Planner = union(Kind) {
     mysql: struct { bound: literal.Bound, plan: *const fn (std.mem.Allocator, []const u8) anyerror!TableRows },
 };
 
-pub fn check(comptime S: type, planner: Planner, args: *const S.Args) void {
+pub fn check(comptime S: type, planner: Planner, args: anytype) void {
     if (!@import("builtin").is_test) @compileError("test-only check");
     if (comptime !S.simple) return;
     switch (planner) {
@@ -22,7 +22,7 @@ pub fn check(comptime S: type, planner: Planner, args: *const S.Args) void {
     defer arena.deinit();
     const fault = switch (planner) {
         .sqlite => sqliteFault(S, arena.allocator()),
-        .mysql => |mysql| mysqlFault(S, mysql.bound, mysql.plan, args, arena.allocator()),
+        .mysql => |mysql| if (@TypeOf(args.*) != S.Args) unreachable else mysqlFault(S, mysql.bound, mysql.plan, args, arena.allocator()),
     } catch |err| return std.log.err("loop plan: could not plan {s}: {s}", .{ S.text, @errorName(err) });
     const engine_name = @tagName(planner);
     const owed = S.plan_debt.owes(planner);
@@ -55,7 +55,12 @@ fn sqliteFault(comptime S: type, arena: std.mem.Allocator) !?Fault {
         try sqlite.exec(opened.?, schema.ddl(.sqlite));
         sqlite_planner = opened;
     }
-    const source = comptime @import("rsql.zig").sqlitePlanSource(S);
+    const rsql = @import("rsql.zig");
+    if (comptime rsql.sqliteOne(S)) |one| if (try sqliteSourceFault(one, arena)) |fault| return fault;
+    return sqliteSourceFault(comptime rsql.sqlitePlanSource(S), arena);
+}
+
+fn sqliteSourceFault(comptime source: [:0]const u8, arena: std.mem.Allocator) !?Fault {
     const statement = try sqlite.prepare(sqlite_planner.?, "EXPLAIN QUERY PLAN " ++ source);
     defer _ = c.sqlite3_finalize(statement);
     while (true) switch (c.sqlite3_step(statement)) {
