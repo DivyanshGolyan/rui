@@ -2108,6 +2108,7 @@ const part_content = rsql.Read(.{
 pub const RowScratch = struct {
     held: ?Pointer = null,
     pages: usize = 0,
+    lock: std.Io.Mutex = .init,
 
     const kinds = .{ historical_settings.Row, SettingsRow, EntryRow, start_scan.Row, part_content.Row, overflow_page.Row, set_tools.Row, group_results.Row };
     const alignment = 16;
@@ -2123,7 +2124,9 @@ pub const RowScratch = struct {
     ]u8;
     pub const Pointer = *align(alignment) Rows;
 
-    pub fn acquire(shared: *RowScratch) error{OutOfMemory}!Pointer {
+    pub fn acquire(shared: *RowScratch, io: std.Io) error{OutOfMemory}!Pointer {
+        shared.lock.lockUncancelable(io);
+        defer shared.lock.unlock(io);
         if (shared.held == null) {
             const bytes = std.heap.c_allocator.rawAlloc(@sizeOf(Rows), .fromByteUnits(alignment), @returnAddress()) orelse return error.OutOfMemory;
             shared.held = @ptrCast(@alignCast(bytes));
@@ -2132,13 +2135,33 @@ pub const RowScratch = struct {
         return shared.held.?;
     }
 
-    pub fn release(shared: *RowScratch) void {
+    pub fn release(shared: *RowScratch, io: std.Io) void {
+        shared.lock.lockUncancelable(io);
+        defer shared.lock.unlock(io);
         shared.pages -= 1;
         if (shared.pages != 0) return;
         std.heap.c_allocator.rawFree(shared.held.?[0..], .fromByteUnits(alignment), @returnAddress());
         shared.held = null;
     }
 };
+
+test "pages on many threads share one decode scratch, freed when the last page lets go" {
+    var shared: RowScratch = .{};
+    const Holder = struct {
+        fn churn(scratch: *RowScratch, io: std.Io) void {
+            for (0..4000) |round| {
+                const rows = scratch.acquire(io) catch return;
+                rows[round % rows.len] = 1;
+                scratch.release(io);
+            }
+        }
+    };
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, Holder.churn, .{ &shared, std.testing.io });
+    for (threads) |thread| thread.join();
+    try std.testing.expectEqual(0, shared.pages);
+    try std.testing.expect(shared.held == null);
+}
 
 const Page = struct {
     scratch: ?RowScratch.Pointer,

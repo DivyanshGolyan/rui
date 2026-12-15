@@ -173,11 +173,11 @@ pub const Store = struct {
     }
 
     pub fn acquireRequestRows(self: *Store) error{OutOfMemory}!historical_domain.RowScratch.Pointer {
-        return self.request_rows.acquire();
+        return self.request_rows.acquire(self.io);
     }
 
     pub fn releaseRequestRows(self: *Store) void {
-        self.request_rows.release();
+        self.request_rows.release(self.io);
     }
 
     pub fn inspectSessionForTesting(self: *Store, session_ref: []const u8) !SessionObservation {
