@@ -1760,8 +1760,7 @@ test "a cohort's request starts read together what each reads alone, whatever ea
                     while (try last.nextEntry(end)) |entry| end = entry.position;
                     right = .{ .after_position = end, .keys = last.resumeKeys(), .tool_set = last.page.tool_set_id, .tools = .all };
                 }
-                var answer_key: [56]u8 = undefined;
-                try settleItemsForTesting(storage, tmp, binding, &items, try std.fmt.bufPrint(&answer_key, "{s}-answer", .{id}));
+                try settleItemsForTesting(storage, tmp, binding, &items, "answer");
             }
             const follow = try std.fmt.bufPrint(&key, "{s}-follow", .{name});
             try submitTestMessage(storage, tmp, follow, follow, session.slice(), "follow-up");
