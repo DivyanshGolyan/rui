@@ -2265,10 +2265,11 @@ test "store.mysql live lone single writes send their COMMIT after their rows che
     try storage.close();
 }
 
-fn coldHistoryReads(storage: *Store, comptime phase: enum { admission, page }) !u64 {
+fn coldHistoryReads(storage: *Store, comptime phase: enum { admission, page, calls }) !u64 {
     const tables = switch (phase) {
         .admission => "'turn','model_call'",
         .page => "'content','admission','model_output_page','turn','session_revision'",
+        .calls => "'model_call'",
     };
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
@@ -2290,10 +2291,11 @@ fn readAdmissionFacts(storage: *Store, session: change_ring.Id) !void {
     try drain(&root, null);
 }
 
-test "store.mysql a cold history walk joins its wide columns for each page's rows only, however long the history" {
+test "store.mysql a cold history walk joins its wide columns and walks earlier calls for each page's rows only, however long the history" {
     var costs: [2]u64 = undefined;
+    var call_reads: [costs.len]u64 = undefined;
     var admission_reads: [costs.len]u64 = undefined;
-    for ([_]usize{ 24, 96 }, &costs, &admission_reads) |turns, *cost, *selection| {
+    for ([_]usize{ 24, 96 }, &costs, &call_reads, &admission_reads) |turns, *cost, *calls, *selection| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: Store = undefined;
@@ -2317,6 +2319,7 @@ test "store.mysql a cold history walk joins its wide columns for each page's row
         defer view.close();
         while (!try view.validateOutputsStep()) {}
         const before = try coldHistoryReads(&storage, .page);
+        const calls_before = try coldHistoryReads(&storage, .calls);
         var position: u64 = 0;
         for (0..36) |index| {
             const entry = (try view.nextEntry(position)).?;
@@ -2330,9 +2333,12 @@ test "store.mysql a cold history walk joins its wide columns for each page's row
             position = entry.position;
         }
         cost.* = try coldHistoryReads(&storage, .page) - before;
+        calls.* = try coldHistoryReads(&storage, .calls) - calls_before;
     }
+    errdefer std.debug.print("cold history walk reads: admission {any}, wide {any}, earlier calls {any}\n", .{ admission_reads, costs, call_reads });
     try std.testing.expect(admission_reads[0] > 0);
     try std.testing.expectEqual(admission_reads[0], admission_reads[1]);
-    try std.testing.expect(costs[0] > 0);
+    try std.testing.expect(costs[0] > 0 and call_reads[0] > 0);
     try std.testing.expect(costs[1] <= costs[0] + 16);
+    try std.testing.expect(call_reads[1] <= call_reads[0] + 16);
 }
