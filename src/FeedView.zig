@@ -874,12 +874,7 @@ fn releaseClick(self: *Self, ctx: *vxfw.EventContext, handler: Handler, at: Cell
     };
     if (try self.revealEvent(ctx, reveal, nowMs(ctx.io))) return;
     if (target == .message or target == .select or target == .action) {
-        var pin: Feed.Pin = .{ .key = spot.start.key };
-        if (self.drawn.first) |first| if (pin.key.order(first.key) == .eq) {
-            pin.line = self.drawn.visible.line;
-            pin.row = self.drawn.visible.row;
-        };
-        self.anchor.holdVisible(pin);
+        self.anchor.show(self.laidEntries(), self.drawn.height, spot.start.key, .{ .click = self.laidVisible() }, self.window.edges());
     }
     switch (target) {
         .copy, .elsewhere => {},
@@ -993,7 +988,7 @@ pub fn land(self: *Self, key: resident.Key, exact: bool, draft_revision: u64) vo
 pub fn select(self: *Self, at: Window.Spot) void {
     self.reveal = Reveal.update(self.reveal, .{ .select = .{ .key = at.key, .part = at.part } }, 0).state;
     const line: ?u32 = if (at.part) |side| if (self.window.partLine(at.key, side)) |part| part.index else null else null;
-    self.anchor.show(self.window.anchored(self.anchor, self.layout(), self.presentation()), self.drawn.height, at.key, line, self.window.edges());
+    self.anchor.show(self.laidEntries(), self.drawn.height, at.key, .{ .reveal = line }, self.window.edges());
 }
 
 pub fn expireReveal(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
