@@ -366,6 +366,7 @@ root: Root = undefined,
 sign_in: SignIn = .{},
 app_screen: AppScreen.Overview = undefined,
 app_sessions: GroupedList = .{},
+app_selection: GroupedList = .{},
 app_new_session: OverviewLines.SessionControls = undefined,
 session_drafts: @import("session_drafts.zig").Drafts = .{},
 prospect: ?Prospect = null,
@@ -646,7 +647,8 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, delivery:
             }
         },
     }
-    const semantic = listKey(input, delivery);
+    const selection_key = if (delivery.list_origin and !delivery.pasted and delivery.under == .main and input == .key_press) tui_keys.selectionKey(&self.state, keypress.classify(input.key_press)) else null;
+    const semantic: view.Input = if (selection_key) |action| .{ .action = action } else listKey(input, delivery);
     if (!delivery.pasted and semantic == .action and semantic.action == .clear) try self.cancelDestination(ctx);
     const before = self.state.selection();
     try self.appNext(ctx, try self.event(.{ .input = .{
@@ -802,6 +804,11 @@ fn pumpSearch(self: *Self, ctx: *vxfw.EventContext) !void {
         next.open.landing = target;
         try self.appNext(ctx, next);
     }
+}
+
+fn takesListText(raw: *anyopaque, key: vaxis.Key) bool {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    return tui_keys.selectionKey(&self.state, keypress.classify(key)) != null;
 }
 
 fn listKey(input: vxfw.Event, delivery: app_input.Effects.Delivery) view.Input {
@@ -1638,6 +1645,11 @@ fn drawSettings(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!
     return .{ .widget = self.settingsWidget(), .size = .{ .width = drawn.size.width, .height = height }, .buffer = &.{}, .children = children };
 }
 
+fn drawSelection(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    return self.app_selection.widget().draw(ctx.withConstraints(.{}, .{ .width = ctx.max.width, .height = @min(1, ctx.max.height.?) }));
+}
+
 fn drawBottom(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     const footer = try ctx.arena.create(@import("widgets/Footer.zig"));
@@ -1654,7 +1666,7 @@ fn drawBottom(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     };
     if (self.state.noticeShown()) |notice| footer.right_style = @import("widget_style.zig").of(self.caps, .{ .colour = notice.colour });
     const notice = try view.noticeSegments(ctx.arena, &self.state, ctx.max.width.?, self.caps);
-    var children: [3]vxfw.Widget = undefined;
+    var children: [4]vxfw.Widget = undefined;
     var count: usize = 0;
     if (notice) |text| {
         children[count] = try rich(ctx, self.caps, text);
@@ -1662,6 +1674,15 @@ fn drawBottom(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     }
     if (view.footerShown(&self.state)) {
         children[count] = footer.widget();
+        count += 1;
+    }
+    if (self.state.hasMarks()) {
+        const width = @import("widgets/RowInset.zig").contentWidth(ctx.max.width.?);
+        const line = try view.selectionControls(ctx.arena, &self.state, width, self.caps);
+        const rows = try ctx.arena.create([]const GroupedList.Row);
+        rows.* = try ctx.arena.dupe(GroupedList.Row, &.{.{ .segments = line.segments, .regions = line.regions }});
+        self.app_selection.present(.{ .rows = .of(rows), .caps = self.caps, .on_press = .{ .userdata = self, .pressed = appClick } });
+        children[count] = .{ .userdata = self, .drawFn = drawSelection };
         count += 1;
     }
     children[count] = self.settingsWidget();
@@ -1683,7 +1704,7 @@ fn appListDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!v
 
 fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) std.mem.Allocator.Error!vxfw.Surface {
     const size = ctx.max.size();
-    if (part == .whole) _ = try view.step(&self.state, .{ .launch_size = .{ .size = .{ .width = size.width, .height = size.height }, .wide = app_input.sideBySide(size.width) } });
+    if (part == .whole) _ = try view.stepWithAllocator(self.init.gpa, &self.state, .{ .launch_size = .{ .size = .{ .width = size.width, .height = size.height }, .wide = app_input.sideBySide(size.width) } });
     self.attention.readCaps(&self.caps);
     const normal = @import("widget_style.zig").of(self.caps, .{});
     self.app_screen.style = normal;
@@ -1705,7 +1726,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     const host = if (part == .list) null else hostNotice(self);
     const card: ?OverviewLines.Edge = if (size.width >= 2) .{ .lit = scene.keys_here } else null;
     const inner: vxfw.Size = if (card != null) .{ .width = size.width - 2, .height = size.height } else size;
-    _ = try view.step(&self.state, .{ .layout = .{
+    _ = try view.stepWithAllocator(self.init.gpa, &self.state, .{ .layout = .{
         .size = .{ .width = inner.width, .height = inner.height },
         .sidebar = if (part == .list) self.state.sidebarDays(@import("session_view.zig").localMidnights) else null,
         .list_focused = self.root.input.listFocused() and !self.root.input.onSettingsRow(),
@@ -1719,6 +1740,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     rows.* = .{ .state = &self.state, .width = @import("widgets/RowInset.zig").contentWidth(inner.width), .caps = self.caps, .frame = frame };
     self.app_sessions.present(.{
         .sidebar = part == .list,
+        .markable = self.state.markable(),
         .selected = if (view.Lines.highlighted(&self.state, !scene.chat_in_front)) |line| @intCast(line) else null,
         .kept = scene.chat_in_front,
         .rows = .{ .userdata = rows, .count = @intCast(view.listLength(&self.state)), .rowFn = SessionRows.row, .countFromFn = SessionRows.count, .findFn = SessionRows.find },
@@ -1735,7 +1757,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
         .caps = self.caps,
         .edge = card,
     });
-    self.app_screen.input = if (part == .whole) self.bottomWidget() else self.settingsWidget();
+    self.app_screen.input = if (part == .whole or self.state.hasMarks()) self.bottomWidget() else self.settingsWidget();
     self.app_header.caps = self.caps;
     self.app_new_session.present(self.caps, card, scene.search_lit, !scene.chat_in_front);
     const header = try ctx.arena.create(vxfw.BoundedColumn);
@@ -1746,6 +1768,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     };
     self.app_screen.header = header.widget();
     defer {
+        self.app_selection.endFrame();
         self.app_sessions.endFrame();
         self.app_screen.header = null;
         self.app_screen.host = null;
@@ -1832,7 +1855,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
         .caps = terminal.Environment.read(init.environ_map).caps(),
         .interrupted = interrupted,
     };
-    self.root = .{ .settings_control = self.app_settings_line.widget(), .settings_activate = OverviewLines.Settings.activate, .main_presentation = .{ .context = self, .close = closeMainPresentation }, .presentation_hold = .{ .context = self, .held = holdInitialPresentation }, .pointer_free = .{ .context = self, .free = appPointerFree }, .list_entered = .{ .context = self, .entered = appListEntered }, .frame_drawn = .{ .context = self, .drawn = frameDrawn }, .overview = self.widget(), .overview_keys = .{ .context = self, .take = appKey }, .search = &self.search, .list = self.listWidget(), .settings_page = .{ .backend = self.settingsBackend(), .version = @import("build_identity.zig").version() }, .input = .{ .area = .list, .layer = if (options.sign_in) .{ .sign_in = .{ .over = .main } } else .main } };
+    self.root = .{ .settings_control = self.app_settings_line.widget(), .settings_activate = OverviewLines.Settings.activate, .main_presentation = .{ .context = self, .close = closeMainPresentation }, .presentation_hold = .{ .context = self, .held = holdInitialPresentation }, .pointer_free = .{ .context = self, .free = appPointerFree }, .list_entered = .{ .context = self, .entered = appListEntered }, .frame_drawn = .{ .context = self, .drawn = frameDrawn }, .overview = self.widget(), .overview_keys = .{ .context = self, .take = appKey, .takes_text = takesListText }, .search = &self.search, .list = self.listWidget(), .settings_page = .{ .backend = self.settingsBackend(), .version = @import("build_identity.zig").version() }, .input = .{ .area = .list, .layer = if (options.sign_in) .{ .sign_in = .{ .over = .main } } else .main } };
     if (init.environ_map.get("RUI_TEST_SETTLE") != null) self.root.settle = .{ .context = self, .report = reportSettled };
     self.sign_in = .{ .clipboard = &self.clipboard, .init = init, .activate = hooks.activate, .ready = hooks.ready, .scratch = hooks.scratch, .userdata = self, .on_done = signedIn, .on_named = addNamed, .on_close = closeSignIn, .caps = &self.caps };
     try self.sign_in.open(options.selectors, options.store);
@@ -2102,7 +2125,7 @@ const EventResult = struct { next: ?Next = null, intent_admission: view.IntentAd
 
 fn eventResult(self: *Self, value: view.Event) !EventResult {
     const held_host = self.state.holdsHost();
-    const effects = try view.step(&self.state, value);
+    const effects = try view.stepWithAllocator(self.init.gpa, &self.state, value);
     if (self.state.upgrading()) _ = self.search.step(.supersede_activation);
     if (self.state.upgrading() or self.state.hasLeft()) self.cancelOpen();
     if (held_host and !self.state.holdsHost()) {
@@ -7198,19 +7221,48 @@ test "SUI-42 sidebar controls and footer survive chat and listing changes" {
     try sidebarUpgradeStates();
 }
 
-fn sidebarControls() !void {
-    const Chat = struct {
-        const child: vxfw.Text = .{ .text = "Chat transcript" };
-        fn open(overview: *Self, ctx: *vxfw.EventContext) !void {
-            _ = try overview.event(.{ .conversation = overview.opened });
-            try overview.root.openSession(ctx, .{ .widget = child.widget(), .readiness = .immediate });
-            const target = overview.root.switching.?.handoff.view().visit.?;
-            overview.root.visit(.{ .bound = overview.visits.bind(target, &overview.opened).? });
-        }
-    };
+const SidebarChat = struct {
+    const child: vxfw.Text = .{ .text = "Chat transcript" };
+    fn open(overview: *Self, ctx: *vxfw.EventContext) !void {
+        _ = try overview.event(.{ .conversation = overview.opened });
+        try overview.root.openSession(ctx, .{ .widget = child.widget(), .readiness = .immediate });
+        const target = overview.root.switching.?.handoff.view().visit.?;
+        overview.root.visit(.{ .bound = overview.visits.bind(target, &overview.opened).? });
+    }
+};
+
+test "multi-select wide sidebar takes Space and footer clicks while a chat is open" {
     const rig = try openListed();
     defer rig.close();
-    rig.overview.ops.open = Chat.open;
+    const overview = rig.overview;
+    overview.ops.open = SidebarChat.open;
+    var before = try rig.shown(140, 30);
+    defer before.deinit();
+    _ = try rig.press("\r");
+    var chat = try rig.shown(140, 30);
+    defer chat.deinit();
+    var ctx = rig.context();
+    defer ctx.cmds.deinit(std.testing.allocator);
+    _ = try overview.root.focusList(&ctx);
+    _ = try rig.press(" ");
+    try std.testing.expect(overview.state.hasMarks());
+    var shown = try rig.shown(140, 30);
+    defer shown.deinit();
+    errdefer std.debug.print("{s}\n", .{shown.text() catch ""});
+    const row = view.layout(&overview.state).settings.start - 1;
+    const col: u16 = for (0..46) |x| {
+        if (std.mem.eql(u8, shown.screen.readCell(@intCast(x), row).?.char.grapheme, "P")) break @intCast(x);
+    } else return error.MissingPin;
+    _ = try rig.click(col, row, 140, 30);
+    _ = try rig.settle();
+    try std.testing.expectEqual(@as(usize, 1), Seen.now.pins);
+    try std.testing.expect(!overview.state.hasMarks());
+}
+
+fn sidebarControls() !void {
+    const rig = try openListed();
+    defer rig.close();
+    rig.overview.ops.open = SidebarChat.open;
     _ = try rig.press("\x1b[F\x1b[A");
     var before = try rig.shown(140, 11);
     defer before.deinit();
@@ -8259,7 +8311,7 @@ test "Sign-in Esc at the choice leaves unless the first-run screen has no defaul
     }
 }
 
-test "overview ignores printable ASCII Unicode unknown keys x r and bracketed paste at both widths" {
+test "overview ignores non-selection text and never takes bulk actions from paste at either width" {
     for ([_]u16{ 46, 140 }) |width| {
         const rig = try openListed();
         defer rig.close();
@@ -8269,7 +8321,7 @@ test "overview ignores printable ASCII Unicode unknown keys x r and bracketed pa
         const count = rig.overview.state.order.items.len;
         const jobs = rig.overview.commands.queued().len;
         for ([_][]const u8{
-            " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~",
+            "!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~",
             "α你好🙂",
             "x",
             "r",
@@ -8285,6 +8337,14 @@ test "overview ignores printable ASCII Unicode unknown keys x r and bracketed pa
             try std.testing.expectEqual(@as(usize, 0), Seen.now.stops);
             try std.testing.expectEqual(@as(usize, 0), Seen.now.archives);
         }
+        _ = try rig.press(" ");
+        try std.testing.expect(rig.overview.state.marked(selected.session));
+        _ = try rig.press("\x1b[200~ apxAPX\x1b[201~");
+        try std.testing.expect(rig.overview.state.marked(selected.session));
+        try std.testing.expectEqual(jobs, rig.overview.commands.queued().len);
+        try std.testing.expectEqual(@as(usize, 0), Seen.now.pins + Seen.now.archives + Seen.now.stops);
+        _ = try rig.press(" ");
+        try std.testing.expect(!rig.overview.state.hasMarks());
         var after = try rig.shown(width, 24);
         defer after.deinit();
         try std.testing.expectEqualStrings(try before.text(), try after.text());
@@ -10676,4 +10736,50 @@ test "navigation upgrade entry cannot expose a pending destination" {
         try std.testing.expect(!overview.state.upgrading());
         try std.testing.expect(overview.root.switching != null);
     };
+}
+
+test "multi-select exposes one clickable action row above Settings at wide and narrow sizes" {
+    for ([_]u16{ 46, 140 }) |width| {
+        const rig = try openListed();
+        defer rig.close();
+        _ = try rig.press(" \x1b[A ");
+        const state = &rig.overview.state;
+        try std.testing.expect(state.marked(shownRow(rig, 1)) and state.marked(shownRow(rig, 2)));
+        var shown = try rig.shown(width, 30);
+        defer shown.deinit();
+        const row = view.layout(state).settings.start - 1;
+        const line = try shown.line(row);
+        errdefer std.debug.print("{s}\n", .{shown.text() catch ""});
+        try std.testing.expect(std.mem.indexOf(u8, line, "A Archive") != null);
+        try std.testing.expect(std.mem.indexOf(u8, line, "X Stop") != null);
+        const col: u16 = for (0..width) |x| {
+            if (std.mem.eql(u8, shown.screen.readCell(@intCast(x), row).?.char.grapheme, "P")) break @intCast(x);
+        } else return error.MissingPin;
+        _ = try rig.click(col, row, width, 30);
+        _ = try rig.settle();
+        try std.testing.expectEqual(@as(usize, 2), Seen.now.pins);
+        try std.testing.expect(!state.hasMarks());
+        try std.testing.expectEqual(@as(usize, 0), Seen.now.conversations);
+    }
+}
+
+test "multi-select Ctrl and Shift mouse presses never open or pin" {
+    const rig = try openListed();
+    defer rig.close();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx = rig.context();
+    defer ctx.cmds.deinit(std.testing.allocator);
+    const overview = rig.overview;
+    _ = try overview.root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 30 }, .cell_size = .{} });
+    for ([_]usize{ 0, 2 }) |index| {
+        const span = overview.app_sessions.shown_at[index];
+        try overview.app_sessions.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 5, .row = @intCast(span.row), .button = .left, .type = .press, .mods = .{ .ctrl = index == 0, .shift = index == 2 } } });
+        try overview.app_sessions.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 5, .row = @intCast(span.row), .button = .left, .type = .release, .mods = .{} } });
+    }
+    for (0..3) |i| try std.testing.expect(overview.state.marked(shownRow(rig, i)));
+    _ = try rig.press("\x1b");
+    try std.testing.expect(!overview.state.hasMarks());
+    try std.testing.expectEqual(@as(usize, 0), Seen.now.pins);
+    try std.testing.expectEqual(@as(usize, 0), Seen.now.conversations);
 }

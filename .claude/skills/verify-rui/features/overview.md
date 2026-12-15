@@ -26,6 +26,10 @@ Run the ordered browsing fixture with `$V frames FULLSHA --only focus-seed-earli
 
 Frame states: `focus-seed-earlier`, `focus-browse-wide`, `focus-browse-narrow`
 
+Compare `overview-selection` with `overview-selection-cleared` at both widths. Two rows should have a selection tint. Check that Archive, Pin and Stop fit above Settings, then that Esc removes the tint and actions without moving the rows.
+
+Frame states: `overview-selection`, `overview-selection-cleared`
+
 Capture creator nesting with `$V frames FULLSHA --scenario .claude/skills/verify-rui/scripts/creator-tree.json --only tree-unicode,tree-ascii,hidden-question-unicode,hidden-question-ascii,held-arrival-unicode,release-unicode,held-arrival-ascii,sidebar-unicode,sidebar-ascii --sizes 140x40,46x30 --record`. Capture the `edge-below`, `edge-above` and `edge-open` states in Unicode and ASCII separately. Review the recorded frames as well as stills for the release flash.
 
 Run the mouse journey with `$V frames FULLSHA --scenario .claude/skills/verify-rui/scripts/creator-tree.json --only disclosure-unicode,disclosure-ascii,leaf-release-unicode,leaf-release-ascii --sizes 140x40 --record`. Run it again with `--sizes 46x30` to repeat the clicks at the narrow width. It locates the arrow and count on the committed frame, checks that a release over the name leaves the tree expanded, then collapses with the arrow and expands with the count. The final release on a name opens the Session.
@@ -34,6 +38,6 @@ The scenario creates descendants through the real StartAgent provider and checks
 
 ## Gotchas
 
-Overview has no input. Typing text or `/` there does nothing. At the start of a draft, Left focuses the list beside a wide chat or opens the overview in a narrow terminal. Check both after Alt-Up or Alt-Down. Esc from an empty composer returns to the previous chat.
+Overview has no input. With no rows selected, typing letters or `/` there does nothing. At the start of a draft, Left focuses the list beside a wide chat or opens the overview in a narrow terminal. Check both after Alt-Up or Alt-Down. Esc from an empty composer returns to the previous chat.
 
 Source: [Overview](../../../../src/Overview.zig), [list rules](../../../../src/overview_view.zig), [pane focus](../../../../src/Root.zig).
