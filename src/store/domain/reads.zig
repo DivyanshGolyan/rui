@@ -172,24 +172,26 @@ fn toolGroupCompletesAtLast(comptime operation: []const u8, comptime position: [
         "OR " ++ rules.render(tool_fulfillment.content("c", "a")) ++ " IS NULL OR " ++ rules.render(tool_fulfillment.position("c", "a")) ++ ">" ++ position ++ ") LIMIT 1) IS NULL";
 }
 
-fn activityToolSources(comptime range: fn (comptime []const u8, comptime []const u8) []const u8, comptime kinds: []const u8, comptime order: []const u8) []const u8 {
-    const enabled = "(" ++ kinds ++ "/32)%2=1";
-    return "SELECT last.acceptance_position AS position,tool_call.call_ordinal+1 AS ordinal,5 AS kind FROM model_output_item last @sqlite_index(model_output_call_acceptance) " ++
-        "JOIN model_output_item tool_call @index(model_output_compaction_anchor) ON tool_call.operation_id=last.operation_id AND tool_call.item_kind=3 WHERE last.session_ref=?1 AND " ++ enabled ++ " AND " ++
-        range("last.acceptance_position", "tool_call.call_ordinal+1") ++ " AND " ++ toolGroupCompletesAtLast("last.operation_id", "last.acceptance_position") ++
-        " UNION ALL SELECT last.acceptance_position,tool_call.call_ordinal+1,5 FROM action_operation last @index(action_operation_acceptance) " ++
-        "JOIN model_output_item tool_call @index(model_output_compaction_anchor) ON tool_call.operation_id=last.parent_operation_id AND tool_call.item_kind=3 WHERE last.session_ref=?1 AND last.background_position IS NULL AND " ++ enabled ++ " AND " ++
-        range("last.acceptance_position", "tool_call.call_ordinal+1") ++ " AND " ++ toolGroupCompletesAtLast("last.parent_operation_id", "last.acceptance_position") ++
-        " UNION ALL SELECT last.background_position,tool_call.call_ordinal+1,5 FROM action_operation last @index(action_operation_background) " ++
-        "JOIN model_output_item tool_call @index(model_output_compaction_anchor) ON tool_call.operation_id=last.parent_operation_id AND tool_call.item_kind=3 WHERE last.session_ref=?1 AND last.background_position IS NOT NULL AND " ++ enabled ++ " AND " ++
-        range("last.background_position", "tool_call.call_ordinal+1") ++ " AND " ++ toolGroupCompletesAtLast("last.parent_operation_id", "last.background_position") ++ order;
+const ActivityRange = fn (comptime []const u8, comptime ?[]const u8) []const u8;
+
+fn activityToolSources(comptime range: ActivityRange, comptime kinds: []const u8, comptime order: []const u8) []const u8 {
+    const enabled = kindOn(kinds, 5);
+    return "completed_groups AS (SELECT last.acceptance_position AS position,last.operation_id FROM model_output_item last @sqlite_index(model_output_call_acceptance) " ++
+        "WHERE last.session_ref=?1 AND " ++ enabled ++ " AND " ++ range("last.acceptance_position", null) ++ " AND " ++ toolGroupCompletesAtLast("last.operation_id", "last.acceptance_position") ++
+        " UNION ALL SELECT last.acceptance_position,last.parent_operation_id FROM action_operation last @index(action_operation_acceptance) " ++
+        "WHERE last.session_ref=?1 AND last.background_position IS NULL AND " ++ enabled ++ " AND " ++ range("last.acceptance_position", null) ++ " AND " ++ toolGroupCompletesAtLast("last.parent_operation_id", "last.acceptance_position") ++
+        " UNION ALL SELECT last.background_position,last.parent_operation_id FROM action_operation last @index(action_operation_background) " ++
+        "WHERE last.session_ref=?1 AND last.background_position IS NOT NULL AND " ++ enabled ++ " AND " ++ range("last.background_position", null) ++ " AND " ++ toolGroupCompletesAtLast("last.parent_operation_id", "last.background_position") ++
+        "), tool_completions AS (SELECT g.position,tool_call.call_ordinal+1 AS ordinal,5 AS kind FROM completed_groups g " ++
+        "LEFT JOIN model_output_item tool_call @index(model_output_compaction_anchor) ON tool_call.operation_id=g.operation_id " ++
+        "WHERE @same(tool_call.item_kind,3) AND " ++ range("g.position", "tool_call.call_ordinal+1") ++ order ++ ")";
 }
 
 fn visibleEntrySql(comptime entry: []const u8) []const u8 {
     return "NOT EXISTS(SELECT 1 FROM admission hidden WHERE hidden.admission_id=" ++ entry ++ ".source_admission_id AND hidden.source_kind=4)";
 }
 
-fn activityVisibleInputs(comptime range: fn (comptime []const u8, comptime []const u8) []const u8, comptime kinds: []const u8, comptime users: bool, comptime sources: []const u8) []const u8 {
+fn activityVisibleInputs(comptime range: ActivityRange, comptime kinds: []const u8, comptime users: bool, comptime sources: []const u8) []const u8 {
     comptime var sql: []const u8 = "";
     inline for (sources, 0..) |source, index| {
         const kind = std.fmt.comptimePrint("{d}", .{source});
@@ -207,7 +209,7 @@ fn activityVisibleInputs(comptime range: fn (comptime []const u8, comptime []con
 
 const input_kinds: []const u8 = &.{ 1, 2, 3, 5 };
 
-fn activityValueInputs(comptime range: fn (comptime []const u8, comptime []const u8) []const u8, comptime kinds: []const u8, comptime order: []const u8) []const u8 {
+fn activityValueInputs(comptime range: ActivityRange, comptime kinds: []const u8, comptime order: []const u8) []const u8 {
     return activityVisibleInputs(range, kinds, false, &.{4}) ++ " UNION ALL " ++ activityVisibleInputs(range, kinds, true, &.{4}) ++ order;
 }
 
@@ -215,7 +217,7 @@ fn kindOn(comptime kinds: []const u8, comptime kind: u5) []const u8 {
     return std.fmt.comptimePrint("({s}/{d})%2=1", .{ kinds, @as(u64, 1) << kind });
 }
 
-fn activityDeliveredEntries(comptime range: fn (comptime []const u8, comptime []const u8) []const u8, comptime kinds: []const u8, comptime order: []const u8) []const u8 {
+fn activityDeliveredEntries(comptime range: ActivityRange, comptime kinds: []const u8, comptime order: []const u8) []const u8 {
     return "SELECT e.session_position AS position,0 AS ordinal,3 AS kind,e.source_admission_id AS id FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
         "WHERE e.session_ref=?1 AND e.entry_kind=3 AND " ++ kindOn(kinds, 3) ++ " AND " ++ range("e.session_position", "0") ++
         " UNION ALL SELECT e.session_position,0,16,NULL FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
@@ -226,14 +228,14 @@ fn activityDeliveredEntries(comptime range: fn (comptime []const u8, comptime []
         "WHERE e.session_ref=?1 AND e.entry_kind=5 AND " ++ kindOn(kinds, 18) ++ " AND " ++ range("e.session_position", "0") ++ order;
 }
 
-fn activitySettingChanges(comptime range: fn (comptime []const u8, comptime []const u8) []const u8, comptime kinds: []const u8, comptime order: []const u8) []const u8 {
+fn activitySettingChanges(comptime range: ActivityRange, comptime kinds: []const u8, comptime order: []const u8) []const u8 {
     const on = kindOn(kinds, 13);
     return "SELECT r.change_position AS position," ++ change_ordinal ++ " AS ordinal,13 AS kind,r.revision AS id FROM session_revision r @index(session_revision_change) " ++
         "JOIN revision_fields f ON (r.changed_fields/f.weight)%2=1 WHERE r.session_ref=?1 AND r.change_position IS NOT NULL AND " ++ on ++ " AND " ++ range("r.change_position", change_ordinal) ++
         " UNION ALL SELECT refused_position,0,13,revision FROM session_revision @index(session_revision_refusal) WHERE session_ref=?1 AND refused_position IS NOT NULL AND " ++ on ++ " AND " ++ range("refused_position", "0") ++ order;
 }
 
-fn activitySources(comptime range: fn (comptime []const u8, comptime []const u8) []const u8, comptime kinds: []const u8, comptime order: []const u8) [4][]const u8 {
+fn activitySources(comptime range: ActivityRange, comptime kinds: []const u8, comptime order: []const u8) [4][]const u8 {
     const on = struct {
         fn of(comptime kind: u5) []const u8 {
             return kindOn(kinds, kind);
@@ -298,7 +300,7 @@ fn activityKinds(kinds: activity_read.ActivityPage.Kinds) u64 {
     return bits;
 }
 
-fn atActivityPosition(comptime position: []const u8, comptime ordinal: []const u8) []const u8 {
+fn atActivityPosition(comptime position: []const u8, comptime ordinal: ?[]const u8) []const u8 {
     _ = ordinal;
     return position ++ "=?3";
 }
@@ -307,7 +309,7 @@ const activity_item = blk: {
     const sources = activitySources(atActivityPosition, all_activity_kinds, "");
     break :blk rsql.Read(.{
         .loop_debt = true,
-        .sql = std.fmt.comptimePrint("WITH RECURSIVE {s}, setting_changes AS ({s}), tool_completions AS ({s}), visible_admissions AS ({s}), visible_values AS ({s}), visible_users AS ({s}), delivered_entries AS ({s}), entries AS ({s}), completions AS ({s}), others AS ({s}), changes AS ({s}), " ++
+        .sql = std.fmt.comptimePrint("WITH RECURSIVE {s}, setting_changes AS ({s}), {s}, visible_admissions AS ({s}), visible_values AS ({s}), visible_users AS ({s}), delivered_entries AS ({s}), entries AS ({s}), completions AS ({s}), others AS ({s}), changes AS ({s}), " ++
             "activity AS (SELECT position,ordinal,kind,id FROM entries UNION ALL SELECT position,ordinal,kind,id FROM completions UNION ALL SELECT position,ordinal,kind,id FROM others " ++
             "UNION ALL SELECT position,ordinal,kind,id FROM changes) " ++
             "SELECT kind,id FROM activity WHERE position=?3 AND ordinal=?4 AND position<=?2", .{ session_settings.revision_fields_cte, activitySettingChanges(atActivityPosition, all_activity_kinds, ""), activityToolSources(atActivityPosition, all_activity_kinds, ""), activityVisibleInputs(atActivityPosition, all_activity_kinds, false, input_kinds), activityValueInputs(atActivityPosition, all_activity_kinds, ""), activityVisibleInputs(atActivityPosition, all_activity_kinds, true, input_kinds), activityDeliveredEntries(atActivityPosition, all_activity_kinds, ""), sources[0], sources[1], sources[2], sources[3] }),
@@ -320,18 +322,22 @@ const activity_item = blk: {
 
 fn ActivityPage(comptime forward: bool) type {
     const Range = struct {
-        fn after(comptime position: []const u8, comptime ordinal: []const u8) []const u8 {
-            return position ++ ">=?3 AND " ++ position ++ "<=?2 AND (" ++ position ++ ">?3 OR " ++ ordinal ++ ">?4)";
+        fn after(comptime position: []const u8, comptime ordinal: ?[]const u8) []const u8 {
+            const bounds = position ++ ">=?3 AND " ++ position ++ "<=?2";
+            const field = ordinal orelse return bounds;
+            return bounds ++ " AND (" ++ position ++ ">?3 OR " ++ field ++ ">?4)";
         }
-        fn before(comptime position: []const u8, comptime ordinal: []const u8) []const u8 {
-            return position ++ ">=?5 AND " ++ position ++ "<=?2 AND (" ++ position ++ "<?2 OR " ++ ordinal ++ "<?3)";
+        fn before(comptime position: []const u8, comptime ordinal: ?[]const u8) []const u8 {
+            const bounds = position ++ ">=?5 AND " ++ position ++ "<=?2";
+            const field = ordinal orelse return bounds;
+            return bounds ++ " AND (" ++ position ++ "<?2 OR " ++ field ++ "<?3)";
         }
     };
     const order = if (forward) " ORDER BY 1,2 LIMIT 17" else " ORDER BY 1 DESC,2 DESC LIMIT 17";
     const sources = activitySources(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order);
     return rsql.Read(.{
         .loop_debt = true,
-        .sql = std.fmt.comptimePrint("WITH RECURSIVE {s}, setting_changes AS ({s}), tool_completions AS ({s}), visible_admissions AS ({s}), visible_values AS ({s}), visible_users AS ({s}), delivered_entries AS ({s}), entries AS ({s}), completions AS ({s}), others AS ({s}), changes AS ({s}) SELECT position,ordinal FROM entries " ++
+        .sql = std.fmt.comptimePrint("WITH RECURSIVE {s}, setting_changes AS ({s}), {s}, visible_admissions AS ({s}), visible_values AS ({s}), visible_users AS ({s}), delivered_entries AS ({s}), entries AS ({s}), completions AS ({s}), others AS ({s}), changes AS ({s}) SELECT position,ordinal FROM entries " ++
             "UNION ALL SELECT position,ordinal FROM completions UNION ALL SELECT position,ordinal FROM others UNION ALL SELECT position,ordinal FROM changes{s}", .{ session_settings.revision_fields_cte, activitySettingChanges(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order), activityToolSources(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order), activityVisibleInputs(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", false, input_kinds), activityValueInputs(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order), activityVisibleInputs(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", true, input_kinds), activityDeliveredEntries(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order), sources[0], sources[1], sources[2], sources[3], order }),
         .Args = if (forward) struct { session: []const u8, end: u64, position: u64, ordinal: u64, kinds: u64 } else struct { session: []const u8, position: u64, ordinal: u64, kinds: u64, lower: u64 },
         .Row = ActivityPageRow,
