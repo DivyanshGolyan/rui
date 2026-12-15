@@ -2043,12 +2043,11 @@ pub const AdmitModel = struct {
             const slot = member.preparation;
             var key: PressureKey = .{ .session = facts.head.ref, .covered = coverage.covered, .frontier = coverage.frontier, .results = coverage.results, .cutoff = selection.cutoff.get(), .first = first_admission };
             const measured = member.measurement;
-            switch (turn_policy.Weighing.of(purpose, turn_policy.compactingBytes(compaction), .weighed, .{
+            switch (turn_policy.Weighing.of(purpose, turn_policy.compactingBytes(compaction), .{
                 .matching = if (slot) |prepared| prepared.matches(member.kind, selection, facts, coverage) else false,
                 .ready = slot != null and slot.?.phase == .ready,
             })) {
                 .unguarded => {},
-                .compact => purpose = .compaction,
                 .prepared => {
                     const prepared = slot.?;
                     selection.cutoff = prepared.selection.cutoff;
