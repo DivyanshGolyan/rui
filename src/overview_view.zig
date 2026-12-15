@@ -1693,9 +1693,7 @@ const Multi = struct {
     }
 
     fn stage(self: *Multi, row: *const Row, changes: bool) !void {
-        if (row.active()) {
-            if (row.creator == null and !self.marked.contains(row.reference) and !(changes and self.roster.contains(row.reference))) return;
-        } else if (!changes or (!self.marked.contains(row.reference) and !self.roster.contains(row.reference))) return;
+        if (!row.active() and (!changes or !self.roster.contains(row.reference))) return;
         try self.staged.append(self.gpa, .{ .ref = row.reference, .member = .of(row) });
     }
 
@@ -14567,4 +14565,45 @@ test "multi-select upgrade preserves unsent requests for departure and resumes a
         } else return error.MissingAction;
         try std.testing.expect(!std.meta.eql(first, next));
     }
+}
+
+test "multi-select retains evicted roots and descendants across delta and full walks" {
+    const rows = try std.testing.allocator.alloc(Listed, max_rows + 1);
+    defer std.testing.allocator.free(rows);
+    for (rows, 0..) |*row, i| {
+        var ref: Reference = undefined;
+        _ = try std.fmt.bufPrint(&ref, "c{d:0>5}", .{i});
+        row.* = session(&ref, .{ .finished = ago(10 + i) }, .{});
+    }
+    for ([_]bool{ false, true }) |child| {
+        if (child) {
+            rows[1].descendant_count = 1;
+            rows[max_rows].creator = rows[1].reference;
+        }
+        const ref = rows[max_rows].reference;
+        var state = try opened(rows[1..]);
+        defer testRelease(&state);
+        state.cursor.selected = .{ .session = ref };
+        _ = try press(&state, .toggle_row);
+        state.cursor.selected = .{ .session = rows[1].reference };
+        _ = try refresh(&state, .changed, testToken(2), rows[0..1]);
+        try std.testing.expect(state.find(ref) == null);
+        try std.testing.expect(state.marked(ref));
+        _ = try refresh(&state, .full, testToken(3), rows);
+        try std.testing.expect(state.find(ref) == null);
+        try std.testing.expectEqual(ref, (try press(&state, .bulk_archive)).slice()[0].archive.reference);
+    }
+}
+
+test "multi-select retains a root marked between full traversal pages" {
+    var root = session("a1b2c3", .{ .finished = ago(10) }, .{});
+    var state = try opened(&.{root});
+    defer testRelease(&state);
+    _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
+    root.read_version = testToken(2);
+    _ = try step(&state, .{ .list = .{ .page = .{ .rows = &.{root}, .answer = null } } });
+    _ = try press(&state, .toggle_row);
+    _ = try answerWalk(&state, .full, testToken(2), &.{});
+    try std.testing.expect(state.marked(root.reference));
+    try std.testing.expect(state.multi.roster.contains(root.reference));
 }
