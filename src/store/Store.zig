@@ -2154,6 +2154,8 @@ pub const Store = struct {
 
     fn settleActionAttemptHeld(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: AttemptResult, faults: Faults) !ActionSettlement {
         if (result.value == .text and result.agents_md.len == 0) {
+            if (result.value.text.len == 0) return error.InvalidActionResult;
+            if (faults.content_import) return error.InjectedContentImportFailure;
             var inputs = [1]action_domain.SettlePlan.Input{.{
                 .id = binding.action_id,
                 .session = binding.session,
@@ -2167,7 +2169,7 @@ pub const Store = struct {
                 const entry = try enter(self, .fromControl(faults.control_trace));
                 defer entry.release();
                 var answers: [1]transition.Plan(action_domain.SettlePlan).Answer = undefined;
-                _ = try entry.finish(error{}, transition.Plan(action_domain.SettlePlan).run(&entry, &inputs, &answers, .{ .cap = 1, .faults = faults }));
+                _ = try entry.finish(error{}, transition.Plan(action_domain.SettlePlan).run(&entry, &inputs, &answers, .{ .cap = 1, .faults = faults, .before_commit = if (faults.before_commit) error.InjectedCommitFailure else null }));
                 switch (answers[0].verdict) {
                     .committed => |settled| return settled,
                     .gone, .declined => return error.StaleActionAttemptBinding,

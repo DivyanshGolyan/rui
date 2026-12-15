@@ -609,7 +609,7 @@ const cell_domain = rule_agreement.cell_domain;
 
 const OuterAction = rule_agreement.Relation("outer_action", &.{ "action_id", "session_ref" }, 1);
 const OuterOperation = rule_agreement.Relation("outer_operation", &.{"turn_id"}, 1);
-const SessionStop = rule_agreement.Relation("command", &.{ "session_ref", "action_cutoff", "selected_turn_id", "admission_cutoff", "action_id", "kind", "accepted", "resolution_position" }, 1);
+const SessionStop = rule_agreement.Relation("command", &.{ "session_ref", "action_cutoff", "selected_turn_id", "admission_cutoff", "action_id", "kind", "accepted", "resolution_position", "target" }, 1);
 const SessionStopOwed = rule_agreement.WordRelation("session_inbox", &.{ "target_ref", "applied_at", "kind" }, 1, &.{ null, null, &.{ "approval", "stop" } });
 const ActionStop = rule_agreement.Relation("action_stop", &.{"target_action_id"}, 1);
 const OuterMessage = rule_agreement.Relation("outer_message", &.{ "admission_id", "session_ref" }, 1);
@@ -631,12 +631,12 @@ const StopWorld = rule_agreement.World(.{
 
 const null_domain = [_]?i64{null};
 const session_admission_domain = null_domain;
-const session_domains = [_][]const ?i64{ &cell_domain, &cell_domain, &cell_domain, &session_admission_domain, &null_domain, &null_domain, &null_domain, &null_domain };
-const stop_cutoff_domains = [_][]const ?i64{ &cell_domain, &cell_domain, &cell_domain, &cell_domain, &null_domain, &null_domain, &null_domain, &null_domain };
+const session_domains = [_][]const ?i64{ &cell_domain, &cell_domain, &cell_domain, &session_admission_domain, &null_domain, &null_domain, &null_domain, &null_domain, &null_domain };
+const stop_cutoff_domains = [_][]const ?i64{ &cell_domain, &cell_domain, &cell_domain, &cell_domain, &null_domain, &null_domain, &null_domain, &null_domain, &null_domain };
 const command_kind_domain = [_]?i64{ 3, 9 };
 const command_flag_domain = [_]?i64{ 0, 1 };
 const command_resolution_domain = [_]?i64{ null, 1 };
-const direct_command_domains = [_][]const ?i64{ &null_domain, &null_domain, &null_domain, &null_domain, &cell_domain, &command_kind_domain, &command_flag_domain, &command_resolution_domain };
+const direct_command_domains = [_][]const ?i64{ &null_domain, &null_domain, &null_domain, &null_domain, &cell_domain, &command_kind_domain, &command_flag_domain, &command_resolution_domain, &cell_domain };
 const owed_applied_domain = [_]?i64{ 0, 1 };
 const owed_kind_domain = [_]?i64{ 1, 2 };
 const owed_domains = [_][]const ?i64{ &cell_domain, &owed_applied_domain, &owed_kind_domain };
@@ -733,7 +733,7 @@ test "SH-180 the stop rules answer every small world as SQLite does" {
         try rule_agreement.expectSplit(family);
     }
 
-    try std.testing.expectEqual(@as(usize, 75006), worlds);
+    try std.testing.expectEqual(@as(usize, 76734), worlds);
 }
 
 const consistent_kind_domain = [_]?i64{ null, 1, 2, 4 };

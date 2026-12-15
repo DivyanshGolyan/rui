@@ -723,7 +723,7 @@ pub fn Plan(comptime T: type) type {
                         if (comptime @hasField(T.Values, "contents")) try values.contents.save(writer);
                         var issued: T.Identities = undefined;
                         inline for (comptime std.meta.fieldNames(T.Identities)) |name| {
-                            @field(issued, name) = if (comptime std.mem.eql(u8, name, "second")) try writer.second() else try writer.identity(@field(store_core.Identity, name));
+                            @field(issued, name) = if (@hasDecl(T, "needs") and !T.needs(&values, name)) 0 else if (comptime std.mem.eql(u8, name, "second")) try writer.second() else try writer.identity(@field(store_core.Identity, name));
                         }
                         entry.store.touchedSessions().touch(&row.head.ref, row.head.workspace_key.get());
                         const writes = T.rows(&values, issued);
