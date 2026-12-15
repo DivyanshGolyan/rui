@@ -4,11 +4,15 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 
 import { Rui, RuiStartError, RuiUnavailableError, type HostSettings, type ClientOptions, type ExitEvent } from "../src/index.ts";
 import { WIRE_VERSION } from "../src/transport.ts";
 import { INHERITED_ENVIRONMENT } from "../src/client.ts";
+
+const tmpOwnedByThisFile = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-rt-")));
+process.env.TMPDIR = tmpOwnedByThisFile;
+after(() => rmSync(tmpOwnedByThisFile, { recursive: true, force: true }));
 
 const binary = process.env.RUI_BINARY;
 const skip = binary ? false : "set RUI_BINARY to a built rui";
