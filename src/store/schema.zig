@@ -2028,6 +2028,33 @@ test "model call timing format 68 migration preserves format 67 resolutions with
     try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(database, "UPDATE model_operation SET first_event_ms=-1"));
 }
 
+test "schema 164 stop migration backfills edges, preserves pending causes and seeds applied receipts above the saved mark" {
+    var raw: ?*c.sqlite3 = null;
+    defer _ = c.sqlite3_close(raw);
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &raw));
+    const database = raw.?;
+    try sqlite.exec(database, @embedFile("migration_baseline.sqlite.sql"));
+    try sqlite.exec(database, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
+    try sqlite.exec(database, @embedFile("migration_baseline_rows.sql"));
+    for (migrations) |step| {
+        if (step.from == 163) break;
+        try applySqliteStep(database, step);
+    }
+    try sqlite.exec(database, "UPDATE session SET parent_ref='d8mv7p' WHERE session_ref='brhkcj';" ++
+        "UPDATE store SET command_seq_mark=100000;" ++
+        "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,cause_position,applied_at,outcome) VALUES" ++
+        "(901001,'brhkcj','d8mv7p','stop',501,1,'applied'),(901002,'brhkcj','d8mv7p','stop',502,0,NULL),(901003,'gone00','d8mv7p','stop',503,1,'gone')");
+    const step = migrations[163 - migration_baseline];
+    try sqlite.exec(database, "SAVEPOINT cycle;UPDATE session SET parent_ref='brhkcj' WHERE session_ref='d8mv7p'");
+    try std.testing.expectError(error.SqliteExecFailed, applySqliteStep(database, step));
+    try sqlite.exec(database, "ROLLBACK TO cycle;RELEASE cycle");
+    try applySqliteStep(database, step);
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_child WHERE sender_ref='d8mv7p' AND child_ref='brhkcj'"));
+    try std.testing.expectEqual(@as(u32, 3), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_outbox WHERE (cause_position=501 AND answer=1) OR (cause_position=502 AND answer IS NULL) OR (cause_position=503 AND answer=0)"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM command WHERE command_key LIKE 'rui.core/stop/%/brhkcj/%/d8mv7p/%/501' AND command_seq>100000 AND accepted=1 AND stop_position IS NULL"));
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_inbox WHERE kind='stop'"));
+}
+
 test "schema 80 creator migration retains all prior session facts and backfills only known parents" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
