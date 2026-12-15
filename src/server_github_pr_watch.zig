@@ -174,7 +174,7 @@ const Worker = struct {
                     if (try self.publish(notice)) return self.complete(.succeeded, notice);
                 }
             }
-            const outcome = try @import("github_subscription.zig").poll(self.allocator, &client, spec.target, subscription, sources, self, now_s, self.seed);
+            const outcome = try @import("github_subscription.zig").poll(self.allocator, cycle.allocator(), &client, spec.target, subscription, sources, self, now_s, self.seed);
             switch (outcome) {
                 .finish => |bytes| return self.complete(.succeeded, bytes),
                 .wait => |next| {

@@ -9,14 +9,12 @@ const Text = []const u8;
 
 pub const Outcome = union(enum) { wait: i64, finish: Text };
 
-const Batch = struct { rows: []const sample.Observation, changes: sample.Changes };
+const Batch = struct { checkpoint: sources.Checkpoint, changes: sample.Changes };
 
 fn read(arena: Allocator, client: *Client, target: Target, source: *const sources.Source, subscription: Subscription, previous: ?sources.Checkpoint) !Batch {
     const rows = if (previous) |p| p.rows else null;
-    const runs = if (previous) |p| p.runs else null;
-    client.workflow_state = if (previous) |p| p.workflow_state else null;
-    const current = try sources.observe(arena, client, target, source.name, rows, runs);
-    return .{ .rows = current, .changes = try sample.compare(arena, subscription, rows, current) };
+    const current = try sources.observe(arena, client, target, source.name, previous);
+    return .{ .checkpoint = current, .changes = try sample.compare(arena, subscription, rows, current.rows) };
 }
 
 fn failure(arena: Allocator, source: *sources.Source, now: i64, err: anyerror, retry_at: ?i64, jitter: u32) !?Text {
@@ -35,28 +33,26 @@ fn incomplete(checkpoint: sources.Checkpoint) bool {
     return false;
 }
 
-pub fn poll(allocator: Allocator, client: *Client, target: Target, subscription: Subscription, plan: []sources.Source, sink: anytype, now: i64, seed: u64) !Outcome {
+pub fn poll(allocator: Allocator, results: Allocator, client: *Client, target: Target, subscription: Subscription, plan: []sources.Source, sink: anytype, now: i64, seed: u64) !Outcome {
     defer client.endPoll();
     if (client.revoked) return error.AuthenticationFailed;
     if (client.blockedUntil(now)) |deadline| return .{ .wait = deadline };
     var terminal: ?Text = null;
     var next: i64 = std.math.maxInt(i64);
     for (plan, 0..) |*source, i| {
-        if (client.revoked or client.retry_at != null) break;
         if (terminal != null and (source.checkpoint == null or source.schedule.failures != 0)) continue;
         if (source.schedule.next <= now or terminal != null) {
             var storage = std.heap.ArenaAllocator.init(allocator);
             defer storage.deinit();
             const arena = storage.allocator();
-            client.runs = null;
-            client.deadline = sink.stepDeadline();
+            if (!client.beginSource(sink.stepDeadline())) break;
             const jitter: u32 = @truncate(std.hash.Wyhash.hash(seed +% i, std.mem.asBytes(&now)));
             const previous = try source.previous(arena);
             const batch = read(arena, client, target, source, subscription, previous) catch |err| {
                 if (err == error.Cancelled or err == error.OutOfMemory) return err;
                 if (terminal != null) continue;
                 if (try failure(arena, source, @max(now, sink.now()), err, client.retry_at, jitter)) |notice| {
-                    if (try sink.publish(notice)) return .{ .finish = try client.memory.dupe(u8, notice) };
+                    if (try sink.publish(notice)) return .{ .finish = try results.dupe(u8, notice) };
                 }
                 next = @min(next, source.schedule.next);
                 if (client.retry_at != null) break;
@@ -66,23 +62,23 @@ pub fn poll(allocator: Allocator, client: *Client, target: Target, subscription:
             for (changes.deliveries.items) |delivery| {
                 const encoded = try @import("github_delivery.zig").encode(arena, delivery, @import("github_pr_watch.zig").max_resolution_bytes);
                 if (delivery.end == .target_terminal) {
-                    terminal = try client.memory.dupe(u8, encoded);
+                    terminal = try results.dupe(u8, encoded);
                     break;
                 }
                 if (terminal != null) {
                     _ = try sink.publish(encoded);
-                } else if (delivery.end != null or try sink.publish(encoded)) return .{ .finish = try client.memory.dupe(u8, encoded) };
+                } else if (delivery.end != null or try sink.publish(encoded)) return .{ .finish = try results.dupe(u8, encoded) };
             }
             if (terminal != null) continue;
-            const checkpoint: sources.Checkpoint = .{ .rows = batch.rows, .runs = client.runs, .workflow_state = client.workflow_state };
+            const checkpoint = batch.checkpoint;
             const finished = @max(now, sink.now());
             if (incomplete(checkpoint)) {
                 if (try failure(arena, source, finished, error.ObservationGap, client.retry_at, jitter)) |notice| {
-                    if (try sink.publish(notice)) return .{ .finish = try client.memory.dupe(u8, notice) };
+                    if (try sink.publish(notice)) return .{ .finish = try results.dupe(u8, notice) };
                 }
             } else if (source.schedule.success(finished, changes.active, checkpoint.active(), jitter)) {
                 const notice = try std.json.Stringify.valueAlloc(arena, .{ .event = "watch.recovered", .source = source.name }, .{});
-                if (try sink.publish(notice)) return .{ .finish = try client.memory.dupe(u8, notice) };
+                if (try sink.publish(notice)) return .{ .finish = try results.dupe(u8, notice) };
             }
             try source.save(allocator, checkpoint);
         }
@@ -134,7 +130,7 @@ test "GitHub shifted repository page retries from the last complete sample" {
     for ([_]Text{ "[" ++ first ++ "]", "[" ++ second ++ "]", clean, clean }, 0..) |body, index| {
         if (index == 1) try client.cache.put(arena, try arena.dupe(u8, path ++ "2"), .{ .status = 200, .body = try arena.dupe(u8, clean) });
         try client.cache.put(arena, try arena.dupe(u8, path ++ "1"), .{ .status = 200, .body = try arena.dupe(u8, body), .link = if (index == 1) try arena.dupe(u8, "<https://api.github.com" ++ path ++ "2>; rel=\"next\"") else null });
-        const outcome = try poll(arena, &client, target, sub, plan, &sink, plan[0].schedule.next, 0);
+        const outcome = try poll(arena, arena, &client, target, sub, plan, &sink, plan[0].schedule.next, 0);
         try std.testing.expect(outcome == .wait);
         try std.testing.expectEqual(@as(u32, @intFromBool(index == 1)), plan[0].schedule.failures);
         try std.testing.expectEqual(@as(usize, @intFromBool(index >= 2)), sink.delivered);
@@ -189,18 +185,18 @@ test "GitHub poll shares reads within a cycle and observes a changed check after
             const plan = try sources.plan(arena, .check_run, sub);
             var shared = try client.get(arena, .{ .resource = "/repos/a/b/check-runs/18" });
             shared.deinit(arena);
-            const initial = try poll(arena, &client, target, sub, plan, self, 0, 0);
+            const initial = try poll(arena, arena, &client, target, sub, plan, self, 0, 0);
             try std.testing.expect(initial == .wait);
             const reset = initial.wait + 10;
             client.retry_at = reset;
-            try std.testing.expectEqual(reset, (try poll(arena, &client, target, sub, plan, self, reset - 1, 0)).wait);
-            const last = try poll(arena, &client, target, sub, plan, self, reset, 0);
+            try std.testing.expectEqual(reset, (try poll(arena, arena, &client, target, sub, plan, self, reset - 1, 0)).wait);
+            const last = try poll(arena, arena, &client, target, sub, plan, self, reset, 0);
             try std.testing.expect(last == .finish);
             const result = try std.json.parseFromSliceLeaky(std.json.Value, arena, last.finish, .{});
             const rejected = try sources.plan(arena, .check_run, sub);
-            const retry = try poll(arena, &client, target, sub, rejected, self, reset, 0);
+            const retry = try poll(arena, arena, &client, target, sub, rejected, self, reset, 0);
             try std.testing.expect(retry == .wait and retry.wait >= reset + 300 and retry.wait <= reset + 305);
-            try std.testing.expectError(error.AuthenticationFailed, poll(arena, &client, target, sub, rejected, self, retry.wait, 0));
+            try std.testing.expectError(error.AuthenticationFailed, poll(arena, arena, &client, target, sub, rejected, self, retry.wait, 0));
             try std.testing.expectEqualStrings("success", result.object.get("check_run").?.object.get("conclusion").?.string);
         }
     };
@@ -284,13 +280,13 @@ test "GitHub closure drains healthy comments with or without a lifecycle baselin
         const plan = try sources.plan(arena, .issue, sub);
         try client.cache.put(arena, try arena.dupe(u8, issue), .{ .status = if (available) 200 else 503, .body = try arena.dupe(u8, if (available) opened else "{}") });
         try client.cache.put(arena, try arena.dupe(u8, comments), .{ .status = 200, .body = try arena.dupe(u8, "[]") });
-        try std.testing.expect((try poll(arena, &client, target, sub, plan, &sink, 0, 0)) == .wait);
+        try std.testing.expect((try poll(arena, arena, &client, target, sub, plan, &sink, 0, 0)) == .wait);
         try std.testing.expectEqual(available, plan[0].checkpoint != null);
         try std.testing.expect(plan[1].checkpoint != null);
         plan[1].schedule.next = plan[0].schedule.next + 60;
         try client.cache.put(arena, try arena.dupe(u8, issue), .{ .status = 200, .body = try arena.dupe(u8, closed) });
         try client.cache.put(arena, try arena.dupe(u8, comments), .{ .status = 200, .body = try arena.dupe(u8, last) });
-        const result = try poll(arena, &client, target, sub, plan, &sink, plan[0].schedule.next, 0);
+        const result = try poll(arena, arena, &client, target, sub, plan, &sink, plan[0].schedule.next, 0);
         try std.testing.expect(result == .finish);
         try std.testing.expectEqual(1, sink.count);
     }

@@ -2,6 +2,7 @@ const std = @import("std");
 const watch = @import("github_pr_watch.zig");
 const workflow = @import("github_workflow_attempt.zig");
 const rest_link = @import("github_rest_link.zig");
+const wire = @import("github_ci_wire.zig");
 const requests = @import("github_workflow_requests.zig");
 
 pub const Read = requests.Read;
@@ -137,6 +138,85 @@ const CandidatePull = struct {
 
 pub fn pullFromJson(a: std.mem.Allocator, root: Value) error{OutOfMemory}!?WirePull {
     return decode(WirePull, a, root);
+}
+
+pub fn retryExact(err: anyerror) bool {
+    return switch (err) {
+        error.InvalidResponse, error.AccessDenied, error.HttpFailure, error.RequestFailed => true,
+        else => false,
+    };
+}
+
+const Observation = @import("github_sample.zig").Observation;
+
+pub fn observeRuns(a: std.mem.Allocator, client: anytype, pr: watch.PrKey, head: watch.Digest, pull: WirePull, state: *State, tracker: *const watch.AttemptTracker, prior: *std.AutoHashMapUnmanaged(workflow.Attempt.Key, Observation)) ![]const Observation {
+    var reader = RunReader(@TypeOf(client)){ .arena = a, .client = client, .pr = pr };
+    const result = try sample(a, &reader, pr, head, pull, state, tracker);
+    if (result.coverage != .complete) return error.ObservationGap;
+    var results: std.ArrayList(Observation) = .empty;
+    for (result.exact) |attempt| {
+        _ = prior.remove(attempt.key);
+        try results.append(a, reader.exact.get(attempt.key).?.?);
+    }
+    const due = try tracker.dueKeys(head, .complete, result.current, try a.alloc(workflow.Attempt.Key, tracker.len));
+    for (due) |key| {
+        const old = prior.get(key) orelse continue;
+        const proof = state.identity(key.run) orelse continue;
+        if (proof.isRevoked()) continue;
+        var retained = old;
+        retained.workflow_pending = old.workflow_pending or reader.exact.contains(key);
+        try results.append(a, retained);
+    }
+    for (result.current) |attempt| {
+        const row = reader.current.get(@backingInt(attempt.key.run)).?;
+        try results.append(a, try wire.observation(a, .workflow_run, row, false));
+    }
+    if (result.attribution_incomplete) {
+        if (results.items.len == 0) return error.ObservationGap;
+        results.items[0].workflow_pending = true;
+    }
+    return results.items;
+}
+
+fn RunReader(comptime Client: type) type {
+    return struct {
+        arena: std.mem.Allocator,
+        client: Client,
+        pr: watch.PrKey,
+        current: std.AutoHashMapUnmanaged(u64, Value) = .empty,
+        exact: std.AutoHashMapUnmanaged(workflow.Attempt.Key, ?Observation) = .empty,
+
+        const Reply = struct { value: Value, link: ?[]const u8 };
+
+        fn read(self: *@This(), request: Read) !?Reply {
+            if (request == .rest and request.rest == .exact_attempt) try self.exact.put(self.arena, request.rest.exact_attempt, null);
+            return self.fetch(request) catch |err| {
+                if (request == .rest and request.rest == .runs) return err;
+                if (retryExact(err)) return null;
+                return err;
+            };
+        }
+
+        fn fetch(self: *@This(), request: Read) anyerror!Reply {
+            const a = self.arena;
+            var response: @import("github_transport.zig").Response = switch (request) {
+                .rest => |rest| try self.client.get(a, .{ .resource = try rest.path(a, self.pr) }),
+                .rollup => |query| try self.client.graphql(a, .{ .workflow_rollup = .{ .pr = self.pr, .rollup = query } }),
+            };
+            defer response.deinit(a);
+            const value = try @import("github_pages.zig").decode(Value, a, response);
+            if (request == .rest) switch (request.rest) {
+                .runs => {
+                    const runs = try wire.field(value, "workflow_runs");
+                    if (runs != .array) return error.InvalidResponse;
+                    for (runs.array.items) |row| try self.current.put(a, try wire.id(row, "id"), row);
+                },
+                .exact_attempt => |key| try self.exact.put(a, key, try wire.observation(a, .workflow_run, value, false)),
+                .candidates => {},
+            };
+            return .{ .value = value, .link = if (response.link) |header| try a.dupe(u8, header) else null };
+        }
+    };
 }
 
 pub fn sample(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, head: watch.Digest, pull: WirePull, state: *State, tracker: *const watch.AttemptTracker) !Sample {

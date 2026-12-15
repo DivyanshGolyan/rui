@@ -64,14 +64,22 @@ pub fn plan(arena: Allocator, target: catalog.Target, sub: Subscription) ![]Sour
     return sources.items;
 }
 
-pub fn observe(arena: Allocator, client: anytype, target: Target, event: Text, previous: ?[]const Observation, previous_runs: ?[]const Observation) ![]const Observation {
+const ci = @import("github_ci.zig");
+
+pub fn observe(arena: Allocator, client: anytype, target: Target, event: Text, prior: ?Checkpoint) !Checkpoint {
+    var progress: ci.Progress = .{ .workflow_state = if (prior) |p| p.workflow_state else null };
+    const rows = try collect(arena, client, target, event, if (prior) |p| p.rows else null, if (prior) |p| p.runs else null, &progress);
+    return .{ .rows = rows, .runs = progress.runs, .workflow_state = progress.workflow_state };
+}
+
+fn collect(arena: Allocator, client: anytype, target: Target, event: Text, previous: ?[]const Observation, previous_runs: ?[]const Observation, progress: *ci.Progress) ![]const Observation {
     const jobs = std.mem.eql(u8, event, "workflow_job");
     switch (target.subject) {
-        .workflow, .workflow_run, .job, .check_run => return @import("github_ci.zig").observe(arena, client, target, jobs, if (jobs) previous_runs else previous),
+        .workflow, .workflow_run, .job, .check_run => return ci.observe(arena, client, target, jobs, if (jobs) previous_runs else previous, progress),
         .pull_request, .commit => {
             if (std.mem.eql(u8, event, "merge_queue")) return @import("github_pull.zig").queue(arena, client, target, previous);
             for ([_]Text{ "check_run", "status", "workflow_run", "workflow_job" }) |name| {
-                if (std.mem.eql(u8, event, name)) return @import("github_ci_scope.zig").observe(arena, client, target, event, if (jobs) previous_runs else previous);
+                if (std.mem.eql(u8, event, name)) return ci.observeScoped(arena, client, target, event, if (jobs) previous_runs else previous, progress);
             }
             for ([_]Text{ "pull_request", "pull_request_review", "pull_request_review_thread", "commit_comment" }) |name| {
                 if (std.mem.eql(u8, event, name)) return @import("github_pull.zig").observe(arena, client, target, event, previous);
