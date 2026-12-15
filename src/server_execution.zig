@@ -1915,11 +1915,12 @@ fn recordUsage(run: *Run, name: @import("connection.zig").Name, epoch: u64, acco
     run.shared.usage.nameAccount(name, epoch, account.slice() orelse "");
     const now = std.Io.Clock.real.now(run.shared.io).toSeconds();
     const seen = std.Io.Clock.awake.now(run.shared.io).nanoseconds;
-    run.shared.usage.recordReading(name, epoch, @intCast(seen), .{
-        .observed_at = @intCast(@max(now, 0)),
-        .primary = windows.primary,
-        .secondary = windows.secondary,
-    });
+    run.shared.usage.record(.{ .device = .{
+        .name = name,
+        .epoch = epoch,
+        .seen = @intCast(seen),
+        .reading = .{ .observed_at = @intCast(@max(now, 0)), .primary = windows.primary, .secondary = windows.secondary },
+    } });
 }
 
 noinline fn saveCatalogAnswer(store: *store_module.Store, work: *ListingWork, status: u16, body: []const u8) !void {
@@ -3869,7 +3870,7 @@ fn completeTransfer(
 
 fn observeCompletion(run: *Run, active: *ProviderSlot, completion: provider.Completion) void {
     if (active.transfer.allowance) |observation| {
-        run.shared.usage.record(observation);
+        run.shared.usage.record(.{ .headers = observation });
         if (run.shared.probes.hooks.observe_allowance) server_host.writeAllowance(run.shared.allowance_diagnostic, observation);
     }
     run.shared.probes.traceCompletionQueue(completion.queued_after, active.owner.binding);
@@ -5358,7 +5359,7 @@ test "forced refresh captures retire before custody publication across Store cla
         }, &retained);
         const epoch = slot.provider.transfer.routedTurn().?.epoch;
         fixture.host.usage.nameAccount(selected, epoch, "ada@example.com");
-        fixture.host.usage.record(.{
+        fixture.host.usage.record(.{ .headers = .{
             .binding = binding,
             .provider = selected,
             .epoch = epoch,
@@ -5366,7 +5367,7 @@ test "forced refresh captures retire before custody publication across Store cla
             .observed_at = 1,
             .seen = 1,
             .primary = .{ .used = .{ .value = 25 }, .minutes = .{ .value = 300 } },
-        });
+        } });
         defer if (slot.* == .provider) {
             slot.provider.transfer.deinit();
             finishCustodyNow(&fixture.run, slot);

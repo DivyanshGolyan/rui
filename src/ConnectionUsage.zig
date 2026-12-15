@@ -30,7 +30,7 @@ pub fn init(io: std.Io) Self {
     return .{ .io = io };
 }
 
-pub fn readingOf(observation: provider.AllowanceObservation) Reading {
+fn readingOf(observation: provider.AllowanceObservation) Reading {
     return .{ .observed_at = @intCast(@max(observation.observed_at, 0)), .primary = windowOf(observation.primary), .secondary = windowOf(observation.secondary) };
 }
 
@@ -67,21 +67,25 @@ pub fn nameAccount(self: *Self, name: connection.Name, epoch: u64, account: []co
     state.latest.set(name, kept) catch {};
 }
 
-pub fn record(self: *Self, observation: provider.AllowanceObservation) void {
-    self.recordReading(observation.provider, observation.epoch, observation.seen, readingOf(observation));
-}
+const Sample = struct { name: connection.Name, epoch: u64, seen: i64, reading: Reading };
 
-pub fn recordReading(self: *Self, name: connection.Name, epoch: u64, seen: i64, reading: Reading) void {
+const Observation = union(enum) { headers: provider.AllowanceObservation, device: Sample };
+
+pub fn record(self: *Self, observation: Observation) void {
+    const sample: Sample = switch (observation) {
+        .headers => |h| .{ .name = h.provider, .epoch = h.epoch, .seen = h.seen, .reading = readingOf(h) },
+        .device => |device| device,
+    };
     const state = self.state.lock(self.io);
     defer self.state.unlock(self.io);
-    var kept: Kept = state.latest.get(name) orelse if (any(reading)) Kept{ .epoch = epoch } else return;
-    if (kept.epoch != epoch) return;
+    var kept: Kept = state.latest.get(sample.name) orelse if (any(sample.reading)) Kept{ .epoch = sample.epoch } else return;
+    if (kept.epoch != sample.epoch) return;
     kept.observed = true;
-    if (any(reading) and (kept.reading == null or kept.seen <= seen)) {
-        kept.reading = reading;
-        kept.seen = seen;
+    if (any(sample.reading) and (kept.reading == null or kept.seen <= sample.seen)) {
+        kept.reading = sample.reading;
+        kept.seen = sample.seen;
     }
-    state.latest.set(name, kept) catch {};
+    state.latest.set(sample.name, kept) catch {};
 }
 
 pub fn fact(self: *Self, name: connection.Name) Fact {
@@ -121,26 +125,26 @@ test "CM-67 a connection's reading keeps the last readable windows and ignores a
     const bare: provider.AllowanceWindow = .{ .used = .{ .value = 3 }, .minutes = .invalid };
     const work = connection.Name.parse("work").?;
     try std.testing.expectEqual(@as(?Reading, null), usage.fact(work).reading);
-    usage.record(observed("work", 10, 10, bare, .{}));
+    usage.record(.{ .headers = observed("work", 10, 10, bare, .{}) });
     try std.testing.expectEqual(@as(?Reading, null), usage.fact(work).reading);
-    usage.record(observed("work", 20, 20, week, bare));
+    usage.record(.{ .headers = observed("work", 20, 20, week, bare) });
     const first = usage.fact(work).reading.?;
     try std.testing.expectEqual(@as(u64, 20), first.observed_at);
     try std.testing.expectEqual(@as(?Window, .{ .used_percent = 25.5, .minutes = 10080, .reset_at = 1700000000 }), first.primary);
     try std.testing.expectEqual(@as(?Window, null), first.secondary);
-    usage.record(observed("work", 30, 30, .{}, .{}));
+    usage.record(.{ .headers = observed("work", 30, 30, .{}, .{}) });
     try std.testing.expectEqual(@as(u64, 20), usage.fact(work).reading.?.observed_at);
-    usage.record(observed("work", 40, 40, .{}, .{ .used = .{ .value = 100 }, .minutes = .{ .value = 300 } }));
+    usage.record(.{ .headers = observed("work", 40, 40, .{}, .{ .used = .{ .value = 100 }, .minutes = .{ .value = 300 } }) });
     const later = usage.fact(work).reading.?;
     try std.testing.expectEqual(@as(u64, 40), later.observed_at);
     try std.testing.expectEqual(@as(?Window, null), later.primary);
     try std.testing.expectEqual(@as(?Window, .{ .used_percent = 100, .minutes = 300, .reset_at = null }), later.secondary);
     try std.testing.expectEqual(@as(?Reading, null), usage.fact(connection.Name.parse("codex").?).reading);
-    usage.record(observed("work", 20, 20, week, .{}));
+    usage.record(.{ .headers = observed("work", 20, 20, week, .{}) });
     try std.testing.expectEqual(@as(u64, 40), usage.fact(work).reading.?.observed_at);
-    usage.recordReading(work, 0, 39, .{ .observed_at = 50, .primary = first.primary, .secondary = null });
+    usage.record(.{ .device = .{ .name = work, .epoch = 0, .seen = 39, .reading = .{ .observed_at = 50, .primary = first.primary, .secondary = null } } });
     try std.testing.expectEqualDeep(later, usage.fact(work).reading.?);
-    usage.recordReading(work, 0, 40, first);
+    usage.record(.{ .device = .{ .name = work, .epoch = 0, .seen = 40, .reading = first } });
     try std.testing.expectEqual(@as(?Window, null), usage.fact(work).reading.?.secondary);
 }
 
@@ -151,7 +155,7 @@ test "CM-71 a connection's reading belongs to its owner epoch: a new epoch drops
     var first = observed("work", 10, 10, week, .{});
     first.epoch = 1;
     usage.begin(work, 1);
-    usage.record(first);
+    usage.record(.{ .headers = first });
     try std.testing.expectEqual(@as(u64, 10), usage.fact(work).reading.?.observed_at);
     usage.begin(work, 1);
     try std.testing.expectEqual(@as(u64, 10), usage.fact(work).reading.?.observed_at);
@@ -159,15 +163,15 @@ test "CM-71 a connection's reading belongs to its owner epoch: a new epoch drops
     try std.testing.expectEqual(@as(?Reading, null), usage.fact(work).reading);
     first.observed_at = 20;
     first.seen = 20;
-    usage.record(first);
+    usage.record(.{ .headers = first });
     try std.testing.expectEqual(@as(?Reading, null), usage.fact(work).reading);
     var second = observed("work", 15, 5, week, .{});
     second.epoch = 2;
-    usage.record(second);
+    usage.record(.{ .headers = second });
     try std.testing.expectEqual(@as(u64, 15), usage.fact(work).reading.?.observed_at);
     usage.begin(work, 3);
     try std.testing.expectEqual(@as(?Reading, null), usage.fact(work).reading);
-    usage.record(first);
+    usage.record(.{ .headers = first });
     try std.testing.expectEqual(@as(?Reading, null), usage.fact(work).reading);
     try std.testing.expectEqual(@as(?Reading, null), usage.fact(connection.Name.parse("home").?).reading);
 }
@@ -182,22 +186,22 @@ test "ACC-1 a connection's account and reading are one fact of its owner epoch: 
     try std.testing.expectEqualDeep(Fact{}, usage.fact(work));
     var ada = observed("work", 10, 10, week, .{});
     ada.epoch = 1;
-    usage.record(ada);
+    usage.record(.{ .headers = ada });
     try std.testing.expectEqualStrings("ada@example.com", usage.fact(work).account.slice());
     try std.testing.expectEqual(@as(u64, 10), usage.fact(work).reading.?.observed_at);
     var empty = observed("work", 12, 12, .{}, .{});
     empty.epoch = 1;
-    usage.record(empty);
+    usage.record(.{ .headers = empty });
     try std.testing.expectEqual(@as(u64, 10), usage.fact(work).reading.?.observed_at);
     usage.begin(work, 2);
     try std.testing.expectEqualDeep(Fact{}, usage.fact(work));
     ada.seen = 30;
-    usage.record(ada);
+    usage.record(.{ .headers = ada });
     usage.nameAccount(work, 1, "ada@example.com");
     try std.testing.expectEqualDeep(Fact{}, usage.fact(work));
     usage.nameAccount(work, 2, "bob@example.com");
     try std.testing.expectEqualDeep(Fact{}, usage.fact(work));
-    usage.recordReading(work, 2, 40, .{ .observed_at = 40, .primary = null, .secondary = null });
+    usage.record(.{ .device = .{ .name = work, .epoch = 2, .seen = 40, .reading = .{ .observed_at = 40, .primary = null, .secondary = null } } });
     const fact_b = usage.fact(work);
     try std.testing.expectEqualStrings("bob@example.com", fact_b.account.slice());
     try std.testing.expectEqual(@as(?Reading, null), fact_b.reading);
