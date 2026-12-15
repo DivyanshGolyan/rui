@@ -1,3 +1,4 @@
+const peer = @import("peer.zig");
 const session_id = @import("../../session_id.zig");
 const compaction_writer = @import("compaction_writer.zig");
 const std = @import("std");
@@ -172,35 +173,9 @@ pub noinline fn readAttemptKind(entry: *const store_core.Entry, binding: Attempt
     defer a.deinit();
     var found: attempt_standing.Result = undefined;
     queueAttemptKind(&a, binding, &found);
-    const links = entry.store.links();
-    if (links.stopsQuiet()) {
-        try runOperationRead(&a);
-        return attemptKindOf(found, binding);
-    }
-    const seen = links.writes;
-    var session: call_session.Result = undefined;
-    var first: action_domain.FirstOwedStop = null;
-    a.read(call_session, .{ .operation_id = binding.operation_id }, &session);
-    action_domain.queueFirstOwedStop(&a, &first);
     try runOperationRead(&a);
-    links.foundStops(seen, first != null);
-    const kind = try attemptKindOf(found, binding);
-    const target = first orelse return kind;
-    const call = session orelse return error.StaleAttemptBinding;
-    if (std.mem.eql(u8, target.target_ref.slice(), call.session_ref.slice())) return error.SupersededByControl;
-    var owed: action_domain.OwedStopOn = null;
-    action_domain.queueOwedStopOn(&a, links, call.session_ref.slice(), &owed);
-    try runOperationRead(&a);
-    if (owed != null) return error.SupersededByControl;
-    return kind;
+    return attemptKindOf(found, binding);
 }
-
-const call_session = rsql.Read(.{
-    .sql = "SELECT session_ref FROM model_call WHERE operation_id=?1",
-    .Args = struct { operation_id: u64 },
-    .Row = struct { session_ref: Bounded(session_id.bytes) },
-    .cardinality = .optional,
-});
 
 pub const standing_columns = "o.turn_id,o.attempt_ordinal,o.resolution_code IS NOT NULL AS resolved,o.interrupted_by_command_key IS NOT NULL AS interrupted";
 
@@ -247,7 +222,7 @@ const attempt_facts = rsql.Read(.{
         "coalesce(o.retry_due_at_ms,0)<>0 AS retry_waiting,o.auth_refresh_claimed AS refresh_claimed," ++
         rsql.session_head_columns ++ "," ++
         "CASE WHEN ?2 THEN " ++ open_call_sql ++ " ELSE 0 END AS turn_open," ++
-        "CASE WHEN ?3 THEN " ++ turn_domain.unowedChildrenSql("o.session_ref") ++ " ELSE 0 END AS unowed_children," ++
+        "s.created_seq,CASE WHEN ?3 THEN " ++ peer.countSql("s.session_ref", "s.created_seq") ++ " ELSE 0 END AS child_count," ++
         "CASE WHEN ?4 AND " ++ operation_effort.refusalEligibleSql("o") ++ " THEN o.effort_source_revision END AS refusable_revision " ++
         "FROM model_call o JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1",
     .Args = struct { operation_id: u64, closes: bool, context_full: bool = false, refusal: bool = false },
@@ -262,7 +237,8 @@ const attempt_facts = rsql.Read(.{
         refresh_claimed: bool,
         session: rsql.SessionHead,
         turn_open: bool,
-        unowed_children: u64,
+        created_seq: rsql.Positive,
+        child_count: u64,
         refusable_revision: ?rsql.Positive,
     },
     .cardinality = .optional,
@@ -431,6 +407,7 @@ const FailureContent = struct {
 };
 
 pub const SettleFailure = struct {
+    pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{
         .refusal = .{ .branch, error.OperationReadFailed },
         .facts = .{ .always, error.OperationReadFailed },
@@ -548,7 +525,7 @@ pub const SettleFailure = struct {
                         const outcome = closedOutcome(close);
                         const positions = try r.positions(session);
                         try turn_domain.queueCloseOr(r, positions, binding.turn_id, outcome, failure.report(), error.StaleAttemptBinding);
-                        if (close.fillsContext()) try turn_domain.queueOwedLevel(r, &row.session.ref, positions.head.next_position.get() + positions.taken - 1, row.unowed_children);
+                        if (close.fillsContext()) peer.propagate(r, &row.session.ref, row.created_seq.get(), positions.head.next_position.get() + positions.taken - 1, row.child_count, null);
                     },
                 }
             },
@@ -556,6 +533,10 @@ pub const SettleFailure = struct {
         if (t.refused_revision) |revision| try queueEffortRefusal(r, session, revision, binding.operation_id, failure.report());
         if (faults.before_commit) return error.InjectedCommitFailure;
         return .commit;
+    }
+
+    pub fn announced(t: *const SettleFailure) ?store_core.Announcement {
+        return if (t.facts != null and t.facts.?.child_count != 0) .peer else null;
     }
 
     pub fn committed(_: *const SettleFailure) Result {}
@@ -843,7 +824,7 @@ fn ContentBatch(comptime width: usize) type {
     });
 }
 
-const LookupRow = struct { content_id: rsql.Positive, digest: [32]u8, byte_length: u64, private: bool };
+const LookupRow = struct { content_id: rsql.Positive, digest: [32]u8, byte_length: u64, private: bool, form: u8 };
 
 fn DuplicateItems(comptime width: usize) type {
     return rsql.Read(.{
@@ -1048,8 +1029,10 @@ const max_lookups = blk: {
 };
 
 const Identity = struct {
-    length: u64,
-    row: packed struct(u64) { content_id: u63, private: bool },
+    content_id: u64 = 0,
+    length: u32,
+    private: bool,
+    form: u8,
 };
 
 const LookupVisitor = struct {
@@ -1064,7 +1047,10 @@ const LookupVisitor = struct {
             return false;
         }
         visitor.rows += 1;
-        if (visitor.batch.find(&.{ .digest = row.digest, .length = row.byte_length, .private = row.private })) |identity| identity.row.content_id = @intCast(row.content_id.get());
+        if (visitor.batch.find(&.{ .digest = row.digest, .length = row.byte_length, .private = row.private })) |identity| {
+            identity.content_id = row.content_id.get();
+            identity.form = row.form;
+        }
         return true;
     }
 };
@@ -1120,7 +1106,7 @@ const HistoryVisitor = struct {
         const batch = visitor.batch;
         const digest = content_string.digest(row.name.slice());
         for (batch.identities[0..batch.identity_count], batch.identity_digests[0..batch.identity_count], 0..) |*identity, *candidate, index| {
-            if (identity.row.private or identity.length != row.name.len or !std.mem.eql(u8, candidate, &digest)) continue;
+            if (identity.private or identity.length != row.name.len or !std.mem.eql(u8, candidate, &digest)) continue;
             batch.withdrawn[index] = true;
         }
         return true;
@@ -1225,7 +1211,7 @@ pub const Batch = struct {
 
     fn find(batch: *Batch, value: *const content_domain.Import) ?*Identity {
         for (batch.identities[0..batch.identity_count], batch.identity_digests[0..batch.identity_count]) |*identity, *digest| {
-            if (identity.length == value.length and identity.row.private == value.private and std.mem.eql(u8, digest, &value.digest)) return identity;
+            if (identity.length == value.length and identity.private == value.private and std.mem.eql(u8, digest, &value.digest)) return identity;
         }
         return null;
     }
@@ -1233,8 +1219,9 @@ pub const Batch = struct {
     fn add(batch: *Batch, value: content_domain.Import) bool {
         if (batch.find(&value) != null) return true;
         if (batch.identity_count == batch_identities) return false;
+        const length = std.math.cast(u32, value.length) orelse return false;
         batch.identity_digests[batch.identity_count] = value.digest;
-        batch.identities[batch.identity_count] = .{ .length = value.length, .row = .{ .content_id = 0, .private = value.private } };
+        batch.identities[batch.identity_count] = .{ .length = length, .private = value.private, .form = @backingInt(value.form) };
         batch.identity_count += 1;
         return true;
     }
@@ -1682,7 +1669,7 @@ const ItemProgress = struct {
     text_length: u64 = 0,
 };
 
-const ContentRow = struct { id: u64, fresh: bool };
+const ContentRow = struct { id: u64, fresh: bool, form: u8 };
 
 const Settlement = struct {
     bash: ?action_domain.BashOffer = null,
@@ -1731,10 +1718,9 @@ const Settlement = struct {
 
     fn content(a: anytype, batch: *Batch, imported: content_domain.Import) !ContentRow {
         const identity = batch.find(&imported) orelse return error.OutputSourceChanged;
-        if (identity.row.content_id != 0) return .{ .id = identity.row.content_id, .fresh = false };
-        const id = try content_domain.insertRow(a, &imported);
-        identity.row.content_id = @intCast(id);
-        return .{ .id = id, .fresh = true };
+        const fresh = identity.content_id == 0;
+        if (fresh) identity.content_id = try content_domain.insertRow(a, &imported);
+        return .{ .id = identity.content_id, .fresh = fresh, .form = identity.form };
     }
 
     fn sinkFor(a: anytype, row: ContentRow, length: u64) !?store_access.ContentSink {
@@ -1901,7 +1887,7 @@ const Settlement = struct {
             const import = try shape.accept(record, metadata.offset);
             const id = switch (import) {
                 .none => continue,
-                .part_text, .target, .pattern => try s.importDecoded(a, batch, record),
+                .part_text, .target, .pattern => (try s.importDecoded(a, batch, record)).id,
                 .part_bag => try s.importBag(a, batch, record, shape.part.?.start, metadata.offset),
                 .item_bag => try s.importBag(a, batch, record, metadata_start, metadata.offset),
                 .message_text => try s.importMessageText(a, batch, record, metadata_start, metadata.offset),
@@ -1951,19 +1937,19 @@ const Settlement = struct {
         return row.id;
     }
 
-    fn importDecoded(s: *Settlement, a: anytype, batch: *Batch, part: OutputMetadataRecord) !u64 {
+    fn importDecoded(s: *Settlement, a: anytype, batch: *Batch, part: OutputMetadataRecord) !ContentRow {
         const row = try content(a, batch, recordImport(&part).?);
-        const sink = try sinkFor(a, row, part.decoded_length) orelse return row.id;
+        const sink = try sinkFor(a, row, part.decoded_length) orelse return row;
         defer sink.close();
         try streamDecoded(s.io, s.output, part, sink, s.faults);
-        return row.id;
+        return row;
     }
 
     fn settleCall(s: *Settlement, a: anytype, batch: *Batch, index: u8, fields: *const CallShape.Fields) !CallRow {
         const name, const call_id, const record = fields.*;
-        const name_content_id = try s.importDecoded(a, batch, name);
-        const call_id_content_id = try s.importDecoded(a, batch, call_id);
-        const arguments_content_id = try s.importDecoded(a, batch, record);
+        const name_content_id = (try s.importDecoded(a, batch, name)).id;
+        const call_id_content_id = (try s.importDecoded(a, batch, call_id)).id;
+        const arguments = try s.importDecoded(a, batch, record);
         s.positions.added(.{ .item = name.decoded_length + call_id.decoded_length + record.decoded_length });
         if (Batch.duplicate(&batch.call_duplicates, index)) return error.InvalidProviderEnvelope;
         const call_facts = try inspectOutputCall(s.io, s.output.source, name, record, &s.tools);
@@ -1986,7 +1972,8 @@ const Settlement = struct {
         var subject: ?tool_record.Description = null;
         if (call_facts.subject()) |text| subject = try tool_record.Description.from(text);
         return .{
-            .content_ids = .{ name_content_id, call_id_content_id, arguments_content_id },
+            .content_ids = .{ name_content_id, call_id_content_id, arguments.id },
+            .arguments_form = arguments.form,
             .facts = call_facts,
             .settled = settled,
             .rejection_content_id = rejection_content_id,
@@ -2005,11 +1992,12 @@ const Settlement = struct {
         const offer = if (action.authorized and runner == .bash) s.bash else null;
         if (offer) |bash| {
             const arguments = FieldCertificate.read(&call.field_metadata, @backingInt(tool_proposal.Field.arguments));
-            try bash.prepare(s.io, .{
+            const launch = try action_domain.BashLaunch.of(.{
                 .turn_id = s.binding.turn_id,
                 .parent_operation_id = s.binding.operation_id,
                 .action_id = action_id,
-            }, s.session, .{ .length = arguments.length, .digest = arguments.digest }, call.content_ids[2] orelse return error.CorruptOutputMetadata, action.timeout_ms, s.message_cutoff);
+            }, arguments, call.content_ids[2] orelse return error.CorruptOutputMetadata, call.arguments_form, action.timeout_ms, bash.timeout_ms, s.message_cutoff);
+            try bash.fill(try action_domain.BashOffer.sender(s.io), s.session.ref, launch);
             s.started = true;
         }
         a.write(insert_action, .{
@@ -2032,6 +2020,7 @@ const Settlement = struct {
 
 const CallRow = struct {
     content_ids: [3]?u64,
+    arguments_form: u8,
     facts: tool_defs.CallFacts,
     settled: tool_defs.CallSettlement,
     rejection_content_id: ?u64,

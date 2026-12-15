@@ -1,3 +1,4 @@
+const peer = @import("domain/peer.zig");
 const std = @import("std");
 const stderr = @import("../stderr.zig");
 const command_reply = @import("../command_reply.zig");
@@ -123,13 +124,13 @@ pub const Store = struct {
     selector: Bounded(store_path.max_bytes),
     fenced: std.atomic.Value(bool) = .init(false),
     commit_generation: std.atomic.Value(u64) = .init(0),
-    touched: change_ring.Touched = .{},
     changes: *Guarded(change_ring.Ring),
     instance: [16]u8 = undefined,
     scratch_use: ScratchUse = .none,
     batch: write_batch.State = .none,
     release_bulk_memory: bool = false,
     testing_content_work: if (@import("builtin").is_test) TestingContentWork else void = if (@import("builtin").is_test) .{} else {},
+    testing_report_uses: if (@import("builtin").is_test) u8 else void = if (@import("builtin").is_test) 0 else {},
     testing_head_oracle: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) true else {},
 
     pub fn servedSet(self: *Store) *provider_route.Served {
@@ -146,6 +147,10 @@ pub const Store = struct {
 
     pub fn links(self: *Store) *link_probe.State {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).links;
+    }
+
+    pub fn touchedSessions(self: *const Store) *change_ring.Touched {
+        return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).touched;
     }
 
     pub fn headsRead(self: *Store) *rsql.HeadsRead {
@@ -682,6 +687,11 @@ pub const Store = struct {
         return @ptrCast(@alignCast(self.scratch(.report)));
     }
 
+    fn peerCommitted(self: *Store) void {
+        self.identities().peer_mail.wrote();
+        if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
+    }
+
     pub fn commitWake(self: *Store) *std.atomic.Value(?*std.Io.Event) {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         return &owned.commit_wake;
@@ -744,8 +754,8 @@ pub const Store = struct {
             .foreign_waiting = self.queue().writeWaiting(),
             .fenced = self.isFenced(),
             .bytes = self.engine.groupBytes(),
-            .announcements = self.identities().admitted_len,
-            .alone = self.loss().loop_alone.load(.acquire) or self.loss().redo_alone,
+            .announcements = self.identities().admitted_len + @as(u8, @intFromBool(self.identities().announce_peer)),
+            .alone = self.loss().runsAlone(),
         };
     }
 
@@ -886,6 +896,8 @@ pub const Store = struct {
         values.taken = .empty;
         values.second = 0;
         values.admitted_len = 0;
+        values.announce_peer = false;
+        values.peer_mail.forget();
         values.survey.kept = .none;
         values.ready.distrust();
         loadIdentities(self, .full) catch |err| {
@@ -925,6 +937,7 @@ pub const Store = struct {
     pub fn scratch(self: *Store, use: ScratchUse) *align(scratch_align) [scratch_bytes]u8 {
         std.debug.assert(self.queue().owned());
         std.debug.assert(self.scratch_use == .none or self.scratch_use == use);
+        if (@import("builtin").is_test and use == .report) self.testing_report_uses +%= 1;
         self.scratch_use = use;
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         return &owned.scratch;
@@ -1283,7 +1296,8 @@ pub const Store = struct {
         command: *const command_input.SessionStopCommand,
         faults: Faults,
     ) SessionStopReply {
-        return self.noteControl(transition.apply(self, command_domain.StopSession, .ofStop(command, false), faults) catch .infrastructure_failure);
+        const result = transition.apply(self, command_domain.StopSession, .ofStop(command), faults) catch return .infrastructure_failure;
+        return self.noteControl(result.reply);
     }
 
     pub fn retrySession(self: *Store, command: *const command_input.SessionRetryCommand, faults: Faults) SessionRetryReply {
@@ -1311,12 +1325,34 @@ pub const Store = struct {
         return self.noteControl(transition.apply(self, command_domain.ArchiveSession, .{ .command = command }, faults) catch .infrastructure_failure);
     }
 
-    pub fn stopOwedSession(self: *Store, command: *const command_input.SessionStopCommand, faults: Faults) SessionStopReply {
-        return self.queue().write(stopOwedSessionHeld, .{ self, command, faults });
+    pub fn receiveStop(self: *Store, mail: *const peer.Envelope, faults: Faults) peer.Receipt {
+        return self.queue().write(receiveStopHeld, .{ self, mail, faults });
     }
 
-    fn stopOwedSessionHeld(self: *Store, command: *const command_input.SessionStopCommand, faults: Faults) SessionStopReply {
-        return self.noteControl(transition.apply(self, command_domain.StopSession, .ofStop(command, true), faults) catch .infrastructure_failure);
+    fn receiveStopHeld(self: *Store, mail: *const peer.Envelope, faults: Faults) peer.Receipt {
+        const result = transition.apply(self, command_domain.StopSession, .{
+            .key = mail.key.slice(),
+            .session = mail.target(),
+            .digest = mail.digest(),
+            .incoming = mail,
+        }, faults) catch return .infrastructure_failure;
+        return switch (result) {
+            .receipt_replayed => .replayed,
+            .reply => |reply| switch (self.noteControl(reply)) {
+                .accepted => .applied,
+                .rejected => .gone,
+                .conflict => .conflict,
+                .infrastructure_failure => .infrastructure_failure,
+            },
+        };
+    }
+
+    pub fn acknowledgeDelivery(self: *Store, mail: *const peer.Envelope, faults: Faults) !bool {
+        return self.queue().write(acknowledgeDeliveryHeld, .{ self, mail, faults });
+    }
+
+    fn acknowledgeDeliveryHeld(self: *Store, mail: *const peer.Envelope, faults: Faults) !bool {
+        return transition.apply(self, command_domain.AcknowledgeDelivery, mail, faults);
     }
 
     pub fn interruptModel(
@@ -1723,7 +1759,7 @@ pub const Store = struct {
         return self.admitModelAttemptInto(admission_kind, faults, null);
     }
 
-    pub fn admitModelAttemptInto(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.Start) !?AttemptAdmission {
+    pub fn admitModelAttemptInto(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.StartWhenIdle) !?AttemptAdmission {
         const mapped = try @import("../os/pages.zig").Mapped(model_admission_domain.AdmissionPreparation).map();
         defer mapped.unmap();
         mapped.value.init();
@@ -1734,25 +1770,42 @@ pub const Store = struct {
         };
     }
 
-    pub fn admitModelAttemptStep(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.Start, preparation: *model_admission_domain.AdmissionPreparation) !model_admission_domain.AdmissionProgress {
-        std.debug.assert(preparation.kind == null or preparation.kind == admission_kind);
+    pub fn admitModelAttemptStep(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.StartWhenIdle, preparation: *model_admission_domain.AdmissionPreparation) !model_admission_domain.AdmissionProgress {
+        var out: [1]AttemptAdmission = undefined;
+        if (try self.admitModels(admission_kind, faults, start, preparation, &out) != 0) return .{ .done = out[0] };
+        return if (preparation.pending()) .progress else .{ .done = null };
+    }
+
+    pub fn admitModels(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.StartWhenIdle, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission) !usize {
+        if (out.len == 0) return 0;
         errdefer preparation.deinit();
-        if (preparation.phase == .weighing) {
-            if (try self.advancePartsPressure(&preparation.read)) preparation.phase = .ready;
-            return .progress;
+        const Work = model_admission_domain.AdmitModel.Work;
+        var work: Work = .{ .select = .{} };
+        if (preparation.pending()) {
+            const owner = preparation.owner();
+            if (preparation.kind != admission_kind) {
+                work.select.skip = owner;
+            } else if (preparation.pendingReady()) {
+                work.select.target = owner;
+            } else {
+                if (preparation.phase == .weighing) {
+                    if (try self.advancePartsPressure(&preparation.read)) preparation.phase = .ready;
+                } else _ = try self.advanceHistoryFloor(preparation.floor.?.value);
+                if (out.len == 1) return 0;
+                work.select.skip = owner;
+            }
         }
-        if (preparation.floor) |mapped| if (!mapped.value.ready) {
-            _ = try self.advanceHistoryFloor(mapped.value);
-            return .progress;
-        };
         if (faults.admission_timing) |timing| timing.requested_ns = Faults.AdmissionTiming.now(self.io);
-        const selected_attempt = try self.queue().write(admitModelAttemptWatched, .{ self, admission_kind, faults, start, preparation });
-        if (selected_attempt != null) {
-            preparation.deinit();
-            return .{ .done = selected_attempt };
-        }
-        if (preparation.pending()) return .progress;
-        return .{ .done = null };
+        while (true) switch (try self.queue().write(admitModelsWatched, .{ self, admission_kind, faults, start, preparation, out, work })) {
+            .done => |n| {
+                if (n != 0 or out.len == 1 or work.select.skip != null or !preparation.pending()) return n;
+                work = .{ .select = .{ .skip = preparation.owner() } };
+            },
+            .next => |next| {
+                if (work == .freeze and self.queue().defers()) try self.settle();
+                work = next;
+            },
+        };
     }
 
     pub fn advancePartsPressure(self: *Store, read: *model_admission_domain.PartsPressure.Read) !bool {
@@ -1767,12 +1820,17 @@ pub const Store = struct {
         return entry.finish(error{}, read.step(&access));
     }
 
-    noinline fn admitModelAttemptWatched(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.Start, preparation: *model_admission_domain.AdmissionPreparation) !?AttemptAdmission {
+    noinline fn admitModelsWatched(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.StartWhenIdle, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
         if (faults.admission_timing) |timing| timing.acquired_ns = Faults.AdmissionTiming.now(self.io);
         defer if (faults.admission_timing) |timing| {
             timing.released_ns = Faults.AdmissionTiming.now(self.io);
         };
-        return self.watchedFrom(try self.admitModelAttemptHeld(admission_kind, faults, start, preparation));
+        const pass = try self.admitModelsHeld(admission_kind, faults, start, preparation, out, work);
+        if (pass == .next) return pass;
+        const n = pass.done;
+        for (out[0..n]) |*answer| answer.* = self.watchedFrom(answer.*).?;
+        if (work.select.skip == null and preparation.pendingReady()) preparation.deinit();
+        return pass;
     }
 
     pub fn watchedFrom(self: *Store, result: ?AttemptAdmission) ?AttemptAdmission {
@@ -1781,13 +1839,12 @@ pub const Store = struct {
         return admission;
     }
 
-    fn admitModelAttemptHeld(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.Start, preparation: *model_admission_domain.AdmissionPreparation) !?AttemptAdmission {
+    fn admitModelsHeld(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.StartWhenIdle, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
         const entry = try enter(self, .none);
         defer entry.release();
-        const starting: ?model_admission_domain.AdmitModel.Starting = if (start) |into| if (self.engine.batches()) .{ .start = into, .selector = &self.selector } else null else null;
-        const outcome = admitPicked(&entry, admission_kind, faults, starting, preparation);
-        if (preparation.phase == .weighing) return null;
-        return entry.finishTransaction(Ordinary.none || error{FloorPreparationRequired}, faults, outcome) catch |err| {
+        var starting: ?model_admission_domain.AdmitModel.Starting = if (start) |into| if (self.engine.batches()) .{ .start = into, .selector = &self.selector } else null else null;
+        const outcome = admitPicked(&entry, admission_kind, faults, if (starting) |*value| value else null, preparation, out, work);
+        return entry.finish(error{FloorPreparationRequired}, outcome) catch |err| {
             if (err != error.FloorPreparationRequired) return err;
             if (preparation.floor) |mapped| {
                 mapped.value.deinit();
@@ -1798,37 +1855,62 @@ pub const Store = struct {
                 preparation.floor = mapped;
             }
             preparation.kind = admission_kind;
-            return null;
+            return .{ .done = 0 };
         };
     }
 
-    fn admitPicked(entry: *const Entry, admission_kind: ModelAdmissionKind, faults: Faults, starting: ?model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation) !?AttemptAdmission {
+    fn admitPicked(entry: *const Entry, admission_kind: ModelAdmissionKind, faults: Faults, starting: ?*model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
+        const T = model_admission_domain.AdmitModel;
+        if (work == .freeze) {
+            const offer = try T.FreezeOffer.run(entry, work.freeze.offered, faults);
+            return .{ .next = .{ .select = .{ .target = work.freeze.session, .offer = offer } } };
+        }
         const store = entry.store;
         const ready = &store.identities().ready;
+        if (work.select.skip != null and out.len > 1 and !ready.current(store.recordedGeneration())) {
+            var reader = ReadAccess.open(entry);
+            defer reader.deinit();
+            errdefer ready.distrust();
+            const queued = store.catchUpReady(&reader, false, null);
+            try reader.run();
+            try ready.settle(queued, store.servedSet());
+        }
+        var inputs: [transition.cohort_max]T.Input = undefined;
+        var contexts: [inputs.len]T.Context = undefined;
+        var picks: [inputs.len]ready_set.Pick = undefined;
         var refreshed = false;
         while (true) {
-            const picked: ?change_ring.Id = if (ready.trusted()) pick: {
-                const answers = ready.answers(connection_pause.Gate.of(store.servedSet(), store.connectionPauses()), admission_kind == .open_turn_message, null);
-                break :pick (if (admission_kind == .tool_continuation) answers.continuation else answers.message) orelse {
-                    preparation.deinit();
-                    return null;
-                };
-            } else null;
-            var missed = false;
-            const first = admitModelAttemptOnce(entry, admission_kind, .weighed, faults, starting, preparation, if (picked) |*id| id else null, &missed);
-            const due = if (first) |_| false else |err| err == error.CompactionDue;
-            if (due and preparation.phase == .candidate) {
-                preparation.phase = .weighing;
-                return null;
+            const cold = !ready.current(store.recordedGeneration());
+            const width = if (work.select.target != null or cold) width: {
+                const session = work.select.target orelse try T.survey(entry, admission_kind) orelse return .{ .done = 0 };
+                if (work.select.skip) |owner| if (std.mem.eql(u8, &session, &owner)) return .{ .done = 0 };
+                inputs[0] = T.input(store, admission_kind, session, 0, if (work.select.skip == null) preparation else null, &contexts[0]);
+                inputs[0].offer = work.select.offer;
+                break :width 1;
+            } else width: {
+                const gate = connection_pause.Gate.of(store.servedSet(), store.connectionPauses());
+                const run = ready.oldestModels(gate, admission_kind, picks[0..@min(out.len, picks.len)]);
+                var count: usize = 0;
+                for (run) |pick| {
+                    if (work.select.skip) |owner| if (std.mem.eql(u8, &pick.session, &owner)) continue;
+                    const slot = if (count == 0 and work.select.skip == null) preparation else null;
+                    inputs[count] = T.input(store, admission_kind, pick.session, count, slot, &contexts[count]);
+                    count += 1;
+                }
+                if (count == 0) return .{ .done = 0 };
+                break :width count;
+            };
+            inputs[0].starting = starting;
+            var stale: T.Stale = .{};
+            const pass = try T.admit(entry, inputs[0..width], preparation, faults, out, &stale);
+            if (ready.trusted() and stale.indices.len != 0) {
+                var reader = ReadAccess.open(entry);
+                defer reader.deinit();
+                errdefer ready.distrust();
+                for (stale.indices.slice()) |i| try ready.refreshModel(&reader, inputs[i].session, stale.stopped.isSet(i), store.servedSet());
             }
-            const outcome = if (due) admitModelAttemptOnce(entry, admission_kind, .over, faults, starting, preparation, if (picked) |*id| id else null, &missed) else first;
-            const stale = picked orelse return outcome;
-            if (!missed) return outcome;
-            if (refreshed) {
-                ready.distrust();
-                continue;
-            }
-            try refreshStale(entry, stale);
+            if (pass == .next or pass.done != 0 or preparation.pending() or cold or work.select.target != null) return pass;
+            if (refreshed) ready.distrust();
             refreshed = true;
         }
     }
@@ -1846,22 +1928,6 @@ pub const Store = struct {
         try ready.settle(queued, store.servedSet());
     }
 
-    noinline fn admitModelAttemptOnce(entry: *const Entry, admission_kind: ModelAdmissionKind, pressure: model_admission_domain.Pressure, faults: Faults, starting: ?model_admission_domain.AdmitModel.Starting, preparation: *model_admission_domain.AdmissionPreparation, picked: ?*const change_ring.Id, missed: *bool) !?AttemptAdmission {
-        const Admit = model_admission_domain.AdmitModel;
-        var admission: Admit = .{ .input = .{
-            .entry = entry,
-            .kind = admission_kind,
-            .pressure = pressure,
-            .preparation = preparation,
-            .faults = faults,
-            .start = starting,
-            .scratch = entry.store.reportScratch(Admit.Scratch),
-            .picked = picked,
-        } };
-        defer missed.* = admission.missed;
-        return transition.run(entry, Admit, &admission, faults);
-    }
-
     pub fn admitNextActionAttempt(
         self: *Store,
         capacity: action_domain.Capacity,
@@ -1875,10 +1941,7 @@ pub const Store = struct {
     pub fn admitNextBash(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, out: *ActionExecutionInput) !?ActionAttemptAdmission {
         const outs = [_]*ActionExecutionInput{out};
         var admissions: BashAdmissions = .{ .outs = &outs };
-        self.admitBash(capacity, timeout_ms, faults, &admissions) catch |err| {
-            _ = try admissions.answers[0];
-            return err;
-        };
+        try self.admitBash(capacity, timeout_ms, faults, &admissions);
         return admissions.answers[0];
     }
 
@@ -1886,12 +1949,28 @@ pub const Store = struct {
         pub const Answer = anyerror!?ActionAttemptAdmission;
 
         outs: []const *ActionExecutionInput,
+        testing: if (@import("builtin").is_test) ?struct {
+            context: *anyopaque,
+            beforePick: ?*const fn (*anyopaque) anyerror!void = null,
+            afterRead: ?*const fn (*anyopaque, []const action_domain.AdmitNextBash.Input) anyerror!void = null,
+        } else void = if (@import("builtin").is_test) null else {},
         answers: [transition.cohort_max]Answer = undefined,
 
         pub fn answered(admissions: *const BashAdmissions) []const Answer {
             return admissions.answers[0..admissions.outs.len];
         }
     };
+
+    pub fn bashDemand(self: *Store, capacity: action_domain.Capacity, most: usize) usize {
+        return self.queue().run(bashDemandHeld, .{ self, capacity, most }) catch @min(most, 1);
+    }
+
+    fn bashDemandHeld(self: *Store, capacity: action_domain.Capacity, most: usize) error{}!usize {
+        const ready = &self.identities().ready;
+        if (!ready.current(self.recordedGeneration())) return @min(most, 1);
+        var picks: [transition.cohort_max]ready_set.ActionPick = undefined;
+        return ready.oldestBash(capacity, picks[0..@min(most, picks.len)]).len;
+    }
 
     pub fn admitBash(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
         std.debug.assert(admissions.outs.len != 0 and admissions.outs.len <= transition.cohort_max);
@@ -1901,10 +1980,13 @@ pub const Store = struct {
     fn admitBashWatched(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
         for (admissions.answers[0..admissions.outs.len]) |*answer| answer.* = null;
         try action_domain.validateTimeout(timeout_ms);
-        try self.admitBashHeld(capacity, timeout_ms, faults, admissions);
+        if (@import("builtin").is_test) if (admissions.testing) |hook| if (hook.beforePick) |before| try before(hook.context);
+        const held = self.admitBashHeld(capacity, timeout_ms, faults, admissions);
         for (admissions.answers[0..admissions.outs.len], admissions.outs) |*answer, out| {
-            if (answer.*) |result| answer.* = self.bashWatchedFrom(out, result) else |_| {}
+            const result = answer.* catch continue;
+            answer.* = self.bashWatchedFrom(out, result);
         }
+        return held;
     }
 
     fn bashWatchedFrom(self: *Store, out: *ActionExecutionInput, result: ?ActionAttemptAdmission) ?ActionAttemptAdmission {
@@ -1923,33 +2005,59 @@ pub const Store = struct {
     fn admitBashPicked(entry: *const Entry, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
         const store = entry.store;
         const ready = &store.identities().ready;
-        const cohort = store.reportScratch(transition.Members(action_domain.AdmitNextBash));
+        const T = action_domain.AdmitNextBash;
+        const Group = transition.Plan(T);
         var free: [transition.cohort_max]u8 = undefined;
         var free_len: usize = admissions.outs.len;
         for (free[0..free_len], 0..) |*at, i| at.* = @intCast(i);
         var refreshed = false;
         while (free_len != 0) {
             var picks: [transition.cohort_max]ready_set.ActionPick = undefined;
-            const surveyed = !ready.trusted();
+            const surveyed = !ready.current(store.recordedGeneration());
             const run = if (surveyed) try oldestBash(entry, capacity, &picks) else ready.oldestBash(capacity, picks[0..free_len]);
             if (run.len == 0) return;
-            cohort.* = .{};
-            for (run, free[0..run.len]) |pick, at| std.debug.assert(cohort.add(.{
-                .offer = .{ .out = admissions.outs[at], .timeout_ms = timeout_ms },
-                .io = store.io,
-                .capacity = capacity,
-                .pick = .{ .session = pick.session, .action_id = pick.key },
-            }));
-            entry.finishCohort(action_domain.AdmitNextBash, cohort, faults);
-            var missed: usize = 0;
-            for (free[0..run.len], cohort.members[0..run.len], 0..) |at, *member, i| {
-                admissions.answers[at] = cohort.answer(i);
-                if (!member.missed) continue;
-                free[missed] = at;
-                missed += 1;
+            var inputs: [transition.cohort_max]T.Input = undefined;
+            var answers: [transition.cohort_max]Group.Answer = undefined;
+            for (run, free[0..run.len], 0..) |pick, at, i| {
+                const offer: action_domain.BashOffer = .{ .out = admissions.outs[at], .timeout_ms = timeout_ms };
+                inputs[i] = .{ .id = pick.key, .session = pick.session, .capacity = capacity, .timeout_ms = timeout_ms, .handle = try action_domain.BashOffer.sender(store.io), .workspace = offer.workspace() };
             }
-            if (missed == 0 or surveyed) return;
-            for (free[run.len..free_len]) |at| {
+            var options: Group.Options = .{
+                .faults = faults,
+                .credit = free_len,
+                .before_commit = if (faults.attempt_before_commit) error.InjectedAttemptCommitFailure else null,
+            };
+            if (@import("builtin").is_test) if (admissions.testing) |hook| {
+                if (hook.afterRead) |after| options.testing = .{ .context = hook.context, .afterRead = after };
+            };
+            const selected = try Group.run(entry, inputs[0..run.len], &answers, options);
+            var missed: usize = 0;
+            var failure: ?anyerror = null;
+            for (selected.slice()) |i| {
+                const at = free[i];
+                switch (answers[i].verdict) {
+                    .deferred => unreachable,
+                    .committed => |launch| admissions.answers[at] = launch.admit(inputs[i], admissions.outs[at]) catch |err| failed: {
+                        failure = failure orelse err;
+                        break :failed err;
+                    },
+                    .declined => {},
+                    .failed => |err| {
+                        switch (err) {
+                            error.SetCountMiss, error.StatementFailed, error.TooManyLookupKeys => {},
+                            else => admissions.answers[at] = err,
+                        }
+                        failure = failure orelse err;
+                    },
+                    .gone => {
+                        free[missed] = at;
+                        missed += 1;
+                    },
+                }
+            }
+            if (failure) |err| return err;
+            if (missed == 0 or surveyed or !ready.trusted()) return;
+            for (free[selected.len..free_len]) |at| {
                 free[missed] = at;
                 missed += 1;
             }
@@ -1958,7 +2066,10 @@ pub const Store = struct {
                 ready.distrust();
                 continue;
             }
-            for (cohort.members[0..run.len]) |*member| if (member.missed) try refreshStale(entry, member.input.pick.session);
+            for (selected.slice()) |i| {
+                if (answers[i].verdict == .gone) try refreshStale(entry, inputs[i].session);
+                if (!ready.trusted()) return;
+            }
             refreshed = true;
         }
     }
@@ -2047,7 +2158,7 @@ pub const Store = struct {
     fn watchHolds(self: *Store, watch: attempt.Watch, hints: []const change_ring.Hint) bool {
         const changes = self.lockChanges();
         defer self.unlockChanges();
-        for (hints) |hint| if (changes.mayHave(&watch.session, watch.generation, changes.newest, hint, &self.touched)) return false;
+        for (hints) |hint| if (changes.mayHave(&watch.session, watch.generation, changes.newest, hint, self.touchedSessions())) return false;
         return true;
     }
 
@@ -2171,7 +2282,7 @@ pub const Store = struct {
     }
 
     fn openImportedOperationHeld(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, faults: Faults) !import_open.Answer {
-        return transition.apply(self, import_open.OpenImported, .{ .session = session, .step = &step, .tool_set_id = tool_set_id }, faults);
+        return transition.apply(self, import_open.OpenImported, .{ .lists = self.reportScratch(model_admission_domain.ImportLists), .session = session, .step = &step, .tool_set_id = tool_set_id }, faults);
     }
 
     pub fn openImportedHead(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, first_kept: u64, faults: Faults) !import_open.Answer {
@@ -2179,7 +2290,7 @@ pub const Store = struct {
     }
 
     fn openImportedHeadHeld(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, first_kept: u64, faults: Faults) !import_open.Answer {
-        return transition.apply(self, import_open.OpenImported, .{ .session = session, .step = &step, .tool_set_id = tool_set_id, .head = .{ .first_kept = first_kept } }, faults);
+        return transition.apply(self, import_open.OpenImported, .{ .lists = self.reportScratch(model_admission_domain.ImportLists), .session = session, .step = &step, .tool_set_id = tool_set_id, .head = .{ .first_kept = first_kept } }, faults);
     }
 
     pub fn resolveImportedCall(self: *Store, session: []const u8, step: history_import_domain.Step, call_id: []const u8, recorded: ImportedResult, faults: Faults) !import_result.Answer {
@@ -2357,19 +2468,24 @@ pub const Store = struct {
     fn catchUpReady(self: *Store, reader: anytype, touching: bool, committed: ?*const rsql.HeadsRead) ?readiness_domain.Ready.Queued {
         const changes = self.lockChanges();
         defer self.unlockChanges();
-        return self.identities().ready.catchUp(reader, self.servedSet(), changes, if (touching) &self.touched else null, committed);
+        return self.identities().ready.catchUp(reader, self.servedSet(), changes, if (touching) self.touchedSessions() else null, committed);
     }
 
-    pub fn nextOwedStop(self: *Store) !?action_domain.OwedStop {
-        return self.queue().run(nextOwedStopHeld, .{self});
+    pub fn nextDelivery(self: *Store) !?peer.Envelope {
+        return self.queue().run(nextDeliveryHeld, .{self});
     }
 
-    fn nextOwedStopHeld(self: *Store) !?action_domain.OwedStop {
+    fn nextDeliveryHeld(self: *Store) !?peer.Envelope {
         const entry = try enter(self, .none);
         defer entry.release();
+        const values = self.identities();
+        if (values.peer_mail.quiet()) return null;
+        const seen = values.peer_mail.writes;
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.none, action_domain.nextOwedStop(&access));
+        const mail = try entry.finish(Ordinary.none, values.discovery.next(&access));
+        values.peer_mail.found(seen, mail != null);
+        return mail;
     }
 
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
@@ -2388,7 +2504,7 @@ pub const Store = struct {
         var refreshed = false;
         while (true) {
             const answers = ready.answers(connection_pause.Gate.of(store.servedSet(), store.connectionPauses()), false, capacity);
-            const picks: ?action_domain.Picks = if (ready.trusted()) .{
+            const picks: ?action_domain.Picks = if (ready.current(store.recordedGeneration())) .{
                 .call = if (answers.call) |pick| pick.key else null,
                 .declined = if (answers.declined) |pick| pick.key else null,
             } else null;
@@ -3040,6 +3156,7 @@ const OutOfLine = struct {
     settled_generation: std.atomic.Value(u64),
     loss: Loss,
     testing_access_passes: if (@import("builtin").is_test) u64 else void,
+    touched: change_ring.Touched,
     heads_read: rsql.HeadsRead,
     links: link_probe.State,
     served: provider_route.Served,
@@ -3053,6 +3170,10 @@ const Loss = struct {
     redo_alone: bool = false,
     rewind_pending: bool = false,
     redo: std.atomic.Value(bool) = .init(false),
+
+    fn runsAlone(loss: *const Loss) bool {
+        return loss.loop_alone.load(.acquire) or loss.redo_alone;
+    }
 
     fn refusesEntry(loss: *const Loss, fenced: bool, admits: bool, loop_entry: bool) bool {
         if (fenced or !admits) return true;
@@ -3068,15 +3189,13 @@ const Loss = struct {
 const ScratchUse = enum(u8) { none, configuration, settlement, action, report };
 
 const Scratch = [scratch_bytes]u8;
-const admission_scratch_bytes = 28448;
-const bash_cohort_bytes = 37696;
-const scratch_bytes = @max(@sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch), admission_scratch_bytes, bash_cohort_bytes);
+const scratch_bytes = @max(@sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch));
 const scratch_align = @max(@alignOf(command_domain.Configuring), @alignOf(model_settlement_domain.Batch));
 
 const accepted_settlement_growth = 20184;
 
 comptime {
-    if (@sizeOf(command_domain.Configuring) > 28328 or scratch_bytes != bash_cohort_bytes)
+    if (scratch_bytes > 28328)
         @compileError(std.fmt.comptimePrint("the Store's scratch is {d} bytes, the configuring scratch {d} and the settlement batch {d}; restate them here", .{ scratch_bytes, @sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch) }));
     if (@sizeOf(model_settlement_domain.Batch) - 4888 > accepted_settlement_growth) @compileError("the settlement batch outgrew what the owner accepted");
 }
@@ -3091,6 +3210,7 @@ fn createRing() error{OutOfMemory}!*Guarded(change_ring.Ring) {
     owned.settled_generation = .init(0);
     owned.loss = .{};
     owned.served = .{};
+    owned.touched = .{};
     owned.heads_read = .{};
     owned.links = .{};
     if (@import("builtin").is_test) owned.testing_access_passes = 0;
@@ -3138,7 +3258,7 @@ pub const Ordinary = struct {
         }
     }
 
-    fn contains(comptime Set: type, err: anyerror) bool {
+    pub fn contains(comptime Set: type, err: anyerror) bool {
         inline for (@typeInfo(Set).error_set.error_names.?) |name| {
             if (err == @field(anyerror, name)) return true;
         }
@@ -3184,14 +3304,8 @@ pub const Entry = struct {
     changes: i64,
     borrowed: if (@import("builtin").is_test) bool else void,
 
-    pub fn finishCohort(entry: *const Entry, comptime T: type, members: *transition.Members(T), faults: Faults) void {
-        members.begin(entry, faults);
-        defer members.release(entry);
-        for (0..members.len) |i| members.answers[i] = entry.finishTransaction(T.Ordinary, faults, members.settle(entry, i, faults));
-    }
-
-    pub fn holdCommit(entry: *const Entry) void {
-        if (entry.store.engine == .mysql) entry.store.engine.mysql.state.armed = false;
+    pub fn runsAlone(entry: *const Entry) bool {
+        return entry.store.loss().runsAlone();
     }
 
     pub fn finish(self: Entry, comptime Expected: type, result: anytype) @TypeOf(result) {
@@ -3248,8 +3362,8 @@ pub const Entry = struct {
                 std.debug.panic("rows of Session {s} changed, but the entry point that changed them did not touch it", .{&id});
             const generation = store.commit_generation.fetchAdd(1, .release) + 1;
             store.identities().survey.kept = if (store.identities().survey.kept == .fresh) .ready else .none;
-            store.identities().ready.recorded(generation, &store.touched);
-            store.recordCommit(generation, &store.touched);
+            store.identities().ready.recorded(generation, store.touchedSessions());
+            store.recordCommit(generation, store.touchedSessions());
         }
         self.trace.mark(.complete);
         if (@import("builtin").is_test) store.identities().hand_edits.left(store.engine.totalChanges());
@@ -3281,10 +3395,12 @@ pub fn enter(self: *Store, trace: EntryTrace) error{StoreFenced}!Entry {
         if (off) self.queue().borrow();
         break :borrowed off;
     } else std.debug.assert(self.queue().owned());
-    self.touched = .{};
+    self.touchedSessions().* = .{};
     self.identities().ready.entering();
-    if (@import("builtin").is_test) clearTouchOracleForTesting(self);
-    if (@import("builtin").is_test) self.identities().hand_edits.entering(self.engine.totalChanges(), &self.identities().ready);
+    if (@import("builtin").is_test) {
+        self.identities().hand_edits.entering(self.engine.totalChanges(), &self.identities().ready);
+        clearTouchOracleForTesting(self);
+    }
     const entry: Entry = .{ .store = self, .trace = trace, .changes = self.engine.totalChanges(), .borrowed = borrowed };
     trace.mark(.acquired);
     if (self.isFenced()) {
@@ -3344,6 +3460,7 @@ const BatchExecutor = struct {
                 self.identities().taken = .empty;
                 self.identities().second = 0;
                 self.identities().admitted_len = 0;
+                self.identities().announce_peer = false;
             }
             if (self.release_bulk_memory) {
                 self.release_bulk_memory = false;
@@ -3360,7 +3477,7 @@ const BatchExecutor = struct {
         if (store.engine != .mysql) return store.engine.control(.commit);
         try store.engine.mysql.queueCommit();
         var closing: GroupCommit = .{ .engine = &store.engine };
-        commitWithSurvey(store, &closing, null, null);
+        commitWithSurvey(store, &closing, null);
         if (closing.failure) |err| return err;
         if (store.identities().survey.kept == .fresh) store.identities().survey.kept = .ready;
     }
@@ -3375,6 +3492,7 @@ const BatchExecutor = struct {
 
     pub fn announce(executor: *BatchExecutor) void {
         const values = executor.store.identities();
+        if (values.announce_peer) executor.store.peerCommitted();
         for (values.admitted[0..values.admitted_len]) |*admission| admission.tell();
     }
 };
@@ -3417,11 +3535,10 @@ pub fn commitsWithWrites(self: *Store) bool {
     return inline_commit;
 }
 
-pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype, carry: ?*store_access.Carry) void {
+pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype) void {
     const kept = &self.identities().survey;
     const surveyed = kept.asked != .never;
-    var both: [2]store_access.Tail = undefined;
-    if (!surveyed and follow == null) return writer.passCommit(store_access.carriedAfter(null, carry, &both));
+    if (!surveyed and follow == null) return writer.passCommit(null);
     kept.kept = .none;
     self.engine.markTail();
     var reads: store_access.Access(.survey, error{}) = .{ .store = self, .tail = true };
@@ -3441,9 +3558,9 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype,
     };
     if (reads.failure != null) {
         self.engine.dropTail();
-        return writer.passCommit(store_access.carriedAfter(null, carry, &both));
+        return writer.passCommit(null);
     }
-    writer.passCommit(store_access.carriedAfter(reads.asTail(), carry, &both));
+    writer.passCommit(reads.asTail());
     if (writer.failure != null) return ready.distrust();
     if (reads.failure) |err| {
         ready.distrust();
@@ -3501,40 +3618,36 @@ fn finishBatch(context: *anyopaque, may_hold: bool) bool {
     return executor.finishGroup(if (may_hold) self.groupFacts() else null, .retry);
 }
 
-pub fn admitted(self: *Store, callback: Store.MessageCommitted, admission: Store.MessageAdmission) void {
-    if (!write_batch.defersAnnouncement(self.batch)) return callback.call(callback.context, admission);
-    const values = self.identities();
-    values.admitted[values.admitted_len] = .{
-        .callback = .{ .message = callback },
-        .session = admission.session[0..session_id.bytes].*,
-        .admission_id = admission.admission_id,
-        .from_peer = admission.from_peer,
-    };
-    values.admitted_len += 1;
-}
-
-pub fn created(self: *Store, callback: Store.CreationCommitted, session: []const u8) void {
-    if (!write_batch.defersAnnouncement(self.batch)) return callback.call(callback.context, session);
-    const values = self.identities();
-    values.admitted[values.admitted_len] = .{
-        .callback = .{ .creation = callback },
-        .session = session[0..session_id.bytes].*,
-        .admission_id = 0,
-        .from_peer = false,
-    };
-    values.admitted_len += 1;
-}
-
 pub const Announcement = union(enum) {
+    peer,
     message: struct { callback: Store.MessageCommitted, admission: Store.MessageAdmission },
     creation: struct { callback: Store.CreationCommitted, session: []const u8 },
 };
 
 pub fn announce(self: *Store, announcement: Announcement) void {
-    switch (announcement) {
-        .message => |message| admitted(self, message.callback, message.admission),
-        .creation => |creation| created(self, creation.callback, creation.session),
-    }
+    const values = self.identities();
+    const delayed = write_batch.defersAnnouncement(self.batch);
+    const event: Admitted = switch (announcement) {
+        .peer => {
+            if (delayed) values.announce_peer = true else self.peerCommitted();
+            return;
+        },
+        .message => |message| .{
+            .callback = .{ .message = message.callback },
+            .session = message.admission.session[0..session_id.bytes].*,
+            .admission_id = message.admission.admission_id,
+            .from_peer = message.admission.from_peer,
+        },
+        .creation => |creation| .{
+            .callback = .{ .creation = creation.callback },
+            .session = creation.session[0..session_id.bytes].*,
+            .admission_id = 0,
+            .from_peer = false,
+        },
+    };
+    if (!delayed) return event.tell();
+    values.admitted[values.admitted_len] = event;
+    values.admitted_len += 1;
 }
 
 fn armRerun(context: *anyopaque, on: bool) void {
@@ -3577,10 +3690,10 @@ pub fn workspaceDigest(workspace: []const u8) [32]u8 {
 
 pub fn untouchedForTesting(self: *Store) ?change_ring.Id {
     if (!@import("builtin").is_test) @compileError("test-only check");
-    if (self.touched.everything) return null;
+    if (self.touchedSessions().everything) return null;
     return switch (self.engine) {
-        .sqlite => |*s| s.untouchedForTesting(&self.touched),
-        .mysql => |*m| m.untouchedForTesting(&self.touched),
+        .sqlite => |*s| s.untouchedForTesting(self.touchedSessions()),
+        .mysql => |*m| m.untouchedForTesting(self.touchedSessions()),
     };
 }
 
@@ -3683,6 +3796,9 @@ const HostValues = struct {
     second: u32 = 0,
     admitted: [Queue.drain_limit + 1]Admitted = undefined,
     admitted_len: u8 = 0,
+    announce_peer: bool = false,
+    peer_mail: link_probe.State = .{},
+    discovery: peer.Discovery = .{},
     survey: Survey = .{},
     app_call_waits: std.atomic.Value(u64) = .init(1),
     ready: readiness_domain.Ready = .{},
@@ -3791,7 +3907,7 @@ fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
     if (self.engine.batches()) {
         inline for (comptime std.enums.values(Identity)) |column| if (columns.contains(column)) {
             const Ceiling = IdentityCeiling(column);
-            try self.engine.bind(null, Ceiling, &.{}, 0);
+            try self.engine.bind(null, Ceiling, &Ceiling.Args{}, 0);
         };
         if (columns.count() != 0) self.engine.noteIdentityPass();
         try self.engine.startPass();
@@ -3799,7 +3915,7 @@ fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
     errdefer self.engine.finishPass() catch {};
     inline for (comptime std.enums.values(Identity)) |column| if (columns.contains(column)) {
         const Ceiling = IdentityCeiling(column);
-        const statement = try self.engine.statementFor(Ceiling);
+        const statement = try self.engine.statementFor(Ceiling, false);
         defer self.engine.endStatement(statement);
         if (!(self.engine.nextRow(statement) catch false)) return error.IdentityReadFailed;
         var row: Ceiling.Row = undefined;
@@ -3812,7 +3928,7 @@ fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
 }
 
 pub fn rollbackAfterError(self: *Store, faults: Faults) !void {
-    self.touched.rolledBack();
+    self.touchedSessions().rolledBack();
     var executor: BatchExecutor = .{ .store = self };
     try write_batch.executeRollback(&executor, self.batch, faults.rollback_failure);
 }

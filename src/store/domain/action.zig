@@ -223,7 +223,11 @@ fn sessionStop(comptime action: []const u8, comptime operation: []const u8) rule
 }
 
 pub fn sessionStopped(comptime session: rules.Expr, comptime selected: rules.Expr) rules.Expr {
-    return rules.of("(EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref={session} AND {selected}) OR " ++ session_inbox.stopOwed("{session}") ++ ")", .{ .session = session, .selected = selected });
+    return sessionStoppedUsing(session, selected, "");
+}
+
+fn sessionStoppedUsing(comptime session: rules.Expr, comptime selected: rules.Expr, comptime index: []const u8) rules.Expr {
+    return rules.of("(EXISTS(SELECT 1 FROM command source_stop" ++ index ++ " WHERE source_stop.session_ref={session} AND {selected}))", .{ .session = session, .selected = selected });
 }
 
 pub fn actionStopKeysSql(comptime action: []const u8, comptime operation: []const u8) []const u8 {
@@ -239,7 +243,7 @@ pub fn directStop(comptime action: []const u8) rules.Expr {
 
 pub fn actionStopped(comptime action: []const u8, comptime operation: []const u8) rules.Expr {
     return rules.of("({session} OR {direct})", .{
-        .session = sessionStopped(rules.of("{action}.session_ref", .{ .action = action }), stopSelects(action, operation)),
+        .session = sessionStoppedUsing(rules.of("{action}.session_ref", .{ .action = action }), stopSelects(action, operation), " @index(command_stop_position)"),
         .direct = directStop(action),
     });
 }
@@ -251,12 +255,12 @@ pub fn stopCompleted(comptime stop: []const u8, comptime turn: []const u8, compt
 }
 
 test "stop rules render the text the stop statements were built from" {
-    try std.testing.expectEqualStrings("((EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=action.session_ref AND (source_stop.action_cutoff>=action.action_id OR source_stop.selected_turn_id=operation.turn_id)) OR EXISTS(SELECT 1 FROM session_inbox owed WHERE owed.applied_at=0 AND owed.kind='stop' AND owed.target_ref=action.session_ref)) OR (EXISTS(SELECT 1 FROM action_stop direct_stop WHERE direct_stop.target_action_id=action.action_id) OR EXISTS(SELECT 1 FROM command direct_command @index(command_action) WHERE direct_command.action_id=action.action_id AND direct_command.kind=9 AND direct_command.accepted=1 AND direct_command.resolution_position IS NULL)))", comptime rules.render(actionStopped("action", "operation")));
-    try std.testing.expectEqualStrings("((EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=a.session_ref AND (source_stop.action_cutoff>=a.action_id OR source_stop.selected_turn_id=operation.turn_id)) OR EXISTS(SELECT 1 FROM session_inbox owed WHERE owed.applied_at=0 AND owed.kind='stop' AND owed.target_ref=a.session_ref)) OR (EXISTS(SELECT 1 FROM action_stop direct_stop WHERE direct_stop.target_action_id=a.action_id) OR EXISTS(SELECT 1 FROM command direct_command @index(command_action) WHERE direct_command.action_id=a.action_id AND direct_command.kind=9 AND direct_command.accepted=1 AND direct_command.resolution_position IS NULL)))", comptime rules.render(actionStopped("a", "operation")));
+    try std.testing.expectEqualStrings("((EXISTS(SELECT 1 FROM command source_stop @index(command_stop_position) WHERE source_stop.session_ref=action.session_ref AND (source_stop.action_cutoff>=action.action_id OR source_stop.selected_turn_id=operation.turn_id))) OR (EXISTS(SELECT 1 FROM action_stop direct_stop WHERE direct_stop.target_action_id=action.action_id) OR EXISTS(SELECT 1 FROM command direct_command @index(command_action) WHERE direct_command.action_id=action.action_id AND direct_command.kind=9 AND direct_command.accepted=1 AND direct_command.resolution_position IS NULL)))", comptime rules.render(actionStopped("action", "operation")));
+    try std.testing.expectEqualStrings("((EXISTS(SELECT 1 FROM command source_stop @index(command_stop_position) WHERE source_stop.session_ref=a.session_ref AND (source_stop.action_cutoff>=a.action_id OR source_stop.selected_turn_id=operation.turn_id))) OR (EXISTS(SELECT 1 FROM action_stop direct_stop WHERE direct_stop.target_action_id=a.action_id) OR EXISTS(SELECT 1 FROM command direct_command @index(command_action) WHERE direct_command.action_id=a.action_id AND direct_command.kind=9 AND direct_command.accepted=1 AND direct_command.resolution_position IS NULL)))", comptime rules.render(actionStopped("a", "operation")));
     try std.testing.expectEqualStrings("(stop.selected_turn_id IS NULL OR (t.outcome_position IS NOT NULL AND (NULL IS NULL OR t.outcome_position<=NULL))) AND NOT EXISTS(SELECT 1 FROM action_operation selected_action WHERE selected_action.session_ref=stop.session_ref AND selected_action.action_id<=stop.action_cutoff AND (selected_action.acceptance_position IS NULL OR (NULL IS NOT NULL AND selected_action.acceptance_position>NULL)))", comptime rules.render(stopCompleted("stop", "t", rules.of("NULL", .{}))));
     try std.testing.expectEqualStrings("(s.selected_turn_id IS NULL OR (t.outcome_position IS NOT NULL AND (?3 IS NULL OR t.outcome_position<=?3))) AND NOT EXISTS(SELECT 1 FROM action_operation selected_action WHERE selected_action.session_ref=s.session_ref AND selected_action.action_id<=s.action_cutoff AND (selected_action.acceptance_position IS NULL OR (?3 IS NOT NULL AND selected_action.acceptance_position>?3)))", comptime rules.render(stopCompleted("s", "t", rules.of("?3", .{}))));
     try std.testing.expectEqualStrings("SELECT source_stop.command_key FROM command source_stop WHERE source_stop.session_ref=action.session_ref AND (source_stop.action_cutoff>=action.action_id OR source_stop.selected_turn_id=operation.turn_id)", comptime actionStopKeysSql("action", "operation"));
-    try std.testing.expectEqualStrings("(EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=m.session_ref AND m.admission_id<=source_stop.admission_cutoff) OR EXISTS(SELECT 1 FROM session_inbox owed WHERE owed.applied_at=0 AND owed.kind='stop' AND owed.target_ref=m.session_ref))", comptime rules.render(sessionStopped(rules.of("m.session_ref", .{}), rules.of("m.admission_id<=source_stop.admission_cutoff", .{}))));
+    try std.testing.expectEqualStrings("(EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=m.session_ref AND m.admission_id<=source_stop.admission_cutoff))", comptime rules.render(sessionStopped(rules.of("m.session_ref", .{}), rules.of("m.admission_id<=source_stop.admission_cutoff", .{}))));
 }
 
 pub fn unresolved(comptime action: []const u8) rules.Expr {
@@ -328,18 +332,11 @@ const ReadyActionRow = struct {
 };
 
 const BashReadyRow = struct {
-    action_id: rsql.Positive,
+    id: u64,
     parent_operation_id: rsql.Positive,
     turn_id: rsql.Positive,
-    session: rsql.SessionHead,
-    background: bool,
+    head: rsql.SessionHead,
     bash_timeout_override_ms: ?rsql.Positive,
-    runner: tool_defs.Runner,
-    name: Bounded(tool_defs.max_name_bytes),
-    server: Bounded(tool_defs.max_server_bytes),
-    arguments_gone: bool,
-    calling_connection: connection_name,
-    calling_model: Bounded(@import("../../model_capability.zig").max_model_bytes),
     workspace: *Bounded(workspace_path.max_bytes),
     message_cutoff: u64,
     arguments_content: ?rsql.Positive,
@@ -357,34 +354,41 @@ const BashReadyRow = struct {
     private2: ?bool,
 };
 
-const LaunchColumns = struct { columns: []const u8, joins: []const u8 };
-const bash_launch: LaunchColumns = .{
-    .columns = ",(SELECT permission.workspace FROM session_revision permission WHERE permission.session_ref=action.session_ref AND permission.revision=action.permission_revision) AS workspace," ++ message_cutoff_sql ++ " AS message_cutoff,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++
-        reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" }),
-    .joins = content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++ content_domain.Field.join("call_id", "tool_call.call_id_content_id"),
+const ReadyQuery = struct {
+    key: []const u8,
+    fields: []const u8,
+    source: []const u8,
+    offer: []const u8,
+    scope: []const u8 = "",
+    guard: []const u8,
 };
 
-fn NextReadyAction(comptime from: []const u8, comptime scope: []const u8, comptime Args: type) type {
-    return ReadyActionRead(from, scope, Args, runner_ready_sql, .{ .columns = "", .joins = "" }, ReadyActionRow);
-}
-
-fn ReadyActionRead(comptime from: []const u8, comptime scope: []const u8, comptime Args: type, comptime runner: []const u8, comptime launch: LaunchColumns, comptime Row: type) type {
+fn ReadyRead(comptime query: ReadyQuery, comptime Args: type, comptime Row: type, comptime cardinality: rsql.Cardinality) type {
     return rsql.Read(.{
         .loop_debt = true,
-        .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id," ++ rsql.session_head_columns ++ ",action.background_position IS NOT NULL AS background," ++
-            "action.bash_timeout_override_ms," ++ tool_defs.sql.runnerOf("tool.owner", "tool.name") ++ " AS runner,tool.name,tool.server,arguments.content_id IS NULL AS arguments_gone,revision.provider AS calling_connection,revision.model AS calling_model" ++ launch.columns ++ " " ++
-            "FROM action_operation action" ++ from ++ " JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
+        .sql = "SELECT " ++ query.key ++ ",action.parent_operation_id,operation.turn_id," ++ rsql.session_head_columns ++ "," ++ query.fields ++
+            " FROM " ++ query.source ++ " JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
             "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
-            "JOIN session_revision revision ON revision.session_ref=operation.session_ref AND revision.revision=operation.settings_revision " ++
-            "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ callOfferJoinsSql("operation") ++
-            content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++ launch.joins ++
-            "WHERE " ++ scope ++ ready_sql ++ " AND " ++ offered_name_sql ++ " AND " ++ slot_sql ++ " AND " ++ runner ++ " " ++
-            "ORDER BY action.action_id LIMIT 1",
+            "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ query.offer ++
+            content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++ "WHERE " ++ query.scope ++ ready_sql ++ " AND " ++ query.guard,
         .Args = Args,
         .Row = Row,
-        .cardinality = .optional,
+        .cardinality = cardinality,
     });
 }
+
+fn NextReadyAction(comptime from: []const u8, comptime scope: []const u8, comptime Args: type) type {
+    return ReadyRead(.{
+        .key = "action.action_id",
+        .fields = "action.background_position IS NOT NULL AS background,action.bash_timeout_override_ms," ++ tool_defs.sql.runnerOf("tool.owner", "tool.name") ++
+            " AS runner,tool.name,tool.server,arguments.content_id IS NULL AS arguments_gone,revision.provider AS calling_connection,revision.model AS calling_model",
+        .source = "action_operation action" ++ from,
+        .offer = "JOIN session_revision revision ON revision.session_ref=operation.session_ref AND revision.revision=operation.settings_revision " ++ callOfferJoinsSql("operation"),
+        .scope = scope,
+        .guard = offered_name_sql ++ " AND " ++ slot_sql ++ " AND " ++ runner_ready_sql ++ " ORDER BY action.action_id LIMIT 1",
+    }, Args, ReadyActionRow, .optional);
+}
+
 const next_ready_action = NextReadyAction(" @index(action_operation_ready)", "", struct { slot_free: bool, mcp_open: bool, bash_open: bool });
 const ready_action_at = NextReadyAction("", "action.action_id=?4 AND ", struct { slot_free: bool, mcp_open: bool, bash_open: bool, action_id: u64 });
 pub const next_ready_action_sql = next_ready_action.sql;
@@ -402,8 +406,6 @@ pub fn oldestBashPick(oldest: *const OldestBash) ?ready_set.ActionPick {
     if (found.arguments_gone) return null;
     return .{ .session = found.session.ref, .key = found.action_id.get(), .lane = .bash, .gone = false };
 }
-const ready_bash_of = ReadyActionRead("", "action.action_id=?3 AND action.session_ref=?4 AND ", struct { slot_free: bool, bash_open: bool, action_id: u64, session: []const u8 }, "?2=1 AND " ++ runnerIs(.bash), bash_launch, BashReadyRow);
-
 fn queueNextReady(a: anytype, capacity: Capacity, next: *next_ready_action.Result) void {
     const work = capacity.workInput();
     a.read(next_ready_action, .{ .slot_free = work.hasCredit(), .mcp_open = work.mcp_open, .bash_open = work.bash_open }, next);
@@ -473,12 +475,6 @@ pub const CoreActionInput = struct {
     arguments: ContentReference,
 };
 
-pub const OwedStop = struct {
-    inbox_id: u64,
-    session: Bounded(session_id.bytes),
-    key: Bounded(idempotency_key.max_bytes),
-};
-
 pub const OwedEnding = struct {
     inbox_id: u64,
     turn_id: u64,
@@ -532,37 +528,6 @@ const owed_ending = rsql.Read(.{
     .cardinality = .optional,
 });
 
-const owed_stop = rsql.Read(.{
-    .sql = "SELECT inbox_id,target_ref,source_ref AS cause_ref,cause_position FROM session_inbox @index(session_inbox_open) WHERE " ++ session_inbox.openStop("") ++ " ORDER BY target_ref,inbox_id LIMIT 1",
-    .Args = struct {},
-    .Row = struct { inbox_id: rsql.Positive, target_ref: Bounded(session_id.bytes), cause_ref: Bounded(session_id.bytes), cause_position: u64 },
-    .cardinality = .optional,
-});
-
-const owed_stop_on = rsql.Read(.{
-    .sql = "SELECT inbox_id FROM session_inbox @index(session_inbox_open) WHERE " ++ session_inbox.openStop("") ++ " AND target_ref=?1 LIMIT 1",
-    .Args = struct { session: []const u8 },
-    .Row = struct { inbox_id: rsql.Positive },
-    .cardinality = .optional,
-});
-
-pub const OwedStopOn = owed_stop_on.Result;
-pub const FirstOwedStop = owed_stop.Result;
-
-pub fn queueFirstOwedStop(a: anytype, found: *FirstOwedStop) void {
-    a.read(owed_stop, .{}, found);
-}
-
-pub fn queueOwedStopOn(a: anytype, links: *const link_probe.State, session: []const u8, found: *OwedStopOn) void {
-    found.* = null;
-    if (links.stopsQuiet()) return;
-    a.read(owed_stop_on, .{ .session = session }, found);
-}
-
-pub fn owedStopKey(buffer: []u8, child: []const u8, cause: []const u8, position: u64) ![]const u8 {
-    return std.fmt.bufPrint(buffer, "rui.core/stop/{s}/{s}/{d}", .{ child, cause, position });
-}
-
 pub const CoreSelection = struct {
     links: WorkProbe = .{},
     declined: message_declined_action.Result = undefined,
@@ -576,21 +541,6 @@ pub const CoreSelection = struct {
         queueReadyCall(a, capacity, picks, &selection.ready);
     }
 };
-
-pub fn nextOwedStop(a: anytype) !?OwedStop {
-    const links = a.store.links();
-    if (links.stopsQuiet()) return null;
-    const seen = links.writes;
-    var found: owed_stop.Result = null;
-    a.read(owed_stop, .{}, &found);
-    try a.run();
-    links.foundStops(seen, found != null);
-    const owed = if (found) |*row| row else return null;
-    var work: OwedStop = .{ .inbox_id = owed.inbox_id.get(), .session = owed.target_ref, .key = .{} };
-    var buffer: [idempotency_key.max_bytes]u8 = undefined;
-    try work.key.set(try owedStopKey(&buffer, owed.target_ref.slice(), owed.cause_ref.slice(), owed.cause_position));
-    return work;
-}
 
 pub const WorkProbe = struct {
     ending: owed_ending.Result = null,
@@ -787,6 +737,53 @@ pub fn validateTimeout(timeout_ms: u64) error{InvalidActionTimeout}!void {
     if (timeout_ms == 0 or timeout_ms > std.math.maxInt(i64)) return error.InvalidActionTimeout;
 }
 
+pub const BashLaunch = struct {
+    binding: ActionAttemptBinding,
+    arguments: ContentReference,
+    content: u64,
+    timeout_ms: u64,
+    cutoff: u64,
+
+    pub fn of(
+        binding: ActionAttemptBinding,
+        arguments: activity_read.ProposalFieldReference,
+        content: u64,
+        form: ?u8,
+        override: ?u64,
+        default_timeout_ms: u64,
+        cutoff: u64,
+    ) error{CorruptStore}!BashLaunch {
+        if (form != @backingInt(@import("../../input_parts.zig").Form.bytes)) return error.CorruptStore;
+        return .{
+            .binding = binding,
+            .arguments = .{ .length = arguments.length, .digest = arguments.digest },
+            .content = content,
+            .timeout_ms = override orelse default_timeout_ms,
+            .cutoff = cutoff,
+        };
+    }
+
+    pub fn admit(launch: BashLaunch, input: AdmitNextBash.Input, out: *ActionExecutionInput) !ActionAttemptAdmission {
+        const offer: BashOffer = .{ .timeout_ms = input.timeout_ms, .out = out };
+        try offer.fill(input.handle, input.session, launch);
+        return offer.admission();
+    }
+};
+
+test "a Bash action launch requires bytes and preserves the certified arguments and cutoff" {
+    const binding: ActionAttemptBinding = .{ .turn_id = 3, .parent_operation_id = 5, .action_id = 7 };
+    const arguments: activity_read.ProposalFieldReference = .{ .length = 11, .digest = @splat(17) };
+    for ([_]?u64{ null, 23 }) |override| {
+        const launch = try BashLaunch.of(binding, arguments, 13, 0, override, 19, 29);
+        try std.testing.expectEqualDeep(binding, launch.binding);
+        try std.testing.expectEqualDeep(ContentReference{ .length = arguments.length, .digest = arguments.digest }, launch.arguments);
+        try std.testing.expectEqual(13, launch.content);
+        try std.testing.expectEqual(override orelse 19, launch.timeout_ms);
+        try std.testing.expectEqual(29, launch.cutoff);
+        for ([_]?u8{ null, 1, 255 }) |form| try std.testing.expectError(error.CorruptStore, BashLaunch.of(binding, arguments, 13, form, override, 19, 29));
+    }
+}
+
 pub const BashOffer = struct {
     timeout_ms: u64,
     out: *ActionExecutionInput,
@@ -796,17 +793,21 @@ pub const BashOffer = struct {
         return &offer.out.runner.bash.workspace;
     }
 
-    pub fn prepare(offer: BashOffer, io: std.Io, binding: ActionAttemptBinding, session: rsql.SessionHead, arguments: ContentReference, arguments_content: u64, override: ?u64, cutoff: u64) !void {
-        const out = offer.out;
+    pub fn sender(io: std.Io) ![32]u8 {
         var random: [16]u8 = undefined;
         try std.Io.randomSecure(io, &random);
-        out.binding = binding;
-        try out.session.set(&session.ref);
-        try out.sender_handle.set(&std.fmt.bytesToHex(random, .lower));
-        out.arguments = arguments;
-        out.timeout_ms = override orelse offer.timeout_ms;
-        out.runner.bash.watch = .{ .cutoff = cutoff, .session = session.ref };
-        out.runner.bash.arguments = .{ .content_id = arguments_content, .reference = arguments };
+        return std.fmt.bytesToHex(random, .lower);
+    }
+
+    pub fn fill(offer: BashOffer, handle: [32]u8, session: change_ring.Id, launch: BashLaunch) !void {
+        const out = offer.out;
+        out.binding = launch.binding;
+        try out.session.set(&session);
+        try out.sender_handle.set(&handle);
+        out.arguments = launch.arguments;
+        out.timeout_ms = launch.timeout_ms;
+        out.runner.bash.watch = .{ .cutoff = launch.cutoff, .session = session };
+        out.runner.bash.arguments = .{ .content_id = launch.content, .reference = launch.arguments };
     }
 
     pub fn admission(offer: BashOffer) ActionAttemptAdmission {
@@ -815,62 +816,79 @@ pub const BashOffer = struct {
 };
 
 pub const AdmitNextBash = struct {
-    pub const rounds = transition.rounds(.{ .candidate = .{.always} });
-    pub const round_budget = 2;
-    pub const commit: transition.Commit = .transaction;
-    pub const begin: ?rounds.At = null;
-    pub const cohort: transition.Cohort = .session;
-    pub const writes: []const []const u8 = &.{"action_operation"};
-    pub const Input = struct { offer: BashOffer, io: std.Io, capacity: Capacity, pick: Pick };
-    pub const Pick = struct { session: change_ring.Id, action_id: u64 };
-    pub const Result = ?ActionAttemptAdmission;
-    pub const Ordinary = store_core.Ordinary.none;
-    pub const Guards = error{ActionSelectionChanged};
-    pub const Declined = error{};
+    pub const Read = ReadyRead(.{
+        .key = "k.id",
+        .fields = "action.bash_timeout_override_ms,permission.workspace," ++ message_cutoff_sql ++ " AS message_cutoff,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++
+            reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" }),
+        .source = "@rows(?1) k JOIN action_operation action ON action.session_ref=k.session AND action.action_id=k.id",
+        .offer = content_domain.Field.joinStored("name", "tool_call.name_content_id") ++
+            "JOIN session_revision permission ON permission.session_ref=action.session_ref AND permission.revision=action.permission_revision " ++
+            content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++ content_domain.Field.join("call_id", "tool_call.call_id_content_id"),
+        .guard = "EXISTS(SELECT 1 FROM tool_set_member member " ++ offered_tool_join ++
+            "WHERE " ++ offerMemberSql("operation") ++ "AND " ++ offered_name_sql ++ " AND " ++ runnerIs(.bash) ++ ")",
+    }, rsql.RowList(struct { id: u64, session: change_ring.Id }), BashReadyRow, .each);
+    pub const writes = .{
+        rsql.Write(.{
+            .sql = "UPDATE action_operation SET " ++ action_attempted_sql ++ ",attempt_at=@now,attempt_timeout_ms=r.timeout_ms,sender_handle=r.sender FROM @rows(?1) r " ++
+                "WHERE action_operation.action_id=r.id AND action_operation.session_ref=r.session AND authorized=1 AND resolution_code IS NULL AND attempt_ordinal=0",
+            .Args = rsql.RowList(struct { id: u64, session: change_ring.Id, timeout_ms: u64, sender: rsql.RowText(32) }),
+            .expect = .{ .counted = .{ .otherwise = error.SetCountMiss } },
+        }),
+        store_access.HeadChange.Statement,
+    };
+    pub const ReadBuffer = Bounded(workspace_path.max_bytes);
+    pub const Input = struct {
+        session: change_ring.Id,
+        id: u64,
+        capacity: Capacity,
+        timeout_ms: u64,
+        handle: [32]u8,
+        workspace: *ReadBuffer,
+    };
+    pub const Identities = struct {};
+    pub const Failure = error{CorruptStore};
+    pub const Effect = void;
+    pub const Result = BashLaunch;
+    pub const Values = struct { launch: Result, change: ?store_access.HeadChange, input: Input };
 
-    input: Input,
-    row: BashReadyRow = undefined,
-    found: store_access.Found = .pending,
-    missed: bool = false,
-
-    pub fn session(input: *const Input) []const u8 {
-        return &input.pick.session;
+    pub fn decodeInto(row: *Read.Row, buffer: *ReadBuffer) void {
+        row.workspace = buffer;
     }
 
-    pub fn step(t: *AdmitNextBash, r: *transition.Round(AdmitNextBash), ran: ?rounds.At) !transition.Next(AdmitNextBash) {
-        if (ran == null) {
-            const work = t.input.capacity.workInput();
-            t.row.workspace = t.input.offer.workspace();
-            r.readInto(ready_bash_of, .{ .slot_free = work.hasCredit(), .bash_open = work.bash_open, .action_id = t.input.pick.action_id, .session = &t.input.pick.session }, &t.row, &t.found);
-            return .{ .round = .candidate };
-        }
-        t.missed = !t.found.get();
-        if (t.missed) return .{ .done = null };
-        const found = &t.row;
-        if (found.runner != .bash or found.arguments_gone) return .{ .done = null };
-        const fields = try reads_domain.certifiedFields(found);
-        const arguments = fields[@backingInt(tool_proposal.Field.arguments)] orelse return error.CorruptStore;
-        const arguments_content = found.arguments_content orelse return error.CorruptStore;
-        if (try @import("../../input_parts.zig").Form.decode(found.arguments_form orelse return error.CorruptStore) != .bytes) return error.CorruptStore;
-        const offer = t.input.offer;
-        try offer.prepare(t.input.io, .{
-            .turn_id = found.turn_id.get(),
-            .parent_operation_id = found.parent_operation_id.get(),
-            .action_id = found.action_id.get(),
-        }, found.session, .{ .length = arguments.length, .digest = arguments.digest }, arguments_content.get(), rsql.Positive.optional(found.bash_timeout_override_ms), found.message_cutoff);
-        try queueAttempt(r, .{
-            .action_id = found.action_id.get(),
-            .timeout_ms = offer.out.timeout_ms,
-            .sender_handle = offer.out.sender_handle.slice(),
-            .session = found.session,
-        });
-        if (r.faults().attempt_before_commit) return error.InjectedAttemptCommitFailure;
-        return .commit;
+    pub fn retain(row: *Read.Row, input: Input) void {
+        input.workspace.* = row.workspace.*;
+        row.workspace = input.workspace;
     }
 
-    pub fn committed(t: *const AdmitNextBash) Result {
-        return t.input.offer.admission();
+    pub fn decide(row: *const Read.Row, input: Input, found: ?rsql.HeadsRead.Found) transition.Plan(@This()).Decision {
+        const work = input.capacity.workInput();
+        if (!work.hasCredit() or !work.bash_open) return .declined;
+        const content = row.arguments_content orelse return .gone;
+        const fields = reads_domain.certifiedFields(row) catch |err| return .{ .failed = err };
+        const arguments = fields[@backingInt(tool_proposal.Field.arguments)] orelse return .{ .failed = error.CorruptStore };
+        const launch = BashLaunch.of(.{
+            .turn_id = row.turn_id.get(),
+            .parent_operation_id = row.parent_operation_id.get(),
+            .action_id = row.id,
+        }, arguments, content.get(), row.arguments_form, rsql.Positive.optional(row.bash_timeout_override_ms), input.timeout_ms, row.message_cutoff) catch |err| return .{ .failed = err };
+        var positions = store_access.Positions.of(row.head, found);
+        positions.event(.action_attempted);
+        return .{ .proceed = .{
+            .launch = launch,
+            .change = store_access.HeadChange.of(&positions) catch |err| return .{ .failed = err },
+            .input = input,
+        } };
     }
+
+    pub fn rows(values: *const Values, _: Identities) transition.Plan(@This()).Writes {
+        return .{ .{ .id = values.input.id, .session = values.input.session, .timeout_ms = values.launch.timeout_ms, .sender = .{ .bytes = &values.input.handle } }, values.change };
+    }
+
+    pub fn result(values: Values) Result {
+        return values.launch;
+    }
+
+    pub fn effect(_: Input, _: Identities) Effect {}
 };
 
 fn localInput(comptime runner: tool_defs.Runner) type {
@@ -1191,13 +1209,6 @@ pub const SettleAttempt = struct {
         try turn_domain.queueContinuation(r, binding.turn_id, found.session);
         t.input.captures.begin(&found.session);
         return .saved;
-    }
-
-    pub fn handOff(t: *SettleAttempt, admission: anytype) bool {
-        const found = if (t.facts) |*row| row else return false;
-        if (found.stopped or found.background) return false;
-        admission.input.picked = &found.session.ref;
-        return true;
     }
 
     pub fn committed(t: *const SettleAttempt) Result {

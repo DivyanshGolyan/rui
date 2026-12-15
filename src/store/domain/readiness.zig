@@ -1,5 +1,4 @@
 const std = @import("std");
-const session_inbox = @import("session_inbox.zig");
 const rsql = @import("../rsql.zig");
 const change_ring = @import("../../change_ring.zig");
 const connection = @import("../../connection.zig");
@@ -211,13 +210,6 @@ const retrying_attempt = rsql.Read(.{
     .cardinality = .optional,
 });
 
-const owed_children = rsql.Read(.{
-    .sql = "SELECT target_ref AS child_ref FROM session_inbox @index(session_inbox_open) WHERE " ++ session_inbox.openStop(""),
-    .Args = struct {},
-    .Row = struct { child_ref: Bounded(session_id.bytes) },
-    .cardinality = .each,
-});
-
 pub const failures = .{
     .{ readiness, error.TurnReadFailed },
 };
@@ -357,6 +349,10 @@ pub const Ready = struct {
         return ready.through != null;
     }
 
+    pub fn current(ready: *const Ready, generation: u64) bool {
+        return ready.through == generation;
+    }
+
     pub fn distrust(ready: *Ready) void {
         ready.through = null;
         ready.covered = null;
@@ -443,6 +439,19 @@ pub const Ready = struct {
         return .{ .sessions = .{ .len = scope_sessions.len, .through = through } };
     }
 
+    pub fn refreshModel(ready: *Ready, reader: anytype, session: change_ring.Id, stopped: bool, served: *const provider_route.Served) !void {
+        var observed: StatementRow = .{ .session = session };
+        reader.readEach(readiness, .{ .from = &session, .every = true, .limit = 1 }, 1, &observed);
+        try reader.run();
+        var next = if (observed.row) |*row| readinessOf(row, served) else ready_set.Readiness{ .provider = null };
+        if (stopped) {
+            next.message = null;
+            next.open_turn_message = null;
+            next.continuation = null;
+        }
+        ready.set.apply(allocator, session, next) catch ready.distrust();
+    }
+
     pub fn queueStale(ready: *Ready, reader: anytype, session: change_ring.Id) Queued {
         ready.reading.sessions[0] = session;
         ready.reading.actions[0] = .unknown;
@@ -450,7 +459,15 @@ pub const Ready = struct {
     }
 
     pub fn canStartBash(ready: *const Ready, generation: u64, capacity: action_domain.Capacity) bool {
-        return ready.through == generation and capacity.workInput().bash_open and ready.set.pickAction(openLanes(capacity)) == null;
+        return ready.current(generation) and capacity.workInput().bash_open and ready.set.pickAction(openLanes(capacity)) == null;
+    }
+
+    pub fn oldestModels(ready: *const Ready, gate: connection_pause.Gate, kind: model_admission.ModelAdmissionKind, into: []ready_set.Pick) []ready_set.Pick {
+        return ready.set.oldestModels(switch (kind) {
+            .message => .message,
+            .open_turn_message => .open_turn_message,
+            .tool_continuation => .continuation,
+        }, admitted(gate), into);
     }
 
     pub fn oldestBash(ready: *const Ready, capacity: action_domain.Capacity, into: []ready_set.ActionPick) []ready_set.ActionPick {
@@ -539,6 +556,18 @@ pub const Ready = struct {
     };
 };
 
+const StatementRow = struct {
+    session: change_ring.Id,
+    row: ?Row = null,
+
+    pub fn visit(found: *StatementRow, row: *const Row) bool {
+        if (idOf(row)) |id| if (std.mem.eql(u8, &id, &found.session)) {
+            found.row = row.*;
+        };
+        return false;
+    }
+};
+
 pub const Probe = if (@import("builtin").is_test) struct {
     ids: [batch]change_ring.Id = undefined,
     found: [batch]Found = undefined,
@@ -570,18 +599,6 @@ pub const Probe = if (@import("builtin").is_test) struct {
             .consistent = .{ .plain = probe.found[at].consistent(), .statement = probe.checks[at].consistent() },
         };
     }
-
-    const StatementRow = struct {
-        session: change_ring.Id,
-        row: ?Row = null,
-
-        pub fn visit(found: *StatementRow, row: *const Row) bool {
-            if (idOf(row)) |id| if (std.mem.eql(u8, &id, &found.session)) {
-                found.row = row.*;
-            };
-            return false;
-        }
-    };
 } else struct {};
 
 pub const HandEdits = if (@import("builtin").is_test) struct {
@@ -599,7 +616,6 @@ pub const HandEdits = if (@import("builtin").is_test) struct {
 pub const Oracle = if (@import("builtin").is_test) struct {
     fresh: ready_set.ReadySet = .empty,
     filling: Ready.Filling = undefined,
-    owed: Owed = .{},
     continuation: model_admission.tool_continuation_selection.Result = null,
     message: model_admission.runnable_selection.Result = null,
     paused: bool = false,
@@ -608,26 +624,12 @@ pub const Oracle = if (@import("builtin").is_test) struct {
     checks: [Ready.scope_room]model_admission.ScopedIdleCheck = undefined,
     checked: usize = 0,
 
-    const Owed = struct {
-        ids: [64]change_ring.Id = undefined,
-        len: usize = 0,
-
-        pub fn visit(owed: *Owed, row: *const owed_children.Row) bool {
-            const bytes = row.child_ref.slice();
-            if (bytes.len != change_ring.id_bytes or owed.len == owed.ids.len) return true;
-            owed.ids[owed.len] = bytes[0..change_ring.id_bytes].*;
-            owed.len += 1;
-            return true;
-        }
-    };
-
     pub fn queue(oracle: *Oracle, reader: anytype, served: *const provider_route.Served, paused: bool, capacity: action_domain.Capacity) void {
         oracle.paused = paused;
         oracle.calls.queue(reader, capacity, null);
         if (paused) reader.read(model_admission.open_turn_selection, .{}, &oracle.message) else reader.read(model_admission.runnable_selection, .{}, &oracle.message);
         oracle.filling = .{ .set = &oracle.fresh, .served = served };
         readOpen(reader, &oracle.filling);
-        reader.readEach(owed_children, .{}, std.math.maxInt(u64), &oracle.owed);
         reader.read(model_admission.tool_continuation_selection, .{}, &oracle.continuation);
         reader.read(retrying_attempt, .{}, &oracle.retry);
     }
@@ -670,7 +672,7 @@ pub const Oracle = if (@import("builtin").is_test) struct {
     }
 
     fn expectKept(oracle: *const Oracle, kept: *const ready_set.ReadySet) !void {
-        try std.testing.expect(kept.matches(&oracle.fresh, oracle.owed.ids[0..oracle.owed.len]));
+        try std.testing.expect(kept.matches(&oracle.fresh));
     }
 
     pub fn deinit(oracle: *Oracle) void {

@@ -97,47 +97,6 @@ test "a retry outlook is none without retry work, unknown until a pass read it, 
     }
 }
 
-pub const StopDrain = struct {
-    last: ?u64 = null,
-    closed: usize = 0,
-
-    pub fn take(drain: *StopDrain, found: ?u64) bool {
-        const id = found orelse {
-            if (drain.last != null) drain.closed += 1;
-            drain.last = null;
-            return false;
-        };
-        if (drain.last == id) return false;
-        if (drain.last != null) drain.closed += 1;
-        drain.last = id;
-        return true;
-    }
-
-    pub fn progressed(drain: *const StopDrain) bool {
-        return drain.closed != 0;
-    }
-};
-
-test "a stop drain counts only stops whose row closed, so a stop that stays open ends the drain without progress" {
-    const cases = [_]struct { found: []const ?u64, applies: usize, progressed: bool }{
-        .{ .found = &.{null}, .applies = 0, .progressed = false },
-        .{ .found = &.{ 4, null }, .applies = 1, .progressed = true },
-        .{ .found = &.{ 4, 5, null }, .applies = 2, .progressed = true },
-        .{ .found = &.{ 4, 4 }, .applies = 1, .progressed = false },
-        .{ .found = &.{ 4, 5, 5 }, .applies = 2, .progressed = true },
-    };
-    for (cases) |case| {
-        var drain: StopDrain = .{};
-        var applies: usize = 0;
-        for (case.found) |found| {
-            if (!drain.take(found)) break;
-            applies += 1;
-        }
-        try std.testing.expectEqual(case.applies, applies);
-        try std.testing.expectEqual(case.progressed, drain.progressed());
-    }
-}
-
 pub fn serviceLifecycle(state: *State, context: anytype) bool {
     context.noteLifecycleOpportunity();
     const now = context.now();
@@ -157,8 +116,15 @@ pub fn serviceLifecycle(state: *State, context: anytype) bool {
     return made_progress;
 }
 
+fn deliverPeerWork(context: anytype) error{Fence}!bool {
+    for (0..16) |delivered| {
+        if (!try context.deliverOnePeerMessage()) return delivered != 0;
+    }
+    return true;
+}
+
 noinline fn admitWork(state: *State, context: anytype, now: std.Io.Clock.Timestamp) error{Fence}!bool {
-    var made_progress = try context.applyOwedStops();
+    var made_progress = try deliverPeerWork(context);
     const capacity_released = state.capacity_was_full and context.freeSlots() != 0;
     const retry_poll_due = if (state.last_retry_poll) |last|
         last.durationTo(now).raw.nanoseconds >= retry_poll_interval_ns
@@ -392,7 +358,7 @@ fn pass(state: *State, context: anytype) Outcome {
 
 const Phase = enum {
     lifecycle,
-    apply_stops,
+    deliver_peer,
     recover_action,
     run_core,
     admit_bash,
@@ -447,8 +413,8 @@ const Recording = struct {
     mcp_completion: bool = false,
     mcp_completions: usize = 0,
     recover_action: bool = false,
-    owed_stops: usize = 0,
-    apply_stops_fence: bool = false,
+    peer_mail: usize = 0,
+    deliver_peer_fence: bool = false,
     recover_retry: bool = false,
     recover_action_fence: bool = false,
     recover_retry_fence: bool = false,
@@ -682,11 +648,11 @@ const Recording = struct {
         return self.bash;
     }
 
-    fn applyOwedStops(self: *Recording) error{Fence}!bool {
-        self.record(.apply_stops);
-        if (self.apply_stops_fence) return error.Fence;
-        if (self.owed_stops == 0) return false;
-        self.owed_stops = 0;
+    fn deliverOnePeerMessage(self: *Recording) error{Fence}!bool {
+        self.record(.deliver_peer);
+        if (self.deliver_peer_fence) return error.Fence;
+        if (self.peer_mail == 0) return false;
+        self.peer_mail -= 1;
         return true;
     }
 
@@ -1117,18 +1083,32 @@ test "Bash admission uses a free slot without sharing the model-preparation quot
     try std.testing.expectEqual(@as(usize, 1), context.count(.model_preparation));
 }
 
-test "owed stops apply at the start of every pass, before any recovery, core work or admission, and a fence ends the pass" {
-    var context = Recording{ .free = 1, .core_admission = .admitted, .recover_action = true, .owed_stops = 2 };
+test "peer delivery drains up to 16 messages before recovery and admission and a fence ends the pass" {
+    for ([_]usize{ 0, 1, 2, 15, 16, 17, 34 }) |queued| {
+        var context = Recording{ .new_admission = .admitted, .peer_mail = queued };
+        var state: State = .{};
+        try std.testing.expectEqual(Outcome.continue_immediately, run(&state, &context));
+        const probes = @min(queued + 1, 16);
+        try std.testing.expectEqual(probes, context.count(.deliver_peer));
+        const last = context.indexOf(.deliver_peer, probes - 1);
+        try std.testing.expect(last < context.indexOf(.recover_action, 0));
+        try std.testing.expect(last < context.indexOf(.run_core, 0));
+        try std.testing.expect(last < context.indexOf(.admit_bash, 0));
+        try std.testing.expect(last < context.indexOf(.admit_new, 0));
+        try std.testing.expectEqual(queued -| 16, context.peer_mail);
+    }
+    var draining = idle();
+    draining.peer_mail = 34;
     var state: State = .{};
-    try std.testing.expectEqual(Outcome.continue_immediately, run(&state, &context));
-    try std.testing.expect(context.indexOf(.apply_stops, 0) < context.indexOf(.recover_action, 0));
-    try std.testing.expect(context.indexOf(.apply_stops, 0) < context.indexOf(.run_core, 0));
-    try std.testing.expectEqual(@as(usize, 0), context.owed_stops);
-    const passes = context.count(.apply_stops);
-    _ = run(&state, &context);
-    try std.testing.expectEqual(passes + 1, context.count(.apply_stops));
-    var fenced = Recording{ .free = 1, .core_admission = .admitted, .apply_stops_fence = true };
-    try std.testing.expectEqual(Outcome.terminate, run(&state, &fenced));
+    for ([_]usize{ 18, 2, 0 }) |remaining| {
+        try std.testing.expectEqual(Outcome.continue_immediately, run(&state, &draining));
+        try std.testing.expectEqual(remaining, draining.peer_mail);
+    }
+    try std.testing.expect(run(&state, &draining) == .wait);
+    var fenced = Recording{ .free = 1, .core_admission = .admitted, .deliver_peer_fence = true };
+    var fresh: State = .{};
+    try std.testing.expectEqual(Outcome.terminate, run(&fresh, &fenced));
+    try std.testing.expectEqual(@as(usize, 0), fenced.count(.recover_action));
     try std.testing.expectEqual(@as(usize, 0), fenced.count(.run_core));
 }
 

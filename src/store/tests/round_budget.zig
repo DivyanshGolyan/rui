@@ -43,7 +43,7 @@ const testingHostToolRecords = shared_fixtures.testingHostToolRecords;
 const testingSessionList = shared_fixtures.testingSessionList;
 const testingSessionReport = shared_fixtures.testingSessionReport;
 
-const entering_fixtures = [_][]const u8{ "attemptHeadForTesting", "deriveHeadsForTesting", "prefixSealForTesting", "readSessionForTesting", "readToolDigestsForTesting" };
+const entering_fixtures = [_][]const u8{ "attemptHeadForTesting", "deriveHeadsForTesting", "loadClaimForTesting", "prefixSealForTesting", "readSessionForTesting", "readToolDigestsForTesting", "writeClaimForTesting" };
 const dispatched_points = [_]EntryPoint{ .readArchivedWindow, .readChangedSessionList, .settleModelSuccessForBash };
 
 test "every function that enters the Store has a round budget" {
@@ -68,7 +68,6 @@ test "every function that enters the Store has a round budget" {
         @embedFile("../domain/action_control.zig"),
         @embedFile("../domain/action_stop.zig"),
         @embedFile("../domain/action_task.zig"),
-        @embedFile("../settle_admit.zig"),
         @embedFile("../domain/history_import.zig"),
         @embedFile("../domain/import_open.zig"),
         @embedFile("../domain/import_result.zig"),
@@ -97,6 +96,7 @@ test "every function that enters the Store has a round budget" {
         @embedFile("../domain/readiness.zig"),
         @embedFile("../domain/reads.zig"),
         @embedFile("../domain/report.zig"),
+        @embedFile("../domain/peer.zig"),
         @embedFile("../domain/session_inbox.zig"),
         @embedFile("../domain/session_list_read.zig"),
         @embedFile("../domain/session_obligation.zig"),
@@ -158,7 +158,7 @@ test "every function that enters the Store has a round budget" {
             const fn_at = @max(std.mem.lastIndexOf(u8, before, " fn ") orelse 0, std.mem.lastIndexOf(u8, before, "\nfn ") orelse 0) + " fn ".len;
             var end = fn_at;
             while (std.ascii.isAlphanumeric(source[end]) or source[end] == '_') end += 1;
-            if (source.ptr == runner.ptr and (std.mem.eql(u8, source[fn_at..end], "apply") or std.mem.eql(u8, source[fn_at..end], "applyEach"))) continue;
+            if (source.ptr == runner.ptr and (std.mem.eql(u8, source[fn_at..end], "apply") or std.mem.eql(u8, source[fn_at..end], "applyGroup"))) continue;
             const held = std.mem.endsWith(u8, source[fn_at..end], "Held");
             const name = if (held) source[fn_at .. end - "Held".len] else source[fn_at..end];
             if (!held and !std.mem.endsWith(u8, name, "ForTesting")) {

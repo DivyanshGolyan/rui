@@ -40,6 +40,36 @@ const TestingStatementFault = shared_fixtures.TestingStatementFault;
 const TestingStatements = shared_fixtures.TestingStatements;
 const testing_tool_set = shared_fixtures.testing_tool_set;
 
+test "SH-205 SQLite runs each plan statement once without full scans" {
+    const T = @import("../engine_contract.zig").TestingCohortDating;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var inputs: [transition.cohort_max]T.Input = undefined;
+    for (&inputs, 0..) |*input, i| {
+        var name: [24]u8 = undefined;
+        const session = try configureTestSession(&storage, try std.fmt.bufPrint(&name, "plan-{d}", .{i}));
+        input.* = .{ .session = session.slice()[0..input.session.len].* };
+    }
+    var answers: [inputs.len]transition.Plan(T).Answer = undefined;
+    for ([_]usize{ 1, 16 }) |width| {
+        try std.testing.expectEqual(width, (try transition.applyGroup(&storage, T, inputs[0..width], &answers, .{})).len);
+        inline for (.{T.Read} ++ T.writes) |S| {
+            const one = comptime rsql.sqliteOne(S) orelse S.sql;
+            const sql = if (width == 1) one else S.sql;
+            const statement = storage.engine.sqlite.statements.find(sql.ptr) orelse return error.StatementNotRun;
+            const touched = comptime S.kind == .write and for (sqlite.touch_oracle_tables) |table| {
+                if (std.mem.eql(u8, S.target, table)) break true;
+            } else false;
+            const trigger_runs: c_int = if (touched) @intCast(width) else 0;
+            try std.testing.expectEqual(1 + trigger_runs, c.sqlite3_stmt_status(statement, c.SQLITE_STMTSTATUS_RUN, 1));
+            try std.testing.expectEqual(0, c.sqlite3_stmt_status(statement, c.SQLITE_STMTSTATUS_FULLSCAN_STEP, 1));
+        }
+    }
+}
+
 test "a statement that fails after an entry point touched its Session fails and fences it" {
     const Route = enum { configure, message };
     for (std.enums.values(Route)) |route| {

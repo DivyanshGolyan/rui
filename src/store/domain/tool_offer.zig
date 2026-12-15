@@ -140,13 +140,40 @@ const session_offer_facts = rsql.Read(.{
     .cardinality = .one,
 });
 
+pub const Offered = struct {
+    allowed: u64,
+    loaded: ?u64,
+    host: u64,
+    app: u64,
+
+    const rules = rules: {
+        @setEvalBranchQuota(100_000);
+        break :rules std.hash.Wyhash.hash(0, stale_sql ++ projected.sql);
+    };
+
+    pub fn key(sets: Offered) u64 {
+        const ids = [_]u64{ sets.allowed, sets.loaded orelse 0, sets.host, sets.app };
+        return std.hash.Wyhash.hash(rules, std.mem.sliceAsBytes(&ids)) >> 1 | 1;
+    }
+
+    pub fn decided(sets: Offered, stored_key: u64, stored_set: u64, oracle_stale: bool) error{CorruptStore}!?u64 {
+        if (stored_set == 0 or stored_key != sets.key()) return null;
+        if (@import("builtin").is_test and oracle_stale == (stored_set == sets.loaded orelse sets.allowed)) return error.CorruptStore;
+        return stored_set;
+    }
+};
+
+pub const Stored = struct { key: u64 = 0, set: u64 = 0 };
+
+pub fn created(allowed: u64, loaded: ?u64, host: u64, lane_apps: bool) Stored {
+    if (lane_apps) return .{};
+    const sets: Offered = .{ .allowed = allowed, .loaded = loaded, .host = host, .app = 0 };
+    return .{ .key = sets.key(), .set = loaded orelse allowed };
+}
+
 pub const Freeze = struct {
     projection: Projection = .{},
     interning: tool_set.Interning = .{},
-
-    pub fn unchanged(allowed: u64, loaded: ?u64, stale: bool) ?u64 {
-        return if (stale) null else loaded orelse allowed;
-    }
 
     pub fn project(freeze: *Freeze, a: anytype, allowed: u64, loaded: ?u64, app: u64) void {
         freeze.* = .{};

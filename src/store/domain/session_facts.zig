@@ -126,7 +126,6 @@ pub const session_facts = rsql.Read(.{
 const readiness_inputs = [_]rsql.Input{
     .{ .table = "admission" },
     .{ .table = "command" },
-    .{ .table = "session_inbox" },
     .{ .table = "action_operation" },
     .{ .table = "action_stop" },
     .{ .table = "session", .columns = &.{ "provider", "import_id", "import_sealed_at", "head" } },
@@ -141,7 +140,6 @@ pub fn movesReadiness(comptime sql: []const u8) bool {
 
 const control_inputs = [_]rsql.Input{
     .{ .table = "command", .columns = &.{ "session_ref", "admission_cutoff", "action_cutoff", "selected_turn_id" } },
-    .{ .table = "session_inbox" },
     .{ .table = "action_stop" },
     .{ .table = "action_operation", .columns = &.{ "resolution_code", "resolved_at" } },
     .{ .table = "model_call", .columns = &.{ "turn_id", "attempt_ordinal", "resolution_code", "interrupted_by_command_key" } },
@@ -155,7 +153,7 @@ test "only writes to what a dispatch handoff reads, an attempted Action's or mod
     const cases = [_]struct { sql: []const u8, moves: bool }{
         .{ .sql = "INSERT INTO command(command_key,session_ref,admission_cutoff) VALUES(?1,@session(?2),?3)", .moves = true },
         .{ .sql = "INSERT INTO command(command_key,kind,action_id) VALUES(?1,?2,?3)", .moves = false },
-        .{ .sql = "INSERT INTO session_inbox(inbox_id,target_ref,kind) VALUES(?1,?2,?3)", .moves = true },
+        .{ .sql = "INSERT INTO session_inbox(inbox_id,target_ref,kind) VALUES(?1,?2,?3)", .moves = false },
         .{ .sql = "INSERT INTO action_stop(stop_key,source_action_id,target_action_id) VALUES(?1,?2,?3)", .moves = true },
         .{ .sql = "UPDATE action_operation SET resolution_code=?2,resolved_at=@now WHERE action_id=?1", .moves = true },
         .{ .sql = "UPDATE action_operation SET attempt_ordinal=1 WHERE action_id=?1", .moves = false },
@@ -195,7 +193,7 @@ test "only writes to what a Session's readiness reads move it" {
         .{ .sql = "INSERT INTO admission(admission_id,session_ref) VALUES(?1,@session(?2))", .moves = true },
         .{ .sql = "UPDATE action_operation SET attempt_ordinal=1 WHERE action_id=?1", .moves = true },
         .{ .sql = "INSERT INTO action_stop(source_action_id,target_action_id) VALUES(?1,?2)", .moves = true },
-        .{ .sql = "UPDATE session_inbox SET applied_at=1 WHERE target_ref=?1 AND applied_at=0", .moves = true },
+        .{ .sql = "UPDATE session_inbox SET applied_at=1 WHERE target_ref=?1 AND applied_at=0", .moves = false },
         .{ .sql = "UPDATE session SET provider=?2 WHERE session_ref=@session(?1)", .moves = true },
         .{ .sql = "UPDATE session SET updated_at=?2,label=label WHERE session_ref=@session(?1)", .moves = false },
         .{ .sql = "UPDATE turn SET outcome_code=?2 WHERE turn_id=?1", .moves = true },
@@ -448,23 +446,22 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
 
     pub fn check(a: anytype, batches: bool) !void {
         if (comptime !@TypeOf(a.*).keeps_heads) return;
-        const touched = &a.store.touched;
+        const touched = a.store.touchedSessions();
         if (batches or !a.store.testing_head_oracle or touched.everything or touched.count == 0) return;
-        var ids: [change_ring.Touched.max]change_ring.Id = undefined;
-        for (touched.listed(), ids[0..touched.count]) |*entry, *id| id.* = entry.session;
         const passes = a.store.testingAccessPasses().*;
         defer a.store.testingAccessPasses().* = passes;
-        var opened: [change_ring.Touched.max]u64 = undefined;
-        var opened_count: usize = 0;
-        for (a.claims[0..a.claimed]) |*claim| if (claim.opened_call != 0) {
-            opened[opened_count] = claim.opened_call;
-            opened_count += 1;
-        };
-        var oracle: HeadOracle = undefined;
-        oracle.queue(a, ids[0..touched.count]);
-        oracle.opened_calls = opened[0..opened_count];
-        try a.stepQueued();
-        oracle.compare();
+        var remaining = touched.listed();
+        while (remaining.len > 0) {
+            const count = @min(batch, remaining.len);
+            var ids: [batch]change_ring.Id = undefined;
+            for (remaining[0..count], ids[0..count]) |*entry, *id| id.* = entry.session;
+            var oracle: HeadOracle = undefined;
+            oracle.queue(a, ids[0..count]);
+            oracle.opened_calls = a.opened_calls[0..a.opened_count];
+            try a.stepQueued();
+            oracle.compare();
+            remaining = remaining[count..];
+        }
     }
 
     pub fn queue(oracle: *HeadOracle, reader: anytype, sessions: []const change_ring.Id) void {
@@ -524,15 +521,6 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
         }
     }
 } else struct {};
-
-const waiting_sql = "m.turn_id IS NULL AND m.admission_id>=s_state.queue_first";
-
-pub const first_waiting_sql = "(SELECT min(m.admission_id) FROM admission m @index(admission_session_order) WHERE m.session_ref=s_state.session_ref AND " ++ waiting_sql ++ ")";
-
-pub const waiting_range_sql = "SELECT s_state.session_ref,min(m.admission_id) AS waiting_id,max(m.admission_id) AS waiting_last," ++
-    "count(m.admission_id) AS waiting_count,min(CASE WHEN m.retry_turn_id IS NOT NULL THEN m.admission_id END) AS first_retry " ++
-    "FROM session_state s_state LEFT JOIN admission m @index(admission_session_order) ON m.session_ref=s_state.session_ref AND " ++ waiting_sql ++
-    " WHERE s_state.session_ref=?1 GROUP BY s_state.session_ref";
 
 pub fn chosen(input: admission_rule.Input, gate: connection_pause.Gate, head: rsql.HeadsRead.Head) error{CorruptStore}!?admission_rule.Selection {
     const state = head.state orelse return error.CorruptStore;

@@ -71,8 +71,6 @@ pub const Resolution = union(enum) {
 
 pub const Delivered = enum { delivered, session_stop, lost, fenced };
 
-pub const Continued = struct { delivered: Delivered, admission: @FieldType(store.SettledThenAdmitted, "admission") = null };
-
 pub const Launch = union(enum) {
     started,
     authority: anyerror,
@@ -84,9 +82,26 @@ pub fn admit(parts: Parts, call: store.ReadyAction, timeout_ms: u64, labels: Lab
     return attach(parts, token, labels, parts.store.admitActionAttempt(call, timeout_ms, parts.probes.storeFaults(.attempt_admission)));
 }
 
-pub fn admitNextBash(parts: Parts, capacity: execution.DispatchCapacity, timeout_ms: u64, labels: Labels, input: *store.ActionExecutionInput) Admission {
-    const token = parts.custody.reserve() orelse return .{ .declined = .busy };
-    return attach(parts, token, labels, parts.store.admitNextBash(capacity, timeout_ms, parts.probes.storeFaults(.attempt_admission), input));
+pub fn admitBash(
+    parts: Parts,
+    capacity: execution.DispatchCapacity,
+    timeout_ms: u64,
+    labels: Labels,
+    tokens: []const execution.CustodyToken,
+    outs: []const *store.ActionExecutionInput,
+    into: []Admission,
+) void {
+    var admissions: store.BashAdmissions = .{ .outs = outs };
+    const failed: ?anyerror = if (parts.store.admitBash(capacity, timeout_ms, parts.probes.storeFaults(.attempt_admission), &admissions)) null else |err| err;
+    for (admissions.answered(), tokens, into) |answer, token, *admission| {
+        admission.* = attach(parts, token, labels, memberAnswer(store.BashAdmissions.Answer, failed, answer));
+    }
+}
+
+fn memberAnswer(comptime Answer: type, failed: ?anyerror, answer: Answer) Answer {
+    const err = failed orelse return answer;
+    const admitted = answer catch |member| return member;
+    return if (admitted) |committed| committed else err;
 }
 
 pub fn settleForBash(
@@ -194,14 +209,6 @@ pub const Attempt = struct {
         return settleBinding(self.parts, self.labels, self.binding, self.token, resolution);
     }
 
-    pub fn settleContinuing(self: *Attempt, resolution: Resolution, continuing: bool) Continued {
-        const result = switch (resolution) {
-            .result => |value| value,
-            .text, .fence => return .{ .delivered = self.settle(resolution) },
-        };
-        return deliver(self.parts, self.binding, self.token, result.code, result.value, result.agents_md, result.retained, self.labels.result, continuing);
-    }
-
     pub fn handToServer(self: *Attempt, handle: store.ServerTaskHandle) !Closing {
         try self.parts.store.handActionToServer(self.binding, handle, self.parts.probes.storeFaults(.action_result));
         const claimed = self.parts.custody.claimTerminalDelivery(self.token);
@@ -236,27 +243,26 @@ pub const Held = struct {
 
 fn settleBinding(parts: Parts, labels: Labels, binding: store.ActionAttemptBinding, custody: ?execution.CustodyToken, resolution: Resolution) Delivered {
     return switch (resolution) {
-        .text => |text| deliver(parts, binding, custody, text.code, .{ .text = text.text }, &.{}, null, labels.failure, false).delivered,
-        .result => |result| deliver(parts, binding, custody, result.code, result.value, result.agents_md, result.retained, labels.result, false).delivered,
+        .text => |text| deliver(parts, binding, custody, text.code, .{ .text = text.text }, &.{}, null, labels.failure),
+        .result => |result| deliver(parts, binding, custody, result.code, result.value, result.agents_md, result.retained, labels.result),
         .fence => |fence| fenceAt(parts, fence.phase, fence.fault),
     };
 }
 
-fn deliver(parts: Parts, binding: store.ActionAttemptBinding, custody: ?execution.CustodyToken, code: store.ActionResolutionCode, value: tool_delivery.Value, agents_md: []const store.AgentsMdCandidate, retained: ?*tool_result.Result, phase: []const u8, continuing: bool) Continued {
+fn deliver(parts: Parts, binding: store.ActionAttemptBinding, custody: ?execution.CustodyToken, code: store.ActionResolutionCode, value: tool_delivery.Value, agents_md: []const store.AgentsMdCandidate, retained: ?*tool_result.Result, phase: []const u8) Delivered {
     var kept = false;
     defer if (retained) |result_value| result_value.settleRetention(kept);
-    if (custody) |token| if (!parts.custody.claimTerminalDelivery(token)) return .{ .delivered = .lost };
-    const attempt: tool_delivery.AttemptDelivery = .{ .binding = binding, .agents_md = agents_md };
+    if (custody) |token| if (!parts.custody.claimTerminalDelivery(token)) return .lost;
     const faults = parts.probes.storeFaults(.action_result);
-    const settled: store.SettledThenAdmitted = if (continuing)
-        tool_delivery.deliverContinuing(parts.store, attempt, code, value, faults) catch |err| return .{ .delivered = fenceAt(parts, phase, .{ .store = err }) }
-    else
-        .{ .settlement = (tool_delivery.deliver(parts.store, .{ .attempt = attempt }, code, value, faults) catch |err| return .{ .delivered = fenceAt(parts, phase, .{ .store = err }) }).attempt, .admission = null };
-    kept = settled.settlement.kept;
-    return .{ .delivered = switch (settled.settlement.outcome) {
+    const settled = tool_delivery.deliver(parts.store, .{ .attempt = .{
+        .binding = binding,
+        .agents_md = agents_md,
+    } }, code, value, faults) catch |err| return fenceAt(parts, phase, .{ .store = err });
+    kept = settled.attempt.kept;
+    return switch (settled.attempt.outcome) {
         .effect => .delivered,
         .session_stop => .session_stop,
-    }, .admission = settled.admission };
+    };
 }
 
 fn fenceAt(parts: Parts, phase: []const u8, fault: result_fault.Failure) Delivered {
@@ -384,6 +390,23 @@ fn admittedAttempt(fx: *Fixture) !Attempt {
         .attempt => |attempt| attempt,
         else => error.TestUnexpectedAdmission,
     };
+}
+
+test "a failed Bash cohort call keeps every committed member's admission and each member's own error, and answers the rest with the call's error" {
+    const Answer = anyerror!?u8;
+    const Row = struct { failed: ?anyerror, answer: Answer, want: Answer };
+    const rows = [_]Row{
+        .{ .failed = null, .answer = 7, .want = 7 },
+        .{ .failed = null, .answer = null, .want = null },
+        .{ .failed = null, .answer = error.Member, .want = error.Member },
+        .{ .failed = error.Call, .answer = 7, .want = 7 },
+        .{ .failed = error.Call, .answer = null, .want = error.Call },
+        .{ .failed = error.Call, .answer = error.Member, .want = error.Member },
+    };
+    for (rows) |row| {
+        const got = memberAnswer(Answer, row.failed, row.answer);
+        if (row.want) |want| try std.testing.expectEqual(want, try got) else |err| try std.testing.expectError(err, got);
+    }
 }
 
 test "a declined admission answers each caller's turn: bash waits for work, a hosted call retries a busy or refused admission" {

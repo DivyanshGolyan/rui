@@ -181,7 +181,7 @@ pub fn testingContentReference(storage: *Store, content_id: u64) !ContentReferen
 
 pub fn touchForTesting(storage: *Store, session: []const u8) !void {
     const workspace = try store_testing.queryU64(storage, "SELECT workspace_key FROM session WHERE session_ref=?1", .{session});
-    storage.touched.touch(session, workspace);
+    storage.touchedSessions().touch(session, workspace);
 }
 
 pub fn admitRetryForTesting(storage: *Store) !?AttemptAdmission {
@@ -193,6 +193,18 @@ pub fn completeSessionStop(key: []const u8, session_ref: []const u8) !protocol.S
     try command.key.set(key);
     try command.session.set(session_ref);
     return command;
+}
+
+pub fn conflictingStop(storage: *Store) !@import("domain/peer.zig").Envelope {
+    const parent = try configureTestSession(storage, "stop-parent");
+    const child = try configureTestSession(storage, "stop-child");
+    try store_testing.attach(storage, parent.slice(), child.slice());
+    var stop = try completeSessionStop("stop-conflict", parent.slice());
+    try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+    const mail = (try storage.nextDelivery()).?;
+    try std.testing.expect(storage.receiveStop(&mail, .{}) == .applied);
+    try store_testing.exec(storage, "UPDATE command SET input_digest=X'0000000000000000000000000000000000000000000000000000000000000000' WHERE command_key=?1", .{mail.key.slice()});
+    return mail;
 }
 
 pub fn completeModelInterruption(
@@ -243,6 +255,24 @@ pub fn configureTestSessionWithMode(
     const reply = try storage.configure(&command, .{});
     try std.testing.expect(reply == .accepted);
     return reply.accepted.session;
+}
+
+pub fn proposeBash(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, arguments: []const u8) !u64 {
+    var key_buffer: [64]u8 = undefined;
+    const key = try std.fmt.bufPrint(&key_buffer, "task-{s}", .{session});
+    try submitTestMessage(storage, tmp, "input", key, session, "Run the tool.");
+    const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
+    defer std.testing.allocator.free(encoded);
+    try settleCallsForTesting(storage, tmp, model, "calls", &.{.{
+        .item_id = "call-item",
+        .name = "bash",
+        .encoded_call_id = "call-id",
+        .decoded_call_id = "call-id",
+        .encoded_arguments = encoded[1 .. encoded.len - 1],
+        .decoded_arguments = arguments,
+    }});
+    return store_testing.queryU64(storage, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1", .{model.operation_id});
 }
 
 pub fn configurePeerSender(
@@ -1312,7 +1342,7 @@ pub const EntryPoint = enum {
     backgroundAction,
     publishActionValue,
     stopAction,
-    admitModelAttempt,
+    admitModels,
     advancePartsPressure,
     admitBash,
     readLocalExecutionInput,
@@ -1320,7 +1350,7 @@ pub const EntryPoint = enum {
     readMcpExecutionInput,
     revokeActionSender,
     nextCoreWork,
-    nextOwedStop,
+    nextDelivery,
     nextAction,
     resolveAction,
     deliverAgentMessage,
@@ -1343,13 +1373,13 @@ pub const EntryPoint = enum {
     deliverSessionForward,
     startAgent,
     findTools,
-    stopOwedSession,
+    receiveStop,
+    acknowledgeDelivery,
     resolveCoreCall,
     actionSupersededByStop,
     withActionDispatchHandoff,
     messageAfterActionLaunch,
     settleActionAttempt,
-    settleActionAttemptAdmitting,
     recoverOneUncertainAction,
     tryAdmitNextModelRetry,
     dispatchWork,
@@ -1414,7 +1444,7 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .backgroundAction = 2,
     .publishActionValue = 3,
     .stopAction = 3,
-    .admitModelAttempt = 2,
+    .admitModels = 3,
     .advancePartsPressure = 1,
     .admitBash = 2,
     .readLocalExecutionInput = 2,
@@ -1422,7 +1452,7 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .readMcpExecutionInput = 3,
     .revokeActionSender = 2,
     .nextCoreWork = 3,
-    .nextOwedStop = 1,
+    .nextDelivery = 1,
     .nextAction = 1,
     .resolveAction = 2,
     .deliverAgentMessage = 3,
@@ -1445,13 +1475,13 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .deliverSessionForward = 2,
     .startAgent = 5,
     .findTools = 5,
-    .stopOwedSession = 2,
+    .receiveStop = 2,
+    .acknowledgeDelivery = 2,
     .resolveCoreCall = 2,
     .actionSupersededByStop = 1,
     .withActionDispatchHandoff = 1,
     .messageAfterActionLaunch = 1,
     .settleActionAttempt = 2,
-    .settleActionAttemptAdmitting = 3,
     .recoverOneUncertainAction = 1,
     .tryAdmitNextModelRetry = 1,
     .dispatchWork = 1,
@@ -1474,7 +1504,7 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .readHistoricalMessagePart = 1,
     .readPublicParts = 1,
     .openPublicPart = 2,
-    .readHistoricalToolResult = 1,
+    .readHistoricalToolResult = 0,
     .readTools = 1,
     .readProviderTool = 1,
     .checkAttempt = 1,

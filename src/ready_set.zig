@@ -131,14 +131,30 @@ pub const ReadySet = struct {
     }
 
     pub fn pickModel(set: *const ReadySet, kind: ModelKind, admitted: Providers) ?Pick {
-        var best: ?Entry = null;
-        for (0..max_providers) |bucket| {
-            if (!admitted.isSet(bucket)) continue;
-            const items = set.models[@backingInt(kind)][bucket].slice();
-            if (items.len > 0) best = lesser(best, items[0]);
+        var picks: [1]Pick = undefined;
+        return if (set.oldestModels(kind, admitted, &picks).len != 0) picks[0] else null;
+    }
+
+    pub fn oldestModels(set: *const ReadySet, kind: ModelKind, admitted: Providers, into: []Pick) []Pick {
+        var used: [max_providers]usize = @splat(0);
+        for (into, 0..) |*pick, n| {
+            var best: ?Entry = null;
+            var source: usize = undefined;
+            for (0..max_providers) |bucket| {
+                if (!admitted.isSet(bucket)) continue;
+                const items = set.models[@backingInt(kind)][bucket].slice();
+                if (used[bucket] == items.len) continue;
+                const item = items[used[bucket]];
+                if (best == null or entryOrder(item, best.?) == .lt) {
+                    best = item;
+                    source = bucket;
+                }
+            }
+            const found = best orelse return into[0..n];
+            pick.* = .{ .session = set.slots.items[found.slot].session, .key = found.key };
+            used[source] += 1;
         }
-        const found = best orelse return null;
-        return .{ .session = set.slots.items[found.slot].session, .key = found.key };
+        return into;
     }
 
     pub fn pickDeclined(set: *const ReadySet) ?Pick {
@@ -209,27 +225,15 @@ pub const ReadySet = struct {
         return count;
     }
 
-    pub fn matches(kept: *const ReadySet, fresh: *const ReadySet, stale: []const Id) bool {
-        for (kept.sessions.slice()) |entry| {
-            if (fresh.rowOf(entry.session) == null and !contains(stale, entry.session)) return false;
-        }
+    pub fn matches(kept: *const ReadySet, fresh: *const ReadySet) bool {
+        if (kept.sessions.len != fresh.sessions.len) return false;
         for (fresh.sessions.slice()) |entry| {
             const want = &fresh.slots.items[entry.slot].row;
             const have = kept.rowOf(entry.session) orelse return false;
-            if (!contains(stale, entry.session)) {
-                if (!std.meta.eql(have.*, want.*)) return false;
-                continue;
-            }
-            if (have.provider != want.provider) return false;
-            if (!keyCovered(have.message, want.message) or !keyCovered(have.open_turn_message, want.open_turn_message)) return false;
-            if (!keyCovered(have.continuation, want.continuation) or !keyCovered(have.declined, want.declined)) return false;
-            for (std.enums.values(Lane)) |lane| if (want.actions.get(lane)) |call| {
-                const held = have.actions.get(lane) orelse return false;
-                if (held.key != call.key or held.gone != call.gone) return false;
-            };
+            if (!std.meta.eql(have.*, want.*)) return false;
         }
-        return idsMatch(kept.retrying_ids.slice(), fresh.retrying_ids.slice(), stale) and
-            idsMatch(kept.retry_waiting_ids.slice(), fresh.retry_waiting_ids.slice(), stale);
+        return std.mem.eql(Id, kept.retrying_ids.slice(), fresh.retrying_ids.slice()) and
+            std.mem.eql(Id, kept.retry_waiting_ids.slice(), fresh.retry_waiting_ids.slice());
     }
 
     fn rowOf(set: *const ReadySet, session: Id) ?*const Readiness {
@@ -273,12 +277,6 @@ pub const ReadySet = struct {
     }
 };
 
-fn idsMatch(kept: []const Id, fresh: []const Id, stale: []const Id) bool {
-    for (fresh) |id| if (!sorted(kept, id)) return false;
-    for (kept) |id| if (!sorted(fresh, id) and !contains(stale, id)) return false;
-    return true;
-}
-
 fn lowerId(ids: []const Id, id: Id) usize {
     var low: usize = 0;
     var high = ids.len;
@@ -314,15 +312,6 @@ const Membership = struct {
         if (!change.wanted and change.member) change.ids.removeAt(change.at);
     }
 };
-
-fn contains(ids: []const Id, id: Id) bool {
-    for (ids) |each| if (std.mem.eql(u8, &each, &id)) return true;
-    return false;
-}
-
-fn keyCovered(have: ?u64, want: ?u64) bool {
-    return want == null or have == want;
-}
 
 const Slot = struct { session: Id, row: Readiness };
 const SessionSlot = struct { session: Id, slot: u32 };
@@ -369,11 +358,6 @@ fn entryOrder(a: Entry, b: Entry) std.math.Order {
         .eq => std.math.order(a.slot, b.slot),
         else => |order| order,
     };
-}
-
-fn lesser(best: ?Entry, candidate: Entry) Entry {
-    const current = best orelse return candidate;
-    return if (entryOrder(candidate, current) == .lt) candidate else current;
 }
 
 fn lowerEntry(items: []const Entry, needle: Entry) usize {
@@ -593,6 +577,17 @@ fn expectSameState(set: *const ReadySet, model: *const Model, rng: *SplitMix) !v
     for (masks) |admitted| {
         for (std.enums.values(ModelKind)) |kind| {
             try std.testing.expect(std.meta.eql(set.pickModel(kind, admitted), model.pickModel(kind, admitted)));
+            var left = model.*;
+            var picks: [16]Pick = undefined;
+            const oldest = set.oldestModels(kind, admitted, &picks);
+            for (oldest) |pick| {
+                try std.testing.expect(std.meta.eql(left.pickModel(kind, admitted).?, pick));
+                for (&left.rows, 0..) |*row, i| if (row.* != null and std.mem.eql(u8, &pick.session, &sessionId(i))) {
+                    row.* = null;
+                    break;
+                };
+            }
+            if (oldest.len < picks.len) try std.testing.expect(left.pickModel(kind, admitted) == null);
         }
     }
     try std.testing.expect(std.meta.eql(set.pickDeclined(), model.pickDeclined()));

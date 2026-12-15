@@ -116,6 +116,111 @@ fn expectOracleAgrees(storage: *Store, sessions: []const []const u8, when: []con
     }
 }
 
+const TreeAdmission = struct {
+    const model = @import("../domain/model_admission.zig");
+    const members = [_][]const u8{ "left-leaf", "apart", "left", "left-sibling", "middle", "right", "right-leaf" };
+    const root = members.len;
+    const parents = [_]?usize{ 2, null, 4, 2, root, 4, 5 };
+    const Sessions = [members.len + 1]protocol.Bounded(protocol.max_session_bytes);
+
+    fn seed(storage: *Store, tmp: *std.testing.TmpDir, sessions: *Sessions) !void {
+        sessions[root] = try configureTestSession(storage, "tree-root");
+        for (members, 0..) |name, i| {
+            sessions[i] = try configureTestSessionAsk(storage, name);
+            var buffer: [48]u8 = undefined;
+            const key = try std.fmt.bufPrint(&buffer, "warm-{s}", .{name});
+            try submitTestMessage(storage, tmp, key, key, sessions[i].slice(), key);
+            const attempt = (try storage.admitModelAttempt(.message, .{})).?;
+            try shared_fixtures.settleMessagesForTesting(storage, tmp, attempt.permit.binding, 1, false, null);
+        }
+        for (parents, 0..) |parent, i| {
+            const at = parent orelse continue;
+            try store_testing.exec(storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ sessions[at].slice(), sessions[i].slice() });
+        }
+        for (members, 0..) |name, i| {
+            var buffer: [48]u8 = undefined;
+            const key = try std.fmt.bufPrint(&buffer, "next-{s}", .{name});
+            try submitTestMessage(storage, tmp, key, key, sessions[i].slice(), key);
+        }
+        try submitTestMessage(storage, tmp, "older-leaf", "older-leaf", sessions[0].slice(), "older");
+        try store_testing.exec(storage, "UPDATE admission SET admitted_at=11 WHERE command_key=?1", .{"older-leaf"});
+        try refreshFrontierForTesting(storage, sessions[0].slice());
+        try std.testing.expectEqual(11, try store_testing.queryU64(storage, "SELECT obligation_since FROM session WHERE session_ref=?1", .{sessions[root].slice()}));
+    }
+
+    fn admit(storage: *Store, out: []model.AttemptAdmission) !usize {
+        _ = try storage.dispatchWork(false, .fromFree(out.len, true));
+        const mapped = try @import("../../os/pages.zig").Mapped(model.AdmissionPreparation).map();
+        defer mapped.unmap();
+        mapped.value.init();
+        defer mapped.value.deinit();
+        return storage.admitModels(.message, .{}, null, mapped.value, out);
+    }
+
+    fn compare(case: *store_testing.Case) !void {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        var sessions: Sessions = undefined;
+        try seed(&storage, &tmp, &sessions);
+        var serial_tmp = std.testing.tmpDir(.{});
+        defer serial_tmp.cleanup();
+        var serial: Store = undefined;
+        try store_testing.StoreFork.openCurrent(case, &storage, &tmp, &serial, &serial_tmp);
+        defer serial.close() catch unreachable;
+
+        var actual: [members.len]model.AttemptAdmission = undefined;
+        const reconnects = if (case.rerun) storage.engine.mysql.state.testing_shape.reconnects else 0;
+        var count = try admit(&storage, &actual);
+        if (case.rerun) {
+            try std.testing.expect(storage.engine.mysql.state.testing_shape.reconnects > reconnects);
+            while (count < actual.len) {
+                const more = try admit(&storage, actual[count..]);
+                try std.testing.expect(more != 0);
+                count += more;
+            }
+        }
+        try std.testing.expectEqual(actual.len, count);
+        for (actual, sessions[0..members.len]) |many, session| {
+            const one = (try serial.admitModelAttempt(.message, .{})).?;
+            try std.testing.expectEqualStrings(session.slice(), &many.watch.?.session);
+            try std.testing.expectEqualDeep(one.permit, many.permit);
+        }
+        try std.testing.expectEqualDeep(try store_testing.logicalDigest(&serial, case.rerun), try store_testing.logicalDigest(&storage, case.rerun));
+        try std.testing.expect((try store_testing.queryU64(&storage, "SELECT obligation_since FROM session WHERE session_ref=?1", .{sessions[root].slice()})) > 11);
+        var refs: [sessions.len][]const u8 = undefined;
+        for (&sessions, &refs) |*session, *ref| ref.* = session.slice();
+        var start: usize = 0;
+        while (start < refs.len) : (start += obligation_rule.max_chains) {
+            try expectOracleAgrees(&storage, refs[start..@min(refs.len, start + obligation_rule.max_chains)], "after admitting both branches together");
+        }
+    }
+
+    fn cycle(case: *store_testing.Case) !void {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        var sessions: Sessions = undefined;
+        try seed(&storage, &tmp, &sessions);
+        try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ sessions[4].slice(), sessions[root].slice() });
+        var actual: [members.len]model.AttemptAdmission = undefined;
+        try std.testing.expectError(error.CorruptStore, admit(&storage, &actual));
+        try std.testing.expect(storage.isFenced());
+    }
+};
+
+test "model admission oracle matches serial obligations across siblings, both ancestor orders and an independent Session" {
+    try store_testing.forEachEngine(TreeAdmission.compare);
+}
+
+test "model admission fences a cycle through an ancestor outside the group" {
+    try store_testing.forEachEngine(TreeAdmission.cycle);
+}
+
 test "every Session's saved obligation is what the recursive statement derives, through a tree's whole life" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -710,9 +815,11 @@ test "new attachments invalidate saved ancestors and deep trees forget ring cove
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const root = try configureTestSession(&storage, "attach-root");
-            const unrelated = try configureTestSession(&storage, "attach-unrelated");
+            _ = try configureTestSession(&storage, "attach-unrelated");
             var parent = root;
-            for (0..5) |depth| {
+            var chain: [change_ring.Touched.max + 2]change_ring.Id = undefined;
+            chain[0] = root.slice()[0..change_ring.id_bytes].*;
+            for (2..chain.len + 1) |count| {
                 var request: protocol.ActivityPage = .{};
                 try request.session.set(root.slice());
                 var page: protocol.ActivityFacts = undefined;
@@ -721,21 +828,31 @@ test "new attachments invalidate saved ancestors and deep trees forget ring cove
                 const listing = try TestingListing.read(&storage, &tmp, .{});
                 var key: [32]u8 = undefined;
                 var command: wire_request.ConfigureCommand = .{};
-                try command.key.set(try std.fmt.bufPrint(&key, "attach-{d}", .{depth}));
+                try command.key.set(try std.fmt.bufPrint(&key, "attach-{d}", .{count}));
                 command.configuration = try testingAgentSpec(&.{}, "ask");
                 command.configuration.parent.state = .value;
                 try command.configuration.parent.value.set(parent.slice());
                 parent = (try storage.configure(&command, .{})).accepted.session;
+                chain[count - 1] = parent.slice()[0..change_ring.id_bytes].*;
                 request.position = page.end;
                 request.since = before;
                 try storage.activityPage(&request, &page);
                 try std.testing.expect(!page.not_modified);
                 try std.testing.expect(page.work.work.state == .idle);
-                const changed = try TestingListing.read(&storage, &tmp, .{ .since = listing.since });
-                if (depth < 3) {
-                    try std.testing.expectEqual(protocol.ListDelta.changed, changed.delta);
-                    try std.testing.expectEqual(depth + 2, changed.count);
-                    for (changed.references[0..changed.count]) |ref| try std.testing.expect(!std.mem.eql(u8, &ref, unrelated.slice()));
+                var changed = try TestingListing.read(&storage, &tmp, .{ .since = listing.since });
+                if (count <= change_ring.Touched.max) {
+                    std.mem.sort(change_ring.Id, chain[0..count], {}, testingIdLess);
+                    var remaining = chain[0..count];
+                    while (true) {
+                        try std.testing.expectEqual(protocol.ListDelta.changed, changed.delta);
+                        const size = @min(remaining.len, protocol.session_list_page_size);
+                        try changed.expectReferences(remaining[0..size]);
+                        remaining = remaining[size..];
+                        const next = changed.next orelse break;
+                        try std.testing.expect(remaining.len != 0);
+                        changed = try TestingListing.read(&storage, &tmp, next);
+                    }
+                    try std.testing.expectEqual(0, remaining.len);
                 } else {
                     try std.testing.expectEqual(protocol.ListDelta.full, changed.delta);
                 }

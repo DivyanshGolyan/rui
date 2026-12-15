@@ -136,6 +136,23 @@ rui session list --all             # Sessions from every project
 
 Existing Sessions keep their saved settings, including approval mode and model.
 
+### Select several chats
+
+In **Chats**, press Space to select or deselect the highlighted row. Move with ↑ or ↓ and press Space again to add another row. Hold Shift with ↑ or ↓ to extend a range. Esc clears the selection. Opening a chat also clears it.
+
+Ctrl-click toggles a row. Shift-click selects a range. These gestures depend on which modifiers your terminal forwards. On macOS, Command-click works if the terminal sends it as Ctrl-click.
+
+Press a key or click an action above **Settings** to apply it immediately.
+
+| Key | Action | Scope |
+| --- | --- | --- |
+| A | Archive | Selected rows and the chats inside selected collapsed groups |
+| X | Stop | Same as Archive |
+| P | Pin | Selected rows only. If all are pinned, unpin them instead. |
+
+Expand a group before pressing A or X to act on the parent alone. Collapsing a group clears individual selections inside it. Scrolling keeps your selection.
+If an action fails for some chats, Rui reports the error and keeps the failed selection for retry.
+
 ### Pin Sessions
 
 Enter `/pin` or `/unpin` in a chat, or right-click or Option/Alt-click its Session row to toggle the pin.

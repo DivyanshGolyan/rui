@@ -1010,9 +1010,17 @@ fn advanceViews(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
     }
 }
 
+fn blurDraft(self: *Self) bool {
+    if (!self.input.isPasting()) return false;
+    const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input().inPaste(), self.admits(false));
+    if (blurred == .editor and blurred.editor == .refused) self.notice.update(.{ .post = refusedNotice(blurred.editor.refused) });
+    return true;
+}
+
 fn appCapture(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (event == .focus_out) {
+        if (self.blurDraft()) ctx.redraw = true;
         if (self.cancelSelections(.interaction)) ctx.redraw = true;
         return;
     }
@@ -1309,6 +1317,7 @@ fn applyKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @
             }
         },
     }
+    if (event == .paste_start and (take == .edit or take == .consent_draft)) ctx.batch_paste = try self.input.batchPaste(self.init.gpa);
     try self.followConsentFocus(ctx, previous);
     ctx.consumeEvent();
     ctx.redraw = true;
@@ -1623,8 +1632,7 @@ fn updateReaderPresentation(self: *Self, ctx: *vxfw.EventContext, prefetch: feed
         ctx.redraw = true;
     }
     if (self.reader.thread == null) if (self.app_consent.ready()) |request| {
-        const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input().inPaste(), self.admits(false));
-        if (blurred == .editor and blurred.editor == .refused) self.notice.update(.{ .post = refusedNotice(blurred.editor.refused) });
+        _ = self.blurDraft();
         try self.screen.showFile(self.init.io, self.files.action, .action);
         self.app_consent.apply(.{ .adopt = request });
         self.app_hooks.root.input().invalidateClipboardDestination();
@@ -1651,12 +1659,12 @@ pub fn deinit(self: *Self) void {
 }
 
 pub fn keepDraft(self: *Self) !void {
+    _ = self.blurDraft();
+    const kept = self.input.kept();
     if (self.prospective) |*draft| {
-        const kept = self.input.kept();
         if (self.app_hooks.keep_prospect) |save| try save(self.app_hooks.context, draft, kept.snapshot, kept.images);
         return;
     }
-    const kept = self.input.kept();
     if (self.app_hooks.drafts) |drafts| try drafts.putDraft(self.init.gpa, self.session, kept.snapshot, kept.images);
 }
 
@@ -1664,8 +1672,6 @@ fn depart(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.presence == .leaving) {
         const outcome = self.presence.leaving;
         self.closePresentation();
-        const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input().inPaste(), self.admits(false));
-        if (blurred == .editor and blurred.editor == .refused) self.notice.update(.{ .post = refusedNotice(blurred.editor.refused) });
         try self.keepDraft();
         self.app_card.withdraw();
         self.stop();
@@ -1825,6 +1831,24 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
     return surface;
 }
 
+test "App Session terminal blur commits only the received prefix for undo before the end marker" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const input = &held.self.input;
+    _ = input.append("abc");
+    input.editor().setCursor(1);
+    var ctx = held.context();
+    try held.deliver(&ctx, .paste_start);
+    try std.testing.expect(ctx.batch_paste);
+    try held.deliver(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.multicodepoint, .text = "é\r\n" } });
+    try std.testing.expectEqualStrings("abc", input.composition().bytes);
+    try held.deliver(&ctx, .focus_out);
+    try std.testing.expectEqualStrings("aé\nbc", input.composition().bytes);
+    try held.deliver(&ctx, .paste_end);
+    try held.keys("\x1f!");
+    try std.testing.expectEqualStrings("a!bc", input.composition().bytes);
+}
+
 test "App Session retains the draft across a permission card arriving during paste" {
     var environ = try std.testing.environ.createMap(std.testing.allocator);
     defer environ.deinit();
@@ -1896,7 +1920,9 @@ test "App Session retains the draft across a permission card arriving during pas
     const typed: @import("app_input.zig").Effects.Delivery = .{ .under = .main, .pasted = false };
     root.input.paste = .forwarding;
     try appKey(self, &ctx, .paste_start, pasted);
-    try appKey(self, &ctx, .{ .key_press = .{ .codepoint = 0, .text = "12" } }, pasted);
+    try std.testing.expect(ctx.batch_paste);
+    try appKey(self, &ctx, .{ .key_press = .{ .codepoint = vaxis.Key.multicodepoint, .text = "12" } }, pasted);
+    try std.testing.expectEqualStrings("headTAIL", self.input.composition().bytes);
     self.app_consent.apply(.{ .prepared = 17 });
     self.live.work.first_action = 17;
     try widget_.handleEvent(&ctx, .tick);
@@ -4322,7 +4348,7 @@ fn feedReader(page: ?FeedPolicy.Page) Task.Run {
 fn holdPlace(self: *Self, pieces: u32) void {
     if (pieces < 2 or !self.screen.anchor.following()) return;
     const shown = self.screen.feed.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation());
-    const at = self.screen.anchor.visible(shown, self.screen.height);
+    const at = self.screen.anchor.visible(shown, self.screen.height, self.screen.feed.edges());
     if (at.first < shown.len) self.screen.anchor.apply(.{ .pin = .{ .key = shown[at.first].key, .line = at.line, .row = at.row } });
 }
 
@@ -4352,7 +4378,7 @@ fn showTool(self: *Self, key: feed_window.Key, open: bool, parts: tool_fold.Part
             error.OutOfMemory => return self.notice.update(.{ .post = Say.attention("Not enough memory to open this row.") }),
             error.WindowFull => {},
         }
-        const trim = self.screen.anchor.trim(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[0..window.count], self.screen.height, window.count -| 1);
+        const trim = self.screen.anchor.trim(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[0..window.count], self.screen.height, window.count -| 1, window.edges());
         if (trim.dropsNothing()) {
             self.notice.update(.{ .show = .{ .say = Say.attention("This row does not fit this view; scroll and try again."), .now_ms = self.nowMs() } });
             break;
@@ -4366,7 +4392,7 @@ fn insertFeed(self: *Self, entry: feed_window.Entry, backward: bool) bool {
     while (true) {
         const inserted = if (backward) window.prepend(&.{entry}) else window.append(&.{entry});
         if (inserted) |_| return true else |_| {}
-        var trim = self.screen.anchor.trim(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[0..window.count], self.screen.height, window.count -| 1);
+        var trim = self.screen.anchor.trim(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[0..window.count], self.screen.height, window.count -| 1, window.edges());
         if (backward) trim.drop_front = 0 else trim.drop_back = 0;
         if (trim.dropsNothing()) {
             if (backward or window.count == 0 or !self.screen.anchor.following()) return false;
@@ -4461,6 +4487,37 @@ test "Activity reveal publishes only installed targets and discards superseded r
             },
             .stale_fatal => unreachable,
         }
+    }
+}
+
+test "Activity reveal at the end fills the chat through resize without following" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    const file = try held.tmp.dir.createFile(std.testing.io, "reveal", .{ .read = true });
+    defer file.close(std.testing.io);
+    self.files.inspection = file;
+    const key: feed_window.Key = .{ .position = 20 };
+    const history: [50][8]u8 = @splat("context\n".*);
+    const before = std.mem.asBytes(&history);
+    const target = "last reply\n";
+    try file.writePositionalAll(std.testing.io, before ++ target, 0);
+    self.job = .{ .request = .{ .reveal = key, .feed_read = .fill_below, .feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = null, .from = null } } };
+    self.job.result.rows[0] = .{ .key = .{ .position = 10 }, .offset = 0, .length = before.len, .tight = false };
+    self.job.result.rows[1] = .{ .key = key, .offset = before.len, .length = target.len, .tight = false };
+    self.job.result.row_count = 2;
+    self.job.result.low = .{ .position = 10 };
+    self.job.result.high = key;
+    self.job.result.at_end = true;
+    try self.showStaged();
+    self.landOn(key, false);
+    for ([_]vxfw.MaxSize{ .{ .width = 75, .height = 28 }, .{ .width = 140, .height = 40 } }) |size| {
+        held.size = size;
+        const shown = try held.shown();
+        errdefer std.debug.print("{s}\n", .{shown});
+        try std.testing.expect(std.mem.indexOf(u8, firstRows(shown, 1), "context") != null);
+        try std.testing.expect(std.mem.indexOf(u8, shown, "last reply") != null);
+        try std.testing.expect(!held.screen.anchor.following());
     }
 }
 
@@ -4848,6 +4905,33 @@ fn settleConfigureObservations(self: *Self, end: ReadEnd) !void {
     for (resolved) |receipt| {
         _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .observed = receipt } });
         self.app_info.clearUnconfirmed(receipt);
+    }
+}
+
+test "draft edits resize a following feed without measuring resident history again" {
+    const held = try HeldFrontend.withEmptySkills();
+    defer held.destroy();
+    const page = try std.testing.allocator.alloc(feed_window.Entry, feed_window.entry_capacity);
+    defer std.testing.allocator.free(page);
+    for (page, 1..) |*entry, i| entry.* = .{ .key = .{ .position = i }, .text = .{ .bytes = if (i == page.len) "newest" else "earlier" } };
+    try held.screen.feed.append(page);
+    viewport.measured_lines = 0;
+    _ = try held.draw();
+    try std.testing.expect(viewport.measured_lines >= page.len);
+    const height = held.screen.height;
+    for ([_]struct { keys: []const u8, draft: []const u8 }{
+        .{ .keys = "a", .draft = "a" },
+        .{ .keys = "\x1b[200~b\rc\rd\x1b[201~", .draft = "ab\nc\nd" },
+        .{ .keys = "\x1f", .draft = "a" },
+    }) |edit| {
+        viewport.measured_lines = 0;
+        try held.keys(edit.keys);
+        try std.testing.expectEqualStrings(edit.draft, held.self.input.composition().bytes);
+        try std.testing.expectEqual(0, viewport.measured_lines);
+        const frame = try held.draw();
+        try std.testing.expect(viewport.measured_lines < page.len);
+        try std.testing.expect(screenTextPoint(frame, "newest", 0, 0) != null);
+        try std.testing.expectEqual(height - std.mem.count(u8, edit.draft, "\n"), held.screen.height);
     }
 }
 
@@ -10067,7 +10151,7 @@ test "SessionFrontend feed opens full bottom aligned and page round trip is an i
     const held = fixture.held;
     const initial = try held.shown();
     errdefer std.debug.print("initial feed frame:\n{s}\nfinal feed frame:\n{s}\n", .{ initial, held.shown() catch "unavailable" });
-    try std.testing.expectEqual(@as(u32, 0), held.screen.anchor.visible(held.screen.feed.layoutEntries(held.screen.textLayout()), held.screen.height).pad);
+    try std.testing.expectEqual(@as(u32, 0), held.screen.anchor.visible(held.screen.feed.layoutEntries(held.screen.textLayout()), held.screen.height, held.screen.feed.edges()).pad);
     try std.testing.expect(std.mem.indexOf(u8, firstRows(initial, 2), "entry ") != null);
     try std.testing.expect(std.mem.indexOf(u8, initial, "entry 115 line 7") != null);
     for (0..3) |_| try held.keys("\x1b[5~");
