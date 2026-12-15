@@ -2321,6 +2321,7 @@ test "store.mysql a cold history walk joins its wide columns and walks earlier c
         const after = try walkReads(&storage);
         cost.* = .{ .wide = after.wide - before.wide, .calls = after.calls - before.calls };
     }
+    errdefer std.debug.print("cold history walk reads: {any}\n", .{costs});
     try std.testing.expect(costs[0].wide > 0 and costs[0].calls > 0);
     try std.testing.expect(costs[1].wide <= costs[0].wide + 16);
     try std.testing.expect(costs[1].calls <= costs[0].calls + 16);
