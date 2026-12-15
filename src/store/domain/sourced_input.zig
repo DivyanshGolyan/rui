@@ -86,7 +86,7 @@ pub const Final = struct {
     key_buffer: [idempotency_key.max_bytes]u8 = undefined,
 
     pub fn admit(final: *Final, a: anytype, session: *const rsql.SessionHead, action_id: u64, content_id: u64, sized: Sized, state: State) !void {
-        if (!state.background or state.stopped) return;
+        if (!state.background or !@import("../../message_admission.zig").Information.fromCommand(state.stopped).wakes()) return;
         const key = std.fmt.bufPrint(&final.key_buffer, "rui.core/action-final/{d}", .{action_id}) catch unreachable;
         const digest = content_string.digest(key);
         try command_domain.queueCommand(a, key, .message, &session.ref, &digest, content_id, null, &.{ .accepted = true }, .{});

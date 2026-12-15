@@ -2788,4 +2788,24 @@ pub const steps = [_]Step{
             "DELETE FROM session_inbox WHERE kind='stop'",
         },
     },
+    .{
+        .sqlite = &.{
+            "ALTER TABLE session ADD COLUMN parent_seq INTEGER CHECK(parent_seq IS NULL OR parent_seq>=0)",
+            "UPDATE session SET parent_seq=coalesce((SELECT p.created_seq FROM session p WHERE p.session_ref=session.parent_ref),0) WHERE parent_ref IS NOT NULL",
+            "CREATE INDEX session_outbox_target ON session_outbox(target_ref,answer,kind,cause_position)",
+            "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind,created_at,updated_at) SELECT i.source_ref,s.created_seq,i.target_ref,s.parent_seq,t.outcome_position,i.source_ref,s.created_seq,i.source_id,CASE WHEN i.position IS NOT NULL THEN 'input' WHEN i.message_delivered=0 THEN 'ending' ELSE 'event' END,i.created_at,i.updated_at FROM session_inbox i JOIN session s ON s.session_ref=i.source_ref AND s.parent_ref=i.target_ref JOIN turn t ON t.turn_id=i.source_id AND t.session_ref=i.source_ref WHERE i.applied_at=0 AND i.kind='ending' AND t.outcome_position IS NOT NULL AND (i.position IS NULL OR i.message_delivered=0)",
+            "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind,created_at,updated_at) SELECT s.session_ref,s.created_seq,i.target_ref,s.parent_seq,r.position,i.source_ref,coalesce(o.created_seq,0),i.source_id,'event',i.created_at,i.updated_at FROM session_inbox i JOIN session s ON s.parent_ref=i.target_ref JOIN session_inbox r ON r.target_ref=s.session_ref AND r.kind=i.kind AND r.source_id=i.source_id AND r.source_ref=i.source_ref LEFT JOIN session o ON o.session_ref=i.source_ref WHERE i.applied_at=0 AND i.kind='ending' AND i.position IS NULL AND i.message_delivered IS NULL AND r.position IS NOT NULL",
+            "DELETE FROM session_inbox WHERE applied_at=0 AND kind='ending' AND position IS NULL",
+            "UPDATE session_inbox SET applied_at=coalesce(updated_at,created_at,1),outcome='applied' WHERE applied_at=0 AND kind='ending' AND position IS NOT NULL",
+        },
+        .mysql = &.{
+            "ALTER TABLE session ADD COLUMN parent_seq BIGINT",
+            "UPDATE session c LEFT JOIN session p ON p.session_ref=c.parent_ref SET c.parent_seq=coalesce(p.created_seq,0) WHERE c.parent_ref IS NOT NULL",
+            "CREATE INDEX session_outbox_target ON session_outbox(target_ref,answer,kind,cause_position)",
+            "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind,created_at,updated_at) SELECT i.source_ref,s.created_seq,i.target_ref,s.parent_seq,t.outcome_position,i.source_ref,s.created_seq,i.source_id,CASE WHEN i.position IS NOT NULL THEN 'input' WHEN i.message_delivered=0 THEN 'ending' ELSE 'event' END,i.created_at,i.updated_at FROM session_inbox i JOIN session s ON s.session_ref=i.source_ref AND s.parent_ref=i.target_ref JOIN turn t ON t.turn_id=i.source_id AND t.session_ref=i.source_ref WHERE i.applied_at=0 AND i.kind='ending' AND t.outcome_position IS NOT NULL AND (i.position IS NULL OR i.message_delivered=0)",
+            "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind,created_at,updated_at) SELECT s.session_ref,s.created_seq,i.target_ref,s.parent_seq,r.position,i.source_ref,coalesce(o.created_seq,0),i.source_id,'event',i.created_at,i.updated_at FROM session_inbox i JOIN session s ON s.parent_ref=i.target_ref JOIN session_inbox r ON r.target_ref=s.session_ref AND r.kind=i.kind AND r.source_id=i.source_id AND r.source_ref=i.source_ref LEFT JOIN session o ON o.session_ref=i.source_ref WHERE i.applied_at=0 AND i.kind='ending' AND i.position IS NULL AND i.message_delivered IS NULL AND r.position IS NOT NULL",
+            "DELETE FROM session_inbox WHERE applied_at=0 AND kind='ending' AND position IS NULL",
+            "UPDATE session_inbox SET applied_at=coalesce(updated_at,created_at,1),outcome='applied' WHERE applied_at=0 AND kind='ending' AND position IS NOT NULL",
+        },
+    },
 };

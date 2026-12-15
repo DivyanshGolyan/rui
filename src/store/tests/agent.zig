@@ -194,7 +194,7 @@ test "first child model refusal reaches the parent after start_agent returns" {
             const child_model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE turn_id=?1 AND session_ref=?2", .{ child_model.turn_id, capture.child.slice() }));
             try storage.settleModelAttemptFailure(child_model, .{ .correlated = .{ .code = "provider_model_unavailable", .request_id = .{}, .report = .ofMessage("selected model unavailable") } }, .ordinary, .{});
-            try std.testing.expect(try storage.deliverChildEnding(child_model.turn_id, .{}));
+            try std.testing.expect(try store_testing.deliverChildEnding(&storage, child_model.turn_id, .{}));
             const content_id = try store_testing.queryU64(&storage, "SELECT content_id FROM admission WHERE session_ref=?1 ORDER BY admission_id DESC LIMIT 1", .{parent.slice()});
             try expectContent(&storage, try testingContentReference(&storage, content_id), "[Rui: this agent's Turn ended without an answer: provider_refused.]\nselected model unavailable\nRefresh model availability with list_models. Ask before changing the selected connection.");
         }
@@ -609,7 +609,8 @@ test "session message writer covers message_agent start_agent and ending with wa
                 var action: action_domain.CoreActionInput = undefined;
                 if (source == .ending) {
                     try settleItemsForTesting(&storage, &tmp, model, &.{"{\"type\":\"message\",\"id\":\"answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"writer's saved content\"}]}"}, text);
-                    key = try std.fmt.bufPrint(&key_buffer, "rui.core/ending/{d}", .{model.turn_id});
+                    const mail = (try storage.nextDelivery()).?;
+                    key = try std.fmt.bufPrint(&key_buffer, "{s}", .{mail.local_key.slice()});
                 } else {
                     const name = @tagName(source);
                     var arguments_buffer: [128]u8 = undefined;
@@ -652,7 +653,7 @@ test "session message writer covers message_agent start_agent and ending with wa
                         try receiver.set(commits.calls[0].session.slice());
                         try expectOutcomeLine(&storage, action.binding.action_id, "Started ", receiver.slice());
                     },
-                    .ending => try std.testing.expect(try storage.deliverChildEnding(model.turn_id, .{})),
+                    .ending => try std.testing.expect(try store_testing.deliverChildEnding(&storage, model.turn_id, .{})),
                 }
                 try std.testing.expect(wake.isSet());
                 if (source == .start_agent) {
@@ -776,40 +777,28 @@ test "core call writes roll back on injected faults and save every bound skill" 
 
             const owed = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
             try stop(&storage, "faults-root-stop", root.slice());
-            try std.testing.expect(!try storage.failCoreCall(owed.binding, "too late", .{}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NULL", .{owed.binding.action_id}));
+            try std.testing.expect(try storage.failCoreCall(owed.binding, "before stop receipt", .{}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='failed'", .{owed.binding.action_id}));
 
-            try stop(&storage, "faults-sender-stop", sender.slice());
+            const stop_mail = (try storage.nextDelivery()).?;
+            try store_testing.deliverStop(&storage, &stop_mail);
             try stop(&storage, "faults-receiver-stop", receiver.slice());
+            try std.testing.expect(try store_testing.deliverChildEnding(&storage, model.turn_id, .{}));
             const parent = try configureTestSession(&storage, "faults-parent");
-            var endings: [2]u64 = undefined;
-            inline for (.{ "faults-child", "faults-other-child" }) |name| {
-                const child = try configureTestSession(&storage, name);
-                try store_testing.attach(&storage, parent.slice(), child.slice());
-                try submitTestMessage(&storage, &tmp, name ++ "-task", name ++ "-task", child.slice(), "answer");
-            }
-            for (&endings) |*ending| {
-                const child_model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                try settleItemsForTesting(&storage, &tmp, child_model, &.{"{\"type\":\"message\",\"id\":\"answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"saved answer\"}]}"}, "saved answer");
-                ending.* = child_model.turn_id;
-            }
+            const child = try configureTestSession(&storage, "faults-child");
+            try store_testing.attach(&storage, parent.slice(), child.slice());
+            try submitTestMessage(&storage, &tmp, "faults-child-task", "faults-child-task", child.slice(), "answer");
+            const child_model = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            try settleItemsForTesting(&storage, &tmp, child_model, &.{"{\"type\":\"message\",\"id\":\"answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"saved answer\"}]}"}, "saved answer");
             const ending_bound: skills_fixture_domain.MessageCapture = .{ .bound = .{ .skills = &.{ .{ .name = "third", .bytes = "third body" }, .{ .name = "fourth", .bytes = "fourth body" } } } };
             for (injected) |fault| for ([_]?*const skills_fixture_domain.MessageCapture{ null, &ending_bound }) |captured| {
-                try std.testing.expectError(fault[1], storage.deliverChildEndingBound(endings[0], captured, fault[0]));
+                try std.testing.expectError(fault[1], store_testing.deliverChildEndingBound(&storage, child_model.turn_id, captured, fault[0]));
                 try reopen(case, &storage, &tmp, &opened);
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
             };
-            try std.testing.expect(try storage.deliverChildEndingBound(endings[0], &ending_bound, .{}));
+            try std.testing.expect(try store_testing.deliverChildEndingBound(&storage, child_model.turn_id, &ending_bound, .{}));
             try expectSkills(&storage, parent.slice(), &.{ "third", "fourth" });
-            try std.testing.expect(!try storage.deliverChildEndingBound(endings[0], &ending_bound, .{}));
-
-            var archive: protocol.SessionArchiveCommand = .{ .session = parent, .archived = true };
-            try archive.key.set("faults-parent-archive");
-            try std.testing.expect(storage.archiveSession(&archive, .{}) == .accepted);
-            try store_testing.exec(&storage, "UPDATE session_inbox SET suppress_message=0 WHERE source_id=?1 AND kind='ending'", .{endings[1]});
-            try std.testing.expect(try storage.deliverChildEnding(endings[1], .{}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT message_delivered FROM session_inbox WHERE source_id=?1 AND kind='ending'", .{endings[1]}));
+            try std.testing.expect(!try store_testing.deliverChildEndingBound(&storage, child_model.turn_id, &ending_bound, .{}));
         }
     }.run);
 }
@@ -843,9 +832,9 @@ test "child ending Message includes bounded provider report done answer and quie
                         const answer = try store_testing.queryU64(&storage, "SELECT outcome_content_id FROM turn WHERE turn_id=?1", .{model.turn_id});
                         if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "UPDATE content SET head=NULL WHERE content_id=?1", .{answer});
                         try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{answer});
-                        const owed = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?;
-                        try std.testing.expectEqual(model.turn_id, owed.ending.turn_id);
-                        try std.testing.expectEqual(null, owed.ending.answer);
+                        const mail = (try storage.nextDelivery()).?;
+                        try std.testing.expectEqual(model.turn_id, mail.row.cause_position.get());
+                        try std.testing.expectEqual(null, mail.ending.?.answer);
                     }
                 } else if (ending == .stopped) {
                     var stop = try completeSessionStop("report-child-stop", child.slice());
@@ -862,8 +851,8 @@ test "child ending Message includes bounded provider report done answer and quie
                         else => "provider_http_400",
                     }, .request_id = .{}, .report = report } }, .ordinary, .{});
                 }
-                try std.testing.expect(try storage.deliverChildEnding(model.turn_id, .{}));
-                try std.testing.expect(!try storage.deliverChildEnding(model.turn_id, .{}));
+                try std.testing.expect(try store_testing.deliverChildEnding(&storage, model.turn_id, .{}));
+                try std.testing.expect(!try store_testing.deliverChildEnding(&storage, model.turn_id, .{}));
                 const count = try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()});
                 try std.testing.expectEqual(@as(u64, if (ending == .quiet) 0 else 1), count);
                 if (ending != .quiet) {
@@ -891,7 +880,7 @@ test "child ending Message includes bounded provider report done answer and quie
     }.run);
 }
 
-test "child ending forward is the single durable owed fact across recovery for every ending" {
+test "child ending receipt commits Activity and relay once and wakes only for independent results across recovery" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const Ending = enum { done, failed, stopped, quiet, root };
@@ -925,46 +914,67 @@ test "child ending forward is the single durable owed fact across recovery for e
                         try store_testing.deliverStop(&storage, &owed);
                     }
                 }
-                try std.testing.expectEqual(@as(u64, if (ending == .root) 0 else 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE source_id=?1 AND kind='ending' AND message_delivered=0 AND position IS NULL", .{model.turn_id}));
+                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE kind='ending'", .{}));
                 try storage.close();
                 opened = false;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 opened = true;
                 if (ending == .root) {
-                    try std.testing.expect(!try storage.deliverChildEnding(model.turn_id, .{}));
-                    try std.testing.expect((try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })) == null);
+                    try std.testing.expect(try storage.nextDelivery() == null);
                     continue;
                 }
-                const first = try store_testing.queryU64(&storage, "SELECT inbox_id FROM session_inbox WHERE source_id=?1 AND target_ref=?2", .{ model.turn_id, parent.slice() });
-                try std.testing.expect(try storage.deliverSessionForward(first, .{}));
-                try std.testing.expectError(error.InjectedCommitFailure, storage.deliverChildEnding(model.turn_id, .{ .before_commit = true }));
+                const mail = (try storage.nextDelivery()).?;
+                try std.testing.expect(mail.row.kind == .ending);
+                try std.testing.expectEqual(model.turn_id, mail.row.cause_position.get());
+                try std.testing.expectEqualStrings(parent.slice(), mail.target());
+                try std.testing.expectError(error.InjectedCommitFailure, storage.receiveEnding(&mail, null, .{ .before_commit = true }));
                 try storage.close();
                 opened = false;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 opened = true;
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
-                try std.testing.expect(try storage.deliverChildEnding(model.turn_id, .{}));
-                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT message_delivered FROM session_inbox WHERE inbox_id=?1", .{first}));
+                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE kind='ending'", .{}));
+                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key=?1", .{mail.key.slice()}));
+                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE kind='event'", .{}));
+                try std.testing.expect(!try storage.acknowledgeDelivery(&mail, .{}));
+                try std.testing.expect(try storage.receiveEnding(&mail, null, .{}) == .applied);
                 try storage.close();
                 opened = false;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 opened = true;
-                try std.testing.expect(!try storage.deliverChildEnding(model.turn_id, .{}));
+                try std.testing.expect(try storage.receiveEnding(&mail, null, .{}) == .replayed);
+                try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key=?1", .{mail.key.slice()}));
                 try std.testing.expectEqual(@as(u64, if (ending == .quiet) 0 else 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
-                const hop = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.forward;
-                try std.testing.expect(try storage.deliverSessionForward(hop, .{}));
-                try std.testing.expect(!try storage.deliverSessionForward(hop, .{}));
-                try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE source_id=?1 AND position IS NOT NULL", .{model.turn_id}));
-                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE source_id=?1 AND message_delivered IS NOT NULL", .{model.turn_id}));
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE kind='ending' AND target_ref=?1 AND source_id=?2 AND position IS NOT NULL", .{ parent.slice(), model.turn_id }));
+                const hop = (try storage.nextDelivery()).?;
+                try std.testing.expect(hop.row.kind == .event);
+                try std.testing.expectEqualStrings(ancestor.slice(), hop.target());
+                try std.testing.expectEqual(model.turn_id, hop.row.cause_position.get());
+                try std.testing.expect(try storage.receiveEnding(&hop, null, .{}) == .applied);
+                try std.testing.expect(try storage.receiveEnding(&hop, null, .{}) == .replayed);
+                try std.testing.expect(try storage.acknowledgeDelivery(&hop, .{}));
+                try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE kind='ending' AND source_id=?1 AND source_ref=?2 AND position IS NOT NULL", .{ model.turn_id, child.slice() }));
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{ancestor.slice()}));
-                try std.testing.expect((try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })) == null);
+                for ([_]*const @import("../domain/peer.zig").Envelope{ &mail, &hop }) |received| {
+                    try store_testing.handDelete(&storage, "DELETE FROM command WHERE command_key=?1", .{received.key.slice()});
+                    try std.testing.expect(try storage.receiveEnding(received, null, .{}) == .gone);
+                }
+                try std.testing.expect(try storage.nextDelivery() == null);
             }
         }
     }.run);
 }
 
-fn endingRows66(comptime keep_pending_forward: bool, comptime suppress_message: bool) [:0]const u8 {
-    const keep_forward = if (keep_pending_forward) "INSERT INTO session_forward(forward_id,target_ref,child_ref,kind,source_id,position,ordinal,delivered_at) VALUES(2,'parent','d8mv7p',2,3,NULL,0,NULL);" else "";
+const LegacyForward = enum { absent, pending, positioned };
+
+fn endingRows66(comptime forward: LegacyForward, comptime suppress_message: bool) [:0]const u8 {
+    const insert = "INSERT INTO session_forward(forward_id,target_ref,child_ref,kind,source_id,position,ordinal,delivered_at) VALUES(2,'parent','d8mv7p',2,3,";
+    const keep_forward = switch (forward) {
+        .absent => "",
+        .pending => insert ++ "NULL,0,NULL);",
+        .positioned => insert ++ "3,0,1793781720);UPDATE session SET next_position=4 WHERE session_ref='parent';",
+    };
     return comptime std.fmt.comptimePrint("{s}{s}{s}", .{
         "INSERT INTO session(session_ref,workspace,provider,codec,model,instructions_content_id,tool_set_id,permission_mode,revision,created_at,next_position,created_seq,workspace_digest,workspace_key) " ++
             "SELECT 'parent',workspace,provider,codec,model,instructions_content_id,tool_set_id,permission_mode,revision,created_at,3,4,workspace_digest,workspace_key FROM session WHERE session_ref='rhvzwc';" ++
@@ -984,38 +994,57 @@ fn endingRows66(comptime keep_pending_forward: bool, comptime suppress_message: 
     });
 }
 
-fn endingStart66(comptime keep_pending_forward: bool, comptime suppress_message: bool) history.Start {
-    return .{ .format = 66, .sql = history.FormatSql.neutral(endingRows66(keep_pending_forward, suppress_message)) };
+fn endingStart66(comptime forward: LegacyForward, comptime suppress_message: bool) history.Start {
+    @setEvalBranchQuota(200_000);
+    return .{ .format = 66, .sql = history.FormatSql.neutral(endingRows66(forward, suppress_message)) };
 }
 
-test "ending migration preserves unsettled and settled Messages exactly once with the new digest" {
+test "ending migration delivers only missing Activity and input once regardless of historical suppression" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            inline for (.{ false, true }) |keep_pending_forward| {
+            inline for (std.enums.values(LegacyForward)) |forward| {
                 inline for (.{ false, true }) |suppress_message| {
                     var tmp = std.testing.tmpDir(.{});
                     defer tmp.cleanup();
-                    const start = comptime endingStart66(keep_pending_forward, suppress_message);
+                    const start = comptime endingStart66(forward, suppress_message);
                     var storage: Store = undefined;
                     try history.openAt(case, &storage, &tmp, std.testing.io, &start);
                     var opened = true;
                     defer if (opened) {
                         storage.close() catch unreachable;
                     };
-                    const turns = [2]u64{ 1, 3 };
-                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT message_delivered FROM session_inbox WHERE source_id=?1 AND message_delivered IS NOT NULL", .{turns[0]}));
-                    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT message_delivered FROM session_inbox WHERE source_id=?1 AND message_delivered IS NOT NULL", .{turns[1]}));
-                    try std.testing.expectEqual(@as(u64, @intFromBool(suppress_message)), try store_testing.queryU64(&storage, "SELECT suppress_message FROM session_inbox WHERE source_id=?1 AND message_delivered=0", .{turns[1]}));
-                    try std.testing.expect(!try storage.deliverChildEnding(turns[0], .{}));
-                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{"parent"}));
-                    try std.testing.expect(try storage.deliverChildEnding(turns[1], .{}));
+                    const positioned: u64 = @intFromBool(forward == .positioned);
+                    try std.testing.expectEqual(positioned, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref='parent' AND kind='ending'", .{}));
+                    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref='parent'", .{}));
+                    var seen_event = false;
+                    var seen_input = false;
+                    for (0..2) |_| {
+                        const mail = (try storage.nextDelivery()).?;
+                        try std.testing.expectEqualStrings("parent", mail.target());
+                        switch (mail.row.cause_position.get()) {
+                            1 => {
+                                try std.testing.expect(mail.row.kind == .event);
+                                seen_event = true;
+                            },
+                            3 => {
+                                try std.testing.expect(if (forward == .positioned) mail.row.kind == .input else mail.row.kind == .ending);
+                                seen_input = true;
+                            },
+                            else => return error.UnexpectedEnding,
+                        }
+                        try std.testing.expect(try storage.receiveEnding(&mail, null, .{}) == .applied);
+                        try std.testing.expect(try storage.receiveEnding(&mail, null, .{}) == .replayed);
+                        try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
+                    }
+                    try std.testing.expect(seen_event and seen_input);
                     try storage.close();
                     opened = false;
                     try history.reopen(case, &storage, &tmp, std.testing.io);
                     opened = true;
-                    try std.testing.expect(!try storage.deliverChildEnding(turns[0], .{}));
-                    try std.testing.expect(!try storage.deliverChildEnding(turns[1], .{}));
-                    try std.testing.expectEqual(@as(u64, if (suppress_message) 1 else 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{"parent"}));
+                    try std.testing.expect(try storage.nextDelivery() == null);
+                    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref='parent'", .{}));
+                    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref='parent' AND kind='ending' AND position IS NOT NULL", .{}));
+                    if (forward == .positioned) try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT position FROM session_inbox WHERE target_ref='parent' AND kind='ending' AND source_id=3", .{}));
                 }
             }
         }
@@ -1140,8 +1169,7 @@ test "configure parent inherits binding without a task, uses the create round bu
             }
             const item = "{\"type\":\"message\",\"id\":\"native-child-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]}";
             try settleItemsForTesting(&storage, &tmp, model, &.{item}, "hello");
-            const ending = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.ending;
-            try std.testing.expect(try storage.deliverChildEnding(ending.turn_id, .{}));
+            try std.testing.expect(try store_testing.deliverChildEnding(&storage, model.turn_id, .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1 AND sender_session_ref=?2", .{ parent.slice(), session.slice() }));
         }
     }.run);
@@ -1883,9 +1911,16 @@ test "a missing stop command answers gone without selecting fresh input in every
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             try store_testing.handDelete(&storage, "DELETE FROM command WHERE command_key=?1", .{mail.key.slice()});
             try submitTestMessage(&storage, &tmp, "new", "fresh-input", child.slice(), "after");
-            const deliveries: usize = if (receiver == .relay) 2 else 1;
+            const deliveries: usize = if (receiver == .relay or receiver == .interrupted) 2 else 1;
             for (0..deliveries) |_| {
                 const pending = (try storage.nextDelivery()).?;
+                if (pending.row.kind == .ending) {
+                    try std.testing.expect(receiver == .interrupted);
+                    try std.testing.expect(try storage.receiveEnding(&pending, null, .{}) == .applied);
+                    try std.testing.expect(try storage.acknowledgeDelivery(&pending, .{}));
+                    try std.testing.expectEqual(@as(u64, 0), (try storage.inspectSessionForTesting(parent.slice())).pending_messages);
+                    continue;
+                }
                 const duplicate = pending.key.eql(mail.key.slice());
                 const result = storage.receiveStop(&pending, .{});
                 const expected: @TypeOf(result) = if (duplicate) .gone else .applied;

@@ -62,7 +62,7 @@ RootStop ==
                    reply,Gone,archiving,deferred,history,taken,repeated,reordered>>
 
 \* Each producer models a single Turn. A natural close and a received Stop
-\* can each win at the child. Pending owner decision on Activity-only close.
+\* can each win at the child. Confirming the parent's command adds Activity only.
 BeginTurn(c) ==
     /\ hostUp /\ c \in Producers \ (Gone \cup opened \cup completed \cup cancelled)
     /\ opened' = opened \cup {c}

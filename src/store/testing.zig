@@ -575,8 +575,21 @@ fn fixtureText(comptime text: [:0]const u8) [:0]const u8 {
 }
 
 pub fn attach(storage: *Store, parent: []const u8, child: []const u8) !void {
-    try exec(storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent, child });
+    const parent_seq = try queryU64(storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{parent});
+    try exec(storage, "UPDATE session SET parent_ref=?1,parent_seq=?2 WHERE session_ref=?3", .{ parent, parent_seq, child });
     try exec(storage, "INSERT INTO session_child(sender_ref,sender_seq,child_ref,child_seq) SELECT p.session_ref,p.created_seq,c.session_ref,c.created_seq FROM session p JOIN session c ON c.parent_ref=p.session_ref WHERE p.session_ref=?1 AND c.session_ref=?2", .{ parent, child });
+}
+
+pub fn deliverChildEnding(storage: *Store, turn_id: u64, faults: store_core.Faults) !bool {
+    return deliverChildEndingBound(storage, turn_id, null, faults);
+}
+
+pub fn deliverChildEndingBound(storage: *Store, turn_id: u64, captured: ?*const @import("domain/skills.zig").MessageCapture, faults: store_core.Faults) !bool {
+    const mail = try storage.nextDelivery() orelse return false;
+    if ((mail.row.kind != .ending and mail.row.kind != .input) or mail.row.cause_position.get() != turn_id) return false;
+    const receipt = try storage.receiveEnding(&mail, captured, faults);
+    try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
+    return receipt == .applied;
 }
 
 pub fn deliverStop(storage: *Store, mail: *const @import("domain/peer.zig").Envelope) !void {

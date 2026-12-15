@@ -1660,9 +1660,9 @@ test "a background Action alone leaves its Session and attached parent settled, 
             try expectWork(&storage, &tmp, child.slice(), "finished", true);
             try expectWork(&storage, &tmp, root.slice(), "working", true);
             const child_turn = try store_testing.queryU64(&storage, "SELECT max(turn_id) FROM turn WHERE session_ref=?1", .{child.slice()});
-            try std.testing.expect(try storage.deliverChildEnding(child_turn, .{}));
-            while (try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE kind IN ('approval','ending') AND position IS NULL AND applied_at=0", .{}) != 0) {
-                const forward = try store_testing.queryU64(&storage, "SELECT min(inbox_id) FROM session_inbox WHERE kind IN ('approval','ending') AND position IS NULL AND applied_at=0", .{});
+            try std.testing.expect(try store_testing.deliverChildEnding(&storage, child_turn, .{}));
+            while (try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE kind='approval' AND position IS NULL AND applied_at=0", .{}) != 0) {
+                const forward = try store_testing.queryU64(&storage, "SELECT min(inbox_id) FROM session_inbox WHERE kind='approval' AND position IS NULL AND applied_at=0", .{});
                 try std.testing.expect(try storage.deliverSessionForward(forward, .{}));
             }
             while (try storage.admitNextModelAttempt(.{})) |admitted| try NativePromotion.finishModel(&storage, &tmp, admitted.permit.binding);
