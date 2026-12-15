@@ -585,6 +585,7 @@ const bash_labels: action_attempt.Labels = .{
 const ModelPreparingSlot = struct {
     token: execution.CustodyToken,
     binding: store_module.AttemptBinding,
+    queued: bool = false,
     watch: ?store_module.Watch = null,
     purpose: ?store_module.ModelOperationKind = null,
     decoded: store_module.ModelOperationKind = .assistant_response,
@@ -865,7 +866,7 @@ fn checkSharedPreparation(
     var model_slot: ?store_module.AttemptBinding = null;
     var bash_slot: ?store_module.ActionAttemptBinding = null;
     for (slots) |*entry| switch (entry.slot) {
-        .model_preparing => |*active| {
+        .model_preparing => |*active| if (!active.queued) {
             if (model_slot != null) return error.PreparationOwnershipMismatch;
             model_slot = active.binding;
         },
@@ -1440,7 +1441,7 @@ const NativeTurn = struct {
     }
 
     pub fn modelPreparationOpen(self: *const NativeTurn) bool {
-        return self.run.slots.count(.model_preparing) == 0 and self.run.slots.count(.model_authenticating) == 0;
+        return self.run.slots.count(.model_preparing) + self.run.slots.count(.model_authenticating) < store_module.cohort_max;
     }
 
     pub fn workInFlight(self: *const NativeTurn) bool {
@@ -2126,7 +2127,7 @@ fn cancelSupersededTransfers(run: *Run, workspace: *Workspace) void {
                 };
                 const control = superseded orelse continue;
                 run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), active.binding);
-                workspace.model_preparation.cancel();
+                if (!active.queued) workspace.model_preparation.cancel();
                 finishCustodyNow(run, slot);
             },
             .model_authenticating => |*active| {
@@ -3099,7 +3100,7 @@ noinline fn completeBash(run: *Run, slot: *ExecutionSlot, workspace: *Workspace)
     const continued = active.attempt.settleContinuing(resolution, continues(.{
         .launch_allowed = run.shared.lifecycle.launchAllowed(),
         .admission_pending = workspace.model_admission.pending(),
-        .preparing = run.slots.count(.model_preparing),
+        .preparing = @intFromBool(startedModel(run) != null),
         .authenticating = run.slots.count(.model_authenticating),
         .reserved = continuation != null,
     }));
@@ -3250,33 +3251,34 @@ fn admitNewAttempt(
         return .no_work;
     }
     if (pending.pending() and !pending.pendingReady()) return .progress;
-    if (!coverNextCall(run)) return .retry_later;
-    const token = run.custody.reserve() orelse return .no_work;
+    const lanes = store_module.cohort_max -| (run.slots.count(.model_preparing) + run.slots.count(.model_authenticating));
+    var tokens: [store_module.cohort_max]execution.CustodyToken = undefined;
+    var width: usize = 0;
+    while (width < lanes) : (width += 1) {
+        if (!coverNextCall(run)) break;
+        tokens[width] = run.custody.reserve() orelse break;
+    }
+    if (width == 0) return if (lanes != 0 and run.custody.dispatchCapacity(true).hasCredit()) .retry_later else .no_work;
     var timing: store_module.Faults.AdmissionTiming = undefined;
     var faults = run.shared.probes.storeFaults(.attempt_admission);
     if (run.shared.probes.hooks.phase_trace) faults.admission_timing = &timing;
-    const progress = run.shared.store.admitModelAttemptStep(kind, faults, .{
+    const start: ?store_module.HistoricalStart = if (modelEngineIdle(run)) .{
         .view = &preparation.page,
         .settings = &preparation.settings,
         .remembered = model_adapter.remembered(&run.history_memos),
-    }, pending) catch |err| {
-        run.custody.releaseUnused(token) catch unreachable;
+    } else null;
+    var admissions: [store_module.cohort_max]store_module.AttemptAdmission = undefined;
+    const admitted = run.shared.store.admitModels(kind, faults, start, pending, admissions[0..width]) catch |err| {
+        for (tokens[0..width]) |token| run.custody.releaseUnused(token) catch unreachable;
         pending.deinit();
         run.shared.lifecycle.fenceDispatch("Attempt admission", err);
         return .retry_later;
     };
-    var admission = switch (progress) {
-        .progress => {
-            run.custody.releaseUnused(token) catch unreachable;
-            return .progress;
-        },
-        .done => |admitted| admitted orelse {
-            run.custody.releaseUnused(token) catch unreachable;
-            return .no_work;
-        },
-    };
-    if (faults.admission_timing) |sample| run.shared.probes.traceAdmission(admission.permit.binding, sample.*);
-    return beginAdmittedAttempt(run, token, &admission, preparation);
+    for (tokens[admitted..width]) |token| run.custody.releaseUnused(token) catch unreachable;
+    if (admitted == 0) return if (pending.pending()) .progress else .no_work;
+    if (faults.admission_timing) |sample| run.shared.probes.traceAdmission(admissions[0].permit.binding, sample.*);
+    for (admissions[0..admitted], tokens[0..admitted]) |*admission, token| _ = beginAdmittedAttempt(run, token, admission, preparation);
+    return .admitted;
 }
 
 fn admitRetryAttempt(
@@ -3321,7 +3323,37 @@ fn beginAdmittedAttempt(
         return .admitted;
     };
     slot.model_preparing.watch = admission.watch;
-    if (!started) preparation.page.open(binding);
+    if (!started) {
+        slot.model_preparing.queued = true;
+        startOldestModel(run, preparation);
+        return .admitted;
+    }
+    initModelPreparation(run, slot, binding, preparation);
+    return .admitted;
+}
+
+fn modelEngineIdle(run: *Run) bool {
+    return startedModel(run) == null and run.slots.count(.model_authenticating) == 0;
+}
+
+fn startedModel(run: *Run) ?*ExecutionSlot {
+    var walk = run.slots.each(.model_preparing);
+    while (walk.next()) |slot| if (!slot.model_preparing.queued) return slot;
+    return null;
+}
+
+fn startOldestModel(run: *Run, preparation: *model_adapter.Preparation) void {
+    if (!modelEngineIdle(run)) return;
+    var walk = run.slots.each(.model_preparing);
+    const slot = walk.next() orelse return;
+    std.debug.assert(slot.model_preparing.queued);
+    slot.model_preparing.queued = false;
+    const binding = slot.model_preparing.binding;
+    preparation.page.open(binding);
+    initModelPreparation(run, slot, binding, preparation);
+}
+
+fn initModelPreparation(run: *Run, slot: *ExecutionSlot, binding: store_module.AttemptBinding, preparation: *model_adapter.Preparation) void {
     var retained_scratch: ?named_scratch.Owner = null;
     preparation.init(
         run.shared.io,
@@ -3333,10 +3365,9 @@ fn beginAdmittedAttempt(
         &retained_scratch,
     ) catch |err| {
         finishModelPreparationFailure(run, slot, slot.model_preparing, err, retained_scratch);
-        return .admitted;
+        return;
     };
     run.shared.probes.traceOperation("preparation_started", binding);
-    return .admitted;
 }
 
 fn advanceModelPreparation(
@@ -3351,7 +3382,11 @@ fn advanceModelPreparation(
         if (advanceCredentialWork(run, reactor.?, worker, &preparation.request, listings)) return true;
         if (run.slots.count(.model_authenticating) != 0) return false;
     }
-    const slot = run.slots.first(.model_preparing) orelse return false;
+    const slot = startedModel(run) orelse {
+        if (run.slots.count(.model_preparing) == 0 or run.slots.count(.model_authenticating) != 0) return false;
+        startOldestModel(run, preparation);
+        return true;
+    };
     var owner = slot.model_preparing;
     if (execution.modelDecision(.{ .preparing = .{ .launch_allowed = run.shared.lifecycle.launchAllowed() } }) == .abandon) {
         preparation.cancel();
@@ -4206,7 +4241,7 @@ fn releaseSlots(run: *Run, workspace: *Workspace, why: Release) void {
         switch (slotRelease(std.meta.activeTag(slot.*), why, awaiting_sync)) {
             .keep => {},
             .cancel_preparation => {
-                workspace.model_preparation.cancel();
+                if (!slot.model_preparing.queued) workspace.model_preparation.cancel();
                 finishCustodyNow(run, slot);
             },
             .flag_cancelled => switch (slot.*) {
@@ -6398,6 +6433,17 @@ test "preparing slots belong to their live preparations" {
     try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&empty, &preparation, null));
     try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&matched, null, null));
     try checkSharedPreparation(&empty, null, null);
+    var model_lanes = testEntries(3, .{
+        .{ .model_preparing = .{ .token = retoken, .binding = attached_a, .queued = true } },
+        .{ .model_preparing = .{ .token = retoken, .binding = attached_a } },
+        .{ .model_preparing = .{ .token = retoken, .binding = attached_a, .queued = true } },
+    });
+    try checkSharedPreparation(&model_lanes, &preparation, null);
+    model_lanes[0].slot.model_preparing.queued = false;
+    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&model_lanes, &preparation, null));
+    for (&model_lanes) |*lane| lane.slot.model_preparing.queued = true;
+    try checkSharedPreparation(&model_lanes, null, null);
+    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&model_lanes, &preparation, null));
 
     var bash_preparation = bash.Preparation{
         .scratch = .{ .io = std.testing.io, .path = root, .budget = undefined },
