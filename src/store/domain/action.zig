@@ -1169,7 +1169,7 @@ pub const SettlePlan = struct {
             rules.render(actionStopped("action", "operation")) ++ " AND EXISTS(SELECT 1 FROM turn t WHERE t.turn_id=operation.turn_id AND t.session_ref=action.session_ref AND t.outcome_code IS NULL " ++
             "AND EXISTS(SELECT 1 FROM command stop WHERE stop.selected_turn_id=t.turn_id AND stop.target=action.session_ref) " ++
             "AND NOT EXISTS(SELECT 1 FROM action_operation pending WHERE pending.parent_operation_id=t.operation_id AND pending.session_ref=action.session_ref AND pending.resolution_code IS NULL AND pending.action_id<>action.action_id)) AS completes_stop," ++
-            "s.parent_ref IS NOT NULL AND " ++ session_inbox.present("s.parent_ref") ++ " AS forwards,s.parent_ref,EXISTS(SELECT 1 FROM session archived WHERE archived.session_ref=s.parent_ref AND archived.archive_seq IS NOT NULL) AS parent_archived,CASE WHEN NOT " ++ session_inbox.stopOwed("s.session_ref") ++ " THEN 0 END AS forward_delivered " ++
+            "s.parent_ref IS NOT NULL AND " ++ session_inbox.present("s.parent_ref") ++ " AS forwards,s.parent_ref,EXISTS(SELECT 1 FROM session archived WHERE archived.session_ref=s.parent_ref AND archived.archive_seq IS NOT NULL) AS parent_archived,CASE WHEN s.parent_ref IS NOT NULL AND NOT " ++ session_inbox.stopOwed("s.session_ref") ++ " THEN 0 END AS forward_delivered " ++
             "FROM @rows(?1) k JOIN action_operation action ON action.session_ref=k.session AND action.action_id=k.id AND action.parent_operation_id=k.parent_operation_id " ++
             "AND action." ++ action_attempted_sql ++ " AND action.resolution_code IS NULL " ++
             "JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
@@ -1265,7 +1265,14 @@ pub const SettlePlan = struct {
     pub const Identities = struct { second: ?u64, admission_id: ?u64, command_seq: ?u64, inbox_id: ?u64 };
     pub const Result = ActionSettlement;
     pub const Effect = void;
-    const stop_runners = [_]tool_defs.Runner{ .bash, .read_image, .github_pr_watch, .timer, .app, .core };
+    const stop_runners = blk: {
+        var found: []const tool_defs.Runner = &.{};
+        for (std.enums.values(tool_defs.Runner)) |runner| switch (runner) {
+            .mcp, .provider, .imported => {},
+            else => found = found ++ .{runner},
+        };
+        break :blk found[0..found.len].*;
+    };
     const Keyed = content_domain.Interning(1 + 1 + stop_runners.len);
     const Final = struct { position: u64, key: Bounded(final_key_bytes), digest: [32]u8 };
     pub const Values = struct {

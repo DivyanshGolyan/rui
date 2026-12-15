@@ -206,7 +206,7 @@ pub const Saving = struct {
 const insert_part_by_digest = rsql.Write(.{
     .sql = "INSERT INTO content_part(content_id,ordinal,part_content_id) SELECT ?1,?2,c.content_id FROM content c WHERE c.digest=?3 AND c.byte_length=?4 AND c.private=0",
     .Args = struct { content_id: u64, ordinal: u32, digest: [32]u8, length: u64 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleActionAttemptBinding } },
 });
 
 pub const ContentPlan = struct {
@@ -237,6 +237,7 @@ pub const ContentPlan = struct {
         }
     };
     pub const Failure = error{ CorruptStore, ContentChanged };
+    pub const Guards = error{StaleActionAttemptBinding};
     pub const Identities = struct {};
     pub const Result = ?Saved;
     pub const Effect = void;

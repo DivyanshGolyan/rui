@@ -469,6 +469,7 @@ const SettleFixture = struct {
                 .turn_id = if (state == .declined) binding.turn_id + 1000 else binding.turn_id,
                 .code = if (state == .arguments_gone) .failed else .succeeded,
                 .value = .{ .text = settle_texts[i % settle_texts.len] },
+                .stop_texts = state == .stop_owed or state == .bash_closed,
             };
         }
     }
@@ -495,7 +496,7 @@ const SettleFixture = struct {
         switch (state) {
             .deleted_before, .deleted_between => try std.testing.expect(verdict == .gone),
             .declined => try std.testing.expect(verdict == .failed or verdict == .gone),
-            .stop_owed, .bash_closed => if (answer.verdict == .committed) try std.testing.expect(answer.verdict.committed.outcome == .session_stop),
+            .stop_owed, .bash_closed => try std.testing.expect(verdict == .committed and answer.verdict.committed.outcome == .session_stop),
             else => {},
         }
     }
