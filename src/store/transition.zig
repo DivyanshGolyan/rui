@@ -720,8 +720,9 @@ pub fn Plan(comptime T: type) type {
                 if (save) {
                     if (comptime @hasDecl(T, "follow")) {
                         const follow = T.follow(plan.inputs[0], &plan.answers[0]);
-                        defer T.followed(follow, &plan.answers[0]);
+                        errdefer T.followed(follow, null);
                         try writer.end(options.faults, writer.commitFollowed(follow));
+                        T.followed(follow, &plan.answers[0]);
                     } else try writer.end(options.faults, writer.commit());
                 }
                 for (selected.slice(), 0..) |index, i| answers[index] = plan.answers[i];

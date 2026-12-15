@@ -937,8 +937,8 @@ pub const SettingsRead = struct {
         if (read.ahead) |*ahead| ahead.queue(a, view);
     }
 
-    pub fn started(read: *SettingsRead) bool {
-        if (read.view.read != null) return true;
+    pub fn finishStart(read: *SettingsRead, committed: bool) bool {
+        if (committed and read.view.read != null) return true;
         read.view.close();
         return false;
     }

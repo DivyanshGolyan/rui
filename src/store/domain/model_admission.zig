@@ -2137,9 +2137,10 @@ pub const AdmitModel = struct {
         return &starting.request;
     }
 
-    pub fn followed(maybe: ?*historical_domain.SettingsRead, answer: *Group.Answer) void {
+    pub fn followed(maybe: ?*historical_domain.SettingsRead, answer: ?*Group.Answer) void {
         const read = maybe orelse return;
-        answer.verdict.committed.request_started = read.started();
+        const started = read.finishStart(answer != null);
+        if (answer) |saved| saved.verdict.committed.request_started = started;
     }
 
     pub const Survey = struct {
