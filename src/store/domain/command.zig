@@ -1835,7 +1835,7 @@ pub const StopSession = struct {
         }
 
         if (t.input.incoming != null) {
-            if (!t.recipient.present or t.recipient.effects)
+            if (!t.recipient.canApply())
                 return .{ .done = .{ .reply = .{ .rejected = .{ .replayed = false, .code = .unknown_session } } } };
         }
         const rejection: ?mutation_answer.SessionStopRejection = if (!session_id.valid(session)) .invalid_session_reference else if (t.target == null) .unknown_session else null;
@@ -1854,7 +1854,11 @@ pub const StopSession = struct {
         t.answer = .{ .accepted = true };
         const selection = SessionStopSelection{ .selected_turn_id = if (t.turn) |open| open.turn_id.get() else null, .admission_cutoff = found.admission_cutoff };
         const stop_position = try positions.take(1);
-        const seq = try queueStop(r, key, kind, session, &t.input.digest, &t.answer, .{ .archived = if (t.input.archive) true else null }, .{ .session = head.*, .selected_turn_id = selection.selected_turn_id, .admission_cutoff = selection.admission_cutoff, .position = stop_position, .parent_caused = t.input.incoming != null, .action_cutoff = found.action_cutoff });
+        const local_key = if (t.input.incoming) |mail| local: {
+            try queueCommand(r, key, kind, session, &t.input.digest, null, null, &t.answer, .{});
+            break :local mail.local_key.slice();
+        } else key;
+        const seq = try queueStop(r, local_key, kind, session, &t.input.digest, &t.answer, .{ .archived = if (t.input.archive) true else null }, .{ .session = head.*, .selected_turn_id = selection.selected_turn_id, .admission_cutoff = selection.admission_cutoff, .position = stop_position, .parent_caused = t.input.incoming != null, .action_cutoff = found.action_cutoff });
         if (selection.selected_turn_id) |turn| positions.event(.{ .turn_selected = .{ .turn = turn } });
         positions.event(.{ .inputs_taken = .{ .through = selection.admission_cutoff, .next = null } });
         if (t.input.archive) {
@@ -1867,7 +1871,7 @@ pub const StopSession = struct {
         t.reply = .{ .accepted = .{ .replayed = false, .selection = selection, .completion = .completed, .interrupted_operation_id = null } };
         if (t.turn) |open| {
             if (open.running) {
-                try interrupt_operation.queue(r, .{ .operation_id = open.operation_id.get(), .command_key = key, .session = head.* });
+                try interrupt_operation.queue(r, .{ .operation_id = open.operation_id.get(), .command_key = local_key, .session = head.* });
                 t.reply.accepted.interrupted_operation_id = open.operation_id.get();
             }
         }
@@ -1958,7 +1962,7 @@ pub const AcknowledgeDelivery = struct {
         }
         const accepted = switch (try classify(mutation_answer.SessionStopRejection, &t.receipt, .session_stop, mail.target(), &mail.digest())) {
             .accepted => true,
-            .fresh => if (t.target.present and !t.target.effects) return .{ .done = false } else false,
+            .fresh => if (t.target.canApply()) return .{ .done = false } else false,
             .conflict, .rejected => return error.CorruptStore,
         };
         peer.record(r, mail, accepted, t.target.present);

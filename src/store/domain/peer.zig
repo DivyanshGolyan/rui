@@ -42,14 +42,15 @@ pub fn propagate(a: anytype, sender: *const [session_id.bytes]u8, seq: u64, posi
 
 const Kind = enum { stop };
 const store_id_length = 2 * @import("../schema.zig").store_id_bytes;
-const key_format = idempotency_key.reserved_prefix ++ "{s}/{s}/{s}/{d}/{s}/{d}/{d}";
+const key_format = idempotency_key.reserved_prefix ++ "{s}{s}/{s}/{s}/{d}/{s}/{d}/{d}";
+const local_prefix = "do/";
 
 comptime {
     const store: [store_id_length]u8 = @splat('f');
     const session: [session_id.bytes]u8 = @splat('x');
     const max = std.math.maxInt(u64);
     for (std.enums.values(Kind)) |kind| {
-        const key = std.fmt.comptimePrint(key_format, .{ @tagName(kind), store, session, max, session, max, max });
+        const key = std.fmt.comptimePrint(key_format, .{ local_prefix, @tagName(kind), store, session, max, session, max, max });
         if (key.len > idempotency_key.max_bytes) @compileError("delivery key too long for " ++ @tagName(kind));
     }
 }
@@ -76,9 +77,20 @@ const pending = rsql.Read(.{
 
 pub const Receipt = enum { applied, replayed, gone, conflict, infrastructure_failure };
 
+const Key = Bounded(idempotency_key.max_bytes);
+
+fn deliveryKey(row: *const pending.Row, prefix: []const u8) !Key {
+    var buffer: [idempotency_key.max_bytes]u8 = undefined;
+    return Key.from(try std.fmt.bufPrint(&buffer, key_format, .{
+        prefix,                 @tagName(row.kind), row.store_id.slice(),     row.target_ref.slice(), row.target_seq,
+        row.origin_ref.slice(), row.origin_seq,     row.cause_position.get(),
+    }));
+}
+
 pub const Envelope = struct {
     row: pending.Row,
-    key: Bounded(idempotency_key.max_bytes),
+    key: Key,
+    local_key: Key,
 
     pub fn target(mail: *const Envelope) []const u8 {
         return mail.row.target_ref.slice();
@@ -96,29 +108,28 @@ pub fn next(a: anytype) !?Envelope {
     a.read(pending, .{}, &found);
     try a.run();
     const row = found orelse return null;
-    var mail: Envelope = .{ .row = row, .key = .{} };
-    var buffer: [idempotency_key.max_bytes]u8 = undefined;
-    try mail.key.set(try std.fmt.bufPrint(&buffer, key_format, .{
-        @tagName(row.kind),     row.store_id.slice(), row.target_ref.slice(),   row.target_seq,
-        row.origin_ref.slice(), row.origin_seq,       row.cause_position.get(),
-    }));
-    return mail;
+    return .{ .row = row, .key = try deliveryKey(&row, ""), .local_key = try deliveryKey(&row, local_prefix) };
 }
 
 const evidence = rsql.Read(.{
     .sql = "SELECT EXISTS(SELECT 1 FROM session s JOIN session_state h ON h.session_ref=s.session_ref WHERE s.session_ref=?1 AND s.created_seq=?2) AS present," ++
-        "(EXISTS(SELECT 1 FROM model_call WHERE session_ref=?1 AND interrupted_by_command_key=?3) OR " ++
-        "EXISTS(SELECT 1 FROM session_outbox @index(session_outbox_cause) WHERE sender_ref=?1 AND sender_seq=?2 AND origin_ref=?4 AND origin_seq=?5 AND cause_position=?6)) AS effects",
-    .Args = struct { target: Ref, target_seq: u64, key: []const u8, origin: Ref, origin_seq: u64, position: u64 },
-    .Row = struct { present: bool, effects: bool },
+        "EXISTS(SELECT 1 FROM command WHERE command_key=?3) AS applied",
+    .Args = struct { target: Ref, target_seq: u64, local_key: []const u8 },
+    .Row = struct {
+        present: bool,
+        applied: bool,
+
+        pub fn canApply(self: @This()) bool {
+            return self.present and !self.applied;
+        }
+    },
     .cardinality = .one,
 });
 
 pub const Evidence = evidence.Row;
 
 pub fn checkTarget(r: anytype, mail: *const Envelope, found: *Evidence) void {
-    const row = &mail.row;
-    r.read(evidence, .{ .target = row.target_ref, .target_seq = row.target_seq, .key = mail.key.slice(), .origin = row.origin_ref, .origin_seq = row.origin_seq, .position = row.cause_position.get() }, found);
+    r.read(evidence, .{ .target = mail.row.target_ref, .target_seq = mail.row.target_seq, .local_key = mail.local_key.slice() }, found);
 }
 
 const answer = rsql.Write(.{

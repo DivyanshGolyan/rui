@@ -1099,7 +1099,6 @@ const written_indexes = [_]Index{
     .{ .name = "command_stop_exclusion", .table = "command", .columns = &.{ "session_ref", "admission_cutoff", "stop_position" } },
     .{ .name = "command_stop_position", .table = "command", .columns = &.{ "session_ref", "stop_position" } },
     .{ .name = "command_stop_turn", .table = "command", .columns = &.{"selected_turn_id"} },
-    .{ .name = "session_outbox_cause", .table = "session_outbox", .columns = &.{ "sender_ref", "sender_seq", "origin_ref", "origin_seq", "cause_position" } },
     .{ .name = "session_outbox_pending", .table = "session_outbox", .columns = &.{ "answer", "outbox_id", "sender_ref", "sender_seq", "target_ref", "target_seq" } },
     .{ .name = "session_inbox_open", .table = "session_inbox", .columns = &.{ "applied_at", "kind", "target_ref", "inbox_id" } },
     .{ .name = "session_inbox_feed", .table = "session_inbox", .columns = &.{ "target_ref", "position" } },

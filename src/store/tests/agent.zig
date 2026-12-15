@@ -1701,6 +1701,8 @@ test "schema 164 stop delivery replays a seeded receipt on relay and applies the
             try std.testing.expectEqualStrings("brhkcj", relay.target());
             try std.testing.expectEqual(@as(u64, 501), relay.row.cause_position.get());
             try std.testing.expect(storage.receiveStop(&relay, .{}) == .replayed);
+            try store_testing.handDelete(&storage, "DELETE FROM command WHERE command_key=?1", .{relay.key.slice()});
+            try std.testing.expectEqual(.gone, storage.receiveStop(&relay, .{}));
             try std.testing.expect(try storage.acknowledgeDelivery(&relay, .{}));
             const pending = (try storage.nextDelivery()).?;
             try std.testing.expectEqualStrings("brhkcj", pending.target());
@@ -1847,9 +1849,16 @@ test "deferred stop commits release mail in pair order and each receipt selects 
     }.run);
 }
 
-test "a missing stop command with surviving onward mail cannot select a second time" {
+test "a missing stop command answers gone without selecting fresh input in every receiver state" {
     try store_testing.forEachEngine(struct {
+        const Receiver = enum { idle, queued, interrupted, relay };
+
         fn run(case: *store_testing.Case) !void {
+            for (std.enums.values(Receiver)) |receiver| try check(case, receiver);
+        }
+
+        fn check(case: *store_testing.Case, receiver: Receiver) !void {
+            errdefer std.debug.print("lost-receipt receiver: {s}\n", .{@tagName(receiver)});
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -1857,21 +1866,38 @@ test "a missing stop command with surviving onward mail cannot select a second t
             defer storage.close() catch unreachable;
             const parent = try configureTestSession(&storage, "lost-parent");
             const child = try configureTestSession(&storage, "lost-child");
-            const leaf = try configureTestSession(&storage, "lost-leaf");
             try store_testing.attach(&storage, parent.slice(), child.slice());
-            try store_testing.attach(&storage, child.slice(), leaf.slice());
+            if (receiver == .relay) {
+                const leaf = try configureTestSession(&storage, "lost-leaf");
+                try store_testing.attach(&storage, child.slice(), leaf.slice());
+            }
+            if (receiver == .queued or receiver == .interrupted)
+                try submitTestMessage(&storage, &tmp, "old", "old-input", child.slice(), "before");
+            if (receiver == .interrupted) try std.testing.expect(try storage.admitNextModelAttempt(.{}) != null);
             var stop = try completeSessionStop("lost-receipt", parent.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             const mail = (try storage.nextDelivery()).?;
             try std.testing.expect(storage.receiveStop(&mail, .{}) == .applied);
+            if (receiver == .interrupted) try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE interrupted_by_command_key=?1", .{mail.local_key.slice()}));
+            try storage.close();
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             try store_testing.handDelete(&storage, "DELETE FROM command WHERE command_key=?1", .{mail.key.slice()});
-            try std.testing.expect(storage.receiveStop(&mail, .{}) == .gone);
-            try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
-            const forward = (try storage.nextDelivery()).?;
-            try store_testing.deliverStop(&storage, &forward);
+            try submitTestMessage(&storage, &tmp, "new", "fresh-input", child.slice(), "after");
+            const deliveries: usize = if (receiver == .relay) 2 else 1;
+            for (0..deliveries) |_| {
+                const pending = (try storage.nextDelivery()).?;
+                const duplicate = pending.key.eql(mail.key.slice());
+                const result = storage.receiveStop(&pending, .{});
+                const expected: @TypeOf(result) = if (duplicate) .gone else .applied;
+                try std.testing.expectEqual(expected, result);
+                try std.testing.expect(try storage.acknowledgeDelivery(&pending, .{}));
+            }
             try std.testing.expect(try storage.nextDelivery() == null);
-            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_child WHERE retired=0", .{}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE answer=0", .{}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_child WHERE retired=1", .{}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE answer=0 AND target_ref=?1", .{child.slice()}));
+            try std.testing.expect(try storage.admitNextModelAttempt(.{}) != null);
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE command_key='fresh-input' AND turn_id IS NOT NULL", .{}));
+            if (receiver == .queued) try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE command_key='old-input' AND turn_id IS NULL", .{}));
         }
     }.run);
 }
