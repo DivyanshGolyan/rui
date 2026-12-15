@@ -1,0 +1,126 @@
+const std = @import("std");
+const catalog = @import("github_catalog.zig");
+const Target = @import("github_target.zig").Target;
+const Subscription = @import("github_selector.zig").Subscription;
+const sample = @import("github_sample.zig");
+const Observation = sample.Observation;
+const Schedule = @import("github_polling.zig").Schedule;
+const Allocator = std.mem.Allocator;
+const Text = []const u8;
+
+pub const Checkpoint = struct {
+    rows: []const Observation,
+    runs: ?[]const Observation,
+};
+
+pub const Source = struct {
+    name: Text,
+    schedule: Schedule = .{},
+    checkpoint: ?[]u8 = null,
+
+    pub fn deinit(self: *Source, allocator: Allocator) void {
+        if (self.checkpoint) |bytes| allocator.free(bytes);
+    }
+
+    pub fn previous(self: *const Source, arena: Allocator) !?Checkpoint {
+        const bytes = self.checkpoint orelse return null;
+        return try std.json.parseFromSliceLeaky(Checkpoint, arena, bytes, .{});
+    }
+
+    pub fn save(self: *Source, allocator: Allocator, current: Checkpoint) !void {
+        const bytes = try std.json.Stringify.valueAlloc(allocator, current, .{});
+        self.deinit(allocator);
+        self.checkpoint = bytes;
+    }
+};
+
+fn essential(target: catalog.Target, name: Text) bool {
+    const event: Text = switch (target) {
+        .repository, .workflow, .commit => return false,
+        .pull_request => "pull_request",
+        .issue => "issues",
+        .comment => "issue_comment",
+        .review_comment => "pull_request_review_comment",
+        .workflow_run => "workflow_run",
+        .check_run => "check_run",
+        .job => "workflow_job",
+        .branch => "push",
+    };
+    return std.mem.eql(u8, name, event);
+}
+
+pub fn plan(arena: Allocator, target: catalog.Target, sub: Subscription) ![]Source {
+    var sources: std.ArrayList(Source) = .empty;
+    for (catalog.events(target)) |name| {
+        if (!essential(target, name) and !sub.observes(name)) continue;
+        try sources.append(arena, .{ .name = name });
+    }
+    if (target == .pull_request and sub.observes("pull_request")) try sources.append(arena, .{ .name = "merge_queue" });
+    return sources.items;
+}
+
+pub fn observe(arena: Allocator, client: anytype, target: Target, event: Text, previous: ?[]const Observation, previous_runs: ?[]const Observation) ![]const Observation {
+    const jobs = std.mem.eql(u8, event, "workflow_job");
+    switch (target.subject) {
+        .workflow, .workflow_run, .job, .check_run => return @import("github_ci.zig").observe(arena, client, target, jobs, if (jobs) previous_runs else previous),
+        .pull_request, .commit => {
+            if (std.mem.eql(u8, event, "merge_queue")) return @import("github_pull.zig").queue(arena, client, target, previous);
+            for ([_]Text{ "check_run", "status", "workflow_run", "workflow_job" }) |name| {
+                if (std.mem.eql(u8, event, name)) return @import("github_ci_scope.zig").observe(arena, client, target, event, if (jobs) previous_runs else previous);
+            }
+            for ([_]Text{ "pull_request", "pull_request_review", "pull_request_review_thread", "commit_comment" }) |name| {
+                if (std.mem.eql(u8, event, name)) return @import("github_pull.zig").observe(arena, client, target, event, previous);
+            }
+        },
+        else => {},
+    }
+    return @import("github_social.zig").observe(arena, client, target, event, previous);
+}
+
+pub fn running(rows: []const Observation) bool {
+    for (rows) |row| {
+        const event = row.payload.object.get("event").?.string;
+        if (std.mem.eql(u8, event, "status")) {
+            if (row.payload.object.get("state")) |state| if (std.mem.eql(u8, state.string, "pending")) return true;
+        } else if (row.payload.object.get(event)) |entity| {
+            if (entity != .object) continue;
+            if (entity.object.get("status")) |status| {
+                if (status == .string and !std.mem.eql(u8, status.string, "completed")) return true;
+            }
+        }
+    }
+    return false;
+}
+
+test "GitHub checks only still observe the PR lifecycle and until reviews" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const args = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"only":["check_run"],"until":["pull_request_review"]}
+    , .{});
+    const sub = (try @import("github_selector.zig").parse(arena, args, .pull_request)).ok;
+    const sources = try plan(arena, .pull_request, sub);
+    try std.testing.expectEqual(3, sources.len);
+    try std.testing.expectEqualStrings("pull_request", sources[0].name);
+    try std.testing.expectEqualStrings("pull_request_review", sources[1].name);
+    try std.testing.expectEqualStrings("check_run", sources[2].name);
+}
+
+test "GitHub source restores the last good job and workflow snapshots together" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var jobs = Source{ .name = "workflow_job" };
+    defer jobs.deinit(std.testing.allocator);
+    try std.testing.expect(try jobs.previous(arena) == null);
+    const row: Observation = .{ .identity = "workflow_run/17/2", .payload = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"event":"workflow_run","workflow_run":{"status":"in_progress"}}
+    , .{}) };
+    try jobs.save(std.testing.allocator, .{ .rows = &.{}, .runs = &.{row} });
+    _ = jobs.schedule.fail(0, error.HttpFailure, null, 0);
+    const restored = (try jobs.previous(arena)).?;
+    try std.testing.expectEqual(0, restored.rows.len);
+    try std.testing.expectEqualStrings("workflow_run/17/2", restored.runs.?[0].identity);
+    try std.testing.expect(running(restored.runs.?));
+}

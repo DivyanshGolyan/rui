@@ -1,6 +1,7 @@
 test {
     _ = @import("github_ci.zig");
     _ = @import("github_ci_scope.zig");
+    _ = @import("github_client.zig");
     _ = @import("github_delivery.zig");
     _ = @import("github_observation_fetch.zig");
     _ = @import("effort_facts.zig");
@@ -8,6 +9,8 @@ test {
     _ = @import("github_pull.zig");
     _ = @import("github_sample.zig");
     _ = @import("github_social.zig");
+    _ = @import("github_sources.zig");
+    _ = @import("github_subscription.zig");
     _ = @import("github_transport.zig");
     _ = @import("github_watch_pressure.zig");
     _ = @import("testing/pause.zig");
