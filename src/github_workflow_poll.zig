@@ -8,6 +8,13 @@ pub const Read = requests.Read;
 const Value = std.json.Value;
 const max_rows = watch.observation_page_size * watch.observation_page_limit;
 pub const exact_limit = 3;
+
+pub fn exactReads(due: []const workflow.Attempt.Key, rotation: *usize, storage: *[exact_limit]workflow.Attempt.Key) []const workflow.Attempt.Key {
+    const keys = storage[0..@min(due.len, exact_limit)];
+    for (keys, 0..) |*key, offset| key.* = due[(rotation.* +% offset) % due.len];
+    rotation.* +%= exact_limit;
+    return keys;
+}
 pub const State = struct {
     head: ?watch.Digest = null,
     confirmed: [max_rows]workflow.Identity = undefined,
@@ -43,7 +50,7 @@ pub const State = struct {
         self.rotation = 0;
     }
 
-    fn identity(self: *const State, run: workflow.RunId) ?workflow.Identity {
+    pub fn identity(self: *const State, run: workflow.RunId) ?workflow.Identity {
         for (self.confirmed[0..self.len]) |entry| if (entry.run == run) return entry;
         return null;
     }
@@ -55,7 +62,7 @@ pub const State = struct {
         };
     }
 
-    fn remember(self: *State, entry: workflow.Identity) void {
+    pub fn remember(self: *State, entry: workflow.Identity) void {
         for (self.confirmed[0..self.len]) |*saved| if (saved.run == entry.run) {
             saved.* = entry;
             return;
@@ -165,10 +172,11 @@ pub fn sample(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, head: watc
     }
     const due_storage = try a.alloc(workflow.Attempt.Key, tracker.dueKeyCapacity(head));
     const due = tracker.dueKeys(head, .complete, current[0..current_len], due_storage) catch return partial;
-    const exact = try a.alloc(workflow.Attempt, @min(due.len, exact_limit));
+    var selected: [exact_limit]workflow.Attempt.Key = undefined;
+    const keys = exactReads(due, &state.rotation, &selected);
+    const exact = try a.alloc(workflow.Attempt, keys.len);
     var exact_len: usize = 0;
-    for (0..exact.len) |offset| {
-        const key = due[(state.rotation +% offset) % due.len];
+    for (keys) |key| {
         const identity = state.identity(key.run) orelse continue;
         if (identity.isRevoked()) continue;
         const reply = (try reader.read(.{ .rest = .{ .exact_attempt = key } })) orelse continue;
@@ -185,17 +193,16 @@ pub fn sample(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, head: watc
     }
     current_len = state.retainAttributed(current[0..current_len]);
     exact_len = state.retainAttributed(exact[0..exact_len]);
-    state.rotation +%= exact_limit;
     return .{ .coverage = .complete, .attribution_incomplete = attribution_incomplete, .current = current[0..current_len], .exact = exact[0..exact_len] };
 }
 
-pub const Proof = struct {
+const Proof = struct {
     pr: watch.PrKey,
     evidence: workflow.Evidence = .{},
     rollup_read: bool = false,
     candidates_read: bool = false,
 
-    pub fn attribute(self: *Proof, a: std.mem.Allocator, reader: anytype, run: workflow.Run, watched: workflow.Pull, owner: []const u8, saved: ?workflow.Identity) !workflow.Attribution {
+    fn attribute(self: *Proof, a: std.mem.Allocator, reader: anytype, run: workflow.Run, watched: workflow.Pull, owner: []const u8, saved: ?workflow.Identity) !workflow.Attribution {
         var decision = run.attribute(watched, saved, self.evidence);
         if (decision == .unavailable and decision.unavailable == .rollup and !self.rollup_read) {
             self.rollup_read = true;
