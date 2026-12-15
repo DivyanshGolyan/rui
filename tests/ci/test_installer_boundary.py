@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from test_release import NPM_WORKFLOW_TOOLS
+
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / "tests/integration/installer_integration.py"
 
@@ -31,7 +33,7 @@ class InstallerBoundaryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="rui-policy-no-compiler-") as temporary:
             tools = Path(temporary) / "tools"
             tools.mkdir()
-            for command in ("git", "sh"):
+            for command in ("git", "sh", *NPM_WORKFLOW_TOOLS):
                 tool = shutil.which(command)
                 self.assertIsNotNone(tool)
                 (tools / command).symlink_to(tool)

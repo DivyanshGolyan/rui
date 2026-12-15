@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlparse
 import release
 
 ROOT = Path(__file__).resolve().parents[2]
+NPM_WORKFLOW_TOOLS = ("node", "tar", "gzip", "rm", "cp")
 TEMPLATE = (ROOT / "release/install.sh").read_text()
 PUBLISH = (ROOT / "release/publish.sh").read_text()
 POLICY = release.download_policy((ROOT / "src/download_policy.zig").read_text())
@@ -295,7 +296,7 @@ class PlanTest(unittest.TestCase):
     def npm_workflow(self, public):
         tools = Path("tools").resolve()
         tools.mkdir()
-        for tool in ("node", "tar", "gzip", "rm", "cp"):
+        for tool in NPM_WORKFLOW_TOOLS:
             (tools / tool).symlink_to(shutil.which(tool))
         (tools / "gh").write_text('''#!/bin/sh
 [ "$1 $2 $3" = "release download v0.48.0" ] || exit 1
