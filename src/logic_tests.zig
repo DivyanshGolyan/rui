@@ -208,6 +208,7 @@ const cores = .{
     .{ "fuzzy_match.zig", @import("fuzzy_match.zig") },
     .{ "github_discussion.zig", @import("github_discussion.zig") },
     .{ "github_discussion_compare.zig", @import("github_discussion_compare.zig") },
+    .{ "github_fields_generated.zig", @import("github_fields_generated.zig") },
     .{ "github_observation.zig", @import("github_observation.zig") },
     .{ "github_pr_watch.zig", @import("github_pr_watch.zig") },
     .{ "github_pr_watch_descriptor.zig", @import("github_pr_watch_descriptor.zig") },
