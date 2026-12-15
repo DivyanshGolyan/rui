@@ -211,7 +211,7 @@ test "EXR-68 runner SQL agrees with Runner.of over every owner and built-in name
         const cases = blk: {
             var names: []const []const u8 = &.{};
             for (std.enums.values(records.Tool)) |tool| names = names ++ .{@tagName(tool)};
-            names = names ++ .{ "watch_github_pr", "not_a_built_in_tool" };
+            names = names ++ .{"not_a_built_in_tool"};
             var out: []const Case = &.{};
             for (std.enums.values(records.Owner)) |owner| {
                 for (names) |name| out = out ++ .{Case{ .owner = owner, .name = name }};
@@ -225,7 +225,7 @@ test "EXR-68 runner SQL agrees with Runner.of over every owner and built-in name
                 .provider => .provider,
                 .app => .app,
                 .imported => .imported,
-                .rui => if (std.mem.eql(u8, entry.name, "bash")) .bash else if (std.mem.eql(u8, entry.name, "read_image")) .read_image else if (std.mem.eql(u8, entry.name, "watch_github") or std.mem.eql(u8, entry.name, "watch_github_pr")) .github_pr_watch else if (std.mem.eql(u8, entry.name, "timer")) .timer else if (std.mem.eql(u8, entry.name, "web_search")) .provider else if (std.mem.eql(u8, entry.name, "not_a_built_in_tool")) .bash else .core,
+                .rui => if (std.mem.eql(u8, entry.name, "bash")) .bash else if (std.mem.eql(u8, entry.name, "read_image")) .read_image else if (std.mem.eql(u8, entry.name, "watch_github")) .github_pr_watch else if (std.mem.eql(u8, entry.name, "timer")) .timer else if (std.mem.eql(u8, entry.name, "web_search")) .provider else if (std.mem.eql(u8, entry.name, "not_a_built_in_tool")) .bash else .core,
             };
         }
 
@@ -916,7 +916,6 @@ test "PRW-60 a settled watch call is selected only as a watch and reads its raw 
                 const binding = (try storage.admitActionAttempt(selected, 1234, .{})).?.permit.binding;
                 var input: action_domain.ActionExecutionInput = undefined;
                 try storage.readActionExecutionInput(.github_pr_watch, binding, &input);
-                try std.testing.expect(!input.runner.github_pr_watch.legacy_pr);
                 try std.testing.expectEqual(@as(u64, arguments.len), input.arguments.length);
                 try std.testing.expectEqualSlices(u8, &protocol.contentDigest(arguments), &input.arguments.digest);
                 try std.testing.expectError(error.StaleActionAttemptBinding, storage.readActionExecutionInput(.read_image, binding, &input));

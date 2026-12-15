@@ -4,6 +4,7 @@ const tool_record = @import("../tool_record.zig");
 const tool_set_domain = @import("domain/tool_set.zig");
 const transition = @import("transition.zig");
 const change_ring = @import("../change_ring.zig");
+const action = @import("domain/action.zig");
 const head_derivation = @import("domain/head_derivation.zig");
 
 const Store = store_core.Store;
@@ -22,6 +23,14 @@ pub fn openTarget(self: *Store, io: std.Io, target: Target, selector: []const u8
     if (options.host_tool_set) |offered| try saveHostToolSet(self, offered) else {
         self.adoptHostTools(.{ .set_id = 0, .verified_builtins = true });
     }
+    for ([_]bool{ false, true }) |authorized| {
+        var after: u64 = 0;
+        while (try self.queue().write(retireOneHeld, .{ self, action.RetireOne.Input{ .after = after, .authorized = authorized } })) |id| after = id;
+    }
+}
+
+fn retireOneHeld(self: *Store, input: action.RetireOne.Input) !?u64 {
+    return transition.apply(self, action.RetireOne, input, .{});
 }
 
 pub fn deriveHeads(self: *Store) !void {
