@@ -109,7 +109,6 @@ pub fn parse(arena: std.mem.Allocator, args: Value, target: catalog.Target) !Res
     return .{ .ok = subscription };
 }
 
-const List = std.ArrayList(Selector);
 const ParseError = error{ InvalidSelector, OutOfMemory };
 
 const Parser = struct {
@@ -125,24 +124,25 @@ const Parser = struct {
 
     fn subscription(self: *Parser, args: Value) ParseError!Subscription {
         if (args != .object) return self.fail(.{ .@"error" = .invalid_pattern, .path = "$" });
-        var include: List = .empty;
-        var exclude: List = .empty;
-        var until: List = .empty;
         const base = args.object.get("only") orelse try self.builtin(catalog.defaults(self.target));
-        try self.list(&include, "only", base);
-        if (args.object.get("include")) |v| try self.list(&include, "include", v);
-        if (args.object.get("exclude")) |v| try self.list(&exclude, "exclude", v);
-        if (args.object.get("until")) |v| try self.list(&until, "until", v);
-        for (include.items) |candidate| {
-            if (exclude.items.len == 0 or !try self.covered(candidate, exclude.items)) break;
+        const only = try self.list("only", base);
+        const include = if (args.object.get("include")) |v|
+            try std.mem.concat(self.arena, Selector, &.{ only, try self.list("include", v) })
+        else
+            only;
+        const exclude = if (args.object.get("exclude")) |v| try self.list("exclude", v) else &.{};
+        const until = if (args.object.get("until")) |v| try self.list("until", v) else &.{};
+        for (include) |candidate| {
+            if (exclude.len == 0 or !try self.covered(candidate, exclude)) break;
         } else return self.fail(.{ .@"error" = .empty_subscription, .path = "exclude" });
-        return .{ .include = include.items, .exclude = exclude.items, .until = until.items };
+        return .{ .include = include, .exclude = exclude, .until = until };
     }
 
     fn covered(self: *Parser, base: Selector, exclude: []const Selector) ParseError!bool {
         const fields = schema.fields(base.event).?;
-        var domain = try std.ArrayList(Condition).initCapacity(self.arena, fields.len);
-        domain.appendSliceAssumeCapacity(base.conditions);
+        const domain = try self.arena.alloc(Condition, fields.len);
+        var used = base.conditions.len;
+        @memcpy(domain[0..used], base.conditions);
         next: for (fields) |field| {
             if (!field.required or (field.kind != .boolean and field.values.len == 0)) continue;
             for (base.conditions) |condition| {
@@ -157,9 +157,10 @@ const Parser = struct {
                 for (field.values, 0..) |value, i| values[i] = .{ .string = value };
             }
             if (field.nullable) values[count] = .null_value;
-            domain.appendAssumeCapacity(.{ .path = field.path, .alternatives = values });
+            domain[used] = .{ .path = field.path, .alternatives = values };
+            used += 1;
         }
-        return self.coversDomain(.{ .event = base.event, .conditions = domain.items }, exclude);
+        return self.coversDomain(.{ .event = base.event, .conditions = domain[0..used] }, exclude);
     }
 
     fn charge(self: *Parser, comparisons: usize) ParseError!void {
@@ -205,25 +206,27 @@ const Parser = struct {
         };
     }
 
-    fn list(self: *Parser, out: *List, name: Text, value: Value) ParseError!void {
+    fn list(self: *Parser, name: Text, value: Value) ParseError![]const Selector {
         if (value != .array) return self.fail(.{ .@"error" = .invalid_pattern, .path = name });
         if (value.array.items.len == 0) return self.fail(.{
             .@"error" = if (std.mem.eql(u8, name, "only")) .empty_subscription else .invalid_pattern,
             .path = name,
         });
-        for (value.array.items, 0..) |item, i| {
+        const expanded = try self.arena.alloc([]const Selector, value.array.items.len);
+        for (value.array.items, expanded, 0..) |item, *entry, i| {
             const path = try std.fmt.allocPrint(self.arena, "{s}[{d}]", .{ name, i });
-            if (item == .string and catalog.isGroup(item.string)) {
+            const members = if (item == .string and catalog.isGroup(item.string)) blk: {
                 const definition = catalog.group(self.target, item.string) orelse return self.fail(.{ .@"error" = .unsupported_event, .path = path, .value = Scalar.from(item) });
-                const group = try self.builtin(definition);
-                for (group.array.items) |member| try self.selector(out, path, member);
-                continue;
-            }
-            try self.selector(out, path, item);
+                break :blk (try self.builtin(definition)).array.items;
+            } else value.array.items[i..][0..1];
+            const selectors = try self.arena.alloc(Selector, members.len);
+            for (members, selectors) |member, *slot| slot.* = try self.selector(path, member);
+            entry.* = selectors;
         }
+        return std.mem.concat(self.arena, Selector, expanded);
     }
 
-    fn selector(self: *Parser, out: *List, path: Text, item: Value) ParseError!void {
+    fn selector(self: *Parser, path: Text, item: Value) ParseError!Selector {
         var event = item;
         var event_path = path;
         var pattern: ?Value = null;
@@ -240,17 +243,19 @@ const Parser = struct {
         const fields = schema.fields(event.string) orelse return self.fail(.{ .@"error" = .unknown_event, .path = event_path, .value = Scalar.from(event) });
         const supported = catalog.events(self.target);
         if (!catalog.supports(self.target, event.string)) return self.fail(.{ .@"error" = .unsupported_event, .path = event_path, .value = Scalar.from(event), .allowed = supported });
-        var conditions: std.ArrayList(Condition) = .empty;
-        if (pattern) |v| try self.object(&conditions, fields, "", try self.child(path, "match"), v);
-        try out.append(self.arena, .{ .event = event.string, .conditions = conditions.items });
+        const match = pattern orelse return .{ .event = event.string, .conditions = &.{} };
+        const conditions = try self.arena.alloc(Condition, fields.len);
+        const count = try self.object(conditions, fields, "", try self.child(path, "match"), match);
+        return .{ .event = event.string, .conditions = conditions[0..count] };
     }
 
     fn child(self: *Parser, parent: Text, key: Text) !Text {
         return std.fmt.allocPrint(self.arena, "{s}.{s}", .{ parent, key });
     }
 
-    fn object(self: *Parser, out: *std.ArrayList(Condition), fields: []const schema.Field, prefix: Text, path: Text, value: Value) ParseError!void {
+    fn object(self: *Parser, out: []Condition, fields: []const schema.Field, prefix: Text, path: Text, value: Value) ParseError!usize {
         if (value != .object or value.object.count() == 0) return self.fail(.{ .@"error" = .invalid_pattern, .path = path });
+        var used: usize = 0;
         var it = value.object.iterator();
         while (it.next()) |entry| {
             const key = entry.key_ptr.*;
@@ -261,15 +266,17 @@ const Parser = struct {
             for (fields) |field| {
                 if (!std.mem.startsWith(u8, field.path, name)) continue;
                 if (field.path.len == name.len) {
-                    try out.append(self.arena, try self.leaf(field, location, entry.value_ptr));
+                    out[used] = try self.leaf(field, location, entry.value_ptr);
+                    used += 1;
                     break;
                 }
                 if (field.path[name.len] == '.') {
-                    try self.object(out, fields, name, location, entry.value_ptr.*);
+                    used += try self.object(out[used..], fields, name, location, entry.value_ptr.*);
                     break;
                 }
             } else return self.fail(unknown);
         }
+        return used;
     }
 
     fn leaf(self: *Parser, field: schema.Field, path: Text, value: *const Value) ParseError!Condition {
