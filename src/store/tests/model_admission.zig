@@ -1711,6 +1711,136 @@ test "a request start reads the first history round from where its caller rememb
     }.run);
 }
 
+test "a cohort's request starts read together what each reads alone, whatever each member remembers" {
+    try store_testing.forEachEngine(struct {
+        const Remember = enum { right, stale, from_start, none };
+        const history = 12;
+
+        const Memory = struct {
+            resume_from: ?historical_domain.Resume,
+
+            fn of(context: *anyopaque, session: []const u8) ?historical_domain.Resume {
+                _ = session;
+                const memory: *const Memory = @ptrCast(@alignCast(context));
+                return memory.resume_from;
+            }
+        };
+
+        fn walk(view: *TestingPage, after: u64, buffer: []u8) ![]const u8 {
+            while (!try view.validateOutputsStep()) {}
+            _ = try view.coverage();
+            view.expectTools(.all);
+            var out = std.Io.Writer.fixed(buffer);
+            var rendered: [16 * 1024]u8 = undefined;
+            var position: TestingHistoryCursor = .{ .position = after };
+            while (try position.next(view)) |entry| try out.print("{d}:{s};", .{ entry.position, try renderTestingEntry(view, entry, &rendered) });
+            var tool: historical_domain.HistoricalTool = .{};
+            while (try view.nextTool(&tool)) try out.print("tool {s};", .{tool.name.slice()});
+            return out.buffered();
+        }
+
+        fn member(storage: *Store, tmp: *std.testing.TmpDir, name: []const u8, remember: Remember, memory: *Memory) !AttemptBinding {
+            const session = try configureTestSession(storage, name);
+            const items = [_][]const u8{"{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}"};
+            var key: [48]u8 = undefined;
+            var right: historical_domain.Resume = undefined;
+            for (0..history) |round| {
+                const id = try std.fmt.bufPrint(&key, "{s}-{d}", .{ name, round });
+                try submitTestMessage(storage, tmp, id, id, session.slice(), "question");
+                const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                if (round + 1 == history) {
+                    var last: TestingPage = undefined;
+                    var last_settings: HistoricalSettings = undefined;
+                    last.open(storage, binding);
+                    defer last.close();
+                    try last.settings(&last_settings);
+                    var scratch: [16 * 1024]u8 = undefined;
+                    _ = try walk(&last, 0, &scratch);
+                    var end: u64 = 0;
+                    while (try last.nextEntry(end)) |entry| end = entry.position;
+                    right = .{ .after_position = end, .keys = last.resumeKeys(), .tool_set = last.page.tool_set_id, .tools = .all };
+                }
+                var answer_key: [56]u8 = undefined;
+                try settleItemsForTesting(storage, tmp, binding, &items, try std.fmt.bufPrint(&answer_key, "{s}-answer", .{id}));
+            }
+            const follow = try std.fmt.bufPrint(&key, "{s}-follow", .{name});
+            try submitTestMessage(storage, tmp, follow, follow, session.slice(), "follow-up");
+            memory.resume_from = switch (remember) {
+                .right => right,
+                .stale => stale: {
+                    var stale = right;
+                    stale.keys.base += 1;
+                    break :stale stale;
+                },
+                .from_start => from_start: {
+                    var from_start = right;
+                    from_start.after_position = 0;
+                    break :from_start from_start;
+                },
+                .none => null,
+            };
+            return (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const cohorts = [_][]const Remember{
+                &.{.right},
+                &.{ .right, .stale },
+                &.{ .from_start, .right, .none },
+                &.{ .from_start, .from_start, .right, .stale },
+            };
+            for (cohorts, 0..) |cohort, index| {
+                var memories: [historical_domain.max_starts]Memory = undefined;
+                var bindings: [historical_domain.max_starts]AttemptBinding = undefined;
+                var views: [historical_domain.max_starts]TestingPage = undefined;
+                var settings: [historical_domain.max_starts]HistoricalSettings = undefined;
+                var pages: [historical_domain.max_starts]*historical_domain.RequestPage = undefined;
+                var names: [historical_domain.max_starts][32]u8 = undefined;
+                for (cohort, 0..) |remember, slot| {
+                    const name = try std.fmt.bufPrint(&names[slot], "cohort-{d}-{d}", .{ index, slot });
+                    bindings[slot] = try member(&storage, &tmp, name, remember, &memories[slot]);
+                }
+                for (cohort, 0..) |_, slot| {
+                    views[slot].open(&storage, bindings[slot]);
+                    const start: historical_domain.StartWhenIdle = .{
+                        .view = &views[slot].page,
+                        .settings = &settings[slot],
+                        .remembered = .{ .context = &memories[slot], .of = Memory.of },
+                    };
+                    start.resumeFor("");
+                    try std.testing.expectError(error.PageRead, views[slot].page.settings(&settings[slot]));
+                    pages[slot] = &views[slot].page;
+                }
+                defer for (views[0..cohort.len]) |*view| view.close();
+                try historical_domain.Starts.answerForTesting(&storage, pages[0..cohort.len]);
+                for (cohort, 0..) |remember, slot| {
+                    try views[slot].settings(&settings[slot]);
+                    const after = switch (remember) {
+                        .right => memories[slot].resume_from.?.after_position,
+                        .stale, .from_start, .none => 0,
+                    };
+                    var buffer: [16 * 1024]u8 = undefined;
+                    const read = try walk(&views[slot], after, &buffer);
+                    var plain: TestingPage = undefined;
+                    var plain_settings: HistoricalSettings = undefined;
+                    plain.open(&storage, bindings[slot]);
+                    defer plain.close();
+                    try plain.settings(&plain_settings);
+                    var plain_buffer: [16 * 1024]u8 = undefined;
+                    try std.testing.expectEqualStrings(try walk(&plain, after, &plain_buffer), read);
+                    try std.testing.expect(std.mem.indexOf(u8, read, "follow-up") != null);
+                    try std.testing.expect(std.mem.indexOf(u8, read, "tool ") != null);
+                }
+            }
+        }
+    }.run);
+}
+
 test "a request reads a history item larger than its page in one content round, whatever window its caller reads in" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

@@ -719,12 +719,14 @@ const declared_tools = rsql.Read(.{
     .cardinality = .each,
 });
 
-/// MySQL: a later page names one set, so the server sends up to its limit while the page keeps one batch;
-/// the start's shared read and a later page are one statement.
+const tool_rows = tool_batch * max_starts;
+
+/// Store: a set walk's ordinals are dense (nextTool refuses a gap), so each key's window holds one batch
+/// and the shared limit never cuts a member.
 const set_tools = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT k.slot," ++ tool_columns ++ "FROM @rows(?1) k JOIN tool_set_member member ON member.tool_set_id=k.tool_set AND member.ordinal>=k.ordinal " ++
-        "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++ tool_texts ++ "ORDER BY 1,member.ordinal " ++ std.fmt.comptimePrint("LIMIT {d}", .{tool_batch * max_starts}),
+    .sql = "SELECT k.slot," ++ tool_columns ++ "FROM @rows(?1) k JOIN tool_set_member member ON member.tool_set_id=k.tool_set AND member.ordinal>=k.ordinal AND member.ordinal<k.ordinal+" ++ std.fmt.comptimePrint("{d} ", .{tool_batch}) ++
+        "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++ tool_texts ++ "ORDER BY 1,member.ordinal " ++ std.fmt.comptimePrint("LIMIT {d}", .{tool_rows}),
     .Args = rsql.RowListOf(struct { slot: u64, tool_set: u64, ordinal: u64 }, max_starts),
     .Row = WithBoundary(struct { slot: u64 }, ToolRow),
     .cardinality = .each,
@@ -974,7 +976,7 @@ fn Keyed(comptime Member: type, comptime cap: u64, comptime limit: u64) type {
         }
 
         fn cut(keyed: *const @This(), slot: usize) bool {
-            return keyed.rows == limit and (slot > keyed.last or (slot == keyed.last and keyed.taken[slot] < cap));
+            return keyed.members[slot] != null and keyed.rows >= limit and (slot > keyed.last or (slot == keyed.last and keyed.taken[slot] < cap));
         }
     };
 }
@@ -1007,7 +1009,7 @@ test "a keyed read keeps each member's rows up to its cap, and a member the shar
 
 const StartScan = struct {
     decoded: *start_scan.Row,
-    keyed: Keyed(EntryBatch, entry_batch + result_batch, (entry_batch + result_batch) * max_starts) = .{},
+    keyed: Keyed(EntryBatch, entry_batch + result_batch, start_scan_rows) = .{},
     results: [max_starts]u64 = @splat(0),
 
     pub fn visit(scan: *StartScan, row: *const start_scan.Row) bool {
@@ -1226,11 +1228,11 @@ pub const Starts = struct {
         }
         if (starts.scan_keys.count != 0) {
             starts.scan_args = starts.scan_keys.args();
-            a.readEachFrom(start_scan, &starts.scan_args, (entry_batch + result_batch) * max_starts, &starts.scan);
+            a.readEachFrom(start_scan, &starts.scan_args, start_scan_rows, &starts.scan);
         }
         if (starts.tools.keys.count != 0) {
             starts.tools.args = starts.tools.keys.args();
-            a.readEachFrom(set_tools, &starts.tools.args, tool_batch * max_starts, &starts.tools);
+            a.readEachFrom(set_tools, &starts.tools.args, tool_rows, &starts.tools);
         }
     }
 
@@ -1259,12 +1261,41 @@ pub const Starts = struct {
         } else return .{};
         return .{
             .entries = starts.scan.keyed.failed or starts.scan.keyed.cut(slot),
-            .tools = starts.tools.keyed.failed or starts.tools.keyed.cut(slot),
+            .tools = starts.tools.keyed.failed,
         };
     }
 
     pub fn followed(starts: *Starts) void {
         for (starts.reads[0..starts.len]) |read| read.followed(starts.cutOf(read));
+    }
+
+    pub fn answerForTesting(self: *Store, pages: []const *RequestPage) !void {
+        return self.queue().run(answerHeld, .{ self, pages });
+    }
+
+    fn answerHeld(self: *Store, pages: []const *RequestPage) !void {
+        const entry = try store_core.enter(self, .none);
+        defer entry.release();
+        var access: ReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finishSessionRead(Ordinary.attempt_binding, answerFrom(&access, pages));
+    }
+
+    fn answerFrom(a: *ReadAccess, pages: []const *RequestPage) !void {
+        std.debug.assert(pages.len <= max_starts);
+        var reads: [max_starts]SettingsRead = undefined;
+        var starts: Starts = .{};
+        for (pages, reads[0..pages.len]) |page, *read| {
+            read.* = .init(page, page.read.?.question.settings, &a.store.selector);
+            starts.add(read);
+        }
+        starts.queue(a);
+        try store_access.runAs(a, error.OperationReadFailed);
+        for (pages, reads[0..pages.len]) |page, *read| {
+            if (read.standing == null) return error.CorruptStore;
+            try read.settle(starts.cutOf(read));
+            page.keepRead(.{ .question = page.read.?.question, .answer = .settings });
+        }
     }
 };
 
@@ -1745,7 +1776,8 @@ fn startItemFields(comptime joins: bool) []const u8 {
     return sql;
 }
 
-const start_scan_limit = std.fmt.comptimePrint("LIMIT {d}", .{(entry_batch + result_batch) * max_starts});
+const start_scan_rows = (entry_batch + result_batch) * max_starts;
+const start_scan_limit = std.fmt.comptimePrint("LIMIT {d}", .{start_scan_rows});
 
 /// MySQL: a prepared statement is planned again on every EXECUTE, about 1.3 ms for this shape whatever its rows,
 /// so a cohort's starts share one read; a scan from the remembered tail joins few rows.
@@ -2398,7 +2430,7 @@ const Page = struct {
         keys: set_tools.Args.Buffer = .{},
         args: set_tools.Args = undefined,
         decoded: *set_tools.Row,
-        keyed: Keyed(Page, tool_batch, tool_batch * max_starts) = .{},
+        keyed: Keyed(Page, tool_batch, tool_rows) = .{},
 
         pub fn visit(tools: *Tools, row: *const set_tools.Row) bool {
             const page = tools.keyed.route(row.slot) orelse return !tools.keyed.failed;

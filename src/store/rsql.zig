@@ -1936,8 +1936,12 @@ fn rowSource(comptime statement: Statement, comptime queries: []const Query) ?Re
     const sources = queries[q].sources;
     const index = if (statement == .update) 1 else 0;
     if (statement == .select and sources.len != 0 and sources[0].defined and !std.mem.eql(u8, sources[0].table, "@rows")) {
-        for (queries, 0..) |query, at| if (at != q and query.sources.len != 0 and std.mem.eql(u8, query.sources[0].table, "@rows"))
-            return .{ .query = at, .source = 0 };
+        const first = for (queries, 0..) |query, at| {
+            if (at != q and query.parent == null) break at;
+        } else return null;
+        const lead = queries[first].sources;
+        if (lead.len == 0 or !std.mem.eql(u8, lead[0].table, "@rows")) return null;
+        return .{ .query = first, .source = 0 };
     }
     if (sources.len <= index or !std.mem.eql(u8, sources[index].table, "@rows")) return null;
     return .{ .query = q, .source = index };
@@ -5763,6 +5767,10 @@ test "a read roots its @rows in a leading WITH that every term of a compound joi
     try std.testing.expect(comptime check(.read, wanted ++ terms, Args, Row, true) == .accepted);
     try std.testing.expect(comptime check(.read, wanted ++ terms, struct { operation: u64 }, Row, true) == .refused);
     try std.testing.expect(comptime check(.read, "WITH wanted AS (SELECT k.member,k.missing FROM @rows(?1) k) " ++ terms, Args, Row, true) == .refused);
+    const second = "WITH other AS (SELECT o.operation_id FROM model_call o), wanted AS (SELECT k.member,k.operation FROM @rows(?1) k) ";
+    try std.testing.expect(comptime check(.read, second ++ terms, Args, Row, true) == .refused);
+    const nested = "WITH wanted AS (SELECT o.operation_id AS operation,(SELECT k.member FROM @rows(?1) k LIMIT 1) AS member FROM model_call o) ";
+    try std.testing.expect(comptime check(.read, nested ++ terms, Args, Row, true) == .refused);
 }
 
 test "a plan can read another Session's lane only when every write leaves its inputs unchanged" {
