@@ -43,8 +43,8 @@ pub fn poll(allocator: Allocator, client: *Client, target: Target, subscription:
     var next: i64 = std.math.maxInt(i64);
     for (plan, 0..) |*source, i| {
         if (client.revoked or client.retry_at != null) break;
-        const drain = terminal != null and source.checkpoint != null and source.schedule.failures == 0;
-        if (source.schedule.next <= now or drain) {
+        if (terminal != null and (source.checkpoint == null or source.schedule.failures != 0)) continue;
+        if (source.schedule.next <= now or terminal != null) {
             var storage = std.heap.ArenaAllocator.init(allocator);
             defer storage.deinit();
             const arena = storage.allocator();
@@ -65,7 +65,7 @@ pub fn poll(allocator: Allocator, client: *Client, target: Target, subscription:
             const changes = batch.changes;
             for (changes.deliveries.items) |delivery| {
                 const encoded = try @import("github_delivery.zig").encode(arena, delivery, @import("github_pr_watch.zig").max_resolution_bytes);
-                if (delivery.end == .target_terminal and previous != null) {
+                if (delivery.end == .target_terminal) {
                     terminal = try client.memory.dupe(u8, encoded);
                     break;
                 }
@@ -238,5 +238,60 @@ test "GitHub incomplete attempts degrade run and job sources while preserving cu
         }
         try std.testing.expect(!incomplete(.{ .rows = &.{current}, .runs = null }));
         try std.testing.expect(source.schedule.success(source.schedule.next, true, false, 0));
+    }
+}
+
+test "GitHub closure drains healthy comments with or without a lifecycle baseline" {
+    const transport = @import("github_transport.zig");
+    const Sink = struct {
+        count: usize = 0,
+        fn now(_: *@This()) i64 {
+            return 0;
+        }
+        fn stepDeadline(_: *@This()) transport.Deadline {
+            return std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+        }
+        fn publish(self: *@This(), bytes: Text) !bool {
+            const value = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+            defer value.deinit();
+            try std.testing.expectEqualStrings("issue_comment", value.value.object.get("event").?.string);
+            self.count += 1;
+            return false;
+        }
+    };
+    const issue = "/repos/a/b/issues/1";
+    const comments = issue ++ "/comments?per_page=100&page=1";
+    const opened =
+        \\{"number":1,"state":"open","title":"x","body":null,"html_url":"https://github.com/a/b/issues/1","assignees":[]}
+    ;
+    const closed =
+        \\{"number":1,"state":"closed","title":"x","body":null,"html_url":"https://github.com/a/b/issues/1","assignees":[]}
+    ;
+    const last =
+        \\[{"id":9,"html_url":"https://github.com/a/b/issues/1#issuecomment-9","body":"done","user":{"login":"bob","type":"User"}}]
+    ;
+    for ([_]bool{ false, true }) |available| {
+        var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer memory.deinit();
+        const arena = memory.allocator();
+        var sink: Sink = .{};
+        var cancel = std.atomic.Value(bool).init(false);
+        const secret: transport.Secret = .{ .bytes = try arena.dupe(u8, "fixture") };
+        var client: Client = .{ .io = std.testing.io, .secret = &secret, .deadline = sink.stepDeadline(), .cancel = &cancel, .memory = arena, .origin = "http://127.0.0.1:1" };
+        const target = try @import("github_target.zig").parse("https://github.com/a/b/issues/1");
+        const args = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"only\":[\"issue_comment\"]}", .{});
+        const sub = (try @import("github_selector.zig").parse(arena, args, .issue)).ok;
+        const plan = try sources.plan(arena, .issue, sub);
+        try client.cache.put(arena, try arena.dupe(u8, issue), .{ .status = if (available) 200 else 503, .body = try arena.dupe(u8, if (available) opened else "{}") });
+        try client.cache.put(arena, try arena.dupe(u8, comments), .{ .status = 200, .body = try arena.dupe(u8, "[]") });
+        try std.testing.expect((try poll(arena, &client, target, sub, plan, &sink, 0, 0)) == .wait);
+        try std.testing.expectEqual(available, plan[0].checkpoint != null);
+        try std.testing.expect(plan[1].checkpoint != null);
+        plan[1].schedule.next = plan[0].schedule.next + 60;
+        try client.cache.put(arena, try arena.dupe(u8, issue), .{ .status = 200, .body = try arena.dupe(u8, closed) });
+        try client.cache.put(arena, try arena.dupe(u8, comments), .{ .status = 200, .body = try arena.dupe(u8, last) });
+        const result = try poll(arena, &client, target, sub, plan, &sink, plan[0].schedule.next, 0);
+        try std.testing.expect(result == .finish);
+        try std.testing.expectEqual(1, sink.count);
     }
 }
