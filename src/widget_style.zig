@@ -132,6 +132,15 @@ pub fn colours(caps: Caps) viewport.Colours {
     };
 }
 
+pub fn marked(caps: Caps, focused: bool) vaxis.Style {
+    if (caps.depth == .none) return .{ .ul_style = .single, .reverse = focused };
+    const color = theme.marked(if (caps.skin() == .day) .light else .dark, if (caps.depth == .direct) .direct else .indexed, focused);
+    return .{ .bg = switch (color) {
+        .direct => |rgb| .{ .rgb = rgb },
+        .indexed => |index| .{ .index = index },
+    } };
+}
+
 pub fn of(caps: Caps, role: view.Style) vaxis.Style {
     var style: vaxis.Style = .{ .bold = role.bold, .reverse = role.reverse, .dim = role.dim, .ul_style = if (role.underline) .single else .off };
     if (caps.depth == .none) {
