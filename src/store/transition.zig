@@ -660,8 +660,8 @@ pub fn Plan(comptime T: type) type {
                 while (it.next()) |i| writer.obligationsChanged(plan.found[i].?.head);
             }
             if (writer.phase == .lazy) return false;
-            try writer.stepQueued();
             if (options.before_commit) |fault| return fault;
+            try writer.stepQueued();
             return true;
         }
 
