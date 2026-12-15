@@ -3323,7 +3323,7 @@ fn beginAdmittedAttempt(
     slot.model_preparing.watch = admission.watch;
     if (!started) {
         preparation.page.open(binding);
-        if (admission.watch) |watch| startOf(run, preparation).resumeFor(&watch.session);
+        startOf(run, preparation).resumeFor(&admission.session);
     }
     var retained_scratch: ?named_scratch.Owner = null;
     preparation.init(

@@ -1683,9 +1683,10 @@ test "a request start reads the first history round from where its caller rememb
                 const admitted = (try storage.admitModelAttemptInto(.message, .{}, start)).?;
                 binding = admitted.permit.binding;
                 if (!case.rerun) try std.testing.expectEqual(case.engine == .mysql, admitted.request_started);
+                try std.testing.expectEqualStrings(session.slice(), &admitted.session);
                 if (!admitted.request_started) {
                     view.open(&storage, binding);
-                    start.resumeFor(session.slice());
+                    start.resumeFor(&admitted.session);
                 }
                 defer view.close();
                 const after = if (variant == .other_position) 0 else right.after_position;
