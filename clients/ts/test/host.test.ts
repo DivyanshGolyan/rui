@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { ChildProcess } from "node:child_process";
+import { channel } from "node:diagnostics_channel";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -364,15 +366,37 @@ test("a Host opened paused holds Turns until resume, and a restarted one opens p
 	}
 });
 
-test("a crashed Host restarts and the call in flight is sent again", { skip }, async () => {
+function observeRestart(t: TestContext, rui: Rui) {
+	const children: ChildProcess[] = [];
+	const launches = channel("child_process");
+	function record(message: unknown) {
+		if (message && typeof message === "object" && "process" in message && message.process instanceof ChildProcess) {
+			children.push(message.process);
+		}
+	}
+	launches.subscribe(record);
+	t.after(() => { launches.unsubscribe(record); });
+	rui.once("exit", () => t.mock.timers.enable({ apis: ["setTimeout"] }));
+	return () => {
+		t.mock.timers.tick(1_500);
+		t.mock.timers.reset();
+		return children.filter((child) => child.spawnfile === binary).map((child) => child.pid);
+	};
+}
+
+test("a crashed Host restarts and the call in flight is sent again", { skip }, async (t) => {
 	const rui = await connect(newStore());
+	const advanceRestart = observeRestart(t, rui);
 	try {
 		const first = rui.hostInfo!.instance;
 		const exited = once(rui, "exit");
 		process.kill(rui.pid!, "SIGKILL");
 		const retried = hostInfo(rui);
 		assert.deepEqual((await exited)[0], { code: null, signal: "SIGKILL", restarting: true });
+		const replacements = advanceRestart();
+		assert.equal(replacements.length, 1);
 		const info = await retried;
+		assert.deepEqual(replacements, [rui.pid]);
 		assert.notEqual(info.instance, first);
 		assert.equal(rui.hostInfo!.instance, info.instance);
 	} finally {
@@ -384,16 +408,11 @@ test("an exit listener that closes the client stops the restart", { skip }, asyn
 	const { rui, root } = await connectInPrivateTemp(t);
 	const alive = setInterval(() => {}, 100);
 	t.after(() => clearInterval(alive));
-	const timers = t.mock.method(globalThis, "setTimeout");
-	const closed = new Promise<void>((resolve) => {
-		rui.once("exit", () => {
-			timers.mock.resetCalls();
-			resolve(rui.close());
-		});
-	});
+	const advanceRestart = observeRestart(t, rui);
+	const closed = new Promise<void>((resolve) => rui.once("exit", () => resolve(rui.close())));
 	process.kill(rui.pid!, "SIGKILL");
 	await closed;
-	assert.equal(timers.mock.callCount(), 0, "restart scheduled after close");
+	assert.deepEqual(advanceRestart(), [], "replacement Host started after close");
 	assert.equal(rui.pid, undefined);
 	assert.deepEqual(readdirSync(root), []);
 	await assert.rejects(hostInfo(rui), RuiUnavailableError);
