@@ -34,6 +34,8 @@ jobs:
     if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      npm_digests: ${{ steps.release.outputs.npm_digests }}
     permissions:
       contents: write
       actions: read
@@ -57,6 +59,7 @@ jobs:
           path: .release-source
           persist-credentials: false
       - name: Resume and publish archives, digests and installer
+        id: release
         if: ${{ inputs.version != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
@@ -116,7 +119,7 @@ jobs:
               printf '### Host memory\n\nNot measured: the qualification tier uploaded no table for this release; its log in the promotion run says why.\n'
             fi
           } > notes.md
-          GH_TOKEN="$RELEASE_TOKEN" python3 -B tests/ci/release.py publish "$VERSION" "$SHA" dist notes.md
+          GH_TOKEN="$RELEASE_TOKEN" python3 -B tests/ci/release.py publish "$VERSION" "$SHA" dist notes.md --npm-output "$GITHUB_OUTPUT"
   npm_publish:
     # Publishes the npm tarballs after the GitHub release; scripts/publish.mjs reads their manifests
     # and orders dependencies first. npm trusted publishing (OIDC) authenticates it: each package
@@ -128,12 +131,11 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      actions: read
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -142,15 +144,16 @@ jobs:
       - name: Publish to npm
         env:
           GH_TOKEN: ${{ github.token }}
-          ARTIFACT_RUN: ${{ inputs.artifact-run || github.run_id }}
+          VERSION: ${{ inputs.version }}
+          DIGESTS: ${{ needs.publish.outputs.npm_digests }}
         run: |
           set -euo pipefail
           npm install -g npm@11.15.0 --no-audit --no-fund
           for delay in 10 30 ''; do
             rm -rf "$RUNNER_TEMP/npm"
-            gh run download "$ARTIFACT_RUN" --repo "$GITHUB_REPOSITORY" --name rui-npm --dir "$RUNNER_TEMP/npm" && break
+            gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern '*.tgz' --dir "$RUNNER_TEMP/npm" && break
             test -n "$delay" || exit 1
-            echo "::warning::Artifact download failed; retrying in ${delay}s"
+            echo "::warning::Release download failed; retrying in ${delay}s"
             sleep "$delay"
           done
-          node clients/ts/scripts/publish.mjs "$RUNNER_TEMP/npm"
+          node clients/ts/scripts/publish.mjs "$RUNNER_TEMP/npm" "$VERSION" "$DIGESTS"
