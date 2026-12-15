@@ -200,6 +200,7 @@ pub fn makeKey(origin: []const u8, login: []const u8, endpoint: transport.Endpoi
     } else h.update(&.{0});
     switch (endpoint) {
         .identity => {},
+        .resource => |path| hashPart(&h, path),
         .pr => |pr| hashPr(&h, pr),
         .reviews => |v| {
             hashPr(&h, v.pr);
