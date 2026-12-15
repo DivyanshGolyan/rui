@@ -7,7 +7,7 @@ const requests = @import("github_workflow_requests.zig");
 pub const Read = requests.Read;
 const Value = std.json.Value;
 const max_rows = watch.observation_page_size * watch.observation_page_limit;
-const exact_limit = 3;
+pub const exact_limit = 3;
 pub const State = struct {
     head: ?watch.Digest = null,
     confirmed: [max_rows]workflow.Identity = undefined,
@@ -189,13 +189,13 @@ pub fn sample(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, head: watc
     return .{ .coverage = .complete, .attribution_incomplete = attribution_incomplete, .current = current[0..current_len], .exact = exact[0..exact_len] };
 }
 
-const Proof = struct {
+pub const Proof = struct {
     pr: watch.PrKey,
     evidence: workflow.Evidence = .{},
     rollup_read: bool = false,
     candidates_read: bool = false,
 
-    fn attribute(self: *Proof, a: std.mem.Allocator, reader: anytype, run: workflow.Run, watched: workflow.Pull, owner: []const u8, saved: ?workflow.Identity) !workflow.Attribution {
+    pub fn attribute(self: *Proof, a: std.mem.Allocator, reader: anytype, run: workflow.Run, watched: workflow.Pull, owner: []const u8, saved: ?workflow.Identity) !workflow.Attribution {
         var decision = run.attribute(watched, saved, self.evidence);
         if (decision == .unavailable and decision.unavailable == .rollup and !self.rollup_read) {
             self.rollup_read = true;
