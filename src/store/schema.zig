@@ -2037,6 +2037,7 @@ test "schema 164 stop migration backfills edges, preserves pending causes and se
     try sqlite.exec(database, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
     try sqlite.exec(database, @embedFile("migration_baseline_rows.sql"));
     for (migrations) |step| {
+        if (step.from == 100) try sqlite.exec(database, "INSERT INTO store_meta(meta_key,meta_value) VALUES('store_selector','stop-migration'),('format','100')");
         if (step.from == 163) break;
         try applySqliteStep(database, step);
     }

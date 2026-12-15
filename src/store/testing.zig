@@ -574,6 +574,19 @@ fn fixtureText(comptime text: [:0]const u8) [:0]const u8 {
     return text;
 }
 
+pub fn attach(storage: *Store, parent: []const u8, child: []const u8) !void {
+    try exec(storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent, child });
+    try exec(storage, "INSERT INTO session_child(sender_ref,sender_seq,child_ref,child_seq) SELECT p.session_ref,p.created_seq,c.session_ref,c.created_seq FROM session p JOIN session c ON c.parent_ref=p.session_ref WHERE p.session_ref=?1 AND c.session_ref=?2", .{ parent, child });
+}
+
+pub fn deliverStop(storage: *Store, mail: *const @import("domain/peer.zig").Envelope) !void {
+    switch (storage.receiveStop(mail, .{})) {
+        .applied, .replayed => {},
+        else => return error.ExpectedReceipt,
+    }
+    try std.testing.expect(try storage.acknowledgeDelivery(mail, .{}));
+}
+
 pub fn exec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
     _ = fixtureText(sql);
     if (storage.engine == .mysql) try mysql_testing.exec(storage, sql, args) else try sqliteExec(storage.sqliteDatabase(), sql, args);
