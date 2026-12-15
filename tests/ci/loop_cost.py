@@ -90,6 +90,7 @@ DELTA_BYTES = 4
 FIRST_TOKEN_S = 2.4
 TOKENS_PER_S = 34
 STREAMS_PER_CONNECTION = 100
+RECEIVE_WINDOW = 1 << 30
 QUIET_S = 2.0
 CLIENTS = 32
 
@@ -370,7 +371,9 @@ class Stream(socketserver.BaseRequestHandler):
         server, sock = self.server, self.request
         conn = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=False))
         conn.initiate_connection()
-        conn.update_settings({h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS: STREAMS_PER_CONNECTION})
+        conn.update_settings({h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS: STREAMS_PER_CONNECTION,
+                              h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: RECEIVE_WINDOW})
+        conn.increment_flow_control_window(RECEIVE_WINDOW)
         sock.sendall(conn.data_to_send())
         bodies, pending = {}, {}
         while True:
