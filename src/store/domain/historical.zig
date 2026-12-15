@@ -38,6 +38,7 @@ const tool_fulfillment = @import("tool_fulfillment.zig");
 const tool_set = @import("tool_set.zig");
 const store_access = @import("../access.zig");
 const transition = @import("../transition.zig");
+const change_ring = @import("../../change_ring.zig");
 const rules = @import("../rules/rule.zig");
 pub const ReadAccess = reads_domain.ReadAccess;
 const content_metadata = content_domain.content_metadata;
@@ -1175,40 +1176,44 @@ fn decodePrefixSeal(encoded: ?[prefix_seal.encoded_bytes]u8) error{CorruptStore}
     return try PrefixSeal.decode(&bytes);
 }
 
-const record_prefix_seal = rsql.Write(.{
-    .sql = "UPDATE session_state SET prefix_seal=?2 WHERE session_ref=@session(?1) AND open_turn_id=?3 AND open_call_id=?4",
-    .Args = struct { session: rsql.SessionHead, seal: [prefix_seal.encoded_bytes]u8, turn_id: u64, operation_id: u64 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleAttemptBinding } },
-});
-
-const sealed_session = rsql.Write(.{
-    .sql = "UPDATE session SET label=label WHERE session_ref=@session(?1)",
-    .Args = struct { session: rsql.SessionHead },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleAttemptBinding } },
-});
-
 pub const RecordSeal = struct {
-    pub const rounds = transition.rounds(.{});
-    pub const round_budget = 1;
-    pub const commit: transition.Commit = .transaction;
-    pub const begin: ?rounds.At = null;
-    pub const Input = struct { binding: AttemptBinding, session: rsql.SessionHead, seal: *const PrefixSeal };
+    pub const Read = rsql.Read(.{
+        .sql = "SELECT k.id,s_state.open_turn_id=k.turn_id AND s_state.open_call_id=k.id AS open," ++ rsql.session_head_columns ++
+            " FROM @rows(?1) k JOIN session s ON s.session_ref=k.session JOIN session_state s_state ON s_state.session_ref=s.session_ref",
+        .Args = rsql.RowList(struct { id: u64, session: change_ring.Id, turn_id: u64 }),
+        .Row = struct { id: u64, open: bool, head: rsql.SessionHead },
+        .cardinality = .each,
+    });
+    const Sealed = struct { id: u64, session: change_ring.Id, turn_id: u64, seal: [prefix_seal.encoded_bytes]u8 };
+    pub const writes = .{rsql.Write(.{
+        .sql = "UPDATE session_state SET prefix_seal=r.seal FROM @rows(?1) r " ++
+            "WHERE session_state.session_ref=r.session AND session_state.open_turn_id=r.turn_id AND session_state.open_call_id=r.id",
+        .Args = rsql.RowList(Sealed),
+        .expect = .{ .counted = .{ .otherwise = error.SetCountMiss } },
+    })};
+    pub const Input = Sealed;
+    pub const Failure = error{};
+    pub const Values = Sealed;
+    pub const Identities = struct {};
     pub const Result = void;
-    pub const Ordinary = error{StaleAttemptBinding};
-    pub const Guards = error{StaleAttemptBinding};
-    pub const Declined = error{};
+    pub const Effect = void;
 
-    input: Input,
-
-    pub fn step(t: *RecordSeal, r: *transition.Round(RecordSeal), ran: ?rounds.At) !transition.Next(RecordSeal) {
-        std.debug.assert(ran == null);
-        const binding = t.input.binding;
-        r.write(sealed_session, .{ .session = t.input.session });
-        r.write(record_prefix_seal, .{ .session = t.input.session, .seal = t.input.seal.encode(), .turn_id = binding.turn_id, .operation_id = binding.operation_id });
-        return .commit;
+    pub fn of(binding: AttemptBinding, session: change_ring.Id, seal: *const PrefixSeal) Input {
+        return .{ .id = binding.operation_id, .session = session, .turn_id = binding.turn_id, .seal = seal.encode() };
     }
 
-    pub fn committed(_: *const RecordSeal) Result {}
+    pub fn decide(row: *const Read.Row, input: Input, _: ?rsql.HeadsRead.Found) transition.Plan(@This()).Decision {
+        if (!row.open) return .declined;
+        return .{ .proceed = input };
+    }
+
+    pub fn rows(values: *const Values, _: Identities) transition.Plan(@This()).Writes {
+        return .{values.*};
+    }
+
+    pub fn result(_: Values) Result {}
+
+    pub fn effect(_: Input, _: Identities) Effect {}
 };
 
 const saved_base_sql = "(SELECT saved.operation_id FROM model_call saved @index(model_call_admission) " ++

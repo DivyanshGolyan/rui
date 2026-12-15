@@ -752,10 +752,12 @@ test "Attempt checks keep main cost and prefix seals include one frontier reconc
         try std.testing.expectEqual(1, storage.testing_content_work.rounds - before);
     }
     {
-        var seal: historical_domain.RecordSeal = .{ .input = .{ .binding = attempt.binding, .session = head, .seal = &TestingAttempt.seal } };
+        const Seal = historical_domain.RecordSeal;
+        var answers: [1]transition.Plan(Seal).Answer = undefined;
         const before = storage.testing_content_work.rounds;
-        try transition.run(&entry, historical_domain.RecordSeal, &seal, .{});
-        try std.testing.expectEqual(1, storage.testing_content_work.rounds - before);
+        _ = try transition.Plan(Seal).run(&entry, &.{Seal.of(attempt.binding, head.ref, &TestingAttempt.seal)}, &answers, .{});
+        try std.testing.expect(answers[0].verdict == .committed);
+        try std.testing.expectEqual(2, storage.testing_content_work.rounds - before);
     }
     {
         var a: store_access.Access(.read, error{}) = .open(&entry);
