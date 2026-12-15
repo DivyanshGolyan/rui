@@ -1,5 +1,6 @@
 const std = @import("std");
 const Bounded = @import("../../bounded.zig").Bounded;
+const change_ring = @import("../../change_ring.zig");
 const obligation_rule = @import("../../obligation_rule.zig");
 const session_id = @import("../../session_id.zig");
 const rsql = @import("../rsql.zig");
@@ -86,14 +87,16 @@ comptime {
     std.debug.assert(obligation_rule.max_chains == @typeInfo(Args).@"struct".field_names.len);
 }
 
+const fact_columns = ",s.parent_ref,s.obligation_since AS saved," ++
+    openTurnSql("s.session_ref") ++ " AS open_turn," ++
+    queuedInputSql("s.session_ref") ++ " AS queued_input," ++
+    publicationSql("s.session_ref") ++ " AS publication," ++
+    owedMessageSql("s.session_ref") ++ " AS owed_message," ++
+    firstChildSql("s.session_ref", "") ++ " AS child ";
+
 const facts = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT " ++ rsql.session_head_columns ++ ",s.parent_ref,s.obligation_since AS saved," ++
-        openTurnSql("s.session_ref") ++ " AS open_turn," ++
-        queuedInputSql("s.session_ref") ++ " AS queued_input," ++
-        publicationSql("s.session_ref") ++ " AS publication," ++
-        owedMessageSql("s.session_ref") ++ " AS owed_message," ++
-        firstChildSql("s.session_ref", "") ++ " AS child " ++
+    .sql = "SELECT " ++ rsql.session_head_columns ++ fact_columns ++
         "FROM session s JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE s.session_ref" ++ in_level,
     .Args = Args,
     .Row = FactsRow,
@@ -117,72 +120,147 @@ pub const set_since = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-const Level = struct {
-    places: [obligation_rule.max_chains]obligation_rule.Ref = undefined,
-    rows: [obligation_rule.max_chains]?FactsRow = @splat(null),
-    count: u8 = 0,
+fn LevelFor(comptime Row: type, comptime width: usize) type {
+    return struct {
+        places: [width]obligation_rule.Ref = undefined,
+        rows: [width]?Row = @splat(null),
+        count: u8 = 0,
 
-    fn add(level: *Level, place: obligation_rule.Ref) void {
-        for (level.places[0..level.count]) |*held| if (std.mem.eql(u8, held, &place)) return;
-        level.places[level.count] = place;
-        level.count += 1;
-    }
-
-    fn args(level: *const Level) Args {
-        std.debug.assert(level.count > 0);
-        var out: Args = undefined;
-        inline for (.{ "one", "two", "three", "four" }, 0..) |field, index| {
-            @field(out, field) = .{ .bytes = level.places[@min(index, level.count - 1)], .len = session_id.bytes };
+        fn add(level: *@This(), place: obligation_rule.Ref) void {
+            for (level.places[0..level.count]) |*held| if (std.mem.eql(u8, held, &place)) return;
+            level.places[level.count] = place;
+            level.count += 1;
         }
-        return out;
-    }
 
-    fn parentOf(level: *const Level, place: obligation_rule.Ref) ?obligation_rule.Ref {
-        for (level.places[0..level.count], level.rows[0..level.count]) |*held, *row| {
-            if (!std.mem.eql(u8, held, &place)) continue;
-            const found = row.* orelse return null;
-            return refOf(found.parent_ref);
+        fn parentOf(level: *const @This(), place: obligation_rule.Ref) ?obligation_rule.Ref {
+            for (level.places[0..level.count], level.rows[0..level.count]) |*held, *row| {
+                if (!std.mem.eql(u8, held, &place)) continue;
+                const found = row.* orelse return null;
+                return refOf(found.parent_ref);
+            }
+            return null;
         }
-        return null;
-    }
 
-    pub fn visit(level: *Level, row: *const FactsRow) bool {
-        for (level.places[0..level.count], level.rows[0..level.count]) |*place, *into| {
-            if (std.mem.eql(u8, place, &row.session.ref)) into.* = row.*;
+        pub fn visit(level: *@This(), row: *const Row) bool {
+            const key = if (Row == FactsRow) &row.session.ref else row.session_ref.slice();
+            for (level.places[0..level.count], level.rows[0..level.count]) |*place, *into| {
+                if (std.mem.eql(u8, place, key)) into.* = row.*;
+            }
+            return true;
         }
-        return true;
+
+        fn gather(chains: []const obligation_rule.Chain) @This() {
+            var level: @This() = .{};
+            for (chains) |*chain| level.add(chain.at orelse continue);
+            return level;
+        }
+
+        fn advance(level: *const @This(), chains: []obligation_rule.Chain) !void {
+            for (chains) |*chain| {
+                const at = chain.at orelse continue;
+                chain.up(level.parentOf(at)) catch return error.CorruptStore;
+            }
+        }
+    };
+}
+
+const Level = LevelFor(FactsRow, obligation_rule.max_chains);
+
+fn scalarArgs(level: *const Level) Args {
+    std.debug.assert(level.count > 0);
+    var out: Args = undefined;
+    inline for (.{ "one", "two", "three", "four" }, 0..) |field, index| {
+        @field(out, field) = .{ .bytes = level.places[@min(index, level.count - 1)], .len = session_id.bytes };
     }
-};
+    return out;
+}
 
 pub fn reconcile(a: anytype, changed: []const rsql.SessionHead) !void {
     std.debug.assert(changed.len > 0 and changed.len <= obligation_rule.max_chains);
     var chains: [obligation_rule.max_chains]obligation_rule.Chain = undefined;
     for (chains[0..changed.len], changed) |*chain, *head| chain.* = .start(head.ref);
     while (true) {
-        var level: Level = .{};
-        for (chains[0..changed.len]) |*chain| level.add(chain.at orelse continue);
+        var level = Level.gather(chains[0..changed.len]);
         if (level.count == 0) return;
-        a.readEach(facts, level.args(), level.count, &level);
+        a.readEach(facts, scalarArgs(&level), level.count, &level);
         try a.stepQueued();
         for (level.rows[0..level.count]) |*row| {
             const found = if (row.*) |*each| each else continue;
             a.obligationTouch(found.session);
-            const decided = obligation_rule.since(.{
-                .open_turn = rsql.Positive.optional(found.open_turn),
-                .queued_input = rsql.Positive.optional(found.queued_input),
-                .publication = rsql.Positive.optional(found.publication),
-                .owed_message = rsql.Positive.optional(found.owed_message),
-                .child = rsql.Positive.optional(found.child),
-            });
-            if (obligation_rule.differs(decided, rsql.Positive.optional(found.saved)))
-                a.write(set_since, .{ .session = found.session, .since = decided });
+            const update = decide(found) orelse continue;
+            a.write(set_since, .{ .session = found.session, .since = update.since });
         }
-        for (chains[0..changed.len]) |*chain| {
-            const at = chain.at orelse continue;
-            chain.up(level.parentOf(at)) catch return error.CorruptStore;
-        }
+        try level.advance(chains[0..changed.len]);
     }
 }
+
+const Update = struct { since: ?u64 };
+
+fn decide(found: anytype) ?Update {
+    const decided = obligation_rule.since(.{
+        .open_turn = rsql.Positive.optional(found.open_turn),
+        .queued_input = rsql.Positive.optional(found.queued_input),
+        .publication = rsql.Positive.optional(found.publication),
+        .owed_message = rsql.Positive.optional(found.owed_message),
+        .child = rsql.Positive.optional(found.child),
+    });
+    if (obligation_rule.differs(decided, rsql.Positive.optional(found.saved)))
+        return .{ .since = decided };
+    return null;
+}
+
+pub const ReconcileSet = struct {
+    pub const Read = rsql.Read(.{
+        .loop_debt = true,
+        .sql = "SELECT k.id,s.session_ref,s.workspace_key" ++ fact_columns ++
+            "FROM @rows(?1) k JOIN session s ON s.session_ref=k.session",
+        .Args = rsql.RowList(struct { id: u64, session: change_ring.Id }),
+        .Row = struct {
+            id: u64,
+            session_ref: Ref,
+            workspace_key: rsql.Positive,
+            parent_ref: ?Ref,
+            saved: ?rsql.Positive,
+            open_turn: ?rsql.Positive,
+            queued_input: ?rsql.Positive,
+            publication: ?rsql.Positive,
+            owed_message: ?rsql.Positive,
+            child: ?rsql.Positive,
+        },
+        .cardinality = .each,
+    });
+
+    const SetLevel = LevelFor(Read.Row, Read.Args.max);
+
+    pub fn run(writer: anytype, keys: []const change_ring.Id, comptime Write: type) !void {
+        if (keys.len == 0) return;
+        var storage: [Read.Args.max]obligation_rule.Chain = undefined;
+        const chains = storage[0..keys.len];
+        for (chains, keys) |*chain, key| chain.* = .start(key);
+        while (true) {
+            var level = SetLevel.gather(chains);
+            if (level.count == 0) return;
+            var batch: Read.Args.Buffer = .{};
+            for (level.places[0..level.count], 0..) |place, i| batch.add(.{ .id = i, .session = place });
+            writer.readEach(Read, batch.args(), batch.count, &level);
+            try writer.stepQueued();
+
+            var changes: Write.Args.Buffer = .{};
+            for (level.rows[0..level.count], level.places[0..level.count], 0..) |*row, *place, i| {
+                const found = if (row.*) |*each| each else continue;
+                if (found.id != i) return error.CorruptStore;
+                writer.store.touchedSessions().touch(place, found.workspace_key.get());
+                const update = decide(found) orelse continue;
+                changes.add(.{ .session = place.*, .since = update.since });
+            }
+            if (changes.count != 0) {
+                writer.writeCount(Write, changes.args(), changes.count);
+                try writer.stepQueued();
+            }
+            try level.advance(chains);
+        }
+    }
+};
 
 fn refOf(value: ?Ref) ?obligation_rule.Ref {
     const held = value orelse return null;
@@ -233,7 +311,7 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         @memcpy(oracle.held[0..sessions.len], sessions);
         var level: Level = .{};
         for (sessions) |*session| level.add(session.*);
-        const args = level.args();
+        const args = scalarArgs(&level);
         reader.readEach(Oracle.projection, args, std.math.maxInt(u64), oracle);
         reader.readEach(facts, args, level.count, oracle);
     }
