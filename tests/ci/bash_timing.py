@@ -245,18 +245,19 @@ def _selection(traces, begin, end):
     weighted = [0] * len(GROUP_WAIT)
     for at, (delta, slots, parks, releases, *stages) in sorted(changes.items()):
         area = pending * (at - cursor)
+        share = area / busy if busy else 0
         for i, change in enumerate(stages):
-            weighted[i] += area * active[i]
+            weighted[i] += share * active[i]
             active[i] += change
         total += area
-        held += area * busy
-        paused += area * parked
-        observed += area * published
+        held += area if busy else 0
+        paused += share * parked
+        observed += share * published
         published += releases
         pending += delta
         busy += slots
         parked += parks
-        if not 0 <= published <= parked <= busy <= 1:
+        if not 0 <= published <= parked <= busy:
             return None
         peak = max(peak, pending)
         cursor = at

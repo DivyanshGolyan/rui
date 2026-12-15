@@ -141,6 +141,22 @@ class BashTiming(unittest.TestCase):
                     lines + [event(2, 'bash_parked', 900)]):
             self.assertIsNone(summarize(bad, self.window, self.ids)['selection'])
 
+    def test_pending_time_splits_by_the_share_of_busy_lanes_parked(self):
+        self.ids = {'parked': 1, 'direct': 2, 'waiting': 3}
+        self.window.all_bash.update(self.ids)
+        def launch(op, reason, *marks):
+            names = ('model_settlement_committed', 'bash_prepare_start', 'bash_prepared',
+                     'bash_durable', 'bash_handoff_committed')
+            return [event(op, reason, marks[0])] + [event(op, name, at) for name, at in zip(names, marks)]
+        lines = (launch(1, 'bash_direct', 998, 1000, 1001, 1006, 1010)
+                 + [event(1, 'bash_parked', 1002), event(1, 'bash_ticket_ready', 1004)]
+                 + launch(2, 'bash_direct', 999, 1001, 1002, 1003, 1008)
+                 + launch(3, 'bash_no_credit', 1000, 1012, 1013, 1014, 1015))
+        result = summarize(lines, self.window, self.ids)['selection']
+        self.assertEqual(result['parked_seconds'], dict(before_ready=.001, after_ready=.001))
+        self.assertEqual(result['pending_seconds'], dict(parked=.002, other_busy=.009, unoccupied=.002))
+        self.assertEqual(result['peak_pending'], 2)
+
     def test_group_wait_weights_only_parked_time_and_preserves_full_intervals(self):
         self.ids = {'warm': 1, 'fast': 2, 'slow': 3}
         self.window.all_bash.update(self.ids)
