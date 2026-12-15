@@ -1324,7 +1324,7 @@ fn historyTotals(facts: *const SelectedRow) history_totals.Totals {
     };
 }
 
-pub const within_pressure_sql = within_pressure.sql;
+pub const within_pressure_sql = rsql.sqliteOne(within_pressure) orelse within_pressure.sql;
 
 const insert_turn = rsql.Write(.{
     .sql = "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_content_id) " ++
