@@ -7,6 +7,7 @@ const watch = @import("github_pr_watch.zig");
 const wire = @import("github_ci_wire.zig");
 const workflows = @import("github_workflow_attempt.zig");
 const Attempt = workflows.Attempt;
+const run_reader = @import("github_workflow_reader.zig");
 const poll = @import("github_workflow_poll.zig");
 const Value = std.json.Value;
 const Allocator = std.mem.Allocator;
@@ -126,7 +127,7 @@ fn recover(a: Allocator, client: anytype, target: Target, current: []const Obser
         var result = prior;
         for (selected) |read_key| {
             if (!std.meta.eql(key, read_key)) continue;
-            result = exactRun(a, client, target, key, prior) catch |err| if (poll.retryExact(err)) prior else return err;
+            result = exactRun(a, client, target, key, prior) catch |err| if (run_reader.retryExact(err)) prior else return err;
             result.workflow_pending = !completed(result);
             break;
         }
@@ -204,6 +205,34 @@ const Scope = struct {
     }
 };
 
+fn observeRuns(a: std.mem.Allocator, client: anytype, pr: watch.PrKey, head: watch.Digest, pull: poll.WirePull, state: *poll.State, tracker: *const watch.AttemptTracker, prior: *std.AutoHashMapUnmanaged(Attempt.Key, Observation)) ![]const Observation {
+    var reader = run_reader.RunReader(@TypeOf(client)){ .arena = a, .client = client, .pr = pr };
+    const result = try poll.sample(a, &reader, pr, head, pull, state, tracker);
+    if (result.coverage != .complete) return error.ObservationGap;
+    var results: std.ArrayList(Observation) = .empty;
+    for (result.exact) |attempt| {
+        _ = prior.remove(attempt.key);
+        try results.append(a, try reader.recovered(attempt.key));
+    }
+    const due = try tracker.dueKeys(head, .complete, result.current, try a.alloc(Attempt.Key, tracker.len));
+    for (due) |key| {
+        const old = prior.get(key) orelse continue;
+        const proof = state.identity(key.run) orelse continue;
+        if (proof.isRevoked()) continue;
+        var retained = old;
+        retained.workflow_pending = old.workflow_pending or reader.attempted(key);
+        try results.append(a, retained);
+    }
+    for (result.current) |attempt| {
+        try results.append(a, try reader.observed(attempt.key.run));
+    }
+    if (result.attribution_incomplete) {
+        if (results.items.len == 0) return error.ObservationGap;
+        results.items[0].workflow_pending = true;
+    }
+    return results.items;
+}
+
 fn pullRuns(a: Allocator, client: anytype, target: Target, scope: Scope, head: workflows.Digest, previous: ?[]const Observation, progress: *Progress) ![]const Observation {
     const pull = try poll.pullFromJson(a, scope.pull.?) orelse return invalid;
     const pr = watch.PrKey{ .owner = target.owner, .repo = target.repo, .number = pull.number };
@@ -223,7 +252,7 @@ fn pullRuns(a: Allocator, client: anytype, target: Target, scope: Scope, head: w
         tracker.len += 1;
         try prior.put(a, attempt.key, old);
     }
-    const results = try poll.observeRuns(a, client, pr, head, pull, state, tracker, &prior);
+    const results = try observeRuns(a, client, pr, head, pull, state, tracker, &prior);
     progress.workflow_state = state.checkpoint();
     return results;
 }
