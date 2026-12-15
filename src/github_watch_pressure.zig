@@ -6,47 +6,6 @@ const watch = @import("github_pr_watch.zig");
 const File = @import("github_watch_file.zig").File;
 const codec = @import("github_watch_codec.zig");
 
-pub const Budget = struct {
-    io: std.Io,
-    next_ns: std.atomic.Value(i64) = .init(0),
-    interval: i64,
-    const burst: i64 = 40;
-
-    pub fn init(io: std.Io) Budget {
-        return initEvery(io, std.time.ns_per_s);
-    }
-
-    pub fn initEvery(io: std.Io, interval: i64) Budget {
-        const now: i64 = @intCast(std.Io.Clock.awake.now(io).nanoseconds);
-        return .{ .io = io, .next_ns = .init(now -| (burst - 1) * interval), .interval = interval };
-    }
-    pub fn acquireOpaque(context: *anyopaque) bool {
-        const self: *Budget = @ptrCast(@alignCast(context));
-        return self.acquire();
-    }
-    pub fn acquireOptionalOpaque(context: *anyopaque) bool {
-        const self: *Budget = @ptrCast(@alignCast(context));
-        return self.acquireWithReserve(8);
-    }
-
-    pub fn acquire(self: *Budget) bool {
-        return self.acquireWithReserve(0);
-    }
-
-    fn acquireWithReserve(self: *Budget, reserve: i64) bool {
-        const now: i64 = @intCast(std.Io.Clock.awake.now(self.io).nanoseconds);
-        var next = self.next_ns.load(.monotonic);
-        while (true) {
-            const base = @max(next, now -| (burst - 1) * self.interval);
-            if (base > now -| reserve * self.interval) return false;
-            const updated = base +| self.interval;
-            if (self.next_ns.cmpxchgWeak(next, updated, .monotonic, .monotonic)) |observed| {
-                next = observed;
-            } else return true;
-        }
-    }
-};
-
 const max_entries = 32;
 const max_bytes = 4 * 1024 * 1024;
 const max_entry = 512 * 1024;
@@ -271,20 +230,6 @@ fn hashPr(h: *std.crypto.hash.sha2.Sha256, pr: watch.PrKey) void {
     var number: [8]u8 = undefined;
     std.mem.writeInt(u64, &number, pr.number, .little);
     h.update(&number);
-}
-
-test "PRW-46 budget exhausts without waiting" {
-    var budget = Budget.init(std.testing.io);
-    for (0..40) |_| try std.testing.expect(budget.acquire());
-    try std.testing.expect(!budget.acquire());
-}
-
-test "PRW-48 optional requests leave eight tokens for mandatory reads" {
-    var budget = Budget.init(std.testing.io);
-    for (0..32) |_| try std.testing.expect(Budget.acquireOptionalOpaque(&budget));
-    try std.testing.expect(!Budget.acquireOptionalOpaque(&budget));
-    for (0..8) |_| try std.testing.expect(budget.acquire());
-    try std.testing.expect(!budget.acquire());
 }
 
 test "normalized cache keys bind origin account pull endpoint page head and pagination repository" {

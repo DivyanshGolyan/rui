@@ -279,7 +279,7 @@ test "PRW-76 watch faults back off, recover and settle with typed outcomes" {
     var watch_files: TestFiles = undefined;
     try watch_files.init();
     defer watch_files.deinit();
-    var watch = Watch.init(std.testing.allocator, .{ .budget_wait_ms = 400 }, 0, watch_files.history());
+    var watch = Watch.init(std.testing.allocator, .{}, 0, watch_files.history());
     defer watch.deinit();
     const transient: Watch.Event = .{ .failed = .{ .fault = .transient, .seen_at = 1000, .remaining_ms = 60_000 } };
     for ([_]u64{ 2000, 4000, 8000, 16_000 }) |delay| try std.testing.expectEqual(delay, watch.step(transient).wait_ms);
@@ -289,7 +289,6 @@ test "PRW-76 watch faults back off, recover and settle with typed outcomes" {
     raced.observed.observation.head_after = @splat(0xcd);
     try std.testing.expectEqual(@as(u64, 2000), watch.step(raced).wait_ms);
     for ([_]u64{ 4000, 8000, 16_000 }) |delay| try std.testing.expectEqual(delay, watch.step(transient).wait_ms);
-    try std.testing.expectEqual(@as(u64, 400), watch.step(.{ .failed = .{ .fault = .budget_exhausted, .seen_at = 1000, .remaining_ms = 60_000 } }).wait_ms);
     try std.testing.expectEqual(Outcome.network_failure, watch.step(transient).end.outcome);
 
     var limited_files: TestFiles = undefined;
