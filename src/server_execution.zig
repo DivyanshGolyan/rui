@@ -3103,13 +3103,9 @@ fn stopSupersededBash(run: *Run, workspace: *Workspace) void {
                     .stopped => |control| control,
                 };
                 run.shared.probes.traceActionControl("effect_stop_requested", control.command_key.slice(), slot.bash_preparing.attempt.binding);
-                var cleanup = takeBashPreparing(slot, workspace);
+                const cleanup = takeBashPreparing(slot, workspace);
                 settleActionFailure(slot, .cancelled, "Bash was stopped before launch.");
-                if (cleanup.reclaim(bashScratch(run))) |failed| {
-                    retainBashPreparedCleanup(run, slot, cleanup, failed);
-                    continue;
-                }
-                finishCustodyNow(run, slot);
+                discardBashResources(run, slot, cleanup);
             },
             .bash => |*active| {
                 const control = switch (active.attempt.stopped()) {
