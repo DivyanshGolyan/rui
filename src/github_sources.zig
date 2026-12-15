@@ -1,3 +1,4 @@
+const backing = @import("github_checkpoint.zig");
 const std = @import("std");
 const catalog = @import("github_catalog.zig");
 const Target = @import("github_target.zig").Target;
@@ -21,21 +22,24 @@ pub const Checkpoint = struct {
 pub const Source = struct {
     name: Text,
     schedule: Schedule = .{},
-    checkpoint: ?[]u8 = null,
+    checkpoint: ?usize = null,
 
-    pub fn deinit(self: *Source, allocator: Allocator) void {
-        if (self.checkpoint) |bytes| allocator.free(bytes);
+    pub fn previous(self: *const Source, arena: Allocator, history: *backing.Storage) !?Checkpoint {
+        const index = self.checkpoint orelse return null;
+        var reader = std.json.Reader.init(arena, try history.reader(index));
+        defer reader.deinit();
+        return try std.json.parseFromTokenSourceLeaky(Checkpoint, arena, &reader, .{ .allocate = .alloc_always });
     }
 
-    pub fn previous(self: *const Source, arena: Allocator) !?Checkpoint {
-        const bytes = self.checkpoint orelse return null;
-        return try std.json.parseFromSliceLeaky(Checkpoint, arena, bytes, .{});
+    pub fn save(self: *Source, history: *backing.Storage, index: usize, current: Checkpoint) !void {
+        try history.begin(index);
+        try std.json.Stringify.value(current, .{}, history.writer());
+        try self.commit(history, index);
     }
 
-    pub fn save(self: *Source, allocator: Allocator, current: Checkpoint) !void {
-        const bytes = try std.json.Stringify.valueAlloc(allocator, current, .{});
-        self.deinit(allocator);
-        self.checkpoint = bytes;
+    pub fn commit(self: *Source, history: *backing.Storage, index: usize) !void {
+        try history.commit(index);
+        self.checkpoint = index;
     }
 };
 
@@ -64,14 +68,22 @@ pub fn plan(arena: Allocator, target: catalog.Target, sub: Subscription) ![]Sour
     return sources.items;
 }
 
-pub fn observe(arena: Allocator, client: anytype, target: Target, event: Text, previous: ?[]const Observation, previous_runs: ?[]const Observation) ![]const Observation {
+const ci = @import("github_ci.zig");
+
+pub fn observe(arena: Allocator, client: anytype, target: Target, event: Text, prior: ?Checkpoint) !Checkpoint {
+    var progress: ci.Progress = .{ .workflow_state = if (prior) |p| p.workflow_state else null };
+    const rows = try collect(arena, client, target, event, if (prior) |p| p.rows else null, if (prior) |p| p.runs else null, &progress);
+    return .{ .rows = rows, .runs = progress.runs, .workflow_state = progress.workflow_state };
+}
+
+fn collect(arena: Allocator, client: anytype, target: Target, event: Text, previous: ?[]const Observation, previous_runs: ?[]const Observation, progress: *ci.Progress) ![]const Observation {
     const jobs = std.mem.eql(u8, event, "workflow_job");
     switch (target.subject) {
-        .workflow, .workflow_run, .job, .check_run => return @import("github_ci.zig").observe(arena, client, target, jobs, if (jobs) previous_runs else previous),
+        .workflow, .workflow_run, .job, .check_run => return ci.observe(arena, client, target, jobs, if (jobs) previous_runs else previous, progress),
         .pull_request, .commit => {
             if (std.mem.eql(u8, event, "merge_queue")) return @import("github_pull.zig").queue(arena, client, target, previous);
             for ([_]Text{ "check_run", "status", "workflow_run", "workflow_job" }) |name| {
-                if (std.mem.eql(u8, event, name)) return @import("github_ci_scope.zig").observe(arena, client, target, event, if (jobs) previous_runs else previous);
+                if (std.mem.eql(u8, event, name)) return ci.observeScoped(arena, client, target, event, if (jobs) previous_runs else previous, progress);
             }
             for ([_]Text{ "pull_request", "pull_request_review", "pull_request_review_thread", "commit_comment" }) |name| {
                 if (std.mem.eql(u8, event, name)) return @import("github_pull.zig").observe(arena, client, target, event, previous);
@@ -117,14 +129,17 @@ test "GitHub source restores the last good job and workflow snapshots together" 
     defer storage.deinit();
     const arena = storage.allocator();
     var jobs = Source{ .name = "workflow_job" };
-    defer jobs.deinit(std.testing.allocator);
-    try std.testing.expect(try jobs.previous(arena) == null);
+    var fixture: backing.TestPool = undefined;
+    const pool = try fixture.open();
+    defer fixture.deinit();
+    var history = backing.Storage.init(pool);
+    try std.testing.expect(try jobs.previous(arena, &history) == null);
     const row: Observation = .{ .identity = "workflow_run/17/2", .payload = try std.json.parseFromSliceLeaky(std.json.Value, arena,
         \\{"event":"workflow_run","workflow_run":{"status":"in_progress"}}
     , .{}) };
-    try jobs.save(std.testing.allocator, .{ .rows = &.{}, .runs = &.{row} });
+    try jobs.save(&history, 0, .{ .rows = &.{}, .runs = &.{row} });
     _ = jobs.schedule.fail(0, error.HttpFailure, null, 0);
-    const restored = (try jobs.previous(arena)).?;
+    const restored = (try jobs.previous(arena, &history)).?;
     try std.testing.expectEqual(0, restored.rows.len);
     try std.testing.expectEqualStrings("workflow_run/17/2", restored.runs.?[0].identity);
     try std.testing.expect(running(restored.runs.?));
@@ -166,13 +181,16 @@ test "GitHub workflow source preserves attribution across an empty run or job sa
     };
     for ([_]Text{ "workflow_run", "workflow_job" }) |name| {
         var source = Source{ .name = name };
-        defer source.deinit(std.testing.allocator);
-        try source.save(std.testing.allocator, .{
+        var fixture: backing.TestPool = undefined;
+        const pool = try fixture.open();
+        defer fixture.deinit();
+        var history = backing.Storage.init(pool);
+        try source.save(&history, 0, .{
             .rows = &.{},
             .runs = if (std.mem.eql(u8, name, "workflow_job")) &.{} else null,
             .workflow_state = .{ .head = @as(@import("github_workflow_attempt.zig").Digest, @splat(1)), .rotation = 2, .confirmed = &.{identity} },
         });
-        const saved = (try source.previous(arena)).?;
+        const saved = (try source.previous(arena, &history)).?;
         try std.testing.expectEqual(0, saved.rows.len);
         try std.testing.expectEqual(2, saved.workflow_state.?.rotation);
         try std.testing.expect(std.meta.eql(identity, saved.workflow_state.?.confirmed[0]));

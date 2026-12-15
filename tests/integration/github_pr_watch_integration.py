@@ -1,4 +1,3 @@
-import hashlib
 import http.server
 import ipaddress
 import json
@@ -16,10 +15,15 @@ TOKEN = "rui-fixture-credential-should-never-be-persisted"
 FIRST_HEAD = "1" * 40
 BASE_SHA = "2" * 40
 QUEUE_ID = "fixture-private-queue-id"
-COMMENT_ID = "fixture-discussion-comment"
-COMMENT_BODY = "fixture-remote-comment-body-must-stay-private"
+COMMENT_ID = 123
+PRIVATE = "fixture-unselected-field-must-stay-private"
 URL = "https://github.com/org/repo/pull/42"
+PULL_PATH = "/repos/org/repo/pulls/42"
+COMMENTS_PATH = "/repos/org/repo/issues/42/comments"
+CHECKS_PATH = f"/repos/org/repo/commits/{FIRST_HEAD}/check-runs"
+CHECK_URL = "https://github.com/org/repo/runs/3"
 RUN_ID = 46859965472
+RUN_URL = f"https://github.com/org/repo/actions/runs/{RUN_ID}"
 SUITE_ID = 126726978458
 RUNS_PATH = "/repos/org/repo/actions/runs"
 EXACT_ATTEMPT_PATH = f"{RUNS_PATH}/{RUN_ID}/attempts/1"
@@ -62,14 +66,18 @@ def gh_calls(directory):
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
+def comment(number, body):
+    return {"id": number, "body": body, "html_url": f"{URL}#issuecomment-{number}",
+            "user": {"login": "bob", "type": "User"}}
+
+
 class GitHub(TestHTTPServer):
-    def __init__(self, *, queue=False, paged_discussion=False, workflow=None):
+    def __init__(self):
         super().__init__(("127.0.0.1", 0), Handler)
-        self.workflow_state = self.poll_workflow_state = workflow
+        self.workflow_state = "active"
+        self.poll_merged = False
         self.rerun_succeeded = False
         self.merged = False
-        self.queue = queue
-        self.paged_discussion = paged_discussion
         self.queue_state = None
         self.discussion_state = "empty"
         self.requests = []
@@ -84,20 +92,13 @@ class GitHub(TestHTTPServer):
         with self.lock:
             self.rerun_succeeded = True
 
-    def merge(self, *, edit_discussion=False):
+    def merge(self):
         with self.lock:
-            if edit_discussion:
-                self.discussion_state = "terminal_edit"
             self.merged = True
 
     def set_workflow_state(self, state):
         with self.lock:
             self.workflow_state = state
-
-    def workflow_requests(self, state, path=RUNS_PATH):
-        with self.lock:
-            return sum(request.get("workflow_state") == state and request["path"].split("?")[0] == path
-                       for request in self.requests)
 
     def set_queue_state(self, state):
         with self.lock:
@@ -107,18 +108,10 @@ class GitHub(TestHTTPServer):
         with self.lock:
             self.discussion_state = state
 
-    def discussion_requests(self, state, operation="discussion"):
+    def count(self, path, **fields):
         with self.lock:
-            return sum(request.get("discussion_state") == state and request.get("operation") == operation
+            return sum(request["path"].split("?")[0] == path and fields.items() <= request.items()
                        for request in self.requests)
-
-    def queue_requests(self, state):
-        with self.lock:
-            return sum(request.get("queue_state", False) == state for request in self.requests)
-
-    def poll_start_count(self):
-        with self.lock:
-            return sum(request["path"] == "/user" for request in self.requests)
 
     def request_count(self):
         with self.lock:
@@ -139,30 +132,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         authorized = self.headers.get("Authorization") == f"Bearer {TOKEN}"
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         query = request.get("query", "")
-        operation = next((name for marker, name in (
-            ("PullRequestWorkflowRollup", "workflow_rollup"), ("mergeQueueEntry", "queue"),
-            ("DiscussionContinuations", "continuation"), ("reviewThreads", "discussion"),
-        ) if marker in query), "reaction")
         with self.server.lock:
             state = self.server.queue_state
-            discussion = self.server.discussion_state
-            if discussion == "terminal_edit":
-                final_pr = next(request for request in reversed(self.server.requests) if "merged" in request)
-                if not final_pr["merged"]:
-                    discussion = "empty"
-            observed = {"path": self.path, "authorized": authorized, "operation": operation}
-            if operation == "queue":
+            observed = {"path": self.path, "authorized": authorized}
+            if "mergeQueueEntry" in query:
                 observed["queue_state"] = state
-            if operation in ("discussion", "continuation"):
-                observed["discussion_state"] = discussion
             self.server.requests.append(observed)
         if not authorized:
             return self.reply(401, {})
         if self.path != "/graphql":
             return self.reply(400, {})
-        if operation == "reaction":
-            return self.reply(200, {"data": {"nodes": []}})
-        if operation == "workflow_rollup":
+        if "PullRequestWorkflowRollup" in query:
             if request.get("variables") != {"owner": "org", "repo": "repo", "number": 42, "first": 100, "after": None}:
                 return self.reply(400, {})
             contexts = {"totalCount": 1, "pageInfo": {"hasNextPage": False}, "nodes": [{
@@ -171,36 +151,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             pull = {"number": 42, "headRefOid": FIRST_HEAD,
                     "statusCheckRollup": {"commit": {"oid": FIRST_HEAD}, "contexts": contexts}}
             return self.reply(200, {"data": {"repository": {"pullRequest": pull}}})
-        if operation == "continuation":
-            if request.get("variables") != {"page0Id": "fixture-pr", "page0After": "fixture-comment-cursor"}:
-                return self.reply(400, {})
-        elif request.get("variables") != {"owner": "org", "repo": "repo", "number": 42}:
+        if "mergeQueueEntry" not in query or request.get("variables") != {"owner": "org", "repo": "repo", "number": 42}:
             return self.reply(400, {})
-        if operation in ("discussion", "continuation"):
-            comments = [] if discussion in ("empty", "terminal_edit") else [{
-                "id": COMMENT_ID, "author": None, "createdAt": "2025-01-01T00:00:00Z",
-                "lastEditedAt": "2025-01-01T00:01:00Z" if discussion == "edited" else None,
-                "body": COMMENT_BODY,
-            }]
-            total = len(comments) + int(self.server.paged_discussion)
-            info = {"hasNextPage": False}
-            if self.server.paged_discussion and operation == "discussion":
-                comments = [{"id": "fixture-baseline", "author": None, "createdAt": "2025-01-01T00:00:00Z",
-                             "lastEditedAt": "2025-01-01T00:02:00Z" if discussion == "terminal_edit" else None}]
-                if total > 1:
-                    info = {"hasNextPage": True, "endCursor": "fixture-comment-cursor"}
-            connection = {"nodes": comments, "totalCount": total, "pageInfo": info}
-            pull = {"__typename": "PullRequest", "id": "fixture-pr", "headRefOid": FIRST_HEAD,
-                    "reviewDecision": None, "comments": connection}
-            if operation == "continuation":
-                if discussion == "hidden":
-                    return self.reply(200, {"data": {"page0": None}, "errors": [{"path": ["page0"]}]})
-                return self.reply(200, {"data": {"page0": pull}})
-            return self.reply(200, {"data": {"repository": {"pullRequest": pull}}})
         if state == "rate_limited":
             return self.reply(429, {}, retry_after="120")
         if state == "forbidden":
-            return self.reply(200, {"errors": [{"type": "FORBIDDEN"}]})
+            return self.reply(403, {})
         entry = None if state is None else {"id": QUEUE_ID, "state": state}
         self.reply(200, {"data": {"repository": {"pullRequest": {
             "headRefOid": FIRST_HEAD, "baseRefOid": BASE_SHA, "baseRefName": "main", "mergeQueueEntry": entry,
@@ -208,7 +164,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     @staticmethod
     def workflow_run(attempt, conclusion):
-        return {"id": RUN_ID, "event": "pull_request", "created_at": "2026-11-11T12:00:00Z",
+        return {"id": RUN_ID, "name": "CI", "html_url": RUN_URL, "event": "pull_request", "created_at": "2026-11-11T12:00:00Z",
                 "repository": WORKFLOW_BASE["repo"], "head_repository": WORKFLOW_HEAD["repo"],
                 "head_branch": WORKFLOW_HEAD["ref"], "head_sha": FIRST_HEAD,
                 "check_suite_id": SUITE_ID, "pull_requests": [],
@@ -219,13 +175,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         with self.server.lock:
             head = FIRST_HEAD
-            if path == "/user":
-                self.server.poll_workflow_state = self.server.workflow_state
-            workflow = self.server.poll_workflow_state
-            rerun_succeeded = self.server.rerun_succeeded or workflow == "terminal"
-            merged = self.server.merged or workflow == "terminal"
+            if path == PULL_PATH:
+                self.server.poll_merged = self.server.merged
+            merged = self.server.poll_merged
+            workflow = "terminal" if merged else self.server.workflow_state
+            discussion = self.server.discussion_state
+            rerun_succeeded = self.server.rerun_succeeded or merged
             request = {"path": self.path, "authorized": self.headers.get("Authorization") == f"Bearer {TOKEN}"}
-            if path == "/repos/org/repo/pulls/42":
+            if path == COMMENTS_PATH:
+                request.update(discussion=discussion, continuation=self.path.endswith("&page=2"))
+            if path == PULL_PATH:
                 request["merged"] = merged
             if path in (RUNS_PATH, EXACT_ATTEMPT_PATH):
                 request.update(workflow_state=workflow, merged=merged)
@@ -234,24 +193,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
             status, body = 401, {}
         elif path == "/user":
             status, body = 200, {"login": "alice"}
-        elif path == "/repos/org/repo/pulls/42":
+        elif path == PULL_PATH:
             status, body = 200, {"state": "closed" if merged else "open", "draft": False,
-                                 "merged_at": "2026-11-30T00:00:00Z" if merged else None, "head": {"sha": head},
+                                 "merged_at": "2026-11-30T00:00:00Z" if merged else None,
+                                 "number": 42, "head": WORKFLOW_HEAD, "base": WORKFLOW_BASE,
                                  "requested_reviewers": [], "requested_teams": []}
-            if self.server.queue:
-                body["base"] = WORKFLOW_BASE
-            if workflow is not None:
-                body.update(number=42, head=WORKFLOW_HEAD, base=WORKFLOW_BASE)
-        elif path == "/repos/org/repo/pulls/42/reviews":
-            status, body = 200, []
-        elif path == f"/repos/org/repo/commits/{head}/check-runs":
+        elif path == COMMENTS_PATH:
+            if self.path.endswith("&page=1"):
+                link = None if discussion == "empty" else f'<https://api.github.com{path}?per_page=100&page=2>; rel="next"'
+                return self.reply(200, [comment(1, "final edit" if merged else "baseline")], link=link)
+            if discussion == "hidden":
+                return self.reply(403, {})
+            status, body = 200, [{**comment(COMMENT_ID, discussion), "body_html": PRIVATE}]
+        elif path == "/repos/org/repo/check-runs/3":
+            status, body = 200, {"id": 3, "name": "build", "head_sha": head, "html_url": CHECK_URL,
+                                 "status": "completed", "conclusion": "success"}
+        elif path == CHECKS_PATH:
             runs = [{"id": id_, "head_sha": head, "name": "build", "app": {"id": 1},
+                     "html_url": f"https://github.com/org/repo/runs/{id_}",
                      "status": "completed", "conclusion": conclusion}
                     for id_, conclusion in [(1, "failure"), (2, "failure"), *([(3, "success")] if rerun_succeeded else [])]]
             status, body = 200, {"total_count": len(runs), "check_runs": runs}
         elif path == f"/repos/org/repo/commits/{head}/status":
             status, body = 200, {"sha": head, "state": "pending", "total_count": 0, "statuses": []}
-        elif path == RUNS_PATH and workflow is not None:
+        elif path == RUNS_PATH:
             if workflow == "denied":
                 status, body = 403, {}
             else:
@@ -266,10 +231,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             status, body = 404, {}
         self.reply(status, body)
 
-    def reply(self, status, body, *, retry_after=None):
+    def reply(self, status, body, *, retry_after=None, link=None):
         encoded = json.dumps(body).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        if link:
+            self.send_header("Link", link)
         if retry_after is not None:
             self.send_header("Retry-After", retry_after)
         self.send_header("Content-Length", str(len(encoded)))
@@ -293,6 +260,26 @@ def scrubbed_environment(home, gh_directory):
     return saved
 
 
+CHECK = {"event": "check_run", "action": "completed", "check_run": {
+    "id": 3, "name": "build", "head_sha": FIRST_HEAD, "html_url": CHECK_URL,
+    "status": "completed", "conclusion": "success",
+}}
+PULL = {"number": 42, "draft": False, "merged": False, "head": {"sha": FIRST_HEAD}}
+TERMINAL = {"outcome": "completed", "reason": "target_terminal"}
+
+
+def watch_arguments(mode):
+    if mode == "describe":
+        return {"describe": {"target": "pull_request", "event": "check_run"}}
+    if mode == "check":
+        return {"url": CHECK_URL, "account": "alice",
+                "only": [{"event": "check_run", "match": {"check_run": {"conclusion": "failure"}}}]}
+    events = {"queue": ["pull_request"], "discussion": ["issue_comment"],
+              "workflow": ["check_run", "workflow_run"]}.get(mode, ["check_run"])
+    url = f"https://github.com/org/repo/commit/{FIRST_HEAD}" if mode == "restart" else URL
+    return {"url": url, "account": "alice", "only": events}
+
+
 def prove_watch(state, mode):
     case = pathlib.Path(state) / f"watch-{mode}"
     case.mkdir(mode=0o700)
@@ -302,21 +289,11 @@ def prove_watch(state, mode):
     home.mkdir()
     gh = install_gh(case / "bin", ["alice", "bob"])
     store = case / "store"
-    github = GitHub(queue=mode == "queue", paged_discussion=mode == "discussion",
-                    workflow={"workflow": "active", "change": "denied"}.get(mode))
-    arguments = json.dumps({"url": URL, "account": "alice"})
+    github = GitHub()
+    arguments = json.dumps(watch_arguments(mode))
     provider = fixture.SuccessEndpoint([
-        fixture.sse_tool_calls("watch-call", [("watch_github_pr", "watch", arguments)]),
+        fixture.sse_tool_calls("watch-call", [("watch_github", "watch", arguments)]),
         fixture.sse_answer("continued", "continued-r", "continued-m", "watch started")[0],
-        *([fixture.sse_answer(f"queue-{i}", f"queue-r-{i}", f"queue-m-{i}", "queue change received")[0]
-           for i in range(3)] if mode == "queue" else
-          [fixture.sse_answer(f"discussion-{i}", f"discussion-r-{i}", f"discussion-m-{i}", "discussion change received")[0]
-           for i in range(3)] if mode == "discussion" else
-          [fixture.sse_answer("change", "change-r", "change-m", "rerun received")[0]] if mode not in ("stop", "workflow") else []),
-        *([] if mode in ("stop", "workflow") else [fixture.sse_answer("woken", "woken-r", "woken-m", "watch result received")[0]]),
-        *([fixture.sse_answer("terminal-followup", "terminal-followup-r", "terminal-followup-m", "watch result received")[0]]
-          if mode == "discussion" else []),
-        fixture.sse_answer("barrier", "barrier-r", "barrier-m", "barrier complete")[0],
     ])
     thread = threading.Thread(target=provider.serve_forever, daemon=True)
     host = recovered = session = diagnostics = None
@@ -334,27 +311,35 @@ def prove_watch(state, mode):
         diagnostics = HostDiagnostics(host)
         session = fixture.command(
             "session", "configure", "--store", store, "--key", "configure", "--record", case / "configure.json",
-            "--workspace", workspace, "--connection", "codex", "--model", "gpt-6.2-sol", "--tools", "watch_github_pr",
+            "--workspace", workspace, "--connection", "codex", "--model", "gpt-6.2-sol", "--tools", "watch_github",
             "--permission-mode", "ask",
         )["context"]["session"]
-        fixture.message(case, store, "message", session, "Watch the pull request")
+        fixture.message(case, store, "message", session, "Watch GitHub")
         action = wait(lambda: action_for(store, session), "watch awaiting approval")["action"]
         assert fixture.read_action(store, session, action, "arguments") == arguments.encode()
         allow(case, store, "allow", session, action)
+        if mode in ("describe", "check"):
+            wait(lambda: fixture.completed_observation(store, "message"), "foreground result")
+            outputs = [item["output"] for item in json.loads(provider.requests[-1])["input"]
+                       if item.get("type") == "function_call_output"]
+            result, = map(json.loads, outputs)
+            if mode == "describe":
+                assert not gh_calls(gh) and not github.requests
+                assert result["event"] == "check_run", result
+                fields = {field["path"]: field for field in result["fields"]}
+                assert "success" in fields["check_run.conclusion"]["values"], result
+            else:
+                assert result == {**CHECK, **TERMINAL}, result
+                assert github.count("/repos/org/repo/check-runs/3", authorized=True) == 1
+            return {"mode": mode, "action": action}
         if mode == "queue":
-            wait(lambda: github.queue_requests(None) >= 2, "two complete queue baseline polls")
-            with github.lock:
-                first_poll = [request["path"].split("?")[0] for request in github.requests[:9]]
-            assert first_poll == ["/user", "/repos/org/repo/pulls/42", f"/repos/org/repo/commits/{FIRST_HEAD}/check-runs",
-                                  f"/repos/org/repo/commits/{FIRST_HEAD}/status", "/repos/org/repo/pulls/42/reviews",
-                                  "/repos/org/repo/pulls/42", "/graphql", "/graphql", "/graphql"], first_poll
+            wait(lambda: github.count("/graphql", queue_state=None) >= 2, "queue baseline")
         elif mode == "discussion":
-            wait(lambda: github.discussion_requests("empty") >= 2, "complete discussion baseline")
-        elif mode in ("workflow", "change"):
-            initial = "active" if mode == "workflow" else "denied"
-            wait(lambda: github.workflow_requests(initial) >= 2, "Actions baseline polls")
+            wait(lambda: github.count(COMMENTS_PATH) >= 2, "discussion baseline")
+        elif mode == "workflow":
+            wait(lambda: github.count(RUNS_PATH) >= 2, "workflow baseline")
         else:
-            wait(lambda: github.request_count() >= 6, "baseline observation")
+            wait(lambda: github.count(CHECKS_PATH) >= 2, "checks baseline")
         fixture.command("action", "background", "--store", store, "--session", session, "--action", action,
                         "--key", "promote", "--record", case / "promote.json")
         wait(lambda: fixture.completed_observation(store, "message"), "promotion continuation")
@@ -366,99 +351,92 @@ def prove_watch(state, mode):
         assert all(request["authorized"] for request in github.requests), github.requests
         final_key = f"rui.core/action-final/{action}"
 
+        terminal = f"[Rui: background Action {action} reached its final Resolution. The result follows.]\n"
+        envelopes = [f"[Rui: background Action {action} published value {i}. The value follows.]\n"
+                     for i in range(1, 7)]
+        with provider.lock:
+            provider.responses_by_input = {
+                envelope: fixture.sse_answer(f"event-{i}", f"event-r-{i}", f"event-m-{i}", "event received")[0]
+                for i, envelope in enumerate(envelopes)
+            }
+            provider.responses_by_input[terminal] = fixture.sse_answer("end", "end-r", "end-m", "watch result received")[0]
+            provider.responses_by_input["Continue after the watch"] = fixture.sse_answer(
+                "barrier", "barrier-r", "barrier-m", "barrier complete")[0]
+
+        expected = []
+
+        def receive(payload):
+            expected.append(payload)
+            number = len(expected)
+            key = f"rui.core/action-value/{action}/{number}"
+            wait(lambda: fixture.completed_observation(store, key), f"{mode} event {number}")
+            envelope = envelopes[number - 1]
+            value = json.loads(watch_deliveries(provider, [envelope])[envelope])
+            if payload["event"] == "watch.degraded":
+                assert isinstance(value["retry_at"], int), value
+                payload["retry_at"] = value["retry_at"]
+            assert value == payload, value
+
+        def gap(source, set_state, unavailable, restored):
+            set_state(unavailable)
+            receive({"event": "watch.degraded", "source": source, "reason": "AccessDenied", "consecutive_failures": 1})
+            set_state(restored)
+            receive({"event": "watch.recovered", "source": source})
+
         if mode == "workflow":
-            final = prove_workflow_delivery(github, provider, store, session, action, wait)
+            gap("workflow_run", github.set_workflow_state, "denied", "active")
+            assert github.count("/graphql") and github.count("/repos/org/repo/pulls"), github.requests
+            expected.append(CHECK)
+            for attempt, conclusion in ((1, "failure"), (2, "success")):
+                expected.append({"event": "workflow_run", "action": "completed", "workflow_run": {
+                    "id": RUN_ID, "name": "CI", "head_sha": FIRST_HEAD, "head_branch": "topic", "html_url": RUN_URL,
+                    "run_attempt": attempt, "status": "completed", "conclusion": conclusion,
+                }})
         elif mode == "queue":
-            identity = hashlib.sha256(b"merge-queue-entry\0" + QUEUE_ID.encode()).hexdigest()
-            for i, (state, kind) in enumerate((("QUEUED", "queue_entry_added"),
-                                                ("AWAITING_CHECKS", "queue_entry_state_changed"),
-                                                (None, "queue_entry_removed")), 1):
+            for state, verb in (("QUEUED", "enqueued"), ("AWAITING_CHECKS", "edited"), (None, "dequeued")):
                 github.set_queue_state(state)
-                key = f"rui.core/action-value/{action}/{i}"
-                wait(lambda: fixture.completed_observation(store, key), kind)
-                assert fixture.read_result(store, key) == b"queue change received"
-                woken = json.loads(provider.requests[-1])
-                message = [item for item in woken["input"] if item.get("role") == "user"][-1]["content"]
-                value = json.loads(message[1]["text"])
-                expected = {"kind": kind, "head_sha": FIRST_HEAD, "observed_at": value["event"]["observed_at"], "entry_id": identity}
-                if state is not None:
-                    expected["state"] = state.lower()
-                assert value == {"outcome": "changed", "event": expected}, value
-                if i == 1:
-                    github.set_queue_state("forbidden")
-                    wait(lambda: github.queue_requests("forbidden") >= 2, "unavailable queue response")
-                    assert len(provider.requests) == 3, provider.requests
+                receive({"event": "pull_request", "action": verb,
+                         "pull_request": {**PULL, "merge_queue": state.lower() if state else None}})
+                if state == "QUEUED":
+                    gap("merge_queue", github.set_queue_state, "forbidden", state)
+            github.set_queue_state("rate_limited")
+            wait(lambda: github.count("/graphql", queue_state="rate_limited"), "queue rate limit")
         elif mode == "discussion":
-            for i, (state, change_kind) in enumerate((("added", "added"), ("edited", "edited"), ("empty", "removed")), 1):
+            for state, verb in (("added", "created"), ("edited", "edited"), ("empty", "deleted")):
                 github.set_discussion_state(state)
-                key = f"rui.core/action-value/{action}/{i}"
-                wait(lambda: fixture.completed_observation(store, key), f"conversation {change_kind}")
-                assert fixture.read_result(store, key) == b"discussion change received"
-                woken = json.loads(provider.requests[-1])
-                message = [item for item in woken["input"] if item.get("role") == "user"][-1]["content"]
-                value = json.loads(message[1]["text"])
-                event = value["event"]
-                assert value == {"outcome": "changed", "event": {
-                    "kind": "discussion", "observed_at": event["observed_at"], "head_sha": FIRST_HEAD,
-                    "change": change_kind, "subject": "conversation", "details": {"id": COMMENT_ID},
-                }}, value
+                receive({"event": "issue_comment", "action": verb,
+                         "comment": comment(COMMENT_ID, "edited" if verb == "deleted" else state)})
                 if state == "added":
-                    github.set_discussion_state("hidden")
-                    wait(lambda: github.discussion_requests("hidden", "continuation") >= 2, "unavailable conversation continuations")
-                    assert len(provider.requests) == 3, provider.requests
-                if state == "edited":
-                    wait(lambda: github.discussion_requests("edited", "continuation") >= 2, "complete coverage after the gap")
+                    gap("issue_comment", github.set_discussion_state, "hidden", state)
+                    assert github.count(COMMENTS_PATH, discussion="hidden", continuation=True)
+            expected.append({"event": "issue_comment", "action": "edited", "comment": comment(1, "final edit")})
         elif mode != "stop":
             github.complete_rerun()
-            value_key = f"rui.core/action-value/{action}/1"
-            wait(lambda: fixture.completed_observation(store, value_key), "passing rerun wakes the model")
-            assert fixture.read_result(store, value_key) == b"rerun received"
+            receive(CHECK)
             running = fixture.command("action", "read", "--store", store, "--session", session, "--action", action)
             assert running["state"] == "attempted" and running["final"] is None, running
-            woken = json.loads(provider.requests[-1])
-            message = [item for item in woken["input"] if item.get("role") == "user"][-1]["content"]
-            assert message[0]["text"] == f"[Rui: background Action {action} published value 1. The value follows.]\n", message
-            change = json.loads(message[1]["text"])
-            assert change.keys() == {"outcome", "event"} and change["outcome"] == "changed", change
-            event = change["event"]
-            assert event == {"kind": "check_changed", "head_sha": FIRST_HEAD, "observed_at": event["observed_at"],
-                             "source": "check_run", "id": 3, "status": "completed", "conclusion": "success"}, change
 
-        if mode in ("change", "queue", "discussion"):
-            if mode == "queue":
-                github.set_queue_state("rate_limited")
-                wait(lambda: github.queue_requests("rate_limited") == 1, "optional rate limit")
-                after_limit = github.poll_start_count()
-                wait(lambda: github.poll_start_count() >= after_limit + 2, "mandatory REST poll during queue cooldown")
-            github.merge(edit_discussion=mode == "discussion")
+        if mode in ("change", "queue", "discussion", "workflow"):
+            github.merge()
             wait(lambda: fixture.completed_observation(store, final_key), "merge ends the watch")
             assert fixture.read_result(store, final_key) == b"watch result received"
             final = fixture.command("action", "read", "--store", store, "--session", session, "--action", action)
             assert final["state"] == "resolved" and final["final"]["code"] == "succeeded", final
-            if mode == "change":
-                with github.lock:
-                    assert any(request.get("workflow_state") == "denied" and request.get("merged")
-                               and request["path"].split("?")[0] == RUNS_PATH for request in github.requests)
-            terminal_envelope = f"[Rui: background Action {action} reached its final Resolution. The result follows.]\n"
-            if mode == "discussion":
-                edit_envelope = f"[Rui: background Action {action} published value 4. The value follows.]\n"
-                deliveries = watch_deliveries(provider, (edit_envelope, terminal_envelope))
-                assert list(deliveries) == [edit_envelope, terminal_envelope], deliveries
-                edit = json.loads(deliveries[edit_envelope])
-                assert edit == {"outcome": "changed", "event": {
-                    "kind": "discussion", "observed_at": edit["event"]["observed_at"], "head_sha": FIRST_HEAD,
-                    "change": "edited", "subject": "conversation", "details": {"id": "fixture-baseline"},
-                }}, edit
-                assert json.loads(final["values"]["items"][-1]["text"]) == edit, final
-                assert json.loads(deliveries[terminal_envelope]) == {"outcome": "merged"}, deliveries
-            else:
-                woken = json.loads(provider.requests[-1])
-                message = [item for item in woken["input"] if item.get("role") == "user"][-1]["content"]
-                assert message[0]["text"] == terminal_envelope, message
-                assert json.loads(message[1]["text"]) == {"outcome": "merged"}, message
-                assert len(provider.requests) == (6 if mode == "queue" else 4), provider.requests
-        elif mode == "workflow":
-            assert final["state"] == "resolved" and final["final"]["code"] == "succeeded", final
+            deliveries = watch_deliveries(provider, (*envelopes, terminal))
+            assert list(deliveries) == [*envelopes[:len(expected)], terminal], deliveries
+            values = [json.loads(item["text"]) for item in final["values"]["items"]]
+            assert [json.loads(deliveries[key]) for key in list(deliveries)[:-1]] == values, deliveries
+            if mode == "workflow":
+                assert github.count(EXACT_ATTEMPT_PATH, workflow_state="terminal") == 1, github.requests
+                assert CHECK in values[2:], values
+                values.remove(CHECK)
+                expected.remove(CHECK)
+            if mode == "queue":
+                assert github.count("/graphql", queue_state="rate_limited") == 1
+            assert values == expected, values
+            assert json.loads(deliveries[terminal]) == {
+                **TERMINAL, "event": "pull_request", "action": "closed", "pull_request": {**PULL, "merged": True},
+            }, deliveries
         elif mode == "stop":
             stopped = fixture.command("action", "stop", "--store", store, "--session", session, "--action", action,
                                       "--key", "stop", "--record", case / "stop.json")
@@ -480,8 +458,8 @@ def prove_watch(state, mode):
             assert final["state"] == "resolved" and final["final"]["code"] == "indeterminate", final
             woken = json.loads(provider.requests[-1])
             message = [item for item in woken["input"] if item.get("role") == "user"][-1]["content"]
-            assert "The Host stopped while watching this pull request." in message[1]["text"], message
-            assert [json.loads(value["text"]) for value in final["values"]["items"]] == [change], final
+            assert "The Host stopped during this GitHub watch." in message[1]["text"], message
+            assert [json.loads(value["text"]) for value in final["values"]["items"]] == [CHECK], final
             assert github.request_count() == before, "a recovered Host replayed the watch"
             assert len(gh_calls(gh)) == 1, gh_calls(gh)
 
@@ -490,19 +468,18 @@ def prove_watch(state, mode):
         fixture.message(case, store, "barrier", session, "Continue after the watch")
         wait(lambda: fixture.completed_observation(store, "barrier"), "post-settlement Turn")
         barrier_result = fixture.read_result(store, "barrier")
-        allowed = (b"barrier complete", b"watch result received") if mode == "discussion" else (b"barrier complete",)
-        assert barrier_result in allowed, (mode, barrier_result, len(provider.requests))
+        assert barrier_result == b"barrier complete", (mode, barrier_result, len(provider.requests))
         wait(lambda: execution_custody_idle(store, session), "post-settlement cleanup")
         assert github.request_count() == settled and len(gh_calls(gh)) == calls_after
         visible = b"\n".join(provider.requests) + json.dumps(final).encode()
         assert TOKEN.encode() not in visible and b"rui-fixture-ambient-token" not in visible
-        assert QUEUE_ID.encode() not in visible and COMMENT_BODY.encode() not in visible
+        assert QUEUE_ID.encode() not in visible and PRIVATE.encode() not in visible
         with github.lock:
             assert all(request["authorized"] for request in github.requests), github.requests
         for path in store.rglob("*"):
             if path.is_file():
                 data = path.read_bytes()
-                assert TOKEN.encode() not in data and COMMENT_BODY.encode() not in data, path
+                assert TOKEN.encode() not in data and PRIVATE.encode() not in data, path
     finally:
         os.environ.clear()
         os.environ.update(saved)
@@ -511,28 +488,7 @@ def prove_watch(state, mode):
             lambda: dispose_owner_case(host, provider, thread),
             github.close,
         )
-    receipt = {"mode": mode, "action": action}
-    if mode == "queue":
-        polls = []
-        limited = None
-        limited_request = None
-        for request in github.requests:
-            if request["path"] == "/user":
-                polls.append([])
-            polls[-1].append(request["path"].split("?")[0])
-            if request.get("queue_state") == "rate_limited":
-                assert limited is None, polls
-                limited = len(polls)
-                limited_request = len(polls[-1])
-        assert limited is not None and len(polls) >= limited + 2, polls
-        assert all(poll == first_poll for poll in polls[:limited - 1]), polls
-        limited_poll = polls[limited - 1]
-        assert limited_poll in (first_poll[:-2], first_poll) and len(limited_poll) == limited_request, polls
-        assert all(poll == first_poll[:-3] for poll in polls[limited:]), polls
-        receipt.update(open_polls=len(polls) - 1, open_requests_per_poll=len(first_poll),
-                       cooldown_open_polls=len(polls) - 1 - limited,
-                       terminal_requests=len(polls[-1]), total_requests=sum(map(len, polls)))
-    return receipt
+    return {"mode": mode, "action": action}
 
 
 def watch_deliveries(provider, envelopes):
@@ -549,47 +505,6 @@ def watch_deliveries(provider, envelopes):
     return deliveries
 
 
-def prove_workflow_delivery(github, provider, store, session, action, wait):
-    expected = [
-        {"kind": "workflow_coverage_changed", "coverage": "partial"},
-        {"kind": "workflow_coverage_changed", "coverage": "complete"},
-        {"kind": "check_changed", "source": "check_run", "id": 3, "status": "completed", "conclusion": "success"},
-        {"kind": "workflow_attempt_changed", "run_id": RUN_ID, "attempt": 1, "status": "completed", "conclusion": "failure"},
-        {"kind": "workflow_attempt_changed", "run_id": RUN_ID, "attempt": 2, "status": "completed", "conclusion": "success"},
-    ]
-    envelopes = [f"[Rui: background Action {action} published value {i}. The value follows.]\n"
-                 for i in range(1, len(expected) + 1)]
-    terminal = f"[Rui: background Action {action} reached its final Resolution. The result follows.]\n"
-    with provider.lock:
-        provider.responses_by_input = {
-            envelope: fixture.sse_answer(f"workflow-{i}", f"workflow-r-{i}", f"workflow-m-{i}", "workflow received")[0]
-            for i, envelope in enumerate(envelopes)
-        }
-        provider.responses_by_input[terminal] = fixture.sse_answer("merge", "merge-r", "merge-m", "watch result received")[0]
-        provider.responses_by_input["Continue after the watch"] = provider.responses[-1]
-    for i, state in enumerate(("denied", "active"), 1):
-        github.set_workflow_state(state)
-        key = f"rui.core/action-value/{action}/{i}"
-        wait(lambda: fixture.completed_observation(store, key), f"Actions coverage becomes {expected[i - 1]['coverage']}")
-
-    github.set_workflow_state("terminal")
-    final_key = f"rui.core/action-final/{action}"
-    wait(lambda: fixture.completed_observation(store, final_key), "same-poll workflow results and merge reach the model")
-    assert fixture.read_result(store, final_key) == b"watch result received"
-    assert github.workflow_requests("terminal", EXACT_ATTEMPT_PATH) == 1
-    deliveries = watch_deliveries(provider, (*envelopes, terminal))
-    assert list(deliveries) == [*envelopes, terminal], deliveries
-    values = [json.loads(deliveries[envelope]) for envelope in envelopes]
-    for value, fields in zip(values, expected):
-        assert value == {"outcome": "changed", "event": {
-            "head_sha": FIRST_HEAD, "observed_at": value["event"]["observed_at"], **fields,
-        }}, value
-    assert len({value["event"]["observed_at"] for value in values[2:]}) == 1, values
-    assert json.loads(deliveries[terminal]) == {"outcome": "merged"}, deliveries
-    final = fixture.command("action", "read", "--store", store, "--session", session, "--action", action)
-    assert [json.loads(item["text"]) for item in final["values"]["items"]] == values, final
-    return final
-
-
 def prove_watches(state):
-    return [prove_watch(state, mode) for mode in ("change", "stop", "restart", "queue", "discussion", "workflow")]
+    modes = ("describe", "check", "change", "stop", "restart", "queue", "discussion", "workflow")
+    return [prove_watch(state, mode) for mode in modes]

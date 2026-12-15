@@ -30,11 +30,18 @@ The Host never supplies a tools list (D104), and existing Sessions keep their sa
 The agent's Bash starts from the caller's client environment, installed as the task commits.
 `search_sessions` searches public Activity in the current Store. An agent can pass a hit’s Session ID, position and ordinal to `read_transcript` for the full entry. See [Search Session history](inspection.md#search-session-history).
 
-`watch_github_pr` has no per-Session or per-Host limit.
-The watch is a signal to look, never a merge-readiness verdict.
-The watch tracks skipped Check Runs and reaction removals silently. Reaction additions still report.
-Removal means the item left the account-visible collection, not that GitHub proved deletion.
-Complete Actions coverage does not claim every run can be attributed.
+`watch_github` accepts either a local `describe` query or a subscription with a GitHub.com URL.
+Each Action owns its observations and retry schedule. Independent Actions can observe the same resource.
+A matching event signals a change. Query GitHub to check current state or merge readiness.
+A pattern matches when all its fields match. A list of scalar alternatives accepts any listed value.
+Delivery filters apply before text truncation. The final resolution identifies natural termination or an `until` match.
+A missing item in an account-visible list can reflect a change in visibility. A failed request alone cannot prove deletion.
+PR watches follow the latest head and report only workflow runs Rui can attribute to that PR.
+
+Retiring a built-in tool does not grant another tool to existing Sessions. Past calls keep their original names and arguments.
+Unstarted Actions for a retired tool settle with `This tool was removed.` without running, including those awaiting approval.
+The Host does not repeat interrupted watches. Recovery marks their outcome indeterminate.
+Existing Sessions need an explicit grant for `watch_github` if their saved set only included `watch_github_pr`.
 
 Permission Mode persists per Session across client disconnect, Host restart and reuse until explicitly changed.
 Concurrent multi-client use of one Session is not an intended V1 pattern and has no coordination guarantee or per-client grant, so authority never couples to connection lifetime.

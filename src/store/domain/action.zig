@@ -173,7 +173,9 @@ fn builtinCallSql(comptime runner: tool_defs.Runner) []const u8 {
     return "EXISTS(" ++ offeredCallSelectSql("action", "operation", "1") ++ " AND " ++ tool_defs.sql.runnerTest("tool.owner", "tool.name", runner) ++ ")";
 }
 
-pub const offered_name_sql = "@bytes(tool.name)=" ++ content_domain.Field.bytes("name");
+const frozen_name_sql = "@bytes(tool.name)=" ++ content_domain.Field.bytes("name");
+const retired_sql = tool_defs.sql.retired("tool.owner", "tool.name");
+pub const offered_name_sql = frozen_name_sql ++ " AND NOT " ++ retired_sql;
 
 pub fn callOfferJoinsSql(comptime operation: []const u8) []const u8 {
     return content_domain.Field.joinStored("name", "tool_call.name_content_id") ++ mcpOfferJoinsSql(operation);
@@ -1383,6 +1385,64 @@ fn queueReadyFacts(a: anytype, selected: ReadyAction, facts: *?ReadyFacts) void 
     }
 }
 
+fn resolveUnattempted(r: anytype, found: *const ReadyFacts, code: ActionResolutionCode, text: []const u8, content: *content_domain.Import, final_input: *sourced_input.Final) !void {
+    if (r.faults().content_import) return error.InjectedContentImportFailure;
+    const content_id = try content_domain.importBytes(r, content, text);
+    try queueResolution(r, .{ .action_id = found.action_id.get(), .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() }, found.session, code, content_id, content.sized(), .call_line, found.background);
+    try final_input.admit(r, &found.session, found.action_id.get(), content_id, content.sized(), .{ .background = found.background, .stopped = false });
+    if (r.faults().before_commit) return error.InjectedCommitFailure;
+}
+
+pub const retired_action_sql = retired_action.sql;
+const retired_action = rsql.Read(.{
+    .sql = ready_facts_sql ++ "NULL AS timeout_override_ms " ++ ready_facts_from_sql ++
+        "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ callOfferJoinsSql("operation") ++
+        "WHERE action.action_id>?1 AND action.authorized=?2 AND action.attempt_ordinal=0 AND " ++ rules.render(eligible("action", "operation", "active")) ++
+        " AND (action.authorized=1 OR NOT " ++ rules.render(messageDeclinesApproval("action", "admission_position")) ++ ")" ++
+        " AND " ++ frozen_name_sql ++ " AND " ++ retired_sql ++ " ORDER BY action.action_id LIMIT 1",
+    .Args = RetireOne.Input,
+    .Row = ReadyFacts,
+    .cardinality = .optional,
+});
+
+pub const RetireOne = struct {
+    pub const path: transition.Path = .edge;
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.branch} });
+    pub const round_budget = 2;
+    pub const commit: transition.Commit = .transaction;
+    pub const begin: ?rounds.At = .facts;
+    pub const Input = struct { after: u64, authorized: bool };
+    pub const Result = ?u64;
+    pub const Ordinary = store_core.Ordinary.none;
+    pub const Guards = error{};
+    pub const Declined = error{};
+
+    const text = @import("../../call_classification.zig").removed_tool_result;
+    input: Input,
+    facts: retired_action.Result = undefined,
+    content: content_domain.Import = undefined,
+    final_input: sourced_input.Final = .{},
+
+    pub fn step(t: *RetireOne, r: *transition.Round(RetireOne), ran: ?rounds.At) !transition.Next(RetireOne) {
+        const at = ran orelse {
+            r.read(retired_action, t.input, &t.facts);
+            return .{ .round = .facts };
+        };
+        const found = if (t.facts) |*row| row else return .{ .done = null };
+        if (at == .facts) {
+            t.content = .ofBytes(text, false);
+            content_domain.lookup(r, &t.content);
+            return .{ .round = .content };
+        }
+        try resolveUnattempted(r, found, .failed, text, &t.content, &t.final_input);
+        return .commit;
+    }
+
+    pub fn committed(t: *const RetireOne) Result {
+        return t.facts.?.action_id.get();
+    }
+};
+
 pub const ResolveSelected = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;
@@ -1407,11 +1467,7 @@ pub const ResolveSelected = struct {
             return .{ .round = .facts };
         }
         const found = if (t.facts) |*row| row else return .commit;
-        if (r.faults().content_import) return error.InjectedContentImportFailure;
-        const content_id = try content_domain.importBytes(r, &t.content, t.input.text);
-        try queueResolution(r, .{ .action_id = t.input.selected.action_id, .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() }, found.session, t.input.code, content_id, t.content.sized(), .call_line, found.background);
-        try t.final_input.admit(r, &found.session, t.input.selected.action_id, content_id, t.content.sized(), .{ .background = found.background, .stopped = false });
-        if (r.faults().before_commit) return error.InjectedCommitFailure;
+        try resolveUnattempted(r, found, t.input.code, t.input.text, &t.content, &t.final_input);
         return .commit;
     }
 

@@ -4,7 +4,6 @@ const tool_fulfillment = @import("tool_fulfillment.zig");
 const session_id = @import("../../session_id.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 const first_line = @import("../../first_line.zig");
-const built_in_tool = @import("../../built_in_tool.zig");
 const cli_value = @import("../../cli_value.zig");
 const content_string = @import("../../content_string.zig");
 const idempotency_key = @import("../../idempotency_key.zig");
@@ -600,20 +599,20 @@ fn recentRow(row: *const recent_messages.Row) ValuesError!session_report.Row {
     return .{ .recent_messages = .{ .turn = row.turn_id.get(), .message = row.command_key.slice(), .outcome = row.outcome_code.slice() } };
 }
 
-fn reportedTool(row: anytype) ValuesError!struct { name: ?[]const u8, server: ?[]const u8, built_in: ?built_in_tool.BuiltInTool } {
+fn reportedTool(row: anytype) ValuesError!struct { name: ?[]const u8, server: ?[]const u8, built_in: ?*const tool_defs.Record } {
     const server: ?[]const u8 = if (row.server) |*server| server.slice() else null;
     const tool = if (row.tool_name) |*name| name.slice() else {
         const certified = row.call_gone_name orelse return error.CorruptStore;
         if (row.name_private != null or server != null) return error.CorruptStore;
-        return .{ .name = null, .server = null, .built_in = reads_domain.builtInOf(&certified) };
+        return .{ .name = null, .server = null, .built_in = tool_defs.storedBuiltIn(&certified) };
     };
     if (row.name_private orelse return error.CorruptStore) return error.CorruptStore;
-    const built_in = reads_domain.builtInOf(&content_string.digest(tool));
     if (server) |name| {
-        if (!tool_name.valid(name) or built_in != null or !tool_name.valid(tool)) return error.CorruptStore;
+        if (!tool_name.valid(name) or !tool_name.valid(tool)) return error.CorruptStore;
         return .{ .name = tool, .server = server, .built_in = null };
     }
-    return .{ .name = @tagName(built_in orelse return error.CorruptStore), .server = null, .built_in = built_in };
+    const built_in = tool_defs.storedBuiltIn(&content_string.digest(tool));
+    return .{ .name = (built_in orelse return error.CorruptStore).name, .server = null, .built_in = built_in };
 }
 
 fn backgroundRow(row: *const background_actions.Row) ValuesError!session_report.Row {
@@ -642,7 +641,7 @@ fn backgroundRow(row: *const background_actions.Row) ValuesError!session_report.
 fn unresolvedRow(row: *const unresolved_actions.Row) ValuesError!session_report.Row {
     if (row.permission_mode == 1 and !row.authorized) return error.CorruptStore;
     const tool = try reportedTool(row);
-    const core = if (tool.built_in) |built_in| !tool_defs.asksFirst(tool_defs.record(built_in)) else false;
+    const core = if (tool.built_in) |built_in| !tool_defs.asksFirst(built_in) else false;
     if (core and !row.authorized) return error.CorruptStore;
     return .{
         .unresolved_actions = .{

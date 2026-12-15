@@ -611,11 +611,11 @@ pub const start_agent_record: Record = .{
 
 pub const web_search_record: Record = .{ .name = "web_search", .owner = .provider };
 
-pub const watch_github_pr_record: Record = .{
-    .name = "watch_github_pr",
+pub const watch_github_record: Record = .{
+    .name = "watch_github",
     .owner = .rui,
-    .description = "Watch one GitHub.com pull request. Baselines the first open observation silently. Sends typed events for head, lifecycle, metadata, merge queue, reviews, comments, reactions, Check Runs, commit statuses, and workflow attempts that can be tied to this PR. A watch reports observed changes, not merge readiness. Background events arrive as new input. In the foreground the first change is the result. A close or merge ends the watch with its own outcome. The watch runs for at most one hour. Select a stored GitHub CLI account with account. If omitted, the only authenticated account is used, several return account_required with their names, and none return auth_required.",
-    .input_schema = "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"maxLength\":256},\"account\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":39}},\"required\":[\"url\"],\"additionalProperties\":false}",
+    .description = "Watch a GitHub.com URL. Use describe:{} alone to list targets, or describe with target or event to see subscriptions and matching fields. The first observation sets a silent baseline. Use only to replace defaults, include to add events, exclude to remove them, and until to finish on a match. Background changes arrive as new input. Select a stored GitHub CLI account with account when several are signed in.",
+    .input_schema = @import("github_arguments.zig").input_schema,
 };
 
 pub const timer_record: Record = .{
@@ -682,7 +682,7 @@ pub const Runner = enum {
         return switch (self) {
             .bash => @import("bash_action_text.zig").stopped_before_admission,
             .read_image => "Stopped before this image read completed.",
-            .github_pr_watch => "Stopped before this pull request watch completed.",
+            .github_pr_watch => "Stopped before this GitHub watch completed.",
             .timer => "Stopped the recurring timer.",
             .mcp => result,
             .app => "Stopped before the app returned a result.",
@@ -695,7 +695,7 @@ pub const Runner = enum {
         return switch (self) {
             .bash => @import("bash_action_text.zig").indeterminate,
             .read_image => "The Host stopped before saving this image read result. The read may have completed; it was not automatically repeated.",
-            .github_pr_watch => "The Host stopped while watching this pull request. The watch was not automatically repeated.",
+            .github_pr_watch => "The Host stopped during this GitHub watch. The watch was not automatically repeated.",
             .timer => "The Host stopped while this timer was running. The timer was not automatically restarted.",
             .mcp => @import("mcp_action_text.zig").indeterminate,
             .app => "The Host stopped while this app call was running. The app may have run it; it was not automatically repeated.",
@@ -707,7 +707,8 @@ pub const Runner = enum {
 
     pub fn of(tool: *const Record) Runner {
         if (ownerRunner(tool.owner)) |runner| return runner;
-        return builtInRunner(tool.name);
+        const active = builtIn(tool.name) orelse return default_runner;
+        return built_in_rows.get(active).runner;
     }
 };
 
@@ -723,14 +724,26 @@ pub fn ownerRunner(owner: Owner) ?Runner {
     return null;
 }
 
-pub fn builtInRunner(name: []const u8) Runner {
-    for (built_in_rows.values) |row| {
-        if (std.mem.eql(u8, name, row.record.name)) return row.runner;
+const stored_rows = built_in_rows.values ++ [_]BuiltInRow{
+    .{ .record = &.{ .name = built_in_tool.legacy_pr_name, .owner = .rui }, .runner = .github_pr_watch },
+};
+
+pub fn storedBuiltIn(digest: *const [32]u8) ?*const Record {
+    for (stored_rows) |row| {
+        const owned = row.record;
+        if (owned.owner == .rui and std.mem.eql(u8, digest, &content_string.digest(owned.name))) return owned;
     }
-    return default_runner;
+    return null;
 }
 
-pub const retired_names = [_][]const u8{"read_action"};
+pub fn storedRunner(name: []const u8) ?Runner {
+    for (stored_rows) |row| {
+        if (std.mem.eql(u8, name, row.record.name)) return row.runner;
+    }
+    return null;
+}
+
+pub const retired_names = [_][]const u8{ "read_action", built_in_tool.legacy_pr_name };
 
 pub const sql = struct {
     pub fn retired(comptime owner: []const u8, comptime name: []const u8) []const u8 {
@@ -844,7 +857,7 @@ pub const built_in_rows = std.enums.EnumArray(Tool, BuiltInRow).init(.{
     .skill = .{ .record = &skill_record, .runner = .core },
     .start_agent = .{ .record = &start_agent_record, .runner = .core },
     .stop_action = .{ .record = &stop_action_record, .runner = .core },
-    .watch_github_pr = .{ .record = &watch_github_pr_record, .runner = .github_pr_watch },
+    .watch_github = .{ .record = &watch_github_record, .runner = .github_pr_watch },
     .web_search = .{ .record = &web_search_record, .runner = .provider },
     .timer = .{ .record = &timer_record, .runner = .timer },
 });
@@ -1181,7 +1194,7 @@ test "result profiles follow runner and frozen Bash offer" {
 test "approval follows the offered record including MCP server changes" {
     for (built_in_tool_set.records) |item| {
         const asks = switch (builtIn(item.name).?) {
-            .bash, .configure_mcp_server, .read_image, .timer, .watch_github_pr, .web_search => true,
+            .bash, .configure_mcp_server, .read_image, .timer, .watch_github, .web_search => true,
             .find_tools, .list_mcp_servers, .list_models, .message_agent, .read_transcript, .search_sessions, .skill, .start_agent, .stop_action => false,
         };
         try std.testing.expectEqual(asks, asksFirst(&item));
@@ -1421,17 +1434,20 @@ test {
 }
 
 test "PRW-40 watcher catalog registers a Host Action with a bounded schema and indeterminate texts" {
-    const row = built_in_rows.get(.watch_github_pr);
+    const row = built_in_rows.get(.watch_github);
     try std.testing.expectEqual(Runner.github_pr_watch, row.runner);
     try std.testing.expectEqual(Owner.rui, row.record.owner);
-    try std.testing.expectEqualStrings("watch_github_pr", row.record.name);
+    try std.testing.expectEqualStrings("watch_github", row.record.name);
     try std.testing.expectEqualDeep(Profile{ .excerpt_bytes = 10_000, .retain = true }, Runner.github_pr_watch.resultProfile(false));
-    try std.testing.expectEqualStrings("Stopped before this pull request watch completed.", Runner.github_pr_watch.stoppedText(false, ""));
-    try std.testing.expectEqualStrings("The Host stopped while watching this pull request. The watch was not automatically repeated.", Runner.github_pr_watch.indeterminateText());
+    try std.testing.expectEqualStrings("Stopped before this GitHub watch completed.", Runner.github_pr_watch.stoppedText(false, ""));
+    try std.testing.expectEqualStrings("The Host stopped during this GitHub watch. The watch was not automatically repeated.", Runner.github_pr_watch.indeterminateText());
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const schema = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), row.record.input_schema, .{});
     try std.testing.expectEqual(false, schema.object.get("additionalProperties").?.bool);
-    try std.testing.expectEqualStrings("url", schema.object.get("required").?.array.items[0].string);
-    try std.testing.expectEqual(@as(usize, 1), schema.object.get("required").?.array.items.len);
+    const properties = schema.object.get("properties").?.object;
+    for ([_][]const u8{ "url", "account", "describe", "only", "include", "exclude", "until", "timeout_ms" }) |key| try std.testing.expect(properties.contains(key));
+    const saved: Offered = .{ .rui = "watch_github_pr" };
+    try std.testing.expect(saved.function("watch_github_pr") == null);
+    try std.testing.expect(saved.function("watch_github") == null);
 }

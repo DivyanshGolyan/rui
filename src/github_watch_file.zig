@@ -57,7 +57,7 @@ pub const File = struct {
     length: u64 = 0,
     pages: std.ArrayList(u32) = .empty,
 
-    pub const Role = enum(u3) { baseline, events, pages, runs, statuses };
+    pub const Role = enum(u3) { baseline, events, pages, runs, statuses, checkpoint_a, checkpoint_b };
 
     pub fn writeAt(self: *File, offset: u64, bytes: []const u8) !void {
         if (bytes.len == 0) return;
@@ -156,10 +156,16 @@ pub const File = struct {
     pub const Reader = struct {
         file: *const File,
         offset: u64,
+        end: u64,
         interface: std.Io.Reader,
 
         pub fn open(self: *Reader, file: *const File, offset: u64, buffer: []u8) *std.Io.Reader {
-            self.* = .{ .file = file, .offset = offset, .interface = .{ .vtable = &.{ .stream = stream }, .buffer = buffer, .seek = 0, .end = 0 } };
+            return self.range(file, offset, file.length, buffer);
+        }
+
+        pub fn range(self: *Reader, file: *const File, offset: u64, end: u64, buffer: []u8) *std.Io.Reader {
+            std.debug.assert(end <= file.length);
+            self.* = .{ .file = file, .offset = offset, .end = end, .interface = .{ .vtable = &.{ .stream = stream }, .buffer = buffer, .seek = 0, .end = 0 } };
             return &self.interface;
         }
 
@@ -169,8 +175,8 @@ pub const File = struct {
 
         fn stream(interface: *std.Io.Reader, destination: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
             const self: *Reader = @alignCast(@fieldParentPtr("interface", interface));
-            if (self.offset >= self.file.length) return error.EndOfStream;
-            const available: usize = @intCast(@min(self.file.length - self.offset, page_size));
+            if (self.offset >= self.end) return error.EndOfStream;
+            const available: usize = @intCast(@min(self.end - self.offset, page_size));
             const count = limit.minInt(available);
             if (count == 0) return 0;
             const output = try destination.writableSliceGreedy(1);

@@ -2708,16 +2708,58 @@ pub const Store = struct {
         faults: Faults,
         scheduled: ?*?u64,
     ) !?AttemptAdmission {
-        return self.queue().write(tryAdmitNextModelRetryHeld, .{ self, active, faults, scheduled });
+        var out: [1]AttemptAdmission = undefined;
+        return if (try self.admitRetries(active, faults, scheduled, &out) == 0) null else out[0];
     }
 
-    fn tryAdmitNextModelRetryHeld(
-        self: *Store,
-        active: ActiveOperationFilter,
-        faults: Faults,
-        scheduled: ?*?u64,
-    ) !?AttemptAdmission {
-        return self.watchedFrom(try transition.apply(self, model_admission_domain.AdmitRetry, .{ .io = self.io, .active = active, .scheduled = scheduled }, faults));
+    pub fn admitRetries(self: *Store, active: ActiveOperationFilter, faults: Faults, scheduled: ?*?u64, out: []AttemptAdmission) !usize {
+        if (out.len == 0) return 0;
+        return self.queue().write(admitRetriesHeld, .{ self, active, faults, scheduled, out });
+    }
+
+    fn admitRetriesHeld(self: *Store, active: ActiveOperationFilter, faults: Faults, scheduled: ?*?u64, out: []AttemptAdmission) !usize {
+        const entry = try enter(self, .none);
+        defer entry.release();
+        return entry.finish(Ordinary.none, admitRetriesPicked(&entry, active, faults, scheduled, out));
+    }
+
+    fn admitRetriesPicked(entry: *const Entry, active: ActiveOperationFilter, faults: Faults, scheduled: ?*?u64, out: []AttemptAdmission) !usize {
+        const store = entry.store;
+        const T = model_admission_domain.AdmitRetry;
+        const Group = transition.Plan(T);
+        const now_ms = std.math.cast(u64, try readUnixMilliseconds(store.io)) orelse return error.IntegerOutOfRange;
+        var picked: [transition.cohort_max]ready_set.DueRetry = undefined;
+        const width = @min(out.len, picked.len);
+        const ready = &store.identities().ready;
+        const sessions = if (ready.current(store.recordedGeneration())) ready: {
+            const admitted = readiness_domain.admitted(connection_pause.Gate.of(store.servedSet(), store.connectionPauses()));
+            if (scheduled) |next| next.* = ready.set.nextRetryDue(now_ms, admitted);
+            break :ready ready.set.pickDueRetries(now_ms, admitted, active, picked[0..width]);
+        } else surveyed: {
+            var access: ReadAccess = .open(entry);
+            defer access.deinit();
+            break :surveyed try model_admission_domain.surveyDueRetries(&access, active, now_ms, scheduled, picked[0..width]);
+        };
+        if (sessions.len == 0) return 0;
+        var inputs: [transition.cohort_max]T.Input = undefined;
+        for (sessions, inputs[0..sessions.len]) |due, *input| input.* = .{ .id = due.operation, .session = due.session, .now_ms = now_ms };
+        var answers: [transition.cohort_max]Group.Answer = undefined;
+        const selected = try Group.run(entry, inputs[0..sessions.len], &answers, .{
+            .faults = faults,
+            .credit = width,
+            .before_commit = if (faults.attempt_before_commit) error.InjectedAttemptCommitFailure else null,
+        });
+        var admitted: usize = 0;
+        for (selected.slice()) |index| switch (answers[index].verdict) {
+            .committed => |admission| {
+                out[admitted] = store.watchedFrom(admission).?;
+                admitted += 1;
+            },
+            .declined, .gone => {},
+            .deferred => unreachable,
+            .failed => |err| if (err != error.SetCountMiss) return err,
+        };
+        return admitted;
     }
 
     pub fn readRequestPage(self: *Store, page: *RequestPage) !void {
