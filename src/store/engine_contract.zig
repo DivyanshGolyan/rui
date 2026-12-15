@@ -360,7 +360,7 @@ fn planLostRead(case: *store_testing.Case) !void {
     try std.testing.expectEqual(positions, try store_testing.queryU64(&storage, "SELECT sum(next_position) FROM session_state", .{}));
 }
 
-const PlanState = enum { ready, declined, deleted_before, deleted_between, same, bash_closed, arguments_gone, stop_owed };
+const PlanState = enum { ready, declined, deleted_before, deleted_between, same, bash_closed, arguments_gone, in_transit };
 const plan_width = rsql.HeadsRead.capacity + 1;
 
 const DatingFixture = struct {
@@ -407,10 +407,13 @@ const BashFixture = struct {
     fn arrange(seed: *PlanSnapshot, storage: *Store, states: []const PlanState, inputs: []T.Input) !void {
         for (states, inputs, 0..) |state, input, i| switch (state) {
             .arguments_gone => try store_testing.handDelete(storage, "DELETE FROM content WHERE content_id=?1", .{seed.arguments[i]}),
-            .stop_owed => {
+            .in_transit => {
                 const target: []const u8 = &input.session;
                 const source: []const u8 = &seed.sessions[plan_width - 1];
-                try store_testing.exec(storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,cause_position) VALUES (?3,?1,?2,'stop',999)", .{ target, source, @as(u64, 900000 + i) });
+                try store_testing.attach(storage, source, target);
+                var key: [48]u8 = undefined;
+                var stop = try completeSessionStop(try std.fmt.bufPrint(&key, "in-transit-{d}", .{i}), source);
+                try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             },
             else => {},
         };
@@ -424,10 +427,10 @@ const BashFixture = struct {
         const verdict = std.meta.activeTag(answer.verdict);
         const repeated = states[0] == .same and input.id == seed.actions[1];
         switch (state) {
-            .stop_owed, .arguments_gone, .deleted_before, .deleted_between => try std.testing.expect(verdict == .gone),
+            .arguments_gone, .deleted_before, .deleted_between => try std.testing.expect(verdict == .gone),
             .declined, .bash_closed => try std.testing.expect(verdict == .declined or (verdict == .gone and repeated)),
             .same => try std.testing.expect(verdict == .committed or verdict == .gone),
-            .ready => try std.testing.expect(verdict == .committed or (verdict == .gone and repeated)),
+            .ready, .in_transit => try std.testing.expect(verdict == .committed or (verdict == .gone and repeated)),
         }
         if (answer.verdict == .committed) {
             const launch = answer.verdict.committed;
@@ -469,7 +472,7 @@ const SettleFixture = struct {
                 .turn_id = if (state == .declined) binding.turn_id + 1000 else binding.turn_id,
                 .code = if (state == .arguments_gone) .failed else .succeeded,
                 .value = .{ .text = settle_texts[i % settle_texts.len] },
-                .stop_texts = state == .stop_owed or state == .bash_closed,
+                .stop_texts = state == .bash_closed,
             };
         }
     }
@@ -478,10 +481,16 @@ const SettleFixture = struct {
 
     fn arrange(seed: *PlanSnapshot, storage: *Store, states: []const PlanState, inputs: []T.Input) !void {
         for (states, inputs, 0..) |state, input, i| switch (state) {
-            .stop_owed, .bash_closed => {
+            .bash_closed, .in_transit => {
                 const target: []const u8 = &input.session;
-                const source: []const u8 = &seed.sessions[plan_width - 1];
-                try store_testing.exec(storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,cause_position) VALUES (?3,?1,?2,'stop',999)", .{ target, source, @as(u64, 900000 + i) });
+                const stopper: []const u8 = if (state == .bash_closed) target else source: {
+                    const source: []const u8 = &seed.sessions[plan_width - 1];
+                    try store_testing.attach(storage, source, target);
+                    break :source source;
+                };
+                var key: [48]u8 = undefined;
+                var stop = try completeSessionStop(try std.fmt.bufPrint(&key, "settle-stop-{d}", .{i}), stopper);
+                try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             },
             else => {},
         };
@@ -496,7 +505,8 @@ const SettleFixture = struct {
         switch (state) {
             .deleted_before, .deleted_between => try std.testing.expect(verdict == .gone),
             .declined => try std.testing.expect(verdict == .failed or verdict == .gone),
-            .stop_owed, .bash_closed => try std.testing.expect(verdict == .committed and answer.verdict.committed.outcome == .session_stop),
+            .bash_closed => try std.testing.expect(verdict == .committed and answer.verdict.committed.outcome == .session_stop),
+            .in_transit => try std.testing.expect(verdict == .committed and answer.verdict.committed.outcome == .effect),
             else => {},
         }
     }
@@ -543,8 +553,12 @@ test "settle plan oracle compares triples starting with a repeated key" {
     try store_testing.forEachEngineWith(.{BashCases{ .triples = .same }}, settlePlanOracle);
 }
 
-test "settle plan oracle compares triples starting with an owed stop" {
-    try store_testing.forEachEngineWith(.{BashCases{ .triples = .stop_owed }}, settlePlanOracle);
+test "settle plan oracle compares triples starting with a stopped Session" {
+    try store_testing.forEachEngineWith(.{BashCases{ .triples = .bash_closed }}, settlePlanOracle);
+}
+
+test "settle plan oracle compares triples starting with a stop still in transit" {
+    try store_testing.forEachEngineWith(.{BashCases{ .triples = .in_transit }}, settlePlanOracle);
 }
 
 test "settle plan oracle compares boundary widths with serial settlement" {
@@ -797,8 +811,8 @@ test "Bash cohort oracle compares triples starting with missing arguments" {
     try store_testing.forEachEngineWith(.{BashCases{ .triples = .arguments_gone }}, bashPlanOracle);
 }
 
-test "Bash cohort oracle compares triples starting with an owed stop" {
-    try store_testing.forEachEngineWith(.{BashCases{ .triples = .stop_owed }}, bashPlanOracle);
+test "Bash cohort oracle compares triples starting with a stop in transit" {
+    try store_testing.forEachEngineWith(.{BashCases{ .triples = .in_transit }}, bashPlanOracle);
 }
 
 test "Bash cohort oracle compares boundary widths and two calls in one Session" {
@@ -3116,21 +3130,22 @@ fn coreTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     var stop = try completeSessionStop("budget-core-stop", session.slice());
     try std.testing.expect(replies.keep(storage.stopSession(&stop, .{})) == .accepted);
     meter.start();
-    const owed = (try replies.keep(storage.nextOwedStop())).?;
-    try meter.stop(.nextOwedStop);
-    var owed_stop: protocol.SessionStopCommand = .{ .key = owed.key };
-    try owed_stop.session.set(owed.session.slice());
+    const owed = (try replies.keep(storage.nextDelivery())).?;
+    try meter.stop(.nextDelivery);
     meter.start();
-    try std.testing.expect(replies.keep(storage.stopOwedSession(&owed_stop, .{})) == .accepted);
-    try meter.stop(.stopOwedSession);
-    const ending = (try replies.keep(storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }))).?.ending;
+    try std.testing.expect(replies.keep(storage.receiveStop(&owed, .{})) == .applied);
+    try meter.stop(.receiveStop);
     meter.start();
-    try std.testing.expect(try replies.keep(storage.deliverChildEnding(ending.turn_id, .{})));
-    try meter.stop(.deliverChildEnding);
-    const forward = (try replies.keep(storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }))).?.forward;
+    const receipt = (try storage.readReceipt(&owed)).?;
+    try meter.stop(.readReceipt);
     meter.start();
-    try std.testing.expect(try replies.keep(storage.deliverSessionForward(forward, .{})));
-    try meter.stop(.deliverSessionForward);
+    try std.testing.expect(try replies.keep(storage.recordReceipt(receipt, .{})));
+    try meter.stop(.recordReceipt);
+    const ending = (try replies.keep(storage.nextDelivery())).?;
+    meter.start();
+    try std.testing.expect(try replies.keep(storage.receiveEnding(&ending, null, .{})) == .applied);
+    try meter.stop(.receiveEnding);
+    try std.testing.expect(try replies.keep(storage.acknowledgeDelivery(&ending, .{})));
 }
 
 fn stopTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testing.ReplyDigest) !void {
@@ -3166,6 +3181,8 @@ fn stopTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testi
 
 fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, replies: *store_testing.ReplyDigest) !void {
     const session = try replies.keep(configureTestSessionAsk(storage, "budget-tools"));
+    const parent = try replies.keep(configureTestSessionAsk(storage, "budget-tools-parent"));
+    try store_testing.attach(storage, parent.slice(), session.slice());
     try submitTestMessage(storage, tmp, "budget-tools-input", "budget-tools-key", session.slice(), "run");
     const first = (try replies.keep(storage.admitNextModelAttempt(.{}))).?.permit.binding;
     const arguments = "{\\\"description\\\":\\\"Disk usage\\\",\\\"cmd\\\":\\\"df -h\\\",\\\"timeout_ms\\\":null}";
@@ -3175,6 +3192,12 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
         .{ .item_id = "item-b", .name = "bash", .encoded_call_id = "call-b", .decoded_call_id = "call-b", .encoded_arguments = arguments, .decoded_arguments = decoded },
     };
     try settleCallsForTesting(storage, tmp, first, "budget-calls", &calls);
+    const forward = (try replies.keep(storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }))).?.forward;
+    meter.start();
+    try std.testing.expect(try replies.keep(storage.deliverSessionForward(forward, .{})));
+    try meter.stop(.deliverSessionForward);
+    const second = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.forward;
+    try std.testing.expect(try storage.deliverSessionForward(second, .{}));
     const allowed = try store_testing.queryU64(storage, "SELECT min(action_id) FROM action_operation", .{});
     const denied = try store_testing.queryU64(storage, "SELECT max(action_id) FROM action_operation", .{});
     meter.start();
@@ -3349,6 +3372,11 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     const binding = try replies.keep(storage.failedResponseBinding(session.slice(), continuation.operation_id, continuation.attempt_ordinal));
     try meter.stop(.failedResponseBinding);
     try std.testing.expectEqualDeep(continuation, binding);
+    try std.testing.expect(try store_testing.deliverChildEnding(storage, continuation.turn_id, .{}));
+    const cancel = try completeSessionStop("budget-tools-parent-stop", parent.slice());
+    try std.testing.expect(storage.stopSession(&cancel, .{}) == .accepted);
+    const mail = (try storage.nextDelivery()).?;
+    try store_testing.deliverStop(storage, &mail);
 }
 
 fn compactedTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, replies: *store_testing.ReplyDigest) !void {

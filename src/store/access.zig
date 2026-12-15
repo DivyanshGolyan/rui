@@ -5,7 +5,6 @@ const store_core = @import("Store.zig");
 const Store = store_core.Store;
 const rsql = @import("rsql.zig");
 const engine = @import("engine.zig");
-const forward = @import("domain/forward.zig");
 const sqlite = @import("sqlite.zig");
 const pass_plan = @import("pass_plan.zig");
 const write_batch = @import("write_batch.zig");
@@ -116,6 +115,11 @@ pub const Positions = struct {
         if (key != stored_key or set != stored_set) self.offer = .{ .key = key, .set = set };
     }
 
+    pub fn closed(self: *Positions, a: anytype, position: u64, turn_id: u64) void {
+        self.event(.turn_closed);
+        @import("domain/peer.zig").publish(a, &self.head.ref, position, turn_id, null);
+    }
+
     pub fn firstTaken(self: *const Positions) u64 {
         std.debug.assert(self.taken != 0);
         return self.head.next_position.get();
@@ -126,10 +130,6 @@ pub const Positions = struct {
         if (count > std.math.maxInt(i64) - first) return error.SessionPositionExhausted;
         self.taken += count;
         return first;
-    }
-
-    pub fn queueEnding(self: *Positions, a: anytype, turn_id: u64) !void {
-        try forward.queue(a, &self.head.ref, &self.head.ref, .ending, turn_id);
     }
 };
 
@@ -496,6 +496,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         opened_count: if (checks_calls) u8 else u0 = 0,
         obligation_heads: [if (reads_only or mode == .single) 0 else max_claims]rsql.SessionHead = undefined,
         obligation_count: u8 = 0,
+        peer_mail: bool = false,
         obligation_moved: bool = false,
         readiness_moved: bool = false,
         reconciling: bool = false,
@@ -645,7 +646,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         pub fn write(a: *Self, comptime S: type, args: S.Args) void {
             if (S.expect == .counted) @compileError("rsql: a .counted write states its rows through writeCount: " ++ S.sql);
-            a.queueWrite(S, &args, .{ .none = {} });
+            a.queueWrite(S, &args, .{ .none = {} }, .unnamed);
         }
 
         pub fn stopped(a: *Self, head: rsql.SessionHead) void {
@@ -669,26 +670,41 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         pub fn writeCount(a: *Self, comptime S: type, args: S.Args, rows: u64) void {
             if (S.expect != .counted) @compileError("rsql: writeCount queues only a .counted write: " ++ S.sql);
-            a.queueWrite(S, &args, .{ .counted = rows });
+            a.queueWrite(S, &args, .{ .counted = rows }, .unnamed);
+        }
+
+        pub fn writeStaged(a: *Self, comptime S: type, args: S.Args, rows: u64) void {
+            if (S.expect != .counted) @compileError("rsql: writeStaged queues only a .counted write: " ++ S.sql);
+            a.queueWrite(S, &args, .{ .counted = rows }, .staged);
         }
 
         pub fn stageRow(a: *Self, comptime S: type, list: *S.Args.Slice, value: anytype, count: u64, single: bool) void {
             var encoded: session_state.detail.Bytes = undefined;
             const row = if (comptime HeadChange.isStatement(S)) value.asRow(S, &encoded, a.heads_read.?) else value;
+            if (comptime session_facts.movesControl(S.sql)) a.markRowControl(row);
             if (!single or a.store.engine.batches()) return list.add(row);
             const target: @FieldType(Queued, "target") = .{ .counted = count };
             if (comptime rsql.sqliteOne(S) != null) {
                 if (comptime HeadChange.isStatement(S)) {
                     _ = a.queueStatement(S, &row, runWrite(S), target);
-                } else a.queueWrite(S, &row, target);
+                } else a.queueWrite(S, &row, target, .staged);
             } else {
                 list.add(row);
-                a.writeCount(S, list.args(), count);
+                a.writeStaged(S, list.args(), count);
                 list.count = 0;
             }
         }
 
-        fn queueWrite(a: *Self, comptime S: type, args: anytype, target: @FieldType(Queued, "target")) void {
+        fn markRowControl(a: *Self, row: anytype) void {
+            const touched = a.store.touchedSessions();
+            if (comptime @hasField(@TypeOf(row), "session") and @FieldType(@TypeOf(row), "session") == change_ring.Id) {
+                touched.markControl(&row.session);
+            } else touched.mark(null, .{ .controlled = true });
+        }
+
+        const Rows = enum { unnamed, staged };
+
+        fn queueWrite(a: *Self, comptime S: type, args: anytype, target: @FieldType(Queued, "target"), comptime rows: Rows) void {
             comptime std.debug.assert(S.kind == .write and !reads_only and S.session_fields.len <= max_sessions);
             if (!reads_only and mode != .single and
                 a.obligation_count + S.session_fields.len > a.obligation_heads.len)
@@ -702,7 +718,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (comptime moves and S.session_fields.len == 0) a.movedObligations();
             if (comptime session_facts.movesReadiness(S.sql) and S.session_fields.len == 0) a.readiness_moved = true;
             const controls = comptime session_facts.movesControl(S.sql);
-            if (comptime controls and S.session_fields.len == 0) a.store.touchedSessions().mark(null, .{ .controlled = true });
+            if (comptime controls and S.session_fields.len == 0 and rows == .unnamed) a.store.touchedSessions().mark(null, .{ .controlled = true });
             if (comptime session_facts.movesHead(S.sql)) if (a.heads_read) |heads| {
                 heads.movedRows();
             };
@@ -867,6 +883,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 return err;
             };
             a.phase = .ended;
+            if (a.peer_mail) store_core.announce(a.store, .peer);
         }
 
         pub fn abandon(a: *Self, faults: store_core.Faults) Error!void {
@@ -997,6 +1014,10 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             }
             a.obligation_heads[a.obligation_count] = head;
             a.obligation_count += 1;
+        }
+
+        pub fn peerChanged(a: *Self) void {
+            a.peer_mail = true;
         }
 
         pub fn obligationsChanged(a: *Self, head: rsql.SessionHead) void {
@@ -1192,6 +1213,9 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             return named(S, struct {
                 fn run(a: *Self, entry: *const Queued) Error!void {
                     const changed = try a.store.engine.stepWrite(entry.statement);
+                    if (comptime @hasDecl(S, "target") and std.mem.eql(u8, S.target, "session_outbox")) {
+                        if (changed != 0) a.peerChanged();
+                    }
                     const expected: pass_plan.Expect = switch (S.expect) {
                         .exact => |guard| .{ .exact = guard.rows },
                         .at_most => |rows| .{ .at_most = rows },
@@ -1261,41 +1285,6 @@ fn NamedErrors(comptime named: anytype) type {
     comptime var set: type = error{};
     inline for (named) |pair| set = set || @TypeOf(pair[1]);
     return set;
-}
-
-test "a Positions ending queues its forward from the session ref to the Turn" {
-    const Recorder = struct {
-        inbox_id: u64 = 0,
-        child: []const u8 = "",
-        kind: @import("domain/forward.zig").Kind = .approval,
-        source_id: u64 = 0,
-        from: []const u8 = "",
-
-        pub fn identity(self: *@This(), comptime column: anytype) !u64 {
-            _ = self;
-            _ = column;
-            return 7;
-        }
-
-        pub fn write(self: *@This(), comptime S: type, args: S.Args) void {
-            self.inbox_id = args.inbox_id;
-            self.child = args.child;
-            self.kind = args.kind;
-            self.source_id = args.source_id;
-            self.from = args.from;
-        }
-    };
-
-    var positions: Positions = .{ .head = .{ .ref = "abc123".*, .workspace_key = .of(1), .next_position = .of(1) } };
-    var recorder: Recorder = .{};
-    try positions.queueEnding(&recorder, 42);
-
-    try std.testing.expectEqual(@as(u64, 7), recorder.inbox_id);
-    try std.testing.expectEqualStrings("abc123", recorder.child);
-    try std.testing.expectEqualStrings("abc123", recorder.from);
-    try std.testing.expectEqual(.ending, recorder.kind);
-    try std.testing.expectEqual(@as(u64, 42), recorder.source_id);
-    try std.testing.expectEqual(@as([*]const u8, &positions.head.ref), recorder.from.ptr);
 }
 
 test "a Bash action started at binding leaves the same head as a later attempt" {

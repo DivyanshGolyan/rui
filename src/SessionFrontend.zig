@@ -1010,9 +1010,17 @@ fn advanceViews(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
     }
 }
 
+fn blurDraft(self: *Self) bool {
+    if (!self.input.isPasting()) return false;
+    const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input().inPaste(), self.admits(false));
+    if (blurred == .editor and blurred.editor == .refused) self.notice.update(.{ .post = refusedNotice(blurred.editor.refused) });
+    return true;
+}
+
 fn appCapture(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (event == .focus_out) {
+        if (self.blurDraft()) ctx.redraw = true;
         if (self.cancelSelections(.interaction)) ctx.redraw = true;
         return;
     }
@@ -1309,6 +1317,7 @@ fn applyKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @
             }
         },
     }
+    if (event == .paste_start and (take == .edit or take == .consent_draft)) ctx.batch_paste = try self.input.batchPaste(self.init.gpa);
     try self.followConsentFocus(ctx, previous);
     ctx.consumeEvent();
     ctx.redraw = true;
@@ -1623,8 +1632,7 @@ fn updateReaderPresentation(self: *Self, ctx: *vxfw.EventContext, prefetch: feed
         ctx.redraw = true;
     }
     if (self.reader.thread == null) if (self.app_consent.ready()) |request| {
-        const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input().inPaste(), self.admits(false));
-        if (blurred == .editor and blurred.editor == .refused) self.notice.update(.{ .post = refusedNotice(blurred.editor.refused) });
+        _ = self.blurDraft();
         try self.screen.showFile(self.init.io, self.files.action, .action);
         self.app_consent.apply(.{ .adopt = request });
         self.app_hooks.root.input().invalidateClipboardDestination();
@@ -1651,12 +1659,12 @@ pub fn deinit(self: *Self) void {
 }
 
 pub fn keepDraft(self: *Self) !void {
+    _ = self.blurDraft();
+    const kept = self.input.kept();
     if (self.prospective) |*draft| {
-        const kept = self.input.kept();
         if (self.app_hooks.keep_prospect) |save| try save(self.app_hooks.context, draft, kept.snapshot, kept.images);
         return;
     }
-    const kept = self.input.kept();
     if (self.app_hooks.drafts) |drafts| try drafts.putDraft(self.init.gpa, self.session, kept.snapshot, kept.images);
 }
 
@@ -1664,8 +1672,6 @@ fn depart(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.presence == .leaving) {
         const outcome = self.presence.leaving;
         self.closePresentation();
-        const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input().inPaste(), self.admits(false));
-        if (blurred == .editor and blurred.editor == .refused) self.notice.update(.{ .post = refusedNotice(blurred.editor.refused) });
         try self.keepDraft();
         self.app_card.withdraw();
         self.stop();
@@ -1825,6 +1831,24 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
     return surface;
 }
 
+test "App Session terminal blur commits only the received prefix for undo before the end marker" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const input = &held.self.input;
+    _ = input.append("abc");
+    input.editor().setCursor(1);
+    var ctx = held.context();
+    try held.deliver(&ctx, .paste_start);
+    try std.testing.expect(ctx.batch_paste);
+    try held.deliver(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.multicodepoint, .text = "é\r\n" } });
+    try std.testing.expectEqualStrings("abc", input.composition().bytes);
+    try held.deliver(&ctx, .focus_out);
+    try std.testing.expectEqualStrings("aé\nbc", input.composition().bytes);
+    try held.deliver(&ctx, .paste_end);
+    try held.keys("\x1f!");
+    try std.testing.expectEqualStrings("a!bc", input.composition().bytes);
+}
+
 test "App Session retains the draft across a permission card arriving during paste" {
     var environ = try std.testing.environ.createMap(std.testing.allocator);
     defer environ.deinit();
@@ -1896,7 +1920,9 @@ test "App Session retains the draft across a permission card arriving during pas
     const typed: @import("app_input.zig").Effects.Delivery = .{ .under = .main, .pasted = false };
     root.input.paste = .forwarding;
     try appKey(self, &ctx, .paste_start, pasted);
-    try appKey(self, &ctx, .{ .key_press = .{ .codepoint = 0, .text = "12" } }, pasted);
+    try std.testing.expect(ctx.batch_paste);
+    try appKey(self, &ctx, .{ .key_press = .{ .codepoint = vaxis.Key.multicodepoint, .text = "12" } }, pasted);
+    try std.testing.expectEqualStrings("headTAIL", self.input.composition().bytes);
     self.app_consent.apply(.{ .prepared = 17 });
     self.live.work.first_action = 17;
     try widget_.handleEvent(&ctx, .tick);
@@ -3865,9 +3891,10 @@ fn awakeNs(self: *const Self) @FieldType(FeedPolicy.State, "now_ns") {
 
 fn feedStateAt(self: *Self, now_ns: @FieldType(FeedPolicy.State, "now_ns")) FeedPolicy.State {
     const screen = self.screen;
+    const pacing: feed_reads.Pacing = if (self.lender.chat_reads) |paced| paced(self.lender.context) else .own;
     return .{
         .now_ns = now_ns,
-        .scan_due_ns = self.pace.due(if (self.lender.chat_reads) |paced| paced(self.lender.context) else .own),
+        .scan_due_ns = self.pace.due(pacing, self.tools.shown()),
         .opening = self.reading.opening.presentation(),
         .opening_before = self.reading.opening.before(),
         .opening_epoch = self.reading.opening.epoch,
@@ -4863,7 +4890,16 @@ fn applyReader(self: *Self, end: ReadEnd) !void {
         self.live.calls = adopted.calls;
         const cursor = adopted.cursor;
         self.after_upgrade.update(.read_landed);
-        self.pace.update(.{ .landed = .{ .asked = request.feed_page.?, .position = cursor.position, .ordinal = cursor.ordinal, .end = cursor.end, .now_ns = std.Io.Clock.awake.now(self.init.io).nanoseconds, .status_owed = self.panel.statusRead().owed or self.tools.shown() } });
+        self.pace.update(.{ .landed = .{
+            .asked = request.feed_page.?,
+            .position = cursor.position,
+            .ordinal = cursor.ordinal,
+            .end = cursor.end,
+            .now_ns = self.awakeNs(),
+            .status_owed = self.panel.statusRead().owed,
+            .tools_shown = self.tools.shown(),
+            .tools_received = adopted.tools != null,
+        } });
         self.reading.opening.landed(read, self.pace.scanCycle());
     }
     if (result.prepared_action) self.app_consent.apply(.{ .prepared = self.job.result.action });
@@ -4879,6 +4915,33 @@ fn settleConfigureObservations(self: *Self, end: ReadEnd) !void {
     for (resolved) |receipt| {
         _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .observed = receipt } });
         self.app_info.clearUnconfirmed(receipt);
+    }
+}
+
+test "draft edits resize a following feed without measuring resident history again" {
+    const held = try HeldFrontend.withEmptySkills();
+    defer held.destroy();
+    const page = try std.testing.allocator.alloc(feed_window.Entry, feed_window.entry_capacity);
+    defer std.testing.allocator.free(page);
+    for (page, 1..) |*entry, i| entry.* = .{ .key = .{ .position = i }, .text = .{ .bytes = if (i == page.len) "newest" else "earlier" } };
+    try held.screen.feed.append(page);
+    viewport.measured_lines = 0;
+    _ = try held.draw();
+    try std.testing.expect(viewport.measured_lines >= page.len);
+    const height = held.screen.height;
+    for ([_]struct { keys: []const u8, draft: []const u8 }{
+        .{ .keys = "a", .draft = "a" },
+        .{ .keys = "\x1b[200~b\rc\rd\x1b[201~", .draft = "ab\nc\nd" },
+        .{ .keys = "\x1f", .draft = "a" },
+    }) |edit| {
+        viewport.measured_lines = 0;
+        try held.keys(edit.keys);
+        try std.testing.expectEqualStrings(edit.draft, held.self.input.composition().bytes);
+        try std.testing.expectEqual(0, viewport.measured_lines);
+        const frame = try held.draw();
+        try std.testing.expect(viewport.measured_lines < page.len);
+        try std.testing.expect(screenTextPoint(frame, "newest", 0, 0) != null);
+        try std.testing.expectEqual(height - std.mem.count(u8, edit.draft, "\n"), held.screen.height);
     }
 }
 
@@ -9318,6 +9381,48 @@ const ChatLink = struct {
         return lent;
     }
 };
+
+test "running tools leave time for permissions and viewport history between refreshes" {
+    for ([_]bool{ false, true }) |linked| {
+        const fixture = try FeedFixture.create();
+        defer fixture.destroy();
+        const self = &fixture.held.self;
+        var link: ChatLink = .{};
+        if (linked) self.lender = link.lender();
+        try fixture.longPage(.opening, 100);
+        _ = try fixture.held.draw();
+        try self.scroll(false, 200);
+
+        _ = self.freeze(.activity);
+        self.tool_rows.add(.{ .action = 7, .words = try .from("Watch"), .line = .{}, .since = 1 });
+        try self.toolsEvent(.open);
+        try self.applyReader(.complete);
+        try std.testing.expectEqual(feed_reads.Read.scan, FeedPolicy.nextRead(self.feedStateAt(0), .defer_margin).?);
+
+        const scan = self.freeze(.activity);
+        try std.testing.expect(scan.request.read_tools);
+        scan.result.tools = self.tool_rows;
+        scan.result.work.work.first_action = 1;
+        try self.applyReader(.complete);
+        try std.testing.expectEqual(feed_reads.Read.permission, FeedPolicy.nextRead(self.feedStateAt(0), .defer_margin).?);
+
+        const permission = self.freeze(.permission);
+        permission.result.tools = self.tool_rows;
+        try self.applyReader(.complete);
+        const due = self.pace.next_ns;
+        try std.testing.expectEqual(feed_reads.Read.fill_above, FeedPolicy.nextRead(self.feedStateAt(0), .defer_margin).?);
+        try std.testing.expectEqual(feed_reads.Read.scan, FeedPolicy.nextRead(self.feedStateAt(due), .defer_margin).?);
+        if (linked) {
+            link.owed = .{ .slot = .target0, .epoch = 2 };
+            try std.testing.expectEqual(feed_reads.Read.scan, FeedPolicy.nextRead(self.feedStateAt(0), .defer_margin).?);
+            link.owed = null;
+            self.freeze(.activity).result.tools = .{};
+            try self.applyReader(.complete);
+            try std.testing.expect(!self.tools.shown());
+            try std.testing.expectEqual(feed_reads.Read.fill_above, FeedPolicy.nextRead(self.feedStateAt(self.pace.next_ns), .defer_margin).?);
+        }
+    }
+}
 
 test "a scan answers the read host_link owes only if it started after host_link asked and is no catch-up page, a departing chat drops it, and the next scan waits for host_link while it reads" {
     const fixture = try FeedFixture.create();

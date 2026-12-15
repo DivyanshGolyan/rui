@@ -1,3 +1,4 @@
+const peer = @import("peer.zig");
 const session_id = @import("../../session_id.zig");
 const compaction_writer = @import("compaction_writer.zig");
 const std = @import("std");
@@ -172,35 +173,9 @@ pub noinline fn readAttemptKind(entry: *const store_core.Entry, binding: Attempt
     defer a.deinit();
     var found: attempt_standing.Result = undefined;
     queueAttemptKind(&a, binding, &found);
-    const links = entry.store.links();
-    if (links.stopsQuiet()) {
-        try runOperationRead(&a);
-        return attemptKindOf(found, binding);
-    }
-    const seen = links.writes;
-    var session: call_session.Result = undefined;
-    var first: action_domain.FirstOwedStop = null;
-    a.read(call_session, .{ .operation_id = binding.operation_id }, &session);
-    action_domain.queueFirstOwedStop(&a, &first);
     try runOperationRead(&a);
-    links.foundStops(seen, first != null);
-    const kind = try attemptKindOf(found, binding);
-    const target = first orelse return kind;
-    const call = session orelse return error.StaleAttemptBinding;
-    if (std.mem.eql(u8, target.target_ref.slice(), call.session_ref.slice())) return error.SupersededByControl;
-    var owed: action_domain.OwedStopOn = null;
-    action_domain.queueOwedStopOn(&a, links, call.session_ref.slice(), &owed);
-    try runOperationRead(&a);
-    if (owed != null) return error.SupersededByControl;
-    return kind;
+    return attemptKindOf(found, binding);
 }
-
-const call_session = rsql.Read(.{
-    .sql = "SELECT session_ref FROM model_call WHERE operation_id=?1",
-    .Args = struct { operation_id: u64 },
-    .Row = struct { session_ref: Bounded(session_id.bytes) },
-    .cardinality = .optional,
-});
 
 pub const standing_columns = "o.turn_id,o.attempt_ordinal,o.resolution_code IS NOT NULL AS resolved,o.interrupted_by_command_key IS NOT NULL AS interrupted";
 
@@ -247,7 +222,7 @@ const attempt_facts = rsql.Read(.{
         "coalesce(o.retry_due_at_ms,0)<>0 AS retry_waiting,o.auth_refresh_claimed AS refresh_claimed," ++
         rsql.session_head_columns ++ "," ++
         "CASE WHEN ?2 THEN " ++ open_call_sql ++ " ELSE 0 END AS turn_open," ++
-        "CASE WHEN ?3 THEN " ++ turn_domain.unowedChildrenSql("o.session_ref") ++ " ELSE 0 END AS unowed_children," ++
+        "s.created_seq,CASE WHEN ?3 THEN " ++ peer.countSql("s.session_ref", "s.created_seq") ++ " ELSE 0 END AS child_count," ++
         "CASE WHEN ?4 AND " ++ operation_effort.refusalEligibleSql("o") ++ " THEN o.effort_source_revision END AS refusable_revision " ++
         "FROM model_call o JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1",
     .Args = struct { operation_id: u64, closes: bool, context_full: bool = false, refusal: bool = false },
@@ -262,7 +237,8 @@ const attempt_facts = rsql.Read(.{
         refresh_claimed: bool,
         session: rsql.SessionHead,
         turn_open: bool,
-        unowed_children: u64,
+        created_seq: rsql.Positive,
+        child_count: u64,
         refusable_revision: ?rsql.Positive,
     },
     .cardinality = .optional,
@@ -431,6 +407,7 @@ const FailureContent = struct {
 };
 
 pub const SettleFailure = struct {
+    pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{
         .refusal = .{ .branch, error.OperationReadFailed },
         .facts = .{ .always, error.OperationReadFailed },
@@ -548,7 +525,7 @@ pub const SettleFailure = struct {
                         const outcome = closedOutcome(close);
                         const positions = try r.positions(session);
                         try turn_domain.queueCloseOr(r, positions, binding.turn_id, outcome, failure.report(), error.StaleAttemptBinding);
-                        if (close.fillsContext()) try turn_domain.queueOwedLevel(r, &row.session.ref, positions.head.next_position.get() + positions.taken - 1, row.unowed_children);
+                        if (close.fillsContext()) peer.propagate(r, &row.session.ref, row.created_seq.get(), positions.head.next_position.get() + positions.taken - 1, row.child_count, null);
                     },
                 }
             },
@@ -556,6 +533,10 @@ pub const SettleFailure = struct {
         if (t.refused_revision) |revision| try queueEffortRefusal(r, session, revision, binding.operation_id, failure.report());
         if (faults.before_commit) return error.InjectedCommitFailure;
         return .commit;
+    }
+
+    pub fn announced(t: *const SettleFailure) ?store_core.Announcement {
+        return if (t.facts != null and t.facts.?.child_count != 0) .peer else null;
     }
 
     pub fn committed(_: *const SettleFailure) Result {}
@@ -2034,7 +2015,7 @@ const Settlement = struct {
         });
         s.positions.actionBound(s.binding.operation_id, action_id, runner, action.authorized, s.started);
         if (action.app) app_call_domain.record(a, action_id, s.session, s.binding.operation_id, call.facts.tool.?.name, action.authorized);
-        if (!action.authorized) try forward_domain.queue(a, &s.session.ref, &s.session.ref, .approval, action_id);
+        if (!action.authorized) try forward_domain.queue(a, &s.session.ref, &s.session.ref, action_id);
     }
 };
 

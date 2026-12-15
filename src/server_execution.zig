@@ -1515,20 +1515,39 @@ const NativeTurn = struct {
         return runsBash(&self.run.slots) or self.mcp.any() or self.run.mcp_tools.first != null or (if (self.images) |images| images.any() else false) or (if (self.watches) |watches| watches.any() else false);
     }
 
-    pub noinline fn applyOwedStops(self: *NativeTurn) error{Fence}!bool {
-        var drain: execution_turn.StopDrain = .{};
-        while (true) {
-            const owed = self.run.shared.store.nextOwedStop() catch |err| {
-                self.run.shared.lifecycle.fenceDispatch("owed stop read", err);
-                self.fenced = true;
-                return error.Fence;
-            };
-            if (!drain.take(if (owed) |*found| found.inbox_id else null)) return drain.progressed();
-            if (runOwedStop(self.run, &owed.?) != .admitted) {
-                self.fenced = true;
-                return error.Fence;
-            }
+    pub noinline fn deliverOnePeerMessage(self: *NativeTurn) error{Fence}!bool {
+        const store = self.run.shared.store;
+        const mail = (store.nextDelivery() catch |err| return self.deliveryFailure(err)) orelse return false;
+        const faults = self.run.shared.probes.storeFaults(.action_result);
+        var arena: std.heap.ArenaAllocator = .init(self.run.shared.allocator);
+        defer arena.deinit();
+        const receipt = switch (mail.row.kind) {
+            .stop => store.receiveStop(&mail, faults),
+            .ending, .input, .event => blk: {
+                const answer = if (mail.ending) |*ending| ending.answer else null;
+                const captured: ?store_module.MessageCapture = if (answer) |reference|
+                    session_skills.bindTo(arena.allocator(), self.run.shared.io, store, mail.target(), .{ .stored = .{ .store = store, .reference = reference } }) catch |err| switch (err) {
+                        error.OutOfMemory => return false,
+                        else => return self.deliveryFailure(err),
+                    }
+                else
+                    null;
+                break :blk store.receiveEnding(&mail, if (captured) |*value| value else null, faults) catch |err| return self.deliveryFailure(err);
+            },
+        };
+        switch (receipt) {
+            .applied => if (mail.row.kind == .stop) self.run.shared.lifecycle.noteControlsChanged(),
+            .replayed, .gone => {},
+            .deferred => return false,
+            .conflict, .infrastructure_failure => return self.deliveryFailure(error.CanonicalStoreFailure),
         }
+        return store.acknowledgeDelivery(&mail, faults) catch |err| self.deliveryFailure(err);
+    }
+
+    fn deliveryFailure(self: *NativeTurn, err: anyerror) error{Fence} {
+        self.run.shared.lifecycle.fenceDispatch("Session delivery", err);
+        self.fenced = true;
+        return error.Fence;
     }
 
     pub noinline fn recoverUncertainAction(self: *NativeTurn) error{Fence}!bool {
@@ -2450,7 +2469,6 @@ noinline fn runNextCoreAction(run: *Run, capacity: DispatchCapacity, attempts: a
         .read_image => |call| if (images) |calls| calls.admit(attempts, toolResults(run), call) else .retry_later,
         .github_pr_watch => |call| if (watches) |calls| calls.admit(attempts, toolResults(run), call) else .retry_later,
         .timer => |call| if (timers) |calls| calls.admit(attempts, run.shared.allocator, run.shared.io, call) else .retry_later,
-        .ending => |*owed| runOwedEnding(run, owed),
         .forward => |id| runSessionForward(run, id),
         .auto_deny => |decision| runMessageDecline(run, decision.action_id, decision.session.slice()),
         .unavailable_arguments => |call| runUnavailableArguments(run, call),
@@ -2488,41 +2506,6 @@ noinline fn runMessageDecline(run: *Run, action_id: u64, session: []const u8) ex
             return .retry_later;
         },
     }
-}
-
-noinline fn runOwedStop(run: *Run, owed: *const store_module.OwedStop) execution_turn.Admission {
-    var command: protocol.SessionStopCommand = .{ .key = owed.key };
-    command.session.set(owed.session.slice()) catch unreachable;
-    switch (run.shared.store.stopOwedSession(&command, run.shared.probes.storeFaults(.action_result))) {
-        .accepted, .rejected, .conflict => {},
-        .infrastructure_failure => {
-            run.shared.lifecycle.fenceDispatch("owed stop", error.CanonicalStoreFailure);
-            return .retry_later;
-        },
-    }
-    run.shared.lifecycle.noteControlsChanged();
-    return .admitted;
-}
-
-noinline fn runOwedEnding(run: *Run, owed: *const store_module.OwedEnding) execution_turn.Admission {
-    if (owed.gone) return runSessionForward(run, owed.inbox_id);
-    var arena_state: std.heap.ArenaAllocator = .init(run.shared.allocator);
-    defer arena_state.deinit();
-    const captured: ?store_module.MessageCapture = if (owed.answer != null and !owed.quiet)
-        session_skills.bindTo(arena_state.allocator(), run.shared.io, run.shared.store, owed.parent.slice(), .{ .stored = .{ .store = run.shared.store, .reference = owed.answer.? } }) catch |err| switch (err) {
-            error.OutOfMemory => return .retry_later,
-            else => {
-                run.shared.lifecycle.fenceDispatch("child ending", err);
-                return .retry_later;
-            },
-        }
-    else
-        null;
-    _ = run.shared.store.deliverChildEndingBound(owed.turn_id, if (captured) |*value| value else null, run.shared.probes.storeFaults(.action_result)) catch |err| {
-        run.shared.lifecycle.fenceDispatch("child ending", err);
-        return .retry_later;
-    };
-    return .admitted;
 }
 
 noinline fn runSessionForward(run: *Run, inbox_id: u64) execution_turn.Admission {
@@ -6173,6 +6156,31 @@ test "no-work admission restores only its temporary custody reservation" {
             try checkSlotCustodyAgreement(run.slots.entries(), &execution_state.custody, null);
         }
     }
+}
+
+test "stop delivery fences dispatch on a conflicting receipt and still fences after restart" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    const case: store_module.testing.Case = .{ .engine = .sqlite };
+    try store_module.testing.testingStore(&case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    _ = try store_module.testingConflictingStop(&storage);
+    try expectDeliveryFence(&storage);
+    try storage.close();
+    try store_module.testing.testingStore(&case, &storage, &tmp, std.testing.io);
+    try expectDeliveryFence(&storage);
+}
+
+fn expectDeliveryFence(storage: *store_module.Store) !void {
+    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = storage };
+    var parts: TestParts = undefined;
+    parts.attach(&host, undefined);
+    var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .custody = undefined };
+    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .mcp = undefined, .attempts = undefined, .fenced = false };
+    try std.testing.expectError(error.Fence, native.deliverOnePeerMessage());
+    try std.testing.expect(native.fenced);
+    try std.testing.expect(!host.lifecycle.launchAllowed());
 }
 
 test "failed admission releases its reservation and fences the Store and dispatch" {

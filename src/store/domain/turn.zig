@@ -1,11 +1,9 @@
 const std = @import("std");
 const turn_ending = @import("../../turn_ending.zig");
-const session_id = @import("../../session_id.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const store_access = @import("../access.zig");
 const rsql = @import("../rsql.zig");
-const session_inbox = @import("session_inbox.zig");
 const failure_class = @import("../../failure_class.zig");
 const failure_report = @import("../../failure_report.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
@@ -28,6 +26,10 @@ pub const TurnOutcome = union(enum) {
             .resource_exceeded => "ResourceExceeded",
             .failed => null,
         };
+    }
+
+    pub fn confirmsParentSql(comptime alias: []const u8) []const u8 {
+        return "(" ++ alias ++ ".outcome_code='" ++ fixedCode(.cancelled).? ++ "' AND EXISTS(SELECT 1 FROM command st WHERE st.selected_turn_id=" ++ alias ++ ".turn_id AND st.parent_caused=1))";
     }
 
     pub fn code(outcome: TurnOutcome) []const u8 {
@@ -152,75 +154,19 @@ pub fn queueCloseOr(a: anytype, positions: *store_access.Positions, turn_id: u64
     const content_id = outcome.content();
     std.debug.assert(std.meta.activeTag(TurnOutcome.decode(outcome.code(), content_id) catch unreachable) == std.meta.activeTag(outcome));
     std.debug.assert(outcome.reports() or report.isEmpty());
+    const position = try positions.take(1);
     a.write(CloseTurn(otherwise), .{
         .turn_id = turn_id,
         .code = outcome.code(),
         .content_id = if (content_id) |id| @intCast(id) else null,
-        .position = try positions.take(1),
+        .position = position,
         .session = positions.head,
         .report_code = if (report.code.text.len == 0) null else report.code.text.slice(),
         .report_message = if (report.message.text.len == 0) null else report.message.text.slice(),
         .report_code_cut = report.code.cut,
         .report_message_cut = report.message.cut,
     });
-    positions.event(.turn_closed);
-    try positions.queueEnding(a, turn_id);
-}
-
-fn guardSql(comptime target: []const u8, comptime stopper: []const u8) []const u8 {
-    return target ++ "<>" ++ stopper ++
-        " AND NOT EXISTS(SELECT 1 FROM session_inbox mine WHERE " ++ session_inbox.openStop("mine.") ++ " AND mine.target_ref=" ++ stopper ++
-        " AND (mine.source_ref=" ++ target ++ " OR EXISTS(SELECT 1 FROM session_inbox done WHERE done.kind='stop' AND done.target_ref=" ++ target ++
-        " AND done.source_ref=mine.source_ref AND done.cause_position=mine.cause_position)))";
-}
-
-fn uncoveredSql(comptime target: []const u8, comptime stopper: []const u8) []const u8 {
-    return guardSql(target, stopper) ++ " AND NOT " ++ session_inbox.stopOwed(target);
-}
-
-pub fn unowedChildrenSql(comptime parent: []const u8) []const u8 {
-    return "(SELECT count(*) FROM session child @index(session_obligation_parent) WHERE child.parent_ref=" ++ parent ++ " AND " ++ uncoveredSql("child.session_ref", parent) ++ ")";
-}
-
-pub fn guardedChildSql(comptime parent: []const u8) []const u8 {
-    return "EXISTS(SELECT 1 FROM session child @index(session_obligation_parent) WHERE child.parent_ref=" ++ parent ++ " AND " ++ guardSql("child.session_ref", parent) ++ ")";
-}
-
-pub const descendant_page = 8;
-
-pub const unowed_descendants = rsql.Read(.{
-    .sql = "WITH RECURSIVE tree(session_ref) AS (SELECT child.session_ref FROM session child @index(session_obligation_parent) WHERE child.parent_ref=?1 AND " ++ guardSql("child.session_ref", "?1") ++
-        " UNION SELECT child.session_ref FROM session child @index(session_obligation_parent) JOIN tree ON child.parent_ref=tree.session_ref WHERE " ++ guardSql("child.session_ref", "?1") ++ ") " ++
-        "SELECT tree.session_ref AS session FROM tree WHERE NOT " ++ session_inbox.stopOwed("tree.session_ref") ++ " ORDER BY tree.session_ref LIMIT " ++ std.fmt.comptimePrint("{d}", .{descendant_page}),
-    .Args = struct { stopper: []const u8 },
-    .Row = struct { session: Bounded(session_id.bytes) },
-    .compound = true,
-    .cardinality = .{ .at_most = descendant_page },
-});
-
-const owe_level_stops = rsql.Write(.{
-    .loop_debt = true,
-    .sql = "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,message_delivered,suppress_message,cause_position) " ++
-        "SELECT ?3+ROW_NUMBER() OVER (ORDER BY child.session_ref)-1,child.session_ref,?1,'stop',NULL,NULL,NULL,0,?2 FROM session child WHERE child.parent_ref=?1 AND " ++ uncoveredSql("child.session_ref", "?1"),
-    .Args = struct { stopper: []const u8, position: u64, first_id: u64 },
-    .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
-});
-
-const owe_stop = rsql.Write(.{
-    .sql = "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,message_delivered,suppress_message,cause_position) VALUES(?1,?2,?3,'stop',NULL,NULL,NULL,0,?4)",
-    .Args = struct { inbox_id: u64, target: Bounded(session_id.bytes), stopper: []const u8, position: u64 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
-});
-
-pub fn queueOwedLevel(a: anytype, stopper: *const [session_id.bytes]u8, position: u64, unowed: u64) !void {
-    if (unowed == 0) return;
-    const first_id = try a.identity(.inbox_id);
-    for (1..unowed) |_| _ = try a.identity(.inbox_id);
-    a.writeCount(owe_level_stops, .{ .stopper = stopper, .position = position, .first_id = first_id }, unowed);
-}
-
-pub fn queueOwedStop(a: anytype, stopper: *const [session_id.bytes]u8, position: u64, target: Bounded(session_id.bytes)) !void {
-    a.write(owe_stop, .{ .inbox_id = try a.identity(.inbox_id), .target = target, .stopper = stopper, .position = position });
+    positions.closed(a, position, turn_id);
 }
 
 pub fn queueStopCompletion(a: anytype, ready: stopped_turn.Result, turn_id: u64) !void {

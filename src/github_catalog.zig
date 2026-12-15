@@ -1,6 +1,27 @@
 const std = @import("std");
 pub const Target = @import("github_target.zig").Kind;
 const Text = []const u8;
+const schema = @import("github_fields_generated.zig");
+
+const repository_pull = blk: {
+    const original = schema.fields("pull_request").?;
+    var result = original[0..original.len].*;
+    for (&result) |*field| {
+        if (!std.mem.eql(u8, field.path, "action")) continue;
+        var values: []const Text = &.{};
+        for (field.values) |value| {
+            if (std.mem.eql(u8, value, "enqueued") or std.mem.eql(u8, value, "dequeued")) continue;
+            values = values ++ &[_]Text{value};
+        }
+        field.values = values;
+    }
+    break :blk result;
+};
+
+pub fn fields(target: ?Target, event: Text) ?[]const schema.Field {
+    if (target == .repository and std.mem.eql(u8, event, "pull_request")) return &repository_pull;
+    return schema.fields(event);
+}
 
 pub fn events(target: Target) []const Text {
     return switch (target) {

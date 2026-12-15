@@ -574,6 +574,43 @@ fn fixtureText(comptime text: [:0]const u8) [:0]const u8 {
     return text;
 }
 
+pub fn attach(storage: *Store, parent: []const u8, child: []const u8) !void {
+    const parent_seq = try queryU64(storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{parent});
+    try exec(storage, "UPDATE session SET parent_ref=?1,parent_seq=?2 WHERE session_ref=?3", .{ parent, parent_seq, child });
+    try exec(storage, "INSERT INTO session_child(sender_ref,sender_seq,child_ref,child_seq) SELECT p.session_ref,p.created_seq,c.session_ref,c.created_seq FROM session p JOIN session c ON c.parent_ref=p.session_ref WHERE p.session_ref=?1 AND c.session_ref=?2", .{ parent, child });
+}
+
+pub fn deliverChildEnding(storage: *Store, turn_id: u64, faults: store_core.Faults) !bool {
+    return deliverChildEndingBound(storage, turn_id, null, faults);
+}
+
+pub fn deliverChildEndingBound(storage: *Store, turn_id: u64, captured: ?*const @import("domain/skills.zig").MessageCapture, faults: store_core.Faults) !bool {
+    const mail = try storage.nextDelivery() orelse return false;
+    if ((mail.row.kind != .ending and mail.row.kind != .input) or mail.row.cause_position.get() != turn_id) return false;
+    const receipt = try storage.receiveEnding(&mail, captured, faults);
+    if (receipt == .deferred) return false;
+    try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
+    return receipt == .applied;
+}
+
+pub fn drainPeerMail(storage: *Store) !void {
+    while (try storage.nextDelivery()) |mail| switch (mail.row.kind) {
+        .stop => try deliverStop(storage, &mail),
+        .ending, .input, .event => {
+            try std.testing.expectEqual(.applied, try storage.receiveEnding(&mail, null, .{}));
+            try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
+        },
+    };
+}
+
+pub fn deliverStop(storage: *Store, mail: *const @import("domain/peer.zig").Envelope) !void {
+    switch (storage.receiveStop(mail, .{})) {
+        .applied, .replayed => {},
+        else => return error.ExpectedReceipt,
+    }
+    try std.testing.expect(try storage.acknowledgeDelivery(mail, .{}));
+}
+
 pub fn exec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
     _ = fixtureText(sql);
     if (storage.engine == .mysql) try mysql_testing.exec(storage, sql, args) else try sqliteExec(storage.sqliteDatabase(), sql, args);
@@ -1032,6 +1069,14 @@ fn planRows(storage: *Store, arena: std.mem.Allocator, name: []const u8) ![]cons
     return rows;
 }
 
+fn storeIdentity(storage: *Store, arena: std.mem.Allocator) ![32]u8 {
+    const info = try tableRows(storage, arena, "store");
+    if (info.rows.len != 1) return error.CorruptStore;
+    const id = info.rows[0][columnIndex(info.names, "store_id")] orelse return error.CorruptStore;
+    if (id.len != 32) return error.CorruptStore;
+    return id[0..32].*;
+}
+
 pub fn logicalDigest(storage: *Store, mask_link_id: bool) ![32]u8 {
     const schema = @import("schema.zig");
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -1040,6 +1085,7 @@ pub fn logicalDigest(storage: *Store, mask_link_id: bool) ![32]u8 {
     var ordinals = try sessionOrdinals(storage, arena);
     var payloads = try contentPayloads(storage, arena);
     var content_digests = try contentDigests(storage, arena, &ordinals, &payloads);
+    const store_id = try storeIdentity(storage, arena);
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     inline for (comptime schema.objects(.sqlite)) |object| {
         if (object.kind != .table) continue;
@@ -1050,7 +1096,7 @@ pub fn logicalDigest(storage: *Store, mask_link_id: bool) ![32]u8 {
         const table = try tableRows(storage, arena, object.name);
         const kept = comptime sqliteColumns(object.sql);
         var encoded: std.ArrayList([]const u8) = .empty;
-        for (table.rows) |row| try encoded.append(arena, try logicalRow(arena, &ordinals, &content_digests, object.name, table.names, row, kept, mask_link_id));
+        for (table.rows) |row| try encoded.append(arena, try logicalRow(arena, &ordinals, &content_digests, &store_id, object.name, table.names, row, kept, mask_link_id));
         std.mem.sort([]const u8, encoded.items, {}, lessBytes);
         hasher.update(object.name);
         hashLength(&hasher, encoded.items.len);
@@ -1251,7 +1297,7 @@ pub const ReplyDigest = struct {
         var ordinals = try sessionOrdinals(storage, arena);
         var payloads = try contentPayloads(storage, arena);
         var content_digests = try contentDigests(storage, arena, &ordinals, &payloads);
-        const canon: Canon = .{ .gpa = self.gpa, .sessions = &ordinals, .digests = &content_digests, .instance = &storage.instance };
+        const canon: Canon = .{ .store_id = try storeIdentity(storage, arena), .gpa = self.gpa, .sessions = &ordinals, .digests = &content_digests, .instance = &storage.instance };
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.gpa);
         try canon.apply(if (mask_forward) self.unforwarded.items else self.stream.items, &out);
@@ -1265,11 +1311,17 @@ pub const ReplyDigest = struct {
         sessions: *const Ordinals,
         digests: *const Digests,
         instance: *const [16]u8,
+        store_id: [32]u8,
 
         fn apply(self: Canon, bytes: []const u8, out: *std.ArrayList(u8)) !void {
             const instance_hex = std.fmt.bytesToHex(self.instance.*, .lower);
             var i: usize = 0;
             while (i < bytes.len) {
+                if (std.mem.startsWith(u8, bytes[i..], &self.store_id)) {
+                    try out.appendSlice(self.gpa, "store");
+                    i += self.store_id.len;
+                    continue;
+                }
                 if (i + 16 <= bytes.len and std.mem.eql(u8, bytes[i..][0..16], self.instance)) {
                     try out.appendSlice(self.gpa, "instance");
                     i += 16;
@@ -1404,7 +1456,7 @@ fn canonicalText(arena: std.mem.Allocator, ordinals: *const Ordinals, bytes: []c
     return out.toOwnedSlice(arena);
 }
 
-fn logicalRow(arena: std.mem.Allocator, ordinals: *const Ordinals, content_digests: *const Digests, table: []const u8, names: []const []const u8, row: []const ?[]const u8, kept: []const []const u8, mask_link_id: bool) ![]const u8 {
+fn logicalRow(arena: std.mem.Allocator, ordinals: *const Ordinals, content_digests: *const Digests, store_id: *const [32]u8, table: []const u8, names: []const []const u8, row: []const ?[]const u8, kept: []const []const u8, mask_link_id: bool) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     const is_content = std.mem.eql(u8, table, "content");
     for (names, row) |name, field| {
@@ -1424,7 +1476,7 @@ fn logicalRow(arena: std.mem.Allocator, ordinals: *const Ordinals, content_diges
         } else if (masked(table, name, mask_link_id)) {
             value = if (field == null) null else "masked";
         } else if (field) |bytes| {
-            value = try canonicalText(arena, ordinals, bytes);
+            value = try canonicalText(arena, ordinals, try std.mem.replaceOwned(u8, arena, bytes, store_id, "store"));
         }
         if (value) |bytes| {
             try out.append(arena, 1);

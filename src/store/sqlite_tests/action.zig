@@ -373,7 +373,7 @@ test "direct Bash admission rolls back with model settlement and retries once" {
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE attempt_ordinal=1", .{}));
 }
 
-test "direct Bash settlement defers while an inbox stop awaits application" {
+test "direct Bash settlement can launch before stop receipt" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -383,13 +383,15 @@ test "direct Bash settlement defers while an inbox stop awaits application" {
     const target = try tests.configureTestSessionWithMode(&storage, "target", "bypass");
     try submitTestMessage(&storage, &tmp, "input", "message", target.slice(), "run");
     const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-    try store_testing.sqlite_only.exec(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,cause_position) VALUES(1,?1,?2,'stop',1)", .{ target.slice(), source.slice() });
+    try store_testing.attach(&storage, source.slice(), target.slice());
+    var stop = try tests.completeSessionStop("stop-source", source.slice());
+    try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
     const capacity = action_domain.Capacity.fromFree(1, false);
     _ = try storage.dispatchWork(false, capacity);
     try std.testing.expect(storage.identities().ready.trusted());
     var input: ActionExecutionInput = undefined;
-    try std.testing.expect(try tests.settleLaunchCall(&storage, &tmp, binding, capacity, .{}, &input, false) == null);
-    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE attempt_ordinal=0 AND sender_handle IS NULL", .{}));
+    try std.testing.expect(try tests.settleLaunchCall(&storage, &tmp, binding, capacity, .{}, &input, false) != null);
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE attempt_ordinal=1 AND sender_handle IS NOT NULL", .{}));
 }
 
 test "direct Bash settlement leaves an earlier ready Bash first" {
@@ -590,7 +592,6 @@ const cell_domain = rule_agreement.cell_domain;
 const OuterAction = rule_agreement.Relation("outer_action", &.{ "action_id", "session_ref" }, 1);
 const OuterOperation = rule_agreement.Relation("outer_operation", &.{"turn_id"}, 1);
 const SessionStop = rule_agreement.Relation("command", &.{ "session_ref", "action_cutoff", "selected_turn_id", "admission_cutoff", "action_id", "kind", "accepted", "resolution_position", "target" }, 1);
-const SessionStopOwed = rule_agreement.WordRelation("session_inbox", &.{ "target_ref", "applied_at", "kind" }, 1, &.{ null, null, &.{ "approval", "stop" } });
 const ActionStop = rule_agreement.Relation("action_stop", &.{"target_action_id"}, 1);
 const OuterMessage = rule_agreement.Relation("outer_message", &.{ "admission_id", "session_ref" }, 1);
 const OuterStop = rule_agreement.Relation("outer_stop", &.{ "session_ref", "action_cutoff", "selected_turn_id" }, 1);
@@ -601,7 +602,6 @@ const StopWorld = rule_agreement.World(.{
     .action = OuterAction,
     .operation = OuterOperation,
     .session = SessionStop,
-    .owed = SessionStopOwed,
     .direct = ActionStop,
     .message = OuterMessage,
     .stop = OuterStop,
@@ -617,9 +617,6 @@ const command_kind_domain = [_]?i64{ 3, 9 };
 const command_flag_domain = [_]?i64{ 0, 1 };
 const command_resolution_domain = [_]?i64{ null, 1 };
 const direct_command_domains = [_][]const ?i64{ &null_domain, &null_domain, &null_domain, &null_domain, &cell_domain, &command_kind_domain, &command_flag_domain, &command_resolution_domain, &cell_domain };
-const owed_applied_domain = [_]?i64{ 0, 1 };
-const owed_kind_domain = [_]?i64{ 1, 2 };
-const owed_domains = [_][]const ?i64{ &cell_domain, &owed_applied_domain, &owed_kind_domain };
 
 test "SH-180 the stop rules answer every small world as SQLite does" {
     const database = try rule_agreement.openDatabase();
@@ -627,7 +624,6 @@ test "SH-180 the stop rules answer every small world as SQLite does" {
     var fixture = try StopWorld.open(database);
     defer fixture.close();
     var worlds: usize = 0;
-    var owed_only: usize = 0;
 
     {
         const Probe = rule_agreement.RuleProbe("outer_action action LEFT JOIN outer_operation operation ON 1=1", action_domain.actionStopped("action", "operation"));
@@ -635,39 +631,32 @@ test "SH-180 the stop rules answer every small world as SQLite does" {
         defer probe.close();
         try fixture.clear();
         var family = [3]usize{ 0, 0, 0 };
-        for (0..9) |a| for (0..4) |o| for (0..28) |s| for (0..rule_agreement.cellCount(&owed_domains) + 1) |w| for (0..4) |d| {
+        for (0..9) |a| for (0..4) |o| for (0..28) |s| for (0..4) |d| {
             try fixture.relations.action.set(.{rule_agreement.uniformCells(2, a)});
             try fixture.relations.operation.set(.{rule_agreement.optionalUniformCells(1, o)});
             try fixture.relations.session.set(.{rule_agreement.optionalCellsOver(&session_domains, s)});
-            try fixture.relations.owed.set(.{rule_agreement.optionalCellsOver(&owed_domains, w)});
             try fixture.relations.direct.set(.{rule_agreement.optionalUniformCells(1, d)});
             const answer = try probe.answer(&fixture, null, false);
             family[@backingInt(answer)] += 1;
-            if (answer == .yes and s == 0 and d == 0) owed_only += 1;
             worlds += 1;
         };
         try rule_agreement.expectSplit(family);
-        try std.testing.expect(owed_only > 0);
     }
 
-    owed_only = 0;
     {
         const Probe = rule_agreement.RuleProbe("outer_message m", action_domain.sessionStopped(rules.of("m.session_ref", .{}), rules.of("m.admission_id<=source_stop.admission_cutoff", .{})));
         var probe = try Probe.open(database);
         defer probe.close();
         try fixture.clear();
         var family = [3]usize{ 0, 0, 0 };
-        for (0..9) |m| for (0..82) |s| for (0..rule_agreement.cellCount(&owed_domains) + 1) |w| {
+        for (0..9) |m| for (0..82) |s| {
             try fixture.relations.message.set(.{rule_agreement.uniformCells(2, m)});
             try fixture.relations.session.set(.{rule_agreement.optionalCellsOver(&stop_cutoff_domains, s)});
-            try fixture.relations.owed.set(.{rule_agreement.optionalCellsOver(&owed_domains, w)});
             const answer = try probe.answer(&fixture, null, false);
             family[@backingInt(answer)] += 1;
-            if (answer == .yes and s == 0) owed_only += 1;
             worlds += 1;
         };
         try rule_agreement.expectSplit(family);
-        try std.testing.expect(owed_only > 0);
     }
 
     {
@@ -713,7 +702,7 @@ test "SH-180 the stop rules answer every small world as SQLite does" {
         try rule_agreement.expectSplit(family);
     }
 
-    try std.testing.expectEqual(@as(usize, 76734), worlds);
+    try std.testing.expectEqual(@as(usize, 17766), worlds);
 }
 
 const consistent_kind_domain = [_]?i64{ null, 1, 2, 4 };

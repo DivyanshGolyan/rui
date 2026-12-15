@@ -4,7 +4,6 @@ pub const Observation = struct {
     identity: []const u8,
     payload: std.json.Value,
     comparison: ?std.json.Value = null,
-    workflow_proof: ?@import("github_workflow_attempt.zig").Identity = null,
     workflow_rotation: usize = 0,
     workflow_pending: bool = false,
     terminal: bool = false,

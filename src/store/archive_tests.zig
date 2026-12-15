@@ -324,17 +324,61 @@ fn attachedFamily(storage: *Store, tmp: *std.testing.TmpDir) !Family {
 }
 
 fn drainChildStop(storage: *Store) !void {
-    const stop = (try storage.nextOwedStop()) orelse return error.ExpectedChildStop;
-    var owed: protocol.SessionStopCommand = .{ .key = stop.key };
-    try owed.session.set(stop.session.slice());
-    try std.testing.expect(storage.stopOwedSession(&owed, .{}) == .accepted);
+    const stop = (try storage.nextDelivery()) orelse return error.ExpectedChildStop;
+    try testing.deliverStop(storage, &stop);
 }
 
 fn finishAnswer(storage: *Store, tmp: *std.testing.TmpDir, binding: store_core.AttemptBinding) !void {
     try testing.settleItemsForTesting(storage, tmp, binding, &.{"{\"type\":\"message\",\"id\":\"child-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"child done\"}]}"}, "child done");
 }
 
-test "Session archive preserves child organization and suppresses owed endings" {
+test "Session archive pending and import defer child results through restore without losing the result" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const receiver = try runningBash(&storage, &tmp, "archive-result-parent");
+            const parent = receiver.session.slice();
+            const child = try testing.configureTestSession(&storage, "archive-result-child");
+            try testing.attach(&storage, parent, child.slice());
+            try testing.answerTestTurn(&storage, &tmp, child.slice(), "archive-result", &.{.{ .encoded = "answer", .decoded = "answer" }});
+            const result = (try storage.nextDelivery()).?;
+            try std.testing.expectEqual(.ending, result.row.kind);
+            var archive = try archiveCommand("archive-before-delivery", parent, true);
+            try std.testing.expectEqual(.pending, storage.archiveSession(&archive, .{}).accepted.completion);
+            try std.testing.expectEqual(.deferred, try storage.receiveEnding(&result, null, .{}));
+            try std.testing.expect(!try storage.acknowledgeDelivery(&result, .{}));
+            try expectState(&storage, parent, .archiving);
+            try std.testing.expectEqual(@as(u64, 0), try testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref=?1", .{parent}));
+            const stop = (try storage.nextDelivery()).?;
+            try std.testing.expectEqual(.stop, stop.row.kind);
+            try testing.deliverStop(&storage, &stop);
+            try std.testing.expectEqual(.session_stop, (try storage.settleActionAttempt(receiver.binding, .cancelled, "Bash stopped.", .{})).outcome);
+            try expectState(&storage, parent, .archived);
+            try testing.exec(&storage, "UPDATE session SET import_id=1,import_source_system='test',import_source_version='1',import_source_id='origin',import_transcript_version=1,import_next_ordinal=0,import_lost_calls=0,import_dropped_reasoning=0,import_begun_at=1 WHERE session_ref=?1", .{parent});
+            const retry = (try storage.nextDelivery()).?;
+            try std.testing.expectEqualStrings(result.key.slice(), retry.key.slice());
+            try std.testing.expectEqual(.deferred, try storage.receiveEnding(&retry, null, .{}));
+            try std.testing.expect(!try storage.acknowledgeDelivery(&retry, .{}));
+            try expectState(&storage, parent, .archived);
+            try testing.exec(&storage, "UPDATE session SET import_sealed_at=2 WHERE session_ref=?1", .{parent});
+            const ready = (try storage.nextDelivery()).?;
+            try std.testing.expectEqualStrings(result.key.slice(), ready.key.slice());
+            try std.testing.expectEqual(.applied, try storage.receiveEnding(&ready, null, .{}));
+            try std.testing.expectEqual(.replayed, try storage.receiveEnding(&ready, null, .{}));
+            try std.testing.expect(try storage.acknowledgeDelivery(&ready, .{}));
+            try expectState(&storage, parent, .active);
+            try std.testing.expectEqual(@as(u64, 1), (try storage.inspectSessionForTesting(parent)).pending_messages);
+            try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref=?1", .{parent}));
+            try std.testing.expect(try storage.nextDelivery() == null);
+        }
+    }.run);
+}
+
+test "Session archive preserves child organization and a later child result wakes the archived parent" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -350,24 +394,21 @@ test "Session archive preserves child organization and suppresses owed endings" 
             try std.testing.expect(storage.archiveSession(&archive, .{}) == .accepted);
             try expectState(&storage, parent.slice(), .archived);
             try expectState(&storage, child, .active);
-            const stop = (try storage.nextOwedStop()) orelse return error.ExpectedChildStop;
-            var owed: protocol.SessionStopCommand = .{ .key = stop.key };
-            try owed.session.set(stop.session.slice());
-            try std.testing.expect(storage.stopOwedSession(&owed, .{}) == .accepted);
+            const stop = (try storage.nextDelivery()) orelse return error.ExpectedChildStop;
+            try testing.deliverStop(&storage, &stop);
             try expectState(&storage, child, .active);
             try testing.answerTestTurn(&storage, &tmp, child, "archive-child-answer", &.{.{ .encoded = "child done", .decoded = "child done" }});
             const answer = try testing.observeCommandForTesting(&storage, "archive-child-answer-key");
             const turn_id = answer.kind.message.?.queue.?.state.completed.binding.turn_id;
-            var restore = try archiveCommand("archive-parent-restore", parent.slice(), false);
-            try std.testing.expect(storage.archiveSession(&restore, .{}) == .accepted);
             try storage.close();
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
-            try std.testing.expect(try storage.deliverChildEnding(turn_id, .{}));
+            try expectState(&storage, parent.slice(), .archived);
+            try std.testing.expect(try testing.deliverChildEnding(&storage, turn_id, .{}));
             try expectState(&storage, parent.slice(), .active);
-            try std.testing.expectEqual(@as(u64, 0), (try storage.inspectSessionForTesting(parent.slice())).pending_messages);
+            try std.testing.expectEqual(@as(u64, 1), (try storage.inspectSessionForTesting(parent.slice())).pending_messages);
             try expectState(&storage, child, .active);
             try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND parent_ref=?2", .{ child, parent.slice() }));
-            try std.testing.expect((try storage.admitNextModelAttempt(.{})) == null);
+            try std.testing.expect(try storage.admitNextModelAttempt(.{}) != null);
         }
     }.run);
 }
@@ -375,7 +416,7 @@ test "Session archive preserves child organization and suppresses owed endings" 
 test "Session archive ending causality survives restored parents and ordinary child stops" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
-            const Ordering = enum { backlog, ordinary_stop_in_flight, close_before_owed_stop, fresh_after_restore };
+            const Ordering = enum { backlog, ordinary_stop_in_flight, confirmation_in_flight, close_before_receipt, fresh_after_restore };
             inline for (std.meta.tags(Ordering)) |ordering| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
@@ -388,7 +429,8 @@ test "Session archive ending causality survives restored parents and ordinary ch
                 var child_action: ?action.ActionAttemptBinding = null;
                 if (ordering != .fresh_after_restore) child_model = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
                 if (ordering == .backlog) try finishAnswer(&storage, &tmp, child_model.?);
-                if (ordering == .ordinary_stop_in_flight) {
+                const backlog: ?@import("domain/peer.zig").Envelope = if (ordering == .backlog) (try storage.nextDelivery()).? else null;
+                if (ordering == .ordinary_stop_in_flight or ordering == .confirmation_in_flight) {
                     const calls = [_]fixtures.TestingCall{.{
                         .item_id = "causal-item",
                         .name = "bash",
@@ -402,38 +444,51 @@ test "Session archive ending causality survives restored parents and ordinary ch
                 }
                 var archive = try archiveCommand("archive-causal-parent", family.parent.slice(), true);
                 try std.testing.expect(storage.archiveSession(&archive, .{}) == .accepted);
-                var restore = try archiveCommand("restore-causal-parent", family.parent.slice(), false);
-                try std.testing.expect(storage.archiveSession(&restore, .{}) == .accepted);
+                if (backlog) |mail| {
+                    try std.testing.expect(mail.row.kind == .ending);
+                    try std.testing.expectEqual(child_model.?.turn_id, mail.row.cause_position.get());
+                    try std.testing.expect(try storage.receiveEnding(&mail, null, .{}) == .applied);
+                    try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
+                    try expectState(&storage, family.parent.slice(), .active);
+                } else if (ordering != .confirmation_in_flight) {
+                    var restore = try archiveCommand("restore-causal-parent", family.parent.slice(), false);
+                    try std.testing.expect(storage.archiveSession(&restore, .{}) == .accepted);
+                }
+                const child_stop = (try storage.nextDelivery()) orelse return error.ExpectedChildStop;
+                try std.testing.expect(child_stop.row.kind == .stop);
                 if (ordering == .ordinary_stop_in_flight) {
                     var stop = try fixtures.completeSessionStop("ordinary-child-stop", family.child.slice());
                     try std.testing.expectEqual(protocol.SessionStopCompletion.pending, storage.stopSession(&stop, .{}).accepted.completion);
                     try stop.key.set("repeated-child-stop");
                     try std.testing.expectEqual(protocol.SessionStopCompletion.pending, storage.stopSession(&stop, .{}).accepted.completion);
-                    try std.testing.expect(!try storage.deliverChildEnding(child_model.?.turn_id, .{}));
                     try std.testing.expectEqual(action.ActionSettlement.Outcome.session_stop, (try storage.settleActionAttempt(child_action.?, .cancelled, "Bash stopped.", .{})).outcome);
-                } else if (ordering == .close_before_owed_stop) {
+                } else if (ordering == .close_before_receipt) {
                     try finishAnswer(&storage, &tmp, child_model.?);
-                    try std.testing.expect(!try storage.deliverChildEnding(child_model.?.turn_id, .{}));
-                    try drainChildStop(&storage);
-                } else {
-                    try drainChildStop(&storage);
-                    if (ordering == .fresh_after_restore) {
-                        try testing.submitTestMessage(&storage, &tmp, "archive-fresh-child-input", "archive-fresh-child-message", family.child.slice(), "fresh work");
-                        child_model = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
-                        try finishAnswer(&storage, &tmp, child_model.?);
-                    }
+                }
+                try testing.deliverStop(&storage, &child_stop);
+                if (ordering == .confirmation_in_flight) {
+                    try std.testing.expect(try storage.nextDelivery() == null);
+                    try std.testing.expectEqual(action.ActionSettlement.Outcome.session_stop, (try storage.settleActionAttempt(child_action.?, .cancelled, "Bash stopped.", .{})).outcome);
+                } else if (ordering == .fresh_after_restore) {
+                    try testing.submitTestMessage(&storage, &tmp, "archive-fresh-child-input", "archive-fresh-child-message", family.child.slice(), "fresh work");
+                    child_model = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+                    try finishAnswer(&storage, &tmp, child_model.?);
                 }
                 try storage.close();
                 opened = false;
                 try testing.testingStore(case, &storage, &tmp, std.testing.io);
                 opened = true;
-                const delivered = try storage.deliverChildEnding(child_model.?.turn_id, .{});
-                try std.testing.expectEqual(ordering != .close_before_owed_stop, delivered);
-                const expected_pending: u64 = if (ordering == .fresh_after_restore) 1 else 0;
+                if (backlog) |mail| {
+                    try std.testing.expect(try storage.receiveEnding(&mail, null, .{}) == .replayed);
+                } else {
+                    try std.testing.expect(try testing.deliverChildEnding(&storage, child_model.?.turn_id, .{}));
+                }
+                try std.testing.expect(try storage.nextDelivery() == null);
+                const confirmation = ordering == .confirmation_in_flight;
+                try expectState(&storage, family.parent.slice(), if (confirmation) .archived else .active);
+                const expected_pending: u64 = @intFromBool(!confirmation);
                 try std.testing.expectEqual(expected_pending, (try storage.inspectSessionForTesting(family.parent.slice())).pending_messages);
-                if (ordering != .close_before_owed_stop) {
-                    const forward = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) orelse return error.ExpectedEndingForward).forward;
-                    try std.testing.expect(try storage.deliverSessionForward(forward, .{}));
+                {
                     const page = try store_core.activityPageForTesting(&storage, .{ .session = family.parent, .kinds = .initOne(.turn_ended) });
                     var forwarded: usize = 0;
                     for (page.items[0..page.count]) |item| {
@@ -442,7 +497,15 @@ test "Session archive ending causality survives restored parents and ordinary ch
                     try std.testing.expectEqual(@as(usize, 1), forwarded);
                 }
                 try expectState(&storage, family.child.slice(), .active);
-                if (ordering != .fresh_after_restore) try std.testing.expect((try storage.admitModelAttempt(.message, .{})) == null);
+                if (backlog) |mail| {
+                    var again = try archiveCommand("archive-after-result", family.parent.slice(), true);
+                    try std.testing.expect(storage.archiveSession(&again, .{}) == .accepted);
+                    try std.testing.expect(try storage.receiveEnding(&mail, null, .{}) == .replayed);
+                    try expectState(&storage, family.parent.slice(), .archived);
+                    try std.testing.expectEqual(@as(u64, 0), (try storage.inspectSessionForTesting(family.parent.slice())).pending_messages);
+                    try drainChildStop(&storage);
+                }
+                try std.testing.expectEqual(!confirmation and backlog == null, (try storage.admitModelAttempt(.message, .{})) != null);
             }
         }
     }.run);
