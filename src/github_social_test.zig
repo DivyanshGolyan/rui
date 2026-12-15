@@ -329,3 +329,38 @@ test "GitHub social repository edits of closed children cannot satisfy a future 
         try equal("edited", changes[0].payload.object.get("action").?.string);
     }
 }
+
+test "GitHub social repository PR description edits satisfy until once" {
+    const sample = @import("github_sample.zig");
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const args = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"until":[{"event":"pull_request","match":{"action":"edited"}}]}
+    , .{});
+    const sub = (try @import("github_selector.zig").parse(a, args, .repository)).ok;
+    const target = try parse(web);
+    const path = api ++ "/pulls?state=all&sort=created&direction=desc&per_page=100&page=1";
+    const row = comptime pullChild("7", first, "false", "open");
+    const event = "pull_request";
+    const prefix: [4096]u8 = @splat('a');
+    const original = resource(path, "[{\"body\":\"" ++ prefix ++ "original\"," ++ row[1..] ++ "]");
+    const revised = resource(path, "[{\"body\":\"" ++ prefix ++ "revised\"," ++ row[1..] ++ "]");
+    const baseline = try observe(a, original, target, event, null);
+    const updated = try observe(a, revised, target, event, baseline);
+    const changes = (try sample.compare(a, sub, baseline, updated)).deliveries.items;
+    try expect(changes.len == 1 and changes[0].end == .until_matched);
+    try equal("edited", changes[0].payload.object.get("action").?.string);
+    const encoded = try @import("github_delivery.zig").encode(a, changes[0], 8192);
+    const delivered = try std.json.parseFromSliceLeaky(std.json.Value, a, encoded, .{});
+    try expect(delivered.object.get("truncated").?.bool);
+    try equal(&prefix, delivered.object.get("pull_request").?.object.get("body").?.string);
+    try equal(prefix ++ "revised", changes[0].payload.object.get("pull_request").?.object.get("body").?.string);
+    const quiet = try observe(a, revised, target, event, updated);
+    try expect(!(try sample.compare(a, sub, updated, quiet)).active);
+    const cleared = resource(path, "[{\"body\":null," ++ row[1..] ++ "]");
+    const empty = try observe(a, cleared, target, event, quiet);
+    const removed = (try sample.compare(a, sub, quiet, empty)).deliveries.items;
+    try expect(removed.len == 1 and removed[0].end == .until_matched);
+    try expect(removed[0].payload.object.get("pull_request").?.object.get("body").? == .null);
+}
