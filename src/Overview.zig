@@ -9098,6 +9098,35 @@ test "a prospective composer resumes after its Overview rereads the listing on u
     }
 }
 
+test "upgrade handoff settles a pending paste into a new or existing draft" {
+    for ([_]bool{ false, true }) |existing| {
+        const fixture = try EmptySessionOwner.create();
+        defer fixture.destroy();
+        if (existing) {
+            _ = try fixture.resumeHistoricalEmpty();
+            try std.testing.expect(try fixture.rig.press("ab\x1b[D") == null);
+        } else try std.testing.expect(try fixture.rig.press("\r") == null);
+        const overview = fixture.rig.overview;
+        var ctx = fixture.rig.context();
+        defer ctx.cmds.deinit(std.testing.allocator);
+        const root = overview.root.widget();
+        try root.captureEvent(&ctx, .paste_start);
+        try std.testing.expect(ctx.batch_paste);
+        ctx.consume_event = false;
+        try root.captureEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.multicodepoint, .text = "é\r\nx" } });
+        try std.testing.expectEqualStrings(if (existing) "ab" else "", fixture.frontend().input.composition().bytes);
+        overview.kept.build = try std.testing.allocator.dupe(u8, "/published/build");
+        const request = try overview.makeRelaunch(overview.app_session, false);
+        defer request.deinit(std.testing.allocator);
+        var parsed = try handoff.decode(std.testing.allocator, request.handoff, fixture.home());
+        defer parsed.deinit();
+        const saved = if (existing) parsed.value.drafts[0].snapshot else parsed.value.prospect.?.snapshot;
+        try std.testing.expectEqualStrings(if (existing) "aé\nxb" else "é\nx", saved.bytes);
+        try std.testing.expectEqual(@as(usize, if (existing) 5 else 4), saved.cursor);
+        try std.testing.expect(!fixture.frontend().input.isPasting());
+    }
+}
+
 test "a prospective composer survives upgrade handoff without a Session ID" {
     const fixture = try EmptySessionOwner.create();
     defer fixture.destroy();
