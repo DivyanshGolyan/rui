@@ -117,13 +117,19 @@ pub fn firstMessageSkillSql(comptime e: []const u8, comptime first_message: []co
         ".source_skill_admission_id AND owner.session_position=" ++ first_message ++ "))";
 }
 
-pub const item_bytes_sql = "SELECT coalesce(sum(coalesce(item_extras.byte_length,0) + " ++
-    "coalesce(parts.item_part_bytes,0) + " ++
-    "coalesce(name.byte_length+call_id.byte_length+arguments.byte_length,0)),0) " ++
-    "FROM model_output_item i LEFT JOIN conversation_entry parts ON parts.session_ref=i.session_ref AND parts.source_operation_id=i.operation_id AND parts.source_item_ordinal=i.item_ordinal " ++
-    content_domain.Field.join("item_extras", "i.extras_content_id") ++
-    content_domain.Field.join("name", "i.name_content_id") ++ content_domain.Field.join("call_id", "i.call_id_content_id") ++
-    content_domain.Field.join("arguments", "i.arguments_content_id");
+pub const item_bytes_sql = itemBytesSql(.automatic);
+pub const history_item_bytes_sql = itemBytesSql(.history);
+
+fn itemBytesSql(comptime by: enum { automatic, history }) []const u8 {
+    const path = if (by == .history) " @index(model_output_history)" else "";
+    return "SELECT coalesce(sum(coalesce(item_extras.byte_length,0) + " ++
+        "coalesce(parts.item_part_bytes,0) + " ++
+        "coalesce(name.byte_length+call_id.byte_length+arguments.byte_length,0)),0) " ++
+        "FROM model_output_item i" ++ path ++ " LEFT JOIN conversation_entry parts ON parts.session_ref=i.session_ref AND parts.source_operation_id=i.operation_id AND parts.source_item_ordinal=i.item_ordinal " ++
+        content_domain.Field.join("item_extras", "i.extras_content_id") ++
+        content_domain.Field.join("name", "i.name_content_id") ++ content_domain.Field.join("call_id", "i.call_id_content_id") ++
+        content_domain.Field.join("arguments", "i.arguments_content_id");
+}
 
 const units = rsql.Read(.{
     .loop_debt = true,
