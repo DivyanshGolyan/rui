@@ -666,15 +666,15 @@ pub fn obligationForwardedStart72(comptime ending: ObligationEnding, comptime mu
     return .{ .format = 72, .sql = .{ .per_engine = .{ .sqlite = sqlite, .mysql = mysql } }, .baseline_rows = false };
 }
 
-test "obligation frontier spans a normal ending's feed and Message transfers in either order" {
+test "obligation frontier spans a normal ending's atomic receipt and migrated partial receipt" {
     try store_testing.forEachEngine(ObligationFrontier(.normal).run);
 }
 
-test "obligation frontier spans a quiet ending's feed and Message transfers in either order" {
+test "obligation frontier spans a quiet ending's atomic receipt and migrated partial receipt" {
     try store_testing.forEachEngine(ObligationFrontier(.quiet).run);
 }
 
-test "obligation frontier spans a stopped ending's feed and Message transfers in either order" {
+test "obligation frontier spans a stopped ending's atomic receipt and migrated partial receipt" {
     try store_testing.forEachEngine(ObligationFrontier(.stopped).run);
 }
 
@@ -682,35 +682,19 @@ fn ObligationFrontier(comptime ending: ObligationEnding) type {
     return struct {
         fn run(engine: *store_testing.Case) !void {
             inline for ([_]bool{ false, true }) |multi_hop| {
-                var tmp = std.testing.tmpDir(.{});
-                defer tmp.cleanup();
-                var storage: Store = undefined;
-                const start = comptime obligationStart72(ending, multi_hop);
-                try history.openAt(engine, &storage, &tmp, std.testing.io, &start);
-                var opened = true;
-                defer if (opened) storage.close() catch unreachable;
-                {
-                    var fork_tmp = std.testing.tmpDir(.{});
-                    defer fork_tmp.cleanup();
-                    var fork_store: Store = undefined;
-                    const fork = try store_testing.StoreFork.open(engine, &storage, &tmp, &fork_store, &fork_tmp);
-                    defer fork.remove();
-                    var fork_opened = true;
-                    defer if (fork_opened) fork_store.close() catch unreachable;
-                    try runOrder(engine, &fork_store, &fork_tmp, &fork_opened, multi_hop, true);
+                inline for (.{ false, true }) |positioned| {
+                    var tmp = std.testing.tmpDir(.{});
+                    defer tmp.cleanup();
+                    var storage: Store = undefined;
+                    const start = comptime if (positioned) obligationForwardedStart72(ending, multi_hop) else obligationStart72(ending, multi_hop);
+                    try history.openAt(engine, &storage, &tmp, std.testing.io, &start);
+                    defer storage.close() catch unreachable;
+                    try checkReceipt(&storage, &tmp, multi_hop, positioned);
                 }
-                try runOrder(engine, &storage, &tmp, &opened, multi_hop, false);
             }
         }
 
-        fn runOrder(
-            engine: *store_testing.Case,
-            storage: *Store,
-            tmp: *std.testing.TmpDir,
-            opened: *bool,
-            comptime multi_hop: bool,
-            comptime message_first: bool,
-        ) !void {
+        fn checkReceipt(storage: *Store, tmp: *std.testing.TmpDir, comptime multi_hop: bool, comptime positioned: bool) !void {
             const root = try protocol.Bounded(protocol.max_session_bytes).from("rtfab1");
             const middle = try protocol.Bounded(protocol.max_session_bytes).from("mdfab2");
             const parent = if (multi_hop) middle else root;
@@ -719,36 +703,29 @@ fn ObligationFrontier(comptime ending: ObligationEnding) type {
             const model_turn: u64 = if (multi_hop) 3 else 2;
             const baseline_end: u64 = 5;
             const between = try store_core.activityPageForTesting(storage, .{ .session = root, .position = baseline_end, .kinds = if (ending == .quiet) .initOne(.turn_ended) else .full });
-            try std.testing.expectEqual(@as(usize, 0), between.count);
-            try std.testing.expect(between.work.work.state == .working);
-            try std.testing.expectEqual(own_turn, between.work.work.turn.?);
-            _ = try expectOneWork(storage, tmp, root.slice(), "working");
-            if (message_first) {
-                try std.testing.expect(try storage.deliverChildEnding(model_turn, .{}));
-                try std.testing.expect(!try storage.deliverChildEnding(model_turn, .{}));
+            if (!positioned) try std.testing.expectEqual(@as(usize, 0), between.count);
+            const pending = if (ending == .quiet) "finished" else "working";
+            if (ending == .quiet) {
+                try std.testing.expect(between.work.work.state == .finished);
+                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(storage, "SELECT count(*) FROM session WHERE obligation_since IS NOT NULL", .{}));
+            } else {
+                try std.testing.expect(between.work.work.state == .working);
+                try std.testing.expectEqual(own_turn, between.work.work.turn.?);
             }
-            for (0..@as(usize, if (multi_hop) 2 else 1)) |_| {
-                const expected = if (message_first and ending != .quiet and !multi_hop) "pending" else "working";
-                _ = try expectOneWork(storage, tmp, root.slice(), expected);
-                const forward = try store_testing.queryU64(storage, "SELECT inbox_id FROM session_inbox WHERE source_id=?1 AND kind='ending' AND position IS NULL ORDER BY inbox_id LIMIT 1", .{model_turn});
-                try std.testing.expect(try storage.deliverSessionForward(forward, .{}));
-                try std.testing.expect(!try storage.deliverSessionForward(forward, .{}));
+            _ = try expectOneWork(storage, tmp, root.slice(), pending);
+            try std.testing.expect(try store_testing.deliverChildEnding(storage, model_turn, .{}));
+            try std.testing.expect(!try store_testing.deliverChildEnding(storage, model_turn, .{}));
+            if (multi_hop and !positioned) {
+                _ = try expectOneWork(storage, tmp, root.slice(), pending);
+                const relay = (try storage.nextDelivery()).?;
+                try std.testing.expectEqual(.event, relay.row.kind);
+                try std.testing.expectEqual(.applied, try storage.receiveEnding(&relay, null, .{}));
+                try std.testing.expectEqual(.replayed, try storage.receiveEnding(&relay, null, .{}));
+                try std.testing.expect(try storage.acknowledgeDelivery(&relay, .{}));
             }
             const landed = try store_core.activityPageForTesting(storage, .{ .session = root, .position = baseline_end, .kinds = .initOne(.turn_ended) });
             try std.testing.expectEqual(@as(usize, 1), landed.count);
             try std.testing.expectEqualStrings(child.slice(), landed.items[0].value.turn_ended.session.slice());
-            if (!message_first) {
-                _ = try expectOneWork(storage, tmp, root.slice(), "working");
-                try storage.close();
-                opened.* = false;
-                tmp.cleanup();
-                tmp.* = std.testing.tmpDir(.{});
-                const forwarded = comptime obligationForwardedStart72(ending, multi_hop);
-                try history.openAt(engine, storage, tmp, std.testing.io, &forwarded);
-                opened.* = true;
-                _ = try expectOneWork(storage, tmp, root.slice(), "working");
-                try std.testing.expect(try storage.deliverChildEnding(model_turn, .{}));
-            }
             if (ending == .quiet) {
                 _ = try expectOneWork(storage, tmp, root.slice(), "finished");
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(storage, "SELECT count(*) FROM session WHERE obligation_since IS NOT NULL", .{}));
