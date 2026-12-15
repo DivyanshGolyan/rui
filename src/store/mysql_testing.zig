@@ -947,7 +947,6 @@ const transition = @import("transition.zig");
 const TestingAsk = @import("tests.zig").TestingAsk;
 const TestingScript = @import("tests.zig").TestingScript;
 const Mysql = @import("engine/Mysql.zig");
-const mysql_prepared = @import("engine/mysql_prepared.zig");
 pub const live_noop = rsql.Write(.{
     .sql = "UPDATE store SET epoch=epoch WHERE slot=1",
     .Args = struct {},
@@ -1626,7 +1625,7 @@ fn insertWithRoom(storage: *Store, id: u64, room: usize) !void {
     return insert.run(&entry, store_core.Ordinary.none);
 }
 
-test "store.mysql live a write saves in its two messages whether or not the batch has room for the survey, which only a first use carrying its PREPARE lacks" {
+test "store.mysql live a write saves in its two messages whether or not the batch has room for the survey" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -1634,7 +1633,6 @@ test "store.mysql live a write saves in its two messages whether or not the batc
     defer storage.close() catch unreachable;
     const queries = &storage.engine.mysql.state.connection.queries;
     _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
-    storage.engine.mysql.state.generation = mysql_prepared.newGeneration();
     var id: u64 = 9000900;
     var carried: [2]bool = .{ false, false };
     var room: usize = Mysql.fence_bytes + 8;
