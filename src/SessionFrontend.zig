@@ -1010,9 +1010,17 @@ fn advanceViews(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
     }
 }
 
+fn blurDraft(self: *Self, ctx: *vxfw.EventContext) void {
+    if (!self.input.isPasting()) return;
+    const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input().inPaste(), self.admits(false));
+    if (blurred == .editor and blurred.editor == .refused) self.notice.update(.{ .post = refusedNotice(blurred.editor.refused) });
+    ctx.redraw = true;
+}
+
 fn appCapture(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (event == .focus_out) {
+        self.blurDraft(ctx);
         if (self.cancelSelections(.interaction)) ctx.redraw = true;
         return;
     }
@@ -1309,6 +1317,7 @@ fn applyKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @
             }
         },
     }
+    if (event == .paste_start and (take == .edit or take == .consent_draft)) ctx.batch_paste = try self.input.batchPaste(self.init.gpa);
     try self.followConsentFocus(ctx, previous);
     ctx.consumeEvent();
     ctx.redraw = true;
@@ -1623,8 +1632,7 @@ fn updateReaderPresentation(self: *Self, ctx: *vxfw.EventContext, prefetch: feed
         ctx.redraw = true;
     }
     if (self.reader.thread == null) if (self.app_consent.ready()) |request| {
-        const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input().inPaste(), self.admits(false));
-        if (blurred == .editor and blurred.editor == .refused) self.notice.update(.{ .post = refusedNotice(blurred.editor.refused) });
+        self.blurDraft(ctx);
         try self.screen.showFile(self.init.io, self.files.action, .action);
         self.app_consent.apply(.{ .adopt = request });
         self.app_hooks.root.input().invalidateClipboardDestination();
@@ -1664,8 +1672,7 @@ fn depart(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.presence == .leaving) {
         const outcome = self.presence.leaving;
         self.closePresentation();
-        const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input().inPaste(), self.admits(false));
-        if (blurred == .editor and blurred.editor == .refused) self.notice.update(.{ .post = refusedNotice(blurred.editor.refused) });
+        self.blurDraft(ctx);
         try self.keepDraft();
         self.app_card.withdraw();
         self.stop();
@@ -1825,6 +1832,24 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
     return surface;
 }
 
+test "App Session terminal blur commits only the received prefix for undo before the end marker" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const input = &held.self.input;
+    _ = input.append("abc");
+    input.editor().setCursor(1);
+    var ctx = held.context();
+    try held.deliver(&ctx, .paste_start);
+    try std.testing.expect(ctx.batch_paste);
+    try held.deliver(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.multicodepoint, .text = "é\r\n" } });
+    try std.testing.expectEqualStrings("abc", input.composition().bytes);
+    try held.deliver(&ctx, .focus_out);
+    try std.testing.expectEqualStrings("aé\nbc", input.composition().bytes);
+    try held.deliver(&ctx, .paste_end);
+    try held.keys("\x1f!");
+    try std.testing.expectEqualStrings("a!bc", input.composition().bytes);
+}
+
 test "App Session retains the draft across a permission card arriving during paste" {
     var environ = try std.testing.environ.createMap(std.testing.allocator);
     defer environ.deinit();
@@ -1896,7 +1921,9 @@ test "App Session retains the draft across a permission card arriving during pas
     const typed: @import("app_input.zig").Effects.Delivery = .{ .under = .main, .pasted = false };
     root.input.paste = .forwarding;
     try appKey(self, &ctx, .paste_start, pasted);
+    try std.testing.expect(ctx.batch_paste);
     try appKey(self, &ctx, .{ .key_press = .{ .codepoint = 0, .text = "12" } }, pasted);
+    try std.testing.expectEqualStrings("headTAIL", self.input.composition().bytes);
     self.app_consent.apply(.{ .prepared = 17 });
     self.live.work.first_action = 17;
     try widget_.handleEvent(&ctx, .tick);

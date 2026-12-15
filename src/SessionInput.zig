@@ -71,6 +71,24 @@ pub const Landing = union(enum) {
 };
 
 const Position = struct { length: usize, cursor: usize };
+const Paste = struct {
+    start: Position,
+    batch: ?*Batch = null,
+
+    const Batch = struct {
+        gpa: std.mem.Allocator,
+        bytes: [2 * capacity]u8 = undefined,
+        length: usize = 0,
+
+        fn append(self: *Batch, key: @import("vaxis").Key) bool {
+            const bytes = Editor.pasteBytes(key) orelse return false;
+            if (bytes.len > self.bytes.len - self.length) return false;
+            @memcpy(self.bytes[self.length..][0..bytes.len], bytes);
+            self.length += bytes.len;
+            return true;
+        }
+    };
+};
 const Stash = struct { bytes: [capacity]u8, length: usize, cursor: usize, images: Images };
 
 banks: [2][capacity]u8 = undefined,
@@ -82,7 +100,7 @@ revision: u64 = 0,
 stash: ?Stash = null,
 undo_bytes: [capacity]u8 = undefined,
 undo_position: ?Position = null,
-paste_start: ?Position = null,
+paste: ?Paste = null,
 
 pub fn init(self: *Self) void {
     self.* = .{};
@@ -193,7 +211,34 @@ pub fn restoreWithImages(self: *Self, draft: Snapshot, attachments: Images) void
     _ = self.recall.update(.{ .shows = draft.anchor });
 }
 
+pub fn batchPaste(self: *Self, gpa: std.mem.Allocator) !bool {
+    const paste = if (self.paste) |*paste| paste else return false;
+    if (paste.batch != null) return true;
+    const batch = try gpa.create(Paste.Batch);
+    batch.* = .{ .gpa = gpa };
+    paste.batch = batch;
+    return true;
+}
+
+fn discardPaste(self: *Self) void {
+    if (self.paste) |paste| if (paste.batch) |batch| batch.gpa.destroy(batch);
+    self.paste = null;
+}
+
+fn flushPaste(self: *Self) void {
+    const paste = if (self.paste) |*paste| paste else return;
+    const batch = paste.batch orelse return;
+    paste.batch = null;
+    defer batch.gpa.destroy(batch);
+    if (batch.length == 0) return;
+    _ = self.tracked(Editor.KeyOutcome, Editor.feedPaste, .{batch.bytes[0..batch.length]});
+}
+
 pub fn appEvent(self: *Self, comptime keys: anytype, event: @import("vaxis").vxfw.Event, pasting: bool, admits: Admits) Event(@TypeOf(keys).Action) {
+    if (self.paste) |paste| if (paste.batch) |batch| {
+        if (pasting and event == .key_press and batch.append(event.key_press)) return .{ .editor = .none };
+        self.flushPaste();
+    };
     if (event == .key_press and !pasting) {
         if (self.isPasting()) {
             _ = self.editor().blur();
@@ -214,7 +259,7 @@ pub fn appEvent(self: *Self, comptime keys: anytype, event: @import("vaxis").vxf
         _ = self.recall.update(.paste_started);
         self.settle();
         const draft = self.composition();
-        self.paste_start = .{ .length = draft.bytes.len, .cursor = draft.cursor };
+        self.paste = .{ .start = .{ .length = draft.bytes.len, .cursor = draft.cursor } };
     }
     const outcome = self.tracked(keymap.Outcome(@TypeOf(keys).Action), Editor.appEvent, .{ keys, event, pasting });
     if (event == .paste_end or event == .focus_out) self.finishPaste();
@@ -236,8 +281,8 @@ fn kill(self: *Self, comptime keys: anytype, event: @import("vaxis").vxfw.Event,
 }
 
 fn finishPaste(self: *Self) void {
-    const start = self.paste_start orelse return;
-    self.paste_start = null;
+    const start = (self.paste orelse return).start;
+    self.discardPaste();
     const bytes = self.composition().bytes;
     if (bytes.len <= start.length) return;
     const added = bytes.len - start.length;
@@ -337,6 +382,7 @@ pub fn addImage(self: *Self, attachment: Image) (error{TooManyImages} || std.mem
     const held = &self.attachments[self.drafts.bank()];
     if (held.items.items.len == max_images) return error.TooManyImages;
     try held.items.append(images_gpa, attachment);
+    self.flushPaste();
     self.changed();
 }
 
@@ -344,6 +390,7 @@ pub fn dropImage(self: *Self, index: usize) void {
     const held = &self.attachments[self.drafts.bank()];
     if (index >= held.items.items.len) return;
     _ = held.items.orderedRemove(index);
+    self.flushPaste();
     self.changed();
 }
 
@@ -411,13 +458,14 @@ test "a draft holds max_images images, refuses one more, and keeps every one in 
 }
 
 pub fn deinit(self: *Self) void {
+    self.discardPaste();
     self.dropStash();
     for (&self.attachments) |*held| held.deinit();
 }
 
 fn changed(self: *Self) void {
     self.undo_position = null;
-    self.paste_start = null;
+    self.discardPaste();
     self.noteEdit();
 }
 
@@ -463,7 +511,8 @@ fn restoreStash(self: *Self) void {
 }
 
 fn dropStash(self: *Self) void {
-    if (self.stash) |*held| held.images.deinit();
+    const held = if (self.stash) |*held| held else return;
+    held.images.deinit();
     self.stash = null;
 }
 
@@ -520,7 +569,7 @@ pub fn fill(self: *Self, io: std.Io, file: std.Io.File, found: Found) !void {
     current.* = self.empty(self.drafts.bank());
     std.debug.assert(current.set(bank[0..length], length) == null);
     self.undo_position = null;
-    self.paste_start = null;
+    self.discardPaste();
     self.revision +%= 1;
     _ = self.recall.update(.{ .shows = found.at });
 }
@@ -543,6 +592,7 @@ pub fn release(self: *Self, ticket: Ticket) !void {
 
 pub fn restoreSubmitted(self: *Self, ticket: Ticket) !void {
     _ = try self.checked(ticket);
+    self.flushPaste();
     if (!self.draftEmpty()) return self.release(ticket);
     const submitted = try self.drafts.reclaim(ticket.serial);
     self.editors[submitted.bank].restore(self.banks[submitted.bank][0..submitted.length], submitted.cursor, null);
@@ -996,7 +1046,11 @@ test "a recall step lands only on the draft it began from, one at a time" {
         step = input.nextStep().?;
         input.press(true);
         _ = input.appEvent(keymap.every, .paste_start, true, .{ .message = false, .command = true });
-        if (arrival != .before_fragment) _ = input.appEvent(keymap.every, .paste_start, true, .{ .message = false, .command = true });
+        try std.testing.expect(try input.batchPaste(std.testing.allocator));
+        if (arrival != .before_fragment) {
+            _ = input.appEvent(keymap.every, .paste_start, true, .{ .message = false, .command = true });
+            try std.testing.expect(try input.batchPaste(std.testing.allocator));
+        }
         try std.testing.expectEqualStrings("abc", input.composition().bytes);
         try std.testing.expectEqual(@as(usize, 1), input.composition().cursor);
         try std.testing.expectEqual(@as(?Recalled, newest.at), input.snapshot().anchor);
@@ -1116,6 +1170,91 @@ test "composer undo restores the last kill and original Unicode caret once" {
             try std.testing.expectEqual(0, input.composition().cursor);
         }
     }
+}
+
+test "batched composer paste commits exactly once on end or blur and leaves the next key separate" {
+    const input = try std.testing.allocator.create(Self);
+    defer std.testing.allocator.destroy(input);
+    input.init();
+    defer input.deinit();
+    for ([_][]const u8{ "\x1b[201~", "\x1b[O" }) |end| {
+        input.restore(.{ .bytes = "leftTAIL", .cursor = 4 });
+        const before = input.revision;
+        _ = input.typed("\x1b[200~");
+        try std.testing.expect(try input.batchPaste(std.testing.allocator));
+        for ([_][]const u8{ "- **item**\r", "\n字\t", "👩‍💻e\u{301}" }) |part| {
+            _ = input.appEvent(keymap.every, .{ .key_press = .{ .codepoint = @import("vaxis").Key.multicodepoint, .text = part } }, true, .{ .message = true, .command = true });
+            try std.testing.expectEqualStrings("leftTAIL", input.composition().bytes);
+        }
+        _ = input.typed(end);
+        try std.testing.expectEqual(before + 1, input.revision);
+        try std.testing.expectEqualStrings("left- **item**\n字\t👩‍💻e\u{301}TAIL", input.composition().bytes);
+        _ = input.typed("\x1fZ");
+        try std.testing.expectEqualStrings("leftZTAIL", input.composition().bytes);
+    }
+}
+
+test "batched composer paste accepts capacity in CRLFs and rolls back the first excess byte without replacing undo" {
+    const input = try std.testing.allocator.create(Self);
+    defer std.testing.allocator.destroy(input);
+    input.init();
+    defer input.deinit();
+    var line: [1024]u8 = undefined;
+    for (&line, 0..) |*byte, i| byte.* = if (i % 2 == 0) '\r' else '\n';
+    for ([_]bool{ false, true }) |over| {
+        input.restore(.{ .bytes = "word", .cursor = 4 });
+        _ = input.typed("\x17\x1b[200~");
+        try std.testing.expect(try input.batchPaste(std.testing.allocator));
+        for (0..capacity / 512) |_| {
+            _ = input.appEvent(keymap.every, .{ .key_press = .{ .codepoint = 0, .text = &line } }, true, .{ .message = true, .command = true });
+        }
+        if (over) _ = input.appEvent(keymap.every, .{ .key_press = .{ .codepoint = 'x', .text = "x" } }, true, .{ .message = true, .command = true });
+        const end = input.typed("\x1b[201~");
+        if (over) try std.testing.expectEqual(keymap.Refusal.paste_overflow, end.editor.refused);
+        try std.testing.expectEqual(if (over) @as(usize, 0) else capacity, input.composition().bytes.len);
+        _ = input.typed("\x1f");
+        try std.testing.expectEqualStrings(if (over) "word" else "", input.composition().bytes);
+    }
+}
+
+test "batched composer paste keeps the same valid prefix and refusal on controls and malformed input" {
+    const input = try std.testing.allocator.create(Self);
+    defer std.testing.allocator.destroy(input);
+    input.init();
+    defer input.deinit();
+    for ([_][]const u8{ "ab\x03cd", "ab\xffcd", "ab\u{200b}cd" }) |invalid| {
+        for ([_]bool{ false, true }) |batched| {
+            input.restore(.{ .bytes = "leftTAIL", .cursor = 4 });
+            _ = input.typed("\x1b[200~");
+            if (batched) try std.testing.expect(try input.batchPaste(std.testing.allocator));
+            var events = @import("testing/app_events.zig").Events.continuing(invalid, true);
+            while (events.next()) |event| {
+                const result = input.appEvent(keymap.every, event, events.pasting, .{ .message = true, .command = true });
+                try std.testing.expect(result == .editor and result.editor != .action);
+            }
+            _ = input.typed("\x1b[201~");
+            try std.testing.expectEqualStrings("leftabTAIL", input.composition().bytes);
+            try std.testing.expectEqual(keymap.Refusal.invalid, input.snapshot().rejected.?);
+            try std.testing.expectEqual(keymap.Refusal.invalid, input.typed("\x1f\r").editor.refused);
+            try std.testing.expect(input.draftEmpty());
+        }
+    }
+    _ = input.typed("\x1b[200~");
+    try std.testing.expect(try input.batchPaste(std.testing.allocator));
+}
+
+test "restoring a failed submission preserves a newer pending paste" {
+    const input = try std.testing.allocator.create(Self);
+    defer std.testing.allocator.destroy(input);
+    input.init();
+    defer input.deinit();
+    const ticket = input.typed("old\r").message;
+    _ = input.typed("\x1b[200~");
+    try std.testing.expect(try input.batchPaste(std.testing.allocator));
+    _ = input.appEvent(keymap.every, .{ .key_press = .{ .codepoint = 0, .text = "new" } }, true, .{ .message = true, .command = true });
+    try input.restoreSubmitted(ticket);
+    _ = input.typed("\x1b[201~!");
+    try std.testing.expectEqualStrings("new!", input.composition().bytes);
 }
 
 test "composer undo treats a multiline paste or blur as one edit and preserves images" {
