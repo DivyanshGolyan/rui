@@ -73,6 +73,8 @@ pub fn compare(arena: Allocator, subscription: Subscription, previous: ?[]const 
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     for (current) |item| {
         if ((try seen.getOrPut(arena, item.identity)).found_existing) return error.DuplicateIdentity;
+    }
+    for (current) |item| {
         if (!item.terminal and previous == null) continue;
         const old = prior.get(item.identity);
         if (!item.terminal and old != null and equal(old.?.comparison orelse old.?.payload, item.comparison orelse item.payload)) continue;
@@ -130,6 +132,14 @@ test "GitHub duplicate page does not overwrite the baseline for the next success
     , .{}) };
     const initial = [_]Observation{first};
     try std.testing.expectError(error.DuplicateIdentity, compare(arena, selection, &initial, &.{ second, first, first }));
+    var ended = second;
+    ended.terminal = true;
+    try std.testing.expectError(error.DuplicateIdentity, compare(arena, selection, null, &.{ ended, first, first }));
+    const until_args = try std.json.parseFromSliceLeaky(Value, arena,
+        \\{"until":["issues"]}
+    , .{});
+    const until = (try @import("github_selector.zig").parse(arena, until_args, .repository)).ok;
+    try std.testing.expectError(error.DuplicateIdentity, compare(arena, until, &initial, &.{ second, first, first }));
     const changes = try compare(arena, selection, &initial, &.{ second, first });
     try std.testing.expectEqual(1, changes.deliveries.items.len);
     try std.testing.expectEqual(2, changes.deliveries.items[0].payload.object.get("issue").?.object.get("number").?.integer);
