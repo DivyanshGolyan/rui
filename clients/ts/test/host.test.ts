@@ -4,15 +4,11 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
 
 import { Rui, RuiStartError, RuiUnavailableError, type HostSettings, type ClientOptions, type ExitEvent } from "../src/index.ts";
 import { WIRE_VERSION } from "../src/transport.ts";
 import { INHERITED_ENVIRONMENT } from "../src/client.ts";
-
-const tmpOwnedByThisFile = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-rt-")));
-process.env.TMPDIR = tmpOwnedByThisFile;
-after(() => rmSync(tmpOwnedByThisFile, { recursive: true, force: true }));
 
 const binary = process.env.RUI_BINARY;
 const skip = binary ? false : "set RUI_BINARY to a built rui";
@@ -40,6 +36,18 @@ function runtimeDirs(): Set<string> {
 	return new Set(readdirSync(tmpdir()).filter((name) => clientRuntimeName.test(name)));
 }
 
+async function withOwnTmpdir(body: () => Promise<void>): Promise<void> {
+	const shared = process.env.TMPDIR;
+	const own = realpathSync(mkdtempSync(join(tmpdir(), "rc-")));
+	process.env.TMPDIR = own;
+	try {
+		await body();
+	} finally {
+		if (shared === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = shared;
+		rmSync(own, { recursive: true, force: true });
+	}
+}
+
 test("runtime census recognizes the client directory shape only", () => {
 	for (const name of ["rui-Ab012z", "rui-000000", "rui-zzzzzz"]) assert.match(name, clientRuntimeName);
 	for (const name of ["rui-overview-clicks-open.abc123", "rui-ts-abcdef", "rui-12345", "rui-1234567", "rui-12345_"]) {
@@ -53,32 +61,34 @@ async function hostInfo(rui: Rui) {
 }
 
 test("connect starts a ready Host and close stops it", { skip }, async () => {
-	const store = newStore();
-	const before = runtimeDirs();
-	const rui = await connect(store);
-	const info = await hostInfo(rui);
-	assert.ok(Number(info.active_capacity) >= 1, info.active_capacity);
-	assert.equal(info.capabilities.connections.find((entry: { name: string }) => entry.name === "openai")?.route, "key_file");
-	assert.equal(info.store, realpathSync(store));
-	assert.equal(rui.hostInfo?.innodb_doublewrite, undefined);
-	assert.equal(Object.hasOwn(info, "innodb_doublewrite"), false);
-	if (process.platform === "linux") {
-		const pid = rui.pid;
-		const environment = readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").filter(Boolean);
-		assert.deepEqual(environment.map((entry) => entry.split("=")[0]).sort(), INHERITED_ENVIRONMENT.filter((name) => process.env[name] !== undefined).sort());
-		for (const file of ["environ", "cmdline"]) assert.ok(!readFileSync(`/proc/${pid}/${file}`, "utf8").includes(key), file);
-	}
-	const created = [...runtimeDirs()].filter((name) => !before.has(name));
-	assert.equal(created.length, 1, String(created));
+	await withOwnTmpdir(async () => {
+		const store = newStore();
+		const before = runtimeDirs();
+		const rui = await connect(store);
+		const info = await hostInfo(rui);
+		assert.ok(Number(info.active_capacity) >= 1, info.active_capacity);
+		assert.equal(info.capabilities.connections.find((entry: { name: string }) => entry.name === "openai")?.route, "key_file");
+		assert.equal(info.store, realpathSync(store));
+		assert.equal(rui.hostInfo?.innodb_doublewrite, undefined);
+		assert.equal(Object.hasOwn(info, "innodb_doublewrite"), false);
+		if (process.platform === "linux") {
+			const pid = rui.pid;
+			const environment = readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").filter(Boolean);
+			assert.deepEqual(environment.map((entry) => entry.split("=")[0]).sort(), INHERITED_ENVIRONMENT.filter((name) => process.env[name] !== undefined).sort());
+			for (const file of ["environ", "cmdline"]) assert.ok(!readFileSync(`/proc/${pid}/${file}`, "utf8").includes(key), file);
+		}
+		const created = [...runtimeDirs()].filter((name) => !before.has(name));
+		assert.equal(created.length, 1, String(created));
 
-	const exits: ExitEvent[] = [];
-	rui.on("exit", (exit) => exits.push(exit));
-	const started = Date.now();
-	await rui.close();
-	assert.ok(Date.now() - started < 10_000);
-	assert.deepEqual(exits, [{ code: 0, signal: null, restarting: false }]);
-	assert.ok(!existsSync(join(tmpdir(), created[0]!)), "runtimeDir left behind");
-	await assert.rejects(hostInfo(rui), RuiUnavailableError);
+		const exits: ExitEvent[] = [];
+		rui.on("exit", (exit) => exits.push(exit));
+		const started = Date.now();
+		await rui.close();
+		assert.ok(Date.now() - started < 10_000);
+		assert.deepEqual(exits, [{ code: 0, signal: null, restarting: false }]);
+		assert.ok(!existsSync(join(tmpdir(), created[0]!)), "runtimeDir left behind");
+		await assert.rejects(hostInfo(rui), RuiUnavailableError);
+	});
 });
 
 test("omitting the SQLite Store discovers its canonical identity beneath an isolated HOME", { skip }, async () => {
@@ -372,20 +382,22 @@ test("a crashed Host restarts and the call in flight is sent again", { skip }, a
 });
 
 test("an exit listener that closes the client stops the restart", { skip }, async () => {
-	const before = runtimeDirs();
-	const rui = await connect(newStore());
-	const alive = setInterval(() => {}, 100);
-	try {
-		const closed = new Promise<void>((done) => rui.on("exit", () => void rui.close().then(done)));
-		process.kill(rui.pid!, "SIGKILL");
-		await closed;
-		await new Promise((done) => setTimeout(done, 1_500));
-		assert.equal(rui.pid, undefined);
-		assert.deepEqual([...runtimeDirs()].filter((name) => !before.has(name)), []);
-		await assert.rejects(hostInfo(rui), RuiUnavailableError);
-	} finally {
-		clearInterval(alive);
-	}
+	await withOwnTmpdir(async () => {
+		const before = runtimeDirs();
+		const rui = await connect(newStore());
+		const alive = setInterval(() => {}, 100);
+		try {
+			const closed = new Promise<void>((done) => rui.on("exit", () => void rui.close().then(done)));
+			process.kill(rui.pid!, "SIGKILL");
+			await closed;
+			await new Promise((done) => setTimeout(done, 1_500));
+			assert.equal(rui.pid, undefined);
+			assert.deepEqual([...runtimeDirs()].filter((name) => !before.has(name)), []);
+			await assert.rejects(hostInfo(rui), RuiUnavailableError);
+		} finally {
+			clearInterval(alive);
+		}
+	});
 });
 
 test("connect waits for the Store lock, then gives up with store_locked", { skip }, async () => {
