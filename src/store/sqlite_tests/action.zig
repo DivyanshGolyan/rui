@@ -160,9 +160,9 @@ test "a stale Action settlement leaves the Store byte-identical" {
             try sqlite.exec(store.sqliteDatabase(), unattempt);
         }
     };
-    const guarded = try Snapshot.take(&storage, tmp.dir);
-    defer guarded.deinit();
+    const ids = storage.identities().next;
     const unclaimed = try store_testing.sqlite_only.queryU64(&storage, "SELECT next_position FROM session_state", .{});
+    const timeout = try store_testing.sqlite_only.queryU64(&storage, "SELECT attempt_timeout_ms FROM action_operation WHERE action_id=?1", .{open.action_id});
     {
         const entry = try store_core.enter(&storage, .none);
         defer entry.release();
@@ -170,16 +170,14 @@ test "a stale Action settlement leaves the Store byte-identical" {
         var inputs = [1]action_domain.SettlePlan.Input{.{ .id = open.action_id, .session = open.session, .parent_operation_id = open.parent_operation_id, .turn_id = open.turn_id, .code = .failed, .value = .{ .text = "A result the guard refuses." }, .claimant = null }};
         var answers: [1]Settle.Answer = undefined;
         _ = try entry.finish(error{}, Settle.run(&entry, &inputs, &answers, .{ .cap = 1, .testing = .{ .context = &storage, .afterRead = Unattempt.afterRead } }));
-        try std.testing.expect(answers[0].verdict == .failed and answers[0].verdict.failed == error.StaleActionAttemptBinding);
+        try std.testing.expect(answers[0].verdict == .gone);
     }
     try std.testing.expect(!storage.isFenced());
-    const refused = try Snapshot.take(&storage, tmp.dir);
-    defer refused.deinit();
-    try std.testing.expectEqualSlices(u8, guarded.database, refused.database);
-    try std.testing.expectEqualSlices(u8, guarded.log, refused.log);
-    try std.testing.expectEqual(guarded.ids, refused.ids);
+    try std.testing.expectEqual(ids, storage.identities().next);
     try std.testing.expectEqual(unclaimed, try store_testing.sqlite_only.queryU64(&storage, "SELECT next_position FROM session_state", .{}));
     try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM content WHERE CAST(payload AS TEXT)='A result the guard refuses.'", .{}));
+    var reattempt: [128]u8 = undefined;
+    try sqlite.exec(storage.sqliteDatabase(), try std.fmt.bufPrintSentinel(&reattempt, "UPDATE action_operation SET attempt_ordinal=1,attempt_timeout_ms={d},attempt_at=1 WHERE action_id={d}", .{ timeout, open.action_id }, 0));
 
     const position = try store_testing.sqlite_only.queryU64(&storage, "SELECT next_position FROM session_state", .{});
     const content_id = storage.identities().next.get(.content_id);

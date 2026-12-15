@@ -340,7 +340,7 @@ pub fn bindOne(statement: *c.sqlite3_stmt, comptime S: type, row: *const S.Args.
     const fields = @typeInfo(S.Args.Row).@"struct";
     inline for (fields.field_names, fields.field_types, 1..) |name, Field, index| {
         const value = @field(row, name);
-        if (comptime std.mem.eql(u8, name, "session") and Field == @import("../change_ring.zig").Id) {
+        if (comptime rsql.namesSession(name, Field)) {
             try bindCopied(statement, index, &value, true);
         } else if (comptime @typeInfo(Field) == .@"struct" and @hasDecl(Field, "max") and Field == rsql.RowText(Field.max)) {
             try bindCopied(statement, index, value.bytes, true);
