@@ -241,6 +241,16 @@ pub inline fn statementFor(self: *Sqlite, comptime S: type) error{ StatementPrep
     return @ptrCast(try self.cachedTyped(S));
 }
 
+pub fn statementForOne(self: *Sqlite, comptime S: type) error{ StatementPrepareFailed, OutOfMemory }!Statement {
+    comptime std.debug.assert(rsql.isStatement(S));
+    if (@import("builtin").is_test) @import("../mysql_dialect_check.zig").shadowPrepare(comptime S.mysql.prepared());
+    return @ptrCast(try self.cachedStatic(comptime rsql.sqliteOne(S).?));
+}
+
+pub inline fn bindOne(statement: ?Statement, comptime S: type, row: *const S.Args.Row, now: i64) Failure!void {
+    return sqlite.bindOne(handleOf(statement), S, row, now);
+}
+
 pub inline fn bind(statement: ?Statement, comptime S: type, args: *const S.Args, now: i64) Failure!void {
     return sqlite.bindArgs(handleOf(statement), S, args, now);
 }
