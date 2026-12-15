@@ -355,6 +355,10 @@ pub const Ready = struct {
         return ready.through == generation;
     }
 
+    pub fn arrive(ready: *Ready) void {
+        ready.set.arrive();
+    }
+
     pub fn distrust(ready: *Ready) void {
         ready.through = null;
         ready.covered = null;
@@ -451,7 +455,6 @@ pub const Ready = struct {
             next.open_turn_message = null;
             next.continuation = null;
         }
-        ready.set.arrive();
         ready.set.apply(allocator, session, next) catch ready.distrust();
     }
 
@@ -528,7 +531,6 @@ pub const Ready = struct {
                     ready.distrust();
                     return error.CorruptStore;
                 };
-                ready.set.arrive();
                 for (reading.sessions[0..read.len], reading.found[0..read.len]) |id, *found| {
                     ready.set.apply(allocator, id, found.readiness(served)) catch return ready.distrust();
                 }
