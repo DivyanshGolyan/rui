@@ -160,17 +160,12 @@ const result_parts = rsql.Read(.{
     .cardinality = .{ .at_most = 16 },
 });
 
-pub const inherited_columns_sql = "inherited.history_floor," ++ replay_wire.operationBindingAsSql("inherited_revision", "inherited") ++ "," ++
+pub const inherited_columns_sql = "CASE WHEN inherited_revision.revision IS NOT NULL THEN inherited.history_floor END AS history_floor," ++ replay_wire.operationBindingAsSql("inherited_revision", "inherited") ++ "," ++
     compaction_writer.hostWroteSql("inherited", "inherited_revision") ++ " AS inherited_host";
 
-pub fn inheritedJoinsSql(comptime session: []const u8, comptime boundary: []const u8) []const u8 {
-    return " LEFT JOIN model_call inherited ON inherited.session_ref=" ++ session ++ " AND inherited.operation_id=(" ++
-        "SELECT base.operation_id FROM model_call base @index(model_call_compaction_bases) " ++
-        "JOIN session_revision r ON r.session_ref=base.session_ref AND r.revision=base.settings_revision " ++
-        "WHERE base.session_ref=" ++ session ++ " AND base.purpose=1 AND " ++
-        store_schema.resolutionIs("base.resolution_code", .compacted) ++ " AND base.admission_position<" ++ boundary ++ " ORDER BY base.admission_position DESC LIMIT 1)" ++
-        " LEFT JOIN session_revision inherited_revision ON inherited_revision.session_ref=inherited.session_ref AND inherited_revision.revision=inherited.settings_revision";
-}
+pub const inherited_joins_sql = " LEFT JOIN model_call inherited ON inherited.session_ref=s_state.session_ref AND inherited.operation_id=s_state.context_base_operation " ++
+    "AND inherited.admission_position<s_state.next_position AND inherited.purpose=1 AND " ++ store_schema.resolutionIs("inherited.resolution_code", .compacted) ++
+    " LEFT JOIN session_revision inherited_revision ON inherited_revision.session_ref=inherited.session_ref AND inherited_revision.revision=inherited.settings_revision";
 
 pub const FloorSearch = struct {
     operation: u64,
