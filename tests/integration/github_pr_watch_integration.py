@@ -428,7 +428,6 @@ def prove_watch(state, mode):
             assert [json.loads(deliveries[key]) for key in list(deliveries)[:-1]] == values, deliveries
             if mode == "workflow":
                 assert github.count(EXACT_ATTEMPT_PATH, workflow_state="terminal") == 1, github.requests
-                # Independent check and workflow polls can observe the merge in different orders.
                 assert CHECK in values[2:], values
                 values.remove(CHECK)
                 expected.remove(CHECK)
