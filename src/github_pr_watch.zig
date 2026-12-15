@@ -11,34 +11,9 @@ pub const PrKey = struct {
 };
 
 pub fn parseUrl(url: []const u8) error{InvalidUrl}!PrKey {
-    const prefix = "https://github.com/";
-    if (!std.mem.startsWith(u8, url, prefix)) return error.InvalidUrl;
-    var parts = std.mem.splitScalar(u8, url[prefix.len..], '/');
-    const owner = parts.next() orelse return error.InvalidUrl;
-    const repo = parts.next() orelse return error.InvalidUrl;
-    const pull = parts.next() orelse return error.InvalidUrl;
-    const number_text = parts.next() orelse return error.InvalidUrl;
-    if (parts.next() != null or !std.mem.eql(u8, pull, "pull")) return error.InvalidUrl;
-    if (!validOwner(owner) or !validRepo(repo) or number_text.len == 0 or number_text.len > 20) return error.InvalidUrl;
-    for (number_text) |c| if (!std.ascii.isDigit(c)) return error.InvalidUrl;
-    if (number_text[0] == '0') return error.InvalidUrl;
-    const number = std.fmt.parseInt(u64, number_text, 10) catch return error.InvalidUrl;
-    return .{ .owner = owner, .repo = repo, .number = number };
-}
-
-fn validOwner(s: []const u8) bool {
-    if (s.len == 0 or s.len > 39 or !std.ascii.isAlphanumeric(s[0]) or !std.ascii.isAlphanumeric(s[s.len - 1])) return false;
-    for (s, 0..) |c, i| {
-        if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return false;
-        if (c == '-' and i > 0 and s[i - 1] == '-') return false;
-    }
-    return true;
-}
-
-fn validRepo(s: []const u8) bool {
-    if (s.len == 0 or s.len > 100 or std.mem.eql(u8, s, ".") or std.mem.eql(u8, s, "..")) return false;
-    for (s) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return false;
-    return true;
+    const target = @import("github_target.zig").parse(url) catch return error.InvalidUrl;
+    if (target.subject != .pull_request) return error.InvalidUrl;
+    return .{ .owner = target.owner, .repo = target.repo, .number = target.subject.pull_request };
 }
 
 pub const Digest = workflow_attempt.Digest;
@@ -1012,6 +987,8 @@ test "PRW-1 URL accepts only bounded unambiguous GitHub pull requests" {
         "https://github.com/a/%62/pull/1",                  "https://github.com/a/../pull/1",
         "https://github.com/a/b/pull/18446744073709551616", "https://github.com/a--b/b/pull/1",
         "https://github.com/a/b/issues/1",                  "https://github.com/a/b/pull/+1",
+        "https://github.com/a/b/pull/1#issuecomment-2",     "https://github.com/a/b/pull/1#discussion_r2",
+        "https://github.com/a/b/pull/1/files#r2",           "https://github.com/a/b/pull/1/checks?check_run_id=2",
     };
     for (bad) |url| try std.testing.expectError(error.InvalidUrl, parseUrl(url));
 }

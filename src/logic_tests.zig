@@ -213,6 +213,7 @@ const cores = .{
     .{ "github_pr_watch_descriptor.zig", @import("github_pr_watch_descriptor.zig") },
     .{ "github_reply.zig", @import("github_reply.zig") },
     .{ "github_rest_link.zig", @import("github_rest_link.zig") },
+    .{ "github_target.zig", @import("github_target.zig") },
     .{ "github_watch_origin.zig", @import("github_watch_origin.zig") },
     .{ "github_workflow_attempt.zig", @import("github_workflow_attempt.zig") },
     .{ "github_workflow_attempt_baseline.zig", @import("github_workflow_attempt_baseline.zig") },
