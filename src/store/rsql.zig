@@ -1935,6 +1935,10 @@ fn rowSource(comptime statement: Statement, comptime queries: []const Query) ?Re
     const q = queryAt(queries, root);
     const sources = queries[q].sources;
     const index = if (statement == .update) 1 else 0;
+    if (statement == .select and sources.len != 0 and sources[0].defined and !std.mem.eql(u8, sources[0].table, "@rows")) {
+        for (queries, 0..) |query, at| if (at != q and query.sources.len != 0 and std.mem.eql(u8, query.sources[0].table, "@rows"))
+            return .{ .query = at, .source = 0 };
+    }
     if (sources.len <= index or !std.mem.eql(u8, sources[index].table, "@rows")) return null;
     return .{ .query = q, .source = index };
 }
@@ -5749,6 +5753,16 @@ test "plan limits select a row per key only when the scalar depends on fixed sou
     try std.testing.expect(!comptime independentPlanKeys(join ++ latest ++ " LIMIT 1"));
     try std.testing.expect(!comptime independentPlanKeys("SELECT k.id,count(*) FROM @rows(?1) k"));
     try std.testing.expect(comptime independentPlanKeys("SELECT k.id,(SELECT count(*) FROM turn t WHERE t.session_ref=k.session) FROM @rows(?1) k"));
+}
+
+test "a read roots its @rows in a leading WITH that every term of a compound joins" {
+    const Args = RowList(struct { member: u64, operation: u64 });
+    const Row = struct { member: u64, turn_id: u64 };
+    const wanted = "WITH wanted AS (SELECT k.member,k.operation FROM @rows(?1) k) ";
+    const terms = "SELECT w.member,o.turn_id FROM wanted w JOIN model_call o ON o.operation_id=w.operation UNION ALL SELECT w.member,o.turn_id FROM wanted w JOIN model_call o ON o.operation_id=w.operation";
+    try std.testing.expect(comptime check(.read, wanted ++ terms, Args, Row, true) == .accepted);
+    try std.testing.expect(comptime check(.read, wanted ++ terms, struct { operation: u64 }, Row, true) == .refused);
+    try std.testing.expect(comptime check(.read, "WITH wanted AS (SELECT k.member,k.missing FROM @rows(?1) k) " ++ terms, Args, Row, true) == .refused);
 }
 
 test "a plan can read another Session's lane only when every write leaves its inputs unchanged" {
