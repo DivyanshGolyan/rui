@@ -288,6 +288,7 @@ pub const DispatchPermit = attempt.DispatchPermit;
 
 pub const AttemptAdmission = struct {
     permit: DispatchPermit,
+    session: change_ring.Id,
     watch: ?attempt.Watch = null,
     request_started: bool = false,
 };
@@ -2121,6 +2122,7 @@ pub const AdmitModel = struct {
         const batch = try OpeningWrites.collect(&values.opening, values.weighed, head, ids.turn_id, ids.operation_id);
         return .{ .rows = batch.rows, .counts = batch.counts, .effect = values.candidate, .result = .{
             .permit = .{ .binding = batch.opened.binding },
+            .session = values.opening.session.ref,
             .watch = .{ .session = values.opening.session.ref },
         } };
     }
@@ -2132,8 +2134,8 @@ pub const AdmitModel = struct {
     pub fn follow(member: Input, answer: *const Group.Answer) ?*historical_domain.SettingsRead {
         const starting = member.starting orelse return null;
         if (answer.verdict != .committed or !starting.start.open(answer.verdict.committed.permit.binding)) return null;
+        starting.start.resumeFor(&member.session);
         starting.request = .init(starting.start.view, starting.start.settings, starting.selector);
-        starting.request.readAhead(starting.start, &member.session);
         return &starting.request;
     }
 
@@ -2451,7 +2453,7 @@ pub const AdmitRetry = struct {
 
     pub fn committed(t: *const AdmitRetry) Result {
         const chosen = t.chosen;
-        return .{ .permit = .{ .binding = .{
+        return .{ .session = chosen.session.ref, .permit = .{ .binding = .{
             .turn_id = chosen.turn_id.get(),
             .operation_id = chosen.operation_id.get(),
             .attempt_ordinal = chosen.attempt_ordinal.get() + 1,

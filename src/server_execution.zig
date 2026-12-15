@@ -14,6 +14,7 @@ const server_read_image = @import("server_read_image.zig");
 const action_attempt = @import("action_attempt.zig");
 const bash = @import("bash.zig");
 const bash_lanes = @import("bash_lanes.zig");
+const change_ring = @import("change_ring.zig");
 const codecs = @import("codecs.zig");
 const execution = @import("execution.zig");
 const credential_queue = @import("credential_queue.zig");
@@ -586,6 +587,7 @@ const ModelPreparingSlot = struct {
     token: execution.CustodyToken,
     binding: store_module.AttemptBinding,
     queued: bool = false,
+    session: change_ring.Id = undefined,
     watch: ?store_module.Watch = null,
     purpose: ?store_module.ModelOperationKind = null,
     decoded: store_module.ModelOperationKind = .assistant_response,
@@ -3262,11 +3264,8 @@ fn admitNewAttempt(
     var timing: store_module.Faults.AdmissionTiming = undefined;
     var faults = run.shared.probes.storeFaults(.attempt_admission);
     if (run.shared.probes.hooks.phase_trace) faults.admission_timing = &timing;
-    const start: ?store_module.HistoricalStart = if (modelEngineIdle(run)) .{
-        .view = &preparation.page,
-        .settings = &preparation.settings,
-        .remembered = model_adapter.remembered(&run.history_memos),
-    } else null;
+    startOldestModel(run, preparation);
+    const start: ?store_module.HistoricalStart = if (modelEngineIdle(run) and run.slots.count(.model_preparing) == 0) startOf(run, preparation) else null;
     var admissions: [store_module.cohort_max]store_module.AttemptAdmission = undefined;
     const admitted = run.shared.store.admitModels(kind, faults, start, pending, admissions[0..width]) catch |err| {
         for (tokens[0..width]) |token| run.custody.releaseUnused(token) catch unreachable;
@@ -3279,6 +3278,10 @@ fn admitNewAttempt(
     if (faults.admission_timing) |sample| run.shared.probes.traceAdmission(admissions[0].permit.binding, sample.*);
     for (admissions[0..admitted], tokens[0..admitted]) |*admission, token| _ = beginAdmittedAttempt(run, token, admission, preparation);
     return .admitted;
+}
+
+fn startOf(run: *Run, preparation: *model_adapter.Preparation) store_module.HistoricalStart {
+    return .{ .view = &preparation.page, .settings = &preparation.settings, .remembered = model_adapter.remembered(&run.history_memos) };
 }
 
 fn admitRetryAttempt(
@@ -3325,6 +3328,7 @@ fn beginAdmittedAttempt(
     slot.model_preparing.watch = admission.watch;
     if (!started) {
         slot.model_preparing.queued = true;
+        slot.model_preparing.session = admission.session;
         startOldestModel(run, preparation);
         return .admitted;
     }
@@ -3350,6 +3354,7 @@ fn startOldestModel(run: *Run, preparation: *model_adapter.Preparation) void {
     slot.model_preparing.queued = false;
     const binding = slot.model_preparing.binding;
     preparation.page.open(binding);
+    startOf(run, preparation).resumeFor(&slot.model_preparing.session);
     initModelPreparation(run, slot, binding, preparation);
 }
 
@@ -6231,7 +6236,7 @@ test "failed admission releases its reservation and fences the Store and dispatc
     }
 }
 
-test "while a call prepares, one admission queues every ready chat without a request start, and the oldest starts once the engine is free" {
+test "while a call prepares, one admission queues every ready chat without a request start, and the next admission starts the oldest queued call before any newcomer" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buffer: [protocol.max_store_bytes]u8 = undefined;
@@ -6317,7 +6322,7 @@ test "while a call prepares, one admission queues every ready chat without a req
 
     finishCustodyNow(&run, run.slots.at(preparing.index));
     try std.testing.expect(modelEngineIdle(&run));
-    startOldestModel(&run, &model_preparation);
+    try std.testing.expectEqual(execution_turn.Admission.no_work, admitNewAttempt(&run, .message, &model_preparation, &admission_preparation));
     const started = startedModel(&run) orelse return error.TestExpectedStart;
     try std.testing.expectEqual(queued[0], started.model_preparing.binding);
     try std.testing.expect(model_preparation.state.active);

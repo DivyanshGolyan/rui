@@ -1607,7 +1607,7 @@ test "an admission's commit reads the request's settings where its message carri
     }.run);
 }
 
-test "an admission's commit reads the first history round from where its caller remembers the Session resuming, and a stale memory costs only that round" {
+test "a request start reads the first history round from where its caller remembers the Session resuming, with the admission or after it, and a stale memory costs only that round" {
     try store_testing.forEachEngine(struct {
         const Variant = enum { right, no_memory, other_position, other_base, other_tools };
 
@@ -1675,21 +1675,26 @@ test "an admission's commit reads the first history round from where its caller 
                 var memory: Memory = .{ .session = session.slice(), .resume_from = if (variant == .no_memory) null else remembered };
                 var view: TestingPage = undefined;
                 var settings: HistoricalSettings = undefined;
-                const admitted = (try storage.admitModelAttemptInto(.message, .{}, .{
+                const start: historical_domain.Start = .{
                     .view = view.pageFor(&storage),
                     .settings = &settings,
                     .remembered = .{ .context = &memory, .of = Memory.of },
-                })).?;
+                };
+                const admitted = (try storage.admitModelAttemptInto(.message, .{}, start)).?;
                 binding = admitted.permit.binding;
                 if (!case.rerun) try std.testing.expectEqual(case.engine == .mysql, admitted.request_started);
-                if (!admitted.request_started) view.open(&storage, binding);
+                try std.testing.expectEqualStrings(session.slice(), &admitted.session);
+                if (!admitted.request_started) {
+                    view.open(&storage, binding);
+                    start.resumeFor(&admitted.session);
+                }
                 defer view.close();
                 const after = if (variant == .other_position) 0 else right.after_position;
                 const rounds = ViewRounds.start(&storage);
                 try view.settings(&settings);
                 var buffer: [8 * 1024]u8 = undefined;
                 const read = try walk(&view, after, &buffer);
-                const ahead: u16 = if (!admitted.request_started) 2 else if (variant == .right) 0 else 1;
+                const ahead: u16 = (if (admitted.request_started) @as(u16, 0) else 1) + @intFromBool(variant != .right);
                 try std.testing.expectEqual(ahead, rounds.taken().rounds);
 
                 var plain_view: TestingPage = undefined;
