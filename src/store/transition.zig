@@ -132,6 +132,11 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             r.get().writer.store.noteAppCallWaits();
         }
 
+        pub fn peerChanged(r: *Self) void {
+            transacts("records a delivery receipt");
+            r.get().writer.peerChanged();
+        }
+
         pub fn obligationsChanged(r: *Self, head: rsql.SessionHead) void {
             transacts("changes obligations");
             r.get().writer.obligationsChanged(head);
@@ -674,7 +679,7 @@ pub fn Plan(comptime T: type) type {
             inline for (T.writes, 0..) |S, w| {
                 const list = &plan.lists[w];
                 if (list.count != 0) {
-                    if (comptime Head.isStatement(S)) writer.writeHeads(list) else writer.writeCount(S, list.args(), counts[w]);
+                    if (comptime Head.isStatement(S)) writer.writeHeads(list) else writer.writeStaged(S, list.args(), counts[w]);
                 }
             }
             if (moves) {

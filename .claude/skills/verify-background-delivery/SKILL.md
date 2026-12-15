@@ -19,7 +19,7 @@ description: Check final Action input, credit, Stop receipt, outbox propagation 
 | `NoLiveCutOff` | The cut-off never ends a claim whose line is still open. | A working app's answer is thrown away. |
 | `WaiterEventuallyRuns` | A foreground call waiting while background calls hold every credit eventually runs. | A stuck Session. Holds only because deadlines end every call. |
 
-The local final Resolution and its admission share one transaction. Peer work takes separate commits. `EveryStop` checks surviving paths, `EveryResult` and `EveryActivity` check the two possible child closures, and `EveryAck` and `EveryWake` check recording the answer and taking or cutting off input. These assume fair service per edge, restart and archive settlement. The result and refusal cases model later protocol users.
+The local final Resolution and its admission share one transaction. Peer work takes separate commits. `EveryStop` checks surviving paths, `EveryResult` and `EveryActivity` check the two possible child closures, and `EveryAck` and `EveryWake` check recording the answer and taking or cutting off input. These checks assume fair service per edge and restart. A waiting result also needs the parent’s archive or import to finish. The result then wakes the parent and restores it if archived. A cancellation that only confirms the parent’s command publishes Activity alone. `Import` also models a future ordinary message to an importing child that receives a definitive refusal.
 
 ## Run it
 
@@ -33,7 +33,9 @@ Run `python3 tests/formal/check.py --trace` with Java 11 or later. `Pr1550.cfg` 
 | `Promote` | `control.choose` in `src/store/domain/action_control.zig` (no capacity input) |
 | `Settle`, `Recover` | `src/store/domain/action.zig` `SettleAttempt` (`settle_facts`) and `RecoverUncertain` (`uncertain_facts`), then `sourced_input.Final.admit`; the permission `deny` in `src/store/domain/command.zig` `DecidePermission` takes the same path |
 | `RootStop`, `Receive` | `command.zig` selects the receiving Turn and cutoffs, then enqueues one message per direct attachment. |
-| `ReadReply`, `Ack` | The sender discovers committed command evidence and records its answer. |
+| `CloseTurn`, `StopEffect`, `OtherEffect` | `turn.queueCloseOr` publishes the ending. `command.endingPayload` distinguishes news from confirmation. `DeliverChildEnding` records Activity, any new input and the onward publication together. |
+| `Refuse`, `ReleaseHold` | `message_admission.reach` defers a result during archive or import. `DeliverChildEnding` leaves the receipt unwritten until a later attempt succeeds. |
+| `ReadReply`, `Ack` | `AcknowledgeDelivery.readReceipt` reads the committed receipt. `AcknowledgeDelivery` records the answer in a sender write. |
 | `HandToServer`, `SettleHeld` | `src/store/domain/action_task.zig` `HandToServer` (handle + background in one transaction, custody ends); `src/server_mcp_tasks.zig` polls and settles without custody; `RecoverUncertain` skips Actions with an `action_task` row |
 | `AppClaim`, `AppAnswer` | `src/store/domain/app_call.zig` `ClaimNext` (first claim wins, `action.ready_sql`); `src/server_replies.zig` answer route, `SettleAttempt` with the claimant handle |
 | `AppExpire`, `CutOff`, `LineCloses` | `app_call.zig` `ExpireOne`; `src/execution_turn.zig` `cutOffClosedLines` running `RecoverUncertain` `.closed`; `src/line_intake.zig` `OpenLines` |

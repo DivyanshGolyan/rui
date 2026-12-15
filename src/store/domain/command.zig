@@ -37,7 +37,6 @@ const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const action_domain = @import("action.zig");
 const app_call_domain = @import("app_call.zig");
-const session_inbox = @import("session_inbox.zig");
 const rules = @import("../rules/rule.zig");
 const configuration_domain = @import("configuration.zig");
 const content_domain = @import("content.zig");
@@ -726,6 +725,12 @@ fn agentMessageKey(buffer: *[idempotency_key.max_bytes]u8, action_id: u64) []con
     return std.fmt.bufPrint(buffer, "rui.core/message_agent/{d}", .{action_id}) catch unreachable;
 }
 
+fn reachTarget(target: []const u8, key: []const u8, receiver: ?*const target_session.Row) message_admission.Reach {
+    const found: ?message_admission.Target = if (receiver) |row| .{ .archive = row.archive_state, .served = row.served } else null;
+    const hold = history_import_domain.Step.hold(null, key, if (receiver) |row| row.importing else false, false);
+    return message_admission.reach(target, hold == .refused, found);
+}
+
 pub const DeliverAgentMessage = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .outcome = .{.always}, .skill = .{.paged} });
     pub const round_budget = 3;
@@ -792,8 +797,7 @@ pub const DeliverAgentMessage = struct {
     fn decide(t: *DeliverAgentMessage, r: *transition.Round(DeliverAgentMessage)) !transition.Next(DeliverAgentMessage) {
         if (t.facts.?.stopped) return .{ .done = .stopped };
         const target = t.input.target;
-        const found: ?message_admission.Target = if (t.receiver) |*receiver| .{ .archive = receiver.archive_state, .served = receiver.served } else null;
-        t.reach = message_admission.reach(target, history_import_domain.Step.hold(null, t.key, if (t.receiver) |*receiver| receiver.importing else false, false) == .refused, found);
+        t.reach = reachTarget(target, t.key, if (t.receiver) |*row| row else null);
         t.result = switch (t.reach) {
             .refuse => |code| switch (code) {
                 .invalid_session_reference, .unknown_session => std.fmt.bufPrint(&t.result_buffer, "No Session {s} in this Store; nothing was sent.", .{target}) catch unreachable,
@@ -836,20 +840,16 @@ pub const DeliverAgentMessage = struct {
     }
 };
 
-fn childEndingKey(buffer: *[idempotency_key.max_bytes]u8, turn_id: u64) []const u8 {
-    return std.fmt.bufPrint(buffer, "rui.core/ending/{d}", .{turn_id}) catch unreachable;
-}
-
-const owed_ending_facts = rsql.Read(.{
+const ending_facts = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("child") ++ ",e.target_ref AS parent,t.outcome_code,t.outcome_content_id,c.digest,c.byte_length," ++ turn_domain.report_columns ++ "," ++
-        action_domain.ending_stop_sql ++ " FROM session_inbox e @index(session_inbox_open) JOIN turn t ON t.turn_id=e.source_id " ++
-        "JOIN session child ON child.session_ref=t.session_ref JOIN session_state child_state ON child_state.session_ref=child.session_ref " ++ content_domain.Field.join("c", "t.outcome_content_id") ++
-        "WHERE e.applied_at=0 AND e.kind='ending' AND e.source_id=?1 AND e.message_delivered=0 AND " ++ session_inbox.present("e.target_ref"),
-    .Args = struct { turn_id: u64 },
+    .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("child") ++ ",t.outcome_code,t.outcome_content_id,c.digest,c.byte_length," ++ turn_domain.report_columns ++ "," ++
+        "EXISTS(SELECT 1 FROM command st WHERE st.selected_turn_id=t.turn_id) AS stopped," ++
+        TurnOutcome.confirmsParentSql("t") ++ " AS confirmation " ++
+        "FROM turn t JOIN session child ON child.session_ref=t.session_ref JOIN session_state child_state ON child_state.session_ref=child.session_ref " ++ content_domain.Field.join("c", "t.outcome_content_id") ++
+        "WHERE t.turn_id=?1 AND child.session_ref=?2 AND child.created_seq=?3 AND t.outcome_code IS NOT NULL",
+    .Args = struct { turn_id: u64, origin: Bounded(session_id.bytes), birth: u64 },
     .Row = struct {
         child: rsql.SessionHead,
-        parent: Bounded(session_id.bytes),
         outcome_code: Bounded(outcome_code.max_bytes),
         outcome_content_id: ?rsql.Positive,
         digest: ?[32]u8,
@@ -859,15 +859,21 @@ const owed_ending_facts = rsql.Read(.{
         outcome_report_code_cut: bool,
         outcome_report_message_cut: bool,
         stopped: bool,
-        quiet: bool,
+        confirmation: bool,
     },
     .cardinality = .optional,
 });
 
-const settle_owed_ending = rsql.Write(.{
-    .sql = "UPDATE session_inbox SET message_delivered=1,applied_at=CASE WHEN position IS NULL THEN 0 ELSE @now END,outcome=CASE WHEN position IS NULL THEN NULL ELSE 'applied' END WHERE target_ref=?2 AND kind='ending' AND source_id=?1 AND applied_at=0 AND message_delivered=0",
-    .Args = struct { turn_id: u64, parent: []const u8 },
+const record_ending = rsql.Write(.{
+    .sql = "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,message_delivered,applied_at,outcome) VALUES(?1,?2,?3,'ending',?4,?5,1,@now,'applied')",
+    .Args = struct { id: u64, target: []const u8, source: []const u8, turn: u64, position: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+const complete_ending = rsql.Write(.{
+    .sql = "UPDATE session_inbox @index(session_inbox_source) SET message_delivered=1 WHERE target_ref=?1 AND kind='ending' AND source_id=?2 AND message_delivered=0",
+    .Args = struct { target: []const u8, turn: u64 },
+    .expect = .{ .at_most = 1 },
 });
 
 const unavailable_answer_text = "[Rui: this agent's answer is unavailable.]";
@@ -883,84 +889,108 @@ fn endingText(buffer: []u8, ending: turn_ending.TurnEnding, report: ?[]const u8,
     }) catch unreachable;
 }
 
+pub fn nextDelivery(a: anytype, discovery: *peer.Discovery, out: *?peer.Envelope) !void {
+    out.* = try discovery.next(a);
+    const mail = if (out.*) |*value| value else return;
+    if (!mail.needsPayload()) return;
+    var row: ending_facts.Row = undefined;
+    var found: store_access.Found = .pending;
+    a.readInto(ending_facts, .{ .turn_id = mail.row.cause_position.get(), .origin = mail.row.origin_ref, .birth = mail.row.origin_seq }, &row, &found);
+    try a.run();
+    if (found.get()) mail.ending = try endingPayload(&row);
+}
+
+fn endingPayload(row: *const ending_facts.Row) !peer.Ending {
+    const outcome = try TurnOutcome.decode(row.outcome_code.slice(), if (row.outcome_content_id) |id| @intCast(id.get()) else null);
+    const information = message_admission.Information.fromCommand(row.confirmation);
+    var payload: peer.Ending = .{ .child = row.child, .wakes = information.wakes() };
+    if (!payload.wakes) return payload;
+    switch (try outcome.answer(row.byte_length, row.digest)) {
+        .present => |answer| {
+            payload.answer = .{ .length = answer.length, .digest = answer.digest };
+            payload.content_id = answer.id;
+        },
+        .unavailable => try payload.text.set(unavailable_answer_text),
+        .none => {
+            const report = try outcome.decodeReport(&.{ .code = row.outcome_report_code, .message = row.outcome_report_message, .code_cut = row.outcome_report_code_cut, .message_cut = row.outcome_report_message_cut });
+            var line: [outcome_code.max_report_bytes]u8 = undefined;
+            var text: [96 + outcome_code.max_report_bytes + model_refusal_guidance.len]u8 = undefined;
+            try payload.text.set(endingText(&text, outcome.ending(row.stopped), if (report.isEmpty()) null else report.joined(&line), std.mem.eql(u8, row.outcome_code.slice(), "provider_model_unavailable")));
+        },
+    }
+    return payload;
+}
+
 pub const DeliverChildEnding = struct {
-    pub const rounds = transition.rounds(.{ .owed = .{.always}, .parent = .{.branch}, .skill = .{.paged} });
+    pub const path: transition.Path = .edge;
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .skill = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
-    pub const begin: ?rounds.At = .owed;
-    pub const Input = struct { turn_id: u64, captured: ?*const skills_domain.MessageCapture, ending: *Ending };
-
-    pub const Ending = struct {
-        owed: owed_ending_facts.Result,
-        text_buffer: [96 + outcome_code.max_report_bytes + model_refusal_guidance.len]u8,
-    };
-    pub const Result = bool;
+    pub const begin: ?rounds.At = .skill;
+    pub const Input = struct { mail: *const peer.Envelope, captured: ?*const skills_domain.MessageCapture };
+    pub const Result = peer.Receipt;
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{};
     pub const Declined = error{};
 
     input: Input,
-    key_buffer: [idempotency_key.max_bytes]u8 = undefined,
-    key: []const u8 = &.{},
-    outcome: TurnOutcome = undefined,
-    text: []const u8 = &.{},
-    answer: turn_domain.TurnOutcome.Answer = .none,
+    receipt: DeliveryFacts = .{},
     receiver: target_session.Result = null,
     message: content_domain.Import = undefined,
     skills: skills_domain.SavingBound = .{},
 
     pub fn step(t: *DeliverChildEnding, r: *transition.Round(DeliverChildEnding), ran: ?rounds.At) !transition.Next(DeliverChildEnding) {
+        const mail = t.input.mail;
         const at = ran orelse {
-            t.key = childEndingKey(&t.key_buffer, t.input.turn_id);
-            r.read(owed_ending_facts, .{ .turn_id = t.input.turn_id }, &t.input.ending.owed);
-            return .{ .round = .owed };
+            t.receipt.read(r, mail);
+            readTarget(r, mail.target(), &t.receiver);
+            if (mail.message()) |payload| {
+                t.message = if (payload.answer) |answer| .{ .length = answer.length, .digest = answer.digest, .private = false } else .ofBytes(payload.text.slice(), false);
+                content_domain.lookup(r, &t.message);
+            }
+            return .{ .round = .facts };
         };
         switch (at) {
-            .owed => {
-                const found = if (t.input.ending.owed) |*row| row else return .{ .done = false };
-                r.obligationsChanged(found.child);
-                r.write(settle_owed_ending, .{ .turn_id = t.input.turn_id, .parent = found.parent.slice() });
-                if (found.quiet) return finish(r);
-                t.outcome = try TurnOutcome.decode(found.outcome_code.slice(), if (found.outcome_content_id) |id| @intCast(id.get()) else null);
-                const report = try t.outcome.decodeReport(&.{ .code = found.outcome_report_code, .message = found.outcome_report_message, .code_cut = found.outcome_report_code_cut, .message_cut = found.outcome_report_message_cut });
-                var line: [outcome_code.max_report_bytes]u8 = undefined;
-                t.text = endingText(&t.input.ending.text_buffer, t.outcome.ending(found.stopped), if (report.isEmpty()) null else report.joined(&line), std.mem.eql(u8, found.outcome_code.slice(), "provider_model_unavailable"));
-                readTarget(r, found.parent.slice(), &t.receiver);
-                t.answer = try t.outcome.answer(found.byte_length, found.digest);
-                if (t.answer == .unavailable) t.text = unavailable_answer_text;
-                t.message = switch (t.answer) {
-                    .present => |answer| .{ .length = answer.length, .digest = answer.digest, .private = false },
-                    .none, .unavailable => .ofBytes(t.text, false),
+            .facts => {
+                if (try t.receipt.verdict(mail)) |reply| return .{ .done = reply };
+                const parent = if (t.receiver) |*row| row else return .{ .done = .gone };
+                if (mail.message() != null) switch (reachTarget(mail.target(), mail.local_key.slice(), parent)) {
+                    .refuse => |code| switch (code) {
+                        .session_archiving, .session_importing => return .{ .done = .deferred },
+                        .invalid_session_reference, .unknown_session => return .{ .done = .gone },
+                    },
+                    .restore_and_admit => archive_membership.restore(r, parent.session),
+                    .admit => {},
                 };
-                content_domain.lookup(r, &t.message);
-                return .{ .round = .parent };
-            },
-            .parent => {
-                if (r.faults().content_import) return error.InjectedContentImportFailure;
-                const parent = if (t.receiver) |*row| row else return error.CorruptStore;
-                if (parent.archive_state != .active) return finish(r);
-                const found = &t.input.ending.owed.?;
-                const content_id: u64, const content_digest: [32]u8 = switch (t.answer) {
-                    .present => |answer| .{ try content_parts.Saving.saveRetained(&t.message, answer.id, r.faults()), answer.digest },
-                    .none, .unavailable => .{ try content_parts.Saving.saveBytes(r, &t.message, t.text, r.faults()), content_string.digest(t.text) },
-                };
-                const digest = sentDigest("rui/core/child_ending/v1", &content_digest);
-                const admission_id = try admitFromSession(r, &found.child, &parent.session, t.key, content_id, &digest, null, &.{ .accepted = true }, skillTotals(t.input.captured), t.message.sized());
-                t.skills = .of(admission_id, &parent.session, boundOf(t.input.captured));
+                const turn = mail.row.cause_position.get();
+                try DeliveryFacts.queueReceipt(r, mail);
+                r.obligationsChanged(parent.session);
+                if (mail.row.kind == .input) {
+                    r.write(complete_ending, .{ .target = mail.target(), .turn = turn });
+                } else {
+                    const position = try (try r.positions(parent.session)).take(1);
+                    r.write(record_ending, .{ .id = try r.identity(.inbox_id), .target = mail.target(), .source = mail.row.origin_ref.slice(), .turn = turn, .position = position });
+                    peer.publish(r, mail.target(), position, turn, mail);
+                }
+                if (mail.message()) |payload| try t.admit(r, payload, parent);
             },
             .skill => try t.skills.save(r, r.faults()),
         }
         if (t.skills.lookupNext(r)) return .{ .round = .skill };
-        return finish(r);
-    }
-
-    fn finish(r: *transition.Round(DeliverChildEnding)) !transition.Next(DeliverChildEnding) {
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
     }
 
+    fn admit(t: *DeliverChildEnding, r: *transition.Round(DeliverChildEnding), payload: *const peer.Ending, parent: *const target_session.Row) !void {
+        if (r.faults().content_import) return error.InjectedContentImportFailure;
+        const content_id = if (payload.content_id) |id| try content_parts.Saving.saveRetained(&t.message, id, r.faults()) else try content_parts.Saving.saveBytes(r, &t.message, payload.text.slice(), r.faults());
+        const digest = sentDigest("rui/core/child_ending/v1", &t.message.digest);
+        const admission_id = try admitFromSession(r, &payload.child, &parent.session, t.input.mail.local_key.slice(), content_id, &digest, null, &.{ .accepted = true }, skillTotals(t.input.captured), t.message.sized());
+        t.skills = .of(admission_id, &parent.session, boundOf(t.input.captured));
+    }
+
     pub fn committed(_: *const DeliverChildEnding) Result {
-        return true;
+        return .applied;
     }
 };
 
@@ -1778,7 +1808,6 @@ pub const StopSession = struct {
     target: stop_target.Result = null,
     recipient: peer.Evidence = undefined,
     turn: stop_turn.Result = null,
-    archive_endings: archive_ending_count.Row = .{ .count = 0 },
     selection: stop_selection.Result = undefined,
     interrupted: stop_interrupted.Result = undefined,
     answer: StoredAnswer = undefined,
@@ -1795,7 +1824,6 @@ pub const StopSession = struct {
             if (session_id.valid(session)) {
                 r.read(stop_target, .{ .session = session }, &t.target);
                 r.read(stop_turn, .{ .session = session }, &t.turn);
-                if (t.input.archive) r.read(archive_ending_count, .{ .parent = session }, &t.archive_endings);
             }
             return .{ .round = .facts };
         };
@@ -1836,7 +1864,7 @@ pub const StopSession = struct {
         }
 
         if (t.input.incoming != null) {
-            if (!t.recipient.canApply())
+            if (!t.recipient.canApply(t.input.incoming.?))
                 return .{ .done = .{ .reply = .{ .rejected = .{ .replayed = false, .code = .unknown_session } } } };
         }
         const rejection: ?mutation_answer.SessionStopRejection = if (!session_id.valid(session)) .invalid_session_reference else if (t.target == null) .unknown_session else null;
@@ -1856,7 +1884,7 @@ pub const StopSession = struct {
         const selection = SessionStopSelection{ .selected_turn_id = if (t.turn) |open| open.turn_id.get() else null, .admission_cutoff = found.admission_cutoff };
         const stop_position = try positions.take(1);
         const local_key = if (t.input.incoming) |mail| local: {
-            try queueCommand(r, key, kind, session, &t.input.digest, null, null, &t.answer, .{});
+            try DeliveryFacts.queueReceipt(r, mail);
             break :local mail.local_key.slice();
         } else key;
         const seq = try queueStop(r, local_key, kind, session, &t.input.digest, &t.answer, .{ .archived = if (t.input.archive) true else null }, .{ .session = head.*, .selected_turn_id = selection.selected_turn_id, .admission_cutoff = selection.admission_cutoff, .position = stop_position, .parent_caused = t.input.incoming != null, .action_cutoff = found.action_cutoff });
@@ -1865,7 +1893,6 @@ pub const StopSession = struct {
         if (t.input.archive) {
             r.write(clear_pin, .{ .session = head.* });
             archive_membership.archive(r, head.*, seq);
-            if (t.archive_endings.count != 0) r.writeCount(suppress_archive_endings, .{ .parent = &head.ref }, t.archive_endings.count);
         }
         std.debug.assert(stop_position == positions.firstTaken());
         t.trace = r.faults().control_trace;
@@ -1927,52 +1954,69 @@ pub const StopSession = struct {
         return .commit;
     }
 
-    pub fn announced(t: *const StopSession) ?store_core.Announcement {
-        if (t.input.incoming != null or (t.target != null and t.target.?.child_count != 0)) return .peer;
-        return null;
-    }
-
     pub fn committed(t: *const StopSession) Result {
         if (t.reply == .accepted) if (t.trace) |trace| trace.mark(.durable_acceptance);
         return .{ .reply = t.reply };
     }
 };
 
+const DeliveryFacts = struct {
+    receipt: saved_command.Result = null,
+    target: peer.Evidence = undefined,
+
+    fn read(facts: *DeliveryFacts, a: anytype, mail: *const peer.Envelope) void {
+        lookupCommand(a, mail.key.slice(), &facts.receipt);
+        peer.checkTarget(a, mail, &facts.target);
+    }
+
+    fn kind(mail: *const peer.Envelope) cli_value.CommandKind {
+        return if (mail.row.kind == .stop) .session_stop else .message;
+    }
+
+    fn queueReceipt(r: anytype, mail: *const peer.Envelope) !void {
+        try queueCommand(r, mail.key.slice(), kind(mail), mail.target(), &mail.digest(), null, null, &.{ .accepted = true }, .{});
+        r.peerChanged();
+    }
+
+    fn verdict(facts: *const DeliveryFacts, mail: *const peer.Envelope) !?peer.Receipt {
+        return switch (try classify(mutation_answer.SessionStopRejection, &facts.receipt, kind(mail), mail.target(), &mail.digest())) {
+            .accepted => .replayed,
+            .fresh => if (facts.target.canApply(mail)) null else .gone,
+            .conflict, .rejected => .conflict,
+        };
+    }
+};
+
 pub const AcknowledgeDelivery = struct {
     pub const path: transition.Path = .edge;
-    pub const rounds = transition.rounds(.{ .evidence = .{.always} });
-    pub const round_budget = 2;
+    pub const rounds = transition.rounds(.{});
+    pub const round_budget = 1;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = null;
-    pub const Input = *const peer.Envelope;
+    pub const Input = struct { mail: *const peer.Envelope, accepted: bool, present: bool };
     pub const Result = bool;
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{};
     pub const Declined = error{};
 
     input: Input,
-    receipt: saved_command.Result = null,
-    target: peer.Evidence = undefined,
 
-    pub fn step(t: *AcknowledgeDelivery, r: *transition.Round(AcknowledgeDelivery), ran: ?rounds.At) !transition.Next(AcknowledgeDelivery) {
-        const mail = t.input;
-        if (ran == null) {
-            lookupCommand(r, mail.key.slice(), &t.receipt);
-            peer.checkTarget(r, mail, &t.target);
-            return .{ .round = .evidence };
-        }
-        const accepted = switch (try classify(mutation_answer.SessionStopRejection, &t.receipt, .session_stop, mail.target(), &mail.digest())) {
-            .accepted => true,
-            .fresh => if (t.target.canApply()) return .{ .done = false } else false,
-            .conflict, .rejected => return error.CorruptStore,
+    pub fn readReceipt(a: anytype, mail: *const peer.Envelope) !?AcknowledgeDelivery.Input {
+        var facts: DeliveryFacts = .{};
+        facts.read(a, mail);
+        try a.run();
+        const accepted = switch (try facts.verdict(mail) orelse return null) {
+            .replayed => true,
+            .gone => false,
+            else => return error.CorruptStore,
         };
-        peer.record(r, mail, accepted, t.target.present);
-        if (r.faults().before_commit) return error.InjectedCommitFailure;
-        return .commit;
+        return .{ .mail = mail, .accepted = accepted, .present = facts.target.present };
     }
 
-    pub fn announced(_: *const AcknowledgeDelivery) ?store_core.Announcement {
-        return .peer;
+    pub fn step(t: *AcknowledgeDelivery, r: *transition.Round(AcknowledgeDelivery), _: ?rounds.At) !transition.Next(AcknowledgeDelivery) {
+        peer.record(r, t.input.mail, t.input.accepted, t.input.present);
+        if (r.faults().before_commit) return error.InjectedCommitFailure;
+        return .commit;
     }
 
     pub fn committed(_: *const AcknowledgeDelivery) Result {
@@ -1994,19 +2038,6 @@ const unattempted_stop_content: content_domain.Import = blk: {
     @setEvalBranchQuota(1_000_000);
     break :blk .ofBytes(unattempted_stop_text, false);
 };
-
-const archive_ending_count = rsql.Read(.{
-    .sql = "SELECT count(*) AS count FROM session_inbox ending WHERE ending.applied_at=0 AND ending.kind='ending' AND ending.target_ref=?1 AND ending.message_delivered=0 AND ending.suppress_message=0",
-    .Args = struct { parent: []const u8 },
-    .Row = struct { count: u32 },
-    .cardinality = .one,
-});
-
-const suppress_archive_endings = rsql.Write(.{
-    .sql = "UPDATE session_inbox SET suppress_message=1 WHERE applied_at=0 AND kind='ending' AND target_ref=?1 AND message_delivered=0 AND suppress_message=0",
-    .Args = struct { parent: []const u8 },
-    .expect = .{ .counted = .{ .otherwise = error.StopSelectionChanged } },
-});
 
 const archive_request = rsql.Read(.{
     .sql = "SELECT archived FROM command WHERE command_key=?1",
@@ -2041,13 +2072,6 @@ pub const ArchiveSession = struct {
             },
             .restore => |*restore| return restore.step(r, ran),
         }
-    }
-
-    pub fn announced(t: *const ArchiveSession) ?store_core.Announcement {
-        return switch (t.way) {
-            .stop => |*stop| stop.announced(),
-            .restore => null,
-        };
     }
 
     pub fn committed(t: *const ArchiveSession) Result {

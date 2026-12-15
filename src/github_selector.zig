@@ -139,7 +139,7 @@ const Parser = struct {
     }
 
     fn covered(self: *Parser, base: Selector, exclude: []const Selector) ParseError!bool {
-        const fields = schema.fields(base.event).?;
+        const fields = catalog.fields(self.target, base.event).?;
         const domain = try self.arena.alloc(Condition, fields.len);
         var used = base.conditions.len;
         @memcpy(domain[0..used], base.conditions);
@@ -240,7 +240,7 @@ const Parser = struct {
             pattern = item.object.get("match");
         }
         if (event != .string) return self.fail(.{ .@"error" = .invalid_pattern, .path = event_path });
-        const fields = schema.fields(event.string) orelse return self.fail(.{ .@"error" = .unknown_event, .path = event_path, .value = Scalar.from(event) });
+        const fields = catalog.fields(self.target, event.string) orelse return self.fail(.{ .@"error" = .unknown_event, .path = event_path, .value = Scalar.from(event) });
         const supported = catalog.events(self.target);
         if (!catalog.supports(self.target, event.string)) return self.fail(.{ .@"error" = .unsupported_event, .path = event_path, .value = Scalar.from(event), .allowed = supported });
         const match = pattern orelse return .{ .event = event.string, .conditions = &.{} };
@@ -606,4 +606,17 @@ test "GitHub selectors bound exclusion work separately from enum validation" {
     const result = try parse(a, args, .check_run);
     try std.testing.expectEqual(.pattern_too_complex, result.invalid.@"error");
     try std.testing.expectEqualStrings("exclude", result.invalid.path);
+}
+
+test "GitHub selectors limit merge queue actions to direct pull requests" {
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    inline for (.{ "enqueued", "dequeued" }) |name| {
+        const args = try json(a, "{\"until\":[{\"event\":\"pull_request\",\"match\":{\"action\":\"" ++ name ++ "\"}}]}");
+        try std.testing.expect((try parse(a, args, .pull_request)) == .ok);
+        const rejected = (try parse(a, args, .repository)).invalid;
+        try std.testing.expect(rejected.@"error" == .invalid_value);
+        try std.testing.expect(!contains(rejected.allowed, name));
+    }
 }

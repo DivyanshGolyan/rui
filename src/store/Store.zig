@@ -1326,6 +1326,7 @@ pub const Store = struct {
     }
 
     pub fn receiveStop(self: *Store, mail: *const peer.Envelope, faults: Faults) peer.Receipt {
+        std.debug.assert(mail.row.kind == .stop);
         return self.queue().write(receiveStopHeld, .{ self, mail, faults });
     }
 
@@ -1348,11 +1349,28 @@ pub const Store = struct {
     }
 
     pub fn acknowledgeDelivery(self: *Store, mail: *const peer.Envelope, faults: Faults) !bool {
-        return self.queue().write(acknowledgeDeliveryHeld, .{ self, mail, faults });
+        const receipt = try self.readReceipt(mail) orelse return false;
+        return self.recordReceipt(receipt, faults);
     }
 
-    fn acknowledgeDeliveryHeld(self: *Store, mail: *const peer.Envelope, faults: Faults) !bool {
-        return transition.apply(self, command_domain.AcknowledgeDelivery, mail, faults);
+    pub fn readReceipt(self: *Store, mail: *const peer.Envelope) !?command_domain.AcknowledgeDelivery.Input {
+        return self.queue().run(readReceiptHeld, .{ self, mail });
+    }
+
+    pub fn recordReceipt(self: *Store, receipt: command_domain.AcknowledgeDelivery.Input, faults: Faults) !bool {
+        return self.queue().write(recordReceiptHeld, .{ self, receipt, faults });
+    }
+
+    fn readReceiptHeld(self: *Store, mail: *const peer.Envelope) !?command_domain.AcknowledgeDelivery.Input {
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: EdgeReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finish(Ordinary.none, command_domain.AcknowledgeDelivery.readReceipt(&access, mail));
+    }
+
+    fn recordReceiptHeld(self: *Store, receipt: command_domain.AcknowledgeDelivery.Input, faults: Faults) !bool {
+        return transition.apply(self, command_domain.AcknowledgeDelivery, receipt, faults);
     }
 
     pub fn interruptModel(
@@ -2393,17 +2411,15 @@ pub const Store = struct {
         return transition.apply(self, app_call_steps.ExpireOne, .{ .now_ms = now_ms }, faults);
     }
 
-    pub fn deliverChildEnding(self: *Store, turn_id: u64, faults: Faults) !bool {
-        return self.deliverChildEndingBound(turn_id, null, faults);
+    pub fn receiveEnding(self: *Store, mail: *const peer.Envelope, captured: ?*const skills_domain.MessageCapture, faults: Faults) !peer.Receipt {
+        std.debug.assert(mail.row.kind != .stop);
+        return self.queue().write(receiveEndingHeld, .{ self, mail, captured, faults });
     }
 
-    pub fn deliverChildEndingBound(self: *Store, turn_id: u64, captured: ?*const skills_domain.MessageCapture, faults: Faults) !bool {
-        return self.queue().write(deliverChildEndingHeld, .{ self, turn_id, captured, faults });
-    }
-
-    fn deliverChildEndingHeld(self: *Store, turn_id: u64, captured: ?*const skills_domain.MessageCapture, faults: Faults) !bool {
-        var ending: command_domain.DeliverChildEnding.Ending = undefined;
-        return transition.apply(self, command_domain.DeliverChildEnding, .{ .turn_id = turn_id, .captured = captured, .ending = &ending }, faults);
+    fn receiveEndingHeld(self: *Store, mail: *const peer.Envelope, captured: ?*const skills_domain.MessageCapture, faults: Faults) !peer.Receipt {
+        const receipt = try transition.apply(self, command_domain.DeliverChildEnding, .{ .mail = mail, .captured = captured }, faults);
+        if (receipt == .deferred) self.identities().discovery.skipPairOnce(mail);
+        return receipt;
     }
 
     pub fn deliverSessionForward(self: *Store, inbox_id: u64, faults: Faults) !bool {
@@ -2472,20 +2488,21 @@ pub const Store = struct {
     }
 
     pub fn nextDelivery(self: *Store) !?peer.Envelope {
-        return self.queue().run(nextDeliveryHeld, .{self});
+        var mail: ?peer.Envelope = null;
+        try self.queue().run(nextDeliveryHeld, .{ self, &mail });
+        return mail;
     }
 
-    fn nextDeliveryHeld(self: *Store) !?peer.Envelope {
+    fn nextDeliveryHeld(self: *Store, out: *?peer.Envelope) !void {
         const entry = try enter(self, .none);
         defer entry.release();
         const values = self.identities();
-        if (values.peer_mail.quiet()) return null;
+        if (values.peer_mail.quiet()) return;
         const seen = values.peer_mail.writes;
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        const mail = try entry.finish(Ordinary.none, values.discovery.next(&access));
-        values.peer_mail.found(seen, mail != null);
-        return mail;
+        try entry.finish(Ordinary.none, command_domain.nextDelivery(&access, &values.discovery, out));
+        values.peer_mail.found(seen, out.* != null);
     }
 
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
@@ -3237,7 +3254,7 @@ const scratch_align = @max(@alignOf(command_domain.Configuring), @alignOf(model_
 const accepted_settlement_growth = 20184;
 
 comptime {
-    if (scratch_bytes > 28328)
+    if (scratch_bytes > 28336)
         @compileError(std.fmt.comptimePrint("the Store's scratch is {d} bytes, the configuring scratch {d} and the settlement batch {d}; restate them here", .{ scratch_bytes, @sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch) }));
     if (@sizeOf(model_settlement_domain.Batch) - 4888 > accepted_settlement_growth) @compileError("the settlement batch outgrew what the owner accepted");
 }
