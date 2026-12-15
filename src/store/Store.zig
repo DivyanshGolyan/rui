@@ -1794,25 +1794,31 @@ pub const Store = struct {
         return if (preparation.pending()) .progress else .{ .done = null };
     }
 
+    pub fn advanceModelAdmissionReads(self: *Store, preparation: *model_admission_domain.AdmissionPreparation) !bool {
+        if (!preparation.pending() or preparation.pendingReady()) return false;
+        errdefer preparation.deinit();
+        if (preparation.phase == .weighing) {
+            if (try self.advancePartsPressure(&preparation.read)) preparation.phase = .ready;
+        } else _ = try self.advanceHistoryFloor(preparation.floor.?.value);
+        return true;
+    }
+
     pub fn admitModels(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.StartWhenIdle, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission) !usize {
         if (out.len == 0) return 0;
-        errdefer preparation.deinit();
         const Work = model_admission_domain.AdmitModel.Work;
         var work: Work = .{ .select = .{} };
         if (preparation.pending()) {
             const owner = preparation.owner();
             if (preparation.kind != admission_kind) {
                 work.select.skip = owner;
-            } else if (preparation.pendingReady()) {
+            } else if (!try self.advanceModelAdmissionReads(preparation)) {
                 work.select.target = owner;
             } else {
-                if (preparation.phase == .weighing) {
-                    if (try self.advancePartsPressure(&preparation.read)) preparation.phase = .ready;
-                } else _ = try self.advanceHistoryFloor(preparation.floor.?.value);
                 if (out.len == 1) return 0;
                 work.select.skip = owner;
             }
         }
+        errdefer preparation.deinit();
         if (faults.admission_timing) |timing| timing.requested_ns = Faults.AdmissionTiming.now(self.io);
         while (true) switch (try self.queue().write(admitModelsWatched, .{ self, admission_kind, faults, start, preparation, out, work })) {
             .done => |n| {
