@@ -17871,8 +17871,9 @@
                   "start_agent",
                   "stop_action",
                   "timer",
-                  "watch_github_pr",
-                  "web_search"
+                  "watch_github",
+                  "web_search",
+                  "watch_github_pr"
                 ]
               },
               "presentation": {
@@ -18461,8 +18462,9 @@
                   "start_agent",
                   "stop_action",
                   "timer",
-                  "watch_github_pr",
-                  "web_search"
+                  "watch_github",
+                  "web_search",
+                  "watch_github_pr"
                 ]
               },
               "permission_revision": {

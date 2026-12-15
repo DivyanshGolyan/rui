@@ -546,26 +546,51 @@ const BashLane = struct {
     prepared: bash.Prepared,
 };
 
+const MappedBashLane = struct {
+    lane: BashLane,
+    arguments_head: store_module.ArgumentsHead,
+};
+
+comptime {
+    const page = std.heap.page_size_min;
+    if (std.mem.alignForward(usize, @sizeOf(MappedBashLane), page) != std.mem.alignForward(usize, @sizeOf(BashLane), page))
+        @compileError("a mapped Bash lane's arguments head must fit in the slack of the lane's own pages");
+}
+
 const BashLaneMemory = struct {
     base: BashLane,
-    mapped: [store_module.cohort_max - 1]?*BashLane,
+    base_head: ?*store_module.ArgumentsHead,
+    mapped: [store_module.cohort_max - 1]?*MappedBashLane,
 
     fn at(memory: *BashLaneMemory, lane: u8) *BashLane {
-        return if (lane == 0) &memory.base else memory.mapped[lane - 1].?;
+        return if (lane == 0) &memory.base else &memory.mapped[lane - 1].?.lane;
+    }
+
+    fn head(memory: *BashLaneMemory, lane: u8) ?*store_module.ArgumentsHead {
+        return if (lane == 0) memory.base_head else &memory.mapped[lane - 1].?.arguments_head;
     }
 
     fn reserve(memory: *BashLaneMemory, lane: u8) bool {
-        if (lane == 0 or memory.mapped[lane - 1] != null) return true;
-        const fresh = pages.Mapped(BashLane).map() catch return false;
+        if (lane == 0) {
+            if (memory.base_head == null) memory.base_head = if (pages.Mapped(store_module.ArgumentsHead).map()) |fresh| fresh.value else |_| null;
+            return true;
+        }
+        if (memory.mapped[lane - 1] != null) return true;
+        const fresh = pages.Mapped(MappedBashLane).map() catch return false;
         memory.mapped[lane - 1] = fresh.value;
         return true;
     }
 
     fn release(memory: *BashLaneMemory, lanes: []const u8) void {
         for (lanes) |lane| {
-            if (lane == 0) continue;
+            if (lane == 0) {
+                const held = memory.base_head orelse continue;
+                (pages.Mapped(store_module.ArgumentsHead){ .value = held }).unmap();
+                memory.base_head = null;
+                continue;
+            }
             const held = memory.mapped[lane - 1] orelse continue;
-            (pages.Mapped(BashLane){ .value = held }).unmap();
+            (pages.Mapped(MappedBashLane){ .value = held }).unmap();
             memory.mapped[lane - 1] = null;
         }
     }
@@ -2847,6 +2872,7 @@ fn prepareBashAttempt(run: *Run, workspace: *Workspace, slot: *ExecutionSlot) vo
     const active = &slot.bash_preparing;
     active.stage = .preparing;
     const input = &workspace.bash_lanes.at(active.lane).input;
+    const head = workspace.bash_lanes.head(active.lane);
     const action_binding = active.attempt.binding;
     run.shared.probes.traceAction("bash_prepare_start", action_binding);
     const arguments = run.shared.store.locate(input.runner.bash.arguments);
@@ -2854,6 +2880,7 @@ fn prepareBashAttempt(run: *Run, workspace: *Workspace, slot: *ExecutionSlot) vo
         bashScratch(run),
         run.shared.allocator,
         arguments,
+        if (head) |kept| kept.of(input.runner.bash.arguments) else &.{},
         input,
         run.shared.lease.paths.selector(),
         run.settings.bash_path,
@@ -3268,14 +3295,10 @@ fn admitNewAttempt(
         return .no_work;
     }
     if (pending.pending() and !pending.pendingReady()) return .progress;
-    const lanes = store_module.cohort_max -| (run.slots.count(.model_preparing) + run.slots.count(.model_authenticating));
-    var tokens: [store_module.cohort_max]execution.CustodyToken = undefined;
-    var width: usize = 0;
-    while (width < lanes) : (width += 1) {
-        if (!coverNextCall(run)) break;
-        tokens[width] = run.custody.reserve() orelse break;
-    }
-    if (width == 0) return if (lanes != 0 and run.custody.dispatchCapacity(true).hasCredit()) .retry_later else .no_work;
+    const lanes: AdmissionLanes = .reserve(run);
+    if (lanes.width == 0) return lanes.idle(run);
+    const width = lanes.width;
+    const tokens = &lanes.tokens;
     var timing: store_module.Faults.AdmissionTiming = undefined;
     var faults = run.shared.probes.storeFaults(.attempt_admission);
     if (run.shared.probes.hooks.phase_trace) faults.admission_timing = &timing;
@@ -3295,6 +3318,25 @@ fn admitNewAttempt(
     return .admitted;
 }
 
+const AdmissionLanes = struct {
+    open: usize,
+    tokens: [store_module.cohort_max]execution.CustodyToken = undefined,
+    width: usize = 0,
+
+    fn reserve(run: *Run) AdmissionLanes {
+        var lanes: AdmissionLanes = .{ .open = store_module.cohort_max -| (run.slots.count(.model_preparing) + run.slots.count(.model_authenticating)) };
+        while (lanes.width < lanes.open) : (lanes.width += 1) {
+            if (!coverNextCall(run)) break;
+            lanes.tokens[lanes.width] = run.custody.reserve() orelse break;
+        }
+        return lanes;
+    }
+
+    fn idle(lanes: *const AdmissionLanes, run: *Run) execution_turn.Admission {
+        return if (lanes.open != 0 and run.custody.dispatchCapacity(true).hasCredit()) .retry_later else .no_work;
+    }
+};
+
 fn startOf(run: *Run, preparation: *model_adapter.Preparation) store_module.HistoricalStart {
     return .{ .view = &preparation.page, .settings = &preparation.settings, .remembered = model_adapter.remembered(&run.history_memos) };
 }
@@ -3306,19 +3348,21 @@ fn admitRetryAttempt(
     scanned: *bool,
     due_ms: *?u64,
 ) execution_turn.Admission {
-    if (!coverNextCall(run)) return .retry_later;
-    const token = run.custody.reserve() orelse return .no_work;
-    const admitted = run.shared.store.tryAdmitNextModelRetry(active, run.shared.probes.storeFaults(.attempt_admission), due_ms) catch |err| {
-        run.custody.releaseUnused(token) catch unreachable;
+    const lanes: AdmissionLanes = .reserve(run);
+    if (lanes.width == 0) return lanes.idle(run);
+    const width = lanes.width;
+    const tokens = &lanes.tokens;
+    var admissions: [store_module.cohort_max]store_module.AttemptAdmission = undefined;
+    const admitted = run.shared.store.admitRetries(active, run.shared.probes.storeFaults(.attempt_admission), due_ms, admissions[0..width]) catch |err| {
+        for (tokens[0..width]) |token| run.custody.releaseUnused(token) catch unreachable;
         run.shared.lifecycle.fenceDispatch("retry Attempt admission", err);
         return .retry_later;
     };
-    scanned.* = admitted == null;
-    var admission = admitted orelse {
-        run.custody.releaseUnused(token) catch unreachable;
-        return .no_work;
-    };
-    return beginAdmittedAttempt(run, token, &admission, preparation);
+    for (tokens[admitted..width]) |token| run.custody.releaseUnused(token) catch unreachable;
+    scanned.* = admitted == 0;
+    if (admitted == 0) return .no_work;
+    for (admissions[0..admitted], tokens[0..admitted]) |*admission, token| _ = beginAdmittedAttempt(run, token, admission, preparation);
+    return .admitted;
 }
 
 fn beginAdmittedAttempt(
@@ -4140,7 +4184,7 @@ fn settleValidatedOutput(run: *Run, workspace: *Workspace, binding: store_module
             } else if (coverNextCall(run)) {
                 const parts = run.execution.attempts(run.shared.store, probes, run.settings.background_after_ms);
                 const lane = lanes[0];
-                const attempt = try action_attempt.settleForBash(parts, binding, output, faults, capacity, run.settings.bash_timeout_ms, bash_labels, &workspace.bash_lanes.at(lane).input);
+                const attempt = try action_attempt.settleForBash(parts, binding, output, faults, capacity, run.settings.bash_timeout_ms, bash_labels, &workspace.bash_lanes.at(lane).input, workspace.bash_lanes.head(lane));
                 probes.traceOperation(if (attempt != null) "bash_direct" else "bash_offer_declined", binding);
                 return if (attempt) |admitted| .{ .attempt = admitted, .lane = lane } else null;
             } else probes.traceOperation("bash_cover_failed", binding);
@@ -5515,7 +5559,7 @@ test "cleanup publication follows complete execution retirement" {
     const work = try pages.Mapped(struct { preparation: bash.Preparation, prepared: bash.Prepared }).map();
     defer work.unmap();
     const preparation = &work.value.preparation;
-    if (preparation.start(scratch, std.testing.allocator, arguments_location, &input, root, default_bash_path, 11, .{})) |initial| {
+    if (preparation.start(scratch, std.testing.allocator, arguments_location, &.{}, &input, root, default_bash_path, 11, .{})) |initial| {
         var failure = initial;
         try failure.cleanup.cleanup(scratch);
         return failure.cause;
@@ -5654,7 +5698,7 @@ test "Bash leaves continuation to normal admission and releases both spills on l
         const work = try pages.Mapped(struct { preparation: bash.Preparation, prepared: bash.Prepared }).map();
         defer work.unmap();
         const preparation = &work.value.preparation;
-        if (preparation.start(scratch, std.testing.allocator, arguments_location, &input, root, default_bash_path, binding.action_id, .{})) |initial| {
+        if (preparation.start(scratch, std.testing.allocator, arguments_location, &.{}, &input, root, default_bash_path, binding.action_id, .{})) |initial| {
             var failure = initial;
             try failure.cleanup.cleanup(scratch);
             return failure.cause;
@@ -6516,27 +6560,37 @@ test "closed Bash payloads keep their typed binding identity" {
     try custody.cleanupComplete(second_token);
 }
 
-test "Bash lane memory beyond the first lane is mapped when a lane is reserved and unmapped when it is released" {
+test "Bash lane memory beyond the first lane, and the first lane's arguments head, is mapped when a lane is reserved and unmapped when it is released" {
     const memory = try pages.Mapped(BashLaneMemory).map();
     defer memory.unmap();
     const lanes = memory.value;
     defer lanes.releaseAll();
+    try std.testing.expect(lanes.head(0) == null);
     try std.testing.expect(lanes.reserve(0));
     for (lanes.mapped) |held| try std.testing.expect(held == null);
+    const named: store_module.StoredContent = .{ .content_id = 5, .reference = .{ .length = 1, .digest = @splat(0) } };
+    try std.testing.expectEqual(0, lanes.head(0).?.of(named).len);
     try std.testing.expect(lanes.reserve(3));
     try std.testing.expect(lanes.reserve(15));
+    try std.testing.expectEqual(0, lanes.head(3).?.of(named).len);
+    lanes.head(3).?.start(named.reference);
+    lanes.head(3).?.keep(0, "x");
+    try std.testing.expectEqualStrings("x", lanes.head(3).?.of(named));
     const third = lanes.at(3);
     try std.testing.expect(lanes.reserve(3));
     try std.testing.expectEqual(third, lanes.at(3));
     third.input.timeout_ms = 7;
     lanes.at(0).input.timeout_ms = 9;
     lanes.release(&.{ 0, 3 });
+    try std.testing.expect(lanes.head(0) == null);
     try std.testing.expect(lanes.mapped[2] == null);
     try std.testing.expect(lanes.mapped[14] != null);
     try std.testing.expectEqual(@as(u64, 9), lanes.at(0).input.timeout_ms);
     try std.testing.expect(lanes.reserve(3));
     try std.testing.expectEqual(@as(u64, 0), lanes.at(3).input.timeout_ms);
+    try std.testing.expectEqual(0, lanes.head(3).?.of(named).len);
     lanes.releaseAll();
+    try std.testing.expect(lanes.head(0) == null);
     for (lanes.mapped) |held| try std.testing.expect(held == null);
 }
 

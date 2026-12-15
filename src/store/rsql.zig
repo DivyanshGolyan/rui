@@ -1449,7 +1449,7 @@ fn keyOf(comptime texts: []const []const u8, comptime rendered: []const []const 
         for (tokens, 0..) |token, at| {
             if (token.is("WITH")) with = true;
             if (token.kind != .marker) continue;
-            const hint = std.mem.eql(u8, token.text, "@index");
+            const hint = isIndexHint(token.text[1..]);
             if (!hint and !std.mem.eql(u8, token.text, "@in_index")) continue;
             const end = closingToken(tokens, at + 1, tokens.len).?;
             const arguments = argumentRanges(tokens, at + 1, end);
@@ -2231,6 +2231,17 @@ fn isTable(name: []const u8) bool {
     return false;
 }
 
+fn isIndexHint(name: []const u8) bool {
+    return std.mem.eql(u8, name, "index") or std.mem.eql(u8, name, "sqlite_index");
+}
+
+fn indexHintRefusal(comptime hint: []const u8, comptime name: []const u8) ?[]const u8 {
+    if (!schema.hasIndex(name)) return "rsql: no index named " ++ name;
+    const required = if (schema.mysqlCanForceIndex(name)) "index" else "sqlite_index";
+    if (std.mem.eql(u8, hint, required)) return null;
+    return "rsql: @" ++ hint ++ " cannot name " ++ name ++ "; use @" ++ required ++ " or choose another index";
+}
+
 fn isIndexOf(table: []const u8, name: []const u8) bool {
     for (schema.indexes) |index| if (std.mem.eql(u8, index.name, name) and std.mem.eql(u8, index.table, table)) return true;
     return false;
@@ -2525,11 +2536,13 @@ const Parser = struct {
 
     fn tableIndex(p: *Parser, written: []const u8, defined: bool) Refused!?[]const u8 {
         if (p.peek().kind != .marker) return null;
-        if (!std.mem.eql(u8, p.next().text, "@index")) return p.refuseWith("rsql: only @index(name) follows a table");
+        const hint = p.next().text;
+        if (!isIndexHint(hint[1..])) return p.refuseWith("rsql: only @index(name) or @sqlite_index(name) follows a table");
         try p.expectSymbol("(");
         const named = try p.name();
         try p.expectSymbol(")");
-        if (defined or !isIndexOf(written, named)) return p.refuseWith("rsql: @index names an index of its own table, and " ++ written ++ " has no index " ++ named);
+        if (defined or !isIndexOf(written, named)) return p.refuseWith("rsql: " ++ hint ++ " names an index of its own table, and " ++ written ++ " has no index " ++ named);
+        if (indexHintRefusal(hint[1..], named)) |message| return p.refuseWith(message);
         return named;
     }
 
@@ -2791,7 +2804,7 @@ const Parser = struct {
             p.uses_now = true;
             return .other;
         }
-        if (std.mem.eql(u8, marker_name, "index")) return p.refuseWith("rsql: @index(name) stands only after its table");
+        if (isIndexHint(marker_name)) return p.refuseWith("rsql: " ++ written ++ "(name) stands only after its table");
         if (std.mem.eql(u8, marker_name, "after")) return p.after();
         if (std.mem.eql(u8, marker_name, "in_index")) {
             try p.expectSymbol("(");
@@ -3186,7 +3199,7 @@ fn pinsOneRow(comptime core: anytype, comptime fixed_source: ?usize) bool {
 fn limitedValue(comptime tokens: []const Token, comptime local: []const Source, comptime columns: []const Column) Expr {
     var ordered = false;
     for (tokens) |token| {
-        if (token.kind == .marker and !std.mem.eql(u8, token.text, "@index")) return .other;
+        if (token.kind == .marker and !isIndexHint(token.text[1..])) return .other;
         if (token.is("ORDER")) ordered = true;
     }
     if (!ordered) return .other;
@@ -3265,14 +3278,14 @@ fn renderStatement(comptime sql: []const u8, comptime Args: type) [:0]const u8 {
                 start = index;
                 continue;
             }
-            if (!std.mem.eql(u8, name, "index") and !std.mem.eql(u8, name, "session")) {
+            if (!isIndexHint(name) and !std.mem.eql(u8, name, "session")) {
                 index = name_end;
                 continue;
             }
             if (name_end >= sql.len or sql[name_end] != '(') @compileError("rsql: @" ++ name ++ " needs its argument in parentheses: " ++ sql);
             const close = closingParenthesis(sql, name_end);
             const argument = std.mem.trim(u8, sql[name_end + 1 .. close], " \n");
-            if (std.mem.eql(u8, name, "index")) {
+            if (isIndexHint(name)) {
                 if (!schema.hasIndex(argument)) @compileError("rsql: no index named " ++ argument ++ " in the schema: " ++ sql);
                 pieces[count..][0..3].* = .{ sql[start..index], "INDEXED BY ", argument };
                 count += 3;
@@ -3715,13 +3728,14 @@ const MysqlRenderer = struct {
             r.emit(comptime inIndexMysql(r.tokens[arguments[0][0]].text, index));
             return end + 1;
         }
-        if (std.mem.eql(u8, name, "index") or std.mem.eql(u8, name, "session")) {
+        if (isIndexHint(name) or std.mem.eql(u8, name, "session")) {
             if (arguments.len != 1) return r.refuse("rsql: @" ++ name ++ " takes 1 arguments");
             if (std.mem.eql(u8, name, "session")) try r.range(arguments[0][0], arguments[0][1]);
-            if (std.mem.eql(u8, name, "index")) {
-                if (arguments[0][1] != arguments[0][0] + 1 or r.tokens[arguments[0][0]].kind != .word) return r.refuse("rsql: @index takes one index name");
+            if (isIndexHint(name)) {
+                if (arguments[0][1] != arguments[0][0] + 1 or r.tokens[arguments[0][0]].kind != .word) return r.refuse("rsql: @" ++ name ++ " takes one index name");
                 const index_name = r.tokens[arguments[0][0]].text;
-                if (schema.mysqlCanForceIndex(index_name)) r.emit("FORCE INDEX (" ++ index_name ++ ")");
+                if (indexHintRefusal(name, index_name)) |message| return r.refuse(message);
+                if (std.mem.eql(u8, name, "index")) r.emit("FORCE INDEX (" ++ index_name ++ ")");
             }
             return end + 1;
         }
@@ -3922,6 +3936,7 @@ fn skipSpace(comptime text: []const u8, comptime from: usize) usize {
 }
 
 pub const Ordered = union(enum) {
+    sqlite_index: []const u8,
     index: []const u8,
     primary_key: []const u8,
 };
@@ -4032,7 +4047,7 @@ const Walked = struct { table: []const u8, index: ?[]const u8, columns: []const 
 
 fn walkedBy(comptime on: Ordered) union(enum) { refused: []const u8, walked: Walked } {
     switch (on) {
-        .index => |name| {
+        .index, .sqlite_index => |name| {
             for (schema.indexes) |index| if (std.mem.eql(u8, index.name, name))
                 return .{ .walked = .{ .table = index.table, .index = name, .columns = index.columns, .where = index.where } };
             return .{ .refused = "rsql: a Page walks an index of the schema, and there is none named " ++ name };
@@ -4125,7 +4140,7 @@ fn pageText(comptime spec: PageSpec, comptime walk: Walk) []const u8 {
             for (path.key, walk.names, 0..) |column, name, k| text = text ++ (if (k == 0) "" else ",") ++ a ++ "." ++ column ++ " AS " ++ name;
             if (arm.columns.len != 0) text = text ++ "," ++ arm.columns;
             text = text ++ " FROM " ++ path.table ++ " " ++ a;
-            if (path.index) |index| text = text ++ " @index(" ++ index ++ ")";
+            if (path.index) |index| text = text ++ " @" ++ @tagName(arm.on) ++ "(" ++ index ++ ")";
             const joins = std.mem.trim(u8, arm.joins, " ");
             if (joins.len != 0) text = text ++ " " ++ joins;
             text = text ++ " WHERE " ++ a ++ "." ++ path.prefix[0] ++ "=?1";
@@ -4260,7 +4275,7 @@ test "SH-90 a statement renders the same SQLite and MySQL text whatever its piec
         .expect = .{ .at_most = 1 },
     });
     const Indexed = Read(.{
-        .sql = "SELECT operation_id FROM model_call @index(model_call_compaction_bases) WHERE operation_id>?1",
+        .sql = "SELECT operation_id FROM model_call @sqlite_index(model_call_compaction_bases) WHERE operation_id>?1",
         .Args = struct { after: u64 },
         .Row = struct { operation_id: Positive },
         .cardinality = .optional,
@@ -4556,9 +4571,9 @@ test "an entry's key names each table its text or rendering names, and no other"
 }
 
 test "an index marker depends on its owner even when the SQL names only the index" {
-    inline for (.{ "@in_index(m,model_output_call_acceptance)", "@index(model_output_call_acceptance)" }) |marker_text| {
+    inline for (.{ "@in_index(m,model_output_call_acceptance)", "@index(model_output_history)", "@sqlite_index(model_output_call_acceptance)" }) |marker_text| {
         const key = comptime keyOf(&.{marker_text}, &.{});
-        const hint = comptime std.mem.startsWith(u8, marker_text, "@index(");
+        const hint = comptime !std.mem.startsWith(u8, marker_text, "@in_index(");
         try std.testing.expectEqual(@as(usize, if (hint) 2 else 1), key.tables.len);
         try std.testing.expectEqualStrings("model_output_item", key.tables[key.tables.len - 1].name);
         if (hint) {
@@ -5143,7 +5158,7 @@ test "@after is one comparison for one key column, and a row value for more" {
 }
 
 const TestCalls = Page(.{
-    .arms = &.{.{ .on = .{ .index = "model_output_call_order" }, .alias = "tool_call", .columns = "tool_call.item_ordinal" }},
+    .arms = &.{.{ .on = .{ .sqlite_index = "model_output_call_order" }, .alias = "tool_call", .columns = "tool_call.item_ordinal" }},
     .Row = struct { operation_id: Positive, call_ordinal: u64, item_ordinal: u64 },
     .take = 8,
 });
@@ -5159,7 +5174,7 @@ test "a Page derives its text, Args and next keyset from the index it walks" {
     try std.testing.expectEqual(@as(u16, 9), TestCalls.limit);
     const Results = Page(.{
         .arms = &.{
-            .{ .on = .{ .index = "model_output_call_results" }, .alias = "tool_call", .columns = "tool_call.call_ordinal" },
+            .{ .on = .{ .sqlite_index = "model_output_call_results" }, .alias = "tool_call", .columns = "tool_call.call_ordinal" },
             .{ .on = .{ .index = "action_operation_session_results" }, .alias = "action", .keeps = "acceptance_position IS NOT NULL AND background_position IS NULL", .columns = "action.call_ordinal" },
         },
         .Row = struct { operation_id: Positive, acceptance_position: Positive, call_ordinal: u64 },
@@ -5175,7 +5190,10 @@ test "a Page derives its text, Args and next keyset from the index it walks" {
             "ORDER BY operation_id,acceptance_position LIMIT 9",
         Results.sql,
     );
-    try std.testing.expect(std.mem.indexOf(u8, comptime Results.mysql.prepared(), "tool_call.item_kind=3 AND tool_call.action_kind IS NULL AND tool_call.acceptance_position IS NOT NULL") != null);
+    const mysql = comptime Results.mysql.prepared();
+    try std.testing.expect(std.mem.indexOf(u8, mysql, "FORCE INDEX (model_output_call_results)") == null);
+    try std.testing.expect(std.mem.indexOf(u8, mysql, "FORCE INDEX (action_operation_session_results)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mysql, "tool_call.item_kind=3 AND tool_call.action_kind IS NULL AND tool_call.acceptance_position IS NOT NULL") != null);
     const Interruptions = Page(.{
         .arms = &.{.{ .on = .{ .index = "command_target_order" }, .alias = "command", .fixed = &.{.{ .column = "kind", .value = "4" }}, .columns = "command.accepted" }},
         .Row = struct { command_seq: Positive, accepted: bool },
@@ -5203,7 +5221,7 @@ test "a Page's next keyset is the row's key, and a row not after the last is ref
 
 test "a Page refuses a key or a join that would let a chunk read rows it does not take" {
     const CallKey = struct { operation_id: Positive, call_ordinal: u64 };
-    const calls: Ordered = .{ .index = "model_output_call_order" };
+    const calls: Ordered = .{ .sqlite_index = "model_output_call_order" };
     try std.testing.expectEqualStrings("rsql: a Page's joins are LEFT JOINs, so every row of its walked range is a row of the list", comptime pageSpecError(.{
         .arms = &.{.{ .on = calls, .alias = "tool_call", .columns = "", .joins = "CROSS JOIN content name_content ON name_content.content_id=tool_call.name_content_id" }},
         .Row = CallKey,
@@ -5501,13 +5519,37 @@ test "@index forces only named real-column MySQL indexes, after the table or ali
         .{ "SELECT revision FROM session_revision @index(session_revision_instructions) WHERE session_ref=?1 AND instructions_content_id=?2", "SELECT revision FROM session_revision FORCE INDEX (session_revision_instructions) WHERE session_ref=? AND instructions_content_id=?" },
         .{ "SELECT r.revision FROM session_revision r @index(session_revision_output_schema) WHERE r.session_ref=?1 AND r.output_schema_content_id=?2", "SELECT r.revision FROM session_revision r FORCE INDEX (session_revision_output_schema) WHERE r.session_ref=? AND r.output_schema_content_id=?" },
         .{ "SELECT m.admission_id FROM admission AS m @index(admission_session_order) WHERE m.session_ref=?1 AND m.turn_id>?2", "SELECT m.admission_id FROM admission AS m FORCE INDEX (admission_session_order) WHERE m.session_ref=? AND m.turn_id>?" },
-        .{ "SELECT b.operation_id FROM model_call b @index(model_call_compaction_bases) WHERE b.operation_id>?1 AND b.attempt_at<=?2", "SELECT b.operation_id FROM model_call b  WHERE b.operation_id>? AND b.attempt_at<=?" },
+        .{ "SELECT b.operation_id FROM model_call b @sqlite_index(model_call_compaction_bases) WHERE b.operation_id>?1 AND b.attempt_at<=?2", "SELECT b.operation_id FROM model_call b  WHERE b.operation_id>? AND b.attempt_at<=?" },
         .{ "SELECT t.turn_id FROM turn t @index(turn_open) WHERE t.outcome_at=0 AND t.session_ref=?1 AND t.turn_id>?2", "SELECT t.turn_id FROM turn t FORCE INDEX (turn_open) WHERE t.outcome_at=0 AND t.session_ref=? AND t.turn_id>?" },
     }) |case| {
         const actual = comptime mysqlRendering(case[0]).rendered;
         try std.testing.expectEqualStrings(case[1], comptime actual.prepared());
         try std.testing.expectEqualDeep(@as([]const Slot, &.{ .{ .argument = 0 }, .{ .argument = 1 } }), actual.slots);
     }
+}
+
+test "index hints require the right engine and owning table, including Page arms" {
+    inline for (.{
+        .{ "index", "model_call_compaction_bases", "sqlite_index" },
+        .{ "sqlite_index", "model_call_admission", "index" },
+    }) |case| {
+        const marker_text = "@" ++ case[0] ++ "(" ++ case[1] ++ ")";
+        const sql = "SELECT b.operation_id FROM model_call b " ++ marker_text ++ " WHERE b.operation_id=?1";
+        const expected = "rsql: @" ++ case[0] ++ " cannot name " ++ case[1] ++ "; use @" ++ case[2] ++ " or choose another index";
+        try std.testing.expectEqualStrings(expected, comptime mysqlRendering(sql).refused);
+        try std.testing.expectEqualStrings(expected, comptime statementError(.read, sql, struct { id: u64 }, struct { operation_id: Positive }).?);
+        const update = "UPDATE model_call " ++ marker_text ++ " SET attempt_at=1 WHERE operation_id=?1";
+        try std.testing.expectEqualStrings(expected, comptime statementError(.write, update, struct { id: u64 }, void).?);
+        try std.testing.expectEqualStrings(expected, comptime pageSpecError(.{
+            .arms = &.{.{ .on = @unionInit(Ordered, case[0], case[1]), .alias = "b", .columns = "" }},
+            .Row = struct { admission_position: Positive },
+            .take = 1,
+        }).?);
+    }
+    try std.testing.expectEqualStrings(
+        "rsql: @sqlite_index names an index of its own table, and turn has no index model_call_compaction_bases",
+        comptime statementError(.read, "SELECT turn_id FROM turn @sqlite_index(model_call_compaction_bases) WHERE turn_id=?1", struct { id: u64 }, struct { turn_id: u64 }).?,
+    );
 }
 
 test "a MySQL index hint is one name, not an expression" {
@@ -5524,7 +5566,7 @@ test "@in_index states the partial index predicate on both engines" {
     );
     try std.testing.expectEqualStrings(
         "SELECT b.session_ref FROM model_call b  WHERE (b.purpose=1 AND b.resolution_code='compacted')",
-        comptime mysqlRendering("SELECT b.session_ref FROM model_call b @index(model_call_compaction_bases) WHERE @in_index(b, model_call_compaction_bases)").rendered.prepared(),
+        comptime mysqlRendering("SELECT b.session_ref FROM model_call b @sqlite_index(model_call_compaction_bases) WHERE @in_index(b, model_call_compaction_bases)").rendered.prepared(),
     );
     try std.testing.expectEqualStrings(
         "SELECT a.action_id FROM action_operation a WHERE (a.sender_handle IS NOT NULL)",

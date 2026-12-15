@@ -376,7 +376,7 @@ pub fn settleImportedCallsForTesting(
     _ = try settleCalls(storage, tmp, binding, file_prefix, calls, .{}, null, item, null);
 }
 
-const TestingLaunch = struct { capacity: action_domain.Capacity, input: *action_domain.ActionExecutionInput };
+const TestingLaunch = struct { capacity: action_domain.Capacity, input: *action_domain.ActionExecutionInput, head: ?*action_domain.ArgumentsHead = null };
 
 pub const launch_arguments = "{\"description\":\"Run\",\"cmd\":\"true\",\"timeout_ms\":5678}";
 
@@ -386,6 +386,11 @@ pub fn settleLaunchCall(storage: *Store, tmp: *std.testing.TmpDir, binding: Atte
         .{ .item_id = "other-item", .name = "bash", .encoded_call_id = "other-call", .decoded_call_id = "other-call", .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\"}", .decoded_arguments = "{\"description\":\"Run\",\"cmd\":\"true\"}" },
     };
     return settleCalls(storage, tmp, binding, "launch", calls[0..if (pair) @as(usize, 2) else 1], faults, null, null, .{ .capacity = capacity, .input = input });
+}
+
+pub fn settleBashKeeping(storage: *Store, tmp: *std.testing.TmpDir, binding: AttemptBinding, capacity: action_domain.Capacity, input: *action_domain.ActionExecutionInput, head: *action_domain.ArgumentsHead, encoded: []const u8, decoded: []const u8) !?action_domain.ActionAttemptAdmission {
+    const call: TestingCall = .{ .item_id = "kept-item", .name = "bash", .encoded_call_id = "kept-call", .decoded_call_id = "kept-call", .encoded_arguments = encoded, .decoded_arguments = decoded };
+    return settleCalls(storage, tmp, binding, "kept", &.{call}, .{}, null, null, .{ .capacity = capacity, .input = input, .head = head });
 }
 
 fn settleCalls(
@@ -465,7 +470,10 @@ fn settleCalls(
         .model_evidence = testing_absent_model_evidence,
         .request_id = .{},
     };
-    if (launch) |offer| return storage.settleModelSuccessForBash(binding, &output, faults, offer.capacity, 1234, offer.input);
+    if (launch) |offer| {
+        var head: action_domain.ArgumentsHead = .{};
+        return storage.settleModelSuccessForBash(binding, &output, faults, offer.capacity, 1234, offer.input, offer.head orelse &head);
+    }
     if (imported) |item| try storage.settleImportedOperation(binding, &output, item, faults) else try storage.settleModelSuccess(binding, &output, faults);
     return null;
 }
@@ -1361,6 +1369,7 @@ pub const EntryPoint = enum {
     appendImportedMessage,
     saveImportedToolSet,
     deriveHeads,
+    retireOne,
     openImportedOperation,
     openImportedHead,
     resolveImportedCall,
@@ -1382,7 +1391,7 @@ pub const EntryPoint = enum {
     messageAfterActionLaunch,
     settleActionAttempt,
     recoverOneUncertainAction,
-    tryAdmitNextModelRetry,
+    admitRetries,
     dispatchWork,
     operationSupersededByControl,
     withDispatchHandoff,
@@ -1464,6 +1473,7 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .appendImportedMessage = 2,
     .saveImportedToolSet = 1,
     .deriveHeads = 1,
+    .retireOne = 1,
     .openImportedOperation = 2,
     .openImportedHead = 2,
     .resolveImportedCall = 2,
@@ -1485,7 +1495,7 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .messageAfterActionLaunch = 1,
     .settleActionAttempt = 2,
     .recoverOneUncertainAction = 1,
-    .tryAdmitNextModelRetry = 1,
+    .admitRetries = 1,
     .dispatchWork = 1,
     .operationSupersededByControl = 1,
     .withDispatchHandoff = 1,

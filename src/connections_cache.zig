@@ -31,8 +31,47 @@ pub const Button = enum {
     }
 };
 
+const SignOut = @import("chatgpt_plan_login.zig").BuiltinMethod;
+
+pub const Target = union(enum) {
+    saved: host_settings.SavedConnection,
+    loaded: struct { name: connection.Name, sign_out: ?SignOut },
+
+    pub fn from(row: connection_projection.Row) Target {
+        if (row.saved) |saved| return .{ .saved = saved.* };
+        return .{ .loaded = .{
+            .name = row.name,
+            .sign_out = if (row.retired) null else SignOut.fromConnection(row.name, row.loaded.?.route),
+        } };
+    }
+
+    pub fn name(self: *const Target) *const connection.Name {
+        return switch (self.*) {
+            inline else => |*item| &item.name,
+        };
+    }
+
+    pub fn signOut(self: *const Target) ?SignOut {
+        return if (self.* == .loaded) self.loaded.sign_out else null;
+    }
+
+    pub fn resolve(self: *const Target, rows: []const connection_projection.Row) ?connection_projection.Row {
+        for (rows) |row| {
+            if (!row.name.eql(self.name().*)) continue;
+            const current = from(row);
+            const matches = switch (self.*) {
+                .saved => |saved| current == .saved and std.mem.eql(u8, &saved.revision, &current.saved.revision),
+                .loaded => current == .loaded and current.signOut() == self.signOut(),
+            };
+            return if (matches) row else null;
+        }
+        return null;
+    }
+};
+
 pub const Drawn = struct {
-    saved: [connection_projection.max_rows]?host_settings.SavedConnection = @splat(null),
+    targets: [connection_projection.max_rows]Target = undefined,
+    len: usize = 0,
     notes: [connection.max_served]Note = @splat(.{}),
     restart: RestartView = .idle,
     live: u8 = 0,

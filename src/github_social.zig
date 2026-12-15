@@ -301,13 +301,17 @@ const Discussion = struct {
         };
     }
 
+    fn commentPages(self: Discussion, arena: Allocator) !Pages {
+        const path = try fmt(self.source.arena, "{s}/{s}/{d}/comments", .{ self.source.base, self.route(), self.number });
+        return Pages.init(arena, self.source.target, path);
+    }
+
     fn comments(self: Discussion, client: anytype) ![]const Observation {
         const arena = self.source.arena;
         if (!self.review and self.anchor != null) {
             if (try self.anchored(client, self.source.previous != null)) |item| return single(arena, try self.commentItem(item));
         }
-        const path = try fmt(arena, "{s}/{s}/{d}/comments", .{ self.source.base, self.route(), self.number });
-        var pages = try Pages.init(arena, self.source.target, path);
+        var pages = try self.commentPages(arena);
         var items: std.ArrayList(Comment) = .empty;
         var root: ?u64 = null;
         while (try pages.next(Comment, client)) |rows| {
@@ -334,13 +338,40 @@ const Discussion = struct {
     }
 };
 
+fn parentDiscussion(source: Source) !Discussion {
+    const number = switch (source.target.subject) {
+        .issue, .pull_request => |n| n,
+        else => return error.UnsupportedTarget,
+    };
+    return .{ .source = source, .number = number, .is_pr = source.target.subject == .pull_request, .review = eql(source.event, "pull_request_review_comment") };
+}
+
+pub fn streamComments(arena: Allocator, client: anytype, target: Target, event: Text, previous: ?[]const Observation, sink: anytype) !void {
+    var discussion = try parentDiscussion(try Source.init(arena, target, event, previous));
+    if (!eql(event, "issue_comment") and !(discussion.is_pr and discussion.review)) return error.UnsupportedTarget;
+    var page = std.heap.ArenaAllocator.init(arena);
+    defer page.deinit();
+    var pages = try discussion.commentPages(page.allocator());
+    var row = std.heap.ArenaAllocator.init(arena);
+    defer row.deinit();
+    discussion.source.arena = row.allocator();
+    while (try pages.next(Comment, client)) |rows| {
+        defer _ = page.reset(.retain_capacity);
+        for (rows) |item| {
+            defer _ = row.reset(.retain_capacity);
+            try discussion.verify(item);
+            try sink.append(try discussion.commentItem(item));
+        }
+    }
+}
+
 pub fn observe(arena: Allocator, client: anytype, target: Target, event: Text, previous: ?[]const Observation) ![]const Observation {
     const source = try Source.init(arena, target, event, previous);
+    if (target.subject == .issue and eql(event, "issues")) return source.issue(client, target.subject.issue);
     const discussion: Discussion = switch (target.subject) {
         .branch => |name| return source.branch(client, name),
         .repository => return if (eql(event, "issues")) repository(source, client, Issue) else repository(source, client, Pull),
-        .issue => |number| if (eql(event, "issues")) return source.issue(client, number) else .{ .source = source, .number = number, .is_pr = false, .review = false },
-        .pull_request => |number| .{ .source = source, .number = number, .is_pr = true, .review = eql(event, "pull_request_review_comment") },
+        .issue, .pull_request => try parentDiscussion(source),
         .comment => |c| .{ .source = source, .number = c.number, .is_pr = c.is_pr, .review = false, .anchor = c.id },
         .review_comment => |c| .{ .source = source, .number = c.number, .is_pr = true, .review = true, .anchor = c.id },
         else => return error.UnsupportedTarget,

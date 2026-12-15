@@ -73,7 +73,7 @@ test "a direct stop or a stopped turn cancels an attempt with its runner's words
     };
     const words = [_]struct { Runner, []const u8 }{
         .{ .read_image, "Stopped before this image read completed." },
-        .{ .github_pr_watch, "Stopped before this pull request watch completed." },
+        .{ .github_pr_watch, "Stopped before this GitHub watch completed." },
         .{ .timer, "Stopped the recurring timer." },
         .{ .app, "Stopped before the app returned a result." },
         .{ .bash, @import("bash_action_text.zig").stopped_before_admission },

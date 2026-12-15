@@ -134,6 +134,12 @@ pub const Units = struct {
     run_os_tests: *std.Build.Step.Run,
 };
 
+fn unitOptions(b: *std.Build, pr_ci: bool) *std.Build.Step.Options {
+    const options = b.addOptions();
+    options.addOption(bool, "pr_ci", pr_ci);
+    return options;
+}
+
 pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pinned_transport: ?product.PinnedTransport, test_filters: []const []const u8, reach_dir: ?[]const u8, pr_ci: bool, ci_mode: bool) Units {
     const native_group = group(.native_pair);
     if (native_group.roots.len == 0) @panic("Native group must contain a unit root");
@@ -180,12 +186,12 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
             .filters = if (definition.filtered_only) test_filters else unit_filters[@backingInt(partition)],
             .test_runner = if (unit_runner) |path| .{ .path = path, .mode = .server } else filtered_runner,
         });
+        const options = unitOptions(b, pr_ci);
+        compile.root_module.addOptions("unit_test_options", options);
         entry.* = compile;
         if (unit_runner != null) {
-            const options = b.addOptions();
             options.addOption(usize, "root", @backingInt(partition));
             options.addOption([]const u8, "reach_prefix", if (reaching) b.fmt("{s}/{s}-", .{ reach_dir.?, definition.name }) else "");
-            compile.root_module.addOptions("unit_test_options", options);
             compile.root_module.addImport("unit_test_partition", b.createModule(.{
                 .root_source_file = b.path("src/unit_test_partition.zig"),
                 .target = target,
@@ -252,6 +258,7 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
             .filters = test_filters,
             .test_runner = aggregate.test_runner,
         });
+        debug_tests.root_module.addOptions("unit_test_options", unitOptions(b, pr_ci));
         product.configureUnitRoot(b, debug_tests, target, pinned_transport, .ReleaseSafe);
         native_dev.dependOn(filteredUnitRun(ci, debug_tests));
     } else {

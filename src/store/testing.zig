@@ -347,17 +347,59 @@ pub const Case = struct {
     rerun: bool = false,
 };
 
+pub const history_rows = if (@import("unit_test_options").pr_ci) 512 else 10_000;
+
+pub const HistoryStats = enum {
+    stale,
+    analyzed,
+
+    pub fn beforeSeed(storage: *Store) !void {
+        if (storage.engine != .mysql) return;
+        errdefer restore(storage);
+        try mysql_testing.historyStatistics(storage, true);
+        try mysql_testing.analyzeTables(storage);
+    }
+
+    pub fn restore(storage: *Store) void {
+        if (storage.engine == .mysql) mysql_testing.historyStatistics(storage, false) catch @panic("failed to restore table statistics defaults");
+    }
+
+    pub fn apply(stats: HistoryStats, storage: *Store) !void {
+        if (stats == .stale) return;
+        switch (storage.engine) {
+            .sqlite => try sqlite.exec(storage.sqliteDatabase(), "ANALYZE"),
+            .mysql => try mysql_testing.analyzeTables(storage),
+        }
+    }
+};
+
+pub const WorkBound = struct {
+    ceiling: u64,
+    allowance: u64,
+
+    pub fn check(bound: WorkBound, case: *const Case, stats: HistoryStats, name: []const u8, small: u64, large: u64) !void {
+        std.debug.print("work {s} {s} rerun={} {s} {d} -> {d}\n", .{ @tagName(case.engine), @tagName(stats), case.rerun, name, small, large });
+        try std.testing.expect(small > 0 and large > 0);
+        try std.testing.expect(@max(small, large) <= bound.ceiling);
+        try std.testing.expect(large <= small + bound.allowance);
+    }
+};
+
 pub const ReadWork = struct {
     storage: *Store = undefined,
     engine: Engine = undefined,
     before: u64 = 0,
+    reconnects: u64 = 0,
     steps: u64 = 0,
 
     pub fn begin(self: *ReadWork, case: *const Case, storage: *Store) !void {
         self.* = .{ .storage = storage, .engine = case.engine };
         switch (self.engine) {
             .sqlite => sqlite.c.sqlite3_progress_handler(storage.sqliteDatabase(), 1, progress, self),
-            .mysql => self.before = try mysql_testing.handlerReads(storage),
+            .mysql => {
+                self.reconnects = storage.engine.mysql.state.testing_shape.reconnects;
+                self.before = try mysql_testing.handlerReads(storage);
+            },
         }
     }
 
@@ -367,7 +409,11 @@ pub const ReadWork = struct {
                 self.cancel();
                 break :blk self.steps;
             },
-            .mysql => (try mysql_testing.handlerReads(self.storage)) - self.before,
+            .mysql => blk: {
+                const reads = try mysql_testing.handlerReads(self.storage);
+                if (self.reconnects != self.storage.engine.mysql.state.testing_shape.reconnects) break :blk reads;
+                break :blk reads - self.before;
+            },
         };
     }
 
@@ -895,6 +941,28 @@ pub const unwritten_call_set: []const u8 = "call_ordinal=NULL,name_content_id=NU
     "rejection_content_id=NULL,acceptance_position=NULL,action_kind=NULL";
 
 pub const sqlite_only = struct {
+    pub fn restoreLegacyPullRequestWatch(storage: *Store) !void {
+        const name = "watch_github_pr";
+        var record = tool_defs.record(.watch_github).*;
+        record.name = name;
+        var selection: tool_defs.SetDigest = .init();
+        selection.add(&tool_defs.recordDigest(&record));
+        const offered = "(SELECT tool_set_id FROM model_call)";
+        try sqlite_only.exec(storage, "INSERT INTO tool_record(name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) " ++
+            "SELECT ?1,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id FROM tool_record WHERE owner='rui' AND name='watch_github'", .{name});
+        try sqlite_only.exec(storage, "UPDATE tool_set_member SET tool_record_id=(SELECT tool_record_id FROM tool_record WHERE owner='rui' AND name=?1) WHERE tool_set_id=" ++ offered, .{name});
+        try sqlite_only.exec(storage, "UPDATE tool_set SET digest=?1,detail=replace(detail,'watch_github',?2) WHERE tool_set_id=" ++ offered ++ " AND member_count=1", .{ Blob{ .bytes = &selection.final() }, name });
+        try sqlite_only.exec(storage, "UPDATE session_state SET offer_key=0", .{});
+
+        const digest = protocol.contentDigest(name);
+        const Certificate = @import("../activity_read.zig").FieldCertificate;
+        var fields: Certificate.Bytes = undefined;
+        Certificate.write(&fields, 0, .{ .length = name.len, .digest = digest });
+        try sqlite_only.exec(storage, "UPDATE content SET digest=?1,byte_length=?2,payload=?3 WHERE content_id=(SELECT name_content_id FROM model_output_item WHERE call_ordinal=0)", .{ Blob{ .bytes = &digest }, name.len, Blob{ .bytes = name } });
+        try sqlite_only.exec(storage, "UPDATE model_output_item SET field_metadata=CAST(?1||substr(field_metadata,41) AS BLOB) WHERE call_ordinal=0", .{Blob{ .bytes = fields[0..40] }});
+        try reloadIdentities(storage);
+    }
+
     pub fn exec(storage: *Store, sql: [:0]const u8, args: anytype) !void {
         storage.links().forget();
         try sqliteExec(storage.sqliteDatabase(), sql, args);

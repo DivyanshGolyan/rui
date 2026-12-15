@@ -13,7 +13,7 @@ const State = enum { unattempted, stopped, recovered };
 const unknown_tool_indeterminate = "The Host stopped while this Action was running, and its tool is no longer known. It was not automatically repeated.";
 
 const records = tests.testingHostToolRecords(&.{
-    .{ .name = "fetch_page", .owner = .mcp, .server = "docs", .description = "Fetch a docs page.", .input_schema = "{\"type\":\"object\"}" },
+    .{ .name = "watch_github_pr", .owner = .mcp, .server = "docs", .description = "Fetch a docs page.", .input_schema = "{\"type\":\"object\"}" },
 });
 const digests = blk: {
     @setEvalBranchQuota(1_000_000);
@@ -26,19 +26,19 @@ const host_tool_set: tool_defs.HostToolSet = .{ .records = &records, .digests = 
 fn toolName(runner: Runner) []const u8 {
     return switch (runner) {
         .bash => "bash",
-        .mcp => "fetch_page",
+        .mcp => "watch_github_pr",
         .read_image => "read_image",
-        .github_pr_watch => "watch_github_pr",
+        .github_pr_watch => "watch_github",
         else => unreachable,
     };
 }
 
-fn settleCall(storage: *Store, tmp: *std.testing.TmpDir, runner: Runner, comptime key: []const u8) !protocol.Bounded(protocol.max_session_bytes) {
+fn settleCall(storage: *Store, tmp: *std.testing.TmpDir, runner: Runner, comptime key: []const u8, permission: []const u8) !protocol.Bounded(protocol.max_session_bytes) {
     var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
     var configure = try store_testing.completeConfiguration(key, "", try store_testing.canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
     configure.configuration.tools = try .of(&.{toolName(runner)});
     configure.configuration.permission_mode.state = .value;
-    try configure.configuration.permission_mode.value.set("bypass");
+    try configure.configuration.permission_mode.value.set(permission);
     const configured = try storage.configure(&configure, .{});
     try std.testing.expect(configured == .accepted);
     const session = configured.accepted.session;
@@ -72,6 +72,74 @@ fn expectResolution(storage: *Store, action_id: u64, code: []const u8, text: []c
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE a.action_id=?1 AND a.resolution_code=?2 AND c.digest=?3", .{ action_id, code, store_testing.Blob{ .bytes = &protocol.contentDigest(text) } }));
 }
 
+test "retired tools leave the same name owned by MCP available" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStoreToolSet(&storage, &tmp, std.testing.io, &host_tool_set);
+    {
+        defer storage.close() catch unreachable;
+        _ = try settleCall(&storage, &tmp, .mcp, "same-name", "bypass");
+    }
+    try store_testing.testingStoreToolSet(&storage, &tmp, std.testing.io, &host_tool_set);
+    defer storage.close() catch unreachable;
+    try std.testing.expectEqual(Runner.mcp, (try nextAny(&storage)).?.runner);
+}
+
+test "retired tools fail before dispatch, keep approvals and never replay interrupted Actions" {
+    const Stage = enum { pending, approved, bypass, interrupted, completed };
+    for (std.enums.values(Stage)) |stage| {
+        errdefer std.debug.print("retirement stage={s}\n", .{@tagName(stage)});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+        var open = true;
+        defer if (open) storage.close() catch unreachable;
+        const session = try settleCall(&storage, &tmp, .github_pr_watch, "legacy-watch", if (stage == .bypass) "bypass" else "ask");
+        const id = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation", .{});
+        var allow: protocol.PermissionDecisionCommand = .{ .session = session, .action_id = id, .decision = .allow_once };
+        try allow.key.set("allow-watch");
+        const approved = stage != .pending and stage != .bypass;
+        if (approved) try std.testing.expect(storage.decidePermission(&allow, .{}) == .accepted);
+        const attempted = stage == .interrupted or stage == .completed;
+        if (attempted) {
+            const selected = (try nextAny(&storage)).?;
+            const binding = (try storage.admitActionAttempt(selected, 300_000, .{})).?.permit.binding;
+            if (stage == .completed) _ = try storage.settleActionAttempt(binding, .succeeded, "original result", .{});
+        }
+        try store_testing.sqlite_only.restoreLegacyPullRequestWatch(&storage);
+        try std.testing.expect((try nextAny(&storage)) == null);
+        var position: ?u64 = null;
+        for (0..2) |pass| {
+            try storage.close();
+            open = false;
+            try store_testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+            open = true;
+            try std.testing.expect((try nextAny(&storage)) == null);
+            try std.testing.expectEqual(stage == .interrupted and pass == 0, try storage.recoverOneUncertainAction(.empty()));
+            switch (stage) {
+                .pending, .approved, .bypass => try expectResolution(&storage, id, "failed", "This tool was removed."),
+                .interrupted => try expectResolution(&storage, id, "indeterminate", unknown_tool_indeterminate),
+                .completed => try expectResolution(&storage, id, "succeeded", "original result"),
+            }
+            const saved = try store_testing.queryU64(&storage, "SELECT acceptance_position FROM action_operation WHERE action_id=?1 AND attempt_ordinal=?2 AND authorized=?3", .{ id, @as(u64, @intFromBool(attempted)), @as(u64, @intFromBool(stage != .pending)) });
+            if (position) |prior| try std.testing.expectEqual(prior, saved);
+            position = saved;
+            if (approved) try std.testing.expect(storage.decidePermission(&allow, .{}).accepted.replayed);
+            if (stage == .pending) try std.testing.expectEqual(protocol.PermissionDecisionRejection.action_not_pending, storage.decidePermission(&allow, .{}).rejected.code);
+        }
+        const report = try tests.testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024);
+        defer std.testing.allocator.free(report);
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, report, .{});
+        defer parsed.deinit();
+        const settings = parsed.value.object.get("session").?.object;
+        for ([_][]const u8{ "tools", "loaded_tools" }) |field| try std.testing.expectEqual(@as(usize, 0), settings.get(field).?.array.items.len);
+        try std.testing.expectEqual(@as(usize, 0), parsed.value.object.get("actions").?.object.get("unresolved").?.array.items.len);
+        try std.testing.expect((try storage.admitNextModelAttempt(.{})) != null);
+    }
+}
+
 test "a call whose name content is gone is never selected, and settles and recovers without a runner's wording" {
     inline for (runners) |runner| for (std.enums.values(State)) |state| {
         errdefer std.debug.print("runner={s} state={s}\n", .{ @tagName(runner), @tagName(state) });
@@ -80,7 +148,7 @@ test "a call whose name content is gone is never selected, and settles and recov
         var storage: Store = undefined;
         try store_testing.testingStoreToolSet(&storage, &tmp, std.testing.io, &host_tool_set);
         defer storage.close() catch unreachable;
-        const session = try settleCall(&storage, &tmp, runner, "content-gone");
+        const session = try settleCall(&storage, &tmp, runner, "content-gone", "bypass");
         const action_id = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation", .{});
         switch (state) {
             .unattempted => {

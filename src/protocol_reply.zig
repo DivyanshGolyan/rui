@@ -1372,7 +1372,7 @@ fn AttentionRows(comptime Item: type, comptime Reference: type, comptime tag: st
                     if (row.tool.name()) |tool| {
                         if (!protocol.validToolName(tool)) return error.InvalidObservation;
                         if (row.server.value) |server| {
-                            if (!protocol.validToolName(server.slice()) or std.meta.stringToEnum(protocol.BuiltInTool, tool) != null) return error.InvalidObservation;
+                            if (!protocol.validToolName(server.slice())) return error.InvalidObservation;
                         }
                     } else if (row.server.value != null) return error.InvalidObservation;
                 }
@@ -4507,7 +4507,7 @@ test "Current background actions decode their values and latest value and re-enc
     defer file.close(io);
     const valid = backgroundReport(
         "{\"action\":\"2001\",\"tool\":\"bash\",\"presentation\":" ++ background_presentation ++ ",\"attempted_at\":\"1792925400\",\"background_at\":\"1792925300\",\"values\":\"1\",\"latest_value\":" ++ background_latest ++ "}," ++
-            "{\"action\":\"2002\",\"tool\":\"fetch_page\",\"server\":\"docs\",\"presentation\":" ++ background_presentation ++ ",\"attempted_at\":null,\"background_at\":\"1792925310\",\"values\":\"0\",\"latest_value\":null}",
+            "{\"action\":\"2002\",\"tool\":\"watch_github\",\"server\":\"docs\",\"presentation\":" ++ background_presentation ++ ",\"attempted_at\":null,\"background_at\":\"1792925310\",\"values\":\"0\",\"latest_value\":null}",
     );
     try file.writePositionalAll(io, valid, 0);
     const reply = try CurrentReply.decode(io, file, "k7m2qx", .{ .report = .{ .bytes = valid.len } });
@@ -4515,14 +4515,14 @@ test "Current background actions decode their values and latest value and re-enc
     var json = std.Io.Writer.fixed(&rendered);
     try reply.current.writeJson(io, file, &json);
     const expected = "\"background_actions\":[{\"presentation\":" ++ background_presentation ++ ",\"action\":\"2001\",\"tool\":\"bash\",\"attempted_at\":\"1792925400\",\"background_at\":\"1792925300\",\"values\":\"1\",\"latest_value\":" ++ background_latest ++ "}," ++
-        "{\"presentation\":" ++ background_presentation ++ ",\"action\":\"2002\",\"tool\":\"fetch_page\",\"server\":\"docs\",\"attempted_at\":null,\"background_at\":\"1792925310\",\"values\":\"0\",\"latest_value\":null}],\"execution\":";
+        "{\"presentation\":" ++ background_presentation ++ ",\"action\":\"2002\",\"tool\":\"watch_github\",\"server\":\"docs\",\"attempted_at\":null,\"background_at\":\"1792925310\",\"values\":\"0\",\"latest_value\":null}],\"execution\":";
     try std.testing.expect(std.mem.indexOf(u8, json.buffered(), expected) != null);
 
     const invalid = [_][]const u8{
         backgroundReport(backgroundRow("bash", "", "0", background_latest)),
         backgroundReport(backgroundRow("bash", "", "2", background_latest)),
         backgroundReport(backgroundRow("bash", "", "1", "null")),
-        backgroundReport(backgroundRow("bash", ",\"server\":\"docs\"", "0", "null")),
+        backgroundReport(backgroundRow("bash", ",\"server\":\"\"", "0", "null")),
         backgroundReport(backgroundRow("", "", "0", "null")),
     };
     for (invalid) |bad| {
