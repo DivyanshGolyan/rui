@@ -442,14 +442,17 @@ pub const Tail = struct {
 };
 
 pub const Carry = struct {
-    context: *anyopaque,
-    queue: *const fn (*anyopaque) bool,
-    step: *const fn (*anyopaque) bool,
+    read: ?struct {
+        context: *anyopaque,
+        queue: *const fn (*anyopaque) bool,
+        step: *const fn (*anyopaque) bool,
+    } = null,
     carried: bool = false,
 
     pub fn queued(carry: *Carry) ?Tail {
-        carry.carried = carry.queue(carry.context);
-        return if (carry.carried) .{ .context = carry.context, .step = carry.step } else null;
+        const read = carry.read orelse return null;
+        carry.carried = read.queue(read.context);
+        return if (carry.carried) .{ .context = read.context, .step = read.step } else null;
     }
 };
 

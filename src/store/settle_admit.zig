@@ -38,7 +38,7 @@ fn settleActionAttemptAdmittingHeld(self: *Store, binding: action.ActionAttemptB
     var settling: action.SettleAttempt = .{ .input = .{ .binding = binding, .code = code, .result = text, .saving = saving, .captures = &captures, .io = self.io, .claimant = result.claimant } };
     var read: Continuation = .{ .settling = &settling, .reader = .open(&entry) };
     defer read.reader.deinit();
-    var carry: access.Carry = .{ .context = &read, .queue = Continuation.queue, .step = Continuation.step };
+    var carry: access.Carry = .{ .read = .{ .context = &read, .queue = Continuation.queue, .step = Continuation.step } };
     const settlement = try entry.finishTransaction(action.SettleAttempt.Ordinary, faults, transition.runCarrying(&entry, action.SettleAttempt, &settling, faults, if (self.engine.batches()) &carry else null));
     self.releaseScratch();
     const admission = entry.finish(error{FloorPreparationRequired}, read.admit(&entry, carry.carried, preparation.value, faults)) catch |err| switch (err) {

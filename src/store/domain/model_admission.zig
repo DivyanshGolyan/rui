@@ -2185,7 +2185,9 @@ pub const AdmitModel = struct {
     fn freezeOffer(entry: *const store_core.Entry, offered: tool_offer.Offered, faults: Faults) !tool_offer.Stored {
         const freeze = entry.store.reportScratch(tool_offer.Freeze);
         var plan: FreezeOffer = .{ .offered = offered, .freeze = freeze };
-        return .{ .key = offered.key(), .set = try transition.run(entry, FreezeOffer, &plan, faults) };
+        var admission: store_access.Carry = .{};
+        const set = try transition.runCarrying(entry, FreezeOffer, &plan, faults, &admission);
+        return .{ .key = offered.key(), .set = set };
     }
 
     const FreezeOffer = struct {
