@@ -265,6 +265,15 @@ const Run = struct {
         return self.slots.count(.bash_preparing) < store_module.cohort_max;
     }
 
+    fn modelPreparationOpen(self: *const Run) bool {
+        return self.slots.count(.model_preparing) == 0 and self.slots.count(.model_authenticating) == 0;
+    }
+
+    fn requestStart(self: *Run, preparation: *model_adapter.Preparation) ?store_module.HistoricalStart {
+        if (!self.modelPreparationOpen()) return null;
+        return startOf(self, preparation);
+    }
+
     const BashOffer = union(enum) {
         bash_not_single,
         bash_launch_closed,
@@ -1440,7 +1449,7 @@ const NativeTurn = struct {
     }
 
     pub fn modelPreparationOpen(self: *const NativeTurn) bool {
-        return self.run.slots.count(.model_preparing) == 0 and self.run.slots.count(.model_authenticating) == 0;
+        return self.run.modelPreparationOpen();
     }
 
     pub fn workInFlight(self: *const NativeTurn) bool {
@@ -2368,7 +2377,7 @@ fn serviceBash(run: *Run, slot: *ExecutionSlot, workspace: *Workspace) bool {
                 made_progress = failBash(run, slot, "Bash process service", err) or made_progress;
             }
             if (active.delivery == .open and service.retired) {
-                completeBash(run, slot, workspace);
+                completeBash(run, slot);
                 made_progress = true;
             }
             if (active.delivery == .closed and service.retired) {
@@ -3076,7 +3085,7 @@ fn stopSupersededBash(run: *Run, workspace: *Workspace) void {
     }
 }
 
-noinline fn completeBash(run: *Run, slot: *ExecutionSlot, workspace: *Workspace) void {
+noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
     const active = &slot.bash;
     const binding = active.attempt.binding;
     run.shared.probes.traceAction("bash_retired", binding);
@@ -3095,48 +3104,13 @@ noinline fn completeBash(run: *Run, slot: *ExecutionSlot, workspace: *Workspace)
     run.shared.probes.holdAt(.{ .action_result = binding });
     if (comptime test_pause.enabled) reachAction(run, .action_result_ready, binding);
     const resolution: action_attempt.Resolution = .{ .result = .{ .code = code, .value = value, .retained = result, .agents_md = reached } };
-    const continuation = run.custody.reserve();
-    const continued = active.attempt.settleContinuing(resolution, continues(.{
-        .launch_allowed = run.shared.lifecycle.launchAllowed(),
-        .admission_pending = workspace.model_admission.pending(),
-        .preparing = run.slots.count(.model_preparing),
-        .authenticating = run.slots.count(.model_authenticating),
-        .reserved = continuation != null,
-    }));
-    const delivered = continued.delivered;
-    _ = beginReserved(run, continuation, continued.admission, &workspace.model_preparation);
+    const delivered = active.attempt.settle(resolution);
     run.shared.probes.traceAction("bash_result_returned", binding);
     switch (delivered) {
         .delivered, .session_stop => if (comptime test_pause.enabled) reachAction(run, .action_result_committed, binding),
         .lost, .fenced => {},
     }
     closeBashDelivery(run, slot);
-}
-
-const ContinuationFacts = struct { launch_allowed: bool, admission_pending: bool, preparing: usize, authenticating: usize, reserved: bool };
-
-fn continues(facts: ContinuationFacts) bool {
-    return facts.reserved and facts.launch_allowed and !facts.admission_pending and facts.preparing == 0 and facts.authenticating == 0;
-}
-
-test "a Bash result admits its continuation only with a free slot, while launches run and no model call is admitting, preparing or signing in" {
-    const open: ContinuationFacts = .{ .launch_allowed = true, .admission_pending = false, .preparing = 0, .authenticating = 0, .reserved = true };
-    try std.testing.expect(continues(open));
-    var closed = open;
-    closed.launch_allowed = false;
-    try std.testing.expect(!continues(closed));
-    var pending = open;
-    pending.admission_pending = true;
-    try std.testing.expect(!continues(pending));
-    var preparing = open;
-    preparing.preparing = 1;
-    try std.testing.expect(!continues(preparing));
-    var authenticating = open;
-    authenticating.authenticating = 1;
-    try std.testing.expect(!continues(authenticating));
-    var full = open;
-    full.reserved = false;
-    try std.testing.expect(!continues(full));
 }
 
 fn reachedAgentsMd(run: *Run, arena: std.mem.Allocator, session: []const u8, named: *const bash_paths.Places) []const store_module.AgentsMdCandidate {
@@ -3239,6 +3213,19 @@ fn settleActionFailure(
     _ = slot.bash_preparing.attempt.settle(.{ .text = .{ .code = code, .text = result } });
 }
 
+test "model request start requires both preparing and authenticating slots to be idle" {
+    const owner: ModelPreparingSlot = .{ .token = undefined, .binding = undefined };
+    const preparing: ExecutionSlot = .{ .model_preparing = owner };
+    const authenticating: ExecutionSlot = .{ .model_authenticating = .{ .owner = owner } };
+    var entries: [2]SlotTable.Entry = undefined;
+    var run: Run = undefined;
+    for ([_][]const ExecutionSlot{ &.{}, &.{preparing}, &.{authenticating}, &.{ preparing, authenticating } }) |occupied| {
+        run.slots = testSlots(&entries, occupied);
+        var preparation: model_adapter.Preparation = undefined;
+        try std.testing.expectEqual(occupied.len == 0, run.requestStart(&preparation) != null);
+    }
+}
+
 fn admitNewAttempt(
     run: *Run,
     kind: store_module.ModelAdmissionKind,
@@ -3255,7 +3242,9 @@ fn admitNewAttempt(
     var timing: store_module.Faults.AdmissionTiming = undefined;
     var faults = run.shared.probes.storeFaults(.attempt_admission);
     if (run.shared.probes.hooks.phase_trace) faults.admission_timing = &timing;
-    const progress = run.shared.store.admitModelAttemptStep(kind, faults, startOf(run, preparation), pending) catch |err| {
+    const start = run.requestStart(preparation);
+    std.debug.assert(start == null or run.modelPreparationOpen());
+    const progress = run.shared.store.admitModelAttemptStep(kind, faults, start, pending) catch |err| {
         run.custody.releaseUnused(token) catch unreachable;
         pending.deinit();
         run.shared.lifecycle.fenceDispatch("Attempt admission", err);
@@ -3288,22 +3277,17 @@ fn admitRetryAttempt(
 ) execution_turn.Admission {
     if (!coverNextCall(run)) return .retry_later;
     const token = run.custody.reserve() orelse return .no_work;
-    const admission = run.shared.store.tryAdmitNextModelRetry(active, run.shared.probes.storeFaults(.attempt_admission), due_ms) catch |err| {
+    const admitted = run.shared.store.tryAdmitNextModelRetry(active, run.shared.probes.storeFaults(.attempt_admission), due_ms) catch |err| {
         run.custody.releaseUnused(token) catch unreachable;
         run.shared.lifecycle.fenceDispatch("retry Attempt admission", err);
         return .retry_later;
     };
-    scanned.* = admission == null;
-    return beginReserved(run, token, admission, preparation);
-}
-
-fn beginReserved(run: *Run, token: ?execution.CustodyToken, admitted: ?store_module.AttemptAdmission, preparation: *model_adapter.Preparation) execution_turn.Admission {
-    const reserved = token orelse return .no_work;
+    scanned.* = admitted == null;
     var admission = admitted orelse {
-        run.custody.releaseUnused(reserved) catch unreachable;
+        run.custody.releaseUnused(token) catch unreachable;
         return .no_work;
     };
-    return beginAdmittedAttempt(run, reserved, &admission, preparation);
+    return beginAdmittedAttempt(run, token, &admission, preparation);
 }
 
 fn beginAdmittedAttempt(
@@ -5514,16 +5498,15 @@ test "cleanup publication follows complete execution retirement" {
     try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
 }
 
-test "Bash releases both spills after lost custody or fenced settlement" {
+test "Bash leaves continuation to normal admission and releases both spills on lost custody or fenced settlement" {
     const Completion = struct {
         state: *Run,
         slot: *ExecutionSlot,
-        workspace: *Workspace,
         fn run(self: *@This()) void {
-            completeBash(self.state, self.slot, self.workspace);
+            completeBash(self.state, self.slot);
         }
     };
-    for ([_]enum { lost, fenced }{ .lost, .fenced }) |outcome| {
+    for ([_]enum { delivered, lost, fenced }{ .delivered, .lost, .fenced }) |outcome| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: store_module.Store = undefined;
@@ -5553,7 +5536,7 @@ test "Bash releases both spills after lost custody or fenced settlement" {
         }});
         var input: store_module.ActionExecutionInput = undefined;
         var admission = (try storage.admitNextBash(.{ .free_credit = .one, .mcp_open = true }, 10_000, .{}, &input)).?;
-        var records: [1]execution.CustodyRecord = @splat(.{});
+        var records: [2]execution.CustodyRecord = @splat(.{});
         var lease: platform.StoreLease = undefined;
         lease.paths = .{};
         try lease.paths.scratch.set(root);
@@ -5569,7 +5552,7 @@ test "Bash releases both spills after lost custody or fenced settlement" {
         run.shared.retention = &retention;
         run.bash_places = .fixed((&test_places)[0..1]);
         const token = execution_state.custody.reserve().?;
-        var slot_entries: [1]SlotTable.Entry = undefined;
+        var slot_entries: [2]SlotTable.Entry = undefined;
         run.slots = testSlots(&slot_entries, &.{.{ .bash_preparing = .{ .attempt = try testBashAttempt(testing_parts.sharedOf(&host), &execution_state.custody, token, &admission.permit) } }});
         const slot = run.slots.at(0);
         const binding = slot.bash_preparing.attempt.binding;
@@ -5631,17 +5614,13 @@ test "Bash releases both spills after lost custody or fenced settlement" {
         try std.testing.expectEqual(@as(u64, 48_000), host.scratch_used.load(.acquire));
         if (outcome == .lost) {
             try std.testing.expectEqual(action_attempt.Delivered.delivered, slot.bash.attempt.settle(.{ .text = .{ .code = .succeeded, .text = "prior result" } }));
-        } else host.probes.arm(.result_before_commit);
+        } else if (outcome == .fenced) host.probes.arm(.result_before_commit);
 
         var owner = test_pause.PauseController.init(std.testing.io, std.heap.c_allocator);
         defer owner.deinit();
         try owner.arm(.{ .point = .action_result_ready });
         host.probes.attachPauseOwner(&owner);
-        const mapped = try pages.Mapped(Workspace).map();
-        defer mapped.unmap();
-        mapped.value.model_admission.init();
-        defer mapped.value.model_admission.deinit();
-        var completion: Completion = .{ .state = &run, .slot = slot, .workspace = mapped.value };
+        var completion: Completion = .{ .state = &run, .slot = slot };
         const thread = try std.Thread.spawn(.{}, Completion.run, .{&completion});
         var joined = false;
         defer {
@@ -5666,7 +5645,14 @@ test "Bash releases both spills after lost custody or fenced settlement" {
         host.probes.attachPauseOwner(null);
         try std.testing.expect(slot.* == .bash and slot.bash.delivery == .closed);
         try execution_state.custody.checkDetached(token, .{ .action = binding });
-        try std.testing.expectEqual(outcome == .lost, host.lifecycle.launchAllowed());
+        try std.testing.expectEqual(outcome != .fenced, host.lifecycle.launchAllowed());
+        if (outcome == .delivered) {
+            try std.testing.expectEqual(@as(usize, 1), execution_state.custody.occupied());
+            const continuation = (try storage.admitModelAttempt(.tool_continuation, .{})) orelse return error.ExpectedContinuation;
+            try std.testing.expectEqual(model.turn_id, continuation.permit.binding.turn_id);
+            try std.testing.expectEqual(@as(usize, 2), retention.occupied());
+            retention.cleanupAll();
+        }
         try std.testing.expectEqual(@as(usize, 0), retention.occupied());
         try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
         try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, stdout_name.slice(), .{}));
@@ -5677,7 +5663,7 @@ test "Bash releases both spills after lost custody or fenced settlement" {
         try storage.close();
         try store_module.testingStoreWith(&.{ .engine = .sqlite }, &storage, &tmp, std.testing.io, .{});
         const resolved = try store_module.testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='succeeded'", .{binding.action_id});
-        try std.testing.expectEqual(@as(u64, if (outcome == .lost) 1 else 0), resolved);
+        try std.testing.expectEqual(@as(u64, if (outcome == .fenced) 0 else 1), resolved);
         const unresolved = try store_module.testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NULL", .{binding.action_id});
         try std.testing.expectEqual(@as(u64, if (outcome == .fenced) 1 else 0), unresolved);
         if (outcome == .lost) {

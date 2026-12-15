@@ -302,10 +302,6 @@ fn check(comptime T: type) void {
 }
 
 pub noinline fn run(entry: *const store_core.Entry, comptime T: type, t: *T, faults: Faults) !T.Result {
-    return runCarrying(entry, T, t, faults, null);
-}
-
-pub noinline fn runCarrying(entry: *const store_core.Entry, comptime T: type, t: *T, faults: Faults, carry: ?*store_access.Carry) !T.Result {
     comptime check(T);
     const trips = if (comptime store_core.metrics_enabled) entry.store.metricTrips() else {};
     defer if (comptime store_core.metrics_enabled) entry.store.noteTransition(comptime metrics.transitionName(T), trips);
@@ -321,17 +317,17 @@ pub noinline fn runCarrying(entry: *const store_core.Entry, comptime T: type, t:
     if (@FieldType(State, "reader") != void and T.commit != .none) core.reader.readHeadsFor(&core.writer);
     defer if (@FieldType(State, "reader") != void) core.reader.deinit();
     defer if (T.commit != .none) core.writer.deinit();
-    const result = drive(T, t, &core, carry);
+    const result = drive(T, t, &core);
     if (comptime @hasDecl(T, "failed")) if (result) |_| {} else |_| T.failed(t);
     if (T.commit != .none) return core.writer.end(core.faults, result) else return result;
 }
 
-fn drive(comptime T: type, t: *T, core: *CoreFor(T), carry: ?*store_access.Carry) !T.Result {
+fn drive(comptime T: type, t: *T, core: *CoreFor(T)) !T.Result {
     var round: Round(T) = .{ .core = core };
     while (true) switch (try T.step(t, &round, core.last)) {
         .round => |at| try runRound(T, core, at),
         .commit => if (T.commit == .none) unreachable else switch (round_order.ending(T.commit, .commit, .none)) {
-            .commit => return commitRun(T, t, core, carry),
+            .commit => return commitRun(T, t, core),
             else => unreachable,
         },
         .done => |result| {
@@ -368,11 +364,11 @@ noinline fn runRound(comptime T: type, core: *CoreFor(T), at: T.rounds.At) !void
     core.last = at;
 }
 
-noinline fn commitRun(comptime T: type, t: *T, core: *CoreFor(T), carry: ?*store_access.Carry) !T.Result {
+noinline fn commitRun(comptime T: type, t: *T, core: *CoreFor(T)) !T.Result {
     if (@FieldType(CoreFor(T), "reader") != void) std.debug.assert(core.reader.queued == 0);
     std.debug.assert(core.raw == null);
     const follow = if (comptime @hasDecl(T, "follow")) T.follow(t) else @as(?*store_access.Unfollowed, null);
-    const committing = core.writer.commitCarrying(follow, carry);
+    const committing = core.writer.commitFollowed(follow);
     committing catch |err| {
         const declined: ?T.Declined = if (comptime @typeInfo(T.Declined).error_set.error_names.?.len != 0)
             declinedBy(T, err)
@@ -380,7 +376,6 @@ noinline fn commitRun(comptime T: type, t: *T, core: *CoreFor(T), carry: ?*store
             null;
         switch (round_order.ending(T.commit, .commit, if (declined != null) .declined else .other)) {
             .declined_abandon_then_answer => if (comptime @typeInfo(T.Declined).error_set.error_names.?.len != 0) {
-                if (carry) |c| c.carried = false;
                 try core.writer.abandon(core.faults);
                 return T.declined(t, declined.?);
             } else unreachable,
@@ -491,7 +486,7 @@ pub fn Plan(comptime T: type) type {
             if (S == Head.AdmissionStatement) reconciles = true;
             if (@import("domain/session_obligation.zig").moves(S.sql)) changes = true;
         }
-        if (changes and !reconciles) @compileError("a plan cannot write an obligation input without reconciling Session obligations");
+        if (changes and (!reconciles or !@hasDecl(T, "Reconcile"))) @compileError("a plan cannot write an obligation input without reconciling Session obligations");
         break :blk changes;
     };
     comptime {
@@ -511,30 +506,60 @@ pub fn Plan(comptime T: type) type {
             effect: ?T.Effect = null,
         };
         pub const Options = struct {
-            first_read: ?*const T.Read.Row = null,
             cap: usize = cohort_max,
             credit: usize = cohort_max,
+            stop_on_first_deferred: bool = true,
             before_commit: ?anyerror = null,
             faults: Faults = .{},
+            allocator: if (builtin.is_test) std.mem.Allocator else void = if (builtin.is_test) std.heap.page_allocator else {},
             testing: if (builtin.is_test) ?struct {
                 context: *anyopaque,
                 afterRead: *const fn (*anyopaque, []const T.Input) anyerror!void,
             } else void = if (builtin.is_test) null else {},
         };
 
-        inputs: [rsql.HeadsRead.capacity]T.Input,
-        found: [rsql.HeadsRead.capacity]?T.Read.Row,
+        inputs: []T.Input,
+        found: []?T.Read.Row,
         buffer: if (@hasDecl(T, "ReadBuffer")) T.ReadBuffer else void,
         lookup_rows: LookupRows,
-        answers: [rsql.HeadsRead.capacity]Answer,
+        answers: []Answer,
+        keys: T.Read.Args.Slice,
         lists: Lists,
-        obligations: if (moves) Head.ObligationStatement.Args.Buffer else void,
+        obligations: if (moves) Head.ObligationStatement.Args.Slice else void,
+        single: [groupBytes(1)]u8 align(alignment),
 
+        const alignment = @max(@alignOf(T.Input), @alignOf(?T.Read.Row), @alignOf(Answer));
         const Lists = blk: {
             var types: [T.writes.len]type = undefined;
-            for (T.writes, &types) |S, *List| List.* = S.Args.Buffer;
+            for (T.writes, &types) |S, *List| List.* = S.Args.Slice;
             break :blk @Tuple(&types);
         };
+
+        pub fn groupBytes(width: usize) usize {
+            std.debug.assert(width > 0 and width <= rsql.HeadsRead.capacity);
+            var bytes: usize = 0;
+            inline for (.{ T.Input, ?T.Read.Row, Answer }) |Item| {
+                bytes = std.mem.alignForward(usize, bytes, @alignOf(Item)) + @sizeOf(Item) * width;
+            }
+            bytes += T.Read.Args.bufferBytes(width);
+            inline for (T.writes) |S| bytes += S.Args.bufferBytes(width);
+            if (moves) bytes += Head.ObligationStatement.Args.bufferBytes(width);
+            return bytes;
+        }
+
+        fn prepare(plan: *Self, width: usize, space: []align(alignment) u8) void {
+            var fixed = std.heap.FixedBufferAllocator.init(space);
+            const arena = fixed.allocator();
+            plan.inputs = arena.alloc(T.Input, width) catch unreachable;
+            plan.found = arena.alloc(?T.Read.Row, width) catch unreachable;
+            plan.answers = arena.alloc(Answer, width) catch unreachable;
+            plan.keys = .init(arena.alloc(u8, T.Read.Args.bufferBytes(width)) catch unreachable);
+            inline for (T.writes, 0..) |S, i| plan.lists[i] = .init(arena.alloc(u8, S.Args.bufferBytes(width)) catch unreachable);
+            if (moves) plan.obligations = .init(arena.alloc(u8, Head.ObligationStatement.Args.bufferBytes(width)) catch unreachable);
+            std.debug.assert(fixed.end_index == space.len);
+            @memset(plan.found, null);
+        }
+
         pub const LookupKeys = blk: {
             var types: [lookups.len]type = undefined;
             for (lookups, &types) |S, *Keys| Keys.* = S.Args.Buffer;
@@ -553,7 +578,7 @@ pub fn Plan(comptime T: type) type {
         pub const Writes = WriteRows(T.writes);
 
         fn read(plan: *Self, entry: *const store_core.Entry, inputs: []const T.Input, writer: *Writer) !void {
-            var keys: T.Read.Args.Buffer = .{};
+            const keys = &plan.keys;
             var lookup_keys: LookupKeys = undefined;
             inline for (0..lookups.len) |k| lookup_keys[k] = .{};
             for (inputs, 0..) |input, i| {
@@ -590,15 +615,11 @@ pub fn Plan(comptime T: type) type {
         }
 
         fn stage(plan: *Self, entry: *const store_core.Entry, inputs: []const T.Input, options: Options, writer: *Writer) !bool {
-            if (options.first_read) |row| {
-                std.debug.assert(inputs.len == 1 and row.id == inputs[0].id and std.mem.eql(u8, &row.head.ref, &inputs[0].session));
-                plan.found[0] = row.*;
-                plan.answers[0] = .{ .verdict = .gone };
-            } else try plan.read(entry, inputs, writer);
+            try plan.read(entry, inputs, writer);
             if (builtin.is_test) if (options.testing) |hook| try hook.afterRead(hook.context, inputs);
             var counts: [T.writes.len]u64 = @splat(0);
-            var unknown: std.StaticBitSet(rsql.HeadsRead.capacity) = .empty;
-            if (moves) plan.obligations = .{};
+            var unknown: [rsql.HeadsRead.capacity]@import("../change_ring.zig").Id = undefined;
+            var pending: usize = 0;
             for (inputs, 0..) |input, i| {
                 const answer = &plan.answers[i];
                 const row = if (plan.found[i]) |*found| found else continue;
@@ -609,7 +630,7 @@ pub fn Plan(comptime T: type) type {
                     .declined => answer.* = .{ .verdict = .declined },
                     .deferred => |reason| if (Deferred != noreturn) {
                         answer.* = .{ .verdict = .{ .deferred = reason } };
-                        if (i == 0) return false;
+                        if (i == 0 and options.stop_on_first_deferred) return false;
                     } else unreachable,
                     .failed => |err| answer.* = .{ .verdict = .{ .failed = err } },
                     .proceed => |decided| {
@@ -637,7 +658,10 @@ pub fn Plan(comptime T: type) type {
                                     switch (value.obligation()) {
                                         .unchanged => {},
                                         .changed => |change| plan.obligations.add(change),
-                                        .unknown => unknown.set(i),
+                                        .unknown => {
+                                            unknown[pending] = row.head.ref;
+                                            pending += 1;
+                                        },
                                     }
                                 }
                             }
@@ -656,12 +680,11 @@ pub fn Plan(comptime T: type) type {
             if (moves) {
                 const list = &plan.obligations;
                 if (list.count != 0) writer.writeCount(Head.ObligationStatement, list.args(), list.count);
-                var it = unknown.iterator(.{});
-                while (it.next()) |i| writer.obligationsChanged(plan.found[i].?.head);
             }
             if (writer.phase == .lazy) return false;
             if (options.before_commit) |fault| return fault;
             try writer.stepQueued();
+            if (moves) try T.Reconcile.run(writer, unknown[0..pending], Head.ObligationStatement);
             return true;
         }
 
@@ -688,33 +711,30 @@ pub fn Plan(comptime T: type) type {
             const cap = if (entry.runsAlone()) @min(options.cap, 1) else @min(options.cap, cohort_max);
             for ([_]usize{ cap, 1 }, 0..) |limit, attempt| {
                 const formed = form(inputs, limit, options.credit);
-                const selected = if (lookups.len == 0) formed else fit(inputs, formed);
+                var selected = if (lookups.len == 0) formed else fit(inputs, formed);
                 if (selected.len == 0) {
                     if (formed.len == 0) return formed;
                     answers[formed.indices[0]] = .{ .verdict = .{ .failed = error.TooManyLookupKeys } };
                     return .{ .indices = formed.indices, .len = 1 };
                 }
                 std.debug.assert(answers.len >= inputs.len);
+                const allocator = if (builtin.is_test) options.allocator else std.heap.page_allocator;
+                const extra = if (selected.len > 1) allocator.alignedAlloc(u8, .fromByteUnits(alignment), groupBytes(selected.len)) catch null else null;
+                defer if (extra) |space| allocator.free(space);
+                if (extra == null) selected.len = 1;
                 const trips = if (comptime store_core.metrics_enabled) entry.store.metricTrips() else {};
                 defer if (comptime store_core.metrics_enabled) entry.store.noteCohort(comptime metrics.transitionName(T), selected.len, trips);
                 const plan = entry.store.reportScratch(Self);
+                plan.prepare(selected.len, extra orelse &plan.single);
                 for (selected.slice(), 0..) |index, i| plan.inputs[i] = inputs[index];
-                @memset(plan.found[0..selected.len], null);
-                inline for (0..T.writes.len) |w| plan.lists[w] = .{};
-                var writer = if (attempt == 0 and options.first_read != null) Writer.openKeepingHeads(entry) else Writer.open(entry);
-                var current = options;
-                if (attempt != 0) {
-                    current.first_read = null;
-                    if (@hasDecl(T, "reread")) T.reread(&plan.inputs[0]);
-                }
+                var writer = Writer.open(entry);
                 defer writer.deinit();
-                const save = plan.stage(entry, plan.inputs[0..selected.len], current, &writer) catch |err| {
+                const save = plan.stage(entry, plan.inputs, options, &writer) catch |err| {
                     try writer.abandon(options.faults);
                     if (err != error.StatementFailed and !store_core.Ordinary.contains(Guards, err)) return err;
                     if (attempt == 0) continue;
                     const answer = &answers[selected.indices[0]];
                     answer.* = .{ .verdict = .{ .failed = @errorCast(err) } };
-                    if (@hasDecl(T, "refused")) answer.effect = T.refused(err, &plan.answers[0]);
                     return selected;
                 };
                 if (save) {
@@ -724,6 +744,10 @@ pub fn Plan(comptime T: type) type {
                         try writer.end(options.faults, writer.commitFollowed(follow));
                         T.followed(follow, &plan.answers[0]);
                     } else try writer.end(options.faults, writer.commit());
+                }
+                if (Deferred != noreturn and options.stop_on_first_deferred and plan.answers[0].verdict == .deferred) {
+                    answers[selected.indices[0]] = plan.answers[0];
+                    return .{ .indices = selected.indices, .len = 1 };
                 }
                 for (selected.slice(), 0..) |index, i| answers[index] = plan.answers[i];
                 return selected;

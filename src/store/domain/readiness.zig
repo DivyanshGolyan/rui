@@ -447,6 +447,19 @@ pub const Ready = struct {
         return .{ .sessions = .{ .len = scope_sessions.len, .through = through } };
     }
 
+    pub fn refreshModel(ready: *Ready, reader: anytype, session: change_ring.Id, stopped: bool, served: *const provider_route.Served) !void {
+        var observed: StatementRow = .{ .session = session };
+        reader.readEach(readiness, .{ .from = &session, .every = true, .limit = 1 }, 1, &observed);
+        try reader.run();
+        var next = if (observed.row) |*row| readinessOf(row, served) else ready_set.Readiness{ .provider = null };
+        if (stopped) {
+            next.message = null;
+            next.open_turn_message = null;
+            next.continuation = null;
+        }
+        ready.set.apply(allocator, session, next) catch ready.distrust();
+    }
+
     pub fn queueStale(ready: *Ready, reader: anytype, session: change_ring.Id) Queued {
         ready.reading.sessions[0] = session;
         ready.reading.actions[0] = .unknown;
@@ -551,6 +564,18 @@ pub const Ready = struct {
     };
 };
 
+const StatementRow = struct {
+    session: change_ring.Id,
+    row: ?Row = null,
+
+    pub fn visit(found: *StatementRow, row: *const Row) bool {
+        if (idOf(row)) |id| if (std.mem.eql(u8, &id, &found.session)) {
+            found.row = row.*;
+        };
+        return false;
+    }
+};
+
 pub const Probe = if (@import("builtin").is_test) struct {
     ids: [batch]change_ring.Id = undefined,
     found: [batch]Found = undefined,
@@ -582,18 +607,6 @@ pub const Probe = if (@import("builtin").is_test) struct {
             .consistent = .{ .plain = probe.found[at].consistent(), .statement = probe.checks[at].consistent() },
         };
     }
-
-    const StatementRow = struct {
-        session: change_ring.Id,
-        row: ?Row = null,
-
-        pub fn visit(found: *StatementRow, row: *const Row) bool {
-            if (idOf(row)) |id| if (std.mem.eql(u8, &id, &found.session)) {
-                found.row = row.*;
-            };
-            return false;
-        }
-    };
 } else struct {};
 
 pub const HandEdits = if (@import("builtin").is_test) struct {
