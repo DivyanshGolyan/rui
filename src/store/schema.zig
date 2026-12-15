@@ -2028,6 +2028,34 @@ test "model call timing format 68 migration preserves format 67 resolutions with
     try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(database, "UPDATE model_operation SET first_event_ms=-1"));
 }
 
+test "schema 164 stop migration backfills edges, preserves pending causes and seeds applied receipts above the saved mark" {
+    var raw: ?*c.sqlite3 = null;
+    defer _ = c.sqlite3_close(raw);
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &raw));
+    const database = raw.?;
+    try sqlite.exec(database, @embedFile("migration_baseline.sqlite.sql"));
+    try sqlite.exec(database, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
+    try sqlite.exec(database, @embedFile("migration_baseline_rows.sql"));
+    for (migrations) |step| {
+        if (step.from == 100) try sqlite.exec(database, "INSERT INTO store_meta(meta_key,meta_value) VALUES('store_selector','stop-migration'),('format','100')");
+        if (step.from == 163) break;
+        try applySqliteStep(database, step);
+    }
+    try sqlite.exec(database, "UPDATE session SET parent_ref='d8mv7p' WHERE session_ref='brhkcj';" ++
+        "UPDATE store SET command_seq_mark=100000;" ++
+        "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,cause_position,applied_at,outcome) VALUES" ++
+        "(901001,'brhkcj','d8mv7p','stop',501,1,'applied'),(901002,'brhkcj','d8mv7p','stop',502,0,NULL),(901003,'gone00','d8mv7p','stop',503,1,'gone')");
+    const step = migrations[163 - migration_baseline];
+    try sqlite.exec(database, "SAVEPOINT cycle;UPDATE session SET parent_ref='brhkcj' WHERE session_ref='d8mv7p'");
+    try std.testing.expectError(error.SqliteExecFailed, applySqliteStep(database, step));
+    try sqlite.exec(database, "ROLLBACK TO cycle;RELEASE cycle");
+    try applySqliteStep(database, step);
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_child WHERE sender_ref='d8mv7p' AND child_ref='brhkcj'"));
+    try std.testing.expectEqual(@as(u32, 3), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_outbox WHERE (cause_position=501 AND answer=1) OR (cause_position=502 AND answer IS NULL) OR (cause_position=503 AND answer=0)"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM command WHERE command_key LIKE 'rui.core/stop/%/brhkcj/%/d8mv7p/%/501' AND command_seq>100000 AND accepted=1 AND stop_position IS NULL"));
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_inbox WHERE kind='stop'"));
+}
+
 test "schema 80 creator migration retains all prior session facts and backfills only known parents" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2527,7 +2555,7 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(path, &raw));
         const database = raw.?;
         try bootstrapIn(database, root, form);
-        try sqlite.exec(database, drop_import_ordinal_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_model_choice;DROP TABLE session_state;ALTER TABLE session ADD COLUMN next_position INTEGER NOT NULL DEFAULT 1;ALTER TABLE session ADD COLUMN prefix_seal BLOB;ALTER TABLE tool_set DROP COLUMN detail;ALTER TABLE model_call DROP COLUMN starting_effort;ALTER TABLE turn ADD COLUMN continuation_operation_id INTEGER;" ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;" ++ unfold_output_items_for_testing ++ "DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        try sqlite.exec(database, drop_import_ordinal_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_model_choice;DROP TABLE session_state;ALTER TABLE session ADD COLUMN next_position INTEGER NOT NULL DEFAULT 1;ALTER TABLE session ADD COLUMN prefix_seal BLOB;ALTER TABLE tool_set DROP COLUMN detail;ALTER TABLE model_call DROP COLUMN starting_effort;ALTER TABLE turn ADD COLUMN continuation_operation_id INTEGER;" ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_child;DROP TABLE session_outbox;DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;" ++ unfold_output_items_for_testing ++ "DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2551,7 +2579,7 @@ test "the imported owner step keeps every tool record and lets a strict SQLite S
         try sqlite.exec(database, "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(1,zeroblob(32),0,0,x'');" ++
             "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(7,'deploy','','app','','safe',2,60000,1,1);" ++
             drop_import_ordinal_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_model_choice;DROP TABLE session_state;ALTER TABLE session ADD COLUMN next_position INTEGER NOT NULL DEFAULT 1;ALTER TABLE session ADD COLUMN prefix_seal BLOB;ALTER TABLE tool_set DROP COLUMN detail;ALTER TABLE model_call DROP COLUMN starting_effort;ALTER TABLE turn ADD COLUMN continuation_operation_id INTEGER;" ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ unfold_output_items_for_testing ++
-            "CREATE INDEX model_output_reasoning_history ON model_output_item(session_ref,session_position) WHERE item_kind=1;DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++
+            "CREATE INDEX model_output_reasoning_history ON model_output_item(session_ref,session_position) WHERE item_kind=1;DROP TABLE session_child;DROP TABLE session_outbox;DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++
             "PRAGMA user_version=112;UPDATE store_meta SET meta_value='112' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);

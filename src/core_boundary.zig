@@ -20,6 +20,8 @@ const allowed_std = [_][]const u8{
 };
 
 const allowed_std_exact = [_][]const u8{
+    "std.ArrayList",
+    "std.AutoHashMapUnmanaged",
     "std.hash.Wyhash.hash",
     "std.posix.PATH_MAX",
     "std.fs.path.isAbsolute",

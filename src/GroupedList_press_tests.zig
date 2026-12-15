@@ -7,6 +7,11 @@ const RowInset = @import("widgets/RowInset.zig");
 const widget_style = @import("widget_style.zig");
 
 const targets = [_]Target{
+    .{ .mark = .{ .reference = "k7m2qx".*, .range = false } },
+    .{ .mark = .{ .reference = "rhvzwc".*, .range = true } },
+    .{ .bulk = .bulk_archive },
+    .{ .bulk = .bulk_pin },
+    .{ .bulk = .bulk_stop },
     .{ .open = "k7m2qx".* },
     .{ .open = "rhvzwc".* },
     .{ .fold = .{ .reference = "k7m2qx".*, .folded = true } },

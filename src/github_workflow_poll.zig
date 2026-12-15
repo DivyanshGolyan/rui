@@ -15,6 +15,12 @@ pub fn exactReads(due: []const workflow.Attempt.Key, rotation: *usize, storage: 
     rotation.* +%= exact_limit;
     return keys;
 }
+pub const Checkpoint = struct {
+    head: ?watch.Digest,
+    confirmed: []const workflow.Identity,
+    rotation: usize,
+};
+
 pub const State = struct {
     head: ?watch.Digest = null,
     confirmed: [max_rows]workflow.Identity = undefined,
@@ -27,6 +33,18 @@ pub const State = struct {
 
     pub fn selectHead(self: *State, head: watch.Digest) void {
         if (self.head == null or !std.mem.eql(u8, &self.head.?, &head)) self.reset(head);
+    }
+
+    pub fn checkpoint(self: *const State) Checkpoint {
+        return .{ .head = self.head, .confirmed = self.confirmed[0..self.len], .rotation = self.rotation };
+    }
+
+    pub fn restore(self: *State, saved: Checkpoint) !void {
+        if (saved.confirmed.len > self.confirmed.len) return error.InvalidBaseline;
+        self.head = saved.head;
+        self.rotation = saved.rotation;
+        self.len = saved.confirmed.len;
+        @memcpy(self.confirmed[0..self.len], saved.confirmed);
     }
 
     pub fn writeCheckpoint(self: *const State, encoder: anytype) !void {
@@ -50,7 +68,7 @@ pub const State = struct {
         self.rotation = 0;
     }
 
-    fn identity(self: *const State, run: workflow.RunId) ?workflow.Identity {
+    pub fn identity(self: *const State, run: workflow.RunId) ?workflow.Identity {
         for (self.confirmed[0..self.len]) |entry| if (entry.run == run) return entry;
         return null;
     }

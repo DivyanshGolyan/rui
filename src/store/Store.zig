@@ -1,3 +1,4 @@
+const peer = @import("domain/peer.zig");
 const std = @import("std");
 const stderr = @import("../stderr.zig");
 const command_reply = @import("../command_reply.zig");
@@ -169,6 +170,14 @@ pub const Store = struct {
         return std.mem.eql(u8, &since.instance, &self.instance) and
             since.generation == self.settledGeneration() and
             since.generation == self.commitGeneration() and !self.isFenced();
+    }
+
+    pub fn acquireRequestRows(self: *Store) error{OutOfMemory}!historical_domain.RowScratch.Pointer {
+        return self.request_rows.acquire();
+    }
+
+    pub fn releaseRequestRows(self: *Store) void {
+        self.request_rows.release();
     }
 
     pub fn inspectSessionForTesting(self: *Store, session_ref: []const u8) !SessionObservation {
@@ -700,6 +709,11 @@ pub const Store = struct {
         return @ptrCast(@alignCast(self.scratch(.report)));
     }
 
+    fn peerCommitted(self: *Store) void {
+        self.identities().peer_mail.wrote();
+        if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
+    }
+
     pub fn commitWake(self: *Store) *std.atomic.Value(?*std.Io.Event) {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         return &owned.commit_wake;
@@ -762,7 +776,7 @@ pub const Store = struct {
             .foreign_waiting = self.queue().writeWaiting(),
             .fenced = self.isFenced(),
             .bytes = self.engine.groupBytes(),
-            .announcements = self.identities().admitted_len,
+            .announcements = self.identities().admitted_len + @as(u8, @intFromBool(self.identities().announce_peer)),
             .alone = self.loss().runsAlone(),
         };
     }
@@ -904,6 +918,8 @@ pub const Store = struct {
         values.taken = .empty;
         values.second = 0;
         values.admitted_len = 0;
+        values.announce_peer = false;
+        values.peer_mail.forget();
         values.survey.kept = .none;
         values.ready.distrust();
         loadIdentities(self, .full) catch |err| {
@@ -1302,7 +1318,8 @@ pub const Store = struct {
         command: *const command_input.SessionStopCommand,
         faults: Faults,
     ) SessionStopReply {
-        return self.noteControl(transition.apply(self, command_domain.StopSession, .ofStop(command, false), faults) catch .infrastructure_failure);
+        const result = transition.apply(self, command_domain.StopSession, .ofStop(command), faults) catch return .infrastructure_failure;
+        return self.noteControl(result.reply);
     }
 
     pub fn retrySession(self: *Store, command: *const command_input.SessionRetryCommand, faults: Faults) SessionRetryReply {
@@ -1330,12 +1347,34 @@ pub const Store = struct {
         return self.noteControl(transition.apply(self, command_domain.ArchiveSession, .{ .command = command }, faults) catch .infrastructure_failure);
     }
 
-    pub fn stopOwedSession(self: *Store, command: *const command_input.SessionStopCommand, faults: Faults) SessionStopReply {
-        return self.queue().write(stopOwedSessionHeld, .{ self, command, faults });
+    pub fn receiveStop(self: *Store, mail: *const peer.Envelope, faults: Faults) peer.Receipt {
+        return self.queue().write(receiveStopHeld, .{ self, mail, faults });
     }
 
-    fn stopOwedSessionHeld(self: *Store, command: *const command_input.SessionStopCommand, faults: Faults) SessionStopReply {
-        return self.noteControl(transition.apply(self, command_domain.StopSession, .ofStop(command, true), faults) catch .infrastructure_failure);
+    fn receiveStopHeld(self: *Store, mail: *const peer.Envelope, faults: Faults) peer.Receipt {
+        const result = transition.apply(self, command_domain.StopSession, .{
+            .key = mail.key.slice(),
+            .session = mail.target(),
+            .digest = mail.digest(),
+            .incoming = mail,
+        }, faults) catch return .infrastructure_failure;
+        return switch (result) {
+            .receipt_replayed => .replayed,
+            .reply => |reply| switch (self.noteControl(reply)) {
+                .accepted => .applied,
+                .rejected => .gone,
+                .conflict => .conflict,
+                .infrastructure_failure => .infrastructure_failure,
+            },
+        };
+    }
+
+    pub fn acknowledgeDelivery(self: *Store, mail: *const peer.Envelope, faults: Faults) !bool {
+        return self.queue().write(acknowledgeDeliveryHeld, .{ self, mail, faults });
+    }
+
+    fn acknowledgeDeliveryHeld(self: *Store, mail: *const peer.Envelope, faults: Faults) !bool {
+        return transition.apply(self, command_domain.AcknowledgeDelivery, mail, faults);
     }
 
     pub fn interruptModel(
@@ -2454,16 +2493,21 @@ pub const Store = struct {
         return self.identities().ready.catchUp(reader, self.servedSet(), changes, if (touching) self.touchedSessions() else null, committed);
     }
 
-    pub fn nextOwedStop(self: *Store) !?action_domain.OwedStop {
-        return self.queue().run(nextOwedStopHeld, .{self});
+    pub fn nextDelivery(self: *Store) !?peer.Envelope {
+        return self.queue().run(nextDeliveryHeld, .{self});
     }
 
-    fn nextOwedStopHeld(self: *Store) !?action_domain.OwedStop {
+    fn nextDeliveryHeld(self: *Store) !?peer.Envelope {
         const entry = try enter(self, .none);
         defer entry.release();
+        const values = self.identities();
+        if (values.peer_mail.quiet()) return null;
+        const seen = values.peer_mail.writes;
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.none, action_domain.nextOwedStop(&access));
+        const mail = try entry.finish(Ordinary.none, values.discovery.next(&access));
+        values.peer_mail.found(seen, mail != null);
+        return mail;
     }
 
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
@@ -3438,6 +3482,7 @@ const BatchExecutor = struct {
                 self.identities().taken = .empty;
                 self.identities().second = 0;
                 self.identities().admitted_len = 0;
+                self.identities().announce_peer = false;
             }
             if (self.release_bulk_memory) {
                 self.release_bulk_memory = false;
@@ -3469,6 +3514,7 @@ const BatchExecutor = struct {
 
     pub fn announce(executor: *BatchExecutor) void {
         const values = executor.store.identities();
+        if (values.announce_peer) executor.store.peerCommitted();
         for (values.admitted[0..values.admitted_len]) |*admission| admission.tell();
     }
 };
@@ -3594,40 +3640,36 @@ fn finishBatch(context: *anyopaque, may_hold: bool) bool {
     return executor.finishGroup(if (may_hold) self.groupFacts() else null, .retry);
 }
 
-pub fn admitted(self: *Store, callback: Store.MessageCommitted, admission: Store.MessageAdmission) void {
-    if (!write_batch.defersAnnouncement(self.batch)) return callback.call(callback.context, admission);
-    const values = self.identities();
-    values.admitted[values.admitted_len] = .{
-        .callback = .{ .message = callback },
-        .session = admission.session[0..session_id.bytes].*,
-        .admission_id = admission.admission_id,
-        .from_peer = admission.from_peer,
-    };
-    values.admitted_len += 1;
-}
-
-pub fn created(self: *Store, callback: Store.CreationCommitted, session: []const u8) void {
-    if (!write_batch.defersAnnouncement(self.batch)) return callback.call(callback.context, session);
-    const values = self.identities();
-    values.admitted[values.admitted_len] = .{
-        .callback = .{ .creation = callback },
-        .session = session[0..session_id.bytes].*,
-        .admission_id = 0,
-        .from_peer = false,
-    };
-    values.admitted_len += 1;
-}
-
 pub const Announcement = union(enum) {
+    peer,
     message: struct { callback: Store.MessageCommitted, admission: Store.MessageAdmission },
     creation: struct { callback: Store.CreationCommitted, session: []const u8 },
 };
 
 pub fn announce(self: *Store, announcement: Announcement) void {
-    switch (announcement) {
-        .message => |message| admitted(self, message.callback, message.admission),
-        .creation => |creation| created(self, creation.callback, creation.session),
-    }
+    const values = self.identities();
+    const delayed = write_batch.defersAnnouncement(self.batch);
+    const event: Admitted = switch (announcement) {
+        .peer => {
+            if (delayed) values.announce_peer = true else self.peerCommitted();
+            return;
+        },
+        .message => |message| .{
+            .callback = .{ .message = message.callback },
+            .session = message.admission.session[0..session_id.bytes].*,
+            .admission_id = message.admission.admission_id,
+            .from_peer = message.admission.from_peer,
+        },
+        .creation => |creation| .{
+            .callback = .{ .creation = creation.callback },
+            .session = creation.session[0..session_id.bytes].*,
+            .admission_id = 0,
+            .from_peer = false,
+        },
+    };
+    if (!delayed) return event.tell();
+    values.admitted[values.admitted_len] = event;
+    values.admitted_len += 1;
 }
 
 fn armRerun(context: *anyopaque, on: bool) void {
@@ -3776,6 +3818,9 @@ const HostValues = struct {
     second: u32 = 0,
     admitted: [Queue.drain_limit + 1]Admitted = undefined,
     admitted_len: u8 = 0,
+    announce_peer: bool = false,
+    peer_mail: link_probe.State = .{},
+    discovery: peer.Discovery = .{},
     survey: Survey = .{},
     app_call_waits: std.atomic.Value(u64) = .init(1),
     ready: readiness_domain.Ready = .{},

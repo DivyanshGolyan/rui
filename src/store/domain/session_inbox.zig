@@ -3,18 +3,10 @@ const gone = @import("../gone.zig");
 const rsql = @import("../rsql.zig");
 const schema = @import("../schema.zig");
 
-pub const Kind = enum { approval, ending, stop };
+pub const Kind = enum { approval, ending };
 
 pub fn present(comptime column: []const u8) []const u8 {
     return "EXISTS(SELECT 1 FROM session inbox_end WHERE inbox_end.session_ref=" ++ column ++ ")";
-}
-
-pub fn openStop(comptime prefix: []const u8) []const u8 {
-    return prefix ++ "applied_at=0 AND " ++ prefix ++ "kind='stop'";
-}
-
-pub fn stopOwed(comptime session: []const u8) []const u8 {
-    return "EXISTS(SELECT 1 FROM session_inbox owed WHERE " ++ openStop("owed.") ++ " AND owed.target_ref=" ++ session ++ ")";
 }
 
 const close_gone = rsql.Write(.{
@@ -25,26 +17,6 @@ const close_gone = rsql.Write(.{
 
 pub fn queueGone(a: anytype, inbox_id: u64) void {
     a.write(close_gone, .{ .inbox_id = inbox_id });
-}
-
-pub fn goneEnds(kind: Kind, target: bool, source: bool) bool {
-    return !target or (kind != .stop and !source);
-}
-
-test "a signal is gone when its receiver is gone, or the origin of a forward is gone" {
-    const cases = [_]struct { kind: Kind, target: bool, source: bool, gone: bool }{
-        .{ .kind = .stop, .target = true, .source = true, .gone = false },
-        .{ .kind = .stop, .target = true, .source = false, .gone = false },
-        .{ .kind = .stop, .target = false, .source = true, .gone = true },
-        .{ .kind = .stop, .target = false, .source = false, .gone = true },
-        .{ .kind = .approval, .target = true, .source = true, .gone = false },
-        .{ .kind = .approval, .target = true, .source = false, .gone = true },
-        .{ .kind = .approval, .target = false, .source = true, .gone = true },
-        .{ .kind = .ending, .target = true, .source = true, .gone = false },
-        .{ .kind = .ending, .target = true, .source = false, .gone = true },
-        .{ .kind = .ending, .target = false, .source = false, .gone = true },
-    };
-    for (cases) |case| try std.testing.expectEqual(case.gone, goneEnds(case.kind, case.target, case.source));
 }
 
 const inbox_gone = blk: {

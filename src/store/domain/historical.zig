@@ -595,10 +595,10 @@ pub const RequestPage = struct {
         self.page = page;
     }
 
-    fn bindRows(self: *RequestPage, owner: *RowScratch) error{OutOfMemory}!void {
+    fn bindRows(self: *RequestPage, owner: *Store) error{OutOfMemory}!void {
         const page = self.page.?;
         if (page.scratch != null) return;
-        page.scratch = try owner.acquire();
+        page.scratch = try owner.acquireRequestRows();
         page.scratch_owner = owner;
     }
 
@@ -611,7 +611,7 @@ pub const RequestPage = struct {
     pub fn close(self: *RequestPage) void {
         std.debug.assert(self.active and self.readers == 0);
         if (self.page) |page| {
-            if (page.scratch_owner) |owner| owner.release();
+            if (page.scratch_owner) |owner| owner.releaseRequestRows();
             std.heap.c_allocator.rawFree(std.mem.asBytes(page), .of(Page), @returnAddress());
         }
         self.page = null;
@@ -740,7 +740,7 @@ fn readTools(self: *Store, view: *RequestPage, walk: Page.ToolWalk, ordinal: u64
 }
 
 fn readToolsHeld(self: *Store, view: *RequestPage, walk: Page.ToolWalk, ordinal: u64) !void {
-    try view.bindRows(&self.request_rows);
+    try view.bindRows(self);
     const entry = try store_core.enter(self, .none);
     defer entry.release();
     var access: ReadAccess = .open(&entry);
@@ -800,7 +800,7 @@ fn readHistoricalSettings(self: *Store, view: *RequestPage, out: *HistoricalSett
 }
 
 fn readHistoricalSettingsHeld(self: *Store, view: *RequestPage, out: *HistoricalSettings) !void {
-    try view.bindRows(&self.request_rows);
+    try view.bindRows(self);
     const entry = try store_core.enter(self, .none);
     defer entry.release();
     var access: ReadAccess = .open(&entry);
@@ -1200,7 +1200,7 @@ pub const Starts = struct {
     pub fn queue(starts: *Starts, a: anytype) void {
         if (starts.len == 0) return;
         for (starts.reads[0..starts.len]) |read| read.found = .{};
-        for (starts.reads[0..starts.len]) |read| read.view.bindRows(&a.store.request_rows) catch return;
+        for (starts.reads[0..starts.len]) |read| read.view.bindRows(a.store) catch return;
         const scratch = starts.reads[0].view.page.?;
         starts.args = starts.keys.args();
         starts.decoded = scratch.decoded(historical_settings.Row);
@@ -1341,7 +1341,7 @@ fn readHistoricalEntry(self: *Store, view: *RequestPage, after_position: u64) !R
 }
 
 fn readHistoricalEntryHeld(self: *Store, view: *RequestPage, after_position: u64) !RequestPage.EntryProgress {
-    try view.bindRows(&self.request_rows);
+    try view.bindRows(self);
     const entry = try store_core.enter(self, .none);
     defer entry.release();
     var access: ReadAccess = .open(&entry);
@@ -1354,7 +1354,7 @@ fn validateHistoricalOutputsStep(self: *Store, view: *RequestPage) !bool {
 }
 
 fn validateHistoricalOutputsStepHeld(self: *Store, view: *RequestPage) !bool {
-    try view.bindRows(&self.request_rows);
+    try view.bindRows(self);
     const entry = try store_core.enter(self, .none);
     defer entry.release();
     var access: ReadAccess = .open(&entry);
@@ -2121,9 +2121,9 @@ pub const RowScratch = struct {
             break :bytes most;
         }
     ]u8;
-    const Pointer = *align(alignment) Rows;
+    pub const Pointer = *align(alignment) Rows;
 
-    fn acquire(shared: *RowScratch) error{OutOfMemory}!Pointer {
+    pub fn acquire(shared: *RowScratch) error{OutOfMemory}!Pointer {
         if (shared.held == null) {
             const bytes = std.heap.c_allocator.rawAlloc(@sizeOf(Rows), .fromByteUnits(alignment), @returnAddress()) orelse return error.OutOfMemory;
             shared.held = @ptrCast(@alignCast(bytes));
@@ -2132,7 +2132,7 @@ pub const RowScratch = struct {
         return shared.held.?;
     }
 
-    fn release(shared: *RowScratch) void {
+    pub fn release(shared: *RowScratch) void {
         shared.pages -= 1;
         if (shared.pages != 0) return;
         std.heap.c_allocator.rawFree(shared.held.?[0..], .fromByteUnits(alignment), @returnAddress());
@@ -2142,7 +2142,7 @@ pub const RowScratch = struct {
 
 const Page = struct {
     scratch: ?RowScratch.Pointer,
-    scratch_owner: ?*RowScratch,
+    scratch_owner: ?*Store,
     exchange_read: RequestPage.Read,
     message_part: HistoricalInputPart,
     items: [entry_batch]Item,
@@ -2622,7 +2622,7 @@ fn partsExhausted(view: *RequestPage) bool {
 }
 
 pub fn messagePartFrom(a: *ReadAccess, view: *RequestPage) !RequestPage.MessageProgress {
-    try view.bindRows(&a.store.request_rows);
+    try view.bindRows(a.store);
     return switch (try view.message_cursor.?.value.step(a)) {
         .raw, .certified => .pending,
         .rows => rows: {
@@ -2646,7 +2646,7 @@ fn readHistoricalParts(self: *Store, view: *RequestPage) !void {
 }
 
 fn readHistoricalPartsHeld(self: *Store, view: *RequestPage) !void {
-    try view.bindRows(&self.request_rows);
+    try view.bindRows(self);
     const entry = try store_core.enter(self, .none);
     defer entry.release();
     var access: ReadAccess = .open(&entry);
