@@ -139,6 +139,7 @@ const Pull = struct {
     number: u64,
     html_url: Text,
     title: Text,
+    body: ?Text = null,
     draft: bool,
     state: Text,
     merged_at: ?Text,
@@ -191,10 +192,12 @@ fn pullItems(source: Source, result: *std.ArrayList(Observation), pull: Pull, pr
     if (!closed and !eql(pull.state, "open")) return invalid;
     const action: Text = if (closed) "closed" else "opened";
     const arena = source.arena;
+    const body: Value = if (pull.body) |text| .{ .string = text } else .null;
     const data = try payload(arena, .{ .event = source.event, .action = action, .pull_request = .{
         .number = pull.number,
         .html_url = pull.html_url,
         .title = pull.title,
+        .body = body,
         .merged = pull.merged_at != null,
         .draft = pull.draft,
         .head = pull.head,
@@ -202,7 +205,7 @@ fn pullItems(source: Source, result: *std.ArrayList(Observation), pull: Pull, pr
     try result.append(arena, .{
         .identity = try fmt(arena, "pull_request/{d}", .{pull.number}),
         .on_change = if (closing(previous, closed)) "closed" else "edited",
-        .comparison = try payload(arena, .{ .state = pull.state, .title = pull.title }),
+        .comparison = try payload(arena, .{ .state = pull.state, .title = pull.title, .body = body }),
         .payload = data,
     });
     if (!closed and previous != null) {
