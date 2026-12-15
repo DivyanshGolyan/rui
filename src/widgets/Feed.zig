@@ -146,8 +146,8 @@ pub fn Feed(comptime Key: type) type {
             var first_rows = entryRows(entries[0]);
             var last_rows = entryRows(entries[entries.len - 1]);
             while (entries.len - result.drop_front - result.drop_back > max_entries) {
-                const can_front = front + first_rows <= keep_start;
-                const can_back = back - last_rows >= keep_end;
+                const can_front = front < keep_start and front + first_rows <= keep_start;
+                const can_back = back > keep_end and back - last_rows >= keep_end;
                 if (!can_front and !can_back) break;
                 if (can_front and (!can_back or layout.top - front >= back -| (layout.top + height))) {
                     front += first_rows;
@@ -274,6 +274,9 @@ test "Feed domain: layout, margins, scrolling, edits, resize and trimming" {
         .{ .key = 1, .lines = &.{2} }, .{ .key = 2, .lines = &.{2} }, .{ .key = 3, .lines = &.{2} }, .{ .key = 4, .lines = &.{2} }, .{ .key = 5, .lines = &.{2} },
         .{ .key = 6, .lines = &.{2} }, .{ .key = 7, .lines = &.{2} }, .{ .key = 8, .lines = &.{2} }, .{ .key = 9, .lines = &.{2} }, .{ .key = 10, .lines = &.{2} },
     };
+    const folded: []const F.Entry = &.{
+        .{ .key = 1, .lines = &.{} }, .{ .key = 2, .lines = &.{3} }, .{ .key = 3, .lines = &.{1} }, .{ .key = 4, .lines = &.{3} }, .{ .key = 5, .lines = &.{} },
+    };
     const all: F.Edges = .{ .start = true, .end = true };
     const neither: F.Edges = .{ .start = false, .end = false };
     const Case = struct {
@@ -325,6 +328,10 @@ test "Feed domain: layout, margins, scrolling, edits, resize and trimming" {
         .{ .name = "one screen is not enough margin", .entries = long, .height = 2, .anchor = .{ .at = .{ .key = 2 } }, .edges = .{ .start = false, .end = true }, .key = 2, .following = false, .need = .{ .margin = .above } },
         .{ .name = "three screens is enough margin", .entries = long, .height = 2, .anchor = .{ .at = .{ .key = 4 } }, .edges = neither, .key = 4, .following = false },
         .{ .name = "below three screens requests newer", .entries = long, .height = 2, .anchor = .{ .at = .{ .key = 8 } }, .edges = .{ .start = true, .end = false }, .key = 8, .following = false, .need = .{ .margin = .below } },
+        .{ .name = "trim keeps hidden entries at both viewport edges", .entries = folded, .height = 7, .limit = 0, .key = 2 },
+        .{ .name = "trim keeps hidden entries at both margin edges", .entries = folded, .height = 1, .anchor = .{ .at = .{ .key = 3 } }, .limit = 0, .key = 3, .following = false },
+        .{ .name = "trim releases hidden entries beyond the upper margin", .entries = folded, .height = 1, .limit = 0, .key = 4, .row = 2, .drops = .{ .drop_front = 2 } },
+        .{ .name = "trim releases hidden entries beyond the lower margin", .entries = folded, .height = 1, .anchor = .{ .at = .{ .key = 2 } }, .limit = 0, .key = 2, .following = false, .drops = .{ .drop_back = 2 } },
         .{ .name = "trim far back", .entries = long, .height = 2, .anchor = .{ .at = .{ .key = 2 } }, .limit = 6, .key = 2, .following = false, .drops = .{ .drop_back = 4 } },
         .{ .name = "trim far front", .entries = long, .height = 2, .anchor = .{ .at = .{ .key = 9 } }, .limit = 6, .key = 9, .following = false, .drops = .{ .drop_front = 4 } },
         .{ .name = "trim follows newest", .entries = long, .height = 2, .limit = 6, .key = 10, .drops = .{ .drop_front = 4 } },

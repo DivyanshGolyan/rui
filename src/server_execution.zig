@@ -271,7 +271,7 @@ const Run = struct {
 
     fn requestStart(self: *Run, preparation: *model_adapter.Preparation) ?store_module.HistoricalStart {
         if (!self.modelPreparationOpen()) return null;
-        return .{ .view = &preparation.page, .settings = &preparation.settings, .remembered = model_adapter.remembered(&self.history_memos) };
+        return startOf(self, preparation);
     }
 
     const BashOffer = union(enum) {
@@ -3313,6 +3313,10 @@ fn admitNewAttempt(
     return beginAdmittedAttempt(run, token, &admission, preparation);
 }
 
+fn startOf(run: *Run, preparation: *model_adapter.Preparation) store_module.HistoricalStart {
+    return .{ .view = &preparation.page, .settings = &preparation.settings, .remembered = model_adapter.remembered(&run.history_memos) };
+}
+
 fn admitRetryAttempt(
     run: *Run,
     active: store_module.ActiveOperationFilter,
@@ -3350,7 +3354,10 @@ fn beginAdmittedAttempt(
         return .admitted;
     };
     slot.model_preparing.watch = admission.watch;
-    if (!started) preparation.page.open(binding);
+    if (!started) {
+        preparation.page.open(binding);
+        startOf(run, preparation).resumeFor(&admission.session);
+    }
     var retained_scratch: ?named_scratch.Owner = null;
     preparation.init(
         run.shared.io,
