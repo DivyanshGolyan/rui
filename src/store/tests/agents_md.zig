@@ -166,7 +166,7 @@ fn runningBash(storage: *Store, tmp: *std.testing.TmpDir, key: []const u8) !Bash
     return owned;
 }
 
-test "agents md files a Bash call reached commit with its result, once per directory, after it in the continuation" {
+test "agents md files a Bash call reached commit before its result, once per directory, after it in the continuation" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -182,8 +182,8 @@ test "agents md files a Bash call reached commit with its result, once per direc
             const reached = [_]@import("../domain/agents_md.zig").Candidate{ .{ .directory = "/repo", .text = root }, .{ .directory = "/repo/sub", .text = sub }, .{ .directory = "/repo/sub", .text = sub } };
             _ = try storage.settleActionAttemptResult(call.action, .succeeded, .{ .value = .{ .text = "x.zig" }, .agents_md = &reached }, .{});
             try std.testing.expectEqual(@as(u64, 2), try captures(&storage, call.session));
-            try std.testing.expectError(error.StaleActionAttemptBinding, storage.settleActionAttemptResult(call.action, .failed, .{ .value = .{ .text = "late" }, .agents_md = &.{.{ .directory = "/repo/late", .text = sub }} }, .{}));
-            try std.testing.expectEqual(@as(u64, 2), try captures(&storage, call.session));
+            try std.testing.expectError(error.StaleActionAttemptBinding, storage.settleActionAttemptResult(call.action, .failed, .{ .value = .{ .text = "late" }, .agents_md = &.{.{ .directory = "/repo/late", .text = "# AGENTS.md instructions for /repo/late\n\n<INSTRUCTIONS>\nlate\n</INSTRUCTIONS>" }} }, .{}));
+            try std.testing.expectEqual(@as(u64, 3), try captures(&storage, call.session));
 
             _ = (try storage.admitNextModelAttempt(.{})).?;
             const result_position = try store_testing.queryU64(&storage, "SELECT acceptance_position FROM action_operation WHERE action_id=?1", .{call.action.action_id});
@@ -193,7 +193,7 @@ test "agents md files a Bash call reached commit with its result, once per direc
     }.run);
 }
 
-test "agents md files a Bash call reached roll back with its result" {
+test "agents md files a Bash call reached stay when its result rolls back" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -207,7 +207,7 @@ test "agents md files a Bash call reached roll back with its result" {
             try std.testing.expectError(error.InjectedCommitFailure, storage.settleActionAttemptResult(call.action, .succeeded, .{ .value = .{ .text = "x.zig" }, .agents_md = &reached }, .{ .before_commit = true }));
             try storage.close();
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-            try std.testing.expectEqual(@as(u64, 0), try captures(&storage, call.session));
+            try std.testing.expectEqual(@as(u64, 1), try captures(&storage, call.session));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NOT NULL", .{call.action.action_id}));
         }
     }.run);

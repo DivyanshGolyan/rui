@@ -1279,6 +1279,7 @@ pub const SettleAttempt = struct {
 
 pub const SettlePlan = struct {
     pub const Read = rsql.Read(.{
+        .loop_debt = true,
         .sql = "SELECT k.id," ++ rsql.session_head_columns ++ ",operation.turn_id,action.background_position IS NOT NULL AS background," ++
             attemptRunnerSql() ++ " AS runner," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++
             rules.render(directStop("action")) ++ " AS direct_stop,action.sender_handle," ++
@@ -1349,6 +1350,7 @@ pub const SettlePlan = struct {
             .expect = counted,
         }),
         rsql.Write(.{
+            .loop_debt = true,
             .sql = "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,message_delivered,suppress_message) " ++
                 "SELECT r.inbox_id,r.session,r.source_session,'ending',r.turn_id,NULL,r.delivered," ++
                 "CASE WHEN EXISTS(SELECT 1 FROM session archived WHERE archived.session_ref=r.session AND archived.archive_seq IS NOT NULL) THEN 1 ELSE 0 END FROM @rows(?1) r",
@@ -1364,10 +1366,11 @@ pub const SettlePlan = struct {
         parent_operation_id: u64,
         turn_id: u64,
         code: ActionResolutionCode,
-        result: []const u8,
+        value: Value,
         claimant: ?*const [app_call.handle_bytes]u8 = null,
         stop_texts: bool = false,
     };
+    pub const Value = union(enum) { text: []const u8, saved: struct { content_id: u64, sized: history_totals.Sized } };
     pub const Failure = error{ StaleActionAttemptBinding, SessionPositionExhausted, CorruptStore, StopTextUnread };
     pub const Identities = struct { second: u64, admission_id: u64, command_seq: u64, inbox_id: u64 };
     pub const Result = ActionSettlement;
@@ -1379,6 +1382,7 @@ pub const SettlePlan = struct {
         input: Input,
         code: ActionResolutionCode,
         contents: content_domain.Interning(1),
+        saved: ?u64,
         position: u64,
         background: bool,
         stopped: bool,
@@ -1400,7 +1404,7 @@ pub const SettlePlan = struct {
 
     fn keyed(input: *const Input) Keyed {
         var texts: Keyed = .{};
-        _ = texts.add(input.result, false);
+        if (input.value == .text) _ = texts.add(input.value.text, false);
         if (input.stop_texts) {
             _ = texts.add(attempt_settlement.direct_stop_text, false);
             for (stop_runners) |runner| _ = texts.add(runner.stoppedText(false, ""), false);
@@ -1432,6 +1436,7 @@ pub const SettlePlan = struct {
             .input = input,
             .code = input.code,
             .contents = .{},
+            .saved = null,
             .position = undefined,
             .background = row.background,
             .stopped = row.stopped,
@@ -1442,8 +1447,12 @@ pub const SettlePlan = struct {
             .claim = store_access.Positions.of(row.head, found),
             .sized = undefined,
         };
-        const text = switch (try attempt_settlement.settle(facts, input.turn_id, if (input.claimant) |handle| handle else null, input.result)) {
-            .as_reported => input.result,
+        const reported: ?[]const u8 = switch (input.value) {
+            .text => |text| text,
+            .saved => null,
+        };
+        const text = switch (try attempt_settlement.settle(facts, input.turn_id, if (input.claimant) |handle| handle else null, reported orelse "")) {
+            .as_reported => reported,
             .stopped => |replaced| replaced: {
                 values.code = .cancelled;
                 values.kept = false;
@@ -1452,9 +1461,14 @@ pub const SettlePlan = struct {
         };
         var texts = keyed(&input);
         try texts.found(matches[0]);
-        const slot = texts.slotOf(text) orelse return error.StopTextUnread;
-        _ = values.contents.adopt(&texts, slot);
-        const sized = values.contents.sized(0);
+        const sized = if (text) |bytes| interned: {
+            const slot = texts.slotOf(bytes) orelse return error.StopTextUnread;
+            _ = values.contents.adopt(&texts, slot);
+            break :interned values.contents.sized(0);
+        } else saved: {
+            values.saved = input.value.saved.content_id;
+            break :saved input.value.saved.sized;
+        };
         values.sized = sized;
         const claim = &values.claim;
         values.position = try claim.take(1);
@@ -1482,7 +1496,7 @@ pub const SettlePlan = struct {
 
     pub fn rows(values: *const Values, ids: Identities) transition.Plan(@This()).Writes {
         const input = &values.input;
-        const content_id = values.contents.contentId(0);
+        const content_id = values.saved orelse values.contents.contentId(0);
         return .{
             .{ .id = input.id, .session = input.session, .parent_operation_id = input.parent_operation_id, .code = values.code, .content_id = content_id, .position = values.position },
             if (values.group) |turn_id| .{ .session = input.session, .position = values.position, .turn_id = turn_id, .operation = input.parent_operation_id } else null,

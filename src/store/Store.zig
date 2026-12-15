@@ -2120,11 +2120,16 @@ pub const Store = struct {
         parts: @import("../InputCapture.zig").Loan,
 
         pub fn save(value: ActionValue, saving: *content_parts.Saving) !void {
-            saving.* = try .init(switch (value) {
+            saving.* = try value.startSaving();
+        }
+
+        pub fn startSaving(value: ActionValue) !content_parts.Saving {
+            const saved: content_parts.Saving = try .init(switch (value) {
                 .text => |text| .{ .text = .{ .slice = text } },
                 .parts => |captured| .{ .captured = captured },
             });
-            if (saving.reference == .bytes and saving.reference.bytes.length == 0) return error.InvalidActionResult;
+            if (saved.reference == .bytes and saved.reference.bytes.length == 0) return error.InvalidActionResult;
+            return saved;
         }
     };
 
@@ -2149,47 +2154,79 @@ pub const Store = struct {
     }
 
     pub fn settleActionAttemptResult(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: AttemptResult, faults: Faults) !ActionSettlement {
-        return self.queue().write(settleActionAttemptHeld, .{ self, binding, code, result, faults });
+        var saving = try result.value.startSaving();
+        if (faults.content_import) return error.InjectedContentImportFailure;
+        const value: action_domain.SettlePlan.Value = switch (result.value) {
+            .text => |text| .{ .text = text },
+            .parts => saved: {
+                const saved = try self.settleActionContent(binding, &saving, faults);
+                break :saved .{ .saved = .{ .content_id = saved.content_id, .sized = saved.sized() } };
+            },
+        };
+        try self.captureAgentsMd(binding, result.agents_md, faults);
+        return self.queue().write(settleActionAttemptHeld, .{ self, binding, code, value, result.claimant, faults });
     }
 
-    fn settleActionAttemptHeld(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: AttemptResult, faults: Faults) !ActionSettlement {
-        if (result.value == .text and result.agents_md.len == 0) {
-            if (result.value.text.len == 0) return error.InvalidActionResult;
-            if (faults.content_import) return error.InjectedContentImportFailure;
-            var inputs = [1]action_domain.SettlePlan.Input{.{
-                .id = binding.action_id,
-                .session = binding.session,
-                .parent_operation_id = binding.parent_operation_id,
-                .turn_id = binding.turn_id,
-                .code = code,
-                .result = result.value.text,
-                .claimant = result.claimant,
-            }};
-            for (0..2) |_| {
-                const entry = try enter(self, .fromControl(faults.control_trace));
-                defer entry.release();
-                var answers: [1]transition.Plan(action_domain.SettlePlan).Answer = undefined;
-                _ = try entry.finish(error{}, transition.Plan(action_domain.SettlePlan).run(&entry, &inputs, &answers, .{ .cap = 1, .faults = faults, .before_commit = if (faults.before_commit) error.InjectedCommitFailure else null }));
-                switch (answers[0].verdict) {
-                    .committed => |settled| return settled,
-                    .gone, .declined => return error.StaleActionAttemptBinding,
-                    .failed => |err| if (err == error.StopTextUnread and !inputs[0].stop_texts) {
-                        inputs[0].stop_texts = true;
-                    } else return err,
-                }
-            }
-            unreachable;
+    pub fn settleActionContent(self: *Store, binding: ActionAttemptBinding, saving: *const content_parts.Saving, faults: Faults) !content_parts.Saved {
+        var first: u32 = 0;
+        while (true) : (first += content_parts.ContentPlan.page_parts) {
+            if (try self.queue().write(settleActionContentHeld, .{ self, binding, saving, first, faults })) |saved| return saved;
         }
-        comptime std.debug.assert(@sizeOf(content_parts.Saving) <= scratch_bytes and @alignOf(content_parts.Saving) <= scratch_align);
-        const saving: *content_parts.Saving = @ptrCast(@alignCast(self.scratch(.action)));
-        defer self.scratch_use = .none;
-        try result.value.save(saving);
-        const text = switch (result.value) {
-            .text => |text| text,
-            .parts => &.{},
+    }
+
+    fn settleActionContentHeld(self: *Store, binding: ActionAttemptBinding, saving: *const content_parts.Saving, first: u32, faults: Faults) !?content_parts.Saved {
+        const page = [1]content_parts.ContentPlan.Input{.{ .id = 0, .session = binding.session, .saving = saving, .first = first }};
+        const entry = try enter(self, .fromControl(faults.control_trace));
+        defer entry.release();
+        var saved: [1]transition.Plan(content_parts.ContentPlan).Answer = undefined;
+        _ = try entry.finish(error{}, transition.Plan(content_parts.ContentPlan).run(&entry, &page, &saved, .{ .cap = 1, .faults = faults }));
+        return switch (saved[0].verdict) {
+            .committed => |done| if (page[0].last()) done orelse error.CorruptStore else null,
+            .gone, .declined => error.StaleActionAttemptBinding,
+            .failed => |err| err,
         };
-        var captures: agents_md_domain.Saving = .{ .candidates = result.agents_md };
-        return transition.apply(self, action_domain.SettleAttempt, .{ .binding = binding, .code = code, .result = text, .saving = saving, .captures = &captures, .io = self.io, .claimant = result.claimant }, faults);
+    }
+
+    pub fn captureAgentsMd(self: *Store, binding: ActionAttemptBinding, candidates: []const agents_md_domain.Candidate, faults: Faults) !void {
+        for (candidates, 0..) |*candidate, i| try self.queue().write(captureAgentsMdHeld, .{ self, agents_md_domain.CapturePlan.Input.of(i, &binding.session, candidate), faults });
+    }
+
+    fn captureAgentsMdHeld(self: *Store, input: agents_md_domain.CapturePlan.Input, faults: Faults) !void {
+        const capturing = [1]agents_md_domain.CapturePlan.Input{input};
+        const entry = try enter(self, .fromControl(faults.control_trace));
+        defer entry.release();
+        var captured: [1]transition.Plan(agents_md_domain.CapturePlan).Answer = undefined;
+        _ = try entry.finish(error{}, transition.Plan(agents_md_domain.CapturePlan).run(&entry, &capturing, &captured, .{ .cap = 1, .faults = faults }));
+        switch (captured[0].verdict) {
+            .committed, .declined, .gone => {},
+            .failed => |err| return err,
+        }
+    }
+
+    fn settleActionAttemptHeld(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, value: action_domain.SettlePlan.Value, claimant: ?*const [app_call_domain.handle_bytes]u8, faults: Faults) !ActionSettlement {
+        var inputs = [1]action_domain.SettlePlan.Input{.{
+            .id = binding.action_id,
+            .session = binding.session,
+            .parent_operation_id = binding.parent_operation_id,
+            .turn_id = binding.turn_id,
+            .code = code,
+            .value = value,
+            .claimant = claimant,
+        }};
+        for (0..2) |_| {
+            const entry = try enter(self, .fromControl(faults.control_trace));
+            defer entry.release();
+            var answers: [1]transition.Plan(action_domain.SettlePlan).Answer = undefined;
+            _ = try entry.finish(error{}, transition.Plan(action_domain.SettlePlan).run(&entry, &inputs, &answers, .{ .cap = 1, .faults = faults, .before_commit = if (faults.before_commit) error.InjectedCommitFailure else null }));
+            switch (answers[0].verdict) {
+                .committed => |settled| return settled,
+                .gone, .declined => return error.StaleActionAttemptBinding,
+                .failed => |err| if (err == error.StopTextUnread and !inputs[0].stop_texts) {
+                    inputs[0].stop_texts = true;
+                } else return err,
+            }
+        }
+        unreachable;
     }
 
     pub fn handActionToServer(self: *Store, binding: ActionAttemptBinding, handle: action_task_domain.Handle, faults: Faults) !void {

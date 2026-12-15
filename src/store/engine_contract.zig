@@ -3105,6 +3105,17 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     try storage.revokeActionSender(action);
     try meter.stop(.revokeActionSender);
     meter.start();
+    try storage.captureAgentsMd(action, &.{.{ .directory = "/budget", .text = "budget instructions" }}, .{});
+    try meter.stop(.captureAgentsMd);
+    var parts_used: std.atomic.Value(u64) = .init(0);
+    var parts_capture: @import("../InputCapture.zig") = undefined;
+    const loan = try store_testing.captureTestParts(tmp, &parts_capture, &parts_used, &.{ .{ .bytes = "budget part one" }, .{ .bytes = "budget part two" } });
+    defer parts_capture.close();
+    var saving = try Store.ActionValue.startSaving(.{ .parts = loan });
+    meter.start();
+    _ = try storage.settleActionContent(action, &saving, .{});
+    try meter.stop(.settleActionContent);
+    meter.start();
     _ = try replies.keep(storage.settleActionAttempt(action, .succeeded, "Bash succeeded.", .{}));
     try meter.stop(.settleActionAttempt);
     var background: @import("../command_input.zig").ActionBackgroundCommand = .{ .session = session, .action_id = allowed };

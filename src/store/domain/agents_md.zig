@@ -6,6 +6,8 @@ const content = @import("content.zig");
 const content_parts = @import("content_parts.zig");
 const content_value = @import("../../content_value.zig");
 const store_core = @import("../Store.zig");
+const store_access = @import("../access.zig");
+const transition = @import("../transition.zig");
 const workspace_path = @import("../../workspace_path.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 
@@ -103,7 +105,11 @@ pub const LatestList = struct {
     }
 };
 
-pub const next_sequence_sql = "coalesce((SELECT max(c.sequence) FROM context_capture c WHERE c.session_ref=s.session_ref),0)+1";
+pub const next_sequence_sql = nextSequenceOf("s.session_ref");
+
+fn nextSequenceOf(comptime session: []const u8) []const u8 {
+    return "coalesce((SELECT max(c.sequence) FROM context_capture c WHERE c.session_ref=" ++ session ++ "),0)+1";
+}
 
 const insert_capture = rsql.Write(.{
     .loop_debt = true,
@@ -146,6 +152,93 @@ pub const Saving = struct {
         a.write(insert_capture, .{ .session = saving.session, .directory = candidate.directory, .directory_digest = candidate.digest(), .content_id = content_id });
         (try a.positions(saving.session)).event(.{ .agents_md_added = saving.body.length });
     }
+};
+
+pub const CapturePlan = struct {
+    pub const Read = rsql.Read(.{
+        .loop_debt = true,
+        .sql = "SELECT k.id," ++ rsql.session_head_columns ++ ",(SELECT CASE WHEN body.private=1 THEN 2 WHEN body.digest=k.digest AND body.byte_length=k.length THEN 1 ELSE 0 END " ++
+            "FROM context_capture c " ++ content.Field.join("body", "c.content_id") ++ "WHERE c.session_ref=s.session_ref AND c.sequence=(SELECT max(x.sequence) FROM context_capture x WHERE x.session_ref=s.session_ref AND x.directory_digest=k.directory_digest)) AS held " ++
+            "FROM @rows(?1) k JOIN session s ON s.session_ref=k.session JOIN session_state s_state ON s_state.session_ref=s.session_ref",
+        .Args = rsql.RowList(struct { id: u64, session: change_ring.Id, directory_digest: [32]u8, digest: [32]u8, length: u64 }),
+        .Row = struct { id: u64, head: rsql.SessionHead, held: ?u8 },
+        .cardinality = .each,
+    });
+    const Held = enum(u8) { different = 0, same = 1, private = 2 };
+    pub const lookups = .{content.PlanLookup};
+    pub const writes = .{
+        rsql.Write(.{
+            .loop_debt = true,
+            .sql = "INSERT INTO context_capture(session_ref,sequence,kind,directory,directory_digest,content_id,recorded_at) " ++
+                "SELECT r.session," ++ nextSequenceOf("r.session") ++ ",'agents_md',r.directory,r.directory_digest,r.content_id,@now FROM @rows(?1) r",
+            .Args = rsql.RowListOf(struct { session: change_ring.Id, directory: rsql.RowText(workspace_path.max_bytes), directory_digest: [32]u8, content_id: u64 }, set_max),
+            .expect = .{ .counted = .{ .otherwise = error.SetCountMiss } },
+        }),
+        store_access.HeadChange.Statement,
+    };
+    const set_max = 1;
+
+    pub const Input = struct {
+        id: u64,
+        session: change_ring.Id,
+        directory: []const u8,
+        text: []const u8,
+        directory_digest: [32]u8,
+        digest: [32]u8,
+        length: u64,
+
+        pub fn of(id: u64, session: *const change_ring.Id, candidate: *const Candidate) Input {
+            return .{ .id = id, .session = session.*, .directory = candidate.directory, .text = candidate.text, .directory_digest = candidate.digest(), .digest = content_string.digest(candidate.text), .length = candidate.text.len };
+        }
+    };
+    pub const Failure = error{CorruptStore};
+    pub const Identities = struct {};
+    pub const Result = void;
+    pub const Effect = void;
+    pub const Values = struct {
+        input: Input,
+        contents: content.Interning(1),
+        claim: store_access.Positions,
+    };
+
+    fn keyed(input: *const Input) content.Interning(1) {
+        var texts: content.Interning(1) = .{};
+        _ = texts.add(input.text, false);
+        return texts;
+    }
+
+    pub fn lookupCounts(_: *const Input) [1]usize {
+        return .{1};
+    }
+
+    pub fn lookupKeys(input: *const Input, keys: *transition.Plan(@This()).LookupKeys) void {
+        keyed(input).keys(input.id, &keys[0]);
+    }
+
+    pub fn decide(row: *const Read.Row, input: Input, found: ?rsql.HeadsRead.Found, matches: transition.Plan(@This()).Matches) transition.Plan(@This()).Decision {
+        if (row.held) |held| switch (std.enums.fromInt(Held, held) orelse return .{ .failed = error.CorruptStore }) {
+            .different => {},
+            .same => return .declined,
+            .private => return .{ .failed = error.CorruptStore },
+        };
+        var values: Values = .{ .input = input, .contents = keyed(&input), .claim = store_access.Positions.of(row.head, found) };
+        values.contents.found(matches[0]) catch |err| return .{ .failed = err };
+        values.claim.event(.{ .agents_md_added = input.length });
+        _ = store_access.HeadChange.of(&values.claim) catch |err| return .{ .failed = err };
+        return .{ .proceed = values };
+    }
+
+    pub fn rows(values: *const Values, _: Identities) transition.Plan(@This()).Writes {
+        const input = &values.input;
+        return .{
+            .{ .session = input.session, .directory = .{ .bytes = input.directory }, .directory_digest = input.directory_digest, .content_id = values.contents.contentId(0) },
+            store_access.HeadChange.of(&values.claim) catch unreachable,
+        };
+    }
+
+    pub fn result(_: Values) Result {}
+
+    pub fn effect(_: Input, _: Identities) Effect {}
 };
 
 fn admits(found: holds.Result) error{CorruptStore}!bool {

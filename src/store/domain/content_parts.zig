@@ -7,6 +7,8 @@ const content = @import("content.zig");
 const content_value = @import("../../content_value.zig");
 const core = @import("../Store.zig");
 const rsql = @import("../rsql.zig");
+const change_ring = @import("../../change_ring.zig");
+const transition = @import("../transition.zig");
 
 pub const Source = union(enum) {
     text: union(enum) {
@@ -199,6 +201,147 @@ pub const Saving = struct {
         content.lookup(a, &self.part);
         return .round;
     }
+};
+
+const insert_part_by_digest = rsql.Write(.{
+    .loop_debt = true,
+    .sql = "INSERT INTO content_part(content_id,ordinal,part_content_id) SELECT ?1,?2,c.content_id FROM content c WHERE c.digest=?3 AND c.byte_length=?4 AND c.private=0",
+    .Args = struct { content_id: u64, ordinal: u32, digest: [32]u8, length: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+pub const ContentPlan = struct {
+    pub const Read = rsql.Read(.{
+        .sql = "SELECT k.id," ++ rsql.session_head_columns ++ " FROM @rows(?1) k JOIN session s ON s.session_ref=k.session JOIN session_state s_state ON s_state.session_ref=s.session_ref",
+        .Args = rsql.RowList(struct { id: u64, session: change_ring.Id }),
+        .Row = struct { id: u64, head: rsql.SessionHead },
+        .cardinality = .each,
+    });
+    pub const lookups = .{content.PlanLookup};
+    pub const writes = .{};
+    pub const page_parts = content.plan_keys - 1;
+
+    pub const Input = struct {
+        id: u64,
+        session: change_ring.Id,
+        saving: *const Saving,
+        first: u32,
+
+        pub fn last(input: *const Input) bool {
+            return input.saving.reference == .bytes or input.first + page_parts >= input.saving.source.captured.count;
+        }
+
+        fn count(input: *const Input) u32 {
+            if (input.saving.reference == .bytes) return 0;
+            return @min(page_parts, input.saving.source.captured.count - input.first);
+        }
+    };
+    pub const Failure = error{ CorruptStore, ContentChanged };
+    pub const Identities = struct {};
+    pub const Result = ?Saved;
+    pub const Effect = void;
+    pub const Values = struct { input: Input, contents: Page };
+
+    pub const Page = struct {
+        input: Input,
+        imports: [page_parts]content.Import = undefined,
+        value: content.Import,
+        saved: ?Saved = null,
+
+        fn of(input: *const Input) !Page {
+            var page: Page = .{ .input = input.*, .value = input.saving.value };
+            page.value.found = null;
+            if (input.count() == 0) return page;
+            var cursor = input.saving.source.captured.cursor();
+            var ordinal: u32 = 0;
+            while (ordinal < input.first + input.count()) : (ordinal += 1) {
+                const part = try cursor.next() orelse return error.ContentChanged;
+                if (ordinal < input.first) continue;
+                page.imports[ordinal - input.first] = .{ .digest = part.range.digest, .length = part.range.length, .private = false };
+            }
+            return page;
+        }
+
+        pub fn keys(page: *const Page, id: u64, list: *content.PlanLookup.Args.Buffer) void {
+            for (page.imports[0..page.input.count()], 0..) |value, slot| list.add(.{ .id = id, .slot = slot, .digest = value.digest, .length = value.length, .private = 0 });
+            if (page.input.last()) list.add(.{ .id = id, .slot = page_parts, .digest = page.value.digest, .length = page.value.length, .private = 0 });
+        }
+
+        pub fn found(page: *Page, matched: anytype) error{CorruptStore}!void {
+            var matching = matched;
+            while (matching.next()) |row| {
+                const value = if (row.slot == page_parts and page.input.last()) &page.value else if (row.slot < page.input.count()) &page.imports[row.slot] else return error.CorruptStore;
+                if (value.found != null) return error.CorruptStore;
+                value.found = .{ .content_id = row.content_id };
+            }
+        }
+
+        pub fn save(page: *Page, a: anytype) !void {
+            const io = a.store.io;
+            const loan = page.input.saving.source.captured;
+            if (page.input.saving.reference == .bytes) {
+                var cursor = loan.cursor();
+                const part = try cursor.next() orelse return error.ContentChanged;
+                page.saved = .{ .content_id = try content.importRange(a, io, part.range, &page.value, .{}), .reference = page.input.saving.reference };
+                return;
+            }
+            var cursor = loan.cursor();
+            var ordinal: u32 = 0;
+            while (ordinal < page.input.first + page.input.count()) : (ordinal += 1) {
+                const part = try cursor.next() orelse return error.ContentChanged;
+                if (ordinal < page.input.first) continue;
+                const at = ordinal - page.input.first;
+                const value = &page.imports[at];
+                if (value.found != null) continue;
+                for (page.imports[0..at]) |earlier| {
+                    if (earlier.length == value.length and std.mem.eql(u8, &earlier.digest, &value.digest)) value.found = earlier.found;
+                }
+                if (value.found == null) _ = try content.importRange(a, io, part.range, value, .{});
+            }
+            if (!page.input.last()) return;
+            if (page.value.found) |row| {
+                page.saved = .{ .content_id = row.content_id.get(), .reference = page.input.saving.reference };
+                return;
+            }
+            const id = try content.insertRow(a, &page.value);
+            const sink = try a.contentSink(id, page.value.length);
+            defer sink.close();
+            var manifest = page.input.saving.*;
+            manifest.content_id = id;
+            try manifest.writeManifestTo(sink);
+            var each = loan.cursor();
+            var part_ordinal: u32 = 0;
+            while (try each.next()) |part| : (part_ordinal += 1) {
+                a.write(insert_part_by_digest, .{ .content_id = id, .ordinal = part_ordinal, .digest = part.range.digest, .length = part.range.length });
+            }
+            page.saved = .{ .content_id = id, .reference = page.input.saving.reference };
+        }
+    };
+
+    pub fn lookupCounts(input: *const Input) [1]usize {
+        return .{input.count() + @intFromBool(input.last())};
+    }
+
+    pub fn lookupKeys(input: *const Input, keys: *transition.Plan(@This()).LookupKeys) void {
+        const page = Page.of(input) catch return;
+        page.keys(input.id, &keys[0]);
+    }
+
+    pub fn decide(_: *const Read.Row, input: Input, _: anytype, matches: transition.Plan(@This()).Matches) transition.Plan(@This()).Decision {
+        var page = Page.of(&input) catch |err| return .{ .failed = if (err == error.ContentChanged) error.ContentChanged else error.CorruptStore };
+        page.found(matches[0]) catch |err| return .{ .failed = err };
+        return .{ .proceed = .{ .input = input, .contents = page } };
+    }
+
+    pub fn rows(_: *const Values, _: Identities) transition.Plan(@This()).Writes {
+        return .{};
+    }
+
+    pub fn result(values: Values) Result {
+        return values.contents.saved;
+    }
+
+    pub fn effect(_: Input, _: Identities) Effect {}
 };
 
 const access = @import("../access.zig");

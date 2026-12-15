@@ -636,6 +636,12 @@ pub fn Plan(comptime T: type) type {
             } else void = if (builtin.is_test) null else {},
         };
 
+        const members_max = blk: {
+            var most: usize = cohort_max;
+            for (T.writes) |S| most = @min(most, S.Args.max);
+            break :blk most;
+        };
+
         inputs: [rsql.HeadsRead.capacity]T.Input,
         found: [rsql.HeadsRead.capacity]?T.Read.Row,
         buffer: if (@hasDecl(T, "ReadBuffer")) T.ReadBuffer else void,
@@ -769,7 +775,7 @@ pub fn Plan(comptime T: type) type {
         }
 
         pub fn run(entry: *const store_core.Entry, inputs: []const T.Input, answers: []Answer, options: Options) !Selection {
-            const cap = if (entry.runsAlone()) @min(options.cap, 1) else @min(options.cap, cohort_max);
+            const cap = if (entry.runsAlone()) @min(options.cap, 1) else @min(options.cap, members_max);
             for ([_]usize{ cap, 1 }, 0..) |limit, attempt| {
                 const formed = form(inputs, limit, options.credit);
                 const selected = if (lookups.len == 0) formed else fit(inputs, formed);
