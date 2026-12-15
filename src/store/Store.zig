@@ -1911,7 +1911,8 @@ pub const Store = struct {
         if (@import("builtin").is_test) if (admissions.testing) |hook| if (hook.beforePick) |before| try before(hook.context);
         try self.admitBashHeld(capacity, timeout_ms, faults, admissions);
         for (admissions.answers[0..admissions.outs.len], admissions.outs) |*answer, out| {
-            answer.* = self.bashWatchedFrom(out, try answer.*);
+            const result = answer.* catch continue;
+            answer.* = self.bashWatchedFrom(out, result);
         }
     }
 
@@ -1958,19 +1959,26 @@ pub const Store = struct {
             };
             const selected = try Group.run(entry, inputs[0..run.len], &answers, options);
             var missed: usize = 0;
+            var failed = false;
             for (selected.slice()) |i| {
                 const at = free[i];
                 switch (answers[i].verdict) {
-                    .committed => |launch| admissions.answers[at] = try launch.admit(inputs[i], admissions.outs[at]),
+                    .committed => |launch| admissions.answers[at] = if (launch.admit(inputs[i], admissions.outs[at])) |admission| admission else |err| err,
                     .declined => {},
-                    .failed => |err| return err,
+                    .failed => |err| switch (err) {
+                        error.SetCountMiss, error.StatementFailed, error.TooManyLookupKeys => return err,
+                        else => {
+                            admissions.answers[at] = err;
+                            failed = true;
+                        },
+                    },
                     .gone => {
                         free[missed] = at;
                         missed += 1;
                     },
                 }
             }
-            if (missed == 0 or surveyed or !ready.trusted()) return;
+            if (missed == 0 or failed or surveyed or !ready.trusted()) return;
             for (free[selected.len..free_len]) |at| {
                 free[missed] = at;
                 missed += 1;
