@@ -608,7 +608,7 @@ fn reportedTool(row: anytype) ValuesError!struct { name: ?[]const u8, server: ?[
     };
     if (row.name_private orelse return error.CorruptStore) return error.CorruptStore;
     if (server) |name| {
-        if (!tool_name.valid(name) or tool_defs.builtIn(tool) != null or !tool_name.valid(tool)) return error.CorruptStore;
+        if (!tool_name.valid(name) or !tool_name.valid(tool)) return error.CorruptStore;
         return .{ .name = tool, .server = server, .built_in = null };
     }
     const built_in = tool_defs.storedBuiltIn(&content_string.digest(tool));

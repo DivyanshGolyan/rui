@@ -724,7 +724,7 @@ pub const ActionTool = struct {
     pub fn runner(self: *const ActionTool) !tools.Runner {
         if (!protocol.validToolName(self.name.slice())) return error.InvalidObservation;
         if (self.server) |server| {
-            if (!protocol.validToolName(server.slice()) or protocol.builtInTool(self.name.slice()) != null) return error.InvalidObservation;
+            if (!protocol.validToolName(server.slice())) return error.InvalidObservation;
             const record: tools.Record = .{ .name = self.name.slice(), .owner = .mcp, .server = server.slice() };
             return record.runner();
         }
@@ -941,6 +941,7 @@ test "APPROVAL-1 permission headings use the shared glyph and tone in both scrip
         .{ .name = "bash", .arguments = "{\"description\":\"Probe\",\"cmd\":\"true\",\"stdin\":null,\"timeout_ms\":null}" },
         .{ .name = "read_image", .arguments = "{\"path\":\"image.png\"}" },
         .{ .name = "fetch_page", .server = "docs", .arguments = "{}" },
+        .{ .name = "watch_github", .server = "notes", .arguments = "{}" },
     }) |case| for ([_]bool{ false, true }) |unicode_script| for ([_]bool{ false, true }) |colour| {
         var tool: ActionTool = .{ .name = .{}, .description = .{} };
         try tool.name.set(case.name);
@@ -948,6 +949,7 @@ test "APPROVAL-1 permission headings use the shared glyph and tone in both scrip
         if (case.server) |server| {
             tool.server = .{};
             try tool.server.?.set(server);
+            try std.testing.expectEqual(tools.Runner.mcp, try tool.runner());
         }
         try scratch.setLength(std.testing.io, 0);
         try scratch.writePositionalAll(std.testing.io, case.arguments, 0);
