@@ -1,0 +1,28 @@
+[
+  {
+    "name": "chat-info-tools",
+    "size": "140x40",
+    "files": {
+      "png": "chat-info-tools@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "04f3477e476a7b5b639c7adc80a0ed08f2f7f007",
+    "note": "Allowed tools is a checklist: each enabled tool's \u2713 sits in the same mark column as Effort's, in quiet ink, and the cursor row is tinted, not the ticked ones",
+    "cells_sha256": "8629fdfd958360057cc7c14d79e9293ac765335a5f7a476fa55f30d427aedaaf"
+  },
+  {
+    "name": "chat-info-tools",
+    "size": "46x30",
+    "files": {
+      "png": "chat-info-tools@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "04f3477e476a7b5b639c7adc80a0ed08f2f7f007",
+    "note": "Allowed tools is a checklist: each enabled tool's \u2713 sits in the same mark column as Effort's, in quiet ink, and the cursor row is tinted, not the ticked ones",
+    "cells_sha256": "5081501f2d578d9bd4c00d3633d04d6b636151f0f79842fbf65379d63c9c6919"
+  }
+]
