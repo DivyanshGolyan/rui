@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
-"""Report where merged PRs spent their time (read-only, GitHub REST only).
+"""Inspect inline review history or report time spent on merged PRs (read-only GitHub REST).
 
+  python3 tests/ci/pr_timeline.py --repeat-findings 1418
   python3 tests/ci/pr_timeline.py --since 2026-11-12 [--pr 1418] [--format json]
+
+--repeat-findings returns JSON for one open or merged PR. Each row links the
+first two inline threads on one path that refer to different original commits.
+Replies and comments without an original commit do not count. A shared path
+is a lead to investigate, never a review verdict.
 
 Release source: published releases API, ordered by published_at, with REST
 compare proving that the release tag contains the merge commit (not merely a
@@ -228,6 +234,19 @@ def activities(repo, ref, read_page=activity_page):
         yield from batch
 
 
+def repeat_findings(comments):
+    first_by_path = {}
+    pairs = {}
+    for comment in comments:
+        if comment.get("in_reply_to_id") or not comment.get("original_commit_id"):
+            continue
+        path = comment["path"]
+        first = first_by_path.setdefault(path, comment)
+        if path not in pairs and first["original_commit_id"] != comment["original_commit_id"]:
+            pairs[path] = {"path": path, "first": first["html_url"], "second": comment["html_url"]}
+    return list(pairs.values())
+
+
 def merged_prs(api, since, numbers):
     prefix = f"repos/{REPO}"
     if numbers:
@@ -312,12 +331,20 @@ def table(report):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--since", required=True, type=date.fromisoformat, metavar="YYYY-MM-DD")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--since", type=date.fromisoformat, metavar="YYYY-MM-DD")
+    mode.add_argument("--repeat-findings", type=int, metavar="PR")
     parser.add_argument("--pr", type=int, action="append", default=[])
-    parser.add_argument("--format", choices=("table", "json"), default="table")
+    parser.add_argument("--format", choices=("table", "json"))
     args = parser.parse_args()
-    since = args.since.isoformat()
     try:
+        if args.repeat_findings is not None:
+            if args.pr or args.format == "table" or args.repeat_findings < 1:
+                parser.error("--repeat-findings takes one positive PR number and returns JSON")
+            path = f"repos/{REPO}/pulls/{args.repeat_findings}/comments?sort=created&direction=asc"
+            print(json.dumps(repeat_findings(pages(github, path)), indent=2))
+            return 0
+        since = args.since.isoformat()
         rows = collect(github, since, args.pr)
         until = datetime.now(timezone.utc).isoformat()
         red = red_main(github, until)
