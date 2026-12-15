@@ -84,20 +84,21 @@ const Source = struct {
         defer reply.deinit(self.arena);
         const item = try decode(Issue, self.arena, reply);
         if (item.number != number or item.pull_request != null or !std.ascii.eqlIgnoreCase(item.html_url, try self.parentUrl(number, false))) return invalid;
-        return single(self.arena, try self.issueItem(item, true));
+        const prior = self.previous orelse &.{};
+        return single(self.arena, try self.issueItem(item, if (prior.len == 0) null else prior[0]));
     }
 
-    fn issueItem(self: Source, item: Issue, direct: bool) !Observation {
+    fn issueItem(self: Source, item: Issue, previous: ?Observation) !Observation {
         const closed = eql(item.state, "closed");
         if (item.number == 0 or (!closed and !eql(item.state, "open"))) return invalid;
         std.mem.sort(Assignee, item.assignees, {}, Assignee.less);
         const action: Text = if (closed) "closed" else "opened";
-        const change: Text = if (closed) "closed" else if (direct and self.previous != null and self.previous.?.len != 0) assignment(self.previous.?[0], item.assignees) else "edited";
+        const change: Text = if (closing(previous, closed)) "closed" else if (previous) |old| assignment(old, item.assignees) else "edited";
         return .{
             .identity = try fmt(self.arena, "issues/{d}", .{item.number}),
             .payload = try payload(self.arena, .{ .event = self.event, .action = action, .issue = item }),
             .on_change = change,
-            .terminal = direct and closed,
+            .terminal = self.target.subject == .issue and closed,
         };
     }
 };
@@ -119,6 +120,10 @@ const Issue = struct {
     assignees: []Assignee,
     pull_request: ?struct {} = null,
 };
+
+fn closing(previous: ?Observation, closed: bool) bool {
+    return closed and (previous == null or eql(previous.?.payload.object.get("action").?.string, "opened"));
+}
 
 fn assignment(previous: Observation, current: []const Assignee) Text {
     const old = previous.payload.object.get("issue").?.object.get("assignees").?.array.items;
@@ -170,7 +175,7 @@ fn repository(source: Source, client: anytype, comptime T: type) ![]const Observ
             if (row.number <= newest and previous == null) continue;
             if (row.number >= newest) checkpoint = null;
             if (T == Issue) {
-                try result.append(arena, try source.issueItem(row, false));
+                try result.append(arena, try source.issueItem(row, previous));
             } else {
                 try pullItems(source, &result, row, previous);
             }
@@ -196,7 +201,7 @@ fn pullItems(source: Source, result: *std.ArrayList(Observation), pull: Pull, pr
     } });
     try result.append(arena, .{
         .identity = try fmt(arena, "pull_request/{d}", .{pull.number}),
-        .on_change = if (closed) "closed" else "edited",
+        .on_change = if (closing(previous, closed)) "closed" else "edited",
         .comparison = try payload(arena, .{ .state = pull.state, .title = pull.title }),
         .payload = data,
     });
