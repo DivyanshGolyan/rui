@@ -1,6 +1,5 @@
 const std = @import("std");
 const catalog = @import("github_catalog.zig");
-const schema = @import("github_fields_generated.zig");
 const Value = std.json.Value;
 const Text = []const u8;
 const Allocator = std.mem.Allocator;
@@ -24,7 +23,7 @@ pub fn describe(arena: Allocator, args: Value) !Value {
         } else return invalid(arena, "unknown_field", try std.fmt.allocPrint(arena, "describe.{s}", .{key}));
     }
     if (event) |name| {
-        const fields = schema.fields(name) orelse return invalid(arena, "unknown_event", "describe.event");
+        const fields = catalog.fields(target, name) orelse return invalid(arena, "unknown_event", "describe.event");
         if (target) |kind| {
             if (!catalog.supports(kind, name)) return invalid(arena, "unsupported_event", "describe.event");
         }
@@ -142,5 +141,16 @@ test "GitHub discovery rejects mixed operations and unsupported requests locally
     }) |case| {
         const result = try describe(a, try parse(a, case[0]));
         try std.testing.expectEqualStrings(case[1], result.object.get("error").?.string);
+    }
+}
+
+test "GitHub discovery scopes queue actions to direct PRs" {
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    inline for (.{ "repository", "pull_request" }) |target| {
+        const args = try parse(a, "{\"describe\":{\"target\":\"" ++ target ++ "\",\"event\":\"pull_request\"}}");
+        const reply = try std.json.Stringify.valueAlloc(a, try describe(a, args), .{});
+        inline for (.{ "enqueued", "dequeued" }) |name| try std.testing.expectEqual(std.mem.eql(u8, target, "pull_request"), std.mem.indexOf(u8, reply, name) != null);
     }
 }
