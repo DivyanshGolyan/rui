@@ -35,90 +35,96 @@ const Scope = struct {
     }
 };
 
-fn ProofReader(comptime Client: type) type {
+const Key = workflow.Attempt.Key;
+
+fn RunReader(comptime Client: type) type {
     return struct {
         arena: Allocator,
         client: Client,
         pr: watch.PrKey,
+        current: std.AutoHashMapUnmanaged(u64, Value) = .empty,
+        exact: std.AutoHashMapUnmanaged(Key, ?Observation) = .empty,
 
-        pub fn read(self: @This(), request: poll.Read) !?struct { value: Value, link: ?Text } {
+        const Reply = struct { value: Value, link: ?Text };
+
+        pub fn read(self: *@This(), request: poll.Read) !?Reply {
+            if (request == .rest and request.rest == .exact_attempt) try self.exact.put(self.arena, request.rest.exact_attempt, null);
+            return self.fetch(request) catch |err| {
+                if (request == .rest and request.rest == .exact_attempt and ci.retryExact(err)) return null;
+                return err;
+            };
+        }
+
+        fn fetch(self: *@This(), request: poll.Read) anyerror!Reply {
             const a = self.arena;
             var response: transport.Response = switch (request) {
                 .rest => |rest| try self.client.get(a, .{ .resource = try rest.path(a, self.pr) }),
                 .rollup => |rollup| try self.client.graphql(a, .{ .workflow_rollup = .{ .pr = self.pr, .rollup = rollup } }),
             };
             defer response.deinit(a);
-            return .{ .value = try decode(Value, a, response), .link = if (response.link) |header| try a.dupe(u8, header) else null };
+            const value = try decode(Value, a, response);
+            if (request == .rest) switch (request.rest) {
+                .runs => {
+                    const runs = try ci.field(value, "workflow_runs");
+                    if (runs != .array) return invalid;
+                    for (runs.array.items) |row| try self.current.put(a, try ci.id(row, "id"), row);
+                },
+                .exact_attempt => |key| try self.exact.put(a, key, try ci.observation(a, .workflow_run, value, false)),
+                .candidates => {},
+            };
+            return .{ .value = value, .link = if (response.link) |header| try a.dupe(u8, header) else null };
         }
     };
 }
 
-const Attribution = struct {
-    proof: poll.Proof,
-    watched: workflow.Pull,
-    owner: Text,
-
-    fn init(a: Allocator, target: Target, pull: Value, head: workflow.Digest) !Attribution {
-        const wire = try poll.pullFromJson(a, pull) orelse return invalid;
-        return .{
-            .proof = .{ .pr = .{ .owner = target.owner, .repo = target.repo, .number = wire.number } },
-            .watched = .{ .key = .{ .base_repo = wire.base.repo.id, .number = wire.number }, .source_repo = wire.head.repo.id, .source_ref = wire.head.ref, .head = head },
-            .owner = wire.head.repo.owner.login,
-        };
+fn pullRuns(a: Allocator, client: anytype, target: Target, scope: Scope, head: workflow.Digest, previous: ?[]const Observation) ![]const Observation {
+    const pull = try poll.pullFromJson(a, scope.pull.?) orelse return invalid;
+    const pr = watch.PrKey{ .owner = target.owner, .repo = target.repo, .number = pull.number };
+    const state = try a.create(poll.State);
+    state.init();
+    state.selectHead(head);
+    const tracker = try a.create(watch.AttemptTracker);
+    tracker.seedHead(head);
+    var prior: std.AutoHashMapUnmanaged(Key, Observation) = .empty;
+    for (previous orelse &.{}) |old| {
+        const row = try ci.field(old.payload, "workflow_run");
+        if (!std.ascii.eqlIgnoreCase((try ci.text(row, "head_sha", false)).string, scope.sha)) continue;
+        const attempt = try ci.attemptOf(old);
+        if (tracker.len == tracker.entries.len) return error.ObservationLimit;
+        tracker.entries[tracker.len] = attempt;
+        tracker.len += 1;
+        try prior.put(a, attempt.key, old);
+        if (old.workflow_proof) |proof| state.remember(proof);
+        state.rotation = old.workflow_rotation;
     }
-
-    fn identify(self: *Attribution, a: Allocator, client: anytype, row: Value, known: ?workflow.Identity) !?workflow.Identity {
-        const run = try workflow.Run.parse(a, row) orelse return null;
-        const reader = ProofReader(@TypeOf(client)){ .arena = a, .client = client, .pr = self.proof.pr };
-        return switch (try self.proof.attribute(a, reader, run, self.watched, self.owner, known)) {
-            .attributed => |identity| identity,
-            .unavailable => error.ObservationGap,
-            .rejected, .conflict => null,
-        };
+    var reader = RunReader(@TypeOf(client)){ .arena = a, .client = client, .pr = pr };
+    const sample = try poll.sample(a, &reader, pr, head, pull, state, tracker);
+    if (sample.coverage != .complete) return error.ObservationGap;
+    var results: std.ArrayList(Observation) = .empty;
+    for (sample.exact) |attempt| {
+        _ = prior.remove(attempt.key);
+        try results.append(a, reader.exact.get(attempt.key).?.?);
     }
-};
-
-const Pending = struct {
-    by_run: std.AutoHashMapUnmanaged(u64, std.ArrayList(Observation)) = .empty,
-    budget: usize = poll.exact_limit,
-
-    fn init(a: Allocator, scope: Scope, previous: ?[]const Observation) !Pending {
-        var pending: Pending = .{};
-        for (previous orelse &.{}) |sample| {
-            const row = try ci.field(sample.payload, "workflow_run");
-            if (std.mem.eql(u8, (try ci.text(row, "status", false)).string, "completed")) continue;
-            if (!std.ascii.eqlIgnoreCase(scope.sha, (try ci.text(row, "head_sha", false)).string)) continue;
-            const entry = try pending.by_run.getOrPut(a, try ci.id(row, "id"));
-            if (!entry.found_existing) entry.value_ptr.* = .empty;
-            try entry.value_ptr.append(a, sample);
-        }
-        return pending;
+    const due = try tracker.dueKeys(head, .complete, sample.current, try a.alloc(Key, tracker.len));
+    for (due) |key| {
+        const old = prior.get(key) orelse continue;
+        const proof = state.identity(key.run) orelse continue;
+        if (proof.isRevoked()) continue;
+        var retained = old;
+        retained.workflow_pending = old.workflow_pending or reader.exact.contains(key);
+        try results.append(a, retained);
     }
-
-    fn backfill(self: *Pending, a: Allocator, client: anytype, attribution: *Attribution, identity: workflow.Identity, current: Value, results: *std.ArrayList(Observation)) !void {
-        const run = @backingInt(identity.run);
-        const earlier = self.by_run.get(run) orelse return;
-        const latest = try ci.id(current, "run_attempt");
-        for (earlier.items) |sample| {
-            const attempt = try ci.id(try ci.field(sample.payload, "workflow_run"), "run_attempt");
-            if (attempt > latest) return error.ObservationGap;
-            if (attempt == latest) continue;
-            if (self.budget == 0) {
-                try results.append(a, sample);
-                continue;
-            }
-            self.budget -= 1;
-            const reader = ProofReader(@TypeOf(client)){ .arena = a, .client = client, .pr = attribution.proof.pr };
-            const key = workflow.Attempt.Key{ .run = identity.run, .number = @fromBackingInt(@as(u32, @intCast(attempt))) };
-            const reply = try reader.read(.{ .rest = .{ .exact_attempt = key } }) orelse return invalid;
-            const row = reply.value;
-            if (try ci.id(row, "id") != run or try ci.id(row, "run_attempt") != attempt) return invalid;
-            _ = try attribution.identify(a, client, row, identity) orelse return invalid;
-            if (!std.mem.eql(u8, (try ci.text(row, "status", false)).string, "completed")) return error.ObservationGap;
-            try results.append(a, try ci.observation(a, .workflow_run, row, false));
-        }
+    for (sample.current) |attempt| {
+        const row = reader.current.get(@backingInt(attempt.key.run)).?;
+        try results.append(a, try ci.observation(a, .workflow_run, row, false));
     }
-};
+    for (results.items) |*result| {
+        result.workflow_proof = state.identity((try ci.attemptOf(result.*)).key.run);
+        result.workflow_rotation = state.rotation;
+    }
+    if (sample.attribution_incomplete and results.items.len == 0) return error.ObservationGap;
+    return results.items;
+}
 
 fn status(a: Allocator, row: Value, sha: Text) !Observation {
     const identifier = try ci.id(row, "id");
@@ -137,8 +143,11 @@ pub fn observe(arena: Allocator, client: anytype, target: Target, event: Text, p
     const scope = try Scope.resolve(arena, client, target);
     const head = try workflow.sha(scope.sha);
     const is_run = source == .workflow_run or source == .workflow_job;
-    var attribution: ?Attribution = if (is_run and scope.pull != null) try Attribution.init(arena, target, scope.pull.?, head) else null;
-    var pending = if (attribution != null) try Pending.init(arena, scope, previous) else Pending{};
+    if (is_run and scope.pull != null) {
+        const runs = try pullRuns(arena, client, target, scope, head, previous);
+        if (source == .workflow_job) return ci.jobSamples(arena, client, target, runs, previous);
+        return runs;
+    }
     var results: std.ArrayList(Observation) = .empty;
     var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
     var total: ?u64 = null;
@@ -147,10 +156,7 @@ pub fn observe(arena: Allocator, client: anytype, target: Target, event: Text, p
         const root = switch (source) {
             .check_run => try ci.read(arena, client, target, "commits/{s}/check-runs?per_page={d}&page={d}&filter=all", args),
             .status => try ci.read(arena, client, target, "commits/{s}/status?per_page={d}&page={d}", args),
-            .workflow_run, .workflow_job => if (scope.pull != null)
-                try ci.read(arena, client, target, "actions/runs?event=pull_request&head_sha={s}&per_page={d}&page={d}", args)
-            else
-                try ci.read(arena, client, target, "actions/runs?head_sha={s}&per_page={d}&page={d}", args),
+            .workflow_run, .workflow_job => try ci.read(arena, client, target, "actions/runs?head_sha={s}&per_page={d}&page={d}", args),
         };
         const count = try ci.number(root, "total_count");
         if (count > page_size * watch.observation_page_limit) return error.ObservationLimit;
@@ -166,10 +172,6 @@ pub fn observe(arena: Allocator, client: anytype, target: Target, event: Text, p
         for (try ci.rows(root, key, remaining)) |row| {
             if ((try seen.getOrPut(arena, try ci.id(row, "id"))).found_existing) return error.ObservationGap;
             if (source != .status) try scope.requireHead(row, "head_sha");
-            if (attribution) |*proof| {
-                const identity = try proof.identify(arena, client, row, null) orelse continue;
-                try pending.backfill(arena, client, proof, identity, row, &results);
-            }
             try results.append(arena, switch (source) {
                 .status => try status(arena, row, scope.sha),
                 .check_run => try ci.observation(arena, .check_run, row, false),
@@ -178,7 +180,7 @@ pub fn observe(arena: Allocator, client: anytype, target: Target, event: Text, p
         }
         if (remaining <= page_size) break;
     }
-    if (source == .workflow_job) return ci.jobSamples(arena, client, target, results.items, previous);
+    if (is_run) return ci.finishRuns(arena, client, target, results.items, previous, source == .workflow_job);
     return results.items;
 }
 
@@ -186,6 +188,8 @@ const test_sha = "0123456789abcdef0123456789abcdef01234567";
 const Fixture = struct {
     body: Text,
     exact: ?Text = null,
+    corroborate: bool = false,
+    requests: ?*usize = null,
     saved: ?*?[]const Observation = null,
 
     pub fn rememberRuns(self: Fixture, runs: []const Observation) void {
@@ -197,12 +201,23 @@ const Fixture = struct {
             \\{"number":3,"base":{"repo":{"id":10}},"head":{"sha":"0123456789abcdef0123456789abcdef01234567","ref":"topic","repo":{"id":20,"owner":{"login":"fork"}}}}
         ;
         const path = endpoint.resource;
-        const bytes = if (std.mem.eql(u8, path, "/repos/a/b/pulls/3")) pull else if (std.mem.eql(u8, path, "/repos/a/b/actions/runs/2/attempts/1")) self.exact orelse return error.UnexpectedExact else self.body;
+        const bytes = if (std.mem.eql(u8, path, "/repos/a/b/pulls/3"))
+            pull
+        else if (std.mem.startsWith(u8, path, "/repos/a/b/pulls?"))
+            "[{\"created_at\":\"2026-11-10T12:00:00Z\"," ++ pull[1..] ++ "]"
+        else if (std.mem.endsWith(u8, path, "/attempts/1")) blk: {
+            if (self.requests) |count| count.* += 1;
+            break :blk self.exact orelse return error.UnexpectedExact;
+        } else self.body;
         return .{ .status = 200, .body = try a.dupe(u8, bytes) };
     }
 
-    pub fn graphql(_: Fixture, _: Allocator, _: transport.GraphqlRequest) !transport.Response {
-        return error.UnexpectedGraphql;
+    pub fn graphql(self: Fixture, a: Allocator, _: transport.GraphqlRequest) !transport.Response {
+        if (!self.corroborate) return error.UnexpectedGraphql;
+        const proof =
+            \\{"data":{"repository":{"pullRequest":{"number":3,"headRefOid":"0123456789abcdef0123456789abcdef01234567","statusCheckRollup":{"commit":{"oid":"0123456789abcdef0123456789abcdef01234567"},"contexts":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"__typename":"CheckRun","checkSuite":{"databaseId":12,"workflowRun":{"databaseId":2}}}]}}}}}}
+        ;
+        return .{ .status = 200, .body = try a.dupe(u8, proof) };
     }
 };
 
@@ -267,5 +282,49 @@ test "GitHub CI recovers a superseded PR attempt before the rerun and only once"
     const next = try observe(a, Fixture{ .body = rerun }, pr, "workflow_run", results);
     try std.testing.expectEqual(1, next.len);
     try std.testing.expectEqualStrings(results[1].identity, next[0].identity);
-    try std.testing.expectError(invalid, observe(a, Fixture{ .body = rerun, .exact = linkedRun("2", "4") }, pr, "workflow_run", initial));
+    const conflicting = try observe(a, Fixture{ .body = rerun, .exact = linkedRun("2", "4") }, pr, "workflow_run", initial);
+    try std.testing.expectEqual(0, conflicting.len);
+}
+
+test "GitHub CI restores corroborated PR proof without requiring rollup access again" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const pr = try @import("github_target.zig").parse("https://github.com/a/b/pull/3");
+    const run = comptime linkedRun("2", "3");
+    const end = comptime std.mem.indexOf(u8, run, "\"pull_requests\"").?;
+    const page = "{\"total_count\":1,\"workflow_runs\":[" ++ run[0..end] ++ "\"check_suite_id\":12,\"pull_requests\":[]}]}";
+    const active = try std.mem.replaceOwned(u8, a, page, "\"completed\",\"conclusion\":\"success\"", "\"in_progress\",\"conclusion\":null");
+    const initial = try observe(a, Fixture{ .body = active, .corroborate = true }, pr, "workflow_run", null);
+    const checkpoint = try std.json.Stringify.valueAlloc(a, initial, .{});
+    const prior = try std.json.parseFromSliceLeaky([]Observation, a, checkpoint, .{});
+    try std.testing.expectEqual(1, prior.len);
+    try std.testing.expect(std.meta.eql(initial[0].workflow_proof, prior[0].workflow_proof));
+    const done = try observe(a, Fixture{ .body = page }, pr, "workflow_run", prior);
+    try std.testing.expectEqualStrings("completed", (try ci.field(done[0].payload, "action")).string);
+}
+
+test "GitHub CI incomplete exact reads preserve pending attempts without hiding current reruns" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const pr = try @import("github_target.zig").parse("https://github.com/a/b/pull/3");
+    const page = comptime "{\"total_count\":4,\"workflow_runs\":[" ++ linkedRun("1", "3") ++ "," ++ linkedRun("2", "3") ++ "," ++ linkedRun("3", "3") ++ "," ++ linkedRun("4", "3") ++ "]}";
+    const active = try std.mem.replaceOwned(u8, a, page, "\"completed\",\"conclusion\":\"success\"", "\"in_progress\",\"conclusion\":null");
+    const initial = try observe(a, Fixture{ .body = active }, pr, "workflow_run", null);
+    const rerun = try std.mem.replaceOwned(u8, a, page, "\"run_attempt\":1", "\"run_attempt\":2");
+    var requests: usize = 0;
+    const incomplete = Fixture{ .body = rerun, .exact = "{}", .requests = &requests };
+    const first = try observe(a, incomplete, pr, "workflow_run", initial);
+    try std.testing.expectEqual(3, requests);
+    try std.testing.expectEqual(8, first.len);
+    for (first, 0..) |row, i| try std.testing.expectEqual(i < 4 and i != 2, row.workflow_pending);
+    const checkpoint = try std.json.Stringify.valueAlloc(a, first, .{});
+    const prior = try std.json.parseFromSliceLeaky([]Observation, a, checkpoint, .{});
+    const second = try observe(a, Fixture{ .body = rerun, .exact = linkedRun("3", "3"), .requests = &requests }, pr, "workflow_run", prior);
+    try std.testing.expectEqual(6, requests);
+    try std.testing.expectEqualStrings("workflow_run/3/1", second[0].identity);
+    try std.testing.expect(!second[0].workflow_pending);
+    try std.testing.expectEqualStrings("completed", (try ci.field(second[0].payload, "action")).string);
+    try std.testing.expectEqualStrings("workflow_run/4/2", second[7].identity);
 }
