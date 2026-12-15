@@ -895,6 +895,28 @@ pub const unwritten_call_set: []const u8 = "call_ordinal=NULL,name_content_id=NU
     "rejection_content_id=NULL,acceptance_position=NULL,action_kind=NULL";
 
 pub const sqlite_only = struct {
+    pub fn restoreLegacyPullRequestWatch(storage: *Store) !void {
+        const name = "watch_github_pr";
+        var record = tool_defs.record(.watch_github).*;
+        record.name = name;
+        var selection: tool_defs.SetDigest = .init();
+        selection.add(&tool_defs.recordDigest(&record));
+        const offered = "(SELECT tool_set_id FROM model_call)";
+        try sqlite_only.exec(storage, "INSERT INTO tool_record(name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) " ++
+            "SELECT ?1,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id FROM tool_record WHERE owner='rui' AND name='watch_github'", .{name});
+        try sqlite_only.exec(storage, "UPDATE tool_set_member SET tool_record_id=(SELECT tool_record_id FROM tool_record WHERE owner='rui' AND name=?1) WHERE tool_set_id=" ++ offered, .{name});
+        try sqlite_only.exec(storage, "UPDATE tool_set SET digest=?1,detail=replace(detail,'watch_github',?2) WHERE tool_set_id=" ++ offered ++ " AND member_count=1", .{ Blob{ .bytes = &selection.final() }, name });
+        try sqlite_only.exec(storage, "UPDATE session_state SET offer_key=0", .{});
+
+        const digest = protocol.contentDigest(name);
+        const Certificate = @import("../activity_read.zig").FieldCertificate;
+        var fields: Certificate.Bytes = undefined;
+        Certificate.write(&fields, 0, .{ .length = name.len, .digest = digest });
+        try sqlite_only.exec(storage, "UPDATE content SET digest=?1,byte_length=?2,payload=?3 WHERE content_id=(SELECT name_content_id FROM model_output_item WHERE call_ordinal=0)", .{ Blob{ .bytes = &digest }, name.len, Blob{ .bytes = name } });
+        try sqlite_only.exec(storage, "UPDATE model_output_item SET field_metadata=CAST(?1||substr(field_metadata,41) AS BLOB) WHERE call_ordinal=0", .{Blob{ .bytes = fields[0..40] }});
+        try reloadIdentities(storage);
+    }
+
     pub fn exec(storage: *Store, sql: [:0]const u8, args: anytype) !void {
         storage.links().forget();
         try sqliteExec(storage.sqliteDatabase(), sql, args);

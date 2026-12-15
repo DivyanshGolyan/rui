@@ -4044,7 +4044,7 @@ export interface components {
         domainreportCurrentJsonBackground: {
             action: components["schemas"]["Decimal"];
             /** @enum {string} */
-            tool: "bash" | "configure_mcp_server" | "find_tools" | "list_mcp_servers" | "list_models" | "message_agent" | "read_image" | "read_transcript" | "search_sessions" | "skill" | "start_agent" | "stop_action" | "timer" | "watch_github_pr" | "web_search";
+            tool: "bash" | "configure_mcp_server" | "find_tools" | "list_mcp_servers" | "list_models" | "message_agent" | "read_image" | "read_transcript" | "search_sessions" | "skill" | "start_agent" | "stop_action" | "timer" | "watch_github" | "web_search" | "watch_github_pr";
             presentation: components["schemas"]["ToolPresentation"];
             attempted_at: components["schemas"]["Decimal"] | null;
             background_at: components["schemas"]["Decimal"];
@@ -4146,7 +4146,7 @@ export interface components {
             parent_operation: components["schemas"]["Decimal"];
             call_ordinal: components["schemas"]["Decimal"];
             /** @enum {string} */
-            tool: "bash" | "configure_mcp_server" | "find_tools" | "list_mcp_servers" | "list_models" | "message_agent" | "read_image" | "read_transcript" | "search_sessions" | "skill" | "start_agent" | "stop_action" | "timer" | "watch_github_pr" | "web_search";
+            tool: "bash" | "configure_mcp_server" | "find_tools" | "list_mcp_servers" | "list_models" | "message_agent" | "read_image" | "read_transcript" | "search_sessions" | "skill" | "start_agent" | "stop_action" | "timer" | "watch_github" | "web_search" | "watch_github_pr";
             permission_revision: components["schemas"]["Decimal"];
             /** @enum {string} */
             authorization: "core" | "pending" | "bypass" | "allow_once";

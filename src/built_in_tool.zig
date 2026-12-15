@@ -1,6 +1,17 @@
 const std = @import("std");
 
-pub const BuiltInTool = enum(u4) { bash, configure_mcp_server = 13, find_tools = 1, list_mcp_servers = 14, list_models = 12, message_agent = 2, read_image, read_transcript, search_sessions = 11, skill = 5, start_agent, stop_action, timer = 10, watch_github_pr = 8, web_search = 9 };
+pub const BuiltInTool = enum(u4) { bash, configure_mcp_server = 13, find_tools = 1, list_mcp_servers = 14, list_models = 12, message_agent = 2, read_image, read_transcript, search_sessions = 11, skill = 5, start_agent, stop_action, timer = 10, watch_github = 8, web_search = 9 };
+
+pub const legacy_pr_name = "watch_github_pr";
+
+pub const ReportedBuiltIn = blk: {
+    var names: []const []const u8 = &.{};
+    for (std.meta.fieldNames(BuiltInTool)) |name| names = names ++ .{name};
+    names = names ++ .{legacy_pr_name};
+    var values: [names.len]u8 = undefined;
+    for (&values, 0..) |*value, i| value.* = @intCast(i);
+    break :blk @Enum(u8, .exhaustive, names, &values);
+};
 
 pub const Selection = std.enums.EnumSet(BuiltInTool);
 

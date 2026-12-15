@@ -4,6 +4,7 @@ const tool_record = @import("../tool_record.zig");
 const tool_set_domain = @import("domain/tool_set.zig");
 const transition = @import("transition.zig");
 const change_ring = @import("../change_ring.zig");
+const action = @import("domain/action.zig");
 const head_derivation = @import("domain/head_derivation.zig");
 
 const Store = store_core.Store;
@@ -22,6 +23,18 @@ pub fn openTarget(self: *Store, io: std.Io, target: Target, selector: []const u8
     if (options.host_tool_set) |offered| try saveHostToolSet(self, offered) else {
         self.adoptHostTools(.{ .set_id = 0, .verified_builtins = true });
     }
+    for ([_]bool{ false, true }) |authorized| {
+        var after: u64 = 0;
+        while (try retireOne(self, .{ .after = after, .authorized = authorized })) |id| after = id;
+    }
+}
+
+pub fn retireOne(self: *Store, input: action.RetireOne.Input) !?u64 {
+    return self.queue().write(retireOneHeld, .{ self, input });
+}
+
+fn retireOneHeld(self: *Store, input: action.RetireOne.Input) !?u64 {
+    return transition.apply(self, action.RetireOne, input, .{});
 }
 
 pub fn deriveHeads(self: *Store) !void {
@@ -112,6 +125,14 @@ test "the Action runner follows the frozen offer across a built-in catalog addit
             try fixtures.settleCallsForTesting(&storage, &tmp, old, "old-call", &.{call});
             if (builtin == .search_sessions) try expectLine(&storage, first, "Investigate ticket");
             const action_id = try testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1 AND approval_position IS NOT NULL AND authorized=0", .{old.operation_id});
+            if (builtin == .watch_github) {
+                try expectExternalReport(&storage, &tmp, first.slice(), external, false);
+                var promote: @import("../command_input.zig").ActionBackgroundCommand = .{ .session = first, .action_id = action_id };
+                try promote.key.set("old-background");
+                try std.testing.expect(storage.backgroundAction(.{ .command = &promote }, .{}) == .accepted);
+                try expectExternalReport(&storage, &tmp, first.slice(), external, true);
+                return;
+            }
             var allow: protocol.PermissionDecisionCommand = .{ .session = first, .action_id = action_id, .decision = .allow_once };
             try allow.key.set("old-allow");
             try std.testing.expect(storage.decidePermission(&allow, .{}) == .accepted);
@@ -134,6 +155,20 @@ test "the Action runner follows the frozen offer across a built-in catalog addit
             try std.testing.expect(try storage.succeedCoreCall(local.binding, "public transcript", .{}));
         }
 
+        fn expectExternalReport(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, external: tool_record.Record, background: bool) !void {
+            const bytes = try fixtures.testingSessionReport(storage, tmp, session, 1024 * 1024);
+            defer std.testing.allocator.free(bytes);
+            var report = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+            defer report.deinit();
+            const root = report.value.object;
+            const rows = if (background) root.get("background_actions").?.array.items else root.get("actions").?.object.get("unresolved").?.array.items;
+            try std.testing.expectEqual(@as(usize, 1), rows.len);
+            const row = rows[0].object;
+            try std.testing.expectEqualStrings(external.name, row.get("tool").?.string);
+            try std.testing.expectEqualStrings(external.server, row.get("server").?.string);
+            if (!background) try std.testing.expectEqualStrings("pending", row.get("authorization").?.string);
+        }
+
         fn expectLine(storage: *Store, session: anytype, expected: []const u8) !void {
             const page = try store_core.activityPageForTesting(storage, .{ .session = session });
             const calls = page.aggregates.?.call_activity;
@@ -141,5 +176,5 @@ test "the Action runner follows the frozen offer across a built-in catalog addit
             try std.testing.expectEqualStrings(expected, calls.entries[0].presentation.line.?.words.slice());
         }
     };
-    for ([_]tool_record.Tool{ .read_transcript, .search_sessions }) |tool| try testing.forEachEngineWith(.{tool}, Cases.run);
+    for ([_]tool_record.Tool{ .read_transcript, .search_sessions, .watch_github }) |tool| try testing.forEachEngineWith(.{tool}, Cases.run);
 }

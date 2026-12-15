@@ -691,7 +691,7 @@ test "offered names come from a tool set's detail as the settle facts read them"
     const Case = struct { detail: []const u8, rui: []const u8 = "", mcp: []const u8 = "", app: []const u8 = "", imported: []const u8 = "", invalid: bool = false };
     const cases = [_]Case{
         .{ .detail = "{}" },
-        .{ .detail = "{\"rui\":[\"bash\",\"read_action\",\"find_tools\"],\"provider\":[],\"mcp\":[],\"app\":[],\"imported\":[]}", .rui = "bash,find_tools" },
+        .{ .detail = "{\"rui\":[\"bash\",\"read_action\",\"watch_github_pr\",\"find_tools\"],\"provider\":[],\"mcp\":[],\"app\":[],\"imported\":[]}", .rui = "bash,find_tools" },
         .{ .detail = "{\"rui\":[\"no_such_tool\"]}", .rui = "no_such_tool", .invalid = true },
         .{ .detail = "{\"provider\":[\"not_builtin\"]}", .invalid = true },
         .{ .detail = "{\"provider\":[\"bash\"],\"app\":[\"x\"]}", .app = "x" },

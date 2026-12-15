@@ -397,3 +397,115 @@ test "GitHub social repository PR metadata tracks membership without ordering or
         try expect(!(try sample.compare(a, sub, updated, quiet)).active);
     }
 }
+
+const streamComments = @import("github_social.zig").streamComments;
+const Observation = @import("github_sample.zig").Observation;
+
+const LargeComments = struct {
+    seen: usize = 0,
+    issued: usize = 0,
+    edited: bool = false,
+    const body: Text = &@as([16 * 1024]u8, @splat('x'));
+
+    pub fn get(self: *LargeComments, arena: Allocator, endpoint: transport.Endpoint) !transport.Response {
+        var path: [100]u8 = undefined;
+        try equal(try std.fmt.bufPrint(&path, api ++ "/issues/7/comments?per_page=100&page={d}", .{self.issued / 100 + 1}), endpoint.resource);
+        if (self.issued == 900) return .{ .status = 200, .body = try arena.dupe(u8, "[]") };
+        const bytes = try arena.alloc(u8, 100 * (body.len + 200));
+        bytes[0] = '[';
+        var used: usize = 1;
+        for (1..101) |i| {
+            const id = self.issued + i;
+            const row = try std.fmt.bufPrint(bytes[used..],
+                \\{{"id":{d},"html_url":"https://github.com/a/b/issues/7#issuecomment-{d}","user":{{"login":"a","type":"User"}},"body":"{s}"}},
+            , .{ id, id, body });
+            if (self.edited and id == 900) row[row.len - 4] = 'y';
+            used += row.len;
+        }
+        self.issued += 100;
+        bytes[used - 1] = ']';
+        @memset(bytes[used..], ' ');
+        return .{ .status = 200, .body = bytes };
+    }
+
+    pub fn append(self: *LargeComments, item: Observation) !void {
+        self.seen += 1;
+        var identity: [40]u8 = undefined;
+        try equal(try std.fmt.bufPrint(&identity, "issue_comment/{d}", .{self.seen}), item.identity);
+        try equal(body, item.comparison.?.string);
+        try equal(body, item.payload.object.get("comment").?.object.get("body").?.string);
+    }
+};
+
+test "GitHub social streams 900 comments of 16 KiB within a fixed buffer" {
+    const bytes = try std.testing.allocator.alloc(u8, 12 * 1024 * 1024);
+    defer std.testing.allocator.free(bytes);
+    var fixed: std.heap.FixedBufferAllocator = .init(bytes);
+    var comments: LargeComments = .{};
+    try streamComments(fixed.allocator(), &comments, try parse(web ++ "/issues/7"), "issue_comment", null, &comments);
+    try expect(comments.seen == 900);
+}
+
+test "GitHub social streams review replies only for unanchored targets" {
+    const Sink = struct {
+        seen: bool = false,
+        pub fn append(self: *@This(), item: Observation) !void {
+            try equal("pull_request_review_comment/12", item.identity);
+            try expect(!item.terminal_if_missing);
+            self.seen = true;
+        }
+    };
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const client = resource(api ++ "/pulls/7/comments?per_page=100&page=1", "[" ++ reply ++ "]");
+    const event = "pull_request_review_comment";
+    var sink: Sink = .{};
+    try std.testing.expectError(error.UnsupportedTarget, streamComments(storage.allocator(), client, try parse(web ++ "/pull/7#discussion_r12"), event, null, &sink));
+    try streamComments(storage.allocator(), client, try parse(web ++ "/pull/7"), event, null, &sink);
+    try expect(sink.seen);
+}
+
+test "GitHub social keeps two large watches in scratch while their publications wait" {
+    const scratch = @import("github_watch_file.zig");
+    const backing = @import("github_checkpoint.zig");
+    const staged = @import("github_comment_stream.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var usage = std.atomic.Value(u64).init(0);
+    const budget = @import("ScratchBudget.zig"){ .used = &usage, .limit = 72 * 1024 * 1024 };
+    const bytes = try std.testing.allocator.alloc(u8, 14 * 1024 * 1024);
+    defer std.testing.allocator.free(bytes);
+    {
+        var left = try scratch.Pool.open(std.testing.io, tmp.dir, 12, budget);
+        defer left.deinit();
+        var right = try scratch.Pool.open(std.testing.io, tmp.dir, 13, budget);
+        defer right.deinit();
+        var journals = [_]backing.Storage{ backing.Storage.init(&left), backing.Storage.init(&right) };
+        var batches: [2]staged.Batch = undefined;
+        for ([_]bool{ false, true }) |edited| {
+            for (&journals, [_]*scratch.Pool{ &left, &right }, &batches) |*journal, pool, *batch| {
+                var fixed = std.heap.FixedBufferAllocator.init(bytes);
+                const arena = fixed.allocator();
+                var comments: LargeComments = .{ .edited = edited };
+                const args = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"only\":[\"issue_comment\"]}", .{});
+                const sub = (try @import("github_selector.zig").parse(arena, args, .issue)).ok;
+                try journal.begin(0);
+                var sink = try staged.Sink.init(arena, sub, journal, 0, edited, pool.file(.events));
+                try streamComments(arena, &comments, try parse(web ++ "/issues/7"), "issue_comment", null, &sink);
+                batch.* = try sink.finish();
+                try journal.commit(0);
+                try expect(batch.active == edited);
+            }
+        }
+        @memset(bytes, 0);
+        var buffer: [8192]u8 = undefined;
+        for (&batches) |*batch| {
+            const event = (try batch.next(&buffer)) orelse return error.MissingEdit;
+            try expect(std.mem.indexOf(u8, event.bytes, "\"edited\"") != null);
+            try expect(std.mem.indexOf(u8, event.bytes, "\"truncated\":true") != null);
+            try expect(try batch.next(&buffer) == null);
+        }
+        try expect(usage.load(.acquire) >= 2 * 900 * LargeComments.body.len);
+    }
+    try expect(usage.load(.acquire) == 0);
+}
