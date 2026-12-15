@@ -704,13 +704,19 @@ fn ObligationFrontier(comptime ending: ObligationEnding) type {
             const baseline_end: u64 = 5;
             const between = try store_core.activityPageForTesting(storage, .{ .session = root, .position = baseline_end, .kinds = if (ending == .quiet) .initOne(.turn_ended) else .full });
             if (!positioned) try std.testing.expectEqual(@as(usize, 0), between.count);
-            try std.testing.expect(between.work.work.state == .working);
-            try std.testing.expectEqual(own_turn, between.work.work.turn.?);
-            _ = try expectOneWork(storage, tmp, root.slice(), "working");
+            const pending = if (ending == .quiet) "finished" else "working";
+            if (ending == .quiet) {
+                try std.testing.expect(between.work.work.state == .finished);
+                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(storage, "SELECT count(*) FROM session WHERE obligation_since IS NOT NULL", .{}));
+            } else {
+                try std.testing.expect(between.work.work.state == .working);
+                try std.testing.expectEqual(own_turn, between.work.work.turn.?);
+            }
+            _ = try expectOneWork(storage, tmp, root.slice(), pending);
             try std.testing.expect(try store_testing.deliverChildEnding(storage, model_turn, .{}));
             try std.testing.expect(!try store_testing.deliverChildEnding(storage, model_turn, .{}));
             if (multi_hop and !positioned) {
-                _ = try expectOneWork(storage, tmp, root.slice(), "working");
+                _ = try expectOneWork(storage, tmp, root.slice(), pending);
                 const relay = (try storage.nextDelivery()).?;
                 try std.testing.expectEqual(.event, relay.row.kind);
                 try std.testing.expectEqual(.applied, try storage.receiveEnding(&relay, null, .{}));

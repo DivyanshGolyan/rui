@@ -332,6 +332,52 @@ fn finishAnswer(storage: *Store, tmp: *std.testing.TmpDir, binding: store_core.A
     try testing.settleItemsForTesting(storage, tmp, binding, &.{"{\"type\":\"message\",\"id\":\"child-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"child done\"}]}"}, "child done");
 }
 
+test "Session archive pending and import defer child results through restore without losing the result" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const receiver = try runningBash(&storage, &tmp, "archive-result-parent");
+            const parent = receiver.session.slice();
+            const child = try testing.configureTestSession(&storage, "archive-result-child");
+            try testing.attach(&storage, parent, child.slice());
+            try testing.answerTestTurn(&storage, &tmp, child.slice(), "archive-result", &.{.{ .encoded = "answer", .decoded = "answer" }});
+            const result = (try storage.nextDelivery()).?;
+            try std.testing.expectEqual(.ending, result.row.kind);
+            var archive = try archiveCommand("archive-before-delivery", parent, true);
+            try std.testing.expectEqual(.pending, storage.archiveSession(&archive, .{}).accepted.completion);
+            try std.testing.expectEqual(.deferred, try storage.receiveEnding(&result, null, .{}));
+            try std.testing.expect(!try storage.acknowledgeDelivery(&result, .{}));
+            try expectState(&storage, parent, .archiving);
+            try std.testing.expectEqual(@as(u64, 0), try testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref=?1", .{parent}));
+            const stop = (try storage.nextDelivery()).?;
+            try std.testing.expectEqual(.stop, stop.row.kind);
+            try testing.deliverStop(&storage, &stop);
+            try std.testing.expectEqual(.session_stop, (try storage.settleActionAttempt(receiver.binding, .cancelled, "Bash stopped.", .{})).outcome);
+            try expectState(&storage, parent, .archived);
+            try testing.exec(&storage, "UPDATE session SET import_id=1,import_source_system='test',import_source_version='1',import_source_id='origin',import_transcript_version=1,import_next_ordinal=0,import_lost_calls=0,import_dropped_reasoning=0,import_begun_at=1 WHERE session_ref=?1", .{parent});
+            const retry = (try storage.nextDelivery()).?;
+            try std.testing.expectEqualStrings(result.key.slice(), retry.key.slice());
+            try std.testing.expectEqual(.deferred, try storage.receiveEnding(&retry, null, .{}));
+            try std.testing.expect(!try storage.acknowledgeDelivery(&retry, .{}));
+            try expectState(&storage, parent, .archived);
+            try testing.exec(&storage, "UPDATE session SET import_sealed_at=2 WHERE session_ref=?1", .{parent});
+            const ready = (try storage.nextDelivery()).?;
+            try std.testing.expectEqualStrings(result.key.slice(), ready.key.slice());
+            try std.testing.expectEqual(.applied, try storage.receiveEnding(&ready, null, .{}));
+            try std.testing.expectEqual(.replayed, try storage.receiveEnding(&ready, null, .{}));
+            try std.testing.expect(try storage.acknowledgeDelivery(&ready, .{}));
+            try expectState(&storage, parent, .active);
+            try std.testing.expectEqual(@as(u64, 1), (try storage.inspectSessionForTesting(parent)).pending_messages);
+            try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref=?1", .{parent}));
+            try std.testing.expect(try storage.nextDelivery() == null);
+        }
+    }.run);
+}
+
 test "Session archive preserves child organization and a later child result wakes the archived parent" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {

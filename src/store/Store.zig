@@ -2417,7 +2417,9 @@ pub const Store = struct {
     }
 
     fn receiveEndingHeld(self: *Store, mail: *const peer.Envelope, captured: ?*const skills_domain.MessageCapture, faults: Faults) !peer.Receipt {
-        return transition.apply(self, command_domain.DeliverChildEnding, .{ .mail = mail, .captured = captured }, faults);
+        const receipt = try transition.apply(self, command_domain.DeliverChildEnding, .{ .mail = mail, .captured = captured }, faults);
+        if (receipt == .deferred) self.identities().discovery.skipPairOnce(mail);
+        return receipt;
     }
 
     pub fn deliverSessionForward(self: *Store, inbox_id: u64, faults: Faults) !bool {

@@ -1063,6 +1063,83 @@ test "ending migration delivers only missing Activity and input once regardless 
     }.run);
 }
 
+test "ending receipt and positioned input completion work stays flat with received endings" {
+    try store_testing.forEachEngine(struct {
+        const Work = struct { pending_receipt: u64, completion: ?u64, applied_receipt: u64 };
+
+        fn run(case: *store_testing.Case) !void {
+            const small = try measure(case, 10);
+            const large = try measure(case, 10_000);
+            try expectFlat(small.pending_receipt, large.pending_receipt);
+            try expectFlat(small.applied_receipt, large.applied_receipt);
+            if (!case.rerun) try expectFlat(small.completion.?, large.completion.?);
+        }
+
+        fn expectFlat(small: u64, large: u64) !void {
+            try std.testing.expect(small > 0 and large > 0);
+            try std.testing.expect(large <= small + small / 10);
+        }
+
+        fn measure(case: *store_testing.Case, received: u64) !Work {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const start = comptime endingStart66(.positioned, false);
+            var storage: Store = undefined;
+            try history.openAt(case, &storage, &tmp, std.testing.io, &start);
+            defer storage.close() catch unreachable;
+            const event = (try storage.nextDelivery()).?;
+            try std.testing.expect(event.row.kind == .event);
+            try std.testing.expect(try storage.receiveEnding(&event, null, .{}) == .applied);
+            try std.testing.expect(try storage.acknowledgeDelivery(&event, .{}));
+            const input = (try storage.nextDelivery()).?;
+            try std.testing.expect(input.row.kind == .input);
+
+            try store_testing.exec(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,message_delivered,applied_at,outcome) " ++
+                "WITH RECURSIVE sequence(value) AS (SELECT 0 UNION ALL SELECT value+1 FROM sequence WHERE value<99), " ++
+                "numbers(n) AS (SELECT 100*a.value+b.value FROM sequence a CROSS JOIN sequence b) " ++
+                "SELECT 100+n,'parent','d8mv7p','ending',100+n,5+n,1,1793781720,'applied' FROM numbers WHERE n<?1", .{received - 1});
+            try store_testing.exec(&storage, "UPDATE session_state SET next_position=next_position+?1 WHERE session_ref='parent'", .{received - 1});
+            try std.testing.expectEqual(received, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref='parent' AND kind='ending' AND message_delivered=1", .{}));
+
+            var counter: store_testing.ReadWork = .{};
+            errdefer counter.cancel();
+            try counter.begin(case, &storage);
+            const pending = try storage.readReceipt(&input);
+            const pending_work = try counter.finish();
+            try std.testing.expect(pending == null);
+
+            const completion_work = work: {
+                const oracle = storage.testing_head_oracle;
+                storage.testing_head_oracle = false;
+                defer storage.testing_head_oracle = oracle;
+                // MySQL: the session's Handler_read counters start over on reconnect.
+                if (!case.rerun) try counter.begin(case, &storage);
+                const result = try storage.receiveEnding(&input, null, .{});
+                const reads = if (case.rerun) null else try counter.finish();
+                try std.testing.expectEqual(.applied, result);
+                break :work reads;
+            };
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT message_delivered FROM session_inbox WHERE target_ref='parent' AND kind='ending' AND source_id=3 AND position=3", .{}));
+
+            try counter.begin(case, &storage);
+            const applied = try storage.readReceipt(&input);
+            const applied_work = try counter.finish();
+            try std.testing.expect(applied != null and applied.?.accepted);
+            std.debug.print("{d} received endings ({s}): pending receipt={d} positioned input completion with obligations={?d} applied receipt={d}\n", .{
+                received,
+                switch (case.engine) {
+                    .sqlite => "SQLite VM steps",
+                    .mysql => "MySQL handler reads",
+                },
+                pending_work,
+                completion_work,
+                applied_work,
+            });
+            return .{ .pending_receipt = pending_work, .completion = completion_work, .applied_receipt = applied_work };
+        }
+    }.run);
+}
+
 fn outcomeBackfill94() history.Start {
     @setEvalBranchQuota(100_000);
     return .{ .format = 94, .sql = history.FormatSql.neutral(

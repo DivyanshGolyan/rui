@@ -102,10 +102,9 @@ const identity = rsql.Read(.{
     .cardinality = .one,
 });
 
+const mail_columns = "SELECT sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind FROM session_outbox ";
 const pending = rsql.Read(.{
-    .sql = "SELECT sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind " ++
-        "FROM session_outbox @index(session_outbox_pending) " ++
-        "WHERE answer IS NULL ORDER BY outbox_id,sender_ref,sender_seq,target_ref,target_seq LIMIT 1",
+    .sql = mail_columns ++ "@index(session_outbox_pending) WHERE answer IS NULL ORDER BY outbox_id,sender_ref,sender_seq,target_ref,target_seq LIMIT 1",
     .Args = struct {},
     .Row = struct {
         sender_ref: Ref,
@@ -121,7 +120,22 @@ const pending = rsql.Read(.{
     .cardinality = .optional,
 });
 
-pub const Receipt = enum { applied, replayed, gone, conflict, infrastructure_failure };
+const pending_pairs = mail_columns ++ "@index(session_outbox_target) WHERE answer IS NULL ";
+const first_on_pair = "ORDER BY target_ref,sender_ref,outbox_id LIMIT 1";
+const first_pair = rsql.Read(.{
+    .sql = pending_pairs ++ first_on_pair,
+    .Args = struct {},
+    .Row = pending.Row,
+    .cardinality = .optional,
+});
+const after_deferred = rsql.Read(.{
+    .sql = pending_pairs ++ "AND target_ref>=?1 AND (target_ref>?1 OR sender_ref>?2) " ++ first_on_pair,
+    .Args = struct { target: Ref, sender: Ref },
+    .Row = pending.Row,
+    .cardinality = .optional,
+});
+
+pub const Receipt = enum { applied, replayed, deferred, gone, conflict, infrastructure_failure };
 
 const Key = Bounded(idempotency_key.max_bytes);
 
@@ -147,6 +161,15 @@ pub const Envelope = struct {
     key: Key,
     local_key: Key,
 
+    pub fn needsPayload(mail: *const Envelope) bool {
+        return mail.row.kind == .ending or mail.row.kind == .input;
+    }
+
+    pub fn message(mail: *const Envelope) ?*const Ending {
+        const payload = if (mail.ending) |*value| value else return null;
+        return if (payload.wakes) payload else null;
+    }
+
     pub fn target(mail: *const Envelope) []const u8 {
         return mail.row.target_ref.slice();
     }
@@ -160,15 +183,25 @@ pub const Envelope = struct {
 
 pub const Discovery = struct {
     store: ?identity.Row = null,
+    deferred: ?after_deferred.Args = null,
+
+    pub fn skipPairOnce(self: *Discovery, mail: *const Envelope) void {
+        self.deferred = .{ .target = mail.row.target_ref, .sender = mail.row.sender_ref };
+    }
 
     pub fn next(self: *Discovery, a: anytype) !?Envelope {
         var loaded: identity.Row = undefined;
         if (self.store == null) a.read(identity, .{}, &loaded);
         var found: pending.Result = null;
-        a.read(pending, .{}, &found);
+        var wrap: pending.Result = null;
+        if (self.deferred) |pair| {
+            a.read(after_deferred, pair, &found);
+            a.read(first_pair, .{}, &wrap);
+        } else a.read(pending, .{}, &found);
         try a.run();
+        self.deferred = null;
         if (self.store == null) self.store = loaded;
-        const row = found orelse return null;
+        const row = found orelse wrap orelse return null;
         const id = self.store.?.store_id.slice();
         return .{ .row = row, .key = try deliveryKey(&row, id, ""), .local_key = try deliveryKey(&row, id, local_prefix) };
     }
@@ -179,7 +212,7 @@ pub const Evidence = struct {
     applied: bool,
 
     pub fn canApply(self: @This(), mail: *const Envelope) bool {
-        return self.present and !self.applied and (mail.row.kind == .stop or mail.ending != null);
+        return self.present and !self.applied and (!mail.needsPayload() or mail.ending != null);
     }
 };
 
@@ -193,10 +226,9 @@ const stop_evidence = rsql.Read(.{
 });
 
 const ending_evidence = rsql.Read(.{
-    .sql = "SELECT (" ++ live_target ++ " AND EXISTS(SELECT 1 FROM turn t JOIN session c ON c.session_ref=t.session_ref " ++
-        "WHERE t.turn_id=?4 AND c.session_ref=?5 AND c.created_seq=?6 AND t.outcome_code IS NOT NULL)) AS present," ++
-        "(" ++ local_effect ++ " OR EXISTS(SELECT 1 FROM session_inbox WHERE target_ref=?1 AND kind='ending' AND source_id=?4 AND position IS NOT NULL AND message_delivered=1)) AS applied",
-    .Args = struct { target: Ref, target_seq: u64, local_key: []const u8, cause: u64, origin: Ref, birth: u64 },
+    .sql = "SELECT " ++ live_target ++ " AS present," ++
+        "(" ++ local_effect ++ " OR EXISTS(SELECT 1 FROM session_inbox @index(session_inbox_source) WHERE target_ref=?1 AND kind='ending' AND source_id=?4 AND position IS NOT NULL AND message_delivered=1)) AS applied",
+    .Args = struct { target: Ref, target_seq: u64, local_key: []const u8, cause: u64 },
     .Row = Evidence,
     .cardinality = .one,
 });
@@ -206,7 +238,7 @@ pub fn checkTarget(r: anytype, mail: *const Envelope, found: *Evidence) void {
     if (row.kind == .stop) {
         r.read(stop_evidence, .{ .target = row.target_ref, .target_seq = row.target_seq, .local_key = mail.local_key.slice() }, found);
     } else {
-        r.read(ending_evidence, .{ .target = row.target_ref, .target_seq = row.target_seq, .local_key = mail.local_key.slice(), .cause = row.cause_position.get(), .origin = row.origin_ref, .birth = row.origin_seq }, found);
+        r.read(ending_evidence, .{ .target = row.target_ref, .target_seq = row.target_seq, .local_key = mail.local_key.slice(), .cause = row.cause_position.get() }, found);
     }
 }
 

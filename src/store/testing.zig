@@ -588,6 +588,7 @@ pub fn deliverChildEndingBound(storage: *Store, turn_id: u64, captured: ?*const 
     const mail = try storage.nextDelivery() orelse return false;
     if ((mail.row.kind != .ending and mail.row.kind != .input) or mail.row.cause_position.get() != turn_id) return false;
     const receipt = try storage.receiveEnding(&mail, captured, faults);
+    if (receipt == .deferred) return false;
     try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
     return receipt == .applied;
 }

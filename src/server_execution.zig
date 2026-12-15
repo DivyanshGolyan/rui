@@ -1538,6 +1538,7 @@ const NativeTurn = struct {
         switch (receipt) {
             .applied => if (mail.row.kind == .stop) self.run.shared.lifecycle.noteControlsChanged(),
             .replayed, .gone => {},
+            .deferred => return false,
             .conflict, .infrastructure_failure => return self.deliveryFailure(error.CanonicalStoreFailure),
         }
         return store.acknowledgeDelivery(&mail, faults) catch |err| self.deliveryFailure(err);

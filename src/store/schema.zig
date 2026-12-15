@@ -1494,7 +1494,7 @@ const rebuilt_tables = [_]struct { name: []const u8, step: u32 }{
     .{ .name = "model_output_item", .step = 151 },
     .{ .name = "model_output_part", .step = 120 },
     .{ .name = "action_operation", .step = 157 },
-    .{ .name = "session_inbox", .step = 134 },
+    .{ .name = "session_inbox", .step = 164 },
     .{ .name = "store", .step = 134 },
     .{ .name = "model_fact", .step = 154 },
     .{ .name = "session_state", .step = 154 },
@@ -1813,6 +1813,7 @@ test "schema 57 preserves Commands and stop references while adding nullable arc
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT parent_caused FROM command WHERE command_key='fixture-stop'"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_inbox WHERE kind='ending'"));
     try std.testing.expectEqual(@as(u32, 2), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_outbox WHERE target_ref='rhvzwc' AND answer IS NULL AND ((cause_position=1 AND kind='ending') OR (cause_position=2 AND kind='event'))"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM sqlite_schema WHERE name='session_inbox_source' AND sql='CREATE UNIQUE INDEX session_inbox_source ON session_inbox(target_ref,kind,source_id)'"));
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM sqlite_schema WHERE name='session_inbox_open' AND sql='CREATE INDEX session_inbox_open ON session_inbox(applied_at,kind,target_ref,inbox_id)'"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM session WHERE archive_seq IS NOT NULL"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM command WHERE archived IS NOT NULL"));
@@ -2331,9 +2332,15 @@ fn charsetAfter(later: []const Migration, engine: Engine, table: []const u8, lin
 fn droppedAfter(later: []const Migration, engine: Engine, table: []const u8, line: []const u8) bool {
     if (line.len == 0 or line[0] != ' ') return false;
     const body = std.mem.trimStart(u8, line, " ");
+    const unique = engine == .mysql and std.mem.startsWith(u8, body, "UNIQUE(");
     const key = std.mem.startsWith(u8, body, "KEY(");
-    const column = if (key) std.mem.sliceTo(body["KEY(".len..], ')') else std.mem.sliceTo(body, ' ');
-    const clause_prefix = if (key) "DROP INDEX " else "DROP COLUMN ";
+    const column = if (unique)
+        std.mem.sliceTo(std.mem.sliceTo(body["UNIQUE(".len..], ')'), ',')
+    else if (key)
+        std.mem.sliceTo(body["KEY(".len..], ')')
+    else
+        std.mem.sliceTo(body, ' ');
+    const clause_prefix = if (unique) "RENAME INDEX " else if (key) "DROP INDEX " else "DROP COLUMN ";
     if (column.len == 0) return false;
     for (later) |step| for (switch (engine) {
         .sqlite => step.sqlite,
@@ -2345,7 +2352,8 @@ fn droppedAfter(later: []const Migration, engine: Engine, table: []const u8, lin
         var clauses = std.mem.splitSequence(u8, statement[prefix.len + table.len ..], ",");
         while (clauses.next()) |clause| {
             const trimmed = std.mem.trim(u8, clause, " ");
-            if (std.mem.startsWith(u8, trimmed, clause_prefix) and std.mem.eql(u8, trimmed[clause_prefix.len..], column)) return true;
+            if (!std.mem.startsWith(u8, trimmed, clause_prefix)) continue;
+            if (std.mem.eql(u8, std.mem.sliceTo(trimmed[clause_prefix.len..], ' '), column)) return true;
         }
     };
     return false;
@@ -2498,7 +2506,7 @@ pub const unfold_session_for_testing: []const u8 = blk: {
 pub const unfold_link_for_testing: []const u8 =
     "ALTER TABLE store RENAME COLUMN inbox_id_mark TO link_id_mark;" ++
     "CREATE TABLE session_link AS SELECT inbox_id AS link_id,CASE WHEN kind='stop' THEN source_ref ELSE target_ref END AS target_ref,CASE WHEN kind='stop' THEN target_ref ELSE source_ref END AS child_ref," ++
-    "CASE kind WHEN 'approval' THEN 1 WHEN 'ending' THEN 2 ELSE 3 END AS kind,source_id,position,0 AS ordinal,CASE WHEN position IS NULL THEN NULL ELSE 1 END AS delivered_at,message_delivered,suppress_message,cause_position," ++
+    "CASE kind WHEN 'approval' THEN 1 WHEN 'ending' THEN 2 ELSE 3 END AS kind,source_id,position,0 AS ordinal,CASE WHEN position IS NULL THEN NULL ELSE 1 END AS delivered_at,message_delivered,0 AS suppress_message,cause_position," ++
     "CASE WHEN kind='stop' THEN applied_at<>0 END AS settled FROM session_inbox;" ++
     "DROP TABLE session_inbox;" ++
     "ALTER TABLE store RENAME COLUMN link_id_mark TO forward_id_mark;" ++

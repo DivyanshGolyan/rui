@@ -47,8 +47,10 @@ fn owedMessageSql(comptime session: []const u8) []const u8 {
     return "(SELECT min(m.admitted_at) FROM session_outbox f @index(session_outbox_target) " ++
         "JOIN turn t ON t.turn_id=f.cause_position AND t.session_ref=f.origin_ref JOIN admission m ON m.admission_id=t.first_admission_id " ++
         "JOIN session child ON child.session_ref=f.origin_ref AND child.created_seq=f.origin_seq " ++
-        "WHERE f.target_ref=" ++ session ++ " AND f.answer IS NULL AND f.kind IN ('ending','event','input') " ++
-        "AND NOT EXISTS(SELECT 1 FROM session_inbox received WHERE received.target_ref=f.target_ref AND received.kind='ending' AND received.source_id=f.cause_position AND received.message_delivered=1))";
+        "JOIN session_state h ON h.session_ref=child.session_ref " ++
+        "WHERE f.target_ref=" ++ session ++ " AND f.answer IS NULL AND f.kind IN ('ending','input') AND t.outcome_code IS NOT NULL " ++
+        "AND NOT " ++ @import("turn.zig").TurnOutcome.confirmsParentSql("t") ++ " " ++
+        "AND NOT EXISTS(SELECT 1 FROM session_inbox received @index(session_inbox_source) WHERE received.target_ref=f.target_ref AND received.kind='ending' AND received.source_id=f.cause_position AND received.message_delivered=1))";
 }
 
 const inputs = [_]rsql.Input{

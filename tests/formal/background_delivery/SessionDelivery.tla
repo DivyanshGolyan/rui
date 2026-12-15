@@ -2,8 +2,8 @@
 EXTENDS BackgroundDelivery
 
 \* Root 1 has either a chain or sibling leaves. Each edge is named by its
-\* child. Mode places an older input before Stop on 1 -> 2. The archive
-\* may settle before the first attempt. Import need never finish.
+\* child. Mode puts an older ordinary input before Stop on 1 -> 2.
+\* A result for the parent waits through its archive or open import.
 CONSTANTS N, Siblings, StopCount, Producers, Mode, Deletable, Focus,
           BreakForward, BreakOrder, BreakDedup, BreakRefuse, BreakGone,
           BreakQuiet, BreakWake, BreakProof
@@ -34,10 +34,10 @@ Earlier(m) == {n \in Mail : n.child = m.child /\ Target(n) = Target(m) /\ n.even
 \* never a required response from the receiver's Host. A deleted lifetime
 \* remains missing. Surviving commands and committed mail are retained.
 VARIABLES issued, opened, completed, cancelled, outbox, receipts, rejected,
-          acked, goneAck, reply, Gone, archiving, deferred,
+          acked, goneAck, reply, Gone, holding, deferred,
           history, pending, taken, covered, repeated, reordered
 peer == <<issued,opened,completed,cancelled,outbox,receipts,rejected,
-          acked,goneAck,reply,Gone,archiving,deferred,
+          acked,goneAck,reply,Gone,holding,deferred,
           history,pending,taken,covered,repeated,reordered>>
 all == <<vars,peer>>
 none == Msg("none",0,0)
@@ -46,7 +46,7 @@ PeerInit ==
     /\ Init /\ issued = 0 /\ opened = {} /\ completed = {} /\ cancelled = {}
     /\ outbox = Initial /\ receipts = {} /\ rejected = {} /\ acked = {}
     /\ goneAck = {} /\ reply = Empty /\ Gone = {}
-    /\ archiving = (Mode = "archive") /\ deferred = FALSE
+    /\ holding = (Mode # "none") /\ deferred = FALSE
     /\ history = {} /\ pending = {} /\ taken = {} /\ covered = {}
     /\ repeated = FALSE /\ reordered = FALSE
 
@@ -59,7 +59,7 @@ RootStop ==
     /\ issued' = issued + 1 /\ Cut(1)
     /\ outbox' = outbox \cup Down(1, issued+1)
     /\ UNCHANGED <<opened,completed,cancelled,receipts,rejected,acked,goneAck,
-                   reply,Gone,archiving,deferred,history,taken,repeated,reordered>>
+                   reply,Gone,holding,deferred,history,taken,repeated,reordered>>
 
 \* Each producer models a single Turn. A natural close and a received Stop
 \* can each win at the child. Confirming the parent's command adds Activity only.
@@ -67,13 +67,13 @@ BeginTurn(c) ==
     /\ hostUp /\ c \in Producers \ (Gone \cup opened \cup completed \cup cancelled)
     /\ opened' = opened \cup {c}
     /\ UNCHANGED <<vars,issued,completed,cancelled,outbox,receipts,rejected,acked,
-                   goneAck,reply,Gone,archiving,deferred,history,pending,taken,covered,repeated,reordered>>
+                   goneAck,reply,Gone,holding,deferred,history,pending,taken,covered,repeated,reordered>>
 CloseTurn(c) ==
     /\ hostUp /\ c \in opened \ Gone
     /\ opened' = opened \ {c} /\ completed' = completed \cup {c}
     /\ outbox' = outbox \cup {Result(c)}
     /\ UNCHANGED <<vars,issued,cancelled,receipts,rejected,acked,goneAck,
-                   reply,Gone,archiving,deferred,history,pending,taken,covered,repeated,reordered>>
+                   reply,Gone,holding,deferred,history,pending,taken,covered,repeated,reordered>>
 StopEffect(m) ==
     LET c == m.child IN
     /\ Cut(c) /\ opened' = opened \ {c}
@@ -89,7 +89,8 @@ OtherEffect(m) ==
     /\ UNCHANGED <<vars,opened,cancelled,outbox,covered>>
 Head(m) == m \in outbox \ acked /\ (BreakOrder \/ Earlier(m) \subseteq acked)
 Attempt(m) == hostUp /\ Head(m) /\ Target(m) \notin Gone
-MustRefuse(m) == m = Push /\ (archiving \/ Mode = "import")
+Waits(m) == holding /\ (m \in Results \/ (m = Push /\ Mode = "archive"))
+MustRefuse(m) == Waits(m) \/ (m = Push /\ Mode = "import")
 Receive(m) ==
     /\ Attempt(m) /\ ~MustRefuse(m)
     /\ IF m \in receipts /\ ~BreakDedup THEN UNCHANGED <<vars,peer>>
@@ -97,48 +98,48 @@ Receive(m) ==
             /\ repeated' = (repeated \/ m \in receipts)
             /\ reordered' = (reordered \/ ~(Earlier(m) \subseteq acked))
             /\ IF m.kind = "stop" THEN StopEffect(m) ELSE OtherEffect(m)
-            /\ UNCHANGED <<issued,completed,rejected,acked,goneAck,reply,Gone,archiving,deferred,taken>>
+            /\ UNCHANGED <<issued,completed,rejected,acked,goneAck,reply,Gone,holding,deferred,taken>>
 Refuse(m) ==
     /\ Attempt(m) /\ MustRefuse(m) /\ m \notin receipts
-    /\ IF archiving \/ BreakRefuse
+    /\ IF Waits(m) \/ BreakRefuse
        THEN /\ deferred' = TRUE /\ UNCHANGED <<receipts,rejected>>
        ELSE /\ receipts' = receipts \cup {m} /\ rejected' = rejected \cup {m}
             /\ UNCHANGED deferred
     /\ UNCHANGED <<vars,issued,opened,completed,cancelled,outbox,acked,goneAck,
-                   reply,Gone,archiving,history,pending,taken,covered,repeated,reordered>>
-SettleArchive ==
-    /\ archiving /\ archiving' = FALSE /\ deferred' = FALSE
+                   reply,Gone,holding,history,pending,taken,covered,repeated,reordered>>
+ReleaseHold ==
+    /\ holding /\ holding' = FALSE /\ deferred' = FALSE
     /\ UNCHANGED <<vars,issued,opened,completed,cancelled,outbox,receipts,rejected,
                    acked,goneAck,reply,Gone,history,pending,taken,covered,repeated,reordered>>
 Delete(s) ==
     /\ s \in Deletable \ Gone /\ Gone' = Gone \cup {s}
     /\ UNCHANGED <<vars,issued,opened,completed,cancelled,outbox,receipts,rejected,
-                   acked,goneAck,reply,archiving,deferred,history,pending,taken,covered,repeated,reordered>>
+                   acked,goneAck,reply,holding,deferred,history,pending,taken,covered,repeated,reordered>>
 ReadReply(m) ==
     /\ hostUp /\ Head(m) /\ reply[m.child] = none
     /\ m \in receipts \/ (~BreakGone /\ Target(m) \in Gone) \/ BreakProof
     /\ reply' = [reply EXCEPT ![m.child] = m]
     /\ UNCHANGED <<vars,issued,opened,completed,cancelled,outbox,receipts,rejected,
-                   acked,goneAck,Gone,archiving,deferred,history,pending,taken,covered,repeated,reordered>>
+                   acked,goneAck,Gone,holding,deferred,history,pending,taken,covered,repeated,reordered>>
 Ack(m) ==
     /\ hostUp /\ reply[m.child] = m
     /\ acked' = acked \cup {m} /\ reply' = [reply EXCEPT ![m.child] = none]
     /\ goneAck' = IF m \in receipts THEN goneAck ELSE goneAck \cup {m}
     /\ UNCHANGED <<vars,issued,opened,completed,cancelled,outbox,receipts,rejected,
-                   Gone,archiving,deferred,history,pending,taken,covered,repeated,reordered>>
+                   Gone,holding,deferred,history,pending,taken,covered,repeated,reordered>>
 LoseAnswer(c) ==
     /\ reply[c] # none /\ reply' = [reply EXCEPT ![c] = none]
     /\ UNCHANGED <<vars,issued,opened,completed,cancelled,outbox,receipts,rejected,
-                   acked,goneAck,Gone,archiving,deferred,history,pending,taken,covered,repeated,reordered>>
+                   acked,goneAck,Gone,holding,deferred,history,pending,taken,covered,repeated,reordered>>
 Take(s) ==
     /\ hostUp /\ s \notin Gone /\ (pending \cap Inputs(s)) # {}
     /\ taken' = taken \cup (pending \cap Inputs(s)) /\ pending' = pending \ Inputs(s)
     /\ UNCHANGED <<vars,issued,opened,completed,cancelled,outbox,receipts,rejected,
-                   acked,goneAck,reply,Gone,archiving,deferred,history,covered,repeated,reordered>>
+                   acked,goneAck,reply,Gone,holding,deferred,history,covered,repeated,reordered>>
 Crash ==
     /\ HostDies /\ reply' = Empty
     /\ UNCHANGED <<issued,opened,completed,cancelled,outbox,receipts,rejected,
-                   acked,goneAck,Gone,archiving,deferred,history,pending,taken,covered,repeated,reordered>>
+                   acked,goneAck,Gone,holding,deferred,history,pending,taken,covered,repeated,reordered>>
 Restart == HostStarts /\ UNCHANGED peer
 Local == Focus # 0 /\ UNCHANGED peer /\
          (PersonStartsTurn \/ StartTurn \/ InputBoundary \/ TurnEnds \/
@@ -147,19 +148,20 @@ Serve(c) == \E m \in {n \in Mail : n.child = c} : Receive(m) \/ Refuse(m) \/ Rea
 Record(c) == \E m \in {n \in Mail : n.child = c} : Ack(m)
 Pickup == \E s \in Nodes : Take(s)
 PeerNext ==
-    \/ RootStop \/ Crash \/ Restart \/ Local \/ SettleArchive \/ Pickup
+    \/ RootStop \/ Crash \/ Restart \/ Local \/ ReleaseHold \/ Pickup
     \/ \E c \in Children : Serve(c) \/ Record(c) \/ LoseAnswer(c)
     \/ \E c \in Producers : BeginTurn(c) \/ CloseTurn(c)
     \/ \E s \in Deletable : Delete(s)
 
-\* An archive eventually settles. No eventual sealing of an import is
-\* assumed. On finite queues fair service and recording on each edge suffice.
-PeerSpec == /\ PeerInit /\ [][PeerNext]_all /\ WF_all(Restart) /\ WF_all(SettleArchive)
+\* Results need the parent's archive to settle or its import to seal.
+\* The ordinary push to an importing child receives a definitive refusal.
+PeerSpec == /\ PeerInit /\ [][PeerNext]_all /\ WF_all(Restart) /\ WF_all(ReleaseHold)
             /\ SF_all(Pickup) /\ \A c \in Children : SF_all(Serve(c)) /\ SF_all(Record(c))
 
 Proof == /\ acked \subseteq outbox /\ acked \ goneAck \subseteq receipts
          /\ goneAck \subseteq {m \in acked \ receipts : Target(m) \in Gone}
          /\ receipts \subseteq outbox /\ outbox \subseteq Mail
+         /\ (holding => receipts \cap Results = {})
          /\ rejected \subseteq (receipts \cap Initial)
          /\ rejected = (IF Mode = "import" THEN receipts \cap Initial ELSE {})
 Causal == /\ \A m \in outbox \cap Stops :
