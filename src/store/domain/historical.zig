@@ -2622,6 +2622,7 @@ fn partsExhausted(view: *RequestPage) bool {
 }
 
 pub fn messagePartFrom(a: *ReadAccess, view: *RequestPage) !RequestPage.MessageProgress {
+    try view.bindRows(&a.store.request_rows);
     return switch (try view.message_cursor.?.value.step(a)) {
         .raw, .certified => .pending,
         .rows => rows: {

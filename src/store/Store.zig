@@ -2690,7 +2690,6 @@ pub const Store = struct {
     }
 
     fn readHistoricalMessagePartHeld(self: *Store, page: *RequestPage) !RequestPage.MessageProgress {
-        try page.bindRows(&self.request_rows);
         const entry = try enter(self, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
