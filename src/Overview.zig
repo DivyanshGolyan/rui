@@ -1704,7 +1704,7 @@ fn appListDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!v
 
 fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) std.mem.Allocator.Error!vxfw.Surface {
     const size = ctx.max.size();
-    if (part == .whole) _ = try view.step(&self.state, .{ .launch_size = .{ .size = .{ .width = size.width, .height = size.height }, .wide = app_input.sideBySide(size.width) } });
+    if (part == .whole) _ = try view.stepWithAllocator(self.init.gpa, &self.state, .{ .launch_size = .{ .size = .{ .width = size.width, .height = size.height }, .wide = app_input.sideBySide(size.width) } });
     self.attention.readCaps(&self.caps);
     const normal = @import("widget_style.zig").of(self.caps, .{});
     self.app_screen.style = normal;
@@ -1726,7 +1726,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     const host = if (part == .list) null else hostNotice(self);
     const card: ?OverviewLines.Edge = if (size.width >= 2) .{ .lit = scene.keys_here } else null;
     const inner: vxfw.Size = if (card != null) .{ .width = size.width - 2, .height = size.height } else size;
-    _ = try view.step(&self.state, .{ .layout = .{
+    _ = try view.stepWithAllocator(self.init.gpa, &self.state, .{ .layout = .{
         .size = .{ .width = inner.width, .height = inner.height },
         .sidebar = if (part == .list) self.state.sidebarDays(@import("session_view.zig").localMidnights) else null,
         .list_focused = self.root.input.listFocused() and !self.root.input.onSettingsRow(),
@@ -2125,7 +2125,7 @@ const EventResult = struct { next: ?Next = null, intent_admission: view.IntentAd
 
 fn eventResult(self: *Self, value: view.Event) !EventResult {
     const held_host = self.state.holdsHost();
-    const effects = try view.step(&self.state, value);
+    const effects = try view.stepWithAllocator(self.init.gpa, &self.state, value);
     if (self.state.upgrading()) _ = self.search.step(.supersede_activation);
     if (self.state.upgrading() or self.state.hasLeft()) self.cancelOpen();
     if (held_host and !self.state.holdsHost()) {

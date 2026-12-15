@@ -1672,7 +1672,6 @@ const Multi = struct {
         retry: bool = false,
     };
     const Operation = enum { archive, pin, unpin, stop };
-    gpa: Allocator,
     roster: std.AutoHashMapUnmanaged(Reference, Member) = .empty,
     staged: std.ArrayList(struct { ref: Reference, member: Member }) = .empty,
     marked: std.AutoHashMapUnmanaged(Reference, Marked) = .empty,
@@ -1685,16 +1684,16 @@ const Multi = struct {
     retryable: bool = false,
     retrying: bool = false,
 
-    fn deinit(self: *Multi) void {
-        self.roster.deinit(self.gpa);
-        self.staged.deinit(self.gpa);
-        self.marked.deinit(self.gpa);
-        self.targets.deinit(self.gpa);
+    fn deinit(self: *Multi, gpa: Allocator) void {
+        self.roster.deinit(gpa);
+        self.staged.deinit(gpa);
+        self.marked.deinit(gpa);
+        self.targets.deinit(gpa);
     }
 
-    fn stage(self: *Multi, row: *const Row, changes: bool) !void {
+    fn stage(self: *Multi, gpa: Allocator, row: *const Row, changes: bool) !void {
         if (!row.active() and (!changes or !self.roster.contains(row.reference))) return;
-        try self.staged.append(self.gpa, .{ .ref = row.reference, .member = .of(row) });
+        try self.staged.append(gpa, .{ .ref = row.reference, .member = .of(row) });
     }
 
     fn memberOf(self: *const Multi, state: *const State, ref: Reference) ?Member {
@@ -1702,15 +1701,15 @@ const Multi = struct {
         return self.roster.get(ref);
     }
 
-    fn commitRoster(self: *Multi, state: *const State, delta: Delta) !void {
+    fn commitRoster(self: *Multi, gpa: Allocator, state: *const State, delta: Delta) !void {
         if (delta == .not_modified) return;
         if (delta == .full) self.roster.clearRetainingCapacity();
         for (self.staged.items) |item| {
             if (item.member.archive == .archived) {
                 _ = self.roster.remove(item.ref);
-            } else try self.roster.put(self.gpa, item.ref, item.member);
+            } else try self.roster.put(gpa, item.ref, item.member);
         }
-        try self.prune(state, .unlisted);
+        try self.prune(gpa, state, .unlisted);
     }
 
     fn visualParent(self: *const Multi, state: *const State, ref: Reference) ?Reference {
@@ -1728,9 +1727,9 @@ const Multi = struct {
         return false;
     }
 
-    fn prune(self: *Multi, state: *const State, which: union(enum) { unlisted, range, pinned, descendants: Reference }) !void {
+    fn prune(self: *Multi, gpa: Allocator, state: *const State, which: union(enum) { unlisted, range, pinned, descendants: Reference }) !void {
         var removed: std.ArrayList(Reference) = .empty;
-        defer removed.deinit(self.gpa);
+        defer removed.deinit(gpa);
         var it = self.marked.iterator();
         while (it.next()) |entry| {
             const ref = entry.key_ptr.*;
@@ -1740,7 +1739,7 @@ const Multi = struct {
                 .descendants => |root| self.below(state, ref, root),
                 .pinned => if (self.memberOf(state, ref)) |member| member.pinned else false,
             };
-            if (drop) try removed.append(self.gpa, ref);
+            if (drop) try removed.append(gpa, ref);
         }
         if (removed.items.len != 0) self.retryable = false;
         for (removed.items) |ref| self.remove(ref);
@@ -1757,7 +1756,7 @@ const Multi = struct {
         if (self.marked.count() == 0 or std.meta.eql(self.anchor, @as(?Reference, ref))) self.anchor = null;
     }
 
-    fn begin(self: *Multi, state: *State, action: Action, effects: *Effects) !void {
+    fn begin(self: *Multi, gpa: Allocator, state: *State, action: Action, effects: *Effects) !void {
         if (self.remaining != 0) return state.say(.attention, "Selection action in progress.", .{});
         if (!admitHostRequest(state)) return;
         state.notice = null;
@@ -1784,16 +1783,16 @@ const Multi = struct {
         self.retrying = false;
         self.operation = operation;
         self.targets.clearRetainingCapacity();
-        if (self.operation == .pin) try self.prune(state, .pinned);
+        if (self.operation == .pin) try self.prune(gpa, state, .pinned);
         var it = self.marked.iterator();
         while (it.next()) |entry| {
             const ref = entry.key_ptr.*;
             const member = self.memberOf(state, ref) orelse continue;
             entry.value_ptr.batch = true;
-            try self.targets.append(self.gpa, .{ .ref = ref, .member = member });
+            try self.targets.append(gpa, .{ .ref = ref, .member = member });
         }
         if (self.operation == .stop or self.operation == .archive) {
-            try self.includeDescendants(state);
+            try self.includeDescendants(gpa, state);
         }
         self.remaining = self.targets.items.len;
         self.failed = false;
@@ -1801,32 +1800,32 @@ const Multi = struct {
         self.drain(state, effects);
     }
 
-    fn includeDescendants(self: *Multi, state: *const State) !void {
+    fn includeDescendants(self: *Multi, gpa: Allocator, state: *const State) !void {
         var linked: std.AutoHashMapUnmanaged(Reference, ?usize) = .empty;
-        defer linked.deinit(self.gpa);
+        defer linked.deinit(gpa);
         for (self.targets.items, 0..) |target, index| if (isFolded(state, target.ref)) {
-            try linked.put(self.gpa, target.ref, index);
+            try linked.put(gpa, target.ref, index);
         };
         if (linked.count() == 0) return;
         var path: std.ArrayList(Reference) = .empty;
-        defer path.deinit(self.gpa);
+        defer path.deinit(gpa);
         var rows = self.roster.keyIterator();
         while (rows.next()) |ref| {
             path.clearRetainingCapacity();
             var cursor = ref.*;
             const root: ?usize = while (true) {
-                const visit = try linked.getOrPut(self.gpa, cursor);
+                const visit = try linked.getOrPut(gpa, cursor);
                 if (visit.found_existing) break visit.value_ptr.*;
                 visit.value_ptr.* = null;
                 if (self.marked.contains(cursor)) break null;
                 const parent = self.visualParent(state, cursor) orelse break null;
-                try path.append(self.gpa, cursor);
+                try path.append(gpa, cursor);
                 cursor = parent;
             };
             var parent = root orelse continue;
             while (path.pop()) |child| {
                 const index = self.targets.items.len;
-                try self.targets.append(self.gpa, .{ .ref = child, .parent = parent, .member = self.memberOf(state, child).? });
+                try self.targets.append(gpa, .{ .ref = child, .parent = parent, .member = self.memberOf(state, child).? });
                 linked.getPtr(child).?.* = index;
                 parent = index;
             }
@@ -1880,7 +1879,7 @@ const Multi = struct {
         }
     }
 
-    fn mark(self: *Multi, state: *State, ref: Reference, range: bool, from: Selection) !void {
+    fn mark(self: *Multi, gpa: Allocator, state: *State, ref: Reference, range: bool, from: Selection) !void {
         if (state.archive != .active or searchOpen(state)) return;
         const to = position(state, ref) orelse return;
         if (!std.meta.eql(state.ordered_refs.items[to], ref)) return;
@@ -1888,17 +1887,17 @@ const Multi = struct {
         if (range) {
             const anchor = self.anchor orelse if (from == .session) from.session else ref;
             const start = position(state, anchor) orelse to;
-            try self.prune(state, .range);
+            try self.prune(gpa, state, .range);
             self.anchor = state.ordered_refs.items[start];
             for (state.ordered_refs.items[@min(start, to) .. @max(start, to) + 1]) |row| {
-                const entry = try self.marked.getOrPut(self.gpa, row);
+                const entry = try self.marked.getOrPut(gpa, row);
                 if (!entry.found_existing) entry.value_ptr.* = .{ .range = true };
             }
         } else {
             var values = self.marked.valueIterator();
             while (values.next()) |value| value.range = false;
             if (self.marked.contains(ref)) self.remove(ref) else {
-                try self.marked.put(self.gpa, ref, .{});
+                try self.marked.put(gpa, ref, .{});
                 self.anchor = ref;
             }
         }
@@ -2633,12 +2632,12 @@ pub const Storage = struct {
     pub fn create(gpa: Allocator) error{OutOfMemory}!*Storage {
         const bytes = gpa.rawAlloc(@sizeOf(Storage), .of(Storage), @returnAddress()) orelse return error.OutOfMemory;
         const storage: *Storage = @ptrCast(@alignCast(bytes));
-        storage.multi = .{ .gpa = gpa };
+        storage.multi = .{};
         return storage;
     }
 
     pub fn destroy(self: *Storage, gpa: Allocator) void {
-        self.multi.deinit();
+        self.multi.deinit(gpa);
         gpa.rawFree(@as([*]u8, @ptrCast(self))[0..@sizeOf(Storage)], .of(Storage), @returnAddress());
     }
 };
@@ -2727,10 +2726,14 @@ const RowPresentation = struct {
 };
 
 pub fn step(state: *State, event: Event) error{OutOfMemory}!Effects {
+    return stepWithAllocator(std.testing.allocator, state, event);
+}
+
+pub fn stepWithAllocator(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Effects {
     const selected_before = state.cursor.selected;
     const upgrading_before = state.upgrading();
     const archived_before = state.archived.empty();
-    var effects = try stepEvent(state, event);
+    var effects = try stepEvent(gpa, state, event);
     if (state.archive == .archived and state.order.items.len == 0 and state.archived.empty() != archived_before) state.presentation_revision +%= 1;
     if (upgrading_before != state.upgrading()) state.linked(.{ .upgrade = if (state.upgrading()) .holds else .released }, &effects);
     const moved = !std.meta.eql(selected_before, state.cursor.selected);
@@ -2738,7 +2741,7 @@ pub fn step(state: *State, event: Event) error{OutOfMemory}!Effects {
     return effects;
 }
 
-fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
+fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Effects {
     switch (event) {
         .tick, .list, .host, .host_seen, .link, .memory, .observed, .first_line, .archived, .layout, .launch_size, .launch_poll, .presentation_start, .presentation_presented, .presentation_tick, .list_entered, .list_presence => {},
         else => state.presentation_revision +%= 1,
@@ -2759,7 +2762,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                 state.key_until_ms = state.now_ms +| 3000;
             }
             if (input.key != .ignored) state.started(.engaged);
-            try listInput(state, input, &effects);
+            try listInput(gpa, state, input, &effects);
         },
         .viewport => |span| {
             state.viewport = viewportRows(state, span);
@@ -2779,20 +2782,20 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         .tick => |now_ms| try tick(state, now_ms, &effects),
         .list => |reply| {
             switch (reply) {
-                .page => |page| try listPage(state, page, &effects),
+                .page => |page| try listPage(gpa, state, page, &effects),
                 .failed => _ = state.walked(.failed, &effects),
             }
             state.started(.{ .listed = .{ .listed = state.walk.listed, .stale = state.walk.stale } });
         },
         .first_line => |result| try firstLine(state, result),
         .archived => |answer| try archivedAnswer(state, answer, &effects),
-        .pointer => |pointer| try carryPointer(state, pointer, &effects),
+        .pointer => |pointer| try carryPointer(gpa, state, pointer, &effects),
         .clicked => |input| {
             state.started(.engaged);
             endCarry(state);
             switch (input.target) {
-                .bulk => |action| if (state.hasMarks()) try state.multi.begin(state, action, &effects),
-                .mark => |choice| try state.multi.mark(state, choice.reference, choice.range, state.cursor.selected),
+                .bulk => |action| if (state.hasMarks()) try state.multi.begin(gpa, state, action, &effects),
+                .mark => |choice| try state.multi.mark(gpa, state, choice.reference, choice.range, state.cursor.selected),
                 .open => |reference| state.carry.pressed = .{ .open = reference },
                 .fold => |request| state.carry.pressed = .{ .fold = request },
                 .search, .search_result => {},
@@ -3181,7 +3184,7 @@ pub fn admitsDefaultsEdit(state: *const State) bool {
     return !state.left and !state.upgrade.held();
 }
 
-fn listPage(state: *State, page: Page, effects: *Effects) error{OutOfMemory}!void {
+fn listPage(gpa: Allocator, state: *State, page: Page, effects: *Effects) error{OutOfMemory}!void {
     std.debug.assert(state.walk.phase == .walking);
     if (state.walk.discarding()) {
         if (page.answer) |answer| _ = state.walked(.{ .answered = answer.since }, effects);
@@ -3202,7 +3205,7 @@ fn listPage(state: *State, page: Page, effects: *Effects) error{OutOfMemory}!voi
             return;
         }
         const row = try pendingRow(state, listed);
-        try state.multi.stage(&row, state.walk.asksChangesOnly());
+        try state.multi.stage(gpa, &row, state.walk.asksChangesOnly());
         if (!row.active() and state.find(row.reference) == null) {
             if (row.hasMembership()) if (row.archive_seq) |key| state.walk.archived.add(key);
             continue;
@@ -3218,7 +3221,7 @@ fn listPage(state: *State, page: Page, effects: *Effects) error{OutOfMemory}!voi
         return;
     }
     try commit(state, answer);
-    try state.multi.commitRoster(state, answer.delta);
+    try state.multi.commitRoster(gpa, state, answer.delta);
     try readListing(state);
     _ = state.walked(.{ .answered = answer.since }, effects);
     const held = state.holdsHost();
@@ -4106,13 +4109,13 @@ fn foldable(state: *const State, reference: Reference) bool {
     return index < state.nodes.items.len and state.nodes.items[index].descendants != 0;
 }
 
-fn foldSelected(state: *State, folded: bool) error{OutOfMemory}!void {
+fn foldSelected(gpa: Allocator, state: *State, folded: bool) error{OutOfMemory}!void {
     if (state.cursor.selected != .session) return;
     const reference = state.cursor.selected.session;
-    try foldRow(state, .{ .reference = reference, .folded = folded });
+    try foldRow(gpa, state, .{ .reference = reference, .folded = folded });
 }
 
-fn foldRow(state: *State, request: Fold) error{OutOfMemory}!void {
+fn foldRow(gpa: Allocator, state: *State, request: Fold) error{OutOfMemory}!void {
     const reference = request.reference;
     const folded = request.folded;
     if (!foldable(state, reference)) return;
@@ -4126,7 +4129,7 @@ fn foldRow(state: *State, request: Fold) error{OutOfMemory}!void {
         if (state.folded.items.len == max_rows and !forgetFold(state)) return;
         try state.folded.append(request);
     }
-    if (folded) try state.multi.prune(state, .{ .descendants = reference });
+    if (folded) try state.multi.prune(gpa, state, .{ .descendants = reference });
     try arrange(state);
 }
 
@@ -4274,7 +4277,7 @@ fn startUpgrade(state: *State) void {
     if (state.upgrade.start()) state.notice = null;
 }
 
-fn listInput(state: *State, delivery: InputDelivery, effects: *Effects) error{OutOfMemory}!void {
+fn listInput(gpa: Allocator, state: *State, delivery: InputDelivery, effects: *Effects) error{OutOfMemory}!void {
     const input = delivery.key;
     if (delivery.pasted or input == .ignored) return;
     if (input == .action and input.action == .exit) {
@@ -4303,8 +4306,8 @@ fn listInput(state: *State, delivery: InputDelivery, effects: *Effects) error{Ou
                     .none, .new_session, .archived, .settings => {},
                 }
             },
-            .collapse_tree => try foldSelected(state, true),
-            .expand_tree => try foldSelected(state, false),
+            .collapse_tree => try foldSelected(gpa, state, true),
+            .expand_tree => try foldSelected(gpa, state, false),
             .clear => {
                 state.multi.clear();
                 state.notice = null;
@@ -4312,12 +4315,12 @@ fn listInput(state: *State, delivery: InputDelivery, effects: *Effects) error{Ou
             },
             .stop => if (!state.opening.visible()) stopKey(state, null, effects),
             .next_question => try nextQuestion(state, effects),
-            .toggle_row => if (delivery.list_origin and state.cursor.selected == .session) try state.multi.mark(state, state.cursor.selected.session, false, state.cursor.selected),
-            .bulk_archive, .bulk_pin, .bulk_stop => if (delivery.list_origin and state.hasMarks()) try state.multi.begin(state, action, effects),
+            .toggle_row => if (delivery.list_origin and state.cursor.selected == .session) try state.multi.mark(gpa, state, state.cursor.selected.session, false, state.cursor.selected),
+            .bulk_archive, .bulk_pin, .bulk_stop => if (delivery.list_origin and state.hasMarks()) try state.multi.begin(gpa, state, action, effects),
             .select_previous, .select_next => {
                 const before = state.cursor.selected;
                 select(state, if (action == .select_previous) .previous else .next);
-                if (delivery.list_origin and state.cursor.selected == .session) try state.multi.mark(state, state.cursor.selected.session, true, before);
+                if (delivery.list_origin and state.cursor.selected == .session) try state.multi.mark(gpa, state, state.cursor.selected.session, true, before);
             },
             .previous_session => try adjacentSession(state, .previous, effects),
             .next_session => try adjacentSession(state, .next, effects),
@@ -4440,7 +4443,7 @@ fn askArchive(state: *State, ref: Reference, work: Kind, archive: ArchiveState, 
     return archiveSession(state, .{ .reference = ref }, effects);
 }
 
-fn carryPointer(state: *State, pointer: Pointer, effects: *Effects) error{OutOfMemory}!void {
+fn carryPointer(gpa: Allocator, state: *State, pointer: Pointer, effects: *Effects) error{OutOfMemory}!void {
     const pressed = state.carry.pressed orelse return;
     const pressed_target: Click = switch (pressed) {
         .open => |reference| .{ .open = reference },
@@ -4474,7 +4477,7 @@ fn carryPointer(state: *State, pointer: Pointer, effects: *Effects) error{OutOfM
             .open => |reference| try clickOpen(state, reference, effects),
             .fold => |request| {
                 const index = lookup(state.by_reference.items, request.reference) orelse return;
-                if (state.nodes.items[index].line != null) try foldRow(state, request);
+                if (state.nodes.items[index].line != null) try foldRow(gpa, state, request);
             },
         }
     }
@@ -6355,7 +6358,7 @@ test "the person folds at most as many chats as the overview holds, forgetting t
         try state.folded.append(.{ .reference = gone, .folded = true });
     }
     state.cursor.selected = .{ .session = root.reference };
-    try foldSelected(&state, true);
+    try foldSelected(std.testing.allocator, &state, true);
     try std.testing.expectEqual(@as(usize, max_rows), state.folded.items.len);
     try std.testing.expect(std.mem.eql(u8, &state.folded.items[0].reference, &leaf.reference));
     try std.testing.expect(std.mem.eql(u8, &state.folded.items[1].reference, "g00002"));
@@ -6365,7 +6368,7 @@ test "the person folds at most as many chats as the overview holds, forgetting t
     defer testRelease(&held);
     for (0..max_rows) |_| try held.folded.append(.{ .reference = leaf.reference, .folded = true });
     held.cursor.selected = .{ .session = root.reference };
-    try foldSelected(&held, true);
+    try foldSelected(std.testing.allocator, &held, true);
     try std.testing.expectEqual(@as(usize, max_rows), held.folded.items.len);
     for (held.folded.items) |choice| try std.testing.expect(std.mem.eql(u8, &choice.reference, &leaf.reference));
 }
@@ -6470,7 +6473,7 @@ test "sidebar layout keeps creator tree actions on the visible ancestor" {
         });
         defer testRelease(&state);
         _ = try step(&state, .{ .conversation = refs[2] });
-        for (refs[0..expanded]) |ref| try foldRow(&state, .{ .reference = ref, .folded = false });
+        for (refs[0..expanded]) |ref| try foldRow(std.testing.allocator, &state, .{ .reference = ref, .folded = false });
         selectCursor(&state, .{ .row = selected });
         var frame: Laid = .{ .size = .{ .width = 38, .height = 24 }, .sidebar = test_sidebar_days };
         const visible = refs[@min(depth, expanded)];
@@ -6479,7 +6482,7 @@ test "sidebar layout keeps creator tree actions on the visible ancestor" {
         frame.sidebar = null;
         _ = try step(&state, .{ .layout = frame });
         try std.testing.expectEqual(visible, state.selectedRow().?.reference);
-        try foldRow(&state, .{ .reference = refs[0], .folded = true });
+        try foldRow(std.testing.allocator, &state, .{ .reference = refs[0], .folded = true });
         try std.testing.expectEqual(refs[0], state.selectedRow().?.reference);
         try std.testing.expectEqual(refs[2], state.conversing.?);
     };
@@ -6494,9 +6497,9 @@ test "sidebar membership keeps actions on visible rows after unpinning and ances
         var state = try opened(&.{ root, child, leaf });
         defer testRelease(&state);
         _ = try step(&state, .{ .conversation = leaf.reference });
-        if (explicit) try foldRow(&state, .{ .reference = root.reference, .folded = true });
+        if (explicit) try foldRow(std.testing.allocator, &state, .{ .reference = root.reference, .folded = true });
         if (!unpin) _ = try refresh(&state, .full, testToken(2), &.{ child, leaf });
-        try foldRow(&state, .{ .reference = child.reference, .folded = false });
+        try foldRow(std.testing.allocator, &state, .{ .reference = child.reference, .folded = false });
         _ = try step(&state, .{ .layout = .{ .size = .{ .width = 38, .height = 24 }, .sidebar = test_sidebar_days } });
         selectCursor(&state, .{ .row = selected });
         try std.testing.expectEqual(selected, state.selectedRow().?.reference);
@@ -6504,7 +6507,7 @@ test "sidebar membership keeps actions on visible rows after unpinning and ances
         _ = try refresh(&state, .changed, testToken(3), &.{ root, child });
         try std.testing.expectEqual(root.reference, state.selectedRow().?.reference);
         try std.testing.expectEqual(leaf.reference, state.conversing.?);
-        try foldSelected(&state, false);
+        try foldSelected(std.testing.allocator, &state, false);
         try expectOrder(&state, &.{ "Root", "Child", "Leaf" });
     };
 }
@@ -14239,11 +14242,11 @@ test "sidebar dates keep family counts, headings, focus and visible positions to
     _ = try step(&state, .{ .layout = frame });
     const focused = (try Lines.at(alloc, &state, 1, 34, .{}, 0)).?;
     try std.testing.expect(std.mem.endsWith(u8, std.mem.trim(u8, try segmentText(alloc, focused.segments), " "), "2m"));
-    try foldSelected(&state, false);
+    try foldSelected(std.testing.allocator, &state, false);
     try arrange(&state);
     try std.testing.expectEqual(@as(usize, 2), lineOfReference(&state, "b4n8wd".*).?);
     try std.testing.expectEqual(@as(usize, 4), lineOfReference(&state, "c3d4e5".*).?);
-    try foldSelected(&state, true);
+    try foldSelected(std.testing.allocator, &state, true);
     _ = try step(&state, .{ .input = .{ .key = .{ .action = .select_next } } });
     try std.testing.expectEqual(@as(usize, 3), selectedLine(&state).?);
     _ = try step(&state, .{ .layout = .{ .size = frame.size } });
@@ -14273,7 +14276,7 @@ test "sidebar held arrivals start new date runs without moving existing rows" {
     });
     defer testRelease(&state);
     _ = try step(&state, .{ .layout = .{ .size = .{ .width = 38, .height = 24 }, .sidebar = test_sidebar_days } });
-    try foldRow(&state, .{ .reference = "b4n8wd".*, .folded = false });
+    try foldRow(std.testing.allocator, &state, .{ .reference = "b4n8wd".*, .folded = false });
     _ = try step(&state, .{ .list_presence = .{ .at_ms = state.now_ms, .pointer_over = true } });
     const child = session("c3d4e5", .{ .finished = ago(1) }, .{ .label = "Child", .creator = "b4n8wd".* });
     _ = try refresh(&state, .changed, testToken(2), &.{child});
