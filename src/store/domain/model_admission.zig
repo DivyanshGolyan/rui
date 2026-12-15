@@ -284,6 +284,7 @@ pub const DispatchPermit = attempt.DispatchPermit;
 
 pub const AttemptAdmission = struct {
     permit: DispatchPermit,
+    session: change_ring.Id,
     watch: ?attempt.Watch = null,
     request_started: bool = false,
 };
@@ -480,7 +481,7 @@ fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position:
         historyBytesSql(session, usage_position, aggregate),
         "(" ++ history_floor_domain.item_bytes_sql ++ " " ++
             "WHERE i.session_ref=" ++ session ++ " AND i.session_position>=max(" ++ usage_position ++ "+1,coalesce((SELECT max(anchor.session_position) " ++
-            "FROM model_call b @index(model_call_compaction_bases) CROSS JOIN model_output_item anchor @index(model_output_compaction_anchor) ON anchor.operation_id=b.operation_id AND anchor.session_ref=b.session_ref " ++
+            "FROM model_call b @index(model_call_admission) CROSS JOIN model_output_item anchor @index(model_output_compaction_anchor) ON anchor.operation_id=b.operation_id AND anchor.session_ref=b.session_ref " ++
             "WHERE b.session_ref=" ++ session ++ " AND b.purpose=1 AND " ++ store_schema.resolutionIs("b.resolution_code", .compacted) ++ " AND b.admission_position=" ++ frontier ++ " AND anchor.item_kind=" ++ compaction_writer.itemKindSql("b", null) ++ "),0)))",
         "(SELECT coalesce(sum(c.byte_length),0) FROM model_call o @index(model_call_context_history) " ++
             "CROSS JOIN model_output_item tool_call ON tool_call.operation_id=o.operation_id AND tool_call.session_ref=o.session_ref AND tool_call.item_kind=3 " ++
@@ -1310,6 +1311,13 @@ const pressure_oracle = rsql.Write(.{
     .Args = rsql.RowList(struct { session: change_ring.Id, covered: u64, frontier: u64, results: u64, uncovered: ?u64, cutoff: u64, first: u64 }),
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
 });
+
+test "pressure checks seek the compaction base by Session and admission position on MySQL" {
+    inline for (.{ context_bytes, context_compound_bytes, candidate_bytes, prepared_bytes, pressure_oracle }) |S| {
+        const sql = comptime S.mysql.prepared();
+        try std.testing.expect(std.mem.indexOf(u8, sql, "FROM model_call b FORCE INDEX (model_call_admission)") != null);
+    }
+}
 
 fn historyTotals(facts: *const SelectedRow) history_totals.Totals {
     return .{
@@ -2156,6 +2164,7 @@ pub const AdmitModel = struct {
         const batch = try OpeningWrites.collect(&values.opening, values.weighed, head, ids.turn_id, ids.operation_id);
         return .{ .rows = batch.rows, .counts = batch.counts, .effect = {}, .result = .{
             .permit = .{ .binding = batch.opened.binding },
+            .session = values.opening.session.ref,
             .watch = .{ .session = values.opening.session.ref },
         } };
     }
@@ -2163,8 +2172,8 @@ pub const AdmitModel = struct {
     pub fn follow(member: Input, answer: *const Group.Answer) ?*historical_domain.SettingsRead {
         const starting = member.starting orelse return null;
         if (answer.verdict != .committed or !starting.start.open(answer.verdict.committed.permit.binding)) return null;
+        starting.start.resumeFor(&member.session);
         starting.request = .init(starting.start.view, starting.start.settings, starting.selector);
-        starting.request.readAhead(starting.start, &member.session);
         return &starting.request;
     }
 
@@ -2484,7 +2493,7 @@ pub const AdmitRetry = struct {
 
     pub fn committed(t: *const AdmitRetry) Result {
         const chosen = t.chosen;
-        return .{ .permit = .{ .binding = .{
+        return .{ .session = chosen.session.ref, .permit = .{ .binding = .{
             .turn_id = chosen.turn_id.get(),
             .operation_id = chosen.operation_id.get(),
             .attempt_ordinal = chosen.attempt_ordinal.get() + 1,
