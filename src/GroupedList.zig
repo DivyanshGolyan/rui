@@ -1020,6 +1020,15 @@ test "multi-select preserves ink and distinguishes a marked row with and without
         if (depth == .none) {
             try std.testing.expect(plain.ul_style == .single and !plain.reverse and focused.reverse);
         } else {
+            if (!day and depth == .direct) {
+                for ([_][3]u8{ plain.bg.rgb, focused.bg.rgb }) |rgb| {
+                    try std.testing.expect(rgb[0] < rgb[1] and rgb[1] < rgb[2]);
+                }
+                try std.testing.expect(focused.bg.rgb[2] > plain.bg.rgb[2]);
+            } else if (!day) {
+                try std.testing.expectEqual(@as(u8, 17), plain.bg.index);
+                try std.testing.expectEqual(@as(u8, 18), focused.bg.index);
+            }
             try std.testing.expect(!std.meta.eql(plain.bg, focused.bg));
             try std.testing.expect(!std.meta.eql(plain.bg, widget_style.of(caps, .{}).bg));
             try std.testing.expect(!std.meta.eql(focused.bg, widget_style.of(caps, .{ .background = .selection }).bg));
