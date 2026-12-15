@@ -2616,7 +2616,9 @@ test "feed_window tool steps fold to one group row and open to one row per step"
 
     var live: Window = .{};
     try live.append(entries[0..3]);
-    _ = live.heights(.{ .width = 40, .method = .unicode });
+    const following: Feed = .{};
+    const drops = following.trim(live.heights(.{ .width = 40, .method = .unicode }), 3, live.count - 1, live.edges());
+    live.trim(drops.drop_front, drops.drop_back);
     var running: TestScreen = .{};
     try live.drawWith(.{ .first = 0 }, running.window(40, 3), false, .{}, .{}, .{}, arena.allocator());
     try testing.expectEqualStrings("user", running.row(0, &storage));
