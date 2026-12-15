@@ -441,6 +441,115 @@ const BashFixture = struct {
     }
 };
 
+const SettleFixture = struct {
+    const T = action_domain.SettlePlan;
+
+    fn admitAll(seed: *PlanSnapshot) !void {
+        const capacity: action_domain.Capacity = .fromFree(plan_width, true);
+        _ = try seed.storage.dispatchWork(false, capacity);
+        var admitted: usize = 0;
+        while (admitted < plan_width) : (admitted += 1) {
+            var input: ActionExecutionInput = undefined;
+            const binding = (try seed.storage.admitNextBash(capacity, 300_000, .{}, &input) orelse return error.BashNotAdmitted).permit.binding;
+            const index = std.mem.indexOfScalar(u64, seed.actions[0..plan_width], binding.action_id) orelse return error.BashNotAdmitted;
+            seed.bindings[index] = binding;
+        }
+    }
+
+    fn prepare(seed: *PlanSnapshot, states: []const PlanState, inputs: []T.Input) !void {
+        var previous: usize = 1;
+        for (states, 0..) |state, i| {
+            const index = if (state == .same) previous else i;
+            previous = index;
+            const binding = seed.bindings[index];
+            inputs[i] = .{
+                .id = binding.action_id,
+                .session = binding.session,
+                .parent_operation_id = binding.parent_operation_id,
+                .turn_id = if (state == .declined) binding.turn_id + 1000 else binding.turn_id,
+                .code = if (state == .arguments_gone) .failed else .succeeded,
+                .value = .{ .text = settle_texts[i % settle_texts.len] },
+            };
+        }
+    }
+
+    const settle_texts = [_][]const u8{ "settled one", "settled two", "settled one", "settled three" };
+
+    fn arrange(seed: *PlanSnapshot, storage: *Store, states: []const PlanState, inputs: []T.Input) !void {
+        for (states, inputs, 0..) |state, input, i| switch (state) {
+            .stop_owed, .bash_closed => {
+                const target: []const u8 = &input.session;
+                const source: []const u8 = &seed.sessions[plan_width - 1];
+                try store_testing.exec(storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,cause_position) VALUES (?3,?1,?2,'stop',999)", .{ target, source, @as(u64, 900000 + i) });
+            },
+            else => {},
+        };
+    }
+
+    fn remove(storage: *Store, input: T.Input) !void {
+        try store_testing.handDelete(storage, "DELETE FROM action_operation WHERE action_id=?1", .{input.id});
+    }
+
+    fn check(_: *PlanSnapshot, _: []const PlanState, state: PlanState, _: T.Input, answer: transition.Plan(T).Answer) !void {
+        const verdict = std.meta.activeTag(answer.verdict);
+        switch (state) {
+            .deleted_before, .deleted_between => try std.testing.expect(verdict == .gone),
+            .declined => try std.testing.expect(verdict == .failed or verdict == .gone),
+            .stop_owed, .bash_closed => if (answer.verdict == .committed) try std.testing.expect(answer.verdict.committed.outcome == .session_stop),
+            else => {},
+        }
+    }
+};
+
+fn settlePlanOracle(cases: BashCases, case: *store_testing.Case) !void {
+    var seed: PlanSnapshot = undefined;
+    try seed.configure(case, plan_width, true);
+    defer seed.close();
+    try SettleFixture.admitAll(&seed);
+    const plans = .{.{ action_domain.SettlePlan, SettleFixture, transition.applyGroup }};
+    const domain = comptime std.enums.values(PlanState);
+    switch (cases) {
+        .pairs => for (domain) |a| {
+            for (domain) |b| try seed.compare(plans, case, &.{ a, b });
+        },
+        .triples => |a| for (domain) |b| {
+            for (domain) |c| try seed.compare(plans, case, &.{ a, b, c });
+        },
+        .boundaries => {
+            const ready: [plan_width]PlanState = @splat(.ready);
+            for ([_]usize{ 1, 2, 16, 17 }) |width| try seed.compare(plans, case, ready[0..width]);
+        },
+    }
+}
+
+test "settle plan oracle compares ordered pairs with serial settlement" {
+    try store_testing.forEachEngineWith(.{BashCases.pairs}, settlePlanOracle);
+}
+
+test "settle plan oracle compares triples starting with a ready result" {
+    try store_testing.forEachEngineWith(.{BashCases{ .triples = .ready }}, settlePlanOracle);
+}
+
+test "settle plan oracle compares triples starting with a stale binding" {
+    try store_testing.forEachEngineWith(.{BashCases{ .triples = .declined }}, settlePlanOracle);
+}
+
+test "settle plan oracle compares triples starting with a deletion between read and write" {
+    try store_testing.forEachEngineWith(.{BashCases{ .triples = .deleted_between }}, settlePlanOracle);
+}
+
+test "settle plan oracle compares triples starting with a repeated key" {
+    try store_testing.forEachEngineWith(.{BashCases{ .triples = .same }}, settlePlanOracle);
+}
+
+test "settle plan oracle compares triples starting with an owed stop" {
+    try store_testing.forEachEngineWith(.{BashCases{ .triples = .stop_owed }}, settlePlanOracle);
+}
+
+test "settle plan oracle compares boundary widths with serial settlement" {
+    try store_testing.forEachEngineWith(.{BashCases.boundaries}, settlePlanOracle);
+}
+
 fn PlanTrial(comptime T: type, comptime Fixture: type) type {
     return struct {
         const Self = @This();
@@ -533,6 +642,7 @@ const PlanSnapshot = struct {
     sessions: [plan_width]change_ring.Id,
     actions: [plan_width]u64 = undefined,
     arguments: [plan_width]u64 = undefined,
+    bindings: [plan_width]action_domain.ActionAttemptBinding = undefined,
     workspaces: []action_domain.AdmitNextBash.ReadBuffer = &.{},
     paired: bool = false,
     override_id: ?u64 = null,
