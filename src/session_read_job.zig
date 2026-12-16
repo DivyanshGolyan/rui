@@ -47,6 +47,7 @@ pub const Env = struct {
     status_actions: std.Io.File = undefined,
     images: ?draft_image_store.Store = null,
     pieces: ?Pieced = null,
+    diagrams: ?*@import("diagram_feed.zig").Batch = null,
 
     pub const Pieced = struct { file: std.Io.File, cache: *Pieces };
     pub const Pieces = @import("feed_pieces.zig").Pieces(RenderedRow);

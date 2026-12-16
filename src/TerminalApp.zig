@@ -88,6 +88,17 @@ pub const Attention = struct {
         return try self.vx.transmitImage(gpa, self.out, bytes, width, height, .png);
     }
 
+    pub fn uploadDiagram(self: *Attention, encoded: []const u8, width: u16, height: u16) !vaxis.Image {
+        if (!self.vx.caps.kitty_graphics) return error.NoGraphicsCapability;
+        const full_kitty_chunk = 4096;
+        if (encoded.len != full_kitty_chunk) return self.vx.transmitPreEncodedImage(self.out, encoded, width, height, .png);
+        const id = self.vx.next_img_id;
+        self.vx.next_img_id += 1;
+        try self.out.print("\x1b_Gf=100,s={d},v={d},i={d};{s}\x1b\\", .{ width, height, id, encoded });
+        try self.out.flush();
+        return .init(id, width, height);
+    }
+
     pub fn forget(self: *Attention, id: u32) void {
         self.vx.freeImage(self.out, id);
     }
@@ -305,4 +316,26 @@ test "TerminalApp Attention paints and queries through the terminal's bytes" {
     attention.readCaps(&read);
     try std.testing.expectEqual(vaxis.gwidth.Method.unicode, read.width);
     try std.testing.expect(read.placesImages());
+}
+
+test "Mermaid terminal upload closes the Kitty transfer on either side of one full chunk" {
+    const a = std.testing.allocator;
+    var environment: std.process.Environ.Map = .init(a);
+    defer environment.deinit();
+    var output = std.Io.Writer.Allocating.init(a);
+    defer output.deinit();
+    var vx = try vaxis.init(std.testing.io, a, &environment, .{});
+    defer vx.deinit(a, &output.writer);
+    var attention: Attention = .{ .vx = &vx, .out = &output.writer };
+    vx.caps.kitty_graphics = true;
+    const payload: [4100]u8 = @splat('A');
+    for ([_]usize{ 4092, 4096, 4100 }) |n| {
+        const start = output.written().len;
+        _ = try attention.uploadDiagram(payload[0..n], 10, 10);
+        const sent = output.written()[start..];
+        try std.testing.expectEqual(n, std.mem.count(u8, sent, "A"));
+        try std.testing.expectEqual(@as(usize, if (n > 4096) 2 else 1), std.mem.count(u8, sent, "\x1b\\"));
+        try std.testing.expectEqual(n > 4096, std.mem.indexOf(u8, sent, ",m=1;") != null);
+        if (n > 4096) try std.testing.expect(std.mem.endsWith(u8, sent, "\x1b_Gm=0;AAAA\x1b\\"));
+    }
 }

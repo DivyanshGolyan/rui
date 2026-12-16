@@ -56,6 +56,8 @@ const ReleaseWatch = @import("ReleaseWatch.zig");
 const session_upgrade = @import("session_upgrade.zig");
 const upgrade_status = @import("upgrade_status.zig");
 const session_chrome = @import("session_chrome.zig");
+const DiagramRuntime = @import("DiagramRuntime.zig");
+const Diagrams = @import("diagram_feed.zig").Diagrams;
 const SessionFrontend = @import("SessionFrontend.zig");
 const session_reads = @import("session_reads.zig");
 const SessionInput = @import("SessionInput.zig");
@@ -161,6 +163,7 @@ pub const Dialed = union(enum) { line: line_client.Line, refused: host_link.Refu
 pub const client_operations: Operations = .{ .host = hostFacts, .start_host = startHost, .list = listPage, .window = windowPage, .first_line = firstLine, .stop = stopSession, .stop_action = stopAction, .archive = archiveSession, .pin = pinSession, .models = listModels, .open = openSession, .dial = dialLine, .restart = restartStore, .restore_settings = restoreSettings };
 
 pub const Left = struct {
+    diagrams: ?*Diagrams = null,
     session: view.Reference,
     frontend: ?*SessionFrontend,
     files: ?SessionFrontend.Files,
@@ -361,6 +364,7 @@ caps: Caps,
 attention: *TerminalApp.Attention = undefined,
 clipboard: @import("Clipboard.zig") = .{},
 thumbnails: @import("composer_thumbnails.zig") = .{},
+diagram_runtime: ?*DiagramRuntime = null,
 images: @import("overview_images.zig") = .{},
 root: Root = undefined,
 sign_in: SignIn = .{},
@@ -446,6 +450,14 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
     var app: TerminalApp = undefined;
     self.attention = app.init(init.io, init.environ_map) catch |err| return self.failed(err, self.options.open);
     self.clipboard.out = self.attention.out;
+    if (DiagramRuntime.enabled) {
+        self.diagram_runtime = init.gpa.create(DiagramRuntime) catch null;
+        if (self.diagram_runtime) |runtime| {
+            runtime.* = .{ .io = init.io, .terminal = self.attention, .attachments = &self.thumbnails };
+            runtime.task.on_complete = .{ .context = &self.reader_wake, .notify = notifyReader };
+            if (hooks.scratch(init)) |file| runtime.cache = .init(init.io, file, 64 * 1024 * 1024) else |_| {}
+        }
+    }
     const ended = startup: {
         self.prepareLaunch(options.launchIntent()) catch |err| break :startup @as(anyerror!void, err);
         _ = self.takeHostRead(self.ops.host(self), null) catch |err| break :startup @as(anyerror!void, err);
@@ -455,6 +467,11 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
         });
     };
     self.stopApp();
+    if (self.diagram_runtime) |runtime| {
+        runtime.deinit();
+        init.gpa.destroy(runtime);
+        self.diagram_runtime = null;
+    }
     _ = self.thumbnails.reconcile(self.init.gpa, &.{}, self.attention, StoredImages{ .overview = self });
     if (self.state.statusesShown()) self.attention.clear() catch |err| std.log.err("clearing Rui terminal status: {}", .{err});
     app.deinit();
@@ -478,6 +495,9 @@ fn reportSettled(raw: *anyopaque, fence: u16) !void {
 fn appReaderWake(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     const current = self.app_session;
+    if (self.diagram_runtime) |runtime| if (runtime.wake()) {
+        ctx.redraw = true;
+    };
     if (self.confirmation.task.thread != null and self.confirmation.task.completed()) {
         try self.applyOpen(ctx, .{ .completed = self.confirmation.join() });
     }
@@ -1202,6 +1222,7 @@ fn retryThumbnails(raw: *anyopaque) void {
 
 fn historyThumbnail(raw: *anyopaque, digest: [32]u8) ?@import("vaxis").Image {
     const self: *Self = @ptrCast(@alignCast(raw));
+    if (self.diagram_runtime) |runtime| if (runtime.lookup(digest)) |image| return image;
     return self.thumbnails.lookup(digest);
 }
 
@@ -1285,8 +1306,10 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
         self.prospect = null;
         askModels(self);
     }
-    const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = .of(&self.root), .context = self, .leave = appSessionLeft, .clipboard = self.clipboard, .copy = appCopy, .on_open = appSessionFollow, .created = sessionCreated, .defaults_revision = if (self.options.home.len != 0) defaultsRevision else null, .connections = servedConnections, .keep_prospect = keepProspect, .keep_image = keepImage, .thumbnails = showThumbnails, .thumbnails_retry = retryThumbnails, .thumbnail_at = historyThumbnail, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
-    self.app_session = .{ .session = reference orelse @splat(0), .frontend = frontend, .files = files, .ended = .detached };
+    const diagrams = if (self.diagram_runtime != null) self.init.gpa.create(Diagrams) catch null else null;
+    if (diagrams) |d| self.diagram_runtime.?.attach(d);
+    const child = frontend.attach(.{ .diagrams = diagrams, .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = .of(&self.root), .context = self, .leave = appSessionLeft, .clipboard = self.clipboard, .copy = appCopy, .on_open = appSessionFollow, .created = sessionCreated, .defaults_revision = if (self.options.home.len != 0) defaultsRevision else null, .connections = servedConnections, .keep_prospect = keepProspect, .keep_image = keepImage, .thumbnails = showThumbnails, .thumbnails_retry = retryThumbnails, .thumbnail_at = historyThumbnail, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
+    self.app_session = .{ .diagrams = diagrams, .session = reference orelse @splat(0), .frontend = frontend, .files = files, .ended = .detached };
     count = 0;
     if (reference) |ref| _ = try self.event(.{ .conversation = ref }) else _ = try self.event(.{ .prospect = .taken });
     try self.root.openSession(ctx, child);
@@ -1304,6 +1327,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
 fn appSessionLeft(raw: *anyopaque, ctx: *vxfw.EventContext, outcome: SessionFrontend.Outcome) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     _ = self.thumbnails.reconcile(self.init.gpa, &.{}, self.attention, StoredImages{ .overview = self });
+    if (self.diagram_runtime) |runtime| runtime.detach();
     const left = &self.app_session.?;
     const from: ?view.Reference = if (left.frontend.?.isDraft()) null else left.session;
     if (from == null and self.follow.pending == null) if (self.prospect) |*retained| {
@@ -1400,6 +1424,12 @@ fn keepUpgrade(self: *Self) !void {
 }
 
 fn disposeSession(self: *Self, left: Left) void {
+    if (left.diagrams) |d| {
+        if (self.diagram_runtime) |runtime| if (runtime.current == d) {
+            runtime.detach();
+        };
+    }
+    defer if (left.diagrams) |d| self.init.gpa.destroy(d);
     if (left.files) |files| {
         inline for (.{ "scratch", "action", "inspection", "details", "parts" }) |name| @field(files, name).close(self.init.io);
         for (files.actions) |file| file.close(self.init.io);

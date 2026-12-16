@@ -613,13 +613,18 @@ fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, holds_queue: boo
         .row = &row,
         .watch_key = job.request.local_message_key,
         .pieces = pieceRoom(job, key, fold),
+        .diagrams = job.env.diagrams,
     };
+    const before = if (capture.diagrams) |batch| batch.count else 0;
     const rendered = try View.renderWith(reads, job.env.files.parts, job.sessionProvider(), item.*, holds_queue, &capture, job.request.colour, job.env.home, .{ .viewport = job.request.width_method }, fold, job.request.tiles);
     row.tight = rendered.tight;
     row.joins_group = rendered.joins_group;
     row.message_key = messageKeyOf(item);
     if (job.request.tiles and feed_scan.keeps(capture.length)) try collectItemImages(job, task, reads, item, fold != .closed, &row);
     try capture.finish();
+    if (capture.cut or capture.writer != null) {
+        if (capture.diagrams) |batch| batch.count = before;
+    }
     row.length = capture.length;
     row.excluded_key = capture.excluded_key;
     if (!feed_scan.keeps(row.length)) return null;
@@ -794,12 +799,25 @@ const RowCapture = struct {
     scalar_left: u3 = 0,
     control: enum { none, escape, csi, osc, osc_escape } = .none,
 
+    diagrams: ?*@import("diagram_feed.zig").Batch = null,
+    lines: usize = 0,
+
     pub fn feed(self: *@This(), raw: []const u8) !void {
         if (self.in_body) {
             try self.write(TerminalText.body_off);
             self.in_body = false;
         }
         try self.write(raw);
+    }
+
+    pub fn diagramCapture(self: *@This()) ?AnswerRenderer.Diagrams {
+        if (self.diagrams == null) return null;
+        return .{ .context = self, .capture = captureDiagram };
+    }
+
+    fn captureDiagram(context: *anyopaque, body_bytes: []const u8) void {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        if (!self.cut and self.writer == null) self.diagrams.?.add(self.row.key, self.lines, body_bytes);
     }
 
     const Pieced = struct { room: Env.Pieced, drawn: Env.Drawn };
@@ -811,6 +829,7 @@ const RowCapture = struct {
         const bytes = raw;
         const fit = bytes[0..@intCast(@min(bytes.len, feed_window.row_capacity - notice_capacity - self.length))];
         if (fit.len != 0) try self.file.writePositionalAll(self.task.io, fit, self.start + self.length);
+        if (self.diagrams != null) self.lines += std.mem.count(u8, fit, "\n");
         self.track(fit);
         self.length += fit.len;
         self.cut = fit.len != bytes.len;
@@ -3804,4 +3823,40 @@ test "feed_window a refused tool expansion preserves the selection, anchor and n
     var cache: Env.Pieces = .{};
     var job: Job = .{ .env = .{ .session = "k7m2qx", .pieces = .{ .file = file, .cache = &cache } }, .request = .{} };
     try host.readWith(&job, Domain.run);
+}
+
+test "Mermaid captures complete live and historical answer bodies while retaining literal rows" {
+    const input = "before\n```mermaid\nflowchart LR\nLoad --> Save\n```";
+    const ref: content_value.Reference = .{ .length = input.len, .digest = protocol.contentDigest(input) };
+    for ([_]bool{ false, true }) |final| {
+        const tail = [_]FakeHost.Tail{.{ .value = .{ .assistant = .{ .content = .{ .value = .{ .text = ref } }, .final = final } } }};
+        var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1, .content_texts = &.{input} };
+        var batch: @import("diagram_feed.zig").Batch = .{};
+        var job: Job = .{ .env = .{ .diagrams = &batch }, .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = 1 } } };
+        try host.read(&job);
+        try std.testing.expectEqual(1, batch.count);
+        try std.testing.expectEqual(1, batch.items[0].first);
+        try std.testing.expectEqualStrings("flowchart LR\nLoad --> Save\n", batch.items[0].bytes[0..batch.items[0].length]);
+        try std.testing.expect(std.mem.indexOf(u8, host.shown, "Load --> Save") != null);
+    }
+}
+
+test "Mermaid retains the same source for user, delivered peer and assistant Markdown" {
+    const input = "```Mermaid extra\nflowchart LR; Load --> Save\n```";
+    var message = FakeHost.message(1).admission;
+    message.state = .applied;
+    message.turn = 1;
+    message.content = .{ .value = .{ .text = .{ .length = input.len, .digest = protocol.contentDigest(input) } } };
+    var peer = message;
+    peer.origin = .{ .peer = .{ .session = .{} } };
+    try peer.origin.peer.session.set("9f8e7d");
+    for ([_]protocol.ActivityItem.Value{ .{ .user = message }, .{ .received = peer }, .{ .assistant = .{ .content = message.content, .final = true } } }) |value| {
+        var host: FakeHost = .{ .history = 0, .tail = &.{.{ .value = value }}, .end = 1, .content_texts = &.{input} };
+        var batch: @import("diagram_feed.zig").Batch = .{};
+        var job: Job = .{ .env = .{ .diagrams = &batch }, .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = 1 } } };
+        try host.read(&job);
+        try std.testing.expectEqual(1, batch.count);
+        try std.testing.expectEqualStrings("flowchart LR; Load --> Save\n", batch.items[0].bytes[0..batch.items[0].length]);
+        try std.testing.expect(std.mem.indexOf(u8, host.shown, "Load --> Save") != null);
+    }
 }

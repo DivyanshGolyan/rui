@@ -1,4 +1,5 @@
 test {
+    _ = @import("DiagramRuntime.zig");
     _ = @import("github_checkpoint.zig");
     _ = @import("github_ci.zig");
     _ = @import("github_client.zig");

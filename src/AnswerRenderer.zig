@@ -11,6 +11,11 @@ const gwidth = @import("terminal_width");
 const display_text = @import("display_text.zig");
 const Renderer = @This();
 
+pub const Diagrams = struct {
+    context: *anyopaque,
+    capture: *const fn (*anyopaque, []const u8) void,
+};
+
 const prefix_limit = Block.prefix_limit;
 const span_limit = Inline.limit;
 const fence_limit = Block.payload_limit;
@@ -68,12 +73,15 @@ destination: Destination = .terminal,
 colour: bool = true,
 home: []const u8 = "",
 prefix: [prefix_limit]u8 = undefined,
-prefix_len: usize = 0,
+prefix_len: u8 = 0,
 span: [span_limit]u8 = undefined,
 span_len: usize = 0,
 code_bytes: Inline.Bits = @splat(0),
 syntax_bytes: Inline.Bits = @splat(0),
 inline_state: Inline = .{},
+diagrams: ?Diagrams = null,
+mermaid: bool = false,
+raw_line_len: u8 = 0,
 fence: ?Fence = null,
 fence_literal: bool = false,
 held: [fence_limit]u8 = undefined,
@@ -87,9 +95,9 @@ inline_link: MarkdownLink.Parser = undefined,
 adjacent: MarkdownLink.Adjacent = .{},
 label_style: LabelStyle = .none,
 link_neighbor: LinkNeighbor = .start,
-fence_len: usize = 0,
-fence_body_start: usize = 0,
-fence_line_start: usize = 0,
+fence_len: u16 = 0,
+fence_body_start: u16 = 0,
+fence_line_start: u16 = 0,
 fence_closer: Fence.Closer = .{},
 line_style: bool = false,
 label_parent: Style = .{},
@@ -102,6 +110,13 @@ citations: citation_marker.Filter = .{},
 
 pub fn feed(self: *Renderer, bytes: []const u8) !void {
     var drawn: Drawn = .{ .renderer = self };
+    if (self.diagrams != null and self.destination == .viewport) {
+        for (bytes) |byte| {
+            if (self.mermaid) try self.fencedByte(byte) else try self.citations.feed(byte, &drawn);
+            self.raw_line_len = if (byte == '\n') 0 else self.raw_line_len +| 1;
+        }
+        return;
+    }
     if (bytes.len == 1) return self.citations.feed(bytes[0], &drawn);
     var offset: usize = 0;
     while (offset < bytes.len) {
@@ -278,8 +293,12 @@ fn flushPrefix(self: *Renderer, end: Block.End) !void {
         },
         .fence => |fence| {
             @memcpy(self.held[0..prefix.len], prefix);
-            self.fence_len = prefix.len;
+            self.fence_len = @intCast(prefix.len);
             self.fence = fence;
+            if (self.diagrams != null and self.destination == .viewport and prefix.len == self.raw_line_len) {
+                var words = std.mem.tokenizeAny(u8, prefix[@as(usize, fence.indent) + fence.run ..], &std.ascii.whitespace);
+                self.mermaid = std.ascii.eqlIgnoreCase(words.next() orelse "", "mermaid");
+            }
         },
     }
 }
@@ -351,6 +370,7 @@ fn fencedByte(self: *Renderer, byte: u8) !void {
             if (self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_off);
         } else try self.renderFenceBody();
         self.fence = null;
+        self.mermaid = false;
         self.fence_literal = false;
     }
     self.fence_closer = .{};
@@ -358,7 +378,13 @@ fn fencedByte(self: *Renderer, byte: u8) !void {
 }
 
 fn renderFenceBody(self: *Renderer) !void {
-    try self.codeBlock(self.held[self.fence_body_start..self.fence_line_start], self.fence.?.indent);
+    const body = self.held[self.fence_body_start..self.fence_line_start];
+    if (self.mermaid and body.len != 0) {
+        try self.out.flush();
+        const diagrams = self.diagrams.?;
+        diagrams.capture(diagrams.context, body);
+    }
+    try self.codeBlock(body, self.fence.?.indent);
 }
 
 fn collectTableByte(self: *Renderer, byte: u8) !bool {
@@ -2459,4 +2485,44 @@ test "nested angle candidates follow opener ancestry across image boundaries" {
     inline for (.{ "](img)", "]oops" }) |after| {
         try expectRendered("[<" ++ entered ++ ">" ++ after ++ "](/outer)", "[" ++ comptime linked(entered, entered) ++ after ++ tail);
     }
+}
+
+test "Mermaid captures only complete bounded fences with unchanged source across feed splits" {
+    const Probe = struct {
+        seen: ?[]const u8 = null,
+        fn capture(context: *anyopaque, bytes: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.seen = bytes;
+        }
+
+        fn check(input: []const u8, split: usize, expected: ?[]const u8) !void {
+            var probe: @This() = .{};
+            var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+            defer output.deinit();
+            var renderer: Renderer = .{ .out = &output.writer, .destination = .{ .viewport = .unicode }, .diagrams = .{ .context = &probe, .capture = capture } };
+            try renderer.feed(input[0..split]);
+            if (split < input.len) try std.testing.expect(probe.seen == null);
+            try renderer.feed(input[split..]);
+            if (input[input.len - 1] != '\n') try std.testing.expect(probe.seen == null);
+            try renderer.finish();
+            if (expected) |source| {
+                try std.testing.expectEqualStrings(source, probe.seen orelse return error.MissingSource);
+                var copy: LastCode = .{};
+                copy.feed(input);
+                const range = copy.finish().?;
+                try std.testing.expectEqualStrings(source[0 .. source.len - 1], input[range.start..][0..range.length]);
+            } else try std.testing.expect(probe.seen == null);
+        }
+    };
+    const raw = "  flowchart LR\n  A-->B \u{e200}cite\u{e202}ref1\u{e201}\x1b\n";
+    const input = "  ~~~~\tMeRmAiD extra\n" ++ raw ++ "~~~~~";
+    for (0..input.len + 1) |split| try Probe.check(input, split, raw);
+    for ([_][]const u8{ "```mermaid-js\nx\n```", "```text mermaid\nx\n```", "~~~mermaid\nx\n```", "```mermaid\nx", "```mermaid\nx\n```junk" }) |bad| try Probe.check(bad, 2, null);
+    const open = "```mermaid\n";
+    for (4095..4098) |n| for ([_][]const u8{ "\n```", "\n```\n" }) |end| {
+        var bytes: [4097]u8 = @splat('x');
+        @memcpy(bytes[0..open.len], open);
+        @memcpy(bytes[n - end.len .. n], end);
+        try Probe.check(bytes[0..n], n - 1, if (n <= fence_limit) bytes[open.len .. n - end.len + 1] else null);
+    };
 }

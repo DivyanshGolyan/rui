@@ -53,7 +53,7 @@ MODULES = {
     "transport_environment": "src/tls_client/environment.zig",
     "wire_identity": "openapi.json",
 }
-PACKAGES = {"std", "builtin", "vaxis", "terminal_width", "terminal_unicode", "h2_c", "openssl_c", "posix",
+PACKAGES = {"std", "builtin", "pele", "vaxis", "terminal_width", "terminal_unicode", "h2_c", "openssl_c", "posix",
             "transport_options", "build_options", "yaml", "sqlite", "unit_test_options", "unit_test_partition"}
 
 UNIT_ROOTS = {
