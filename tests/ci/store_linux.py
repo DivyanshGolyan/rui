@@ -101,8 +101,11 @@ def metrics_settings(choice, base, workload='bench'):
 def ping_rtt_ms(address):
     if not shutil.which('ping'):
         return None
-    summary = subprocess.check_output(['ping', '-n', '-q', '-c', '20', '-i', '0.2', address], text=True)
-    low, average, high = re.search(r'= ([\d.]+)/([\d.]+)/([\d.]+)/', summary).groups()
+    return ping_summary(subprocess.check_output(['ping', '-n', '-q', '-c', '20', '-i', '0.2', address], text=True))
+
+
+def ping_summary(output):
+    low, average, high = re.search(r'^rtt min/avg/max/mdev = ([\d.]+)/([\d.]+)/([\d.]+)/', output, re.M).groups()
     return {'min': float(low), 'avg': float(average), 'max': float(high)}
 
 

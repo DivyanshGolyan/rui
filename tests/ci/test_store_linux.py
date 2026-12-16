@@ -123,6 +123,14 @@ class StoreLinuxTest(unittest.TestCase):
             with self.subTest(choice=choice), self.assertRaisesRegex(ValueError, 'base SHA'):
                 linux.metrics_settings(choice, base)
 
+    def test_ping_summary_reads_the_iputils_round_trip_line(self):
+        output = ('PING 172.17.0.2 (172.17.0.2) 56(84) bytes of data.\n\n--- 172.17.0.2 ping statistics ---\n'
+                  '20 packets transmitted, 20 received, 0% packet loss, time 3810ms\n'
+                  'rtt min/avg/max/mdev = 0.031/0.045/0.160/0.008 ms\n')
+        self.assertEqual(linux.ping_summary(output), {'min': 0.031, 'avg': 0.045, 'max': 0.16})
+        with self.assertRaises(AttributeError):
+            linux.ping_summary('20 packets transmitted, 0 received, 100% packet loss\n')
+
     def test_only_the_requested_root_delay_with_microsecond_rounding_is_accepted(self):
         root = {'kind': 'netem', 'root': True, 'options': {}}
         self.assertEqual(linux.verified_netem([root], 0), root)
