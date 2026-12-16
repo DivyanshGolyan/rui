@@ -15,7 +15,7 @@ pub fn read(io: std.Io, environment: *const std.process.Environ.Map) !?[]u8 {
     return switch (builtin.os.tag) {
         .macos => blk: {
             var result: MacResult = null;
-            rui_clipboard_macos_read(max_bytes, &result, receiveMacImage);
+            if (!rui_clipboard_macos_read(max_bytes, &result, receiveMacImage)) return error.ClipboardFileUnreadable;
             break :blk result;
         },
         .linux => readLinux(io, environment),
@@ -28,7 +28,7 @@ extern fn rui_clipboard_macos_read(
     limit: usize,
     context: *MacResult,
     receive: *const fn (*MacResult, [*]const u8, usize) callconv(.c) bool,
-) void;
+) bool;
 
 fn receiveMacImage(result: *MacResult, data: [*]const u8, length: usize) callconv(.c) bool {
     if (length == 0 or length > max_bytes) return false;
@@ -247,4 +247,21 @@ test "SUI-119 clipboard image reads the supported local clipboard" {
     try fixture.dir.deleteFile(io, "xclip");
     try environment.put("DISPLAY", ":0");
     try testing.expectEqual(null, try read(io, &environment));
+}
+
+test "macOS clipboard image receiver keeps supported bytes and rejects invalid files" {
+    const png = @embedFile("../codecs/fixtures/image-input/pixel.png");
+    const jpeg = @embedFile("../testing/fixtures/input-baseline.jpg");
+    for ([_][]const u8{ png, jpeg }) |bytes| {
+        var result: MacResult = null;
+        try std.testing.expect(receiveMacImage(&result, bytes.ptr, bytes.len));
+        const image = try result orelse return error.TestUnexpectedResult;
+        defer allocator.free(image);
+        try std.testing.expectEqualSlices(u8, bytes, image);
+    }
+    var result: MacResult = null;
+    for ([_][]const u8{ "not an image", png[0..12], jpeg[0..12] }) |bytes| {
+        try std.testing.expect(!receiveMacImage(&result, bytes.ptr, bytes.len));
+        try std.testing.expectEqual(null, try result);
+    }
 }

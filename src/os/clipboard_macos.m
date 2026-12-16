@@ -1,6 +1,12 @@
 #import <AppKit/NSPasteboard.h>
+#import <AppKit/NSPasteboardItem.h>
 #import <Foundation/NSData.h>
+#import <Foundation/NSURL.h>
 #import <ImageIO/ImageIO.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -75,15 +81,54 @@ static void receiveTiff(NSData *tiff, size_t limit, void *context, ImageReceiver
     CGImageRelease(image);
 }
 
-void rui_clipboard_macos_read(size_t limit, void *context, ImageReceiver receive) {
-    @autoreleasepool {
-        NSPasteboard *clipboard = NSPasteboard.generalPasteboard;
-        NSArray<NSPasteboardType> *formats = @[ NSPasteboardTypePNG, @"public.jpeg" ];
-        for (NSPasteboardType format in formats) {
-            NSData *data = [clipboard dataForType:format];
-            if (data.length > 0 && data.length <= limit && receive(context, data.bytes, data.length)) return;
+static bool receiveFile(NSString *reference, size_t limit, void *context, ImageReceiver receive) {
+    NSURL *url = reference ? [NSURL URLWithString:reference] : nil;
+    if (!url.isFileURL || (url.host.length && [url.host caseInsensitiveCompare:@"localhost"] != NSOrderedSame) ||
+        url.user || url.password || url.port || url.query || url.fragment || ![url.path hasPrefix:@"/"]) return false;
+
+    const char *path = url.fileSystemRepresentation;
+    if (!path) return false;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return false;
+    struct stat info;
+    bool accepted = false;
+    if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_size > 0 && (uint64_t)info.st_size <= limit) {
+        size_t size = (size_t)info.st_size;
+        NSMutableData *data = [NSMutableData dataWithLength:size + 1];
+        size_t count = 0;
+        while (count <= size) {
+            ssize_t n = read(fd, (uint8_t *)data.mutableBytes + count, size + 1 - count);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) {
+                if (n == 0 && count == size) accepted = receive(context, data.bytes, count);
+                break;
+            }
+            count += (size_t)n;
         }
-        NSData *tiff = [clipboard dataForType:NSPasteboardTypeTIFF];
-        if (tiff.length > 0 && tiff.length <= limit) receiveTiff(tiff, limit, context, receive);
+    }
+    close(fd);
+    return accepted;
+}
+
+static bool readPasteboard(NSPasteboard *clipboard, size_t limit, void *context, ImageReceiver receive) {
+    if ([clipboard.types containsObject:NSPasteboardTypeFileURL]) {
+        NSArray<NSPasteboardItem *> *items = clipboard.pasteboardItems;
+        if (items.count != 1) return false;
+        return receiveFile([items.firstObject stringForType:NSPasteboardTypeFileURL], limit, context, receive);
+    }
+
+    NSArray<NSPasteboardType> *formats = @[ NSPasteboardTypePNG, @"public.jpeg" ];
+    for (NSPasteboardType format in formats) {
+        NSData *data = [clipboard dataForType:format];
+        if (data.length > 0 && data.length <= limit && receive(context, data.bytes, data.length)) return true;
+    }
+    NSData *tiff = [clipboard dataForType:NSPasteboardTypeTIFF];
+    if (tiff.length > 0 && tiff.length <= limit) receiveTiff(tiff, limit, context, receive);
+    return true;
+}
+
+bool rui_clipboard_macos_read(size_t limit, void *context, ImageReceiver receive) {
+    @autoreleasepool {
+        return readPasteboard(NSPasteboard.generalPasteboard, limit, context, receive);
     }
 }
