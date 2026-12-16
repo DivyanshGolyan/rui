@@ -854,17 +854,18 @@ fn walkBoundary(a: *ReadAccess, view: *RequestPage) !void {
     if (!try checkOutputsStep(a, view)) return error.CorruptStore;
 }
 
-pub const StartWhenIdle = struct {
+pub const RequestStart = struct {
     view: *RequestPage,
     settings: *HistoricalSettings,
     remembered: ?Remembered = null,
+    opened: bool = false,
 
     pub const Remembered = struct {
         context: *anyopaque,
         of: *const fn (context: *anyopaque, session: []const u8) ?Resume,
     };
 
-    pub fn open(start: StartWhenIdle, binding: AttemptBinding) bool {
+    pub fn open(start: RequestStart, binding: AttemptBinding) bool {
         start.view.open(binding);
         start.view.allocatePage() catch {
             start.view.close();
@@ -873,7 +874,13 @@ pub const StartWhenIdle = struct {
         return true;
     }
 
-    pub fn resumeFor(start: StartWhenIdle, session: []const u8) void {
+    pub fn unasked(start: RequestStart) bool {
+        if (start.view.read != null) return false;
+        start.view.allocatePage() catch return false;
+        return true;
+    }
+
+    pub fn resumeFor(start: RequestStart, session: []const u8) void {
         const remembered = start.remembered orelse return;
         start.view.resumes_from = remembered.of(remembered.context, session);
     }
@@ -947,6 +954,11 @@ pub const SettingsRead = struct {
         if (committed and read.view.read != null) return true;
         read.view.close();
         return false;
+    }
+
+    pub fn keepUnanswered(read: *SettingsRead) void {
+        if (read.view.read != null) return;
+        if (read.ahead) |ahead| read.view.resumes_from = ahead.from;
     }
 
     pub fn followed(read: *SettingsRead) void {

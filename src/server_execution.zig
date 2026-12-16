@@ -3310,8 +3310,9 @@ fn admitNewAttempt(
     var timing: store_module.Faults.AdmissionTiming = undefined;
     var faults = run.shared.probes.storeFaults(.attempt_admission);
     if (run.shared.probes.hooks.phase_trace) faults.admission_timing = &timing;
+    const engaged = startedModel(run) != null;
     startOldestModel(run, preparation);
-    const start = run.requestStart(preparation);
+    const start = run.requestStart(preparation) orelse if (!engaged and startedModel(run) != null) openedStart(run, preparation) else null;
     var admissions: [store_module.cohort_max]store_module.AttemptAdmission = undefined;
     const admitted = run.shared.store.admitModels(kind, faults, start, pending, admissions[0..width]) catch |err| {
         for (tokens[0..width]) |token| run.custody.releaseUnused(token) catch unreachable;
@@ -3344,6 +3345,12 @@ const AdmissionLanes = struct {
         return if (lanes.open != 0 and run.custody.dispatchCapacity(true).hasCredit()) .retry_later else .no_work;
     }
 };
+
+fn openedStart(run: *Run, preparation: *model_adapter.Preparation) store_module.HistoricalStart {
+    var start = startOf(run, preparation);
+    start.opened = true;
+    return start;
+}
 
 fn startOf(run: *Run, preparation: *model_adapter.Preparation) store_module.HistoricalStart {
     return .{ .view = &preparation.page, .settings = &preparation.settings, .remembered = model_adapter.remembered(&run.history_memos) };
