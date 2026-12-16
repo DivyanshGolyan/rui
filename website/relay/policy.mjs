@@ -63,7 +63,6 @@ export function authorize(url, secret) {
   }
 }
 
-// Accept a single TLS ClientHello record, possibly split across Wisp frames.
 export function matchesHello(data, host) {
   if (data.length < 5) return null;
   const size = data.readUInt16BE(3);

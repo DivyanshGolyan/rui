@@ -1,5 +1,3 @@
-"""Build the trial's opening exchange in an empty Linux ARM64 guest home."""
-
 import json
 import os
 import re

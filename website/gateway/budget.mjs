@@ -2,7 +2,6 @@ import { DurableObject } from "cloudflare:workers";
 
 const daySeconds = 86400;
 export const lifetime = 365 * daySeconds;
-// Nanodollars. Meta Ember 1.1 regular tariff, including reasoning in output.
 const daily = 10_000_000_000,
   trial = 100_000_000;
 export function charge(usage) {
@@ -107,7 +106,6 @@ export class Budget extends DurableObject {
       const output = Math.min(2048, Math.floor((credit - input * 70) / 350));
       if (output < 16) return { status: "limited" };
       const ceiling = input * 70 + output * 350;
-      // Prepay the ceiling so a terminated Worker can only lose a refund.
       const deadline = now + 180;
       this.sql.exec(
         "UPDATE visitor SET day=?,until=?,pending=?,deadline=?,credit=credit-? WHERE id=?",

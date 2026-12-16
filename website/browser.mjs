@@ -145,7 +145,6 @@ try {
     assert(calls >= 2);
     assert(await p.locator("#notice").isHidden());
   }
-  // Only the test page receives a guest command handle, after the real first turn.
   await p.route("**/ui.js", async (route) => {
     const r = await route.fetch();
     await route.fulfill({

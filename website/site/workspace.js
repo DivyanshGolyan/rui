@@ -90,7 +90,6 @@ export function autosave(sync, status, warning, inspect, initial) {
     submission = 0;
   let lastTurn = initial.recent_messages[0]?.turn;
 
-  // A flush that started before a turn ended cannot confirm that turn.
   function flush() {
     if (failed) return Promise.resolve(false);
     pending = Promise.resolve(pending).then(async () => {
@@ -106,7 +105,6 @@ export function autosave(sync, status, warning, inspect, initial) {
     });
     return pending;
   }
-  // Includes local settings, other sessions and long-running tools.
   const interval = setInterval(() => {
     if (!failed && !document.hidden) flush();
   }, 10000);
@@ -122,7 +120,6 @@ export function autosave(sync, status, warning, inspect, initial) {
       try {
         report = await inspect();
       } catch {
-        // A session may have been archived or removed from the terminal.
         await flush();
         return;
       }
@@ -146,7 +143,6 @@ export function autosave(sync, status, warning, inspect, initial) {
         }
         return;
       }
-      // Enter also navigates menus without submitting a message.
       if (idle && ++idleChecks >= 3) {
         await flush();
         return;

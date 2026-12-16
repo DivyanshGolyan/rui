@@ -1,5 +1,3 @@
-// Rui's guest connection uses loopback HTTP. Only the Responses body crosses
-// the VM pipe. Each direction uses little-endian lengths; zero ends a stream.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <netinet/in.h>

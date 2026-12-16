@@ -186,7 +186,6 @@ export function connect(show) {
         if (url)
           return { kind: "net", backend: { kind: "wisp", servers: url } };
       } catch {
-        /* A relay outage must not disable the local terminal. */
       }
     },
   };

@@ -85,7 +85,6 @@ export function prepare(body) {
       },
     ],
   };
-  // Budget every serialized byte as uncached, plus template and item framing.
   const bytes = new TextEncoder().encode(JSON.stringify(request)).length;
   return { request, inputLimit: bytes + 4096 + 64 * input.length };
 }
