@@ -13,8 +13,8 @@ pub const Call = struct {
 };
 
 pub fn read(store: *storage.Store, arena: std.mem.Allocator, input: *const storage.CoreActionInput) !Call {
-    if (input.arguments.length > core.find_tools_max_argument_bytes) return .{ .refusal = core.find_tools_too_long };
-    const bytes = try arena.alloc(u8, @intCast(input.arguments.length));
+    if (input.arguments.reference.length > core.find_tools_max_argument_bytes) return .{ .refusal = core.find_tools_too_long };
+    const bytes = try arena.alloc(u8, @intCast(input.arguments.reference.length));
     try store.readCoreArguments(input, bytes);
     var call: Call = .{};
     switch (try core.checkFindTools(arena, bytes, &call.words)) {

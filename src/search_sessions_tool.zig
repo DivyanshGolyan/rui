@@ -39,8 +39,8 @@ fn requestFromJson(arena: std.mem.Allocator, bytes: []const u8) !search.Request 
 }
 
 pub fn run(store: *storage.Store, arena: std.mem.Allocator, input: *const storage.CoreActionInput, faults: storage.Faults) !void {
-    if (input.arguments.length > max_argument_bytes) return fail(store, input, "Search arguments exceed 4096 bytes.", faults);
-    const bytes = try arena.alloc(u8, @intCast(input.arguments.length));
+    if (input.arguments.reference.length > max_argument_bytes) return fail(store, input, "Search arguments exceed 4096 bytes.", faults);
+    const bytes = try arena.alloc(u8, @intCast(input.arguments.reference.length));
     try store.readCoreArguments(input, bytes);
     const request = requestFromJson(arena, bytes) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
