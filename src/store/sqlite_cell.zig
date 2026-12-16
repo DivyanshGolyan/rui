@@ -74,6 +74,20 @@ fn value(comptime T: type, cell: Cell, out: *T) error{CorruptStore}!void {
         out.* = connection.Name.parse(text(cell, &digits)) orelse return error.CorruptStore;
         return;
     }
+    if (T == row_value.Spill) {
+        if (cell == .null) {
+            out.bytes = null;
+            return;
+        }
+        const blob = try blobOf(cell);
+        const into = out.room.take(blob.len) orelse {
+            out.bytes = null;
+            return;
+        };
+        @memcpy(into, blob);
+        out.bytes = into;
+        return;
+    }
     if (comptime isBlob(T)) {
         const blob = try blobOf(cell);
         if (blob.len > T.blob_capacity) return error.CorruptStore;
@@ -235,6 +249,22 @@ test "an optional field is null only for a null cell, and a pointer field decode
     try decode(*Bounded(8), &.{.{ .text = "into" }}, &pointer);
     try std.testing.expectEqualStrings("into", target.slice());
     try std.testing.expectError(error.CorruptStore, decode(*Bounded(8), &.{.{ .text = "too long!" }}, &pointer));
+}
+
+test "a Spill field copies a blob into its room while it fits, and reads null or too-large bytes as absent" {
+    var storage: [4]u8 = undefined;
+    var room: row_value.Spill.Room = .{ .free = &storage };
+    var out: row_value.Spill = .{ .room = &room };
+    try decode(row_value.Spill, &.{.{ .blob = "abc" }}, &out);
+    try std.testing.expectEqualStrings("abc", out.bytes.?);
+    try decode(row_value.Spill, &.{.{ .blob = "de" }}, &out);
+    try std.testing.expectEqual(null, out.bytes);
+    try decode(row_value.Spill, &.{.{ .blob = "f" }}, &out);
+    try std.testing.expectEqualStrings("f", out.bytes.?);
+    try std.testing.expectEqual(storage[3..].ptr, out.bytes.?.ptr);
+    try decode(row_value.Spill, &.{.null}, &out);
+    try std.testing.expectEqual(null, out.bytes);
+    try std.testing.expectError(error.CorruptStore, decode(row_value.Spill, &.{.{ .text = "g" }}, &out));
 }
 
 test "a Session head takes six cells: a full-length ref, two positive numbers, and the state, provider and importing the shell reads" {

@@ -233,6 +233,9 @@ pub const Bytes = struct { bytes: []const u8 };
 
 pub const Blob = statement_inputs.Blob;
 pub const isBlob = statement_inputs.isBlob;
+pub const Spill = statement_inputs.Spill;
+pub const spills = statement_inputs.spills;
+pub const startSpills = statement_inputs.startSpills;
 pub const Positive = statement_inputs.Positive;
 
 pub fn sessionHeadColumnsOf(comptime session: []const u8) []const u8 {

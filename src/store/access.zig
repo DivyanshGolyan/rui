@@ -1174,6 +1174,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         fn runRead(comptime S: type) Runner {
+            if (comptime rsql.spills(S.Row)) @compileError("rsql: a Row with Spill bytes reads through readEach, whose visitor names the room");
             return named(S, struct {
                 fn run(a: *Self, entry: *const Queued) Error!void {
                     const e = &a.store.engine;
@@ -1211,6 +1212,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         fn runInto(comptime S: type) Runner {
+            if (comptime rsql.spills(S.Row)) @compileError("rsql: a Row with Spill bytes reads through readEach, whose visitor names the room");
             return named(S, struct {
                 fn run(a: *Self, entry: *const Queued) Error!void {
                     const e = &a.store.engine;
@@ -1237,8 +1239,10 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                     const owned = comptime @hasField(Visitor, "decoded");
                     var local: if (owned) void else S.Row = undefined;
                     const row: *S.Row = if (owned) (if (@FieldType(Visitor, "decoded") == *S.Row) visitor.decoded else &visitor.decoded) else &local;
+                    const spills = comptime rsql.spills(S.Row);
                     var stepped: u64 = 0;
                     while (stepped < each.limit and try e.nextRow(statement)) : (stepped += 1) {
+                        if (spills) rsql.startSpills(S.Row, row, visitor.spillRoom());
                         try e.decodeRow(S.Row, statement, row, a.heads_read);
                         if (!visitor.visit(row)) break;
                     }

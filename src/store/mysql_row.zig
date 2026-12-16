@@ -85,6 +85,17 @@ fn readBytes(source: anytype, destination: []u8) !void {
     };
 }
 
+fn skipBytes(source: anytype, len: usize) !void {
+    var skipped: usize = 0;
+    while (skipped < len) switch (try source.next()) {
+        .bytes => |bytes| {
+            if (bytes.len > len - skipped) return error.ProtocolViolation;
+            skipped += bytes.len;
+        },
+        else => return error.ProtocolViolation,
+    };
+}
+
 fn readCount(kind: Kind, len: ?u32, source: anytype) !u64 {
     const n = len orelse return error.CorruptStore;
     const max_digits = comptime std.fmt.count("{d}", .{std.math.maxInt(i64)});
@@ -165,6 +176,21 @@ fn decodeValue(comptime T: type, kind: Kind, len: ?u32, source: anytype, out: *T
     if (T == connection.Name) {
         var text: [connection.max_name_bytes]u8 = undefined;
         out.* = connection.Name.parse(try readText(len, source, &text)) orelse return error.CorruptStore;
+        return;
+    }
+    if (T == rsql.Spill) {
+        const n = len orelse {
+            out.bytes = null;
+            return;
+        };
+        if (kind != .bytes) return error.CorruptStore;
+        const into = out.room.take(n) orelse {
+            try skipBytes(source, n);
+            out.bytes = null;
+            return;
+        };
+        try readBytes(source, into);
+        out.bytes = into;
         return;
     }
     if (comptime isBlob(T)) {
@@ -307,6 +333,42 @@ test "a row decodes each field type, its values streamed in pieces" {
     try std.testing.expectEqual(null, row.absent_label);
     try std.testing.expectEqualStrings("ok", row.present_label.?.slice());
     try std.testing.expectEqualStrings("in place", target.slice());
+}
+
+test "Spill bytes land in the room in column order, and bytes that do not fit read as absent and are skipped" {
+    const Row = struct { first: rsql.Spill, second: rsql.Spill, after: u64 };
+    const Case = struct { room: usize, first_null: bool = false, first: ?[]const u8, second: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .room = 7, .first = "abcd", .second = "xyz" },
+        .{ .room = 6, .first = "abcd", .second = null },
+        .{ .room = 3, .first = null, .second = "xyz" },
+        .{ .room = 0, .first = null, .second = null },
+        .{ .room = 3, .first_null = true, .first = null, .second = "xyz" },
+    };
+    for (cases) |case| {
+        const first: []const mysql.Event = if (case.first_null) &.{.{ .value = null }} else &testValue("abcd");
+        const events = [_]mysql.Event{ bytes_column, bytes_column, integer_column } ++ testValue("xyz") ++ testValue("5");
+        const all = try std.mem.concat(std.testing.allocator, mysql.Event, &.{ events[0..3], first, events[3..] });
+        defer std.testing.allocator.free(all);
+        for (1..5) |split| {
+            var storage: [8]u8 = undefined;
+            var room: rsql.Spill.Room = .{ .free = storage[0..case.room] };
+            var row: Row = undefined;
+            var script: Script = .{ .events = all, .split = split };
+            const columns = try readColumns(Row, &script, @intCast(columnCount(Row)));
+            rsql.startSpills(Row, &row, &room);
+            try decodeRow(Row, &columns, &script, &row);
+            try std.testing.expectEqual(all.len, script.at);
+            try expectSpill(case.first, row.first.bytes);
+            try std.testing.expectEqual(5, row.after);
+            try expectSpill(case.second, row.second.bytes);
+            if (row.second.bytes) |bytes| try std.testing.expectEqual(storage[if (row.first.bytes) |taken| taken.len else 0..].ptr, bytes.ptr);
+        }
+    }
+}
+
+fn expectSpill(want: ?[]const u8, got: ?[]const u8) !void {
+    if (want) |bytes| try std.testing.expectEqualStrings(bytes, got.?) else try std.testing.expectEqual(null, got);
 }
 
 fn expectCorrupt(comptime Field: type, kind: mysql.Event, events: []const mysql.Event) !void {
