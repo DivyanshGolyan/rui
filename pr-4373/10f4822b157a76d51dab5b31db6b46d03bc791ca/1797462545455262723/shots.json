@@ -1,0 +1,132 @@
+[
+  {
+    "name": "chat",
+    "size": "140x40",
+    "files": {
+      "png": "chat@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "10f4822b157a76d51dab5b31db6b46d03bc791ca",
+    "note": "10-conversation: active chat folds its three finished steps into one closed group row and has no sidebar composer",
+    "cells_sha256": "8ae5b08535524a8f24e40721b862c054165c323ded3d84e75c19f36eae38a729"
+  },
+  {
+    "name": "chat",
+    "size": "46x30",
+    "files": {
+      "png": "chat@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "10f4822b157a76d51dab5b31db6b46d03bc791ca",
+    "note": "10-conversation: active chat folds its three finished steps into one closed group row and has no sidebar composer",
+    "cells_sha256": "5219e9f9115d392c11cc08c48733ef40488a634511ea2fc01cf91b0c75a12a5d"
+  },
+  {
+    "name": "chat-draft-multiline",
+    "size": "140x40",
+    "files": {
+      "png": "chat-draft-multiline@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "10f4822b157a76d51dab5b31db6b46d03bc791ca",
+    "note": "chat composer with a wrapped multi-line draft and the caret moved up a line",
+    "cells_sha256": "c566fa9d10dc96548e3f05686e85f2770a84dbfeee96256c5aa6a81632f2f100"
+  },
+  {
+    "name": "chat-draft-multiline",
+    "size": "46x30",
+    "files": {
+      "png": "chat-draft-multiline@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "10f4822b157a76d51dab5b31db6b46d03bc791ca",
+    "note": "chat composer with a wrapped multi-line draft and the caret moved up a line",
+    "cells_sha256": "8950ba0adb6761dbb3097f79bfbd4156afe01c7387b6fbca968fb8661df52baa"
+  },
+  {
+    "name": "chat-history-images",
+    "size": "140x40",
+    "files": {
+      "png": "chat-history-images@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "10f4822b157a76d51dab5b31db6b46d03bc791ca",
+    "note": "two pasted images sent with a text line: their tiles draw above the sent text in history, where a terminal without kitty graphics keeps the [Image N] labels",
+    "cells_sha256": "22ded1c4a88af4577d5b591dabf00528fb48eab2373bf6c8fbd4a05567cd3abe"
+  },
+  {
+    "name": "chat-history-images",
+    "size": "46x30",
+    "files": {
+      "png": "chat-history-images@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "10f4822b157a76d51dab5b31db6b46d03bc791ca",
+    "note": "two pasted images sent with a text line: their tiles draw above the sent text in history, where a terminal without kitty graphics keeps the [Image N] labels",
+    "cells_sha256": "770c814ac0f56259952bc031ff502efd2d7f77b581aaf79c6b5e5937bfc505eb"
+  },
+  {
+    "name": "markdown-wrapped",
+    "size": "46x30",
+    "files": {
+      "png": "markdown-wrapped@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "10f4822b157a76d51dab5b31db6b46d03bc791ca",
+    "note": "12c-markdown-wrapped: pin the four-space code continuation while narrow, then resize to the sidebar layout",
+    "cells_sha256": "016cdbf4aa2096099a103c25fc8a9609a070db342ab43637d493a8cdec26cccf"
+  },
+  {
+    "name": "markdown-wrapped",
+    "size": "140x40",
+    "files": {
+      "png": "markdown-wrapped@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "10f4822b157a76d51dab5b31db6b46d03bc791ca",
+    "note": "12c-markdown-wrapped: pin the four-space code continuation while narrow, then resize to the sidebar layout",
+    "cells_sha256": "2e304fff4ab529ad94724e18fe5ba7fb0cfbbe4adb7ce7636cb11fd0ffcfa34c"
+  },
+  {
+    "name": "background-list",
+    "size": "140x40",
+    "files": {
+      "png": "background-list@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "10f4822b157a76d51dab5b31db6b46d03bc791ca",
+    "note": "A click on & N opens the running tools' list in the draft's place: each row reads what the tool is doing and how long it has run, the first lit",
+    "cells_sha256": "c2779455bc3fc852f9c607962857f1fce06a58de4029a890938096b6b5fc89e1"
+  },
+  {
+    "name": "background-list",
+    "size": "46x30",
+    "files": {
+      "png": "background-list@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "10f4822b157a76d51dab5b31db6b46d03bc791ca",
+    "note": "A click on & N opens the running tools' list in the draft's place: each row reads what the tool is doing and how long it has run, the first lit",
+    "cells_sha256": "51bf405ea9ad2e460dcfe74a177d5c9cf04747b888766f1ade5906a6eaec14d2"
+  }
+]
