@@ -25,7 +25,7 @@ pub const Queue = struct {
         closed: *const fn (*anyopaque) bool,
         arm: *const fn (*anyopaque, bool) void,
         recover: *const fn (*anyopaque) bool,
-        settle: *const fn (*anyopaque) Settlement,
+        settle: *const fn (*anyopaque, ?*anyopaque) Settlement,
     };
 
     pub const Job = struct {
@@ -49,10 +49,14 @@ pub const Queue = struct {
     }
 
     pub noinline fn run(self: *Queue, comptime body: anytype, args: anytype) ReadAnswer(body) {
+        return self.runFollowed(body, args, null);
+    }
+
+    pub noinline fn runFollowed(self: *Queue, comptime body: anytype, args: anytype, follow: ?*anyopaque) ReadAnswer(body) {
         var job: Job = .{ .run = null, .own = true };
         std.debug.assert(self.take(&job));
         defer self.release();
-        if (!self.defers() and self.batch.settle(self.batch.context) != .durable) return error.StoreFenced;
+        if (!self.defers() and self.batch.settle(self.batch.context, follow) != .durable) return error.StoreFenced;
         return @call(.auto, body, args);
     }
 
@@ -141,7 +145,7 @@ pub const Queue = struct {
                     while (at) |job| : (at = job.next) job.run.?(job);
                     ok = self.batch.finish(self.batch.context, false);
                 }
-                if (ok and owner_only.observed) ok = self.batch.settle(self.batch.context) != .failed;
+                if (ok and owner_only.observed) ok = self.batch.settle(self.batch.context, null) != .failed;
                 owner_only.observed = false;
                 if (first and own != null) committed = ok;
                 first = false;
@@ -385,7 +389,7 @@ const Batches = struct {
         return .{ .context = self, .start = start, .finish = finish, .closed = closed, .arm = arm, .recover = recover, .settle = settle };
     }
 
-    fn settle(context: *anyopaque) Queue.Settlement {
+    fn settle(context: *anyopaque, _: ?*anyopaque) Queue.Settlement {
         const self: *Batches = @ptrCast(@alignCast(context));
         self.settles += 1;
         return self.settlement;
