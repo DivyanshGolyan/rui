@@ -269,8 +269,7 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
 
     const job = &self.job;
     if (self.app_hooks.diagrams) |diagrams| {
-        diagrams.staging.count = 0;
-        job.env.diagrams = &diagrams.staging;
+        job.env.diagrams = diagrams.beginRead();
     }
     job.request.local_message_key = self.watchedMessageKey();
     if (self.reading.opening.feedRead(phase == .activity) == .opening) job.request.accepted = self.submission.facts().queue.openingProbe();
@@ -536,9 +535,8 @@ fn permissionSelector(raw: *anyopaque) ?Root.PermissionSelector {
 
 fn hiddenFrame(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (self.history_viewing == null) if (self.app_hooks.diagrams) |diagrams| if (diagrams.frame) |frame| {
-        diagrams.visible_count = 0;
-        _ = frame(diagrams.context, diagrams, null, false);
+    if (self.history_viewing == null) if (self.app_hooks.diagrams) |diagrams| {
+        _ = diagrams.finishFrame(null, false, true);
     };
     self.app_content.retireFrame();
     self.app_info.retireFrame();
@@ -1560,18 +1558,16 @@ fn reconcileThumbnails(self: *Self, wanted: composer_thumbnails.Holding) void {
 }
 
 fn drawScreen(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-    if (self.app_hooks.diagrams) |diagrams| diagrams.visible_count = 0;
     self.app_content.beginTileLayout();
     var surface = try self.app_screen.widget().draw(ctx);
     if (self.updateDrawnThumbnails()) {
         surface = try self.app_screen.widget().draw(ctx);
         _ = self.updateDrawnThumbnails();
     }
-    if (self.app_hooks.diagrams) |diagrams| if (diagrams.frame) |frame| {
+    if (self.app_hooks.diagrams) |diagrams| {
         const viewer = if (self.history_viewing) |opened| opened.digest else null;
-        if (self.keptViewing() != null) diagrams.visible_count = 0;
-        if (frame(diagrams.context, diagrams, viewer, self.viewCaps().placesImages())) surface = try self.app_screen.widget().draw(ctx);
-    };
+        if (diagrams.finishFrame(viewer, self.viewCaps().placesImages(), self.keptViewing() != null)) surface = try self.app_screen.widget().draw(ctx);
+    }
     return surface;
 }
 
@@ -1747,7 +1743,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
 
 fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(FeedPolicy.State, "now_ns")) std.mem.Allocator.Error!vxfw.Surface {
     const caps = self.viewCaps();
-    if (self.app_hooks.diagrams) |diagrams| diagrams.day_ms = @import("diagram_feed.zig").utcDay(now_ms);
+    if (self.app_hooks.diagrams) |diagrams| diagrams.beginFrame(now_ms);
     self.screen.setWidth(caps.measure());
     const screen = self.screen;
     if (!self.selectionContextActive()) _ = self.app_content.cancelInteraction();
@@ -14096,7 +14092,7 @@ test "Mermaid runtime uploads rendered Markdown once, expands, releases and reco
     var terminal: @import("TerminalApp.zig").Attention = .{ .vx = &vx, .out = &bytes.writer };
     var attachments: composer_thumbnails = .{};
     const file = try held.tmp.dir.createFile(io, "render", .{ .read = true });
-    var runtime: Runtime = .{ .io = io, .terminal = &terminal, .attachments = &attachments, .cache = .init(io, file, 1024 * 1024) };
+    var runtime: Runtime = .{ .io = io, .terminal = terminal.images(), .attachments = &attachments, .cache = .init(io, file, 1024 * 1024) };
     defer runtime.deinit();
     var previews: @import("diagram_feed.zig").Diagrams = undefined;
     runtime.attach(&previews);

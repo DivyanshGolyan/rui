@@ -450,14 +450,7 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
     var app: TerminalApp = undefined;
     self.attention = app.init(init.io, init.environ_map) catch |err| return self.failed(err, self.options.open);
     self.clipboard.out = self.attention.out;
-    if (DiagramRuntime.enabled) {
-        self.diagram_runtime = init.gpa.create(DiagramRuntime) catch null;
-        if (self.diagram_runtime) |runtime| {
-            runtime.* = .{ .io = init.io, .terminal = self.attention, .attachments = &self.thumbnails };
-            runtime.task.on_complete = .{ .context = &self.reader_wake, .notify = notifyReader };
-            if (hooks.scratch(init)) |file| runtime.cache = .init(init.io, file, 64 * 1024 * 1024) else |_| {}
-        }
-    }
+    self.diagram_runtime = DiagramRuntime.create(init, self.attention.images(), &self.thumbnails, hooks.scratch, .{ .context = &self.reader_wake, .notify = notifyReader });
     const ended = startup: {
         self.prepareLaunch(options.launchIntent()) catch |err| break :startup @as(anyerror!void, err);
         _ = self.takeHostRead(self.ops.host(self), null) catch |err| break :startup @as(anyerror!void, err);
@@ -467,12 +460,9 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
         });
     };
     self.stopApp();
-    if (self.diagram_runtime) |runtime| {
-        runtime.deinit();
-        init.gpa.destroy(runtime);
-        self.diagram_runtime = null;
-    }
-    _ = self.thumbnails.reconcile(self.init.gpa, &.{}, self.attention, StoredImages{ .overview = self });
+    DiagramRuntime.destroy(self.diagram_runtime, init.gpa);
+    self.diagram_runtime = null;
+    _ = self.thumbnails.reconcile(self.init.gpa, &.{}, self.attention.images(), StoredImages{ .overview = self });
     if (self.state.statusesShown()) self.attention.clear() catch |err| std.log.err("clearing Rui terminal status: {}", .{err});
     app.deinit();
     return self.finishApp(ended);
@@ -1212,7 +1202,7 @@ fn dropProspect(self: *Self) void {
 fn showThumbnails(raw: *anyopaque, held: []const @import("composer_thumbnails.zig").Held) @import("composer_thumbnails.zig").Shown {
     const self: *Self = @ptrCast(@alignCast(raw));
     self.sweepDroppedImages();
-    return self.thumbnails.reconcile(self.init.gpa, held, self.attention, StoredImages{ .overview = self });
+    return self.thumbnails.reconcile(self.init.gpa, held, self.attention.images(), StoredImages{ .overview = self });
 }
 
 fn retryThumbnails(raw: *anyopaque) void {
@@ -1326,7 +1316,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
 
 fn appSessionLeft(raw: *anyopaque, ctx: *vxfw.EventContext, outcome: SessionFrontend.Outcome) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    _ = self.thumbnails.reconcile(self.init.gpa, &.{}, self.attention, StoredImages{ .overview = self });
+    _ = self.thumbnails.reconcile(self.init.gpa, &.{}, self.attention.images(), StoredImages{ .overview = self });
     if (self.diagram_runtime) |runtime| runtime.detach();
     const left = &self.app_session.?;
     const from: ?view.Reference = if (left.frontend.?.isDraft()) null else left.session;

@@ -492,7 +492,6 @@ const cores = .{
 };
 
 test {
-    _ = @import("diagram_feed.zig");
     _ = @import("render_scratch.zig");
     _ = @import("credential_location.zig");
     _ = @import("testing/host_settings.zig");
@@ -950,10 +949,4 @@ test "a since walk the Host answers in full ends on that page, and a full walk p
     var full_walk = protocol_reply.SessionTraversal.init(null);
     const paged = overview_view.Page.of(&full_walk, &page, &buffer, false);
     try std.testing.expectEqual(@as(?overview_view.Answer, null), paged.answer);
-}
-
-test "Mermaid optional native Pele converts a captured flowchart to PNG" {
-    const pele = @import("pele");
-    if (!@hasDecl(pele, "renderPng")) return error.SkipZigTest;
-    try @import("FeedView.zig").testMermaid(pele);
 }

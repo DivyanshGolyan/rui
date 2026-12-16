@@ -615,7 +615,6 @@ fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, holds_queue: boo
         .pieces = pieceRoom(job, key, fold),
         .diagrams = job.env.diagrams,
     };
-    const before = if (capture.diagrams) |batch| batch.count else 0;
     const rendered = try View.renderWith(reads, job.env.files.parts, job.sessionProvider(), item.*, holds_queue, &capture, job.request.colour, job.env.home, .{ .viewport = job.request.width_method }, fold, job.request.tiles);
     row.tight = rendered.tight;
     row.joins_group = rendered.joins_group;
@@ -623,7 +622,7 @@ fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, holds_queue: boo
     if (job.request.tiles and feed_scan.keeps(capture.length)) try collectItemImages(job, task, reads, item, fold != .closed, &row);
     try capture.finish();
     if (capture.cut or capture.writer != null) {
-        if (capture.diagrams) |batch| batch.count = before;
+        if (capture.diagrams) |batch| batch.discardRow(key);
     }
     row.length = capture.length;
     row.excluded_key = capture.excluded_key;

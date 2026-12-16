@@ -570,8 +570,7 @@ fn appendTile(self: *Self, ctx: vxfw.DrawContext, tiles: *std.ArrayList(vxfw.Sub
     try tiles.append(ctx.arena, .{ .origin = .{ .row = @intCast(row), .col = slot_column }, .surface = tile, .z_index = 1 });
 }
 
-fn diagramRows(self: *const Self, index: usize, lines: []const u32, block: *const diagram_feed.Block, at: viewport.Position, visible: u16) ?struct { height: u16, skipped: u16 } {
-    const base = self.window.entries[index].offset;
+fn diagramRows(self: *const Self, base: usize, index: usize, lines: []const u32, block: *const diagram_feed.Block, at: viewport.Position, visible: u16) ?struct { height: u16, skipped: u16 } {
     const text = self.window.document.text()[base + block.start .. base + block.end];
     const end = block.source.first + std.mem.count(u8, text, "\n");
     if (end > lines.len) return null;
@@ -592,15 +591,15 @@ fn drawnDiagrams(self: *Self, diagrams: *diagram_feed.Diagrams, ctx: vxfw.DrawCo
     var requests: [diagram_feed.capacity]diagram_feed.Request = undefined;
     var count: usize = 0;
     defer if (diagrams.frame == null) diagrams.reconcile(requests[0..count]);
-    diagrams.visible_count = 0;
+    const blocks = diagrams.retainedBlocks();
     const lookup = self.props.thumbnails orelse return;
     const cell = self.cell_size;
     if (!self.props.caps.placesImages() or cell.width == 0 or cell.height == 0) return;
     const entries = self.window.heightsWith(self.layout(), self.presentation());
-    for (diagrams.blocks[0..diagrams.count]) |*block| {
+    for (blocks) |*block| {
         if (self.tile_images.len == max_tile_images) break;
-        const index = self.window.indexOf(block.source.key) orelse continue;
-        const entry = &self.window.entries[index];
+        const entry = self.window.retained(block.source.key) orelse continue;
+        const index = entry.index;
         if (entry.inserted != block.inserted or entry.length < block.end) continue;
         var first: ?usize = null;
         var height: u16 = 0;
@@ -617,13 +616,11 @@ fn drawnDiagrams(self: *Self, diagrams: *diagram_feed.Diagrams, ctx: vxfw.DrawCo
         const inset = self.window.lineInset(start, self.layout(), self.presentation());
         const column = viewport.feedColumn(self.size.width, inset);
         if (column.width == 0) continue;
-        const span = self.diagramRows(index, entries[index].lines, block, rows[top].?, height) orelse continue;
+        const span = self.diagramRows(entry.offset, index, entries[index].lines, block, rows[top].?, height) orelse continue;
         const slot: vxfw.Size = .{ .width = column.width, .height = span.height };
         var request = block.request(cell, slot, self.props.caps.skin() == .day, diagrams.day_ms);
         request.indexed = self.props.caps.depth == .indexed;
-        diagrams.visible[diagrams.visible_count] = request;
-        diagrams.visible_count += 1;
-        const digest = request.digest(diagrams.profile);
+        const digest = diagrams.demand(request);
         const image = lookup.at(lookup.userdata, digest) orelse {
             requests[count] = request;
             count += 1;

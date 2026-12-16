@@ -110,26 +110,6 @@ pub fn thread(mode: Mode, depth: Depth) Color {
     };
 }
 
-pub fn diagramSeries(mode: Mode) [8]Rgb {
-    const colors: [8]u24 = switch (mode) {
-        .light => .{ 0x495682, 0x93541f, 0x506840, 0x9e4141, 0x316869, 0x725184, 0x795947, 0x635d48 },
-        .dark => .{ 0xa3b2e6, 0xe1aa60, 0xa2bf87, 0xe88f79, 0x7bbfbb, 0xc8a2d9, 0xd4ae97, 0xb7ad8d },
-    };
-    var result: [8]Rgb = undefined;
-    for (colors, &result) |color, *rgb| std.mem.writeInt(u24, rgb, color, .big);
-    return result;
-}
-
-test "Mermaid series keep paper-colored labels legible in both themes" {
-    for (std.enums.values(Mode)) |mode| {
-        const paper = relativeLuminance(palette(mode).ground);
-        for (diagramSeries(mode)) |color| {
-            const ink = relativeLuminance(color);
-            try std.testing.expect((@max(paper, ink) + 0.05) / (@min(paper, ink) + 0.05) >= 4.5);
-        }
-    }
-}
-
 pub fn xtermRgb(index: u8) Rgb {
     std.debug.assert(index >= 16);
     const levels = [_]u8{ 0, 95, 135, 175, 215, 255 };

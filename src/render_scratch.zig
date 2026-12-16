@@ -21,6 +21,10 @@ pub const Cache = struct {
         return .{ .io = io, .file = file, .budget = budget_bytes };
     }
 
+    pub fn close(self: *Cache) void {
+        self.file.close(self.io);
+    }
+
     fn find(self: *const Cache, key: Key) ?usize {
         for (self.entries[0..self.count], 0..) |entry, i| {
             if (std.mem.eql(u8, &entry.key, &key)) return i;

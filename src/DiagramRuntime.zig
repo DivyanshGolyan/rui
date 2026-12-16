@@ -14,7 +14,7 @@ pub const enabled = @hasDecl(pele, "renderPng");
 const profile: feed.Profile = .{ .renderer = "pele-1.13.0-unified-dev", .backend = "restricted-svg-indexed-v2", .options = "feed-paper-v1", .fonts = "jetbrains-mono-2.304", .metrics = "mono" };
 
 io: std.Io,
-terminal: *@import("TerminalApp.zig").Attention,
+terminal: @import("TerminalApp.zig").Images,
 attachments: *const @import("composer_thumbnails.zig"),
 cache: ?Cache = null,
 task: ClientTask = .{},
@@ -49,6 +49,25 @@ const Job = struct {
     height: u16 = 0,
 };
 
+pub fn create(init: std.process.Init, terminal: @import("TerminalApp.zig").Images, attachments: *const @import("composer_thumbnails.zig"), scratch: *const fn (std.process.Init) anyerror!std.Io.File, wakeup: @FieldType(ClientTask, "on_complete")) ?*Self {
+    if (!enabled) return null;
+    const self = init.gpa.create(Self) catch return null;
+    self.* = .{
+        .io = init.io,
+        .terminal = terminal,
+        .attachments = attachments,
+        .task = .{ .on_complete = wakeup },
+        .cache = if (scratch(init)) |file| .init(init.io, file, 64 * 1024 * 1024) else |_| null,
+    };
+    return self;
+}
+
+pub fn destroy(maybe: ?*Self, gpa: std.mem.Allocator) void {
+    const self = maybe orelse return;
+    self.deinit();
+    gpa.destroy(self);
+}
+
 pub fn attach(self: *Self, diagrams: *Diagrams) void {
     self.detach();
     self.current = diagrams;
@@ -65,7 +84,7 @@ pub fn detach(self: *Self) void {
 pub fn deinit(self: *Self) void {
     self.detach();
     if (self.task.thread != null) self.finish(null);
-    if (self.cache) |*cache| cache.file.close(self.io);
+    if (self.cache) |*cache| cache.close();
 }
 
 fn runtime(raw: *anyopaque) *Self {
@@ -93,7 +112,7 @@ const graph_limit = 512 * 1024;
 const raster_limit = 4 * 1024 * 1024;
 
 const Workspace = struct {
-    task: *const ClientTask,
+    task: *ClientTask,
     budget: usize,
     used: usize = 0,
     backing: std.mem.Allocator = std.heap.page_allocator,
@@ -103,7 +122,8 @@ const Workspace = struct {
     }
 
     fn fits(self: *const Workspace, old: usize, len: usize) bool {
-        return len <= self.budget - (self.used - old) and !self.task.cancellation.stopped.load(.acquire);
+        self.task.requests().check() catch return false;
+        return len <= self.budget - (self.used - old);
     }
 
     fn alloc(raw: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
@@ -145,10 +165,10 @@ fn convert(raw: *anyopaque, task: *ClientTask) !void {
     var graph: Workspace = .{ .budget = graph_limit, .task = task };
     var raster: Workspace = .{ .budget = raster_limit, .task = task };
     defer std.debug.assert(graph.used == 0 and raster.used == 0);
-    if (task.cancellation.stopped.load(.acquire)) return error.Canceled;
+    try task.requests().check();
     const png = try request.png(pele, profile, graph.allocator(), raster.allocator(), if (self.cache) |*cache| cache else null);
     defer raster.allocator().free(png);
-    if (task.cancellation.stopped.load(.acquire)) return error.Canceled;
+    try task.requests().check();
     if (png.len < 24 or png.len > 256 * 1024 or !std.mem.eql(u8, png[0..8], "\x89PNG\r\n\x1a\n") or !std.mem.eql(u8, png[12..16], "IHDR")) return error.InvalidImage;
     const width = std.mem.readInt(u32, png[16..20], .big);
     const height = std.mem.readInt(u32, png[20..24], .big);
@@ -181,7 +201,7 @@ fn finish(self: *Self, owner: ?*Diagrams) void {
     };
     if (!d.settle(ticket, .ready)) return;
     if (self.count == self.live.len or self.used() + charge(self.job.width, self.job.height) > terminal_limit) return;
-    const image = self.terminal.uploadDiagram(self.job.encoded, self.job.width, self.job.height) catch return;
+    const image = self.terminal.uploadEncoded(self.job.encoded, self.job.width, self.job.height) catch return;
     const live = &self.live[self.count];
     live.* = .{ .key = ticket.digest, .image = image, .source = undefined };
     live.source.set(self.job.source.request);
@@ -237,7 +257,7 @@ fn expandedRequest(entry: *const Live, day_ms: i64) Request {
 fn frame(raw: *anyopaque, d: *Diagrams, viewing: ?Key, graphics: bool) bool {
     const self = runtime(raw);
     if (self.current != d) return false;
-    const visible = d.visible[0..if (graphics) d.visible_count else 0];
+    const visible = d.requests(graphics);
     var redraw = false;
     self.expanded = null;
     if (graphics) if (viewing) |key| if (self.find(key)) |entry| {
@@ -299,7 +319,7 @@ fn frame(raw: *anyopaque, d: *Diagrams, viewing: ?Key, graphics: bool) bool {
 
 test "Mermaid workspaces charge live bytes independently and free after cancellation" {
     const t = std.testing;
-    var task: ClientTask = .{};
+    var task: ClientTask = .{ .io = t.io };
     var graph: Workspace = .{ .budget = graph_limit, .task = &task, .backing = t.allocator };
     var raster: Workspace = .{ .budget = raster_limit, .task = &task, .backing = t.allocator };
     const nodes = graph.allocator();
@@ -326,7 +346,7 @@ test "Mermaid workspaces charge live bytes independently and free after cancella
 test "Mermaid scratch hit needs only PNG bytes and failed rasterization releases the graph" {
     if (!enabled) return error.SkipZigTest;
     const t = std.testing;
-    const task: ClientTask = .{};
+    var task: ClientTask = .{ .io = t.io };
     var graph: Workspace = .{ .budget = graph_limit, .task = &task, .backing = t.allocator };
     var raster: Workspace = .{ .budget = 1, .task = &task, .backing = t.allocator };
     const request: Request = .{ .source = "flowchart LR\nLoad --> Save\n", .pixels = .{ .width = 800, .height = 400 }, .point = .{ .key = .{ .position = 1 }, .offset = 0 }, .inserted = 1, .light = false };

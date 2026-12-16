@@ -551,6 +551,13 @@ pub const Window = struct {
         self.target_count = kept;
     }
 
+    pub fn retained(self: *const Window, key: Key) ?struct { index: usize, inserted: u64, offset: usize, length: usize } {
+        const index = self.indexOf(key) orelse return null;
+        const entry = &self.entries[index];
+        if (entry.pieces != 1) return null;
+        return .{ .index = index, .inserted = entry.inserted, .offset = entry.offset, .length = entry.length };
+    }
+
     pub fn text(self: *const Window, key: Key) Text {
         const entry = self.entries[self.indexOf(key) orelse unreachable];
         return .{ .bytes = self.document.bytes[entry.offset..][0..entry.length], .styles = self.document.styles[entry.offset..][0..entry.length] };

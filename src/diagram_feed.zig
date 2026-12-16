@@ -20,6 +20,10 @@ pub const Batch = struct {
     items: [16]Source = undefined,
     count: usize = 0,
 
+    pub fn discardRow(self: *Batch, key: feed.Key) void {
+        while (self.count > 0 and self.items[self.count - 1].key.order(key) == .eq) self.count -= 1;
+    }
+
     pub fn add(self: *Batch, key: feed.Key, first: usize, body: []const u8) void {
         if (self.count == self.items.len or body.len > limit) return;
         const item = &self.items[self.count];
@@ -61,6 +65,26 @@ fn isGantt(source: []const u8) bool {
     return false;
 }
 
+fn diagramSeries(mode: theme.Mode) [8]theme.Rgb {
+    const colors: [8]u24 = switch (mode) {
+        .light => .{ 0x495682, 0x93541f, 0x506840, 0x9e4141, 0x316869, 0x725184, 0x795947, 0x635d48 },
+        .dark => .{ 0xa3b2e6, 0xe1aa60, 0xa2bf87, 0xe88f79, 0x7bbfbb, 0xc8a2d9, 0xd4ae97, 0xb7ad8d },
+    };
+    var result: [8]theme.Rgb = undefined;
+    for (colors, &result) |color, *rgb| std.mem.writeInt(u24, rgb, color, .big);
+    return result;
+}
+
+test "Mermaid series keep paper-colored labels legible in both themes" {
+    for (std.enums.values(theme.Mode)) |mode| {
+        const paper = theme.relativeLuminance(theme.background(mode, .direct, .ground).direct);
+        for (diagramSeries(mode)) |color| {
+            const ink = theme.relativeLuminance(color);
+            try std.testing.expect((@max(paper, ink) + 0.05) / (@min(paper, ink) + 0.05) >= 4.5);
+        }
+    }
+}
+
 pub const Request = struct {
     source: []const u8,
     pixels: Size,
@@ -85,7 +109,7 @@ pub const Request = struct {
             .monospace = true,
             .colors = .{
                 .background = paper,
-                .series = theme.diagramSeries(mode),
+                .series = diagramSeries(mode),
                 .foreground = theme.text(mode, .direct, .body, .ground).direct,
                 .muted = theme.text(mode, .direct, .quiet, .ground).direct,
                 .line = theme.text(mode, .direct, .quiet, .ground).direct,
@@ -167,6 +191,37 @@ pub const Diagrams = struct {
     pub const Ticket = struct { sequence: u64, digest: Digest };
     pub const Outcome = enum { ready, invalid, retry };
 
+    pub fn beginRead(self: *Diagrams) *Batch {
+        self.staging.count = 0;
+        return &self.staging;
+    }
+
+    pub fn beginFrame(self: *Diagrams, now_ms: u64) void {
+        self.day_ms = utcDay(now_ms);
+        self.visible_count = 0;
+    }
+
+    pub fn retainedBlocks(self: *Diagrams) []const Block {
+        self.visible_count = 0;
+        return self.blocks[0..self.count];
+    }
+
+    pub fn demand(self: *Diagrams, request: Request) Digest {
+        self.visible[self.visible_count] = request;
+        self.visible_count += 1;
+        return request.digest(self.profile);
+    }
+
+    pub fn requests(self: *const Diagrams, graphics: bool) []const Request {
+        return self.visible[0..if (graphics) self.visible_count else 0];
+    }
+
+    pub fn finishFrame(self: *Diagrams, viewing: ?Digest, graphics: bool, covered: bool) bool {
+        const submit = self.frame orelse return false;
+        if (covered) self.visible_count = 0;
+        return submit(self.context, self, viewing, graphics);
+    }
+
     pub fn reconcile(self: *Diagrams, missing: []const Request) void {
         if (self.running) |ticket| {
             if (self.cancelled) return;
@@ -205,8 +260,7 @@ pub const Diagrams = struct {
     }
 
     pub fn install(self: *Diagrams, window: *const feed.Window, key: feed.Key) void {
-        const entry = &window.entries[window.indexOf(key) orelse return];
-        if (entry.pieces != 1) return;
+        const entry = window.retained(key) orelse return;
         const text = window.document.text()[entry.offset..][0..entry.length];
         for (self.staging.items[0..self.staging.count]) |*source| {
             if (source.key.order(key) != .eq) continue;
