@@ -975,6 +975,7 @@ pub const Validation = union(enum) {
 const Validating = struct {
     model: model_facts.Model,
     basis: configuration_admission.Basis,
+    tool_capabilities: configuration_defaults.ToolCapabilities,
     workspace_matches: ?bool,
     tools: *const command_input.ToolsField,
     loaded: *const command_input.ToolsField,
@@ -1152,16 +1153,22 @@ fn afterDeclaration(a: anytype, request: *const Request, reads: *ConfigurationRe
             }
         }
     }
-    if (configuration_defaults.selectionToRead(creating, configuration.tools, configuration.model.value.slice(), toolResultImages(request.served, switch (basis) {
-        .saved => |saved| saved.provider,
-        .created => |created| created,
-    }), @import("../../os/read_image_file.zig").available)) |selected| {
-        reads.tools = tool_set.Selection.of(&reads.lane_tools, selected, try request.declarations.create(tool_set.SelectionDetail));
-        if (reads.tools) |*tools| tool_set.lookupSelection(a, tools);
-    }
     reads.step = .{ .validating = undefined };
     const v = &reads.step.validating;
     v.basis = basis;
+    const provider = switch (basis) {
+        .saved => |saved| saved.provider,
+        .created => |created| created,
+    };
+    v.tool_capabilities = .{
+        .tool_result_images = toolResultImages(request.served, provider),
+        .can_read_images = @import("../../os/read_image_file.zig").available,
+        .web_search = request.served.runsTool(provider.slice(), "web_search"),
+    };
+    if (configuration_defaults.selectionToRead(creating, configuration.tools, configuration.model.value.slice(), v.tool_capabilities)) |selected| {
+        reads.tools = tool_set.Selection.of(&reads.lane_tools, selected, try request.declarations.create(tool_set.SelectionDetail));
+        if (reads.tools) |*tools| tool_set.lookupSelection(a, tools);
+    }
     v.model = .{};
     v.model.read(a, if (configuration.model.state == .value) configuration.model.value.slice() else next.model.slice());
     if (!creating) a.readInto(compaction_choice, .{ .session = request.session }, &reads.compaction_choice.row, &reads.compaction_choice.found);
@@ -1225,8 +1232,7 @@ fn validateModel(a: anytype, request: *const Request, reads: *ConfigurationReads
         .provider = provider,
         .codec = codec,
         .model = model,
-        .tool_result_images = toolResultImages(request.served, provider),
-        .can_read_images = @import("../../os/read_image_file.zig").available,
+        .tool_capabilities = v.tool_capabilities,
         .tools = configuration.tools,
         .loaded_tools = configuration.loaded_tools,
         .permission_mode = configuration.permission_mode,
