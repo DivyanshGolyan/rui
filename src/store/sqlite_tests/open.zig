@@ -135,6 +135,43 @@ test "an outside SQLite writer cannot take the open Store's lock" {
     try std.testing.expect((try reopened.inspectSessionForTesting(configured.accepted.session.slice())).found);
 }
 
+test "an opened Store keeps no SQLite cache it could release, empty or populated" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var database_buffer: [platform.max_database_path_bytes + 1:0]u8 = undefined;
+    const database = try std.fmt.bufPrintSentinel(&database_buffer, "{s}/store.sqlite3", .{root}, 0);
+    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+    var last_session: ?[]const u8 = null;
+    var session_buffer: [64]u8 = undefined;
+    for ([_]usize{ 0, 64 }) |sessions| {
+        var storage: Store = undefined;
+        try opening.open(&storage, std.testing.io, database, root);
+        const opened_cache = (try storage.diagnostic()).sqlite.cache_used_bytes.?;
+        _ = c.sqlite3_db_release_memory(storage.sqliteDatabase());
+        try std.testing.expectEqual((try storage.diagnostic()).sqlite.cache_used_bytes.?, opened_cache);
+        if (last_session) |session| try std.testing.expect((try storage.inspectSessionForTesting(session)).found);
+        for (0..sessions) |index| {
+            var name_buffer: [32]u8 = undefined;
+            var command = try completeConfiguration(try std.fmt.bufPrint(&name_buffer, "populate-{d}", .{index}), "", workspace, "model-a");
+            const configured = try storage.configure(&command, .{});
+            const session = configured.accepted.session.slice();
+            @memcpy(session_buffer[0..session.len], session);
+            last_session = session_buffer[0..session.len];
+        }
+        try storage.close();
+    }
+    var reopened: Store = undefined;
+    try opening.open(&reopened, std.testing.io, database, root);
+    defer reopened.close() catch unreachable;
+    const opened_cache = (try reopened.diagnostic()).sqlite.cache_used_bytes.?;
+    _ = c.sqlite3_db_release_memory(reopened.sqliteDatabase());
+    try std.testing.expectEqual((try reopened.diagnostic()).sqlite.cache_used_bytes.?, opened_cache);
+    try std.testing.expect((try reopened.inspectSessionForTesting(last_session.?)).found);
+}
+
 test "settle syncs on the helper thread, once for every write since the last request" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
