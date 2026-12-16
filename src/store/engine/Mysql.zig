@@ -195,17 +195,15 @@ pub fn open(io: std.Io, options: wire.Options, selector: []const u8, store_optio
         @memcpy(state.testing_database[0..options.database.len], options.database);
         state.testing_oracle = store_options.testing_oracle;
     }
-    try state.connection.open(options, &refusal);
-    state.generation = prepared.newGeneration();
+    var connect = options;
     if (metrics.enabled) {
-        const counters = metrics.Counters.create(io) catch |err| {
-            state.connection.close();
-            return err;
-        };
+        const counters = try metrics.Counters.create(io);
         state.counters = counters;
-        state.connection.meter = .{ .round_trips = &counters.round_trips, .sql_bytes = &counters.sql_bytes, .query_ns = &counters.query_ns, .io = io };
+        connect.meter = .{ .round_trips = &counters.round_trips, .sql_bytes = &counters.sql_bytes, .query_ns = &counters.query_ns, .io = io };
     }
     errdefer if (metrics.enabled) state.counters.destroy();
+    try state.connection.open(connect, &refusal);
+    state.generation = prepared.newGeneration();
     const opened = try @import("mysql_open.zig").open(&state.connection, io, .{ .database = options.database, .found_schema_version = store_options.found_schema_version }, selector);
     state.doublewrite = opened.doublewrite;
     state.store_id = opened.store_id;
@@ -222,7 +220,8 @@ fn createState(login: ?Login, io: std.Io) error{OutOfMemory}!*State {
     const info = @typeInfo(State).@"struct";
     inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
         if (comptime std.mem.eql(u8, name, "connection")) continue;
-        @field(state, name) = attrs.defaultValue(Field) orelse @compileError("State." ++ name ++ " needs a default");
+        const default: *const Field = @ptrCast(@alignCast(attrs.default_value_ptr orelse @compileError("State." ++ name ++ " needs a default")));
+        @field(state, name) = default.*;
     }
     state.login = login;
     state.io = io;
