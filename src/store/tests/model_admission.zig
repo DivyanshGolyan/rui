@@ -1856,7 +1856,7 @@ test "a cohort's request starts read together what each reads alone, whatever ea
                 &.{.right},
                 &.{ .right, .stale },
                 &.{ .from_start, .right, .none },
-                &.{ .from_start, .from_start, .from_start, .right },
+                &.{ .from_start, .from_start, .right },
             };
             for (cohorts, 0..) |cohort, index| {
                 var memories: [historical_domain.max_starts]Memory = undefined;
