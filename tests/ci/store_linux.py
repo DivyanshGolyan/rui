@@ -3,6 +3,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import subprocess
 import sys
 from collections import Counter
@@ -81,6 +82,9 @@ def validate(run, engine, lost=0, workload='bench', agents=None):
         raise ValueError('missing CPU, statement or commit measurements')
 
 
+ADDED_RTT_MS = ('0', '0.1', '0.2', '0.5', '1')
+
+
 def metrics_settings(choice, base, workload='bench'):
     if workload not in ('bench', *mixed_workload.TIMED):
         raise ValueError('expected bench or mixed workload')
@@ -88,16 +92,26 @@ def metrics_settings(choice, base, workload='bench'):
         raise ValueError('mixed requires MySQL metrics')
     if choice == 'off':
         return {}
-    if not base or choice not in ('0', '0.5', '1'):
-        raise ValueError('MySQL metrics require a base SHA and added RTT of 0, 0.5 or 1 ms')
+    if not base or choice not in ADDED_RTT_MS:
+        raise ValueError(f'MySQL metrics require a base SHA and added RTT of {", ".join(ADDED_RTT_MS)} ms')
     host, mysql = loop_cost.cpu_halves()
     return {'added_rtt_ms': float(choice), 'host_cpus': sorted(host), 'mysql_cpus': sorted(mysql)}
 
 
+def ping_rtt_ms(address):
+    if not shutil.which('ping'):
+        return None
+    summary = subprocess.check_output(['ping', '-n', '-q', '-c', '20', '-i', '0.2', address], text=True)
+    low, average, high = re.search(r'= ([\d.]+)/([\d.]+)/([\d.]+)/', summary).groups()
+    return {'min': float(low), 'avg': float(average), 'max': float(high)}
+
+
 def configure_mysql(name, settings):
-    pid, network = subprocess.check_output([
-        'docker', 'inspect', '--format', '{{.State.Pid}} {{.NetworkSettings.SandboxKey}}', name,
+    pid, network, address = subprocess.check_output([
+        'docker', 'inspect', '--format',
+        '{{.State.Pid}} {{.NetworkSettings.SandboxKey}} {{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}', name,
     ], text=True).split()
+    base_rtt = ping_rtt_ms(address)
     if int(pid) <= 0 or sorted(os.sched_getaffinity(int(pid))) != settings['mysql_cpus']:
         raise ValueError('MySQL CPU affinity does not match the requested allocation')
     tc = ['sudo', '-n', 'nsenter', f'--net={network}', 'sh', '-ec',
@@ -108,6 +122,7 @@ def configure_mysql(name, settings):
     subprocess.run([*tc, 'qdisc', 'add', 'dev', 'eth0', 'root', 'netem', 'delay', f'{delay}us'], check=True)
     state = json.loads(subprocess.check_output([*tc, '-j', 'qdisc', 'show', 'dev', 'eth0'], text=True))
     print(settings, verified_netem(state, delay), flush=True)
+    print({'ping_rtt_ms': {'base': base_rtt, 'with_netem': ping_rtt_ms(address)}}, flush=True)
 
 
 def verified_netem(state, delay):

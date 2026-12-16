@@ -19,7 +19,7 @@ on:
         description: MySQL-only metrics with added RTT in ms (both commits must support store-metrics-prefix)
         type: choice
         default: 'off'
-        options: ['off', '0', '0.5', '1']
+        options: ['off', '0', '0.1', '0.2', '0.5', '1']
       agents:
         description: Agents for a mixed workload (default 1,000), for load curves
         type: choice
