@@ -350,7 +350,7 @@ test "upgrade process download retry shares its deadline and retains IPv4 only f
     var download: Download = .{};
     defer download.deinit(allocator);
     for (0..2) |_| {
-        const bytes = try download.outputUntil(allocator, io, .{ .url = "https://fixture.invalid" }, null, 1024, executable, .fromNow(io, .{ .raw = .fromSeconds(11), .clock = .awake }));
+        const bytes = try download.outputUntil(allocator, io, .{ .url = "https://fixture.invalid" }, null, 1024, executable, .fromNow(io, .{ .raw = .fromNanoseconds(policy.download_timeout_ns), .clock = .awake }));
         defer allocator.free(bytes);
         try std.testing.expectEqualStrings("recovered", bytes);
         try std.testing.expectEqual(policy.Family.ipv4, download.family);
