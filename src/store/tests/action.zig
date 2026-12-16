@@ -3347,3 +3347,30 @@ test "direct and deferred Bash admissions preserve the same input and never rela
         }
     }.run);
 }
+
+test "a Bash admission plan's writes joining an open MySQL group carry the ready-set catch-up, so the ready set stays current" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun or case.engine != .mysql) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try shared_fixtures.configureTestSessionWithMode(&storage, "catch-up", "bypass");
+            try submitTestMessage(&storage, &tmp, "input", "message", session.slice(), "run");
+            const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const available = action_domain.Capacity.fromFree(1, false);
+            _ = try storage.dispatchWork(false, available);
+            var input: action_domain.ActionExecutionInput = undefined;
+            try std.testing.expect(try shared_fixtures.settleLaunchCall(&storage, &tmp, model, action_domain.Capacity.fromFree(0, false), .{}, &input, false) == null);
+            _ = try storage.dispatchWork(false, available);
+            try std.testing.expect(storage.identities().ready.current(storage.recordedGeneration()));
+            const deferral = storage.queue().deferOnThisThread();
+            defer deferral.end();
+            _ = (try storage.admitNextBash(available, 1234, .{}, &input)).?;
+            try std.testing.expect(storage.identities().ready.current(storage.recordedGeneration()));
+            try storage.closeGroup();
+        }
+    }.run);
+}

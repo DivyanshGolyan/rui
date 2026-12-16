@@ -969,6 +969,36 @@ fn planHeldRollback(case: *store_testing.Case) !void {
     try std.testing.expectEqual(2, (try transition.applyGroup(storage, T, &inputs, &answers, .{})).len);
 }
 
+fn planHeldWritesCarryTheSurvey(case: *store_testing.Case) !void {
+    if (case.engine != .mysql or case.rerun) return;
+    const T = TestingCohortDating;
+    var seed: PlanSnapshot = undefined;
+    try seed.open(case, 2);
+    defer seed.close();
+    const storage = &seed.storage;
+    var root: [protocol.max_store_bytes]u8 = undefined;
+    const workspace = root[0..try seed.tmp.dir.realPath(std.testing.io, &root)];
+    const queries = &storage.engine.mysql.state.connection.queries;
+    const capacity: action_domain.Capacity = .{ .free_credit = .one, .mcp_open = true };
+    const inputs = [_]T.Input{ .{ .session = seed.sessions[0] }, .{ .session = seed.sessions[1] } };
+    var answers: [2]transition.Plan(T).Answer = @splat(.{ .verdict = .gone });
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    try configureInPass(storage, workspace, 0);
+    _ = try storage.dispatchWork(false, capacity);
+    const before = queries.*;
+    var plain: PlanFailure = .{ .storage = storage, .kind = .count, .faults = 0 };
+    try std.testing.expectEqual(2, (try storage.queue().write(PlanFailure.apply, .{ &plain, &inputs, &answers })).len);
+    try std.testing.expect(storage.engine.inTransaction());
+    const sent = queries.* - before;
+    const kept = try storage.dispatchWork(false, capacity);
+    try std.testing.expectEqual(before + sent, queries.*);
+    storage.identities().survey.kept = .none;
+    try std.testing.expectEqual(try storage.dispatchWork(false, capacity), kept);
+    try storage.closeGroup();
+    try std.testing.expect(!storage.isFenced());
+}
+
 const TestingDatingState = struct {
     next_position: u64,
     contents: u64,
@@ -3974,6 +4004,10 @@ test "SH-205 plan retries alone and a persistent failure leaves the next group a
 
 test "SH-205 plan count miss in a held MySQL group redoes earlier writes and the plan alone" {
     try store_testing.forEachEngine(planHeldRollback);
+}
+
+test "SH-204 a plan's held writes in an open MySQL group carry the dispatch survey, and the kept answer matches a fresh read" {
+    try store_testing.forEachEngine(planHeldWritesCarryTheSurvey);
 }
 
 test "SH-205 plan oracle compares all ordered pairs, triples and boundary widths with serial execution" {

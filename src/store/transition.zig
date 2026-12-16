@@ -688,7 +688,7 @@ pub fn Plan(comptime T: type) type {
             }
             if (writer.phase == .lazy) return false;
             if (options.before_commit) |fault| return fault;
-            try writer.stepQueued();
+            if (moves and pending != 0) try writer.stepQueued() else try writer.stepLastWrites();
             if (moves) try T.Reconcile.run(writer, unknown[0..pending], Head.ObligationStatement);
             return true;
         }
