@@ -185,9 +185,8 @@ pub const insert_head = rsql.Write(.{
 });
 
 pub fn open(io: std.Io, options: wire.Options, selector: []const u8, store_options: Store.OpenOptions) !Mysql {
-    const state = try allocator.create(State);
-    errdefer allocator.destroy(state);
-    state.* = .{ .connection = undefined, .login = Login.of(options), .io = io };
+    const state = try createState(Login.of(options), io);
+    errdefer destroyState(state);
     errdefer std.crypto.secureZero(u8, std.mem.asBytes(state));
     var refusal_buffer: [1024]u8 = undefined;
     var refusal = std.Io.Writer.fixed(&refusal_buffer);
@@ -214,6 +213,24 @@ pub fn open(io: std.Io, options: wire.Options, selector: []const u8, store_optio
     state.commit_seq = opened.commit_seq;
     state.connection_id = opened.connection_id;
     return .{ .state = state };
+}
+
+/// std.mem: Allocator.create, destroy and `= undefined` fill memory with 0xAA in safe builds, which would make
+/// every page of the connection's 4 MiB send buffer resident; the raw calls leave untouched pages unbacked.
+fn createState(login: ?Login, io: std.Io) error{OutOfMemory}!*State {
+    const state: *State = @ptrCast(@alignCast(allocator.rawAlloc(@sizeOf(State), .of(State), @returnAddress()) orelse return error.OutOfMemory));
+    const info = @typeInfo(State).@"struct";
+    inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
+        if (comptime std.mem.eql(u8, name, "connection")) continue;
+        @field(state, name) = attrs.defaultValue(Field) orelse @compileError("State." ++ name ++ " needs a default");
+    }
+    state.login = login;
+    state.io = io;
+    return state;
+}
+
+fn destroyState(state: *State) void {
+    allocator.rawFree(std.mem.asBytes(state), .of(State), @returnAddress());
 }
 
 fn touchOracle(self: *const Mysql) Store.TestingOracle {
@@ -289,7 +306,7 @@ pub fn close(self: *Mysql) error{StoreCloseFailed}!void {
     if (metrics.enabled) self.state.counters.destroy();
     allocator.free(self.state.kinds);
     std.crypto.secureZero(u8, std.mem.asBytes(&self.state.login));
-    allocator.destroy(self.state);
+    destroyState(self.state);
     if (failed) return error.StoreCloseFailed;
 }
 
