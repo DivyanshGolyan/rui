@@ -667,6 +667,7 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
             expected = agents * turns * PROFILES[profile].calls_per_turn
         assert model.calls == expected, f"{model.calls} model calls, expected {expected}"
         if window and not mysql:
+            serving.close()
             window.verify(sqlite_rows(store / "rui.sqlite3", outcomes_sql()))
         if mysql:
             run["server"] = server_delta(before_server, mysql.totals())
