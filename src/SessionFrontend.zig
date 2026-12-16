@@ -1540,7 +1540,7 @@ fn reconcileThumbnails(self: *Self, wanted: composer_thumbnails.Holding) void {
 }
 
 fn drawScreen(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-    self.app_content.tile_images.len = 0;
+    self.app_content.beginTileLayout();
     var surface = try self.app_screen.widget().draw(ctx);
     if (self.updateDrawnThumbnails()) {
         surface = try self.app_screen.widget().draw(ctx);
