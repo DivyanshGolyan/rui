@@ -35,6 +35,13 @@ def enable(mysql):
     """)
 
 
+def disable(mysql):
+    mysql.sql("""
+        UPDATE performance_schema.setup_consumers SET ENABLED='NO' WHERE NAME='events_stages_current';
+        UPDATE performance_schema.setup_instruments SET ENABLED='NO', TIMED='NO' WHERE NAME LIKE 'stage/%';
+    """)
+
+
 def snapshot(mysql):
     rows = mysql.sql(f"""
         WITH host_threads AS (
