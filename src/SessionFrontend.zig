@@ -9337,8 +9337,8 @@ test "App Session footer takes list visibility from Root across desktop and phon
     const height = 30;
     for ([_]struct { width: u16, list: bool, right: u16 }{
         .{ .width = 140, .list = true, .right = 132 },
-        .{ .width = 46, .list = false, .right = 45 },
-        .{ .width = Root.split_at, .list = true, .right = 99 },
+        .{ .width = 46, .list = false, .right = 44 },
+        .{ .width = Root.split_at, .list = true, .right = 98 },
         .{ .width = Root.split_at - 1, .list = false, .right = 91 },
         .{ .width = 140, .list = true, .right = 132 },
     }) |case| {

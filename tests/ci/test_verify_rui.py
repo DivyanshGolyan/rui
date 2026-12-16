@@ -1567,6 +1567,18 @@ while True:
             self.assertEqual(states[name]["open"], "Fix retry deadline")
             self.assertTrue(states[name]["expect"])
 
+    def test_narrow_markdown_keeps_the_last_word_in_the_same_table_cell(self):
+        scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
+        states = {state["name"]: state for state in scenario["states"]}
+        for name in ("markdown", "markdown-wrapped", "day-chat", "no-color"):
+            with self.subTest(state=name):
+                state = states[name]
+                narrow = self.helper["frame_viewport_state"](state, 46, 30)
+                self.assertEqual(narrow["expect"], [text for text in state["expect"] if text != "fails at once"])
+                pattern, = narrow["expect_regex"]
+                self.assertRegex("fails at    │\n │              │            │ once        │", pattern)
+                self.assertNotRegex("fails at    │\n │              │ once       │             │", pattern)
+
     def test_markdown_frame_pins_narrow_code_indent_before_the_split_layout(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
         state = next(state for state in scenario["states"] if state["name"] == "markdown-wrapped")
