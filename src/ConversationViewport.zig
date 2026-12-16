@@ -78,7 +78,7 @@ pub const CellStyle = TranscriptRun.CellStyle;
 pub const cellStyle = TranscriptRun.cellStyle;
 
 const foregroundIndex = TranscriptRun.foregroundIndex;
-const body_bit: RetainedStyle = 1 << 8;
+const body_bit = TranscriptRun.body_bit;
 const user_start_bit: RetainedStyle = 1 << 11;
 const user_end_bit: RetainedStyle = 1 << 12;
 const full_width_bit: RetainedStyle = 1 << 13;
@@ -341,7 +341,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                             .table => |mark| {
                                 const style = self.style;
                                 defer self.style = style;
-                                self.style = (style & body_bit) | quoted_bit | @backingInt(mark);
+                                self.style = (style & (body_bit | user_message_bit)) | quoted_bit | @backingInt(mark);
                                 try self.appendText("\t");
                             },
                         }
@@ -460,8 +460,8 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             return styled and position < self.text().len and self.styles[position] & body_bit != 0;
         }
 
-        pub fn assistantWebLinkAt(self: *const Self, position: usize) ?[]const u8 {
-            if (!self.bodyAt(position) or self.styles[position] & user_message_bit != 0 or !self.selectable(position)) return null;
+        pub fn messageWebLinkAt(self: *const Self, position: usize) ?[]const u8 {
+            if (!self.bodyAt(position) or !self.selectable(position)) return null;
             const uri = self.textRun().address(position);
             return if (TerminalText.linkTarget(uri)) uri else null;
         }
@@ -703,8 +703,8 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                 .row => {},
                 .heading => if (self.headingOpen(offset)) return .selected,
             };
-            if (styled and offset < self.length and foregroundIndex(self.styles[offset]) == code_index) return .code;
             if (self.lineHas(offset, user_message_bit)) return .user_message;
+            if (styled and offset < self.length and foregroundIndex(self.styles[offset]) == code_index) return .code;
             return .plain;
         }
 
@@ -737,6 +737,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             var widest: usize = if (self.lineHas(head, tiles_bit)) bubble_text_width else 0;
             var line: ?usize = head;
             while (line) |start| {
+                if (self.tableStart(start) != null) return bubble_text_width;
                 widest = @max(widest, self.shownCells(start, self.lineEnd(start)));
                 if (self.lineHas(start, user_end_bit)) break;
                 line = self.nextLine(start);
@@ -749,16 +750,20 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             return self.printLineWithSuffix(window, row, offset, commit, colour, base, colours, "", self.labelRows(offset), null);
         }
 
+        fn skipSidenote(self: *const Self, offset: usize) usize {
+            var start = offset;
+            if (!styled) return start;
+            while (start < self.length and self.bytes[start] != '\n' and isSidenote(self.styles[start])) start += 1;
+            return start;
+        }
+
+        pub fn tableStart(self: *const Self, offset: usize) ?usize {
+            const start = self.skipSidenote(offset);
+            return if (self.textRun().mark(start) != null) start else null;
+        }
+
         pub fn printLineWithSuffix(self: *const Self, window: vaxis.Window, row: i17, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours, suffix: []const u8, tile_rows: u16, projection: ?*Grid.Projection) u16 {
             const end = self.lineEnd(offset);
-            if (styled and offset < end and self.textRun().mark(offset) != null) {
-                const source = self.textRun().slice(offset, end);
-                const grid: Grid = .{ .projection = projection, .fingerprint = if (projection != null) answer_grid.fingerprint(source.bytes, source.styles) else 0, .source = source, .window = window, .top = row, .commit = commit, .colour = colour and !colours.no_depth, .base = base, .colours = colours };
-                const rows = answer_grid.layout(grid.source.bytes, window.width, self.width_method, grid);
-                if (suffix.len == 0 or window.width == 0) return rows;
-                const lower = window.child(.{ .y_off = @intCast(@min(std.math.maxInt(i17), @as(i32, row) + rows)), .height = std.math.maxInt(u16) });
-                return rows +| rowsUsed(lower.print(&.{.{ .text = suffix, .style = base }}, .{ .commit = commit }));
-            }
             const after = end + @intFromBool(end < self.length);
             const kind = self.lineKind(offset, self.lineMarker(offset));
             var lower_cap = false;
@@ -771,7 +776,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             const body_row = row + @as(i17, @intCast(text_row));
             const can_colour = colour and !colours.no_depth;
             const geometry = self.lineBox(window.width, offset, kind);
-            const used = self.printBody(window, body_row, offset, commit, can_colour, base, colours, geometry, suffix);
+            const used = self.printBody(window, body_row, offset, commit, can_colour, base, colours, geometry, suffix, projection);
             if (commit and kind == .user_message) {
                 if (top) paintCap(window, row, 1, geometry.band, can_colour, base, colours);
                 if (tile_rows != 0) paintCap(window, band_row, tile_rows, geometry.band, can_colour, base, colours);
@@ -793,18 +798,27 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             window.child(.{ .x_off = band.x, .y_off = @intCast(from_row), .width = band.width, .height = @intCast(to_row - from_row) }).fill(.{ .style = style });
         }
 
-        fn printBody(self: *const Self, window: vaxis.Window, row: i17, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours, geometry: Box, suffix: []const u8) u16 {
+        fn printBody(self: *const Self, window: vaxis.Window, row: i17, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours, geometry: Box, suffix: []const u8, projection: ?*Grid.Projection) u16 {
             const end = self.lineEnd(offset);
             const mark = self.lineMarker(offset);
-            const content_start = if (mark) |value| value.end else offset;
+            const content_start = if (mark) |value| value.end else self.skipSidenote(offset);
             const kind = self.lineKind(offset, mark);
             const output = kind == .output;
             const plain = kind.style(colour, base, colours);
             if (commit and kind.paintsBand(colour)) {
-                const used = self.printBody(window, row, offset, false, colour, base, colours, geometry, suffix);
+                const used = self.printBody(window, row, offset, false, colour, base, colours, geometry, suffix, null);
                 const first_row: i32 = @max(row, 0);
                 const last_row: i32 = @min(@as(i32, row) + used, window.height);
                 if (last_row > first_row) window.child(.{ .x_off = geometry.band.x, .y_off = @intCast(first_row), .width = geometry.band.width, .height = @intCast(last_row - first_row) }).fill(.{ .style = plain });
+            }
+            if (self.tableStart(offset)) |start| {
+                const pane = window.child(.{ .x_off = geometry.text.x, .width = geometry.text.width });
+                const source = self.textRun().slice(start, end);
+                const grid: Grid = .{ .projection = projection, .fingerprint = if (projection != null) answer_grid.fingerprint(source.bytes, source.styles) else 0, .source = source, .window = pane, .top = row, .commit = commit, .colour = colour, .base = plain, .colours = colours };
+                const rows = answer_grid.layout(grid.source.bytes, pane.width, self.width_method, grid);
+                if (suffix.len == 0 or pane.width == 0) return rows;
+                const lower = pane.child(.{ .y_off = @intCast(@min(std.math.maxInt(i17), @as(i32, row) + rows)), .height = std.math.maxInt(u16) });
+                return rows +| rowsUsed(lower.print(&.{.{ .text = suffix, .style = plain }}, .{ .commit = commit }));
             }
             if (kind == .code) {
                 const line = window.child(.{ .x_off = geometry.text.x, .y_off = row, .width = geometry.text.width });
@@ -900,7 +914,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                 var stop = end;
                 if (styled) {
                     stop = start + 1;
-                    const presentation = ~(body_bit | user_start_bit | user_end_bit | leader_bit | quoted_bit | tiles_bit);
+                    const presentation = ~(user_start_bit | user_end_bit | leader_bit | quoted_bit | tiles_bit | (if (self.styles[start] & user_message_bit == 0) body_bit else 0));
                     while (stop < end and (self.styles[stop] & presentation) == (self.styles[start] & presentation)) stop += 1;
                 }
                 const shown = !styled or (isSidenote(self.styles[start]) == notes and foregroundIndex(self.styles[start]) != address_index);

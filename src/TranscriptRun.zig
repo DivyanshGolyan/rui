@@ -28,6 +28,7 @@ pub const RetainedStyle = u16;
 
 pub const user_bit: RetainedStyle = 1 << 6;
 pub const summary_bit: RetainedStyle = 1 << 7;
+pub const body_bit: RetainedStyle = 1 << 8;
 pub const user_message_bit: RetainedStyle = 1 << 10;
 pub const leader_bit: RetainedStyle = 1 << 9;
 pub const quoted_bit: RetainedStyle = 1 << 15;
@@ -54,11 +55,12 @@ pub const CellStyle = struct {
 };
 pub fn cellStyle(value: RetainedStyle, colour: bool) CellStyle {
     const index = foregroundIndex(value);
-    const quiet = colour and value & (user_bit | summary_bit) != 0;
+    const sent_body = value & (body_bit | user_message_bit) == body_bit | user_message_bit;
+    const quiet = colour and (sent_body or value & (user_bit | summary_bit) != 0);
     return .{
         .bold = value & 1 != 0,
         .quiet = quiet,
-        .italic = value & 2 != 0 and value & (user_bit | user_message_bit) == 0,
+        .italic = value & 2 != 0 and (sent_body or value & (user_bit | user_message_bit) == 0),
         .underline = value & 4 != 0,
         .foreground = if (colour) switch (index) {
             1 => .attention,

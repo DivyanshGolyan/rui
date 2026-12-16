@@ -64,6 +64,7 @@ look: Look = .{},
 hover: Hover = .{},
 size: vxfw.Size = .{},
 cell_size: vxfw.Size = .{},
+selection_revision: u64 = 0,
 clipboard: *const @import("Clipboard.zig") = &.{},
 handler: ?Handler = null,
 selection: ?Selection = null,
@@ -88,6 +89,7 @@ pub const Handler = struct {
     userdata: *anyopaque,
     on_open: ?*const fn (*anyopaque, *vxfw.EventContext, []const u8) anyerror!void = null,
     on_external: ?*const fn (*anyopaque, *vxfw.EventContext, []const u8) anyerror!void = null,
+    on_copy: ?*const fn (*anyopaque, *vxfw.EventContext, resident.MessageCopy) anyerror!void = null,
     on_notice: *const fn (*anyopaque, *vxfw.EventContext, []const u8) anyerror!void,
     on_scroll: *const fn (*anyopaque, *vxfw.EventContext, up: bool) anyerror!void,
     on_action: ?*const fn (*anyopaque, *vxfw.EventContext, Action) anyerror!void = null,
@@ -590,7 +592,7 @@ fn drawnLinks(self: *Self, arena: std.mem.Allocator, surface: vxfw.Surface) !voi
                     continue;
                 }
             }
-            const uri = self.window.document.assistantWebLinkAt(offset) orelse continue;
+            const uri = self.window.document.messageWebLinkAt(offset) orelse continue;
             if (!std.mem.eql(u8, uri, cell.link.uri)) continue;
             const point = self.window.pointAt(offset) orelse continue;
             try links.append(arena, .{ .rect = .{ .row = @intCast(row), .col = @intCast(col), .width = @intCast(end - col) }, .point = point });
@@ -812,7 +814,7 @@ fn releaseLink(self: *Self, ctx: *vxfw.EventContext, handler: Handler, target: ?
     self.reveal.interrupt();
     const point = target orelse return;
     const offset = self.window.offsetOf(point) orelse return;
-    const uri = self.window.document.assistantWebLinkAt(offset) orelse return;
+    const uri = self.window.document.messageWebLinkAt(offset) orelse return;
     if (handler.on_external) |open| try open(handler.userdata, ctx, uri);
 }
 
@@ -833,6 +835,7 @@ fn releaseCopy(self: *Self, ctx: *vxfw.EventContext, handler: Handler, held: Sel
     if (result == .text) {
         defer ctx.alloc.free(result.text.bytes);
         try self.clipboard.text(ctx, result.text.bytes);
+        self.selection_revision +%= 1;
     }
     var buffer: [64]u8 = undefined;
     if (selecting.notice(result, &buffer)) |text| try handler.on_notice(handler.userdata, ctx, text);
@@ -860,7 +863,7 @@ fn clickTarget(self: *const Self, at: Cell, spot: Spot, hit: ?Hit) ClickTarget {
         .action => |action| return .{ .action = action },
         else => {},
     };
-    return if (self.window.said(point.key)) |said| .{ .message = .{ .key = point.key, .copyable = said.whole and std.meta.eql(self.drawn.quote, self.quoteFrame()) } } else .{ .select = point };
+    return if (self.window.said(point.key)) |said| .{ .message = .{ .key = point.key, .copyable = said.copyable and std.meta.eql(self.drawn.quote, self.quoteFrame()) } } else .{ .select = point };
 }
 
 fn releaseClick(self: *Self, ctx: *vxfw.EventContext, handler: Handler, at: Cell, plain: bool, hit: ?Hit) !void {
@@ -1010,6 +1013,11 @@ fn nowMs(io: std.Io) u64 {
     return @intCast(@max(std.Io.Clock.awake.now(io).toMilliseconds(), 0));
 }
 
+pub fn copiedMessage(self: *Self, key: resident.Key, io: std.Io) void {
+    const revealed_key = self.reveal.revealed() orelse return;
+    if (std.meta.eql(revealed_key, key)) self.reveal = Reveal.update(self.reveal, .{ .copy = key }, nowMs(io)).state;
+}
+
 fn revealEvent(self: *Self, ctx: *vxfw.EventContext, happened: Reveal.Event, now_ms: u64) !bool {
     const step = Reveal.update(self.reveal, happened, now_ms);
     const before = self.reveal;
@@ -1018,12 +1026,11 @@ fn revealEvent(self: *Self, ctx: *vxfw.EventContext, happened: Reveal.Event, now
         .copy => |key| {
             self.reveal.interrupt();
             const said = self.window.said(key) orelse return true;
-            if (!said.whole) return true;
-            const bytes = try self.window.document.messageText(ctx.alloc, said.from, said.to);
-            defer ctx.alloc.free(bytes);
-            if (bytes.len == 0) return true;
-            try self.clipboard.text(ctx, bytes);
-            self.reveal = step.state;
+            if (!said.copyable) return true;
+            const handler = self.handler orelse return true;
+            const copy = handler.on_copy orelse return true;
+            self.reveal = Reveal.update(self.reveal, .{ .select = .{ .key = key } }, now_ms).state;
+            try copy(handler.userdata, ctx, .{ .key = key, .selection_revision = self.selection_revision, .tiles = self.props.caps.placesImages() });
         },
     }
     if (!std.meta.eql(before.mark, self.reveal.mark)) ctx.redraw = true;
@@ -1036,7 +1043,7 @@ fn drawReveal(self: *const Self, arena: std.mem.Allocator, win: vaxis.Window, ta
     const index = self.window.indexOf(key).?;
     const row = self.gapBelow(key, tail_gap and index + 1 == self.window.count) orelse return null;
     const time: []const u8 = if (said.time) |value| try arena.dupe(u8, &value) else "";
-    const mark: []const u8 = if (!said.whole) "" else if (self.reveal.done()) (if (self.look.unicode) "✓" else "sent") else (if (self.look.unicode) "⧉" else "copy");
+    const mark: []const u8 = if (!said.copyable) "" else if (self.reveal.done()) (if (self.look.unicode) "✓" else "sent") else (if (self.look.unicode) "⧉" else "copy");
     const space: []const u8 = if (time.len != 0 and mark.len != 0) "  " else "";
     const mark_cells: u16 = @intCast(display_text.width(mark, .{ .viewport = self.look.method }));
     const cells: u16 = @intCast(time.len + space.len + mark_cells);
@@ -2672,6 +2679,18 @@ fn clickCell(view: *Self, ctx: *vxfw.EventContext, buffer: *[32]u8, col: u16, ro
     try quoteReport(view, ctx, try std.fmt.bufPrint(buffer, "\x1b[<0;{d};{d}m", .{ col + 1, row + 1 }));
 }
 
+const CopyFixture = struct {
+    view: *Self = undefined,
+    last: ?resident.MessageCopy = null,
+    count: usize = 0,
+    fn take(raw: *anyopaque, ctx: *vxfw.EventContext, message: resident.MessageCopy) !void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        self.last = message;
+        self.count += 1;
+        self.view.copiedMessage(message.key, ctx.io);
+    }
+};
+
 test "FeedView reveals a clicked message's time and copy mark in the blank row below it without moving any row" {
     const T = @import("TerminalText.zig");
     const Clock = struct {
@@ -2700,13 +2719,14 @@ test "FeedView reveals a clicked message's time and copy mark in the blank row b
         try next.append("next\n");
         try next.prepare();
         try window.append(&.{
-            .{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&sent) },
-            .{ .key = .{ .position = 2 }, .text = resident.Text.fromDocument(&answer), .at = stamp },
+            .{ .key = .{ .position = 1 }, .has_source = true, .text = resident.Text.fromDocument(&sent) },
+            .{ .key = .{ .position = 2 }, .has_source = true, .text = resident.Text.fromDocument(&answer), .at = stamp },
             .{ .key = .{ .position = 3 }, .text = resident.Text.fromDocument(&next) },
         });
         var anchor: Feed = .{};
-        var fixture: RetryClicks = .{};
-        var view: Self = .{ .window = window, .anchor = &anchor, .handler = fixture.handler() };
+        var fixture: CopyFixture = .{};
+        var view: Self = .{ .window = window, .anchor = &anchor, .handler = .{ .userdata = &fixture, .on_copy = CopyFixture.take, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll } };
+        fixture.view = &view;
         view.present(.{ .caps = .{ .width = .unicode, .depth = if (colour) .direct else .none }, .colour = colour });
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
@@ -2735,8 +2755,8 @@ test "FeedView reveals a clicked message's time and copy mark in the blank row b
         try std.testing.expectEqual(@as(usize, 0), clipboardCommands(&ctx));
 
         try clickCell(&view, &ctx, &report, mark_col, bubble_gap);
-        try std.testing.expectEqual(@as(usize, 1), clipboardCommands(&ctx));
-        for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) try std.testing.expectEqualStrings("hello there", command.copy_to_clipboard);
+        try std.testing.expectEqual(@as(usize, 1), fixture.count);
+        try std.testing.expectEqual(1, fixture.last.?.key.position);
         for (ctx.cmds.items) |command| try std.testing.expect(command != .tick);
         try Check.frame(initial, try testFrame(&view, alloc, width, 12), .{ .row = bubble_gap, .col = text_end - 8, .text = "14:20  ✓" }, view.look.quiet);
         const due = Reveal.deadline(view.reveal).?;
@@ -2754,9 +2774,10 @@ test "FeedView reveals a clicked message's time and copy mark in the blank row b
         const answer_reveal = try std.fmt.bufPrint(&answer_text, "{s}  ⧉", .{answer_time});
         try Check.frame(initial, try testFrame(&view, alloc, width, 12), .{ .row = answer_gap, .col = 0, .text = answer_reveal }, view.look.quiet);
         ctx.cmds.clearRetainingCapacity();
+        fixture.count = 0;
         try clickCell(&view, &ctx, &report, 7, answer_gap);
-        try std.testing.expectEqual(@as(usize, 1), clipboardCommands(&ctx));
-        for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) try std.testing.expectEqualStrings("answer words", command.copy_to_clipboard);
+        try std.testing.expectEqual(@as(usize, 1), fixture.count);
+        try std.testing.expectEqual(2, fixture.last.?.key.position);
 
         try clickCell(&view, &ctx, &report, 0, next_row.?);
         try Check.frame(initial, try testFrame(&view, alloc, width, 12), null, view.look.quiet);
@@ -2764,11 +2785,12 @@ test "FeedView reveals a clicked message's time and copy mark in the blank row b
         try clickCell(&view, &ctx, &report, 2, answer_gap);
         try Check.frame(initial, try testFrame(&view, alloc, width, 12), null, view.look.quiet);
 
-        for ([_]struct { col: u16, row: u16, gap: u16, confirm_col: u16, confirmation: []const u8, text: []const u8 }{
-            .{ .col = text_x, .row = bubble_row.?, .gap = bubble_gap, .confirm_col = text_end - 8, .confirmation = "14:20  ✓", .text = "hello there" },
-            .{ .col = 2, .row = answer_row.?, .gap = answer_gap, .confirm_col = 0, .confirmation = try std.fmt.allocPrint(alloc, "{s}  ✓", .{answer_time}), .text = "answer words" },
+        for ([_]struct { col: u16, row: u16, gap: u16, confirm_col: u16, confirmation: []const u8, position: u64 }{
+            .{ .col = text_x, .row = bubble_row.?, .gap = bubble_gap, .confirm_col = text_end - 8, .confirmation = "14:20  ✓", .position = 1 },
+            .{ .col = 2, .row = answer_row.?, .gap = answer_gap, .confirm_col = 0, .confirmation = try std.fmt.allocPrint(alloc, "{s}  ✓", .{answer_time}), .position = 2 },
         }) |message| {
             ctx.cmds.clearRetainingCapacity();
+            fixture.count = 0;
             Clock.ms += 2000;
             try clickCell(&view, &ctx, &report, message.col, message.row);
             try std.testing.expectEqual(@as(usize, 0), clipboardCommands(&ctx));
@@ -2784,13 +2806,13 @@ test "FeedView reveals a clicked message's time and copy mark in the blank row b
             try Check.frame(updated, try testFrame(&view, alloc, width, 12), .{ .row = message.gap, .col = message.confirm_col, .text = message.confirmation }, view.look.quiet);
             Clock.ms += 1;
             try clickCell(&view, &ctx, &report, message.col, message.row);
-            try std.testing.expectEqual(@as(usize, 1), clipboardCommands(&ctx));
-            for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) try std.testing.expectEqualStrings(message.text, command.copy_to_clipboard);
+            try std.testing.expectEqual(@as(usize, 1), fixture.count);
+            try std.testing.expectEqual(message.position, fixture.last.?.key.position);
         }
     };
 }
 
-test "FeedView whole message copy keeps display leaders and table spacing independent of drag selection" {
+test "FeedView whole message source mark requests the original instead of displayed table spacing" {
     const T = @import("TerminalText.zig");
     const col = comptime T.TableMark.left.code();
     const row = comptime T.TableMark.row.code();
@@ -2800,8 +2822,16 @@ test "FeedView whole message copy keeps display leaders and table spacing indepe
     defer window.deinit();
     try appendQuoteTestRow(window, 1, "\n\n  answer\n" ++ T.gutter ++ "  code\n" ++ T.quoted_leader_on ++ "│" ++ T.leader_off ++ " note\n" ++ col ++ "A" ++ col ++ "B" ++ row ++ "x" ++ col ++ "y\n\n\n");
     var anchor: Feed = .{};
-    var fixture: RetryClicks = .{};
-    var view: Self = .{ .window = window, .anchor = &anchor, .handler = fixture.handler() };
+    const Capture = struct {
+        queued: ?resident.MessageCopy = null,
+        fn take(raw: *anyopaque, _: *vxfw.EventContext, message: resident.MessageCopy) !void {
+            const capture: *@This() = @ptrCast(@alignCast(raw));
+            capture.queued = message;
+        }
+    };
+    var capture: Capture = .{};
+    window.entries[0].has_source = true;
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = .{ .userdata = &capture, .on_copy = Capture.take, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll } };
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -2811,8 +2841,14 @@ test "FeedView whole message copy keeps display leaders and table spacing indepe
     try clickCell(&view, &ctx, &report, 2, 2);
     _ = try testFrame(&view, alloc, 20, 13);
     try clickCell(&view, &ctx, &report, 0, 12);
-    try std.testing.expectEqual(@as(usize, 1), clipboardCommands(&ctx));
-    for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) try std.testing.expectEqualStrings("\n\n  answer\n    code\n│ note\n A B\nx y", command.copy_to_clipboard);
+    try std.testing.expectEqual(0, clipboardCommands(&ctx));
+    const queued = capture.queued orelse return error.MissingMessageCopy;
+    try std.testing.expectEqualDeep(window.entries[0].key, queued.key);
+    try std.testing.expect(!view.reveal.done());
+    view.copiedMessage(.{ .position = 2 }, ctx.io);
+    try std.testing.expect(!view.reveal.done());
+    view.copiedMessage(queued.key, ctx.io);
+    try std.testing.expect(view.reveal.done());
 }
 
 test "FeedView double-click never sends a collapsed message or its neighbor" {
@@ -2822,7 +2858,7 @@ test "FeedView double-click never sends a collapsed message or its neighbor" {
     try sent.append(PendingText.user_message_on ++ View.Mark.sidenote ++ "09:05" ++ View.Mark.reset ++ PendingText.body_on ++ "hello" ++ PendingText.body_off ++ "\n" ++ View.Mark.summary ++ "┄ 4 more lines" ++ View.Mark.reset ++ PendingText.user_message_off ++ "\n");
     try sent.prepare();
     try window.append(&.{
-        .{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&sent) },
+        .{ .key = .{ .position = 1 }, .has_source = true, .text = resident.Text.fromDocument(&sent) },
         .{ .key = .{ .position = 2 }, .text = .{ .bytes = "unrelated answer\n" } },
     });
     var anchor: Feed = .{};
@@ -2855,7 +2891,7 @@ test "FeedView reveal draws in the blank row under the last message, with or wit
         var sent: viewport.Sized(256, true) = .{};
         try sent.append(T.user_message_on ++ View.Mark.sidenote ++ "09:05" ++ View.Mark.reset ++ T.body_on ++ "hello" ++ T.body_off ++ "\n" ++ T.user_message_off);
         try sent.prepare();
-        try window.append(&.{.{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&sent) }});
+        try window.append(&.{.{ .key = .{ .position = 1 }, .has_source = true, .text = resident.Text.fromDocument(&sent) }});
         const activity: vxfw.Text = .{ .text = "Thinking" };
         var anchor: Feed = .{};
         var fixture: RetryClicks = .{};
@@ -2900,11 +2936,11 @@ test "FeedView reveals the latest answer or sent message in the blank row under 
             try answer.append(T.body_on ++ "answer words\n" ++ T.body_off);
             try answer.prepare();
             if (latest_answer) try window.append(&.{
-                .{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&sent) },
-                .{ .key = .{ .position = 2 }, .text = resident.Text.fromDocument(&answer), .at = stamp },
+                .{ .key = .{ .position = 1 }, .has_source = true, .text = resident.Text.fromDocument(&sent) },
+                .{ .key = .{ .position = 2 }, .has_source = true, .text = resident.Text.fromDocument(&answer), .at = stamp },
             }) else try window.append(&.{
-                .{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&answer), .at = stamp },
-                .{ .key = .{ .position = 2 }, .text = resident.Text.fromDocument(&sent) },
+                .{ .key = .{ .position = 1 }, .has_source = true, .text = resident.Text.fromDocument(&answer), .at = stamp },
+                .{ .key = .{ .position = 2 }, .has_source = true, .text = resident.Text.fromDocument(&sent) },
             });
             const activity: vxfw.Text = .{ .text = "Thinking" };
             var anchor: Feed = .{};
@@ -2945,6 +2981,11 @@ test "FeedView edge drag scrolls one step per interval whatever reveal ticks arr
     const T = @import("TerminalText.zig");
     const Scrolls = struct {
         count: usize = 0,
+        copies: CopyFixture = .{},
+        fn take(raw: *anyopaque, ctx: *vxfw.EventContext, message: resident.MessageCopy) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try CopyFixture.take(&self.copies, ctx, message);
+        }
         fn notice(_: *anyopaque, _: *vxfw.EventContext, _: []const u8) !void {}
         fn scroll(raw: *anyopaque, _: *vxfw.EventContext, up: bool) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -2963,12 +3004,13 @@ test "FeedView edge drag scrolls one step per interval whatever reveal ticks arr
         try next.append("next\n");
         try next.prepare();
         try window.append(&.{
-            .{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&sent) },
+            .{ .key = .{ .position = 1 }, .has_source = true, .text = resident.Text.fromDocument(&sent) },
             .{ .key = .{ .position = 2 }, .text = resident.Text.fromDocument(&next) },
         });
         var anchor: Feed = .{};
         var scrolls: Scrolls = .{};
-        var view: Self = .{ .window = window, .anchor = &anchor, .handler = .{ .userdata = &scrolls, .on_notice = Scrolls.notice, .on_scroll = Scrolls.scroll } };
+        var view: Self = .{ .window = window, .anchor = &anchor, .handler = .{ .userdata = &scrolls, .on_notice = Scrolls.notice, .on_scroll = Scrolls.scroll, .on_copy = Scrolls.take } };
+        scrolls.copies.view = &view;
         view.present(.{ .caps = .{ .width = .unicode } });
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
@@ -2984,7 +3026,7 @@ test "FeedView edge drag scrolls one step per interval whatever reveal ticks arr
                 try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<0;{d};{d}m", .{ cell[0] + 1, cell[1] + 1 }));
                 _ = try testFrame(&view, alloc, 46, 8);
             }
-            try std.testing.expectEqual(@as(usize, 2), clipboardCommands(&ctx));
+            try std.testing.expectEqual(@as(usize, 2), scrolls.copies.count);
         }
         try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<0;1;{d}M", .{row + 4}));
         try quoteReport(&view, &ctx, "\x1b[<32;1;1M");
@@ -3685,7 +3727,7 @@ pub fn testMessageLayout() !void {
     try viewport.testMessageLayout();
 }
 
-test "SUI-112 painted assistant links open on plain clicks while drags select" {
+test "SUI-112 painted message links open on plain clicks while drags select" {
     const T = @import("TerminalText.zig");
     const Actions = struct {
         count: usize = 0,
@@ -3759,19 +3801,25 @@ test "SUI-112 painted assistant links open on plain clicks while drags select" {
         try std.testing.expectEqual(@as(usize, 0), clipboardCommands(&ctx));
     }
     const link_space: Cell = .{ .row = at.row, .col = at.col + 3 };
-    for ([_]Cell{ link_space, adjacent orelse return error.MissingAdjacent, other orelse return error.MissingLocal, user orelse return error.MissingUser }) |inert| {
+    for ([_]Cell{ link_space, adjacent orelse return error.MissingAdjacent, other orelse return error.MissingLocal }) |inert| {
         try retryMouse(&view, &ctx, inert, .motion);
-        const sent_message = std.meta.eql(inert, user.?);
-        try std.testing.expectEqual(sent_message, view.hover.pointing);
+        try std.testing.expect(!view.hover.pointing);
         try retryMouse(&view, &ctx, inert, .press);
         try retryMouse(&view, &ctx, inert, .release);
         try std.testing.expectEqual(@as(usize, 2), actions.count);
     }
+    const sent = user orelse return error.MissingUser;
+    try retryMouse(&view, &ctx, sent, .motion);
+    try std.testing.expect(view.hover.pointing);
+    try retryMouse(&view, &ctx, sent, .press);
+    try retryMouse(&view, &ctx, sent, .release);
+    try std.testing.expectEqual(@as(usize, 3), actions.count);
+    try std.testing.expectEqualStrings(url, actions.uri[0..actions.len]);
     try std.testing.expect(actions.clicks > 0);
     try retryMouse(&view, &ctx, at, .press);
     try retryMouse(&view, &ctx, .{ .row = at.row, .col = at.col + 1 }, .drag);
     try retryMouse(&view, &ctx, at, .release);
-    try std.testing.expectEqual(@as(usize, 2), actions.count);
+    try std.testing.expectEqual(@as(usize, 3), actions.count);
     var copied: ?[]const u8 = null;
     for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) {
         copied = command.copy_to_clipboard;
@@ -3779,22 +3827,22 @@ test "SUI-112 painted assistant links open on plain clicks while drags select" {
     try std.testing.expectEqualStrings("w", copied orelse return error.MissingClipboardCopy);
     try retryMouse(&view, &ctx, at, .press);
     try view.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(at.row), .col = @intCast(at.col), .button = .left, .mods = .{ .ctrl = true }, .type = .release } });
-    try std.testing.expectEqual(@as(usize, 2), actions.count);
+    try std.testing.expectEqual(@as(usize, 3), actions.count);
     try retryMouse(&view, &ctx, at, .press);
     window.revision += 1;
     try retryMouse(&view, &ctx, at, .motion);
     try std.testing.expect(!view.hover.pointing);
     try std.testing.expectEqual(vaxis.Mouse.Shape.default, ctx.cmds.items[ctx.cmds.items.len - 1].set_mouse_shape);
     try retryMouse(&view, &ctx, at, .release);
-    try std.testing.expectEqual(@as(usize, 2), actions.count);
+    try std.testing.expectEqual(@as(usize, 3), actions.count);
     _ = try testFrame(&view, arena.allocator(), 60, 5);
     try retryMouse(&view, &ctx, at, .press);
     try retryMouse(&view, &ctx, .{ .row = at.row, .col = at.col + 1 }, .release);
-    try std.testing.expectEqual(@as(usize, 2), actions.count);
+    try std.testing.expectEqual(@as(usize, 3), actions.count);
     try retryMouse(&view, &ctx, at, .press);
     _ = try testFrame(&view, arena.allocator(), 59, 5);
     try retryMouse(&view, &ctx, at, .release);
-    try std.testing.expectEqual(@as(usize, 2), actions.count);
+    try std.testing.expectEqual(@as(usize, 3), actions.count);
     try retryMouse(&view, &ctx, at, .motion);
     try std.testing.expect(view.hover.pointing);
     _ = try testFrame(&view, arena.allocator(), 59, 6);

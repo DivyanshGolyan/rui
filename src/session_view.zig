@@ -107,7 +107,7 @@ pub fn userPrefix(sink: anytype, admitted_at: u64) !void {
     try sink.feed(Mark.reset);
 }
 
-test "peer Messages render as one dim line each, named, with time concealed and never their text" {
+test "peer Message headers name the sender on one dim line with time concealed" {
     const Sink = struct {
         bytes: [1024]u8 = undefined,
         length: usize = 0,
@@ -215,6 +215,7 @@ pub fn UserBody(comptime Sink: type) type {
         const Target = if (@typeInfo(Sink) == .pointer) Sink else *Sink;
         out: Sink,
         escaped: Escaped(Target),
+        markdown: ?*Answer(Target) = null,
         length: u64,
         whole: bool,
         received: u64 = 0,
@@ -235,10 +236,20 @@ pub fn UserBody(comptime Sink: type) type {
             return if (@typeInfo(Sink) == .pointer) self.out else &self.out;
         }
 
+        fn writeText(self: *Self, bytes: []const u8) !void {
+            if (self.markdown) |answer| return answer.feed(bytes);
+            try self.escaped.feed(bytes);
+        }
+
+        fn finishText(self: *Self) !void {
+            if (self.markdown) |answer| return answer.finish();
+            try self.escaped.finish();
+        }
+
         pub fn feed(self: *Self, bytes: []const u8) anyerror!void {
             self.received += bytes.len;
             if (self.received > self.length) return error.ContentLengthMismatch;
-            if (self.whole) return self.escaped.feed(bytes);
+            if (self.whole) return self.writeText(bytes);
             if (self.length <= collapse_bytes) {
                 @memcpy(self.small[self.received - bytes.len ..][0..bytes.len], bytes);
                 return;
@@ -258,7 +269,7 @@ pub fn UserBody(comptime Sink: type) type {
             if (self.received != self.length) return error.ContentLengthMismatch;
             var collapsed = false;
             if (self.whole) {
-                try self.escaped.finish();
+                try self.finishText();
                 if (target) |value| {
                     try Text.writeBody(self.output(), "\n");
                     try writeCollapsed(self.output(), value, Mark.summary ++ more_lines.mark ++ " show less" ++ Mark.reset);
@@ -266,11 +277,12 @@ pub fn UserBody(comptime Sink: type) type {
                     collapsed = true;
                 }
             } else if (self.length <= collapse_bytes and !collapses(self.small[0..self.length])) {
-                try self.escaped.feed(self.small[0..beforeBlankLines(self.small[0..self.length])]);
-                try self.escaped.finish();
+                try self.writeText(self.small[0..beforeBlankLines(self.small[0..self.length])]);
+                try self.finishText();
             } else {
                 if (self.length <= collapse_bytes) try self.scan(self.small[0..self.length]);
                 try self.endLine();
+                try self.finishText();
                 if (self.shown != 0) try Text.writeBody(self.output(), "\n");
                 var count: [96]u8 = undefined;
                 const hidden = self.nonblank - self.shown;
@@ -306,13 +318,20 @@ pub fn UserBody(comptime Sink: type) type {
             if (self.line_blank) return;
             self.nonblank += 1;
             if (self.shown == preview_lines) return;
-            if (self.shown != 0) try Text.writeBody(self.output(), "\n");
+            if (self.shown != 0) try self.writeText("\n");
             self.shown += 1;
             const kept = self.line[0..@intCast(@min(self.line_bytes, self.line.len))];
             const cut = if (self.line_bytes <= preview_bytes) kept.len else graphemeCut(kept, preview_bytes);
-            try self.escaped.feed(kept[0..cut]);
-            try self.escaped.finish();
-            if (cut != kept.len) try self.output().feed(Mark.reset ++ Mark.summary ++ @import("first_line.zig").ellipsis ++ Mark.reset ++ Mark.body);
+            try self.writeText(kept[0..cut]);
+            if (cut != kept.len) {
+                const ellipsis = @import("first_line.zig").ellipsis;
+                if (self.markdown) |answer| {
+                    try answer.feed(ellipsis);
+                } else {
+                    try self.escaped.finish();
+                    try self.output().feed(Mark.reset ++ Mark.summary ++ ellipsis ++ Mark.reset ++ Mark.body);
+                }
+            }
         }
     };
 }
@@ -396,6 +415,95 @@ fn repeat(comptime text: []const u8, comptime count: usize) *const [text.len * c
         for (0..count) |index| @memcpy(result[index * text.len ..][0..text.len], text);
         const final = result;
         return &final;
+    }
+}
+
+test "shared message Markdown preserves user folds and leaves tool data literal at narrow and wide widths" {
+    const vaxis = @import("vaxis");
+    const Viewport = @import("ConversationViewport.zig");
+    const Sink = struct {
+        document: Viewport.Sized(4096, true) = .{},
+        pub fn feed(self: *@This(), bytes: []const u8) !void {
+            try self.document.append(bytes);
+        }
+        pub fn body(self: *@This(), bytes: []const u8) !void {
+            try self.feed(Text.body_on);
+            try self.feed(bytes);
+            try self.feed(Text.body_off);
+        }
+    };
+    const source = "**bold**\n*em* `code`\nthree\nfour\n[docs](https://example.org)";
+    const target: Collapsed = .{ .position = 7, .ordinal = 0, .content = .{ .text = .{ .length = source.len, .digest = @splat(1) } } };
+    for ([_]u16{ 12, 80 }) |width| for ([_]bool{ false, true }) |opened| for ([_]bool{ false, true }) |user| {
+        var sink: Sink = .{};
+        var folded: UserBody(*Sink) = undefined;
+        var answer: Answer(*Sink) = undefined;
+        if (user) try sink.feed(Text.user_message_on);
+        try folded.init(&sink, source.len, opened);
+        if (user) {
+            answer.init(&sink, "", true, .{ .viewport = .wcwidth });
+            folded.markdown = &answer;
+        }
+        for (0..source.len) |i| try folded.feed(source[i..][0..1]);
+        try std.testing.expect(try folded.finishMessage(target));
+        try sink.feed("\n");
+        if (user) try sink.feed(Text.user_message_off);
+        try sink.document.prepare();
+        const text = try sink.document.messageText(std.testing.allocator, 0, sink.document.text().len);
+        defer std.testing.allocator.free(text);
+        try std.testing.expect(std.mem.startsWith(u8, text, if (user) "bold\nem code\n" else "**bold**\n*em* `code`\n"));
+        try std.testing.expectEqual(opened, std.mem.indexOf(u8, text, "docs") != null);
+        try std.testing.expectEqual(opened and !user, std.mem.indexOf(u8, text, "https://example.org") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, if (opened) "┄ show less" else "┄ 3 more lines") != null);
+        var cells: [80 * 24]vaxis.Cell = @splat(.{});
+        var screen: vaxis.Screen = .{ .width = width, .height = 24, .width_method = .unicode, .buf = &cells };
+        const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = 24, .screen = &screen };
+        const drawn = sink.document.draw(window, .{}, true, true, .{}, .{});
+        try std.testing.expect(drawn.rows >= 3);
+        var emphasized = false;
+        for (cells[0 .. @as(usize, width) * 24]) |cell| {
+            if (!cell.style.italic) continue;
+            try std.testing.expect(std.mem.eql(u8, cell.char.grapheme, "e") or std.mem.eql(u8, cell.char.grapheme, "m"));
+            emphasized = true;
+        }
+        try std.testing.expectEqual(user, emphasized);
+    };
+}
+
+test "shared message Markdown keeps a leading table inside the timestamped user band" {
+    const Viewport = @import("ConversationViewport.zig");
+    const vaxis = @import("vaxis");
+    const Sink = struct {
+        document: Viewport.Sized(1024, true) = .{},
+        pub fn feed(self: *@This(), bytes: []const u8) !void {
+            try self.document.append(bytes);
+        }
+    };
+    var sink: Sink = .{};
+    try sink.feed(Text.user_message_on);
+    try userPrefix(&sink, 1);
+    try sink.feed(Mark.body ++ Text.body_on);
+    var answer: Answer(*Sink) = undefined;
+    answer.init(&sink, "", true, .{ .viewport = .wcwidth });
+    try answer.feed("| A | B |\n| --- | --- |\n| 1 | 2 |");
+    try answer.finish();
+    try sink.feed("\n" ++ Text.body_off ++ Mark.reset ++ Text.user_message_off);
+    try sink.document.prepare();
+    try std.testing.expectEqual(@as(?usize, 5), sink.document.tableStart(0));
+    try std.testing.expect(sink.document.saidAt(0) == .sent);
+    for ([_]u16{ 20, 80 }) |width| {
+        var cells: [80 * 12]vaxis.Cell = @splat(.{});
+        var screen: vaxis.Screen = .{ .width = width, .height = 12, .width_method = .unicode, .buf = &cells };
+        const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = 12, .screen = &screen };
+        const drawn = sink.document.draw(window, .{}, true, true, .{}, .{ .user_band = .{ .index = 42 } });
+        try std.testing.expectEqual(@as(usize, 7), drawn.rows);
+        var found = false;
+        for (cells[0 .. @as(usize, width) * 12]) |cell| {
+            if (!std.mem.eql(u8, cell.char.grapheme, "2")) continue;
+            try std.testing.expectEqual(vaxis.Color{ .index = 42 }, cell.style.bg);
+            found = true;
+        }
+        try std.testing.expect(found);
     }
 }
 
@@ -1290,9 +1398,15 @@ const Shown = enum {
     }
 };
 
-fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.ActivityItem, value: protocol.ActivityItem.Message, labels: Labels, tiles: bool, shown_as: Shown, sink: anytype, colour: bool) !void {
+const Format = struct {
+    colour: bool,
+    home: []const u8,
+    destination: Destination,
+};
+
+fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.ActivityItem, value: protocol.ActivityItem.Message, labels: Labels, tiles: bool, shown_as: Shown, sink: anytype, format: Format) !void {
     if (!visibleMessage(value)) return;
-    if (messageLabel(value.state, labels)) |label| try labelRow(sink, label, colour);
+    if (messageLabel(value.state, labels)) |label| try labelRow(sink, label, format.colour);
     switch (value.origin) {
         .peer => |sender| return peerLine(sink, sender, value.admitted_at),
         .person, .action, .server_event => {},
@@ -1310,6 +1424,11 @@ fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.
             const opened = display orelse unreachable;
             var body: UserBody(@TypeOf(sink)) = undefined;
             try body.init(sink, opened.length, shown_as.opened());
+            var answer: Answer(@TypeOf(body.output())) = undefined;
+            if (value.origin == .person) {
+                answer.init(body.output(), format.home, format.colour, format.destination);
+                body.markdown = &answer;
+            }
             try stream(reads, &opened, &body);
             if (try body.finishMessage(shown_as.mark(block))) {
                 try sink.feed("\n");
@@ -1332,12 +1451,6 @@ fn open(reads: client.SessionReads, scratch: std.Io.File, item: protocol.Activit
 
 fn stream(reads: client.SessionReads, display: *const value_reads.Display, target: anytype) !void {
     if (try display.streamBound(target)) |failure| return reads.failRead(failure);
-}
-
-fn content(reads: client.SessionReads, scratch: std.Io.File, item: protocol.ActivityItem, value: content_value.Value, target: anytype, tiles: bool) !bool {
-    const display = try open(reads, scratch, item, value, tiles);
-    try stream(reads, &display, target);
-    return display.tiled;
 }
 
 pub fn toolResult(presentation: protocol.ToolPresentation, sink: anytype, colour: bool) !void {
@@ -2001,6 +2114,7 @@ pub fn render(requests: client.Requests, store: []const u8, session: []const u8,
 }
 
 pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@import("connection.zig").Name, item: protocol.ActivityItem, held: bool, sink: anytype, colour: bool, home: []const u8, destination: Destination, fold: Fold, tiles: bool) !Rendered {
+    const format: Format = .{ .colour = colour, .home = home, .destination = destination };
     const projection = Projection.from(&item.value);
     const row = projection.row;
     switch (item.value) {
@@ -2014,7 +2128,8 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
                     pub fn feed(_: *@This(), _: []const u8) !void {}
                 };
                 var discard: Discard = .{};
-                _ = try content(reads, scratch, item, value, &discard, false);
+                const display = try open(reads, scratch, item, value, false);
+                try stream(reads, &display, &discard);
             },
             .unavailable => {},
         };
@@ -2031,6 +2146,7 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
             },
             .received => |received| {
                 try peerLine(sink, received.origin.peer, received.admitted_at);
+                try renderAnswer(reads, scratch, item, received.content, tiles, sink, format);
             },
         }
         return row;
@@ -2041,21 +2157,12 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
             _ = held;
             return row;
         },
-        .received => |value| try messageWith(reads, scratch, item, value, .none, tiles, .of(fold), sink, colour),
+        .received => |value| try messageWith(reads, scratch, item, value, .none, tiles, .of(fold), sink, format),
         .user => |value| {
             if (value.origin != .person) return row;
-            try messageWith(reads, scratch, item, value, .none, tiles, .of(fold), sink, colour);
+            try messageWith(reads, scratch, item, value, .none, tiles, .of(fold), sink, format);
         },
-        .assistant => |assistant| switch (assistant.content) {
-            .value => |value| {
-                var answer: Answer(@TypeOf(sink)) = undefined;
-                answer.init(sink, home, colour, destination);
-                _ = try content(reads, scratch, item, value, &answer, false);
-                try answer.finish();
-                if (value.identity().length != 0) try Text.writeBody(sink, "\n");
-            },
-            .unavailable => try sink.feed(unavailable_body),
-        },
+        .assistant => |assistant| try renderAnswer(reads, scratch, item, assistant.content, false, sink, format),
         .tool_result, .hosted_call => unreachable,
         .turn_ended => |ended| {
             if (ended.ending.sign() == .finished) return row;
@@ -2064,7 +2171,7 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
             } else try workEnded(sink, ended.ending, ended.code.slice(), provider, &ended.report, colour);
         },
         .stop => |stop| {
-            const excluded = try excludedAtStop(reads, scratch, item, sink, colour);
+            const excluded = try excludedAtStop(reads, scratch, item, sink, format);
             if (stop.turn == null) {
                 if (excluded) try sink.feed("\n");
                 try ending(sink, .{ .mark = .stopped, .words = protocol.TurnEnding.stopped.words().? }, colour);
@@ -2076,7 +2183,22 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
     return row;
 }
 
-fn excludedAtStop(reads: client.SessionReads, scratch: std.Io.File, stop: protocol.ActivityItem, sink: anytype, colour: bool) !bool {
+fn renderAnswer(reads: client.SessionReads, scratch: std.Io.File, item: protocol.ActivityItem, shown: content_value.Available, tiles: bool, sink: anytype, format: Format) !void {
+    switch (shown) {
+        .value => |value| {
+            var answer: Answer(@TypeOf(sink)) = undefined;
+            answer.init(sink, format.home, format.colour, format.destination);
+            const display = try open(reads, scratch, item, value, tiles);
+            if (display.tiled) try sink.feed(Text.tiles_on);
+            try stream(reads, &display, &answer);
+            try answer.finish();
+            if (value.identity().length != 0) try Text.writeBody(sink, "\n");
+        },
+        .unavailable => try sink.feed(unavailable_body),
+    }
+}
+
+fn excludedAtStop(reads: client.SessionReads, scratch: std.Io.File, stop: protocol.ActivityItem, sink: anytype, format: Format) !bool {
     if (stop.value.stop.cutoff == 0) return false;
     var cursor: protocol_reply.ActivityCursor = .{ .end = stop.position - 1, .direction = .backward, .kinds = .initOne(.admission) };
     var first: ?u64 = null;
@@ -2107,7 +2229,7 @@ fn excludedAtStop(reads: client.SessionReads, scratch: std.Io.File, stop: protoc
             value.state = .excluded;
             if (wrote) try sink.feed("\n");
             wrote = true;
-            try messageWith(reads, scratch, item, value, .lasting(false), false, .whole, sink, colour);
+            try messageWith(reads, scratch, item, value, .lasting(false), false, .whole, sink, format);
             if (@hasDecl(std.meta.Child(@TypeOf(sink)), "excludedMessage")) sink.excludedMessage(value.key.slice());
         }
         cursor = page.continuation() orelse return wrote;

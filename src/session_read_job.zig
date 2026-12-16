@@ -74,6 +74,7 @@ pub const Request = struct {
     local_message_key: ?[36]u8 = null,
     accepted: ?Submission.Probe = null,
     inspection_kind: Inspection = .requests,
+    message_copy: ?feed_window.MessageCopy = null,
     command_text: [@import("pending_command.zig").command_capacity]u8 = undefined,
     command_text_length: usize = 0,
     inspection_submission: ?Submission.View = null,

@@ -20,6 +20,7 @@ pub const RenderedRow = struct {
     collapsed_count: usize = 0,
     ended_turn: ?u64 = null,
     message_key: ?[36]u8 = null,
+    has_source: bool = false,
     excluded_key: ?[36]u8 = null,
     queue_terminal: bool = false,
     at: u64 = 0,
