@@ -1,0 +1,67 @@
+[
+  {
+    "name": "chat-draft-images",
+    "size": "140x40",
+    "files": {
+      "png": "chat-draft-images@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "2e73ad7f55cc8c3a3380cb738bf095a759641009",
+    "note": "chat composer holding seven pasted images, more than the old limit of five: one tile and \u2715 each where they fit, +N for the rest",
+    "cells_sha256": "f161f5c784843ca6ad3f3eb2d29a1fc06c114b892e91be2acd234c07e7635eaa"
+  },
+  {
+    "name": "chat-draft-images",
+    "size": "46x30",
+    "files": {
+      "png": "chat-draft-images@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "2e73ad7f55cc8c3a3380cb738bf095a759641009",
+    "note": "chat composer holding seven pasted images, more than the old limit of five: one tile and \u2715 each where they fit, +N for the rest",
+    "cells_sha256": "0c594f573c1dd93fabf7c5fb0960ea42dd84de1cf34657d21f0fa87ebaa56eec"
+  },
+  {
+    "name": "chat-image-viewer",
+    "size": "140x40",
+    "files": {
+      "png": "chat-image-viewer@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "2e73ad7f55cc8c3a3380cb738bf095a759641009",
+    "note": "a click on a draft image's tile opens it big over the cleared screen; the right arrow shows the next held image",
+    "cells_sha256": "11d6ea01fca341f3b513973e39965e87deafe158b389d5b41518f440ae791ef1"
+  },
+  {
+    "name": "chat-history-images",
+    "size": "140x40",
+    "files": {
+      "png": "chat-history-images@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "2e73ad7f55cc8c3a3380cb738bf095a759641009",
+    "note": "two pasted images sent with a text line: their tiles draw above the sent text in history, where a terminal without kitty graphics keeps the [Image N] labels",
+    "cells_sha256": "653e77199f5cc554c42a18bd285d7b2ae7f3646174593f29c15f78d06d34c773"
+  },
+  {
+    "name": "chat-history-images",
+    "size": "46x30",
+    "files": {
+      "png": "chat-history-images@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "2e73ad7f55cc8c3a3380cb738bf095a759641009",
+    "note": "two pasted images sent with a text line: their tiles draw above the sent text in history, where a terminal without kitty graphics keeps the [Image N] labels",
+    "cells_sha256": "b6ec72b1feeebde0d3c15c2083ce0f76fb8451cc8986840ec1ff8941ecd23202"
+  }
+]
