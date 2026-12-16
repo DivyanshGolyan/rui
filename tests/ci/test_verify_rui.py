@@ -1571,9 +1571,9 @@ while True:
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
         state = next(state for state in scenario["states"] if state["name"] == "markdown-wrapped")
         self.assertEqual(state["open"], "Markdown retry")
-        self.assertEqual(state["sizes"], [(47, 30), (140, 40)])
-        self.assertIn({"wait": "return null; //\n     expired"}, state["steps"])
-        for text in ("return null; //", "expired", "Late request", "waits 30 s", "fails at once", "┼", "retry policy notes"):
+        self.assertEqual(state["sizes"], [(46, 30), (140, 40)])
+        self.assertIn({"wait": "return null;\n     // expired"}, state["steps"])
+        for text in ("return null;", "// expired", "Late request", "waits 30 s", "fails at once", "┼", "retry policy notes"):
             self.assertIn(text, state["expect"])
 
     def test_busy_frame_waits_for_work_text_not_a_rotating_spinner(self):

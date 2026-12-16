@@ -5166,7 +5166,7 @@
       "open": "Markdown retry",
       "needs": ["markdown"],
       "sizes": [
-        "47x30",
+        "46x30",
         "140x40"
       ],
       "steps": [
@@ -5174,12 +5174,12 @@
           "wait": "retry policy notes"
         },
         {
-          "wait": "return null; //\n     expired"
+          "wait": "return null;\n     // expired"
         }
       ],
       "expect": [
-        "return null; //",
-        "expired",
+        "return null;",
+        "// expired",
         "Late request", "waits 30 s", "fails at once", "┼",
         "retry policy notes"
       ],

@@ -8544,10 +8544,10 @@ test "SUI-33 App Session shell gutter and back control follow list visibility th
     const arena = fixture.arena.allocator();
     for ([_]struct { width: u16, column_x: u16, text_x: u16, right_x: u16 }{
         .{ .width = 140, .column_x = 49, .text_x = 116, .right_x = 132 },
-        .{ .width = 46, .column_x = 1, .text_x = 29, .right_x = 45 },
-        .{ .width = 100, .column_x = 43, .text_x = 83, .right_x = 99 },
+        .{ .width = 46, .column_x = 1, .text_x = 28, .right_x = 44 },
+        .{ .width = 100, .column_x = 43, .text_x = 82, .right_x = 98 },
         .{ .width = 99, .column_x = 8, .text_x = 75, .right_x = 91 },
-        .{ .width = 40, .column_x = 1, .text_x = 23, .right_x = 39 },
+        .{ .width = 40, .column_x = 1, .text_x = 22, .right_x = 38 },
     }) |case| {
         const width = case.width;
         const frame = try fixture.root.widget().draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = width, .height = 26 }, .cell_size = .{} });
@@ -8569,6 +8569,8 @@ test "SUI-33 App Session shell gutter and back control follow list visibility th
         try std.testing.expectEqualStrings("✓", screen.readCell(case.column_x, sent + 2).?.char.grapheme);
         const left = case.column_x;
         const right = case.right_x;
+        try std.testing.expect(right + 1 < width);
+        try std.testing.expectEqual(screen.readCell(start, sent).?.style.bg, screen.readCell(right + 1, sent).?.style.bg);
         var bottom: u16 = 0;
         while (bottom < 26 and !std.mem.eql(u8, screen.readCell(right, bottom).?.char.grapheme, "╯")) bottom += 1;
         try std.testing.expect(bottom < 26);
