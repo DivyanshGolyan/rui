@@ -546,10 +546,7 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
             cleanup.callback(mysql.drop)
             mysql.create(rui)
             if mysql_metrics_dir is not None:
-                if os.environ.get('RUI_BENCH_STAGES_OFF') == '1':
-                    mysql_cost.disable(mysql)
-                else:
-                    mysql_cost.enable(mysql)
+                mysql_cost.enable(mysql)
             env["RUI_LOOP_COST_MYSQL_URL"] = mysql.url
             subprocess.run([rui, "host", "set", "--store", store, "store.mysql.url", "env:RUI_LOOP_COST_MYSQL_URL"],
                            capture_output=True, check=True, timeout=30)
