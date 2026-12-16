@@ -36,6 +36,7 @@ SESSION = BACKGROUND.with_name("SessionDelivery.tla")
 PEER = ("Proof", "Causal", "OnlyActivity", "Once", "PairOrder", "OrdinaryInput")
 HOST_LINK = HERE / "host_link" / "HostLink.tla"
 COHORT = HERE / "cohort_group" / "CohortGroup.tla"
+LANES = HERE / "mysql_lanes" / "MysqlLanes.tla"
 DELIVERY = ("DeliveredAtMostOnce", "ResolvedOnce", "CreditsHeld")
 SAFETY = ("TypeOK", "SavedOnce", "SavedMeansSaved", "NoGapInSavedWork", "OnlyLatestOwnerWrites")
 
@@ -56,6 +57,9 @@ CHECKS = (
      ("TypeOK", "NoStrandedRead", "NoForgottenChange"), ()),
     ("cohort group, member failure and outside edits", COHORT, "Cohort.cfg",
      ("TypeOK", "TellAdmittedMeansSaved", "DeclinedNotSaved", "SavedOnlyUnedited"), ()),
+    ("mysql lanes, lost lanes and a new owner", LANES, "Lanes.cfg",
+     ("TypeOK", "SavedOnce", "SavedMeansSaved", "OnlyLatestOwnerWrites", "NoIdTwice", "NoGapInSavedWork",
+      "RedoOnlyUnsaved"), ()),
 )
 
 MUTATIONS = (
@@ -83,6 +87,9 @@ MUTATIONS = (
     (COHORT, "BreakCountGuard", "Cohort.cfg", "SavedOnlyUnedited"),
     (COHORT, "BreakAnswerReset", "Cohort.cfg", "TellAdmittedMeansSaved"),
     (COHORT, "BreakRedoAlone", "Cohort.cfg", "a temporal property"),
+    (LANES, "BreakLaneEpoch", "Lanes.cfg", "OnlyLatestOwnerWrites"),
+    (LANES, "BreakLaneLock", "Lanes.cfg", "RedoOnlyUnsaved"),
+    (LANES, "BreakQuiesce", "Lanes.cfg", "NoIdTwice"),
 )
 
 
