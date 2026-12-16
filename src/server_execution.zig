@@ -2215,14 +2215,16 @@ const ControlScan = struct {
     const width = store_module.superseded_keys;
 
     fn addModel(scan: *ControlScan, slot: *ExecutionSlot, binding: store_module.AttemptBinding, watch: ?store_module.Watch) void {
-        scan.models[scan.model_count] = .{ .binding = binding, .session = if (watch) |known| known.session else null };
+        const entry = &scan.models[scan.model_count];
+        entry.* = .{ .binding = binding, .session = if (watch) |known| known.session else null };
         scan.model_slots[scan.model_count] = slot;
         scan.model_count += 1;
         if (scan.model_count == width) scan.flush();
     }
 
     fn addBash(scan: *ControlScan, slot: *ExecutionSlot, binding: store_module.ActionAttemptBinding, session: ?change_ring.Id) void {
-        scan.bashes[scan.bash_count] = .{ .binding = binding, .session = session };
+        const entry = &scan.bashes[scan.bash_count];
+        entry.* = .{ .binding = binding, .session = session };
         scan.bash_slots[scan.bash_count] = slot;
         scan.bash_count += 1;
         if (scan.bash_count == width) scan.flush();
