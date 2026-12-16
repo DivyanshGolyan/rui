@@ -877,6 +877,49 @@ fn planHeldWritesCarryTheSurvey(case: *store_testing.Case) !void {
     try std.testing.expect(!storage.isFenced());
 }
 
+fn outsideReadRidesTheSettleCommit(case: *store_testing.Case) !void {
+    if (case.engine != .mysql or case.rerun) return;
+    for ([_]@FieldType(Mysql.State, "testing_drop"){ .none, .before_commit, .after_commit }) |drop| {
+        for ([_]bool{ false, true }) |surveyed| try settleCommitCarriesTheRead(case, drop, surveyed);
+    }
+}
+
+fn settleCommitCarriesTheRead(case: *store_testing.Case, drop: @FieldType(Mysql.State, "testing_drop"), surveyed: bool) !void {
+    var seed: PlanSnapshot = undefined;
+    try seed.open(case, 1);
+    defer seed.close();
+    const storage = &seed.storage;
+    var root: [protocol.max_store_bytes]u8 = undefined;
+    const workspace = root[0..try seed.tmp.dir.realPath(std.testing.io, &root)];
+    const state = storage.engine.mysql.state;
+    const queries = &state.connection.queries;
+    const session: []const u8 = &seed.sessions[0];
+    var found: Bounded(protocol.max_workspace_bytes) = .{ .len = 0 };
+    const deferral = storage.queue().deferOnThisThread();
+    if (surveyed) _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
+    try configureInPass(storage, workspace, 0);
+    deferral.end();
+    try std.testing.expect(storage.engine.inTransaction());
+    state.testing_drop = drop;
+    const before = queries.*;
+    const answered = storage.messagePreflight("pass-0", session, &found);
+    state.testing_drop = .none;
+    switch (drop) {
+        .none => {
+            try std.testing.expectEqual(Store.MessagePreflight.replay, try answered);
+            try std.testing.expectEqual(before + 1, queries.*);
+            try std.testing.expect(!storage.engine.inTransaction());
+        },
+        .before_commit => if (answered) |answer| try std.testing.expect(answer != .replay) else |_| {},
+        else => if (answered) |answer| try std.testing.expectEqual(Store.MessagePreflight.replay, answer) else |_| {},
+    }
+    if (storage.isFenced()) return;
+    const serial = try storage.messagePreflight("pass-0", session, &found);
+    if (answered) |answer| try std.testing.expectEqual(serial, answer) else |_| {}
+    try std.testing.expectEqual(Store.MessagePreflight.fresh, try storage.messagePreflight("fresh-key", session, &found));
+    try std.testing.expect(found.len != 0);
+}
+
 const TestingDatingState = struct {
     next_position: u64,
     contents: u64,
@@ -3875,6 +3918,10 @@ test "SH-205 plan count miss in a held MySQL group redoes earlier writes and the
 
 test "SH-204 a plan's held writes in an open MySQL group carry the dispatch survey, and the kept answer matches a fresh read" {
     try store_testing.forEachEngine(planHeldWritesCarryTheSurvey);
+}
+
+test "SH-204 an outside read that settles an open MySQL group rides its COMMIT and sees the committed writes" {
+    try store_testing.forEachEngine(outsideReadRidesTheSettleCommit);
 }
 
 test "SH-205 plan oracle compares all ordered pairs, triples and boundary widths with serial execution" {

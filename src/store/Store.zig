@@ -736,14 +736,14 @@ pub const Store = struct {
     }
 
     fn settleHeld(self: *Store, cause: CommitCause) error{StoreFenced}!void {
-        if (settleForObservation(self, cause) != .durable) return error.StoreFenced;
+        if (settleForObservation(self, cause, null) != .durable) return error.StoreFenced;
     }
 
-    fn settleForObservation(self: *Store, cause: CommitCause) Queue.Settlement {
+    fn settleForObservation(self: *Store, cause: CommitCause, follow: ?*PreflightRead) Queue.Settlement {
         self.rewindLost();
         if (self.redoPending() and self.queue().defers()) return .failed;
         if (self.isFenced()) return if (self.engine == .mysql) .committed_but_fenced else .failed;
-        const ticket = self.requestDurable(cause) orelse return .failed;
+        const ticket = self.requestDurable(cause, follow) orelse return .failed;
         return if (self.syncer().wait(ticket)) .durable else .failed;
     }
 
@@ -809,7 +809,7 @@ pub const Store = struct {
     }
 
     pub fn closeGroup(self: *Store) error{StoreFenced}!void {
-        return self.queue().run(closeGroupHeld, .{ self, CommitCause.explicit_close });
+        return self.queue().run(closeGroupHeld, .{ self, CommitCause.explicit_close, null });
     }
 
     pub fn closePass(self: *Store, reason: @import("../pass_end.zig").Reason) error{StoreFenced}!void {
@@ -822,22 +822,22 @@ pub const Store = struct {
             .cap => .pass_cap,
             .ending => .pass_ending,
             .redo => .pass_redo,
-        });
+        }, null);
         if (!self.redoPending()) self.loss().redo_alone = false;
     }
 
-    fn closeGroupHeld(self: *Store, cause: CommitCause) error{StoreFenced}!void {
+    fn closeGroupHeld(self: *Store, cause: CommitCause, follow: ?*PreflightRead) error{StoreFenced}!void {
         std.debug.assert(self.queue().owned());
         self.rewindLost();
         if (!write_batch.outlived(self.batch)) return;
-        var executor: BatchExecutor = .{ .store = self };
+        var executor: BatchExecutor = .{ .store = self, .follow = follow };
         if (executor.finishGroup(null, cause)) return;
         self.rewindLost();
         return error.StoreFenced;
     }
 
-    fn requestDurable(self: *Store, cause: CommitCause) ?Ticket {
-        closeGroupHeld(self, cause) catch if (self.isFenced()) return null;
+    fn requestDurable(self: *Store, cause: CommitCause, follow: ?*PreflightRead) ?Ticket {
+        closeGroupHeld(self, cause, follow) catch if (self.isFenced()) return null;
         return self.syncer().request(&self.engine, self.commitGeneration());
     }
 
@@ -975,27 +975,48 @@ pub const Store = struct {
     pub const MessagePreflight = enum { replay, session_gone, fresh };
 
     pub fn messagePreflight(self: *Store, key: []const u8, session: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !MessagePreflight {
-        return self.queue().run(messagePreflightHeld, .{ self, key, session, workspace });
+        var settled: PreflightRead = .{ .key = key, .session = session, .row = .{ .workspace = workspace } };
+        return self.queue().runFollowed(messagePreflightHeld, .{ self, &settled }, &settled);
     }
 
-    fn messagePreflightHeld(self: *Store, key: []const u8, session: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !MessagePreflight {
+    fn messagePreflightHeld(self: *Store, settled: *const PreflightRead) !MessagePreflight {
+        if (settled.answered and !self.isFenced()) return settled.answer();
+        var read: PreflightRead = .{ .key = settled.key, .session = settled.session, .row = .{ .workspace = settled.row.workspace } };
         const entry = try enter(self, .none);
         defer entry.release();
         var access: EdgeAccess(.read, Ordinary.none) = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.none, messagePreflightOn(&access, key, session, workspace));
+        return entry.finish(Ordinary.none, read.run(&access));
     }
 
-    fn messagePreflightOn(a: anytype, key: []const u8, session: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !MessagePreflight {
-        var saved: command_domain.saved_command.Result = undefined;
-        command_domain.lookupCommand(a, key, &saved);
-        var row: agents_md_domain.workspace.Row = .{ .workspace = workspace };
-        var found: store_access.Found = .missing;
-        a.readInto(agents_md_domain.workspace, .{ .session = session }, &row, &found);
-        try a.run();
-        if (saved != null) return .replay;
-        return if (found.get()) .fresh else .session_gone;
-    }
+    const PreflightRead = struct {
+        key: []const u8,
+        session: []const u8,
+        saved: command_domain.saved_command.Result = undefined,
+        row: agents_md_domain.workspace.Row,
+        found: store_access.Found = .missing,
+        answered: bool = false,
+
+        pub fn queue(read: *PreflightRead, a: anytype) void {
+            command_domain.lookupCommand(a, read.key, &read.saved);
+            a.readInto(agents_md_domain.workspace, .{ .session = read.session }, &read.row, &read.found);
+        }
+
+        pub fn followed(read: *PreflightRead) void {
+            read.answered = true;
+        }
+
+        fn run(read: *PreflightRead, a: anytype) !MessagePreflight {
+            read.queue(a);
+            try a.run();
+            return read.answer();
+        }
+
+        fn answer(read: *const PreflightRead) MessagePreflight {
+            if (read.saved != null) return .replay;
+            return if (read.found.get()) .fresh else .session_gone;
+        }
+    };
 
     pub fn creationHint(self: *Store, key: []const u8, parent: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !bool {
         return self.queue().run(commandExistsHeld, .{ self, key, parent, workspace });
@@ -2880,7 +2901,7 @@ pub const Store = struct {
             if (timed and self.engine == .mysql) self.engine.mysql.noteTicketAsk();
             return self.syncer().askUncommitted(self.commitGeneration());
         }
-        return self.requestDurable(.queue_observation) orelse error.StoreFenced;
+        return self.requestDurable(.queue_observation, null) orelse error.StoreFenced;
     }
 
     pub fn durable(self: *Store, ticket: Ticket) bool {
@@ -3484,6 +3505,7 @@ fn batchControl(self: *Store, control: write_batch.Control) !void {
 
 const BatchExecutor = struct {
     store: *Store,
+    follow: ?*Store.PreflightRead = null,
 
     pub fn apply(executor: *BatchExecutor, state: write_batch.State) void {
         executor.store.batch = state;
@@ -3543,7 +3565,7 @@ const BatchExecutor = struct {
         if (store.engine != .mysql) return store.engine.control(.commit);
         try store.engine.mysql.queueCommit();
         var closing: GroupCommit = .{ .engine = &store.engine };
-        commitWithSurvey(store, &closing, null);
+        commitWithSurvey(store, &closing, executor.follow);
         if (closing.failure) |err| return err;
         if (store.identities().survey.kept == .fresh) store.identities().survey.kept = .ready;
     }
@@ -3771,9 +3793,9 @@ fn clearTouchOracleForTesting(self: *Store) void {
     }
 }
 
-fn settleBatch(context: *anyopaque) Queue.Settlement {
+fn settleBatch(context: *anyopaque, follow: ?*anyopaque) Queue.Settlement {
     const self: *Store = @ptrCast(@alignCast(context));
-    return self.settleForObservation(.queue_observation);
+    return self.settleForObservation(.queue_observation, @ptrCast(@alignCast(follow)));
 }
 
 pub fn fence(self: *Store, err: anytype) @TypeOf(err) {
