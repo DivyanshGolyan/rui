@@ -1955,7 +1955,7 @@ pub const AdmitModel = struct {
     };
 
     pub const Starting = struct {
-        start: historical_domain.StartWhenIdle,
+        start: historical_domain.RequestStart,
         selector: *const @FieldType(Store, "selector"),
         request: historical_domain.SettingsRead = undefined,
     };
@@ -2171,14 +2171,20 @@ pub const AdmitModel = struct {
 
     pub fn follow(member: Input, answer: *const Group.Answer) ?*historical_domain.SettingsRead {
         const starting = member.starting orelse return null;
-        if (answer.verdict != .committed or !starting.start.open(answer.verdict.committed.permit.binding)) return null;
-        starting.start.resumeFor(&member.session);
+        if (starting.start.opened) {
+            if (!starting.start.unasked()) return null;
+        } else {
+            if (answer.verdict != .committed or !starting.start.open(answer.verdict.committed.permit.binding)) return null;
+            starting.start.resumeFor(&member.session);
+        }
         starting.request = .init(starting.start.view, starting.start.settings, starting.selector);
         return &starting.request;
     }
 
     pub fn followed(maybe: ?*historical_domain.SettingsRead, answer: ?*Group.Answer) void {
         const read = maybe orelse return;
+        const starting: *Starting = @fieldParentPtr("request", read);
+        if (starting.start.opened) return read.keepUnanswered();
         const started = read.finishStart(answer != null);
         if (answer) |saved| saved.verdict.committed.request_started = started;
     }

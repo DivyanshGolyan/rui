@@ -1636,6 +1636,42 @@ test "an admission joining an open MySQL group still carries the request's setti
     }.run);
 }
 
+test "a member admitted earlier and opened just before an admission reads its settings with that admission, and keeps a cold read when the admission writes nothing" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const opened = try configureTestSession(&storage, "opened");
+            const next = try configureTestSession(&storage, "next");
+            try submitTestMessage(&storage, &tmp, "one", "one", opened.slice(), "one");
+            const first = (try storage.admitModelAttemptInto(.message, .{}, null)).?;
+            const mapped = try @import("../../os/pages.zig").Mapped(model_admission_domain.AdmissionPreparation).map();
+            defer mapped.unmap();
+            mapped.value.init();
+            defer mapped.value.deinit();
+            var out: [2]model_admission_domain.AttemptAdmission = undefined;
+            for ([_]bool{ false, true }) |writes| {
+                var view: TestingPage = undefined;
+                var settings: HistoricalSettings = undefined;
+                view.pageFor(&storage).open(first.permit.binding);
+                defer view.close();
+                if (writes) try submitTestMessage(&storage, &tmp, "two", "two", next.slice(), "two");
+                const start: historical_domain.RequestStart = .{ .view = view.pageFor(&storage), .settings = &settings, .opened = true };
+                try std.testing.expectEqual(@intFromBool(writes), try storage.admitModels(.message, .{}, start, mapped.value, &out));
+                const before = storage.testing_content_work.rounds;
+                try view.settings(&settings);
+                try std.testing.expectEqualStrings(opened.slice(), settings.session.slice());
+                const carried = writes and storage.engine.batches();
+                try std.testing.expectEqual(carried, before == storage.testing_content_work.rounds);
+            }
+        }
+    }.run);
+}
+
 test "a request start reads the first history round from where its caller remembers the Session resuming, with the admission or after it, and a stale memory costs only that round" {
     try store_testing.forEachEngine(struct {
         const Variant = enum { right, no_memory, other_position, other_base, other_tools };
@@ -1704,7 +1740,7 @@ test "a request start reads the first history round from where its caller rememb
                 var memory: Memory = .{ .session = session.slice(), .resume_from = if (variant == .no_memory) null else remembered };
                 var view: TestingPage = undefined;
                 var settings: HistoricalSettings = undefined;
-                const start: historical_domain.StartWhenIdle = .{
+                const start: historical_domain.RequestStart = .{
                     .view = view.pageFor(&storage),
                     .settings = &settings,
                     .remembered = .{ .context = &memory, .of = Memory.of },
