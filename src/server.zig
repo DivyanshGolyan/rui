@@ -3202,12 +3202,9 @@ test "Host settings fields decide fenced MySQL shutdown once at the return bound
             return std.testing.io.vtable.operate(userdata, operation);
         }
     };
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = try @import("socket_fixture.zig").Directory.init();
     defer tmp.cleanup();
-    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const root_len = try tmp.dir.realPath(std.testing.io, &root);
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const interface = try std.fmt.bufPrint(&path_buffer, "{s}/interface", .{root[0..root_len]});
+    const interface = tmp.root[0..tmp.root_len];
     var vtable = std.testing.io.vtable.*;
     vtable.dirDeleteFile = Probe.delete;
     vtable.operate = Probe.operate;
