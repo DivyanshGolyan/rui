@@ -1,0 +1,135 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "chat-image-viewer",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-image-viewer",
+        "size": "140x40",
+        "files": {
+          "png": "chat-image-viewer@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "519fce0fd772d5318e2ba614c5bd2aee49112988",
+        "note": "a click on a draft image's tile opens it big over the cleared screen; the right arrow shows the next held image",
+        "cells_sha256": "11d6ea01fca341f3b513973e39965e87deafe158b389d5b41518f440ae791ef1"
+      }
+    },
+    {
+      "name": "chat-history-images",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-history-images",
+        "size": "140x40",
+        "files": {
+          "png": "chat-history-images@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "519fce0fd772d5318e2ba614c5bd2aee49112988",
+        "note": "two pasted images sent with a text line: their tiles draw above the sent text in history, where a terminal without kitty graphics keeps the [Image N] labels",
+        "cells_sha256": "08ddc16c0c6a3f02af3f664878f99ac9c2c6aa3a96c49fb6536d249ab05f0c79"
+      }
+    },
+    {
+      "name": "chat-history-images",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-history-images",
+        "size": "46x30",
+        "files": {
+          "png": "chat-history-images@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "519fce0fd772d5318e2ba614c5bd2aee49112988",
+        "note": "two pasted images sent with a text line: their tiles draw above the sent text in history, where a terminal without kitty graphics keeps the [Image N] labels",
+        "cells_sha256": "b6ec72b1feeebde0d3c15c2083ce0f76fb8451cc8986840ec1ff8941ecd23202"
+      }
+    },
+    {
+      "name": "markdown-wrapped",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "markdown-wrapped",
+        "size": "46x30",
+        "files": {
+          "png": "markdown-wrapped@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "519fce0fd772d5318e2ba614c5bd2aee49112988",
+        "note": "12c-markdown-wrapped: pin the four-space code continuation while narrow, then resize to the sidebar layout",
+        "cells_sha256": "c6869760325493b2502247a952c092ee02a44239d9c3e2f8564452b56f9b5330"
+      }
+    },
+    {
+      "name": "markdown-wrapped",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "markdown-wrapped",
+        "size": "140x40",
+        "files": {
+          "png": "markdown-wrapped@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "519fce0fd772d5318e2ba614c5bd2aee49112988",
+        "note": "12c-markdown-wrapped: pin the four-space code continuation while narrow, then resize to the sidebar layout",
+        "cells_sha256": "2e304fff4ab529ad94724e18fe5ba7fb0cfbbe4adb7ce7636cb11fd0ffcfa34c"
+      }
+    },
+    {
+      "name": "markdown-fence",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "markdown-fence",
+        "size": "140x40",
+        "files": {
+          "png": "markdown-fence@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "519fce0fd772d5318e2ba614c5bd2aee49112988",
+        "note": "Top-level tilde fence with a longer closer and a shorter run inside the code",
+        "cells_sha256": "2bb0d06d1792a6aadab8d081e642f7eccf2b5352b94ec2761eb4208a24759666"
+      }
+    },
+    {
+      "name": "markdown-fence",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "markdown-fence",
+        "size": "46x30",
+        "files": {
+          "png": "markdown-fence@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "519fce0fd772d5318e2ba614c5bd2aee49112988",
+        "note": "Top-level tilde fence with a longer closer and a shorter run inside the code",
+        "cells_sha256": "57a0fd0d8c195dee7a104998fd3cab2dcfb0f2ce9283f19bd8543e9f4a037822"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
