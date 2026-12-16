@@ -929,14 +929,13 @@ pub const Store = struct {
     }
 
     pub fn releaseScratch(self: *Store) void {
-        self.shard().scratch_use = .none;
+        self.shard().useScratch(.none);
     }
 
     pub fn scratch(self: *Store, use: ScratchUse) *align(scratch_align) [scratch_bytes]u8 {
         std.debug.assert(self.queue().owned());
-        std.debug.assert(self.shard().scratch_use == .none or self.shard().scratch_use == use);
         if (@import("builtin").is_test and use == .report) self.testing_report_uses +%= 1;
-        self.shard().scratch_use = use;
+        self.shard().useScratch(use);
         return &self.shard().scratch;
     }
 
@@ -2283,7 +2282,7 @@ pub const Store = struct {
     fn settleActionAttemptHeld(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: AttemptResult, faults: Faults) !ActionSettlement {
         comptime std.debug.assert(@sizeOf(content_parts.Saving) <= scratch_bytes and @alignOf(content_parts.Saving) <= scratch_align);
         const saving: *content_parts.Saving = @ptrCast(@alignCast(self.scratch(.action)));
-        defer self.shard().scratch_use = .none;
+        defer self.releaseScratch();
         try result.value.save(saving);
         const text = switch (result.value) {
             .text => |text| text,
@@ -2341,7 +2340,7 @@ pub const Store = struct {
 
     fn resolveImportedCallHeld(self: *Store, session: []const u8, step: history_import_domain.Step, call_id: []const u8, recorded: ImportedResult, faults: Faults) !import_result.Answer {
         const saving: *content_parts.Saving = @ptrCast(@alignCast(self.scratch(.action)));
-        defer self.shard().scratch_use = .none;
+        defer self.releaseScratch();
         switch (recorded) {
             .succeeded, .failed => |value| try value.save(saving),
             .lost => {},
@@ -3304,6 +3303,11 @@ pub const Shard = struct {
         admitted_len: u8 = 0,
         announce_peer: bool = false,
     };
+
+    fn useScratch(shard: *Shard, use: ScratchUse) void {
+        std.debug.assert(use == .none or shard.scratch_use == .none or shard.scratch_use == use);
+        shard.scratch_use = use;
+    }
 };
 
 const ScratchUse = enum(u8) { none, configuration, settlement, action, report };
@@ -3474,7 +3478,7 @@ pub const Entry = struct {
     pub fn release(self: Entry) void {
         const store = self.store;
         store.engine.releaseEntry();
-        store.shard().scratch_use = .none;
+        store.releaseScratch();
         const reruns = store.engine == .mysql and store.engine.mysql.defersFence();
         if (store.engine.totalChanges() != self.changes and !reruns) {
             if (@import("builtin").is_test) if (untouchedForTesting(store)) |id|
