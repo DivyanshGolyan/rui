@@ -2855,6 +2855,26 @@ pub const Store = struct {
         return self.queue().run(operationSupersededByControlHeld, .{ self, binding });
     }
 
+    pub fn supersededSince(self: *Store, since: u64, models: []model_settlement_domain.SupersededModel, bashes: []model_settlement_domain.SupersededBash) !u64 {
+        return self.queue().run(supersededSinceHeld, .{ self, since, models, bashes });
+    }
+
+    fn supersededSinceHeld(self: *Store, since: u64, models: []model_settlement_domain.SupersededModel, bashes: []model_settlement_domain.SupersededBash) !u64 {
+        var named: [model_settlement_domain.superseded_sessions]change_ring.Id = undefined;
+        const controls = controls: {
+            const changes = self.lockChanges();
+            defer self.unlockChanges();
+            break :controls changes.controls(since, self.touchedSessions(), &named);
+        };
+        if (!model_settlement_domain.reached(&controls, models, bashes)) return controls.through;
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: ReadAccess = .open(&entry);
+        defer access.deinit();
+        try entry.finish(Ordinary.none, model_settlement_domain.scan(&access, &controls, models, bashes));
+        return controls.through;
+    }
+
     fn operationSupersededByControlHeld(self: *Store, binding: AttemptBinding) !?SupersedingControl {
         const entry = try enter(self, .none);
         defer entry.release();

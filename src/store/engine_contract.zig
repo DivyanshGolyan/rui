@@ -2678,6 +2678,11 @@ fn plainTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repl
     meter.start();
     try std.testing.expect(try replies.keep(storage.operationSupersededByControl(binding)) == null);
     try meter.stop(.operationSupersededByControl);
+    var superseded = [_]@import("domain/model_settlement.zig").SupersededModel{.{ .binding = binding, .session = null }};
+    meter.start();
+    _ = try storage.supersededSince(0, &superseded, &.{});
+    try meter.stop(.supersededSince);
+    try std.testing.expect(superseded[0].control == null);
     meter.start();
     try storage.withDispatchHandoff(binding, null, try storage.durableTicket(), {}, Launch.run);
     try meter.stop(.withDispatchHandoff);

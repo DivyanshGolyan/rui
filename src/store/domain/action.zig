@@ -1048,23 +1048,35 @@ pub const RevokeSender = struct {
     pub fn committed(_: *const RevokeSender) Result {}
 };
 
-const superseding_stop = rsql.Read(.{
+pub const SupersedingStops = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT coalesce((" ++ actionStopKeysSql("action", "operation") ++ " ORDER BY source_stop.command_seq LIMIT 1),'rui.core/action-stop') AS command_key " ++
-        "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
-        "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND action." ++ action_attempted_sql ++ " AND (EXISTS(" ++ actionStopKeysSql("action", "operation") ++ ") OR " ++ rules.render(directStop("action")) ++ ")",
-    .Args = struct { action_id: u64, parent_operation_id: u64 },
-    .Row = struct { command_key: Bounded(idempotency_key.max_bytes) },
-    .cardinality = .optional,
+    .sql = "SELECT k.id,coalesce((" ++ actionStopKeysSql("action", "operation") ++ " ORDER BY source_stop.command_seq LIMIT 1),'rui.core/action-stop') AS command_key " ++
+        "FROM @rows(?1) k JOIN action_operation action ON action.action_id=k.action_id AND action.parent_operation_id=k.parent_operation_id JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
+        "WHERE action." ++ action_attempted_sql ++ " AND (EXISTS(" ++ actionStopKeysSql("action", "operation") ++ ") OR " ++ rules.render(directStop("action")) ++ ")",
+    .Args = rsql.RowListOf(struct { id: u64, action_id: u64, parent_operation_id: u64 }, superseded_keys),
+    .Row = struct { id: u64, command_key: Bounded(idempotency_key.max_bytes) },
+    .cardinality = .each,
 });
 
+pub const superseded_keys = 64;
+
 pub fn actionSupersededByStop(a: anytype, binding: ActionAttemptBinding) !?SupersedingControl {
-    var stop: superseding_stop.Result = undefined;
-    a.read(superseding_stop, .{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id }, &stop);
+    var keys: SupersedingStops.Args.Buffer = .{};
+    keys.add(.{ .id = 0, .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id });
+    var stop: StopFound = .{};
+    a.readEach(SupersedingStops, keys.args(), 1, &stop);
     try a.run();
-    const row = stop orelse return null;
-    return .{ .command_key = row.command_key };
+    return stop.control;
 }
+
+const StopFound = struct {
+    control: ?SupersedingControl = null,
+
+    pub fn visit(found: *StopFound, row: *const SupersedingStops.Row) bool {
+        found.control = .{ .command_key = row.command_key };
+        return true;
+    }
+};
 
 const message_cutoff_sql = "coalesce((SELECT max(m.admission_id) FROM admission m WHERE m.session_ref=action.session_ref),0)";
 

@@ -2,6 +2,7 @@ const peer = @import("peer.zig");
 const session_id = @import("../../session_id.zig");
 const compaction_writer = @import("compaction_writer.zig");
 const std = @import("std");
+const change_ring = @import("../../change_ring.zig");
 const history_totals = @import("../../history_totals.zig");
 const session_state = @import("../../session_state.zig");
 const model_attempt = @import("model_attempt.zig");
@@ -273,20 +274,27 @@ pub const AttemptSession = struct {
     }
 };
 
-const superseding_control = rsql.Read(.{
-    .sql = "SELECT turn_id,attempt_ordinal,interrupted_by_command_key FROM model_call WHERE operation_id=?1",
-    .Args = struct { operation_id: u64 },
-    .Row = struct { turn_id: i64, attempt_ordinal: i64, interrupted_by_command_key: ?Bounded(idempotency_key.max_bytes) },
-    .cardinality = .optional,
+pub const SupersedingControls = rsql.Read(.{
+    .sql = "SELECT k.id,o.turn_id,o.attempt_ordinal,o.interrupted_by_command_key FROM @rows(?1) k JOIN model_call o ON o.operation_id=k.operation_id " ++
+        "WHERE o.interrupted_by_command_key IS NOT NULL",
+    .Args = rsql.RowListOf(struct { id: u64, operation_id: u64 }, @import("action.zig").superseded_keys),
+    .Row = struct { id: u64, turn_id: i64, attempt_ordinal: i64, interrupted_by_command_key: Bounded(idempotency_key.max_bytes) },
+    .cardinality = .each,
 });
 
-pub fn operationSupersededByControl(a: anytype, binding: AttemptBinding) !?SupersedingControl {
-    var found: superseding_control.Result = undefined;
-    a.read(superseding_control, .{ .operation_id = binding.operation_id }, &found);
-    try runOperationRead(a);
-    const row = found orelse return null;
+pub fn supersededAttempt(row: *const SupersedingControls.Row, binding: AttemptBinding) ?SupersedingControl {
     if (!namesAttempt(row.turn_id, row.attempt_ordinal, binding)) return null;
-    return .{ .command_key = row.interrupted_by_command_key orelse return null };
+    return .{ .command_key = row.interrupted_by_command_key };
+}
+
+pub fn operationSupersededByControl(a: anytype, binding: AttemptBinding) !?SupersedingControl {
+    var keys: SupersedingControls.Args.Buffer = .{};
+    keys.add(.{ .id = 0, .operation_id = binding.operation_id });
+    var model = [_]SupersededModel{.{ .binding = binding, .session = null }};
+    var found: Found(SupersedingControls.Row, SupersededModel) = .{ .candidates = &model };
+    a.readEach(SupersedingControls, keys.args(), 1, &found);
+    try runOperationRead(a);
+    return model[0].control;
 }
 
 const claim_auth_refresh = rsql.Write(.{
@@ -2663,4 +2671,79 @@ test "a failure close fills the context exactly when its turn ends with the cont
     for ([_]failure_settlement.Close{ .resource_exceeded, .retry_exhausted }) |close| {
         try std.testing.expectEqual(closedOutcome(close).ending(false) == .context_full, close.fillsContext());
     }
+}
+
+pub const superseded_sessions = 64;
+
+pub const SupersededModel = struct {
+    binding: AttemptBinding,
+    session: ?change_ring.Id,
+    control: ?SupersedingControl = null,
+};
+
+pub const SupersededBash = struct {
+    binding: action_domain.ActionAttemptBinding,
+    session: ?change_ring.Id,
+    control: ?SupersedingControl = null,
+};
+
+pub fn reached(controls: *const change_ring.Controls, models: []const SupersededModel, bashes: []const SupersededBash) bool {
+    for (models) |*model| if (reaches(controls, model)) return true;
+    for (bashes) |*bash| if (reaches(controls, bash)) return true;
+    return false;
+}
+
+fn reaches(controls: *const change_ring.Controls, candidate: anytype) bool {
+    return controls.reaches(if (candidate.session) |*session| session else null);
+}
+
+pub fn scan(a: anytype, controls: *const change_ring.Controls, models: []SupersededModel, bashes: []SupersededBash) !void {
+    var model_next: usize = 0;
+    var bash_next: usize = 0;
+    while (model_next < models.len or bash_next < bashes.len) {
+        var model_keys: SupersedingControls.Args.Buffer = .{};
+        var model_found: Found(SupersedingControls.Row, SupersededModel) = .{ .candidates = models };
+        model_next = gather(controls, models, model_next, &model_keys, struct {
+            fn key(id: usize, model: *const SupersededModel) SupersedingControls.Args.Row {
+                return .{ .id = id, .operation_id = model.binding.operation_id };
+            }
+        }.key);
+        var bash_keys: action_domain.SupersedingStops.Args.Buffer = .{};
+        var bash_found: Found(action_domain.SupersedingStops.Row, SupersededBash) = .{ .candidates = bashes };
+        bash_next = gather(controls, bashes, bash_next, &bash_keys, struct {
+            fn key(id: usize, bash: *const SupersededBash) action_domain.SupersedingStops.Args.Row {
+                return .{ .id = id, .action_id = bash.binding.action_id, .parent_operation_id = bash.binding.parent_operation_id };
+            }
+        }.key);
+        if (model_keys.count != 0) a.readEach(SupersedingControls, model_keys.args(), model_keys.count, &model_found);
+        if (bash_keys.count != 0) a.readEach(action_domain.SupersedingStops, bash_keys.args(), bash_keys.count, &bash_found);
+        if (model_keys.count == 0 and bash_keys.count == 0) return;
+        try a.run();
+        if (model_found.corrupt or bash_found.corrupt) return error.CorruptStore;
+    }
+}
+
+fn gather(controls: *const change_ring.Controls, candidates: anytype, from: usize, keys: anytype, comptime key: anytype) usize {
+    var next = from;
+    while (next < candidates.len and keys.count < action_domain.superseded_keys) : (next += 1) {
+        if (reaches(controls, &candidates[next])) keys.add(key(next, &candidates[next]));
+    }
+    return next;
+}
+
+fn Found(comptime Row: type, comptime Candidate: type) type {
+    return struct {
+        candidates: []Candidate,
+        corrupt: bool = false,
+
+        pub fn visit(found: *@This(), row: *const Row) bool {
+            if (row.id >= found.candidates.len) {
+                found.corrupt = true;
+                return false;
+            }
+            const candidate = &found.candidates[row.id];
+            candidate.control = if (Candidate == SupersededModel) supersededAttempt(row, candidate.binding) else .{ .command_key = row.command_key };
+            return true;
+        }
+    };
 }
