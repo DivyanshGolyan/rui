@@ -18,10 +18,10 @@ const max_hosted_texts = @typeInfo(@FieldType(protocol.ActivityItem.HostedBody, 
 pub fn run(store: *storage.Store, arena: std.mem.Allocator, input: *const storage.CoreActionInput, faults: storage.Faults) !void {
     const arguments = try arena.create(core.ReadTranscript);
     arguments.* = .{};
-    const check: core.ReadTranscriptCheck = if (input.arguments.length > core.read_transcript_max_argument_bytes)
+    const check: core.ReadTranscriptCheck = if (input.arguments.reference.length > core.read_transcript_max_argument_bytes)
         .{ .rejected = "the arguments take more than 4096 bytes" }
     else check: {
-        const bytes = try arena.alloc(u8, @intCast(input.arguments.length));
+        const bytes = try arena.alloc(u8, @intCast(input.arguments.reference.length));
         try store.readCoreArguments(input, bytes);
         break :check try core.checkReadTranscript(arena, bytes, arguments);
     };

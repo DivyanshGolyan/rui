@@ -453,7 +453,7 @@ test "start_agent binds the first request to the selected connection or refuses 
                         try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
                     }
                     const action = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
-                    const input_bytes = try arena.alloc(u8, @intCast(action.arguments.length));
+                    const input_bytes = try arena.alloc(u8, @intCast(action.arguments.reference.length));
                     try storage.readCoreArguments(&action, input_bytes);
                     const start = try arena.create(core_tools.StartAgent);
                     try std.testing.expect(try core_tools.checkStartAgentWithPresets(arena, input_bytes, &presets, start) == .accepted);
