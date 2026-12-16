@@ -14,8 +14,6 @@ pub fn Blob(comptime capacity: usize) type {
     };
 }
 
-/// Bytes decoded into a reader's free memory instead of a fixed array. One row's Spills share
-/// a Room in column order; bytes that do not fit read as absent, the same as NULL.
 pub const Spill = struct {
     room: *Room,
     bytes: ?[]const u8 = null,
