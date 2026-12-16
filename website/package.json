@@ -1,0 +1,22 @@
+{
+  "name": "rui-browser-trial",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test *.test.mjs",
+    "preview": "node preview.mjs",
+    "browser": "node browser.mjs"
+  },
+  "dependencies": {
+    "@fontsource-variable/geist": "5.3.1",
+    "@fontsource-variable/jetbrains-mono": "5.3.1",
+    "@xterm/xterm": "6.0.0",
+    "@xterm/addon-fit": "0.11.0",
+    "unkernel": "0.3.0-261211-8c60aa6"
+  },
+  "devDependencies": {
+    "playwright": "1.66.0",
+    "wrangler": "4.173.1"
+  }
+}

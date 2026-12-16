@@ -1,0 +1,11 @@
+name = "rui-local-gateway-test"
+main = "fixture.mjs"
+compatibility_date = "2026-01-01"
+workers_dev = false
+preview_urls = false
+[[durable_objects.bindings]]
+name = "BUDGET"
+class_name = "Fixture"
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Fixture"]

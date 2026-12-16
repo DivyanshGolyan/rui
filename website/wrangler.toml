@@ -1,0 +1,25 @@
+name = "rui-browser-trial"
+main = "worker.mjs"
+compatibility_date = "2026-01-01"
+workers_dev = false
+preview_urls = false
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+run_worker_first = true
+
+[vars]
+HOMEPAGE = "off"
+
+[[r2_buckets]]
+binding = "IMAGES"
+bucket_name = "rui-trial-images"
+
+[[durable_objects.bindings]]
+name = "BUDGET"
+class_name = "Budget"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Budget"]
