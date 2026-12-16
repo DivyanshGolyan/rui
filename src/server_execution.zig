@@ -2273,7 +2273,7 @@ fn cancelSupersededTransfer(run: *Run, workspace: *Workspace, slot: *ExecutionSl
     switch (slot.*) {
         .model_preparing => |active| {
             run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), active.binding);
-            workspace.model_preparation.cancel();
+            if (!active.queued) workspace.model_preparation.cancel();
             finishCustodyNow(run, slot);
         },
         .model_authenticating => |*active| {
@@ -6365,6 +6365,7 @@ test "while a call prepares, one admission queues every ready chat without a req
     var directory = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{});
     defer directory.close(std.testing.io);
     const workspace = workspace_buffer[0..try directory.realPath(std.testing.io, &workspace_buffer)];
+    var sessions: [2]@FieldType(@import("command_reply.zig").AcceptedConfiguration, "session") = undefined;
     for (0..2) |i| {
         var name: [32]u8 = undefined;
         var command: wire_request.ConfigureCommand = .{};
@@ -6380,6 +6381,7 @@ test "while a call prepares, one admission queues every ready chat without a req
         command.configuration.reasoning_effort.state = .explicit_null;
         const configured = try storage.configure(&command, .{});
         try std.testing.expect(configured == .accepted);
+        sessions[i] = configured.accepted.session;
         const file = try tmp.dir.createFile(std.testing.io, try std.fmt.bufPrint(&name, "queued-message-{d}", .{i}), .{ .read = true });
         try file.writeStreamingAll(std.testing.io, "hello");
         try file.sync(std.testing.io);
@@ -6444,8 +6446,23 @@ test "while a call prepares, one admission queues every ready chat without a req
     try checkSharedPreparation(run.slots.entries(), &model_preparation, null);
     startOldestModel(&run, &model_preparation);
     try std.testing.expectEqual(started, startedModel(&run).?);
-    model_preparation.cancel();
-    for (run.slots.entries()) |*entry| if (entry.slot == .model_preparing) finishCustodyNow(&run, &entry.slot);
+
+    var workspace_state: Workspace = undefined;
+    workspace_state.model_preparation = model_preparation;
+    for ([_][]const u8{ "queued-stop-1", "queued-stop-0" }, [_]usize{ 1, 0 }) |key, index| {
+        var stop: protocol.SessionStopCommand = .{};
+        try stop.key.set(key);
+        try stop.session.set(sessions[index].slice());
+        try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+        reconcileControlsSince(&run, &workspace_state);
+        if (index == 1) {
+            try std.testing.expectEqual(@as(usize, 1), run.slots.count(.model_preparing));
+            try std.testing.expectEqual(started, startedModel(&run).?);
+            try std.testing.expect(workspace_state.model_preparation.state.active);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), run.slots.count(.model_preparing));
+    try std.testing.expect(!workspace_state.model_preparation.state.active);
 }
 
 test "closed Bash delivery retains its payload with detached custody" {
