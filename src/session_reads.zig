@@ -641,6 +641,14 @@ fn shownItem(item: *const activity_facts.Item) bool {
     };
 }
 
+fn messageContent(item: *const activity_facts.Item) content_value.Available {
+    return switch (item.value) {
+        .user, .received => |message| message.content,
+        .assistant => |answer| answer.content,
+        else => .unavailable,
+    };
+}
+
 fn rowOf(item: activity_facts.Item, key: Key, offset: u64, session: []const u8) RenderedRow {
     return .{
         .key = key,
@@ -648,6 +656,7 @@ fn rowOf(item: activity_facts.Item, key: Key, offset: u64, session: []const u8) 
         .length = 0,
         .tight = false,
         .at = item.at,
+        .has_source = messageContent(&item) == .value,
         .ended_turn = switch (item.value) {
             .turn_ended => |ended| if (std.mem.eql(u8, ended.session.slice(), session)) ended.turn else null,
             else => null,
@@ -953,7 +962,6 @@ const RowCapture = struct {
 pub fn copyAnswer(raw: *anyopaque, task: *Task) !void {
     const job: *Job = @ptrCast(@alignCast(raw));
     const requests = task.requests();
-    const answer = (try lastAnswer(requests, job.env.store, job.env.session)) orelse return;
     const Sink = struct {
         io: std.Io,
         file: std.Io.File,
@@ -965,6 +973,32 @@ pub fn copyAnswer(raw: *anyopaque, task: *Task) !void {
             if (self.code) |*code| code.feed(bytes);
         }
     };
+    if (job.request.message_copy) |message| {
+        const key = message.key;
+        const page = switch (try requests.activityPage(job.env.store, job.env.session, .{
+            .position = key.position - 1,
+            .limit = 1,
+        })) {
+            .page => |value| value,
+            .failure => |failure| return requests.failRead(failure),
+        };
+        if (page.facts.count != 1) return error.ActivityTargetMissing;
+        const item = &page.facts.items[0];
+        if (item.position != key.position or item.ordinal != key.ordinal) return error.ActivityTargetMissing;
+        const source = messageContent(item);
+        if (source == .unavailable) return error.ActivityTargetMissing;
+        const display = switch (try value_reads.Display.open(requests, job.env.store, job.env.session, .{ .position = key.position, .ordinal = key.ordinal }, source.value, message.tiles, job.env.files.parts)) {
+            .display => |display| display,
+            .failure => |failure| return requests.failRead(failure),
+        };
+        try job.env.files.scratch.setLength(task.io, 0);
+        var sink: Sink = .{ .io = task.io, .file = job.env.files.scratch, .code = null };
+        if (try display.streamBound(&sink)) |failure| return requests.failRead(failure);
+        if (sink.offset != display.length) return error.ContentLengthMismatch;
+        if (sink.offset != 0) job.result.copied = answer_copy.clipboard(.{ .start = 0, .length = sink.offset });
+        return;
+    }
+    const answer = (try lastAnswer(requests, job.env.store, job.env.session)) orelse return;
     const copy = job.request.inspection_kind.copy;
     if (copy == .file) {
         var name: [copy_name_bytes]u8 = undefined;
@@ -1553,11 +1587,52 @@ test "SUI-164 one observation read settles an accepted Message on the Store that
     }
 }
 
+test "whole message source copies the selected Activity Markdown without reading the latest answer" {
+    const markdown = "# Heading\n\n**bold** [link](https://example.org)\n";
+    const texts = [_][]const u8{ "other", markdown, "latest" };
+    const content: content_value.Value = .{ .text = .{ .length = markdown.len, .digest = protocol.contentDigest(markdown) } };
+    var message = FakeHost.message(1).admission;
+    message.state = .applied;
+    message.turn = 1;
+    message.content = .{ .value = content };
+    var peer = message;
+    peer.origin = .{ .peer = .{ .session = .{} } };
+    try peer.origin.peer.session.set("9f8e7d");
+    for ([_]protocol.ActivityItem.Value{ .{ .user = message }, .{ .received = peer }, .{ .assistant = .{ .content = message.content, .final = true } } }) |value| {
+        const key: Key = .{ .position = 2 };
+        var host: FakeHost = .{ .history = 1, .tail = &.{ .{ .value = value }, .{ .value = FakeHost.message(3) } }, .end = 3, .content_texts = &texts };
+        var job: Job = .{ .request = .{ .message_copy = .{ .key = key, .tiles = false } } };
+        try host.readWith(&job, copyAnswer);
+        try std.testing.expectEqualStrings(markdown, host.shown);
+        try std.testing.expectEqual(markdown.len, job.result.copied.clipboard.length);
+        try std.testing.expectEqual(1, host.pages);
+    }
+}
+
+test "whole message source keeps image labels only when the feed shows them" {
+    const texts = [_][]const u8{ "**caption**", "" };
+    const parts = [_]content_value.Part{ value_reads.PartsHost.textPart(0, texts[0]), value_reads.PartsHost.imagePart(1, 2, 2, 70) };
+    var content = value_reads.PartsHost.value;
+    content.parts.owner = .{ .message = 1 };
+    for ([_]bool{ false, true }) |tiles| {
+        var parts_host: value_reads.PartsHost = .{ .parts = &parts, .texts = &texts, .served_owner = content.parts.owner };
+        var message = FakeHost.message(1).admission;
+        message.state = .applied;
+        message.turn = 1;
+        message.content = .{ .value = content };
+        var host: FakeHost = .{ .history = 0, .tail = &.{.{ .value = .{ .user = message } }}, .end = 1, .parts = &parts_host };
+        var job: Job = .{ .request = .{ .message_copy = .{ .key = .{ .position = 1 }, .tiles = tiles } } };
+        try host.readWith(&job, copyAnswer);
+        try std.testing.expectEqualStrings(if (tiles) "**caption**" else "[Image 1]\n**caption**", host.shown);
+        try std.testing.expectEqual(1, parts_host.part_reads);
+    }
+}
+
 test "SUI-49 Message placement preserves provenance across pages" {
     const Domain = struct {
         const user = View.Mark.body ++ "please wait\nfor the build" ++ View.Mark.reset ++ "\n";
         const link = TerminalText.link_open ++ TerminalText.session_link ++ "9f8e7d" ++ TerminalText.link_end ++ "\x1b[4mPeer" ++ TerminalText.link_close ++ View.Mark.reset ++ View.Mark.summary;
-        const received = View.Mark.summary ++ "← Received message from " ++ link ++ View.Mark.reset ++ "\n";
+        const received = View.Mark.summary ++ "← Received message from " ++ link ++ View.Mark.reset ++ "\nplease wait\nfor the build\n";
         const Sink = struct {
             out: *std.Io.Writer,
             lowest: ?u64 = null,
@@ -2034,7 +2109,7 @@ test "session_reads with tiles on fills a sent message's image rows and stores e
     try std.testing.expectEqual(@as(u32, 2), shown[1].ordinal);
     try std.testing.expectEqualDeep(imageDigestOf(ImageMessage.first), shown[0].reference.digest);
     try std.testing.expectEqualDeep(imageDigestOf(ImageMessage.second), shown[1].reference.digest);
-    try std.testing.expectEqual(@as(usize, 2), parts_host.part_reads);
+    try std.testing.expectEqual(@as(usize, 3), parts_host.part_reads);
 
     const first = try store.read(gpa, io, imageDigestOf(ImageMessage.first));
     defer gpa.free(first);
@@ -2062,7 +2137,7 @@ test "session_reads with tiles off reads no image bytes and keeps no row images"
     try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
     try std.testing.expectEqual(@as(u32, 0), job.result.rows[0].images.total);
     try std.testing.expectEqual(@as(usize, 0), job.result.rows[0].images.slice().len);
-    try std.testing.expectEqual(@as(usize, 0), parts_host.part_reads);
+    try std.testing.expectEqual(@as(usize, 1), parts_host.part_reads);
     try std.testing.expect(!store.has(io, imageDigestOf(ImageMessage.first)));
     try std.testing.expect(!store.has(io, imageDigestOf(ImageMessage.second)));
 }
@@ -2467,10 +2542,9 @@ test "session_reads rendered row kinds keep their own text and feed_window draws
     try peer.session.set("9f8e7d");
     const search = try protocol.ToolLine.plain("Search");
     const find = try protocol.ToolLine.plain("Find");
-    const content: content_value.Value = .{ .text = .{ .length = 3, .digest = @splat(0xab) } };
     const Kind = struct { value: protocol.ActivityItem.Value, line: []const u8, packed_: bool };
     const kinds = [_]Kind{
-        .{ .value = .{ .received = .{ .admission = 5, .key = .{}, .turn = 3, .state = .applied, .content = .{ .value = content }, .admitted_at = std.math.maxInt(u64), .origin = .{ .peer = peer } } }, .line = "← Received message from 9f8e7d", .packed_ = true },
+        .{ .value = .{ .received = .{ .admission = 5, .key = .{}, .turn = 3, .state = .applied, .content = .unavailable, .admitted_at = std.math.maxInt(u64), .origin = .{ .peer = peer } } }, .line = "← Received message from 9f8e7d", .packed_ = true },
         .{ .value = .{ .hosted_call = .{ .presentation = .{ .line = search, .code = .succeeded, .sign = .finished, .publication_position = null }, .action = .{ .kind = .search } } }, .line = "✓ Search", .packed_ = true },
         .{ .value = .{ .hosted_call = .{ .presentation = .{ .line = find, .code = .failed, .sign = .failed, .publication_position = null }, .action = .{ .kind = .find_in_page } } }, .line = "× Find", .packed_ = false },
         .{ .value = .{ .stop = .{ .key = .{}, .turn = null, .cutoff = 0, .completion = .completed } }, .line = "▪ Stopped", .packed_ = false },
@@ -2486,7 +2560,7 @@ test "session_reads rendered row kinds keep their own text and feed_window draws
         try testing.expect(!try View.render(undefined, "unused", "k7m2qx", undefined, null, item, false, &sink, false, "", .{ .viewport = .wcwidth }, .none, false));
         try document.prepare();
         text_.* = Text.fromDocument(document);
-        try testing.expect(text_.bytes[0] != '\n' and std.mem.count(u8, text_.bytes, "\n") == 1);
+        try testing.expect(text_.bytes[0] != '\n' and std.mem.count(u8, text_.bytes, "\n") == 1 + @as(usize, @intFromBool(kind.value == .received)));
         try testing.expectEqual(kind.packed_, View.tight(kind.value));
     }
     var cells: [40 * 8]vaxis.Cell = undefined;
@@ -2538,6 +2612,10 @@ test "session_reads rendered row kinds keep their own text and feed_window draws
                 }
                 try testing.expectEqualStrings(kinds[kind].line, Rows.at(&screen, row, &buffer));
                 row += 1;
+                if (kinds[kind].value == .received) {
+                    try testing.expectEqualStrings("content unavailable", Rows.at(&screen, row, &buffer));
+                    row += 1;
+                }
             }
             try testing.expectEqualStrings("", Rows.at(&screen, row, &buffer));
         }
@@ -2578,7 +2656,7 @@ test "SUI-51 opening reads expose ordered rows and scan boundaries" {
         const body = host.shown[@intCast(row.offset)..][0..@intCast(row.length)];
         try std.testing.expect(index == 1 or (body.len != 0 and body[0] != '\n'));
         try std.testing.expectEqual(@as(usize, if (index == 0) 1 else 0), std.mem.count(u8, body, "Received message"));
-        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, body, "please wait"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "please wait"));
     }
     try std.testing.expectEqual(@as(usize, 1), job.result.new_rows);
 
@@ -3044,7 +3122,7 @@ test "SUI-56 selection extraction includes shown Messages and excludes undisplay
             .{ .value = .{ .received = received } },
             .{ .value = .{ .stop = .{ .key = .{}, .turn = null, .cutoff = 2, .completion = .completed } } },
         };
-        var host: FakeHost = .{ .history = 0, .tail = tail[0..if (case == .stopped) 3 else 1], .end = if (case == .stopped) 3 else 1, .content_texts = &.{source} };
+        var host: FakeHost = .{ .history = 0, .tail = tail[0..if (case == .stopped) 3 else 1], .end = if (case == .stopped) 3 else 1, .content_texts = &.{ if (case == .peer) FakeHost.text else source, FakeHost.text } };
         var job: Job = .{ .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = host.end } } };
         try host.read(&job);
         try std.testing.expectEqual(@as(usize, if (case == .stopped) 2 else if (case == .peer) 1 else 0), job.result.row_count);
@@ -3072,6 +3150,7 @@ test "SUI-56 selection extraction includes shown Messages and excludes undisplay
         for ([_][]const u8{ "雪e\u{301}", "body\n\nlast", "not sent" }) |visible| {
             try std.testing.expectEqual(case == .stopped, std.mem.indexOf(u8, selected, visible) != null);
         }
+        try std.testing.expectEqual(case != .person, std.mem.indexOf(u8, selected, "please wait") != null);
         if (case != .person) try std.testing.expect(std.mem.indexOf(u8, selected, "Other Session") != null);
         try std.testing.expect(std.mem.indexOf(u8, selected, "rui-session:") == null);
     }
@@ -3139,7 +3218,7 @@ test "session_reads native queued personal bands preserve peer presentation and 
     try std.testing.expect(std.mem.indexOf(u8, host.shown, "Received message") != null);
     try std.testing.expect(std.mem.indexOf(u8, host.shown, "Background Action 19") == null);
     try std.testing.expect(std.mem.indexOf(u8, host.shown, TerminalText.user_message_on) == null);
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, host.shown, "please wait"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host.shown, "please wait"));
     try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
     for (job.result.rows[0..job.result.row_count]) |row| {
         try std.testing.expect(row.length != 0);
@@ -3395,17 +3474,17 @@ test "peer activity joins settled work through the feed scan" {
         .{ .value = .{ .received = FakeHost.received(2, peer) } },
         .{ .value = .{ .hosted_call = .{ .presentation = .{ .line = search, .code = .failed, .sign = .failed, .publication_position = 3 }, .action = .{ .kind = .search } } } },
     };
-    var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len, .refuse_content = true };
+    var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len };
     var job: Job = .{ .env = .{ .session = "k7m2qx" }, .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = tail.len } } };
     try host.read(&job);
-    try std.testing.expectEqual(@as(usize, 0), host.contents);
+    try std.testing.expectEqual(@as(usize, 1), host.contents);
     try std.testing.expectEqual(@as(usize, 3), job.result.row_count);
     var docs: [3]Viewport.Sized(1024, true) = .{ .{}, .{}, .{} };
     var entries: [3]feed_window.Entry = undefined;
     for (job.result.rows[0..3], &docs, &entries) |row, *doc, *entry| {
         try doc.append(host.shown[@intCast(row.offset)..][0..@intCast(row.length)]);
         try doc.prepare();
-        entry.* = .{ .key = row.key, .text = feed_window.Text.fromDocument(doc), .tight = row.tight, .joins_group = row.joins_group, .at = row.at };
+        entry.* = .{ .key = row.key, .text = feed_window.Text.fromDocument(doc), .has_source = row.has_source, .tight = row.tight, .joins_group = row.joins_group, .at = row.at };
     }
     try std.testing.expect(std.mem.indexOf(u8, host.shown, TerminalText.session_link ++ "9f8e7d") != null);
     var window: feed_window.Window = .{};
@@ -3420,10 +3499,12 @@ test "peer activity joins settled work through the feed scan" {
     try window.toggleGroup(entries[0].key);
     const opened = window.heights(layout);
     try std.testing.expectEqual(@as(u32, 2), opened[0].lines[0]);
-    try std.testing.expectEqual(@as(u32, 1), opened[1].lines[0]);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 1, 1 }, opened[1].lines);
     try std.testing.expectEqual(@as(u32, 1), opened[2].lines[0]);
     try std.testing.expect(std.mem.indexOf(u8, window.text(entries[0].key).bytes, "Messaged") != null);
     try std.testing.expect(std.mem.indexOf(u8, window.text(entries[1].key).bytes, "Received message") != null);
+    try std.testing.expect(std.mem.indexOf(u8, window.text(entries[1].key).bytes, "please wait") != null);
+    try std.testing.expect(window.said(entries[1].key).?.copyable);
     try std.testing.expect(std.mem.indexOf(u8, window.text(entries[2].key).bytes, "Search") != null);
 }
 

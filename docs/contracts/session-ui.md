@@ -177,6 +177,11 @@ Rui cannot see whether the terminal took the clipboard bytes.
 A failed `/copy file` read removes the temporary file and leaves the name as it was.
 Non-TTY conversation invocation is refused; one-shot and pipe commands keep their contracts.
 
+Sent user Messages, received peer Messages and assistant text share one Markdown renderer. Typing and pasting have identical semantics.
+The composer shows source. Tool inputs and outputs stay literal, including the arguments to `message_agent`.
+Search snippets show the original text so a match inside a link destination stays visible.
+The whole-message copy mark copies the source. Drag copies the visible selection and Alt-drag quotes it.
+
 A peer's label is looked up per row and never copied into the Message, so a rename shows on every row.
 Received rows group with successful tool rows and other received rows with no blank line; a failed send keeps block separation.
 

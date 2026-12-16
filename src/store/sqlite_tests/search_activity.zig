@@ -509,7 +509,8 @@ test "corpus search returns a person's exact admission once and keeps a cursor b
     });
     const applied = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try settleItemsForTesting(&storage, &tmp, applied, &.{"{\"type\":\"message\",\"id\":\"ordinary-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"assistant amber quartz\"}]}"}, "assistant amber quartz");
-    try submitTestMessage(&storage, &tmp, "corpus-new", "corpus-new", second.slice(), "pending Amber QUARTZ");
+    const message = "[pending](https://example.org/Amber/QUARTZ)";
+    try submitTestMessage(&storage, &tmp, "corpus-new", "corpus-new", second.slice(), message);
     var archive: protocol.SessionArchiveCommand = .{ .archived = true };
     try archive.key.set("corpus-archive");
     try archive.session.set(first.slice());
@@ -521,6 +522,7 @@ test "corpus search returns a person's exact admission once and keeps a cursor b
     try storage.searchSessions(&request, out);
     try std.testing.expect(out.status == .ready and out.count == 1 and out.next != null);
     try std.testing.expect(out.hits[0].session.eql(second.slice()));
+    try std.testing.expectEqualStrings(message, out.hits[0].witnesses[0].snippet.slice());
     const token = out.next.?;
     try submitTestMessage(&storage, &tmp, "corpus-later", "corpus-later", second.slice(), "later amber quartz");
     while (try storage.catchUpCorpus()) {}

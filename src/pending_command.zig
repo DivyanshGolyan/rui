@@ -26,11 +26,12 @@ pub const Edit = union(enum) {
 pub const Pending = struct {
     command_bytes: [command_capacity]u8 = undefined,
     command_length: ?usize = null,
+    message_copy: ?@import("feed_window.zig").MessageCopy = null,
     edit_bytes: [@max(status.max_label_bytes, status.max_model_bytes)]u8 = undefined,
     held_edit: ?Edit = null,
 
     pub fn admitsCommand(self: *const Pending) bool {
-        return self.command_length == null;
+        return self.command_length == null and self.message_copy == null;
     }
 
     pub fn queueCommand(self: *Pending, text: []const u8) void {

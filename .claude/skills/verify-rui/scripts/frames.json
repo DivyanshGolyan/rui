@@ -195,7 +195,7 @@
           "workspace": "code/peer",
           "mode": "bypass",
           "sender": "Fixture sender",
-          "messages": ["Run the peer exchange specimen."]
+          "messages": ["**Run** the peer exchange specimen."]
         }
       ],
       "steps": [
@@ -203,7 +203,8 @@
         {"mouse": {"at": "✓ 2 steps", "do": "click"}},
         {"wait": "Messaged Fixture sender"}
       ],
-      "expect": ["▾ 2 steps", "← Received message from Fixture sender", "› → Messaged Fixture sender"],
+      "expect": ["▾ 2 steps", "← Received message from Fixture sender", "Run the peer exchange specimen.", "› → Messaged Fixture sender"],
+      "absent": ["**Run**"],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]

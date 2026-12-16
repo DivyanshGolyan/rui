@@ -428,7 +428,7 @@ pub fn begin(self: *Self, init: std.process.Init, store: []const u8, session: []
     self.* = .{ .init = init, .home = init.environ_map.get("HOME") orelse "", .store = store, .session = session, .directory = directory, .files = files, .command = command, .requests = requests, .status = status, .screen = screen, .interrupted = interrupted, .lender = lender };
     self.startInput();
     self.submission = .{ .io = init.io, .store = store, .directory = directory, .image_directory = lender.image_directory, .input = &self.input, .environment = .{ .map = init.environ_map }, .core = .{ .destination = if (session.len == 0) .prospective else .{ .existing = session }, .retain_message = true } };
-    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .clipboard = &self.app_hooks.clipboard, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_action = appAction, .on_focus = appFocusFeed, .on_retry = appRetry, .on_image = appImage, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
+    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .clipboard = &self.app_hooks.clipboard, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_copy = appCopyMessage, .on_notice = appNotice, .on_scroll = appDragScroll, .on_action = appAction, .on_focus = appFocusFeed, .on_retry = appRetry, .on_image = appImage, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
     self.app_input = .{ .composer = .{ .editor = self.input.editor() } };
     self.app_document = .{ .clipboard = &self.app_hooks.clipboard, .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
     self.app_body = .{ .shown = self.app_content.widget() };
@@ -1035,6 +1035,13 @@ fn appCapture(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void
         return;
     }
     try self.app_content.screenMouse(ctx, mouse);
+}
+
+fn appCopyMessage(raw: *anyopaque, ctx: *vxfw.EventContext, message: feed_window.MessageCopy) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    if (self.hostHeld() or self.upgradeHeld() or self.inspectionQueued() or self.inspection.running()) return appNotice(raw, ctx, "Copy unavailable.");
+    self.pending.message_copy = message;
+    ctx.redraw = true;
 }
 
 fn appNotice(raw: *anyopaque, ctx: *vxfw.EventContext, text: []const u8) !void {
@@ -3205,7 +3212,7 @@ fn tickFacts(self: *Self) reader_policy.Tick {
         .diagnostic_recoverable = self.reading.diagnostic.recoverable(),
         .host_held = self.hostHeld(),
         .edit_queued = self.pending.edit() != null,
-        .command_queued = self.pending.command() != null,
+        .command_queued = !self.pending.admitsCommand(),
         .consent_preparing = self.app_consent.preparing(),
     };
 }
@@ -3264,6 +3271,15 @@ fn startQueuedEdit(self: *Self) !void {
 }
 
 fn startQueuedCommand(self: *Self) !void {
+    if (self.pending.message_copy) |message| {
+        self.pending.message_copy = null;
+        self.inspection.update(.{ .chose = .{ .copy = .answer } });
+        const job = self.freeze(.inspection);
+        job.request.message_copy = message;
+        try self.launch(job, reads.copyAnswer);
+        self.inspection.update(.launched);
+        return;
+    }
     const text = self.pending.takeCommand().?;
     const kind = slash_route.parse(text).inspection;
     try self.leaveFor(kind);
@@ -4283,7 +4299,7 @@ fn showStaged(self: *Self) !void {
         const row = &rows[at_step.index];
         try self.stagedRow(row, document);
         var targets: [16]feed_window.MessageTarget = undefined;
-        const entry: feed_window.Entry = .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .messages = rowTargets(row, document, &targets), .message_key = row.message_key, .ended_turn = row.ended_turn, .at = row.at, .joins_group = row.joins_group, .images = row.images.resident(), .pieces = row.pieces, .head_lines = row.head_lines };
+        const entry: feed_window.Entry = .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .messages = rowTargets(row, document, &targets), .message_key = row.message_key, .has_source = row.has_source, .ended_turn = row.ended_turn, .at = row.at, .joins_group = row.joins_group, .images = row.images.resident(), .pieces = row.pieces, .head_lines = row.head_lines };
         if (!self.insertFeed(entry, at_step.prepend)) {
             complete = false;
             break;
@@ -5076,6 +5092,7 @@ fn showInspection(self: *Self) !void {
 }
 
 fn showCopy(self: *Self, answers: session_chrome.NoticeAnswers) !void {
+    if (self.job.request.message_copy) |message| if (message.selection_revision != self.app_content.selection_revision) return;
     errdefer if (answers == .panel_copy) {
         self.toPanel(.{ .save = .copy_failed });
     };
@@ -5084,6 +5101,7 @@ fn showCopy(self: *Self, answers: session_chrome.NoticeAnswers) !void {
         .no_code => .quiet("No code block"),
         .clipboard => |range| {
             try self.app_hooks.copy(self.app_hooks.context, self.files.scratch, range.start, range.length);
+            if (self.job.request.message_copy) |message| self.app_content.copiedMessage(message.key, self.init.io);
             self.notice.update(.withdraw);
             self.notice.update(.{ .copied = .{ .now_ms = self.nowMs(), .answers = answers } });
             return;
@@ -5500,7 +5518,7 @@ fn screenTextPoint(surface: vxfw.Surface, text: []const u8, row: i32, col: i32) 
     return null;
 }
 
-test "Root routes message double-clicks to the clipboard across a redraw" {
+test "whole message source queues the drawn Activity across a redraw" {
     const Clock = struct {
         fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
             return .fromNanoseconds(0);
@@ -5513,12 +5531,14 @@ test "Root routes message double-clicks to the clipboard across a redraw" {
     for ([_]struct { bytes: []const u8, text: []const u8 }{
         .{ .bytes = T.user_message_on ++ T.body_on ++ "User message" ++ T.body_off ++ "\n" ++ T.user_message_off, .text = "User message" },
         .{ .bytes = T.body_on ++ "Assistant answer" ++ T.body_off ++ "\n", .text = "Assistant answer" },
+        .{ .bytes = "Received message from Reviewer\n" ++ T.body_on ++ "Peer message" ++ T.body_off ++ "\n", .text = "Peer message" },
     }) |message| {
         for ([_]bool{ false, true }) |starts_shown| {
             const held = try HeldFrontend.create();
             defer held.destroy();
             held.size = .{ .width = 140, .height = 25 };
             try seedFeed(held.screen, message.bytes);
+            held.screen.feed.entries[0].has_source = true;
             var ctx = held.context();
             ctx.io.vtable = &vtable;
             const arena = held.arena.allocator();
@@ -5527,9 +5547,12 @@ test "Root routes message double-clicks to the clipboard across a redraw" {
                 const frame = try held.root.widget().draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = held.size, .cell_size = .{} });
                 const at = screenTextPoint(frame, message.text, 0, 0) orelse return error.MissingMessageCell;
                 for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try Pointer.mouse(&ctx, frame, .{ .col = at.col, .row = at.row, .button = .left, .type = kind, .mods = .{} });
-                try std.testing.expectEqual(@min(click, 1), clipboardCount(&ctx));
+                try std.testing.expectEqual(0, clipboardCount(&ctx));
+                try std.testing.expectEqual(click != 0, held.self.pending.message_copy != null);
             }
-            try std.testing.expectEqualStrings(message.text, lastClipboard(&ctx).?);
+            const queued = held.self.pending.message_copy.?;
+            try std.testing.expectEqualDeep(held.screen.feed.entries[0].key, queued.key);
+            try std.testing.expect(!held.self.app_content.reveal.done());
         }
     }
 }
@@ -12802,6 +12825,21 @@ test "chat standalone accepted departure ends presentation before handing back a
     const saved = drafts.take(std.testing.allocator, "aaaaaa").?;
     defer saved.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("kept draft", saved.snapshot.bytes);
+}
+
+test "whole message source cannot overwrite a newer drag selection" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    self.app_hooks.copy = struct {
+        fn unexpected(_: *anyopaque, _: std.Io.File, _: u64, _: u64) !void {
+            return error.StaleCopy;
+        }
+    }.unexpected;
+    self.job.request.message_copy = .{ .key = .{ .position = 1 }, .tiles = false };
+    self.job.result.copied = .{ .clipboard = .{ .start = 0, .length = 1 } };
+    self.app_content.selection_revision += 1;
+    try self.showCopy(.other);
 }
 
 test "App Session copy button feedback follows only its own clipboard completion and refusal" {

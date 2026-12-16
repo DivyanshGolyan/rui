@@ -29,6 +29,7 @@ pub const Key = struct {
         return .{ .position = key.position, .ordinal = key.ordinal };
     }
 };
+pub const MessageCopy = struct { key: Key, tiles: bool, selection_revision: u64 = 0 };
 pub const Point = struct { key: Key, offset: usize };
 pub const MessageTarget = struct { offset: usize, target: View.Collapsed };
 pub fn markTargets(document: anytype, written: []const View.Collapsed, targets: []MessageTarget) []const MessageTarget {
@@ -61,6 +62,7 @@ pub const Entry = struct {
     messages: []const MessageTarget = &.{},
     ended_turn: ?u64 = null,
     message_key: ?[36]u8 = null,
+    has_source: bool = false,
     at: u64 = 0,
     joins_group: bool = false,
     images: Images = .{},
@@ -234,10 +236,8 @@ pub const RetryOffer = @import("session_work.zig").RetryOffer;
 pub const FoldHit = union(enum) { group: Key, step: Key };
 pub const Said = struct {
     kind: viewport.Said,
+    copyable: bool,
     time: ?[5]u8,
-    whole: bool,
-    from: usize,
-    to: usize,
 };
 pub const message_note_capacity = 64 + 4 * @import("outcome_code.zig").max_bytes;
 pub const MessageNote = struct { key: [36]u8, say: Say };
@@ -355,6 +355,7 @@ pub const Window = struct {
         tight: bool,
         ended_turn: ?u64 = null,
         message_key: ?[36]u8 = null,
+        has_source: bool = false,
         at: u64 = 0,
         joins_group: bool = false,
         images: Images = .{},
@@ -481,7 +482,7 @@ pub const Window = struct {
 
     fn replaceAt(self: *Window, index: usize, remove: usize, key: Key, new_text: Text, images: Images, messages: []const MessageTarget, pieces: u32) Error!void {
         const old = self.entries[index];
-        try self.splice(index, remove, &.{.{ .key = key, .text = new_text, .tight = old.tight, .ended_turn = old.ended_turn, .message_key = old.message_key, .at = old.at, .joins_group = old.joins_group, .images = images, .messages = messages, .pieces = pieces }});
+        try self.splice(index, remove, &.{.{ .key = key, .text = new_text, .tight = old.tight, .ended_turn = old.ended_turn, .message_key = old.message_key, .has_source = old.has_source, .at = old.at, .joins_group = old.joins_group, .images = images, .messages = messages, .pieces = pieces }});
     }
 
     fn firstOfItem(self: *const Window, key: Key) ?usize {
@@ -783,7 +784,7 @@ pub const Window = struct {
 
     pub fn said(self: *const Window, key: Key) ?Said {
         const entry = self.entries[self.indexOf(key) orelse return null];
-        const kind = self.document.saidAt(entry.offset) orelse return null;
+        const kind = self.document.saidAt(entry.offset) orelse if (entry.has_source) viewport.Said.answer else return null;
         var to = entry.shownEnd();
         while (to > entry.offset and self.document.bytes[to - 1] == '\n') to -= 1;
         var time: ?[5]u8 = null;
@@ -796,7 +797,7 @@ pub const Window = struct {
                 if (View.clock(entry.at, &buffer)) |clock| time = clock[0..5].*;
             },
         }
-        return .{ .kind = kind, .time = time, .whole = self.document.collapsed(entry.offset, to).last == null, .from = entry.offset, .to = to };
+        return .{ .kind = kind, .copyable = entry.has_source and (self.openMessage(entry) or self.document.collapsed(entry.offset, to).last == null), .time = time };
     }
 
     fn endingSuffix(self: *const Window, entry: Stored, offset: usize, presentation: Presentation) []const u8 {
@@ -1688,7 +1689,7 @@ pub const Window = struct {
         var offset = old_start;
         for (incoming, 0..) |entry, i| {
             const p = plan(entry.text);
-            self.entries[first + i] = .{ .key = entry.key, .inserted = self.revision, .offset = offset, .length = p.length, .tight = entry.tight, .ended_turn = entry.ended_turn, .message_key = entry.message_key, .at = entry.at, .joins_group = entry.joins_group, .images = entry.images, .pieces = entry.pieces, .head = if (p.head == entry.text.bytes.len) @intCast(lastLines(entry.text.bytes, entry.head_lines)) else 0 };
+            self.entries[first + i] = .{ .key = entry.key, .inserted = self.revision, .offset = offset, .length = p.length, .tight = entry.tight, .ended_turn = entry.ended_turn, .message_key = entry.message_key, .has_source = entry.has_source, .at = entry.at, .joins_group = entry.joins_group, .images = entry.images, .pieces = entry.pieces, .head = if (p.head == entry.text.bytes.len) @intCast(lastLines(entry.text.bytes, entry.head_lines)) else 0 };
             for (entry.messages) |target| {
                 if (target.offset >= p.head) continue;
                 self.targets[self.target_count] = .{ .point = .{ .key = entry.key, .offset = target.offset }, .target = target.target };
@@ -2603,7 +2604,7 @@ const QuoteTestSink = struct {
     }
 };
 
-test "selection extraction includes visible tool rows and keeps linked answer text" {
+test "selection extraction includes visible tool rows and keeps linked message labels" {
     const gpa = std.testing.allocator;
     const fold = @import("tool_fold.zig");
     var rendered: std.Io.Writer.Allocating = .init(gpa);
@@ -2619,6 +2620,13 @@ test "selection extraction includes visible tool rows and keeps linked answer te
     try answer.finish();
     try sink.body("\n");
     try sink.feed("");
+    const T = @import("TerminalText.zig");
+    try sink.feed(T.user_message_on);
+    answer.init(&sink, "", false, .{ .viewport = .unicode });
+    try answer.feed("[sent label](https://example.test/private-hidden-address)");
+    try answer.finish();
+    try sink.body("\n");
+    try sink.feed(T.user_message_off);
     var document: viewport.Sized(4096, true) = .{};
     try document.append(rendered.written());
     try document.prepare();
@@ -2630,7 +2638,7 @@ test "selection extraction includes visible tool rows and keeps linked answer te
     defer gpa.free(result.text.bytes);
     const selected = result.text.bytes;
     errdefer std.debug.print("selected={s}\n", .{selected});
-    for ([_][]const u8{ "Bash succeeded", "Output", "actual indent", "literal ┄ authored", "┄ 3 more lines", "Finished", "shown label" }) |visible| {
+    for ([_][]const u8{ "Bash succeeded", "Output", "actual indent", "literal ┄ authored", "┄ 3 more lines", "Finished", "shown label", "sent label" }) |visible| {
         try std.testing.expect(std.mem.indexOf(u8, selected, visible) != null);
     }
     try std.testing.expect(std.mem.indexOf(u8, selected, "private-hidden-address") == null);
@@ -2722,6 +2730,48 @@ test "feed_window consecutive tool rows stay adjacent folded or open across ever
         });
         try testing.expectEqual(@as(u1, 1), window.gapAfter(0));
         try testing.expectEqual(@as(u1, 1), window.gapAfter(1));
+    }
+}
+
+test "shared message Markdown shows the peer body standalone and in an expanded exchange" {
+    var peer: @import("protocol.zig").NamedPeer = .{ .session = .{} };
+    try peer.session.set("9f8e7d");
+    try peer.label.set("Sender");
+    var rendered: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer rendered.deinit();
+    var sink: QuoteTestSink = .{ .writer = &rendered.writer };
+    try View.peerLine(&sink, peer, std.math.maxInt(u64));
+    var answer: View.Answer(*QuoteTestSink) = undefined;
+    answer.init(&sink, "", true, .{ .viewport = .unicode });
+    try answer.feed("**Run** now");
+    try answer.finish();
+    try sink.body("\n");
+    try sink.feed("");
+    var doc: viewport.Sized(512, true) = .{};
+    try doc.append(rendered.written());
+    try doc.prepare();
+    const incoming: Entry = .{ .key = .{ .position = 1 }, .text = Text.fromDocument(&doc), .tight = true, .joins_group = true };
+    const outgoing: Entry = .{ .key = .{ .position = 2 }, .text = .{ .bytes = "→ Messaged Sender\n" }, .tight = true, .joins_group = true };
+    for ([_]u16{ 18, 40 }) |width| {
+        var window: Window = .{};
+        defer window.deinit();
+        try window.append(&.{incoming});
+        for ([_]enum { alone, closed, opened }{ .alone, .closed, .opened }) |state| {
+            if (state == .closed) try window.append(&.{outgoing});
+            if (state == .opened) try window.toggleGroup(incoming.key);
+            _ = window.heights(.{ .width = width, .method = .unicode });
+            var arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena.deinit();
+            var screen: TestScreen = .{};
+            try window.drawWith(.{ .first = 0 }, screen.window(width, 12), true, .{}, .{}, .{}, arena.allocator());
+            var storage: [128]u8 = undefined;
+            var visible = false;
+            for (0..12) |row| {
+                const line = screen.row(@intCast(row), &storage);
+                if (std.mem.indexOf(u8, line, "Run now") != null) visible = true;
+            }
+            try testing.expectEqual(state != .closed, visible);
+        }
     }
 }
 

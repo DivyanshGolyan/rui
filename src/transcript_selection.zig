@@ -393,8 +393,8 @@ const Export = struct {
         while (std.mem.indexOfScalarPos(u8, run.bytes[0..to], search, '\t')) |at| {
             search = at + 1;
             if (run.mark(at) == null) continue;
-            const line = if (std.mem.lastIndexOfScalar(u8, run.bytes[0..at], '\n')) |i| i + 1 else 0;
-            if (run.mark(line) == null) continue;
+            const start_of_line = if (std.mem.lastIndexOfScalar(u8, run.bytes[0..at], '\n')) |i| i + 1 else 0;
+            const line = document.tableStart(start_of_line) orelse continue;
             const end = document.lineEnd(at);
             if (start < line) try self.write(document, start, line, false);
             try self.grid(document, run.slice(line, end), .{ .text = range });
@@ -789,6 +789,19 @@ fn testBandCopy() !void {
 test "SUI-34 user message bands retain padded rows and selectable source text" {
     try viewport.testBandPadding();
     try testBandCopy();
+}
+
+test "selection extraction preserves a table after a hidden message timestamp" {
+    const testing = std.testing;
+    const col = comptime TerminalText.TableMark.left.code();
+    const row = comptime TerminalText.TableMark.row.code();
+    var doc: viewport.Sized(256, true) = .{};
+    try doc.append(TerminalText.user_message_on ++ "\x1b[8m14:20\x1b[0m" ++ col ++ "A" ++ col ++ "B" ++ row ++ "one" ++ col ++ "two\n" ++ TerminalText.user_message_off);
+    try doc.prepare();
+    const range: Range = .{ .from = 0, .to = doc.lineEnd(0) };
+    const result = try extract(testing.allocator, &doc, .{ .body = .{ .text = range } }, .quote, &.{});
+    defer testing.allocator.free(result.text.bytes);
+    try testing.expectEqualStrings("| A | B |\n| --- | --- |\n| one | two |", result.text.bytes);
 }
 
 test "selection extraction ends at the final selected glyph of a ragged row" {
