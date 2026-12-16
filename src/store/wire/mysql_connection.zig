@@ -265,6 +265,23 @@ pub const Connection = struct {
         }
     }
 
+    pub fn arrived(self: *Connection) Error!bool {
+        if (self.lost) return error.ConnectionLost;
+        errdefer self.lost = true;
+        while (true) {
+            if (try self.client.answers(self.inbox[self.in_start..self.in_end])) return true;
+            if (self.in_end - self.in_start == self.inbox.len) return true;
+            if (!try self.fillWith(.now)) return false;
+        }
+    }
+
+    pub fn awaitAnswer(self: *Connection) Error!void {
+        while (!try self.arrived()) self.wait(std.c.POLL.IN) catch |err| {
+            self.lost = true;
+            return err;
+        };
+    }
+
     pub fn batchRoom(self: *const Connection) usize {
         return (prefix_len + self.batch_limit) -| @max(self.writer.end, self.headLen());
     }
@@ -555,14 +572,17 @@ pub const Connection = struct {
         }
     }
 
-    fn receiveRaw(self: *Connection, buffer: []u8) Error!usize {
+    fn receiveRaw(self: *Connection, buffer: []u8, mode: Wait) Error!usize {
         std.debug.assert(buffer.len > 0);
         while (true) {
             const count = std.c.recv(self.fd, buffer.ptr, buffer.len, 0);
             switch (std.posix.errno(count)) {
                 .SUCCESS => return if (count == 0) error.ConnectionLost else @intCast(count),
                 .INTR => {},
-                .AGAIN => try self.wait(std.c.POLL.IN),
+                .AGAIN => switch (mode) {
+                    .wait => try self.wait(std.c.POLL.IN),
+                    .now => return 0,
+                },
                 else => return error.ConnectionLost,
             }
         }
@@ -585,6 +605,12 @@ pub const Connection = struct {
     }
 
     fn fill(self: *Connection) Error!void {
+        _ = try self.fillWith(.wait);
+    }
+
+    const Wait = enum { wait, now };
+
+    fn fillWith(self: *Connection, mode: Wait) Error!bool {
         if (self.in_start > 0) {
             std.mem.copyForwards(u8, &self.inbox, self.inbox[self.in_start..self.in_end]);
             self.in_end -= self.in_start;
@@ -592,8 +618,9 @@ pub const Connection = struct {
         }
         if (self.in_end == self.inbox.len) return error.ProtocolViolation;
         if (!self.tls_active) {
-            self.in_end += try self.receiveRaw(self.inbox[self.in_end..]);
-            return;
+            const count = try self.receiveRaw(self.inbox[self.in_end..], mode);
+            self.in_end += count;
+            return count != 0;
         }
         while (true) {
             var wire: tls.Wire = .{ .in = self.cipher_in[0..self.cipher_len], .out = &self.cipher_out };
@@ -602,18 +629,20 @@ pub const Connection = struct {
             switch (transfer) {
                 .bytes => |count| {
                     self.in_end += count;
-                    return;
+                    return true;
                 },
-                .want_read => try self.receiveCipher(),
+                .want_read => if (!try self.receiveCipher(mode)) return false,
                 .want_write => {},
                 .closed => return error.ConnectionLost,
             }
         }
     }
 
-    fn receiveCipher(self: *Connection) Error!void {
+    fn receiveCipher(self: *Connection, mode: Wait) Error!bool {
         if (self.cipher_len == self.cipher_in.len) return error.ConnectionLost;
-        self.cipher_len += try self.receiveRaw(self.cipher_in[self.cipher_len..]);
+        const count = try self.receiveRaw(self.cipher_in[self.cipher_len..], mode);
+        self.cipher_len += count;
+        return count != 0;
     }
 
     fn settle(self: *Connection, wire: *const tls.Wire) Error!void {
@@ -633,7 +662,7 @@ pub const Connection = struct {
             try self.settle(&wire);
             switch (progress) {
                 .done => break,
-                .want_read => try self.receiveCipher(),
+                .want_read => _ = try self.receiveCipher(.wait),
                 .want_write => {},
                 .untrusted_peer => return error.UntrustedPeer,
                 .failed => return error.TlsFailed,
@@ -669,6 +698,7 @@ const Peer = struct {
     const Step = union(enum) {
         send: []const u8,
         expect: []const u8,
+        hold: *std.Io.Event,
         close,
     };
 
@@ -732,6 +762,7 @@ const Peer = struct {
                         seen += got.len;
                     }
                 },
+                .hold => |event| event.wait(std.testing.io) catch return "the hold was canceled",
                 .close => return null,
             }
         }
@@ -1158,6 +1189,54 @@ test "the end of the stream mid-result loses the connection for every later call
     };
     try peer.join();
     try driven;
+}
+
+test "an answer has arrived only once its last packet is buffered, read without waiting" {
+    const query = mysql.cached_tcp.chunks[3][1];
+    const answer = mysql.cached_tcp.chunks[4][1];
+    var rest_due: std.Io.Event = .unset;
+    const steps = cached_login ++ [_]Peer.Step{
+        .{ .expect = query },
+        .{ .send = answer[0 .. answer.len - 1] },
+        .{ .hold = &rest_due },
+        .{ .send = answer[answer.len - 1 ..] },
+        .{ .expect = &quit },
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [128]u8 = undefined;
+    const path = try tmpSocket(&tmp, &path_buffer);
+    var peer: Peer = try .unix(path, &steps);
+    try peer.start();
+    const connection = try std.testing.allocator.create(Connection);
+    defer std.testing.allocator.destroy(connection);
+    var transcript: Transcript = .init();
+    defer transcript.deinit();
+    const driven: anyerror!void = drive: {
+        defer rest_due.set(std.testing.io);
+        openCached(connection, path, 10_000) catch |err| break :drive err;
+        defer connection.close();
+        connection.query(query[5..]) catch |err| break :drive err;
+        var fds = [_]std.c.pollfd{.{ .fd = connection.fd, .events = std.c.POLL.IN, .revents = 0 }};
+        while (connection.in_end - connection.in_start < answer.len - 1) {
+            if (std.c.poll(&fds, 1, 10_000) != 1) break :drive error.NoAnswer;
+            std.testing.expect(!(connection.arrived() catch |err| break :drive err)) catch |err| break :drive err;
+        }
+        rest_due.set(std.testing.io);
+        while (!(connection.arrived() catch |err| break :drive err))
+            if (std.c.poll(&fds, 1, 10_000) != 1) break :drive error.NoAnswer;
+        transcript.untilReady(connection) catch |err| break :drive err;
+        break :drive {};
+    };
+    try peer.join();
+    try driven;
+    try std.testing.expectEqualStrings(
+        \\columns 1
+        \\column CURRENT_USER() var_string
+        \\row
+        \\value 5 rui@%
+        \\rows_end
+    , transcript.text.written());
 }
 
 test "launch password is erased even when MySQL login options are refused" {

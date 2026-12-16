@@ -251,6 +251,23 @@ pub const Client = struct {
         };
     }
 
+    pub fn answers(self: Client, in: []const u8) Error!bool {
+        var copy = self;
+        var rest = in;
+        while (true) {
+            const step = switch (copy.state) {
+                .ready => return true,
+                .result => try copy.readResult(rest),
+                .columns => try copy.readColumn(rest),
+                .rows => try copy.readRowStart(rest),
+                .row => |row| try copy.readRow(rest, row),
+                .greeting, .tls, .auth, .closed => unreachable,
+            };
+            if (step.event == null and step.consumed == 0) return false;
+            rest = rest[step.consumed..];
+        }
+    }
+
     pub fn query(self: *Client, text_len: usize) QueryError![5]u8 {
         std.debug.assert(self.state == .ready);
         if (text_len + 1 > max_payload) return error.StatementTooLarge;
@@ -742,6 +759,13 @@ fn replay(capture: Capture, split: usize) !Transcript {
             @memcpy(in_buffer[in.len..][0..n], bytes[fed..][0..n]);
             in = in_buffer[0 .. in.len + n];
             fed += n;
+            switch (client.state) {
+                .result, .columns, .rows, .row => {
+                    const whole = fed == bytes.len and (chunk == capture.chunks.len or capture.chunks[chunk][0] == .client);
+                    try std.testing.expectEqual(whole, try client.answers(in[start..]));
+                },
+                else => {},
+            }
             while (!client.isReady() and client.state != .closed) {
                 const step = client.read(in[start..], &out) catch |err| {
                     try transcript.line(@errorName(err));
