@@ -1832,7 +1832,7 @@ test "configuration enforces selected connection model policy and replays its an
 test "Store failure diagnostics retain stage and error without changing replies or cleanup" {
     const FailedBatch = struct {
         fn run(storage: *Store, accepted: configuration_domain.AcceptedConfiguration) configuration_domain.ConfigureReply {
-            storage.batch = .lost;
+            storage.shard().batch = .lost;
             return .{ .accepted = accepted };
         }
     };
@@ -1863,9 +1863,9 @@ test "Store failure diagnostics retain stage and error without changing replies 
             };
             try std.testing.expect(reply == .infrastructure_failure);
             try std.testing.expect(storage.isFenced());
-            try std.testing.expect(storage.batch == .none);
-            try std.testing.expectEqual(@as(usize, 0), storage.identities().admitted_len);
-            try std.testing.expectEqual(@as(u64, 0), storage.identities().second);
+            try std.testing.expect(storage.shard().batch == .none);
+            try std.testing.expectEqual(@as(usize, 0), storage.shard().transaction.admitted_len);
+            try std.testing.expectEqual(@as(u64, 0), storage.shard().transaction.second);
             try std.testing.expect(!storage.engine.inTransaction());
             var bytes: [256]u8 = undefined;
             const count = try output.readPositional(std.testing.io, &.{&bytes}, 0);
