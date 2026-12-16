@@ -2635,7 +2635,7 @@ fn plainTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repl
     meter.start();
     try std.testing.expect(try replies.keep(storage.operationSupersededByControl(binding)) == null);
     try meter.stop(.operationSupersededByControl);
-    var superseded = [_]@import("domain/superseded.zig").Model{.{ .binding = binding, .session = null }};
+    var superseded = [_]@import("domain/model_settlement.zig").SupersededModel{.{ .binding = binding, .session = null }};
     meter.start();
     _ = try storage.supersededSince(0, &superseded, &.{});
     try meter.stop(.supersededSince);

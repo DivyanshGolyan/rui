@@ -509,7 +509,7 @@ test "a control scan reads only the attempts of Sessions controlled since it las
             const stopped = try stopped_admission.permit.consume();
             var running_admission = (try storage.admitNextModelAttempt(.{})).?;
             const running = try running_admission.permit.consume();
-            const Model = @import("../domain/superseded.zig").Model;
+            const Model = @import("../domain/model_settlement.zig").SupersededModel;
             const stopped_id = stopped_session.slice()[0..@import("../../change_ring.zig").id_bytes].*;
             const running_id = running_session.slice()[0..@import("../../change_ring.zig").id_bytes].*;
             var both = [_]Model{ .{ .binding = stopped, .session = stopped_id }, .{ .binding = running, .session = running_id } };

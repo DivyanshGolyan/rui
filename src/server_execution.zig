@@ -2199,7 +2199,6 @@ test "a completed Transfer finds its own slot and nothing else" {
     try std.testing.expect(slotOfTransfer(&slots, stale) == null);
 }
 
-
 const ControlScan = struct {
     run: *Run,
     workspace: *Workspace,
@@ -3149,7 +3148,6 @@ fn startDurableBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared, t
 fn startBash(context: anytype) !void {
     context.work.* = .{ .execution = try context.prepared.launch(context.bash_facts, context.shared.lease.paths.runtimeHint(), context.refused, context.places) };
 }
-
 
 noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
     const active = &slot.bash;
