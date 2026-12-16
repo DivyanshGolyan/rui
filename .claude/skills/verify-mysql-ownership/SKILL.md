@@ -74,3 +74,16 @@ Keep each action pointing at code a reviewer can open, and one indivisible step 
 Under `AdvisoryLock.cfg`, `RerunOnlyUnsaved` breaks: a Host loses its connection while COMMIT is in flight; on reconnect `IS_USED_LOCK` shows no holder, so it skips KILL, takes `GET_LOCK` at once and reads `commit_seq` unchanged; it reruns the batch; then the old session's message commits. The rerun's fence then matches no row, so the Host fences and exits instead of duplicating, and the batch is in fact saved. `reclaim` reads `commit_seq` as final once it holds the lock, so its "nothing landed" leans on the lock, which the contract calls advisory. No data is lost or duplicated; the cost is a fenced Host and an unknown outcome. It matters only where `GET_LOCK` is not one server's lock (for example Group Replication multi-primary), which Rui does not support: one MySQL server is the one writer (docs/contracts/host.md, Exclusive Store ownership). The config stays to show the epoch fence alone keeps the safety rules.
 
 The same race breaks `RefusedMeansNotSaved` there: the rerun's row guard refuses because the old session's message, which commits after it, saved the batch, so the Host answers "refused" for saved work. The cause and the scope are the ones above.
+
+## Several lanes
+
+`tests/formal/mysql_lanes/MysqlLanes.tla` adds the lane dimension the planned Store lanes need: each lane is its own MySQL connection with its own `GET_LOCK` and its own `store_lane.commit_seq`, the epoch stays on `store`, and ids come from one Host counter. It leaves out groups, row guards and rerun, which this model covers for one lane. `Lanes.cfg` checks two Hosts with two lanes each, one loss or crash, and five sessions. A deeper run (two losses, six sessions, 12.5 million states, about 10 minutes on four workers) also held when the model was written.
+
+| Invariant | Rule | Guard that keeps it (mutation switch) |
+| --- | --- | --- |
+| `SavedOnce`, `SavedMeansSaved`, `NoGapInSavedWork` | As above, per lane. | |
+| `OnlyLatestOwnerWrites` | A stale lane's COMMIT never lands after another Host opens. | The lane fence also compares the epoch (`BreakLaneEpoch`). |
+| `RedoOnlyUnsaved` | A lost lane redoes a unit only while it is unsaved. | The lane's reconnect waits for its own `GET_LOCK` (`BreakLaneLock`). |
+| `NoIdTwice` | Two saved rows never share an id. | A rewind waits until no lane has a unit in flight, and no unit starts meanwhile (`BreakQuiesce`). |
+
+No code implements lanes yet. Each PR that builds them maps its functions onto these actions here.
