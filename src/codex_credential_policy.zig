@@ -221,7 +221,7 @@ pub fn failureCode(err: anyerror) []const u8 {
     inline for (@typeInfo(LoginRequired).error_set.error_names.?) |name| {
         if (err == @field(anyerror, name)) return sign_in ++ "required";
     }
-    return "provider_authentication_backend_failed";
+    return failure_class.authentication_backend_failed;
 }
 
 pub const LoginRequired = error{ RefreshRejected, RefreshTokenExpired, RefreshTokenReused, RefreshTokenInvalidated, RefreshRequiresLogin, SignedOut, ExpiredCredential, AccountMismatch, AccountChanged, InvalidCredentialExpiry, PlanScopeMissing };
