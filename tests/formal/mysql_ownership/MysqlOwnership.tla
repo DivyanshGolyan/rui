@@ -62,10 +62,9 @@ CONSTANTS
                         \* message, before the fence, so its COMMIT can ride it
     BreakGuardRollback, \* a refused whole message is answered without ROLLBACK
     NoWait,             \* a writes message is sent without waiting for its
-                        \* answer; it is read at the next wait, which may be
-                        \* the group's COMMIT. A row count that misses sets a
-                        \* session flag the fence reads, so that COMMIT fails
-    BreakRefusalFlag    \* the fence ignores the refusal flag
+                        \* answer; the answer is read before the next COMMIT
+    BreakDrainBeforeCommit \* the group's COMMIT is sent with a write's answer
+                        \* still unread
 
 None == 0
 Hosts == {"A", "B"}
@@ -256,6 +255,7 @@ HostHolds(h) ==
 (* cap or the loop's pass end sends the group's fence and COMMIT alone.    *)
 HostCommitsGroup(h) ==
     /\ pc[h] = "ready" /\ gfrom[h] # None /\ conn[h] # None /\ Free(h)
+    /\ BreakDrainBeforeCommit \/ owed[h] = 0
     /\ sess' = [sess EXCEPT ![conn[h]].msg =
                   [k |-> "commit", f |-> None, t |-> None,
                    e |-> epoch[h], c |-> seq[h], h |-> h]]
@@ -273,7 +273,6 @@ ServerRuns(s) ==
         t == sess[s].txn
         fenceHolds == /\ BreakFenceEpoch \/ m.e = dbEpoch
                       /\ m.c = dbSeq
-                      /\ BreakRefusalFlag \/ ~t.bad
         from == IF m.k = "whole" THEN m.f ELSE t.from
         to == IF m.k = "whole" THEN m.t ELSE t.to
         h == IF m.k = "whole" THEN m.h ELSE t.h
@@ -405,7 +404,7 @@ HostFenceFailed(h) ==
 (* otherwise given up and redone (`Store.fence` with `rewinds`).            *)
 HostLosesConnection(h) ==
     /\ losses < MaxLosses
-    /\ \/ /\ pc[h] \in {"committing", "refusedCommit"}
+    /\ \/ /\ pc[h] = "committing"
           /\ pc' = [pc EXCEPT ![h] = "reconnect"]
           /\ mode' = [mode EXCEPT ![h] = "settle"]
           /\ UNCHANGED outcome
@@ -536,12 +535,11 @@ ServerRefusesWrites(s) ==
 (* clears it. A refusal found one step late gives the group up: ROLLBACK,   *)
 (* then the group is redone from the Store (`rewind`'s group rollback).     *)
 HostReadsOwed(h) ==
-    /\ pc[h] \in {"ready", "committing", "refusedLate", "refusedCommit", "redoing"} /\ owed[h] > 0 /\ conn[h] # None
+    /\ pc[h] \in {"ready", "committing", "refusedLate", "redoing"} /\ owed[h] > 0 /\ conn[h] # None
     /\ sess[conn[h]].reply \in {"ok", "refused"}
     /\ sess' = [sess EXCEPT ![conn[h]].reply = "none"]
-    /\ pc' = CASE sess[conn[h]].reply = "refused" /\ pc[h] = "ready" -> [pc EXCEPT ![h] = "refusedLate"]
-               [] sess[conn[h]].reply = "refused" /\ pc[h] = "committing" -> [pc EXCEPT ![h] = "refusedCommit"]
-               [] OTHER -> pc
+    /\ pc' = IF sess[conn[h]].reply = "refused" /\ pc[h] \in {"ready", "committing"}
+             THEN [pc EXCEPT ![h] = "refusedLate"] ELSE pc
     /\ owed' = [owed EXCEPT ![h] = @ - 1]
     /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch, seq, conn,
                    held, batch, gfrom, gto, outlived, rerun, outcome, losses, tainted>>
@@ -550,15 +548,6 @@ HostReadsOwed(h) ==
 (* and redo, found at once.                                                 *)
 HostWroteRefused(h) ==
     /\ pc[h] = "writing" /\ conn[h] # None /\ sess[conn[h]].reply = "refused"
-    /\ sess' = [sess EXCEPT ![conn[h]].reply = "none"]
-    /\ pc' = [pc EXCEPT ![h] = "refusedLate"]
-    /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch, seq, conn,
-                   held, batch, gfrom, gto, outlived, rerun, outcome, losses, owed, tainted>>
-
-(* The COMMIT sent after a refused write fails at its fence, on the        *)
-(* refusal flag. That answer is read, then the group is rolled back.        *)
-HostFenceRefused(h) ==
-    /\ pc[h] = "refusedCommit" /\ conn[h] # None /\ owed[h] = 0 /\ sess[conn[h]].reply = "fenced"
     /\ sess' = [sess EXCEPT ![conn[h]].reply = "none"]
     /\ pc' = [pc EXCEPT ![h] = "refusedLate"]
     /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch, seq, conn,
@@ -606,7 +595,7 @@ Next ==
           \/ HostReclaimReads(h) \/ HostReclaimsLock(h) \/ HostLockTimesOut(h)
           \/ HostLosesReclaim(h) \/ HostCloses(h)
           \/ HostGuardRefused(h) \/ HostRolledBack(h)
-          \/ HostReadsOwed(h) \/ HostWroteRefused(h) \/ HostFenceRefused(h) \/ HostRollsBackLate(h) \/ HostRedoesRefused(h)
+          \/ HostReadsOwed(h) \/ HostWroteRefused(h) \/ HostRollsBackLate(h) \/ HostRedoesRefused(h)
     \/ \E s \in Sids : \/ ServerRuns(s) \/ ServerRefuses(s) \/ ServerRefusesWrites(s)
                      \/ ServerEndsSession(s)
     \/ ServerForgetsLock
