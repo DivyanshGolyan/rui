@@ -50,12 +50,14 @@ class StoreLinuxTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'lost statement digests'):
             linux.validate(mysql, 'mysql', lost=1)
 
-    def test_mixed_requires_paired_mysql_metrics(self):
+    def test_mixed_traces_need_mysql_metrics_and_untimed_mixed_runs_both_engines(self):
         for profile in ('mixed-trace', 'mixed-2x-trace'):
             self.assertEqual(linux.mixed_workload.PACE[profile], linux.mixed_workload.PACE[profile.removesuffix('-trace')])
             with self.assertRaises(ValueError):
                 linux.metrics_settings('off', 'base', profile)
-        for args in [('off', 'base', 'mixed'), ('0', '', 'mixed'), ('0', 'base', 'real')]:
+        for profile in ('mixed', 'mixed-2x'):
+            self.assertEqual(linux.metrics_settings('off', 'base', profile), {})
+        for args in [('0', '', 'mixed'), ('0', 'base', 'real')]:
             with self.subTest(args=args), self.assertRaises(ValueError):
                 linux.metrics_settings(*args)
 

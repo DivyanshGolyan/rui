@@ -47,6 +47,7 @@ import secrets
 import shlex
 import shutil
 import socketserver
+import sqlite3
 import ssl
 import statistics
 import subprocess
@@ -523,6 +524,16 @@ def cpu_halves():
     return set(cpus[:len(cpus) // 2]), set(cpus[len(cpus) // 2:])
 
 
+def outcomes_sql(prefix=""):
+    return (f"SELECT m.response_id,m.resolution_code,COALESCE(a.resolution_code,'-') FROM {prefix}model_call m "
+            f"LEFT JOIN {prefix}action_operation a ON a.parent_operation_id=m.operation_id")
+
+
+def sqlite_rows(path, sql):
+    with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as database:
+        return "".join("\t".join("NULL" if value is None else str(value) for value in row) + "\n" for row in database.execute(sql))
+
+
 def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile="bench", mysql_metrics_dir=None):
     sys.path.insert(0, str(ROOT / "tests/integration"))
     sys.argv = [sys.argv[0], str(rui)]
@@ -655,6 +666,9 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         else:
             expected = agents * turns * PROFILES[profile].calls_per_turn
         assert model.calls == expected, f"{model.calls} model calls, expected {expected}"
+        if window and not mysql:
+            serving.close()
+            window.verify(sqlite_rows(store / "rui.sqlite3", outcomes_sql()))
         if mysql:
             run["server"] = server_delta(before_server, mysql.totals())
             run["top_statements"] = mysql.top()
@@ -677,10 +691,7 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                         raise ValueError('Steady window samples missing')
                     run['window_cost'] = mysql_cost.window_intervals(*samples, run['window']['calls'])
             if window:
-                window.verify(mysql.sql(
-                    f"SELECT m.response_id,m.resolution_code,COALESCE(a.resolution_code,'-') "
-                    f"FROM {mysql.database}.model_call m LEFT JOIN {mysql.database}.action_operation a "
-                    "ON a.parent_operation_id=m.operation_id"))
+                window.verify(mysql.sql(outcomes_sql(f"{mysql.database}.")))
             if trace:
                 rows = mysql.sql(f"SELECT response_id,operation_id FROM {mysql.database}.model_call")
                 operations = {rid: int(op) for rid, op in (row.split('\t') for row in rows.splitlines())}
