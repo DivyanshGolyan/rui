@@ -255,6 +255,7 @@ const Run = struct {
     bash_places: Reserved(bash_paths.Places) = .empty,
     slots: SlotTable = .{},
     slot_changes: u64 = 0,
+    controls_through: u64 = 0,
 
     fn dispatchCapacity(self: *const Run) DispatchCapacity {
         var capacity = self.custody.dispatchCapacity(true);
@@ -517,6 +518,7 @@ const NamedScratchSlot = struct {
 
 const BashSlot = struct {
     attempt: action_attempt.Attempt,
+    session: ?change_ring.Id = null,
     execution: *bash.Execution,
     stop_accepted: bool = false,
     delivery: union(enum) {
@@ -1422,8 +1424,7 @@ const NativeTurn = struct {
 
     pub noinline fn reconcileControls(self: *NativeTurn) void {
         self.workspace.model_admission.deinit();
-        cancelSupersededTransfers(self.run, self.workspace);
-        stopSupersededBash(self.run, self.workspace);
+        reconcileControlsSince(self.run, self.workspace);
     }
 
     pub noinline fn advanceDurableLaunches(self: *NativeTurn) bool {
@@ -2198,66 +2199,132 @@ test "a completed Transfer finds its own slot and nothing else" {
     try std.testing.expect(slotOfTransfer(&slots, stale) == null);
 }
 
-fn cancelSupersededTransfers(run: *Run, workspace: *Workspace) void {
-    inline for (.{ .model_preparing, .model_authenticating, .model_refreshing, .model_failure_preparing, .provider }) |kind| {
-        var walk = run.slots.each(kind);
-        while (walk.next()) |slot| switch (slot.*) {
-            .model_preparing => |active| {
-                const superseded = run.shared.store.operationSupersededByControl(active.binding) catch |err| {
-                    run.shared.lifecycle.fenceDispatch("preparation control reconciliation", err);
-                    return;
-                };
-                const control = superseded orelse continue;
-                run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), active.binding);
-                if (!active.queued) workspace.model_preparation.cancel();
-                finishCustodyNow(run, slot);
-            },
-            .model_authenticating => |*active| {
-                if (active.cancelled) continue;
-                const superseded = run.shared.store.operationSupersededByControl(active.owner.binding) catch |err| {
-                    run.shared.lifecycle.fenceDispatch("authentication control reconciliation", err);
-                    return;
-                };
-                if (superseded) |control| {
-                    run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), active.owner.binding);
-                    active.cancelled = true;
-                }
-            },
-            .model_refreshing => |*active| {
-                if (active.cancelled) continue;
-                const superseded = run.shared.store.operationSupersededByControl(active.owner.binding) catch |err| {
-                    run.shared.lifecycle.fenceDispatch("refresh control reconciliation", err);
-                    return;
-                };
-                if (superseded) |control| {
-                    run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), active.owner.binding);
-                    active.cancelled = true;
-                }
-            },
-            .model_failure_preparing => |*active| {
-                const superseded = run.shared.store.operationSupersededByControl(active.owner.binding) catch |err| {
-                    run.shared.lifecycle.fenceDispatch("overflow control reconciliation", err);
-                    return;
-                };
-                if (superseded) |control| {
-                    run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), active.owner.binding);
-                    active.deinit();
-                    finishCustodyNow(run, slot);
-                }
-            },
-            .provider => |*active| {
-                const superseded = run.shared.store.operationSupersededByControl(active.owner.binding) catch |err| {
-                    run.shared.lifecycle.fenceDispatch("control reconciliation", err);
-                    return;
-                };
-                const control = superseded orelse continue;
-                const owner = active.owner;
-                run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), owner.binding);
-                active.transfer.deinit();
-                finishCustodyNow(run, slot);
-            },
-            .free, .bash_preparing, .bash, .bash_prepared_cleanup, .named_scratch => {},
+
+const ControlScan = struct {
+    run: *Run,
+    workspace: *Workspace,
+    since: u64,
+    through: ?u64 = null,
+    fenced: bool = false,
+    models: [width]store_module.SupersededModel = undefined,
+    model_slots: [width]*ExecutionSlot = undefined,
+    model_count: usize = 0,
+    bashes: [width]store_module.SupersededBash = undefined,
+    bash_slots: [width]*ExecutionSlot = undefined,
+    bash_count: usize = 0,
+
+    const width = store_module.superseded_keys;
+
+    fn addModel(scan: *ControlScan, slot: *ExecutionSlot, binding: store_module.AttemptBinding, watch: ?store_module.Watch) void {
+        scan.models[scan.model_count] = .{ .binding = binding, .session = if (watch) |known| known.session else null };
+        scan.model_slots[scan.model_count] = slot;
+        scan.model_count += 1;
+        if (scan.model_count == width) scan.flush();
+    }
+
+    fn addBash(scan: *ControlScan, slot: *ExecutionSlot, binding: store_module.ActionAttemptBinding, session: ?change_ring.Id) void {
+        scan.bashes[scan.bash_count] = .{ .binding = binding, .session = session };
+        scan.bash_slots[scan.bash_count] = slot;
+        scan.bash_count += 1;
+        if (scan.bash_count == width) scan.flush();
+    }
+
+    fn flush(scan: *ControlScan) void {
+        if (scan.fenced) return;
+        defer scan.model_count = 0;
+        defer scan.bash_count = 0;
+        const through = scan.run.shared.store.supersededSince(scan.since, scan.models[0..scan.model_count], scan.bashes[0..scan.bash_count]) catch |err| {
+            scan.run.shared.lifecycle.fenceDispatch("control reconciliation", err);
+            scan.fenced = true;
+            return;
         };
+        if (scan.through == null) scan.through = through;
+        for (scan.models[0..scan.model_count], scan.model_slots[0..scan.model_count]) |*model, slot| {
+            if (model.control) |*control| cancelSupersededTransfer(scan.run, scan.workspace, slot, control);
+        }
+        for (scan.bashes[0..scan.bash_count], scan.bash_slots[0..scan.bash_count]) |*found, slot| {
+            if (found.control) |*control| stopSupersededBash(scan.run, scan.workspace, slot, control);
+        }
+    }
+};
+
+fn reconcileControlsSince(run: *Run, workspace: *Workspace) void {
+    var scan: ControlScan = .{ .run = run, .workspace = workspace, .since = run.controls_through };
+    inline for (.{ .model_preparing, .model_authenticating, .model_refreshing, .model_failure_preparing, .provider, .bash_preparing, .bash }) |kind| {
+        var walk = run.slots.each(kind);
+        while (walk.next()) |slot| {
+            if (scan.fenced) return;
+            switch (slot.*) {
+                .model_preparing => |*active| scan.addModel(slot, active.binding, active.watch),
+                .model_authenticating => |*active| if (!active.cancelled) scan.addModel(slot, active.owner.binding, active.owner.watch),
+                .model_refreshing => |*active| if (!active.cancelled) scan.addModel(slot, active.owner.binding, active.owner.watch),
+                .model_failure_preparing => |*active| scan.addModel(slot, active.owner.binding, active.owner.watch),
+                .provider => |*active| scan.addModel(slot, active.owner.binding, active.owner.watch),
+                .bash_preparing => |*active| scan.addBash(slot, active.attempt.binding, if (active.admitted) |admitted| admitted.session else null),
+                .bash => |*active| scan.addBash(slot, active.attempt.binding, active.session),
+                .free, .bash_prepared_cleanup, .named_scratch => {},
+            }
+        }
+    }
+    scan.flush();
+    if (!scan.fenced) run.controls_through = scan.through orelse run.controls_through;
+}
+
+fn cancelSupersededTransfer(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, control: *const store_module.SupersedingControl) void {
+    switch (slot.*) {
+        .model_preparing => |active| {
+            run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), active.binding);
+            workspace.model_preparation.cancel();
+            finishCustodyNow(run, slot);
+        },
+        .model_authenticating => |*active| {
+            run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), active.owner.binding);
+            active.cancelled = true;
+        },
+        .model_refreshing => |*active| {
+            run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), active.owner.binding);
+            active.cancelled = true;
+        },
+        .model_failure_preparing => |*active| {
+            run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), active.owner.binding);
+            active.deinit();
+            finishCustodyNow(run, slot);
+        },
+        .provider => |*active| {
+            const owner = active.owner;
+            run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), owner.binding);
+            active.transfer.deinit();
+            finishCustodyNow(run, slot);
+        },
+        else => unreachable,
+    }
+}
+
+fn stopSupersededBash(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, control: *const store_module.SupersedingControl) void {
+    switch (slot.*) {
+        .bash_preparing => {
+            run.shared.probes.traceActionControl("effect_stop_requested", control.command_key.slice(), slot.bash_preparing.attempt.binding);
+            const cleanup = takeBashPreparing(slot, workspace);
+            settleActionFailure(slot, .cancelled, "Bash was stopped before launch.");
+            discardBashResources(run, slot, cleanup);
+        },
+        .bash => |*active| {
+            if (active.stop_accepted) return;
+            active.stop_accepted = true;
+            run.shared.probes.traceActionControl("effect_stop_requested", control.command_key.slice(), active.attempt.binding);
+            const action = active.execution.requestStop(.now(run.shared.io, .awake));
+            run.shared.store.revokeActionSender(active.attempt.binding) catch |err| {
+                _ = failBash(run, slot, "Bash sender retirement", err);
+            };
+            run.shared.probes.traceActionControlOutcome(
+                "lifecycle_action_attempted",
+                control.command_key.slice(),
+                action.attempted,
+                action.signal_failed,
+                active.attempt.binding,
+            );
+        },
+        else => unreachable,
     }
 }
 
@@ -3067,8 +3134,10 @@ fn startDurableBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared, t
         },
     }
     const attempt = slot.bash_preparing.attempt;
+    const admitted = slot.bash_preparing.admitted;
     moveSlot(run, slot, .bash, .{
         .attempt = attempt,
+        .session = if (admitted) |known| known.session else null,
         .execution = &work.execution,
     });
     if (run.bash_ready) |set| set.watch(slot.bash.execution, @intCast(token.index));
@@ -3081,47 +3150,6 @@ fn startBash(context: anytype) !void {
     context.work.* = .{ .execution = try context.prepared.launch(context.bash_facts, context.shared.lease.paths.runtimeHint(), context.refused, context.places) };
 }
 
-fn stopSupersededBash(run: *Run, workspace: *Workspace) void {
-    inline for (.{ .bash_preparing, .bash }) |kind| {
-        var walk = run.slots.each(kind);
-        while (walk.next()) |slot| switch (slot.*) {
-            .bash_preparing => {
-                const control = switch (slot.bash_preparing.attempt.stopped()) {
-                    .fenced => return,
-                    .running => continue,
-                    .stopped => |control| control,
-                };
-                run.shared.probes.traceActionControl("effect_stop_requested", control.command_key.slice(), slot.bash_preparing.attempt.binding);
-                const cleanup = takeBashPreparing(slot, workspace);
-                settleActionFailure(slot, .cancelled, "Bash was stopped before launch.");
-                discardBashResources(run, slot, cleanup);
-            },
-            .bash => |*active| {
-                const control = switch (active.attempt.stopped()) {
-                    .fenced => return,
-                    .running => continue,
-                    .stopped => |control| control,
-                };
-                if (!active.stop_accepted) {
-                    active.stop_accepted = true;
-                    run.shared.probes.traceActionControl("effect_stop_requested", control.command_key.slice(), active.attempt.binding);
-                    const action = active.execution.requestStop(.now(run.shared.io, .awake));
-                    run.shared.store.revokeActionSender(active.attempt.binding) catch |err| {
-                        _ = failBash(run, slot, "Bash sender retirement", err);
-                    };
-                    run.shared.probes.traceActionControlOutcome(
-                        "lifecycle_action_attempted",
-                        control.command_key.slice(),
-                        action.attempted,
-                        action.signal_failed,
-                        active.attempt.binding,
-                    );
-                }
-            },
-            else => {},
-        };
-    }
-}
 
 noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
     const active = &slot.bash;
@@ -8198,7 +8226,7 @@ test "pending compound overflow cancellation fence and shutdown release partial 
                 try stop.key.set("pending-stop");
                 try stop.session.set(fixture.sessions[0].slice());
                 try std.testing.expect(fixture.storage.stopSession(&stop, .{}) == .accepted);
-                cancelSupersededTransfers(&fixture.run, fixture.work.value);
+                reconcileControlsSince(&fixture.run, fixture.work.value);
             },
             .fence => {
                 _ = fixture.host.lifecycle.advance(.fenced);

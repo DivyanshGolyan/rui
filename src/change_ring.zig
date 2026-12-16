@@ -215,6 +215,22 @@ pub const Ring = struct {
         return false;
     }
 
+    pub fn controls(self: *const Ring, since: u64, pending: ?*const Touched, out: []Id) Controls {
+        const every: Controls = .{ .through = self.newest, .every = true };
+        if (since < self.controls_forgotten_through) return every;
+        if (pending) |touched| if (touched.everything or touched.controlled_all) return every;
+        var entries = switch (self.walk(since)) {
+            .forgotten => return every,
+            .entries => |entries| entries,
+        };
+        var named: Controls = .{ .through = self.newest, .every = false };
+        while (entries.next()) |visit| if (visit.controlled and !named.add(&visit.session, out)) return every;
+        if (pending) |touched| for (touched.listed(), 0..) |*entry, index| {
+            if (touched.controlled.isSet(index) and !named.add(&entry.session, out)) return every;
+        };
+        return named;
+    }
+
     pub fn changed(self: *const Ring, since: u64, through: u64, workspace: ?u64, after: ?*const Id, out: []Id) ?[]Id {
         if (self.walk(since) == .forgotten) return null;
         var count: usize = 0;
@@ -233,6 +249,27 @@ pub const Ring = struct {
             count = kept + 1;
         }
         return out[0..count];
+    }
+};
+
+pub const Controls = struct {
+    through: u64,
+    every: bool,
+    sessions: []const Id = &.{},
+
+    fn add(self: *Controls, session: *const Id, out: []Id) bool {
+        if (self.reaches(session)) return true;
+        if (self.sessions.len == out.len) return false;
+        out[self.sessions.len] = session.*;
+        self.sessions = out[0 .. self.sessions.len + 1];
+        return true;
+    }
+
+    pub fn reaches(self: *const Controls, session: ?*const Id) bool {
+        if (self.every) return true;
+        const known = session orelse return true;
+        for (self.sessions) |*id| if (std.mem.eql(u8, id, known)) return true;
+        return false;
     }
 };
 
@@ -665,4 +702,52 @@ test "a newer walk names every entry after a generation and the newest generatio
     try std.testing.expectEqual(@as(u64, 9), ring.newest);
     try std.testing.expect(ring.walk(8) == .forgotten);
     try std.testing.expect(ring.walk(9) != .forgotten);
+}
+
+test "controls since a generation name each controlled Session once, and reach every Session after an unnamed stop, a forgotten span or too many" {
+    const a: Id = "a00000".*;
+    const b: Id = "b00000".*;
+    const c: Id = "c00000".*;
+    var ring: Ring = .{};
+    var first = touchedOf(1, &.{ &a, &b });
+    first.mark(&a, .{ .controlled = true });
+    ring.record(1, &first);
+    var second = touchedOf(1, &.{ &a, &c });
+    second.mark(&a, .{ .controlled = true });
+    second.mark(&c, .{ .messaged = true });
+    ring.record(2, &second);
+    var pending = touchedOf(1, &.{&b});
+    pending.mark(&b, .{ .controlled = true });
+    var unnamed: Touched = .{};
+    unnamed.mark(null, .{ .controlled = true });
+    var overflowed = fullTouches();
+    overflowed.touch("extra0", 1);
+    var forgetful: Ring = .{};
+    forgetful.record(1, &first);
+    forgetful.forget(2);
+    const Case = struct { ring: *const Ring, since: u64, pending: ?*const Touched, room: usize, every: bool, reached: []const *const Id, unreached: []const *const Id };
+    const cases = [_]Case{
+        .{ .ring = &ring, .since = 0, .pending = null, .room = 4, .every = false, .reached = &.{&a}, .unreached = &.{ &b, &c } },
+        .{ .ring = &ring, .since = 2, .pending = null, .room = 4, .every = false, .reached = &.{}, .unreached = &.{ &a, &b, &c } },
+        .{ .ring = &ring, .since = 1, .pending = &pending, .room = 4, .every = false, .reached = &.{ &a, &b }, .unreached = &.{&c} },
+        .{ .ring = &ring, .since = 0, .pending = &pending, .room = 1, .every = true, .reached = &.{ &a, &b, &c }, .unreached = &.{} },
+        .{ .ring = &ring, .since = 2, .pending = &unnamed, .room = 4, .every = true, .reached = &.{ &a, &b, &c }, .unreached = &.{} },
+        .{ .ring = &ring, .since = 2, .pending = &overflowed, .room = 4, .every = true, .reached = &.{ &a, &b, &c }, .unreached = &.{} },
+        .{ .ring = &forgetful, .since = 1, .pending = null, .room = 4, .every = true, .reached = &.{ &a, &b, &c }, .unreached = &.{} },
+        .{ .ring = &forgetful, .since = 2, .pending = null, .room = 4, .every = false, .reached = &.{}, .unreached = &.{ &a, &b, &c } },
+    };
+    for (cases) |case| {
+        var out: [4]Id = undefined;
+        const found = case.ring.controls(case.since, case.pending, out[0..case.room]);
+        try std.testing.expectEqual(case.every, found.every);
+        try std.testing.expectEqual(case.ring.newest, found.through);
+        try std.testing.expect(found.reaches(null));
+        for (case.reached) |id| try std.testing.expect(found.reaches(id));
+        for (case.unreached) |id| try std.testing.expect(!found.reaches(id));
+    }
+    var unnamed_ring: Ring = .{};
+    unnamed_ring.record(1, &unnamed);
+    var out: [4]Id = undefined;
+    try std.testing.expect(unnamed_ring.controls(0, null, &out).every);
+    try std.testing.expect(!unnamed_ring.controls(1, null, &out).every);
 }

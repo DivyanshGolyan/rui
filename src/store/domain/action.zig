@@ -1054,6 +1054,18 @@ const superseding_stop = rsql.Read(.{
     .cardinality = .optional,
 });
 
+pub const SupersedingStops = rsql.Read(.{
+    .loop_debt = true,
+    .sql = "SELECT k.id,coalesce((" ++ actionStopKeysSql("action", "operation") ++ " ORDER BY source_stop.command_seq LIMIT 1),'rui.core/action-stop') AS command_key " ++
+        "FROM @rows(?1) k JOIN action_operation action ON action.action_id=k.action_id AND action.parent_operation_id=k.parent_operation_id JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
+        "WHERE action." ++ action_attempted_sql ++ " AND (EXISTS(" ++ actionStopKeysSql("action", "operation") ++ ") OR " ++ rules.render(directStop("action")) ++ ")",
+    .Args = rsql.RowListOf(struct { id: u64, action_id: u64, parent_operation_id: u64 }, superseded_keys),
+    .Row = struct { id: u64, command_key: Bounded(idempotency_key.max_bytes) },
+    .cardinality = .each,
+});
+
+pub const superseded_keys = 64;
+
 pub fn actionSupersededByStop(a: anytype, binding: ActionAttemptBinding) !?SupersedingControl {
     var stop: superseding_stop.Result = undefined;
     a.read(superseding_stop, .{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id }, &stop);

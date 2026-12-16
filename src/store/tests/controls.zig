@@ -493,6 +493,55 @@ test "accepted stop remains discoverable without a control hint" {
     }.run);
 }
 
+test "a control scan reads only the attempts of Sessions controlled since it last looked, in one round" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const stopped_session = try configureTestSession(&storage, "scan-stopped-config");
+            const running_session = try configureTestSession(&storage, "scan-running-config");
+            try submitTestMessage(&storage, &tmp, "scan-stopped-file", "scan-stopped-message", stopped_session.slice(), "work");
+            try submitTestMessage(&storage, &tmp, "scan-running-file", "scan-running-message", running_session.slice(), "work");
+            var stopped_admission = (try storage.admitNextModelAttempt(.{})).?;
+            const stopped = try stopped_admission.permit.consume();
+            var running_admission = (try storage.admitNextModelAttempt(.{})).?;
+            const running = try running_admission.permit.consume();
+            const Model = @import("../domain/superseded.zig").Model;
+            const stopped_id = stopped_session.slice()[0..@import("../../change_ring.zig").id_bytes].*;
+            const running_id = running_session.slice()[0..@import("../../change_ring.zig").id_bytes].*;
+            var both = [_]Model{ .{ .binding = stopped, .session = stopped_id }, .{ .binding = running, .session = running_id } };
+            const since = try storage.supersededSince(0, &both, &.{});
+            try std.testing.expect(both[0].control == null and both[1].control == null);
+
+            var stop = try completeSessionStop("scan-stop", stopped_session.slice());
+            try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+            const passes = storage.testingAccessPasses().*;
+            var other = [_]Model{.{ .binding = running, .session = running_id }};
+            _ = try storage.supersededSince(since, &other, &.{});
+            try std.testing.expectEqual(passes, storage.testingAccessPasses().*);
+            try std.testing.expect(other[0].control == null);
+
+            var unnamed = [_]Model{.{ .binding = running, .session = null }};
+            _ = try storage.supersededSince(since, &unnamed, &.{});
+            try std.testing.expectEqual(passes + 1, storage.testingAccessPasses().*);
+
+            both = .{ .{ .binding = stopped, .session = stopped_id }, .{ .binding = running, .session = running_id } };
+            const through = try storage.supersededSince(since, &both, &.{});
+            try std.testing.expectEqual(passes + 2, storage.testingAccessPasses().*);
+            try std.testing.expectEqualStrings("scan-stop", both[0].control.?.command_key.slice());
+            try std.testing.expect(both[1].control == null);
+            try std.testing.expect(through > since);
+
+            const settled = storage.testingAccessPasses().*;
+            _ = try storage.supersededSince(through, &both, &.{});
+            try std.testing.expectEqual(settled, storage.testingAccessPasses().*);
+        }
+    }.run);
+}
+
 test "dispatch handoff refuses a stopped Attempt without invoking the launch callback" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

@@ -45,6 +45,7 @@ const tool_record = @import("../tool_record.zig");
 const historical_domain = @import("domain/historical.zig");
 const model_admission_domain = @import("domain/model_admission.zig");
 const readiness_domain = @import("domain/readiness.zig");
+const superseded_domain = @import("domain/superseded.zig");
 const model_settlement_domain = @import("domain/model_settlement.zig");
 const action_read_domain = @import("domain/action_read.zig");
 const reads_domain = @import("domain/reads.zig");
@@ -2832,6 +2833,26 @@ pub const Store = struct {
 
     pub fn operationSupersededByControl(self: *Store, binding: AttemptBinding) !?SupersedingControl {
         return self.queue().run(operationSupersededByControlHeld, .{ self, binding });
+    }
+
+    pub fn supersededSince(self: *Store, since: u64, models: []superseded_domain.Model, bashes: []superseded_domain.Bash) !u64 {
+        return self.queue().run(supersededSinceHeld, .{ self, since, models, bashes });
+    }
+
+    fn supersededSinceHeld(self: *Store, since: u64, models: []superseded_domain.Model, bashes: []superseded_domain.Bash) !u64 {
+        var named: [superseded_domain.named_sessions]change_ring.Id = undefined;
+        const controls = controls: {
+            const changes = self.lockChanges();
+            defer self.unlockChanges();
+            break :controls changes.controls(since, self.touchedSessions(), &named);
+        };
+        if (!superseded_domain.reached(&controls, models, bashes)) return controls.through;
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: ReadAccess = .open(&entry);
+        defer access.deinit();
+        try entry.finish(Ordinary.none, superseded_domain.scan(&access, &controls, models, bashes));
+        return controls.through;
     }
 
     fn operationSupersededByControlHeld(self: *Store, binding: AttemptBinding) !?SupersedingControl {

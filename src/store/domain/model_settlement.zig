@@ -280,6 +280,19 @@ const superseding_control = rsql.Read(.{
     .cardinality = .optional,
 });
 
+pub const SupersedingControls = rsql.Read(.{
+    .sql = "SELECT k.id,o.turn_id,o.attempt_ordinal,o.interrupted_by_command_key FROM @rows(?1) k JOIN model_call o ON o.operation_id=k.operation_id " ++
+        "WHERE o.interrupted_by_command_key IS NOT NULL",
+    .Args = rsql.RowListOf(struct { id: u64, operation_id: u64 }, @import("action.zig").superseded_keys),
+    .Row = struct { id: u64, turn_id: i64, attempt_ordinal: i64, interrupted_by_command_key: Bounded(idempotency_key.max_bytes) },
+    .cardinality = .each,
+});
+
+pub fn supersededAttempt(row: *const SupersedingControls.Row, binding: AttemptBinding) ?SupersedingControl {
+    if (!namesAttempt(row.turn_id, row.attempt_ordinal, binding)) return null;
+    return .{ .command_key = row.interrupted_by_command_key };
+}
+
 pub fn operationSupersededByControl(a: anytype, binding: AttemptBinding) !?SupersedingControl {
     var found: superseding_control.Result = undefined;
     a.read(superseding_control, .{ .operation_id = binding.operation_id }, &found);
