@@ -225,6 +225,21 @@ pub fn inspect(allocator: Allocator, io: std.Io, home: []const u8) !Selection {
 }
 
 pub fn inspectCancellable(allocator: Allocator, io: std.Io, home: []const u8, cancellation: ?*const client.Cancellation) !Selection {
+    return inspectSelected(allocator, io, home, cancellation, .execute);
+}
+
+const VersionProbe = union(enum) {
+    execute,
+    running: struct { binary: []const u8, version: releases.Version },
+};
+
+pub fn runningReleaseSelected(allocator: Allocator, io: std.Io, home: []const u8, binary: []const u8, version: releases.Version, cancellation: ?*const client.Cancellation) !bool {
+    var selected = try inspectSelected(allocator, io, home, cancellation, .{ .running = .{ .binary = binary, .version = version } });
+    defer selected.deinit(allocator);
+    return selected == .released;
+}
+
+fn inspectSelected(allocator: Allocator, io: std.Io, home: []const u8, cancellation: ?*const client.Cancellation, probe: VersionProbe) !Selection {
     try process.check(cancellation);
     const link = try path(allocator, home, "bin/rui");
     defer allocator.free(link);
@@ -240,10 +255,14 @@ pub fn inspectCancellable(allocator: Allocator, io: std.Io, home: []const u8, ca
     };
     defer allocator.free(target);
     if (!std.mem.endsWith(u8, target, "/bin/rui")) return .ineligible;
-    return inspectBuild(allocator, io, home, target[0 .. target.len - "/bin/rui".len], cancellation);
+    return probeBuild(allocator, io, home, target[0 .. target.len - "/bin/rui".len], cancellation, probe);
 }
 
 pub fn inspectBuild(allocator: Allocator, io: std.Io, home: []const u8, directory: []const u8, cancellation: ?*const client.Cancellation) !Selection {
+    return probeBuild(allocator, io, home, directory, cancellation, .execute);
+}
+
+fn probeBuild(allocator: Allocator, io: std.Io, home: []const u8, directory: []const u8, cancellation: ?*const client.Cancellation, probe: VersionProbe) !Selection {
     try process.check(cancellation);
     const build = managedBuild(allocator, io, home, directory) catch |err| switch (err) {
         error.InvalidManagedBuild, error.FileNotFound, error.NotDir, error.SymLinkLoop => return .ineligible,
@@ -261,9 +280,12 @@ pub fn inspectBuild(allocator: Allocator, io: std.Io, home: []const u8, director
     if (!try noticesPresent(allocator, io, build)) return .{ .unknown_managed = build };
     const binary = try std.fmt.allocPrint(allocator, "{s}/bin/rui", .{build});
     defer allocator.free(binary);
-    const version = executableVersion(allocator, io, binary, cancellation) catch |err| switch (err) {
-        error.UpgradeChildFailed, error.StreamTooLong, error.Timeout => null,
-        else => return err,
+    const version: ?releases.Version = switch (probe) {
+        .running => |running| if (std.mem.eql(u8, binary, running.binary)) running.version else null,
+        .execute => executableVersion(allocator, io, binary, cancellation) catch |err| switch (err) {
+            error.UpgradeChildFailed, error.StreamTooLong, error.Timeout => null,
+            else => return err,
+        },
     };
     if (version) |value| return .{ .released = .{ .build = build, .version = value } };
     return .{ .unknown_managed = build };
@@ -293,25 +315,32 @@ fn newStage(allocator: Allocator, io: std.Io, home: []const u8) ![]u8 {
 }
 
 pub fn prepare(allocator: Allocator, io: std.Io, home: []const u8, candidate: *const releases.ReleaseCandidate, cancellation: ?*const client.Cancellation) !PreparedBuild {
-    return prepareWithReporter(allocator, io, home, candidate, cancellation, .{}, null);
+    return prepareWithReporter(allocator, io, home, candidate, cancellation, .{}, null, null);
 }
 
-pub fn prepareWithReporter(allocator: Allocator, io: std.Io, home: []const u8, candidate: *const releases.ReleaseCandidate, cancellation: ?*const client.Cancellation, reporter: CleanupReporter, diagnostic: ?*process.Download) !PreparedBuild {
-    return prepareWithCleanup(allocator, io, home, candidate, cancellation, reporter, .{}, diagnostic);
+pub fn prepareWithReporter(allocator: Allocator, io: std.Io, home: []const u8, candidate: *const releases.ReleaseCandidate, cancellation: ?*const client.Cancellation, reporter: CleanupReporter, diagnostic: ?*process.Download, prefetched: ?[]const u8) !PreparedBuild {
+    return prepareWithCleanup(allocator, io, home, candidate, cancellation, reporter, .{}, diagnostic, prefetched);
 }
 
-fn prepareWithCleanup(allocator: Allocator, io: std.Io, home: []const u8, candidate: *const releases.ReleaseCandidate, cancellation: ?*const client.Cancellation, reporter: CleanupReporter, faults: CleanupFaults, diagnostic: ?*process.Download) !PreparedBuild {
+fn prepareWithCleanup(allocator: Allocator, io: std.Io, home: []const u8, candidate: *const releases.ReleaseCandidate, cancellation: ?*const client.Cancellation, reporter: CleanupReporter, faults: CleanupFaults, diagnostic: ?*process.Download, prefetched: ?[]const u8) !PreparedBuild {
     try process.check(cancellation);
     var prepared: PreparedBuild = .{ .path = try newStage(allocator, io, home), .version = candidate.version };
-    prepareInto(allocator, io, &prepared, candidate, cancellation, diagnostic) catch |primary| {
+    prepareInto(allocator, io, &prepared, candidate, cancellation, diagnostic, prefetched) catch |primary| {
         return prepared.disposeResult(allocator, io, primary, reporter, faults).?;
     };
     return prepared;
 }
 
-fn prepareInto(allocator: Allocator, io: std.Io, prepared: *PreparedBuild, candidate: *const releases.ReleaseCandidate, cancellation: ?*const client.Cancellation, diagnostic: ?*process.Download) !void {
+fn prepareInto(allocator: Allocator, io: std.Io, prepared: *PreparedBuild, candidate: *const releases.ReleaseCandidate, cancellation: ?*const client.Cancellation, diagnostic: ?*process.Download, prefetched: ?[]const u8) !void {
     const archive = try std.fmt.allocPrint(allocator, "{s}/archive.tar.gz", .{prepared.path});
     defer allocator.free(archive);
+    if (prefetched) |bytes| {
+        try Dir.cwd().writeFile(io, .{ .sub_path = archive, .data = bytes });
+        if (verifyArchive(allocator, io, prepared, candidate, cancellation, archive)) |_| return else |err| switch (err) {
+            error.ReleaseChecksumMismatch => try Dir.cwd().deleteFile(io, archive),
+            else => return err,
+        }
+    }
     const output = try process.downloadOutput(allocator, io, .{ .url = candidate.archive_url, .output = .{ .archive = archive } }, cancellation, 1024, diagnostic);
     allocator.free(output);
     try verifyArchive(allocator, io, prepared, candidate, cancellation, archive);
@@ -530,6 +559,27 @@ fn testBuild(allocator: Allocator, io: std.Io, home: []const u8, name: []const u
     return build;
 }
 
+test "archive prefetch accepts only the running managed release without executing the selection" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const home = try temporary.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(home);
+    const build = try testBuild(allocator, io, home, "selected", "unreleased");
+    defer allocator.free(build);
+    const binary = try std.fmt.allocPrint(allocator, "{s}/bin/rui", .{build});
+    defer allocator.free(binary);
+    const version: releases.Version = .{ .schema = 56, .patch = 2 };
+    try temporary.dir.createDirPath(io, ".local/bin");
+    try std.testing.expect(!try runningReleaseSelected(allocator, io, home, binary, version, null));
+    try temporary.dir.symLink(io, binary, ".local/bin/rui", .{});
+    try std.testing.expect(try runningReleaseSelected(allocator, io, home, binary, version, null));
+    try std.testing.expect(!try runningReleaseSelected(allocator, io, home, "/other/bin/rui", version, null));
+    try temporary.dir.writeFile(io, .{ .sub_path = ".local/lib/rui/selected/revision", .data = "source" });
+    try std.testing.expect(!try runningReleaseSelected(allocator, io, home, binary, version, null));
+}
+
 test "installation native owner serializes release no-downgrade and intentional source replacement" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -732,6 +782,10 @@ test "installation archive verifies digest executable notices and traversal befo
     var complete: PreparedBuild = .{ .path = try newStage(allocator, io, home), .version = .{ .schema = 56, .patch = 0 } };
     defer complete.dispose(allocator, io) catch @panic("fixture cleanup failed");
     candidate.version.patch = 0;
+    try std.testing.expectError(error.ReleaseDownloadFailed, prepareWithReporter(allocator, io, home, &candidate, null, .{}, null, "stale"));
+    var reused = try prepareWithReporter(allocator, io, home, &candidate, null, .{}, null, bytes);
+    defer reused.dispose(allocator, io) catch @panic("fixture cleanup failed");
+    try std.testing.expectEqualDeep(candidate.version, reused.version.?);
     try verifyArchive(allocator, io, &complete, &candidate, null, archive);
     var published = try publish(allocator, io, home, &complete, .released_install, null);
     defer published.deinit(allocator);
@@ -887,7 +941,7 @@ test "installation preparation cleanup failure preserves download cause and reta
     var captured: CleanupCapture = .{ .allocator = allocator, .io = io };
     defer captured.deinit();
     const candidate: releases.ReleaseCandidate = .{ .version = .{ .schema = 56, .patch = 0 }, .tag = "v0.56.0", .archive_name = "rui-0.56.0-darwin-arm64.tar.gz", .archive_url = "http://127.0.0.1:1/archive", .checksum_url = "http://127.0.0.1:1/SHA256SUMS", .sha256 = @splat(0) };
-    try std.testing.expectError(error.ReleaseDownloadFailed, prepareWithCleanup(allocator, io, home, &candidate, null, captured.reporter(), .{ .remove_tree = error.AccessDenied }, null));
+    try std.testing.expectError(error.ReleaseDownloadFailed, prepareWithCleanup(allocator, io, home, &candidate, null, captured.reporter(), .{ .remove_tree = error.AccessDenied }, null, null));
     try std.testing.expectEqual(@as(usize, 1), captured.calls);
     try std.testing.expectEqual(error.ReleaseDownloadFailed, captured.primary.?);
     try std.testing.expectEqual(error.AccessDenied, captured.secondary.?);

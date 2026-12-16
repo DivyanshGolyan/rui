@@ -911,7 +911,7 @@ noinline fn runUpgrade(init: std.process.Init, request: cli_invocation.Upgrade) 
     }
     try upgrade.writeInstalling(&output.interface, &checked);
     try output.flush();
-    var result = upgrade.install(init, allocator, &checked, null, null, &cleanup, &download) catch |err| {
+    var result = upgrade.install(init, allocator, &checked, null, null, &cleanup, &download, null) catch |err| {
         stderr.diagnostic("rui: upgrade failed before publication; the selected build and Host were not changed ({s}).\n", .{@tagName(caller_error.of(@as(anyerror, err)))});
         upgradeDownload(err, &download);
         recordExit(.environment);

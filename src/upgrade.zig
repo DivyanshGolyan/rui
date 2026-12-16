@@ -178,6 +178,19 @@ pub fn latestVersion(init: std.process.Init, allocator: std.mem.Allocator, cance
     return release.latestVersion(allocator, init.io, endpoint.url, cancellation, diagnostic);
 }
 
+pub fn prefetchArchive(init: std.process.Init, offer: upgrade_run.Version, cancellation: *const client.Cancellation) !?[]u8 {
+    const allocator = init.gpa;
+    const home = init.environ_map.get("HOME") orelse return null;
+    const binary = try @import("self_executable.zig").path(init.io);
+    const running = try release.Version.parse(@import("build_identity.zig").version());
+    if (!try Installation.runningReleaseSelected(allocator, init.io, home, binary, running, cancellation)) return null;
+    const endpoint = try releaseEndpoint(init, allocator);
+    defer endpoint.deinit(allocator);
+    var candidate = try release.forVersion(allocator, endpoint.url, offer);
+    defer candidate.deinit(allocator);
+    return try release.fetch(allocator, init.io, candidate.archive_url, cancellation, 64 * 1024 * 1024, null);
+}
+
 pub fn check(init: std.process.Init, allocator: std.mem.Allocator, store: []const u8, cancellation: ?*const client.Cancellation, diagnostic: *Download) !Check {
     try process.check(cancellation);
     const home = init.environ_map.get("HOME") orelse return error.HomeUnavailable;
@@ -237,7 +250,7 @@ const ActivationProgress = struct {
     }
 };
 
-pub fn install(init: std.process.Init, allocator: std.mem.Allocator, checked: *const Check, cancellation: ?*const client.Cancellation, progress: ?Progress, cleanup: *CleanupReceipts, diagnostic: *Download) !Result {
+pub fn install(init: std.process.Init, allocator: std.mem.Allocator, checked: *const Check, cancellation: ?*const client.Cancellation, progress: ?Progress, cleanup: *CleanupReceipts, diagnostic: *Download, prefetched: ?[]const u8) !Result {
     try process.check(cancellation);
     var facts = checked.facts(.install, true);
     if (upgrade_run.next(facts) == .end) return error.UpgradeIneligible;
@@ -254,7 +267,7 @@ pub fn install(init: std.process.Init, allocator: std.mem.Allocator, checked: *c
     while (true) switch (upgrade_run.next(facts)) {
         .prepare => {
             Progress.send(progress, .preparing);
-            prepared = try Installation.prepareWithReporter(allocator, init.io, checked.home, &checked.candidate, cancellation, cleanup.reporter(.preparation), diagnostic);
+            prepared = try Installation.prepareWithReporter(allocator, init.io, checked.home, &checked.candidate, cancellation, cleanup.reporter(.preparation), diagnostic, prefetched);
             facts.prepared = .{ .ok = {} };
         },
         .publish => |source| {
