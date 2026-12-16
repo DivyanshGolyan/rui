@@ -67,7 +67,7 @@ MUTATIONS = (
     (OWNERSHIP, "BreakGroupArm", "ExactLock.cfg", "NoGapInSavedWork"),
     (OWNERSHIP, "BreakRedoCheck", "ExactLock.cfg", "RefusedMeansNotSaved"),
     (OWNERSHIP, "BreakGuardRollback", "ExactLock.cfg", "RefusedMeansNotSaved"),
-    (OWNERSHIP, "BreakRefusalFlag", "NoWait.cfg", "RefusedWritesNeverCommit"),
+    (OWNERSHIP, "BreakDrainBeforeCommit", "NoWait.cfg", "RefusedWritesNeverCommit"),
     (SESSION, "BreakStoppedCheck", "Local.cfg", "StopWins"),
     (SESSION, "BreakForward", "Relay.cfg", "a temporal property"),
     (SESSION, "BreakOrder", "Import.cfg", "PairOrder"),
