@@ -42,6 +42,27 @@ const payload = (text) => ({
 
 if (process.argv[2] === "initial") {
   assert.equal((await get("/v1/responses")).status, 404);
+  for (const [policy, code, expected] of [
+    ["missing", 403, "restricted"],
+    ["403", 403, "restricted"],
+    ["302", 403, "restricted"],
+    ["503", 503, "offline"],
+    ["outage", 503, "offline"],
+    ["204", 200, "verify"],
+  ]) {
+    const r = await get("/api/status?policy=" + policy);
+    assert.equal(r.status, code);
+    assert.equal(await status(r), expected);
+    assert.equal(r.headers.get("Cache-Control"), "no-store");
+    if (policy === "204") continue;
+    for (const endpoint of ["verify", "network", "responses"]) {
+      const blocked = await post(`/api/${endpoint}?policy=${policy}`, {});
+      assert.equal(blocked.status, code);
+      assert.equal(await status(blocked), expected);
+      assert.equal(blocked.headers.has("Set-Cookie"), false);
+    }
+  }
+  console.log("PASS hosted eligibility decisions and outage handling");
   const guest = await get("/api/status?remote");
   assert.deepEqual(await guest.json(), { status: "verify", siteKey: "public" });
   assert.equal(guest.headers.has("Set-Cookie"), false);

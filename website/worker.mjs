@@ -84,21 +84,30 @@ export default {
       env.LOCAL_TRIAL === "1" &&
       ["127.0.0.1", "localhost"].includes(url.hostname);
     if (path.startsWith("/api/")) {
-      if (
-        !local &&
-        (!env.ELIGIBILITY ||
-          !(
-            await env.ELIGIBILITY.fetch(
-              new Request(new URL("/eligible", url), {
-                headers: {
-                  Cookie: req.headers.get("Cookie") ?? "",
-                  "X-Country": req.cf?.country ?? "unknown",
-                },
-              }),
-            )
-          ).ok)
-      )
-        return unavailable();
+      if (!local) {
+        if (!env.ELIGIBILITY) return unavailable();
+        let decision;
+        try {
+          decision = await env.ELIGIBILITY.fetch(
+            new Request(new URL("/eligible", url), {
+              redirect: "manual",
+              signal: AbortSignal.timeout(3000),
+              headers: {
+                Cookie: req.headers.get("Cookie") ?? "",
+                "X-Country": req.cf?.country ?? "unknown",
+              },
+            }),
+          );
+        } catch {
+          decision = null;
+        }
+        if (!decision || decision.status >= 500)
+          return Response.json(
+            { status: "offline" },
+            { status: 503, headers: noStore },
+          );
+        if (!decision.ok) return unavailable();
+      }
       if (path === "/api/network") return relay(req, env, url, local);
       const res = await gateway.fetch(req, env, ctx);
       if (!res) return new Response(null, { status: 404 });

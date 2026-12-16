@@ -1,3 +1,4 @@
+import worker from "../../worker.mjs";
 import { Budget, route, visitor } from "../index.mjs";
 
 export class Fixture extends Budget {
@@ -103,6 +104,23 @@ export default {
       TURNSTILE_SECRET: "test",
       TURNSTILE_SITE_KEY: "public",
     };
+    const policy = url.searchParams.get("policy");
+    if (policy) {
+      if (policy !== "missing")
+        env.ELIGIBILITY = {
+          async fetch(check) {
+            if (policy === "outage") throw Error("offline");
+            if (new URL(check.url).pathname !== "/eligible" || check.body)
+              throw Error("unexpected eligibility request");
+            return new Response(null, { status: Number(policy) });
+          },
+        };
+      return worker.fetch(
+        new Request("https://example.org" + url.pathname, request),
+        env,
+        ctx,
+      );
+    }
     if (url.search === "?remote")
       request = new Request("https://example.org" + url.pathname, request);
     if (url.pathname === "/credit")
