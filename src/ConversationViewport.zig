@@ -38,7 +38,7 @@ pub fn box(width: u16, message: ?u16) Box {
 
 pub fn feedColumn(width: u16, inset: u16) Span {
     const room = width -| inset;
-    const w = @min(column_width, room);
+    const w = @min(column_width, if (room > 1) room - 1 else room);
     return .{ .x = @min(width, inset) + (room - w) / 2, .width = w };
 }
 
@@ -2767,7 +2767,10 @@ test "SUI-244 the feed is one centred column, and every line and bubble stays in
     while (width <= 200) : (width += 1) for ([_]u16{ 0, 1, 2 }) |inset| {
         const span = feedColumn(width, inset);
         try testing.expect(span.width <= column_width and span.x + span.width <= width);
-        if (width > inset) try testing.expectEqual(@min(column_width, width - inset), span.width);
+        if (width > inset + 1) {
+            try testing.expect(span.x + span.width < width);
+            try testing.expectEqual(@min(column_width, width - inset - 1), span.width);
+        } else try testing.expectEqual(width -| inset, span.width);
         if (width > inset) try testing.expectEqual(inset + (width - inset - span.width) / 2, span.x);
         if (width == 0) continue;
         for (messages) |message| {
@@ -2787,8 +2790,10 @@ test "SUI-244 the feed is one centred column, and every line and bubble stays in
     };
 
     const columns = [_]struct { width: u16, inset: u16, span: Span }{
-        .{ .width = 20, .inset = 1, .span = .{ .x = 1, .width = 19 } },
-        .{ .width = 84, .inset = 0, .span = .{ .x = 0, .width = 84 } },
+        .{ .width = 20, .inset = 1, .span = .{ .x = 1, .width = 18 } },
+        .{ .width = 84, .inset = 1, .span = .{ .x = 1, .width = 82 } },
+        .{ .width = 84, .inset = 2, .span = .{ .x = 2, .width = 81 } },
+        .{ .width = 86, .inset = 1, .span = .{ .x = 1, .width = 84 } },
         .{ .width = 99, .inset = 2, .span = .{ .x = 8, .width = 84 } },
         .{ .width = 160, .inset = 1, .span = .{ .x = 38, .width = 84 } },
     };
