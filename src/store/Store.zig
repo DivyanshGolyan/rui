@@ -2508,6 +2508,7 @@ pub const Store = struct {
     }
 
     fn dispatchWorkHeld(self: *Store, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
+        defer self.identities().ready.arrive();
         const survey = self.identities().survey;
         const asked: @FieldType(Survey, "asked") = if (paused) .paused else .running;
         self.identities().survey.kept = .none;
