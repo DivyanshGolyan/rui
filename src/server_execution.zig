@@ -81,10 +81,8 @@ const AuthWorker = struct {
     condition: std.Io.Condition = .init,
     state: State = .idle,
     credential: providers.Lease = undefined,
-    work: providers.Work = undefined,
     stopping: bool = false,
     mcp: McpLane = .idle,
-    mcp_room: ?*auth_refresh.Room = null,
 
     const McpLane = union(enum) {
         idle,
@@ -209,7 +207,7 @@ const AuthWorker = struct {
                 self.mcp = self.mcp.next(.start);
                 self.mutex.unlock(self.io);
                 const now_seconds: i64 = @intCast(@divTrunc(std.Io.Clock.Timestamp.now(self.io, .real).raw.nanoseconds, std.time.ns_per_s));
-                const ended = auth_refresh.refresh(self.io, refresh.path, refresh.generation, self.mcp_room.?, refresh.trust, refresh.proxy, .{}, now_seconds);
+                const ended = auth_refresh.refresh(self.io, refresh.path, refresh.generation, refresh.trust, refresh.proxy, .{}, now_seconds);
                 self.mutex.lockUncancelable(self.io);
                 self.mcp = self.mcp.next(.{ .end = .{ .server = refresh.server, .ended = ended } });
                 self.condition.broadcast(self.io);
@@ -219,7 +217,7 @@ const AuthWorker = struct {
             const job = self.state.requested;
             self.mutex.unlock(self.io);
             const answer: State = switch (job) {
-                .acquire => |source| if (providers.acquire(source, self.io, &self.work, &self.credential)) |_| .ready else |err| .{ .failed = err },
+                .acquire => |source| if (providers.acquire(source, self.io, &self.credential)) |_| .ready else |err| .{ .failed = err },
                 .refresh => |refresh| if (providers.refresh(refresh.source, self.io, refresh.generation)) |refreshed| .{ .refreshed = refreshed } else |err| .{ .failed = err },
             };
             self.mutex.lockUncancelable(self.io);
@@ -976,7 +974,6 @@ const Workspace = struct {
     model_admission: store_module.ModelAdmissionPreparation,
     bash_window: [bash.copy_window_bytes]u8,
     auth_worker: AuthWorker,
-    mcp_refresh_room: auth_refresh.Room,
     bash_lanes: BashLaneMemory,
     bash_preparation: bash.Preparation,
     event_data: output_decode.EventData,
@@ -1068,7 +1065,7 @@ fn withAuthWorkers(run: *Run, workspace: *Workspace) void {
     const mcp_sign_ins = run.settings.mcp_servers.scratch != null;
     const provider_sign_ins = run.settings.providers.anySignIn();
     const auth_worker: ?*AuthWorker = if (provider_sign_ins or mcp_sign_ins) worker: {
-        workspace.auth_worker = .{ .io = run.shared.io, .mcp_room = if (mcp_sign_ins) &workspace.mcp_refresh_room else null };
+        workspace.auth_worker = .{ .io = run.shared.io };
         break :worker &workspace.auth_worker;
     } else null;
     const auth_thread: ?std.Thread = if (auth_worker) |worker|
@@ -2126,9 +2123,7 @@ test "a refused MCP sign-in is refreshed on the auth worker and the next request
     signed.refused(first.generation.?, .unauthorized);
     try std.testing.expectEqual(server_mcp_settings.Server.HttpTarget.hold, servers[0].httpTarget().?);
 
-    const room = try gpa.create(@import("mcp/auth_refresh.zig").Room);
-    defer gpa.destroy(room);
-    var worker: AuthWorker = .{ .io = io, .mcp_room = room };
+    var worker: AuthWorker = .{ .io = io };
     const thread = try std.Thread.spawn(.{}, AuthWorker.run, .{&worker});
     defer worker.stop(thread);
     var run: Run = undefined;
@@ -4591,8 +4586,10 @@ test "authentication handoff borrows the sole credential lease and releases it o
     try record.access_token.set("aaa.bbb.ccc");
     try record.refresh_token.set("test-refresh");
     var worker = AuthWorker{ .io = io };
-    try credentials.install(path, &record, null, &worker.work.credentials);
-    try credentials.leaseInto(path, &worker.credential, &worker.work.credentials);
+    const scratch = try std.testing.allocator.create(credentials.Scratch);
+    defer std.testing.allocator.destroy(scratch);
+    try credentials.install(path, &record, null, scratch);
+    try credentials.leaseInto(path, &worker.credential, scratch);
     worker.state = .ready;
     defer if (worker.state == .ready or worker.state == .in_use) worker.credential.release();
     const borrowed = worker.take().?.ready;
@@ -4604,7 +4601,7 @@ test "authentication handoff borrows the sole credential lease and releases it o
     worker.request(.{ .path = path, .wire = .codex_device });
     try std.testing.expect(worker.state == .requested);
     var next: credentials.Lease = undefined;
-    try credentials.leaseInto(path, &next, &worker.work.credentials);
+    try credentials.leaseInto(path, &next, scratch);
     next.release();
 
     for ([_]bool{ false, true }) |ready| {
@@ -4657,7 +4654,7 @@ test "authentication handoff borrows the sole credential lease and releases it o
         try std.testing.expectEqual(@as(u64, 4), host.scratch_used.load(.acquire));
         try std.testing.expect(execution_state.custody.reserve() == null);
         if (ready) {
-            try credentials.leaseInto(path, &worker.credential, &worker.work.credentials);
+            try credentials.leaseInto(path, &worker.credential, scratch);
             worker.state = .ready;
         } else worker.state = .{ .failed = error.AuthenticationFailed };
         try std.testing.expect(advanceAuthentication(&run, &reactor, .{ .slot = slot, .active = &slot.model_authenticating }, &request));
@@ -4877,7 +4874,9 @@ test "a leased model list waits behind every model slot, and its lease always go
     try record.refresh_token.set("test-refresh");
     try record.client_id.set(credential_policy.fixture_client_id);
     var worker = AuthWorker{ .io = io };
-    try credentials.install(path, &record, null, &worker.work.credentials);
+    const scratch = try std.testing.allocator.create(credentials.Scratch);
+    defer std.testing.allocator.destroy(scratch);
+    try credentials.install(path, &record, null, scratch);
     defer if (worker.state == .ready or worker.state == .in_use) worker.credential.release();
 
     const models_url = "http://127.0.0.1:1/v1/models";
@@ -4965,7 +4964,7 @@ test "a leased model list waits behind every model slot, and its lease always go
     _ = host.model_lists.takeWork();
     startListings(&run, &reactor, &listings, false);
     try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
-    try credentials.leaseInto(path, &worker.credential, &worker.work.credentials);
+    try credentials.leaseInto(path, &worker.credential, scratch);
     worker.state = .ready;
     try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
     try std.testing.expect(worker.state == .idle and work.auth == .none);
@@ -4981,7 +4980,7 @@ test "a leased model list waits behind every model slot, and its lease always go
     _ = host.model_lists.takeWork();
     startListings(&run, &reactor, &listings, false);
     try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
-    try credentials.leaseInto(path, &worker.credential, &worker.work.credentials);
+    try credentials.leaseInto(path, &worker.credential, scratch);
     worker.state = .ready;
     try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
     try std.testing.expect(worker.state == .idle and work.auth == .none and !reactor.listingPending());
@@ -5089,11 +5088,13 @@ test "authentication worker answers each job with that job's result" {
     try record.access_token.set(codex_auth.fixture_access_token);
     try record.refresh_token.set("synthetic-refresh");
     var worker = AuthWorker{ .io = io };
-    try credentials.install(path, &record, null, &worker.work.credentials);
+    const scratch = try std.testing.allocator.create(credentials.Scratch);
+    defer std.testing.allocator.destroy(scratch);
+    try credentials.install(path, &record, null, scratch);
     var other_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const other_path = try std.fmt.bufPrint(&other_buffer, "{s}/other.json", .{std.fs.path.dirname(path).?});
-    try credentials.install(other_path, &record, null, &worker.work.credentials);
-    try credentials.install(other_path, &record, null, &worker.work.credentials);
+    try credentials.install(other_path, &record, null, scratch);
+    try credentials.install(other_path, &record, null, scratch);
     const source: providers.Authentication = .{ .path = path, .wire = .codex_device, .refresh = .synthetic };
     const other: providers.Authentication = .{ .path = other_path, .wire = .codex_device, .refresh = .synthetic };
     const thread = try std.Thread.spawn(.{}, AuthWorker.run, .{&worker});

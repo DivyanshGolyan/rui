@@ -178,10 +178,8 @@ pub const SignIn = struct {
     }
 };
 
-pub const Work = codex_auth.Work;
-
-pub fn acquire(source: Authentication, io: std.Io, work: *Work, lease: *Lease) !void {
-    try codex_auth.acquireInto(io, source, work, lease);
+pub fn acquire(source: Authentication, io: std.Io, lease: *Lease) !void {
+    try codex_auth.acquireInto(io, source, lease);
 }
 
 pub fn refresh(source: Authentication, io: std.Io, generation: u64) !bool {
