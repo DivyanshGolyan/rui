@@ -78,6 +78,7 @@ pub fn open(conn: *wire.Connection, io: std.Io, options: Options, selector: []co
     if (!schema.catalogAdmits(digest)) return error.StoreCatalogMismatch;
 
     const batch = conn.batch();
+    try batch.writeAll("UPDATE performance_schema.setup_instruments SET ENABLED='NO',TIMED='NO' WHERE NAME LIKE 'stage/%';UPDATE performance_schema.setup_consumers SET ENABLED='NO' WHERE NAME='events_stages_current';");
     try batch.writeAll("START TRANSACTION;");
     if (!found_row) {
         store_id = schema.drawStoreId(io);
@@ -85,6 +86,8 @@ pub fn open(conn: *wire.Connection, io: std.Io, options: Options, selector: []co
     }
     try batch.writeAll("UPDATE store SET epoch=epoch+1 WHERE slot=1;UPDATE action_operation SET sender_handle=NULL WHERE sender_handle IS NOT NULL;SELECT epoch,commit_seq FROM store WHERE slot=1;COMMIT");
     try conn.sendBatch();
+    _ = try expectOkCount(conn);
+    _ = try expectOkCount(conn);
     try expectOk(conn);
     if (!found_row) try expectOk(conn);
     const updated = try expectOkCount(conn);
