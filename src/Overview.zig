@@ -1356,7 +1356,7 @@ fn appReleaseWatch(self: *Self, ctx: *vxfw.EventContext) !void {
 
 fn appUpgrade(self: *Self, ctx: *vxfw.EventContext) !void {
     const job = &self.upgrade_job;
-    if (!job.life.started() and try self.quiesceUpgrade() and self.conversationSettled()) job.begin(self.init, self.options.store, &self.release_watch.archive) catch {};
+    if (!job.life.started() and try self.quiesceUpgrade() and self.conversationSettled()) job.begin(self.init, self.options.store, self.release_watch.pendingArchive()) catch {};
     const done = job.life.started() and try job.advance();
     const stands = job.status();
     if (!std.meta.eql(stands, self.state.upgradeRun().?)) {

@@ -314,15 +314,61 @@ fn newStage(allocator: Allocator, io: std.Io, home: []const u8) ![]u8 {
     }
 }
 
+pub const CachedArchive = struct {
+    path_name: []u8,
+
+    pub fn deinit(self: CachedArchive, allocator: Allocator) void {
+        allocator.free(self.path_name);
+    }
+
+    fn moveTo(self: CachedArchive, io: std.Io, destination: []const u8) bool {
+        Dir.cwd().rename(self.path_name, Dir.cwd(), destination, io) catch return false;
+        return true;
+    }
+};
+
+pub fn prefetch(allocator: Allocator, io: std.Io, home: []const u8, candidate: *const releases.ReleaseCandidate, cancellation: ?*const client.Cancellation) !CachedArchive {
+    const root = try path(allocator, home, "lib/rui/.prefetch");
+    defer allocator.free(root);
+    Dir.cwd().createDir(io, root, .fromMode(0o700)) catch |err| if (err != error.PathAlreadyExists) return err;
+    var directory = try Dir.cwd().openDir(io, root, .{ .follow_symlinks = false, .iterate = true });
+    defer directory.close(io);
+    const lock = try openLock(io, directory);
+    defer lock.close(io);
+    while (!try lock.tryLock(io, .exclusive)) {
+        try process.check(cancellation);
+        try std.Io.sleep(io, .fromMilliseconds(100), .awake);
+    }
+    defer lock.unlock(io);
+    try process.check(cancellation);
+    const dest = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, candidate.archive_name });
+    errdefer allocator.free(dest);
+    if (try regular(io, dest, false)) return .{ .path_name = dest };
+    var iterator = directory.iterate();
+    while (try iterator.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.startsWith(u8, entry.name, "rui-0.") or !std.mem.endsWith(u8, entry.name, ".tar.gz")) continue;
+        directory.deleteFile(io, entry.name) catch |err| if (err != error.FileNotFound) return err;
+    }
+    const partial = try std.fmt.allocPrint(allocator, "{s}/partial", .{root});
+    defer allocator.free(partial);
+    directory.deleteFile(io, "partial") catch |err| if (err != error.FileNotFound) return err;
+    errdefer directory.deleteFile(io, "partial") catch {};
+    const output = try process.downloadOutput(allocator, io, .{ .url = candidate.archive_url, .output = .{ .prefetch = partial } }, cancellation, 1024, null);
+    allocator.free(output);
+    try process.check(cancellation);
+    try directory.rename("partial", directory, candidate.archive_name, io);
+    return .{ .path_name = dest };
+}
+
 pub fn prepare(allocator: Allocator, io: std.Io, home: []const u8, candidate: *const releases.ReleaseCandidate, cancellation: ?*const client.Cancellation) !PreparedBuild {
     return prepareWithReporter(allocator, io, home, candidate, cancellation, .{}, null, null);
 }
 
-pub fn prepareWithReporter(allocator: Allocator, io: std.Io, home: []const u8, candidate: *const releases.ReleaseCandidate, cancellation: ?*const client.Cancellation, reporter: CleanupReporter, diagnostic: ?*process.Download, prefetched: ?[]const u8) !PreparedBuild {
+pub fn prepareWithReporter(allocator: Allocator, io: std.Io, home: []const u8, candidate: *const releases.ReleaseCandidate, cancellation: ?*const client.Cancellation, reporter: CleanupReporter, diagnostic: ?*process.Download, prefetched: ?CachedArchive) !PreparedBuild {
     return prepareWithCleanup(allocator, io, home, candidate, cancellation, reporter, .{}, diagnostic, prefetched);
 }
 
-fn prepareWithCleanup(allocator: Allocator, io: std.Io, home: []const u8, candidate: *const releases.ReleaseCandidate, cancellation: ?*const client.Cancellation, reporter: CleanupReporter, faults: CleanupFaults, diagnostic: ?*process.Download, prefetched: ?[]const u8) !PreparedBuild {
+fn prepareWithCleanup(allocator: Allocator, io: std.Io, home: []const u8, candidate: *const releases.ReleaseCandidate, cancellation: ?*const client.Cancellation, reporter: CleanupReporter, faults: CleanupFaults, diagnostic: ?*process.Download, prefetched: ?CachedArchive) !PreparedBuild {
     try process.check(cancellation);
     var prepared: PreparedBuild = .{ .path = try newStage(allocator, io, home), .version = candidate.version };
     prepareInto(allocator, io, &prepared, candidate, cancellation, diagnostic, prefetched) catch |primary| {
@@ -331,16 +377,15 @@ fn prepareWithCleanup(allocator: Allocator, io: std.Io, home: []const u8, candid
     return prepared;
 }
 
-fn prepareInto(allocator: Allocator, io: std.Io, prepared: *PreparedBuild, candidate: *const releases.ReleaseCandidate, cancellation: ?*const client.Cancellation, diagnostic: ?*process.Download, prefetched: ?[]const u8) !void {
+fn prepareInto(allocator: Allocator, io: std.Io, prepared: *PreparedBuild, candidate: *const releases.ReleaseCandidate, cancellation: ?*const client.Cancellation, diagnostic: ?*process.Download, prefetched: ?CachedArchive) !void {
     const archive = try std.fmt.allocPrint(allocator, "{s}/archive.tar.gz", .{prepared.path});
     defer allocator.free(archive);
-    if (prefetched) |bytes| {
-        try Dir.cwd().writeFile(io, .{ .sub_path = archive, .data = bytes });
+    if (prefetched) |cached| if (cached.moveTo(io, archive)) {
         if (verifyArchive(allocator, io, prepared, candidate, cancellation, archive)) |_| return else |err| switch (err) {
             error.ReleaseChecksumMismatch => try Dir.cwd().deleteFile(io, archive),
             else => return err,
         }
-    }
+    };
     const output = try process.downloadOutput(allocator, io, .{ .url = candidate.archive_url, .output = .{ .archive = archive } }, cancellation, 1024, diagnostic);
     allocator.free(output);
     try verifyArchive(allocator, io, prepared, candidate, cancellation, archive);
@@ -782,8 +827,12 @@ test "installation archive verifies digest executable notices and traversal befo
     var complete: PreparedBuild = .{ .path = try newStage(allocator, io, home), .version = .{ .schema = 56, .patch = 0 } };
     defer complete.dispose(allocator, io) catch @panic("fixture cleanup failed");
     candidate.version.patch = 0;
-    try std.testing.expectError(error.ReleaseDownloadFailed, prepareWithReporter(allocator, io, home, &candidate, null, .{}, null, "stale"));
-    var reused = try prepareWithReporter(allocator, io, home, &candidate, null, .{}, null, bytes);
+    const cached: CachedArchive = .{ .path_name = try std.fmt.allocPrint(allocator, "{s}/cached", .{home}) };
+    defer cached.deinit(allocator);
+    try temporary.dir.writeFile(io, .{ .sub_path = "cached", .data = "stale" });
+    try std.testing.expectError(error.ReleaseDownloadFailed, prepareWithReporter(allocator, io, home, &candidate, null, .{}, null, cached));
+    try temporary.dir.writeFile(io, .{ .sub_path = "cached", .data = bytes });
+    var reused = try prepareWithReporter(allocator, io, home, &candidate, null, .{}, null, cached);
     defer reused.dispose(allocator, io) catch @panic("fixture cleanup failed");
     try std.testing.expectEqualDeep(candidate.version, reused.version.?);
     try verifyArchive(allocator, io, &complete, &candidate, null, archive);

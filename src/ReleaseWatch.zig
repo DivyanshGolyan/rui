@@ -19,11 +19,11 @@ pub const Archive = struct {
     task: ClientTask = .{},
     init: std.process.Init = undefined,
     offer: ?upgrade_status.Version = null,
-    bytes: ?[]u8 = null,
+    cached: ?upgrade.CachedArchive = null,
 
     fn fetch(raw: *anyopaque, task: *ClientTask) !void {
         const self: *Archive = @ptrCast(@alignCast(raw));
-        self.bytes = try upgrade.prefetchArchive(self.init, self.offer.?, &task.cancellation);
+        self.cached = try upgrade.prefetchArchive(self.init, self.offer.?, task.readContext().cancellation);
     }
 
     fn poll(self: *Archive, init: std.process.Init, offer: ?upgrade_status.Version, worker: ClientTask.Run) void {
@@ -33,8 +33,11 @@ pub const Archive = struct {
             if (!self.task.completed()) return;
             self.task.join() catch {};
         }
-        if (changed or self.task.cancellation.stopped.load(.acquire)) self.releaseBytes();
-        if (!changed) return;
+        if (!changed) {
+            self.task.requests().check() catch self.releasePath();
+            return;
+        }
+        self.releasePath();
         self.offer = offer;
         if (offer == null) return;
         self.init = init;
@@ -45,26 +48,26 @@ pub const Archive = struct {
         self.task.cancel();
     }
 
-    pub fn take(self: *Archive, version: upgrade_status.Version) ?[]u8 {
+    pub fn take(self: *Archive, version: upgrade_status.Version) ?upgrade.CachedArchive {
         if (!std.meta.eql(self.offer, @as(?upgrade_status.Version, version))) {
             self.cancel();
             return null;
         }
         self.task.join() catch return null;
-        const bytes = self.bytes;
-        self.bytes = null;
-        return bytes;
+        const cached = self.cached;
+        self.cached = null;
+        return cached;
     }
 
-    fn releaseBytes(self: *Archive) void {
-        if (self.bytes) |bytes| self.init.gpa.free(bytes);
-        self.bytes = null;
+    fn releasePath(self: *Archive) void {
+        if (self.cached) |cached| cached.deinit(self.init.gpa);
+        self.cached = null;
     }
 
     fn settle(self: *Archive) void {
         self.cancel();
         self.task.join() catch {};
-        self.releaseBytes();
+        self.releasePath();
     }
 };
 
@@ -72,6 +75,11 @@ pub fn poll(self: *Self, init: std.process.Init, now_ms: u64, upgrading: bool) u
     const status = self.pollWith(init, now_ms, work, gapMs);
     if (!upgrading and !self.schedule.settled) self.archive.poll(init, status.offer(), Archive.fetch);
     return status;
+}
+
+pub fn pendingArchive(self: *Self) ?*Archive {
+    if (self.archive.task.thread == null and self.archive.cached == null) return null;
+    return &self.archive;
 }
 
 pub fn ask(self: *Self, now_ms: u64) void {
@@ -182,7 +190,7 @@ test "archive prefetch joins a matching transfer once and never retries unchange
         fn run(raw: *anyopaque, _: *ClientTask) !void {
             const archive: *Archive = @ptrCast(@alignCast(raw));
             if (calls.fetchAdd(1, .acq_rel) != 0) return error.ReleaseDownloadFailed;
-            archive.bytes = try std.testing.allocator.dupe(u8, "offered");
+            archive.cached = .{ .path_name = try std.testing.allocator.dupe(u8, "offered") };
         }
     };
     var init: std.process.Init = undefined;
@@ -194,9 +202,9 @@ test "archive prefetch joins a matching transfer once and never retries unchange
     const first: upgrade_status.Version = .{ .schema = 999, .patch = 1 };
     const next: upgrade_status.Version = .{ .schema = 999, .patch = 2 };
     archive.poll(init, first, Worker.run);
-    const bytes = archive.take(first) orelse return error.MissingArchive;
-    defer init.gpa.free(bytes);
-    try std.testing.expectEqualStrings("offered", bytes);
+    const cached = archive.take(first) orelse return error.MissingArchive;
+    defer cached.deinit(init.gpa);
+    try std.testing.expectEqualStrings("offered", cached.path_name);
     archive.poll(init, first, Worker.run);
     try std.testing.expect(archive.take(first) == null);
     archive.poll(init, next, Worker.run);

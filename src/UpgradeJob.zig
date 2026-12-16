@@ -65,7 +65,7 @@ fn checkWork(raw: *anyopaque, task: *ClientTask) !void {
     self.checked = try upgrade.check(self.init, self.allocator, self.store, task.readContext().cancellation, &self.download);
 }
 
-fn takeArchive(self: *Self) ?[]u8 {
+fn takeArchive(self: *Self) ?upgrade.CachedArchive {
     const archive = self.archive orelse return null;
     const checked = &self.checked.?;
     if (upgrade_run.next(resumed(checked)) != .prepare) {
@@ -77,9 +77,9 @@ fn takeArchive(self: *Self) ?[]u8 {
 
 fn installWork(raw: *anyopaque, task: *ClientTask) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const bytes = self.takeArchive();
-    defer if (bytes) |data| self.allocator.free(data);
-    self.result = try upgrade.install(self.init, self.allocator, &self.checked.?, task.readContext().cancellation, .{ .context = self, .report = progress }, &self.cleanup, &self.download, bytes);
+    const cached = self.takeArchive();
+    defer if (cached) |file| file.deinit(self.allocator);
+    self.result = try upgrade.install(self.init, self.allocator, &self.checked.?, task.readContext().cancellation, .{ .context = self, .report = progress }, &self.cleanup, &self.download, cached);
 }
 
 fn progress(raw: *anyopaque, phase: upgrade.Phase) void {

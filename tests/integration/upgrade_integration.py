@@ -1801,18 +1801,31 @@ def terminal_prefetch(root, binary, releases):
                 c.select(c.build("selected"))
                 host, previous = c.start_host()
                 terminal_setup(c)
+                cache = c.home / ".local/lib/rui/.prefetch"
+                cached = cache / payload.name
+                if outcome == "wrong-version":
+                    with terminal_process(overview_args(c.original, c), env=c.env, cwd=c.root, columns=TERMINAL_COLUMNS) as (process, master):
+                        screen = TerminalScreen(master, process)
+                        screen.until(cached.is_file, "completed archive on disk before the first terminal exits")
+                        assert cached.stat().st_size == len(payload.archive)
+                        assert stat.S_IMODE(cache.stat().st_mode) == 0o700
+                        assert not (cache / "partial").exists()
+                        c.assert_unchanged()
+                        exit_on_sigint(screen, process, "leave the completed download for the next terminal")
                 gate = fixture.gate_archive()
                 with terminal_process(overview_args(c.original, c), env=c.env, cwd=c.root, columns=TERMINAL_COLUMNS) as (process, master):
                     screen = TerminalScreen(master, process)
                     screen.contains("Update to " + version)
-                    screen.until(gate.entered.is_set, "archive transfer before clicking Upgrade")
+                    if outcome != "wrong-version":
+                        screen.until(gate.entered.is_set, "archive transfer before clicking Upgrade")
                     assert fixture.sums_path not in fixture.requests, fixture.requests
                     c.assert_unchanged()
                     assert host.poll() is None and c.status()["instance"] == previous["instance"]
                     if outcome == "corrupt":
                         fixture.archive = b"corrupt archive"
                     screen.start_upgrade(fixture)
-                    screen.contains("preparing Upgrade")
+                    if outcome != "wrong-version":
+                        screen.contains("preparing Upgrade")
                     if outcome == "cancel":
                         screen.cancel_upgrade_outside_settings()
                         assert not gate.release.is_set()
@@ -1824,6 +1837,7 @@ def terminal_prefetch(root, binary, releases):
                     c.assert_unchanged()
                     assert host.poll() is None and c.status()["instance"] == previous["instance"]
                     exit_on_sigint(screen, process, "exit after prefetch " + outcome)
+                assert not cached.exists() and not (cache / "partial").exists()
 
 
 def first_click_watch_cases(root, binary, releases):
