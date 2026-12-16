@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { frames } from "./site/trial.js";
+import { connect, frames } from "./site/trial.js";
 import { autosave } from "./site/workspace.js";
 
 test("guest requests survive a split header and multiple requests per chunk", async () => {
@@ -44,4 +44,19 @@ test("a flush in flight does not absorb a later request and storage failures rem
   } finally {
     saves.stop();
   }
+});
+
+test("checking availability never enrolls a visitor or submits a turn", async (t) => {
+  const calls = [], notices = [];
+  t.mock.method(globalThis, "fetch", async (url) => {
+    calls.push(url);
+    return Response.json({ status: url === "/api/status" ? "verify" : "ready" });
+  });
+  const trial = connect((state) => notices.push(state));
+  await trial.status();
+  assert.deepEqual(calls, ["/api/status"]);
+  assert.deepEqual(notices, ["ready"]);
+  await Promise.all([trial.refresh(), trial.refresh()]);
+  assert.deepEqual(calls, ["/api/status", "/api/status", "/api/verify"]);
+  assert.deepEqual(notices, ["ready", "ready"]);
 });

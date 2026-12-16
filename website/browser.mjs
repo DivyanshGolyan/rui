@@ -188,6 +188,27 @@ try {
   await p.setViewportSize({ width: 390, height: 410 });
   await p.waitForTimeout(500);
   assert((await screen()).includes("keep draft"));
+  if (!live) {
+    let status = "personal";
+    await p.route("**/api/status", (r) => r.fulfill({ json: { status } }));
+    for (const [state, message] of [
+      ["personal", "You’ve used your free trial."],
+      ["global", "Today’s sponsored trials are full."],
+    ]) {
+      status = state;
+      await p.evaluate(() => window.dispatchEvent(new Event("online")));
+      await p.getByText(message).waitFor();
+      await p.locator("#notice button").click();
+      await p.getByText(/browser workspace stays here/).waitFor();
+      await p.locator(".dismiss").click();
+    }
+    status = "ready";
+    await p.evaluate(() => window.dispatchEvent(new Event("online")));
+    await p.locator("#notice").waitFor({ state: "hidden" });
+    assert((await screen()).includes("keep draft"));
+    assert.equal(calls, prior);
+    console.log("personal and global notices preserve draft without inference");
+  }
   assert.deepEqual(errors, []);
   console.log("PASS restored, resize, lock, no implicit inference");
 } finally {

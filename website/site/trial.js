@@ -151,7 +151,7 @@ export function connect(show) {
       if (!streaming) await refuse(writer, "offline");
     } finally {
       await send(writer, new Uint8Array());
-      if (streaming) void check(false).catch(() => show("offline"));
+      if (streaming) void status();
     }
   }
   async function attach(vm, bytes) {
@@ -169,14 +169,16 @@ export function connect(show) {
     }
     pump().catch(() => show("offline"));
   }
+  function status() {
+    return checking ?? check(false).catch(() => show("offline"));
+  }
   return {
+    status,
     attach,
     refresh,
     async start() {
-      window.addEventListener("online", () =>
-        check(false).catch(() => show("offline")),
-      );
-      await check(false);
+      window.addEventListener("online", status);
+      await status();
     },
     async network() {
       if (!state?.relay) return;

@@ -98,8 +98,6 @@ viewport();
 window.addEventListener("resize", viewport);
 view?.addEventListener("resize", viewport);
 view?.addEventListener("scroll", viewport);
-const deadline = new Date();
-deadline.setUTCHours(24, 0, 0, 0);
 const messages = {
   restricted: [
     "The sponsored model isn’t available to you here.",
@@ -118,7 +116,7 @@ const messages = {
   ],
   global: [
     "Today’s sponsored trials are full.",
-    `Your credit is unchanged. Check again at ${deadline.toLocaleTimeString([], { hour: "numeric", minute: "2-digit", timeZoneName: "short" })}.`,
+    "Your credit is unchanged. We’ll check again at midnight UTC.",
     "Install Rui",
   ],
   busy: [
@@ -155,7 +153,12 @@ function showState(next) {
     if (item[2] === "Install Rui") openPanel("install");
     else refresh();
   };
-  if (next === "busy") timer = setTimeout(refresh, 20000);
+  if (next === "busy") timer = setTimeout(trial.status, 20000);
+  if (next === "global") {
+    const now = new Date();
+    const midnight = new Date(now).setUTCHours(24, 0, 0, 0);
+    timer = setTimeout(trial.status, midnight - now.getTime() + 1000);
+  }
 }
 function step(text, value) {
   $(".boot span").textContent = text;
