@@ -22,7 +22,6 @@ const rules = @import("../rules/rule.zig");
 const tool_presentation = @import("../../tool_presentation.zig");
 const saved_label = @import("../../saved_label.zig");
 const tool_line = @import("../../tool_line.zig");
-const built_in_tool = @import("../../built_in_tool.zig");
 const tool_record = @import("../../tool_record.zig");
 const hosted_action = @import("../../hosted_action.zig");
 const idempotency_key = @import("../../idempotency_key.zig");
@@ -167,29 +166,31 @@ fn toolGroupCompletesAtLast(comptime operation: []const u8, comptime position: [
     return "EXISTS(SELECT 1 FROM model_call op WHERE op.operation_id=" ++ operation ++ " AND op.session_ref=?1 AND " ++
         store_schema.resolutionIs("op.resolution_code", .tool_proposals) ++ ") " ++
         "AND " ++ callsWrittenSql(operation, "?1") ++ " " ++
-        "AND NOT EXISTS(SELECT 1 FROM model_output_item c LEFT JOIN action_operation a ON a.parent_operation_id=c.operation_id AND a.call_ordinal=c.call_ordinal " ++
+        "AND (SELECT 1 FROM model_output_item c @index(model_output_compaction_anchor) LEFT JOIN action_operation a ON a.parent_operation_id=c.operation_id AND a.call_ordinal=c.call_ordinal " ++
         "WHERE c.operation_id=" ++ operation ++ " AND c.item_kind=3 AND (" ++ rules.render(tool_fulfillment.position("c", "a")) ++ " IS NULL " ++
-        "OR " ++ rules.render(tool_fulfillment.content("c", "a")) ++ " IS NULL OR " ++ rules.render(tool_fulfillment.position("c", "a")) ++ ">" ++ position ++ "))";
+        "OR " ++ rules.render(tool_fulfillment.content("c", "a")) ++ " IS NULL OR " ++ rules.render(tool_fulfillment.position("c", "a")) ++ ">" ++ position ++ ") LIMIT 1) IS NULL";
 }
 
-fn activityToolSources(comptime range: fn (comptime []const u8, comptime []const u8) []const u8, comptime kinds: []const u8, comptime order: []const u8) []const u8 {
-    const enabled = "(" ++ kinds ++ "/32)%2=1";
-    return "SELECT last.acceptance_position AS position,tool_call.call_ordinal+1 AS ordinal,5 AS kind FROM model_output_item last @index(model_output_call_acceptance) " ++
-        "JOIN model_output_item tool_call ON tool_call.operation_id=last.operation_id AND tool_call.item_kind=3 WHERE last.session_ref=?1 AND " ++ enabled ++ " AND " ++
-        range("last.acceptance_position", "tool_call.call_ordinal+1") ++ " AND " ++ toolGroupCompletesAtLast("last.operation_id", "last.acceptance_position") ++
-        " UNION ALL SELECT last.acceptance_position,tool_call.call_ordinal+1,5 FROM action_operation last @index(action_operation_acceptance) " ++
-        "JOIN model_output_item tool_call ON tool_call.operation_id=last.parent_operation_id AND tool_call.item_kind=3 WHERE last.session_ref=?1 AND last.background_position IS NULL AND " ++ enabled ++ " AND " ++
-        range("last.acceptance_position", "tool_call.call_ordinal+1") ++ " AND " ++ toolGroupCompletesAtLast("last.parent_operation_id", "last.acceptance_position") ++
-        " UNION ALL SELECT last.background_position,tool_call.call_ordinal+1,5 FROM action_operation last @index(action_operation_background) " ++
-        "JOIN model_output_item tool_call ON tool_call.operation_id=last.parent_operation_id AND tool_call.item_kind=3 WHERE last.session_ref=?1 AND last.background_position IS NOT NULL AND " ++ enabled ++ " AND " ++
-        range("last.background_position", "tool_call.call_ordinal+1") ++ " AND " ++ toolGroupCompletesAtLast("last.parent_operation_id", "last.background_position") ++ order;
+const ActivityRange = fn (comptime []const u8, comptime ?[]const u8) []const u8;
+
+fn activityToolSources(comptime range: ActivityRange, comptime kinds: []const u8, comptime order: []const u8) []const u8 {
+    const enabled = kindOn(kinds, 5);
+    return "completed_groups AS (SELECT last.acceptance_position AS position,last.operation_id FROM model_output_item last @sqlite_index(model_output_call_acceptance) " ++
+        "WHERE last.session_ref=?1 AND " ++ enabled ++ " AND " ++ range("last.acceptance_position", null) ++ " AND " ++ toolGroupCompletesAtLast("last.operation_id", "last.acceptance_position") ++
+        " UNION ALL SELECT last.acceptance_position,last.parent_operation_id FROM action_operation last @index(action_operation_acceptance) " ++
+        "WHERE last.session_ref=?1 AND last.background_position IS NULL AND " ++ enabled ++ " AND " ++ range("last.acceptance_position", null) ++ " AND " ++ toolGroupCompletesAtLast("last.parent_operation_id", "last.acceptance_position") ++
+        " UNION ALL SELECT last.background_position,last.parent_operation_id FROM action_operation last @index(action_operation_background) " ++
+        "WHERE last.session_ref=?1 AND last.background_position IS NOT NULL AND " ++ enabled ++ " AND " ++ range("last.background_position", null) ++ " AND " ++ toolGroupCompletesAtLast("last.parent_operation_id", "last.background_position") ++
+        "), tool_completions AS (SELECT g.position,tool_call.call_ordinal+1 AS ordinal,5 AS kind FROM completed_groups g " ++
+        "LEFT JOIN model_output_item tool_call @index(model_output_compaction_anchor) ON tool_call.operation_id=g.operation_id " ++
+        "WHERE @same(tool_call.item_kind,3) AND " ++ range("g.position", "tool_call.call_ordinal+1") ++ order ++ ")";
 }
 
 fn visibleEntrySql(comptime entry: []const u8) []const u8 {
     return "NOT EXISTS(SELECT 1 FROM admission hidden WHERE hidden.admission_id=" ++ entry ++ ".source_admission_id AND hidden.source_kind=4)";
 }
 
-fn activityVisibleInputs(comptime range: fn (comptime []const u8, comptime []const u8) []const u8, comptime kinds: []const u8, comptime users: bool, comptime sources: []const u8) []const u8 {
+fn activityVisibleInputs(comptime range: ActivityRange, comptime kinds: []const u8, comptime users: bool, comptime sources: []const u8) []const u8 {
     comptime var sql: []const u8 = "";
     inline for (sources, 0..) |source, index| {
         const kind = std.fmt.comptimePrint("{d}", .{source});
@@ -207,7 +208,7 @@ fn activityVisibleInputs(comptime range: fn (comptime []const u8, comptime []con
 
 const input_kinds: []const u8 = &.{ 1, 2, 3, 5 };
 
-fn activityValueInputs(comptime range: fn (comptime []const u8, comptime []const u8) []const u8, comptime kinds: []const u8, comptime order: []const u8) []const u8 {
+fn activityValueInputs(comptime range: ActivityRange, comptime kinds: []const u8, comptime order: []const u8) []const u8 {
     return activityVisibleInputs(range, kinds, false, &.{4}) ++ " UNION ALL " ++ activityVisibleInputs(range, kinds, true, &.{4}) ++ order;
 }
 
@@ -215,7 +216,7 @@ fn kindOn(comptime kinds: []const u8, comptime kind: u5) []const u8 {
     return std.fmt.comptimePrint("({s}/{d})%2=1", .{ kinds, @as(u64, 1) << kind });
 }
 
-fn activityDeliveredEntries(comptime range: fn (comptime []const u8, comptime []const u8) []const u8, comptime kinds: []const u8, comptime order: []const u8) []const u8 {
+fn activityDeliveredEntries(comptime range: ActivityRange, comptime kinds: []const u8, comptime order: []const u8) []const u8 {
     return "SELECT e.session_position AS position,0 AS ordinal,3 AS kind,e.source_admission_id AS id FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
         "WHERE e.session_ref=?1 AND e.entry_kind=3 AND " ++ kindOn(kinds, 3) ++ " AND " ++ range("e.session_position", "0") ++
         " UNION ALL SELECT e.session_position,0,16,NULL FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
@@ -226,14 +227,14 @@ fn activityDeliveredEntries(comptime range: fn (comptime []const u8, comptime []
         "WHERE e.session_ref=?1 AND e.entry_kind=5 AND " ++ kindOn(kinds, 18) ++ " AND " ++ range("e.session_position", "0") ++ order;
 }
 
-fn activitySettingChanges(comptime range: fn (comptime []const u8, comptime []const u8) []const u8, comptime kinds: []const u8, comptime order: []const u8) []const u8 {
+fn activitySettingChanges(comptime range: ActivityRange, comptime kinds: []const u8, comptime order: []const u8) []const u8 {
     const on = kindOn(kinds, 13);
     return "SELECT r.change_position AS position," ++ change_ordinal ++ " AS ordinal,13 AS kind,r.revision AS id FROM session_revision r @index(session_revision_change) " ++
         "JOIN revision_fields f ON (r.changed_fields/f.weight)%2=1 WHERE r.session_ref=?1 AND r.change_position IS NOT NULL AND " ++ on ++ " AND " ++ range("r.change_position", change_ordinal) ++
         " UNION ALL SELECT refused_position,0,13,revision FROM session_revision @index(session_revision_refusal) WHERE session_ref=?1 AND refused_position IS NOT NULL AND " ++ on ++ " AND " ++ range("refused_position", "0") ++ order;
 }
 
-fn activitySources(comptime range: fn (comptime []const u8, comptime []const u8) []const u8, comptime kinds: []const u8, comptime order: []const u8) [4][]const u8 {
+fn activitySources(comptime range: ActivityRange, comptime kinds: []const u8, comptime order: []const u8) [4][]const u8 {
     const on = struct {
         fn of(comptime kind: u5) []const u8 {
             return kindOn(kinds, kind);
@@ -251,7 +252,7 @@ fn activitySources(comptime range: fn (comptime []const u8, comptime []const u8)
             "WHERE session_ref=?1 AND item_kind=5 AND " ++ on(10) ++ " AND " ++ range("session_position", "0") ++
             " UNION ALL SELECT approval_position,1,12,action_id FROM action_operation @index(action_operation_approval) " ++
             "WHERE session_ref=?1 AND approval_position IS NOT NULL AND " ++ on(12) ++ " AND " ++ range("approval_position", "1") ++
-            " UNION ALL SELECT summary.session_position,0,14,o.operation_id FROM model_call o @index(model_call_compaction_bases) " ++
+            " UNION ALL SELECT summary.session_position,0,14,o.operation_id FROM model_call o @sqlite_index(model_call_compaction_bases) " ++
             "JOIN model_output_item summary ON summary.operation_id=o.operation_id AND summary.item_kind=2 " ++
             "WHERE o.session_ref=?1 AND o.purpose=1 AND " ++ store_schema.resolutionIs("o.resolution_code", .compacted) ++ " AND " ++ compaction_writer.hostWroteSql("o", null) ++
             " AND " ++ on(14) ++ " AND " ++ range("summary.session_position", "0") ++ order,
@@ -298,19 +299,19 @@ fn activityKinds(kinds: activity_read.ActivityPage.Kinds) u64 {
     return bits;
 }
 
-fn anyActivityPosition(comptime position: []const u8, comptime ordinal: []const u8) []const u8 {
+fn atActivityPosition(comptime position: []const u8, comptime ordinal: ?[]const u8) []const u8 {
     _ = ordinal;
-    return position ++ " IS NOT NULL";
+    return position ++ "=?3";
 }
 
 const activity_item = blk: {
-    const sources = activitySources(anyActivityPosition, all_activity_kinds, "");
+    const sources = activitySources(atActivityPosition, all_activity_kinds, "");
     break :blk rsql.Read(.{
         .loop_debt = true,
-        .sql = std.fmt.comptimePrint("WITH RECURSIVE {s}, setting_changes AS ({s}), tool_completions AS ({s}), visible_admissions AS ({s}), visible_values AS ({s}), visible_users AS ({s}), delivered_entries AS ({s}), entries AS ({s}), completions AS ({s}), others AS ({s}), changes AS ({s}), " ++
+        .sql = std.fmt.comptimePrint("WITH RECURSIVE {s}, setting_changes AS ({s}), {s}, visible_admissions AS ({s}), visible_values AS ({s}), visible_users AS ({s}), delivered_entries AS ({s}), entries AS ({s}), completions AS ({s}), others AS ({s}), changes AS ({s}), " ++
             "activity AS (SELECT position,ordinal,kind,id FROM entries UNION ALL SELECT position,ordinal,kind,id FROM completions UNION ALL SELECT position,ordinal,kind,id FROM others " ++
             "UNION ALL SELECT position,ordinal,kind,id FROM changes) " ++
-            "SELECT kind,id FROM activity WHERE position=?3 AND ordinal=?4 AND position<=?2", .{ session_settings.revision_fields_cte, activitySettingChanges(anyActivityPosition, all_activity_kinds, ""), activityToolSources(anyActivityPosition, all_activity_kinds, ""), activityVisibleInputs(anyActivityPosition, all_activity_kinds, false, input_kinds), activityValueInputs(anyActivityPosition, all_activity_kinds, ""), activityVisibleInputs(anyActivityPosition, all_activity_kinds, true, input_kinds), activityDeliveredEntries(anyActivityPosition, all_activity_kinds, ""), sources[0], sources[1], sources[2], sources[3] }),
+            "SELECT kind,id FROM activity WHERE position=?3 AND ordinal=?4 AND position<=?2", .{ session_settings.revision_fields_cte, activitySettingChanges(atActivityPosition, all_activity_kinds, ""), activityToolSources(atActivityPosition, all_activity_kinds, ""), activityVisibleInputs(atActivityPosition, all_activity_kinds, false, input_kinds), activityValueInputs(atActivityPosition, all_activity_kinds, ""), activityVisibleInputs(atActivityPosition, all_activity_kinds, true, input_kinds), activityDeliveredEntries(atActivityPosition, all_activity_kinds, ""), sources[0], sources[1], sources[2], sources[3] }),
         .Args = struct { session: []const u8, end: u64, position: u64, ordinal: u64 },
         .Row = struct { kind: u8, id: ?rsql.Positive },
         .cardinality = .optional,
@@ -320,20 +321,24 @@ const activity_item = blk: {
 
 fn ActivityPage(comptime forward: bool) type {
     const Range = struct {
-        fn after(comptime position: []const u8, comptime ordinal: []const u8) []const u8 {
-            return position ++ ">=?3 AND " ++ position ++ "<=?2 AND (" ++ position ++ ">?3 OR " ++ ordinal ++ ">?4)";
+        fn after(comptime position: []const u8, comptime ordinal: ?[]const u8) []const u8 {
+            const bounds = position ++ ">=?3 AND " ++ position ++ "<=?2";
+            const field = ordinal orelse return bounds;
+            return bounds ++ " AND (" ++ position ++ ">?3 OR " ++ field ++ ">?4)";
         }
-        fn before(comptime position: []const u8, comptime ordinal: []const u8) []const u8 {
-            return position ++ "<=?2 AND (" ++ position ++ "<?2 OR " ++ ordinal ++ "<?3)";
+        fn before(comptime position: []const u8, comptime ordinal: ?[]const u8) []const u8 {
+            const bounds = position ++ ">=?5 AND " ++ position ++ "<=?2";
+            const field = ordinal orelse return bounds;
+            return bounds ++ " AND (" ++ position ++ "<?2 OR " ++ field ++ "<?3)";
         }
     };
     const order = if (forward) " ORDER BY 1,2 LIMIT 17" else " ORDER BY 1 DESC,2 DESC LIMIT 17";
     const sources = activitySources(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order);
     return rsql.Read(.{
         .loop_debt = true,
-        .sql = std.fmt.comptimePrint("WITH RECURSIVE {s}, setting_changes AS ({s}), tool_completions AS ({s}), visible_admissions AS ({s}), visible_values AS ({s}), visible_users AS ({s}), delivered_entries AS ({s}), entries AS ({s}), completions AS ({s}), others AS ({s}), changes AS ({s}) SELECT position,ordinal FROM entries " ++
+        .sql = std.fmt.comptimePrint("WITH RECURSIVE {s}, setting_changes AS ({s}), {s}, visible_admissions AS ({s}), visible_values AS ({s}), visible_users AS ({s}), delivered_entries AS ({s}), entries AS ({s}), completions AS ({s}), others AS ({s}), changes AS ({s}) SELECT position,ordinal FROM entries " ++
             "UNION ALL SELECT position,ordinal FROM completions UNION ALL SELECT position,ordinal FROM others UNION ALL SELECT position,ordinal FROM changes{s}", .{ session_settings.revision_fields_cte, activitySettingChanges(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order), activityToolSources(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order), activityVisibleInputs(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", false, input_kinds), activityValueInputs(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order), activityVisibleInputs(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", true, input_kinds), activityDeliveredEntries(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order), sources[0], sources[1], sources[2], sources[3], order }),
-        .Args = if (forward) struct { session: []const u8, end: u64, position: u64, ordinal: u64, kinds: u64 } else struct { session: []const u8, position: u64, ordinal: u64, kinds: u64 },
+        .Args = if (forward) struct { session: []const u8, end: u64, position: u64, ordinal: u64, kinds: u64 } else struct { session: []const u8, position: u64, ordinal: u64, kinds: u64, lower: u64 },
         .Row = ActivityPageRow,
         .cardinality = .each,
         .compound = true,
@@ -363,14 +368,15 @@ pub const activity_sequence_guard = rsql.Read(.{
 
 pub const queued = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT m.admission_id,m.admission_position," ++
-        "EXISTS(SELECT 1 FROM conversation_entry e WHERE e.source_admission_id=m.admission_id AND e.session_position<=?2) OR " ++
-        "EXISTS(SELECT 1 FROM command s WHERE s.session_ref=?1 AND s.admission_cutoff>=m.admission_id AND s.stop_position<=?2) AS taken," ++
-        content_domain.Field.columns("c", "m.content_id") ++ " " ++
+    .sql = "SELECT m.admission_id,m.admission_position," ++ content_domain.Field.columns("c", "m.content_id") ++ " " ++
         "FROM admission m @index(admission_activity) " ++ content_domain.Field.join("c", "m.content_id") ++ "WHERE m.session_ref=?1 AND " ++ rules.render(sourced_input.person("m")) ++ " " ++
-        "AND m.admission_position<=?2 ORDER BY m.admission_position DESC",
+        "AND m.admission_position<=?2 AND m.admission_position>coalesce((SELECT prior.admission_position FROM admission prior @index(admission_activity) " ++
+        "WHERE prior.session_ref=?1 AND " ++ rules.render(sourced_input.person("prior")) ++ " AND prior.admission_position<=?2 AND (" ++
+        "EXISTS(SELECT 1 FROM conversation_entry e WHERE e.source_admission_id=prior.admission_id AND e.session_position<=?2) OR " ++
+        "EXISTS(SELECT 1 FROM command s WHERE s.session_ref=?1 AND s.admission_cutoff>=prior.admission_id AND s.stop_position<=?2)) " ++
+        "ORDER BY prior.admission_position DESC LIMIT 1),0) ORDER BY m.admission_position DESC",
     .Args = struct { session: []const u8, position: u64 },
-    .Row = struct { admission_id: rsql.Positive, admission_position: rsql.Positive, taken: bool, c_ref: rsql.Positive, c_length: ?u64, c_digest: ?[32]u8, c_private: ?bool, c_form: ?u8 },
+    .Row = struct { admission_id: rsql.Positive, admission_position: rsql.Positive, c_ref: rsql.Positive, c_length: ?u64, c_digest: ?[32]u8, c_private: ?bool, c_form: ?u8 },
     .cardinality = .each,
 });
 
@@ -552,8 +558,8 @@ fn codeSql(comptime call: []const u8, comptime action: []const u8) []const u8 {
 
 const public_tool_result = rsql.Read(.{
     .loop_debt = true,
-    .sql = "WITH last AS (SELECT operation_id FROM model_output_item @index(model_output_call_acceptance) WHERE session_ref=?1 AND acceptance_position=?2 " ++
-        "UNION ALL SELECT parent_operation_id FROM action_operation @index(action_operation_acceptance) WHERE session_ref=?1 AND acceptance_position=?2 AND background_position IS NULL UNION ALL SELECT parent_operation_id FROM action_operation @index(action_operation_background) WHERE session_ref=?1 AND background_position=?2) " ++
+    .sql = "WITH last AS (SELECT session_ref,operation_id FROM model_output_item @sqlite_index(model_output_call_acceptance) WHERE session_ref=?1 AND acceptance_position=?2 " ++
+        "UNION ALL SELECT session_ref,parent_operation_id FROM action_operation @index(action_operation_acceptance) WHERE session_ref=?1 AND acceptance_position=?2 AND background_position IS NULL UNION ALL SELECT session_ref,parent_operation_id FROM action_operation @index(action_operation_background) WHERE session_ref=?1 AND background_position=?2) " ++
         "SELECT " ++ rules.render(tool_fulfillment.content("tool_call", "action")) ++ " AS content_id,NOT EXISTS(SELECT 1 FROM model_output_item linked " ++
         "LEFT JOIN turn t ON t.turn_id=op.turn_id " ++
         content_domain.Field.join("rejection", "linked.rejection_content_id") ++
@@ -568,13 +574,13 @@ const public_tool_result = rsql.Read(.{
         "FROM last CROSS JOIN model_call op ON op.operation_id=last.operation_id " ++
         "JOIN model_output_item tool_call ON tool_call.operation_id=op.operation_id " ++
         "LEFT JOIN action_operation action ON action.parent_operation_id=tool_call.operation_id AND action.call_ordinal=tool_call.call_ordinal " ++
-        "WHERE op.session_ref=?1 AND " ++ store_schema.resolutionIs("op.resolution_code", .tool_proposals) ++ " AND tool_call.call_ordinal+1=?3 " ++
+        "WHERE op.session_ref=last.session_ref AND " ++ store_schema.resolutionIs("op.resolution_code", .tool_proposals) ++ " AND tool_call.call_ordinal+1=?3 " ++
         "AND (SELECT max(" ++ rules.render(tool_fulfillment.position("c", "a")) ++ ") FROM model_output_item c " ++
         "LEFT JOIN action_operation a ON a.parent_operation_id=c.operation_id AND a.call_ordinal=c.call_ordinal WHERE c.operation_id=op.operation_id AND c.item_kind=3)=?2 " ++
         "AND " ++ callsWrittenSql("op.operation_id", "op.session_ref") ++ " " ++
-        "AND NOT EXISTS (SELECT 1 FROM model_output_item c LEFT JOIN action_operation a " ++
+        "AND (SELECT 1 FROM model_output_item c LEFT JOIN action_operation a " ++
         "ON a.parent_operation_id=c.operation_id AND a.call_ordinal=c.call_ordinal WHERE c.operation_id=op.operation_id AND c.item_kind=3 " ++
-        "AND (" ++ rules.render(tool_fulfillment.position("c", "a")) ++ " IS NULL OR " ++ rules.render(tool_fulfillment.content("c", "a")) ++ " IS NULL))",
+        "AND (" ++ rules.render(tool_fulfillment.position("c", "a")) ++ " IS NULL OR " ++ rules.render(tool_fulfillment.content("c", "a")) ++ " IS NULL) LIMIT 1) IS NULL",
     .Args = struct { session: []const u8, position: u64, ordinal: u64 },
     .Row = struct { content_id: rsql.Positive, consistent: bool, operation_id: rsql.Positive, at: rsql.Positive, resolution_action: ?rsql.Positive },
     .cardinality = .each,
@@ -722,14 +728,6 @@ const CallDescription = struct {
     linked: bool = false,
 };
 
-pub fn builtInOf(digest: *const [32]u8) ?built_in_tool.BuiltInTool {
-    for (std.enums.values(built_in_tool.BuiltInTool)) |tool| {
-        const owned = tool_record.record(tool);
-        if (owned.owner == .rui and std.mem.eql(u8, digest, &content_string.digest(owned.name))) return tool;
-    }
-    return null;
-}
-
 pub const StoredCall = struct {
     tool: ?CallTool = null,
     gone_name: ?[32]u8 = null,
@@ -751,7 +749,7 @@ pub const StoredCall = struct {
 
     pub fn line(self: *const StoredCall) error{CorruptStore}!?tool_presentation.Line {
         const name = if (self.tool) |*tool| tool.slice() else if (self.gone_name) |*digest|
-            if (builtInOf(digest)) |built_in| tool_record.record(built_in).name else ""
+            if (tool_record.storedBuiltIn(digest)) |built_in| built_in.name else ""
         else
             return if (self.rejection != null) null else error.CorruptStore;
         return tool_line.of(.{
@@ -1001,9 +999,10 @@ pub noinline fn activityPage(a: *EdgeReadAccess, request: *const activity_read.A
     const limit: usize = request.limit;
     var rows: Collected(ActivityPageRow, page.items.len + 1) = .{};
     const start = window.start;
+    const lower = if (window.direction == .backward and request.kinds.eql(.full)) start.position -| (2 * page.items.len) else 0;
     if (!request.kinds.eql(.initOne(.reasoning))) switch (window.direction) {
         .forward => a.readEach(activity_forward, .{ .session = session_ref, .end = end, .position = start.position, .ordinal = start.ordinal, .kinds = kinds }, limit + 1, &rows),
-        .backward => a.readEach(activity_backward, .{ .session = session_ref, .position = start.position, .ordinal = start.ordinal, .kinds = kinds }, limit + 1, &rows),
+        .backward => a.readEach(activity_backward, .{ .session = session_ref, .position = start.position, .ordinal = start.ordinal, .kinds = kinds, .lower = lower }, limit + 1, &rows),
     };
     _ = work.queue(a);
     if (request.ordinal) |ordinal| {
@@ -1012,6 +1011,11 @@ pub noinline fn activityPage(a: *EdgeReadAccess, request: *const activity_read.A
             else => return err,
         };
     } else try runRows(a);
+    if (lower > 1 and rows.len <= limit) {
+        rows.len = 0;
+        a.readEach(activity_backward, .{ .session = session_ref, .position = start.position, .ordinal = start.ordinal, .kinds = kinds, .lower = 0 }, limit + 1, &rows);
+        try runRows(a);
+    }
     try work.advance();
     try report_domain.readWorks(a, (&work)[0..1]);
     page.work.work = try work.work(session.created_at.get(), std.math.cast(u64, try store_core.readUnixMilliseconds(a.store.io)) orelse return error.IntegerOutOfRange);
@@ -1099,7 +1103,7 @@ pub fn searchActivity(a: *EdgeReadAccess, request: *const activity_read.Activity
     var lower: u64 = 0;
     scan: while (true) {
         var rows: Collected(ActivityPageRow, 17) = .{};
-        a.readEach(activity_backward, .{ .session = session_ref, .position = position, .ordinal = ordinal, .kinds = kinds }, 17, &rows);
+        a.readEach(activity_backward, .{ .session = session_ref, .position = position, .ordinal = ordinal, .kinds = kinds, .lower = 0 }, 17, &rows);
         try runRows(a);
         const count = @min(rows.len, 16);
         for (rows.slice()[0..count], 0..) |row, index| {
@@ -1237,10 +1241,10 @@ const ItemAt = struct {
 };
 
 const call_candidates_sql = "ops AS (SELECT parent_operation_id AS operation_id FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND background_position IS NULL " ++
-    "UNION SELECT operation_id FROM model_output_item @index(model_output_call_acceptance) WHERE session_ref=?1 AND acceptance_position>=?2 " ++
+    "UNION SELECT operation_id FROM model_output_item @sqlite_index(model_output_call_acceptance) WHERE session_ref=?1 AND acceptance_position>=?2 " ++
     "UNION SELECT parent_operation_id FROM action_operation @index(action_operation_acceptance) WHERE session_ref=?1 AND acceptance_position>=?2 AND background_position IS NULL UNION SELECT parent_operation_id FROM action_operation @index(action_operation_background) WHERE session_ref=?1 AND background_position>=?2), " ++
     "tool_groups AS (SELECT op.operation_id,max(" ++ rules.render(tool_fulfillment.position("tool_call", "action")) ++ ") AS position " ++
-    "FROM ops CROSS JOIN model_call op ON op.operation_id=ops.operation_id JOIN model_output_item tool_call ON tool_call.operation_id=op.operation_id AND tool_call.item_kind=3 " ++
+    "FROM ops CROSS JOIN model_call op ON op.operation_id=ops.operation_id LEFT JOIN model_output_item tool_call @index(model_output_compaction_anchor) ON tool_call.operation_id=op.operation_id AND tool_call.item_kind=3 " ++
     "LEFT JOIN action_operation action ON action.parent_operation_id=tool_call.operation_id AND action.call_ordinal=tool_call.call_ordinal " ++
     "WHERE op.session_ref=?1 AND " ++ store_schema.resolutionIs("op.resolution_code", .tool_proposals) ++
     " AND " ++ callsWrittenSql("op.operation_id", "op.session_ref") ++ " GROUP BY op.operation_id " ++
@@ -1334,7 +1338,6 @@ pub const QueuedMessages = struct {
     newest: error{CorruptStore}!content_domain.Field = .unavailable,
 
     pub fn visit(messages: *QueuedMessages, row: *const queued.Row) bool {
-        if (row.taken) return false;
         if (messages.queued.count == 0) {
             messages.queued.newest_admission = row.admission_id.get();
             messages.queued.newest_position = row.admission_position.get();
@@ -2443,8 +2446,8 @@ pub fn expectedCallsSql(comptime operation: []const u8) []const u8 {
 }
 
 pub fn callsWrittenSql(comptime operation: []const u8, comptime session: []const u8) []const u8 {
-    return "NOT EXISTS(SELECT 1 FROM model_output_item pending WHERE pending.operation_id=" ++ operation ++
-        " AND pending.session_ref=" ++ session ++ " AND pending.item_kind=3 AND pending.call_ordinal IS NULL)";
+    return "(SELECT 1 FROM model_output_item pending @index(model_output_compaction_anchor) WHERE pending.operation_id=" ++ operation ++
+        " AND pending.session_ref=" ++ session ++ " AND pending.item_kind=3 AND pending.call_ordinal IS NULL LIMIT 1) IS NULL";
 }
 
 pub const ToolOutcomeRow = struct {

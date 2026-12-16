@@ -1532,11 +1532,12 @@
       "needs": ["quiet-person", "quiet-overview"],
       "steps": [
         {"wait": "Peer message delivered."},
-        {"wait": "You wrote ▸ 3 · 1 ?", "min_columns": 140}
+        {"wait": "You wrote · 1 ?", "min_columns": 140},
+        {"wait": "▸ 3", "min_columns": 140}
       ],
       "expect": ["Peer message delivered."],
       "expect_viewport": {
-        "140x40": {"expect": ["Peer message delivered.", "You wrote ▸ 3 · 1 ?"], "absent": ["Host stopped", "● Agent approval"]}
+        "140x40": {"expect": ["Peer message delivered."], "expect_regex": ["You wrote · 1 [?] +▸ 3\\b"], "absent": ["Host stopped", "● Agent approval"]}
       },
       "absent": ["Host stopped"],
       "expect_dim": [{"text": "You wrote", "dim": false, "min_columns": 140}],
@@ -1552,7 +1553,8 @@
         {
           "wait": "Peer message delivered."
         },
-        {"wait": "You wrote ▸ 3 · 1 ?"},
+        {"wait": "You wrote · 1 ?"},
+        {"wait": "▸ 3"},
         {"mouse": {"at": "▸ 3", "do": "click"}},
         {
           "wait": "Agent done",
@@ -1570,6 +1572,7 @@
       "expect": [
         "Peer message delivered."
       ],
+      "expect_regex": ["You wrote +▾ 3\\b"],
       "absent": [
         "Host stopped"
       ],
@@ -7505,17 +7508,18 @@
           ]
         },
         {
-          "wait": "watch_github_pr"
+          "wait": "watch_github"
         }
       ],
       "expect": [
         "Allowed tools",
         "bash",
         "web search",
-        "watch_github_pr",
+        "watch_github",
         "✓"
       ],
       "absent": [
+        "watch_github_pr",
         "alt+i info",
         "esc close"
       ],

@@ -124,6 +124,7 @@ def _verify_directory(version, directory):
                 digest.update(chunk)
         if digest.hexdigest() != expected:
             raise SystemExit(f"v{version} digest mismatch: {name}")
+    return digests
 
 
 def verify_release(version, record):
@@ -132,7 +133,8 @@ def verify_release(version, record):
         for asset in record["assets"]:
             gh("api", f"repos/{_repository()}/releases/assets/{asset['id']}",
                "--header", "Accept: application/octet-stream", output=Path(scratch) / asset["name"])
-        _verify_directory(version, Path(scratch))
+        digests = _verify_directory(version, Path(scratch))
+        return {name: digest for name, digest in digests.items() if name.endswith(".tgz")}
 
 
 def _commit(sha):
@@ -203,16 +205,14 @@ def publish(version, sha, directory, notes):
     release_id = record["id"]
     record = _refresh(version, sha, release_id)
     if not record["draft"]:
-        verify_release(version, record)
-        return
+        return verify_release(version, record)
     unexpected = _asset_names(version, record, unfinished=True) - expected_assets(version)
     if unexpected:
         raise SystemExit(f"v{version} draft has unexpected assets: {sorted(unexpected)}")
     for name in sorted(expected_assets(version)):
         record = _refresh(version, sha, release_id)
         if not record["draft"]:
-            verify_release(version, record)
-            return
+            return verify_release(version, record)
         _asset_names(version, record, unfinished=True)
         upload_url = _upload_url(record, name)
         for asset in record["assets"]:
@@ -231,7 +231,7 @@ def publish(version, sha, directory, notes):
         record = _identity(version, sha, record, release_id)
     if record["draft"]:
         raise SystemExit(f"v{version} is not public after publication")
-    verify_release(version, record)
+    return verify_release(version, record)
 
 
 def _ancestor(ancestor, commit):

@@ -173,6 +173,8 @@ Select **Archived** on the **+ New Session** row to find archived Sessions.
 Archive keeps history, saved results, settings, and files.
 Opening an archived Session does not restore it.
 Sending a new Message restores it, but a Message sent while it is still archiving is rejected.
+A child’s result waits for the parent to finish archiving or importing, then restores the parent if archived and wakes it.
+A child’s confirmation of its parent’s Stop appears in Activity without waking the parent.
 
 From a script, use these commands.
 
@@ -268,9 +270,41 @@ The timer runs for up to 24 hours on the current Host. Missed ticks may be skipp
 Use the usual Action stop control to end it early.
 The timer holds one Active Capacity credit while it runs. If all credits are occupied, a reminder can queue until a credit frees up for the model.
 
+### Watch GitHub activity
+
+Use `watch_github` with a GitHub.com URL to follow a pull request, issue, comment, workflow, run, job, check, commit, branch or repository.
+For example, to follow CI on the latest head of a pull request, pass this tool input.
+
+```json
+{"url":"https://github.com/owner/repo/pull/42","only":["ci"]}
+```
+
+The first observation establishes a baseline. An execution that has already completed returns its outcome immediately.
+In the foreground the first matching change ends the call. In the background changes arrive as Session input.
+You can stop the Action at any time. Stopping the Host leaves the watch indeterminate. Start a new watch to resume observation.
+
+Use `{"describe":{}}` to list targets without contacting GitHub.
+Use `{"describe":{"target":"pull_request"}}` for defaults and `{"describe":{"event":"check_run"}}` for filter fields.
+`only` replaces the defaults, `include` adds selectors and `exclude` removes matches last.
+Use `until` for future events that end the watch even when excluded from normal delivery.
+A natural terminal event always ends the watch. Set `timeout_ms` to limit the duration.
+
+This example adds skipped checks to the default pull request events.
+
+```json
+{
+  "url": "https://github.com/owner/repo/pull/42",
+  "include": [{"event":"check_run","match":{"check_run":{"conclusion":"skipped"}}}]
+}
+```
+
+The watch uses the selected GitHub CLI account. Supply `account` when several are available.
+GitHub activity that starts and disappears between observations can go undetected.
+`watch.degraded` identifies a source Rui cannot observe. `watch.recovered` reports when observation resumes.
+
 ### Loading tools on demand
 
-The built-in catalog, in name order, is `bash`, `configure_mcp_server`, `find_tools`, `list_mcp_servers`, `list_models`, `message_agent`, `read_image`, `read_transcript`, `search_sessions`, `skill`, `start_agent`, `stop_action`, `timer`, `watch_github_pr`, `web_search`.
+The built-in catalog, in name order, is `bash`, `configure_mcp_server`, `find_tools`, `list_mcp_servers`, `list_models`, `message_agent`, `read_image`, `read_transcript`, `search_sessions`, `skill`, `start_agent`, `stop_action`, `timer`, `watch_github`, `web_search`.
 Fresh CLI and TUI Sessions allow and load every built-in tool, except `read_image` when the model does not support images or the Host cannot read them.
 
 Set `--tools` to the tools a Session may use, and `--loaded-tools` to offer its model a smaller

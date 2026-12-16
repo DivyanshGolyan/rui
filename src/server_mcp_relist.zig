@@ -1525,6 +1525,13 @@ test "live MCP stdio removal retires the child and preserves a second server's l
     defer connections.deinit(gpa);
     var owner = try Relist.init(gpa, connections.servers, 1);
     owner.enableLive(io, &connections);
+    var budget: @import("McpCapacity.zig") = .{ .io = io, .room = try @import("descriptor_capacity.zig").callDescriptors(27), .startup_wakes = 0 };
+    var records: [27]@import("execution.zig").CustodyRecord = @splat(.{});
+    var custody = @import("execution.zig").CustodyPool.initialize(&records);
+    var dispatch: std.Io.Event = .unset;
+    budget.bind(&custody, &dispatch);
+    defer budget.unbind();
+    owner.capacity = &budget;
     defer owner.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1566,11 +1573,18 @@ test "live MCP stdio removal retires the child and preserves a second server's l
     const asked = try owner.askAll(gpa, "web");
     defer gpa.free(asked);
     try std.testing.expectEqual(1, asked.len);
+    const held = connections.find("local").?.pin();
+    const held_limit = custody.admissionLimit();
     settings.deinit();
     try owner.reconcile(settings, "local", false);
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
     try std.testing.expect(!(try store_module.testing.hasHostTool(&storage, "local_tool")));
     try std.testing.expect((try store_module.testing.hasHostTool(&storage, "web_again")));
+    try std.testing.expectEqual(server_mcp_settings.pollfds_per_child, owner.servers.pollCapacity());
+    try std.testing.expectEqual(held_limit, custody.admissionLimit());
+    held.release();
+    try std.testing.expectEqual(0, owner.servers.pollCapacity());
+    try std.testing.expectEqual(held_limit, custody.admissionLimit());
     const poll = @import("test_poll");
     try poll.waitUntil(io, poll.after(io, .fromSeconds(5)), &owner, struct {
         fn reaped(live: *Relist) bool {
@@ -1578,6 +1592,10 @@ test "live MCP stdio removal retires the child and preserves a second server's l
             return live.servers.retired == null;
         }
     }.reaped);
+    const released_limit = custody.admissionLimit();
+    try std.testing.expect(released_limit > held_limit);
+    owner.drain(server_mcp_settings.nowMs(io), .serving);
+    try std.testing.expectEqual(released_limit, custody.admissionLimit());
 }
 
 test "live MCP growth refuses an unreservable edit without losing a queued addition or a pinned target" {

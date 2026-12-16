@@ -225,7 +225,7 @@ test "EXR-68 runner SQL agrees with Runner.of over every owner and built-in name
                 .provider => .provider,
                 .app => .app,
                 .imported => .imported,
-                .rui => if (std.mem.eql(u8, entry.name, "bash")) .bash else if (std.mem.eql(u8, entry.name, "read_image")) .read_image else if (std.mem.eql(u8, entry.name, "watch_github_pr")) .github_pr_watch else if (std.mem.eql(u8, entry.name, "timer")) .timer else if (std.mem.eql(u8, entry.name, "web_search")) .provider else if (std.mem.eql(u8, entry.name, "not_a_built_in_tool")) .bash else .core,
+                .rui => if (std.mem.eql(u8, entry.name, "bash")) .bash else if (std.mem.eql(u8, entry.name, "read_image")) .read_image else if (std.mem.eql(u8, entry.name, "watch_github")) .github_pr_watch else if (std.mem.eql(u8, entry.name, "timer")) .timer else if (std.mem.eql(u8, entry.name, "web_search")) .provider else if (std.mem.eql(u8, entry.name, "not_a_built_in_tool")) .bash else .core,
             };
         }
 
@@ -267,7 +267,7 @@ test "core tool table routes every built-in and promotion excludes the full core
                 const expected: records.Runner = switch (tool) {
                     .bash => .bash,
                     .read_image => .read_image,
-                    .watch_github_pr => .github_pr_watch,
+                    .watch_github => .github_pr_watch,
                     .timer => .timer,
                     .web_search => .provider,
                     else => .core,
@@ -291,7 +291,7 @@ test "core tool table routes every built-in and promotion excludes the full core
                 const arguments = switch (tool) {
                     .bash => "{\"cmd\":\"true\",\"description\":\"Run table check\"}",
                     .read_image => "{\"path\":\"image.png\"}",
-                    .watch_github_pr => "{\"url\":\"https://github.com/org/repo/pull/42\"}",
+                    .watch_github => "{\"url\":\"https://github.com/org/repo/pull/42\"}",
                     .timer => "{\"interval_minutes\":1,\"message\":\"Reminder\"}",
                     .message_agent => "{\"id\":\"zzzzzz\",\"text\":\"hi\"}",
                     .stop_action => "{\"action\":\"1\"}",
@@ -647,7 +647,7 @@ test "a ready call whose arguments a database team deleted fails, not run, for e
                 .bash => "bash",
                 .mcp => "fetch_page",
                 .read_image => "read_image",
-                .github_pr_watch => "watch_github_pr",
+                .github_pr_watch => "watch_github",
                 .timer => "timer",
                 else => unreachable,
             };
@@ -736,7 +736,7 @@ test "runner action seam covers selection admission input settlement stop and re
                         .bash => "bash",
                         .mcp => "fetch_page",
                         .read_image => "read_image",
-                        .github_pr_watch => "watch_github_pr",
+                        .github_pr_watch => "watch_github",
                         .timer => "timer",
                         else => unreachable,
                     };
@@ -796,7 +796,7 @@ test "runner action seam covers selection admission input settlement stop and re
                             .bash => "Bash outcome is indeterminate after Host recovery; the command was not replayed.",
                             .mcp => "Outcome unknown: the Host stopped while this MCP call was running; it was not retried.",
                             .read_image => "The Host stopped before saving this image read result. The read may have completed; it was not automatically repeated.",
-                            .github_pr_watch => "The Host stopped while watching this pull request. The watch was not automatically repeated.",
+                            .github_pr_watch => "The Host stopped during this GitHub watch. The watch was not automatically repeated.",
                             .timer => "The Host stopped while this timer was running. The timer was not automatically restarted.",
                             else => unreachable,
                         },
@@ -892,14 +892,14 @@ test "PRW-60 a settled watch call is selected only as a watch and reads its raw 
                 defer storage.close() catch unreachable;
                 var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
                 var configure = try completeConfiguration("watch-select", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
-                configure.configuration.tools = try .of(&.{"watch_github_pr"});
+                configure.configuration.tools = try .of(&.{"watch_github"});
                 const configured = try storage.configure(&configure, .{});
                 try std.testing.expect(configured == .accepted);
                 const session = configured.accepted.session;
                 try submitTestMessage(&storage, &tmp, "watch-input", "watch-message", session.slice(), "watch");
                 const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try settleCallsForTesting(&storage, &tmp, model, "watch-calls", &.{
-                    .{ .item_id = "watch-item", .name = "watch_github_pr", .encoded_call_id = "watch-call", .decoded_call_id = "watch-call", .encoded_arguments = "{\\\"url\\\":\\\"https://github.com/org/repo/pull/42\\\",\\\"account\\\":\\\"octocat\\\"}", .decoded_arguments = arguments },
+                    .{ .item_id = "watch-item", .name = "watch_github", .encoded_call_id = "watch-call", .decoded_call_id = "watch-call", .encoded_arguments = "{\\\"url\\\":\\\"https://github.com/org/repo/pull/42\\\",\\\"account\\\":\\\"octocat\\\"}", .decoded_arguments = arguments },
                 });
                 const capacity: action_domain.Capacity = .{ .free_credit = .one, .mcp_open = true };
                 try std.testing.expect((try storage.nextAction(.bash, capacity)) == null);
@@ -922,8 +922,8 @@ test "PRW-60 a settled watch call is selected only as a watch and reads its raw 
                 try std.testing.expect((try storage.nextAction(.github_pr_watch, capacity)) == null);
                 try std.testing.expect((try storage.nextCoreWork(capacity)) == null);
                 const text: []const u8 = switch (ending) {
-                    .recovered => "The Host stopped while watching this pull request. The watch was not automatically repeated.",
-                    .stopped => "Stopped before this pull request watch completed.",
+                    .recovered => "The Host stopped during this GitHub watch. The watch was not automatically repeated.",
+                    .stopped => "Stopped before this GitHub watch completed.",
                 };
                 const code: []const u8 = if (ending == .recovered) "indeterminate" else "cancelled";
                 switch (ending) {
@@ -1660,9 +1660,9 @@ test "a background Action alone leaves its Session and attached parent settled, 
             try expectWork(&storage, &tmp, child.slice(), "finished", true);
             try expectWork(&storage, &tmp, root.slice(), "working", true);
             const child_turn = try store_testing.queryU64(&storage, "SELECT max(turn_id) FROM turn WHERE session_ref=?1", .{child.slice()});
-            try std.testing.expect(try storage.deliverChildEnding(child_turn, .{}));
-            while (try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE kind IN ('approval','ending') AND position IS NULL AND applied_at=0", .{}) != 0) {
-                const forward = try store_testing.queryU64(&storage, "SELECT min(inbox_id) FROM session_inbox WHERE kind IN ('approval','ending') AND position IS NULL AND applied_at=0", .{});
+            try std.testing.expect(try store_testing.deliverChildEnding(&storage, child_turn, .{}));
+            while (try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE kind='approval' AND position IS NULL AND applied_at=0", .{}) != 0) {
+                const forward = try store_testing.queryU64(&storage, "SELECT min(inbox_id) FROM session_inbox WHERE kind='approval' AND position IS NULL AND applied_at=0", .{});
                 try std.testing.expect(try storage.deliverSessionForward(forward, .{}));
             }
             while (try storage.admitNextModelAttempt(.{})) |admitted| try NativePromotion.finishModel(&storage, &tmp, admitted.permit.binding);
@@ -1703,6 +1703,7 @@ test "native promotion Session stop reaches old background Actions through attac
                 const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try NativePromotion.finishModel(&storage, &tmp, continuation);
             }
+            try store_testing.drainPeerMail(&storage);
             var stop = try shared_fixtures.completeSessionStop("stop-root", root.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             try std.testing.expect((try storage.actionSupersededByStop(bindings[0])) != null);
@@ -2256,6 +2257,7 @@ test "background stop receipt excludes person peer and previously admitted final
                     }
                     const admissions = try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{child.slice()});
                     try std.testing.expect(admissions > 0);
+                    try store_testing.drainPeerMail(&storage);
                     var stop = try completeSessionStop("stop-parent", parent.slice());
                     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
                     const mail = (try storage.nextDelivery()).?;
@@ -3211,6 +3213,42 @@ test "APV-10 Activity keeps Action values as received rows and, once applied, as
     }.run);
 }
 
+test "a direct Bash admission keeps the leading arguments bytes it imported, new or reused" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            const Arguments = enum { short, long, reused };
+            const long_arguments = "{\"cmd\":\"printf " ++ @as([3000]u8, @splat('x')) ++ "\"}";
+            const long_encoded = "{\\\"cmd\\\":\\\"printf " ++ @as([3000]u8, @splat('x')) ++ "\\\"}";
+            const short_encoded = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":5678}";
+            for (std.enums.values(Arguments)) |shape| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const decoded, const encoded = switch (shape) {
+                    .short, .reused => .{ shared_fixtures.launch_arguments, short_encoded },
+                    .long => .{ long_arguments, long_encoded },
+                };
+                const session = try shared_fixtures.configureTestSessionWithMode(&storage, "kept", "bypass");
+                try submitTestMessage(&storage, &tmp, "input", "message", session.slice(), if (shape == .reused) decoded else "run");
+                const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                const available = action_domain.Capacity.fromFree(1, false);
+                _ = try storage.dispatchWork(false, available);
+                var input: action_domain.ActionExecutionInput = undefined;
+                var head: action_domain.ArgumentsHead = .{};
+                head.keep(0, "stale");
+                _ = (try shared_fixtures.settleBashKeeping(&storage, &tmp, model, available, &input, &head, encoded, decoded)).?;
+                try std.testing.expectEqualStrings(decoded[0..@min(decoded.len, head.bytes.len)], head.of(input.runner.bash.arguments));
+                var other = input.runner.bash.arguments;
+                other.reference.digest[0] +%= 1;
+                try std.testing.expectEqual(0, head.of(other).len);
+            }
+        }
+    }.run);
+}
+
 test "direct and deferred Bash admissions refuse a reused argument stored as parts" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -3306,6 +3344,56 @@ test "direct and deferred Bash admissions preserve the same input and never rela
                 try std.testing.expect(!try storage.recoverOneUncertainAction(.empty()));
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND attempt_ordinal=1 AND resolution_code='indeterminate'", .{admission.permit.binding.action_id}));
             }
+        }
+    }.run);
+}
+
+test "a Bash admission plan's writes joining an open MySQL group carry the ready-set catch-up, so the ready set stays current" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun or case.engine != .mysql) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try shared_fixtures.configureTestSessionWithMode(&storage, "catch-up", "bypass");
+            try submitTestMessage(&storage, &tmp, "input", "message", session.slice(), "run");
+            const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const available = action_domain.Capacity.fromFree(1, false);
+            _ = try storage.dispatchWork(false, available);
+            var input: action_domain.ActionExecutionInput = undefined;
+            try std.testing.expect(try shared_fixtures.settleLaunchCall(&storage, &tmp, model, action_domain.Capacity.fromFree(0, false), .{}, &input, false) == null);
+            _ = try storage.dispatchWork(false, available);
+            try std.testing.expect(storage.identities().ready.current(storage.recordedGeneration()));
+            const deferral = storage.queue().deferOnThisThread();
+            defer deferral.end();
+            _ = (try storage.admitNextBash(available, 1234, .{}, &input)).?;
+            try std.testing.expect(storage.identities().ready.current(storage.recordedGeneration()));
+            try storage.closeGroup();
+        }
+    }.run);
+}
+
+test "a picked core call's arguments are read from the content the pick names, in one content round with no identity lookup" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const sender = try shared_fixtures.configurePeerSender(&storage, "core-arguments");
+            _ = try shared_fixtures.proposeMessageAgentCalls(&storage, &tmp, sender.slice(), &.{"k7m2qx"});
+            const action = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+            const expected = "{\"id\":\"k7m2qx\",\"text\":\"hello\"}";
+            try std.testing.expectEqual(expected.len, action.arguments.reference.length);
+            var bytes: [expected.len]u8 = undefined;
+            const before = storage.testing_content_work;
+            try storage.readCoreArguments(&action, &bytes);
+            try std.testing.expectEqual(before.rounds, storage.testing_content_work.rounds);
+            try std.testing.expectEqual(before.content_rounds + 1, storage.testing_content_work.content_rounds);
+            try std.testing.expectEqualStrings(expected, &bytes);
         }
     }.run);
 }

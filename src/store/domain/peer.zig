@@ -40,12 +40,52 @@ pub fn propagate(a: anytype, sender: *const [session_id.bytes]u8, seq: u64, posi
     }, count);
 }
 
-const Kind = enum { stop };
+const Kind = enum { stop, ending, event, input };
+
+const publish_ending = rsql.Write(.{
+    .loop_debt = true,
+    .sql = "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) " ++
+        "SELECT s.session_ref,s.created_seq,s.parent_ref,coalesce(s.parent_seq,0),?2,?3,coalesce(?4,s.created_seq),?5,?6 " ++
+        "FROM session s WHERE s.session_ref=?1 AND s.parent_ref IS NOT NULL",
+    .Args = struct { sender: []const u8, position: u64, origin: []const u8, origin_seq: ?u64, turn_id: u64, kind: Kind },
+    .expect = .{ .at_most = 1 },
+});
+
+pub fn publish(a: anytype, sender: []const u8, position: u64, turn_id: u64, relay: ?*const Envelope) void {
+    a.write(publish_ending, .{
+        .sender = sender,
+        .position = position,
+        .origin = if (relay) |mail| mail.row.origin_ref.slice() else sender,
+        .origin_seq = if (relay) |mail| mail.row.origin_seq else null,
+        .turn_id = turn_id,
+        .kind = if (relay == null) .ending else .event,
+    });
+}
+
+test "child ending publication uses only the closing Session and its own Turn position" {
+    const Recorder = struct {
+        row: publish_ending.Args = undefined,
+        pub fn write(self: *@This(), comptime S: type, args: S.Args) void {
+            self.row = args;
+        }
+    };
+    var recorded: Recorder = .{};
+    publish(&recorded, "abc123", 17, 42, null);
+    try std.testing.expectEqualStrings("abc123", recorded.row.sender);
+    try std.testing.expectEqualStrings(recorded.row.sender, recorded.row.origin);
+    try std.testing.expectEqual(17, recorded.row.position);
+    try std.testing.expectEqual(42, recorded.row.turn_id);
+    try std.testing.expectEqual(.ending, recorded.row.kind);
+    try std.testing.expectEqual(1, std.mem.count(u8, publish_ending.sql, "SELECT "));
+    try std.testing.expect(std.mem.endsWith(u8, publish_ending.sql, "FROM session s WHERE s.session_ref=?1 AND s.parent_ref IS NOT NULL"));
+}
+
 const store_id_length = 2 * @import("../schema.zig").store_id_bytes;
 const key_format = idempotency_key.reserved_prefix ++ "{s}{s}/{s}/{s}/{d}/{s}/{d}/{d}";
 const local_prefix = "do/";
 
 comptime {
+    @setEvalBranchQuota(10000);
     const store: [store_id_length]u8 = @splat('f');
     const session: [session_id.bytes]u8 = @splat('x');
     const max = std.math.maxInt(u64);
@@ -62,10 +102,9 @@ const identity = rsql.Read(.{
     .cardinality = .one,
 });
 
+const mail_columns = "SELECT sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind FROM session_outbox ";
 const pending = rsql.Read(.{
-    .sql = "SELECT sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind " ++
-        "FROM session_outbox @index(session_outbox_pending) " ++
-        "WHERE answer IS NULL ORDER BY outbox_id,sender_ref,sender_seq,target_ref,target_seq LIMIT 1",
+    .sql = mail_columns ++ "@index(session_outbox_pending) WHERE answer IS NULL ORDER BY outbox_id,sender_ref,sender_seq,target_ref,target_seq LIMIT 1",
     .Args = struct {},
     .Row = struct {
         sender_ref: Ref,
@@ -81,7 +120,22 @@ const pending = rsql.Read(.{
     .cardinality = .optional,
 });
 
-pub const Receipt = enum { applied, replayed, gone, conflict, infrastructure_failure };
+const pending_pairs = mail_columns ++ "@index(session_outbox_target) WHERE answer IS NULL ";
+const first_on_pair = "ORDER BY target_ref,sender_ref,outbox_id LIMIT 1";
+const first_pair = rsql.Read(.{
+    .sql = pending_pairs ++ first_on_pair,
+    .Args = struct {},
+    .Row = pending.Row,
+    .cardinality = .optional,
+});
+const after_deferred = rsql.Read(.{
+    .sql = pending_pairs ++ "AND target_ref>=?1 AND (target_ref>?1 OR sender_ref>?2) " ++ first_on_pair,
+    .Args = struct { target: Ref, sender: Ref },
+    .Row = pending.Row,
+    .cardinality = .optional,
+});
+
+pub const Receipt = enum { applied, replayed, deferred, gone, conflict, infrastructure_failure };
 
 const Key = Bounded(idempotency_key.max_bytes);
 
@@ -93,57 +147,99 @@ fn deliveryKey(row: *const pending.Row, store_id: []const u8, prefix: []const u8
     }));
 }
 
+pub const Ending = struct {
+    child: rsql.SessionHead,
+    text: Bounded(256 + @import("../../outcome_code.zig").max_report_bytes) = .{},
+    answer: ?@import("../../command_reply.zig").ContentReference = null,
+    content_id: ?u64 = null,
+    wakes: bool,
+};
+
 pub const Envelope = struct {
+    ending: ?Ending = null,
     row: pending.Row,
     key: Key,
     local_key: Key,
+
+    pub fn needsPayload(mail: *const Envelope) bool {
+        return mail.row.kind == .ending or mail.row.kind == .input;
+    }
+
+    pub fn message(mail: *const Envelope) ?*const Ending {
+        const payload = if (mail.ending) |*value| value else return null;
+        return if (payload.wakes) payload else null;
+    }
 
     pub fn target(mail: *const Envelope) []const u8 {
         return mail.row.target_ref.slice();
     }
 
-    pub fn digest(_: *const Envelope) [32]u8 {
+    pub fn digest(mail: *const Envelope) [32]u8 {
         var bytes: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash("", &bytes, .{});
+        std.crypto.hash.sha2.Sha256.hash(if (mail.row.kind == .stop) "" else mail.key.slice(), &bytes, .{});
         return bytes;
     }
 };
 
 pub const Discovery = struct {
     store: ?identity.Row = null,
+    deferred: ?after_deferred.Args = null,
+
+    pub fn skipPairOnce(self: *Discovery, mail: *const Envelope) void {
+        self.deferred = .{ .target = mail.row.target_ref, .sender = mail.row.sender_ref };
+    }
 
     pub fn next(self: *Discovery, a: anytype) !?Envelope {
         var loaded: identity.Row = undefined;
         if (self.store == null) a.read(identity, .{}, &loaded);
         var found: pending.Result = null;
-        a.read(pending, .{}, &found);
+        var wrap: pending.Result = null;
+        if (self.deferred) |pair| {
+            a.read(after_deferred, pair, &found);
+            a.read(first_pair, .{}, &wrap);
+        } else a.read(pending, .{}, &found);
         try a.run();
+        self.deferred = null;
         if (self.store == null) self.store = loaded;
-        const row = found orelse return null;
+        const row = found orelse wrap orelse return null;
         const id = self.store.?.store_id.slice();
         return .{ .row = row, .key = try deliveryKey(&row, id, ""), .local_key = try deliveryKey(&row, id, local_prefix) };
     }
 };
 
-const evidence = rsql.Read(.{
-    .sql = "SELECT EXISTS(SELECT 1 FROM session s JOIN session_state h ON h.session_ref=s.session_ref WHERE s.session_ref=?1 AND s.created_seq=?2) AS present," ++
-        "EXISTS(SELECT 1 FROM command WHERE command_key=?3) AS applied",
-    .Args = struct { target: Ref, target_seq: u64, local_key: []const u8 },
-    .Row = struct {
-        present: bool,
-        applied: bool,
+pub const Evidence = struct {
+    present: bool,
+    applied: bool,
 
-        pub fn canApply(self: @This()) bool {
-            return self.present and !self.applied;
-        }
-    },
+    pub fn canApply(self: @This(), mail: *const Envelope) bool {
+        return self.present and !self.applied and (!mail.needsPayload() or mail.ending != null);
+    }
+};
+
+const live_target = "EXISTS(SELECT 1 FROM session s JOIN session_state h ON h.session_ref=s.session_ref WHERE s.session_ref=?1 AND s.created_seq=?2)";
+const local_effect = "EXISTS(SELECT 1 FROM command WHERE command_key=?3)";
+const stop_evidence = rsql.Read(.{
+    .sql = "SELECT " ++ live_target ++ " AS present," ++ local_effect ++ " AS applied",
+    .Args = struct { target: Ref, target_seq: u64, local_key: []const u8 },
+    .Row = Evidence,
     .cardinality = .one,
 });
 
-pub const Evidence = evidence.Row;
+const ending_evidence = rsql.Read(.{
+    .sql = "SELECT " ++ live_target ++ " AS present," ++
+        "(" ++ local_effect ++ " OR EXISTS(SELECT 1 FROM session_inbox @index(session_inbox_source) WHERE target_ref=?1 AND kind='ending' AND source_id=?4 AND position IS NOT NULL AND message_delivered=1)) AS applied",
+    .Args = struct { target: Ref, target_seq: u64, local_key: []const u8, cause: u64 },
+    .Row = Evidence,
+    .cardinality = .one,
+});
 
 pub fn checkTarget(r: anytype, mail: *const Envelope, found: *Evidence) void {
-    r.read(evidence, .{ .target = mail.row.target_ref, .target_seq = mail.row.target_seq, .local_key = mail.local_key.slice() }, found);
+    const row = &mail.row;
+    if (row.kind == .stop) {
+        r.read(stop_evidence, .{ .target = row.target_ref, .target_seq = row.target_seq, .local_key = mail.local_key.slice() }, found);
+    } else {
+        r.read(ending_evidence, .{ .target = row.target_ref, .target_seq = row.target_seq, .local_key = mail.local_key.slice(), .cause = row.cause_position.get() }, found);
+    }
 }
 
 const answer = rsql.Write(.{
@@ -161,5 +257,9 @@ const retire = rsql.Write(.{
 pub fn record(r: anytype, mail: *const Envelope, accepted: bool, present: bool) void {
     const row = &mail.row;
     r.write(answer, .{ .sender = row.sender_ref, .sender_seq = row.sender_seq, .target = row.target_ref, .target_seq = row.target_seq, .id = row.outbox_id.get(), .accepted = accepted });
-    if (!present) r.write(retire, .{ .sender = row.sender_ref, .sender_seq = row.sender_seq, .child = row.target_ref, .child_seq = row.target_seq });
+    if (!present and row.kind == .stop) retireChild(r, row);
+}
+
+fn retireChild(r: anytype, row: *const pending.Row) void {
+    r.write(retire, .{ .sender = row.sender_ref, .sender_seq = row.sender_seq, .child = row.target_ref, .child_seq = row.target_seq });
 }

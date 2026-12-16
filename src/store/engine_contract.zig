@@ -847,6 +847,79 @@ fn planHeldRollback(case: *store_testing.Case) !void {
     try std.testing.expectEqual(2, (try transition.applyGroup(storage, T, &inputs, &answers, .{})).len);
 }
 
+fn planHeldWritesCarryTheSurvey(case: *store_testing.Case) !void {
+    if (case.engine != .mysql or case.rerun) return;
+    const T = TestingCohortDating;
+    var seed: PlanSnapshot = undefined;
+    try seed.open(case, 2);
+    defer seed.close();
+    const storage = &seed.storage;
+    var root: [protocol.max_store_bytes]u8 = undefined;
+    const workspace = root[0..try seed.tmp.dir.realPath(std.testing.io, &root)];
+    const queries = &storage.engine.mysql.state.connection.queries;
+    const capacity: action_domain.Capacity = .{ .free_credit = .one, .mcp_open = true };
+    const inputs = [_]T.Input{ .{ .session = seed.sessions[0] }, .{ .session = seed.sessions[1] } };
+    var answers: [2]transition.Plan(T).Answer = @splat(.{ .verdict = .gone });
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    try configureInPass(storage, workspace, 0);
+    _ = try storage.dispatchWork(false, capacity);
+    const before = queries.*;
+    var plain: PlanFailure = .{ .storage = storage, .kind = .count, .faults = 0 };
+    try std.testing.expectEqual(2, (try storage.queue().write(PlanFailure.apply, .{ &plain, &inputs, &answers })).len);
+    try std.testing.expect(storage.engine.inTransaction());
+    const sent = queries.* - before;
+    const kept = try storage.dispatchWork(false, capacity);
+    try std.testing.expectEqual(before + sent, queries.*);
+    storage.identities().survey.kept = .none;
+    try std.testing.expectEqual(try storage.dispatchWork(false, capacity), kept);
+    try storage.closeGroup();
+    try std.testing.expect(!storage.isFenced());
+}
+
+fn outsideReadRidesTheSettleCommit(case: *store_testing.Case) !void {
+    if (case.engine != .mysql or case.rerun) return;
+    for ([_]@FieldType(Mysql.State, "testing_drop"){ .none, .before_commit, .after_commit }) |drop| {
+        for ([_]bool{ false, true }) |surveyed| try settleCommitCarriesTheRead(case, drop, surveyed);
+    }
+}
+
+fn settleCommitCarriesTheRead(case: *store_testing.Case, drop: @FieldType(Mysql.State, "testing_drop"), surveyed: bool) !void {
+    var seed: PlanSnapshot = undefined;
+    try seed.open(case, 1);
+    defer seed.close();
+    const storage = &seed.storage;
+    var root: [protocol.max_store_bytes]u8 = undefined;
+    const workspace = root[0..try seed.tmp.dir.realPath(std.testing.io, &root)];
+    const state = storage.engine.mysql.state;
+    const queries = &state.connection.queries;
+    const session: []const u8 = &seed.sessions[0];
+    var found: Bounded(protocol.max_workspace_bytes) = .{ .len = 0 };
+    const deferral = storage.queue().deferOnThisThread();
+    if (surveyed) _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
+    try configureInPass(storage, workspace, 0);
+    deferral.end();
+    try std.testing.expect(storage.engine.inTransaction());
+    state.testing_drop = drop;
+    const before = queries.*;
+    const answered = storage.messagePreflight("pass-0", session, &found);
+    state.testing_drop = .none;
+    switch (drop) {
+        .none => {
+            try std.testing.expectEqual(Store.MessagePreflight.replay, try answered);
+            try std.testing.expectEqual(before + 1, queries.*);
+            try std.testing.expect(!storage.engine.inTransaction());
+        },
+        .before_commit => if (answered) |answer| try std.testing.expect(answer != .replay) else |_| {},
+        else => if (answered) |answer| try std.testing.expectEqual(Store.MessagePreflight.replay, answer) else |_| {},
+    }
+    if (storage.isFenced()) return;
+    const serial = try storage.messagePreflight("pass-0", session, &found);
+    if (answered) |answer| try std.testing.expectEqual(serial, answer) else |_| {}
+    try std.testing.expectEqual(Store.MessagePreflight.fresh, try storage.messagePreflight("fresh-key", session, &found));
+    try std.testing.expect(found.len != 0);
+}
+
 const TestingDatingState = struct {
     next_position: u64,
     contents: u64,
@@ -1186,6 +1259,7 @@ fn countedDatingForTesting(storage: *Store, session: []const u8, at: u64, revisi
 fn roundBudget(engine: store_testing.Engine, point: EntryPoint) u32 {
     return switch (point) {
         .catchUpCorpus, .searchSessions => if (engine == .sqlite) round_budgets.get(point) else 0,
+        .admitRetries => if (engine == .sqlite) round_budgets.get(point) else 0,
         else => round_budgets.get(point),
     };
 }
@@ -1804,7 +1878,7 @@ fn sh106_a_success_settlement_sends_its_rows_twenty(case: *store_testing.Case) !
     try settleMessagesForTesting(&storage, &tmp, binding, 16, false, null);
     const shape = RoundMeter.QueryShape.snapshot(&storage).since(before);
     try std.testing.expectEqual(@as(u16, 2), storage.testing_content_work.rounds - rounds);
-    try std.testing.expectEqual(@as(u64, 6), shape.access_passes);
+    try std.testing.expectEqual(@as(u64, 5), shape.access_passes);
     try std.testing.expectEqual(shape.expected(), shape.queries);
     try std.testing.expect(!storage.isFenced());
 }
@@ -2380,6 +2454,9 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     try opening.deriveHeads(&storage);
     try meter.stop(.deriveHeads);
     meter.start();
+    try std.testing.expect(try opening.retireOne(&storage, .{ .after = 0, .authorized = false }) == null);
+    try meter.stop(.retireOne);
+    meter.start();
     const saved = (try replies.keep(storage.readHostToolSetSet())).?;
     try meter.stop(.readHostToolSetSet);
     meter.start();
@@ -2601,6 +2678,11 @@ fn plainTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repl
     meter.start();
     try std.testing.expect(try replies.keep(storage.operationSupersededByControl(binding)) == null);
     try meter.stop(.operationSupersededByControl);
+    var superseded = [_]@import("domain/model_settlement.zig").SupersededModel{.{ .binding = binding, .session = null }};
+    meter.start();
+    _ = try storage.supersededSince(0, &superseded, &.{});
+    try meter.stop(.supersededSince);
+    try std.testing.expect(superseded[0].control == null);
     meter.start();
     try storage.withDispatchHandoff(binding, null, try storage.durableTicket(), {}, Launch.run);
     try meter.stop(.withDispatchHandoff);
@@ -2683,7 +2765,7 @@ fn directBashTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store
 fn localRunnerTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testing.ReplyDigest, comptime runner: tool_defs.Runner) !void {
     const tool, const decoded, const encoded = switch (runner) {
         .read_image => .{ "read_image", "{\"path\":\"image.png\"}", "{\\\"path\\\":\\\"image.png\\\"}" },
-        .github_pr_watch => .{ "watch_github_pr", "{\"url\":\"https://github.com/org/repo/pull/42\"}", "{\\\"url\\\":\\\"https://github.com/org/repo/pull/42\\\"}" },
+        .github_pr_watch => .{ "watch_github", "{\"url\":\"https://github.com/org/repo/pull/42\"}", "{\\\"url\\\":\\\"https://github.com/org/repo/pull/42\\\"}" },
         .timer => .{ "timer", "{\"interval_minutes\":1,\"message\":\"Reminder\"}", "{\\\"interval_minutes\\\":1,\\\"message\\\":\\\"Reminder\\\"}" },
         else => unreachable,
     };
@@ -3014,16 +3096,16 @@ fn coreTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     try std.testing.expect(replies.keep(storage.receiveStop(&owed, .{})) == .applied);
     try meter.stop(.receiveStop);
     meter.start();
-    try std.testing.expect(try replies.keep(storage.acknowledgeDelivery(&owed, .{})));
-    try meter.stop(.acknowledgeDelivery);
-    const ending = (try replies.keep(storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }))).?.ending;
+    const receipt = (try storage.readReceipt(&owed)).?;
+    try meter.stop(.readReceipt);
     meter.start();
-    try std.testing.expect(try replies.keep(storage.deliverChildEnding(ending.turn_id, .{})));
-    try meter.stop(.deliverChildEnding);
-    const forward = (try replies.keep(storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }))).?.forward;
+    try std.testing.expect(try replies.keep(storage.recordReceipt(receipt, .{})));
+    try meter.stop(.recordReceipt);
+    const ending = (try replies.keep(storage.nextDelivery())).?;
     meter.start();
-    try std.testing.expect(try replies.keep(storage.deliverSessionForward(forward, .{})));
-    try meter.stop(.deliverSessionForward);
+    try std.testing.expect(try replies.keep(storage.receiveEnding(&ending, null, .{})) == .applied);
+    try meter.stop(.receiveEnding);
+    try std.testing.expect(try replies.keep(storage.acknowledgeDelivery(&ending, .{})));
 }
 
 fn stopTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testing.ReplyDigest) !void {
@@ -3059,6 +3141,8 @@ fn stopTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testi
 
 fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, replies: *store_testing.ReplyDigest) !void {
     const session = try replies.keep(configureTestSessionAsk(storage, "budget-tools"));
+    const parent = try replies.keep(configureTestSessionAsk(storage, "budget-tools-parent"));
+    try store_testing.attach(storage, parent.slice(), session.slice());
     try submitTestMessage(storage, tmp, "budget-tools-input", "budget-tools-key", session.slice(), "run");
     const first = (try replies.keep(storage.admitNextModelAttempt(.{}))).?.permit.binding;
     const arguments = "{\\\"description\\\":\\\"Disk usage\\\",\\\"cmd\\\":\\\"df -h\\\",\\\"timeout_ms\\\":null}";
@@ -3068,6 +3152,12 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
         .{ .item_id = "item-b", .name = "bash", .encoded_call_id = "call-b", .decoded_call_id = "call-b", .encoded_arguments = arguments, .decoded_arguments = decoded },
     };
     try settleCallsForTesting(storage, tmp, first, "budget-calls", &calls);
+    const forward = (try replies.keep(storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }))).?.forward;
+    meter.start();
+    try std.testing.expect(try replies.keep(storage.deliverSessionForward(forward, .{})));
+    try meter.stop(.deliverSessionForward);
+    const second = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.forward;
+    try std.testing.expect(try storage.deliverSessionForward(second, .{}));
     const allowed = try store_testing.queryU64(storage, "SELECT min(action_id) FROM action_operation", .{});
     const denied = try store_testing.queryU64(storage, "SELECT max(action_id) FROM action_operation", .{});
     meter.start();
@@ -3191,7 +3281,7 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     try meter.stop(.settleModelAttemptFailurePrepared);
     meter.start();
     try std.testing.expect(try replies.keep(storage.tryAdmitNextModelRetry(ActiveOperationFilter.empty(), .{}, null)) == null);
-    try meter.stop(.tryAdmitNextModelRetry);
+    try meter.stop(.admitRetries);
     storage.identities().ready.distrust();
     storage.identities().survey.kept = .none;
     meter.start();
@@ -3231,6 +3321,11 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     const binding = try replies.keep(storage.failedResponseBinding(session.slice(), continuation.operation_id, continuation.attempt_ordinal));
     try meter.stop(.failedResponseBinding);
     try std.testing.expectEqualDeep(continuation, binding);
+    try std.testing.expect(try store_testing.deliverChildEnding(storage, continuation.turn_id, .{}));
+    const cancel = try completeSessionStop("budget-tools-parent-stop", parent.slice());
+    try std.testing.expect(storage.stopSession(&cancel, .{}) == .accepted);
+    const mail = (try storage.nextDelivery()).?;
+    try store_testing.deliverStop(storage, &mail);
 }
 
 fn compactedTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, replies: *store_testing.ReplyDigest) !void {
@@ -3824,6 +3919,14 @@ test "SH-205 plan retries alone and a persistent failure leaves the next group a
 
 test "SH-205 plan count miss in a held MySQL group redoes earlier writes and the plan alone" {
     try store_testing.forEachEngine(planHeldRollback);
+}
+
+test "SH-204 a plan's held writes in an open MySQL group carry the dispatch survey, and the kept answer matches a fresh read" {
+    try store_testing.forEachEngine(planHeldWritesCarryTheSurvey);
+}
+
+test "SH-204 an outside read that settles an open MySQL group rides its COMMIT and sees the committed writes" {
+    try store_testing.forEachEngine(outsideReadRidesTheSettleCommit);
 }
 
 test "SH-205 plan oracle compares all ordered pairs, triples and boundary widths with serial execution" {

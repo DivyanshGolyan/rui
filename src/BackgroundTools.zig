@@ -36,7 +36,7 @@ const Layout = struct {
     }
 };
 
-state: *const background_list.State,
+state: *background_list.State,
 rows: *const background_list.Rows,
 first: usize = 0,
 caps: Caps = .{ .width = .unicode },
@@ -162,7 +162,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     var storage: [background_list.max_rows]Name = undefined;
     const names = storage[0..shown.len];
     try self.fitNames(ctx.arena, names, layout.names);
-    const at = @min(self.state.at, shown.len - 1);
+    const at = self.state.frame(self.rows.listed());
     self.first = @min(List.firstForSelection(self.first, at, height), shown.len - height);
     var screen: vaxis.Screen = undefined;
     const window = surface.window(ctx.withWidthMethod(self.caps.width), &screen);

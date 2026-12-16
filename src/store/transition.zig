@@ -132,6 +132,11 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             r.get().writer.store.noteAppCallWaits();
         }
 
+        pub fn peerChanged(r: *Self) void {
+            transacts("records a delivery receipt");
+            r.get().writer.peerChanged();
+        }
+
         pub fn obligationsChanged(r: *Self, head: rsql.SessionHead) void {
             transacts("changes obligations");
             r.get().writer.obligationsChanged(head);
@@ -500,6 +505,14 @@ pub fn Plan(comptime T: type) type {
         const Guards = error{SetCountMiss} || if (@hasDecl(T, "Guards")) T.Guards else error{};
         const Writer = store_access.AccessOn(pathOf(T), .write, Guards);
         const Deferred = if (@hasDecl(T, "Deferred")) T.Deferred else noreturn;
+        const Follow = struct {
+            read: if (@hasDecl(T, "follow")) @typeInfo(@TypeOf(T.follow)).@"fn".return_type.? else ?*store_access.Unfollowed = null,
+            sent: bool = false,
+
+            fn unsent(follow: *const @This()) @TypeOf(follow.read) {
+                return if (follow.sent) null else follow.read;
+            }
+        };
         pub const Decision = union(enum) { proceed: T.Values, declined, gone, failed: T.Failure, deferred: Deferred };
         pub const Answer = struct {
             verdict: union(enum) { committed: T.Result, declined, gone, deferred: Deferred, failed: (T.Failure || Guards || error{ InvalidSession, StatementFailed, TooManyLookupKeys }) },
@@ -614,7 +627,7 @@ pub fn Plan(comptime T: type) type {
             };
         }
 
-        fn stage(plan: *Self, entry: *const store_core.Entry, inputs: []const T.Input, options: Options, writer: *Writer) !bool {
+        fn stage(plan: *Self, entry: *const store_core.Entry, inputs: []const T.Input, options: Options, writer: *Writer, follow: *Follow) !bool {
             try plan.read(entry, inputs, writer);
             if (builtin.is_test) if (options.testing) |hook| try hook.afterRead(hook.context, inputs);
             var counts: [T.writes.len]u64 = @splat(0);
@@ -674,7 +687,7 @@ pub fn Plan(comptime T: type) type {
             inline for (T.writes, 0..) |S, w| {
                 const list = &plan.lists[w];
                 if (list.count != 0) {
-                    if (comptime Head.isStatement(S)) writer.writeHeads(list) else writer.writeCount(S, list.args(), counts[w]);
+                    if (comptime Head.isStatement(S)) writer.writeHeads(list) else writer.writeStaged(S, list.args(), counts[w]);
                 }
             }
             if (moves) {
@@ -683,7 +696,8 @@ pub fn Plan(comptime T: type) type {
             }
             if (writer.phase == .lazy) return false;
             if (options.before_commit) |fault| return fault;
-            try writer.stepQueued();
+            if (comptime @hasDecl(T, "follow")) follow.read = T.follow(plan.inputs[0..inputs.len], plan.answers[0..inputs.len]);
+            if (moves and pending != 0) try writer.stepQueued() else follow.sent = try writer.stepLastWrites(follow.read);
             if (moves) try T.Reconcile.run(writer, unknown[0..pending], Head.ObligationStatement);
             return true;
         }
@@ -729,7 +743,9 @@ pub fn Plan(comptime T: type) type {
                 for (selected.slice(), 0..) |index, i| plan.inputs[i] = inputs[index];
                 var writer = Writer.open(entry);
                 defer writer.deinit();
-                const save = plan.stage(entry, plan.inputs, options, &writer) catch |err| {
+                var follow: Follow = .{};
+                const save = plan.stage(entry, plan.inputs, options, &writer, &follow) catch |err| {
+                    if (comptime @hasDecl(T, "follow")) T.followed(plan.inputs[0..selected.len], follow.read, null);
                     try writer.abandon(options.faults);
                     if (err != error.StatementFailed and !store_core.Ordinary.contains(Guards, err)) return err;
                     if (attempt == 0) continue;
@@ -740,10 +756,9 @@ pub fn Plan(comptime T: type) type {
                 if (save) {
                     if (comptime @hasDecl(T, "follow")) {
                         const members = plan.inputs[0..selected.len];
-                        const follow = T.follow(members, plan.answers[0..selected.len]);
-                        errdefer T.followed(members, follow, null);
-                        try writer.end(options.faults, writer.commitFollowed(follow));
-                        T.followed(members, follow, plan.answers[0..selected.len]);
+                        errdefer T.followed(members, follow.read, null);
+                        try writer.end(options.faults, writer.commitFollowed(follow.unsent()));
+                        T.followed(members, follow.read, plan.answers[0..selected.len]);
                     } else try writer.end(options.faults, writer.commit());
                 }
                 if (Deferred != noreturn and options.stop_on_first_deferred and plan.answers[0].verdict == .deferred) {

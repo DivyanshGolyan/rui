@@ -135,11 +135,11 @@ test "agents md files read beside a skill that failed are saved only where the M
             try std.testing.expectEqual(@as(u64, 0), try captures(&storage, parent.slice()));
 
             const child = try store_testing.configureTestSession(&storage, "agents-failed-child");
-            try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
+            try store_testing.attach(&storage, parent.slice(), child.slice());
             try store_testing.submitTestMessage(&storage, &tmp, "agents-failed-task", "agents-failed-task", child.slice(), "answer");
             const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try store_testing.settleItemsForTesting(&storage, &tmp, model, &.{"{\"type\":\"message\",\"id\":\"answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"use /demo\"}]}"}, "use /demo");
-            try std.testing.expect(try storage.deliverChildEndingBound(model.turn_id, &failed, .{}));
+            try std.testing.expect(try store_testing.deliverChildEndingBound(&storage, model.turn_id, &failed, .{}));
             try std.testing.expectEqual(@as(u64, 1), try captures(&storage, parent.slice()));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM context_capture s JOIN admission m ON m.admission_id=s.admission_id WHERE m.session_ref=?1", .{parent.slice()}));
         }

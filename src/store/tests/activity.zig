@@ -1453,21 +1453,58 @@ fn expectCallWords(storage: *Store, request: protocol.ActivityPage, second: []co
 
 const sequence_to_first_argument = "WITH RECURSIVE sequence(value) AS (SELECT 1 UNION ALL SELECT value+1 FROM sequence WHERE value<?1) ";
 
-test "an Activity page costs the same steps after 10 or 10,000 earlier rows, in rounds" {
+test "a sparse backward Activity page still reaches the previous visible position" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            var rounds: [2][2]u16 = undefined;
-            for ([_]usize{ 10, 10_000 }, &rounds) |history, *cost| cost.* = try measure(case, history);
-            try std.testing.expectEqual(rounds[0], rounds[1]);
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "sparse-config");
+            try submitTestMessage(&storage, &tmp, "sparse-a", "a", session.slice(), "earlier");
+            try store_testing.exec(&storage, "UPDATE session_state SET next_position=next_position+100", .{});
+            try submitTestMessage(&storage, &tmp, "sparse-b", "b", session.slice(), "later");
+            var request: protocol.ActivityPage = .{ .direction = .backward, .limit = 1 };
+            try request.session.set(session.slice());
+            const page = try store_core.activityPageForTesting(&storage, request);
+            try std.testing.expect(page.more);
+            request.position = page.items[0].position;
+            const prior = try store_core.activityPageForTesting(&storage, request);
+            try std.testing.expectEqual(1, prior.count);
+            try std.testing.expect(!prior.more);
+            try std.testing.expect(prior.items[0].position + 100 < request.position);
+        }
+    }.run);
+}
+
+test "an Activity page keeps its rounds and bounds its work as history grows" {
+    try store_testing.forEachEngine(struct {
+        const Cost = struct { rounds: [2]u16, work: [2]u64 };
+        const Stats = store_testing.HistoryStats;
+
+        fn run(case: *store_testing.Case) !void {
+            const small = try measure(case, 10);
+            const large = try measure(case, store_testing.history_rows);
+            const bound: store_testing.WorkBound = switch (case.engine) {
+                .sqlite => .{ .ceiling = 140_000, .allowance = 4_000 },
+                .mysql => .{ .ceiling = 10_000, .allowance = 1_500 },
+            };
+            for (std.enums.values(Stats), small, large) |stats, a, b| {
+                try std.testing.expectEqual(a.rounds, b.rounds);
+                for (a.work, b.work, [_][]const u8{ "backward", "forward" }) |before, after, direction| try bound.check(case, stats, direction, before, after);
+            }
         }
 
-        fn measure(engine: *store_testing.Case, history: usize) ![2]u16 {
+        fn measure(engine: *store_testing.Case, history: usize) ![2]Cost {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
             try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const session = try configureTestSession(&storage, "cost-config");
+            try Stats.beforeSeed(&storage);
+            defer Stats.restore(&storage);
             const start = try store_testing.queryU64(&storage, "SELECT next_position FROM session_state", .{});
             const content = try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session", .{});
             try store_testing.withoutForeignKeys(&storage, "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,content_id,admission_position,admitted_at,source_kind) " ++
@@ -1498,20 +1535,27 @@ test "an Activity page costs the same steps after 10 or 10,000 earlier rows, in 
             var stop = try completeSessionStop("cost-stop", session.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
 
-            var cost: [2]u16 = undefined;
+            var cost: [2]Cost = undefined;
             var opening: protocol.ActivityPage = .{ .direction = .backward };
             try opening.session.set(session.slice());
-            const opened = TwinRounds.start(&storage);
-            const page = try store_core.activityPageForTesting(&storage, opening);
-            cost[0] = opened.taken();
-            try std.testing.expect(page.more);
-            var forward: protocol.ActivityPage = .{ .end = page.end, .position = tail - 1 };
-            try forward.session.set(session.slice());
-            const forwarded = TwinRounds.start(&storage);
-            const later = try store_core.activityPageForTesting(&storage, forward);
-            cost[1] = forwarded.taken();
-            try std.testing.expect(later.more);
-            try std.testing.expectEqual(tail, later.items[0].position);
+            for (std.enums.values(Stats), &cost) |stats, *sample| {
+                try stats.apply(&storage);
+                const warm = try store_core.activityPageForTesting(&storage, opening);
+                var forward: protocol.ActivityPage = .{ .end = warm.end, .position = tail - 1 };
+                try forward.session.set(session.slice());
+                _ = try store_core.activityPageForTesting(&storage, forward);
+                for ([_]protocol.ActivityPage{ opening, forward }, 0..) |request, i| {
+                    var work: store_testing.ReadWork = .{};
+                    try work.begin(engine, &storage);
+                    defer work.cancel();
+                    const rounds = TwinRounds.start(&storage);
+                    const page = try store_core.activityPageForTesting(&storage, request);
+                    sample.rounds[i] = rounds.taken();
+                    sample.work[i] = try work.finish();
+                    try std.testing.expect(page.more);
+                    if (i == 1) try std.testing.expectEqual(tail, page.items[0].position);
+                }
+            }
             return cost;
         }
     }.run);

@@ -277,6 +277,10 @@ pub const ContentReader = struct {
         self.* = .{ .window = .of(location.content_id, location.reference, .{ .stream = null }), .store = location.store };
     }
 
+    pub fn absorbKnown(self: *ContentReader, bytes: []const u8) error{CorruptStore}!void {
+        if (!self.window.check.absorb(self.window.reference, 0, bytes)) return error.CorruptStore;
+    }
+
     pub fn read(self: *ContentReader, start: u64, destination: []u8) !usize {
         std.debug.assert(self.active);
         const wanted = try self.window.fills(start, destination);

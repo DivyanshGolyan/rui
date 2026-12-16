@@ -146,6 +146,45 @@ test "tool continuation selection leaves a ready Turn with queued input to messa
     }.run);
 }
 
+test "continuations are admitted in the order surveys found them ready, and by Store key when found together or after a rebuild" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ true, false }) |survey_between| try admitInOrder(case, survey_between);
+        }
+
+        fn admitInOrder(case: *store_testing.Case, survey_between: bool) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const calls = [_]TestingCall{.{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
+            const lower_session = try configureTestSessionAsk(&storage, "lower-config");
+            const higher_session = try configureTestSessionAsk(&storage, "higher-config");
+            try submitTestMessage(&storage, &tmp, "lower-start", "lower-start", lower_session.slice(), "start");
+            const lower = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            try submitTestMessage(&storage, &tmp, "higher-start", "higher-start", higher_session.slice(), "start");
+            const higher = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            try std.testing.expect(lower.operation_id < higher.operation_id);
+
+            try settleCallsForTesting(&storage, &tmp, higher, "higher-output", &calls);
+            if (survey_between) _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
+            try settleCallsForTesting(&storage, &tmp, lower, "lower-output", &calls);
+            _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
+
+            const first = (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
+            const second = (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
+            try std.testing.expect((try storage.admitModelAttempt(.tool_continuation, .{})) == null);
+            const order = [2]u64{ first.turn_id, second.turn_id };
+            const by_key = [2]u64{ lower.turn_id, higher.turn_id };
+            const by_arrival = [2]u64{ higher.turn_id, lower.turn_id };
+            if (!survey_between) return std.testing.expectEqual(by_key, order);
+            if (!case.rerun) return std.testing.expectEqual(by_arrival, order);
+            if (!std.meta.eql(order, by_key)) try std.testing.expectEqual(by_arrival, order);
+        }
+    }.run);
+}
+
 test "each transition that lets a Turn continue without input makes it selectable" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -683,7 +722,7 @@ test "the dispatch work read answers as each admission owner does, in every stat
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             try WorkParity.core(&storage);
             try std.testing.expect((try storage.nextDelivery()) != null);
-            try deliverStops(&storage);
+            try store_testing.drainPeerMail(&storage);
             try std.testing.expect((try storage.nextDelivery()) == null);
             try WorkParity.core(&storage);
         }
@@ -720,7 +759,7 @@ test "a context exhaustion stop leaves child input ready until receipt" {
             _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
             if (!case.rerun) try std.testing.expect(storage.identities().ready.trusted());
             try std.testing.expect((try storage.admitModelAttempt(.message, .{})) != null);
-            try deliverStops(&storage);
+            try store_testing.drainPeerMail(&storage);
             try std.testing.expect((try storage.admitModelAttempt(.message, .{})) == null);
         }
     }.run);
@@ -758,7 +797,7 @@ test "a child model handoff is superseded at stop receipt" {
             };
             var calls: usize = 0;
             try storage.withDispatchHandoff(binding, admitted.watch, try storage.durableTicket(), &calls, Launch.run);
-            try deliverStops(&storage);
+            try store_testing.drainPeerMail(&storage);
             try std.testing.expectError(error.SupersededByControl, storage.withDispatchHandoff(binding, admitted.watch, try storage.durableTicket(), &calls, Launch.run));
             try std.testing.expectEqual(@as(usize, 1), calls);
         }
@@ -766,7 +805,7 @@ test "a child model handoff is superseded at stop receipt" {
 }
 
 test "a model handoff trusts its admission until a control may have reached its Session, and then answers as its read does" {
-    const Between = enum { nothing, message, session_stop, parent_stop, interrupt, failed, retried, parent_stop_then_retry, ring_forgot, fenced };
+    const Between = enum { nothing, message, other_admitted, session_stop, parent_stop, interrupt, failed, retried, parent_stop_then_retry, ring_forgot, fenced };
     inline for (comptime std.enums.values(Between)) |between| {
         try store_testing.forEachEngine(struct {
             fn run(case: *store_testing.Case) !void {
@@ -801,6 +840,11 @@ test "a model handoff trusts its admission until a control may have reached its 
                 switch (between) {
                     .nothing, .fenced, .parent_stop_then_retry => {},
                     .message => try submitTestMessage(&storage, &tmp, "watch-later", "watch-later", child.slice(), "more"),
+                    .other_admitted => {
+                        const other = try configureTestSession(&storage, "watch-other");
+                        try submitTestMessage(&storage, &tmp, "watch-other-task", "watch-other-task", other.slice(), "work");
+                        try std.testing.expect((try storage.admitNextModelAttempt(.{})) != null);
+                    },
                     .session_stop => {
                         var stop = try shared_fixtures.completeSessionStop("watch-stop", child.slice());
                         try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
@@ -839,7 +883,7 @@ test "a model handoff trusts its admission until a control may have reached its 
                 const watched = storage.withDispatchHandoff(binding, admitted.watch, ticket, &watched_calls, Launch.run);
                 if (read) |_| try watched else |err| try std.testing.expectError(err, watched);
                 try std.testing.expectEqual(read_calls, watched_calls);
-                const trusted = between == .nothing or between == .message or between == .parent_stop;
+                const trusted = between == .nothing or between == .message or between == .other_admitted or between == .parent_stop;
                 if (trusted) try std.testing.expectEqual(@as(u16, 0), rounds.taken()) else if (between != .fenced) try std.testing.expect(rounds.taken() > 0);
                 try std.testing.expectEqual(trusted or between == .ring_forgot or between == .parent_stop_then_retry, read_calls == 1);
             }
@@ -869,17 +913,13 @@ test "two stops fan out one edge at a time across deep and wide idle families" {
                 try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             }
             try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox", .{}));
-            try deliverStops(&storage);
+            try store_testing.drainPeerMail(&storage);
             for (nodes) |node| {
                 try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE target_ref=?1 AND answer=1", .{node.slice()}));
                 try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE session_ref=?1 AND parent_caused=1", .{node.slice()}));
             }
         }
     }.run);
-}
-
-fn deliverStops(storage: *Store) !void {
-    while (try storage.nextDelivery()) |mail| try store_testing.deliverStop(storage, &mail);
 }
 
 fn agreedReadiness(storage: *Store, sessions: []const change_ring.Id, out: []?ready_set.Readiness) !void {
@@ -1144,7 +1184,7 @@ test "the plain reads and the readiness rule answer what the readiness statement
             var stop_parent = try completeSessionStop("parent-stop", parent.slice());
             try std.testing.expect(storage.stopSession(&stop_parent, .{}) == .accepted);
             for ([_]Session{ child, idle_child }) |owed| try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE target_ref=?1 AND answer IS NULL", .{owed.slice()}));
-            try deliverStops(&storage);
+            try store_testing.drainPeerMail(&storage);
 
             const sessions = [_]change_ring.Id{
                 idOf(lanes),     idOf(gone),       idOf(continuing), idOf(joining),   idOf(declining), idOf(asking), idOf(retrying),
@@ -1161,8 +1201,8 @@ test "the plain reads and the readiness rule answer what the readiness statement
             try std.testing.expect(found[2].?.continuation != null and found[2].?.message == null);
             try std.testing.expect(found[3].?.open_turn_message != null and found[3].?.message != null and found[3].?.continuation == null);
             try std.testing.expect(found[4].?.declined != null and found[5].?.declined == null);
-            try std.testing.expect(found[6].?.retrying and !found[6].?.retry_waiting);
-            try std.testing.expect(found[7].?.retrying and found[7].?.retry_waiting);
+            try std.testing.expect(found[6].?.retrying and (if (found[6].?.retry_open) |wait| wait.due_at_ms == 0 else true));
+            try std.testing.expect(found[7].?.retrying and found[7].?.retry_open.?.due_at_ms > 0);
             try std.testing.expect(found[8].?.message == null and found[8].?.actions.get(.bash) == null);
             try std.testing.expect(found[9].?.message == null and found[9].?.actions.get(.bash) == null);
             try std.testing.expect(found[10].?.message == null);
@@ -1422,7 +1462,7 @@ test "the plain reads and the admission rule select what the scoped selection st
             try submitTestMessage(&storage, &tmp, "child-message", "child-message", child.slice(), "owed");
             try stop(&storage, parent, "parent-stop");
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE target_ref=?1 AND answer IS NULL", .{child.slice()}));
-            try deliverStops(&storage);
+            try store_testing.drainPeerMail(&storage);
 
             const importing = try configureTestSession(&storage, "importing");
             const source: history_import_domain.Source = .{ .system = "pi-durable", .version = "pi-durable-1.6.0", .id = "admission/conversation" };
@@ -1570,6 +1610,68 @@ test "an admission's commit reads the request's settings where its message carri
     }.run);
 }
 
+test "an admission joining an open MySQL group still carries the request's settings read, so the start costs no round of its own" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun or case.engine != .mysql) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "grouped");
+            try submitTestMessage(&storage, &tmp, "one", "one", session.slice(), "one");
+            var view: TestingPage = undefined;
+            var settings: HistoricalSettings = undefined;
+            const deferral = storage.queue().deferOnThisThread();
+            defer deferral.end();
+            const admitted = (try storage.admitModelAttemptInto(.message, .{}, .{ .view = view.pageFor(&storage), .settings = &settings })).?;
+            try std.testing.expect(admitted.requestStarted());
+            defer view.close();
+            const before = storage.testing_content_work.rounds;
+            try view.settings(&settings);
+            try std.testing.expectEqual(before, storage.testing_content_work.rounds);
+            try storage.closeGroup();
+        }
+    }.run);
+}
+
+test "a member admitted earlier and opened just before an admission reads its settings with that admission, and keeps a cold read when the admission writes nothing" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const opened = try configureTestSession(&storage, "opened");
+            const next = try configureTestSession(&storage, "next");
+            try submitTestMessage(&storage, &tmp, "one", "one", opened.slice(), "one");
+            const first = (try storage.admitModelAttemptInto(.message, .{}, null)).?;
+            const mapped = try @import("../../os/pages.zig").Mapped(model_admission_domain.AdmissionPreparation).map();
+            defer mapped.unmap();
+            mapped.value.init();
+            defer mapped.value.deinit();
+            var out: [2]model_admission_domain.AttemptAdmission = undefined;
+            for ([_]bool{ false, true }) |writes| {
+                var view: TestingPage = undefined;
+                var settings: HistoricalSettings = undefined;
+                view.pageFor(&storage).open(first.permit.binding);
+                defer view.close();
+                if (writes) try submitTestMessage(&storage, &tmp, "two", "two", next.slice(), "two");
+                const start: historical_domain.RequestStart = .{ .view = view.pageFor(&storage), .settings = &settings, .opened = true };
+                try std.testing.expectEqual(@intFromBool(writes), try storage.admitModels(.message, .{}, start, mapped.value, &out));
+                const before = storage.testing_content_work.rounds;
+                try view.settings(&settings);
+                try std.testing.expectEqualStrings(opened.slice(), settings.session.slice());
+                const carried = writes and storage.engine.batches();
+                try std.testing.expectEqual(carried, before == storage.testing_content_work.rounds);
+            }
+        }
+    }.run);
+}
+
 test "a request start reads the first history round from where its caller remembers the Session resuming, with the admission or after it, and a stale memory costs only that round" {
     try store_testing.forEachEngine(struct {
         const Variant = enum { right, no_memory, other_position, other_base, other_tools };
@@ -1638,7 +1740,7 @@ test "a request start reads the first history round from where its caller rememb
                 var memory: Memory = .{ .session = session.slice(), .resume_from = if (variant == .no_memory) null else remembered };
                 var view: TestingPage = undefined;
                 var settings: HistoricalSettings = undefined;
-                const start: historical_domain.StartWhenIdle = .{
+                const start: historical_domain.RequestStart = .{
                     .view = view.pageFor(&storage),
                     .settings = &settings,
                     .remembered = .{ .context = &memory, .of = Memory.of },
@@ -1769,7 +1871,7 @@ test "a cohort's request starts read together what each reads alone, whatever ea
                 }
                 for (cohort, 0..) |_, slot| {
                     views[slot].open(&storage, bindings[slot]);
-                    const start: historical_domain.StartWhenIdle = .{
+                    const start: historical_domain.RequestStart = .{
                         .view = &views[slot].page,
                         .settings = &settings[slot],
                         .remembered = .{ .context = &memories[slot], .of = Memory.of },
@@ -2720,6 +2822,12 @@ const DeferredAdmission = struct {
                 try std.testing.expect(preparation.phase != .idle);
                 try std.testing.expectEqualStrings(owner.slice(), &preparation.read.session);
             }
+            const generation = storage.commitGeneration();
+            const ready = preparation.pendingReady();
+            const advanced = try storage.advanceModelAdmissionReads(preparation);
+            try std.testing.expectEqual(!ready, advanced);
+            try std.testing.expectEqual(generation, storage.commitGeneration());
+            if (advanced) continue;
             const count = try storage.admitModels(kind, .{}, &.{}, preparation, &out);
             if (count == 0) {
                 try std.testing.expect(preparation.pending());
@@ -2902,7 +3010,7 @@ const ModelOracle = struct {
             try std.testing.expect(steps < 128 and done < out.len);
             var views: [historical_domain.max_starts]TestingPage = undefined;
             var settings: [historical_domain.max_starts]HistoricalSettings = undefined;
-            var starts: [historical_domain.max_starts]historical_domain.StartWhenIdle = undefined;
+            var starts: [historical_domain.max_starts]historical_domain.RequestStart = undefined;
             const batch = out[done..][0..@min(cap, out.len - done)];
             const offered = @min(batch.len, starts.len);
             for (starts[0..offered], views[0..offered], settings[0..offered]) |*start, *view, *out_settings| {
@@ -3007,6 +3115,208 @@ const ModelOracle = struct {
         }
     }
 };
+
+test "model admission work stays bounded for one and sixteen Sessions with covered history" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for (std.enums.values(store_testing.HistoryStats)) |stats| {
+                const small = try measure(case, stats, 10);
+                const large = try measure(case, stats, store_testing.history_rows);
+                const bounds: [2]store_testing.WorkBound = switch (case.engine) {
+                    .sqlite => .{ .{ .ceiling = 5_500, .allowance = 256 }, .{ .ceiling = 60_000, .allowance = 1_024 } },
+                    .mysql => .{ .{ .ceiling = 512, .allowance = 128 }, .{ .ceiling = 4_096, .allowance = 512 } },
+                };
+                for (bounds, small, large, [_][]const u8{ "single", "sixteen" }) |bound, a, b, name| try bound.check(case, stats, name, a, b);
+            }
+        }
+
+        fn measure(case: *store_testing.Case, stats: store_testing.HistoryStats, history: usize) ![2]u64 {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var sessions: [16]Session = undefined;
+            var first: [16]AttemptBinding = undefined;
+            try ModelOracle.seed(&storage, &tmp, &sessions, &first);
+            try store_testing.HistoryStats.beforeSeed(&storage);
+            defer store_testing.HistoryStats.restore(&storage);
+            try store_testing.exec(&storage, "UPDATE model_call SET admission_position=100000 WHERE operation_id=?1", .{first[0].operation_id});
+            try store_testing.exec(&storage, "UPDATE session_state SET next_position=100001 WHERE session_ref=?1", .{sessions[0].slice()});
+            try store_testing.exec(&storage, failed_purpose_operations_sql, .{ history, first[0].operation_id });
+            try store_testing.reloadIdentities(&storage);
+            try stats.apply(&storage);
+            for (first) |binding| try shared_fixtures.settleMessagesForTesting(&storage, &tmp, binding, 1, false, null);
+            const mapped = try @import("../../os/pages.zig").Mapped(ModelOracle.Preparation).map();
+            defer mapped.unmap();
+            const preparation = mapped.value;
+            preparation.init();
+            defer preparation.deinit();
+            storage.testing_head_oracle = false;
+            var work: [2]u64 = undefined;
+            for ([_]usize{ 16, 1, 16 }, 0..) |width, pass| {
+                var out: [16]ModelOracle.Admission = undefined;
+                for (sessions[0..width], 0..) |session, i| try ModelOracle.submit(&storage, &tmp, session, "bounded", 16 * pass + i);
+                _ = try storage.dispatchWork(false, .fromFree(width, true));
+                var done: usize = 0;
+                var cost: u64 = 0;
+                var calls: usize = 0;
+                while (done < width) : (calls += 1) {
+                    try std.testing.expect(calls < 128);
+                    var counter: store_testing.ReadWork = .{};
+                    try counter.begin(case, &storage);
+                    defer counter.cancel();
+                    const count = try storage.admitModels(.message, .{}, &.{}, preparation, out[done..width]);
+                    cost += try counter.finish();
+                    try std.testing.expect(count != 0 or preparation.pending());
+                    if (!case.rerun) try std.testing.expectEqual(width, count);
+                    done += count;
+                }
+                try std.testing.expectEqual(width, done);
+                try std.testing.expect(!preparation.pending());
+                if (pass != 0) work[pass - 1] = cost;
+                for (out[0..done]) |admitted| {
+                    try ModelOracle.checkBinding(&storage, admitted);
+                    if (pass != 2) try shared_fixtures.settleMessagesForTesting(&storage, &tmp, admitted.permit.binding, 1, false, null);
+                }
+            }
+            return work;
+        }
+    }.run);
+}
+
+fn MeasuredWrite(comptime S: type) type {
+    return struct {
+        const Self = @This();
+        pub const Guards = error{};
+        rows: S.Args.Buffer = .{},
+
+        pub fn step(self: *Self, r: anytype, _: u32) !shared_fixtures.TestingAsk {
+            r.writeCount(S, self.rows.args(), self.rows.count);
+            return .commit;
+        }
+
+        fn write(self: *Self, storage: *Store, session: change_ring.Id) !void {
+            const entry = try store_core.enter(storage, .none);
+            defer entry.release();
+            try shared_fixtures.touchForTesting(storage, &session);
+            return entry.finish(store_core.Ordinary.none, shared_fixtures.TestingScript(Self).run(&entry, self));
+        }
+
+        fn measure(case: *const store_testing.Case, storage: *Store, row: S.Args.Row) !u64 {
+            var self: Self = .{};
+            self.rows.add(row);
+            var work: store_testing.ReadWork = .{};
+            try work.begin(case, storage);
+            defer work.cancel();
+            try storage.queue().write(write, .{ &self, storage, row.session });
+            return work.finish();
+        }
+    };
+}
+
+test "model admission work for pressure and effort stays within the history budget" {
+    try store_testing.forEachEngine(struct {
+        const Pressure = MeasuredWrite(model_admission_domain.Probe.pressure);
+        const Derive = MeasuredWrite(model_admission_domain.Probe.derive);
+        const Costs = struct { calls: u64, covered: u64, anchor: u64, missing: u64, derive: u64 };
+
+        fn run(case: *store_testing.Case) !void {
+            for (std.enums.values(store_testing.HistoryStats)) |stats| {
+                const small = try measure(case, stats, 10);
+                const large = try measure(case, stats, store_testing.history_rows);
+                const flat: store_testing.WorkBound = switch (case.engine) {
+                    .sqlite => .{ .ceiling = 1_600, .allowance = 128 },
+                    .mysql => .{ .ceiling = 1_200, .allowance = 128 },
+                };
+                const per_item: u64 = switch (case.engine) {
+                    .sqlite => 70,
+                    .mysql => 12,
+                };
+                const linear: store_testing.WorkBound = .{
+                    .ceiling = flat.ceiling + per_item * store_testing.history_rows,
+                    .allowance = flat.allowance + per_item * (store_testing.history_rows - 10),
+                };
+                try flat.check(case, stats, "calls", small.calls, large.calls);
+                const covered: store_testing.WorkBound = switch (case.engine) {
+                    .sqlite => flat,
+                    .mysql => .{ .ceiling = flat.ceiling + 4 * store_testing.history_rows, .allowance = flat.allowance + 4 * (store_testing.history_rows - 10) },
+                };
+                try covered.check(case, stats, "covered", small.covered, large.covered);
+                try linear.check(case, stats, "anchor", small.anchor, large.anchor);
+                try linear.check(case, stats, "missing", small.missing, large.missing);
+                try flat.check(case, stats, "derive", small.derive, large.derive);
+            }
+        }
+
+        fn measure(case: *store_testing.Case, stats: store_testing.HistoryStats, n: u64) !Costs {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "bytes-config");
+            const id = session.slice()[0..change_ring.id_bytes].*;
+            try submitTestMessage(&storage, &tmp, "bytes-input", "input", session.slice(), "data");
+            const first = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+            const tool_set = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM model_call", .{});
+            const content = try store_testing.queryU64(&storage, "SELECT content_id FROM admission", .{});
+            const bytes = try store_testing.queryU64(&storage, "SELECT byte_length FROM content WHERE content_id=?1", .{content});
+            try std.testing.expect(bytes > 0);
+            try store_testing.HistoryStats.beforeSeed(&storage);
+            defer store_testing.HistoryStats.restore(&storage);
+            try store_testing.exec(&storage, "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,purpose,output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
+                "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<?1) " ++
+                "SELECT i+100,?2,?3,1,1,100+2*i,i=?1,0,1,CASE WHEN i=?1 THEN 'compacted' ELSE 'answer' END,1,?4,10000 FROM seq", .{ n, first.turn_id, session.slice(), tool_set });
+            try stats.apply(&storage);
+            storage.testing_head_oracle = false;
+            const frontier = 100 + 2 * n;
+            var row: model_admission_domain.Probe.pressure.Args.Row = .{ .session = id, .covered = frontier, .frontier = frontier, .results = frontier, .first = 1, .cutoff = 1, .uncovered = 0 };
+            _ = try Pressure.measure(case, &storage, row);
+            const calls = try Pressure.measure(case, &storage, row);
+            try store_testing.exec(&storage, "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,extras_content_id,part_count) " ++
+                "SELECT operation_id,0,session_ref,admission_position+1,CASE WHEN purpose=1 THEN 4 ELSE 1 END,1,zeroblob(32),0,?1,0 FROM model_call WHERE operation_id>100", .{content});
+            try stats.apply(&storage);
+            row.uncovered = bytes;
+            _ = try Pressure.measure(case, &storage, row);
+            const covered = try Pressure.measure(case, &storage, row);
+            row.covered = 100;
+            const anchor = try Pressure.measure(case, &storage, row);
+            row.frontier = 0;
+            row.uncovered = bytes * n;
+            const missing = try Pressure.measure(case, &storage, row);
+            try store_testing.exec(&storage, "UPDATE session_state SET context_base_operation=?1,context_base_position=?2,next_position=?3", .{ n + 100, frontier, frontier + 2 });
+            var insertion: model_admission_domain.Probe.derive.Args.Row = .{
+                .session = id,
+                .operation_id = n + 101,
+                .turn_id = first.turn_id,
+                .position = frontier + 2,
+                .revision = 1,
+                .cutoff = 1,
+                .compaction = false,
+                .compaction_trigger = null,
+                .output_reservation = 0,
+                .reasoning_effort = .low,
+                .history_floor = null,
+                .history_level = null,
+                .history_dropped = null,
+                .model = .{ .bytes = "model-a" },
+                .shipped_context_window = 10000,
+                .unlisted_context_window = 10000,
+                .tool_set_id = tool_set,
+                .shipped_output_limit = 1000,
+                .unlisted_output_limit = 1000,
+                .import_ordinal = null,
+            };
+            _ = try Derive.measure(case, &storage, insertion);
+            insertion.operation_id += 1;
+            insertion.position += 1;
+            const derive = try Derive.measure(case, &storage, insertion);
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND previous_reasoning_effort='low' AND coalesce(starting_effort,'')=coalesce((SELECT reasoning_effort FROM model_call ORDER BY admission_position LIMIT 1),'')", .{insertion.operation_id}));
+            return .{ .calls = calls, .covered = covered, .anchor = anchor, .missing = missing, .derive = derive };
+        }
+    }.run);
+}
 
 test "model admission oracle commits sixteen then one in serial order with contiguous message positions" {
     try store_testing.forEachEngine(ModelOracle.wide);
@@ -3374,6 +3684,84 @@ test "model admission oracle deepens a failed compaction beside a continuation a
             try ModelOracle.submit(&storage, &tmp, session, "again", 0);
             _ = try ModelOracle.drain(&storage, .message, &successor, 1);
             try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND purpose=1 AND history_floor=?2 AND history_level IS NULL", .{ successor[0].permit.binding.operation_id, floor }));
+        }
+    }.run);
+}
+
+test "retry admission takes the same due calls from the ready set and from the survey, oldest call first, skipping running ones" {
+    try store_testing.forEachEngine(struct {
+        fn run(store_case: *store_testing.Case) !void {
+            for ([_]bool{ false, true }) |cold| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(store_case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const sessions = ready_set.max_due_picks + 4;
+                var operations: [sessions]u64 = undefined;
+                for (&operations, 0..) |*operation, index| {
+                    var key_buffer: [32]u8 = undefined;
+                    const key = try std.fmt.bufPrint(&key_buffer, "retry-wide-{d}", .{index});
+                    const session = try configureTestSession(&storage, key);
+                    var message_buffer: [32]u8 = undefined;
+                    const message = try std.fmt.bufPrint(&message_buffer, "retry-wide-message-{d}", .{index});
+                    try submitTestMessage(&storage, &tmp, message, message, session.slice(), "r");
+                    const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                    try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "retry-wide" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
+                    operation.* = binding.operation_id;
+                }
+                const future = std.math.maxInt(i63);
+                for (operations, 0..) |operation, index| {
+                    const due: u64 = switch (index) {
+                        0, 1 => future,
+                        2 => 0,
+                        else => 1 + (sessions - index),
+                    };
+                    try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=?2,attempt_at=CASE WHEN ?2=0 THEN 1 END,retry_scheduled_at=CASE WHEN ?2>0 THEN 1 END WHERE operation_id=?1", .{ operation, due });
+                }
+                storage.identities().ready.distrust();
+                if (!cold) _ = try storage.dispatchWork(false, .fromFree(1, true));
+                const Running = struct {
+                    ids: [sessions]u64 = undefined,
+                    len: usize = 0,
+                    fn add(self: *@This(), id: u64) void {
+                        self.ids[self.len] = id;
+                        self.len += 1;
+                    }
+                    fn contains(context: *const anyopaque, id: u64) bool {
+                        const self: *const @This() = @ptrCast(@alignCast(context));
+                        return std.mem.indexOfScalar(u64, self.ids[0..self.len], id) != null;
+                    }
+                };
+                var held: Running = .{};
+                held.add(operations[3]);
+                var running: ActiveOperationFilter = .{ .context = &held, .containsFn = Running.contains, .maximum_exclusions = 1 };
+                var out: [ready_set.max_due_picks + 2]model_admission_domain.AttemptAdmission = undefined;
+                var scheduled: ?u64 = null;
+                const first = try storage.admitRetries(running, .{}, &scheduled, out[0..ready_set.max_due_picks]);
+                try std.testing.expectEqual(@as(usize, ready_set.max_due_picks), first);
+                try std.testing.expectEqual(@as(?u64, future), scheduled);
+                var admitted: [sessions]bool = @splat(false);
+                for (out[0..first]) |admission| {
+                    const index = std.mem.indexOfScalar(u64, &operations, admission.permit.binding.operation_id).?;
+                    try std.testing.expect(!admitted[index]);
+                    admitted[index] = true;
+                    try std.testing.expectEqual(@as(u64, 2), admission.permit.binding.attempt_ordinal);
+                }
+                try std.testing.expectEqual(operations[2], out[0].permit.binding.operation_id);
+                for (out[0..first]) |admission| held.add(admission.permit.binding.operation_id);
+                running.maximum_exclusions = held.len;
+                try std.testing.expect(!admitted[0] and !admitted[1] and !admitted[3]);
+                if (cold) storage.identities().ready.distrust();
+                const second = try storage.admitRetries(running, .{}, null, &out);
+                try std.testing.expectEqual(@as(usize, 1), second);
+                const last = std.mem.indexOfScalar(u64, &operations, out[0].permit.binding.operation_id).?;
+                try std.testing.expect(!admitted[last] and last > 3);
+                held.add(out[0].permit.binding.operation_id);
+                running.maximum_exclusions = held.len;
+                if (cold) storage.identities().ready.distrust();
+                try std.testing.expectEqual(@as(usize, 0), try storage.admitRetries(running, .{}, null, &out));
+            }
         }
     }.run);
 }

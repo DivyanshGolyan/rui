@@ -36,23 +36,28 @@ fn queuedInputSql(comptime session: []const u8) []const u8 {
 
 fn publicationSql(comptime session: []const u8) []const u8 {
     return "(SELECT min(m.admitted_at) FROM session_inbox f @index(session_inbox_feed) " ++
-        "LEFT JOIN action_operation a ON f.kind='approval' AND a.action_id=f.source_id " ++
-        "LEFT JOIN model_call op ON op.operation_id=a.parent_operation_id " ++
-        "JOIN turn t ON t.turn_id=CASE WHEN f.kind='ending' THEN f.source_id ELSE op.turn_id END " ++
+        "JOIN action_operation a ON a.action_id=f.source_id " ++
+        "JOIN model_call op ON op.operation_id=a.parent_operation_id " ++
+        "JOIN turn t ON t.turn_id=op.turn_id " ++
         "JOIN admission m ON m.admission_id=t.first_admission_id " ++
-        "WHERE f.target_ref=" ++ session ++ " AND f.position IS NULL AND f.applied_at=0 AND f.kind IN ('approval','ending') AND " ++ session_inbox.present("f.source_ref") ++ ")";
+        "WHERE f.target_ref=" ++ session ++ " AND f.position IS NULL AND f.applied_at=0 AND f.kind='approval' AND " ++ session_inbox.present("f.source_ref") ++ ")";
 }
 
 fn owedMessageSql(comptime session: []const u8) []const u8 {
-    return "(SELECT min(m.admitted_at) FROM session_inbox f @index(session_inbox_open) " ++
-        "JOIN turn t ON t.turn_id=f.source_id JOIN admission m ON m.admission_id=t.first_admission_id " ++
-        "WHERE f.applied_at=0 AND f.kind='ending' AND f.target_ref=" ++ session ++ " AND f.message_delivered=0 AND " ++ session_inbox.present("f.source_ref") ++ ")";
+    return "(SELECT min(m.admitted_at) FROM session_outbox f @index(session_outbox_target) " ++
+        "JOIN turn t ON t.turn_id=f.cause_position AND t.session_ref=f.origin_ref JOIN admission m ON m.admission_id=t.first_admission_id " ++
+        "JOIN session child ON child.session_ref=f.origin_ref AND child.created_seq=f.origin_seq " ++
+        "JOIN session_state h ON h.session_ref=child.session_ref " ++
+        "WHERE f.target_ref=" ++ session ++ " AND f.answer IS NULL AND f.kind IN ('ending','input') AND t.outcome_code IS NOT NULL " ++
+        "AND NOT " ++ @import("turn.zig").TurnOutcome.confirmsParentSql("t") ++ " " ++
+        "AND NOT EXISTS(SELECT 1 FROM session_inbox received @index(session_inbox_source) WHERE received.target_ref=f.target_ref AND received.kind='ending' AND received.source_id=f.cause_position AND received.message_delivered=1))";
 }
 
 const inputs = [_]rsql.Input{
     .{ .table = "admission" },
     .{ .table = "command" },
     .{ .table = "session_inbox" },
+    .{ .table = "session_outbox" },
     .{ .table = "turn", .columns = &.{ "session_ref", "first_admission_id", "outcome_code" } },
     .{ .table = "session", .columns = &.{ "parent_ref", "obligation_since" } },
 };

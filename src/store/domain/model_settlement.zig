@@ -2,6 +2,7 @@ const peer = @import("peer.zig");
 const session_id = @import("../../session_id.zig");
 const compaction_writer = @import("compaction_writer.zig");
 const std = @import("std");
+const change_ring = @import("../../change_ring.zig");
 const history_totals = @import("../../history_totals.zig");
 const session_state = @import("../../session_state.zig");
 const model_attempt = @import("model_attempt.zig");
@@ -273,20 +274,27 @@ pub const AttemptSession = struct {
     }
 };
 
-const superseding_control = rsql.Read(.{
-    .sql = "SELECT turn_id,attempt_ordinal,interrupted_by_command_key FROM model_call WHERE operation_id=?1",
-    .Args = struct { operation_id: u64 },
-    .Row = struct { turn_id: i64, attempt_ordinal: i64, interrupted_by_command_key: ?Bounded(idempotency_key.max_bytes) },
-    .cardinality = .optional,
+pub const SupersedingControls = rsql.Read(.{
+    .sql = "SELECT k.id,o.turn_id,o.attempt_ordinal,o.interrupted_by_command_key FROM @rows(?1) k JOIN model_call o ON o.operation_id=k.operation_id " ++
+        "WHERE o.interrupted_by_command_key IS NOT NULL",
+    .Args = rsql.RowListOf(struct { id: u64, operation_id: u64 }, @import("action.zig").superseded_keys),
+    .Row = struct { id: u64, turn_id: i64, attempt_ordinal: i64, interrupted_by_command_key: Bounded(idempotency_key.max_bytes) },
+    .cardinality = .each,
 });
 
-pub fn operationSupersededByControl(a: anytype, binding: AttemptBinding) !?SupersedingControl {
-    var found: superseding_control.Result = undefined;
-    a.read(superseding_control, .{ .operation_id = binding.operation_id }, &found);
-    try runOperationRead(a);
-    const row = found orelse return null;
+pub fn supersededAttempt(row: *const SupersedingControls.Row, binding: AttemptBinding) ?SupersedingControl {
     if (!namesAttempt(row.turn_id, row.attempt_ordinal, binding)) return null;
-    return .{ .command_key = row.interrupted_by_command_key orelse return null };
+    return .{ .command_key = row.interrupted_by_command_key };
+}
+
+pub fn operationSupersededByControl(a: anytype, binding: AttemptBinding) !?SupersedingControl {
+    var keys: SupersedingControls.Args.Buffer = .{};
+    keys.add(.{ .id = 0, .operation_id = binding.operation_id });
+    var model = [_]SupersededModel{.{ .binding = binding, .session = null }};
+    var found: Found(SupersedingControls.Row, SupersededModel) = .{ .candidates = &model };
+    a.readEach(SupersedingControls, keys.args(), 1, &found);
+    try runOperationRead(a);
+    return model[0].control;
 }
 
 const claim_auth_refresh = rsql.Write(.{
@@ -691,7 +699,7 @@ test "offered names come from a tool set's detail as the settle facts read them"
     const Case = struct { detail: []const u8, rui: []const u8 = "", mcp: []const u8 = "", app: []const u8 = "", imported: []const u8 = "", invalid: bool = false };
     const cases = [_]Case{
         .{ .detail = "{}" },
-        .{ .detail = "{\"rui\":[\"bash\",\"read_action\",\"find_tools\"],\"provider\":[],\"mcp\":[],\"app\":[],\"imported\":[]}", .rui = "bash,find_tools" },
+        .{ .detail = "{\"rui\":[\"bash\",\"read_action\",\"watch_github_pr\",\"find_tools\"],\"provider\":[],\"mcp\":[],\"app\":[],\"imported\":[]}", .rui = "bash,find_tools" },
         .{ .detail = "{\"rui\":[\"no_such_tool\"]}", .rui = "no_such_tool", .invalid = true },
         .{ .detail = "{\"provider\":[\"not_builtin\"]}", .invalid = true },
         .{ .detail = "{\"provider\":[\"bash\"],\"app\":[\"x\"]}", .app = "x" },
@@ -1938,10 +1946,16 @@ const Settlement = struct {
     }
 
     fn importDecoded(s: *Settlement, a: anytype, batch: *Batch, part: OutputMetadataRecord) !ContentRow {
+        return s.importKept(a, batch, part, null);
+    }
+
+    fn importKept(s: *Settlement, a: anytype, batch: *Batch, part: OutputMetadataRecord, head: ?*action_domain.ArgumentsHead) !ContentRow {
         const row = try content(a, batch, recordImport(&part).?);
-        const sink = try sinkFor(a, row, part.decoded_length) orelse return row;
-        defer sink.close();
-        try streamDecoded(s.io, s.output, part, sink, s.faults);
+        const sink = try sinkFor(a, row, part.decoded_length);
+        defer if (sink) |value| value.close();
+        if (sink == null and head == null) return row;
+        if (head) |kept| kept.start(.{ .length = part.decoded_length, .digest = part.content_digest });
+        try streamDecoded(s.io, s.output, part, sink, head, s.faults);
         return row;
     }
 
@@ -1949,7 +1963,7 @@ const Settlement = struct {
         const name, const call_id, const record = fields.*;
         const name_content_id = (try s.importDecoded(a, batch, name)).id;
         const call_id_content_id = (try s.importDecoded(a, batch, call_id)).id;
-        const arguments = try s.importDecoded(a, batch, record);
+        const arguments = try s.importKept(a, batch, record, if (s.bash) |offer| offer.head else null);
         s.positions.added(.{ .item = name.decoded_length + call_id.decoded_length + record.decoded_length });
         if (Batch.duplicate(&batch.call_duplicates, index)) return error.InvalidProviderEnvelope;
         const call_facts = try inspectOutputCall(s.io, s.output.source, name, record, &s.tools);
@@ -2014,7 +2028,7 @@ const Settlement = struct {
         });
         s.positions.actionBound(s.binding.operation_id, action_id, runner, action.authorized, s.started);
         if (action.app) app_call_domain.record(a, action_id, s.session, s.binding.operation_id, call.facts.tool.?.name, action.authorized);
-        if (!action.authorized) try forward_domain.queue(a, &s.session.ref, &s.session.ref, .approval, action_id);
+        if (!action.authorized) try forward_domain.queue(a, &s.session.ref, &s.session.ref, action_id);
     }
 };
 
@@ -2501,21 +2515,31 @@ noinline fn streamMessageText(io: std.Io, output: *const ValidatedOutput, text: 
     var written: u64 = 0;
     while (try parts.next()) |part| {
         if (part.tag != .part or (part.part_kind != .output_text and part.part_kind != .refusal)) continue;
-        try writeDecoded(io, output, sink, &decoded, part, &written, text.decoded_length);
+        try writeDecoded(io, output, .{ .sink = sink }, &decoded, part, &written, text.decoded_length);
         if (faults.output_import) return error.InjectedOutputImportFailure;
     }
     if (!text.holds(written, &decoded.hash.finalResult())) return error.OutputSourceChanged;
 }
 
-noinline fn streamDecoded(io: std.Io, output: *const ValidatedOutput, part: OutputMetadataRecord, sink: store_access.ContentSink, faults: Faults) !void {
+noinline fn streamDecoded(io: std.Io, output: *const ValidatedOutput, part: OutputMetadataRecord, sink: ?store_access.ContentSink, head: ?*action_domain.ArgumentsHead, faults: Faults) !void {
     var decoded: content_domain.HashedWindow(import_window_bytes) = .{ .hash = content_string.hasher() };
     var written: u64 = 0;
-    try writeDecoded(io, output, sink, &decoded, part, &written, part.decoded_length);
+    try writeDecoded(io, output, .{ .sink = sink, .head = head }, &decoded, part, &written, part.decoded_length);
     if (faults.output_import) return error.InjectedOutputImportFailure;
     if (!part.holds(written, &decoded.hash.finalResult())) return error.OutputSourceChanged;
 }
 
-fn writeDecoded(io: std.Io, output: *const ValidatedOutput, sink: store_access.ContentSink, decoded: *content_domain.HashedWindow(import_window_bytes), part: OutputMetadataRecord, written: *u64, length: u64) !void {
+const DecodedTarget = struct {
+    sink: ?store_access.ContentSink,
+    head: ?*action_domain.ArgumentsHead = null,
+
+    fn write(target: DecodedTarget, hash: *std.crypto.hash.sha2.Sha256, bytes: []const u8, written: *u64, length: u64) !void {
+        if (target.head) |head| head.keep(written.*, bytes);
+        try writeChecked(target.sink, hash, bytes, written, length);
+    }
+};
+
+fn writeDecoded(io: std.Io, output: *const ValidatedOutput, target: DecodedTarget, decoded: *content_domain.HashedWindow(import_window_bytes), part: OutputMetadataRecord, written: *u64, length: u64) !void {
     if (try part.end() > output.source_length) return error.CorruptOutputMetadata;
     var count: usize = 0;
     var text: output_format.EncodedStringWindow(import_window_bytes) = .{ .io = io, .file = output.source, .position = part.start, .end = try part.end() };
@@ -2523,11 +2547,11 @@ fn writeDecoded(io: std.Io, output: *const ValidatedOutput, sink: store_access.C
         decoded.window[count] = byte;
         count += 1;
         if (count == decoded.window.len) {
-            try writeChecked(sink, &decoded.hash, &decoded.window, written, length);
+            try target.write(&decoded.hash, &decoded.window, written, length);
             count = 0;
         }
     }
-    try writeChecked(sink, &decoded.hash, decoded.window[0..count], written, length);
+    try target.write(&decoded.hash, decoded.window[0..count], written, length);
 }
 
 noinline fn callLabel(facts: *const tool_defs.CallFacts, io: std.Io, file: std.Io.File, arguments: OutputMetadataRecord) !?tool_record.Description {
@@ -2647,4 +2671,79 @@ test "a failure close fills the context exactly when its turn ends with the cont
     for ([_]failure_settlement.Close{ .resource_exceeded, .retry_exhausted }) |close| {
         try std.testing.expectEqual(closedOutcome(close).ending(false) == .context_full, close.fillsContext());
     }
+}
+
+pub const superseded_sessions = 64;
+
+pub const SupersededModel = struct {
+    binding: AttemptBinding,
+    session: ?change_ring.Id,
+    control: ?SupersedingControl = null,
+};
+
+pub const SupersededBash = struct {
+    binding: action_domain.ActionAttemptBinding,
+    session: ?change_ring.Id,
+    control: ?SupersedingControl = null,
+};
+
+pub fn reached(controls: *const change_ring.Controls, models: []const SupersededModel, bashes: []const SupersededBash) bool {
+    for (models) |*model| if (reaches(controls, model)) return true;
+    for (bashes) |*bash| if (reaches(controls, bash)) return true;
+    return false;
+}
+
+fn reaches(controls: *const change_ring.Controls, candidate: anytype) bool {
+    return controls.reaches(if (candidate.session) |*session| session else null);
+}
+
+pub fn scan(a: anytype, controls: *const change_ring.Controls, models: []SupersededModel, bashes: []SupersededBash) !void {
+    var model_next: usize = 0;
+    var bash_next: usize = 0;
+    while (model_next < models.len or bash_next < bashes.len) {
+        var model_keys: SupersedingControls.Args.Buffer = .{};
+        var model_found: Found(SupersedingControls.Row, SupersededModel) = .{ .candidates = models };
+        model_next = gather(controls, models, model_next, &model_keys, struct {
+            fn key(id: usize, model: *const SupersededModel) SupersedingControls.Args.Row {
+                return .{ .id = id, .operation_id = model.binding.operation_id };
+            }
+        }.key);
+        var bash_keys: action_domain.SupersedingStops.Args.Buffer = .{};
+        var bash_found: Found(action_domain.SupersedingStops.Row, SupersededBash) = .{ .candidates = bashes };
+        bash_next = gather(controls, bashes, bash_next, &bash_keys, struct {
+            fn key(id: usize, bash: *const SupersededBash) action_domain.SupersedingStops.Args.Row {
+                return .{ .id = id, .action_id = bash.binding.action_id, .parent_operation_id = bash.binding.parent_operation_id };
+            }
+        }.key);
+        if (model_keys.count != 0) a.readEach(SupersedingControls, model_keys.args(), model_keys.count, &model_found);
+        if (bash_keys.count != 0) a.readEach(action_domain.SupersedingStops, bash_keys.args(), bash_keys.count, &bash_found);
+        if (model_keys.count == 0 and bash_keys.count == 0) return;
+        try a.run();
+        if (model_found.corrupt or bash_found.corrupt) return error.CorruptStore;
+    }
+}
+
+fn gather(controls: *const change_ring.Controls, candidates: anytype, from: usize, keys: anytype, comptime key: anytype) usize {
+    var next = from;
+    while (next < candidates.len and keys.count < action_domain.superseded_keys) : (next += 1) {
+        if (reaches(controls, &candidates[next])) keys.add(key(next, &candidates[next]));
+    }
+    return next;
+}
+
+fn Found(comptime Row: type, comptime Candidate: type) type {
+    return struct {
+        candidates: []Candidate,
+        corrupt: bool = false,
+
+        pub fn visit(found: *@This(), row: *const Row) bool {
+            if (row.id >= found.candidates.len) {
+                found.corrupt = true;
+                return false;
+            }
+            const candidate = &found.candidates[row.id];
+            candidate.control = if (Candidate == SupersededModel) supersededAttempt(row, candidate.binding) else .{ .command_key = row.command_key };
+            return true;
+        }
+    };
 }

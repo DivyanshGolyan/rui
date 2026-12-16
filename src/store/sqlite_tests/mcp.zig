@@ -88,14 +88,22 @@ test "MCP Actions follow ask and bypass permission and continue after resolution
 }
 
 test "the ready pick walks the ready index in order and seeks each call without scanning calls" {
+    try expectReadyIndex(action_domain.next_ready_action_sql, 3);
+}
+
+test "retired tools are found through the ready index without scanning history" {
+    try expectReadyIndex(action_domain.retired_action_sql, 2);
+}
+
+fn expectReadyIndex(comptime sql: []const u8, parameters: usize) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
     defer storage.close() catch unreachable;
-    const statement = try sqlite.prepare(storage.sqliteDatabase(), "EXPLAIN QUERY PLAN " ++ action_domain.next_ready_action_sql);
+    const statement = try sqlite.prepare(storage.sqliteDatabase(), "EXPLAIN QUERY PLAN " ++ sql);
     defer _ = c.sqlite3_finalize(statement);
-    for (1..4) |parameter| try sqlite.bindI64(statement, @intCast(parameter), 1);
+    for (1..parameters + 1) |parameter| try sqlite.bindI64(statement, @intCast(parameter), 1);
     var seeks_call = false;
     var executable_index = false;
     while (true) switch (c.sqlite3_step(statement)) {
@@ -255,11 +263,8 @@ test "MCP work may settle before receipt of a parent stop" {
     try std.testing.expect((try storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true })) == null);
     const owed = (try storage.nextDelivery()).?;
     try store_testing.deliverStop(&storage, &owed);
-    const ending = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.ending;
-    try std.testing.expect(ending.quiet);
-    try std.testing.expect(try storage.deliverChildEnding(ending.turn_id, .{}));
-    const forward = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.forward;
-    try std.testing.expect(try storage.deliverSessionForward(forward, .{}));
+    try std.testing.expect(try store_testing.deliverChildEnding(&storage, model.turn_id, .{}));
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
     try std.testing.expect((try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })) == null);
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code IS NOT NULL", .{}));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE target_ref=?1 AND answer=1", .{child.slice()}));

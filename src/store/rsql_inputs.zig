@@ -15,6 +15,9 @@ pub const max_served = @import("../provider_route.zig").max_served;
 
 pub const Blob = row_value.Blob;
 pub const isBlob = row_value.isBlob;
+pub const Spill = row_value.Spill;
+pub const spills = row_value.spills;
+pub const startSpills = row_value.startSpills;
 pub const isBounded = @import("../bounded.zig").isBounded;
 pub const Positive = row_value.Positive;
 pub const SessionHead = row_value.SessionHead;

@@ -758,14 +758,14 @@ pub const Store = struct {
     }
 
     fn settleHeld(self: *Store, cause: CommitCause) error{StoreFenced}!void {
-        if (settleForObservation(self, cause) != .durable) return error.StoreFenced;
+        if (settleForObservation(self, cause, null) != .durable) return error.StoreFenced;
     }
 
-    fn settleForObservation(self: *Store, cause: CommitCause) Queue.Settlement {
+    fn settleForObservation(self: *Store, cause: CommitCause, follow: ?*PreflightRead) Queue.Settlement {
         self.rewindLost();
         if (self.redoPending() and self.queue().defers()) return .failed;
         if (self.isFenced()) return if (self.engine == .mysql) .committed_but_fenced else .failed;
-        const ticket = self.requestDurable(cause) orelse return .failed;
+        const ticket = self.requestDurable(cause, follow) orelse return .failed;
         return if (self.syncer().wait(ticket)) .durable else .failed;
     }
 
@@ -831,7 +831,7 @@ pub const Store = struct {
     }
 
     pub fn closeGroup(self: *Store) error{StoreFenced}!void {
-        return self.queue().run(closeGroupHeld, .{ self, CommitCause.explicit_close });
+        return self.queue().run(closeGroupHeld, .{ self, CommitCause.explicit_close, null });
     }
 
     pub fn closePass(self: *Store, reason: @import("../pass_end.zig").Reason) error{StoreFenced}!void {
@@ -844,22 +844,22 @@ pub const Store = struct {
             .cap => .pass_cap,
             .ending => .pass_ending,
             .redo => .pass_redo,
-        });
+        }, null);
         if (!self.redoPending()) self.loss().redo_alone = false;
     }
 
-    fn closeGroupHeld(self: *Store, cause: CommitCause) error{StoreFenced}!void {
+    fn closeGroupHeld(self: *Store, cause: CommitCause, follow: ?*PreflightRead) error{StoreFenced}!void {
         std.debug.assert(self.queue().owned());
         self.rewindLost();
         if (!write_batch.outlived(self.batch)) return;
-        var executor: BatchExecutor = .{ .store = self };
+        var executor: BatchExecutor = .{ .store = self, .follow = follow };
         if (executor.finishGroup(null, cause)) return;
         self.rewindLost();
         return error.StoreFenced;
     }
 
-    fn requestDurable(self: *Store, cause: CommitCause) ?Ticket {
-        closeGroupHeld(self, cause) catch if (self.isFenced()) return null;
+    fn requestDurable(self: *Store, cause: CommitCause, follow: ?*PreflightRead) ?Ticket {
+        closeGroupHeld(self, cause, follow) catch if (self.isFenced()) return null;
         return self.syncer().request(&self.engine, self.commitGeneration());
     }
 
@@ -997,27 +997,48 @@ pub const Store = struct {
     pub const MessagePreflight = enum { replay, session_gone, fresh };
 
     pub fn messagePreflight(self: *Store, key: []const u8, session: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !MessagePreflight {
-        return self.queue().run(messagePreflightHeld, .{ self, key, session, workspace });
+        var settled: PreflightRead = .{ .key = key, .session = session, .row = .{ .workspace = workspace } };
+        return self.queue().runFollowed(messagePreflightHeld, .{ self, &settled }, &settled);
     }
 
-    fn messagePreflightHeld(self: *Store, key: []const u8, session: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !MessagePreflight {
+    fn messagePreflightHeld(self: *Store, settled: *const PreflightRead) !MessagePreflight {
+        if (settled.answered and !self.isFenced()) return settled.answer();
+        var read: PreflightRead = .{ .key = settled.key, .session = settled.session, .row = .{ .workspace = settled.row.workspace } };
         const entry = try enter(self, .none);
         defer entry.release();
         var access: EdgeAccess(.read, Ordinary.none) = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.none, messagePreflightOn(&access, key, session, workspace));
+        return entry.finish(Ordinary.none, read.run(&access));
     }
 
-    fn messagePreflightOn(a: anytype, key: []const u8, session: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !MessagePreflight {
-        var saved: command_domain.saved_command.Result = undefined;
-        command_domain.lookupCommand(a, key, &saved);
-        var row: agents_md_domain.workspace.Row = .{ .workspace = workspace };
-        var found: store_access.Found = .missing;
-        a.readInto(agents_md_domain.workspace, .{ .session = session }, &row, &found);
-        try a.run();
-        if (saved != null) return .replay;
-        return if (found.get()) .fresh else .session_gone;
-    }
+    const PreflightRead = struct {
+        key: []const u8,
+        session: []const u8,
+        saved: command_domain.saved_command.Result = undefined,
+        row: agents_md_domain.workspace.Row,
+        found: store_access.Found = .missing,
+        answered: bool = false,
+
+        pub fn queue(read: *PreflightRead, a: anytype) void {
+            command_domain.lookupCommand(a, read.key, &read.saved);
+            a.readInto(agents_md_domain.workspace, .{ .session = read.session }, &read.row, &read.found);
+        }
+
+        pub fn followed(read: *PreflightRead) void {
+            read.answered = true;
+        }
+
+        fn run(read: *PreflightRead, a: anytype) !MessagePreflight {
+            read.queue(a);
+            try a.run();
+            return read.answer();
+        }
+
+        fn answer(read: *const PreflightRead) MessagePreflight {
+            if (read.saved != null) return .replay;
+            return if (read.found.get()) .fresh else .session_gone;
+        }
+    };
 
     pub fn creationHint(self: *Store, key: []const u8, parent: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !bool {
         return self.queue().run(commandExistsHeld, .{ self, key, parent, workspace });
@@ -1348,6 +1369,7 @@ pub const Store = struct {
     }
 
     pub fn receiveStop(self: *Store, mail: *const peer.Envelope, faults: Faults) peer.Receipt {
+        std.debug.assert(mail.row.kind == .stop);
         return self.queue().write(receiveStopHeld, .{ self, mail, faults });
     }
 
@@ -1370,11 +1392,28 @@ pub const Store = struct {
     }
 
     pub fn acknowledgeDelivery(self: *Store, mail: *const peer.Envelope, faults: Faults) !bool {
-        return self.queue().write(acknowledgeDeliveryHeld, .{ self, mail, faults });
+        const receipt = try self.readReceipt(mail) orelse return false;
+        return self.recordReceipt(receipt, faults);
     }
 
-    fn acknowledgeDeliveryHeld(self: *Store, mail: *const peer.Envelope, faults: Faults) !bool {
-        return transition.apply(self, command_domain.AcknowledgeDelivery, mail, faults);
+    pub fn readReceipt(self: *Store, mail: *const peer.Envelope) !?command_domain.AcknowledgeDelivery.Input {
+        return self.queue().run(readReceiptHeld, .{ self, mail });
+    }
+
+    pub fn recordReceipt(self: *Store, receipt: command_domain.AcknowledgeDelivery.Input, faults: Faults) !bool {
+        return self.queue().write(recordReceiptHeld, .{ self, receipt, faults });
+    }
+
+    fn readReceiptHeld(self: *Store, mail: *const peer.Envelope) !?command_domain.AcknowledgeDelivery.Input {
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: EdgeReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finish(Ordinary.none, command_domain.AcknowledgeDelivery.readReceipt(&access, mail));
+    }
+
+    fn recordReceiptHeld(self: *Store, receipt: command_domain.AcknowledgeDelivery.Input, faults: Faults) !bool {
+        return transition.apply(self, command_domain.AcknowledgeDelivery, receipt, faults);
     }
 
     pub fn interruptModel(
@@ -1781,7 +1820,7 @@ pub const Store = struct {
         return self.admitModelAttemptInto(admission_kind, faults, null);
     }
 
-    pub fn admitModelAttemptInto(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.StartWhenIdle) !?AttemptAdmission {
+    pub fn admitModelAttemptInto(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart) !?AttemptAdmission {
         const mapped = try @import("../os/pages.zig").Mapped(model_admission_domain.AdmissionPreparation).map();
         defer mapped.unmap();
         mapped.value.init();
@@ -1794,10 +1833,10 @@ pub const Store = struct {
         };
     }
 
-    pub fn admitModelAttemptStep(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.StartWhenIdle, preparation: *model_admission_domain.AdmissionPreparation) !model_admission_domain.AdmissionProgress {
+    pub fn admitModelAttemptStep(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation) !model_admission_domain.AdmissionProgress {
         var out: [1]AttemptAdmission = undefined;
-        const one: [1]historical_domain.StartWhenIdle = if (start) |first| .{first} else undefined;
-        const starts: []const historical_domain.StartWhenIdle = if (start != null) &one else &.{};
+        const one: [1]historical_domain.RequestStart = if (start) |first| .{first} else undefined;
+        const starts: []const historical_domain.RequestStart = if (start != null) &one else &.{};
         if (try self.admitModels(admission_kind, faults, starts, preparation, &out) != 0) return .{ .done = out[0] };
         return if (preparation.pending()) .progress else .{ .done = null };
     }
@@ -1806,25 +1845,31 @@ pub const Store = struct {
         return self.engine.batches();
     }
 
-    pub fn admitModels(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, starts: []const historical_domain.StartWhenIdle, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission) !usize {
-        if (out.len == 0) return 0;
+    pub fn advanceModelAdmissionReads(self: *Store, preparation: *model_admission_domain.AdmissionPreparation) !bool {
+        if (!preparation.pending() or preparation.pendingReady()) return false;
         errdefer preparation.deinit();
+        if (preparation.phase == .weighing) {
+            if (try self.advancePartsPressure(&preparation.read)) preparation.phase = .ready;
+        } else _ = try self.advanceHistoryFloor(preparation.floor.?.value);
+        return true;
+    }
+
+    pub fn admitModels(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, starts: []const historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission) !usize {
+        if (out.len == 0) return 0;
         const Work = model_admission_domain.AdmitModel.Work;
         var work: Work = .{ .select = .{} };
         if (preparation.pending()) {
             const owner = preparation.owner();
             if (preparation.kind != admission_kind) {
                 work.select.skip = owner;
-            } else if (preparation.pendingReady()) {
+            } else if (!try self.advanceModelAdmissionReads(preparation)) {
                 work.select.target = owner;
             } else {
-                if (preparation.phase == .weighing) {
-                    if (try self.advancePartsPressure(&preparation.read)) preparation.phase = .ready;
-                } else _ = try self.advanceHistoryFloor(preparation.floor.?.value);
                 if (out.len == 1) return 0;
                 work.select.skip = owner;
             }
         }
+        errdefer preparation.deinit();
         if (faults.admission_timing) |timing| timing.requested_ns = Faults.AdmissionTiming.now(self.io);
         while (true) switch (try self.queue().write(admitModelsWatched, .{ self, admission_kind, faults, starts, preparation, out, work })) {
             .done => |n| {
@@ -1850,7 +1895,7 @@ pub const Store = struct {
         return entry.finish(error{}, read.step(&access));
     }
 
-    noinline fn admitModelsWatched(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, starts: []const historical_domain.StartWhenIdle, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
+    noinline fn admitModelsWatched(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, starts: []const historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
         if (faults.admission_timing) |timing| timing.acquired_ns = Faults.AdmissionTiming.now(self.io);
         defer if (faults.admission_timing) |timing| {
             timing.released_ns = Faults.AdmissionTiming.now(self.io);
@@ -1869,7 +1914,7 @@ pub const Store = struct {
         return admission;
     }
 
-    fn admitModelsHeld(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, starts: []const historical_domain.StartWhenIdle, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
+    fn admitModelsHeld(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, starts: []const historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
         const entry = try enter(self, .none);
         defer entry.release();
         var group: historical_domain.Starts = .{};
@@ -2426,17 +2471,15 @@ pub const Store = struct {
         return transition.apply(self, app_call_steps.ExpireOne, .{ .now_ms = now_ms }, faults);
     }
 
-    pub fn deliverChildEnding(self: *Store, turn_id: u64, faults: Faults) !bool {
-        return self.deliverChildEndingBound(turn_id, null, faults);
+    pub fn receiveEnding(self: *Store, mail: *const peer.Envelope, captured: ?*const skills_domain.MessageCapture, faults: Faults) !peer.Receipt {
+        std.debug.assert(mail.row.kind != .stop);
+        return self.queue().write(receiveEndingHeld, .{ self, mail, captured, faults });
     }
 
-    pub fn deliverChildEndingBound(self: *Store, turn_id: u64, captured: ?*const skills_domain.MessageCapture, faults: Faults) !bool {
-        return self.queue().write(deliverChildEndingHeld, .{ self, turn_id, captured, faults });
-    }
-
-    fn deliverChildEndingHeld(self: *Store, turn_id: u64, captured: ?*const skills_domain.MessageCapture, faults: Faults) !bool {
-        var ending: command_domain.DeliverChildEnding.Ending = undefined;
-        return transition.apply(self, command_domain.DeliverChildEnding, .{ .turn_id = turn_id, .captured = captured, .ending = &ending }, faults);
+    fn receiveEndingHeld(self: *Store, mail: *const peer.Envelope, captured: ?*const skills_domain.MessageCapture, faults: Faults) !peer.Receipt {
+        const receipt = try transition.apply(self, command_domain.DeliverChildEnding, .{ .mail = mail, .captured = captured }, faults);
+        if (receipt == .deferred) self.identities().discovery.skipPairOnce(mail);
+        return receipt;
     }
 
     pub fn deliverSessionForward(self: *Store, inbox_id: u64, faults: Faults) !bool {
@@ -2452,6 +2495,7 @@ pub const Store = struct {
     }
 
     fn dispatchWorkHeld(self: *Store, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
+        defer self.identities().ready.arrive();
         const survey = self.identities().survey;
         const asked: @FieldType(Survey, "asked") = if (paused) .paused else .running;
         self.identities().survey.kept = .none;
@@ -2505,20 +2549,21 @@ pub const Store = struct {
     }
 
     pub fn nextDelivery(self: *Store) !?peer.Envelope {
-        return self.queue().run(nextDeliveryHeld, .{self});
+        var mail: ?peer.Envelope = null;
+        try self.queue().run(nextDeliveryHeld, .{ self, &mail });
+        return mail;
     }
 
-    fn nextDeliveryHeld(self: *Store) !?peer.Envelope {
+    fn nextDeliveryHeld(self: *Store, out: *?peer.Envelope) !void {
         const entry = try enter(self, .none);
         defer entry.release();
         const values = self.identities();
-        if (values.peer_mail.quiet()) return null;
+        if (values.peer_mail.quiet()) return;
         const seen = values.peer_mail.writes;
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        const mail = try entry.finish(Ordinary.none, values.discovery.next(&access));
-        values.peer_mail.found(seen, mail != null);
-        return mail;
+        try entry.finish(Ordinary.none, command_domain.nextDelivery(&access, &values.discovery, out));
+        values.peer_mail.found(seen, out.* != null);
     }
 
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
@@ -2724,16 +2769,58 @@ pub const Store = struct {
         faults: Faults,
         scheduled: ?*?u64,
     ) !?AttemptAdmission {
-        return self.queue().write(tryAdmitNextModelRetryHeld, .{ self, active, faults, scheduled });
+        var out: [1]AttemptAdmission = undefined;
+        return if (try self.admitRetries(active, faults, scheduled, &out) == 0) null else out[0];
     }
 
-    fn tryAdmitNextModelRetryHeld(
-        self: *Store,
-        active: ActiveOperationFilter,
-        faults: Faults,
-        scheduled: ?*?u64,
-    ) !?AttemptAdmission {
-        return self.watchedFrom(try transition.apply(self, model_admission_domain.AdmitRetry, .{ .io = self.io, .active = active, .scheduled = scheduled }, faults));
+    pub fn admitRetries(self: *Store, active: ActiveOperationFilter, faults: Faults, scheduled: ?*?u64, out: []AttemptAdmission) !usize {
+        if (out.len == 0) return 0;
+        return self.queue().write(admitRetriesHeld, .{ self, active, faults, scheduled, out });
+    }
+
+    fn admitRetriesHeld(self: *Store, active: ActiveOperationFilter, faults: Faults, scheduled: ?*?u64, out: []AttemptAdmission) !usize {
+        const entry = try enter(self, .none);
+        defer entry.release();
+        return entry.finish(Ordinary.none, admitRetriesPicked(&entry, active, faults, scheduled, out));
+    }
+
+    fn admitRetriesPicked(entry: *const Entry, active: ActiveOperationFilter, faults: Faults, scheduled: ?*?u64, out: []AttemptAdmission) !usize {
+        const store = entry.store;
+        const T = model_admission_domain.AdmitRetry;
+        const Group = transition.Plan(T);
+        const now_ms = std.math.cast(u64, try readUnixMilliseconds(store.io)) orelse return error.IntegerOutOfRange;
+        var picked: [transition.cohort_max]ready_set.DueRetry = undefined;
+        const width = @min(out.len, picked.len);
+        const ready = &store.identities().ready;
+        const sessions = if (ready.current(store.recordedGeneration())) ready: {
+            const admitted = readiness_domain.admitted(connection_pause.Gate.of(store.servedSet(), store.connectionPauses()));
+            if (scheduled) |next| next.* = ready.set.nextRetryDue(now_ms, admitted);
+            break :ready ready.set.pickDueRetries(now_ms, admitted, active, picked[0..width]);
+        } else surveyed: {
+            var access: ReadAccess = .open(entry);
+            defer access.deinit();
+            break :surveyed try model_admission_domain.surveyDueRetries(&access, active, now_ms, scheduled, picked[0..width]);
+        };
+        if (sessions.len == 0) return 0;
+        var inputs: [transition.cohort_max]T.Input = undefined;
+        for (sessions, inputs[0..sessions.len]) |due, *input| input.* = .{ .id = due.operation, .session = due.session, .now_ms = now_ms };
+        var answers: [transition.cohort_max]Group.Answer = undefined;
+        const selected = try Group.run(entry, inputs[0..sessions.len], &answers, .{
+            .faults = faults,
+            .credit = width,
+            .before_commit = if (faults.attempt_before_commit) error.InjectedAttemptCommitFailure else null,
+        });
+        var admitted: usize = 0;
+        for (selected.slice()) |index| switch (answers[index].verdict) {
+            .committed => |admission| {
+                out[admitted] = store.watchedFrom(admission).?;
+                admitted += 1;
+            },
+            .declined, .gone => {},
+            .deferred => unreachable,
+            .failed => |err| if (err != error.SetCountMiss) return err,
+        };
+        return admitted;
     }
 
     pub fn readRequestPage(self: *Store, page: *RequestPage) !void {
@@ -2801,6 +2888,26 @@ pub const Store = struct {
         return self.queue().run(operationSupersededByControlHeld, .{ self, binding });
     }
 
+    pub fn supersededSince(self: *Store, since: u64, models: []model_settlement_domain.SupersededModel, bashes: []model_settlement_domain.SupersededBash) !u64 {
+        return self.queue().run(supersededSinceHeld, .{ self, since, models, bashes });
+    }
+
+    fn supersededSinceHeld(self: *Store, since: u64, models: []model_settlement_domain.SupersededModel, bashes: []model_settlement_domain.SupersededBash) !u64 {
+        var named: [model_settlement_domain.superseded_sessions]change_ring.Id = undefined;
+        const controls = controls: {
+            const changes = self.lockChanges();
+            defer self.unlockChanges();
+            break :controls changes.controls(since, self.touchedSessions(), &named);
+        };
+        if (!model_settlement_domain.reached(&controls, models, bashes)) return controls.through;
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: ReadAccess = .open(&entry);
+        defer access.deinit();
+        try entry.finish(Ordinary.none, model_settlement_domain.scan(&access, &controls, models, bashes));
+        return controls.through;
+    }
+
     fn operationSupersededByControlHeld(self: *Store, binding: AttemptBinding) !?SupersedingControl {
         const entry = try enter(self, .none);
         defer entry.release();
@@ -2847,7 +2954,7 @@ pub const Store = struct {
             if (timed and self.engine == .mysql) self.engine.mysql.noteTicketAsk();
             return self.syncer().askUncommitted(self.commitGeneration());
         }
-        return self.requestDurable(.queue_observation) orelse error.StoreFenced;
+        return self.requestDurable(.queue_observation, null) orelse error.StoreFenced;
     }
 
     pub fn durable(self: *Store, ticket: Ticket) bool {
@@ -2978,16 +3085,16 @@ pub const Store = struct {
         _ = try self.settleOutput(binding, output, null, faults, null);
     }
 
-    pub fn settleModelSuccessForBash(self: *Store, binding: AttemptBinding, output: *const ValidatedOutput, faults: Faults, capacity: action_domain.Capacity, timeout_ms: u64, out: *ActionExecutionInput) !?ActionAttemptAdmission {
+    pub fn settleModelSuccessForBash(self: *Store, binding: AttemptBinding, output: *const ValidatedOutput, faults: Faults, capacity: action_domain.Capacity, timeout_ms: u64, out: *ActionExecutionInput, head: ?*action_domain.ArgumentsHead) !?ActionAttemptAdmission {
         try action_domain.validateTimeout(timeout_ms);
-        return self.settleOutput(binding, output, null, faults, .{ .capacity = capacity, .timeout_ms = timeout_ms, .out = out });
+        return self.settleOutput(binding, output, null, faults, .{ .capacity = capacity, .timeout_ms = timeout_ms, .out = out, .head = head });
     }
 
     pub fn settleImportedOperation(self: *Store, binding: AttemptBinding, output: *const ValidatedOutput, item: model_settlement_domain.ImportedItem, faults: Faults) !void {
         _ = try self.settleOutput(binding, output, item, faults, null);
     }
 
-    const BashReservation = struct { capacity: action_domain.Capacity, timeout_ms: u64, out: *ActionExecutionInput };
+    const BashReservation = struct { capacity: action_domain.Capacity, timeout_ms: u64, out: *ActionExecutionInput, head: ?*action_domain.ArgumentsHead };
 
     fn settleOutput(self: *Store, binding: AttemptBinding, output: *const ValidatedOutput, imported: ?model_settlement_domain.ImportedItem, faults: Faults, reservation: ?BashReservation) !?ActionAttemptAdmission {
         EntryTrace.fromSettlement(faults.settlement_trace).mark(.requested);
@@ -2997,7 +3104,7 @@ pub const Store = struct {
     fn bashOffer(self: *Store, reserved: BashReservation) ?action_domain.BashOffer {
         const ready = &self.identities().ready;
         if (!ready.canStartBash(self.recordedGeneration(), reserved.capacity)) return null;
-        return .{ .timeout_ms = reserved.timeout_ms, .out = reserved.out };
+        return .{ .timeout_ms = reserved.timeout_ms, .out = reserved.out, .head = reserved.head };
     }
 
     fn settleModelSuccessWatched(
@@ -3047,7 +3154,7 @@ pub const Store = struct {
 
     pub fn readCoreArguments(self: *Store, input: *const CoreActionInput, bytes: []u8) !void {
         var reader: content_domain.ContentReader = undefined;
-        reader.open(try self.openContent(input.arguments));
+        reader.open(self.locate(input.arguments));
         defer reader.close();
         var offset: usize = 0;
         while (offset < bytes.len) {
@@ -3228,7 +3335,7 @@ const scratch_align = @max(@alignOf(command_domain.Configuring), @alignOf(model_
 const accepted_settlement_growth = 20184;
 
 comptime {
-    if (scratch_bytes > 28328)
+    if (scratch_bytes > 28336)
         @compileError(std.fmt.comptimePrint("the Store's scratch is {d} bytes, the configuring scratch {d} and the settlement batch {d}; restate them here", .{ scratch_bytes, @sizeOf(command_domain.Configuring), @sizeOf(model_settlement_domain.Batch) }));
     if (@sizeOf(model_settlement_domain.Batch) - 4888 > accepted_settlement_growth) @compileError("the settlement batch outgrew what the owner accepted");
 }
@@ -3451,6 +3558,7 @@ fn batchControl(self: *Store, control: write_batch.Control) !void {
 
 const BatchExecutor = struct {
     store: *Store,
+    follow: ?*Store.PreflightRead = null,
 
     pub fn apply(executor: *BatchExecutor, state: write_batch.State) void {
         executor.store.batch = state;
@@ -3510,7 +3618,7 @@ const BatchExecutor = struct {
         if (store.engine != .mysql) return store.engine.control(.commit);
         try store.engine.mysql.queueCommit();
         var closing: GroupCommit = .{ .engine = &store.engine };
-        commitWithSurvey(store, &closing, null);
+        commitWithSurvey(store, &closing, executor.follow);
         if (closing.failure) |err| return err;
         if (store.identities().survey.kept == .fresh) store.identities().survey.kept = .ready;
     }
@@ -3558,13 +3666,13 @@ pub fn commit(self: *Store) !void {
     try write_batch.executeCommit(&executor, self.batch);
 }
 
-pub fn commitsWithWrites(self: *Store) bool {
+pub fn commitsWithWrites(self: *Store, comptime why: enum { asked, committing }) bool {
     const state = self.batch;
     const armed = self.engine.commitArmed();
     if (!write_batch.maybeCommitsWithWrites(state, armed)) return false;
     const facts = self.groupFacts();
     const inline_commit = write_batch.commitsWithWrites(state, armed, facts);
-    if (inline_commit and self.engine == .mysql) self.engine.mysql.noteCommitCause(facts, .standalone);
+    if (why == .committing and inline_commit and self.engine == .mysql) self.engine.mysql.noteCommitCause(facts, .standalone);
     return inline_commit;
 }
 
@@ -3738,9 +3846,9 @@ fn clearTouchOracleForTesting(self: *Store) void {
     }
 }
 
-fn settleBatch(context: *anyopaque) Queue.Settlement {
+fn settleBatch(context: *anyopaque, follow: ?*anyopaque) Queue.Settlement {
     const self: *Store = @ptrCast(@alignCast(context));
-    return self.settleForObservation(.queue_observation);
+    return self.settleForObservation(.queue_observation, @ptrCast(@alignCast(follow)));
 }
 
 pub fn fence(self: *Store, err: anytype) @TypeOf(err) {

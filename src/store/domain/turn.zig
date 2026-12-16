@@ -28,6 +28,10 @@ pub const TurnOutcome = union(enum) {
         };
     }
 
+    pub fn confirmsParentSql(comptime alias: []const u8) []const u8 {
+        return "(" ++ alias ++ ".outcome_code='" ++ fixedCode(.cancelled).? ++ "' AND EXISTS(SELECT 1 FROM command st WHERE st.selected_turn_id=" ++ alias ++ ".turn_id AND st.parent_caused=1))";
+    }
+
     pub fn code(outcome: TurnOutcome) []const u8 {
         return fixedCode(outcome) orelse outcome.failed;
     }
@@ -150,19 +154,19 @@ pub fn queueCloseOr(a: anytype, positions: *store_access.Positions, turn_id: u64
     const content_id = outcome.content();
     std.debug.assert(std.meta.activeTag(TurnOutcome.decode(outcome.code(), content_id) catch unreachable) == std.meta.activeTag(outcome));
     std.debug.assert(outcome.reports() or report.isEmpty());
+    const position = try positions.take(1);
     a.write(CloseTurn(otherwise), .{
         .turn_id = turn_id,
         .code = outcome.code(),
         .content_id = if (content_id) |id| @intCast(id) else null,
-        .position = try positions.take(1),
+        .position = position,
         .session = positions.head,
         .report_code = if (report.code.text.len == 0) null else report.code.text.slice(),
         .report_message = if (report.message.text.len == 0) null else report.message.text.slice(),
         .report_code_cut = report.code.cut,
         .report_message_cut = report.message.cut,
     });
-    positions.event(.turn_closed);
-    try positions.queueEnding(a, turn_id);
+    positions.closed(a, position, turn_id);
 }
 
 pub fn queueStopCompletion(a: anytype, ready: stopped_turn.Result, turn_id: u64) !void {

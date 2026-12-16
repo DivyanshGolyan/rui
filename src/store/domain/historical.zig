@@ -385,7 +385,7 @@ pub const RequestPage = struct {
         view.entries_next = 0;
         view.entries_end = 0;
         view.entries_done_after = null;
-        if (view.inline_readers == 0) page.batch.count = 0;
+        if (view.inline_readers == 0) page.shelve(.batch, 0);
         page.items_end = 0;
         page.parts_next = 0;
         page.parts_end = 0;
@@ -592,6 +592,8 @@ pub const RequestPage = struct {
         page.results_prefetched = 0;
         page.batch.count = 0;
         page.held.count = 0;
+        page.room = .{};
+        page.refreshRoom();
         self.page = page;
     }
 
@@ -705,19 +707,19 @@ const ToolRow = struct {
     description_digest: ?[32]u8,
     description_private: ?bool,
     description_form: ?u8,
-    description_bytes: ?InlineBytes,
+    description_bytes: rsql.Spill,
     input_schema_ref: rsql.Positive,
     input_schema_length: ?u64,
     input_schema_digest: ?[32]u8,
     input_schema_private: ?bool,
     input_schema_form: ?u8,
-    input_schema_bytes: ?InlineBytes,
+    input_schema_bytes: rsql.Spill,
 };
 
 const declared_tools = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT 0 AS slot," ++ tool_columns ++ "FROM model_call current JOIN " ++ declared_members_from ++ " " ++ tool_texts ++
-        "WHERE current.operation_id=?1 AND member.ordinal>=?3 AND " ++ declared_members_where("current.session_ref", "?2", "?4", "?5") ++ " ORDER BY member.ordinal " ++
+        "WHERE current.operation_id=?1 AND member.ordinal>=?3 AND " ++ declaredMembersWhere("?2", previousToolSetSql("current.session_ref", "?4", "?5")) ++ " ORDER BY member.ordinal " ++
         std.fmt.comptimePrint("LIMIT {d}", .{tool_batch}),
     .Args = struct { operation: u64, set: u64, ordinal: u64, position: u64, anchor: u64 },
     .Row = set_tools.Row,
@@ -836,7 +838,7 @@ const SettingsRow = struct {
     instructions_digest: ?[32]u8,
     instructions_private: ?bool,
     instructions_form: ?u8,
-    instructions_bytes: ?InlineBytes,
+    instructions_bytes: rsql.Spill,
     output_schema_ref: ?rsql.Positive,
     output_schema_length: ?u64,
     output_schema_digest: ?[32]u8,
@@ -896,30 +898,41 @@ fn walkBoundary(a: *ReadAccess, view: *RequestPage) !void {
     if (!try checkOutputsStep(a, view)) return error.CorruptStore;
 }
 
-pub const StartWhenIdle = struct {
+pub const RequestStart = struct {
     view: *RequestPage,
     settings: *HistoricalSettings,
     remembered: ?Remembered = null,
+    opened: bool = false,
 
     pub const Remembered = struct {
         context: *anyopaque,
         of: *const fn (context: *anyopaque, session: []const u8) ?Resume,
     };
 
-    pub fn reserve(start: StartWhenIdle) bool {
+    pub fn reserve(start: RequestStart) bool {
         start.view.* = .{ .binding = undefined, .active = false };
         start.view.allocatePage() catch return false;
         return true;
     }
 
-    pub fn open(start: StartWhenIdle, binding: AttemptBinding) bool {
-        const page = start.view.page orelse return false;
+    pub fn open(start: RequestStart, binding: AttemptBinding) bool {
+        const reserved = start.view.page;
         start.view.open(binding);
-        start.view.page = page;
+        start.view.page = reserved;
+        start.view.allocatePage() catch {
+            start.view.close();
+            return false;
+        };
         return true;
     }
 
-    pub fn release(start: StartWhenIdle) void {
+    pub fn unasked(start: RequestStart) bool {
+        if (start.view.read != null) return false;
+        start.view.allocatePage() catch return false;
+        return true;
+    }
+
+    pub fn release(start: RequestStart) void {
         const view = start.view;
         if (view.active) return;
         const page = view.page orelse return;
@@ -928,7 +941,7 @@ pub const StartWhenIdle = struct {
         view.page = null;
     }
 
-    pub fn handOver(from: StartWhenIdle, to: StartWhenIdle) void {
+    pub fn handOver(from: RequestStart, to: RequestStart) void {
         const view = from.view;
         std.debug.assert(view.active and view.readers == 0 and view.inline_readers == 0 and view.message_cursor == null and view.output_parts == null);
         to.view.* = view.*;
@@ -956,7 +969,7 @@ pub const StartWhenIdle = struct {
         };
     }
 
-    pub fn resumeFor(start: StartWhenIdle, session: []const u8) void {
+    pub fn resumeFor(start: RequestStart, session: []const u8) void {
         const remembered = start.remembered orelse return;
         start.view.resumes_from = remembered.of(remembered.context, session);
     }
@@ -1009,6 +1022,11 @@ fn Keyed(comptime Member: type, comptime cap: u64, comptime limit: u64) type {
         last: usize = 0,
         failed: bool = false,
 
+        fn room(keyed: *@This()) *rsql.Spill.Room {
+            for (keyed.members) |member| if (member) |found| return found.spillRoom();
+            unreachable;
+        }
+
         fn route(keyed: *@This(), slot: u64) ?*Member {
             keyed.rows += 1;
             if (slot >= max_starts or keyed.members[slot] == null) {
@@ -1058,6 +1076,10 @@ const StartScan = struct {
     keyed: Keyed(EntryBatch, entry_batch + result_batch, start_scan_rows) = .{},
     results: [max_starts]u64 = @splat(0),
 
+    pub fn spillRoom(scan: *StartScan) *rsql.Spill.Room {
+        return scan.keyed.room();
+    }
+
     pub fn visit(scan: *StartScan, row: *const start_scan.Row) bool {
         if (row.entry_kind == result_entry_kind and row.slot < max_starts) {
             if (scan.results[row.slot] == result_batch) {
@@ -1096,6 +1118,11 @@ pub const SettingsRead = struct {
         return false;
     }
 
+    pub fn keepUnanswered(read: *SettingsRead) void {
+        if (read.view.read != null) return;
+        if (read.ahead) |ahead| read.view.resumes_from = ahead.from;
+    }
+
     pub fn followed(read: *SettingsRead, cut: StartCut) void {
         read.settle(cut) catch return;
         read.view.keepRead(.{ .question = .{ .settings = read.out }, .answer = .settings });
@@ -1111,6 +1138,10 @@ pub const SettingsRead = struct {
             fn queue(visitor: *@This(), read: *SettingsRead, a: anytype) void {
                 visitor.* = .{ .decoded = read.view.page.?.decoded(Row), .owner = read };
                 reads_domain.readRow(a, statement, .{ .operation = read.view.binding.operation_id }, visitor);
+            }
+
+            pub fn spillRoom(visitor: *@This()) *rsql.Spill.Room {
+                return &visitor.owner.view.page.?.room;
             }
 
             pub fn visit(visitor: *@This(), row: *const Row) bool {
@@ -1138,7 +1169,7 @@ pub const SettingsRead = struct {
             .interrupted = row.interrupted,
             .compaction = row.purpose == 1,
         };
-        page.keep(.batch, row.instructions_ref, &row.instructions_bytes);
+        page.keep(.batch, row.instructions_ref, row.instructions_bytes.bytes);
         if (row.member_count > @import("../../tool_name.zig").max_offered_tools or row.provider_count > row.member_count) return error.CorruptStore;
         view.tool_set_id = row.tool_set_id.get();
         view.tool_count = row.member_count;
@@ -1218,7 +1249,7 @@ pub const SettingsRead = struct {
     }
 };
 
-pub const max_starts = 4;
+pub const max_starts = 3;
 
 pub const Starts = struct {
     reads: [max_starts]*SettingsRead = undefined,
@@ -1240,6 +1271,7 @@ pub const Starts = struct {
 
     pub fn queue(starts: *Starts, a: anytype) void {
         if (starts.len == 0) return;
+        a.store.noteCohort("StartGroup", starts.len, a.store.metricTrips());
         for (starts.reads[0..starts.len]) |read| read.found = .{};
         for (starts.reads[0..starts.len]) |read| read.view.bindRows(a.store) catch return;
         const scratch = starts.reads[0].view.page.?;
@@ -1281,6 +1313,10 @@ pub const Starts = struct {
             starts.tools.args = starts.tools.keys.args();
             a.readEachFrom(set_tools, &starts.tools.args, tool_rows, &starts.tools);
         }
+    }
+
+    pub fn spillRoom(starts: *Starts) *rsql.Spill.Room {
+        return &starts.reads[0].view.page.?.room;
     }
 
     pub fn visit(starts: *Starts, row: *const historical_settings.Row) bool {
@@ -1493,8 +1529,8 @@ fn boundaryColumns(comptime compound: []const u8) []const u8 {
         "o.history_floor AS own_floor,base.history_floor AS base_floor," ++ compaction_writer.hostWroteSql("base", null) ++ " AS base_host," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++
         "CASE WHEN base.operation_id IS NOT NULL THEN " ++ anchor_sql ++ " END AS anchor_position," ++
         first_message_sql ++ " AS first_message," ++ compound ++ " AS compound_inputs,state.first_parts_position AS first_parts," ++
-        "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declared_members_where("o.session_ref", "o.tool_set_id", "o.admission_position", "0") ++ ") AS declares_after_previous," ++
-        "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declared_members_where("o.session_ref", "o.tool_set_id", "0", "0") ++ ") AS declares_alone," ++
+        "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declaredMembersWhere("o.tool_set_id", previousToolSetSql("o.session_ref", "o.admission_position", "0")) ++ ") AS declares_after_previous," ++
+        "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declaredMembersWhere("o.tool_set_id", previousToolSetSql("o.session_ref", "0", "0")) ++ ") AS declares_alone," ++
         "(SELECT max(previous.admission_position) FROM model_call previous WHERE previous.session_ref=o.session_ref AND previous.admission_position<o.admission_position) AS previous_position ";
 }
 
@@ -1518,8 +1554,7 @@ const stored_boundary_columns = "o.admission_position,state.context_base_positio
     "o.history_floor AS own_floor,base.history_floor AS base_floor," ++ compaction_writer.hostWroteSql("base", "base_revision") ++ " AS base_host," ++
     replay_wire.operationBindingAsSql("base_revision", "base") ++ ",CASE WHEN bag.content_id IS NOT NULL THEN anchor.session_position END AS anchor_position," ++
     first_message_sql ++ " AS first_message," ++ compound_oracle_sql ++ " AS compound_inputs,state.first_parts_position AS first_parts," ++
-    "(SELECT previous.tool_set_id FROM model_call previous @index(model_call_admission) WHERE previous.session_ref=o.session_ref AND previous.admission_position<o.admission_position" ++
-    " AND " ++ anchored.sql("previous.admission_position", "0") ++ " ORDER BY previous.admission_position DESC LIMIT 1) AS previous_tool_set," ++
+    previousToolSetSql("o.session_ref", "o.admission_position", "0") ++ " AS previous_tool_set," ++
     tool_set.declarableCountSql("tool_set") ++ " AS declarable," ++
     "(SELECT max(previous.admission_position) FROM model_call previous WHERE previous.session_ref=o.session_ref AND previous.admission_position<o.admission_position) AS previous_position ";
 
@@ -1750,8 +1785,32 @@ const page_limit = std.fmt.comptimePrint("LIMIT {d}", .{entry_batch});
 
 fn callColumnsSql(comptime anchor: []const u8) []const u8 {
     return "earlier.admission_position,4,NULL,NULL,NULL,NULL,NULL,revision.model,revision.provider,revision.codec,NULL,NULL,NULL,NULL,NULL," ++ operation_effort.effectiveSql("earlier") ++ ",NULL,earlier.tool_set_id," ++
-        "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declared_members_where("current.session_ref", "earlier.tool_set_id", "earlier.admission_position", anchor) ++ "),NULL,NULL,NULL,NULL,NULL,NULL,NULL" ++
+        "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declaredMembersWhere("earlier.tool_set_id", previousToolSetSql("current.session_ref", "earlier.admission_position", anchor)) ++ "),NULL,NULL,NULL,NULL,NULL,NULL,NULL" ++
         nullColumns(6 + 6 * item_fields.len) ++ " ";
+}
+
+fn entriesSql() []const u8 {
+    const previous = previousToolSetSql("current.session_ref", "earlier.admission_position", "?6");
+    const pages = "WITH page_entries AS (SELECT e.session_position AS page_position " ++ entry_from ++ entry_where ++ "ORDER BY e.session_position " ++ page_limit ++ ")," ++
+        "page_calls AS (SELECT earlier.session_ref,earlier.settings_revision,earlier.admission_position,earlier.tool_set_id," ++
+        "earlier.operation_id,earlier.effort_source_revision,earlier.previous_reasoning_effort,earlier.reasoning_effort," ++ previous ++ " AS previous_tool_set " ++
+        page_calls_from ++ call_where ++ page_calls_revision ++ "ORDER BY earlier.admission_position " ++ page_limit ++ ")," ++
+        "page_results AS (SELECT " ++ result_keys ++ "FROM page_entries JOIN model_call current ON current.operation_id=?1 " ++
+        "JOIN conversation_entry e ON e.session_ref=current.session_ref AND e.session_position=page_entries.page_position " ++ result_keys_where ++ ") ";
+    const entries = "FROM page_entries JOIN model_call current ON current.operation_id=?1 " ++
+        "JOIN conversation_entry e ON e.session_ref=current.session_ref AND e.session_position=page_entries.page_position " ++
+        "LEFT JOIN model_call owner ON owner.operation_id=e.source_operation_id " ++ entry_columns_joins;
+    const calls = "FROM page_calls earlier JOIN session_revision revision ON revision.session_ref=earlier.session_ref AND revision.revision=earlier.settings_revision ";
+    return pages ++ "SELECT e.session_position,CASE e.entry_kind WHEN 4 THEN 5 WHEN 5 THEN 6 WHEN 6 THEN 3 ELSE e.entry_kind END AS entry_kind," ++ content_domain.Field.columns("content", "e.content_id") ++ ",r.model,r.provider,r.codec,e.item_kind," ++
+        "CASE WHEN e.entry_kind IN (3,6) THEN " ++ item_consistent_sql ++ " WHEN e.entry_kind=7 THEN owner.session_ref=e.session_ref AND " ++ store_schema.resolutionIs("owner.resolution_code", .tool_proposals) ++ " ELSE " ++ entry_consistent_sql ++ " END AS consistent," ++
+        "(SELECT m.sender_session_ref FROM admission m WHERE e.entry_kind=1 AND m.admission_id=e.source_admission_id) AS sender,(SELECT " ++ rules.render(sourced_input.actionId("m")) ++ " FROM admission m WHERE e.entry_kind=1 AND m.admission_id=e.source_admission_id) AS source_action,e.session_ref AS source_session,NULL AS effort," ++
+        "(SELECT v.ordinal FROM action_value v WHERE v.admission_id=e.source_admission_id) AS source_ordinal,NULL AS tool_set_id,NULL AS declares," ++ pageBytesSql("content", "bytes") ++ ",CASE WHEN e.entry_kind=7 THEN e.source_operation_id END AS group_source," ++
+        "e.source_operation_id AS operation_id,e.source_item_ordinal AS item_ordinal,e.item_phase AS phase,e.item_omits_reasoning_text AS replay_omits_reasoning_text,e.item_part_count AS part_count,e.item_parts," ++
+        "(SELECT p.first_ordinal FROM model_output_page p WHERE p.operation_id=e.source_operation_id AND p.item_ordinal=e.source_item_ordinal ORDER BY p.first_ordinal DESC LIMIT 1) AS last_page," ++
+        content_domain.emptyPrivateId("?7") ++ " AS empty_bag_id" ++ itemFieldColumns() ++ ",NULL AS call_ordinal,NULL AS group_items,NULL AS action_gone " ++ entries ++ "UNION ALL " ++
+        "SELECT earlier.admission_position,4,NULL,NULL,NULL,NULL,NULL,revision.model,revision.provider,revision.codec,NULL,NULL,NULL,NULL,NULL," ++ operation_effort.effectiveSql("earlier") ++ ",NULL,earlier.tool_set_id," ++
+        "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declaredMembersWhere("earlier.tool_set_id", "earlier.previous_tool_set") ++ "),NULL,NULL,NULL,NULL,NULL,NULL,NULL" ++
+        nullColumns(6 + 6 * item_fields.len) ++ " " ++ calls ++ "UNION ALL " ++ result_rows_sql ++ "ORDER BY 1,2,23 " ++ page_and_results_limit;
 }
 
 const entry_kind_sql = "CASE e.entry_kind WHEN 4 THEN 5 WHEN 5 THEN 6 WHEN 6 THEN 3 ELSE e.entry_kind END";
@@ -1761,26 +1820,6 @@ const sender_sql = "(SELECT m.sender_session_ref FROM admission m WHERE e.entry_
     rules.render(sourced_input.actionId("m")) ++ " FROM admission m WHERE e.entry_kind=1 AND m.admission_id=e.source_admission_id) AS source_action,";
 const source_ordinal_sql = "(SELECT v.ordinal FROM action_value v WHERE v.admission_id=e.source_admission_id)";
 const last_page_sql = "(SELECT p.first_ordinal FROM model_output_page p WHERE p.operation_id=e.source_operation_id AND p.item_ordinal=e.source_item_ordinal ORDER BY p.first_ordinal DESC LIMIT 1)";
-
-/// MySQL: a sorted UNION ALL under LIMIT joins every column of every row past `after` before it sorts, so a page
-/// from the start of a long history reads the whole history; picking the page's positions first joins columns for those rows only.
-fn entriesSql() []const u8 {
-    return "WITH page_entries AS (SELECT e.session_position AS page_position " ++ entry_from ++ entry_where ++ "ORDER BY e.session_position " ++ page_limit ++ ")," ++
-        "page_calls AS (SELECT earlier.operation_id AS page_operation " ++ page_calls_from ++ call_where ++ page_calls_revision ++ "ORDER BY earlier.admission_position " ++ page_limit ++ ")," ++
-        "page_results AS (SELECT " ++ result_keys ++ "FROM page_entries JOIN model_call current ON current.operation_id=?1 " ++
-        "JOIN conversation_entry e ON e.session_ref=current.session_ref AND e.session_position=page_entries.page_position " ++ result_keys_where ++ ") " ++
-        "SELECT e.session_position," ++ entry_kind_sql ++ " AS entry_kind," ++ content_domain.Field.columns("content", "e.content_id") ++ ",r.model,r.provider,r.codec,e.item_kind," ++
-        "CASE " ++ entry_case_consistent_sql ++ " AS consistent," ++ sender_sql ++ "e.session_ref AS source_session,NULL AS effort," ++
-        source_ordinal_sql ++ " AS source_ordinal,NULL AS tool_set_id,NULL AS declares," ++ pageBytesSql("content", "bytes") ++ ",CASE WHEN e.entry_kind=7 THEN e.source_operation_id END AS group_source," ++
-        "e.source_operation_id AS operation_id,e.source_item_ordinal AS item_ordinal,e.item_phase AS phase,e.item_omits_reasoning_text AS replay_omits_reasoning_text,e.item_part_count AS part_count,e.item_parts," ++
-        last_page_sql ++ " AS last_page," ++ content_domain.emptyPrivateId("?7") ++ " AS empty_bag_id" ++ itemFieldColumns() ++ ",NULL AS call_ordinal,NULL AS group_items,NULL AS action_gone " ++
-        "FROM page_entries JOIN model_call current ON current.operation_id=?1 " ++
-        "JOIN conversation_entry e ON e.session_ref=current.session_ref AND e.session_position=page_entries.page_position " ++
-        "LEFT JOIN model_call owner ON owner.operation_id=e.source_operation_id " ++ entry_columns_joins ++ "UNION ALL " ++
-        "SELECT " ++ callColumnsSql("?6") ++ "FROM page_calls JOIN model_call earlier ON earlier.operation_id=page_calls.page_operation JOIN model_call current ON current.operation_id=?1 " ++
-        "JOIN session_revision revision ON revision.session_ref=earlier.session_ref AND revision.revision=earlier.settings_revision " ++
-        "UNION ALL " ++ result_rows_sql ++ "ORDER BY 1,2,23 " ++ page_and_results_limit;
-}
 
 fn keyedArgs(comptime sql: []const u8) []const u8 {
     comptime {
@@ -1911,7 +1950,7 @@ const EntryRow = struct {
     source_ordinal: ?rsql.Positive,
     tool_set_id: ?rsql.Positive,
     declares: ?bool,
-    bytes: ?InlineBytes,
+    bytes: rsql.Spill,
     group_source: ?rsql.Positive,
     operation_id: ?rsql.Positive,
     item_ordinal: ?u64,
@@ -1926,37 +1965,37 @@ const EntryRow = struct {
     bag_digest: ?[32]u8,
     bag_private: ?bool,
     bag_form: ?u8,
-    bag_bytes: ?InlineBytes,
+    bag_bytes: rsql.Spill,
     name_ref: ?rsql.Positive,
     name_length: ?u64,
     name_digest: ?[32]u8,
     name_private: ?bool,
     name_form: ?u8,
-    name_bytes: ?InlineBytes,
+    name_bytes: rsql.Spill,
     call_id_ref: ?rsql.Positive,
     call_id_length: ?u64,
     call_id_digest: ?[32]u8,
     call_id_private: ?bool,
     call_id_form: ?u8,
-    call_id_bytes: ?InlineBytes,
+    call_id_bytes: rsql.Spill,
     arguments_ref: ?rsql.Positive,
     arguments_length: ?u64,
     arguments_digest: ?[32]u8,
     arguments_private: ?bool,
     arguments_form: ?u8,
-    arguments_bytes: ?InlineBytes,
+    arguments_bytes: rsql.Spill,
     part_text_ref: ?rsql.Positive,
     part_text_length: ?u64,
     part_text_digest: ?[32]u8,
     part_text_private: ?bool,
     part_text_form: ?u8,
-    part_text_bytes: ?InlineBytes,
+    part_text_bytes: rsql.Spill,
     part_bag_ref: ?rsql.Positive,
     part_bag_length: ?u64,
     part_bag_digest: ?[32]u8,
     part_bag_private: ?bool,
     part_bag_form: ?u8,
-    part_bag_bytes: ?InlineBytes,
+    part_bag_bytes: rsql.Spill,
     call_ordinal: ?u64,
     group_items: ?u64,
     action_gone: ?bool,
@@ -1976,12 +2015,15 @@ pub const Keys = struct {
 
 const declared_members_from = "tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id";
 
-fn declared_members_where(comptime session: []const u8, comptime set: []const u8, comptime position: []const u8, comptime anchor: []const u8) []const u8 {
+fn declaredMembersWhere(comptime set: []const u8, comptime previous: []const u8) []const u8 {
     return "member.tool_set_id=" ++ set ++ " AND tool.owner<>'provider' AND " ++ tool_defs.sql.offered("tool.owner") ++ " AND member.tool_record_id NOT IN (" ++
-        "SELECT previous_member.tool_record_id FROM tool_set_member previous_member WHERE previous_member.tool_set_id=coalesce((" ++
-        "SELECT previous.tool_set_id FROM model_call previous " ++
+        "SELECT previous_member.tool_record_id FROM tool_set_member previous_member WHERE previous_member.tool_set_id=coalesce(" ++ previous ++ ",0))";
+}
+
+fn previousToolSetSql(comptime session: []const u8, comptime position: []const u8, comptime anchor: []const u8) []const u8 {
+    return "(SELECT previous.tool_set_id FROM model_call previous @index(model_call_admission) " ++
         "WHERE previous.session_ref=" ++ session ++ " AND previous.admission_position<" ++ position ++
-        " AND " ++ anchored.sql("previous.admission_position", anchor) ++ " ORDER BY previous.admission_position DESC LIMIT 1),0))";
+        " AND " ++ anchored.sql("previous.admission_position", anchor) ++ " ORDER BY previous.admission_position DESC LIMIT 1)";
 }
 
 const anchored = struct {
@@ -1998,6 +2040,10 @@ const EntryBatch = struct {
     view: *RequestPage,
     decoded: *EntryRow,
     failure: ?error{CorruptStore} = null,
+
+    pub fn spillRoom(batch: *EntryBatch) *rsql.Spill.Room {
+        return &batch.view.page.?.room;
+    }
 
     pub fn visit(batch: *EntryBatch, row: *const EntryRow) bool {
         return batch.take(row);
@@ -2019,7 +2065,7 @@ const EntryBatch = struct {
         };
         view.entries_end += 1;
         const page = view.page.?;
-        page.keep(.batch, row.content_ref, &row.bytes);
+        page.keep(.batch, row.content_ref, row.bytes.bytes);
         if (row.entry_kind == 3) {
             page.empty_bag_id = rsql.Positive.optional(row.empty_bag_id);
             const item = &page.items[page.items_end];
@@ -2033,7 +2079,7 @@ const EntryBatch = struct {
                 } else value;
             }
             page.items_end += 1;
-            inline for (item_fields) |field| page.keep(.batch, @field(row, field ++ "_ref"), &@field(row, field ++ "_bytes"));
+            inline for (item_fields) |field| page.keep(.batch, @field(row, field ++ "_ref"), @field(row, field ++ "_bytes").bytes);
         }
         return true;
     }
@@ -2110,8 +2156,6 @@ fn nextOrdinaryHistoricalEntry(a: *ReadAccess, view: *RequestPage, after_positio
 
 const page_inline_bytes = 16 * 1024;
 
-const InlineBytes = rsql.Blob(page_inline_bytes);
-
 const tool_batch = 16;
 const result_batch = 16;
 
@@ -2141,7 +2185,7 @@ const part_content = rsql.Read(.{
         c_digest: ?[32]u8,
         c_private: ?bool,
         c_form: ?u8,
-        c_bytes: ?InlineBytes,
+        c_bytes: rsql.Spill,
     },
     .cardinality = .each,
 });
@@ -2230,9 +2274,8 @@ const Page = struct {
     batch: Shelf(entry_batch * (2 + item_fields.len) + part_batch * 2 + 1),
     held: Shelf(tool_batch * 2),
     bytes: [arena_bytes]u8,
+    room: rsql.Spill.Room,
 
-    const inline_bytes = page_inline_bytes;
-    const Bytes = InlineBytes;
     const part_batch = packed_parts.capacity;
 
     const arena_bytes = 128 * 1024;
@@ -2257,6 +2300,7 @@ const Page = struct {
     fn Shelf(comptime capacity: usize) type {
         return struct {
             ids: [capacity]u64,
+            starts: [capacity]u32,
             stops: [capacity]u32,
             count: usize,
         };
@@ -2404,8 +2448,8 @@ const Page = struct {
             .action_gone = row.action_gone orelse return error.CorruptStore,
         };
         page.results_prefetched += 1;
-        page.keep(.batch, row.call_id_ref, &row.call_id_bytes);
-        page.keep(.batch, row.content_ref, &row.bytes);
+        page.keep(.batch, row.call_id_ref, row.call_id_bytes.bytes);
+        page.keep(.batch, row.content_ref, row.bytes.bytes);
     }
 
     fn startGroup(page: *Page, position: u64) void {
@@ -2424,44 +2468,77 @@ const Page = struct {
         const kept = @typeInfo(@TypeOf(out.*)).@"struct";
         comptime {
             var bytes: usize = 0;
-            for (columns.field_types) |Field| bytes += @intFromBool(Field == ?Bytes);
+            for (columns.field_types) |Field| bytes += @intFromBool(Field == rsql.Spill);
             std.debug.assert(kept.field_names.len + bytes + @intFromBool(@hasField(@TypeOf(row.*), "slot")) == columns.field_names.len);
         }
         inline for (kept.field_names) |name| @field(out, name) = @field(row, name);
-        inline for (columns.field_names, columns.field_types) |name, Field| if (Field == ?Bytes) {
+        inline for (columns.field_names, columns.field_types) |name, Field| if (Field == rsql.Spill) {
             const id = name[0 .. name.len - "_bytes".len] ++ "_ref";
-            page.keep(side, @field(row, id), &@field(row, name));
+            page.keep(side, @field(row, id), @field(row, name).bytes);
         };
     }
 
     fn free(page: *const Page) struct { start: usize, end: usize } {
-        return .{
-            .start = if (page.batch.count == 0) 0 else page.batch.stops[page.batch.count - 1],
-            .end = if (page.held.count == 0) arena_bytes else page.held.stops[page.held.count - 1],
-        };
+        var start: usize = 0;
+        for (page.batch.stops[0..page.batch.count]) |stop| start = @max(start, stop);
+        var end: usize = arena_bytes;
+        for (page.held.starts[0..page.held.count]) |held| end = @min(end, held);
+        return .{ .start = start, .end = end };
     }
 
-    fn keep(page: *Page, comptime side: Side, id: anytype, bytes: *const ?Bytes) void {
-        const content = (@as(?rsql.Positive, id) orelse return).get();
-        const whole = if (bytes.*) |*value| value.slice() else return;
+    fn shelve(page: *Page, comptime side: Side, count: usize) void {
+        @field(page, @tagName(side)).count = count;
+        page.refreshRoom();
+    }
+
+    fn refreshRoom(page: *Page) void {
         const room = page.free();
+        page.room.free = page.bytes[room.start..room.end];
+    }
+
+    fn keep(page: *Page, comptime side: Side, id: anytype, bytes: ?[]const u8) void {
+        const content = (@as(?rsql.Positive, id) orelse return).get();
+        const whole = bytes orelse return;
         const shelf = &@field(page, @tagName(side));
-        if (shelf.count == shelf.ids.len or whole.len > room.end - room.start) return;
+        if (shelf.count == shelf.ids.len) return;
         if (std.mem.findScalar(u64, shelf.ids[0..shelf.count], content) != null) return;
+        const start = page.place(side, whole) orelse return;
+        shelf.ids[shelf.count] = content;
+        shelf.starts[shelf.count] = @intCast(start);
+        shelf.stops[shelf.count] = @intCast(start + whole.len);
+        page.shelve(side, shelf.count + 1);
+    }
+
+    fn place(page: *Page, comptime side: Side, whole: []const u8) ?usize {
+        const arena: []const u8 = &page.bytes;
+        const room = page.free();
+        const offset = @intFromPtr(whole.ptr) -% @intFromPtr(arena.ptr);
+        if (offset < arena_bytes) {
+            std.debug.assert(offset + whole.len <= arena_bytes);
+            if (side == .batch) return offset;
+            const row_end = @intFromPtr(page.room.end()) - @intFromPtr(arena.ptr);
+            if (whole.len > room.end - row_end) return null;
+            std.mem.copyBackwards(u8, page.bytes[room.end - whole.len ..][0..whole.len], whole);
+            return room.end - whole.len;
+        }
+        if (whole.len > room.end - room.start) return null;
         const start = if (side == .batch) room.start else room.end - whole.len;
         @memcpy(page.bytes[start..][0..whole.len], whole);
-        shelf.ids[shelf.count] = content;
-        shelf.stops[shelf.count] = @intCast(if (side == .batch) start + whole.len else start);
-        shelf.count += 1;
+        return start;
+    }
+
+    fn spillRoom(page: *Page) *rsql.Spill.Room {
+        return &page.room;
     }
 
     fn find(page: *const Page, id: u64, length: u64) ?[]const u8 {
-        const whole = if (std.mem.findScalar(u64, page.batch.ids[0..page.batch.count], id)) |index|
-            page.bytes[if (index == 0) 0 else page.batch.stops[index - 1]..page.batch.stops[index]]
+        const shelf = if (std.mem.findScalar(u64, page.batch.ids[0..page.batch.count], id)) |index|
+            .{ page.batch.starts[index], page.batch.stops[index] }
         else if (std.mem.findScalar(u64, page.held.ids[0..page.held.count], id)) |index|
-            page.bytes[page.held.stops[index]..if (index == 0) arena_bytes else page.held.stops[index - 1]]
+            .{ page.held.starts[index], page.held.stops[index] }
         else
             return null;
+        const whole = page.bytes[shelf[0]..shelf[1]];
         return if (whole.len == length) whole else null;
     }
 
@@ -2470,13 +2547,17 @@ const Page = struct {
         decoded: *part_content.Row,
         damaged: bool = false,
 
+        pub fn spillRoom(visitor: *PartContent) *rsql.Spill.Room {
+            return &visitor.page.room;
+        }
+
         pub fn visit(visitor: *PartContent, row: *const part_content.Row) bool {
             const page = visitor.page;
             const field = content_domain.Field.of(row, "c") catch {
                 visitor.damaged = true;
                 return false;
             };
-            page.keep(.batch, row.c_ref, &row.c_bytes);
+            page.keep(.batch, row.c_ref, row.c_bytes.bytes);
             for (page.parts[0..page.parts_end]) |*part| {
                 if (part.record.text_content_id == row.c_ref.get()) part.own = field;
                 if (part.record.extras_content_id == row.c_ref.get()) part.bag = field;
@@ -2491,6 +2572,10 @@ const Page = struct {
         decoded: *set_tools.Row,
         keyed: Keyed(Page, tool_batch, tool_rows) = .{},
 
+        pub fn spillRoom(tools: *Tools) *rsql.Spill.Room {
+            return tools.keyed.room();
+        }
+
         pub fn visit(tools: *Tools, row: *const set_tools.Row) bool {
             const page = tools.keyed.route(row.slot) orelse return !tools.keyed.failed;
             page.store(.held, row, &page.tools[page.tools_end]);
@@ -2502,6 +2587,10 @@ const Page = struct {
     pub const Results = struct {
         page: *Page,
         decoded: *group_results.Row,
+        pub fn spillRoom(results: *Results) *rsql.Spill.Room {
+            return &results.page.room;
+        }
+
         pub fn visit(results: *Results, row: *const group_results.Row) bool {
             const page = results.page;
             page.store(.batch, row, &page.results[page.results_end]);
@@ -2523,7 +2612,7 @@ const Page = struct {
     }
 
     fn startTools(page: *Page, view: *const RequestPage, walk: ToolWalk, ordinal: u64) void {
-        if (view.inline_readers == 0) page.held.count = 0;
+        if (view.inline_readers == 0) page.shelve(.held, 0);
         page.tools_end = 0;
         page.tools_walk = walk;
         page.tools_from = ordinal;
@@ -2755,7 +2844,7 @@ fn partsFrom(a: *ReadAccess, view: *RequestPage) !void {
         if (row.first_ordinal != cursor.next) return error.CorruptStore;
         try appendParts(page, cursor.position, cursor.next, cursor.count, row.item_parts.slice());
     }
-    if (view.inline_readers == 0) page.batch.count = page.entry_bytes_count;
+    if (view.inline_readers == 0) page.shelve(.batch, page.entry_bytes_count);
     for (page.parts[0..page.parts_end]) |*part| {
         if (!part.known(page.empty_bag_id)) break;
     } else return;
@@ -2876,13 +2965,13 @@ const group_results = rsql.Read(.{
         call_id_digest: ?[32]u8,
         call_id_private: ?bool,
         call_id_form: ?u8,
-        call_id_bytes: ?InlineBytes,
+        call_id_bytes: rsql.Spill,
         output_ref: ?rsql.Positive,
         output_length: ?u64,
         output_digest: ?[32]u8,
         output_private: ?bool,
         output_form: ?u8,
-        output_bytes: ?InlineBytes,
+        output_bytes: rsql.Spill,
         action_gone: bool,
     },
     .cardinality = .each,

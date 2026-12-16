@@ -256,6 +256,7 @@ const Run = struct {
     bash_places: Reserved(bash_paths.Places) = .empty,
     slots: SlotTable = .{},
     slot_changes: u64 = 0,
+    controls_through: u64 = 0,
 
     fn dispatchCapacity(self: *const Run) DispatchCapacity {
         var capacity = self.custody.dispatchCapacity(true);
@@ -375,12 +376,10 @@ const AttemptOwner = struct {
     model: model_refusals.Model = .{},
 };
 
-const model_unavailable_code = "provider_model_unavailable";
-
 const ModelOutcome = enum { served, refused, unrelated, none };
 
 fn modelOutcome(code: []const u8) ModelOutcome {
-    return if (std.mem.eql(u8, code, model_unavailable_code)) .refused else .unrelated;
+    return if (failure_class.of(code) == .model) .refused else .unrelated;
 }
 
 fn noteModelOutcome(usage: *ConnectionUsage, routed: ?provider.TurnStateKey, model: model_refusals.Model, outcome: ModelOutcome) void {
@@ -392,11 +391,12 @@ fn noteModelOutcome(usage: *ConnectionUsage, routed: ?provider.TurnStateKey, mod
     });
 }
 
-fn refreshRefusedModel(run: *Run, routed: ?provider.TurnStateKey, outcome: ModelOutcome) void {
+fn recordModelOutcome(shared: Shared, routed: ?provider.TurnStateKey, model: model_refusals.Model, outcome: ModelOutcome) void {
+    noteModelOutcome(shared.usage, routed, model, outcome);
     if (outcome != .refused) return;
     const turn = routed orelse return;
-    _ = run.shared.model_lists.request(turn.provider);
-    run.shared.lifecycle.wakeDispatch();
+    _ = shared.model_lists.request(turn.provider);
+    shared.lifecycle.wakeDispatch();
 }
 
 test "MRF-11 a model outcome is recorded from the captured routed turn: a refusal at its epoch holds until the captured success clears it, and an unrouted attempt records nothing" {
@@ -416,28 +416,32 @@ test "MRF-11 a model outcome is recorded from the captured routed turn: a refusa
     try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
 }
 
-test "MRF-12 an HTTP refusal and a streamed refusal are one outcome; an unrelated rejection leaves the memory as it was; a served turn clears a refusal at its epoch" {
-    var usage: ConnectionUsage = .init(std.testing.io);
-    const codex = provider_route.nameOf(.codex);
+test "MRF-12 a routed refusal requests a refresh even if the connection has changed owner" {
+    const name = provider_route.nameOf(.codex);
+    var served: providers.Providers = .{};
+    try served.table.set(name, .{ .endpoint = "https://example.test/v1/responses", .credential = .{ .key_file = .{ .key = "synthetic" } }, .list = .openai });
+    var host: Fixture = .{
+        .io = std.testing.io,
+        .allocator = std.testing.allocator,
+        .lease = undefined,
+        .store = undefined,
+        .model_lists = .init(std.testing.io, std.testing.allocator, &served, &.{}),
+    };
+    defer host.model_lists.deinit();
+    var parts: TestParts = undefined;
+    parts.attach(&host, undefined);
+    const shared = testing_parts.sharedOf(&host);
     var model: model_refusals.Model = .{};
     try model.set("gpt-6.1-sol");
-    usage.begin(codex, 4);
-    const routed: ?provider.TurnStateKey = .{ .provider = codex, .turn_id = 9, .epoch = 4 };
-    const http_refusal = modelOutcome(model_unavailable_code);
-    const streamed_refusal = modelOutcome(model_unavailable_code);
-    try std.testing.expectEqual(ModelOutcome.refused, http_refusal);
-    try std.testing.expectEqual(http_refusal, streamed_refusal);
-
-    noteModelOutcome(&usage, routed, model, http_refusal);
-    try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
-    noteModelOutcome(&usage, routed, model, modelOutcome("malformed_provider_output"));
-    try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
-    noteModelOutcome(&usage, routed, model, streamed_refusal);
-    try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
-    noteModelOutcome(&usage, routed, model, .served);
-    try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
-    noteModelOutcome(&usage, routed, model, modelOutcome("provider_quota"));
-    try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
+    const routed: provider.TurnStateKey = .{ .provider = name, .turn_id = 9, .epoch = 4 };
+    host.usage.begin(name, 5);
+    recordModelOutcome(shared, null, model, .refused);
+    recordModelOutcome(shared, routed, model, modelOutcome("provider_quota"));
+    try std.testing.expect(host.model_lists.startRefresh(name) == null);
+    recordModelOutcome(shared, routed, model, modelOutcome(transport_policy.refusalCode(.model_unavailable)));
+    try std.testing.expect(!host.usage.modelRefused(name, model.slice()));
+    try std.testing.expect(host.model_lists.startRefresh(name) != null);
+    try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
 }
 
 test "MRF-14 an outcome that is no evidence, or a decoded non-refusal, leaves a remembered refusal; accepted output clears it" {
@@ -447,13 +451,13 @@ test "MRF-14 an outcome that is no evidence, or a decoded non-refusal, leaves a 
     try model.set("gpt-6.1-sol");
     usage.begin(codex, 4);
     const routed: ?provider.TurnStateKey = .{ .provider = codex, .turn_id = 9, .epoch = 4 };
-    const no_evidence = [_]ModelOutcome{ .none, .unrelated };
+    const no_evidence = [_]ModelOutcome{ .none, modelOutcome("malformed_provider_output"), modelOutcome("provider_quota") };
     for (no_evidence) |outcome| {
         usage.noteModelOutcome(codex, "gpt-6.1-sol", 4, .refused);
         noteModelOutcome(&usage, routed, model, outcome);
         try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
     }
-    noteModelOutcome(&usage, routed, model, modelOutcome(model_unavailable_code));
+    noteModelOutcome(&usage, routed, model, modelOutcome(transport_policy.refusalCode(.model_unavailable)));
     try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
     noteModelOutcome(&usage, routed, model, .served);
     try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
@@ -515,6 +519,7 @@ const NamedScratchSlot = struct {
 
 const BashSlot = struct {
     attempt: action_attempt.Attempt,
+    session: ?change_ring.Id = null,
     execution: *bash.Execution,
     stop_accepted: bool = false,
     delivery: union(enum) {
@@ -547,26 +552,51 @@ const BashLane = struct {
     prepared: bash.Prepared,
 };
 
+const MappedBashLane = struct {
+    lane: BashLane,
+    arguments_head: store_module.ArgumentsHead,
+};
+
+comptime {
+    const page = std.heap.page_size_min;
+    if (std.mem.alignForward(usize, @sizeOf(MappedBashLane), page) != std.mem.alignForward(usize, @sizeOf(BashLane), page))
+        @compileError("a mapped Bash lane's arguments head must fit in the slack of the lane's own pages");
+}
+
 const BashLaneMemory = struct {
     base: BashLane,
-    mapped: [store_module.cohort_max - 1]?*BashLane,
+    base_head: ?*store_module.ArgumentsHead,
+    mapped: [store_module.cohort_max - 1]?*MappedBashLane,
 
     fn at(memory: *BashLaneMemory, lane: u8) *BashLane {
-        return if (lane == 0) &memory.base else memory.mapped[lane - 1].?;
+        return if (lane == 0) &memory.base else &memory.mapped[lane - 1].?.lane;
+    }
+
+    fn head(memory: *BashLaneMemory, lane: u8) ?*store_module.ArgumentsHead {
+        return if (lane == 0) memory.base_head else &memory.mapped[lane - 1].?.arguments_head;
     }
 
     fn reserve(memory: *BashLaneMemory, lane: u8) bool {
-        if (lane == 0 or memory.mapped[lane - 1] != null) return true;
-        const fresh = pages.Mapped(BashLane).map() catch return false;
+        if (lane == 0) {
+            if (memory.base_head == null) memory.base_head = if (pages.Mapped(store_module.ArgumentsHead).map()) |fresh| fresh.value else |_| null;
+            return true;
+        }
+        if (memory.mapped[lane - 1] != null) return true;
+        const fresh = pages.Mapped(MappedBashLane).map() catch return false;
         memory.mapped[lane - 1] = fresh.value;
         return true;
     }
 
     fn release(memory: *BashLaneMemory, lanes: []const u8) void {
         for (lanes) |lane| {
-            if (lane == 0) continue;
+            if (lane == 0) {
+                const held = memory.base_head orelse continue;
+                (pages.Mapped(store_module.ArgumentsHead){ .value = held }).unmap();
+                memory.base_head = null;
+                continue;
+            }
             const held = memory.mapped[lane - 1] orelse continue;
-            (pages.Mapped(BashLane){ .value = held }).unmap();
+            (pages.Mapped(MappedBashLane){ .value = held }).unmap();
             memory.mapped[lane - 1] = null;
         }
     }
@@ -846,7 +876,10 @@ fn moveSlot(
     payload: @FieldType(ExecutionSlot, @tagName(arm)),
 ) void {
     const token = slotToken(slot);
-    if (slot.* == .model_preparing) if (run.staged.take(slot.model_preparing.token.index)) |unused| unused.destroy();
+    if (slot.* == .model_preparing) if (run.staged.take(slot.model_preparing.token.index)) |unused| {
+        run.shared.store.noteCohort("StagedWasted", 1, run.shared.store.metricTrips());
+        unused.destroy();
+    };
     const from = slotCustody(slot);
     const action = isActionSlot(slot) or comptime switch (arm) {
         .bash_preparing, .bash, .bash_prepared_cleanup => true,
@@ -1447,8 +1480,7 @@ const NativeTurn = struct {
 
     pub noinline fn reconcileControls(self: *NativeTurn) void {
         self.workspace.model_admission.deinit();
-        cancelSupersededTransfers(self.run, self.workspace);
-        stopSupersededBash(self.run, self.workspace);
+        reconcileControlsSince(self.run, self.workspace);
     }
 
     pub noinline fn advanceDurableLaunches(self: *NativeTurn) bool {
@@ -1572,12 +1604,27 @@ const NativeTurn = struct {
         const store = self.run.shared.store;
         const mail = (store.nextDelivery() catch |err| return self.deliveryFailure(err)) orelse return false;
         const faults = self.run.shared.probes.storeFaults(.action_result);
-        switch (mail.row.kind) {
-            .stop => switch (store.receiveStop(&mail, faults)) {
-                .applied => self.run.shared.lifecycle.noteControlsChanged(),
-                .replayed, .gone => {},
-                .conflict, .infrastructure_failure => return self.deliveryFailure(error.CanonicalStoreFailure),
+        var arena: std.heap.ArenaAllocator = .init(self.run.shared.allocator);
+        defer arena.deinit();
+        const receipt = switch (mail.row.kind) {
+            .stop => store.receiveStop(&mail, faults),
+            .ending, .input, .event => blk: {
+                const answer = if (mail.ending) |*ending| ending.answer else null;
+                const captured: ?store_module.MessageCapture = if (answer) |reference|
+                    session_skills.bindTo(arena.allocator(), self.run.shared.io, store, mail.target(), .{ .stored = .{ .store = store, .reference = reference } }) catch |err| switch (err) {
+                        error.OutOfMemory => return false,
+                        else => return self.deliveryFailure(err),
+                    }
+                else
+                    null;
+                break :blk store.receiveEnding(&mail, if (captured) |*value| value else null, faults) catch |err| return self.deliveryFailure(err);
             },
+        };
+        switch (receipt) {
+            .applied => if (mail.row.kind == .stop) self.run.shared.lifecycle.noteControlsChanged(),
+            .replayed, .gone => {},
+            .deferred => return false,
+            .conflict, .infrastructure_failure => return self.deliveryFailure(error.CanonicalStoreFailure),
         }
         return store.acknowledgeDelivery(&mail, faults) catch |err| self.deliveryFailure(err);
     }
@@ -1733,23 +1780,11 @@ const NativeTurn = struct {
             preparation.deinit();
             return true;
         }
-        if (preparation.pendingReady()) return false;
-        const progress = self.run.shared.store.admitModelAttemptStep(
-            preparation.kind.?,
-            self.run.shared.probes.storeFaults(.attempt_admission),
-            null,
-            preparation,
-        ) catch |err| {
-            preparation.deinit();
+        return self.run.shared.store.advanceModelAdmissionReads(preparation) catch |err| {
             self.run.shared.lifecycle.fenceDispatch("Attempt admission preflight", err);
             self.fenced = true;
             return true;
         };
-        switch (progress) {
-            .progress => {},
-            .done => |admitted| std.debug.assert(admitted == null),
-        }
-        return true;
     }
 
     noinline fn admitModel(self: *NativeTurn, requested: store_module.ModelAdmissionKind) execution_turn.Admission {
@@ -1923,21 +1958,14 @@ noinline fn finishListing(run: *Run, reactor: *provider.Reactor, kind: listing_s
 fn recordUsage(run: *Run, name: @import("connection.zig").Name, epoch: u64, account: provider.AccountEmail, body: []const u8, scratch: *[usage_fetch.parse_scratch_bytes]u8) void {
     const windows = usage_fetch.parse(body, scratch);
     run.shared.usage.nameAccount(name, epoch, account.slice() orelse "");
-    run.shared.usage.record(.{
-        .binding = std.mem.zeroes(@FieldType(provider.AllowanceObservation, "binding")),
-        .provider = name,
+    const now = std.Io.Clock.real.now(run.shared.io).toSeconds();
+    const seen = std.Io.Clock.awake.now(run.shared.io).nanoseconds;
+    run.shared.usage.record(.{ .device = .{
+        .name = name,
         .epoch = epoch,
-        .status = 200,
-        .observed_at = std.Io.Clock.real.now(run.shared.io).toSeconds(),
-        .seen = @intCast(std.Io.Clock.awake.now(run.shared.io).nanoseconds),
-        .primary = allowanceOf(windows.primary),
-        .secondary = allowanceOf(windows.secondary),
-    });
-}
-
-fn allowanceOf(maybe: ?@import("protocol.zig").UsageWindow) provider.AllowanceWindow {
-    const window = maybe orelse return .{};
-    return .{ .used = .{ .value = window.used_percent }, .minutes = .{ .value = window.minutes }, .reset_at = if (window.reset_at) |at| .{ .value = at } else .missing };
+        .seen = @intCast(seen),
+        .reading = .{ .observed_at = @intCast(@max(now, 0)), .primary = windows.primary, .secondary = windows.secondary },
+    } });
 }
 
 noinline fn saveCatalogAnswer(store: *store_module.Store, work: *ListingWork, status: u16, body: []const u8) !void {
@@ -2227,66 +2255,133 @@ test "a completed Transfer finds its own slot and nothing else" {
     try std.testing.expect(slotOfTransfer(&slots, stale) == null);
 }
 
-fn cancelSupersededTransfers(run: *Run, workspace: *Workspace) void {
-    inline for (.{ .model_preparing, .model_authenticating, .model_refreshing, .model_failure_preparing, .provider }) |kind| {
-        var walk = run.slots.each(kind);
-        while (walk.next()) |slot| switch (slot.*) {
-            .model_preparing => |active| {
-                const superseded = run.shared.store.operationSupersededByControl(active.binding) catch |err| {
-                    run.shared.lifecycle.fenceDispatch("preparation control reconciliation", err);
-                    return;
-                };
-                const control = superseded orelse continue;
-                run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), active.binding);
-                if (!active.queued) workspace.model_preparation.cancel();
-                finishCustodyNow(run, slot);
-            },
-            .model_authenticating => |*active| {
-                if (active.cancelled) continue;
-                const superseded = run.shared.store.operationSupersededByControl(active.owner.binding) catch |err| {
-                    run.shared.lifecycle.fenceDispatch("authentication control reconciliation", err);
-                    return;
-                };
-                if (superseded) |control| {
-                    run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), active.owner.binding);
-                    active.cancelled = true;
-                }
-            },
-            .model_refreshing => |*active| {
-                if (active.cancelled) continue;
-                const superseded = run.shared.store.operationSupersededByControl(active.owner.binding) catch |err| {
-                    run.shared.lifecycle.fenceDispatch("refresh control reconciliation", err);
-                    return;
-                };
-                if (superseded) |control| {
-                    run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), active.owner.binding);
-                    active.cancelled = true;
-                }
-            },
-            .model_failure_preparing => |*active| {
-                const superseded = run.shared.store.operationSupersededByControl(active.owner.binding) catch |err| {
-                    run.shared.lifecycle.fenceDispatch("overflow control reconciliation", err);
-                    return;
-                };
-                if (superseded) |control| {
-                    run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), active.owner.binding);
-                    active.deinit();
-                    finishCustodyNow(run, slot);
-                }
-            },
-            .provider => |*active| {
-                const superseded = run.shared.store.operationSupersededByControl(active.owner.binding) catch |err| {
-                    run.shared.lifecycle.fenceDispatch("control reconciliation", err);
-                    return;
-                };
-                const control = superseded orelse continue;
-                const owner = active.owner;
-                run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), owner.binding);
-                active.transfer.deinit();
-                finishCustodyNow(run, slot);
-            },
-            .free, .bash_preparing, .bash, .bash_prepared_cleanup, .named_scratch => {},
+const ControlScan = struct {
+    run: *Run,
+    workspace: *Workspace,
+    since: u64,
+    through: ?u64 = null,
+    fenced: bool = false,
+    models: [width]store_module.SupersededModel = undefined,
+    model_slots: [width]*ExecutionSlot = undefined,
+    model_count: usize = 0,
+    bashes: [width]store_module.SupersededBash = undefined,
+    bash_slots: [width]*ExecutionSlot = undefined,
+    bash_count: usize = 0,
+
+    const width = store_module.superseded_keys;
+
+    fn addModel(scan: *ControlScan, slot: *ExecutionSlot, binding: store_module.AttemptBinding, watch: ?store_module.Watch) void {
+        const entry = &scan.models[scan.model_count];
+        entry.* = .{ .binding = binding, .session = if (watch) |known| known.session else null };
+        scan.model_slots[scan.model_count] = slot;
+        scan.model_count += 1;
+        if (scan.model_count == width) scan.flush();
+    }
+
+    fn addBash(scan: *ControlScan, slot: *ExecutionSlot, binding: store_module.ActionAttemptBinding, session: ?change_ring.Id) void {
+        const entry = &scan.bashes[scan.bash_count];
+        entry.* = .{ .binding = binding, .session = session };
+        scan.bash_slots[scan.bash_count] = slot;
+        scan.bash_count += 1;
+        if (scan.bash_count == width) scan.flush();
+    }
+
+    fn flush(scan: *ControlScan) void {
+        if (scan.fenced) return;
+        defer scan.model_count = 0;
+        defer scan.bash_count = 0;
+        const through = scan.run.shared.store.supersededSince(scan.since, scan.models[0..scan.model_count], scan.bashes[0..scan.bash_count]) catch |err| {
+            scan.run.shared.lifecycle.fenceDispatch("control reconciliation", err);
+            scan.fenced = true;
+            return;
         };
+        if (scan.through == null) scan.through = through;
+        for (scan.models[0..scan.model_count], scan.model_slots[0..scan.model_count]) |*model, slot| {
+            if (model.control) |*control| cancelSupersededTransfer(scan.run, scan.workspace, slot, control);
+        }
+        for (scan.bashes[0..scan.bash_count], scan.bash_slots[0..scan.bash_count]) |*found, slot| {
+            if (found.control) |*control| stopSupersededBash(scan.run, scan.workspace, slot, control);
+        }
+    }
+};
+
+fn reconcileControlsSince(run: *Run, workspace: *Workspace) void {
+    var scan: ControlScan = .{ .run = run, .workspace = workspace, .since = run.controls_through };
+    inline for (.{ .model_preparing, .model_authenticating, .model_refreshing, .model_failure_preparing, .provider, .bash_preparing, .bash }) |kind| {
+        var walk = run.slots.each(kind);
+        while (walk.next()) |slot| {
+            if (scan.fenced) return;
+            switch (slot.*) {
+                .model_preparing => |*active| scan.addModel(slot, active.binding, active.watch),
+                .model_authenticating => |*active| if (!active.cancelled) scan.addModel(slot, active.owner.binding, active.owner.watch),
+                .model_refreshing => |*active| if (!active.cancelled) scan.addModel(slot, active.owner.binding, active.owner.watch),
+                .model_failure_preparing => |*active| scan.addModel(slot, active.owner.binding, active.owner.watch),
+                .provider => |*active| scan.addModel(slot, active.owner.binding, active.owner.watch),
+                .bash_preparing => |*active| scan.addBash(slot, active.attempt.binding, if (active.admitted) |admitted| admitted.session else null),
+                .bash => |*active| scan.addBash(slot, active.attempt.binding, active.session),
+                .free, .bash_prepared_cleanup, .named_scratch => {},
+            }
+        }
+    }
+    scan.flush();
+    if (!scan.fenced) run.controls_through = scan.through orelse run.controls_through;
+}
+
+fn cancelSupersededTransfer(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, control: *const store_module.SupersedingControl) void {
+    switch (slot.*) {
+        .model_preparing => |active| {
+            run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), active.binding);
+            if (!active.queued) workspace.model_preparation.cancel();
+            finishCustodyNow(run, slot);
+        },
+        .model_authenticating => |*active| {
+            run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), active.owner.binding);
+            active.cancelled = true;
+        },
+        .model_refreshing => |*active| {
+            run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), active.owner.binding);
+            active.cancelled = true;
+        },
+        .model_failure_preparing => |*active| {
+            run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), active.owner.binding);
+            active.deinit();
+            finishCustodyNow(run, slot);
+        },
+        .provider => |*active| {
+            const owner = active.owner;
+            run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), owner.binding);
+            active.transfer.deinit();
+            finishCustodyNow(run, slot);
+        },
+        else => unreachable,
+    }
+}
+
+fn stopSupersededBash(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, control: *const store_module.SupersedingControl) void {
+    switch (slot.*) {
+        .bash_preparing => {
+            run.shared.probes.traceActionControl("effect_stop_requested", control.command_key.slice(), slot.bash_preparing.attempt.binding);
+            const cleanup = takeBashPreparing(slot, workspace);
+            settleActionFailure(slot, .cancelled, "Bash was stopped before launch.");
+            discardBashResources(run, slot, cleanup);
+        },
+        .bash => |*active| {
+            if (active.stop_accepted) return;
+            active.stop_accepted = true;
+            run.shared.probes.traceActionControl("effect_stop_requested", control.command_key.slice(), active.attempt.binding);
+            const action = active.execution.requestStop(.now(run.shared.io, .awake));
+            run.shared.store.revokeActionSender(active.attempt.binding) catch |err| {
+                _ = failBash(run, slot, "Bash sender retirement", err);
+            };
+            run.shared.probes.traceActionControlOutcome(
+                "lifecycle_action_attempted",
+                control.command_key.slice(),
+                action.attempted,
+                action.signal_failed,
+                active.attempt.binding,
+            );
+        },
+        else => unreachable,
     }
 }
 
@@ -2507,7 +2602,6 @@ noinline fn runNextCoreAction(run: *Run, capacity: DispatchCapacity, attempts: a
         .read_image => |call| if (images) |calls| calls.admit(attempts, toolResults(run), call) else .retry_later,
         .github_pr_watch => |call| if (watches) |calls| calls.admit(attempts, toolResults(run), call) else .retry_later,
         .timer => |call| if (timers) |calls| calls.admit(attempts, run.shared.allocator, run.shared.io, call) else .retry_later,
-        .ending => |*owed| runOwedEnding(run, owed),
         .forward => |id| runSessionForward(run, id),
         .auto_deny => |decision| runMessageDecline(run, decision.action_id, decision.session.slice()),
         .unavailable_arguments => |call| runUnavailableArguments(run, call),
@@ -2547,27 +2641,6 @@ noinline fn runMessageDecline(run: *Run, action_id: u64, session: []const u8) ex
     }
 }
 
-noinline fn runOwedEnding(run: *Run, owed: *const store_module.OwedEnding) execution_turn.Admission {
-    if (owed.gone) return runSessionForward(run, owed.inbox_id);
-    var arena_state: std.heap.ArenaAllocator = .init(run.shared.allocator);
-    defer arena_state.deinit();
-    const captured: ?store_module.MessageCapture = if (owed.answer != null and !owed.quiet)
-        session_skills.bindTo(arena_state.allocator(), run.shared.io, run.shared.store, owed.parent.slice(), .{ .stored = .{ .store = run.shared.store, .reference = owed.answer.? } }) catch |err| switch (err) {
-            error.OutOfMemory => return .retry_later,
-            else => {
-                run.shared.lifecycle.fenceDispatch("child ending", err);
-                return .retry_later;
-            },
-        }
-    else
-        null;
-    _ = run.shared.store.deliverChildEndingBound(owed.turn_id, if (captured) |*value| value else null, run.shared.probes.storeFaults(.action_result)) catch |err| {
-        run.shared.lifecycle.fenceDispatch("child ending", err);
-        return .retry_later;
-    };
-    return .admitted;
-}
-
 noinline fn runSessionForward(run: *Run, inbox_id: u64) execution_turn.Admission {
     _ = run.shared.store.deliverSessionForward(inbox_id, run.shared.probes.storeFaults(.action_result)) catch |err| {
         run.shared.lifecycle.fenceDispatch("session forward", err);
@@ -2577,7 +2650,7 @@ noinline fn runSessionForward(run: *Run, inbox_id: u64) execution_turn.Admission
 }
 
 noinline fn runMessageAgent(run: *Run, input: *const store_module.CoreActionInput) execution_turn.Admission {
-    const arguments_bytes = run.shared.allocator.alloc(u8, std.math.cast(usize, input.arguments.length) orelse return .retry_later) catch return .retry_later;
+    const arguments_bytes = run.shared.allocator.alloc(u8, std.math.cast(usize, input.arguments.reference.length) orelse return .retry_later) catch return .retry_later;
     defer run.shared.allocator.free(arguments_bytes);
     run.shared.store.readCoreArguments(input, arguments_bytes) catch |err| {
         run.shared.lifecycle.fenceDispatch("core tool input", err);
@@ -2708,8 +2781,8 @@ const ListModels = struct {
     };
 
     fn read(store: *store_module.Store, arena: std.mem.Allocator, input: *const store_module.CoreActionInput) !?Request {
-        if (input.arguments.length > 4096) return null;
-        const bytes = try arena.alloc(u8, @intCast(input.arguments.length));
+        if (input.arguments.reference.length > 4096) return null;
+        const bytes = try arena.alloc(u8, @intCast(input.arguments.reference.length));
         try store.readCoreArguments(input, bytes);
         return parse(arena, bytes);
     }
@@ -2749,10 +2822,10 @@ noinline fn runSkill(run: *Run, input: *const store_module.CoreActionInput) exec
     defer memory.deinit();
     const arena = memory.allocator();
     var request: protocol.SkillRequest = .{};
-    const check: tools.core_tools.StartAgentCheck = if (input.arguments.length > tools.core_tools.skill_max_argument_bytes)
+    const check: tools.core_tools.StartAgentCheck = if (input.arguments.reference.length > tools.core_tools.skill_max_argument_bytes)
         .{ .rejected = "the arguments take more than 4096 bytes" }
     else checked: {
-        const bytes = arena.alloc(u8, @intCast(input.arguments.length)) catch return .retry_later;
+        const bytes = arena.alloc(u8, @intCast(input.arguments.reference.length)) catch return .retry_later;
         run.shared.store.readCoreArguments(input, bytes) catch |err| {
             run.shared.lifecycle.fenceDispatch("skill core input", err);
             return .retry_later;
@@ -2782,10 +2855,10 @@ noinline fn runStartAgent(run: *Run, input: *const store_module.CoreActionInput)
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const start = arena.create(tools.core_tools.StartAgent) catch return .retry_later;
-    const check: tools.core_tools.StartAgentCheck = if (input.arguments.length > tools.core_tools.start_agent_max_argument_bytes)
+    const check: tools.core_tools.StartAgentCheck = if (input.arguments.reference.length > tools.core_tools.start_agent_max_argument_bytes)
         .{ .rejected = std.fmt.comptimePrint("the arguments take more than {d} bytes", .{tools.core_tools.start_agent_max_argument_bytes}) }
     else check: {
-        const bytes = arena.alloc(u8, @intCast(input.arguments.length)) catch return .retry_later;
+        const bytes = arena.alloc(u8, @intCast(input.arguments.reference.length)) catch return .retry_later;
         run.shared.store.readCoreArguments(input, bytes) catch |err| {
             run.shared.lifecycle.fenceDispatch("core tool input", err);
             return .retry_later;
@@ -2907,6 +2980,7 @@ fn prepareBashAttempt(run: *Run, workspace: *Workspace, slot: *ExecutionSlot) vo
     const active = &slot.bash_preparing;
     active.stage = .preparing;
     const input = &workspace.bash_lanes.at(active.lane).input;
+    const head = workspace.bash_lanes.head(active.lane);
     const action_binding = active.attempt.binding;
     run.shared.probes.traceAction("bash_prepare_start", action_binding);
     const arguments = run.shared.store.locate(input.runner.bash.arguments);
@@ -2914,6 +2988,7 @@ fn prepareBashAttempt(run: *Run, workspace: *Workspace, slot: *ExecutionSlot) vo
         bashScratch(run),
         run.shared.allocator,
         arguments,
+        if (head) |kept| kept.of(input.runner.bash.arguments) else &.{},
         input,
         run.shared.lease.paths.selector(),
         run.settings.bash_path,
@@ -3116,8 +3191,10 @@ fn startDurableBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared, t
         },
     }
     const attempt = slot.bash_preparing.attempt;
+    const admitted = slot.bash_preparing.admitted;
     moveSlot(run, slot, .bash, .{
         .attempt = attempt,
+        .session = if (admitted) |known| known.session else null,
         .execution = &work.execution,
     });
     if (run.bash_ready) |set| set.watch(slot.bash.execution, @intCast(token.index));
@@ -3128,52 +3205,6 @@ fn startDurableBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared, t
 
 fn startBash(context: anytype) !void {
     context.work.* = .{ .execution = try context.prepared.launch(context.bash_facts, context.shared.lease.paths.runtimeHint(), context.refused, context.places) };
-}
-
-fn stopSupersededBash(run: *Run, workspace: *Workspace) void {
-    inline for (.{ .bash_preparing, .bash }) |kind| {
-        var walk = run.slots.each(kind);
-        while (walk.next()) |slot| switch (slot.*) {
-            .bash_preparing => {
-                const control = switch (slot.bash_preparing.attempt.stopped()) {
-                    .fenced => return,
-                    .running => continue,
-                    .stopped => |control| control,
-                };
-                run.shared.probes.traceActionControl("effect_stop_requested", control.command_key.slice(), slot.bash_preparing.attempt.binding);
-                var cleanup = takeBashPreparing(slot, workspace);
-                settleActionFailure(slot, .cancelled, "Bash was stopped before launch.");
-                if (cleanup.reclaim(bashScratch(run))) |failed| {
-                    retainBashPreparedCleanup(run, slot, cleanup, failed);
-                    continue;
-                }
-                finishCustodyNow(run, slot);
-            },
-            .bash => |*active| {
-                const control = switch (active.attempt.stopped()) {
-                    .fenced => return,
-                    .running => continue,
-                    .stopped => |control| control,
-                };
-                if (!active.stop_accepted) {
-                    active.stop_accepted = true;
-                    run.shared.probes.traceActionControl("effect_stop_requested", control.command_key.slice(), active.attempt.binding);
-                    const action = active.execution.requestStop(.now(run.shared.io, .awake));
-                    run.shared.store.revokeActionSender(active.attempt.binding) catch |err| {
-                        _ = failBash(run, slot, "Bash sender retirement", err);
-                    };
-                    run.shared.probes.traceActionControlOutcome(
-                        "lifecycle_action_attempted",
-                        control.command_key.slice(),
-                        action.attempted,
-                        action.signal_failed,
-                        active.attempt.binding,
-                    );
-                }
-            },
-            else => {},
-        };
-    }
 }
 
 noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
@@ -3328,28 +3359,30 @@ fn admitNewAttempt(
         return .no_work;
     }
     if (pending.pending() and !pending.pendingReady()) return .progress;
-    const lanes = store_module.cohort_max -| (run.slots.count(.model_preparing) + run.slots.count(.model_authenticating));
-    var tokens: [store_module.cohort_max]execution.CustodyToken = undefined;
-    var width: usize = 0;
-    while (width < lanes) : (width += 1) {
-        if (!coverNextCall(run)) break;
-        tokens[width] = run.custody.reserve() orelse break;
-    }
-    if (width == 0) return if (lanes != 0 and run.custody.dispatchCapacity(true).hasCredit()) .retry_later else .no_work;
+    const lanes: AdmissionLanes = .reserve(run);
+    if (lanes.width == 0) return lanes.idle(run);
+    const width = lanes.width;
+    const tokens = &lanes.tokens;
     var timing: store_module.Faults.AdmissionTiming = undefined;
     var faults = run.shared.probes.storeFaults(.attempt_admission);
     if (run.shared.probes.hooks.phase_trace) faults.admission_timing = &timing;
+    const engaged = startedModel(run) != null;
     startOldestModel(run, preparation);
     var starts: [store_module.max_request_starts]store_module.HistoricalStart = undefined;
     var staged: [store_module.max_request_starts]?*StagedStart = @splat(null);
     var count: usize = 0;
     var prepared: ?store_module.HistoricalStart = null;
     if (run.shared.store.startsRideAdmission()) {
-        if (run.requestStart(preparation)) |start| if (start.reserve()) {
-            prepared = start;
-            starts[0] = start;
+        if (run.requestStart(preparation)) |start| {
+            if (start.reserve()) {
+                prepared = start;
+                starts[0] = start;
+                count = 1;
+            }
+        } else if (!engaged and startedModel(run) != null) {
+            starts[0] = openedStart(run, preparation);
             count = 1;
-        };
+        }
         var room = run.staged.room();
         while (count < @min(width, starts.len) and room != 0) : (room -= 1) {
             const record = StagedStart.create(run) orelse break;
@@ -3369,7 +3402,7 @@ fn admitNewAttempt(
         return .retry_later;
     };
     for (tokens[admitted..width]) |token| run.custody.releaseUnused(token) catch unreachable;
-    if (faults.admission_timing != null and admitted != 0) run.shared.probes.traceAdmission(admissions[0].permit.binding, faults.admission_timing.?.*);
+    if (faults.admission_timing) |sample| for (admissions[0..admitted]) |*admission| run.shared.probes.traceAdmission(admission.permit.binding, sample.*);
     for (admissions[0..admitted], tokens[0..admitted]) |*admission, token| {
         const record = for (&staged) |*held| {
             const found = held.* orelse continue;
@@ -3380,9 +3413,37 @@ fn admitNewAttempt(
         } else null;
         _ = beginAdmittedAttempt(run, token, admission, preparation, record);
     }
-    for (staged) |record| if (record) |unused| unused.destroy();
+    for (staged) |record| if (record) |unused| {
+        run.shared.store.noteCohort("StagedUnadmitted", 1, run.shared.store.metricTrips());
+        unused.destroy();
+    };
     if (admitted == 0) return if (pending.pending()) .progress else .no_work;
     return .admitted;
+}
+
+const AdmissionLanes = struct {
+    open: usize,
+    tokens: [store_module.cohort_max]execution.CustodyToken = undefined,
+    width: usize = 0,
+
+    fn reserve(run: *Run) AdmissionLanes {
+        var lanes: AdmissionLanes = .{ .open = store_module.cohort_max -| (run.slots.count(.model_preparing) + run.slots.count(.model_authenticating)) };
+        while (lanes.width < lanes.open) : (lanes.width += 1) {
+            if (!coverNextCall(run)) break;
+            lanes.tokens[lanes.width] = run.custody.reserve() orelse break;
+        }
+        return lanes;
+    }
+
+    fn idle(lanes: *const AdmissionLanes, run: *Run) execution_turn.Admission {
+        return if (lanes.open != 0 and run.custody.dispatchCapacity(true).hasCredit()) .retry_later else .no_work;
+    }
+};
+
+fn openedStart(run: *Run, preparation: *model_adapter.Preparation) store_module.HistoricalStart {
+    var start = startOf(run, preparation);
+    start.opened = true;
+    return start;
 }
 
 fn startOf(run: *Run, preparation: *model_adapter.Preparation) store_module.HistoricalStart {
@@ -3396,19 +3457,21 @@ fn admitRetryAttempt(
     scanned: *bool,
     due_ms: *?u64,
 ) execution_turn.Admission {
-    if (!coverNextCall(run)) return .retry_later;
-    const token = run.custody.reserve() orelse return .no_work;
-    const admitted = run.shared.store.tryAdmitNextModelRetry(active, run.shared.probes.storeFaults(.attempt_admission), due_ms) catch |err| {
-        run.custody.releaseUnused(token) catch unreachable;
+    const lanes: AdmissionLanes = .reserve(run);
+    if (lanes.width == 0) return lanes.idle(run);
+    const width = lanes.width;
+    const tokens = &lanes.tokens;
+    var admissions: [store_module.cohort_max]store_module.AttemptAdmission = undefined;
+    const admitted = run.shared.store.admitRetries(active, run.shared.probes.storeFaults(.attempt_admission), due_ms, admissions[0..width]) catch |err| {
+        for (tokens[0..width]) |token| run.custody.releaseUnused(token) catch unreachable;
         run.shared.lifecycle.fenceDispatch("retry Attempt admission", err);
         return .retry_later;
     };
-    scanned.* = admitted == null;
-    var admission = admitted orelse {
-        run.custody.releaseUnused(token) catch unreachable;
-        return .no_work;
-    };
-    return beginAdmittedAttempt(run, token, &admission, preparation, null);
+    for (tokens[admitted..width]) |token| run.custody.releaseUnused(token) catch unreachable;
+    scanned.* = admitted == 0;
+    if (admitted == 0) return .no_work;
+    for (admissions[0..admitted], tokens[0..admitted]) |*admission, token| _ = beginAdmittedAttempt(run, token, admission, preparation, null);
+    return .admitted;
 }
 
 fn beginAdmittedAttempt(
@@ -3486,6 +3549,7 @@ fn startOldestModel(run: *Run, preparation: *model_adapter.Preparation) void {
     slot.model_preparing.queued = false;
     const binding = slot.model_preparing.binding;
     if (run.staged.take(slot.model_preparing.token.index)) |staged| {
+        run.shared.store.noteCohort("StagedAdopted", 1, run.shared.store.metricTrips());
         staged.start(run).handOver(startOf(run, preparation));
         staged.destroy();
     } else {
@@ -3931,7 +3995,7 @@ fn completeTransfer(
 
 fn observeCompletion(run: *Run, active: *ProviderSlot, completion: provider.Completion) void {
     if (active.transfer.allowance) |observation| {
-        run.shared.usage.record(observation);
+        run.shared.usage.record(.{ .headers = observation });
         if (run.shared.probes.hooks.observe_allowance) server_host.writeAllowance(run.shared.allowance_diagnostic, observation);
     }
     run.shared.probes.traceCompletionQueue(completion.queued_after, active.owner.binding);
@@ -3957,8 +4021,7 @@ fn interpretTransfer(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, rou
     const active = &slot.provider;
     const owner = active.owner;
     var completed = completeSuccessfulTransfer(run, workspace, active, http_status);
-    noteModelOutcome(run.shared.usage, routed, owner.model, completed.model);
-    refreshRefusedModel(run, routed, completed.model);
+    recordModelOutcome(run.shared, routed, owner.model, completed.model);
     if (routed) |key| run.shared.store.connectionPauses().lift(key.provider.slice());
     switch (completed.next) {
         .cleanup => finishCustodyNow(run, slot),
@@ -3981,8 +4044,7 @@ fn failTransfer(
     const active = &slot.provider;
     const owner = active.owner;
     const code = transferFailureCode(active.rejection, failure, code_buffer);
-    noteModelOutcome(run.shared.usage, routed, owner.model, modelOutcome(code));
-    refreshRefusedModel(run, routed, modelOutcome(code));
+    recordModelOutcome(run.shared, routed, owner.model, modelOutcome(code));
     const routed_name = if (routed) |key| key.provider.slice() else null;
     const plan = execution.failurePlan(failure, .{
         .routed = routed_name,
@@ -4237,7 +4299,7 @@ fn settleValidatedOutput(run: *Run, workspace: *Workspace, binding: store_module
             } else if (coverNextCall(run)) {
                 const parts = run.execution.attempts(run.shared.store, probes, run.settings.background_after_ms);
                 const lane = lanes[0];
-                const attempt = try action_attempt.settleForBash(parts, binding, output, faults, capacity, run.settings.bash_timeout_ms, bash_labels, &workspace.bash_lanes.at(lane).input);
+                const attempt = try action_attempt.settleForBash(parts, binding, output, faults, capacity, run.settings.bash_timeout_ms, bash_labels, &workspace.bash_lanes.at(lane).input, workspace.bash_lanes.head(lane));
                 probes.traceOperation(if (attempt != null) "bash_direct" else "bash_offer_declined", binding);
                 return if (attempt) |admitted| .{ .attempt = admitted, .lane = lane } else null;
             } else probes.traceOperation("bash_cover_failed", binding);
@@ -5422,7 +5484,7 @@ test "forced refresh captures retire before custody publication across Store cla
         }, &retained);
         const epoch = slot.provider.transfer.routedTurn().?.epoch;
         fixture.host.usage.nameAccount(selected, epoch, "ada@example.com");
-        fixture.host.usage.record(.{
+        fixture.host.usage.record(.{ .headers = .{
             .binding = binding,
             .provider = selected,
             .epoch = epoch,
@@ -5430,7 +5492,7 @@ test "forced refresh captures retire before custody publication across Store cla
             .observed_at = 1,
             .seen = 1,
             .primary = .{ .used = .{ .value = 25 }, .minutes = .{ .value = 300 } },
-        });
+        } });
         defer if (slot.* == .provider) {
             slot.provider.transfer.deinit();
             finishCustodyNow(&fixture.run, slot);
@@ -5612,7 +5674,7 @@ test "cleanup publication follows complete execution retirement" {
     const work = try pages.Mapped(struct { preparation: bash.Preparation, prepared: bash.Prepared }).map();
     defer work.unmap();
     const preparation = &work.value.preparation;
-    if (preparation.start(scratch, std.testing.allocator, arguments_location, &input, root, default_bash_path, 11, .{})) |initial| {
+    if (preparation.start(scratch, std.testing.allocator, arguments_location, &.{}, &input, root, default_bash_path, 11, .{})) |initial| {
         var failure = initial;
         try failure.cleanup.cleanup(scratch);
         return failure.cause;
@@ -5751,7 +5813,7 @@ test "Bash leaves continuation to normal admission and releases both spills on l
         const work = try pages.Mapped(struct { preparation: bash.Preparation, prepared: bash.Prepared }).map();
         defer work.unmap();
         const preparation = &work.value.preparation;
-        if (preparation.start(scratch, std.testing.allocator, arguments_location, &input, root, default_bash_path, binding.action_id, .{})) |initial| {
+        if (preparation.start(scratch, std.testing.allocator, arguments_location, &.{}, &input, root, default_bash_path, binding.action_id, .{})) |initial| {
             var failure = initial;
             try failure.cleanup.cleanup(scratch);
             return failure.cause;
@@ -6414,6 +6476,7 @@ test "while a call prepares, one admission queues every ready chat without a req
     var directory = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{});
     defer directory.close(std.testing.io);
     const workspace = workspace_buffer[0..try directory.realPath(std.testing.io, &workspace_buffer)];
+    var sessions: [2]@FieldType(@import("command_reply.zig").AcceptedConfiguration, "session") = undefined;
     for (0..2) |i| {
         var name: [32]u8 = undefined;
         var command: wire_request.ConfigureCommand = .{};
@@ -6429,6 +6492,7 @@ test "while a call prepares, one admission queues every ready chat without a req
         command.configuration.reasoning_effort.state = .explicit_null;
         const configured = try storage.configure(&command, .{});
         try std.testing.expect(configured == .accepted);
+        sessions[i] = configured.accepted.session;
         const file = try tmp.dir.createFile(std.testing.io, try std.fmt.bufPrint(&name, "queued-message-{d}", .{i}), .{ .read = true });
         try file.writeStreamingAll(std.testing.io, "hello");
         try file.sync(std.testing.io);
@@ -6493,8 +6557,23 @@ test "while a call prepares, one admission queues every ready chat without a req
     try checkSharedPreparation(run.slots.entries(), &model_preparation, null);
     startOldestModel(&run, &model_preparation);
     try std.testing.expectEqual(started, startedModel(&run).?);
-    model_preparation.cancel();
-    for (run.slots.entries()) |*entry| if (entry.slot == .model_preparing) finishCustodyNow(&run, &entry.slot);
+
+    var workspace_state: Workspace = undefined;
+    workspace_state.model_preparation = model_preparation;
+    for ([_][]const u8{ "queued-stop-1", "queued-stop-0" }, [_]usize{ 1, 0 }) |key, index| {
+        var stop: protocol.SessionStopCommand = .{};
+        try stop.key.set(key);
+        try stop.session.set(sessions[index].slice());
+        try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+        reconcileControlsSince(&run, &workspace_state);
+        if (index == 1) {
+            try std.testing.expectEqual(@as(usize, 1), run.slots.count(.model_preparing));
+            try std.testing.expectEqual(started, startedModel(&run).?);
+            try std.testing.expect(workspace_state.model_preparation.state.active);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), run.slots.count(.model_preparing));
+    try std.testing.expect(!workspace_state.model_preparation.state.active);
 }
 
 test "closed Bash delivery retains its payload with detached custody" {
@@ -6613,27 +6692,37 @@ test "closed Bash payloads keep their typed binding identity" {
     try custody.cleanupComplete(second_token);
 }
 
-test "Bash lane memory beyond the first lane is mapped when a lane is reserved and unmapped when it is released" {
+test "Bash lane memory beyond the first lane, and the first lane's arguments head, is mapped when a lane is reserved and unmapped when it is released" {
     const memory = try pages.Mapped(BashLaneMemory).map();
     defer memory.unmap();
     const lanes = memory.value;
     defer lanes.releaseAll();
+    try std.testing.expect(lanes.head(0) == null);
     try std.testing.expect(lanes.reserve(0));
     for (lanes.mapped) |held| try std.testing.expect(held == null);
+    const named: store_module.StoredContent = .{ .content_id = 5, .reference = .{ .length = 1, .digest = @splat(0) } };
+    try std.testing.expectEqual(0, lanes.head(0).?.of(named).len);
     try std.testing.expect(lanes.reserve(3));
     try std.testing.expect(lanes.reserve(15));
+    try std.testing.expectEqual(0, lanes.head(3).?.of(named).len);
+    lanes.head(3).?.start(named.reference);
+    lanes.head(3).?.keep(0, "x");
+    try std.testing.expectEqualStrings("x", lanes.head(3).?.of(named));
     const third = lanes.at(3);
     try std.testing.expect(lanes.reserve(3));
     try std.testing.expectEqual(third, lanes.at(3));
     third.input.timeout_ms = 7;
     lanes.at(0).input.timeout_ms = 9;
     lanes.release(&.{ 0, 3 });
+    try std.testing.expect(lanes.head(0) == null);
     try std.testing.expect(lanes.mapped[2] == null);
     try std.testing.expect(lanes.mapped[14] != null);
     try std.testing.expectEqual(@as(u64, 9), lanes.at(0).input.timeout_ms);
     try std.testing.expect(lanes.reserve(3));
     try std.testing.expectEqual(@as(u64, 0), lanes.at(3).input.timeout_ms);
+    try std.testing.expectEqual(0, lanes.head(3).?.of(named).len);
     lanes.releaseAll();
+    try std.testing.expect(lanes.head(0) == null);
     for (lanes.mapped) |held| try std.testing.expect(held == null);
 }
 
@@ -8263,7 +8352,7 @@ test "pending compound overflow cancellation fence and shutdown release partial 
                 try stop.key.set("pending-stop");
                 try stop.session.set(fixture.sessions[0].slice());
                 try std.testing.expect(fixture.storage.stopSession(&stop, .{}) == .accepted);
-                cancelSupersededTransfers(&fixture.run, fixture.work.value);
+                reconcileControlsSince(&fixture.run, fixture.work.value);
             },
             .fence => {
                 _ = fixture.host.lifecycle.advance(.fenced);

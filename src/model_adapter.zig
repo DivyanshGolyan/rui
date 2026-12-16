@@ -5304,7 +5304,7 @@ test "successful reader pages and final stop preserve bytes in provider continua
     var action_ids: [args.len]u64 = undefined;
     for (args, names, 0..) |arguments, name, index| {
         const action = (try setup.storage.nextCoreWork(.fromFree(2, true))).?.action;
-        const actual_args = try arena.alloc(u8, @intCast(action.arguments.length));
+        const actual_args = try arena.alloc(u8, @intCast(action.arguments.reference.length));
         try setup.storage.readCoreArguments(&action, actual_args);
         try std.testing.expectEqualStrings(arguments, actual_args);
         action_ids[index] = action.binding.action_id;
