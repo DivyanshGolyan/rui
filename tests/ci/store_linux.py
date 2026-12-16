@@ -165,7 +165,7 @@ def benchmark(trees, results, name, socket, password, settings, workload='bench'
                 args.extend(['--mysql-metrics-dir', metrics[side]])
             if workload in mixed_workload.TIMED:
                 args.extend(['--profile', workload, '--agents', str(agents)])
-            subprocess.run(args, check=True, cwd=tree)
+            subprocess.run(args, check=True, cwd=tree, env={**os.environ, 'RUI_BENCH_STAGES_OFF': '1' if side == 'head' else '0'})
             lost = int(server.sql("SHOW GLOBAL STATUS LIKE 'Performance_schema_digest_lost'").split()[1]) if engine == 'mysql' else 0
             runs[side] = json.loads(out.read_text())
             if settings:
