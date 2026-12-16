@@ -2104,7 +2104,7 @@ const Page = struct {
 
     fn refreshRoom(page: *Page) void {
         const room = page.free();
-        page.room.free = page.bytes[room.start..room.end];
+        page.room = .{ .free = page.bytes[room.start..room.end] };
     }
 
     fn keep(page: *Page, comptime side: Side, id: anytype, bytes: ?[]const u8) void {
