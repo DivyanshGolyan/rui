@@ -7,29 +7,42 @@ const connection = @import("connection.zig");
 
 const Choice = input.OptionalBounded(16);
 const Tokens = input.OptionalBounded(20);
-const image_profile = names(product.creationTools(true, true));
-const text_profile = names(product.creationTools(false, false));
+pub const ToolCapabilities = struct {
+    tool_result_images: bool,
+    can_read_images: bool,
+    web_search: bool,
+};
+
+const image_profile = profiles(product.creationTools(true, true));
+const text_profile = profiles(product.creationTools(false, false));
 const product_permission = choice(.value, product.permission_mode);
 
-fn names(comptime text: []const u8) input.ToolsField {
+const Profiles = struct { with_search: input.ToolsField, without_search: input.ToolsField };
+
+fn profiles(comptime text: []const u8) Profiles {
     @setEvalBranchQuota(10000);
     var out: input.ToolsField = .{ .state = .value };
+    var local = out;
     var each = std.mem.splitScalar(u8, text, ',');
-    while (each.next()) |name| out.insert(name) catch unreachable;
-    return out;
+    while (each.next()) |name| {
+        out.insert(name) catch unreachable;
+        if (!std.mem.eql(u8, name, "web_search")) local.insert(name) catch unreachable;
+    }
+    return .{ .with_search = out, .without_search = local };
 }
 
-fn creationProfile(model: []const u8, tool_result_images: bool, can_read_images: bool) *const input.ToolsField {
-    const offers_images = catalog.imageCapability(model) != .unsupported and can_read_images and tool_result_images;
-    return if (offers_images) &image_profile else &text_profile;
+fn creationProfile(model: []const u8, caps: ToolCapabilities) *const input.ToolsField {
+    const offers_images = catalog.imageCapability(model) != .unsupported and caps.can_read_images and caps.tool_result_images;
+    const profile = if (offers_images) &image_profile else &text_profile;
+    return if (caps.web_search) &profile.with_search else &profile.without_search;
 }
 
-fn creationTools(requested: *const input.ToolsField, model: []const u8, tool_result_images: bool, can_read_images: bool) *const input.ToolsField {
-    return if (requested.state == .omitted) creationProfile(model, tool_result_images, can_read_images) else requested;
+fn creationTools(requested: *const input.ToolsField, model: []const u8, caps: ToolCapabilities) *const input.ToolsField {
+    return if (requested.state == .omitted) creationProfile(model, caps) else requested;
 }
 
-pub fn selectionToRead(creating: bool, requested: *const input.ToolsField, model: []const u8, tool_result_images: bool, can_read_images: bool) ?*const input.ToolsField {
-    if (creating) return creationTools(requested, model, tool_result_images, can_read_images);
+pub fn selectionToRead(creating: bool, requested: *const input.ToolsField, model: []const u8, caps: ToolCapabilities) ?*const input.ToolsField {
+    if (creating) return creationTools(requested, model, caps);
     return if (requested.state == .value) requested else null;
 }
 
@@ -63,8 +76,7 @@ pub const Request = struct {
     provider: connection.Name,
     codec: ?@import("provider_name.zig").Codec = null,
     model: []const u8,
-    tool_result_images: bool,
-    can_read_images: bool,
+    tool_capabilities: ToolCapabilities,
     tools: *const input.ToolsField,
     loaded_tools: *const input.ToolsField,
     permission_mode: *const Choice,
@@ -105,7 +117,7 @@ pub fn resolve(facts: []const catalog.Entry, request: Request) Resolved {
         },
     };
     if (request.creating) {
-        out.tools = creationTools(request.tools, request.model, request.tool_result_images, request.can_read_images);
+        out.tools = creationTools(request.tools, request.model, request.tool_capabilities);
         out.permission_mode = if (request.permission_mode.state == .omitted and request.parent != null)
             choice(.value, @tagName(request.parent.?.permission_mode))
         else
@@ -170,6 +182,7 @@ fn listsName(list: []const u8, name: []const u8) bool {
     return false;
 }
 
+const text_capabilities: ToolCapabilities = .{ .tool_result_images = true, .can_read_images = false, .web_search = true };
 const golden_tools = "bash configure_mcp_server find_tools list_mcp_servers list_models message_agent read_transcript search_sessions skill start_agent stop_action timer watch_github web_search";
 
 fn choice(state: input.FieldState, text: []const u8) Choice {
@@ -242,8 +255,7 @@ fn creationFieldCases() !void {
                 .parent = if (has_parent) .{ .tools = "bash,configure_mcp_server,find_tools,list_mcp_servers,list_models,lookup,message_agent,read_transcript,search_sessions,skill,start_agent,stop_action,timer,watch_github,web_search", .permission_mode = .ask } else null,
                 .provider = provider,
                 .model = model.id,
-                .tool_result_images = true,
-                .can_read_images = false,
+                .tool_capabilities = text_capabilities,
                 .tools = &tools,
                 .loaded_tools = &loaded,
                 .permission_mode = &permission,
@@ -291,8 +303,7 @@ test "compaction choice follows creation reset and real connection switches" {
                 .creating = creating,
                 .provider = testName("openai"),
                 .model = "claude-opus-5-5",
-                .tool_result_images = true,
-                .can_read_images = false,
+                .tool_capabilities = text_capabilities,
                 .tools = &tools,
                 .loaded_tools = &tools,
                 .permission_mode = &permission,
@@ -328,8 +339,7 @@ fn updateFieldCases() !void {
             .creating = false,
             .provider = testName("codex"),
             .model = "gpt-6.1-sol",
-            .tool_result_images = true,
-            .can_read_images = false,
+            .tool_capabilities = text_capabilities,
             .tools = &tools,
             .loaded_tools = &loaded,
             .permission_mode = &permission,
@@ -374,8 +384,7 @@ fn selectedModelCases() !void {
                 .creating = true,
                 .provider = testName("openai"),
                 .model = row.id,
-                .tool_result_images = true,
-                .can_read_images = false,
+                .tool_capabilities = text_capabilities,
                 .tools = &tools,
                 .loaded_tools = &tools,
                 .permission_mode = &permission,
@@ -451,8 +460,7 @@ test "parent creation uses inherited provider for omitted compaction regardless 
             .parent = .{ .tools = "bash,configure_mcp_server,find_tools,list_mcp_servers,list_models,message_agent,read_transcript,search_sessions,skill,start_agent,stop_action,timer,watch_github,web_search", .permission_mode = .bypass },
             .provider = testName("codex"),
             .model = "claude-opus-5-5",
-            .tool_result_images = true,
-            .can_read_images = false,
+            .tool_capabilities = text_capabilities,
             .tools = &omitted_tools,
             .loaded_tools = &omitted_tools,
             .permission_mode = &omitted_choice,
@@ -481,7 +489,7 @@ fn preferenceCases() !void {
         for ([_]connection.Name{ testName("codex"), testName("chatgpt"), testName("openai") }) |provider| for (parents) |parent| for (states) |mode_state| for (states) |effort_state| {
             const mode = choice(mode_state, "ask");
             const effort = choice(effort_state, "high");
-            const base: Request = .{ .creating = true, .parent = parent, .provider = provider, .model = model, .tool_result_images = true, .can_read_images = false, .tools = &tools, .loaded_tools = &tools, .permission_mode = &mode, .reasoning_effort = &effort, .compaction_trigger = &compact };
+            const base: Request = .{ .creating = true, .parent = parent, .provider = provider, .model = model, .tool_capabilities = text_capabilities, .tools = &tools, .loaded_tools = &tools, .permission_mode = &mode, .reasoning_effort = &effort, .compaction_trigger = &compact };
             const fallback = resolve(facts, base);
             var update_base = base;
             update_base.creating = false;
@@ -524,7 +532,7 @@ fn selectedPreferenceCases() !void {
     const compact = tokenField(.omitted, "");
     var selected = catalog.shipped[0];
     selected.id = "custom-model";
-    const request: Request = .{ .creating = true, .provider = testName("openai"), .model = "custom-model", .tool_result_images = true, .can_read_images = false, .tools = &tools, .loaded_tools = &tools, .permission_mode = &omitted, .reasoning_effort = &omitted, .compaction_trigger = &compact, .preferences = .{ .reasoning_effort = "max" } };
+    const request: Request = .{ .creating = true, .provider = testName("openai"), .model = "custom-model", .tool_capabilities = text_capabilities, .tools = &tools, .loaded_tools = &tools, .permission_mode = &omitted, .reasoning_effort = &omitted, .compaction_trigger = &compact, .preferences = .{ .reasoning_effort = "max" } };
     selected.efforts = .initMany(&.{ .low, .max });
     const accepted = resolve(&.{selected}, request);
     try std.testing.expectEqualStrings("max", accepted.reasoning_effort.value.slice());
@@ -554,7 +562,7 @@ fn toolProfileCases() !void {
     const mode = choice(.value, "ask");
     const effort = choice(.omitted, "");
     const compact = tokenField(.omitted, "");
-    for (cases) |case| for ([_]bool{ false, true }) |tool_result_images| for ([_]bool{ false, true }) |can_read| for ([_]bool{ false, true }) |parent_has_image| {
+    for (cases) |case| for ([_]bool{ false, true }) |tool_result_images| for ([_]bool{ false, true }) |can_read| for ([_]bool{ false, true }) |parent_has_image| for ([_]bool{ false, true }) |web_search| {
         for ([_]input.FieldState{ .omitted, .value, .explicit_null }) |tools_state| for ([_]input.FieldState{ .omitted, .value, .explicit_null }) |loaded_state| {
             var tools = try input.ToolsField.of(&.{"bash"});
             var loaded = try input.ToolsField.of(&.{"bash"});
@@ -566,20 +574,20 @@ fn toolProfileCases() !void {
                 .parent = .{ .tools = if (parent_has_image) parent_image else parent_text, .permission_mode = .ask },
                 .provider = testName("codex"),
                 .model = case.model,
-                .tool_result_images = tool_result_images,
-                .can_read_images = can_read,
+                .tool_capabilities = .{ .tool_result_images = tool_result_images, .can_read_images = can_read, .web_search = web_search },
                 .tools = &tools,
                 .loaded_tools = &loaded,
                 .permission_mode = &mode,
                 .reasoning_effort = &effort,
                 .compaction_trigger = &compact,
             };
-            const selected = selectionToRead(true, &tools, case.model, tool_result_images, can_read);
+            const selected = selectionToRead(true, &tools, case.model, request.tool_capabilities);
             const result = resolve(catalog.shipped, request);
             try std.testing.expect(selected == result.tools);
-            try std.testing.expect(selectionToRead(false, &tools, case.model, tool_result_images, can_read) == if (tools_state == .value) &tools else null);
+            try std.testing.expect(selectionToRead(false, &tools, case.model, request.tool_capabilities) == if (tools_state == .value) &tools else null);
             if (tools_state == .omitted) {
-                try std.testing.expectEqualStrings(if (image) image_allowed else text_allowed, result.tools.names.slice());
+                const allowed: []const u8 = if (image) image_allowed else text_allowed;
+                try std.testing.expectEqualStrings(if (web_search) allowed else allowed[0 .. allowed.len - " web_search".len], result.tools.names.slice());
             } else try std.testing.expect(result.tools == &tools);
             try std.testing.expect(result.loaded_tools == &loaded);
             if (tools_state == .omitted and image and !parent_has_image) {
@@ -605,7 +613,7 @@ test "a saved persistent effort starts a new Session only on a reviewed model ov
         .{ .model = "gpt-6.3-astra", .codec = .@"openai-chat-completions/1", .kept = false },
         .{ .model = "unlisted-model", .codec = .@"openai-responses/2", .kept = false },
     }) |case| {
-        const request: Request = .{ .creating = true, .provider = testName("openai"), .model = case.model, .codec = case.codec, .tool_result_images = true, .can_read_images = false, .tools = &tools, .loaded_tools = &tools, .permission_mode = &omitted, .reasoning_effort = &omitted, .compaction_trigger = &compact, .preferences = .{ .reasoning_effort = "persistent" } };
+        const request: Request = .{ .creating = true, .provider = testName("openai"), .model = case.model, .codec = case.codec, .tool_capabilities = text_capabilities, .tools = &tools, .loaded_tools = &tools, .permission_mode = &omitted, .reasoning_effort = &omitted, .compaction_trigger = &compact, .preferences = .{ .reasoning_effort = "persistent" } };
         const resolved = resolve(&.{}, request);
         try std.testing.expectEqual(case.kept, resolved.reasoning_effort.state == .value and resolved.reasoning_effort.value.eql("persistent"));
     }

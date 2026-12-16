@@ -2012,7 +2012,7 @@ test "Session metadata is saved per revision, refused unless a flat object of st
     }.run);
 }
 
-test "a created Session is offered read_image only where its connection's tool results carry images" {
+test "a created Session offers and loads only supported default tools" {
     const can_read_images = @import("../../os/read_image_file.zig").available;
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -2036,8 +2036,24 @@ test "a created Session is offered read_image only where its connection's tool r
                 create.configuration.tools = .{};
                 var receipt: @import("../../creation_receipt.zig").Configuration = undefined;
                 try std.testing.expect(try storage.configureInto(&create, &receipt, .{}) == .accepted);
+                try std.testing.expectEqualStrings(receipt.tools.slice(), receipt.loaded_tools.slice());
+                try std.testing.expect(std.mem.indexOf(u8, receipt.tools.slice(), "web_search") == null);
                 const offered = std.mem.indexOf(u8, receipt.tools.slice(), "read_image") != null;
                 try std.testing.expectEqual(can_read_images and codec != .@"openai-chat-completions/1", offered);
+                if (codec == .@"openai-responses/2") {
+                    const routes = storage.servedSet();
+                    routes.entries[routes.len - 1].web_search = true;
+                    var replay: @import("../../creation_receipt.zig").Configuration = undefined;
+                    try std.testing.expect((try storage.configureInto(&create, &replay, .{})).accepted.replayed);
+                    try std.testing.expectEqualStrings(receipt.tools.slice(), replay.tools.slice());
+                    try std.testing.expectEqualStrings(receipt.loaded_tools.slice(), replay.loaded_tools.slice());
+
+                    try create.key.set("search-offer-create");
+                    create.configuration.loaded_tools = try .of(&.{ "bash", "find_tools" });
+                    try std.testing.expect(try storage.configureInto(&create, &receipt, .{}) == .accepted);
+                    try std.testing.expect(std.mem.indexOf(u8, receipt.tools.slice(), "web_search") != null);
+                    try std.testing.expectEqualStrings("bash,find_tools", receipt.loaded_tools.slice());
+                }
             }
         }
     }.run);
