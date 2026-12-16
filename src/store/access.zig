@@ -918,7 +918,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.ensureOpen();
             if (!a.store.engine.batches()) a.pass();
             try a.publishWrites();
-            try a.sendWrites(a.bindCommit(), follow);
+            _ = try a.sendWrites(a.bindCommit(), follow);
         }
 
         fn publishWrites(a: *Self) Error!void {
@@ -950,11 +950,13 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             }
         }
 
-        fn sendWrites(a: *Self, commits: bool, follow: anytype) Error!void {
-            if (transacts and write_batch.carriesSurvey(commits, a.store.engine.batches(), a.queued)) store_core.commitWithSurvey(a.store, a, follow) else a.pass();
+        fn sendWrites(a: *Self, commits: bool, follow: anytype) Error!bool {
+            const carries = transacts and write_batch.carriesSurvey(commits, a.store.engine.batches(), a.queued);
+            if (carries) store_core.commitWithSurvey(a.store, a, follow) else a.pass();
             a.claimed = 0;
             if (commits) a.failure = pass_plan.afterSettle(Error, a.failure, a.store.engine.settleCommit());
             if (a.failure) |err| return err;
+            return carries;
         }
 
         fn transactional(a: *const Self) bool {
@@ -1044,12 +1046,19 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (a.failure) |err| return err;
         }
 
-        pub fn stepLastWrites(a: *Self) Error!void {
+        pub fn stepLastWrites(a: *Self, follow: anytype) Error!bool {
             comptime std.debug.assert(transacts);
-            if (!a.store.engine.batches()) return a.stepQueued();
+            if (!a.store.engine.batches()) {
+                try a.stepQueued();
+                return false;
+            }
             a.ensureOpen();
             try a.publishWrites();
-            try a.sendWrites(false, null);
+            if (store_core.commitsWithWrites(a.store, .asked)) {
+                _ = try a.sendWrites(false, null);
+                return false;
+            }
+            return a.sendWrites(false, follow);
         }
 
         noinline fn reconcileObligations(a: *Self) Error!void {

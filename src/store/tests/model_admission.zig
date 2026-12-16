@@ -1610,6 +1610,32 @@ test "an admission's commit reads the request's settings where its message carri
     }.run);
 }
 
+test "an admission joining an open MySQL group still carries the request's settings read, so the start costs no round of its own" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun or case.engine != .mysql) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "grouped");
+            try submitTestMessage(&storage, &tmp, "one", "one", session.slice(), "one");
+            var view: TestingPage = undefined;
+            var settings: HistoricalSettings = undefined;
+            const deferral = storage.queue().deferOnThisThread();
+            defer deferral.end();
+            const admitted = (try storage.admitModelAttemptInto(.message, .{}, .{ .view = view.pageFor(&storage), .settings = &settings })).?;
+            try std.testing.expect(admitted.request_started);
+            defer view.close();
+            const before = storage.testing_content_work.rounds;
+            try view.settings(&settings);
+            try std.testing.expectEqual(before, storage.testing_content_work.rounds);
+            try storage.closeGroup();
+        }
+    }.run);
+}
+
 test "a request start reads the first history round from where its caller remembers the Session resuming, with the admission or after it, and a stale memory costs only that round" {
     try store_testing.forEachEngine(struct {
         const Variant = enum { right, no_memory, other_position, other_base, other_tools };
