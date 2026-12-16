@@ -694,14 +694,13 @@ test "store.mysql live open preserves a refused login" {
 }
 
 test "store.mysql open preserves an unreachable socket" {
-    var tmp = std.testing.tmpDir(.{});
+    const socket_fixture = @import("../socket_fixture.zig");
+    var tmp = try socket_fixture.Directory.init();
     defer tmp.cleanup();
-    var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const length = try tmp.dir.realPath(std.testing.io, &directory);
-    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const missing = try std.fmt.bufPrint(&path, "{s}/missing.sock", .{directory[0..length]});
+    var path: [socket_fixture.max_path_bytes]u8 = undefined;
+    const missing = try tmp.address("missing.sock", &path);
     try std.testing.expectError(error.ConnectFailed, Mysql.open(std.testing.io, .{
-        .address = .{ .unix_socket = missing },
+        .address = .{ .unix_socket = missing.path },
         .user = "root",
         .password = "not-sent",
         .database = "mysql",
