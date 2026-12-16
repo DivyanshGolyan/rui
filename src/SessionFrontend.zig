@@ -1520,11 +1520,40 @@ fn removeImage(self: *Self, index: usize) void {
     _ = self.viewer.update(self.input.images().len, .close);
 }
 
-fn reconcileThumbnails(self: *Self) void {
-    self.held_thumbnails = .{};
-    for (self.input.images()) |image| self.held_thumbnails.add(.{ .digest = image.digest(), .media = image.identity.kind.image.media }, .any);
-    for (self.app_content.tileImages()) |image| self.held_thumbnails.add(image, .distinct);
+fn wantedThumbnails(self: *Self) composer_thumbnails.Holding {
+    var wanted: composer_thumbnails.Holding = .{};
+    for (self.input.images()) |image| wanted.add(.{ .digest = image.digest(), .media = image.identity.kind.image.media }, .any);
+    if (self.history_viewing) |opened| {
+        for (self.held_thumbnails.slice()) |image| {
+            if (!std.mem.eql(u8, &image.digest, &opened.digest)) continue;
+            wanted.add(image, .distinct);
+            break;
+        }
+    }
+    for (self.app_content.tileImages()) |image| wanted.add(image, .distinct);
+    return wanted;
+}
+
+fn reconcileThumbnails(self: *Self, wanted: composer_thumbnails.Holding) void {
+    self.held_thumbnails = wanted;
     self.thumbnails_shown = if (self.app_hooks.thumbnails) |reconcile| reconcile(self.app_hooks.context, self.held_thumbnails.slice()) else @splat(null);
+}
+
+fn drawScreen(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+    self.app_content.tile_images.len = 0;
+    var surface = try self.app_screen.widget().draw(ctx);
+    if (self.updateDrawnThumbnails()) {
+        surface = try self.app_screen.widget().draw(ctx);
+        _ = self.updateDrawnThumbnails();
+    }
+    return surface;
+}
+
+fn updateDrawnThumbnails(self: *Self) bool {
+    const wanted = self.wantedThumbnails();
+    const added = self.held_thumbnails.misses(wanted.slice());
+    if (added or self.held_thumbnails.count != wanted.count) self.reconcileThumbnails(wanted);
+    return added;
 }
 
 fn thumbnailAt(raw: *anyopaque, digest: [32]u8) ?vaxis.Image {
@@ -1716,7 +1745,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
     if (temporary and self.app_consent.focus() == .draft) _ = self.app_consent.route(.reset);
     self.app_card.present(caps, keyboard or temporary);
     var name_buffer: [session_chrome.name_bytes]u8 = undefined;
-    self.reconcileThumbnails();
+    self.reconcileThumbnails(self.wantedThumbnails());
     self.viewer.settle(self.input.images().len);
     self.tiles.settle(self.app_input.composer.tilesDrawn());
     self.app_input.composer.present(.{
@@ -1810,17 +1839,13 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
     };
     chrome.place(&self.app_screen, &self.app_input, chrome_view);
     self.app_screen.host = if (self.app_hooks.host) |host| host.notice(host.context) else null;
-    var surface = try self.app_screen.widget().draw(ctx);
-    if (self.held_thumbnails.misses(self.app_content.tileImages())) {
-        self.reconcileThumbnails();
-        surface = try self.app_screen.widget().draw(ctx);
-    }
+    var surface = try self.drawScreen(ctx);
     if (held_preview and message_note != null and screen.view == .feed and (!local_preview or !chrome.noteVisible() or browsing)) {
         if (self.heldOriginal()) |original| if (session_notice.key(original) != null) {
             chrome_view.notice_priority = .recovery;
             chrome_view.notice = Say.quiet(session_notice.presentation(false, false, original).recovery_notice);
             chrome.place(&self.app_screen, &self.app_input, chrome_view);
-            surface = try self.app_screen.widget().draw(ctx);
+            surface = try self.drawScreen(ctx);
         };
     }
     if (screen.view == .feed) self.app_content.findOnScreen(surface);
@@ -2499,6 +2524,37 @@ fn fakeThumbnails(_: *anyopaque, images: []const feed_window.Image) composer_thu
 fn drawPictured(held: *HeldFrontend) !vxfw.Surface {
     testEnsureQueue(&held.self);
     return held.self.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{ .width = 10, .height = 20 } });
+}
+
+test "a frame releases vanished feed images at once and preserves the open viewer and draft" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    try held.settle();
+    const self = &held.self;
+    self.app_hooks.thumbnails = fakeThumbnails;
+    const draft = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
+    try self.input.addImage(draft);
+    var document: viewport.Sized(512, true) = .{};
+    try document.append(TerminalText.tiles_on ++ TerminalText.user_message_on ++ "short\n" ++ TerminalText.user_message_off);
+    try document.prepare();
+    var images: feed_window.Images = .{};
+    for (1..3) |i| images.add(.{ .digest = @splat(@intCast(i)), .media = .{ .format = .png, .width = 4, .height = 3 } });
+    images.total = 2;
+    try held.screen.feed.append(&.{.{ .key = .{ .position = 1 }, .text = feed_window.Text.fromDocument(&document), .images = images }});
+    _ = try drawPictured(held);
+    try std.testing.expectEqual(3, self.held_thumbnails.count);
+    var ctx = held.context();
+    try appImage(self, &ctx, .{ .digest = @splat(2), .at = 1, .count = 2 });
+    held.screen.feed.trim(1, 0);
+    _ = try drawPictured(held);
+    try std.testing.expectEqual(2, self.held_thumbnails.count);
+    try std.testing.expectEqual(draft.digest(), self.held_thumbnails.images[0].digest);
+    try std.testing.expectEqual(@as([32]u8, @splat(2)), self.held_thumbnails.images[1].digest);
+    _ = try drawPictured(held);
+    try std.testing.expectEqual(2, self.held_thumbnails.count);
+    try held.keys("\x1b");
+    _ = try drawPictured(held);
+    try std.testing.expectEqual(1, self.held_thumbnails.count);
 }
 
 fn expectDraftThumbnail(held: *HeldFrontend) !void {
