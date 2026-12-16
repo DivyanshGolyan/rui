@@ -4359,6 +4359,7 @@ fn showStaged(self: *Self) !void {
             complete = false;
             break;
         }
+        self.showImageFailure(row);
         if (keep_open) |key| {
             window.openGroupContaining(key) catch {
                 self.notice.update(.{ .post = Say.attention("Activity row could not be opened.") });
@@ -4396,6 +4397,15 @@ fn showStaged(self: *Self) !void {
     } else {
         self.screen.anchor.append(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation()), self.screen.height, window.edges());
     }
+}
+
+fn showImageFailure(self: *Self, row: *const reads.RenderedRow) void {
+    const failure = row.images.failure orelse return;
+    const say = Say.attention(switch (failure) {
+        .list => "Could not load the image list.",
+        .content => "Could not load an image.",
+    });
+    self.notice.update(.{ .show = .{ .say = say, .now_ms = self.nowMs() } });
 }
 
 fn stagedRow(self: *Self, row: *const reads.RenderedRow, document: *viewport.Document) !void {
@@ -4444,6 +4454,7 @@ fn showTool(self: *Self, key: feed_window.Key, open: bool, parts: tool_fold.Part
         var targets: [16]feed_window.MessageTarget = undefined;
         if (window.showTool(key, open, parts, feed_window.Text.fromDocument(document), row.images.resident(), rowTargets(row, document, &targets), row.pieces)) |shown| {
             const index = shown orelse return;
+            self.showImageFailure(row);
             self.screen.anchor.replace(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[index]);
             break;
         } else |err| switch (err) {
