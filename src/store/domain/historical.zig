@@ -567,6 +567,8 @@ pub const RequestPage = struct {
         page.results_prefetched = 0;
         page.batch.count = 0;
         page.held.count = 0;
+        page.room = .{};
+        page.refreshRoom();
         self.page = page;
     }
 
@@ -670,13 +672,13 @@ const ToolRow = struct {
     description_digest: ?[32]u8,
     description_private: ?bool,
     description_form: ?u8,
-    description_bytes: ?InlineBytes,
+    description_bytes: rsql.Spill,
     input_schema_ref: rsql.Positive,
     input_schema_length: ?u64,
     input_schema_digest: ?[32]u8,
     input_schema_private: ?bool,
     input_schema_form: ?u8,
-    input_schema_bytes: ?InlineBytes,
+    input_schema_bytes: rsql.Spill,
 };
 
 const set_tools = rsql.Read(.{
@@ -797,7 +799,7 @@ const SettingsRow = struct {
     instructions_digest: ?[32]u8,
     instructions_private: ?bool,
     instructions_form: ?u8,
-    instructions_bytes: ?InlineBytes,
+    instructions_bytes: rsql.Spill,
     output_schema_ref: ?rsql.Positive,
     output_schema_length: ?u64,
     output_schema_digest: ?[32]u8,
@@ -981,6 +983,10 @@ pub const SettingsRead = struct {
                 reads_domain.readRow(a, statement, .{ .operation = read.view.binding.operation_id }, visitor);
             }
 
+            pub fn spillRoom(visitor: *@This()) *rsql.Spill.Room {
+                return &visitor.owner.view.page.?.room;
+            }
+
             pub fn visit(visitor: *@This(), row: *const Row) bool {
                 return reads_domain.visitRow(visitor, row);
             }
@@ -1008,7 +1014,7 @@ pub const SettingsRead = struct {
             .interrupted = row.interrupted,
             .compaction = row.purpose == 1,
         };
-        page.keep(.batch, row.instructions_ref, &row.instructions_bytes);
+        page.keep(.batch, row.instructions_ref, row.instructions_bytes.bytes);
         if (row.member_count > @import("../../tool_name.zig").max_offered_tools or row.provider_count > row.member_count) return error.CorruptStore;
         view.tool_set_id = row.tool_set_id.get();
         view.tool_count = row.member_count;
@@ -1588,7 +1594,7 @@ const EntryRow = struct {
     source_ordinal: ?rsql.Positive,
     tool_set_id: ?rsql.Positive,
     declares: ?bool,
-    bytes: ?InlineBytes,
+    bytes: rsql.Spill,
     group_source: ?rsql.Positive,
     operation_id: ?rsql.Positive,
     item_ordinal: ?u64,
@@ -1603,37 +1609,37 @@ const EntryRow = struct {
     bag_digest: ?[32]u8,
     bag_private: ?bool,
     bag_form: ?u8,
-    bag_bytes: ?InlineBytes,
+    bag_bytes: rsql.Spill,
     name_ref: ?rsql.Positive,
     name_length: ?u64,
     name_digest: ?[32]u8,
     name_private: ?bool,
     name_form: ?u8,
-    name_bytes: ?InlineBytes,
+    name_bytes: rsql.Spill,
     call_id_ref: ?rsql.Positive,
     call_id_length: ?u64,
     call_id_digest: ?[32]u8,
     call_id_private: ?bool,
     call_id_form: ?u8,
-    call_id_bytes: ?InlineBytes,
+    call_id_bytes: rsql.Spill,
     arguments_ref: ?rsql.Positive,
     arguments_length: ?u64,
     arguments_digest: ?[32]u8,
     arguments_private: ?bool,
     arguments_form: ?u8,
-    arguments_bytes: ?InlineBytes,
+    arguments_bytes: rsql.Spill,
     part_text_ref: ?rsql.Positive,
     part_text_length: ?u64,
     part_text_digest: ?[32]u8,
     part_text_private: ?bool,
     part_text_form: ?u8,
-    part_text_bytes: ?InlineBytes,
+    part_text_bytes: rsql.Spill,
     part_bag_ref: ?rsql.Positive,
     part_bag_length: ?u64,
     part_bag_digest: ?[32]u8,
     part_bag_private: ?bool,
     part_bag_form: ?u8,
-    part_bag_bytes: ?InlineBytes,
+    part_bag_bytes: rsql.Spill,
     call_ordinal: ?u64,
     group_items: ?u64,
     action_gone: ?bool,
@@ -1690,6 +1696,10 @@ const EntryBatch = struct {
     decoded: *EntryRow,
     failure: ?error{CorruptStore} = null,
 
+    pub fn spillRoom(batch: *EntryBatch) *rsql.Spill.Room {
+        return &batch.view.page.?.room;
+    }
+
     pub fn visit(batch: *EntryBatch, row: *const EntryRow) bool {
         const view = batch.view;
         if (row.entry_kind == result_entry_kind) {
@@ -1706,7 +1716,7 @@ const EntryBatch = struct {
         };
         view.entries_end += 1;
         const page = view.page.?;
-        page.keep(.batch, row.content_ref, &row.bytes);
+        page.keep(.batch, row.content_ref, row.bytes.bytes);
         if (row.entry_kind == 3) {
             page.empty_bag_id = rsql.Positive.optional(row.empty_bag_id);
             const item = &page.items[page.items_end];
@@ -1720,7 +1730,7 @@ const EntryBatch = struct {
                 } else value;
             }
             page.items_end += 1;
-            inline for (item_fields) |field| page.keep(.batch, @field(row, field ++ "_ref"), &@field(row, field ++ "_bytes"));
+            inline for (item_fields) |field| page.keep(.batch, @field(row, field ++ "_ref"), @field(row, field ++ "_bytes").bytes);
         }
         return true;
     }
@@ -1753,7 +1763,7 @@ const BatchRead = struct {
         view.entries_next = 0;
         view.entries_end = 0;
         view.entries_done_after = null;
-        if (view.inline_readers == 0) page.batch.count = 0;
+        if (view.inline_readers == 0) page.shelve(.batch, 0);
         page.items_end = 0;
         page.parts_next = 0;
         page.parts_end = 0;
@@ -1804,8 +1814,6 @@ fn nextOrdinaryHistoricalEntry(a: *ReadAccess, view: *RequestPage, after_positio
 
 const page_inline_bytes = 16 * 1024;
 
-const InlineBytes = rsql.Blob(page_inline_bytes);
-
 const tool_batch = 16;
 const result_batch = 16;
 
@@ -1835,7 +1843,7 @@ const part_content = rsql.Read(.{
         c_digest: ?[32]u8,
         c_private: ?bool,
         c_form: ?u8,
-        c_bytes: ?InlineBytes,
+        c_bytes: rsql.Spill,
     },
     .cardinality = .each,
 });
@@ -1863,9 +1871,8 @@ const Page = struct {
     batch: Shelf(entry_batch * (2 + item_fields.len) + part_batch * 2 + 1),
     held: Shelf(tool_batch * 2),
     bytes: [arena_bytes]u8,
+    room: rsql.Spill.Room,
 
-    const inline_bytes = page_inline_bytes;
-    const Bytes = InlineBytes;
     const part_batch = packed_parts.capacity;
 
     const arena_bytes = 128 * 1024;
@@ -1904,6 +1911,7 @@ const Page = struct {
     fn Shelf(comptime capacity: usize) type {
         return struct {
             ids: [capacity]u64,
+            starts: [capacity]u32,
             stops: [capacity]u32,
             count: usize,
         };
@@ -2051,8 +2059,8 @@ const Page = struct {
             .action_gone = row.action_gone orelse return error.CorruptStore,
         };
         page.results_prefetched += 1;
-        page.keep(.batch, row.call_id_ref, &row.call_id_bytes);
-        page.keep(.batch, row.content_ref, &row.bytes);
+        page.keep(.batch, row.call_id_ref, row.call_id_bytes.bytes);
+        page.keep(.batch, row.content_ref, row.bytes.bytes);
     }
 
     fn startGroup(page: *Page, position: u64) void {
@@ -2071,44 +2079,68 @@ const Page = struct {
         const kept = @typeInfo(@TypeOf(out.*)).@"struct";
         comptime {
             var bytes: usize = 0;
-            for (columns.field_types) |Field| bytes += @intFromBool(Field == ?Bytes);
+            for (columns.field_types) |Field| bytes += @intFromBool(Field == rsql.Spill);
             std.debug.assert(kept.field_names.len + bytes == columns.field_names.len);
         }
         inline for (kept.field_names) |name| @field(out, name) = @field(row, name);
-        inline for (columns.field_names, columns.field_types) |name, Field| if (Field == ?Bytes) {
+        inline for (columns.field_names, columns.field_types) |name, Field| if (Field == rsql.Spill) {
             const id = name[0 .. name.len - "_bytes".len] ++ "_ref";
-            page.keep(side, @field(row, id), &@field(row, name));
+            page.keep(side, @field(row, id), @field(row, name).bytes);
         };
     }
 
     fn free(page: *const Page) struct { start: usize, end: usize } {
-        return .{
-            .start = if (page.batch.count == 0) 0 else page.batch.stops[page.batch.count - 1],
-            .end = if (page.held.count == 0) arena_bytes else page.held.stops[page.held.count - 1],
-        };
+        var start: usize = 0;
+        for (page.batch.stops[0..page.batch.count]) |stop| start = @max(start, stop);
+        var end: usize = arena_bytes;
+        for (page.held.starts[0..page.held.count]) |held| end = @min(end, held);
+        return .{ .start = start, .end = end };
     }
 
-    fn keep(page: *Page, comptime side: Side, id: anytype, bytes: *const ?Bytes) void {
-        const content = (@as(?rsql.Positive, id) orelse return).get();
-        const whole = if (bytes.*) |*value| value.slice() else return;
+    fn shelve(page: *Page, comptime side: Side, count: usize) void {
+        @field(page, @tagName(side)).count = count;
+        page.refreshRoom();
+    }
+
+    fn refreshRoom(page: *Page) void {
         const room = page.free();
+        page.room.free = page.bytes[room.start..room.end];
+    }
+
+    fn keep(page: *Page, comptime side: Side, id: anytype, bytes: ?[]const u8) void {
+        const content = (@as(?rsql.Positive, id) orelse return).get();
+        const whole = bytes orelse return;
         const shelf = &@field(page, @tagName(side));
-        if (shelf.count == shelf.ids.len or whole.len > room.end - room.start) return;
+        if (shelf.count == shelf.ids.len) return;
         if (std.mem.findScalar(u64, shelf.ids[0..shelf.count], content) != null) return;
-        const start = if (side == .batch) room.start else room.end - whole.len;
-        @memcpy(page.bytes[start..][0..whole.len], whole);
+        const arena: []const u8 = &page.bytes;
+        const spilled = @intFromPtr(whole.ptr) - @intFromPtr(arena.ptr);
+        std.debug.assert(spilled + whole.len <= arena_bytes);
+        const start = switch (side) {
+            .batch => spilled,
+            .held => start: {
+                const row_end = @intFromPtr(page.room.end()) - @intFromPtr(arena.ptr);
+                const room = page.free();
+                if (whole.len > room.end - row_end) return;
+                const start = room.end - whole.len;
+                std.mem.copyBackwards(u8, page.bytes[start..][0..whole.len], whole);
+                break :start start;
+            },
+        };
         shelf.ids[shelf.count] = content;
-        shelf.stops[shelf.count] = @intCast(if (side == .batch) start + whole.len else start);
-        shelf.count += 1;
+        shelf.starts[shelf.count] = @intCast(start);
+        shelf.stops[shelf.count] = @intCast(start + whole.len);
+        page.shelve(side, shelf.count + 1);
     }
 
     fn find(page: *const Page, id: u64, length: u64) ?[]const u8 {
-        const whole = if (std.mem.findScalar(u64, page.batch.ids[0..page.batch.count], id)) |index|
-            page.bytes[if (index == 0) 0 else page.batch.stops[index - 1]..page.batch.stops[index]]
+        const shelf = if (std.mem.findScalar(u64, page.batch.ids[0..page.batch.count], id)) |index|
+            .{ page.batch.starts[index], page.batch.stops[index] }
         else if (std.mem.findScalar(u64, page.held.ids[0..page.held.count], id)) |index|
-            page.bytes[page.held.stops[index]..if (index == 0) arena_bytes else page.held.stops[index - 1]]
+            .{ page.held.starts[index], page.held.stops[index] }
         else
             return null;
+        const whole = page.bytes[shelf[0]..shelf[1]];
         return if (whole.len == length) whole else null;
     }
 
@@ -2117,13 +2149,17 @@ const Page = struct {
         decoded: *part_content.Row,
         damaged: bool = false,
 
+        pub fn spillRoom(visitor: *PartContent) *rsql.Spill.Room {
+            return &visitor.page.room;
+        }
+
         pub fn visit(visitor: *PartContent, row: *const part_content.Row) bool {
             const page = visitor.page;
             const field = content_domain.Field.of(row, "c") catch {
                 visitor.damaged = true;
                 return false;
             };
-            page.keep(.batch, row.c_ref, &row.c_bytes);
+            page.keep(.batch, row.c_ref, row.c_bytes.bytes);
             for (page.parts[0..page.parts_end]) |*part| {
                 if (part.record.text_content_id == row.c_ref.get()) part.own = field;
                 if (part.record.extras_content_id == row.c_ref.get()) part.bag = field;
@@ -2135,6 +2171,10 @@ const Page = struct {
     pub const Tools = struct {
         page: *Page,
         decoded: *ToolRow,
+        pub fn spillRoom(tools: *Tools) *rsql.Spill.Room {
+            return &tools.page.room;
+        }
+
         pub fn visit(tools: *Tools, row: *const ToolRow) bool {
             const page = tools.page;
             page.store(.held, row, &page.tools[page.tools_end]);
@@ -2146,6 +2186,10 @@ const Page = struct {
     pub const Results = struct {
         page: *Page,
         decoded: *group_results.Row,
+        pub fn spillRoom(results: *Results) *rsql.Spill.Room {
+            return &results.page.room;
+        }
+
         pub fn visit(results: *Results, row: *const group_results.Row) bool {
             const page = results.page;
             page.store(.batch, row, &page.results[page.results_end]);
@@ -2167,7 +2211,7 @@ const Page = struct {
     }
 
     fn queueTools(page: *Page, a: anytype, view: *RequestPage, keys: Keys, visitor: *Tools, walk: ToolWalk, ordinal: u64) void {
-        if (view.inline_readers == 0) page.held.count = 0;
+        if (view.inline_readers == 0) page.shelve(.held, 0);
         page.tools_end = 0;
         page.tools_walk = walk;
         page.tools_from = ordinal;
@@ -2391,7 +2435,7 @@ fn partsFrom(a: *ReadAccess, view: *RequestPage) !void {
         if (row.first_ordinal != cursor.next) return error.CorruptStore;
         try appendParts(page, cursor.position, cursor.next, cursor.count, row.item_parts.slice());
     }
-    if (view.inline_readers == 0) page.batch.count = page.entry_bytes_count;
+    if (view.inline_readers == 0) page.shelve(.batch, page.entry_bytes_count);
     for (page.parts[0..page.parts_end]) |*part| {
         if (!part.known(page.empty_bag_id)) break;
     } else return;
@@ -2509,13 +2553,13 @@ const group_results = rsql.Read(.{
         call_id_digest: ?[32]u8,
         call_id_private: ?bool,
         call_id_form: ?u8,
-        call_id_bytes: ?InlineBytes,
+        call_id_bytes: rsql.Spill,
         output_ref: ?rsql.Positive,
         output_length: ?u64,
         output_digest: ?[32]u8,
         output_private: ?bool,
         output_form: ?u8,
-        output_bytes: ?InlineBytes,
+        output_bytes: rsql.Spill,
         action_gone: bool,
     },
     .cardinality = .each,
