@@ -1,0 +1,80 @@
+[
+  {
+    "name": "sidebar-tab-click-leave",
+    "size": "140x40",
+    "files": {
+      "png": "sidebar-tab-click-leave@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "7f405946f2189c4c23d971f6d56f8d3d4f5b30ff",
+    "note": "Click Archived then Chats in the sidebar, then click the chat's input: neither tab keeps the keyboard underline",
+    "cells_sha256": "a053538c08e2985ae802501f16726a551258281508f9526f76dc10e182109dc0"
+  },
+  {
+    "name": "list-hover",
+    "size": "140x40",
+    "files": {
+      "png": "list-hover@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "7f405946f2189c4c23d971f6d56f8d3d4f5b30ff",
+    "note": "Pointer over Release notes for 0.60; L2 SGR motion, selection unchanged",
+    "cells_sha256": "1d59325ac19cb2b34780cc70e61f202b1b86c6e8cbe6eb712c0cd6f3054c732c"
+  },
+  {
+    "name": "list-hover",
+    "size": "46x30",
+    "files": {
+      "png": "list-hover@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "7f405946f2189c4c23d971f6d56f8d3d4f5b30ff",
+    "note": "Pointer over Release notes for 0.60; L2 SGR motion, selection unchanged",
+    "cells_sha256": "fe9b84dfbf6a0d7f76595a124a2b6956101ed63da33124a7915996fd04cbb0ba"
+  },
+  {
+    "name": "focus-chat",
+    "size": "140x40",
+    "files": {
+      "png": "focus-chat@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "7f405946f2189c4c23d971f6d56f8d3d4f5b30ff",
+    "note": "Comparison screen: chat input focused with bright box edge and caret, list selection inactive.",
+    "cells_sha256": "8d1d1bde07a14b0e97979a7091af826dfc47394c3fe8f2a108d141c8827f8e9c"
+  },
+  {
+    "name": "focus-list-A",
+    "size": "140x40",
+    "files": {
+      "png": "focus-list-A@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "7f405946f2189c4c23d971f6d56f8d3d4f5b30ff",
+    "note": "Ship A: focused list row, no chat caret, quiet box edge, unchanged feed.",
+    "cells_sha256": "0b67c4c7f7fbb93d73207795345fb12e89e2255963e2e8fc4627840471e4c096"
+  },
+  {
+    "name": "list-to-chat",
+    "size": "140x40",
+    "files": {
+      "png": "list-to-chat@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "7f405946f2189c4c23d971f6d56f8d3d4f5b30ff",
+    "note": "Right on the open row returns to its retained input, without reopening the feed.",
+    "cells_sha256": "875a85baf191138383f6b359ccf218e4c1c91552e0608964866bcef8f51e8933"
+  }
+]
