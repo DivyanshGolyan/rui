@@ -453,6 +453,10 @@ fn linkHit(self: *const Self, hit: ?Hit) ?LinkClick.Hit {
 
 pub const Thumbnails = resident.Thumbnails;
 
+pub fn beginTileLayout(self: *Self) void {
+    self.tile_images.len = 0;
+}
+
 pub fn tileImages(self: *const Self) []const resident.Image {
     return self.tile_images.items[0..self.tile_images.len];
 }
@@ -483,7 +487,7 @@ fn bandOnScreen(band: []const ?viewport.Position, offset: usize, top: u16, heigh
 }
 
 fn drawnTiles(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface) std.mem.Allocator.Error!void {
-    self.tile_images.len = 0;
+    self.beginTileLayout();
     if (self.size.width == 0 or self.size.height == 0) return;
     const tile_presentation = self.presentation();
     const rows = try ctx.arena.alloc(?viewport.Position, self.size.height);

@@ -25,7 +25,6 @@ pub const Holding = struct {
     }
 
     pub fn misses(self: *const Holding, shown: []const Held) bool {
-        if (self.count == max_tiles) return false;
         for (shown) |image| if (!heldDigest(self.slice(), image.digest)) return true;
         return false;
     }
@@ -260,7 +259,7 @@ test "an unread digest is read once across reconciles until clearUnread, then re
     try std.testing.expectEqual(1, terminal.uploads);
 }
 
-test "a holding keeps the draft's images as given, skips history images it holds, and misses only what it could still hold" {
+test "a holding keeps the draft's images as given, skips history images it holds, and detects replacements at capacity" {
     const media: @import("input_media.zig").Metadata = undefined;
     var holding: Holding = .{};
     holding.add(.{ .digest = @splat(1), .media = media }, .any);
@@ -272,5 +271,5 @@ test "a holding keeps the draft's images as given, skips history images it holds
     try std.testing.expect(!holding.misses(shown[0..1]));
     for (0..max_tiles) |_| holding.add(.{ .digest = @splat(3), .media = media }, .any);
     try std.testing.expectEqual(@as(usize, max_tiles), holding.slice().len);
-    try std.testing.expect(!holding.misses(&shown));
+    try std.testing.expect(holding.misses(&shown));
 }
