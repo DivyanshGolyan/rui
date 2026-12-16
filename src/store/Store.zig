@@ -126,9 +126,6 @@ pub const Store = struct {
     commit_generation: std.atomic.Value(u64) = .init(0),
     changes: *Guarded(change_ring.Ring),
     instance: [16]u8 = undefined,
-    scratch_use: ScratchUse = .none,
-    batch: write_batch.State = .none,
-    release_bulk_memory: bool = false,
     testing_content_work: if (@import("builtin").is_test) TestingContentWork else void = if (@import("builtin").is_test) .{} else {},
     testing_report_uses: if (@import("builtin").is_test) u8 else void = if (@import("builtin").is_test) 0 else {},
     testing_head_oracle: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) true else {},
@@ -149,12 +146,16 @@ pub const Store = struct {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).links;
     }
 
+    pub fn shard(self: *const Store) *Shard {
+        return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).shard;
+    }
+
     pub fn touchedSessions(self: *const Store) *change_ring.Touched {
-        return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).touched;
+        return &self.shard().touched;
     }
 
     pub fn headsRead(self: *Store) *rsql.HeadsRead {
-        return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).heads_read;
+        return &self.shard().heads_read;
     }
 
     pub fn testingAccessPasses(self: *const Store) *u64 {
@@ -275,8 +276,8 @@ pub const Store = struct {
     }
 
     fn saveModelFactsHeld(self: *Store, entries: []const model_catalog.Entry, etag: ?[]const u8) !void {
-        defer if (self.batch == .none) self.engine.releaseUnusedMemory(model_facts_domain.save_statements) else {
-            self.release_bulk_memory = true;
+        defer if (self.shard().batch == .none) self.engine.releaseUnusedMemory(model_facts_domain.save_statements) else {
+            self.shard().release_bulk_memory = true;
         };
         return transition.apply(self, model_facts_domain.Save, .{ .entries = entries, .etag = etag }, .{});
     }
@@ -754,7 +755,7 @@ pub const Store = struct {
             .foreign_waiting = self.queue().writeWaiting(),
             .fenced = self.isFenced(),
             .bytes = self.engine.groupBytes(),
-            .announcements = self.identities().admitted_len + @as(u8, @intFromBool(self.identities().announce_peer)),
+            .announcements = self.shard().transaction.admitted_len + @as(u8, @intFromBool(self.shard().transaction.announce_peer)),
             .alone = self.loss().runsAlone(),
         };
     }
@@ -829,7 +830,7 @@ pub const Store = struct {
     fn closeGroupHeld(self: *Store, cause: CommitCause, follow: ?*PreflightRead) error{StoreFenced}!void {
         std.debug.assert(self.queue().owned());
         self.rewindLost();
-        if (!write_batch.outlived(self.batch)) return;
+        if (!write_batch.outlived(self.shard().batch)) return;
         var executor: BatchExecutor = .{ .store = self, .follow = follow };
         if (executor.finishGroup(null, cause)) return;
         self.rewindLost();
@@ -891,12 +892,9 @@ pub const Store = struct {
         else
             stderr.print("rui: Store connection lost; reconnected, and the unsaved work is redone from the Store\n", .{});
         self.links().forget();
-        self.batch = .none;
+        self.shard().batch = .none;
+        self.shard().transaction = .{};
         const values = self.identities();
-        values.taken = .empty;
-        values.second = 0;
-        values.admitted_len = 0;
-        values.announce_peer = false;
         values.peer_mail.forget();
         values.survey.kept = .none;
         values.ready.distrust();
@@ -931,16 +929,15 @@ pub const Store = struct {
     }
 
     pub fn releaseScratch(self: *Store) void {
-        self.scratch_use = .none;
+        self.shard().scratch_use = .none;
     }
 
     pub fn scratch(self: *Store, use: ScratchUse) *align(scratch_align) [scratch_bytes]u8 {
         std.debug.assert(self.queue().owned());
-        std.debug.assert(self.scratch_use == .none or self.scratch_use == use);
+        std.debug.assert(self.shard().scratch_use == .none or self.shard().scratch_use == use);
         if (@import("builtin").is_test and use == .report) self.testing_report_uses +%= 1;
-        self.scratch_use = use;
-        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        return &owned.scratch;
+        self.shard().scratch_use = use;
+        return &self.shard().scratch;
     }
 
     pub fn validateRetryWaits(self: *Store, waits_ms: retry_policy.Waits) !void {
@@ -2286,7 +2283,7 @@ pub const Store = struct {
     fn settleActionAttemptHeld(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: AttemptResult, faults: Faults) !ActionSettlement {
         comptime std.debug.assert(@sizeOf(content_parts.Saving) <= scratch_bytes and @alignOf(content_parts.Saving) <= scratch_align);
         const saving: *content_parts.Saving = @ptrCast(@alignCast(self.scratch(.action)));
-        defer self.scratch_use = .none;
+        defer self.shard().scratch_use = .none;
         try result.value.save(saving);
         const text = switch (result.value) {
             .text => |text| text,
@@ -2344,7 +2341,7 @@ pub const Store = struct {
 
     fn resolveImportedCallHeld(self: *Store, session: []const u8, step: history_import_domain.Step, call_id: []const u8, recorded: ImportedResult, faults: Faults) !import_result.Answer {
         const saving: *content_parts.Saving = @ptrCast(@alignCast(self.scratch(.action)));
-        defer self.scratch_use = .none;
+        defer self.shard().scratch_use = .none;
         switch (recorded) {
             .succeeded, .failed => |value| try value.save(saving),
             .lost => {},
@@ -2917,7 +2914,7 @@ pub const Store = struct {
 
     fn durableTicketHeld(self: *Store, timed: bool) error{StoreFenced}!Ticket {
         if (self.isFenced() or (self.redoPending() and self.queue().defers())) return error.StoreFenced;
-        if (write_batch.outlived(self.batch) and self.queue().defers()) {
+        if (write_batch.outlived(self.shard().batch) and self.queue().defers()) {
             if (timed and self.engine == .mysql) self.engine.mysql.noteTicketAsk();
             return self.syncer().askUncommitted(self.commitGeneration());
         }
@@ -3263,13 +3260,11 @@ const OutOfLine = struct {
     settled_generation: std.atomic.Value(u64),
     loss: Loss,
     testing_access_passes: if (@import("builtin").is_test) u64 else void,
-    touched: change_ring.Touched,
-    heads_read: rsql.HeadsRead,
     links: link_probe.State,
     served: provider_route.Served,
     pauses: connection_pause.Pauses,
     gate: connection_pause.Gate,
-    scratch: Scratch align(scratch_align),
+    shard: Shard,
 };
 
 const Loss = struct {
@@ -3291,6 +3286,24 @@ const Loss = struct {
         loss.redo.store(false, .release);
         fenced.store(true, .release);
     }
+};
+
+pub const Shard = struct {
+    batch: write_batch.State = .none,
+    transaction: Transaction = .{},
+    touched: change_ring.Touched = .{},
+    heads_read: rsql.HeadsRead = .{},
+    release_bulk_memory: bool = false,
+    scratch_use: ScratchUse = .none,
+    scratch: Scratch align(scratch_align) = undefined,
+
+    const Transaction = struct {
+        taken: std.EnumSet(Identity) = .empty,
+        second: u32 = 0,
+        admitted: [Queue.drain_limit + 1]Admitted = undefined,
+        admitted_len: u8 = 0,
+        announce_peer: bool = false,
+    };
 };
 
 const ScratchUse = enum(u8) { none, configuration, settlement, action, report };
@@ -3317,8 +3330,7 @@ fn createRing() error{OutOfMemory}!*Guarded(change_ring.Ring) {
     owned.settled_generation = .init(0);
     owned.loss = .{};
     owned.served = .{};
-    owned.touched = .{};
-    owned.heads_read = .{};
+    owned.shard = .{};
     owned.links = .{};
     if (@import("builtin").is_test) owned.testing_access_passes = 0;
     owned.ring.mutex = .init;
@@ -3462,7 +3474,7 @@ pub const Entry = struct {
     pub fn release(self: Entry) void {
         const store = self.store;
         store.engine.releaseEntry();
-        store.scratch_use = .none;
+        store.shard().scratch_use = .none;
         const reruns = store.engine == .mysql and store.engine.mysql.defersFence();
         if (store.engine.totalChanges() != self.changes and !reruns) {
             if (@import("builtin").is_test) if (untouchedForTesting(store)) |id|
@@ -3496,7 +3508,7 @@ pub const Entry = struct {
 };
 
 pub fn enter(self: *Store, trace: EntryTrace) error{StoreFenced}!Entry {
-    if (self.loss().refusesEntry(self.isFenced(), write_batch.admits(self.batch), self.queue().defers())) return error.StoreFenced;
+    if (self.loss().refusesEntry(self.isFenced(), write_batch.admits(self.shard().batch), self.queue().defers())) return error.StoreFenced;
     const borrowed = if (@import("builtin").is_test) borrowed: {
         const off = !self.queue().owned();
         if (off) self.queue().borrow();
@@ -3528,16 +3540,16 @@ const BatchExecutor = struct {
     follow: ?*Store.PreflightRead = null,
 
     pub fn apply(executor: *BatchExecutor, state: write_batch.State) void {
-        executor.store.batch = state;
+        executor.store.shard().batch = state;
     }
 
     pub fn verifyIdentities(executor: *BatchExecutor) void {
-        const values = executor.store.identities();
+        const values = &executor.store.shard().transaction;
         std.debug.assert(values.taken.count() == 0 and values.second == 0);
     }
 
     pub fn resetIdentities(executor: *BatchExecutor) void {
-        const values = executor.store.identities();
+        const values = &executor.store.shard().transaction;
         values.taken = .empty;
         values.second = 0;
     }
@@ -3551,27 +3563,22 @@ const BatchExecutor = struct {
     }
 
     pub fn resetSecond(executor: *BatchExecutor) void {
-        executor.store.identities().second = 0;
+        executor.store.shard().transaction.second = 0;
     }
 
     pub fn reload(executor: *BatchExecutor) !void {
         const store = executor.store;
-        try loadIdentities(store, store.identities().taken);
+        try loadIdentities(store, store.shard().transaction.taken);
     }
 
     fn finishGroup(executor: *BatchExecutor, offer: ?write_batch.Group, forced: CommitCause) bool {
         const self = executor.store;
-        const plan = write_batch.finish(self.batch, offer);
+        const plan = write_batch.finish(self.shard().batch, offer);
         if (plan.result == .commit and self.engine == .mysql) self.engine.mysql.noteCommitCause(offer, forced);
         defer {
-            if (plan.result != .hold) {
-                self.identities().taken = .empty;
-                self.identities().second = 0;
-                self.identities().admitted_len = 0;
-                self.identities().announce_peer = false;
-            }
-            if (self.release_bulk_memory) {
-                self.release_bulk_memory = false;
+            if (plan.result != .hold) self.shard().transaction = .{};
+            if (self.shard().release_bulk_memory) {
+                self.shard().release_bulk_memory = false;
                 self.engine.releaseUnusedMemory(model_facts_domain.save_statements);
             }
         }
@@ -3599,7 +3606,7 @@ const BatchExecutor = struct {
     }
 
     pub fn announce(executor: *BatchExecutor) void {
-        const values = executor.store.identities();
+        const values = &executor.store.shard().transaction;
         if (values.announce_peer) executor.store.peerCommitted();
         for (values.admitted[0..values.admitted_len]) |*admission| admission.tell();
     }
@@ -3625,16 +3632,16 @@ const GroupCommit = struct {
 
 pub fn begin(self: *Store) !void {
     var executor: BatchExecutor = .{ .store = self };
-    try write_batch.executeBegin(&executor, self.batch);
+    try write_batch.executeBegin(&executor, self.shard().batch);
 }
 
 pub fn commit(self: *Store) !void {
     var executor: BatchExecutor = .{ .store = self };
-    try write_batch.executeCommit(&executor, self.batch);
+    try write_batch.executeCommit(&executor, self.shard().batch);
 }
 
 pub fn commitsWithWrites(self: *Store, comptime why: enum { asked, committing }) bool {
-    const state = self.batch;
+    const state = self.shard().batch;
     const armed = self.engine.commitArmed();
     if (!write_batch.maybeCommitsWithWrites(state, armed)) return false;
     const facts = self.groupFacts();
@@ -3706,16 +3713,16 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
 
 fn batchClosed(context: *anyopaque) bool {
     const self: *Store = @ptrCast(@alignCast(context));
-    return write_batch.closed(self.batch);
+    return write_batch.closed(self.shard().batch);
 }
 
 fn startBatch(context: *anyopaque) void {
     const self: *Store = @ptrCast(@alignCast(context));
     self.rewindLost();
     var executor: BatchExecutor = .{ .store = self };
-    switch (write_batch.startDecision(self.batch)) {
+    switch (write_batch.startDecision(self.shard().batch)) {
         .continue_open => {},
-        .start => write_batch.executeStart(&executor, self.batch) catch unreachable,
+        .start => write_batch.executeStart(&executor, self.shard().batch) catch unreachable,
         .assertion => unreachable,
     }
 }
@@ -3733,8 +3740,8 @@ pub const Announcement = union(enum) {
 };
 
 pub fn announce(self: *Store, announcement: Announcement) void {
-    const values = self.identities();
-    const delayed = write_batch.defersAnnouncement(self.batch);
+    const values = &self.shard().transaction;
+    const delayed = write_batch.defersAnnouncement(self.shard().batch);
     const event: Admitted = switch (announcement) {
         .peer => {
             if (delayed) values.announce_peer = true else self.peerCommitted();
@@ -3760,7 +3767,7 @@ pub fn announce(self: *Store, announcement: Announcement) void {
 
 fn armRerun(context: *anyopaque, on: bool) void {
     const self: *Store = @ptrCast(@alignCast(context));
-    if (self.engine == .mysql) self.engine.mysql.state.armed = on and !write_batch.outlived(self.batch);
+    if (self.engine == .mysql) self.engine.mysql.state.armed = on and !write_batch.outlived(self.shard().batch);
 }
 
 fn recoverRerun(context: *anyopaque) bool {
@@ -3768,7 +3775,7 @@ fn recoverRerun(context: *anyopaque) bool {
     if (self.engine != .mysql) return false;
     const mysql = &self.engine.mysql;
     if (mysql.recover()) {
-        self.identities().second = 0;
+        self.shard().transaction.second = 0;
         loadIdentities(self, .full) catch |err| {
             _ = @errorName(fence(self, err));
             return false;
@@ -3783,10 +3790,10 @@ fn recoverRerun(context: *anyopaque) bool {
 }
 
 pub fn transactionSecond(self: *Store) error{ClockReadFailed}!i64 {
-    if (self.identities().second != 0) return self.identities().second;
+    if (self.shard().transaction.second != 0) return self.shard().transaction.second;
     const second = std.math.cast(u32, @divFloor(try readUnixMilliseconds(self.io), 1000)) orelse return error.ClockReadFailed;
     if (second == 0) return error.ClockReadFailed;
-    if (self.engine.inTransaction()) self.identities().second = second;
+    if (self.engine.inTransaction()) self.shard().transaction.second = second;
     return second;
 }
 
@@ -3900,11 +3907,6 @@ pub const HostTools = struct {
 
 const HostValues = struct {
     next: std.EnumArray(Identity, u64),
-    taken: std.EnumSet(Identity) = .empty,
-    second: u32 = 0,
-    admitted: [Queue.drain_limit + 1]Admitted = undefined,
-    admitted_len: u8 = 0,
-    announce_peer: bool = false,
     peer_mail: link_probe.State = .{},
     discovery: peer.Discovery = .{},
     survey: Survey = .{},
@@ -3979,7 +3981,7 @@ pub fn takeIdentity(self: *Store, comptime column: Identity) error{ IdentityExha
     const value = self.identities().next.get(column);
     if (value > std.math.maxInt(i64)) return error.IdentityExhausted;
     self.identities().next.set(column, value + 1);
-    self.identities().taken.insert(column);
+    self.shard().transaction.taken.insert(column);
     return value;
 }
 
@@ -4031,14 +4033,14 @@ fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
         self.identities().next.set(column, @max(row.mark orelse return error.IdentityReadFailed, row.ceiling) + 1);
     };
     try self.engine.finishPass();
-    self.identities().taken = .empty;
+    self.shard().transaction.taken = .empty;
     self.engine.trackIssued(&self.identities().next.values);
 }
 
 pub fn rollbackAfterError(self: *Store, faults: Faults) !void {
     self.touchedSessions().rolledBack();
     var executor: BatchExecutor = .{ .store = self };
-    try write_batch.executeRollback(&executor, self.batch, faults.rollback_failure);
+    try write_batch.executeRollback(&executor, self.shard().batch, faults.rollback_failure);
 }
 
 pub fn readUnixMilliseconds(io: std.Io) !i64 {
