@@ -70,6 +70,7 @@ pub fn Pieces(comptime Row: type) type {
             const kept = marks[0..@min(marks.len, row_marks)];
             for (kept, 0..) |held, index| row.collapsed_targets[index] = held.target;
             row.collapsed_count = kept.len;
+            if (piece != 0) row.images = .{};
             if (piece + 1 != self.count) row.ended_turn = null;
             return row;
         }
@@ -281,6 +282,7 @@ const TestRow = struct {
     head_lines: u2 = 0,
     collapsed_count: usize = 0,
     ended_turn: ?u64 = 3,
+    images: struct {} = .{},
 };
 
 test "feed_pieces cuts at line ends past the piece size, resumes styles, and copies each piece back" {

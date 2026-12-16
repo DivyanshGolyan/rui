@@ -618,11 +618,11 @@ fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, holds_queue: boo
     row.tight = rendered.tight;
     row.joins_group = rendered.joins_group;
     row.message_key = messageKeyOf(item);
+    if (job.request.tiles and feed_scan.keeps(capture.length)) try collectItemImages(job, task, reads, item, fold != .closed, &row);
     try capture.finish();
     row.length = capture.length;
     row.excluded_key = capture.excluded_key;
     if (!feed_scan.keeps(row.length)) return null;
-    if (job.request.tiles) try collectItemImages(job, task, reads, item, fold != .closed, &row);
     return row;
 }
 
@@ -2192,6 +2192,50 @@ const ImageToolResult = struct {
         return .{ value_reads.PartsHost.textPart(0, ImageMessage.caption), imagePartOf(1, ImageMessage.first), imagePartOf(2, ImageMessage.second) };
     }
 };
+
+test "session_reads cancellation leaves an open tool piece uncached until retry restores its images" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var home_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home_length = try tmp.dir.realPath(io, &home_buffer);
+    const store = try draft_image_store.Store.open(io, home_buffer[0..home_length]);
+    defer store.remove(io) catch {};
+    const file = try tmp.dir.createFile(io, "pieces", .{ .read = true });
+    defer file.close(io);
+    var cache: Env.Pieces = .{};
+    const caption = try std.testing.allocator.alloc(u8, feed_window.row_capacity + 1);
+    defer std.testing.allocator.free(caption);
+    for (caption, 0..) |*byte, index| byte.* = if (index % 64 == 63) '\n' else 'x';
+    const texts = [_][]const u8{ caption, ImageMessage.first, ImageMessage.second };
+    var parts = ImageToolResult.parts();
+    parts[0] = value_reads.PartsHost.textPart(0, caption);
+    var parts_host: value_reads.PartsHost = .{ .parts = &parts, .texts = &texts };
+    const tail = try ImageToolResult.tail();
+    var task: Task = .{ .io = io };
+    var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1, .parts = &parts_host, .interrupt = .{ .task = &task, .stage = .second } };
+    const edge: Key = .{ .position = 1, .ordinal = 1, .piece = 1 };
+    var tools: feed_window.Tools = .{};
+    defer tools.deinit();
+    try tools.set(edge.item(), .{ .open = true, .parts = .{ .output = true } });
+    var job: Job = .{
+        .env = .{ .images = store, .init = imageInit(io), .pieces = .{ .file = file, .cache = &cache } },
+        .request = .{ .tiles = true, .expansions = tools.read(), .feed_read = .fill_above, .feed_page = .{ .direction = .backward, .kinds = .visible, .started_from = edge, .from = edge, .piece = true } },
+    };
+    try std.testing.expectError(error.Cancelled, host.readWith(&job, nextPiece));
+    try std.testing.expect(cache.drawn == null);
+    try std.testing.expect(store.has(io, imageDigestOf(ImageMessage.first)));
+    host.interrupt = null;
+    job.result = .{};
+    try host.readWith(&job, nextPiece);
+    try std.testing.expectEqual(1, job.result.row_count);
+    const row = job.result.rows[0];
+    try std.testing.expect(row.pieces > 1);
+    try std.testing.expectEqual(edge.item(), row.key);
+    try std.testing.expectEqual(2, row.images.count);
+    try std.testing.expect(store.has(io, imageDigestOf(ImageMessage.second)));
+    try std.testing.expectEqual(0, cache.rowOf(1, 0).images.count);
+}
 
 test "session_reads with tiles on fills an opened tool result's image rows with its action owner and no image labels" {
     const io = std.testing.io;
