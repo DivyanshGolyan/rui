@@ -454,6 +454,12 @@ fn landing(self: *const Self) chat_open.Landing {
     };
 }
 
+pub fn heldOrigin(self: *const Self) ?chat_open.Handoff.Origin {
+    const pending = self.switching orelse return null;
+    if (pending.projection.showing() != .held) return null;
+    return pending.handoff.view().destination_on_cancel;
+}
+
 pub fn holdingList(self: *const Self) bool {
     const pending = self.switching orelse return false;
     return pending.projection.holdsList(pending.handoff, app_input.sideBySide(self.size.width));
@@ -604,7 +610,16 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
         }
     }
     if (routed == .mouse) if (try self.captureSelection(ctx, routed.mouse)) return;
-    if (routed == .mouse and (routed.mouse.type == .press or routed.mouse.type == .motion)) if (self.pointer_free) |hook| try hook.free(hook.context, ctx);
+    const interrupt = switch (routed) {
+        .mouse => |mouse| mouse.type == .press or mouse.type == .motion,
+        .key_press => |key| !self.input.inPaste() and switch (@import("keypress.zig").classify(key)) {
+            .key, .enter, .edit, .text => true,
+            .chord, .control, .none => false,
+        },
+        .focus_out, .paste_start => true,
+        else => false,
+    };
+    if (interrupt) if (self.pointer_free) |hook| try hook.free(hook.context, ctx);
     var input: app_input.Input = switch (routed) {
         .key_press => |key| .{ .key = .{ .intent = @import("tui_keys.zig").intentOf(@import("keypress.zig").named(key)), .enter = @import("keypress.zig").isEnter(key), .printable = @import("keypress.zig").classify(key) == .text } },
         .paste_start => .paste_start,
@@ -623,16 +638,24 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
         };
     }
     if (routed == .mouse and input.mouse != .divider_press and routed.mouse.button == .left and routed.mouse.type == .press and !routed.mouse.mods.alt) {
-        for (self.focus_frame.slice(), 0..) |target, i| if (self.pointer_regions[i]) |rect| {
-            if (rect.contains(routed.mouse.row, routed.mouse.col)) {
-                if (target == .settings_row) {
-                    input_facts.mouse_target = null;
-                    input = .{ .mouse = .click };
-                } else input_facts.mouse_target = target;
-            }
-        };
+        const target = self.pointerTarget(routed.mouse);
+        if (target == .settings_row or listPanePress(input.mouse, target)) {
+            input = .{ .mouse = .click };
+        } else input_facts.mouse_target = target;
     }
     try self.apply(ctx, app_input.step(&self.input, input_facts, input), routed);
+}
+
+fn pointerTarget(self: *const Self, mouse: vaxis.Mouse) ?app_input.Target {
+    var hit: ?app_input.Target = null;
+    for (self.focus_frame.slice(), 0..) |target, i| if (self.pointer_regions[i]) |rect| {
+        if (rect.contains(mouse.row, mouse.col)) hit = target;
+    };
+    return hit;
+}
+
+fn listPanePress(kind: app_input.Input.Mouse, target: ?app_input.Target) bool {
+    return kind == .list_click and (target == null or target == .list);
 }
 
 fn mouseInput(self: *const Self, mouse: vaxis.Mouse) app_input.Input.Mouse {
@@ -674,6 +697,9 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         .clipboard_read => |result| try self.deliverClipboard(ctx, result),
         .mouse => |mouse| {
             if (try self.captureSelection(ctx, mouse)) return;
+            if (self.switching == null and mouse.type == .press and listPanePress(self.mouseInput(mouse), self.pointerTarget(mouse))) {
+                try self.apply(ctx, app_input.step(&self.input, self.facts(null), .{ .mouse = .list_click }), input);
+            }
             if (mouse.type == .release) if (self.pointer_free) |hook| try hook.free(hook.context, ctx);
         },
         .init => {
@@ -826,7 +852,9 @@ test "SUI-4 split pane focus dims only the inactive chat or sidebar" {
     try expectDividerUnchanged(split_frame);
     try std.testing.expectEqual(@as(u8, 209), split_frame.children[0].surface.buffer[0].style.fg.rgb[0]);
     try std.testing.expectEqual(@as(u8, 255), split_frame.children[2].surface.buffer[0].style.fg.rgb[0]);
-    root.input.area = .list;
+    var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    try @import("testing/app_events.zig").mouse(&events, frame, .{ .col = 4, .row = 3, .button = .left, .type = .press, .mods = .{} });
+    try std.testing.expect(root.input.listFocused());
     frame = try drawAt(&root, arena.allocator(), 140, 26);
     split_frame = frame.children[0].surface;
     try expectDividerUnchanged(split_frame);
@@ -975,7 +1003,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         };
         if (!layout.split) break :blk try pane.draw(ctx);
         const split = try self.drawSplit(ctx, pane);
-        if (!switching) self.dimInactive(split);
+        if (!switching or self.input.chatKeys()) self.dimInactive(split);
         break :blk split;
     };
     const chat_keys = self.input.chatKeys();

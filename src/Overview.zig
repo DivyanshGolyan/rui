@@ -897,6 +897,7 @@ fn appScrolled(raw: *anyopaque, ctx: *vxfw.EventContext, top: u32, height: u32) 
 
 fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, click: view.Click) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    if (click.takesListFocus() and self.root.switching == null) _ = try self.root.focusList(ctx);
     if (click == .search) {
         const View = enum { search };
         switch (disclosure.press(View, if (self.search.presentation() != null) .search else null, .search)) {
@@ -1733,6 +1734,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
         .card = card != null,
         .host_line = host != null,
         .pending_footer = self.holdingList(),
+        .held_origin = self.root.heldOrigin(),
     } });
     const awake_ms = self.animationMs();
     const frame = awake_ms / view.spin_interval_ms;

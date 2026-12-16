@@ -2452,10 +2452,12 @@ test "image viewer owns Tab, pointer and delayed paste over the split chat" {
         }
         const covered = cover != .uncovered;
         const title = "Image 1 of 1";
-        try std.testing.expectEqual(covered, std.mem.indexOf(u8, try held.shownThroughRoot(), title) != null);
+        testEnsureQueue(&held.self);
+        const shown = try root.draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} });
+        try std.testing.expectEqual(covered, std.mem.indexOf(u8, try held.rendered(shown), title) != null);
         const before = focus(held.root.input);
         switch (gesture) {
-            .click => try held.deliver(&ctx, .{ .mouse = .{ .row = 2, .col = 2, .button = .left, .type = .press, .mods = .{} } }),
+            .click => try @import("testing/app_events.zig").mouse(&ctx, shown, .{ .row = 2, .col = 2, .button = .left, .type = .press, .mods = .{} }),
             .tab, .reverse => for (0..3) |_| {
                 try held.keys(if (gesture == .tab) "\t" else "\x1b[Z");
                 try std.testing.expectEqual(covered, before == focus(held.root.input));
