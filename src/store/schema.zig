@@ -469,6 +469,9 @@ pub const mysql_session = "SET NAMES utf8mb4 COLLATE utf8mb4_0900_bin" ++
     ",SESSION group_concat_max_len=@@session.max_allowed_packet" ++
     std.fmt.comptimePrint(",SESSION cte_max_recursion_depth={d}", .{mysql_recursive_limit}) ++
     ",SESSION autocommit=1" ++
+    // MySQL: REPEATABLE READ takes next-key locks under a NOT EXISTS read, which blocks other connections'
+    // inserts into the scanned index range; READ COMMITTED takes none.
+    ",SESSION transaction_isolation='READ-COMMITTED'" ++
     // MySQL 8.4.13 (#3264): a hash join whose build side filters on the outer row reuses one outer row's
     // hash table for the next, so a dependent subquery answers wrongly; block_nested_loop=off avoids it.
     ",SESSION optimizer_switch='block_nested_loop=off'";
