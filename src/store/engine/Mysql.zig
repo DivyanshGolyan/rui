@@ -1182,6 +1182,25 @@ fn refused(code: u16) wire.mysql.ServerError {
     return .{ .code = code, .sql_state = "HY000".*, .message = "refused" };
 }
 
+test "a new MySQL State starts from its defaults and leaves the send buffer unwritten" {
+    const state = try createState(null, std.testing.io);
+    defer destroyState(state);
+    try std.testing.expectEqual(@as(u64, 0), state.epoch);
+    try std.testing.expectEqual(@as(?Failure, null), state.failure);
+    try std.testing.expectEqual(@as(?Login, null), state.login);
+    try std.testing.expectEqual(@as(usize, 0), state.kinds.len);
+    const page = std.heap.pageSize();
+    const buffer = &state.connection.send_buffer;
+    const start = std.mem.alignForward(usize, @intFromPtr(buffer), page);
+    const end = std.mem.alignBackward(usize, @intFromPtr(buffer) + buffer.len, page);
+    var residency: [1024]u8 = undefined;
+    const pages = @min((end - start) / page, residency.len);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.mincore(@ptrFromInt(start), pages * page, &residency));
+    var resident: usize = 0;
+    for (residency[0..pages]) |flags| resident += flags & 1;
+    try std.testing.expectEqual(@as(usize, 0), resident);
+}
+
 test "a MySQL refusal keeps the server's code and words for the failure log" {
     const state = try std.testing.allocator.create(State);
     defer std.testing.allocator.destroy(state);
