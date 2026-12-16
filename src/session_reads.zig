@@ -1487,8 +1487,8 @@ const FakeHost = struct {
                 if (self.interrupt) |interrupt| {
                     const stop = switch (interrupt.stage) {
                         .list => request.is("/v1/public-parts") and parts.lists == 1,
-                        .first => request.is("/v1/public-part-content") and parts.part_reads == 1,
-                        .second => request.is("/v1/public-part-content") and parts.part_reads == 2,
+                        .first => request.is("/v1/public-part-content") and std.mem.indexOf(u8, request.body, "\"part\":\"1\"") != null,
+                        .second => request.is("/v1/public-part-content") and std.mem.indexOf(u8, request.body, "\"part\":\"2\"") != null,
                     };
                     if (stop) return interrupt.task.cancel();
                 }
