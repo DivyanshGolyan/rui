@@ -28,6 +28,13 @@ pub const RenderedRow = struct {
     images: RowImages = .{},
     pieces: u32 = 1,
     head_lines: u2 = 0,
+    image_labels: bool = false,
+
+    pub fn residentImages(self: *const RenderedRow) feed_window.Images {
+        var images: feed_window.Images = .{ .total = self.images.total, .labelled = self.image_labels };
+        for (self.images.slice()) |image| images.addPart(image.reference, image.media);
+        return images;
+    }
 };
 
 pub const max_row_images = feed_window.max_row_images;
@@ -65,12 +72,6 @@ pub const RowImages = struct {
 
     pub fn slice(self: *const RowImages) []const RowImage {
         return self.shown[0..self.count];
-    }
-
-    pub fn resident(self: *const RowImages) feed_window.Images {
-        var images: feed_window.Images = .{ .total = self.total };
-        for (self.slice()) |image| images.addPart(image.reference, image.media);
-        return images;
     }
 };
 

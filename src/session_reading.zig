@@ -57,6 +57,7 @@ const Shows = enum {
     none,
     recalled,
     staged,
+    images,
     copy,
     page,
     tool,
@@ -65,6 +66,7 @@ const Shows = enum {
 fn shows(phase: ReadPhase, inspection: Inspection) Shows {
     return switch (phase) {
         .tool => .tool,
+        .images => .images,
         .recall => .recalled,
         .activity, .fill, .permission => .staged,
         .hint => .none,
@@ -182,6 +184,7 @@ pub const Unavailable = union(enum) { say: Say, copy };
 pub fn unavailable(phase: ReadPhase, inspection: Inspection) Unavailable {
     return switch (phase) {
         .activity, .fill, .permission, .hint => .{ .say = .attention("Messages unavailable; scroll to retry.") },
+        .images => .{ .say = .attention("Image preview unavailable.") },
         .tool => .{ .say = .attention("Tool output unavailable.") },
         .recall => .{ .say = .attention("Sent message unavailable.") },
         .inspection => if (inspection == .copy) .copy else .{ .say = .attention("Inspection unavailable.") },

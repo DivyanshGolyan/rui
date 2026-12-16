@@ -38,27 +38,27 @@ pub fn length(source: anytype) !u64 {
 }
 
 pub fn displayLength(source: anytype, labels: Labels) !u64 {
+    return (try measure(source, labels)).length;
+}
+
+pub fn measure(source: anytype, labels: Labels) !struct { length: u64, has_images: bool } {
     var total: u64 = 0;
     var images: u32 = 0;
     var first = true;
     while (try source.next()) |part| {
-        if (labels == .hidden and part.kind == .image) continue;
+        if (part.kind == .image) {
+            _ = try nextImage(&images);
+            if (labels == .hidden) continue;
+        }
         if (!first) total = try std.math.add(u64, total, separator.len);
         first = false;
         var buffer: [max_placeholder_bytes]u8 = undefined;
         total = try std.math.add(u64, total, switch (part.kind) {
             .text => part.reference.length,
-            .image => |image| displayPlaceholder(labels, try nextImage(&images), image, part.reference.length, &buffer).len,
+            .image => |image| displayPlaceholder(labels, images, image, part.reference.length, &buffer).len,
         });
     }
-    return total;
-}
-
-pub fn hasImage(source: anytype) !bool {
-    while (try source.next()) |part| {
-        if (part.kind == .image) return true;
-    }
-    return false;
+    return .{ .length = total, .has_images = images != 0 };
 }
 
 pub fn write(source: anytype, range: ?Range, sink: anytype) !?Stop(@TypeOf(source)) {
@@ -201,12 +201,12 @@ test "hidden labels write and count no image part" {
     try std.testing.expectEqualStrings("", displayPlaceholder(.hidden, 1, png.kind.image, 1000, &out));
 }
 
-test "hasImage is true only when a part is an image" {
+test "late image support relies on the parts themselves even when their labels are hidden" {
     const png = imagePart(0, .png, 2, 3, "shot.png", 1024);
     var with: Fixture = .{ .parts = &.{ textPart(0, "ab"), withOrdinal(png, 1) }, .texts = &.{ "ab", "" } };
-    try std.testing.expect(try hasImage(&with));
+    try std.testing.expect((try measure(&with, .hidden)).has_images);
     var without: Fixture = .{ .parts = &.{textPart(0, "ab")}, .texts = &.{"ab"} };
-    try std.testing.expect(!try hasImage(&without));
+    try std.testing.expect(!(try measure(&without, .compact)).has_images);
 }
 
 test "SUI-59 parts display layout" {

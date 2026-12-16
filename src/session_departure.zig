@@ -65,7 +65,7 @@ pub const ReadEnd = union(enum) {
 
     pub fn preparationFailure(self: ReadEnd) bool {
         return self == .failed and self.failed.err != error.CanonicalStoreFailure and
-            (self.failed.progress.phase == .fill or self.failed.progress.phase == .inspection or self.failed.progress.phase == .tool or self.failed.progress.phase == .recall) and
+            (self.failed.progress.phase == .fill or self.failed.progress.phase == .inspection or self.failed.progress.phase == .tool or self.failed.progress.phase == .images or self.failed.progress.phase == .recall) and
             !self.failed.progress.rendering;
     }
 
@@ -190,7 +190,7 @@ test "departure settlement precedence and reader exit policies retain independen
         const restored: Settled = .{ .restored = {}, .reader = .absent, .admission_error = error.CanonicalStoreFailure };
         try std.testing.expectEqual(error.CanonicalStoreFailure, restored.failure(mode, error.InteractiveInterrupted).?);
     }
-    for ([_]ReadPhase{ .fill, .tool, .inspection, .recall }) |phase| {
+    for ([_]ReadPhase{ .fill, .tool, .images, .inspection, .recall }) |phase| {
         const preparation: ReadEnd = .{ .failed = .{ .err = error.ConnectionResetByPeer, .progress = .{ .phase = phase, .rendering = false } } };
         try std.testing.expect(preparation.failure(.active) == null);
         try std.testing.expect(preparation.failure(.inspection) == null);

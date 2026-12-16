@@ -503,7 +503,10 @@ pub fn nextPiece(raw: *anyopaque, task: *Task) !void {
     const edge = plan.from.?;
     const room = job.env.pieces.?;
     const drawn = drawnOf(job, edge.item(), foldOf(job.request, null, edge.item()));
-    if (room.cache.of(drawn) == null) try renderExact(job, task, edge.item());
+    if (room.cache.of(drawn) == null) {
+        try renderExact(job, task, edge.item());
+        job.result = .{};
+    }
     const wanted = room.cache.neighbour(drawn, edge.piece, plan.direction == .forward) orelse return scanPast(job, task);
     const row = try room.cache.copy(task.io, room.file, wanted, job.env.files.inspection, 0);
     job.result.rows[0] = row;
@@ -525,7 +528,27 @@ fn renderExact(job: *Job, task: *Task, key: Key) !void {
     defer job.request.feed_page = asked;
     job.request.feed_page = .{ .direction = .forward, .kinds = .visible, .limit = 1, .started_from = before, .from = before };
     try scan(job, task);
-    job.result = .{};
+}
+
+pub fn refreshImages(raw: *anyopaque, task: *Task) !void {
+    const job: *Job = @ptrCast(@alignCast(raw));
+    const refresh = job.request.image_refresh.?;
+    try renderExact(job, task, refresh.key);
+    if (job.result.row_count != 1) return;
+    const row = &job.result.rows[0];
+    if (row.key.order(refresh.key) != .eq or row.pieces <= 1) return;
+    const count = refresh.replacementCount(row.pieces);
+    if (count > job.result.rows.len) return error.WindowFull;
+    const room = job.env.pieces.?;
+    var offset = row.length;
+    for (1..count) |piece| {
+        try task.requests().check();
+        const next = try room.cache.copy(task.io, room.file, @intCast(piece), job.env.files.inspection, offset);
+        job.result.rows[piece] = next;
+        offset += next.length;
+    }
+    job.result.row_count = count;
+    job.result.output_length = offset;
 }
 
 fn closePage(result: *@FieldType(Job, "result"), plan: FeedPolicy.Page, page: *const protocol_reply.ActivityPage, stopped: ?Key) void {
@@ -898,6 +921,10 @@ const RowCapture = struct {
             self.in_body = true;
         }
         try self.write(bytes);
+    }
+
+    pub fn labelledImages(self: *@This()) void {
+        self.row.image_labels = true;
     }
 
     pub fn userMessage(self: *@This(), active: bool) !void {
@@ -1392,6 +1419,7 @@ const FakeHost = struct {
     observation: ?[]const u8 = null,
     observed: usize = 0,
     output: [4096]u8 = undefined,
+    large_output: ?[]u8 = null,
     shown: []const u8 = "",
 
     const ImageStage = enum { list, first, second };
@@ -1569,7 +1597,8 @@ const FakeHost = struct {
                 action.job.env.files = .{ .scratch = inspection, .action = inspection, .inspection = inspection, .details = inspection, .actions = .{ inspection, inspection }, .parts = parts };
                 var task: Task = .{ .io = io };
                 try action.run_read(action.job, if (host.interrupt) |interrupt| interrupt.task else &task);
-                host.shown = host.output[0..try inspection.readPositionalAll(io, &host.output, 0)];
+                const output = host.large_output orelse &host.output;
+                host.shown = output[0..try inspection.readPositionalAll(io, output, 0)];
             }
         };
         var action: Read = .{ .job = job, .run_read = run_read };
@@ -2177,7 +2206,7 @@ test "session_reads with tiles on fills a sent message's image rows and stores e
     try std.testing.expectEqualStrings(ImageMessage.second, second);
 }
 
-test "session_reads with tiles off reads no image bytes and keeps no row images" {
+test "late image support rereads only the labelled message and leaves bytes alone until then" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2198,6 +2227,19 @@ test "session_reads with tiles off reads no image bytes and keeps no row images"
     try std.testing.expectEqual(@as(usize, 1), parts_host.part_reads);
     try std.testing.expect(!store.has(io, imageDigestOf(ImageMessage.first)));
     try std.testing.expect(!store.has(io, imageDigestOf(ImageMessage.second)));
+    const original = job.result.rows[0];
+    try std.testing.expect(original.residentImages().labelled);
+    job.request = .{ .phase = .images, .tiles = true, .image_refresh = .{ .key = original.key, .inserted = 0 } };
+    job.result = .{};
+    try host.readWith(&job, refreshImages);
+    try std.testing.expectEqual(1, job.result.row_count);
+    const refreshed = job.result.rows[0];
+    try std.testing.expectEqual(original.key, refreshed.key);
+    try std.testing.expectEqual(2, refreshed.images.count);
+    try std.testing.expect(!refreshed.residentImages().labelled);
+    try std.testing.expect(std.mem.indexOf(u8, host.shown, TerminalText.tiles_on) != null);
+    try std.testing.expect(store.has(io, imageDigestOf(ImageMessage.first)));
+    try std.testing.expect(store.has(io, imageDigestOf(ImageMessage.second)));
 }
 
 const ImageToolResult = struct {
@@ -2255,6 +2297,81 @@ test "session_reads cancellation leaves an open tool piece uncached until retry 
     try std.testing.expectEqual(0, cache.rowOf(1, 0).images.count);
 }
 
+test "late image support refreshes all tool pieces in one read" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var home_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home_length = try tmp.dir.realPath(io, &home_buffer);
+    const store = try draft_image_store.Store.open(io, home_buffer[0..home_length]);
+    defer store.remove(io) catch {};
+    const file = try tmp.dir.createFile(io, "pieces", .{ .read = true });
+    defer file.close(io);
+    var cache: Env.Pieces = .{};
+    const caption = try std.testing.allocator.alloc(u8, feed_window.row_capacity);
+    defer std.testing.allocator.free(caption);
+    for (0..caption.len / 64) |line| {
+        const bytes = caption[line * 64 ..][0..64];
+        @memset(bytes, 'x');
+        _ = try std.fmt.bufPrint(bytes, "row-{d:0>4}-", .{line});
+        bytes[63] = '\n';
+    }
+    const texts = [_][]const u8{ caption, ImageMessage.first, ImageMessage.second };
+    var parts = ImageToolResult.parts();
+    parts[0] = value_reads.PartsHost.textPart(0, caption);
+    var parts_host: value_reads.PartsHost = .{ .parts = &parts, .texts = &texts };
+    const tail = try ImageToolResult.tail();
+    var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1, .parts = &parts_host };
+    const edge: Key = .{ .position = 1, .ordinal = 1, .piece = 1 };
+    var tools: feed_window.Tools = .{};
+    defer tools.deinit();
+    try tools.set(edge.item(), .{ .open = true, .parts = .{ .output = true } });
+    var job: Job = .{
+        .env = .{ .images = store, .init = imageInit(io), .pieces = .{ .file = file, .cache = &cache } },
+        .request = .{ .tiles = true, .expansions = tools.read(), .image_refresh = .{ .key = edge.item(), .inserted = 0, .resident = 2, .pieces = 2 } },
+    };
+    const output = try std.testing.allocator.alloc(u8, feed_window.row_capacity * 4);
+    defer std.testing.allocator.free(output);
+    host.large_output = output;
+    try host.readWith(&job, refreshImages);
+    try std.testing.expectEqual(1, host.pages);
+    const rows = job.result.shownRows();
+    try std.testing.expect(rows.len > 1);
+    try std.testing.expectEqual(rows[0].pieces, rows.len);
+    var offset: u64 = 0;
+    for (rows, 0..) |row, index| {
+        var expected = edge.item();
+        expected.piece = @intCast(index);
+        try std.testing.expectEqual(expected, row.key);
+        try std.testing.expectEqual(offset, row.offset);
+        try std.testing.expectEqual(@as(usize, if (index == 0) 2 else 0), row.images.count);
+        offset += row.length;
+    }
+    try std.testing.expectEqual(offset, host.shown.len);
+    const document = try std.testing.allocator.create(Viewport.Document);
+    defer std.testing.allocator.destroy(document);
+    var line: usize = 0;
+    for (rows) |row| {
+        document.* = .{ .quotes = true };
+        try document.append(host.shown[@intCast(row.offset)..][0..@intCast(row.length)]);
+        try document.prepare();
+        const shown = document.text();
+        if (row.key.piece != 0) {
+            try std.testing.expectEqual(2, row.head_lines);
+            try std.testing.expect(std.mem.endsWith(u8, shown, "Output\n"));
+        }
+        var cursor: usize = 0;
+        while (std.mem.indexOfPos(u8, shown, cursor, "row-")) |next| {
+            try std.testing.expect(line < caption.len / 64);
+            const body = caption[line * 64 ..][0..63];
+            try std.testing.expectEqualStrings(body, shown[next..][0..@min(body.len, shown.len - next)]);
+            cursor = next + body.len;
+            line += 1;
+        }
+    }
+    try std.testing.expectEqual(caption.len / 64, line);
+}
+
 test "session_reads with tiles on fills an opened tool result's image rows with its action owner and no image labels" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -2310,6 +2427,7 @@ test "session_reads with tiles on leaves a closed tool result's images out of th
     try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
     try std.testing.expectEqual(@as(u32, 0), job.result.rows[0].images.total);
     try std.testing.expectEqual(@as(usize, 0), parts_host.part_reads);
+    try std.testing.expect(!job.result.rows[0].image_labels);
     try std.testing.expect(!store.has(io, imageDigestOf(ImageMessage.first)));
 }
 
@@ -2333,6 +2451,7 @@ test "session_reads with tiles off keeps an opened tool result's image text and 
     try std.testing.expectEqual(@as(usize, 0), job.result.rows[0].images.slice().len);
     const row = job.result.rows[0];
     const text = host.shown[@intCast(row.offset)..][0..@intCast(row.length)];
+    try std.testing.expect(row.image_labels);
     try std.testing.expect(std.mem.indexOf(u8, text, "[image 1") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, TerminalText.tiles_on) == null);
     try std.testing.expectEqual(@as(usize, 1), parts_host.part_reads);

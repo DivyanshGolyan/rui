@@ -106,6 +106,7 @@ const ImageStrip = struct {
 };
 
 pub const Images = struct {
+    labelled: bool = false,
     shown: [max_row_images]Image = undefined,
     count: u8 = 0,
     total: u32 = 0,
@@ -235,6 +236,7 @@ pub const RetryOffer = @import("session_work.zig").RetryOffer;
 
 pub const FoldHit = union(enum) { group: Key, step: Key };
 pub const Said = struct {
+    tiled: bool = false,
     kind: viewport.Said,
     copyable: bool,
     time: ?[5]u8,
@@ -350,6 +352,7 @@ pub const Window = struct {
     pub const Stored = struct {
         key: Key,
         inserted: u64,
+        refresh_failed: bool = false,
         offset: usize,
         length: usize,
         tight: bool,
@@ -371,6 +374,7 @@ pub const Window = struct {
     entries: [entry_capacity]Stored = undefined,
     count: usize = 0,
     revision: u64 = 0,
+    images_checked: ?u64 = null,
     tools: Tools = .{},
     at_start: bool = false,
     at_end: bool = false,
@@ -421,6 +425,57 @@ pub const Window = struct {
             return null;
         }
     };
+
+    pub const ImageRefresh = struct {
+        key: Key,
+        inserted: u64,
+        resident: u32 = 1,
+        pieces: u32 = 1,
+
+        pub fn replacementCount(self: ImageRefresh, pieces: u32) u32 {
+            return if (self.resident == self.pieces) pieces else @min(self.resident, pieces);
+        }
+    };
+
+    fn labelledItem(self: *const Window, index: usize) ?ImageRefresh {
+        const entry = &self.entries[index];
+        if (entry.key.piece != 0 or !entry.images.labelled or entry.refresh_failed) return null;
+        var end = index + 1;
+        while (end < self.count and self.entries[end].key.item().order(entry.key) == .eq) end += 1;
+        return .{ .key = entry.key, .inserted = entry.inserted, .resident = @intCast(end - index), .pieces = entry.pieces };
+    }
+
+    pub fn pageTiles(self: *const Window, page: ?@import("feed_reads.zig").Policy(Key).Page, supported: bool) bool {
+        const next = page orelse return supported;
+        if (!next.piece) return supported;
+        const index = self.indexOf(next.from.?) orelse return supported;
+        return supported and !self.entries[index].images.labelled;
+    }
+
+    pub fn settleImageFailure(self: *Window, request: ?ImageRefresh, failed: bool) void {
+        if (failed) _ = self.finishImageRefresh(request orelse return);
+    }
+
+    pub fn nextImageRefresh(self: *Window) ?ImageRefresh {
+        if (self.images_checked == self.revision) return null;
+        for (0..self.count) |index| if (self.labelledItem(index)) |refresh| return refresh;
+        self.images_checked = self.revision;
+        return null;
+    }
+
+    pub fn finishImageRefresh(self: *Window, request: ImageRefresh) ?usize {
+        const index = self.indexOf(request.key) orelse return null;
+        if (!std.meta.eql(request, self.labelledItem(index) orelse return null)) return null;
+        self.entries[index].refresh_failed = true;
+        return index;
+    }
+
+    pub fn refreshRows(self: *Window, index: usize, refresh: ImageRefresh, rows: []const Entry) Error!void {
+        try self.splice(index, refresh.resident, rows);
+        if (self.high) |high| {
+            if (high.item().order(refresh.key) == .eq) self.high = rows[rows.len - 1].key;
+        }
+    }
 
     pub fn imagesAt(self: *const Window, offset: usize) ?Images {
         for (self.entries[0..self.count]) |entry| {
@@ -804,7 +859,7 @@ pub const Window = struct {
                 if (View.clock(entry.at, &buffer)) |clock| time = clock[0..5].*;
             },
         }
-        return .{ .kind = kind, .copyable = entry.has_source and (self.openMessage(entry) or self.document.collapsed(entry.offset, to).last == null), .time = time };
+        return .{ .kind = kind, .tiled = entry.images.total != 0, .copyable = entry.has_source and (self.openMessage(entry) or self.document.collapsed(entry.offset, to).last == null), .time = time };
     }
 
     fn endingSuffix(self: *const Window, entry: Stored, offset: usize, presentation: Presentation) []const u8 {

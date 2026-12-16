@@ -1410,6 +1410,14 @@ const Format = struct {
     destination: Destination,
 };
 
+fn imageStrip(display: *const value_reads.Display, sink: anytype) !void {
+    switch (display.images) {
+        .none => {},
+        .tiled => try sink.feed(Text.tiles_on),
+        .labelled => if (comptime std.meta.hasMethod(@TypeOf(sink), "labelledImages")) sink.labelledImages(),
+    }
+}
+
 fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.ActivityItem, value: protocol.ActivityItem.Message, labels: Labels, tiles: bool, shown_as: Shown, sink: anytype, format: Format) !void {
     if (!visibleMessage(value)) return;
     if (messageLabel(value.state, labels)) |label| try labelRow(sink, label, format.colour);
@@ -1422,7 +1430,7 @@ fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.
         .unavailable => null,
     };
     if (comptime std.meta.hasMethod(@TypeOf(sink), "userMessage")) try sink.userMessage(true);
-    if (display) |opened| if (opened.tiled) try sink.feed(Text.tiles_on);
+    if (display) |*opened| try imageStrip(opened, sink);
     try userPrefix(sink, value.admitted_at);
     switch (value.content) {
         .value => |shown| {
@@ -1854,7 +1862,7 @@ fn toolPart(reads: client.SessionReads, scratch: std.Io.File, at: value_reads.At
     const long = text.long();
     const target: Collapsed = .{ .position = item.position, .ordinal = item.ordinal, .content = value, .part = side };
     try partLabel(sink, side);
-    if (display.tiled) try sink.feed(Text.tiles_on);
+    if (side == .output) try imageStrip(&display, sink);
     var body: UserBody(*PartLines(@TypeOf(sink))) = undefined;
     try body.init(&lines, text.length, whole and long);
     try text.feedTo(reads, &display, &body);
@@ -2195,7 +2203,7 @@ fn renderAnswer(reads: client.SessionReads, scratch: std.Io.File, item: protocol
             var answer: Answer(@TypeOf(sink)) = undefined;
             answer.init(sink, format.home, format.colour, format.destination);
             const display = try open(reads, scratch, item, value, tiles);
-            if (display.tiled) try sink.feed(Text.tiles_on);
+            try imageStrip(&display, sink);
             try stream(reads, &display, &answer);
             try answer.finish();
             if (value.identity().length != 0) try Text.writeBody(sink, "\n");
