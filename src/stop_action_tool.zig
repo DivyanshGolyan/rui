@@ -7,8 +7,8 @@ const host_reply = @import("host_reply.zig");
 const protocol = @import("protocol.zig");
 
 pub fn run(store: *storage.Store, arena: std.mem.Allocator, input: *const storage.CoreActionInput, faults: storage.Faults) !void {
-    if (input.arguments.length > core.stop_action_max_argument_bytes) return fail(store, arena, input, "arguments exceed 4096 bytes", faults);
-    const bytes = try arena.alloc(u8, @intCast(input.arguments.length));
+    if (input.arguments.reference.length > core.stop_action_max_argument_bytes) return fail(store, arena, input, "arguments exceed 4096 bytes", faults);
+    const bytes = try arena.alloc(u8, @intCast(input.arguments.reference.length));
     try store.readCoreArguments(input, bytes);
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{ .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

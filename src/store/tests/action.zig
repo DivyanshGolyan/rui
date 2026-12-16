@@ -3374,3 +3374,26 @@ test "a Bash admission plan's writes joining an open MySQL group carry the ready
         }
     }.run);
 }
+
+test "a picked core call's arguments are read from the content the pick names, in one content round with no identity lookup" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const sender = try shared_fixtures.configurePeerSender(&storage, "core-arguments");
+            _ = try shared_fixtures.proposeMessageAgentCalls(&storage, &tmp, sender.slice(), &.{"k7m2qx"});
+            const action = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+            const expected = "{\"id\":\"k7m2qx\",\"text\":\"hello\"}";
+            try std.testing.expectEqual(expected.len, action.arguments.reference.length);
+            var bytes: [expected.len]u8 = undefined;
+            const before = storage.testing_content_work;
+            try storage.readCoreArguments(&action, &bytes);
+            try std.testing.expectEqual(before.rounds, storage.testing_content_work.rounds);
+            try std.testing.expectEqual(before.content_rounds + 1, storage.testing_content_work.content_rounds);
+            try std.testing.expectEqualStrings(expected, &bytes);
+        }
+    }.run);
+}

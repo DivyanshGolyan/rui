@@ -343,6 +343,8 @@ const CertifiedReadyRow = struct {
     arguments_gone: bool,
     calling_connection: connection_name,
     calling_model: Bounded(@import("../../model_capability.zig").max_model_bytes),
+    arguments_content: ?rsql.Positive,
+    arguments_form: ?u8,
     consistent: bool,
     field_metadata: activity_read.FieldCertificate.Bytes,
     length0: ?u64,
@@ -409,7 +411,7 @@ fn NextReadyAction(comptime from: []const u8, comptime scope: []const u8, compti
         .key = "action.action_id",
         .fields = "action.background_position IS NOT NULL AS background,action.bash_timeout_override_ms," ++ tool_defs.sql.runnerOf("tool.owner", "tool.name") ++
             " AS runner,tool.name,tool.server,arguments.content_id IS NULL AS arguments_gone,revision.provider AS calling_connection,revision.model AS calling_model" ++
-            if (certified == .certified) "," ++ reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" }) else "",
+            if (certified == .certified) ",arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++ reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" }) else "",
         .source = "action_operation action" ++ from,
         .offer = "JOIN session_revision revision ON revision.session_ref=operation.session_ref AND revision.revision=operation.settings_revision " ++ callOfferJoinsSql("operation") ++
             if (certified == .certified) content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++ content_domain.Field.join("call_id", "tool_call.call_id_content_id") else "",
@@ -501,7 +503,7 @@ pub const CoreActionInput = struct {
     calling_connection: connection_name,
     calling_model: Bounded(@import("../../model_capability.zig").max_model_bytes),
     session: Bounded(session_id.max_reference_bytes),
-    arguments: ContentReference,
+    arguments: content_domain.StoredContent,
 };
 
 pub const CoreWork = union(enum) {
@@ -555,10 +557,12 @@ fn readyAction(found: *const @typeInfo(next_ready_action.Result).optional.child)
     return .{ .action_id = found.action_id.get(), .runner = found.runner, .background = found.background, .server = if (found.runner == .mcp) found.server else .{} };
 }
 
-fn certifiedArguments(found: anytype) error{CorruptStore}!ContentReference {
+fn certifiedArguments(found: anytype) error{CorruptStore}!content_domain.StoredContent {
+    const content = found.arguments_content orelse return error.CorruptStore;
+    if (found.arguments_form != @backingInt(@import("../../input_parts.zig").Form.bytes)) return error.CorruptStore;
     const fields = try reads_domain.certifiedFields(found);
     const arguments = fields[@backingInt(tool_proposal.Field.arguments)] orelse return error.CorruptStore;
-    return .{ .length = arguments.length, .digest = arguments.digest };
+    return .{ .content_id = content.get(), .reference = .{ .length = arguments.length, .digest = arguments.digest } };
 }
 
 pub fn nextCoreWork(a: anytype, capacity: Capacity, picks: ?*const Picks, missed: *Picks.Miss) !?CoreWork {

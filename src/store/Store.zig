@@ -3080,7 +3080,7 @@ pub const Store = struct {
 
     pub fn readCoreArguments(self: *Store, input: *const CoreActionInput, bytes: []u8) !void {
         var reader: content_domain.ContentReader = undefined;
-        reader.open(try self.openContent(input.arguments));
+        reader.open(self.locate(input.arguments));
         defer reader.close();
         var offset: usize = 0;
         while (offset < bytes.len) {

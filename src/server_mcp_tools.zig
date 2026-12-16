@@ -89,7 +89,7 @@ fn CallsFor(comptime Manager: type) type {
         pub fn admit(self: *Self, parts: action_attempt.Parts, allocator: std.mem.Allocator, io: std.Io, manager: ?*Manager, input: *const store.CoreActionInput) Admission {
             const call: store.ReadyAction = .{ .action_id = input.binding.action_id, .runner = .core };
             const service_manager = manager orelse return refuse(parts, call, "MCP management is unavailable on this Host.");
-            if (input.arguments.length > settings.max_document_bytes) return refuse(parts, call, "MCP arguments exceed the settings document size limit.");
+            if (input.arguments.reference.length > settings.max_document_bytes) return refuse(parts, call, "MCP arguments exceed the settings document size limit.");
             const job = allocator.create(Job) catch return .retry_later;
             var owned = true;
             defer if (owned) {
@@ -97,7 +97,7 @@ fn CallsFor(comptime Manager: type) type {
                 allocator.destroy(job);
             };
             job.* = .{ .next = self.first, .manager = service_manager, .arena = .init(allocator), .list = input.tool == .list_mcp_servers, .arguments = "" };
-            const bytes = job.arena.allocator().alloc(u8, @intCast(input.arguments.length)) catch return .retry_later;
+            const bytes = job.arena.allocator().alloc(u8, @intCast(input.arguments.reference.length)) catch return .retry_later;
             parts.store.readCoreArguments(input, bytes) catch |err| {
                 parts.lifecycle.fenceDispatch("MCP management arguments", err);
                 return .retry_later;

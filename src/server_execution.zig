@@ -2526,7 +2526,7 @@ noinline fn runSessionForward(run: *Run, inbox_id: u64) execution_turn.Admission
 }
 
 noinline fn runMessageAgent(run: *Run, input: *const store_module.CoreActionInput) execution_turn.Admission {
-    const arguments_bytes = run.shared.allocator.alloc(u8, std.math.cast(usize, input.arguments.length) orelse return .retry_later) catch return .retry_later;
+    const arguments_bytes = run.shared.allocator.alloc(u8, std.math.cast(usize, input.arguments.reference.length) orelse return .retry_later) catch return .retry_later;
     defer run.shared.allocator.free(arguments_bytes);
     run.shared.store.readCoreArguments(input, arguments_bytes) catch |err| {
         run.shared.lifecycle.fenceDispatch("core tool input", err);
@@ -2657,8 +2657,8 @@ const ListModels = struct {
     };
 
     fn read(store: *store_module.Store, arena: std.mem.Allocator, input: *const store_module.CoreActionInput) !?Request {
-        if (input.arguments.length > 4096) return null;
-        const bytes = try arena.alloc(u8, @intCast(input.arguments.length));
+        if (input.arguments.reference.length > 4096) return null;
+        const bytes = try arena.alloc(u8, @intCast(input.arguments.reference.length));
         try store.readCoreArguments(input, bytes);
         return parse(arena, bytes);
     }
@@ -2698,10 +2698,10 @@ noinline fn runSkill(run: *Run, input: *const store_module.CoreActionInput) exec
     defer memory.deinit();
     const arena = memory.allocator();
     var request: protocol.SkillRequest = .{};
-    const check: tools.core_tools.StartAgentCheck = if (input.arguments.length > tools.core_tools.skill_max_argument_bytes)
+    const check: tools.core_tools.StartAgentCheck = if (input.arguments.reference.length > tools.core_tools.skill_max_argument_bytes)
         .{ .rejected = "the arguments take more than 4096 bytes" }
     else checked: {
-        const bytes = arena.alloc(u8, @intCast(input.arguments.length)) catch return .retry_later;
+        const bytes = arena.alloc(u8, @intCast(input.arguments.reference.length)) catch return .retry_later;
         run.shared.store.readCoreArguments(input, bytes) catch |err| {
             run.shared.lifecycle.fenceDispatch("skill core input", err);
             return .retry_later;
@@ -2731,10 +2731,10 @@ noinline fn runStartAgent(run: *Run, input: *const store_module.CoreActionInput)
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const start = arena.create(tools.core_tools.StartAgent) catch return .retry_later;
-    const check: tools.core_tools.StartAgentCheck = if (input.arguments.length > tools.core_tools.start_agent_max_argument_bytes)
+    const check: tools.core_tools.StartAgentCheck = if (input.arguments.reference.length > tools.core_tools.start_agent_max_argument_bytes)
         .{ .rejected = std.fmt.comptimePrint("the arguments take more than {d} bytes", .{tools.core_tools.start_agent_max_argument_bytes}) }
     else check: {
-        const bytes = arena.alloc(u8, @intCast(input.arguments.length)) catch return .retry_later;
+        const bytes = arena.alloc(u8, @intCast(input.arguments.reference.length)) catch return .retry_later;
         run.shared.store.readCoreArguments(input, bytes) catch |err| {
             run.shared.lifecycle.fenceDispatch("core tool input", err);
             return .retry_later;

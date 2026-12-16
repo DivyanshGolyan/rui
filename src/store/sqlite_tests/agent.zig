@@ -141,7 +141,7 @@ test "a message_agent call of the longest escaped text is read back past one con
     try settleCallsForTesting(&storage, &tmp, model, "long-metadata", &calls);
 
     const input = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
-    const bytes = try gpa.alloc(u8, @intCast(input.arguments.length));
+    const bytes = try gpa.alloc(u8, @intCast(input.arguments.reference.length));
     defer gpa.free(bytes);
     try storage.readCoreArguments(&input, bytes);
     try std.testing.expectEqualStrings(decoded.items, bytes);
