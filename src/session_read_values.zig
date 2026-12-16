@@ -44,9 +44,17 @@ pub const RowImage = struct {
 };
 
 pub const RowImages = struct {
+    failure: ?Failure = null,
     shown: [max_row_images]RowImage = undefined,
     count: u8 = 0,
     total: u32 = 0,
+
+    const Failure = enum { list, content };
+
+    pub fn failed(self: *RowImages, stage: Failure, err: anyerror) error{Cancelled}!void {
+        if (err == error.Cancelled) return error.Cancelled;
+        self.failure = stage;
+    }
 
     pub fn add(self: *RowImages, image: RowImage) void {
         self.total += 1;

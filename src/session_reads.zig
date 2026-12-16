@@ -622,14 +622,14 @@ fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, holds_queue: boo
     row.length = capture.length;
     row.excluded_key = capture.excluded_key;
     if (!feed_scan.keeps(row.length)) return null;
-    if (job.request.tiles) collectItemImages(job, task, reads, item, fold != .closed, &row);
+    if (job.request.tiles) try collectItemImages(job, task, reads, item, fold != .closed, &row);
     return row;
 }
 
-fn collectItemImages(job: *Job, task: *Task, reads: client.SessionReads, item: *const activity_facts.Item, open: bool, row: *RenderedRow) void {
+fn collectItemImages(job: *Job, task: *Task, reads: client.SessionReads, item: *const activity_facts.Item, open: bool, row: *RenderedRow) !void {
     switch (item.value) {
-        .admission, .received, .user => |message| collectImages(job, task, reads, message.content, row),
-        .tool_result => |result| if (open) collectImages(job, task, reads, result.content, row),
+        .admission, .received, .user => |message| try collectImages(job, task, reads, message.content, row),
+        .tool_result => |result| if (open) try collectImages(job, task, reads, result.content, row),
         else => {},
     }
 }
@@ -691,7 +691,7 @@ fn messageKeyOf(item: *const activity_facts.Item) ?[36]u8 {
     };
 }
 
-fn collectImages(job: *Job, task: *Task, reads: client.SessionReads, content: content_value.Available, row: *RenderedRow) void {
+fn collectImages(job: *Job, task: *Task, reads: client.SessionReads, content: content_value.Available, row: *RenderedRow) !void {
     const parts = switch (content) {
         .value => |value| switch (value) {
             .parts => |parts| parts,
@@ -700,15 +700,12 @@ fn collectImages(job: *Job, task: *Task, reads: client.SessionReads, content: co
         .unavailable => return,
     };
     var images: RowImages = .{};
-    listImages(reads, parts, job.env.files.parts, &images) catch |err| {
-        std.log.warn("listing a sent message's images: {}", .{err});
-        return;
-    };
+    listImages(reads, parts, job.env.files.parts, &images) catch |err| return row.images.failed(.list, err);
     row.images = images;
     const store = job.env.images orelse return;
     for (images.slice()) |image| {
         if (store.has(task.io, image.reference.digest)) continue;
-        storeImage(task.io, job.env.init.gpa, store, reads, image) catch |err| std.log.warn("storing a sent message's image: {}", .{err});
+        storeImage(task.io, job.env.init.gpa, store, reads, image) catch |err| try row.images.failed(.content, err);
     }
 }
 
@@ -1370,6 +1367,7 @@ const FakeHost = struct {
     drop_content: bool = false,
     content_texts: ?[]const []const u8 = null,
     parts: ?*value_reads.PartsHost = null,
+    interrupt: ?struct { task: *Task, stage: ImageStage } = null,
     pages: usize = 0,
     contents: usize = 0,
     others: usize = 0,
@@ -1378,6 +1376,7 @@ const FakeHost = struct {
     output: [4096]u8 = undefined,
     shown: []const u8 = "",
 
+    const ImageStage = enum { list, first, second };
     const Tail = struct { value: protocol.ActivityItem.Value, excluded_at: ?u64 = null, applied_at: ?u64 = null };
     const text = "please wait\nfor the build";
 
@@ -1484,7 +1483,17 @@ const FakeHost = struct {
         var buffer: [8192]u8 = undefined;
         const request = try fake_host.readRequest(fd, &buffer) orelse return;
         if (request.is("/v1/public-parts") or request.is("/v1/public-part-content")) {
-            if (self.parts) |parts| return parts.serve(fd, request);
+            if (self.parts) |parts| {
+                if (self.interrupt) |interrupt| {
+                    const stop = switch (interrupt.stage) {
+                        .list => request.is("/v1/public-parts") and parts.lists == 1,
+                        .first => request.is("/v1/public-part-content") and parts.part_reads == 1,
+                        .second => request.is("/v1/public-part-content") and parts.part_reads == 2,
+                    };
+                    if (stop) return interrupt.task.cancel();
+                }
+                return parts.serve(fd, request);
+            }
             self.others += 1;
             return;
         }
@@ -1541,7 +1550,7 @@ const FakeHost = struct {
                 if (action.job.env.session.len == 0) action.job.env.session = "k7m2qx";
                 action.job.env.files = .{ .scratch = inspection, .action = inspection, .inspection = inspection, .details = inspection, .actions = .{ inspection, inspection }, .parts = parts };
                 var task: Task = .{ .io = io };
-                try action.run_read(action.job, &task);
+                try action.run_read(action.job, if (host.interrupt) |interrupt| interrupt.task else &task);
                 host.shown = host.output[0..try inspection.readPositionalAll(io, &host.output, 0)];
             }
         };
@@ -2083,6 +2092,37 @@ const ImageMessage = struct {
     }
 };
 
+test "session_reads cancelling image collection discards the row and a fresh scan restores both tiles" {
+    const io = std.testing.io;
+    for (std.enums.values(FakeHost.ImageStage)) |stage| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var home_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const home_length = try tmp.dir.realPath(io, &home_buffer);
+        const store = try draft_image_store.Store.open(io, home_buffer[0..home_length]);
+        defer store.remove(io) catch {};
+        const parts = ImageMessage.parts();
+        var parts_host: value_reads.PartsHost = .{ .parts = &parts, .texts = &ImageMessage.texts, .served_owner = .{ .message = 1 } };
+        const tail = ImageMessage.tail();
+        var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1, .parts = &parts_host };
+        var job: Job = .{ .env = .{ .session = "k7m2qx", .images = store, .init = imageInit(io) }, .request = .{ .opening = true, .tiles = true, .line_read = .{ .revision = 1, .end = 1 } } };
+        var task: Task = .{ .io = io };
+        host.interrupt = .{ .task = &task, .stage = stage };
+        try std.testing.expectError(error.Cancelled, host.read(&job));
+        try std.testing.expectEqual(0, job.result.row_count);
+        try std.testing.expectEqual(stage == .second, store.has(io, imageDigestOf(ImageMessage.first)));
+        try std.testing.expect(!store.has(io, imageDigestOf(ImageMessage.second)));
+
+        host.interrupt = null;
+        job.result = .{};
+        try host.read(&job);
+        try std.testing.expectEqual(1, job.result.row_count);
+        try std.testing.expectEqual(2, job.result.rows[0].images.count);
+        try std.testing.expect(store.has(io, imageDigestOf(ImageMessage.first)));
+        try std.testing.expect(store.has(io, imageDigestOf(ImageMessage.second)));
+    }
+}
+
 test "session_reads with tiles on fills a sent message's image rows and stores each shown image by digest" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -2256,6 +2296,7 @@ test "session_reads a failed image content read leaves that image absent and the
     const row = job.result.rows[0];
     try std.testing.expectEqual(@as(u8, 2), row.images.count);
     try std.testing.expect(row.length != 0);
+    try std.testing.expect(row.images.failure == .content);
     try std.testing.expect(store.has(io, imageDigestOf(ImageMessage.first)));
     try std.testing.expect(!store.has(io, imageDigestOf(ImageMessage.second)));
 }
