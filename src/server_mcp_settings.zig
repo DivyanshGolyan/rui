@@ -1,4 +1,5 @@
 const std = @import("std");
+const pages = @import("os/pages.zig");
 const hs = @import("host_settings.zig");
 const protocol = @import("protocol.zig");
 const secret_value = @import("secret_value.zig");
@@ -467,11 +468,11 @@ pub const Connections = struct {
             for (result.servers[0..made]) |*server| freeServer(gpa, server);
             gpa.free(result.servers);
             result.destroyClients(gpa);
-            if (result.scratch) |owned| destroyScratch(gpa, owned);
+            if (result.scratch) |owned| destroyScratch(owned);
         }
         result.http_clients = try result.createClients(gpa, io, hosts.endpoints);
         var endpoint: usize = 0;
-        if (sign_ins != null) result.scratch = try createScratch(gpa);
+        if (sign_ins != null) result.scratch = try createScratch();
         for (settings.tools.mcp.slice(), 0..) |*source, index| {
             if (!source.enabled.value) continue;
             const transport = if (source.stdio == null) result.clientFor(endpoint) else null;
@@ -538,13 +539,12 @@ pub const Connections = struct {
         };
     }
 
-    fn createScratch(gpa: std.mem.Allocator) !*auth_file.Scratch {
-        return gpa.create(auth_file.Scratch);
+    fn createScratch() !*auth_file.Scratch {
+        return (try pages.Mapped(auth_file.Scratch).map()).value;
     }
 
-    fn destroyScratch(gpa: std.mem.Allocator, owned: *auth_file.Scratch) void {
-        std.crypto.secureZero(u8, std.mem.asBytes(owned));
-        gpa.destroy(owned);
+    fn destroyScratch(owned: *auth_file.Scratch) void {
+        (pages.Mapped(auth_file.Scratch){ .value = owned }).unmap();
     }
 
     fn createClients(self: Connections, gpa: std.mem.Allocator, io: std.Io, endpoints: usize) ![]*Transport {
@@ -588,7 +588,7 @@ pub const Connections = struct {
         for (self.servers) |*server| freeServer(gpa, server);
         gpa.free(self.servers);
         self.destroyClients(gpa);
-        if (self.scratch) |owned| destroyScratch(gpa, owned);
+        if (self.scratch) |owned| destroyScratch(owned);
         self.* = .{};
     }
 
