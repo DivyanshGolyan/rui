@@ -82,7 +82,7 @@ def validate(run, engine, lost=0, workload='bench', agents=None):
         raise ValueError('missing CPU, statement or commit measurements')
 
 
-ADDED_RTT_MS = ('0', '0.1', '0.2', '0.5', '1')
+ADDED_RTT_MS = ('0', '0.1', '0.15', '0.2', '0.5', '1')
 
 
 def metrics_settings(choice, base, workload='bench'):
