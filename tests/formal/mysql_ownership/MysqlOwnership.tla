@@ -63,8 +63,10 @@ CONSTANTS
     BreakGuardRollback, \* a refused whole message is answered without ROLLBACK
     NoWait,             \* a writes message is sent without waiting for its
                         \* answer; the answer is read before the next COMMIT
-    BreakDrainBeforeCommit \* the group's COMMIT is sent with a write's answer
-                        \* still unread
+    BreakDrainBeforeCommit, \* the group's COMMIT is sent with a write's answer
+                        \* still unread, or (Carry) with carried writes unsent
+    Carry               \* a writes message is not sent: it rides the front of
+                        \* the next writes message, and never a COMMIT's
 
 None == 0
 Hosts == {"A", "B"}
@@ -101,7 +103,7 @@ vars == <<dbEpoch, dbSeq, log, lock, sess, nextSid, owner, pc, mode, epoch,
 
 Sids == 1..MaxSessions
 NoTxn == [open |-> FALSE, row |-> FALSE, bad |-> FALSE, h |-> "none", e |-> 0, from |-> 0, to |-> 0]
-NoMsg == [k |-> "none", f |-> 0, t |-> 0, e |-> 0, c |-> 0, h |-> "none"]
+NoMsg == [k |-> "none", f |-> 0, t |-> 0, e |-> 0, c |-> 0, h |-> "none", start |-> FALSE]
 Outcomes == {"none", "saved", "notSaved", "refused", "unknown"}
 MaxWork == CHOOSE n \in {Work[h] : h \in Hosts} : \A h \in Hosts : Work[h] <= n
 
@@ -141,6 +143,8 @@ Free(h) == sess[conn[h]].msg = NoMsg
 \* With NoWait the server runs a message only once the answer before it was
 \* read; answers queue in order, and none of the decisions below reads the
 \* database between the two, so the order of the two steps changes nothing.
+\* Accesses whose writes wait in the batch for the next message (Carry).
+Carried(h) == IF Carry THEN owed[h] ELSE 0
 Paced(s) == ~NoWait \/ sess[s].reply = "none"
 \* The transaction's Accesses commit together, so they hear one answer.
 TellGroup(h, what) ==
@@ -192,7 +196,7 @@ HostSendsBatch(h) ==
     /\ gfrom[h] = None /\ Armed(h) /\ Free(h) /\ owed[h] = 0
     /\ sess' = [sess EXCEPT ![conn[h]].msg =
                   [k |-> "whole", f |-> batch[h], t |-> batch[h],
-                   e |-> epoch[h], c |-> seq[h], h |-> h]]
+                   e |-> epoch[h], c |-> seq[h], h |-> h, start |-> TRUE]]
     /\ gfrom' = [gfrom EXCEPT ![h] = batch[h]]
     /\ gto' = [gto EXCEPT ![h] = batch[h]]
     /\ batch' = [batch EXCEPT ![h] = batch[h] + 1]
@@ -208,16 +212,24 @@ HostWritesAccess(h) ==
     /\ \/ gfrom[h] = None
        \/ outlived[h] /\ ~rerun[h]
     /\ Free(h)
-    /\ sess' = [sess EXCEPT ![conn[h]].msg =
-                  [k |-> "writes", f |-> batch[h], t |-> batch[h],
-                   e |-> epoch[h], c |-> seq[h], h |-> h]]
+    /\ IF Carry /\ owed[h] = 0
+       THEN \* Kept in the batch: nothing is sent; it rides the next message.
+            /\ UNCHANGED sess
+            /\ pc' = pc
+            /\ owed' = [owed EXCEPT ![h] = 1]
+       ELSE \* Carried writes, if any, go first in the same message.
+            /\ sess' = [sess EXCEPT ![conn[h]].msg =
+                          [k |-> "writes", f |-> batch[h] - Carried(h), t |-> batch[h],
+                           e |-> epoch[h], c |-> seq[h], h |-> h,
+                           start |-> gfrom[h] = None \/ gfrom[h] = batch[h] - Carried(h)]]
+            /\ pc' = [pc EXCEPT ![h] = IF NoWait THEN "ready" ELSE "writing"]
+            /\ owed' = [owed EXCEPT ![h] = IF NoWait THEN @ + 1 ELSE 0]
     /\ gfrom' = [gfrom EXCEPT ![h] = IF gfrom[h] = None THEN batch[h] ELSE gfrom[h]]
     /\ gto' = [gto EXCEPT ![h] = batch[h]]
     /\ batch' = [batch EXCEPT ![h] = batch[h] + 1]
-    /\ pc' = [pc EXCEPT ![h] = IF NoWait THEN "ready" ELSE "writing"]
-    /\ owed' = [owed EXCEPT ![h] = IF NoWait THEN @ + 1 ELSE @]
-    \* An Access that returns with its answer unread outlived its drain.
-    /\ outlived' = [outlived EXCEPT ![h] = @ \/ NoWait]
+    \* An Access that returns with its answer unread, or its writes unsent,
+    \* outlived its drain.
+    /\ outlived' = [outlived EXCEPT ![h] = @ \/ NoWait \/ Carry]
     /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch, seq,
                    conn, held, rerun, outcome, losses, tainted>>
 
@@ -228,7 +240,7 @@ HostResends(h) ==
     /\ pc[h] = "ready" /\ rerun[h] /\ gfrom[h] # None /\ conn[h] # None /\ Free(h) /\ owed[h] = 0
     /\ sess' = [sess EXCEPT ![conn[h]].msg =
                   [k |-> "writes", f |-> gfrom[h], t |-> gto[h],
-                   e |-> epoch[h], c |-> seq[h], h |-> h]]
+                   e |-> epoch[h], c |-> seq[h], h |-> h, start |-> TRUE]]
     /\ pc' = [pc EXCEPT ![h] = "writing"]
     /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch, seq,
                    conn, held, batch, gfrom, gto, outlived, rerun, outcome, losses, owed, tainted>>
@@ -258,7 +270,7 @@ HostCommitsGroup(h) ==
     /\ BreakDrainBeforeCommit \/ owed[h] = 0
     /\ sess' = [sess EXCEPT ![conn[h]].msg =
                   [k |-> "commit", f |-> None, t |-> None,
-                   e |-> epoch[h], c |-> seq[h], h |-> h]]
+                   e |-> epoch[h], c |-> seq[h], h |-> h, start |-> FALSE]]
     /\ pc' = [pc EXCEPT ![h] = "committing"]
     /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch, seq,
                    conn, held, batch, gfrom, gto, outlived, rerun, outcome, losses, owed, tainted>>
@@ -277,7 +289,13 @@ ServerRuns(s) ==
         to == IF m.k = "whole" THEN m.t ELSE t.to
         h == IF m.k = "whole" THEN m.h ELSE t.h
     IN /\ sess[s].alive /\ m.k # "none" /\ Paced(s)
-       /\ CASE m.k = "writes" /\ ~t.open ->
+       /\ CASE m.k = "writes" /\ ~t.open /\ ~m.start ->
+                 \* The server ended the transaction (1213): writes without
+                 \* START TRANSACTION autocommit, with no fence.
+                 /\ sess' = [sess EXCEPT ![s].msg = NoMsg, ![s].reply = Answer(s, "ok")]
+                 /\ log' = LogGroup(log, m.h, m.f, m.t, m.e, dbEpoch)
+                 /\ UNCHANGED <<dbSeq, tainted>>
+            [] m.k = "writes" /\ ~t.open ->
                  /\ sess' = [sess EXCEPT ![s].msg = NoMsg, ![s].reply = Answer(s, "ok"),
                                  ![s].txn = [open |-> TRUE, row |-> FALSE, bad |-> FALSE, h |-> m.h, e |-> m.e,
                                              from |-> m.f, to |-> m.t]]
@@ -337,7 +355,7 @@ HostGuardRefused(h) ==
             /\ pc' = [pc EXCEPT ![h] = "ready"]
        ELSE /\ sess' = [sess EXCEPT ![conn[h]].reply = "none",
                            ![conn[h]].msg = [k |-> "rollback", f |-> None, t |-> None,
-                                             e |-> epoch[h], c |-> seq[h], h |-> h]]
+                                             e |-> epoch[h], c |-> seq[h], h |-> h, start |-> FALSE]]
             /\ pc' = [pc EXCEPT ![h] = "rollingBack"]
             /\ UNCHANGED <<outcome, gfrom, gto>>
     /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch, seq, conn,
@@ -519,10 +537,19 @@ HostLosesReclaim(h) ==
 (* With NoWait, a writes message's row count misses: the writes ran and    *)
 (* the transaction stays open, and the message stops at the failed check.   *)
 (* Counted as a loss to keep behaviours finite.                             *)
+(* Deadlock victim (1213): the server rolls the whole transaction back and  *)
+(* stops the message. Counted as a loss to keep behaviours finite.          *)
+ServerAbortsTxn(s) ==
+    /\ (NoWait \/ Carry) /\ sess[s].alive /\ sess[s].msg.k = "writes" /\ losses < MaxLosses /\ Paced(s)
+    /\ sess' = [sess EXCEPT ![s].msg = NoMsg, ![s].reply = "refused", ![s].txn = NoTxn]
+    /\ losses' = losses + 1
+    /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, pc, mode, epoch, seq, conn,
+                   held, batch, gfrom, gto, outlived, rerun, outcome, owed, tainted>>
+
 ServerRefusesWrites(s) ==
     LET m == sess[s].msg
         t == sess[s].txn
-    IN /\ NoWait /\ sess[s].alive /\ m.k = "writes" /\ losses < MaxLosses /\ Paced(s)
+    IN /\ (NoWait \/ Carry) /\ sess[s].alive /\ m.k = "writes" /\ losses < MaxLosses /\ Paced(s)
        /\ sess' = [sess EXCEPT ![s].msg = NoMsg, ![s].reply = "refused",
                        ![s].txn = IF t.open THEN [t EXCEPT !.to = m.t, !.bad = TRUE]
                                   ELSE [open |-> TRUE, row |-> FALSE, bad |-> TRUE, h |-> m.h,
@@ -535,12 +562,25 @@ ServerRefusesWrites(s) ==
 (* clears it. A refusal found one step late gives the group up: ROLLBACK,   *)
 (* then the group is redone from the Store (`rewind`'s group rollback).     *)
 HostReadsOwed(h) ==
+    /\ NoWait
     /\ pc[h] \in {"ready", "committing", "refusedLate", "redoing"} /\ owed[h] > 0 /\ conn[h] # None
     /\ sess[conn[h]].reply \in {"ok", "refused"}
     /\ sess' = [sess EXCEPT ![conn[h]].reply = "none"]
     /\ pc' = IF sess[conn[h]].reply = "refused" /\ pc[h] \in {"ready", "committing"}
              THEN [pc EXCEPT ![h] = "refusedLate"] ELSE pc
     /\ owed' = [owed EXCEPT ![h] = @ - 1]
+    /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch, seq, conn,
+                   held, batch, gfrom, gto, outlived, rerun, outcome, losses, tainted>>
+
+(* Carry: the group is about to commit, so the carried writes go alone      *)
+(* first and are waited for; they never ride the COMMIT.                    *)
+HostSendsCarried(h) ==
+    /\ Carry /\ pc[h] = "ready" /\ owed[h] > 0 /\ conn[h] # None /\ Free(h)
+    /\ sess' = [sess EXCEPT ![conn[h]].msg =
+                  [k |-> "writes", f |-> gto[h] - owed[h] + 1, t |-> gto[h],
+                   e |-> epoch[h], c |-> seq[h], h |-> h, start |-> gfrom[h] = gto[h] - owed[h] + 1]]
+    /\ pc' = [pc EXCEPT ![h] = "writing"]
+    /\ owed' = [owed EXCEPT ![h] = 0]
     /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch, seq, conn,
                    held, batch, gfrom, gto, outlived, rerun, outcome, losses, tainted>>
 
@@ -556,7 +596,7 @@ HostWroteRefused(h) ==
 HostRollsBackLate(h) ==
     /\ pc[h] = "refusedLate" /\ conn[h] # None /\ Free(h)
     /\ sess' = [sess EXCEPT ![conn[h]].msg = [k |-> "rollback", f |-> None, t |-> None,
-                                              e |-> epoch[h], c |-> seq[h], h |-> h]]
+                                              e |-> epoch[h], c |-> seq[h], h |-> h, start |-> FALSE]]
     /\ pc' = [pc EXCEPT ![h] = "redoing"]
     /\ UNCHANGED <<dbEpoch, dbSeq, log, lock, nextSid, owner, mode, epoch, seq, conn,
                    held, batch, gfrom, gto, outlived, rerun, outcome, losses, owed, tainted>>
@@ -595,8 +635,8 @@ Next ==
           \/ HostReclaimReads(h) \/ HostReclaimsLock(h) \/ HostLockTimesOut(h)
           \/ HostLosesReclaim(h) \/ HostCloses(h)
           \/ HostGuardRefused(h) \/ HostRolledBack(h)
-          \/ HostReadsOwed(h) \/ HostWroteRefused(h) \/ HostRollsBackLate(h) \/ HostRedoesRefused(h)
-    \/ \E s \in Sids : \/ ServerRuns(s) \/ ServerRefuses(s) \/ ServerRefusesWrites(s)
+          \/ HostReadsOwed(h) \/ HostSendsCarried(h) \/ HostWroteRefused(h) \/ HostRollsBackLate(h) \/ HostRedoesRefused(h)
+    \/ \E s \in Sids : \/ ServerRuns(s) \/ ServerRefuses(s) \/ ServerRefusesWrites(s) \/ ServerAbortsTxn(s)
                      \/ ServerEndsSession(s)
     \/ ServerForgetsLock
     \/ Finished
