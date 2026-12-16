@@ -22,6 +22,10 @@ fn verdict(expect: Expect, changed: u64, stated: u64) Verdict {
     };
 }
 pub const Outcome = enum { ok, refuse, corrupt, fence };
+pub const Check = struct { expect: Expect, stated: u64 = 0 };
+pub fn lateHolds(check: Check, changed: u64) bool {
+    return verdict(check.expect, changed, check.stated) == .ok;
+}
 pub fn writeOutcome(expect: Expect, changed: u64, stated: u64, commit_ran: bool) Outcome {
     return outcome(verdict(expect, changed, stated), commit_ran);
 }
@@ -128,4 +132,17 @@ test "a settled COMMIT clears its unknown outcome, and a failure to settle repla
             try std.testing.expectEqual(@as(?E, settle), afterSettle(E, failure, settle));
         }
     }
+}
+
+test "a carried write's late check holds only when its rows match what an unhurried write would accept" {
+    const cases = [_]struct { check: Check, changed: u64, holds: bool }{
+        .{ .check = .{ .expect = .{ .exact = 1 } }, .changed = 1, .holds = true },
+        .{ .check = .{ .expect = .{ .exact = 1 } }, .changed = 0, .holds = false },
+        .{ .check = .{ .expect = .{ .exact = 1 } }, .changed = 2, .holds = false },
+        .{ .check = .{ .expect = .{ .at_most = 3 } }, .changed = 3, .holds = true },
+        .{ .check = .{ .expect = .{ .at_most = 3 } }, .changed = 4, .holds = false },
+        .{ .check = .{ .expect = .counted, .stated = 5 }, .changed = 5, .holds = true },
+        .{ .check = .{ .expect = .counted, .stated = 5 }, .changed = 4, .holds = false },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.holds, lateHolds(case.check, case.changed));
 }

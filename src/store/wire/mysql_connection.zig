@@ -121,6 +121,7 @@ pub const Connection = struct {
     writer: std.Io.Writer,
     commit_mark: usize = 0,
     tail_mark: usize = 0,
+    carry_mark: usize = 0,
     sent_mark: usize = 0,
     stream_left: ?usize,
     batch_limit: usize,
@@ -174,6 +175,7 @@ pub const Connection = struct {
         self.in_start = 0;
         self.in_end = 0;
         self.writer = .{ .vtable = &.{ .drain = drain }, .buffer = &self.send_buffer };
+        self.carry_mark = 0;
         self.stream_left = null;
         self.batch_limit = batch_bytes;
         self.settings = "";
@@ -333,7 +335,7 @@ pub const Connection = struct {
         std.mem.copyBackwards(u8, self.send_buffer[at + len .. end + len], self.send_buffer[at..end]);
         self.writer.end = end + len;
         if (self.head >= at) self.head += len;
-        inline for (.{ &self.commit_mark, &self.tail_mark }) |mark| {
+        inline for (.{ &self.commit_mark, &self.tail_mark, &self.carry_mark }) |mark| {
             if (mark.* >= at and mark.* <= end) mark.* += len;
         }
         return self.send_buffer[at..][0..len];
@@ -353,6 +355,20 @@ pub const Connection = struct {
     }
 
     pub fn discardBatch(self: *Connection) void {
+        self.writer.end = self.carry_mark;
+    }
+
+    pub fn carryBatch(self: *Connection) void {
+        std.debug.assert(self.batchLen() > 0);
+        self.carry_mark = self.writer.end;
+    }
+
+    pub fn carries(self: *const Connection) bool {
+        return self.carry_mark != 0;
+    }
+
+    pub fn dropCarried(self: *Connection) void {
+        self.carry_mark = 0;
         self.writer.end = 0;
     }
 
@@ -397,6 +413,7 @@ pub const Connection = struct {
 
     pub fn sendBatch(self: *Connection) Error!void {
         self.sent_mark = self.writer.end;
+        self.carry_mark = 0;
         if (self.lost) return error.ConnectionLost;
         errdefer self.lost = true;
         std.debug.assert(self.isReady() and self.stream_left == null and self.batchLen() > 0);

@@ -3633,6 +3633,10 @@ pub fn commit(self: *Store) !void {
     try write_batch.executeCommit(&executor, self.batch);
 }
 
+pub fn carriesWrites(self: *Store) bool {
+    return self.engine == .mysql and self.queue().defers() and !self.engine.commitArmed() and !self.loss().runsAlone();
+}
+
 pub fn commitsWithWrites(self: *Store, comptime why: enum { asked, committing }) bool {
     const state = self.batch;
     const armed = self.engine.commitArmed();

@@ -5,6 +5,7 @@ const connection = @import("../connection.zig");
 const schema = @import("schema.zig");
 const rsql = @import("rsql.zig");
 const isBounded = @import("../bounded.zig").isBounded;
+const pass_plan = @import("pass_plan.zig");
 pub const Mysql = @import("engine/Mysql.zig");
 
 pub const Kind = @import("../store_target.zig").Kind;
@@ -204,6 +205,13 @@ pub const Engine = union(Kind) {
         return switch (e.*) {
             .sqlite => true,
             .mysql => |*s| s.commitFits(),
+        };
+    }
+
+    pub inline fn carry(e: *Engine, checks: []const pass_plan.Check) bool {
+        return switch (e.*) {
+            .sqlite => false,
+            .mysql => |*s| s.carry(checks),
         };
     }
 

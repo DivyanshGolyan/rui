@@ -1523,6 +1523,50 @@ test "store.mysql live a refusal after writes inside a held group rolls the grou
     try std.testing.expect(!storage.isFenced());
 }
 
+test "store.mysql live a held write-only pass rides the next message, and closing the group sends it before COMMIT" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try openLive(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    const queries = &storage.engine.mysql.state.connection.queries;
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    try storage.queue().write(insertHeld, .{ &storage, 9000600 });
+    const before = queries.*;
+    try storage.queue().write(insertHeld, .{ &storage, 9000601 });
+    try storage.queue().write(insertHeld, .{ &storage, 9000602 });
+    try std.testing.expectEqual(before + 1, queries.*);
+    try storage.closeGroup();
+    try std.testing.expect(!storage.engine.inTransaction());
+    try std.testing.expectEqual(@as(u64, 3), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id BETWEEN 9000600 AND 9000602", .{}));
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "store.mysql live a carried write that fails when its answer arrives rolls the group back for a redo, never a fence" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try openLive(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    try storage.queue().write(insertHeld, .{ &storage, 9000610 });
+    try storage.queue().write(insertTouching, .{ &storage, 9000611, 9000699 });
+    try std.testing.expect(storage.engine.inTransaction());
+    if (storage.queue().write(insertHeld, .{ &storage, 9000612 })) |_| return error.TestUnexpectedResult else |_| {}
+    try std.testing.expect(storage.redoPending());
+    try std.testing.expect(!storage.engine.inTransaction());
+    try std.testing.expect(!storage.isFenced());
+    try storage.closePass(.idle);
+    try storage.finishRedo();
+    try std.testing.expectEqual(@as(u64, 0), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id BETWEEN 9000610 AND 9000612", .{}));
+    try storage.queue().write(insertHeld, .{ &storage, 9000610 });
+    try storage.closePass(.idle);
+    try std.testing.expectEqual(@as(u64, 1), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id BETWEEN 9000610 AND 9000612", .{}));
+    try std.testing.expect(!storage.isFenced());
+}
+
 test "store.mysql live a write whose row check fails saves nothing, since its row guard stops the message before its COMMIT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1679,7 +1723,7 @@ test "store.mysql live a lone write saves in one message and carries the survey 
     }
 }
 
-test "store.mysql live a held write keeps its message whole whether or not the batch has room for the survey" {
+test "store.mysql live a held write rides with the survey when it fits, else is carried into the next message" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -1690,23 +1734,26 @@ test "store.mysql live a held write keeps its message whole whether or not the b
     const deferral = storage.queue().deferOnThisThread();
     defer deferral.end();
     var id: u64 = 9000950;
-    var carried: [2]bool = .{ false, false };
+    try storage.queue().write(insertWithRoom, .{ &storage, id, 32768 });
+    _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
+    id += 1;
+    var seen: [2]bool = .{ false, false };
     var room: usize = 32;
     while (room <= 32768) : (room *= 2) {
         storage.links().forget();
         const before = queries.*;
         try storage.queue().write(insertWithRoom, .{ &storage, id, room });
-        try std.testing.expectEqual(before + 1, queries.*);
+        const sent = queries.* - before;
+        try std.testing.expect(sent <= 1);
         try std.testing.expect(storage.engine.inTransaction());
         try std.testing.expect(!storage.isFenced());
         _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
-        const asked = queries.* - before - 1;
-        try std.testing.expect(asked <= 1);
-        carried[@intFromBool(asked == 0)] = true;
-        if (asked == 1) try std.testing.expect(!carried[1]);
+        try std.testing.expectEqual(before + 1, queries.*);
+        seen[sent] = true;
+        if (sent == 0) try std.testing.expect(!seen[1]);
         id += 1;
     }
-    try std.testing.expect(carried[0] and carried[1]);
+    try std.testing.expect(seen[0] and seen[1]);
     try storage.closeGroup();
     try std.testing.expect(!storage.engine.inTransaction());
     try std.testing.expectEqual(id - 9000950, try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id>=?1", .{9000950}));

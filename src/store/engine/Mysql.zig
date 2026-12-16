@@ -60,6 +60,7 @@ pub const State = struct {
     commit_result: u8 = 0,
     inline_commit: enum { none, buffered, sent } = .none,
     commit_out: bool = false,
+    owed: Owed = .{},
     sink: content.SinkState = .{},
     doublewrite: Bounded(32) = .{},
     store_id: [32]u8 = undefined,
@@ -96,6 +97,11 @@ pub const State = struct {
 };
 
 const Begin = enum { none, pending, buffered, sent };
+
+const Owed = struct {
+    len: u8 = 0,
+    checks: [12]pass_plan.Check = undefined,
+};
 
 const Joined = enum {
     none,
@@ -547,6 +553,7 @@ fn bindText(self: *Mysql, comptime S: type, args: *const S.Args, bound: literal.
 
 fn rollBackGroup(self: *Mysql) Failure!void {
     const s = self.state;
+    dropCarried(s);
     if (is_test) s.testing_shape.controls += 1;
     s.connection.query("ROLLBACK") catch return self.lost();
     _ = self.stepWrite() catch return self.lost();
@@ -574,6 +581,45 @@ pub fn startPass(self: *Mysql) Failure!void {
         self.state.commit_result = 0;
         return err;
     };
+}
+
+pub fn carry(self: *Mysql, checks: []const pass_plan.Check) bool {
+    const s = self.state;
+    if (s.failure != null or s.pass_failure != null or s.long_query or s.begin != .sent) return false;
+    if (s.inline_commit != .none or s.prefix_results != 0 or s.commit_result != 0) return false;
+    if (s.owed.len != 0 or checks.len == 0 or checks.len > s.owed.checks.len or s.connection.batchLen() == 0) return false;
+    @memcpy(s.owed.checks[0..checks.len], checks);
+    s.owed.len = @intCast(checks.len);
+    s.connection.carryBatch();
+    s.joined = s.joined.after(.batch_sent);
+    return true;
+}
+
+fn stepOwed(self: *Mysql) Failure!void {
+    const s = self.state;
+    const owed = s.owed;
+    s.owed = .{};
+    for (owed.checks[0..owed.len]) |owed_check| {
+        const changed = self.stepWrite() catch |err| return self.refuseLate(err);
+        self.endStatement();
+        if (!pass_plan.lateHolds(owed_check, changed)) return self.refuseLate(null);
+    }
+}
+
+fn refuseLate(self: *Mysql, err: ?Failure) Failure {
+    if (err) |e| if (fences(e)) return e;
+    self.drain() catch |e| if (fences(e)) return e;
+    forgetEntries(self.state);
+    self.state.pass_failure = null;
+    self.state.generation = prepared.newGeneration();
+    self.rollBackGroup() catch |e| return e;
+    return error.GroupRolledBack;
+}
+
+pub fn sendCarried(self: *Mysql) Failure!void {
+    if (self.state.owed.len == 0) return;
+    try self.startPass();
+    try self.finishPass();
 }
 
 fn sendPass(self: *Mysql) Failure!void {
@@ -618,6 +664,14 @@ fn sendPass(self: *Mysql) Failure!void {
     self.state.statement_done = false;
     self.state.entries_ended = 0;
     self.state.prepare_due = self.state.prepares_reading.leads(0);
+    if (self.state.owed.len != 0) try self.stepOwed();
+}
+
+fn dropCarried(s: *State) void {
+    if (!s.connection.carries()) return;
+    s.connection.dropCarried();
+    s.owed = .{};
+    s.entries_bound = 0;
 }
 
 fn forgetEntries(s: *State) void {
@@ -693,6 +747,7 @@ pub fn discardBatch(self: *Mysql) Failure!void {
     if (self.state.begin == .buffered) self.state.begin = .pending;
     self.state.connection.discardBatch();
     forgetEntries(self.state);
+    self.state.entries_bound = self.state.owed.len;
     self.state.commit_out = false;
     self.state.long_query = false;
     self.state.prefix_results = 0;
@@ -784,6 +839,7 @@ pub fn control(self: *Mysql, comptime which: engine.Control) Failure!void {
             self.state.failure = null;
         }
         self.state.pass_failure = null;
+        if (comptime which == .rollback) dropCarried(self.state);
         try self.discardBatch();
     } else try self.check();
     if (track_groups) self.state.group.control(which);
@@ -881,7 +937,7 @@ pub fn groupBytes(self: *const Mysql) u64 {
 pub fn appendCommit(self: *Mysql) bool {
     const s = self.state;
     std.debug.assert(s.inline_commit == .none);
-    if (s.failure != null or s.long_query or s.commit_out or s.commit_result != 0) return false;
+    if (s.failure != null or s.long_query or s.commit_out or s.commit_result != 0 or s.owed.len != 0) return false;
     if (s.begin == .none or s.begin == .pending or fence_bytes + 8 > s.connection.batchRoom()) return false;
     writeSave(s) catch return false;
     s.committing = true;
@@ -1057,6 +1113,7 @@ fn reconnectUnsaved(self: *Mysql) bool {
 
 fn forgetLostTransaction(self: *Mysql) void {
     const s = self.state;
+    dropCarried(s);
     s.endTransaction();
     s.sink.close();
     s.long_query = false;
@@ -1109,6 +1166,7 @@ pub fn totalChanges(self: *const Mysql) i64 {
 pub fn releaseEntry(_: *Mysql) void {}
 pub fn readRaw(self: *Mysql, id: u64, offset: u64, destination: []u8) Failure!void {
     try self.check();
+    try self.sendCarried();
     content.readRaw(&self.state.connection, id, offset, destination, self.contentObserver()) catch |err| {
         if (err == error.StoreConnectionLost) _ = @errorName(self.lost());
         return err;
@@ -1169,6 +1227,7 @@ test "a MySQL refusal keeps the server's code and words for the failure log" {
     const state = try std.testing.allocator.create(State);
     defer std.testing.allocator.destroy(state);
     state.* = .{ .connection = undefined };
+    state.connection.carry_mark = 0;
     var mysql: Mysql = .{ .state = state };
     var text: [400]u8 = undefined;
     try std.testing.expectEqualStrings("", try std.fmt.bufPrint(&text, "{f}", .{mysql.lastError()}));
@@ -1186,6 +1245,7 @@ test "MySQL error mapping clears only lost transactions" {
     const state = try std.testing.allocator.create(State);
     defer std.testing.allocator.destroy(state);
     state.* = .{ .connection = undefined, .begin = .sent };
+    state.connection.carry_mark = 0;
     state.connection.writer.end = 0;
     var mysql: Mysql = .{ .state = state };
     try std.testing.expectEqual(error.StatementFailed, mysql.serverError(refused(1062)));
@@ -1207,6 +1267,7 @@ test "MySQL unsent transaction rollbacks and an Access leaving its group with no
     const state = try std.testing.allocator.create(State);
     defer std.testing.allocator.destroy(state);
     state.* = .{ .connection = undefined };
+    state.connection.carry_mark = 0;
     state.connection.writer.end = 0;
     var mysql: Mysql = .{ .state = state };
     try mysql.control(.begin);
@@ -1226,6 +1287,7 @@ test "MySQL connection loss distinguishes ambiguous commit, a loss after the com
     const state = try std.testing.allocator.create(State);
     defer std.testing.allocator.destroy(state);
     state.* = .{ .connection = undefined };
+    state.connection.carry_mark = 0;
     var mysql: Mysql = .{ .state = state };
     try std.testing.expectEqual(error.StoreConnectionLost, mysql.lost());
     try std.testing.expectError(error.StoreConnectionLost, mysql.check());
@@ -1247,6 +1309,7 @@ test "MySQL ordinary deferred failures report once and never block rollback" {
     const state = try std.testing.allocator.create(State);
     defer std.testing.allocator.destroy(state);
     state.* = .{ .connection = undefined, .failure = error.StatementFailed };
+    state.connection.carry_mark = 0;
     state.connection.writer.end = 0;
     var mysql: Mysql = .{ .state = state };
     try std.testing.expectError(error.StatementFailed, mysql.check());
@@ -1282,6 +1345,7 @@ test "MySQL an Access whose group writes are only buffered leaves the group by d
     const state = try std.testing.allocator.create(State);
     defer std.testing.allocator.destroy(state);
     state.* = .{ .connection = undefined, .begin = .sent, .joined = .buffered };
+    state.connection.carry_mark = 0;
     state.connection.settings = "";
     state.connection.settings_applied = true;
     state.connection.head = 5;
@@ -1301,6 +1365,7 @@ test "MySQL discarding a sent long query propagates and latches connection loss"
     const state = try std.testing.allocator.create(State);
     defer std.testing.allocator.destroy(state);
     state.* = .{ .connection = undefined, .long_query = true };
+    state.connection.carry_mark = 0;
     state.connection.lost = true;
     var mysql: Mysql = .{ .state = state };
     try std.testing.expectError(error.StoreConnectionLost, mysql.discardBatch());
@@ -1312,6 +1377,7 @@ test "MySQL content observer shares transaction error transitions" {
     const state = try std.testing.allocator.create(State);
     defer std.testing.allocator.destroy(state);
     state.* = .{ .connection = undefined, .begin = .sent };
+    state.connection.carry_mark = 0;
     var mysql: Mysql = .{ .state = state };
     const observer = mysql.contentObserver();
     observer.server_error(observer.context, refused(1062));
@@ -1325,6 +1391,7 @@ test "MySQL content query shape counts causes independently of wire sends" {
     const state = try std.testing.allocator.create(State);
     defer std.testing.allocator.destroy(state);
     state.* = .{ .connection = undefined };
+    state.connection.carry_mark = 0;
     var mysql: Mysql = .{ .state = state };
     const observer = mysql.contentObserver();
     observer.content_query(observer.context);

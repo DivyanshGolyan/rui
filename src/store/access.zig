@@ -530,6 +530,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 none: void,
             },
             borrowed: Borrowed = .{},
+            check: ?pass_plan.Check = null,
         };
 
         pub fn open(entry: *const store_core.Entry) Self {
@@ -592,6 +593,12 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             bump(&a.passes);
             if (a.store.engine.batches() and a.failure == null)
                 for (a.queue[0..a.queued]) |*entry| entry.borrowed.check();
+            if (tail == null and a.queued != 0 and a.failure == null and a.carriesPass()) {
+                a.resetQueued() catch |err| {
+                    a.failure = err;
+                };
+                return;
+            }
             if (a.queued != 0 and a.failure == null) {
                 if (@import("builtin").is_test) a.store.testingAccessPasses().* += 1;
                 a.store.engine.startPass() catch |err| {
@@ -613,6 +620,14 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.resetQueued() catch |err| {
                 if (pass_plan.surviving(failureClass(a.failure), false, .none, failureClass(err)) == .reset) a.failure = err;
             };
+        }
+
+        fn carriesPass(a: *Self) bool {
+            if (comptime reads_only or mode == .single) return false;
+            if (!store_core.carriesWrites(a.store)) return false;
+            var checks: [max_queued]pass_plan.Check = undefined;
+            for (a.queue[0..a.queued], checks[0..a.queued]) |entry, *check| check.* = entry.check orelse return false;
+            return a.store.engine.carry(checks[0..a.queued]);
         }
 
         pub fn failedOn(a: *const Self, comptime S: type) bool {
@@ -857,7 +872,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 a.failure = err;
                 return error.ContentWriteFailed;
             };
-            slot.* = .{ .statement = null, .run = runChunk, .target = .{ .none = {} } };
+            slot.* = .{ .statement = null, .run = runChunk, .target = .{ .none = {} }, .check = .{ .expect = .{ .exact = 1 } } };
             slot.borrowed = .of(struct {}, &.{});
             a.queued += 1;
             return w;
@@ -1127,8 +1142,14 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             };
             slot.borrowed = .of(@TypeOf(args.*), args);
             if (comptime S.kind == .write) a.store.engine.boundWrite(S, if (comptime S.expect == .counted) target.counted else 1);
+            if (comptime S.kind == .write) {
+                if (runner == runWrite(S, .host)) slot.check = carriedCheck(S, target);
+            }
             if (comptime S.kind == .write and !reads_only) if (comptime S.guarded) {
-                if (a.guardRows(S, target)) slot.run = runWrite(S, .guarded) else a.store.engine.keepCommitOut();
+                if (a.guardRows(S, target)) {
+                    slot.run = runWrite(S, .guarded);
+                    slot.check = null;
+                } else a.store.engine.keepCommitOut();
             };
             a.queued += 1;
             return true;
@@ -1244,6 +1265,15 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                     }
                 }
             }.run);
+        }
+
+        fn carriedCheck(comptime S: type, target: @FieldType(Queued, "target")) ?pass_plan.Check {
+            if (comptime @hasDecl(S, "target") and std.mem.eql(u8, S.target, "session_outbox")) return null;
+            return switch (S.expect) {
+                .exact => |guard| .{ .expect = .{ .exact = guard.rows } },
+                .at_most => |rows| .{ .expect = .{ .at_most = rows } },
+                .counted => .{ .expect = .counted, .stated = target.counted },
+            };
         }
 
         fn runWrite(comptime S: type, comptime checked: enum { host, guarded }) Runner {

@@ -822,9 +822,10 @@ fn planHeldRollback(case: *store_testing.Case) !void {
     try configureInPass(storage, workspace, 0);
     const ticket = try storage.durableTicket();
     try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketState(ticket));
-    try std.testing.expectError(error.CanonicalRollbackFailed, storage.queue().write(PlanFailure.apply, .{ &fault, &inputs, &answers }));
+    _ = try storage.queue().write(PlanFailure.apply, .{ &fault, &inputs, &answers });
+    try std.testing.expect(!storage.redoPending());
+    try std.testing.expectError(error.StoreFenced, storage.closePass(.idle));
     try std.testing.expectEqualSlices(usize, &.{2}, fault.widths[0..fault.attempts]);
-    for (answers) |answer| try std.testing.expect(answer.verdict == .gone and answer.effect == null);
     try std.testing.expect(storage.redoPending() and !storage.isFenced());
     try std.testing.expectEqual(store_core.TicketState.redone, storage.ticketState(ticket));
     try storage.finishRedo();
@@ -3917,7 +3918,7 @@ test "SH-205 plan retries alone and a persistent failure leaves the next group a
     try store_testing.forEachEngine(planRetries);
 }
 
-test "SH-205 plan count miss in a held MySQL group redoes earlier writes and the plan alone" {
+test "SH-205 plan count miss in a held MySQL group surfaces when its carried writes are answered, and redoes earlier writes and the plan alone" {
     try store_testing.forEachEngine(planHeldRollback);
 }
 
