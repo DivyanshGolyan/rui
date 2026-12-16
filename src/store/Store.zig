@@ -3672,7 +3672,10 @@ pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype)
         self.engine.dropTail();
         return writer.passCommit(null);
     }
-    writer.passCommit(reads.asTail());
+    if (reads.queued == 0) {
+        self.engine.dropTail();
+        writer.passCommit(null);
+    } else writer.passCommit(reads.asTail());
     if (writer.failure != null) return ready.distrust();
     if (reads.failure) |err| {
         ready.distrust();

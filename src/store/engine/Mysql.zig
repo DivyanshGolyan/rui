@@ -645,6 +645,7 @@ fn sendPass(self: *Mysql) Failure!void {
         if (self.state.begin == .buffered) self.state.begin = .sent;
         self.state.joined = self.state.joined.after(.batch_sent);
     }
+    std.debug.assert(self.state.owed.len == 0 or self.state.prefix_results == 0);
     while (self.state.prefix_results != 0) {
         const fence = self.state.fence_result == 1;
         const commit = self.state.commit_result == 1;
