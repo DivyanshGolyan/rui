@@ -37,8 +37,14 @@ pub fn box(width: u16, message: ?u16) Box {
 }
 
 pub fn feedColumn(width: u16, inset: u16) Span {
+    var span = centredColumn(width, inset);
+    if (span.width > 1 and span.x + span.width == width) span.width -= 1;
+    return span;
+}
+
+pub fn centredColumn(width: u16, inset: u16) Span {
     const room = width -| inset;
-    const w = @min(column_width, if (room > 1) room - 1 else room);
+    const w = @min(column_width, room);
     return .{ .x = @min(width, inset) + (room - w) / 2, .width = w };
 }
 
