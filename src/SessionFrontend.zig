@@ -133,7 +133,7 @@ tools: background_list.State = .{},
 tool_rows: background_list.Rows = .{},
 app_tools: BackgroundTools = undefined,
 app_info: ChatInfo = undefined,
-pending: pending_command.Pending = .{},
+pending: pending_command.Pending(feed_window.MessageCopy) = .{},
 app_hooks: AppHooks = .{ .caps = undefined, .root = undefined, .context = undefined, .leave = undefined, .copy = undefined, .on_open = undefined },
 interrupted: *client.Cancellation = undefined,
 lender: Lender = quiet_overview,
@@ -1040,7 +1040,7 @@ fn appCapture(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void
 fn appCopyMessage(raw: *anyopaque, ctx: *vxfw.EventContext, message: feed_window.MessageCopy) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.hostHeld() or self.upgradeHeld() or self.inspectionQueued() or self.inspection.running()) return appNotice(raw, ctx, "Copy unavailable.");
-    self.pending.message_copy = message;
+    self.pending.queueCopy(message);
     ctx.redraw = true;
 }
 
@@ -3271,8 +3271,7 @@ fn startQueuedEdit(self: *Self) !void {
 }
 
 fn startQueuedCommand(self: *Self) !void {
-    if (self.pending.message_copy) |message| {
-        self.pending.message_copy = null;
+    if (self.pending.takeCopy()) |message| {
         self.inspection.update(.{ .chose = .{ .copy = .answer } });
         const job = self.freeze(.inspection);
         job.request.message_copy = message;
@@ -5548,9 +5547,9 @@ test "whole message source queues the drawn Activity across a redraw" {
                 const at = screenTextPoint(frame, message.text, 0, 0) orelse return error.MissingMessageCell;
                 for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try Pointer.mouse(&ctx, frame, .{ .col = at.col, .row = at.row, .button = .left, .type = kind, .mods = .{} });
                 try std.testing.expectEqual(0, clipboardCount(&ctx));
-                try std.testing.expectEqual(click != 0, held.self.pending.message_copy != null);
+                try std.testing.expectEqual(click != 0, !held.self.pending.admitsCommand());
             }
-            const queued = held.self.pending.message_copy.?;
+            const queued = held.self.pending.takeCopy().?;
             try std.testing.expectEqualDeep(held.screen.feed.entries[0].key, queued.key);
             try std.testing.expect(!held.self.app_content.reveal.done());
         }
