@@ -5147,6 +5147,12 @@
           "wait": "retry policy notes"
         }
       ],
+      "expect_viewport": {
+        "46x30": {
+          "expect": ["What I changed", "retry.zig", "design sketch", "pub fn next", "Late request", "waits 30 s", "┼", "retry policy notes"],
+          "expect_regex": ["fails at +│ *\\n *│ +│ +│ once +│"]
+        }
+      },
       "expect": [
         "What I changed",
         "retry.zig",
@@ -5174,12 +5180,18 @@
           "wait": "retry policy notes"
         },
         {
-          "wait": "return null; //\n     expired"
+          "wait": "return null;\n     // expired"
         }
       ],
+      "expect_viewport": {
+        "46x30": {
+          "expect": ["return null;", "// expired", "Late request", "waits 30 s", "┼", "retry policy notes"],
+          "expect_regex": ["fails at +│ *\\n *│ +│ +│ once +│"]
+        }
+      },
       "expect": [
-        "return null; //",
-        "expired",
+        "return null;",
+        "// expired",
         "Late request", "waits 30 s", "fails at once", "┼",
         "retry policy notes"
       ],
@@ -8200,6 +8212,12 @@
         }
       ],
       "theme": "day",
+      "expect_viewport": {
+        "46x30": {
+          "expect": ["What I changed", "retry.zig", "pub fn next", "Late request", "waits 30 s", "┼", "retry policy notes"],
+          "expect_regex": ["fails at +│ *\\n *│ +│ +│ once +│"]
+        }
+      },
       "expect": [
         "What I changed",
         "retry.zig",
@@ -8246,6 +8264,12 @@
       ],
       "env": {
         "NO_COLOR": "1"
+      },
+      "expect_viewport": {
+        "46x30": {
+          "expect": ["What I changed", "retry.zig", "pub fn next", "Late request", "waits 30 s", "┼", "retry policy notes"],
+          "expect_regex": ["fails at +│ *\\n *│ +│ +│ once +│"]
+        }
       },
       "expect": [
         "What I changed",
