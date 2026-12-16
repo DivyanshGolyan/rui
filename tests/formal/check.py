@@ -42,6 +42,8 @@ SAFETY = ("TypeOK", "SavedOnce", "SavedMeansSaved", "NoGapInSavedWork", "OnlyLat
 CHECKS = (
     ("mysql ownership, exact lock", OWNERSHIP, "ExactLock.cfg",
      SAFETY + ("NotSavedMeansNotSaved", "RefusedMeansNotSaved", "RerunOnlyUnsaved"), ()),
+    ("mysql ownership, writes sent without waiting", OWNERSHIP, "NoWait.cfg",
+     SAFETY + ("NotSavedMeansNotSaved", "RefusedMeansNotSaved", "RerunOnlyUnsaved", "RefusedWritesNeverCommit"), ()),
     ("mysql ownership, advisory lock", OWNERSHIP, "AdvisoryLock.cfg",
      SAFETY, ("RerunOnlyUnsaved", "RefusedMeansNotSaved")),
     ("background delivery, #1550", BACKGROUND, "Pr1550.cfg",
@@ -65,6 +67,7 @@ MUTATIONS = (
     (OWNERSHIP, "BreakGroupArm", "ExactLock.cfg", "NoGapInSavedWork"),
     (OWNERSHIP, "BreakRedoCheck", "ExactLock.cfg", "RefusedMeansNotSaved"),
     (OWNERSHIP, "BreakGuardRollback", "ExactLock.cfg", "RefusedMeansNotSaved"),
+    (OWNERSHIP, "BreakRefusalFlag", "NoWait.cfg", "RefusedWritesNeverCommit"),
     (SESSION, "BreakStoppedCheck", "Local.cfg", "StopWins"),
     (SESSION, "BreakForward", "Relay.cfg", "a temporal property"),
     (SESSION, "BreakOrder", "Import.cfg", "PairOrder"),
