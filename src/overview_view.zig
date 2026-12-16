@@ -498,6 +498,13 @@ pub const Click = union(enum) {
     settings,
     update: upgrade_status.Target,
     next_question,
+
+    pub fn takesListFocus(self: Click) bool {
+        return switch (self) {
+            .mark, .bulk, .sessions, .archived, .search_result => true,
+            .open, .fold, .pin, .new_session, .search, .settings, .update, .next_question => false,
+        };
+    }
 };
 
 const Fold = struct { reference: Reference, folded: bool };
@@ -1296,7 +1303,16 @@ pub const Binding = struct {
 
 pub const Size = struct { width: u16 = 0, height: u16 = 0 };
 
-pub const Laid = struct { size: Size, pending_footer: bool = false, sidebar: ?[4]u64 = null, list_focused: bool = false, card: bool = false, host_line: bool = false };
+const Origin = @import("chat_open.zig").Handoff.Origin;
+pub const Laid = struct {
+    size: Size,
+    pending_footer: bool = false,
+    held_origin: ?Origin = null,
+    sidebar: ?[4]u64 = null,
+    list_focused: bool = false,
+    card: bool = false,
+    host_line: bool = false,
+};
 
 pub const SignedIn = struct { at_s: u64, binding: ?Default, default_failed: bool };
 
@@ -1952,6 +1968,7 @@ pub const State = struct {
     size: Size = .{},
     card: bool = false,
     pending_footer: bool = false,
+    held_origin: ?Origin = null,
     sidebar: ?[4]u64 = null,
     list_focused: bool = false,
     startup: Startup = .{},
@@ -2956,6 +2973,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
             state.card = frame.card;
             state.host_line = frame.host_line;
             state.pending_footer = frame.pending_footer;
+            state.held_origin = frame.held_origin;
             state.list_focused = frame.list_focused;
             if ((state.sidebar == null) != (frame.sidebar == null)) state.multi.retryable = false;
             if (!std.meta.eql(state.sidebar, frame.sidebar)) {
@@ -5063,6 +5081,7 @@ pub const Lines = struct {
     }
 
     fn namedSession(state: *const State) ?Reference {
+        if (state.held_origin != null) return displayedChat(state);
         return state.conversing orelse switch (state.cursor.selected) {
             .session => |ref| ref,
             .none, .new_session, .sessions, .archived, .settings => null,
@@ -5251,8 +5270,16 @@ pub fn listLength(state: *const State) usize {
     return Lines.count(state);
 }
 
+fn displayedChat(state: *const State) ?Reference {
+    const origin = state.held_origin orelse return state.conversing;
+    return switch (origin) {
+        .chat => |ref| ref,
+        .prospect, .list => null,
+    };
+}
+
 fn rowOpen(state: *const State, row: *const Row) bool {
-    const ref = state.conversing orelse return false;
+    const ref = displayedChat(state) orelse return false;
     return std.mem.eql(u8, &ref, &row.reference);
 }
 
@@ -14233,6 +14260,25 @@ test "a kept new-chat prospect wins over the saved defaults until a composer tak
         };
         try expectEffects(if (case.kept) &.{.compose_kept} else &.{fresh}, effects);
     };
+}
+
+test "sidebar current row follows the displayed chat while keyboard focus follows the cursor" {
+    var state = try opened(&.{
+        session("aaaaaa", .{ .idle = ago(1) }, .{ .label = "One" }),
+        session("bbbbbb", .{ .idle = ago(2) }, .{ .label = "Two" }),
+    });
+    defer testRelease(&state);
+    _ = try step(&state, .{ .conversation = "bbbbbb".* });
+    state.cursor.selected = .{ .session = "bbbbbb".* };
+    var frame: Laid = .{ .size = .{ .width = 38, .height = 24 }, .sidebar = test_sidebar_days };
+    for ([_]?Origin{ .{ .chat = "aaaaaa".* }, .prospect, null }) |held| {
+        frame.held_origin = held;
+        _ = try step(&state, .{ .layout = frame });
+        const destination = lineOfReference(&state, "bbbbbb".*).?;
+        const kept: ?usize = if (held == null) destination else if (held.? == .prospect) null else lineOfReference(&state, "aaaaaa".*).?;
+        try std.testing.expectEqual(kept, Lines.highlighted(&state, false));
+        try std.testing.expectEqual(destination, Lines.highlighted(&state, true).?);
+    }
 }
 
 test "sidebar dates keep family counts, headings, focus and visible positions together" {
