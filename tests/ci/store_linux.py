@@ -88,8 +88,8 @@ ADDED_RTT_MS = ('0', '0.1', '0.15', '0.2', '0.5', '1')
 def metrics_settings(choice, base, workload='bench'):
     if workload not in ('bench', *mixed_workload.TIMED):
         raise ValueError('expected bench or mixed workload')
-    if workload in mixed_workload.TIMED and choice == 'off':
-        raise ValueError('mixed requires MySQL metrics')
+    if workload.endswith('-trace') and choice == 'off':
+        raise ValueError('mixed tracing requires MySQL metrics')
     if choice == 'off':
         return {}
     if not base or choice not in ADDED_RTT_MS:

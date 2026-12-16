@@ -11,7 +11,7 @@ on:
         description: Full ancestor SHA for a matched benchmark
         type: string
       workload:
-        description: Benchmark workload (timed workloads require a base SHA and MySQL metrics)
+        description: Benchmark workload (timed workloads need a base SHA; with added RTT off, mixed and mixed-2x run on SQLite and MySQL; traces need MySQL metrics)
         type: choice
         default: bench
         options: [bench, mixed, mixed-2x, mixed-trace, mixed-2x-trace, isolated-trace]
