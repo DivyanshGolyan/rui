@@ -270,7 +270,7 @@ pub const ReadySet = struct {
             const have = kept.rowOf(entry.session) orelse return false;
             if (!std.meta.eql(have.*, want.*)) return false;
         }
-        if (!std.mem.eql(Id, kept.retrying_ids.slice(), fresh.retrying_ids.slice())) return false;
+        if (!std.mem.eql(u8, std.mem.sliceAsBytes(kept.retrying_ids.slice()), std.mem.sliceAsBytes(fresh.retrying_ids.slice()))) return false;
         if (kept.retries.len != fresh.retries.len) return false;
         for (kept.retries.slice(), fresh.retries.slice()) |a, b| if (!std.meta.eql(a, b)) return false;
         return true;
@@ -870,6 +870,22 @@ test "ready_set apply leaves the picks unchanged when an allocation fails" {
         model.apply(index, row);
         try expectSameState(&set, &model, &rng);
     }
+}
+
+test "ready_set matches compares retry-only sessions by their full ids" {
+    const gpa = std.testing.allocator;
+    var kept: ReadySet = .empty;
+    defer kept.deinit(gpa);
+    var fresh: ReadySet = .empty;
+    defer fresh.deinit(gpa);
+    const row: Readiness = .{ .provider = 0, .retrying = true };
+    try kept.apply(gpa, sessionId(1), row);
+    try std.testing.expect(!kept.matches(&fresh));
+    try fresh.apply(gpa, sessionId(2), row);
+    try std.testing.expect(!kept.matches(&fresh));
+    try kept.apply(gpa, sessionId(2), row);
+    try fresh.apply(gpa, sessionId(1), row);
+    try std.testing.expect(kept.matches(&fresh));
 }
 
 test "ready_set keeps no Slot for retry bits and gives back what a busy spell grew" {
