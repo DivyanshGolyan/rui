@@ -254,10 +254,9 @@ fn expandedRequest(entry: *const Live, day_ms: i64) Request {
     return request;
 }
 
-fn frame(raw: *anyopaque, d: *Diagrams, viewing: ?Key, graphics: bool) bool {
+fn frame(raw: *anyopaque, d: *Diagrams, visible: []const Request, viewing: ?Key, graphics: bool) bool {
     const self = runtime(raw);
     if (self.current != d) return false;
-    const visible = d.requests(graphics);
     var redraw = false;
     self.expanded = null;
     if (graphics) if (viewing) |key| if (self.find(key)) |entry| {
@@ -395,9 +394,8 @@ test "Mermaid Session switch cannot replace a previous conversion until join" {
     try t.expectEqualDeep(original, self.job.ticket);
     try t.expectEqualStrings(old.source, self.job.source.request.source);
     try poll.waitUntil(t.io, poll.after(t.io, .fromSeconds(10)), &self, completed);
-    second.visible[0] = next;
-    second.visible_count = 1;
-    _ = frame(&self, &second, null, true);
+    second.beginFrame(0).add(next);
+    _ = second.finishFrame(null, true, false);
     try t.expectEqual(next.digest(profile), second.running.?.digest);
     try t.expectEqual(0, self.count);
     self.detach();

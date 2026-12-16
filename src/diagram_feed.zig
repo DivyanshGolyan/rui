@@ -166,13 +166,26 @@ pub const Block = struct {
 
 pub const capacity = 32;
 
+const Visible = struct {
+    items: [capacity]Request = undefined,
+    count: usize = 0,
+
+    pub fn add(self: *Visible, request: Request) void {
+        self.items[self.count] = request;
+        self.count += 1;
+    }
+
+    pub fn requests(self: *const Visible) []const Request {
+        return self.items[0..self.count];
+    }
+};
+
 pub const Diagrams = struct {
     staging: Batch = .{},
-    day_ms: i64 = 0,
     viewer: ?*const fn (*anyopaque, Digest) ?@import("vaxis").Image = null,
-    frame: ?*const fn (*anyopaque, *Diagrams, ?Digest, bool) bool = null,
-    visible: [capacity]Request = undefined,
-    visible_count: usize = 0,
+    frame: ?*const fn (*anyopaque, *Diagrams, []const Request, ?Digest, bool) bool = null,
+    visible: Visible = .{},
+    day_ms: i64 = 0,
     blocks: [capacity]Block = undefined,
     count: usize = 0,
     next: usize = 0,
@@ -196,30 +209,20 @@ pub const Diagrams = struct {
         return &self.staging;
     }
 
-    pub fn beginFrame(self: *Diagrams, now_ms: u64) void {
-        self.day_ms = utcDay(now_ms);
-        self.visible_count = 0;
+    pub fn beginFrame(self: *Diagrams, now_ms: ?u64) *Visible {
+        if (now_ms) |ms| self.day_ms = utcDay(ms);
+        self.visible.count = 0;
+        return &self.visible;
     }
 
-    pub fn retainedBlocks(self: *Diagrams) []const Block {
-        self.visible_count = 0;
+    pub fn retainedBlocks(self: *const Diagrams) []const Block {
         return self.blocks[0..self.count];
-    }
-
-    pub fn demand(self: *Diagrams, request: Request) Digest {
-        self.visible[self.visible_count] = request;
-        self.visible_count += 1;
-        return request.digest(self.profile);
-    }
-
-    pub fn requests(self: *const Diagrams, graphics: bool) []const Request {
-        return self.visible[0..if (graphics) self.visible_count else 0];
     }
 
     pub fn finishFrame(self: *Diagrams, viewing: ?Digest, graphics: bool, covered: bool) bool {
         const submit = self.frame orelse return false;
-        if (covered) self.visible_count = 0;
-        return submit(self.context, self, viewing, graphics);
+        const visible: []const Request = if (graphics and !covered) self.visible.requests() else &.{};
+        return submit(self.context, self, visible, viewing, graphics);
     }
 
     pub fn reconcile(self: *Diagrams, missing: []const Request) void {

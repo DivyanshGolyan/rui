@@ -1743,7 +1743,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
 
 fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(FeedPolicy.State, "now_ns")) std.mem.Allocator.Error!vxfw.Surface {
     const caps = self.viewCaps();
-    if (self.app_hooks.diagrams) |diagrams| diagrams.beginFrame(now_ms);
+    if (self.app_hooks.diagrams) |diagrams| _ = diagrams.beginFrame(now_ms);
     self.screen.setWidth(caps.measure());
     const screen = self.screen;
     if (!self.selectionContextActive()) _ = self.app_content.cancelInteraction();

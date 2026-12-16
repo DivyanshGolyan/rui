@@ -591,12 +591,12 @@ fn drawnDiagrams(self: *Self, diagrams: *diagram_feed.Diagrams, ctx: vxfw.DrawCo
     var requests: [diagram_feed.capacity]diagram_feed.Request = undefined;
     var count: usize = 0;
     defer if (diagrams.frame == null) diagrams.reconcile(requests[0..count]);
-    const blocks = diagrams.retainedBlocks();
+    const demand = diagrams.beginFrame(null);
     const lookup = self.props.thumbnails orelse return;
     const cell = self.cell_size;
     if (!self.props.caps.placesImages() or cell.width == 0 or cell.height == 0) return;
     const entries = self.window.heightsWith(self.layout(), self.presentation());
-    for (blocks) |*block| {
+    for (diagrams.retainedBlocks()) |*block| {
         if (self.tile_images.len == max_tile_images) break;
         const entry = self.window.retained(block.source.key) orelse continue;
         const index = entry.index;
@@ -620,7 +620,8 @@ fn drawnDiagrams(self: *Self, diagrams: *diagram_feed.Diagrams, ctx: vxfw.DrawCo
         const slot: vxfw.Size = .{ .width = column.width, .height = span.height };
         var request = block.request(cell, slot, self.props.caps.skin() == .day, diagrams.day_ms);
         request.indexed = self.props.caps.depth == .indexed;
-        const digest = diagrams.demand(request);
+        demand.add(request);
+        const digest = request.digest(diagrams.profile);
         const image = lookup.at(lookup.userdata, digest) orelse {
             requests[count] = request;
             count += 1;
@@ -4836,10 +4837,11 @@ pub fn testMermaid(comptime pele: ?type) !void {
     const wrapped = probe.pending.?;
     try std.testing.expectEqual(60, wrapped.pixels.height);
     const ticket = diagrams.running.?;
+    const demand = diagrams.beginFrame(0);
     for (0..2) |_| {
         view.scroll(-1);
         _ = try testFrameCell(&view, arena.allocator(), 10, 3, cell);
-        try std.testing.expectEqual(wrapped.digest(diagrams.profile), diagrams.visible[0].digest(diagrams.profile));
+        try std.testing.expectEqual(wrapped.digest(diagrams.profile), demand.requests()[0].digest(diagrams.profile));
         try std.testing.expectEqualDeep(ticket, diagrams.running.?);
         try std.testing.expect(!diagrams.cancelled);
     }
