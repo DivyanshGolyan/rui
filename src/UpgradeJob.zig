@@ -7,6 +7,7 @@ const upgrade_status = @import("upgrade_status.zig");
 const upgrade_run = @import("upgrade_run.zig");
 const lifecycle = @import("upgrade_lifecycle.zig");
 const Self = @This();
+const Archive = @import("ReleaseWatch.zig").Archive;
 
 pub const Outcome = @import("session_upgrade.zig").Outcome;
 const Operation = lifecycle.Operation;
@@ -22,10 +23,12 @@ checked: ?upgrade.Check = null,
 result: ?upgrade.Result = null,
 cleanup: upgrade.CleanupReceipts = .{},
 download: upgrade.Download = .{},
+archive: ?*Archive = null,
 failure: ?anyerror = null,
 outcome: Outcome = .unchanged,
 
-pub fn begin(self: *Self, init: std.process.Init, store: []const u8) !void {
+pub fn begin(self: *Self, init: std.process.Init, store: []const u8, archive: ?*Archive) !void {
+    self.archive = archive;
     std.debug.assert(self.task.thread == null);
     self.init = init;
     self.store = store;
@@ -62,9 +65,21 @@ fn checkWork(raw: *anyopaque, task: *ClientTask) !void {
     self.checked = try upgrade.check(self.init, self.allocator, self.store, task.readContext().cancellation, &self.download);
 }
 
+fn takeArchive(self: *Self) ?upgrade.CachedArchive {
+    const archive = self.archive orelse return null;
+    const checked = &self.checked.?;
+    if (upgrade_run.next(resumed(checked)) != .prepare) {
+        archive.cancel();
+        return null;
+    }
+    return archive.take(upgrade.versionOf(checked.candidate.version));
+}
+
 fn installWork(raw: *anyopaque, task: *ClientTask) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    self.result = try upgrade.install(self.init, self.allocator, &self.checked.?, task.readContext().cancellation, .{ .context = self, .report = progress }, &self.cleanup, &self.download);
+    const cached = self.takeArchive();
+    defer if (cached) |file| file.deinit(self.allocator);
+    self.result = try upgrade.install(self.init, self.allocator, &self.checked.?, task.readContext().cancellation, .{ .context = self, .report = progress }, &self.cleanup, &self.download, cached);
 }
 
 fn progress(raw: *anyopaque, phase: upgrade.Phase) void {
@@ -100,6 +115,7 @@ fn joinWorker(self: *Self) void {
 }
 
 fn finish(self: *Self) void {
+    if (self.archive) |archive| archive.cancel();
     std.debug.assert(self.task.thread == null);
     self.outcome = upgrade_run.outcome(self.facts());
     self.phase.store(.finished, .release);
@@ -108,10 +124,12 @@ fn finish(self: *Self) void {
 pub fn cancel(self: *Self) void {
     if (self.life.finished()) return;
     if (self.gate.cmpxchgStrong(.open, .cancelled, .acq_rel, .acquire)) |gate| if (gate == .committed) return;
+    if (self.archive) |archive| archive.cancel();
     self.run(self.life.step(.cancel), workers) catch unreachable;
 }
 
 pub fn settle(self: *Self) void {
+    if (self.archive) |archive| archive.cancel();
     self.run(self.life.step(.settle), workers) catch unreachable;
 }
 
@@ -356,6 +374,45 @@ test "settle requests cancellation and joins before returning the failure" {
     job.deinit();
 }
 
+test "archive prefetch cancellation releases an install worker awaiting its download" {
+    const Worker = struct {
+        const test_poll = @import("test_poll");
+        fn download(raw: *anyopaque, task: *ClientTask) !void {
+            const stopped: *std.atomic.Value(bool) = @ptrCast(@alignCast(raw));
+            try test_poll.waitUntil(task.io, test_poll.after(task.io, .fromSeconds(10)), &task.cancellation.stopped, test_poll.isSet);
+            stopped.store(true, .release);
+            return error.Cancelled;
+        }
+        fn install(raw: *anyopaque, task: *ClientTask) !void {
+            const context: *Context = @ptrCast(@alignCast(raw));
+            context.entered.set(task.io);
+            if (context.job.takeArchive() != null) return error.UnexpectedArchive;
+            return error.Cancelled;
+        }
+        const Context = struct { job: *Self, entered: std.Io.Event = .unset };
+    };
+    const io = std.testing.io;
+    var stopped: std.atomic.Value(bool) = .init(false);
+    var archive: Archive = .{ .offer = upgrade.versionOf(news_check.candidate.version) };
+    try archive.task.start(io, &stopped, Worker.download);
+    defer {
+        archive.cancel();
+        archive.task.join() catch {};
+    }
+    var job: Self = .{ .life = .{ .stage = .{ .running = .install } }, .archive = &archive, .checked = news_check };
+    var context: Worker.Context = .{ .job = &job };
+    try job.task.start(io, &context, Worker.install);
+    defer {
+        job.checked = null;
+        job.deinit();
+    }
+    context.entered.waitUncancelable(io);
+    job.cancel();
+    while (!try job.advance()) std.Thread.yield() catch {};
+    try std.testing.expect(stopped.load(.acquire));
+    try std.testing.expectEqual(upgrade_status.Ended.cancelled, job.ending());
+}
+
 test "Esc and publication race on one gate: whichever comes first holds" {
     {
         var job: Self = .{ .life = .{ .stage = .{ .running = .install } } };
@@ -391,7 +448,7 @@ test "a cancel before the worker starts ends the run cancelled without checking"
     var job: Self = .{};
     job.cancel();
     try std.testing.expect(job.life.cancelling);
-    try job.begin(init, "/store");
+    try job.begin(init, "/store", null);
     try std.testing.expect(try job.advance());
     try std.testing.expect(job.task.thread == null and job.checked == null and job.result == null);
     try std.testing.expectEqual(upgrade_status.Ended.cancelled, job.ending());
@@ -419,7 +476,7 @@ test "a job cancelled before its worker starts is marked finished at begin" {
     init.gpa = std.testing.allocator;
     var job: Self = .{};
     job.cancel();
-    try job.begin(init, "/store");
+    try job.begin(init, "/store", null);
     try std.testing.expect(job.life.finished());
     try std.testing.expect(job.task.thread == null);
     try std.testing.expect(try job.advance());

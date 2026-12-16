@@ -12,7 +12,7 @@ pub const download_timeout_ns: i96 = @as(i96, download_timeout_seconds) * 1_000_
 
 pub const Request = struct {
     url: []const u8,
-    output: union(enum) { body, redirect_url, archive: []const u8 } = .body,
+    output: union(enum) { body, redirect_url, archive: []const u8, prefetch: []const u8 } = .body,
 };
 
 pub const Arguments = struct {
@@ -50,8 +50,8 @@ pub fn arguments(storage: *Arguments, executable: []const u8, request: Request, 
             argv[count..][0..4].* = .{ "--output", "/dev/null", "--write-out", "%{redirect_url}" };
             count += 4;
         },
-        .archive => |path| {
-            argv[count..][0..4].* = .{ "--max-filesize", "268435456", "--output", path };
+        .archive, .prefetch => |path| {
+            argv[count..][0..4].* = .{ "--max-filesize", if (request.output == .prefetch) "67108864" else "268435456", "--output", path };
             count += 4;
         },
     }
@@ -138,6 +138,17 @@ const sh61 = struct {
         } },
     };
 };
+
+test "archive prefetch writes directly to a file with a smaller transfer limit" {
+    for ([_]Family{ .automatic, .ipv4 }) |family| {
+        var storage: Arguments = .{};
+        const args = arguments(&storage, "curl", .{ .url = sh61.release_url, .output = .{ .prefetch = sh61.archive_path } }, family, 30_000);
+        const tail = args[args.len - 6 ..];
+        for (tail, [_][]const u8{ "--max-filesize", "67108864", "--output", sh61.archive_path, "--", sh61.release_url }) |actual, expected| {
+            try std.testing.expectEqualStrings(expected, actual);
+        }
+    }
+}
 
 test "SH-70 every download attempt confines curl" {
     for (sh61.cases) |case| {
