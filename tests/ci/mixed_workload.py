@@ -131,10 +131,20 @@ class Window:
             self.counts[kind] += 1
             self.late_ms.append(1000 * (now - started - call.duration_s))
 
+    def outstanding(self):
+        missing = {}
+        if self.pending:
+            missing['follow_ups'] = sorted(self.pending.values(), key=lambda r: int(r[1:]))
+        if self.responses != len(self.expected):
+            missing['unreported_replies'] = len(self.expected) - self.responses
+        return missing
+
     def result(self):
+        if not sum(self.counts.values()):
+            raise ValueError('empty window')
+        if missing := self.outstanding():
+            raise ValueError(f'unfinished mixed workload: {missing}')
         count = sum(self.counts.values())
-        if not count or self.pending or self.responses != len(self.expected):
-            raise ValueError('empty window or unfinished tool follow-ups')
         gaps = collections.defaultdict(list)
         overlaps = collections.Counter()
         bash_overhead = []

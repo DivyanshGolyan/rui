@@ -93,6 +93,7 @@ TOKENS_PER_S = 34
 STREAMS_PER_CONNECTION = 100
 RECEIVE_WINDOW = 1 << 30
 QUIET_S = 2.0
+DRAIN_S = 120
 CLIENTS = 32
 
 REPLY_LINE = "Reviewed the module and updated the failing case; the assertion now covers the boundary path. "
@@ -647,6 +648,14 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                     future.result()
             finally:
                 cancelled.set()
+        if window:
+            def outstanding():
+                with model.lock:
+                    return window.outstanding()
+            drain_started = time.monotonic()
+            host_process.wait_for(outstanding, "every tool follow-up and model reply to finish", timeout=DRAIN_S,
+                                  interval=0.1, ready=lambda missing: not missing)
+            drain_s = time.monotonic() - drain_started
         quiet(host.pid)
         elapsed = time.monotonic() - started
         if mysql_metrics_dir is not None:
@@ -662,6 +671,7 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         if window:
             run['turns'] = None
             run['window'] = window.result()
+            run['drain_s'] = round(drain_s, 3)
             expected = window.responses
         else:
             expected = agents * turns * PROFILES[profile].calls_per_turn

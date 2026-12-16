@@ -309,9 +309,11 @@ class MixedWorkloadTest(unittest.TestCase):
         window.plans[0] = iter([mixed.Call(1, 2, 20, None, 0, 0), mixed.Call(1, 2, 20, 'bash', 0, 50)])
         window.sent(0, window.request(0, 10, 'r1'), 10, 12)
         window.sent(0, window.request(0, window.end - 3, 'r2'), window.end - 3, window.end - 1)
-        with self.assertRaises(ValueError):
+        self.assertEqual(window.outstanding(), {'follow_ups': ['r2']})
+        with self.assertRaisesRegex(ValueError, 'r2'):
             window.result()
         drain = window.request(0, window.end + 2, 'r3')
+        self.assertEqual(window.outstanding(), {'unreported_replies': 1})
         self.assertIsNone(drain.tool)
         window.sent(0, drain, window.end + 2, window.end + 2)
         result = window.result()
