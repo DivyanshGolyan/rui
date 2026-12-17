@@ -1,5 +1,5 @@
 const std = @import("std");
-const c = @import("posix");
+const private_file = @import("private_file.zig");
 const testing = std.testing;
 
 pub const Phase = enum(u8) { idle, input, render, write, host, dispatch };
@@ -31,7 +31,7 @@ fn append(io: std.Io, home: []const u8, entry: Entry) !void {
     };
     var dir = try parent.openDir(io, directory, .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io);
-    try verify(dir.handle, .directory);
+    try private_file.validateJournalDirectory(io, dir);
     for (0..50) |_| {
         if (try @import("platform.zig").lockExclusive(dir.handle)) break;
         try io.sleep(.fromMilliseconds(5), .awake);
@@ -41,7 +41,7 @@ fn append(io: std.Io, home: []const u8, entry: Entry) !void {
     var writer = std.Io.Writer.fixed(&line);
     try std.json.Stringify.value(entry, .{}, &writer);
     try writer.writeByte('\n');
-    var buffer: [capacity]u8 = undefined;
+    var buffer: [capacity + 1]u8 = undefined;
     var previous = try readPrevious(io, dir, &buffer);
     while (previous.len + writer.buffered().len > capacity) {
         const end = std.mem.indexOfScalar(u8, previous, '\n') orelse return error.InvalidLog;
@@ -54,40 +54,19 @@ fn append(io: std.Io, home: []const u8, entry: Entry) !void {
     };
     const file = try dir.createFile(io, pending, .{ .exclusive = true, .permissions = .fromMode(0o600) });
     defer file.close(io);
-    try verify(file.handle, .file);
+    try private_file.validateJournalFile(io, file);
     try file.writeStreamingAll(io, previous);
     try file.writeStreamingAll(io, writer.buffered());
     try dir.rename(pending, dir, records, io);
 }
 
-fn verify(fd: std.posix.fd_t, kind: enum { directory, file }) !void {
-    var stat: c.struct_stat = undefined;
-    if (c.fstat(fd, &stat) != 0 or stat.st_uid != c.geteuid()) return error.UnownedLog;
-    const mode = stat.st_mode & 0o7777;
-    switch (kind) {
-        .directory => if (stat.st_mode & c.S_IFMT != c.S_IFDIR or mode != 0o700) return error.InsecureDirectory,
-        .file => if (stat.st_mode & c.S_IFMT != c.S_IFREG or mode != 0o600 or stat.st_nlink != 1) return error.InsecureFile,
-    }
-}
-
 fn readPrevious(io: std.Io, dir: std.Io.Dir, buffer: []u8) ![]const u8 {
-    const fd = std.posix.openat(dir.handle, records, .{
-        .ACCMODE = .RDONLY,
-        .CLOEXEC = true,
-        .NOFOLLOW = true,
-        .NONBLOCK = true,
-    }, 0) catch |err| switch (err) {
+    const previous = private_file.readJournalAt(io, dir, records, buffer) catch |err| switch (err) {
         error.FileNotFound => return "",
         else => return err,
     };
-    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
-    defer file.close(io);
-    try verify(fd, .file);
-    const size = try file.length(io);
-    if (size > buffer.len) return error.InvalidLog;
-    const n = try file.readPositionalAll(io, buffer[0..@intCast(size)], 0);
-    if (n != size or (n > 0 and buffer[n - 1] != '\n')) return error.InvalidLog;
-    return buffer[0..n];
+    if (previous.len != 0 and previous[previous.len - 1] != '\n') return error.InvalidLog;
+    return previous;
 }
 
 const sample: Entry = .{ .unix_ms = 42, .awake_ms = 1234, .phase = .render, .recovered = false };

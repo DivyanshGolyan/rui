@@ -26,7 +26,7 @@ pub fn readAlloc(io: std.Io, path: []const u8, allocator: std.mem.Allocator, cap
         else => return err,
     };
     defer parent.close(io);
-    return readAllocAt(io, parent, std.fs.path.basename(path), allocator, capacity) catch |err| switch (err) {
+    return readAllocAt(io, parent, std.fs.path.basename(path), allocator, capacity, .private) catch |err| switch (err) {
         error.FileNotFound => null,
         else => err,
     };
@@ -34,10 +34,15 @@ pub fn readAlloc(io: std.Io, path: []const u8, allocator: std.mem.Allocator, cap
 
 pub fn readAt(io: std.Io, parent: std.Io.Dir, name: []const u8, buffer: []u8) ![]u8 {
     var fixed: std.heap.FixedBufferAllocator = .init(buffer);
-    return try readAllocAt(io, parent, name, fixed.allocator(), buffer.len);
+    return try readAllocAt(io, parent, name, fixed.allocator(), buffer.len, .private);
 }
 
-fn readAllocAt(io: std.Io, parent: std.Io.Dir, name: []const u8, allocator: std.mem.Allocator, capacity: usize) ![:0]u8 {
+pub fn readJournalAt(io: std.Io, parent: std.Io.Dir, name: []const u8, buffer: []u8) ![]u8 {
+    var fixed: std.heap.FixedBufferAllocator = .init(buffer);
+    return try readAllocAt(io, parent, name, fixed.allocator(), buffer.len, .journal);
+}
+
+fn readAllocAt(io: std.Io, parent: std.Io.Dir, name: []const u8, allocator: std.mem.Allocator, capacity: usize, policy: Policy) ![:0]u8 {
     const file: std.Io.File = .{ .handle = try std.posix.openat(parent.handle, name, .{
         .ACCMODE = .RDONLY,
         .NONBLOCK = true,
@@ -45,8 +50,7 @@ fn readAllocAt(io: std.Io, parent: std.Io.Dir, name: []const u8, allocator: std.
         .CLOEXEC = true,
     }, 0), .flags = .{ .nonblocking = true } };
     defer file.close(io);
-    try validateFile(io, file);
-    const stat = try file.stat(io);
+    const stat = try fileStat(io, file, policy);
     if (stat.size >= capacity) return error.CredentialFileTooLarge;
     return readSized(io, file, @intCast(stat.size), allocator);
 }
@@ -61,24 +65,50 @@ fn readSized(io: std.Io, file: std.Io.File, size: usize, allocator: std.mem.Allo
 }
 
 pub fn validateDirectory(io: std.Io, dir: std.Io.Dir) !void {
+    _ = try directoryStat(io, dir);
+}
+
+pub fn validateJournalDirectory(io: std.Io, dir: std.Io.Dir) !void {
+    const stat = try directoryStat(io, dir);
+    if (stat.permissions.toMode() & 0o7777 != 0o700) return error.InsecureJournalDirectory;
+}
+
+fn directoryStat(io: std.Io, dir: std.Io.Dir) !std.Io.File.Stat {
     const stat = try dir.stat(io);
     if (stat.kind != .directory or !private_mode.keepsOthersOut(stat.permissions.toMode()))
         return error.InsecureCredentialDirectory;
     try validateOwner(dir.handle);
+    return stat;
 }
 
 pub fn validateFile(io: std.Io, file: std.Io.File) !void {
+    _ = try fileStat(io, file, .private);
+}
+
+pub fn validateJournalFile(io: std.Io, file: std.Io.File) !void {
+    _ = try fileStat(io, file, .journal);
+}
+
+const Policy = enum { private, journal };
+
+fn fileStat(io: std.Io, file: std.Io.File, policy: Policy) !std.Io.File.Stat {
     const stat = try file.stat(io);
     if (stat.kind != .file or !private_mode.keepsOthersOut(stat.permissions.toMode()))
         return error.InsecureCredentialFile;
     try validateOwner(file.handle);
+    if (policy == .journal and (stat.permissions.toMode() & 0o7777 != 0o600 or stat.nlink != 1)) return error.InsecureJournalFile;
+    return stat;
 }
 
 fn validateOwner(handle: anytype) !void {
     if (!@import("os").supported) return error.UnsupportedPlatform;
     var stat: c.struct_stat = undefined;
     if (c.fstat(handle, &stat) != 0) return error.StatFailed;
-    if (stat.st_uid != c.geteuid()) return error.NotOwnedByCurrentUser;
+    try validateUid(stat.st_uid);
+}
+
+fn validateUid(uid: @TypeOf(c.geteuid())) !void {
+    if (uid != c.geteuid()) return error.NotOwnedByCurrentUser;
 }
 
 test "private file read detects growth and shrinkage and wipes the attempted read" {
@@ -110,4 +140,31 @@ test "private file storage includes one byte beyond the document even when empty
         try std.testing.expectEqualStrings(document, result);
         try std.testing.expectEqual(@as(u8, 0), bytes[document.len]);
     }
+}
+
+test "stall journal adds exact modes and a single link to private file validation" {
+    if (!@import("os").supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try std.testing.expectError(error.NotOwnedByCurrentUser, validateUid(c.geteuid() +% 1));
+    try tmp.dir.setPermissions(io, .fromMode(0o500));
+    try validateDirectory(io, tmp.dir);
+    try std.testing.expectError(error.InsecureJournalDirectory, validateJournalDirectory(io, tmp.dir));
+    try tmp.dir.setPermissions(io, .fromMode(0o700));
+    try validateJournalDirectory(io, tmp.dir);
+    const file = try tmp.dir.createFile(io, "record", .{ .permissions = .fromMode(0o600) });
+    defer file.close(io);
+    try validateJournalFile(io, file);
+    try std.testing.expectError(error.InsecureCredentialFile, validateJournalFile(io, .{ .handle = tmp.dir.handle, .flags = .{ .nonblocking = false } }));
+    try std.testing.expectError(error.InsecureCredentialDirectory, validateJournalDirectory(io, .{ .handle = file.handle }));
+    try file.setPermissions(io, .fromMode(0o644));
+    try std.testing.expectError(error.InsecureCredentialFile, validateJournalFile(io, file));
+    try file.setPermissions(io, .fromMode(0o400));
+    try validateFile(io, file);
+    try std.testing.expectError(error.InsecureJournalFile, validateJournalFile(io, file));
+    try file.setPermissions(io, .fromMode(0o600));
+    try tmp.dir.hardLink("record", tmp.dir, "second", io, .{});
+    try validateFile(io, file);
+    try std.testing.expectError(error.InsecureJournalFile, validateJournalFile(io, file));
 }
