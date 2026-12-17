@@ -471,7 +471,7 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
     const holds_queue = page.facts.work.work.state.holdsQueue();
     var offset: u64 = 0;
     var stopped: ?Key = null;
-    var captures: View.Captures = .{ .page = &page.facts, .filtered = !page.kinds.contains(.skill) };
+    var captures: View.Captures = .{ .allocator = job.env.init.gpa, .page = &page.facts, .filtered = !page.kinds.contains(.skill) };
     for (0..page.facts.count) |index| {
         const item = page.facts.items[feed_scan.readingIndex(page.facts.direction, page.facts.count, index)];
         const key: Key = .{ .position = item.position, .ordinal = item.ordinal };
@@ -1432,6 +1432,8 @@ const FakeHost = struct {
     content_texts: ?[]const []const u8 = null,
     parts: ?*value_reads.PartsHost = null,
     interrupt: ?struct { task: *Task, stage: ImageStage } = null,
+    page_fault: ?PageFault = null,
+    page_task: ?*Task = null,
     pages: usize = 0,
     contents: usize = 0,
     others: usize = 0,
@@ -1441,6 +1443,7 @@ const FakeHost = struct {
     large_output: ?[]u8 = null,
     shown: []const u8 = "",
 
+    const PageFault = enum { cancel, instance, generation, end };
     const ImageStage = enum { list, first, second };
     const Tail = struct { value: protocol.ActivityItem.Value, excluded_at: ?u64 = null, applied_at: ?u64 = null };
     const text = "please wait\nfor the build";
@@ -1579,7 +1582,14 @@ const FakeHost = struct {
             const ordinal = if (cursor.ordinal) |value| try std.fmt.parseInt(u64, value, 10) else null;
             var kinds: protocol.ActivityPage.Kinds = .{};
             for (cursor.kinds) |kind| kinds.insert(kind);
-            const facts = self.page(end, position, ordinal, if (std.mem.eql(u8, cursor.direction, "backward")) .backward else .forward, kinds, try std.fmt.parseInt(u8, cursor.limit, 10));
+            var facts = self.page(end, position, ordinal, if (std.mem.eql(u8, cursor.direction, "backward")) .backward else .forward, kinds, try std.fmt.parseInt(u8, cursor.limit, 10));
+            facts.work.read_version.generation = self.pages;
+            if (self.pages == 3) if (self.page_fault) |fault| switch (fault) {
+                .cancel => return self.page_task.?.cancel(),
+                .instance => facts.work.read_version.instance[0] = 1,
+                .generation => facts.work.read_version.generation = 1,
+                .end => facts.end += 1,
+            };
             var out = std.Io.Writer.Allocating.init(std.testing.allocator);
             defer out.deinit();
             try activity_reply.writePage(&out.writer, &facts);
@@ -1615,7 +1625,7 @@ const FakeHost = struct {
                 if (action.job.env.session.len == 0) action.job.env.session = "k7m2qx";
                 action.job.env.files = .{ .scratch = inspection, .action = inspection, .inspection = inspection, .details = inspection, .actions = .{ inspection, inspection }, .parts = parts };
                 var task: Task = .{ .io = io };
-                try action.run_read(action.job, if (host.interrupt) |interrupt| interrupt.task else &task);
+                try action.run_read(action.job, host.page_task orelse if (host.interrupt) |interrupt| interrupt.task else &task);
                 const output = host.large_output orelse &host.output;
                 host.shown = output[0..try inspection.readPositionalAll(io, output, 0)];
             }
@@ -4073,7 +4083,7 @@ test "captured commands reuse Activity facts across direction, filtered pages an
                 try std.testing.expectEqual(expected, job.result.row_count);
                 try std.testing.expectEqual(expected, host.contents);
                 try std.testing.expectEqual(expected, std.mem.count(u8, host.shown, TerminalText.link_open ++ "file:///demo"));
-                try std.testing.expectEqual(@as(usize, if (filtered or limit == 1) 2 else 1), host.pages);
+                try std.testing.expectEqual(@as(usize, if (limit == 1) 2 else if (filtered) 3 else 1), host.pages);
             }
         }
     }
@@ -4138,4 +4148,96 @@ test "captured commands keep their first binding across clipped and expanded Mes
             try std.testing.expectEqual(1, std.mem.count(u8, host.shown, TerminalText.link_open ++ "file:///demo"));
         }
     }
+}
+test "captured commands continue through filtered and split pages and discard interrupted reads" {
+    const input = "/a /b /c /d /e /f /g /h /i /j /k /l /m /n /o /p /demo /demo /paths";
+    var user = FakeHost.message(1).admission;
+    user.state = .applied;
+    user.turn = 1;
+    user.content = .{ .value = .{ .text = .{ .length = input.len, .digest = protocol.contentDigest(input) } } };
+    var tail: [18]FakeHost.Tail = undefined;
+    tail[0] = .{ .value = .{ .user = user } };
+    for (tail[1..], 1..) |*entry, ordinal| {
+        var skill: protocol.ActivityItem.Skill = .{ .admission = 1, .turn = 1, .ordinal = @intCast(ordinal), .name = .{}, .content = .{ .value = FakeHost.textValue() } };
+        try skill.name.set(if (ordinal == 17) "demo" else "abcdefghijklmnop"[ordinal - 1 .. ordinal]);
+        entry.* = .{ .value = .{ .skill = skill } };
+    }
+    for ([_]bool{ false, true }) |filtered| {
+        for ([_]bool{ false, true }) |backward| {
+            for ([_]u8{ 1, 16 }) |limit| {
+                const edge: ?Key = if (backward and !filtered) .{ .position = @as(u64, limit) + 1 } else null;
+                var job: Job = .{ .env = .{ .init = imageInit(std.testing.io) }, .request = .{ .line_read = .{ .revision = 1, .end = tail.len }, .feed_page = .{ .direction = if (backward) .backward else .forward, .kinds = if (filtered) .visible else .all, .limit = limit, .started_from = edge, .from = edge } } };
+                var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len, .content_texts = &.{input} };
+                try host.read(&job);
+                try std.testing.expectEqual(1, job.result.row_count);
+                try std.testing.expectEqual(1, host.contents);
+                try std.testing.expectEqual(@as(usize, if (filtered or limit == 1) 3 else 2), host.pages);
+                try std.testing.expect(std.mem.indexOf(u8, host.shown, "/p /demo " ++ TerminalText.link_open ++ "file:///demo") != null);
+                try std.testing.expectEqual(1, std.mem.count(u8, host.shown, TerminalText.link_open ++ "file:///paths"));
+            }
+        }
+    }
+    for (std.enums.values(FakeHost.PageFault)) |fault| {
+        const cancelled = fault == .cancel;
+        var task: Task = .{ .io = std.testing.io };
+        var job: Job = .{ .env = .{ .init = imageInit(std.testing.io) }, .request = .{ .line_read = .{ .revision = 1, .end = tail.len }, .feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = null, .from = null } } };
+        var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len, .content_texts = &.{input}, .page_fault = fault, .page_task = &task };
+        try std.testing.expectError(if (cancelled) error.Cancelled else error.InvalidActivityPage, host.read(&job));
+        try std.testing.expectEqual(3, host.pages);
+        try std.testing.expectEqual(0, job.result.row_count);
+    }
+}
+
+test "captured commands account for omitted source without binding a clipped label" {
+    const pad = @as([1100]u8, @splat('x'));
+    const Case = struct { text: []const u8, links: usize = 1 };
+    for ([_]Case{
+        .{ .text = pad ++ "\n/demo /demo /paths" },
+        .{ .text = pad ++ " /demo\n/demo /paths" },
+        .{ .text = "\"/demo\" " ++ pad ++ " /demo\n/demo /paths", .links = 2 },
+        .{ .text = @as([196]u8, @splat('x')) ++ " /demo " ++ pad ++ "\n/demo /paths" },
+    }) |case| {
+        var user = FakeHost.message(1).admission;
+        user.state = .applied;
+        user.turn = 1;
+        user.content = .{ .value = .{ .text = .{ .length = case.text.len, .digest = protocol.contentDigest(case.text) } } };
+        var skill: protocol.ActivityItem.Skill = .{ .admission = 1, .turn = 1, .ordinal = 1, .name = .{}, .content = .{ .value = FakeHost.textValue() } };
+        try skill.name.set("demo");
+        for ([_]bool{ false, true }) |expanded| {
+            var host: FakeHost = .{ .history = 0, .tail = &.{ .{ .value = .{ .user = user } }, .{ .value = .{ .skill = skill } } }, .end = 2, .content_texts = &.{case.text} };
+            var job: Job = .{ .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = 2 } } };
+            var tools: feed_window.Tools = .{};
+            defer tools.deinit();
+            if (expanded) try tools.set(.{ .position = 1 }, .{ .open = true });
+            job.request.expansions = tools.read();
+            try host.read(&job);
+            try std.testing.expectEqual(1, host.pages);
+            var targets = std.mem.splitSequence(u8, host.shown, TerminalText.link_open);
+            _ = targets.next();
+            var count: usize = 0;
+            while (targets.next()) |bytes| {
+                const end = std.mem.indexOf(u8, bytes, TerminalText.link_end) orelse return error.MissingLinkEnd;
+                if (end == 0) continue;
+                try std.testing.expectEqualStrings(if (count < case.links) "file:///demo" else "file:///paths", bytes[0..end]);
+                count += 1;
+            }
+            try std.testing.expectEqual(case.links + 1, count);
+        }
+    }
+}
+
+test "captured commands skip filtered gaps without a possible reference" {
+    const input = "/tmp/file";
+    var user = FakeHost.message(1).admission;
+    user.state = .applied;
+    user.turn = 1;
+    user.content = .{ .value = .{ .text = .{ .length = input.len, .digest = protocol.contentDigest(input) } } };
+    var skill: protocol.ActivityItem.Skill = .{ .admission = 2, .turn = 1, .ordinal = 1, .name = .{}, .content = .{ .value = FakeHost.textValue() } };
+    try skill.name.set("other");
+    const tail = [_]FakeHost.Tail{ .{ .value = .{ .user = user } }, .{ .value = .{ .skill = skill } }, .{ .value = FakeHost.message(3) } };
+    var job: Job = .{ .request = .{ .line_read = .{ .revision = 1, .end = tail.len }, .feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = null, .from = null } } };
+    var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len, .content_texts = &.{ input, "hidden", FakeHost.text } };
+    try host.read(&job);
+    try std.testing.expectEqual(1, host.pages);
+    try std.testing.expectEqual(1, std.mem.count(u8, host.shown, TerminalText.link_open ++ "file:///tmp/file" ++ TerminalText.link_end));
 }

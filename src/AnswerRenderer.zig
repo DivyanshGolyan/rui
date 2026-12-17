@@ -14,12 +14,15 @@ const skill_reference = @import("skill_reference.zig");
 
 pub const Commands = struct {
     const Name = @import("bounded.zig").Bounded(skill_reference.max_name_bytes);
-    pub const capacity = 16;
-    names: [capacity]Name = undefined,
-    slashes: [capacity]u64 = undefined,
+    const Entry = struct { name: Name, slash: u64 = 0 };
+    first: [@import("activity_read.zig").ActivityPage.items]Entry = undefined,
+    extra: std.ArrayList(Entry) = .empty,
     count: usize = 0,
     bound: usize = 0,
     seen: u64 = 0,
+    preview: bool = false,
+    visible: bool = true,
+    matched: usize = 0,
     scanner: skill_reference.References = .{},
     cursor: Cursor = .{},
 
@@ -28,16 +31,34 @@ pub const Commands = struct {
         local: u64 = 0,
     };
 
-    pub fn add(self: *Commands, name: []const u8) void {
-        if (self.count == capacity or !skill_reference.validName(name)) return;
-        self.names[self.count] = Name.from(name) catch unreachable;
+    pub fn deinit(self: *Commands, allocator: std.mem.Allocator) void {
+        self.extra.deinit(allocator);
+    }
+
+    pub fn add(self: *Commands, allocator: std.mem.Allocator, name: []const u8) !void {
+        if (self.count == skill_reference.max_entries or !skill_reference.validName(name)) return error.InvalidActivityPage;
+        const entry: Entry = .{ .name = Name.from(name) catch unreachable };
+        if (self.count < self.first.len) {
+            self.first[self.count] = entry;
+        } else try self.extra.append(allocator, entry);
         self.count += 1;
     }
 
+    fn at(self: *const Commands, index: usize) *const Entry {
+        return if (index < self.first.len) &self.first[index] else &self.extra.items[index - self.first.len];
+    }
+
     fn feed(self: *Commands, bytes: []const u8) void {
-        for (bytes) |byte| {
+        self.scan(bytes, bytes.len);
+    }
+
+    fn scan(self: *Commands, bytes: []const u8, visible_bytes: usize) void {
+        for (bytes, 0..) |byte, i| {
             if (self.bound == self.count) break;
-            if (byte == '/') self.seen += 1;
+            if (byte == '/') {
+                self.visible = i < visible_bytes;
+                if (self.visible) self.seen += 1;
+            }
             if (self.scanner.feed(byte)) |name| self.bind(name);
         }
     }
@@ -47,15 +68,28 @@ pub const Commands = struct {
     }
 
     fn bind(self: *Commands, name: []const u8) void {
-        if (!self.names[self.bound].eql(name)) return;
-        self.slashes[self.bound] = self.seen;
+        const entry = self.at(self.bound);
+        if (!entry.name.eql(name)) return;
+        if (self.visible) {
+            const slot = if (self.matched < self.first.len) &self.first[self.matched] else &self.extra.items[self.matched - self.first.len];
+            slot.* = .{ .name = entry.name, .slash = self.seen };
+            self.matched += 1;
+        }
         self.bound += 1;
     }
 
     fn matches(self: *const Commands, slash: u64, label: []const u8) bool {
         if (label.len == 0 or label[0] != '/') return false;
-        for (self.slashes[0..self.bound], self.names[0..self.bound]) |position, name| {
-            if (position == slash) return name.eql(label[1..]);
+        var low: usize = 0;
+        var high = self.matched;
+        while (low < high) {
+            const mid = (low + high) / 2;
+            const entry = self.at(mid);
+            if (entry.slash == slash) {
+                if (entry.name.eql(label[1..])) return true;
+                return self.preview and @import("first_line.zig").clippedPrefix(label[1..], entry.name.slice());
+            }
+            if (entry.slash < slash) low = mid + 1 else high = mid;
         }
         return false;
     }
@@ -227,7 +261,7 @@ terminal_text: TerminalText = .{ .mode = .multiline },
 citations: citation_marker.Filter = .{},
 
 pub fn feed(self: *Renderer, bytes: []const u8) !void {
-    if (self.commands) |commands| commands.feed(bytes);
+    if (self.commands) |commands| if (!commands.preview) commands.feed(bytes);
     var drawn: Drawn = .{ .renderer = self };
     if (self.diagrams != null and self.destination == .viewport) {
         for (bytes) |byte| {
@@ -366,8 +400,11 @@ fn releaseParagraph(self: *Renderer, length: u16, heading: bool) !void {
     try self.paragraphText(storage[0..end], heading);
 }
 
-pub fn omitSource(self: *Renderer) void {
-    if (self.commands) |commands| commands.count = commands.bound;
+pub fn previewSource(self: *Renderer, bytes: []const u8, visible_bytes: usize) void {
+    if (self.commands) |commands| {
+        commands.preview = true;
+        commands.scan(bytes, visible_bytes);
+    }
 }
 
 pub fn finish(self: *Renderer) !void {
@@ -3125,7 +3162,7 @@ test "captured commands suppress only the first bound local target across input 
             var output: [1024]u8 = undefined;
             var writer: std.Io.Writer = .fixed(&output);
             var commands: Commands = .{};
-            commands.add("demo");
+            try commands.add(std.testing.allocator, "demo");
             var renderer: Renderer = .{ .out = &writer, .commands = &commands };
             try renderer.feed(case.text[0..split]);
             for (case.text[split..]) |byte| try renderer.feed(&.{byte});
@@ -3157,7 +3194,7 @@ test "captured commands keep source order across code, multipart labels, citatio
         for ([_]Destination{ .terminal, .{ .viewport = .wcwidth } }) |destination| {
             for ([_]bool{ false, true }) |bytewise| {
                 var commands: Commands = .{};
-                commands.add("demo");
+                try commands.add(std.testing.allocator, "demo");
                 var output: [8192]u8 = undefined;
                 var writer: std.Io.Writer = .fixed(&output);
                 var renderer: Renderer = .{ .out = &writer, .commands = &commands, .destination = destination, .colour = false };
@@ -3172,15 +3209,16 @@ test "captured commands keep source order across code, multipart labels, citatio
     }
 }
 
-test "captured commands retain one page of ordered first references" {
+test "captured commands retain ordered first references across Activity pages" {
     var commands: Commands = .{};
+    defer commands.deinit(std.testing.allocator);
     const names = "abcdefghijklmnopq";
-    for (names) |name| commands.add(&.{name});
+    for (names) |name| try commands.add(std.testing.allocator, &.{name});
     for (names, 1..) |name, ordinal| {
         const label = [_]u8{ '/', name };
         commands.feed(&label);
         commands.feed(" ");
-        try std.testing.expectEqual(ordinal <= Commands.capacity, commands.matches(ordinal, &label));
+        try std.testing.expect(commands.matches(ordinal, &label));
     }
-    try std.testing.expectEqual(Commands.capacity, commands.bound);
+    try std.testing.expectEqual(names.len, commands.bound);
 }
