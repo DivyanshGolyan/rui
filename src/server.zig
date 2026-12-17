@@ -1633,10 +1633,8 @@ const Route = enum {
     unsupported_control,
 
     fn commandKind(comptime self: Route) ?protocol.CommandKind {
-        inline for (comptime std.enums.values(protocol.CommandKind)) |command_kind| {
-            if (self == @field(Route, @tagName(command_kind))) return command_kind;
-        }
-        return null;
+        const name = @tagName(self);
+        return if (@hasField(protocol.CommandKind, name)) @field(protocol.CommandKind, name) else null;
     }
 
     fn isControl(self: Route) bool {
