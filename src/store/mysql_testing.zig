@@ -1020,6 +1020,33 @@ test "store.mysql live a pass sent, then read once its answer has arrived, reads
     }
 }
 
+test "store.mysql live an Access pass sent, then received once answered, reads what run reads, with or without queued reads" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try openLive(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    const entry = try store_core.enter(&storage, .none);
+    defer entry.release();
+    var access: @import("access.zig").Access(.read, error{}) = .open(&entry);
+    defer access.deinit();
+    var blocking: live_epoch.Result = undefined;
+    access.read(live_epoch, .{}, &blocking);
+    try access.run();
+    for (0..2) |queued| {
+        var resumed: live_epoch.Result = undefined;
+        if (queued == 1) access.read(live_epoch, .{}, &resumed);
+        access.sendPass();
+        while (!access.answered()) {
+            var fds = [_]std.c.pollfd{.{ .fd = storage.engine.socket().?, .events = std.c.POLL.IN, .revents = 0 }};
+            try std.testing.expectEqual(@as(c_int, 1), std.c.poll(&fds, 1, 10_000));
+        }
+        access.receivePass(null);
+        try std.testing.expectEqual(@as(?anyerror, null), access.failure);
+        if (queued == 1) try std.testing.expectEqual(blocking.epoch, resumed.epoch);
+    }
+}
+
 pub fn handlerReads(storage: *Store) !u64 {
     return connectionReads(&storage.engine.mysql.state.connection);
 }

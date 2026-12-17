@@ -485,6 +485,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         store: *Store,
         phase: enum { lazy, opened, ended } = .lazy,
         failure: ?Error = null,
+        sent: bool = false,
         failed_sql: ?[*:0]const u8 = null,
         queue: [max_queued]Queued = undefined,
         queued: u8 = 0,
@@ -585,6 +586,15 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         fn passWith(a: *Self, tail: ?Tail) void {
+            a.sendPass();
+            if (a.sent and a.failure == null) a.store.engine.awaitAnswer() catch |err| {
+                a.failure = err;
+            };
+            a.receivePass(tail);
+        }
+
+        pub fn sendPass(a: *Self) void {
+            std.debug.assert(!a.sent);
             if (mode == .survey) if (a.tail) {
                 if (a.failure == null) a.failure = error.StatementFailed;
                 return;
@@ -594,10 +604,27 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 for (a.queue[0..a.queued]) |*entry| entry.borrowed.check();
             if (a.queued != 0 and a.failure == null) {
                 if (@import("builtin").is_test) a.store.testingAccessPasses().* += 1;
-                a.store.engine.startPass() catch |err| {
+                a.sent = true;
+                a.store.engine.sendPass() catch |err| {
                     a.failure = err;
                 };
             }
+        }
+
+        pub fn answered(a: *Self) bool {
+            if (!a.sent or a.failure != null) return true;
+            return a.store.engine.answered() catch |err| {
+                a.failure = err;
+                return true;
+            };
+        }
+
+        pub fn receivePass(a: *Self, tail: ?Tail) void {
+            if (mode == .survey) if (a.tail and !a.sent) return;
+            if (a.sent and a.failure == null) a.store.engine.receivePass() catch |err| {
+                a.failure = err;
+            };
+            a.sent = false;
             for (a.queue[0..a.queued]) |*entry| {
                 if (a.failure != null) break;
                 if (!a.store.engine.batches()) entry.borrowed.check();
