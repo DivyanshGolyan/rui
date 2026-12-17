@@ -26,6 +26,9 @@ pub const CheckHeads = struct {
     pub const rounds = transition.rounds(.{ .unchecked = .{.always}, .derived = .{.always} });
     pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(_: *const CheckHeads) transition.Owner {
+        return .chosen;
+    }
     pub const begin: ?rounds.At = .unchecked;
     pub const Scratch = session_facts.Derived(per_access);
     pub const Input = struct { after: []const u8, derived: *Scratch };
@@ -46,6 +49,7 @@ pub const CheckHeads = struct {
         switch (at) {
             .unchecked => {
                 if (t.count == 0) return .{ .done = null };
+                for (t.sessions[0..t.count]) |*session| r.own(&session.ref);
                 var ids: [per_access]change_ring.Id = undefined;
                 for (t.sessions[0..t.count], ids[0..t.count]) |session, *id| id.* = session.ref;
                 t.input.derived.queue(r, ids[0..t.count]);

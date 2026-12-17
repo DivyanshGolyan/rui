@@ -80,6 +80,9 @@ pub const Control = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .replay = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(_: *const Control) transition.Owner {
+        return .chosen;
+    }
     pub const begin: ?rounds.At = .facts;
     pub const Scratch = struct { receipt: action_receipt.Bytes, automatic: command_input.ActionBackgroundCommand };
     pub const Source = union(enum) { command: *const command_input.ActionBackgroundCommand, live_action: u64 };
@@ -148,6 +151,7 @@ pub const Control = struct {
         const rejection: ?control.Rejection = if (!session_id.valid(request.session.slice())) .invalid_session_reference else if (!validId(request.action_id)) .invalid_target else if (t.receiver == null) .unknown_session else if (t.action == null) .unknown_action else if (!std.mem.eql(u8, &t.action.?.session.ref, request.session.slice())) .target_mismatch else null;
         if (rejection) |code| return t.refuse(r, code);
         const found = t.action.?;
+        r.own(&found.session.ref);
         const choice = control.choose(found.selected());
         if (choice == .refused) return t.refuse(r, choice.refused);
         const selection: control.Selection = switch (choice) {

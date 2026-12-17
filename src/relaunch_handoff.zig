@@ -43,6 +43,36 @@ pub const ImageStore = struct {
     owner: []const u8,
     fd: i32,
 };
+pub const Window = struct {
+    pub const limit = 96 * 1024;
+    bytes: []const u8 = "",
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !Window {
+        if (try source.peekNextTokenType() != .string) {
+            try source.skipValue();
+            return .{};
+        }
+        var bytes: std.ArrayList(u8) = .empty;
+        var drop_window = false;
+        while (true) {
+            const token = try source.next();
+            const piece: []const u8 = switch (token) {
+                .string, .partial_string => |chunk| chunk,
+                .partial_string_escaped_1 => |*chunk| chunk,
+                .partial_string_escaped_2 => |*chunk| chunk,
+                .partial_string_escaped_3 => |*chunk| chunk,
+                .partial_string_escaped_4 => |*chunk| chunk,
+                else => unreachable,
+            };
+            if (piece.len > limit - bytes.items.len) drop_window = true;
+            if (!drop_window) bytes.appendSlice(allocator, piece) catch {
+                drop_window = true;
+            };
+            if (token == .string) return if (drop_window) .{} else .{ .bytes = bytes.items };
+        }
+    }
+};
+
 pub const Payload = struct {
     v: u8,
     store: []const u8,
@@ -52,6 +82,7 @@ pub const Payload = struct {
     line: []const u8,
     prospect: ?Prospect = null,
     image_store: ?ImageStore = null,
+    window: Window = .{},
 
     pub fn jsonStringify(self: Payload, json: anytype) !void {
         try json.beginObject();
@@ -66,6 +97,10 @@ pub const Payload = struct {
         if (self.image_store) |image_store| {
             try json.objectField("image_store");
             try json.write(image_store);
+        }
+        if (self.window.bytes.len != 0 and self.window.bytes.len <= Window.limit) {
+            try json.objectField("window");
+            try json.write(self.window.bytes);
         }
         try json.endObject();
     }
@@ -82,7 +117,15 @@ pub const max_encoded_bytes = (max_drafts + 1) * max_entry_bytes +
 
 pub fn encode(gpa: std.mem.Allocator, payload: Payload) ![]u8 {
     try validate(gpa, payload, payload.store);
-    return std.json.Stringify.valueAlloc(gpa, payload, .{});
+    if (payload.window.bytes.len != 0) {
+        if (std.json.Stringify.valueAlloc(gpa, payload, .{})) |bytes| {
+            if (bytes.len <= max_encoded_bytes) return bytes;
+            gpa.free(bytes);
+        } else |_| {}
+    }
+    var essential = payload;
+    essential.window = .{};
+    return std.json.Stringify.valueAlloc(gpa, essential, .{});
 }
 
 pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, store: []const u8) !std.json.Parsed(Payload) {
@@ -378,6 +421,39 @@ test "handoff exact versioned bytes and owned round trip" {
     defer parsed.deinit();
     gpa.free(source);
     try std.testing.expectEqualDeep(payload, parsed.value);
+}
+
+test "upgrade window is optional for old readers and invalid or oversized metadata leaves drafts intact" {
+    const gpa = std.testing.allocator;
+    const payload: Payload = .{
+        .v = 1,
+        .store = "/store",
+        .overview = .{ .bytes = "", .cursor = 0 },
+        .drafts = &.{.{ .id = "bbbbbb", .snapshot = .{ .bytes = "xβ", .cursor = 1 } }},
+        .line = "",
+        .window = .{ .bytes = "{\"version\":1}" },
+    };
+    const bytes = try encode(gpa, payload);
+    defer gpa.free(bytes);
+    const parsed = try decode(gpa, bytes, payload.store);
+    defer parsed.deinit();
+    try std.testing.expectEqualDeep(payload, parsed.value);
+    const Legacy = struct { v: u8, store: []const u8, open: ?[]const u8, overview: Input.Snapshot, drafts: []const Entry, line: []const u8 };
+    const old = try std.json.parseFromSlice(Legacy, gpa, bytes, .{ .ignore_unknown_fields = true });
+    defer old.deinit();
+    try std.testing.expectEqualDeep(payload.drafts, old.value.drafts);
+    const prefix = bytes[0..std.mem.indexOf(u8, bytes, "\"window\":").?];
+    const huge = try gpa.alloc(u8, Window.limit + 1);
+    defer gpa.free(huge);
+    @memset(huge, 'x');
+    for ([_][]const u8{ "[]", "null", "{\"other\":true}", "\"oversize\"" }) |bad| {
+        const malformed = if (bad[0] == '"') try std.mem.concat(gpa, u8, &.{ prefix, "\"window\":\"", huge, "\"}" }) else try std.mem.concat(gpa, u8, &.{ prefix, "\"window\":", bad, "}" });
+        defer gpa.free(malformed);
+        const kept = try decode(gpa, malformed, payload.store);
+        defer kept.deinit();
+        try std.testing.expectEqualStrings("", kept.value.window.bytes);
+        try std.testing.expectEqualDeep(payload.drafts, kept.value.drafts);
+    }
 }
 
 test "handoff carries up to the most images a draft holds by digest, in order, needs their store, and refuses one more" {

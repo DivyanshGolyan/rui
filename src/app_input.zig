@@ -109,6 +109,11 @@ pub const ChoiceFocus = union(enum) {
     }
 };
 
+pub const WindowFocus = struct {
+    list: bool = false,
+    feed: bool = false,
+};
+
 pub const State = struct {
     layer: Layer = .main,
     field: Field = .input,
@@ -152,6 +157,10 @@ pub const State = struct {
 
     pub fn onMain(self: State) bool {
         return self.layer == .main;
+    }
+
+    pub fn windowFocus(self: State) WindowFocus {
+        return .{ .list = !self.chatKeys(), .feed = self.field == .feed };
     }
 
     pub fn chatKeys(self: State) bool {
@@ -234,6 +243,7 @@ pub const Input = union(enum) {
     focus_chat,
     focus_input,
     focus_feed,
+    restore_window: struct { focus: WindowFocus, draft: bool },
     open_settings,
     show_main,
     open_sign_in,
@@ -386,6 +396,12 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
             const focus = focusFor(target, .{});
             state.area = focus.area;
             return focus.effects;
+        },
+        .restore_window => |saved| {
+            if (!state.onMain() or !facts.session_open) return .{};
+            state.field = if (saved.focus.feed and !saved.draft) .feed else .input;
+            state.area = if (saved.focus.list) .list else .main;
+            return .{ .focus = if (saved.focus.list) .list else .main, .redraw = true };
         },
         .focus_input, .focus_feed => {
             if (state.layer != .main) return .{};
@@ -592,6 +608,17 @@ fn focusFor(target: Target, base: Effects) Focused {
             return .{ .area = .{ .button = target }, .effects = effects };
         },
     }
+}
+
+test "upgrade window restores focus without emitting a field interaction or activating a control" {
+    var state: State = .{};
+    const event: Input = .{ .restore_window = .{ .focus = .{ .feed = true, .list = true }, .draft = false } };
+    const effects = step(&state, .{ .session_open = true }, event);
+    try std.testing.expectEqualDeep(Effects{ .focus = .list, .redraw = true }, effects);
+    try std.testing.expectEqualDeep(event.restore_window.focus, state.windowFocus());
+    state.layer = .settings;
+    try std.testing.expectEqualDeep(Effects{}, step(&state, .{ .session_open = true }, event));
+    try std.testing.expect(state.settingsOpen());
 }
 
 test "Anthropic editor receives the closing marker even when only root capture runs" {
