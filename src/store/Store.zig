@@ -1362,6 +1362,19 @@ pub const Store = struct {
         return self.writeCreate(input, faults);
     }
 
+    fn discoverCreate(self: *Store, inquiry: creation_domain.Inquiry) !command_domain.CreateDiscovery {
+        return self.queue().run(discoverCreateHeld, .{ self, inquiry });
+    }
+
+    fn discoverCreateHeld(self: *Store, inquiry: creation_domain.Inquiry) !command_domain.CreateDiscovery {
+        if (self.queue().defers()) try self.settleHeld(.settle);
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: EdgeReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finish(Ordinary.none, command_domain.CreateDiscovery.read(&access, self.io, inquiry));
+    }
+
     fn prepareCreate(self: *Store, key: creation_domain.Key, mode: CreateMode, arena: std.mem.Allocator) !ReceiveCreate.Input {
         return self.queue().run(prepareCreateHeld, .{ self, key, mode, arena });
     }
@@ -1403,6 +1416,7 @@ pub const Store = struct {
     }
 
     pub const CreateForTesting = if (@import("builtin").is_test) struct {
+        pub const discover = discoverCreate;
         pub const prepare = prepareCreate;
         pub const write = writeCreate;
     } else void;
@@ -4120,10 +4134,11 @@ fn IdentityCeiling(comptime column: Identity) type {
     @setEvalBranchQuota(400_000);
     const name = @tagName(column);
     const issued = store_schema.issued_identities[@backingInt(column)];
+    const reservation = if (column == .created_seq) ",(SELECT coalesce(max(target_seq),0) FROM session_create) AS reserved" else "";
     return rsql.Read(.{
-        .sql = "SELECT coalesce(max(" ++ name ++ "),0) AS ceiling,(SELECT max(m." ++ issued.mark() ++ ") FROM store_lane m) AS mark FROM " ++ issued.table,
+        .sql = "SELECT coalesce(max(" ++ name ++ "),0) AS ceiling,(SELECT max(m." ++ issued.mark() ++ ") FROM store_lane m) AS mark" ++ reservation ++ " FROM " ++ issued.table,
         .Args = struct {},
-        .Row = struct { ceiling: u64, mark: ?u64 },
+        .Row = if (column == .created_seq) struct { ceiling: u64, mark: ?u64, reserved: u64 } else struct { ceiling: u64, mark: ?u64 },
         .cardinality = .one,
     });
 }
@@ -4158,7 +4173,8 @@ fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
         if (!(self.engine.nextRow(statement) catch false)) return error.IdentityReadFailed;
         var row: Ceiling.Row = undefined;
         try self.engine.decodeRow(Ceiling.Row, statement, &row, null);
-        self.identities().next.set(column, @max(row.mark orelse return error.IdentityReadFailed, row.ceiling) + 1);
+        const reserved = if (column == .created_seq) row.reserved else 0;
+        self.identities().next.set(column, @max(row.mark orelse return error.IdentityReadFailed, row.ceiling, reserved) + 1);
     };
     try self.engine.finishPass();
     self.shard().transaction.taken = .empty;

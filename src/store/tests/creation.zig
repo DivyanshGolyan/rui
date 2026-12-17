@@ -26,20 +26,26 @@ fn save(storage: *store.Store, request: *const creation.Request) !void {
     try fixtures.TestingScript(Insert).run(&entry, &insert);
 }
 
-fn issueBirth(storage: *store.Store) !u64 {
+fn issueBirth(storage: *store.Store, request: ?*creation.Request) !u64 {
     const fixtures = @import("../tests.zig");
     const Issue = struct {
         pub const Guards = error{};
+        request: ?*creation.Request,
         seq: u64 = 0,
 
         pub fn step(self: *@This(), r: anytype, _: u32) !fixtures.TestingAsk {
+            r.resetDeclarations();
             self.seq = try r.identity(.created_seq);
+            if (self.request) |pending| {
+                pending.key.target.seq = self.seq;
+                try creation.save(r, pending);
+            }
             return .commit;
         }
     };
     const entry = try store.enter(storage, .none);
     defer entry.release();
-    var issue: Issue = .{};
+    var issue: Issue = .{ .request = request };
     try fixtures.TestingScript(Issue).run(&entry, &issue);
     return issue.seq;
 }
@@ -220,11 +226,17 @@ test "creation request migration retains existing Sessions and starts with no re
 }
 
 fn reservation(storage: *store.Store) !creation.Request {
+    var request = try reservationTemplate(storage);
+    request.key.target.seq = try issueBirth(storage, null);
+    return request;
+}
+
+fn reservationTemplate(storage: *store.Store) !creation.Request {
     const sender = try testing.configureTestSession(storage, "sender");
     const seq = try testing.queryU64(storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{sender.slice()});
     const settings = (try store.readSessionForTesting(storage, sender.slice())).?;
     return .{
-        .key = .{ .sender = .{ .ref = sender.slice()[0..6].*, .seq = seq }, .target = .{ .ref = "v948er".*, .seq = try issueBirth(storage) }, .outbox_id = 1 },
+        .key = .{ .sender = .{ .ref = sender.slice()[0..6].*, .seq = seq }, .target = .{ .ref = "v948er".*, .seq = 0 }, .outbox_id = 1 },
         .creator = sender.slice()[0..6].*,
         .source = .configure,
         .command_key = try .from("config\x00key"),
@@ -236,6 +248,142 @@ fn reservation(storage: *store.Store) !creation.Request {
 
 const Create = store.Store.CreateForTesting;
 
+fn inquire(request: *const creation.Request) creation.Inquiry {
+    return .{ .command_key = request.command_key.slice(), .source = request.source, .sender = request.key.sender };
+}
+
+fn enqueue(storage: *store.Store) !void {
+    try testing.exec(storage, "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) " ++
+        "SELECT sender_ref,sender_seq,target_ref,target_seq,outbox_id,sender_ref,sender_seq,target_seq,'create' FROM session_create", .{});
+}
+
+test "creation request discovery follows the exact command through the unanswered interval" {
+    try testing.forEachEngine(discoverKey);
+}
+
+fn discoverKey(case: *testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store.Store = undefined;
+    try testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const request = try reservation(&storage);
+    const inquiry = inquire(&request);
+    try save(&storage, &request);
+    const absent = try Create.discover(&storage, inquiry);
+    try std.testing.expect(absent.pending == null and absent.receipt == null);
+    try enqueue(&storage);
+    try testing.exec(&storage, "UPDATE session_outbox SET sender_seq=sender_seq+1", .{});
+    try std.testing.expect((try Create.discover(&storage, inquiry)).pending == null);
+    try testing.exec(&storage, "UPDATE session_outbox SET sender_seq=sender_seq-1", .{});
+    const pending = try Create.discover(&storage, inquiry);
+    try std.testing.expect(pending.receipt == null and pending.pending.?.same_origin);
+    try std.testing.expectEqualDeep(request.key, pending.pending.?.key);
+    try std.testing.expectEqualDeep(request.input_digest, pending.pending.?.input_digest);
+    for ([_][]const u8{ "", "config", "config\x00kez", "config\x00key\x00" }) |other| {
+        var different = inquiry;
+        different.command_key = other;
+        const miss = try Create.discover(&storage, different);
+        try std.testing.expect(miss.pending == null and miss.receipt == null);
+    }
+    var foreign = inquiry;
+    foreign.source = .message;
+    try std.testing.expect(!(try Create.discover(&storage, foreign)).pending.?.same_origin);
+    foreign = inquiry;
+    foreign.sender.seq += 1;
+    try std.testing.expect(!(try Create.discover(&storage, foreign)).pending.?.same_origin);
+
+    try std.testing.expectEqual(.applied, storage.receiveCreate(request.key, .{}));
+    const installed = try Create.discover(&storage, inquiry);
+    try std.testing.expectEqualDeep(pending.pending, installed.pending);
+    try std.testing.expect(installed.receipt.?.accepted);
+    try std.testing.expectEqualStrings(request.key.child(), installed.receipt.?.target.slice());
+    try testing.exec(&storage, "UPDATE session_outbox SET answer=1", .{});
+    const completed = try Create.discover(&storage, inquiry);
+    try std.testing.expect(completed.pending == null);
+    try std.testing.expectEqualDeep(request.input_digest, completed.receipt.?.input_digest);
+
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    const root = try testing.configureTestSession(&storage, "");
+    const ticket = try storage.durableTicket();
+    var empty = inquiry;
+    empty.command_key = "";
+    const existing = try Create.discover(&storage, empty);
+    try std.testing.expectEqual(store.TicketState.durable, storage.ticketState(ticket));
+    try std.testing.expect(existing.pending == null);
+    try std.testing.expectEqualStrings(root.slice(), existing.receipt.?.target.slice());
+}
+
+test "creation request discovery and ordinary creation redraw installed and aborted refs" {
+    try testing.forEachEngine(redrawReserved);
+}
+
+fn redrawReserved(case: *testing.Case) !void {
+    const Entropy = struct {
+        var draws: ?usize = null;
+        fn random(_: ?*anyopaque, bytes: []u8) std.Io.RandomSecureError!void {
+            @memset(bytes, @intCast((draws orelse 0) % 3));
+            if (draws) |*count| count.* += 1;
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.randomSecure = Entropy.random;
+    var io = std.testing.io;
+    io.vtable = &vtable;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store.Store = undefined;
+    Entropy.draws = null;
+    try testing.testingStore(case, &storage, &tmp, io);
+    defer storage.close() catch unreachable;
+    var request = try reservation(&storage);
+    try std.testing.expectEqualStrings("000000", &request.key.sender.ref);
+    request.key.target.ref = "111111".*;
+    try save(&storage, &request);
+    try enqueue(&storage);
+    try std.testing.expectEqual(.aborted, storage.abortCreate(request.key, .{}));
+    try testing.exec(&storage, "UPDATE session_outbox SET answer=0", .{});
+    Entropy.draws = 0;
+    const discovery = try Create.discover(&storage, inquire(&request));
+    try std.testing.expect(discovery.pending == null and !discovery.receipt.?.accepted);
+    try std.testing.expectEqualStrings("222222", &discovery.candidate);
+    try std.testing.expectEqual(3, Entropy.draws.?);
+    Entropy.draws = 0;
+    const root = try testing.configureTestSession(&storage, "after-abort");
+    try std.testing.expectEqualStrings("222222", root.slice());
+}
+
+test "creation request birth remains above the reserved sequence on reopen and MySQL rerun" {
+    try testing.forEachEngine(reservedFloor);
+}
+
+fn reservedFloor(case: *testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store.Store = undefined;
+    const reserved = blk: {
+        try testing.testingStore(case, &storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        var request = try reservationTemplate(&storage);
+        const seq = try issueBirth(&storage, &request);
+        try std.testing.expectEqual(seq, try testing.queryU64(&storage, "SELECT target_seq FROM session_create", .{}));
+        try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM session WHERE created_seq=?1", .{seq}));
+        try testing.exec(&storage, "UPDATE store_lane SET created_seq_mark=?1", .{request.key.sender.seq});
+        break :blk seq;
+    };
+    try testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const before = if (case.rerun) storage.engine.mysql.state.testing_shape.reconnects else 0;
+    const next = try testing.configureTestSession(&storage, "after-reopen");
+    if (case.rerun) try std.testing.expect(storage.engine.mysql.state.testing_shape.reconnects > before);
+    const seq = try testing.queryU64(&storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{next.slice()});
+    try std.testing.expectEqual(reserved + 1, seq);
+    try testing.exec(&storage, "UPDATE session_create SET target_seq=9223372036854775807", .{});
+    try testing.reloadIdentities(&storage);
+    try std.testing.expectError(error.IdentityExhausted, issueBirth(&storage, null));
+}
+
 pub fn measureCreate(meter: *@import("../tests.zig").RoundMeter, replies: *testing.ReplyDigest) !void {
     const storage = meter.storage;
     var request = try reservation(storage);
@@ -243,13 +391,17 @@ pub fn measureCreate(meter: *@import("../tests.zig").RoundMeter, replies: *testi
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     meter.start();
+    const discovery = try Create.discover(storage, inquire(&request));
+    try meter.stop(.discoverCreate);
+    try std.testing.expect(discovery.pending == null and discovery.receipt == null);
+    meter.start();
     const receive = try Create.prepare(storage, request.key, .receive, arena.allocator());
     try meter.stop(.prepareCreate);
     meter.start();
     try std.testing.expectEqual(.applied, replies.keep(Create.write(storage, receive, .{})));
     try meter.stop(.receiveCreate);
 
-    request.key.target = .{ .ref = "k7m2qx".*, .seq = try issueBirth(storage) };
+    request.key.target = .{ .ref = "k7m2qx".*, .seq = try issueBirth(storage, null) };
     request.key.outbox_id += 1;
     request.command_key = try .from("budget-abort-create");
     try save(storage, &request);
@@ -283,7 +435,9 @@ fn isolatedWriters(case: *testing.Case) !void {
         const receive = try Create.prepare(&storage, request.key, .receive, arena.allocator());
         try testing.failReadsOf(&storage, "session_create_capture");
         const abort = try Create.prepare(&storage, request.key, .abort, arena.allocator());
-        try testing.failReadsOf(&storage, "session_create");
+        if (case.rerun) {
+            try testing.failReadsExcept(&storage, "session_create", "target_seq");
+        } else try testing.failReadsOf(&storage, "session_create");
         if (abort_first) {
             try std.testing.expectEqual(.aborted, Create.write(&storage, abort, .{}));
             try std.testing.expectEqual(.aborted, Create.write(&storage, receive, .{}));
