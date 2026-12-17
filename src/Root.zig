@@ -660,10 +660,7 @@ fn listPanePress(kind: app_input.Input.Mouse, target: ?app_input.Target) bool {
 
 fn mouseInput(self: *const Self, mouse: vaxis.Mouse) app_input.Input.Mouse {
     const pointer: app_input.Pointer = .{
-        .wheel = switch (mouse.button) {
-            .wheel_up, .wheel_down, .wheel_left, .wheel_right => true,
-            else => false,
-        },
+        .wheel = @import("widgets/pointer.zig").isWheel(mouse.button),
         .motion = mouse.type == .motion,
         .left_press = mouse.type == .press and mouse.button == .left and !mouse.mods.alt,
         .inside = mouse.row >= 0 and mouse.col >= 0 and mouse.row < self.size.height and mouse.col < self.size.width,
