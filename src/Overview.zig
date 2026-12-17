@@ -408,6 +408,44 @@ opened: view.Reference = @splat(0),
 opening_notice: ?@import("marks.zig").Say = null,
 started: ?view.Reference = null,
 initial_next: ?Next = null,
+initial_chat: ?WindowView.Chat = null,
+departure_focus: ?app_input.WindowFocus = null,
+
+const WindowView = @import("relaunch_window.zig");
+
+test "upgrade window restores preferred width and independent list intent without replacing a parked draft" {
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, fake_operations, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    overview.root.restoreWidth(57);
+    overview.root.input = .{ .area = .list, .field = .feed };
+    const window = overview.saveWindow(std.testing.allocator, .{ .session = "aaaaaa".*, .frontend = null, .files = null, .ended = .detached });
+    defer std.testing.allocator.free(window.bytes);
+    overview.root.restoreWidth(Root.list_width);
+    const payload: handoff.Payload = .{
+        .v = 1,
+        .store = "/store",
+        .open = "aaaaaa",
+        .overview = .{ .bytes = "", .cursor = 0 },
+        .drafts = &.{.{ .id = "bbbbbb", .snapshot = .{ .bytes = "aβ", .cursor = 1 } }},
+        .line = "",
+        .window = window,
+    };
+    overview.options.restoration = &payload;
+    try overview.restoreRelaunch();
+    try std.testing.expectEqual(57, overview.root.preferredWidth());
+    try std.testing.expectEqualDeep(app_input.WindowFocus{ .list = true, .feed = true }, overview.initial_chat.?.focus);
+    overview.root.restoreWidth(48);
+    for ([_][]const u8{ "{", "{\"version\":2,\"overview\":{},\"width\":59,\"chat\":null}" }) |bad| {
+        overview.restoreWindow(.{ .bytes = bad });
+        try std.testing.expectEqual(48, overview.root.preferredWidth());
+    }
+    var drafts = overview.session_drafts.iterator();
+    const entry = drafts.next().?;
+    try std.testing.expectEqualStrings("aβ", entry.snapshot.bytes);
+    try std.testing.expectEqual(1, entry.snapshot.cursor);
+}
 
 test "a relaunch that had the new-chat composer open reopens it" {
     var cancellation: client.Cancellation = .{};
@@ -464,8 +502,7 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
     self.diagram_runtime = null;
     _ = self.thumbnails.reconcile(self.init.gpa, &.{}, self.attention.images(), StoredImages{ .overview = self });
     if (self.state.statusesShown()) self.attention.clear() catch |err| std.log.err("clearing Rui terminal status: {}", .{err});
-    app.deinit();
-    return self.finishApp(ended);
+    return self.finishApp(app.deinit(ended));
 }
 
 fn prepareLaunch(self: *Self, intent: view.LaunchIntent) !void {
@@ -500,6 +537,7 @@ fn appReaderWake(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
 }
 
 fn stopApp(self: *Self) void {
+    self.departure_focus = self.root.windowFocus();
     self.cancelOpen();
     self.root.closePresentations();
     self.sign_in.cancel();
@@ -549,6 +587,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     switch (input) {
         .init => {
+            defer self.initial_chat = null;
             self.attention.readCaps(&self.caps);
             try self.attention.queryGround(false);
             try self.paintCursor();
@@ -688,6 +727,7 @@ pub fn takeSearchWork(self: *Self) ?overview_search.Work {
 }
 
 fn selectDestination(self: *Self, ctx: *vxfw.EventContext, opening: view.Opening.Destination) !void {
+    view.cancelRestore(&self.state);
     if (self.app_session) |current| if (current.frontend) |frontend| {
         if (std.mem.eql(u8, &current.session, &opening.reference)) {
             if (opening.landing) |goal| self.visits.request(goal);
@@ -748,6 +788,7 @@ fn closeSearch(self: *Self, ctx: *vxfw.EventContext) !void {
 }
 
 fn openSearch(self: *Self, ctx: *vxfw.EventContext) !void {
+    view.cancelRestore(&self.state);
     const in_front = if (self.root.switching != null) !self.holdingList() else view.Scene.chatInFront(self.root.session != null, self.root.input.listFocused());
     try self.cancelDestination(ctx);
     self.root.visit(.{ .restoring = true });
@@ -1315,6 +1356,12 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
     count = 0;
     if (reference) |ref| _ = try self.event(.{ .conversation = ref }) else _ = try self.event(.{ .prospect = .taken });
     try self.root.openSession(ctx, child);
+    if (self.initial_chat) |chat| {
+        self.initial_chat = null;
+        if (reference != null) if (chat.reading) |position| frontend.restoreReadingPosition(position);
+        try self.root.resumeFocus(ctx, chat.focus, reference == null);
+        return;
+    }
     if (reference) |ref| {
         const active = if (self.root.switching) |pending| pending.handoff.view().visit else null;
         const visit = active orelse self.visits.accept(ref);
@@ -1577,6 +1624,7 @@ fn makeRelaunch(self: *Self, left: ?Left, guided: bool) !Relaunch {
         .line = self.kept.line.slice(),
         .prospect = prospect,
         .image_store = image_store,
+        .window = self.saveWindow(temporary, left),
     });
     errdefer gpa.free(bytes);
     const executable = try std.fmt.allocPrint(gpa, "{s}/bin/rui", .{self.kept.build.?});
@@ -1585,6 +1633,25 @@ fn makeRelaunch(self: *Self, left: ?Left, guided: bool) !Relaunch {
     errdefer if (fallback) |value| gpa.free(value.receipt);
     try self.images.handOver();
     return .{ .executable = executable, .handoff = bytes, .fallback = fallback };
+}
+
+fn saveWindow(self: *Self, temporary: std.mem.Allocator, left: ?Left) handoff.Window {
+    const saved: WindowView = .{
+        .version = 1,
+        .width = self.root.preferredWidth(),
+        .overview = view.saveView(&self.state, self.app_sessions.shown.first),
+        .chat = if (left) |held| .{
+            .focus = self.departure_focus orelse self.root.windowFocus(),
+            .reading = if (held.frontend) |frontend| frontend.readingPosition() else null,
+        } else null,
+    };
+    return saved.encode(temporary);
+}
+
+fn restoreWindow(self: *Self, window: handoff.Window) void {
+    const saved = WindowView.restore(self.init.gpa, window, &self.state) orelse return;
+    self.root.restoreWidth(saved.width);
+    self.initial_chat = saved.chat;
 }
 
 fn restoreRelaunch(self: *Self) !void {
@@ -1614,6 +1681,7 @@ fn restoreRelaunch(self: *Self) !void {
         if (try self.event(.{ .relaunched = .{ .composer_open = saved.active } })) |next| self.initial_next = next;
     }
     if (value.open) |id| self.options.open = id[0..session_id.bytes].*;
+    self.restoreWindow(value.window);
 }
 
 fn imageNames(arena: std.mem.Allocator, images: []const @import("SessionInput.zig").Image) ![]const []const u8 {
@@ -1772,6 +1840,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     rows.* = .{ .state = &self.state, .width = @import("widgets/RowInset.zig").contentWidth(inner.width), .caps = self.caps, .frame = frame };
     self.app_sessions.present(.{
         .sidebar = part == .list,
+        .restore_state = &self.state,
         .markable = self.state.markable(),
         .selected = if (view.Lines.highlighted(&self.state, !scene.chat_in_front)) |line| @intCast(line) else null,
         .kept = scene.chat_in_front,

@@ -1,4 +1,5 @@
 const std = @import("std");
+const stall = @import("tui_stall.zig");
 const client = @import("client.zig");
 const protocol_reply = @import("protocol_reply.zig");
 const signal_stack = @import("signal_stack.zig");
@@ -62,6 +63,8 @@ pub fn cancel(self: *Self) void {
 
 pub fn join(self: *Self) !void {
     const thread = self.thread orelse return;
+    const prior = stall.mark(.host);
+    defer _ = stall.mark(prior);
     thread.join();
     self.thread = null;
     _ = running.fetchSub(1, .monotonic);
@@ -72,6 +75,8 @@ pub const Joined = struct { outcome: anyerror!void, read_failure: ?protocol_repl
 
 pub fn joinRead(self: *Self) Joined {
     std.debug.assert(self.thread != null);
+    const prior = stall.mark(.host);
+    defer _ = stall.mark(prior);
     self.thread.?.join();
     self.thread = null;
     _ = running.fetchSub(1, .monotonic);

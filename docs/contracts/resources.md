@@ -143,7 +143,11 @@ A signed-out Codex route is not authenticated availability or a successful model
 Limit and schema refusal takes under 5 s on Linux and Apple Silicon macOS.
 An installed upgrade keeps saved work and configuration without replay, and there is no reset policy.
 Historical external installers are outside the standalone stable Upgrade guarantee.
-Real released cross-wire transitions are not exercised by the inline Upgrade relaunch checks; scroll position intentionally resets.
+Real released cross-wire transitions are not exercised by the inline Upgrade relaunch checks.
+An inline Upgrade keeps the same chat following the end or restores its Activity key, piece, line and wrapped row after fresh reads.
+If the opening page misses the key, one visible Activity page limited to one item can recover it. Normal viewport fills resume around that item.
+Missing or changed targets can fall back to the latest page, a folded heading or a clamped offset. New input takes precedence.
+The handoff carries no feed content, selections or expanded details. Older handoffs and fresh launches start at the end.
 
 #### Canonical reads, retained output and SQLite
 

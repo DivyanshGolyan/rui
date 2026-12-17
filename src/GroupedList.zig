@@ -51,6 +51,7 @@ pub const Pointer = List.Pointer;
 pub const Held = List.Held;
 
 pub const Props = struct {
+    restore_state: ?*overview_view.State = null,
     rows: Rows = .none,
     selected: ?u32 = null,
     kept: bool = false,
@@ -157,6 +158,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             self.anchor = null;
             self.anchor_after_scroll = null;
             if (@import("widgets/pointer.zig").isWheel(mouse.button)) {
+                if (self.props.restore_state) |state| overview_view.cancelRestore(state);
                 try self.inner.widget().handleEvent(ctx, input);
                 return;
             }
@@ -247,6 +249,10 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const tail_rows = if (self.props.tail) |tail| @min(tail.rows, size.height) else 0;
     const room = size.height - tail_rows;
     self.inner.group_spacing = if (room > 6) 1 else 0;
+    if (room != 0 and size.width != 0) if (self.props.restore_state) |state| if (overview_view.takeRestoredTop(state)) |top| {
+        self.inner.list.scroll = .{ .top = top };
+        self.inner.anchor = .{ .index = top, .row = 0 };
+    };
     const tail = if (self.props.tail) |pinned| try pinned.widget.draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = tail_rows })) else null;
     const frame = try self.inner.drawWithScroll(ctx.withConstraints(.{}, .{ .width = size.width, .height = room }));
     var surface = frame.surface;
@@ -259,6 +265,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     surface.widget = self.widget();
     self.shown = self.inner.shown;
     self.shown_at = self.inner.shown_at;
+    if (self.shown.first < self.shown.end) if (self.props.restore_state) |state| overview_view.rememberTop(state, self.shown.first);
     if (self.anchor_after_scroll) |pointer_row| {
         self.anchor_after_scroll = null;
         for (self.shown_at, 0..) |span, offset| {
@@ -1034,4 +1041,48 @@ test "multi-select preserves ink and distinguishes a marked row with and without
             try std.testing.expect(!std.meta.eql(focused.bg, widget_style.of(caps, .{ .background = .selection }).bg));
         }
     };
+}
+
+test "upgrade list draws the saved origin while the highlight stays offscreen" {
+    const view = overview_view;
+    const token: view.Token = .{ .instance = @splat(0xab), .generation = 1 };
+    var state: view.State = undefined;
+    const storage: *view.Storage = try .create(std.testing.allocator);
+    defer storage.destroy(std.testing.allocator);
+    state.init(storage, .{ .home = "/work" });
+    try view.restore(&state, .{ .selected = .{ .session = numbered(0) }, .top = .{ .reference = numbered(6), .heading = false } });
+    try view.testPolling(&state, 100_000, .{ .instance = token.instance, .started_at = 100, .slots = 2, .slots_in_use = 0 });
+    var listed: [12]view.Listed = undefined;
+    for (&listed, 0..) |*item, at| item.* = .{
+        .reference = numbered(at),
+        .read_version = token,
+        .provider = @import("connection.zig").Name.parse("codex").?,
+        .label = "Test row",
+        .state = .{ .finished = .{ .since = 100 - at } },
+        .state_change_at = 100 - at,
+        .subtree_state_change_at = 100 - at,
+        .descendant_count = 0,
+        .descendant_needs_you_count = 0,
+        .first = .{ .position = 1, .admission = 1, .sender = null, .content = .{ .text = .{ .length = 5, .digest = @splat(0xaa) } } },
+    };
+    _ = try view.step(&state, .{ .list = .{ .page = .{ .rows = listed[0..6], .answer = null } } });
+    try std.testing.expect(view.takeRestoredTop(&state) == null);
+    _ = try view.step(&state, .{ .list = .{ .page = .{ .rows = listed[6..], .answer = .{ .delta = .full, .since = token } } } });
+    const RowsForFrame = @import("overview_rows.zig");
+    const rows: RowsForFrame = .{ .state = &state, .width = 28, .caps = .{}, .frame = 0 };
+    var list: Self = .{};
+    list.present(.{
+        .restore_state = &state,
+        .selected = @intCast(view.selectedLine(&state).?),
+        .rows = .{ .userdata = &rows, .count = @intCast(view.listLength(&state)), .rowFn = RowsForFrame.row },
+    });
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 30, .height = 3 }, .cell_size = .{} };
+    for (0..2) |_| {
+        _ = try list.widget().draw(ctx);
+        try std.testing.expectEqual(numbered(6), list.shown_at[0].target.?.open);
+        try std.testing.expectEqual(numbered(0), state.selection().session);
+        try std.testing.expectEqual(numbered(6), view.saveView(&state, 0).top.?.reference);
+    }
 }
