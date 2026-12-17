@@ -29,6 +29,7 @@ const Quota = @import("../../transport_policy.zig").Quota;
 const change_ring = @import("../../change_ring.zig");
 const store_core = @import("../Store.zig");
 const rsql = @import("../rsql.zig");
+const action_read = @import("action_read.zig");
 const store_access = @import("../access.zig");
 const page_slots = @import("../page_slots.zig");
 const Store = store_core.Store;
@@ -472,7 +473,7 @@ comptime {
 
 const unresolved_action = "a.resolution_code IS NULL";
 const awaiting_action = unresolved_action ++ " AND a.authorized=0";
-const running_action = unresolved_action ++ " AND " ++ action_domain.inFlight("a");
+const running_action = unresolved_action ++ " AND " ++ action_read.inFlight("a");
 const decided_action = unresolved_action ++ " AND r.permission_mode=0";
 
 fn actionProbeSql(comptime select: []const u8, comptime operation: []const u8, comptime predicate: []const u8) []const u8 {

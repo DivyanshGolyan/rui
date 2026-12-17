@@ -42,7 +42,7 @@ const Facts = struct {
     }
 
     fn verdict(facts: *const Facts, mail: *const peer.Envelope) !?peer.Receipt {
-        switch (try command.classify(enum { gone }, &facts.receipt, .message, mail.target(), &mail.digest())) {
+        switch (try command.classify(enum { gone }, &facts.receipt, .message, mail.target(), &command.mailDigest(mail))) {
             .accepted => return .replayed,
             .rejected => return .gone,
             .conflict => return .conflict,
@@ -55,7 +55,7 @@ const Facts = struct {
     }
 };
 
-pub fn readReceipt(a: anytype, mail: *const peer.Envelope) !?peer.Reply {
+pub fn readReceipt(a: anytype, mail: *const peer.Envelope) !?command.Reply {
     var facts: Facts = .{};
     facts.read(a, mail);
     try a.run();
@@ -72,6 +72,9 @@ pub const Receive = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(t: *const Receive) transition.Owner {
+        return transition.ownerOf(t.input.mail.target());
+    }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { mail: *const peer.Envelope, origin_birth: ?u64 };
     pub const Result = peer.Receipt;
@@ -92,7 +95,7 @@ pub const Receive = struct {
         }
         if (try t.facts.verdict(mail)) |reply| return .{ .done = reply };
         const live = t.input.origin_birth == mail.row.origin_seq;
-        try command.queueCommand(r, mail.key.slice(), .message, mail.target(), &mail.digest(), null, null, if (live) &.{ .accepted = true } else &gone, .{});
+        try command.queueCommand(r, mail.key.slice(), .message, mail.target(), &command.mailDigest(mail), null, null, if (live) &.{ .accepted = true } else &gone, .{});
         r.peerChanged();
         if (live) {
             const action = mail.row.cause_position.get();
@@ -103,7 +106,7 @@ pub const Receive = struct {
                 .action = action,
                 .position = try r.activityPosition(t.facts.receiver.?.session),
             });
-            try peer.publishApproval(r, mail.target(), action, mail.origin());
+            try peer.publishApproval(r, mail.target(), action, mail.row.origin_ref.slice(), mail.row.origin_seq);
         }
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
@@ -139,6 +142,9 @@ pub const FinishLegacy = struct {
     pub const rounds = transition.rounds(.{ .pending = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(t: *const FinishLegacy) transition.Owner {
+        return transition.ownerOf(t.input.row.target.slice());
+    }
     pub const begin: ?rounds.At = .pending;
     pub const Input = struct { row: next_legacy.Row, origin_birth: ?u64 };
     pub const Result = void;
@@ -161,7 +167,7 @@ pub const FinishLegacy = struct {
         } else {
             const positions = try r.positions(t.receiver.?.session);
             r.write(position, .{ .inbox_id = row.inbox_id.get(), .position = try positions.take(1) });
-            try peer.publishApproval(r, row.target.slice(), row.action.get(), .{ .ref = row.source.slice(), .seq = t.input.origin_birth.? });
+            try peer.publishApproval(r, row.target.slice(), row.action.get(), row.source.slice(), t.input.origin_birth.?);
         }
         return .commit;
     }

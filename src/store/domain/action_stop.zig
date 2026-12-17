@@ -9,11 +9,12 @@ const command_input = @import("../../command_input.zig");
 const session_id = @import("../../session_id.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 const rsql = @import("../rsql.zig");
+const action_read = @import("action_read.zig");
 const rules = @import("../rules/rule.zig");
 
 const target = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT " ++ rsql.session_head_columns ++ ",a.parent_operation_id,op.turn_id," ++ action.inFlight("a") ++ " AS in_flight,a.acceptance_position,a.background_position IS NOT NULL AS background," ++
+    .sql = "SELECT " ++ rsql.session_head_columns ++ ",a.parent_operation_id,op.turn_id," ++ action_read.inFlight("a") ++ " AS in_flight,a.acceptance_position,a.background_position IS NOT NULL AS background," ++
         rules.render(action.directStop("a")) ++ " AS selected " ++
         "FROM action_operation a JOIN model_call op ON op.operation_id=a.parent_operation_id " ++
         "JOIN session s ON s.session_ref=a.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE a.action_id=?1",
@@ -75,6 +76,9 @@ pub const Stop = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.branch}, .replay = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(_: *const Stop) transition.Owner {
+        return .chosen;
+    }
     pub const begin: ?rounds.At = .facts;
     pub const Scratch = struct { stop_key: [130]u8 };
     pub const Input = struct { source: Source, scratch: *Scratch };
@@ -137,6 +141,7 @@ pub const Stop = struct {
             },
         }
         const found = t.target.?;
+        r.own(&found.session.ref);
         if (at == .content) {
             const content_id = try content.importBytes(r, &t.content, stopped_text);
             try action.queueResolution(r, .{ .action_id = id, .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() }, found.session, .cancelled, content_id, t.content.sized(), .call_line, found.background);

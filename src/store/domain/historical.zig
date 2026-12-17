@@ -488,10 +488,18 @@ pub const RequestPage = struct {
         return output;
     }
 
+    fn partsExhausted(view: *RequestPage) bool {
+        const cursor = &view.output_parts.?;
+        if (cursor.next == cursor.count) return false;
+        const page = view.page.?;
+        while (page.parts_next < page.parts_end and page.parts[page.parts_next].position < cursor.position) page.parts_next += 1;
+        return page.parts_next == page.parts_end or page.parts[page.parts_next].position != cursor.position;
+    }
+
     pub fn nextOutputPart(self: *RequestPage) !?HistoricalPart {
         std.debug.assert(self.active and self.output_parts != null);
         while (true) {
-            if (partsExhausted(self)) {
+            if (self.partsExhausted()) {
                 self.keepRead(.{ .question = .parts });
                 return error.PageRead;
             }
@@ -1209,6 +1217,9 @@ pub const RecordSeal = struct {
     pub const rounds = transition.rounds(.{});
     pub const round_budget = 1;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(t: *const RecordSeal) transition.Owner {
+        return .{ .session = t.input.session.ref };
+    }
     pub const begin: ?rounds.At = null;
     pub const Input = struct { binding: AttemptBinding, session: rsql.SessionHead, seal: *const PrefixSeal };
     pub const Result = void;
@@ -2357,14 +2368,6 @@ fn outputAt(view: *RequestPage, position: u64) error{CorruptStore}!HistoricalOut
         .bag = bag,
         .call = call,
     };
-}
-
-fn partsExhausted(view: *RequestPage) bool {
-    const cursor = &view.output_parts.?;
-    if (cursor.next == cursor.count) return false;
-    const page = view.page.?;
-    while (page.parts_next < page.parts_end and page.parts[page.parts_next].position < cursor.position) page.parts_next += 1;
-    return page.parts_next == page.parts_end or page.parts[page.parts_next].position != cursor.position;
 }
 
 pub fn messagePartFrom(a: *ReadAccess, view: *RequestPage) !RequestPage.MessageProgress {

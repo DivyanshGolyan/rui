@@ -44,7 +44,7 @@ const testingSessionList = shared_fixtures.testingSessionList;
 const testingSessionReport = shared_fixtures.testingSessionReport;
 
 const entering_fixtures = [_][]const u8{ "attemptHeadForTesting", "deriveHeadsForTesting", "loadClaimForTesting", "prefixSealForTesting", "readSessionForTesting", "readToolDigestsForTesting", "writeClaimForTesting" };
-const dispatched_points = [_]EntryPoint{ .readArchivedWindow, .readChangedSessionList, .settleModelSuccessForBash, .nextDeliveryOnPair, .readMessageReceipt, .completeMessage, .declineForMessage };
+const dispatched_points = [_]EntryPoint{ .prepareAbortCreate, .abortCreate, .readArchivedWindow, .readChangedSessionList, .settleModelSuccessForBash, .nextDeliveryOnPair, .readMessageReceipt, .completeMessage, .declineForMessage };
 
 test "every function that enters the Store has a round budget" {
     const sources = .{
@@ -81,6 +81,7 @@ test "every function that enters the Store has a round budget" {
         @embedFile("../domain/compaction_writer.zig"),
         @embedFile("../domain/configuration.zig"),
         @embedFile("../domain/creation.zig"),
+        @embedFile("../domain/saved_configuration.zig"),
         @embedFile("../domain/content.zig"),
         @embedFile("../domain/content_parts.zig"),
         @embedFile("../domain/public_parts.zig"),
@@ -140,6 +141,7 @@ test "every function that enters the Store has a round budget" {
         @embedFile("../schema_catalog.zig"),
         @embedFile("../sqlite_cell.zig"),
         @embedFile("../write_batch.zig"),
+        @embedFile("../unit.zig"),
         @embedFile("../transition.zig"),
     };
     var found: std.EnumSet(EntryPoint) = .empty;

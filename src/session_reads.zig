@@ -527,11 +527,33 @@ fn scanPast(job: *Job, task: *Task) !void {
     return scan(job, task);
 }
 
-fn renderExact(job: *Job, task: *Task, key: Key) !void {
+fn exactPage(key: Key) FeedPolicy.Page {
     const before: Key = if (key.ordinal == 0) .{ .position = key.position - 1, .ordinal = std.math.maxInt(u64) } else .{ .position = key.position, .ordinal = key.ordinal - 1 };
+    return .{ .direction = .forward, .kinds = .visible, .limit = 1, .started_from = before, .from = before };
+}
+
+pub fn readPosition(raw: *anyopaque, task: *Task) !void {
+    const job: *Job = @ptrCast(@alignCast(raw));
+    const key = job.request.reveal.?;
+    job.request.feed_page = exactPage(key);
+    try scan(job, task);
+    if (job.result.row_count != 1) return;
+    const row = &job.result.rows[0];
+    if (row.key.item().order(key.item()) != .eq or key.piece >= row.pieces) return;
+    if (key.piece != 0) {
+        const room = job.env.pieces.?;
+        row.* = try room.cache.copy(task.io, room.file, key.piece, job.env.files.inspection, 0);
+        job.result.low = row.key;
+        job.result.high = row.key;
+        job.result.output_length = row.length;
+    }
+    job.result.landed = row.key;
+}
+
+fn renderExact(job: *Job, task: *Task, key: Key) !void {
     const asked = job.request.feed_page;
     defer job.request.feed_page = asked;
-    job.request.feed_page = .{ .direction = .forward, .kinds = .visible, .limit = 1, .started_from = before, .from = before };
+    job.request.feed_page = exactPage(key);
     try scan(job, task);
 }
 
@@ -2088,6 +2110,17 @@ test "session_reads optional first message hint reads separately and tolerates r
     try disconnected.withHost(&disconnect);
 }
 
+test "upgrade reading position costs one page and rejects a different ordinal or missing piece" {
+    for ([_]Key{ .{ .position = 3 }, .{ .position = 3, .ordinal = 1 }, .{ .position = 3, .piece = 1 } }) |key| {
+        var host: FakeHost = .{ .history = 10_000, .history_users = true, .tail = &.{}, .end = 10_000 };
+        var job: Job = .{ .env = .{ .session = "k7m2qx" }, .request = .{ .reveal = key, .feed_read = .fill_below } };
+        try host.readWith(&job, readPosition);
+        try std.testing.expectEqual(@as(usize, 1), host.pages);
+        try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
+        try std.testing.expectEqualDeep(@as(?Key, if (key.ordinal == 0 and key.piece == 0) key else null), job.result.landed);
+    }
+}
+
 test "session_reads opening reads one Activity page whatever the history before it" {
     for ([_]u64{ 10, 10_000 }) |earlier| {
         var host: FakeHost = .{ .history = earlier, .tail = &.{}, .end = earlier };
@@ -3273,6 +3306,17 @@ test "session_reads a long answer reads in pieces: the opening page ends at its 
             try nextPiece(&job, &task);
             try std.testing.expectEqual(@as(u32, 1), job.result.rows[0].key.piece);
             try std.testing.expectEqual(contents + 1, host.contents);
+
+            const middle = job.result.rows[0].key;
+            const pages = host.pages;
+            cache.drawn = null;
+            job.request = .{ .feed_read = .fill_below, .reveal = middle };
+            job.result = .{};
+            try readPosition(&job, &task);
+            try std.testing.expectEqual(pages + 1, host.pages);
+            try std.testing.expectEqualDeep(middle, job.result.landed.?);
+            try std.testing.expectEqualDeep(middle, job.result.low.?);
+            try std.testing.expectEqualDeep(middle, job.result.high.?);
         }
     };
     const text = try std.testing.allocator.alloc(u8, 6 * feed_window.row_capacity);

@@ -39,8 +39,19 @@ const history_import_domain = @import("history_import.zig");
 const rsql = @import("../rsql.zig");
 const session_state = @import("../../session_state.zig");
 const store_access = @import("../access.zig");
+const saved_configuration = @import("saved_configuration.zig");
+const creation_domain = @import("creation.zig");
+pub const CurrentConfiguration = saved_configuration.CurrentConfiguration;
+pub const permissionMode = saved_configuration.permissionMode;
+pub const checkSaved = saved_configuration.checkSaved;
 const Faults = store_core.Faults;
 const StoredAnswer = command_domain.StoredAnswer;
+
+const attach_child = rsql.Write(.{
+    .sql = "INSERT INTO session_child(sender_ref,sender_seq,child_ref,child_seq) SELECT session_ref,created_seq,?2,?3 FROM session WHERE session_ref=?1",
+    .Args = struct { parent: []const u8, child: []const u8, created_seq: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
 
 pub const AcceptedConfiguration = command_reply.AcceptedConfiguration;
 
@@ -77,51 +88,6 @@ pub fn missingToolMessage(host_tool_set: *const tool_defs.HostToolSet, code: any
 fn permissionModeCode(mode: []const u8) u8 {
     return if (std.mem.eql(u8, mode, "ask")) 0 else 1;
 }
-
-pub fn permissionMode(code: u8) error{CorruptStore}!cli_value.PermissionMode {
-    return switch (code) {
-        0 => .ask,
-        1 => .bypass,
-        else => error.CorruptStore,
-    };
-}
-
-pub const CurrentConfiguration = struct {
-    workspace: Bounded(workspace_path.max_bytes) = .{},
-    provider: connection.Name = undefined,
-    codec: provider_name.Codec = undefined,
-    model: Bounded(model_capability.max_model_bytes) = .{},
-    instructions_id: ?i64 = null,
-    tool_set_id: u64 = 0,
-    loaded_tool_set_id: ?u64 = null,
-    permission_mode: u8 = 0,
-    output_schema_id: ?i64 = null,
-    revision: u64 = 0,
-    next_position: u64 = 1,
-    compaction_trigger: ?u64 = null,
-    output_reservation: ?u64 = null,
-    reasoning_effort: ?model_capability.ReasoningEffort = null,
-    label: ?Bounded(tool_presentation.max_label_bytes) = null,
-    created_at: u64 = 0,
-    workspace_key: u64 = 0,
-    parent_ref: ?Bounded(session_id.bytes) = null,
-    app_tool_set_id: ?u64 = null,
-    app_lane: ?Bounded(session_id.bytes) = null,
-    compaction_instructions_id: ?i64 = null,
-    metadata_id: ?i64 = null,
-    previous_reasoning_effort: ?model_capability.ReasoningEffort = null,
-    discover_mcp: ?bool = null,
-    follow_defaults: ?bool = null,
-
-    pub fn savedConnection(self: *const CurrentConfiguration) configuration_admission.SavedConnection {
-        return .{ .provider = self.provider, .codec = self.codec };
-    }
-
-    pub fn checkForReport(self: *CurrentConfiguration) error{CorruptStore}!void {
-        try checkSaved(self);
-        self.label = saved_label.labelWords(self.label);
-    }
-};
 
 pub const SessionFacts = struct {
     provider: connection.Name,
@@ -676,6 +642,7 @@ const insert_session = rsql.Write(.{
 });
 
 pub fn insertSession(a: anytype, head: rsql.SessionHead, next: *const CurrentConfiguration, workspace_digest: *const [32]u8, created_seq: u64, parent: ?*const [session_id.bytes]u8, parent_seq: ?u64, creator: ?*const [session_id.bytes]u8, lane: ?Bounded(session_id.bytes), offer: tool_offer.Stored) void {
+    a.own(&head.ref);
     var parent_ref: ?Bounded(session_id.bytes) = null;
     if (parent) |reference| {
         parent_ref = .{};
@@ -790,13 +757,6 @@ const insert_revision = rsql.Write(.{
 
 pub fn readSaved(a: anytype, session_ref: []const u8, current: *CurrentConfiguration, found: *store_access.Found) void {
     a.readInto(saved_session, .{ .session = session_ref }, current, found);
-}
-
-pub fn checkSaved(current: *const CurrentConfiguration) error{CorruptStore}!void {
-    const instructions = current.instructions_id orelse return error.CorruptStore;
-    if (instructions == 0 or current.output_schema_id == @as(?i64, 0) or current.revision == 0 or current.next_position == 0 or
-        current.compaction_trigger == @as(?u64, 0) or current.created_at == 0 or current.workspace_key == 0 or current.tool_set_id == 0 or current.loaded_tool_set_id == @as(?u64, 0)) return error.CorruptStore;
-    _ = try permissionMode(current.permission_mode);
 }
 
 fn newReference(io: std.Io, reference: *[session_id.bytes]u8) !void {
@@ -1333,7 +1293,7 @@ const ApplyState = struct {
     creation: Creation,
 };
 
-pub const Birth = struct { ref: [session_id.bytes]u8, seq: u64 };
+pub const Birth = saved_configuration.Birth;
 
 pub const Creation = struct {
     birth: Birth,
@@ -1346,6 +1306,21 @@ pub const Creation = struct {
     offer: tool_offer.Stored,
     compaction_choice: ?bool,
     catalog: ?skills_domain.Entry,
+
+    pub fn of(request: *const creation_domain.Request) Creation {
+        return .{
+            .birth = request.birth(),
+            .workspace_key = request.settings.workspace_key,
+            .workspace_digest = request.workspace_digest,
+            .settings = &request.settings,
+            .parent = request.parent(),
+            .creator = request.creator,
+            .lane = request.settings.app_lane,
+            .offer = request.offer,
+            .compaction_choice = request.compaction_choice,
+            .catalog = if (request.catalog) |catalog| .{ .catalog_content_id = catalog.catalog_content_id, .content_id = catalog.content_id, .text = catalog.text } else null,
+        };
+    }
 
     pub fn head(creation: *const Creation) rsql.SessionHead {
         return .{ .ref = creation.birth.ref, .workspace_key = .of(creation.workspace_key), .next_position = .of(1) };
@@ -1642,7 +1617,8 @@ fn insertCreated(a: anytype, request: *const Request, faults: Faults, reads: *Co
     creation.* = try freeze(a, request, faults, reads);
     const head = try creation.install(a);
     if (creation.parent) |*parent| {
-        @import("peer.zig").register(a, &parent.ref, &creation.birth.ref, creation.birth.seq);
+        a.grant(.child_registration, &parent.ref);
+        a.write(attach_child, .{ .parent = &parent.ref, .child = &creation.birth.ref, .created_seq = creation.birth.seq });
         (try a.positions(reads.inherited.head)).event(.child_started);
     }
     try accept(reads, head, &creation.birth.ref);

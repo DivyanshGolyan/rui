@@ -32,6 +32,7 @@ const import_result = @import("domain/import_result.zig");
 const app_call_domain = @import("domain/app_call.zig");
 const app_call_steps = @import("domain/app_call_steps.zig");
 const action_control_domain = @import("domain/action_control.zig");
+const creation_domain = @import("domain/creation.zig");
 const command_domain = @import("domain/command.zig");
 const configuration_domain = @import("domain/configuration.zig");
 const skills_domain = @import("domain/skills.zig");
@@ -1340,6 +1341,69 @@ pub const Store = struct {
         return self.noteControl(transition.apply(self, command_domain.ArchiveSession, .{ .command = command }, faults) catch .infrastructure_failure);
     }
 
+    const ReceiveCreate = command_domain.ReceiveCreate;
+    const CreateMode = enum { receive, abort };
+
+    pub fn receiveCreate(self: *Store, key: creation_domain.Key, faults: Faults) ReceiveCreate.Result {
+        return self.decideCreate(key, .receive, faults);
+    }
+
+    pub fn abortCreate(self: *Store, key: creation_domain.Key, faults: Faults) ReceiveCreate.Result {
+        return self.decideCreate(key, .abort, faults);
+    }
+
+    fn decideCreate(self: *Store, key: creation_domain.Key, mode: CreateMode, faults: Faults) ReceiveCreate.Result {
+        var arena: std.heap.ArenaAllocator = .init(std.heap.c_allocator);
+        defer arena.deinit();
+        const input = self.prepareCreate(key, mode, arena.allocator()) catch return .infrastructure_failure;
+        return self.writeCreate(input, faults);
+    }
+
+    fn prepareCreate(self: *Store, key: creation_domain.Key, mode: CreateMode, arena: std.mem.Allocator) !ReceiveCreate.Input {
+        return self.queue().run(prepareCreateHeld, .{ self, key, mode, arena });
+    }
+
+    fn prepareCreateHeld(self: *Store, key: creation_domain.Key, mode: CreateMode, arena: std.mem.Allocator) !ReceiveCreate.Input {
+        if (self.queue().defers()) try self.settleHeld(.settle);
+        const entry = try enter(self, .none);
+        defer entry.release();
+        return entry.finish(Ordinary.none, prepareCreateOn(&entry, key, mode, arena));
+    }
+
+    fn prepareCreateOn(entry: *const Entry, key: creation_domain.Key, mode: CreateMode, arena: std.mem.Allocator) !ReceiveCreate.Input {
+        const identity = try arena.create(command_domain.CreateIdentity);
+        identity.key = key;
+        {
+            var access: EdgeReadAccess = .open(entry);
+            defer access.deinit();
+            try creation_domain.readCommand(&access, key, &identity.command);
+            try access.run();
+        }
+        {
+            var access: EdgeReadAccess = .open(entry);
+            defer access.deinit();
+            if (try identity.hasReceipt(&access)) return .{ .identity = identity, .operation = .replay };
+        }
+        if (mode == .abort) return .{ .identity = identity, .operation = .abort };
+        var access: EdgeReadAccess = .open(entry);
+        defer access.deinit();
+        const payload = try creation_domain.freeze(&access, arena, key, &identity.command);
+        return .{ .identity = identity, .operation = .{ .install = payload } };
+    }
+
+    fn writeCreate(self: *Store, input: ReceiveCreate.Input, faults: Faults) ReceiveCreate.Result {
+        return self.queue().write(receiveCreateHeld, .{ self, input, faults });
+    }
+
+    fn receiveCreateHeld(self: *Store, input: ReceiveCreate.Input, faults: Faults) ReceiveCreate.Result {
+        return transition.apply(self, ReceiveCreate, input, faults) catch .infrastructure_failure;
+    }
+
+    pub const CreateForTesting = if (@import("builtin").is_test) struct {
+        pub const prepare = prepareCreate;
+        pub const write = writeCreate;
+    } else void;
+
     pub fn receiveStop(self: *Store, mail: *const peer.Envelope, faults: Faults) peer.Receipt {
         std.debug.assert(mail.row.kind == .stop);
         return self.queue().write(receiveStopHeld, .{ self, mail, faults });
@@ -1349,7 +1413,7 @@ pub const Store = struct {
         const result = transition.apply(self, command_domain.StopSession, .{
             .key = mail.key.slice(),
             .session = mail.target(),
-            .digest = mail.digest(),
+            .digest = command_domain.mailDigest(mail),
             .incoming = mail,
         }, faults) catch return .infrastructure_failure;
         return switch (result) {
@@ -1381,6 +1445,10 @@ pub const Store = struct {
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
+        if (mail.row.kind == .approval) {
+            const reply = try entry.finish(Ordinary.none, forward_domain.readReceipt(&access, mail)) orelse return null;
+            return .{ .mail = mail, .reply = reply };
+        }
         return entry.finish(Ordinary.none, command_domain.AcknowledgeDelivery.readReceipt(&access, mail));
     }
 
@@ -2565,8 +2633,20 @@ pub const Store = struct {
         const values = self.identities();
         if (address == null and values.peer_mail.quiet()) return;
         const seen = values.peer_mail.writes;
-        try entry.finish(Ordinary.none, command_domain.nextDelivery(&entry, &values.discovery, address, out));
+        try entry.finish(Ordinary.none, nextMail(&entry, &values.discovery, address, out));
         if (address == null) values.peer_mail.found(seen, out.* != null);
+    }
+
+    fn nextMail(entry: *const Entry, discovery: *peer.Discovery, address: ?peer.Address, out: *?peer.Envelope) !void {
+        {
+            var access: ReadAccess = .open(entry);
+            defer access.deinit();
+            out.* = try command_domain.nextDelivery(&access, discovery, address);
+        }
+        const mail = if (out.*) |*value| value else return;
+        var payload: reads_domain.EdgeReadAccess = .open(entry);
+        defer payload.deinit();
+        try command_domain.loadPayload(&payload, mail);
     }
 
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {

@@ -29,6 +29,9 @@ Quietness is never stored or on the wire.
 The Host serves the work state and valid actions, never a second copy of the standing; a reader outside Zig derives it from the [Session work](inspection.md#work-state-and-wait-conditions) table.
 The creator tree replaced needs-you groups (#1609).
 Fold state lives in that terminal, never in the Store.
+An automatic in-place Upgrade continues the same terminal run. When both builds support it, the private one-use handoff carries the preferred sidebar width, explicit expanded and collapsed nodes, Chats or Archived, the independent list highlight and viewport, and list, composer or feed focus from before Settings opened.
+The replacement resolves these against fresh rows and the current terminal size. User input takes precedence. Missing or invalid window data falls back to normal presentation without invalidating drafts.
+Search text and results, open tool details, temporary selections and marks, gestures, confirmations and popups do not transfer. A separate launch starts with fresh window state.
 
 Esc after an Option/Alt-Up or Option/Alt-Down switch returns to the chat just left, before the overview.
 While a stop is in flight or unconfirmed the row reads `Stopping…` until a later accepted observation shows changed Host work.

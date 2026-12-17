@@ -63,16 +63,19 @@ pub fn open(io: std.Io, store_dir: std.Io.Dir) !std.Io.Dir {
     return dir;
 }
 
+fn recordOpenFailure(err: anyerror) anyerror {
+    return switch (err) {
+        error.FileNotFound => error.FailedResponseNotFound,
+        error.AccessDenied => error.FailedResponseAccessDenied,
+        error.SymLinkLoop => error.FailedResponseSymlink,
+        else => err,
+    };
+}
+
 pub fn exportRecord(io: std.Io, store_dir: std.Io.Dir, binding: attempt.AttemptBinding, part: protocol.FailedResponsePart, sink: anytype) !void {
-    var diagnostics = store_dir.openDir(io, "diagnostics", .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => return error.FailedResponseNotFound,
-        else => return err,
-    };
+    var diagnostics = store_dir.openDir(io, "diagnostics", .{ .follow_symlinks = false }) catch |err| return recordOpenFailure(err);
     defer diagnostics.close(io);
-    var dir = diagnostics.openDir(io, "failed-responses", .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => return error.FailedResponseNotFound,
-        else => return err,
-    };
+    var dir = diagnostics.openDir(io, "failed-responses", .{ .iterate = true, .follow_symlinks = false }) catch |err| return recordOpenFailure(err);
     defer dir.close(io);
     const mapped = try pages.Mapped(ExportScratch).map();
     defer mapped.unmap();
@@ -116,10 +119,7 @@ const Listing = struct {
 };
 
 fn readWindow(io: std.Io, dir: std.Io.Dir, name: []const u8, offset: u64, bytes: []u8, expected_length: ?u64, cap: u64) !usize {
-    const fd = std.posix.openat(dir.handle, name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0) catch |err| switch (err) {
-        error.FileNotFound => return error.FailedResponseNotFound,
-        else => return err,
-    };
+    const fd = std.posix.openat(dir.handle, name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true }, 0) catch |err| return recordOpenFailure(err);
     const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
     defer file.close(io);
     const stat = try file.stat(io);
