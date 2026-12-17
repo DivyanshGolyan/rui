@@ -17,6 +17,7 @@ pub fn settledEvidence(payload: ?Payload, paired: bool, claim: ?Payload) ?Eviden
     if (paired) {
         const observed = Evidence.decode((claim orelse return null).slice()) orelse return null;
         if (!validClaim(observed)) return null;
+        if (value.primary.cause == .interrupted and value.renewal == null) value.renewal = value.primary;
         value.primary = observed.primary;
     }
     return value;

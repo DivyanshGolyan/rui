@@ -82,7 +82,10 @@ test "failure facts fold the winning 401 claim and its retry exactly once" {
             try std.testing.expectError(error.SessionDamaged, storage.readDiagnostics(&request, &page));
             try store_testing.exec(&storage, "UPDATE failure_fact SET retry_due_ms=NULL WHERE edge=1", .{});
             const legacy: model.ModelFailure = .{ .uncorrelated = "provider_http_401" };
-            const failure = legacy.withEvidence(.{ .renewal = .{ .effect = .answered } });
+            const failure = legacy.withEvidence(.{
+                .primary = .{ .cause = .interrupted, .effect = .possible },
+                .renewal = .{ .effect = .answered },
+            });
             try storage.settleModelAttemptFailure(binding, failure, .refreshed, .{});
             try std.testing.expectError(error.StaleAttemptBinding, storage.settleModelAttemptFailure(binding, failure, .refreshed, .{}));
             request.selector = .{ .list = null };
@@ -182,6 +185,7 @@ test "failure facts mark only displaced model attempts and close without a fifth
             var request: api.Request = .{};
             try request.session.set(session.slice());
             var page: api.Page = undefined;
+            try std.testing.expect(try storage.claimModelAuthRefresh(binding));
             for (1..retry_policy.maximum_attempts) |attempt| {
                 const replacement = (try shared.admitRetryForTesting(&storage)).?.permit.binding;
                 try std.testing.expectEqual(attempt + 1, replacement.attempt_ordinal);
@@ -195,10 +199,26 @@ test "failure facts mark only displaced model attempts and close without a fifth
             for (page.rows[0..page.count], 1..) |row, ordinal| {
                 try std.testing.expectEqual(binding.operation_id, row.subject.model.operation);
                 try std.testing.expectEqual(ordinal, row.subject.model.attempt);
-                try std.testing.expect(row.evidence.?.primary.cause == .interrupted);
-                try std.testing.expectEqual(.possible, row.evidence.?.primary.effect);
+                try std.testing.expect(row.settled);
+                try std.testing.expectEqual(ordinal == 1, row.claimed);
+                const evidence = row.evidence.?;
+                if (row.claimed) {
+                    try std.testing.expectEqual(401, evidence.primary.cause.http);
+                    try std.testing.expectEqual(.answered, evidence.primary.effect);
+                    try std.testing.expect(evidence.renewal.?.cause == .interrupted);
+                    try std.testing.expectEqual(.possible, evidence.renewal.?.effect);
+                } else {
+                    try std.testing.expect(evidence.primary.cause == .interrupted);
+                    try std.testing.expectEqual(.possible, evidence.primary.effect);
+                    try std.testing.expect(evidence.renewal == null);
+                }
                 try std.testing.expect(row.retry_due_ms == null);
             }
+            const first = page.rows[0];
+            request.selector = .{ .one = first.subject };
+            try storage.readDiagnostics(&request, &page);
+            try std.testing.expectEqualDeep(first, page.rows[0]);
+            request.selector = .{ .list = null };
             try store_testing.exec(&storage, "UPDATE failure_fact SET retry_due_ms=1 WHERE occurrence=?1", .{retry_policy.maximum_attempts});
             try std.testing.expectError(error.SessionDamaged, storage.readDiagnostics(&request, &page));
             try store_testing.exec(&storage, "UPDATE failure_fact SET retry_due_ms=NULL,edge=3 WHERE occurrence=?1", .{retry_policy.maximum_attempts});
