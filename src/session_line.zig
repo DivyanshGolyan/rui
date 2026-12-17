@@ -161,7 +161,7 @@ pub const Line = struct {
     archive_state: protocol.SessionArchiveState = .active,
     background: u64 = 0,
 
-    pub const First = struct { position: u64, content: content_value.Available };
+    pub const First = struct { position: u64, content: content_value.Available, sender: ?protocol.Peer = null };
     pub const Event = union(enum) { read: Line, created: @import("chat_choice.zig").Choice };
 
     pub fn update(self: *Line, event: Event) void {

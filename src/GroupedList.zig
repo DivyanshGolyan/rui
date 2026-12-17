@@ -156,7 +156,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             self.pointer_row = mouse.row;
             self.anchor = null;
             self.anchor_after_scroll = null;
-            if (mouse.button == .wheel_up or mouse.button == .wheel_down or mouse.button == .wheel_left or mouse.button == .wheel_right) {
+            if (@import("widgets/pointer.zig").isWheel(mouse.button)) {
                 try self.inner.widget().handleEvent(ctx, input);
                 return;
             }

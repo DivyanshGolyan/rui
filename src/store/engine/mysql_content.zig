@@ -134,17 +134,21 @@ fn writePiece(writer: *std.Io.Writer, id: u64, piece: Pieces.Piece) !void {
 const select_start = "SELECT part FROM (";
 const select_end = ") AS chunks ORDER BY chunk_index";
 
-pub fn readRaw(connection: *wire.Connection, id: u64, offset: u64, dest: []u8, observer: Observer) Failure!void {
-    if (dest.len == 0) return;
-    if (dest.len > std.math.maxInt(u64) - offset) return error.RangeOutOfBounds;
+pub fn sendRaw(connection: *wire.Connection, id: u64, offset: u64, length: usize, observer: Observer) Failure!void {
+    if (length == 0) return;
+    if (length > std.math.maxInt(u64) - offset) return error.RangeOutOfBounds;
     var size: usize = select_start.len + select_end.len;
-    var counted: Pieces = .of(offset, dest.len);
+    var counted: Pieces = .of(offset, length);
     while (counted.next()) |piece| {
         if (piece.position != offset) size += " UNION ALL ".len;
         size += pieceBytes(id, piece);
     }
     observer.content_query(observer.context);
-    writeRawQuery(connection, id, offset, dest.len, size) catch return error.StoreConnectionLost;
+    writeRawQuery(connection, id, offset, length, size) catch return error.StoreConnectionLost;
+}
+
+pub fn receiveRaw(connection: *wire.Connection, offset: u64, dest: []u8, observer: Observer) Failure!void {
+    if (dest.len == 0) return;
     var reply: RawReply = .{ .dest = dest, .offset = offset };
     while (!connection.isReady()) {
         const event = connection.next() catch return error.StoreConnectionLost;

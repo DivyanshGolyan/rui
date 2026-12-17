@@ -27,7 +27,7 @@ const Style = packed struct {
     quiet: bool = false,
 };
 const Backticks = @import("MarkdownCode.zig");
-const LinkEvent = enum { start_markdown, start_local, start_bare, start_autolink, local_literal, end };
+const LinkEvent = enum { start_markdown, start_local, start_bare, start_autolink, local_literal, markdown_literal, end };
 const Link = enum {
     none,
     markdown,
@@ -35,6 +35,7 @@ const Link = enum {
     bare,
     local,
     local_literal,
+    markdown_literal,
 
     fn next(link: Link, event: LinkEvent) ?Link {
         return switch (event) {
@@ -43,6 +44,7 @@ const Link = enum {
             .start_bare => if (link == .none) .bare else null,
             .start_autolink => if (link == .none) .autolink else null,
             .local_literal => if (link == .local) .local_literal else null,
+            .markdown_literal => if (link == .markdown) .markdown_literal else null,
             .end => .none,
         };
     }
@@ -63,7 +65,65 @@ const LinkNeighbor = enum(u8) {
         return std.ascii.isWhitespace(byte) or std.mem.indexOfScalar(u8, "(<'\"[", byte) != null;
     }
 };
-const LinkMode = enum { normal, replay, bare_web, literal_ticks };
+const MethodContext = struct {
+    word: [7]u8 = undefined,
+    len: u8 = 0,
+    separated: bool = false,
+
+    fn push(self: *MethodContext, byte: u8) bool {
+        if (byte == ' ' or byte == '\t') {
+            self.separated = true;
+            return false;
+        }
+        if (self.separated) {
+            if (byte == '\'' or byte == '"') return false;
+            self.separated = false;
+            const length = self.len;
+            self.len = 0;
+            if (byte == '/' and length > 0 and length <= self.word.len) {
+                for ([_][]const u8{ "GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH" }) |method| {
+                    if (std.mem.eql(u8, self.word[0..length], method)) return true;
+                }
+            }
+        }
+        if (byte == '(' or byte == '\'' or byte == '"') {
+            self.len = 0;
+        } else if (self.len <= self.word.len) {
+            if (self.len < self.word.len) self.word[self.len] = byte;
+            self.len += 1;
+        }
+        return false;
+    }
+};
+
+const LocalCandidate = struct {
+    route: bool,
+    quote: ?u8,
+
+    fn ambiguous(path: []const u8) bool {
+        var braces: usize = 0;
+        var expansion = false;
+        for (path, 0..) |byte, i| switch (byte) {
+            '*' => return true,
+            '{' => braces += 1,
+            '}' => if (braces > 0) {
+                if (expansion) return true;
+                braces -= 1;
+            },
+            ',' => {
+                if (i + 1 < path.len and path[i + 1] == '/') return true;
+                if (braces > 0) expansion = true;
+            },
+            '.' => if (braces > 0 and path[i - 1] == '.') {
+                expansion = true;
+            },
+            else => {},
+        };
+        return false;
+    }
+};
+
+const LinkMode = enum { normal, replay, bare_only, bare_web, literal_emphasis, literal_ticks };
 const LabelStyle = enum { none, link, image };
 
 pub const Destination = display_text.Target;
@@ -75,7 +135,7 @@ home: []const u8 = "",
 prefix: [prefix_limit]u8 = undefined,
 prefix_len: u8 = 0,
 span: [span_limit]u8 = undefined,
-span_len: usize = 0,
+span_len: u16 = 0,
 code_bytes: Inline.Bits = @splat(0),
 syntax_bytes: Inline.Bits = @splat(0),
 inline_state: Inline = .{},
@@ -86,15 +146,22 @@ fence: ?Fence = null,
 fence_literal: bool = false,
 held: [fence_limit]u8 = undefined,
 table_len: usize = 0,
-table_progress: union(enum) { header, separator: u16, confirmed, rejected } = .header,
-table_literal: bool = false,
+table_progress: union(enum) {
+    header,
+    separator: u16,
+    confirmed,
+    rejected,
+    fallback: enum { rows, oversized, literal },
+} = .header,
 table_header: bool = false,
 link: Link = .none,
-link_len: usize = 0,
+link_len: u16 = 0,
 inline_link: MarkdownLink.Parser = undefined,
 adjacent: MarkdownLink.Adjacent = .{},
 label_style: LabelStyle = .none,
 link_neighbor: LinkNeighbor = .start,
+method: MethodContext = .{},
+local: LocalCandidate = undefined,
 fence_len: u16 = 0,
 fence_body_start: u16 = 0,
 fence_line_start: u16 = 0,
@@ -143,25 +210,25 @@ const Drawn = struct {
 
 fn drawBytes(self: *Renderer, bytes: []const u8) !void {
     for (bytes) |byte| {
+        if (self.table_progress == .fallback) {
+            if (!self.line_start or byte == '|') {
+                try self.fallbackByte(byte);
+                continue;
+            }
+            try self.endTableFallback();
+        }
         if (self.table_len != 0) {
             const offset = self.block.retainedLength();
             if (self.held[offset + self.table_len - 1] == '\n' and byte != '|') {
                 try self.flushTable();
-            } else if (try self.collectTableByte(byte)) continue;
-        }
-        if (self.table_literal) {
-            if (self.line_start and byte != '|') {
-                if (self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_off);
-                self.table_literal = false;
             } else {
-                try self.literalBlock(&.{byte});
+                try self.collectTableByte(byte);
                 continue;
             }
         }
         if (self.line_start and self.prefix_len == 0 and self.fence == null and byte == '|') {
             try self.advanceTable(.begin);
-            const collecting = try self.collectTableByte(byte);
-            std.debug.assert(collecting);
+            try self.collectTableByte(byte);
             continue;
         }
         try self.markdownByte(byte);
@@ -247,7 +314,8 @@ fn releaseParagraph(self: *Renderer, length: u16, heading: bool) !void {
 pub fn finish(self: *Renderer) !void {
     var drawn: Drawn = .{ .renderer = self };
     try self.citations.finish(&drawn);
-    if ((self.table_literal or self.fence_literal) and self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_off);
+    if (self.table_progress == .fallback) try self.endTableFallback();
+    if (self.fence_literal and self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_off);
     if (self.table_len != 0) try self.flushTable();
     if (self.line_start and self.prefix_len != 0) try self.flushPrefix(.eof);
     if (self.fence != null and !self.fence_literal) {
@@ -387,7 +455,7 @@ fn renderFenceBody(self: *Renderer) !void {
     try self.codeBlock(body, self.fence.?.indent);
 }
 
-fn collectTableByte(self: *Renderer, byte: u8) !bool {
+fn collectTableByte(self: *Renderer, byte: u8) !void {
     var offset = self.block.retainedLength();
     if (offset != 0 and offset + self.table_len == self.held.len) {
         try self.releaseTablePrefix(.overflow);
@@ -396,21 +464,73 @@ fn collectTableByte(self: *Renderer, byte: u8) !bool {
     if (self.table_len == self.held.len) {
         _ = self.block.release(.table);
         if (self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_on);
-        try self.literalBlock(&self.held);
         self.table_len = 0;
-        self.table_literal = true;
-        return false;
+        try self.advanceTable(.overflow);
+        if (self.table_progress.fallback == .rows) {
+            const buffered = self.held;
+            for (buffered) |held| try self.fallbackByte(held);
+        } else {
+            try self.literalBlock(&self.held);
+        }
+        return self.fallbackByte(byte);
     }
     self.held[offset + self.table_len] = byte;
     self.table_len += 1;
     if (byte == '\n') try self.advanceTable(.line_end);
-    return true;
 }
 
-fn advanceTable(self: *Renderer, event: enum { begin, line_end, boundary }) !void {
+fn fallbackByte(self: *Renderer, byte: u8) !void {
+    if (self.table_progress.fallback == .rows) {
+        if (byte == '\n') {
+            try self.flushFallbackRow();
+            return self.literalBlock("\n");
+        }
+        if (self.table_len < self.held.len) {
+            self.held[self.table_len] = byte;
+            self.table_len += 1;
+            self.line_start = false;
+            return;
+        }
+        try self.literalBlock(&self.held);
+        self.table_len = 0;
+        try self.advanceTable(.overflow);
+    }
+    try self.literalBlock(&.{byte});
+    if (byte == '\n') try self.advanceTable(.line_end);
+}
+
+fn flushFallbackRow(self: *Renderer) !void {
+    var storage: [fence_limit]u8 = undefined;
+    const line = storage[0..self.table_len];
+    @memcpy(line, self.held[0..line.len]);
+    self.table_len = 0;
+    var cells: Table.Cells = .{ .line = line };
+    var emitted: usize = 0;
+    while (cells.next()) |cell| {
+        const start = cell.ptr - line.ptr;
+        try self.safeSlice(line[emitted..start]);
+        try self.proseSlice(cell);
+        try self.endProseLine();
+        emitted = start + cell.len;
+    }
+    try self.safeSlice(line[emitted..]);
+}
+
+fn endTableFallback(self: *Renderer) !void {
+    if (self.table_len != 0) try self.flushFallbackRow();
+    if (self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_off);
+    try self.advanceTable(.boundary);
+}
+
+fn advanceTable(self: *Renderer, event: enum { begin, line_end, boundary, overflow }) !void {
     const before = self.table_progress;
     self.table_progress = switch (event) {
         .begin => .header,
+        .overflow => .{ .fallback = switch (before) {
+            .confirmed => .rows,
+            .fallback => .oversized,
+            else => .literal,
+        } },
         .line_end, .boundary => switch (before) {
             .header => if (event == .line_end) .{ .separator = @intCast(self.table_len) } else .rejected,
             .separator => |start| confirmed: {
@@ -419,6 +539,7 @@ fn advanceTable(self: *Renderer, event: enum { begin, line_end, boundary }) !voi
                 break :confirmed if (Table.confirms(bytes[0 .. start - 1], bytes[start..])) .confirmed else .rejected;
             },
             .confirmed, .rejected => before,
+            .fallback => |mode| if (event == .boundary) .header else if (mode == .oversized) .{ .fallback = .rows } else before,
         },
     };
     if (before != .confirmed and self.table_progress == .confirmed) try self.releaseTablePrefix(.table);
@@ -664,24 +785,31 @@ fn retryEmphasis(self: *Renderer, marker: u8, mode: LinkMode) (std.Io.Writer.Err
 fn proseByte(self: *Renderer, input: MarkdownLink.Input, mode: LinkMode) (std.Io.Writer.Error || error{NoSpaceLeft})!void {
     if (self.link != .none) return self.linkByte(input);
     const byte = input.byte;
+    const route = self.method.push(byte);
     const before = self.link_neighbor;
     self.link_neighbor = @fromBackingInt(@intCast(byte));
     if (!self.inline_state.plainByte(byte) and
         try self.applyInline(.{ .byte = .{
             .value = byte,
             .literal_ticks = mode == .literal_ticks,
+            .literal_emphasis = mode == .literal_emphasis,
             .code_bytes = if (self.label_style == .none) &self.code_bytes else null,
         } }) != .prose) return;
     if (self.label_style != .none) return self.safe(byte);
+    const local = (mode == .normal or mode == .bare_only or mode == .literal_emphasis) and before.beforeLocal();
     switch (byte) {
-        '[', '!' => if (mode != .bare_web) {
+        '[', '!' => if (mode != .bare_only and mode != .bare_web) {
             self.inline_link = MarkdownLink.Parser.start(byte, .top_level).?;
             return self.startLink(.start_markdown, byte);
         },
         '<' => return self.startLink(.start_autolink, byte),
         'h', 'H' => if (before.beforeWeb()) return self.startLink(.start_bare, byte),
-        'f' => if (mode == .normal and before.beforeLocal()) return self.startLink(.start_bare, byte),
-        '/', '~' => if (mode == .normal and before.beforeLocal()) return self.startLink(.start_local, byte),
+        'f' => if (local) return self.startLink(.start_bare, byte),
+        '/', '~' => if (local) {
+            const neighbor = @backingInt(before);
+            self.local = .{ .route = route, .quote = if (neighbor == '\'' or neighbor == '"') neighbor else null };
+            return self.startLink(.start_local, byte);
+        },
         else => {},
     }
     return self.safe(byte);
@@ -785,21 +913,29 @@ fn linkByte(self: *Renderer, input: MarkdownLink.Input) !void {
             }
         },
         .bare, .local => {
-            const delimiter = if (self.link == .local) localEnds(byte) else switch (MarkdownLink.bareByte(self.held[0..self.link_len], byte)) {
-                .hold => false,
-                .reject => return self.dropLink(byte),
-                .end => true,
-            };
-            if (self.adjacent.step(&self.inline_link, self.held[0..self.link_len], input, delimiter)) |end| {
-                try self.finishBare(end);
-                return self.prose(byte);
-            }
-            if (self.link_len == self.held.len) {
-                if (self.adjacent.boundary) |end| {
+            const quote = if (self.link == .local) self.local.quote else null;
+            if (quote) |close| {
+                if (byte == close) {
+                    try self.showBare(true);
+                    return self.prose(byte);
+                }
+            } else {
+                const delimiter = if (self.link == .local) localEnds(byte) else switch (MarkdownLink.bareByte(self.held[0..self.link_len], byte)) {
+                    .hold => false,
+                    .reject => return self.dropLink(byte),
+                    .end => true,
+                };
+                if (self.adjacent.step(&self.inline_link, self.held[0..self.link_len], input, delimiter)) |end| {
                     try self.finishBare(end);
                     return self.prose(byte);
                 }
-                if (self.link == .bare) return self.dropLink(byte);
+                if (self.link_len == self.held.len) {
+                    if (self.adjacent.boundary) |end| {
+                        try self.finishBare(end);
+                        return self.prose(byte);
+                    }
+                    if (self.link == .bare) return self.dropLink(byte);
+                }
             }
             if (self.link == .local and ((self.link_len == 1 and ((self.held[0] == '~' and byte != '/') or
                 (self.held[0] == '/' and byte == '/'))) or self.link_len == self.held.len))
@@ -810,7 +946,8 @@ fn linkByte(self: *Renderer, input: MarkdownLink.Input) !void {
             }
         },
         .local_literal => {
-            if (localEnds(byte)) {
+            const end = if (self.local.quote) |close| byte == close else localEnds(byte);
+            if (end) {
                 self.moveLink(.end);
                 self.link_neighbor = .literal_path;
                 return self.prose(byte);
@@ -818,12 +955,35 @@ fn linkByte(self: *Renderer, input: MarkdownLink.Input) !void {
             _ = self.inline_state.step(.{ .literal_byte = byte }, "");
             return self.safe(byte);
         },
+        .markdown_literal => {
+            switch (self.inline_link.literalByte(byte)) {
+                .start_bare => return self.holdOverflowByte(byte),
+                .more => if (self.link_len != 0) return self.holdOverflowByte(byte),
+                .complete => try self.endOverflow(true),
+                .reject => {
+                    try self.endOverflow(false);
+                    return self.prose(byte);
+                },
+            }
+            return self.literalMarkdownByte(byte);
+        },
         .markdown => switch (self.inline_link.step(self.held[0..self.link_len], input)) {
-            .hold => |hold| if (self.link_len == self.held.len and hold == .literal_at_limit) {
-                try self.literalLink(.end);
-                return self.prose(byte);
+            .hold => |fallback| if (self.link_len == self.held.len) switch (fallback) {
+                .literal => {
+                    try self.literalLink(.markdown_literal);
+                    return self.literalMarkdownByte(byte);
+                },
+                .bare => |start| {
+                    self.link_len = start;
+                    try self.literalLink(.markdown_literal);
+                    const tail = self.held[start..];
+                    std.mem.copyForwards(u8, self.held[0..tail.len], tail);
+                    self.link_len = @intCast(tail.len);
+                    return self.holdOverflowByte(byte);
+                },
+                .replay_image => return self.dropLink(byte),
             },
-            .reject => return self.dropLink(byte),
+            .reject => return self.rejectMarkdown(byte),
             .match => |matched| {
                 const label = self.held[matched.label.start..matched.label.end];
                 if (matched.kind == .image) return self.showText(label, null);
@@ -838,7 +998,7 @@ fn linkByte(self: *Renderer, input: MarkdownLink.Input) !void {
 
 fn showMarkdownAddress(self: *Renderer, label: []const u8, raw: []const u8, closer: u8) !void {
     var scratch: [fence_limit]u8 = undefined;
-    const target = self.markdownTarget(raw, &scratch) orelse return self.dropLink(closer);
+    const target = self.markdownTarget(raw, &scratch) orelse return self.rejectMarkdown(closer);
     return self.showText(label, target);
 }
 
@@ -856,13 +1016,15 @@ fn endLink(self: *Renderer) !void {
         switch (self.link) {
             .bare, .local => try self.finishBare(self.adjacent.boundary orelse self.link_len),
             .local_literal => self.moveLink(.end),
+            .markdown_literal => try self.endOverflow(false),
             .markdown => switch (self.inline_link.finish(self.held[0..self.link_len], replayed_with_lookahead)) {
                 .lookahead => {
                     replayed_with_lookahead = true;
                     try self.recoverLabel();
                 },
                 .bare_web => try self.dropHeld(.bare_web),
-                .replay => try self.dropHeld(.replay),
+                .bare_only => try self.dropHeld(.bare_only),
+                .replay => try self.abandonMarkdown(),
             },
             else => try self.dropHeld(.replay),
         }
@@ -895,6 +1057,16 @@ fn releaseHeld(self: *Renderer, event: LinkEvent) void {
     self.link_len = 0;
 }
 
+fn rejectMarkdown(self: *Renderer, byte: u8) !void {
+    try self.abandonMarkdown();
+    try self.prose(byte);
+}
+
+fn abandonMarkdown(self: *Renderer) !void {
+    if (self.inline_link.angleDestination(self.held[0..self.link_len])) return self.literalLink(.end);
+    return self.dropHeld(.replay);
+}
+
 fn dropLink(self: *Renderer, byte: u8) !void {
     try self.dropHeld(.replay);
     try self.prose(byte);
@@ -914,16 +1086,21 @@ fn dropHeld(self: *Renderer, mode: LinkMode) !void {
 
 fn finishBare(self: *Renderer, end: usize) !void {
     const bytes = self.held[0..self.link_len];
-    self.link_len = end;
+    const quoted = self.link == .local and self.local.quote != null;
+    self.link_len = @intCast(if (quoted) unmatchedPathEnd(bytes[0..end]) else end);
     const tail = bytes[self.link_len..];
-    try self.showBare();
+    try self.showBare(false);
     try self.proseSlice(tail);
 }
 
-fn showBare(self: *Renderer) !void {
+fn showBare(self: *Renderer, quoted: bool) !void {
     const length = self.link_len;
-    const end = trimmedEnd(self.held[0..length], 1, if (self.link == .local) ".,:;!?'\"" else ".,:;!?'\"*");
-    const label = self.held[0..end];
+    const file = self.link == .local or std.mem.startsWith(u8, self.held[0..length], "file:///");
+    const punctuation: []const u8 = if (file) ".,:;!?'\"" else ".,:;!?'\"*";
+    const end = if (quoted) length else trimmedEnd(self.held[0..length], 1, punctuation);
+    const closer = if (quoted) end else self.inline_state.beforeCloser(self.held[0..end]);
+    const label = self.held[0..if (closer < end) trimmedEnd(self.held[0..closer], 1, punctuation) else end];
+    if (self.link == .local and (self.local.route or (self.local.quote != null and !quoted) or LocalCandidate.ambiguous(label))) return self.literalLink(.end);
     const target: Target = switch (self.link) {
         .local => .{ .local = self.localParts(label) orelse return self.literalLink(.end) },
         .bare => .{ .address = MarkdownLink.Address.parse(label, label) orelse return self.literalLink(.end) },
@@ -932,8 +1109,8 @@ fn showBare(self: *Renderer) !void {
     self.releaseHeld(.end);
     try self.openTarget(target);
     try self.safeSlice(label);
-    try self.finishLabel(self.held[end - 1]);
-    for (self.held[end..length]) |byte| try self.prose(byte);
+    try self.finishLabel(label[label.len - 1]);
+    for (self.held[label.len..length]) |byte| try self.prose(byte);
 }
 
 fn trimmedEnd(bytes: []const u8, minimum: usize, punctuation: []const u8) usize {
@@ -955,6 +1132,34 @@ fn trimmedEnd(bytes: []const u8, minimum: usize, punctuation: []const u8) usize 
         if (std.mem.indexOfScalar(u8, punctuation, last) == null) break;
     }
     return end;
+}
+
+fn holdOverflowByte(self: *Renderer, byte: u8) !void {
+    if (self.link_len >= TerminalText.max_link_bytes or byte <= ' ' or byte == '\\') {
+        try self.safeSlice(self.held[0..self.link_len]);
+        self.link_len = 0;
+        return self.literalMarkdownByte(byte);
+    }
+    self.held[self.link_len] = byte;
+    self.link_len += 1;
+}
+
+fn endOverflow(self: *Renderer, complete: bool) !void {
+    const bytes = self.held[0..self.link_len];
+    if (bytes.len == 0) return self.moveLink(.end);
+    var scratch: [TerminalText.max_link_bytes]u8 = undefined;
+    if (!complete or !TerminalText.linkTarget(bytes) or std.mem.indexOfAny(u8, bytes, "\\<>\"`") != null or
+        !std.mem.eql(u8, bytes, MarkdownLink.decode(bytes, &scratch) orelse "")) return self.literalLink(.end);
+    self.releaseHeld(.end);
+    try self.openTarget(.{ .address = .{ .bytes = bytes } });
+    try self.safeSlice(bytes);
+    try self.finishLabel(bytes[bytes.len - 1]);
+}
+
+fn literalMarkdownByte(self: *Renderer, byte: u8) !void {
+    self.link_neighbor = @fromBackingInt(@intCast(byte));
+    _ = self.inline_state.step(.{ .literal_byte = byte }, "");
+    try self.safe(byte);
 }
 
 fn literalLink(self: *Renderer, event: LinkEvent) !void {
@@ -1014,15 +1219,31 @@ fn writeEncoded(out: *std.Io.Writer, bytes: []const u8) !void {
     }
 }
 
+fn unmatchedPathEnd(bytes: []const u8) usize {
+    var escaped = false;
+    for (bytes, 0..) |byte, i| {
+        if (localEnds(byte) and (!escaped or std.ascii.isWhitespace(byte))) return i;
+        escaped = byte == '\\' and !escaped;
+    }
+    return bytes.len;
+}
+
 fn localEnds(byte: u8) bool {
     return byte == ' ' or byte == '\t' or std.mem.indexOfScalar(u8, "<>\"`", byte) != null;
 }
 
 fn showText(self: *Renderer, label: []const u8, target: ?Target) !void {
     self.releaseHeld(.end);
+    const outer = self.inline_state;
+    if (outer.streamingEmphasis()) self.inline_state = .{};
+    defer if (outer.streamingEmphasis()) {
+        self.inline_state = outer;
+        _ = self.inline_state.step(.{ .reset_context = ')' }, "");
+    };
     if (target) |link| try self.openTarget(link) else try self.setLabelStyle(.image);
     _ = self.inline_state.step(.{ .literal_byte = ' ' }, "");
     try self.showLabel(label, target == null);
+    _ = try self.applyInline(.{ .span_end = .label });
     try self.finishLabel(')');
 }
 
@@ -1079,12 +1300,12 @@ fn setLabelStyle(self: *Renderer, style: LabelStyle) !void {
 }
 
 fn finishLabel(self: *Renderer, last_byte: u8) !void {
-    _ = try self.applyInline(.{ .span_end = .label });
     _ = self.inline_state.step(.{ .reset_context = last_byte }, "");
     const linked_label = self.label_style == .link;
     try self.setLabelStyle(.none);
     try self.terminal_text.finish(self.out);
     if (linked_label) try self.out.writeAll(TerminalText.link_close);
+    self.method = .{};
     self.link_neighbor = .linked;
 }
 
@@ -1127,7 +1348,15 @@ fn applyInline(self: *Renderer, input: Inline.Input) (std.Io.Writer.Error || err
                 self.span[self.span_len] = byte;
                 self.span_len += 1;
             },
-            .overflow, .reject_run => {
+            .overflow => if (self.label_style == .none and self.inline_state.streamingEmphasis()) {
+                const width = self.inline_state.restartEmphasis();
+                try self.replaySpanLinks(width, .normal);
+                try self.prose(byte);
+            } else {
+                try self.emitLiteralSpan();
+                try self.safe(byte);
+            },
+            .reject_run => {
                 try self.emitLiteralSpan();
                 try self.safe(byte);
             },
@@ -1150,7 +1379,10 @@ fn applyInline(self: *Renderer, input: Inline.Input) (std.Io.Writer.Error || err
             },
             .mark_code => |code| self.markInlineCode(code.start, code.width),
             .replay_code => |replay| try self.replayUnmatchedCode(replay.end_of_opener, replay.emit_prefix),
-            .replay_links => |width| try self.replaySpanLinks(width),
+            .replay_links => |replay| {
+                try self.replaySpanLinks(replay.width, if (replay.literal_emphasis) .literal_emphasis else .normal);
+                try self.endLink();
+            },
             .retry_emphasis => |marker| {
                 try self.retryEmphasis(marker, .normal);
                 try self.endLink();
@@ -1181,6 +1413,7 @@ fn emitLiteralSpan(self: *Renderer) !void {
 }
 
 fn resetProseContext(self: *Renderer) void {
+    self.method = .{};
     self.link_neighbor = .start;
     _ = self.inline_state.step(.{ .reset_context = ' ' }, "");
 }
@@ -1190,22 +1423,21 @@ fn finishProse(self: *Renderer) !void {
     _ = try self.applyInline(.{ .span_end = .prose });
 }
 
-fn replaySpanLinks(self: *Renderer, width: u3) !void {
+fn replaySpanLinks(self: *Renderer, width: u3, mode: LinkMode) !void {
     var saved: [span_limit]u8 = undefined;
     const bytes = saved[0..self.span_len];
     @memcpy(bytes, self.span[0..self.span_len]);
     self.clearSpan();
     try self.safeSlice(bytes[0..width]);
     self.link_neighbor = @fromBackingInt(@intCast(bytes[width - 1]));
-    try self.proseSlice(bytes[width..]);
-    try self.endLink();
+    for (bytes[width..]) |byte| try self.proseWithLinks(.{ .byte = byte }, mode);
 }
 
 fn replayUnmatchedCode(self: *Renderer, end_of_opener: usize, emit_prefix: bool) !void {
     var storage: [span_limit]u8 = undefined;
     const suffix = storage[end_of_opener..self.span_len];
     @memcpy(suffix, self.span[end_of_opener..self.span_len]);
-    self.span_len = end_of_opener;
+    self.span_len = @intCast(end_of_opener);
     if (emit_prefix) try self.emitLiteralSpan();
     self.link_neighbor = @fromBackingInt(@intCast('`'));
     var index: usize = 0;
@@ -1621,7 +1853,7 @@ test "content_link_render SUI-26 link targets and labels" {
     {
         try expectRendered("/tmp/report_;", comptime linked("file:///tmp/report_", "/tmp/report_") ++ ";");
         try expectRendered("/tmp/backup~;", comptime linked("file:///tmp/backup~", "/tmp/backup~") ++ ";");
-        try expectRendered("/tmp/name*;", comptime linked("file:///tmp/name%2A", "/tmp/name*") ++ ";");
+        try expectRendered("/tmp/name*;", "/tmp/name*;");
     }
     {
         try expectRenderedHome("/ ~/ /; ~/;", "/ ~/ /; ~/;", "/home/test");
@@ -1676,6 +1908,136 @@ test "content_link_render emphasized images, autolinks and escaped brackets obey
     const end = "\x1b[0m\x1b[1m" ++ TerminalText.link_close ++ "\x1b[0m";
     try expectRendered("**<https://x.y>**", start ++ "https://x.y" ++ end);
     try expectRendered("**[![x](/b)](https://x.y)**", start ++ "x" ++ end);
+}
+
+test "content_link_render automatic paths distinguish HTTP routes from local files" {
+    const local = comptime linked("file:///a/b", "/a/b");
+    inline for (.{ "GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "TRACE", "OPTIONS", "CONNECT" }) |method| {
+        try expectSplitRendering("try " ++ method ++ "   /a/b /a/b", "try " ++ method ++ "   /a/b " ++ local);
+    }
+    inline for (.{ "patch", "Patch", "TARGET", "FORGET", "GETTING", "re-GET", "don't" }) |word| {
+        try expectRendered(word ++ " /a/b", word ++ " " ++ local);
+    }
+    try expectRendered("GET /a/b[next](/a/b)", "GET /a/b" ++ comptime linked("file:///a/b", "next"));
+    try expectRendered("GET [x](/a/b) GET file:///a/b", "GET " ++ comptime linked("file:///a/b", "x") ++ " GET " ++ linked("file:///a/b", "file:///a/b"));
+    try expectRendered("GET \"/a/b\"", "GET \"/a/b\"");
+    try expectRendered("GET\n/a/b", "GET\n" ++ local);
+    try expectRendered("*/a/b*", "\x1b[3m/a/b\x1b[0m");
+}
+
+test "content_link_render automatic paths leave patterns and joined names whole" {
+    inline for (.{ "/a/*.js", "/a/**/b", "/a/{x,y}", "/a/{1..3}.txt", "/a,/b", "~/a/*" }) |pattern| {
+        try expectRenderedHome(pattern ++ " /ok", pattern ++ " " ++ comptime linked("file:///ok", "/ok"), "/home/test");
+    }
+    try expectSplitRendering("[x](/a/*) [y](/a/{b,c}) file:///a/*", comptime linked("file:///a/%2A", "x") ++ " " ++ linked("file:///a/%7Bb%2Cc%7D", "y") ++ " " ++ linked("file:///a/*", "file:///a/*"));
+}
+
+test "content_link_render oversized Markdown labels never turn destinations into filenames" {
+    const oversized = "[" ++ @as([fence_limit + 4]u8, @splat('a')) ++ " /tmp/demo.txt](https://example.org/p)";
+    const shown = "[" ++ @as([fence_limit + 4]u8, @splat('a')) ++ " /tmp/demo.txt](" ++ comptime linked("https://example.org/p", "https://example.org/p") ++ ")";
+    try expectRendered(oversized, shown);
+    try expectRendered("See *open " ++ oversized, "See *open " ++ shown);
+    try expectSplitRendering("/tmp/demo.txt[next](https://example.org/p)", comptime linked("file:///tmp/demo.txt", "/tmp/demo.txt") ++ linked("https://example.org/p", "next"));
+    try expectRendered("\"/a[](b)\"", "\"" ++ comptime linked("file:///a%5B%5D%28b%29", "/a[](b)") ++ "\"");
+    try expectRendered("[x](</a](b)>)", comptime linked("file:///a%5D%28b%29", "x"));
+}
+
+test "content_link_render oversized links and images keep destinations literal until prose resumes" {
+    const padding = @as([fence_limit]u8, @splat('a'));
+    const next = " " ++ comptime linked("file:///ok", "next");
+    inline for (.{ "[", "![" }) |open| {
+        inline for (.{
+            padding ++ " /tmp/demo.txt](/chosen)",
+            "open](</tmp/" ++ padding ++ " /tmp/demo.txt>)",
+            "open](</tmp/" ++ padding ++ " \\> https://example.org/p>)",
+            "open](</tmp/" ++ padding ++ " /tmp/demo.txt> 'title')",
+        }) |body| {
+            try expectRendered(open ++ body ++ " [next](/ok)", open ++ body ++ next);
+        }
+    }
+    const unclosed = "[open](</tmp/" ++ padding ++ " /tmp/demo.txt\n";
+    try expectRendered(unclosed ++ "/ok", unclosed ++ comptime linked("file:///ok", "/ok"));
+}
+
+test "content_link_render invalid angle destinations never expose an inner address" {
+    inline for (.{ TerminalText.max_link_bytes, fence_limit - 46 }) |length| {
+        const prefix = "[open](</tmp/" ++ @as([length]u8, @splat('a')) ++ " https://example.org/inner";
+        inline for (.{ ">)", ">", "", "> bad)" }) |ending| {
+            const text = prefix ++ ending;
+            try expectRendered(text, text);
+            try expectRendered(text ++ "\n\n[next](/ok)", text ++ "\n\n" ++ comptime linked("file:///ok", "next"));
+        }
+    }
+}
+
+test "content_link_render oversized Markdown requires a complete unchanged outer web address" {
+    const uri = "https://example.org/a(b)";
+    const next = " " ++ comptime linked("file:///ok", "next");
+    inline for (.{ fence_limit - 16, fence_limit + 16 }) |length| {
+        const prefix = "[" ++ @as([length]u8, @splat('a')) ++ "](";
+        try expectRendered(prefix ++ uri ++ ") [next](/ok)", prefix ++ comptime linked(uri, uri) ++ ")" ++ next);
+        try expectRendered("!" ++ prefix ++ uri ++ ")", "!" ++ prefix ++ uri ++ ")");
+        inline for (.{ uri, "https://)", "https://example.org/a(b)", "https://example.org/a\\(b\\))", "https://example.org/a&amp;b)", uri ++ " 'title')", "https://example.org/ bad)" }) |tail| {
+            try expectRendered(prefix ++ tail, prefix ++ tail);
+        }
+    }
+}
+
+test "content_link_render abandoned spans keep brace alternatives literal" {
+    const patterns = " ~/dir/{a.md,b.md} ~/logs/run{a,b,c}.log";
+    inline for (.{ "See *open", "See _open", "See [open" }) |prefix| {
+        const long = prefix ++ @as([fence_limit]u8, @splat('a'));
+        try expectRenderedHome(prefix ++ patterns, prefix ++ patterns, "/home/test");
+        try expectRenderedHome(long ++ patterns, long ++ patterns, "/home/test");
+    }
+}
+
+test "content_link_render file URI stars respect emphasis ownership at overflow" {
+    try expectSplitRendering("*see file:///a/b*", "\x1b[3msee file:///a/b\x1b[0m");
+    const long = "*" ++ @as([span_limit]u8, @splat('x')) ++ " file:///a/b*";
+    try expectRendered(long, "*" ++ @as([span_limit]u8, @splat('x')) ++ " " ++ comptime linked("file:///a/b", "file:///a/b") ++ "*");
+    try expectRendered("[x](file:///a/*)", comptime linked("file:///a/*", "x"));
+}
+
+test "content_link_render quoted filenames own inner Markdown until the closing quote" {
+    const path = "/tmp/[draft](/other).txt";
+    const target = comptime linked("file:///tmp/%5Bdraft%5D%28/other%29.txt", path);
+    const next = comptime linked("file:///ok", "next");
+    inline for (.{ "\"", "'" }) |quote| {
+        const other = if (quote[0] == '"') "'" else "\"";
+        try expectSplitRendering(quote ++ path ++ quote ++ "[next](/ok)", quote ++ target ++ quote ++ next);
+        try expectRendered(quote ++ "/tmp/unfinished" ++ other ++ " [next](/ok)", quote ++ "/tmp/unfinished" ++ other ++ " " ++ next);
+        const name = quote ++ "/tmp/a";
+        inline for (.{ " ", "\t" }) |space| {
+            const separated = name ++ space ++ "[next](/ok)";
+            try expectSplitRendering(separated, name ++ space ++ next);
+            const matched = separated ++ quote;
+            const spaced = comptime linked("file:///tmp/a%20%5Bnext%5D%28/ok%29", "/tmp/a [next](/ok)");
+            try expectSplitRendering(matched, if (space[0] == ' ') quote ++ spaced ++ quote else matched);
+        }
+        try expectSplitRendering(name ++ "`/other`", name ++ "\x1b[94m/other\x1b[0m");
+        try expectSplitRendering(name ++ "<https://example.org>", name ++ comptime linked("https://example.org", "https://example.org"));
+        inline for (.{ "[draft](/other).txt", "\\<https://example.org>", "\\`literal", "/other" }) |fragment| {
+            try expectSplitRendering(name ++ fragment ++ " [next](/ok)", name ++ fragment ++ " " ++ next);
+        }
+        const full = quote ++ "/" ++ @as([fence_limit - 1]u8, @splat('x')) ++ " [inner](/other) /hidden " ++ quote;
+        try expectRendered(full ++ " [next](/ok)", full ++ " " ++ next);
+    }
+    try expectSplitRendering("/tmp/a[next](/ok)", comptime linked("file:///tmp/a", "/tmp/a") ++ next);
+}
+
+test "content_link_render balanced quotes preserve exact local bytes" {
+    inline for (.{ "\"", "'" }) |quote| {
+        const path = "/a/λ %25(b):12:4.";
+        const link = comptime linked("file:///a/%CE%BB%20%2525%28b%29%3A12%3A4.", path);
+        try expectSplitRendering("(" ++ quote ++ path ++ quote ++ "),", "(" ++ quote ++ link ++ quote ++ "),");
+        try expectRenderedHome(quote ++ "~/a b" ++ quote, quote ++ comptime linked("file:///home/test/a%20b", "~/a b") ++ quote, "/home/test");
+        try expectRendered(quote ++ "/a b and /ok", quote ++ "/a b and " ++ comptime linked("file:///ok", "/ok"));
+        try expectRendered(quote ++ "/a b [x](/ok)", quote ++ "/a b " ++ comptime linked("file:///ok", "x"));
+    }
+    const long = "\"/a " ++ @as([fence_limit]u8, @splat('x')) ++ "\" ";
+    try expectRendered(long ++ "/ok", long ++ comptime linked("file:///ok", "/ok"));
+    try expectRendered("\"/a/I'm here\"", "\"" ++ comptime linked("file:///a/I%27m%20here", "/a/I'm here") ++ "\"");
 }
 
 test "content_link_render delimiter ownership keeps markers in targets" {
@@ -2226,6 +2588,65 @@ test "SUI-214 unsupported delimiter runs stream literally with bounded retention
     }
 }
 
+test "content_link_render emphasis overflow streams whole targets and protects code and labels" {
+    const padding = @as([500]u8, @splat('a'));
+    const path = comptime linked("file:///tmp/demo.txt", "/tmp/demo.txt");
+    const cases = [_]struct { source: []const u8, shown: []const u8 }{
+        .{ .source = "/tmp/demo.txt", .shown = path },
+        .{ .source = "~/demo.txt", .shown = comptime linked("file:///tmp/demo.txt", "~/demo.txt") },
+        .{ .source = "file:///tmp/demo.txt", .shown = comptime linked("file:///tmp/demo.txt", "file:///tmp/demo.txt") },
+        .{ .source = "https://example.org/p", .shown = comptime linked("https://example.org/p", "https://example.org/p") },
+        .{ .source = "/tmp/λ.txt", .shown = comptime linked("file:///tmp/%CE%BB.txt", "/tmp/λ.txt") },
+        .{ .source = "[/label](/chosen)", .shown = comptime linked("file:///chosen", "/label") },
+        .{ .source = "`/tmp/demo.txt`", .shown = "`/tmp/demo.txt`" },
+        .{ .source = "word/part", .shown = "word/part" },
+    };
+    for ("*_") |marker| {
+        for ([_]usize{ 239, 245, 248, 253, 254, 255, 256, 257, 500 }) |length| {
+            for (cases) |case| {
+                var input: [640]u8 = undefined;
+                var expected: [768]u8 = undefined;
+                const format = "See {c}{s} {s}. then /tmp/demo.txt";
+                try expectRenderedHome(
+                    try std.fmt.bufPrint(&input, format, .{ marker, padding[0..length], case.source }),
+                    try std.fmt.bufPrint(&expected, "See {c}{s} {s}. then {s}", .{ marker, padding[0..length], case.shown, path }),
+                    "/tmp",
+                );
+            }
+        }
+    }
+    inline for (.{ "*", "__" }) |marker| {
+        const prefix = "See " ++ marker ++ "[/label](/chosen) " ++ padding ++ " ";
+        const shown = "See " ++ marker ++ comptime linked("file:///chosen", "/label") ++ " " ++ padding ++ " ";
+        try expectRendered(prefix ++ "(/tmp/demo.txt)." ++ marker ++ " *ok*", shown ++ "(" ++ path ++ ")." ++ marker ++ " \x1b[3mok\x1b[0m");
+        try expectSplitRendering(prefix ++ "/tmp/demo.txt" ++ marker ++ " *ok*", shown ++ path ++ marker ++ " \x1b[3mok\x1b[0m");
+    }
+    const long_label = "*" ++ padding;
+    try expectRendered("[" ++ long_label ++ "](/chosen) *ok*", comptime linked("file:///chosen", long_label) ++ " \x1b[3mok\x1b[0m");
+    const oversized = "See *[label](/" ++ @as([TerminalText.max_link_bytes]u8, @splat('a')) ++ ") ";
+    try expectRendered(oversized ++ "/tmp/demo.txt", oversized ++ path);
+}
+
+test "content_link_render abandoned openers release local paths only in prose" {
+    const path = comptime linked("file:///tmp/demo.zig", "/tmp/demo.zig");
+    inline for (.{ "text *open ", "text _open ", "text [open " }) |prefix| {
+        try expectSplitRendering(prefix ++ "/tmp/demo.zig.", prefix ++ path ++ ".");
+        try expectRendered(prefix ++ "`/code` word/no /tmp/demo.zig", prefix ++ "\x1b[94m/code\x1b[0m word/no " ++ path);
+        try expectRenderedHome(prefix ++ "~/demo.zig", prefix ++ comptime linked("file:///tmp/demo.zig", "~/demo.zig"), "/tmp");
+    }
+    const repeated = comptime blk: {
+        var text: [234]u8 = undefined;
+        for (&text, 0..) |*byte, i| byte.* = "_x "[i % 3];
+        break :blk text;
+    };
+    try expectRendered(repeated ++ "/tmp/demo.zig", repeated ++ path);
+    try expectRendered("text [open [/label](/chosen) /tmp/demo.zig", "text [open " ++ comptime linked("file:///chosen", "/label") ++ " " ++ path);
+    try expectRendered("text [open ![/alt](/image)", "text [open ![/alt](/image)");
+    try expectRendered("text *open _styled_ [label](/chosen)", "text *open \x1b[3mstyled\x1b[0m " ++ comptime linked("file:///chosen", "label"));
+    try expectRendered("text *open [/label](/chosen) /tmp/demo.zig", "text *open " ++ comptime linked("file:///chosen", "/label") ++ " " ++ path);
+    try expectRendered("text [/label](/chosen)", "text " ++ comptime linked("file:///chosen", "/label"));
+}
+
 test "content_link_render SUI-26 abandoned spans replay eligible link syntax at prose boundaries" {
     const cases = .{
         .{ "[ok](/p)", comptime linked("file:///p", "ok") },
@@ -2310,7 +2731,7 @@ test "rejected pipe lines continue a retained paragraph at every split" {
     try expectSplitRendering("before\n|ordinary prose\n\nTitle\n===", "before\n|ordinary prose\n\n\x1b[1mTitle\x1b[0m");
 }
 
-test "confirmed table runs keep the full bound and overflow literally until a different block" {
+test "confirmed table runs keep the full bound and render inline cells until a different block" {
     const quiet_head = "\x1b[90m  \x1b[0m\x1b[90mh\x1b[0m\n";
     try expectSplitRendering("before\n| h |\n| --- |", "before\n" ++ quiet_head);
     try expectSplitRendering("- item\n| h |\n| --- |\nTitle\n===", "\x1b[1m-\x1b[0m item\n" ++ quiet_head ++ "\x1b[1mTitle\x1b[0m");
@@ -2352,7 +2773,7 @@ test "confirmed table runs keep the full bound and overflow literally until a di
     }
 
     const columns = "| a | b |\n| --- | --- |\n| ";
-    const rest = " | `literal` |\n| **still literal** | x |\n";
+    const rest = " | `literal` |\n| **bold** | x |\n";
     for ([_]bool{ false, true }) |line_boundary| {
         const row = fill[0 .. 4096 - columns.len - @intFromBool(line_boundary)];
         const boundary: []const u8 = if (line_boundary) "\n| next " else "";
@@ -2361,8 +2782,53 @@ test "confirmed table runs keep the full bound and overflow literally until a di
         var input: [4200]u8 = undefined;
         var expected: [4200]u8 = undefined;
         const raw = try std.fmt.bufPrint(&input, "{s}# after\n", .{literal});
-        const shown = try std.fmt.bufPrint(&expected, "{s}\x1b[1mafter\x1b[0m\n", .{literal});
-        for ([_]bool{ false, true }) |colour| try expectBlockAtBoundaries(raw, shown, colour);
+        for ([_]bool{ false, true }) |colour| {
+            const code: []const u8 = if (colour) "\x1b[94mliteral\x1b[0m" else "literal";
+            const shown = try std.fmt.bufPrint(&expected, "{s}{s}{s} | {s} |\n| \x1b[1mbold\x1b[0m | x |\n\x1b[1mafter\x1b[0m\n", .{ columns, row, boundary, code });
+            try expectBlockAtBoundaries(raw, shown, colour);
+        }
+    }
+}
+
+test "short and overflowing tables link each row once" {
+    const row = "|[label](/target:9)|`/skip`|/path|\n";
+    for ([_]usize{ 8, 250 }) |count| {
+        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer output.deinit();
+        var renderer: Renderer = .{ .out = &output.writer };
+        try renderer.feed("|A|B|C|\n|-|-|-|\n");
+        for (0..count) |_| try renderer.feed(row);
+        try renderer.finish();
+        try std.testing.expectEqual(count, std.mem.count(u8, output.written(), linked("file:///target", "label")));
+        try std.testing.expectEqual(count, std.mem.count(u8, output.written(), linked("file:///path", "/path")));
+        try std.testing.expectEqual(2 * count, std.mem.count(u8, output.written(), TerminalText.link_close));
+    }
+}
+
+test "table overflow preserves cell targets across the buffer boundary and resumes after an oversized row" {
+    const head = "|a|b|\n|-|-|\n";
+    const row = "|`/skip|x`|[雪](/target:9)|\n";
+    const fill = @as([Block.payload_limit]u8, @splat('x'));
+    const prefix = "|" ++ fill[0 .. Block.payload_limit - head.len - row.len - 4].* ++ "|\n";
+    const oversized = "|/skip " ++ fill ++ "|\n";
+    const input = head ++ row ++ prefix ++ "|雪\\|x|/path|\n" ++ oversized ++ row ++ "|/last|";
+    inline for ([_]bool{ false, true }) |colour| {
+        const code = if (colour) "\x1b[94m/skip|x\x1b[0m" else "/skip|x";
+        const shown = comptime "|" ++ code ++ "|" ++ linked("file:///target", "雪") ++ "|\n";
+        const rendered = comptime TerminalText.full_width_on ++ head ++ shown ++ prefix ++
+            "|雪\\|x|" ++ linked("file:///path", "/path") ++ "|\n" ++ oversized ++ shown ++
+            "|" ++ linked("file:///last", "/last") ++ "|" ++ TerminalText.full_width_off;
+        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer output.deinit();
+        for ([_]bool{ false, true }) |single| {
+            output.clearRetainingCapacity();
+            var renderer: Renderer = .{ .out = &output.writer, .colour = colour, .destination = .{ .viewport = .unicode } };
+            if (single) {
+                for (input) |byte| try renderer.feed(&.{byte});
+            } else try renderer.feed(input);
+            try renderer.finish();
+            try std.testing.expectEqualStrings(rendered, output.written());
+        }
     }
 }
 

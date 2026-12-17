@@ -122,6 +122,7 @@ fn takeEveryIdentityForTesting(storage: *Store) ![std.enums.values(store_core.Id
         "SELECT max(tool_record_id) FROM tool_record",
         "SELECT max(tool_set_id) FROM tool_set",
         "SELECT max(inbox_id) FROM session_inbox",
+        "SELECT max(outbox_id) FROM session_outbox",
     };
     var taken: [maxima.len]u64 = undefined;
     const entry = try store_core.enter(storage, .none);
@@ -146,9 +147,11 @@ test "a rolled-back transaction's identities are handed out again, a committed o
         defer storage.close() catch unreachable;
         const parent = try configureTestSession(&storage, "identity-parent");
         const first_session = try configureTestSessionAsk(&storage, "identity-config");
-        try store_testing.sqlite_only.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), first_session.slice() });
+        try store_testing.attach(&storage, parent.slice(), first_session.slice());
         try submitTestMessage(&storage, &tmp, "identity-message", "identity-message", first_session.slice(), "propose");
         try settleTwoActionsForTesting(&storage, &tmp, (try storage.admitNextModelAttempt(.{})).?.permit.binding, "identity-first");
+        var stop = try completeSessionStop("identity-stop", parent.slice());
+        try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
 
         const rolled_back = try takeEveryIdentityForTesting(&storage);
         try std.testing.expectEqual(rolled_back, try takeEveryIdentityForTesting(&storage));
@@ -166,6 +169,10 @@ test "a rolled-back transaction's identities are handed out again, a committed o
     tools.session = second_session;
     tools.configuration.tools = try .of(&.{ "bash", "test_tool" });
     try std.testing.expect(try storage.configure(&tools, .{}) == .accepted);
+    const leaf = try configureTestSession(&storage, "identity-leaf");
+    try store_testing.attach(&storage, second_session.slice(), leaf.slice());
+    var stop = try completeSessionStop("identity-later-stop", second_session.slice());
+    try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
     const after = try takeEveryIdentityForTesting(&storage);
     for (before.identities, after) |given_back, next| try std.testing.expect(next > given_back);
 }

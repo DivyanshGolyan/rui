@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import termios
 import threading
 
 import model_fixture as fixture
@@ -614,7 +615,67 @@ def sidebar_resize_case():
         chrome.leave(master, caller)
 
 
+def peer_disclosure_case():
+    with Chrome("rui-peer-disclosure.", []) as chrome:
+        verify_private_chrome(chrome)
+        sender, receiver = chrome.session(), chrome.session()
+        private_chrome_command(chrome, "session", "configure", "--store", chrome.store,
+                               "--session", sender, "--label", "Courier")
+        heading = "Received message from Courier"
+        body = "Inspect the widget."
+        message = {"id": receiver, "text": "**Inspect** the widget."}
+        chrome.endpoint.responses.extend([
+            fixture.sse_tool_calls("relay", [("message_agent", "deliver", json.dumps(message))]),
+            *(fixture.sse_answer(name, name + "-reason", name + "-answer", "Acknowledged.")[0]
+              for name in ("first", "second")),
+        ])
+        master, caller, _ = chrome.open(receiver, lambda frame: "gpt-6-sol" in frame, columns=80)
+        private_chrome_command(chrome, "session", "send", "--store", chrome.store,
+                               "--session", sender, input="Deliver this task")
+
+        def received(frame):
+            return heading in frame and "Acknowledged." in frame
+
+        live = chrome.frame(master, b"", received)
+        assert "widget" not in live, live
+        chrome.leave(master, caller)
+        master, caller, initial = chrome.open(receiver, received, columns=46, height=30)
+        assert "widget" not in initial, initial
+        chrome.settled(master, b"\x1b[Z")
+        chrome.settled(master, b"\x1b[A")
+        opened = chrome.settled(master, b"\r")
+        assert opened.count(body) == 1 and "**Inspect**" not in opened, opened
+        termios.tcsetwinsize(master, (40, 140))
+        wide = chrome.frame(master, b"", lambda frame: len(rows(frame)) == 40 and body in frame)
+        assert f"Received message from {sender}" in wide and wide.count(body) == 1, wide
+        chrome.endpoint.responses.append(fixture.sse_answer("refresh", "reason", "reply", "Updated.")[0])
+        private_chrome_command(chrome, "session", "send", "--store", chrome.store,
+                               "--session", receiver, input="Check status")
+        refreshed = chrome.frame(master, b"", lambda frame: "Updated." in frame)
+        assert refreshed.count(body) == 1 and "Check status" in refreshed, refreshed
+
+        def click(frame, marker, text):
+            row, = [index for index, line in enumerate(rows(frame)) if marker in line]
+            line = rows(frame)[row]
+            col = cell_width(line[:line.index(text)])
+            mouse = terminal_capture(master).mouse
+            return mouse("press", col, row) + mouse("release", col, row)
+
+        closed = chrome.settled(master, click(refreshed, heading, "Received"))
+        assert heading in closed and "widget" not in closed, closed
+        linked = chrome.frame(master, click(closed, heading, "Courier"),
+                              lambda frame: "Deliver this task" in frame and "→ Messaged" in frame)
+        assert heading not in linked and "widget" not in linked, linked
+        details = chrome.settled(master, click(linked, "→ Messaged", "Messaged"))
+        assert message["text"] in details and "Input" in details and "Output" in details, details
+        collapsed = chrome.settled(master, click(details, "→ Messaged", "Messaged"))
+        assert "→ Messaged" in collapsed and "widget" not in collapsed, collapsed
+        chrome.leave(master, caller)
+    print("peer disclosure: live and initial, keyboard, resize, refresh, mouse and sender link", flush=True)
+
+
 def main():
+    peer_disclosure_case()
     sidebar_switch_case()
     search_landing_case()
     compact_navigation_case()

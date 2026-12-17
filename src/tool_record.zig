@@ -592,7 +592,7 @@ const search_sessions_record: Record = .{
         "\"archive\":{\"type\":\"string\",\"enum\":[\"all\",\"active\",\"archived\"]}," ++
         std.fmt.comptimePrint("\"limit\":{{\"type\":\"integer\",\"minimum\":1,\"maximum\":{d}}},", .{search.max_hits}) ++
         std.fmt.comptimePrint("\"cursor\":{{\"type\":\"string\",\"minLength\":1,\"maxLength\":{d}}}", .{search.max_cursor_bytes}) ++
-        "},\"oneOf\":[{\"required\":[\"query\"],\"not\":{\"required\":[\"cursor\"]}},{\"required\":[\"cursor\"],\"maxProperties\":1}],\"additionalProperties\":false}",
+        "},\"if\":{\"required\":[\"cursor\"]},\"then\":{\"maxProperties\":1},\"else\":{\"required\":[\"query\"]},\"additionalProperties\":false}",
 };
 
 pub const skill_record: Record = .{
@@ -1168,6 +1168,19 @@ test "MCP missing tools tool set resolution covers every empty-server combinatio
             if (mask & (@as(usize, 1) << @intCast(index)) == 0) try std.testing.expectEqualStrings(server, empty.next().?);
         }
         try std.testing.expectEqual(@as(?[]const u8, null), empty.next());
+    }
+}
+
+test "built-in function schemas avoid top-level combinators rejected by Messages" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for (built_in_tool_set.records) |tool| {
+        if (tool.owner != .rui) continue;
+        const schema = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), tool.input_schema, .{});
+        for ([_][]const u8{ "oneOf", "anyOf", "allOf" }) |keyword| {
+            errdefer std.debug.print("{s} has top-level {s}\n", .{ tool.name, keyword });
+            try std.testing.expect(!schema.object.contains(keyword));
+        }
     }
 }
 

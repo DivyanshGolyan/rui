@@ -66,6 +66,7 @@ pub const Visible = enum { none, list, chat, transient_chat };
 pub const Handoff = struct {
     pub const Origin = union(enum) { list, prospect, chat: [@import("session_id.zig").bytes]u8 };
     origin: Origin,
+    list_visible: bool,
     visit: ?Visit = null,
     resident: ?[@import("session_id.zig").bytes]u8 = null,
 
@@ -78,7 +79,7 @@ pub const Handoff = struct {
                 self.rejected = false;
             },
             .restoring => |search| if (self.visit) |*visit| {
-                visit.focus = if (search) .search else .chat;
+                visit.focus = if (search) .search else if (self.list_visible) .list else .chat;
             },
             .bound => {},
             .unbound => self.resident = null,
@@ -86,11 +87,12 @@ pub const Handoff = struct {
     }
 
     pub fn start(visible: Visible, from: ?[@import("session_id.zig").bytes]u8) ?Handoff {
-        return .{ .resident = from, .origin = switch (visible) {
-            .none => return null,
-            .list => .list,
-            .chat, .transient_chat => if (from) |id| .{ .chat = id } else .prospect,
-        } };
+        if (visible == .none) return null;
+        return .{
+            .resident = from,
+            .list_visible = visible == .list,
+            .origin = if (from) |id| .{ .chat = id } else if (visible == .list) .list else .prospect,
+        };
     }
 
     pub const View = struct {
@@ -106,7 +108,7 @@ pub const Handoff = struct {
             .destination_on_cancel = self.origin,
             .visit = self.visit,
             .resident = self.resident,
-            .list_visible = self.origin == .list,
+            .list_visible = self.list_visible,
             .show_rejection = self.rejected,
         };
     }
@@ -128,13 +130,13 @@ pub const Handoff = struct {
         const self = pending.?;
         switch (input) {
             .other => return .pass,
-            .pointer => |in_list| return if (self.origin == .list) .list else if (in_list) .pass else .ignore,
+            .pointer => |in_list| return if (self.list_visible) .list else if (in_list) .pass else .ignore,
             .paste_start => {},
             .paste_end => return .pass,
             .key => |intent| if (intent) |action| switch (action) {
                 .escape => return .cancel,
                 .exit, .overview => return .pass,
-                .next, .previous => {},
+                .next, .previous, .pane => {},
             },
         }
         self.rejected = true;
@@ -485,12 +487,15 @@ test "navigation drains rejected paste across retarget, removal, covers and all 
     for (origins) |origin| for ([_]bool{ false, true }) |replace| {
         var state: app_input.State = .{};
         var first = origin;
+        try std.testing.expectEqual(Handoff.Effect.reject, Handoff.route(&state, &first, .{ .key = .pane }));
+        try std.testing.expectEqual(Handoff.Effect.cancel, Handoff.route(&state, &first, .{ .key = .escape }));
+        first = origin;
         try std.testing.expectEqual(Handoff.Effect.reject, Handoff.route(&state, &first, .paste_start));
         try std.testing.expect(state.inPaste() and first.view().show_rejection);
         var next = Handoff.start(.chat, "bbbbbb".*).?;
         const pending = if (replace) &next else null;
         for ([_]?*Handoff{ &first, pending }) |current| {
-            for ([_]Handoff.Input{ .{ .pointer = true }, .{ .pointer = false }, .{ .key = .overview }, .{ .key = .escape }, .{ .key = .exit }, .{ .key = null } }) |input| {
+            for ([_]Handoff.Input{ .{ .pointer = true }, .{ .pointer = false }, .{ .key = .overview }, .{ .key = .pane }, .{ .key = .escape }, .{ .key = .exit }, .{ .key = null } }) |input| {
                 try std.testing.expectEqual(Handoff.Effect.ignore, Handoff.route(&state, current, input));
             }
         }
@@ -528,6 +533,10 @@ test "navigation replaces the visit without losing the original location or reus
         pending.update(.unbound);
         try std.testing.expect(pending.view().resident == null);
         try std.testing.expectEqualDeep(restored.destination_on_cancel, pending.view().destination_on_cancel);
+        try std.testing.expectEqual(a, pending.view().destination_on_cancel.chat);
+        pending.update(.{ .restoring = false });
+        const expected: @FieldType(Visit, "focus") = if (origin == .list) .list else .chat;
+        try std.testing.expectEqual(expected, pending.view().visit.?.requestedFocus());
         visits.request(null);
         try std.testing.expect(visits.bind(restored.visit.?, &a) == null);
     }

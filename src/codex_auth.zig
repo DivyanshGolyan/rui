@@ -1,3 +1,5 @@
+const diagnostic = @import("diagnostic.zig");
+const facts = @import("provider_diagnostics.zig");
 const std = @import("std");
 const credentials = @import("codex_credentials.zig");
 const policy = @import("codex_credential_policy.zig");
@@ -98,7 +100,8 @@ pub fn localSignIn(path: []const u8, now_seconds: i64, shown: *Shown) !void {
     policy.emailOf(record.id_token.slice(), &work.claims, &shown.email) catch {};
 }
 
-pub fn acquireInto(io: std.Io, source: Source, destination: *credentials.Lease) !void {
+pub fn acquireInto(io: std.Io, source: Source, destination: *credentials.Lease, evidence: *diagnostic.Evidence) !void {
+    evidence.* = .{ .primary = .{ .cause = .{ .credential = .unknown }, .effect = .excluded }, .capture = .inapplicable };
     const mapped = try pages.Mapped(Work).map();
     defer mapped.unmap();
     const work = mapped.value;
@@ -107,15 +110,16 @@ pub fn acquireInto(io: std.Io, source: Source, destination: *credentials.Lease) 
         .synthetic = source.synthetic(),
         .fixture_endpoint = source.refresh == .fixture_endpoint,
         .claims = &work.claims,
-    }, .{ .io = io, .source = source }, exchangeGeneration);
+    }, evidence, .{ .io = io, .source = source, .evidence = evidence }, exchangeGeneration);
 }
 
 fn exchangeGeneration(context: anytype, generation: u64) !void {
-    _ = try exchangeAt(context.io, context.source, generation);
+    _ = try exchangeAt(context.io, context.source, generation, context.evidence);
 }
 
-pub fn forceRefresh(io: std.Io, source: Source, expected_generation: u64) !bool {
-    return exchangeAt(io, source, expected_generation);
+pub fn forceRefresh(io: std.Io, source: Source, expected_generation: u64, evidence: *diagnostic.Evidence) !bool {
+    evidence.* = .{ .capture = .inapplicable };
+    return exchangeAt(io, source, expected_generation, evidence);
 }
 
 const Refresh = struct {
@@ -126,19 +130,20 @@ const Refresh = struct {
     body: [32 * 1024]u8 = undefined,
 };
 
-fn exchangeAt(io: std.Io, source: Source, expected_generation: u64) !bool {
+fn exchangeAt(io: std.Io, source: Source, expected_generation: u64, evidence: *diagnostic.Evidence) !bool {
+    evidence.renewal = .{ .cause = .{ .credential = .renewal }, .effect = .excluded };
     const mapped = try pages.Mapped(Refresh).map();
     defer mapped.unmap();
     const room = mapped.value;
-    const Context = struct { io: std.Io, source: Source, room: *Refresh };
-    return credentials.exchangeRefresh(source.path, expected_generation, &room.credentials, &room.replacement, Context{ .io = io, .source = source, .room = room }, struct {
+    const Context = struct { io: std.Io, source: Source, room: *Refresh, evidence: *diagnostic.Evidence };
+    return credentials.exchangeObserved(source.path, expected_generation, &room.credentials, &room.replacement, evidence, Context{ .evidence = evidence, .io = io, .source = source, .room = room }, struct {
         fn exchange(context: Context, current: *const credentials.Record, replacement: *credentials.Record) !void {
             try policy.validateSelected(current, context.source.synthetic(), &context.room.wire.claims);
             if (context.source.synthetic()) {
                 replacement.* = current.*;
                 try policy.apply(replacement, .replacement_ready);
                 replacement.refreshed_at = nowSeconds(context.io);
-            } else try refresh(context.io, context.source, current, replacement, context.room);
+            } else try refresh(context.io, context.source, current, replacement, context.room, &context.evidence.renewal.?);
         }
     }.exchange);
 }
@@ -173,12 +178,15 @@ test "a forced refresh runs only for the rejected lease's unchanged generation" 
     try std.testing.expectEqual(@as(u64, 1), committed.generation);
 
     const source: Source = .{ .path = path, .wire = .codex_device, .refresh = .synthetic };
-    try std.testing.expect(try forceRefresh(io, source, 1));
+    var evidence: diagnostic.Evidence = .{};
+    try std.testing.expect(try forceRefresh(io, source, 1, &evidence));
+    try std.testing.expectEqualDeep(diagnostic.Fact{ .cause = .unknown, .effect = .committed }, evidence.renewal.?);
     try credentials.loadInto(path, committed, &scratch);
     try std.testing.expectEqual(@as(u64, 2), committed.generation);
     try std.testing.expectEqual(policy.State.ready, committed.state);
     try std.testing.expectEqualStrings(fixture_account_id, committed.account_id.slice());
-    try std.testing.expect(!try forceRefresh(io, source, 1));
+    try std.testing.expect(!try forceRefresh(io, source, 1, &evidence));
+    try std.testing.expectEqualDeep(diagnostic.Fact{ .cause = .unknown, .effect = .excluded }, evidence.renewal.?);
     try credentials.loadInto(path, committed, &scratch);
     try std.testing.expectEqual(@as(u64, 2), committed.generation);
 
@@ -188,7 +196,8 @@ test "a forced refresh runs only for the rejected lease's unchanged generation" 
     var serialized: [policy.max_file_bytes]u8 = undefined;
     try pending_file.writeStreamingAll(io, try policy.encode(&record, &serialized));
     pending_file.close(io);
-    try std.testing.expectError(error.RefreshRequiresLogin, forceRefresh(io, source, 2));
+    try std.testing.expectError(error.RefreshRequiresLogin, forceRefresh(io, source, 2, &evidence));
+    try std.testing.expectEqualDeep(diagnostic.Fact{ .cause = .{ .credential = .login_required }, .effect = .excluded }, evidence.renewal.?);
     try std.testing.expectEqualStrings("provider_sign_in_required", failureCode(error.RefreshRequiresLogin));
 }
 
@@ -196,6 +205,11 @@ pub const Response = struct {
     bytes: [response_limit]u8 = undefined,
     len: usize = 0,
     request_not_sent: bool = true,
+    cause: diagnostic.Cause = .{ .transport = .unknown },
+
+    fn failure(self: *const Response) diagnostic.Fact {
+        return .{ .cause = self.cause, .effect = if (self.request_not_sent) .excluded else .possible };
+    }
 };
 
 pub fn post(io: std.Io, request: wire.Request, response: *Response, cancelled: ?*const fn () bool) !u16 {
@@ -217,19 +231,26 @@ fn postWithProtocol(io: std.Io, request: wire.Request, response: *Response, canc
         .total_timeout_ns = 60 * std.time.ns_per_s,
         .cancelled = cancelled,
         .protocol_requirement = requirement,
-    }) catch |err| switch (err) {
-        error.InvalidUrl, error.CleartextNotLoopback => return error.TransportFailed,
-        error.HttpsProxyInvalid, error.HttpsProxySchemeUnsupported => |proxy| return proxy,
-        error.OutOfMemory, error.SystemResources, error.TooManyEndpoints, error.TrustUnavailable, error.InvalidCaFile, error.InvalidRequest => return error.TransportInitializationFailed,
-        error.InvalidSslCertFile, error.InvalidSslCertDir => |trust| return trust,
-        error.Interrupted => {
-            response.request_not_sent = false;
-            return error.LoginInterrupted;
-        },
-        error.PollFailed => {
-            response.request_not_sent = false;
-            return error.TransportFailed;
-        },
+    }) catch |err| {
+        response.cause = .{ .transport = switch (err) {
+            error.HttpsProxyInvalid, error.HttpsProxySchemeUnsupported => .proxy,
+            error.InvalidSslCertFile, error.InvalidSslCertDir, error.TrustUnavailable, error.InvalidCaFile => .trust,
+            else => .unknown,
+        } };
+        switch (err) {
+            error.InvalidUrl, error.CleartextNotLoopback => return error.TransportFailed,
+            error.HttpsProxyInvalid, error.HttpsProxySchemeUnsupported => |proxy| return proxy,
+            error.OutOfMemory, error.SystemResources, error.TooManyEndpoints, error.TrustUnavailable, error.InvalidCaFile, error.InvalidRequest => return error.TransportInitializationFailed,
+            error.InvalidSslCertFile, error.InvalidSslCertDir => |trust| return trust,
+            error.Interrupted => {
+                response.request_not_sent = false;
+                return error.LoginInterrupted;
+            },
+            error.PollFailed => {
+                response.request_not_sent = false;
+                return error.TransportFailed;
+            },
+        }
     };
     switch (outcome) {
         .answered => |answer| {
@@ -239,10 +260,12 @@ fn postWithProtocol(io: std.Io, request: wire.Request, response: *Response, canc
             return answer.status;
         },
         .failed => |end| {
+            response.cause = facts.transport(end.cause);
             response.request_not_sent = !end.request_sent;
             return if (end.cause == .sink_refused) error.ResponseTooLong else error.TransportFailed;
         },
         .timed_out => |timed_out| {
+            response.cause = .{ .transport = .timeout };
             response.request_not_sent = !timed_out.request_sent;
             return error.TransportFailed;
         },
@@ -327,6 +350,7 @@ test "refresh transport retains sent evidence when the peer loses its reply" {
     try std.testing.expect(saw);
     try std.testing.expectError(error.TransportFailed, outcome);
     try std.testing.expect(!answer.request_not_sent);
+    try std.testing.expectEqual(diagnostic.Effect.possible, answer.failure().effect);
 }
 
 test "device login cancellation rejects before a provider request" {
@@ -392,7 +416,8 @@ pub fn login(io: std.Io, callback: anytype, cancelled: *const fn () bool, tokens
     }
 }
 
-fn refresh(io: std.Io, source: Source, current: *const credentials.Record, replacement: *credentials.Record, room: *Refresh) !void {
+fn refresh(io: std.Io, source: Source, current: *const credentials.Record, replacement: *credentials.Record, room: *Refresh, fact: *diagnostic.Fact) !void {
+    fact.cause = .{ .credential = .renewal };
     defer std.crypto.secureZero(u8, &room.body);
     const answer = &room.response;
     defer std.crypto.secureZero(u8, std.mem.asBytes(answer));
@@ -406,8 +431,13 @@ fn refresh(io: std.Io, source: Source, current: *const credentials.Record, repla
         .synthetic => unreachable,
     }
     const status = postWithProtocol(io, request, answer, null, .h2_required) catch |err| {
+        fact.* = answer.failure();
         if (answer.request_not_sent) return error.RefreshRequestNotSent;
         return err;
     };
+    fact.* = if (status >= 200 and status < 300)
+        .{ .effect = .answered, .status = status, .cause = .{ .credential = .validation } }
+    else
+        facts.answered(status);
     try source.wire.parseRefreshResponse(current, status, answer.bytes[0..answer.len], nowSeconds(io), replacement, &room.wire);
 }
