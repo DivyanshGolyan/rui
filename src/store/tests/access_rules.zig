@@ -121,6 +121,7 @@ test "Store entry points queue and fence only through canonical access" {
         @embedFile("../sqlite_cell.zig"),
         @embedFile("../write_batch.zig"),
         @embedFile("../transition.zig"),
+        @embedFile("../unit.zig"),
     };
     const test_sources = .{
         @embedFile("../history.zig"),
