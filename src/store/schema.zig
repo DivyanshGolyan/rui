@@ -236,7 +236,6 @@ pub const Range = catalog.Range;
 pub const ColumnType = catalog.ColumnType;
 pub const Column = catalog.Column;
 pub const Engines = catalog.Engines;
-pub const ReadBy = catalog.ReadBy;
 pub const ForeignKey = catalog.ForeignKey;
 pub const Table = catalog.Table;
 pub const Index = catalog.Index;
@@ -284,8 +283,6 @@ fn tableCarriesSessions(comptime table: Table) bool {
 }
 pub const lacks = rsql.schema.lacks;
 pub const hasColumn = rsql.schema.hasColumn;
-pub const sessionColumns = rsql.schema.sessionColumns;
-pub const readByBoth = rsql.schema.readByBoth;
 
 pub fn tableRuleSql(comptime dialect: rsql.Dialect, comptime table: []const u8) []const []const u8 {
     comptime {

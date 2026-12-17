@@ -11,7 +11,7 @@ pub const Skills = struct { count: u64, bytes: u64 };
 
 pub const Source = union(enum) {
     person: struct { key: []const u8, skills: Skills },
-    peer: struct { key: []const u8, session: rsql.SessionHead, skills: Skills },
+    peer: struct { key: []const u8, sender: []const u8, skills: Skills },
     action_final: struct { key: []const u8, action_id: u64 },
     action_value: struct { key: []const u8, action_id: u64, ordinal: u64 },
 
@@ -70,8 +70,8 @@ pub const person_sql = admit_message.sql;
 
 const admit_sent_message = rsql.Write(.{
     .sql = "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,sender_session_ref,source_kind) " ++
-        "VALUES(?1,@session(?2),?3,?4,?5,@now,@session(?6),?7)",
-    .Args = struct { admission_id: u64, session: rsql.SessionHead, key: []const u8, content_id: u64, position: u64, sender: rsql.SessionHead, source_kind: u8 },
+        "VALUES(?1,@session(?2),?3,?4,?5,@now,?6,?7)",
+    .Args = struct { admission_id: u64, session: rsql.SessionHead, key: []const u8, content_id: u64, position: u64, sender: []const u8, source_kind: u8 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -132,7 +132,7 @@ pub fn queue(a: anytype, target: *const rsql.SessionHead, source: Source, conten
             .content_id = content_id,
             .position = position,
             .source_kind = source_kind,
-            .sender = peer.session,
+            .sender = peer.sender,
         }),
     }
     const skills: Skills = switch (source) {

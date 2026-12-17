@@ -153,7 +153,6 @@ fn deliveryKey(row: *const pending.Row, store_id: []const u8, prefix: []const u8
 }
 
 pub const Ending = struct {
-    child: rsql.SessionHead,
     text: Bounded(256 + @import("../../outcome_code.zig").max_report_bytes) = .{},
     answer: ?@import("../../command_reply.zig").ContentReference = null,
     content_id: ?u64 = null,
