@@ -808,7 +808,7 @@ test "store.mysql live store row failures precede ownership writes" {
         .{ "UPDATE store SET store_id=REPEAT('a',32)", error.WrongStoreIdentity },
         .{ "UPDATE store SET store_selector=REPEAT('x',492)", error.WrongStoreIdentity },
     };
-    const row_digest = "SELECT CRC32(CONCAT_WS(',',format,store_id,store_selector,epoch,commit_seq)) FROM store";
+    const row_digest = "SELECT CRC32(CONCAT_WS(',',format,store_id,store_selector,epoch,(SELECT commit_seq FROM store_lane WHERE lane=0))) FROM store";
     inline for (cases) |case| {
         try run("DELETE FROM store;INSERT INTO store SELECT * FROM store_saved");
         try run(case[0]);
@@ -825,7 +825,7 @@ test "store.mysql live store row failures precede ownership writes" {
     try run("DELETE FROM store;INSERT INTO store SELECT * FROM store_saved;DROP TEMPORARY TABLE store_saved;" ++ comptime storeChecks(true));
 }
 
-test "store.mysql live store row repair rolls back with a refused ownership update" {
+test "store.mysql live store row repair rolls back with a refused ownership update, then rewrites lane 0 in place under the Host grant" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -838,7 +838,7 @@ test "store.mysql live store row repair rolls back with a refused ownership upda
     defer mutex.unlock(std.testing.io);
     var buffer: [128]u8 = undefined;
     try run(try std.fmt.bufPrint(&buffer, "USE {s}", .{name}));
-    try run("DELETE FROM store;CREATE TRIGGER refuse_owner_update BEFORE UPDATE ON store FOR EACH ROW SIGNAL SQLSTATE '45000'");
+    try run("DELETE FROM store;UPDATE store_lane SET commit_seq=41 WHERE lane=0;CREATE TRIGGER refuse_owner_update BEFORE UPDATE ON store FOR EACH ROW SIGNAL SQLSTATE '45000'");
     {
         defer run("DROP TRIGGER refuse_owner_update") catch @panic("cannot restore ownership updates");
         try refusesMetadata(name, name, error.StatementFailed);
@@ -853,8 +853,10 @@ test "store.mysql live store row repair rolls back with a refused ownership upda
     try repaired.close();
     try root.query("SELECT count(*) FROM store");
     try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
+    try root.query("SELECT count(*) FROM store_lane WHERE lane=0 AND commit_seq<41");
+    try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
     inline for (schema.issued_identities) |issued| {
-        try root.query("SELECT " ++ comptime issued.mark() ++ "=(SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table ++ ") FROM store");
+        try root.query("SELECT " ++ comptime issued.mark() ++ "=(SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table ++ ") FROM store_lane");
         try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
     }
     var reopened = try admitMetadata(name, name);
@@ -958,7 +960,7 @@ pub const live_noop = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.LiveGuard } },
 });
 pub const live_guard = rsql.Write(.{
-    .sql = "UPDATE store SET commit_seq=commit_seq WHERE slot=1",
+    .sql = "UPDATE store_lane SET commit_seq=commit_seq WHERE lane=0",
     .Args = struct {},
     .expect = .{ .exact = .{ .rows = 2, .otherwise = error.LiveGuard } },
 });
@@ -1531,7 +1533,7 @@ test "store.mysql live a write whose count is a refusal stops its message before
     try std.testing.expectError(error.LiveGuard, storage.queue().write(insertRefused, .{ &storage, 9000403, 9000499 }));
     try std.testing.expectEqual(before + 2, state.connection.queries);
     try std.testing.expect(!storage.isFenced());
-    try std.testing.expectEqual(seq, try queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
+    try std.testing.expectEqual(seq, try queryU64(&storage, "SELECT commit_seq FROM store_lane WHERE lane=0", .{}));
     try std.testing.expectEqual(@as(u64, 0), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000403", .{}));
     before = state.connection.queries;
     try storage.queue().write(insertRefused, .{ &storage, 9000404, 9000402 });
@@ -1787,7 +1789,7 @@ test "store.mysql live a lone write whose fence fails saves nothing, though COMM
     defer storage.close() catch |err| {
         std.testing.expectEqual(error.StoreCloseFailed, err) catch unreachable;
     };
-    try exec(&storage, "UPDATE store SET commit_seq=commit_seq+1 WHERE slot=1", .{});
+    try exec(&storage, "UPDATE store_lane SET commit_seq=commit_seq+1 WHERE lane=0", .{});
     if (storage.queue().write(insertHeld, .{ &storage, 9000500 })) |_| return error.TestUnexpectedResult else |_| {}
     try std.testing.expect(storage.isFenced());
     try std.testing.expectEqual(error.OwnershipLost, storage.engine.mysql.state.failure.?);
@@ -1817,6 +1819,11 @@ test "store.mysql live a write after someone deletes the store row saves nothing
     }
 }
 
+fn bumpOwner(comptime column: []const u8) []const u8 {
+    if (comptime std.mem.eql(u8, column, "epoch")) return "UPDATE store SET epoch=epoch+1 WHERE slot=1";
+    return "UPDATE store_lane SET " ++ column ++ "=" ++ column ++ "+1 WHERE lane=0";
+}
+
 pub fn liveBackupFence(comptime column: []const u8) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1825,7 +1832,7 @@ pub fn liveBackupFence(comptime column: []const u8) !void {
     defer storage.close() catch |err| {
         std.testing.expectEqual(error.StoreCloseFailed, err) catch unreachable;
     };
-    try exec(&storage, "UPDATE store SET " ++ column ++ "=" ++ column ++ "+1 WHERE slot=1", .{});
+    try exec(&storage, bumpOwner(column), .{});
     try storage.engine.mysql.control(.begin);
     try std.testing.expectEqual(@as(u64, 1), try liveWrite(&storage, live_noop, .{}));
     try std.testing.expectError(error.OwnershipLost, storage.engine.mysql.control(.commit));
@@ -1890,11 +1897,55 @@ test "store.mysql live a blocked round expires on the first attempt and redo wit
     try storage.finishRedo();
     try std.testing.expect(!storage.isFenced());
     try std.testing.expect(!storage.engine.inTransaction());
-    try std.testing.expectEqual(seq, try queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
+    try std.testing.expectEqual(seq, try queryU64(&storage, "SELECT commit_seq FROM store_lane WHERE lane=0", .{}));
     try std.testing.expectEqual(0, try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{inserted}));
     try storage.queue().write(insertTouching, .{ &storage, inserted, locked });
     try std.testing.expectEqual(1, try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{inserted}));
     try std.testing.expectEqual(seq + 1, state.commit_seq);
+}
+
+test "store.mysql live a lane's commit waits for a Host's epoch raise in flight and never for another lane's" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try openLive(&storage, &tmp);
+    defer storage.close() catch |err| {
+        std.testing.expectEqual(error.StoreCloseFailed, err) catch unreachable;
+    };
+    const touched = 9000710;
+    _ = try liveWrite(&storage, live_insert, .{ .id = touched, .digest = protocol.contentDigest("lane fence") });
+    const state = storage.engine.mysql.state;
+    const seq = state.commit_seq;
+    const peer = try std.testing.allocator.create(wire.Connection);
+    defer std.testing.allocator.destroy(peer);
+    try openPeer(&storage, peer);
+    defer peer.close();
+
+    const lane_columns = comptime blk: {
+        var columns: []const u8 = "lane,commit_seq";
+        for (schema.issued_identities) |issued| columns = columns ++ "," ++ issued.mark();
+        break :blk columns;
+    };
+    var text: [512]u8 = undefined;
+    try peer.query("INSERT INTO store_lane(" ++ lane_columns ++ ") SELECT 1," ++ lane_columns["lane,".len..] ++ " FROM store_lane WHERE lane=0");
+    try drain(peer, null);
+    try peer.query(try std.fmt.bufPrint(&text, "START TRANSACTION;UPDATE store_lane SET commit_seq=IF(commit_seq={d} AND (SELECT epoch FROM store WHERE slot=1 FOR SHARE)={d},commit_seq+1,NULL) WHERE lane=1", .{ seq, state.epoch }));
+    try drain(peer, null);
+    try storage.queue().write(insertTouching, .{ &storage, 9000711, touched });
+    try std.testing.expectEqual(seq + 1, state.commit_seq);
+    try peer.query("ROLLBACK");
+    try drain(peer, null);
+
+    try peer.query("START TRANSACTION;UPDATE store SET epoch=epoch WHERE slot=1");
+    try drain(peer, null);
+    try std.testing.expectError(error.StatementFailed, storage.queue().write(insertTouching, .{ &storage, 9000712, touched }));
+    try std.testing.expect(storage.isFenced());
+    try peer.query("ROLLBACK");
+    try drain(peer, null);
+    try peer.query("SELECT commit_seq FROM store_lane WHERE lane=0");
+    try std.testing.expectEqual(seq + 1, try readU64(peer));
+    try peer.query("SELECT count(*) FROM content WHERE content_id=9000712");
+    try std.testing.expectEqual(0, try readU64(peer));
 }
 
 test "store.mysql live deadlock victim keeps no sent transaction evidence for the next write" {
@@ -2174,7 +2225,7 @@ test "store.mysql live buffered payloads keep streamed query budgets under queue
 }
 
 const single_owner = rsql.Read(.{
-    .sql = "SELECT commit_seq FROM store WHERE slot=1",
+    .sql = "SELECT commit_seq FROM store_lane WHERE lane=0",
     .Args = struct {},
     .Row = struct { commit_seq: u64 },
     .cardinality = .one,
@@ -2233,7 +2284,7 @@ test "store.mysql live single commit writes one fenced domain write" {
     var storage: Store = undefined;
     try openLive(&storage, &tmp);
     defer storage.close() catch unreachable;
-    const seq = try queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{});
+    const seq = try queryU64(&storage, "SELECT commit_seq FROM store_lane WHERE lane=0", .{});
     const entry = try store_core.enter(&storage, .none);
     defer entry.release();
     var single: LiveSingle = .{ .input = .{ .storage = &storage, .write = .{ .insert = .{ .id = 9000400, .text = "single-success" } } } };
@@ -2242,7 +2293,7 @@ test "store.mysql live single commit writes one fenced domain write" {
     try std.testing.expect(single.queued_open);
     try std.testing.expectEqual(before + 2, storage.engine.mysql.state.connection.queries);
     try std.testing.expect(!storage.engine.inTransaction());
-    try std.testing.expectEqual(seq + 1, try queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
+    try std.testing.expectEqual(seq + 1, try queryU64(&storage, "SELECT commit_seq FROM store_lane WHERE lane=0", .{}));
     try std.testing.expectEqual(@as(u64, 1), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000400", .{}));
     try std.testing.expect(!storage.isFenced());
 }
@@ -2253,7 +2304,7 @@ test "store.mysql live single commit's done closes every opening state" {
     var storage: Store = undefined;
     try openLive(&storage, &tmp);
     defer storage.close() catch unreachable;
-    const seq = try queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{});
+    const seq = try queryU64(&storage, "SELECT commit_seq FROM store_lane WHERE lane=0", .{});
     for ([_]enum { lazy, pending, read, queued, stepped }{ .lazy, .pending, .read, .queued, .stepped }) |state| {
         const entry = try store_core.enter(&storage, .none);
         defer entry.release();
@@ -2275,7 +2326,7 @@ test "store.mysql live single commit's done closes every opening state" {
         }
         try std.testing.expect(!storage.engine.inTransaction());
         try std.testing.expect(storage.engine.mysql.state.connection.isReady());
-        try std.testing.expectEqual(seq, try queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
+        try std.testing.expectEqual(seq, try queryU64(&storage, "SELECT commit_seq FROM store_lane WHERE lane=0", .{}));
         try std.testing.expectEqual(@as(u64, 0), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000401", .{}));
         try std.testing.expect(!storage.isFenced());
     }
@@ -2288,7 +2339,7 @@ test "store.mysql live single commit guard failure rolls back and rollback failu
         var storage: Store = undefined;
         try openLive(&storage, &tmp);
         defer storage.close() catch unreachable;
-        const seq = try queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{});
+        const seq = try queryU64(&storage, "SELECT commit_seq FROM store_lane WHERE lane=0", .{});
         {
             const entry = try store_core.enter(&storage, .none);
             defer entry.release();
@@ -2303,7 +2354,7 @@ test "store.mysql live single commit guard failure rolls back and rollback failu
                 try std.testing.expectError(error.LiveGuard, result);
                 try std.testing.expect(!storage.isFenced());
                 try std.testing.expect(!storage.engine.inTransaction());
-                try std.testing.expectEqual(seq, try queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
+                try std.testing.expectEqual(seq, try queryU64(&storage, "SELECT commit_seq FROM store_lane WHERE lane=0", .{}));
             }
         }
     }
@@ -2318,7 +2369,7 @@ test "store.mysql live single commit ownership loss refuses its write and fences
         defer storage.close() catch |err| {
             std.testing.expectEqual(error.StoreCloseFailed, err) catch unreachable;
         };
-        try exec(&storage, "UPDATE store SET " ++ column ++ "=" ++ column ++ "+1 WHERE slot=1", .{});
+        try exec(&storage, bumpOwner(column), .{});
         const entry = try store_core.enter(&storage, .none);
         defer entry.release();
         var single: LiveSingle = .{ .input = .{ .storage = &storage, .write = .{ .insert = .{ .id = 9000402, .text = "single-lost-owner" } } } };
