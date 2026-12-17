@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import threading
 
-from canonical_fixture import ERROR_BYTES, ReplyProxy
+from canonical_fixture import ERROR, ERROR_BYTES, ReplyProxy
 from control_fixture import StreamingEndpoint
 import model_fixture as fixture
 import host_process
@@ -229,9 +229,14 @@ def main():
                     proxy.close()
                 return result, [json.loads(response.split(b"\r\n\r\n", 1)[1]) for _, response in proxy.exchanges], \
                     [response for _, response in proxy.exchanges]
+            def assert_canonical_failure(result):
+                expected = {"status": 500, "type": ERROR["type"], "code": ERROR["code"]}
+                assert result.returncode == 1 and result.stdout == "", result
+                assert result.stderr == json.dumps(expected, separators=(",", ":")) + "\n", result
+
             result, pages, _ = paged(replies=(None, failure))
             assert len(pages) == 2 and pages[0]["next"] is not None, pages
-            assert result.returncode == 1 and "[internal_unexpected]" in result.stderr and result.stdout == "", result
+            assert_canonical_failure(result)
             token = json.loads(paged()[0].stdout)["since"]
             for index, reference in enumerate(allocated):
                 relabelled = invoke("session", "configure", "--store", store, "--session", reference, "--label", f"Watched {index}")
@@ -243,7 +248,7 @@ def main():
                 assert len(pages) == len(replies) + (replies[-1] is not failure), (replies, pages)
                 assert pages[0]["delta"] == "changed" and len(pages[0]["sessions"]) == 8 and "through" in pages[0]["next"], pages
                 if replies[-1] is failure:
-                    assert result.returncode == 1 and "[internal_unexpected]" in result.stderr and result.stdout == "", result
+                    assert_canonical_failure(result)
                     continue
                 assert result.returncode == 0, result
                 listed = json.loads(result.stdout)

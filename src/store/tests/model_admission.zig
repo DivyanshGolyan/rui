@@ -2657,7 +2657,7 @@ const DeferredAdmission = struct {
         var out: [peers.len + 1]ModelOracle.Admission = undefined;
         _ = try storage.dispatchWork(false, .fromFree(out.len, true));
         var picks: [1]ready_set.Pick = undefined;
-        const oldest = storage.identities().ready.oldestModels(.of(storage.servedSet(), storage.connectionPauses()), kind, &picks);
+        const oldest = storage.identities().ready.oldestModels(.whole, .of(storage.servedSet(), storage.connectionPauses()), kind, &picks);
         try std.testing.expectEqual(1, oldest.len);
         try std.testing.expectEqualStrings(owner.slice(), &oldest[0].session);
         const mapped = try @import("../../os/pages.zig").Mapped(ModelOracle.Preparation).map();
@@ -2822,7 +2822,7 @@ test "model admission oracle refreshes a deleted oldest input when a live third 
                 try std.testing.expect(live_first);
                 _ = try storage.dispatchWork(false, .fromFree(3, true));
                 var picks: [3]ready_set.Pick = undefined;
-                const remaining = storage.identities().ready.oldestModels(.of(storage.servedSet(), storage.connectionPauses()), .message, &picks);
+                const remaining = storage.identities().ready.oldestModels(.whole, .of(storage.servedSet(), storage.connectionPauses()), .message, &picks);
                 try std.testing.expectEqual(1, remaining.len);
                 try std.testing.expectEqualStrings(second.slice(), &remaining[0].session);
             } else if (!live_first) try std.testing.expectEqualStrings(second.slice(), &out[0].watch.?.session);

@@ -3,13 +3,17 @@ const testing = @import("../testing.zig");
 const store = @import("../Store.zig");
 const access = @import("../access.zig");
 const creation = @import("../domain/creation.zig");
+const skills = @import("../domain/skills.zig");
+const content = @import("../domain/content.zig");
+const wire = @import("../../content_custody.zig");
+const commands = @import("../domain/command.zig");
+const fixtures = @import("../tests.zig");
 const connection = @import("../../connection.zig");
 const bounded = @import("../../bounded.zig");
 const Ref = bounded.Bounded(@import("../../session_id.zig").bytes);
 const Label = bounded.Bounded(@import("../../tool_presentation.zig").max_label_bytes);
 
 fn save(storage: *store.Store, request: *const creation.Request) !void {
-    const fixtures = @import("../tests.zig");
     const Insert = struct {
         pub const Guards = error{};
         request: *const creation.Request,
@@ -26,20 +30,25 @@ fn save(storage: *store.Store, request: *const creation.Request) !void {
     try fixtures.TestingScript(Insert).run(&entry, &insert);
 }
 
-fn issueBirth(storage: *store.Store) !u64 {
-    const fixtures = @import("../tests.zig");
+fn issueBirth(storage: *store.Store, request: ?*creation.Request) !u64 {
     const Issue = struct {
         pub const Guards = error{};
+        request: ?*creation.Request,
         seq: u64 = 0,
 
         pub fn step(self: *@This(), r: anytype, _: u32) !fixtures.TestingAsk {
+            r.resetDeclarations();
             self.seq = try r.identity(.created_seq);
+            if (self.request) |pending| {
+                pending.key.target.seq = self.seq;
+                try creation.save(r, pending);
+            }
             return .commit;
         }
     };
     const entry = try store.enter(storage, .none);
     defer entry.release();
-    var issue: Issue = .{};
+    var issue: Issue = .{ .request = request };
     try fixtures.TestingScript(Issue).run(&entry, &issue);
     return issue.seq;
 }
@@ -174,18 +183,22 @@ fn expectRoundTrip(storage: *store.Store, expected: *const creation.Request) !vo
     try std.testing.expectEqual(expected.task_content_id, actual.task_content_id);
     try std.testing.expectEqual(expected.supplied_instructions, actual.supplied_instructions);
     try std.testing.expectEqualDeep(expected.captures, actual.captures);
-    try std.testing.expectEqual(expected.action != null, actual.action != null);
-    if (expected.action) |action| {
-        try std.testing.expectEqual(action.action_id, actual.action.?.action_id);
-        try std.testing.expectEqual(action.parent_operation_id, actual.action.?.parent_operation_id);
-        try std.testing.expectEqual(action.turn_id, actual.action.?.turn_id);
-        try std.testing.expectEqual(action.choice != null, actual.action.?.choice != null);
+    try expectAction(expected.action, actual.action);
+    try expectSettings(&expected.settings, install.settings);
+}
+
+fn expectAction(expected: ?creation.Action, actual: ?creation.Action) !void {
+    try std.testing.expectEqual(expected != null, actual != null);
+    if (expected) |action| {
+        try std.testing.expectEqual(action.action_id, actual.?.action_id);
+        try std.testing.expectEqual(action.parent_operation_id, actual.?.parent_operation_id);
+        try std.testing.expectEqual(action.turn_id, actual.?.turn_id);
+        try std.testing.expectEqual(action.choice != null, actual.?.choice != null);
         if (action.choice) |choice| {
-            try std.testing.expectEqualStrings(choice.model.slice(), actual.action.?.choice.?.model.slice());
-            try std.testing.expectEqualDeep(choice.connection, actual.action.?.choice.?.connection);
+            try std.testing.expectEqualStrings(choice.model.slice(), actual.?.choice.?.model.slice());
+            try std.testing.expectEqualDeep(choice.connection, actual.?.choice.?.connection);
         }
     }
-    try expectSettings(&expected.settings, install.settings);
 }
 
 const Settings = @FieldType(creation.Request, "settings");
@@ -220,11 +233,17 @@ test "creation request migration retains existing Sessions and starts with no re
 }
 
 fn reservation(storage: *store.Store) !creation.Request {
+    var request = try reservationTemplate(storage);
+    request.key.target.seq = try issueBirth(storage, null);
+    return request;
+}
+
+fn reservationTemplate(storage: *store.Store) !creation.Request {
     const sender = try testing.configureTestSession(storage, "sender");
     const seq = try testing.queryU64(storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{sender.slice()});
     const settings = (try store.readSessionForTesting(storage, sender.slice())).?;
     return .{
-        .key = .{ .sender = .{ .ref = sender.slice()[0..6].*, .seq = seq }, .target = .{ .ref = "v948er".*, .seq = try issueBirth(storage) }, .outbox_id = 1 },
+        .key = .{ .sender = .{ .ref = sender.slice()[0..6].*, .seq = seq }, .target = .{ .ref = "v948er".*, .seq = 0 }, .outbox_id = 1 },
         .creator = sender.slice()[0..6].*,
         .source = .configure,
         .command_key = try .from("config\x00key"),
@@ -236,6 +255,142 @@ fn reservation(storage: *store.Store) !creation.Request {
 
 const Create = store.Store.CreateForTesting;
 
+fn inquire(request: *const creation.Request) creation.Inquiry {
+    return .{ .command_key = request.command_key.slice(), .source = request.source, .sender = request.key.sender };
+}
+
+fn enqueue(storage: *store.Store) !void {
+    try testing.exec(storage, "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) " ++
+        "SELECT sender_ref,sender_seq,target_ref,target_seq,outbox_id,sender_ref,sender_seq,target_seq,'create' FROM session_create", .{});
+}
+
+test "creation request discovery follows the exact command through the unanswered interval" {
+    try testing.forEachEngine(discoverKey);
+}
+
+fn discoverKey(case: *testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store.Store = undefined;
+    try testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const request = try reservation(&storage);
+    const inquiry = inquire(&request);
+    try save(&storage, &request);
+    const absent = try Create.discover(&storage, inquiry);
+    try std.testing.expect(absent.pending == null and absent.receipt == null);
+    try enqueue(&storage);
+    try testing.exec(&storage, "UPDATE session_outbox SET sender_seq=sender_seq+1", .{});
+    try std.testing.expect((try Create.discover(&storage, inquiry)).pending == null);
+    try testing.exec(&storage, "UPDATE session_outbox SET sender_seq=sender_seq-1", .{});
+    const pending = try Create.discover(&storage, inquiry);
+    try std.testing.expect(pending.receipt == null and pending.pending.?.same_origin);
+    try std.testing.expectEqualDeep(request.key, pending.pending.?.key);
+    try std.testing.expectEqualDeep(request.input_digest, pending.pending.?.input_digest);
+    for ([_][]const u8{ "", "config", "config\x00kez", "config\x00key\x00" }) |other| {
+        var different = inquiry;
+        different.command_key = other;
+        const miss = try Create.discover(&storage, different);
+        try std.testing.expect(miss.pending == null and miss.receipt == null);
+    }
+    var foreign = inquiry;
+    foreign.source = .message;
+    try std.testing.expect(!(try Create.discover(&storage, foreign)).pending.?.same_origin);
+    foreign = inquiry;
+    foreign.sender.seq += 1;
+    try std.testing.expect(!(try Create.discover(&storage, foreign)).pending.?.same_origin);
+
+    try std.testing.expectEqual(.applied, storage.receiveCreate(request.key, .{}));
+    const installed = try Create.discover(&storage, inquiry);
+    try std.testing.expectEqualDeep(pending.pending, installed.pending);
+    try std.testing.expect(installed.receipt.?.accepted);
+    try std.testing.expectEqualStrings(request.key.child(), installed.receipt.?.target.slice());
+    try testing.exec(&storage, "UPDATE session_outbox SET answer=1", .{});
+    const completed = try Create.discover(&storage, inquiry);
+    try std.testing.expect(completed.pending == null);
+    try std.testing.expectEqualDeep(request.input_digest, completed.receipt.?.input_digest);
+
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    const root = try testing.configureTestSession(&storage, "");
+    const ticket = try storage.durableTicket();
+    var empty = inquiry;
+    empty.command_key = "";
+    const existing = try Create.discover(&storage, empty);
+    try std.testing.expectEqual(store.TicketState.durable, storage.ticketState(ticket));
+    try std.testing.expect(existing.pending == null);
+    try std.testing.expectEqualStrings(root.slice(), existing.receipt.?.target.slice());
+}
+
+test "creation request discovery and ordinary creation redraw installed and aborted refs" {
+    try testing.forEachEngine(redrawReserved);
+}
+
+fn redrawReserved(case: *testing.Case) !void {
+    const Entropy = struct {
+        var draws: ?usize = null;
+        fn random(_: ?*anyopaque, bytes: []u8) std.Io.RandomSecureError!void {
+            @memset(bytes, @intCast((draws orelse 0) % 3));
+            if (draws) |*count| count.* += 1;
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.randomSecure = Entropy.random;
+    var io = std.testing.io;
+    io.vtable = &vtable;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store.Store = undefined;
+    Entropy.draws = null;
+    try testing.testingStore(case, &storage, &tmp, io);
+    defer storage.close() catch unreachable;
+    var request = try reservation(&storage);
+    try std.testing.expectEqualStrings("000000", &request.key.sender.ref);
+    request.key.target.ref = "111111".*;
+    try save(&storage, &request);
+    try enqueue(&storage);
+    try std.testing.expectEqual(.aborted, storage.abortCreate(request.key, .{}));
+    try testing.exec(&storage, "UPDATE session_outbox SET answer=0", .{});
+    Entropy.draws = 0;
+    const discovery = try Create.discover(&storage, inquire(&request));
+    try std.testing.expect(discovery.pending == null and !discovery.receipt.?.accepted);
+    try std.testing.expectEqualStrings("222222", &discovery.candidate);
+    try std.testing.expectEqual(3, Entropy.draws.?);
+    Entropy.draws = 0;
+    const root = try testing.configureTestSession(&storage, "after-abort");
+    try std.testing.expectEqualStrings("222222", root.slice());
+}
+
+test "creation request birth remains above the reserved sequence on reopen and MySQL rerun" {
+    try testing.forEachEngine(reservedFloor);
+}
+
+fn reservedFloor(case: *testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store.Store = undefined;
+    const reserved = blk: {
+        try testing.testingStore(case, &storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        var request = try reservationTemplate(&storage);
+        const seq = try issueBirth(&storage, &request);
+        try std.testing.expectEqual(seq, try testing.queryU64(&storage, "SELECT target_seq FROM session_create", .{}));
+        try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM session WHERE created_seq=?1", .{seq}));
+        try testing.exec(&storage, "UPDATE store_lane SET created_seq_mark=?1", .{request.key.sender.seq});
+        break :blk seq;
+    };
+    try testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const before = if (case.rerun) storage.engine.mysql.state.testing_shape.reconnects else 0;
+    const next = try testing.configureTestSession(&storage, "after-reopen");
+    if (case.rerun) try std.testing.expect(storage.engine.mysql.state.testing_shape.reconnects > before);
+    const seq = try testing.queryU64(&storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{next.slice()});
+    try std.testing.expectEqual(reserved + 1, seq);
+    try testing.exec(&storage, "UPDATE session_create SET target_seq=9223372036854775807", .{});
+    try testing.reloadIdentities(&storage);
+    try std.testing.expectError(error.IdentityExhausted, issueBirth(&storage, null));
+}
+
 pub fn measureCreate(meter: *@import("../tests.zig").RoundMeter, replies: *testing.ReplyDigest) !void {
     const storage = meter.storage;
     var request = try reservation(storage);
@@ -243,13 +398,17 @@ pub fn measureCreate(meter: *@import("../tests.zig").RoundMeter, replies: *testi
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     meter.start();
+    const discovery = try Create.discover(storage, inquire(&request));
+    try meter.stop(.discoverCreate);
+    try std.testing.expect(discovery.pending == null and discovery.receipt == null);
+    meter.start();
     const receive = try Create.prepare(storage, request.key, .receive, arena.allocator());
     try meter.stop(.prepareCreate);
     meter.start();
     try std.testing.expectEqual(.applied, replies.keep(Create.write(storage, receive, .{})));
     try meter.stop(.receiveCreate);
 
-    request.key.target = .{ .ref = "k7m2qx".*, .seq = try issueBirth(storage) };
+    request.key.target = .{ .ref = "k7m2qx".*, .seq = try issueBirth(storage, null) };
     request.key.outbox_id += 1;
     request.command_key = try .from("budget-abort-create");
     try save(storage, &request);
@@ -283,7 +442,9 @@ fn isolatedWriters(case: *testing.Case) !void {
         const receive = try Create.prepare(&storage, request.key, .receive, arena.allocator());
         try testing.failReadsOf(&storage, "session_create_capture");
         const abort = try Create.prepare(&storage, request.key, .abort, arena.allocator());
-        try testing.failReadsOf(&storage, "session_create");
+        if (case.rerun) {
+            try testing.failReadsExcept(&storage, "session_create", "target_seq");
+        } else try testing.failReadsOf(&storage, "session_create");
         if (abort_first) {
             try std.testing.expectEqual(.aborted, Create.write(&storage, abort, .{}));
             try std.testing.expectEqual(.aborted, Create.write(&storage, receive, .{}));
@@ -352,14 +513,16 @@ fn terminalDecision(case: *testing.Case) !void {
 }
 
 fn sessionRow(storage: *store.Store, arena: std.mem.Allocator, table: []const u8, session: []const u8) ![]const ?[]const u8 {
-    const saved = try testing.tableRows(storage, arena, table);
+    return findSession(try testing.tableRows(storage, arena, table), session);
+}
+
+fn findSession(saved: testing.TableRows, session: []const u8) ![]const ?[]const u8 {
     try std.testing.expectEqualStrings("session_ref", saved.names[0]);
     for (saved.rows) |row| if (std.mem.eql(u8, row[0].?, session)) return row;
     return error.MissingSession;
 }
 
 fn receiveOnlyChild(storage: *store.Store, request: *const creation.Request) !void {
-    try save(storage, request);
     const parent = &request.key.sender.ref;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -403,9 +566,185 @@ fn personMessage(case: *testing.Case) !void {
     request.catalog = .{ .catalog_content_id = text, .content_id = text, .text = .{ .bytes = 0 } };
     request.compaction_choice = true;
     request.captures = &.{.{ .kind = .skill, .name_or_directory = "review", .content_id = text }};
+    try save(&storage, &request);
     try receiveOnlyChild(&storage, &request);
     try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM session s JOIN session_revision r ON r.session_ref=s.session_ref JOIN command c ON c.command_key=r.command_key JOIN admission m ON m.command_key=c.command_key JOIN context_capture k ON k.admission_id=m.admission_id JOIN conversation_entry e ON e.session_ref=s.session_ref " ++
         "WHERE s.session_ref='v948er' AND s.compaction_default_derived=1 AND r.revision=1 AND c.kind=2 AND c.accepted=1 AND c.created=0 AND c.revision=0 AND c.primary_content_id=m.content_id AND m.content_id=?1 AND m.source_kind=1 AND m.sender_session_ref IS NULL AND e.session_position=1 AND e.catalog_content_id=?2 AND m.admission_position=2 AND k.name='review'", .{ request.task_content_id.?, text }));
+}
+
+const Reserve = struct {
+    pub const Guards = error{SessionUpdateFailed};
+    configuring: fixtures.TestingConfiguring(struct {}),
+    source: creation.Source,
+    command_key: []const u8,
+    digest: [32]u8,
+    action: ?creation.Action = null,
+    message: ?*const wire.ContentField = null,
+    bound: *const skills.Bound = &.{},
+    text: content.Import = undefined,
+    task_id: ?u64 = null,
+    importing: skills.ImportingBound = undefined,
+    key: creation.Key = undefined,
+
+    pub fn step(self: *Reserve, r: anytype, ran: u32) !fixtures.TestingAsk {
+        const Saving = @import("../domain/content_parts.zig").Saving;
+        const preparing = &self.configuring;
+        if (ran == 0) r.resetDeclarations();
+        if (preparing.frozen == null) {
+            if (try preparing.step(r, ran) == .round) return .round;
+            try std.testing.expect(preparing.frozen != null);
+            self.importing = try .init(r.declarationArena(), self.bound);
+            if (self.source != .configure) {
+                self.text = if (self.message) |field| content.sealedIdentity(field) else .ofBytes(task, false);
+                content.lookup(r, &self.text);
+                return .round;
+            }
+        } else if (self.task_id == null) {
+            self.task_id = if (self.message) |field|
+                try Saving.saveSealed(r, preparing.storage.io, &self.text, field, r.faults())
+            else
+                try Saving.saveBytes(r, &self.text, task, r.faults());
+        } else try self.importing.save(r, r.faults());
+        if (self.importing.lookupNext(r)) return .round;
+        const parent = &preparing.reads.inherited;
+        const request = try preparing.frozen.?.reservation(r.declarationArena(), .{
+            .sender = .{ .ref = parent.head.ref, .seq = parent.created_seq.get() },
+            .outbox_id = try r.identity(.outbox_id),
+            .source = self.source,
+            .command_key = self.command_key,
+            .input_digest = self.digest,
+            .task_content_id = self.task_id,
+            .action = self.action,
+            .captures = self.importing.captures.items,
+        });
+        try creation.save(r, request);
+        self.key = request.key;
+        return .commit;
+    }
+
+    fn run(self: *Reserve) !void {
+        const storage = self.configuring.storage;
+        self.configuring.reserved_ref = "v948er".*;
+        self.configuring.parent_creation = switch (self.source) {
+            .configure, .message => .configure,
+            .attached_agent => .attached_agent,
+            .standalone_agent => .standalone_agent,
+        };
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const tables = [_][]const u8{ "session", "session_state", "session_revision", "command", "admission", "context_capture", "conversation_entry", "session_child", "session_outbox", "action_operation" };
+        var rows: [tables.len]testing.TableRows = undefined;
+        for (tables, &rows) |table, *before| before.* = try testing.tableRows(storage, arena.allocator(), table);
+        {
+            const entry = try store.enter(storage, .none);
+            defer entry.release();
+            try fixtures.TestingScript(Reserve).run(&entry, self);
+        }
+        for (tables, &rows) |table, *before| try std.testing.expectEqualDeep(before.*, try testing.tableRows(storage, arena.allocator(), table));
+        const saved = try load(storage, arena.allocator(), self.key);
+        try std.testing.expectEqualStrings("v948er", self.key.child());
+        try std.testing.expectEqualStrings(self.command_key, saved.command_key.slice());
+        try std.testing.expectEqualDeep(self.digest, saved.input_digest);
+        try std.testing.expectEqual(self.source, saved.source);
+        try std.testing.expectEqual(self.task_id, saved.task_content_id);
+        try std.testing.expectEqual(self.configuring.configuration.instructions.state == .value, saved.supplied_instructions);
+        try std.testing.expectEqualDeep(self.importing.captures.items, saved.captures);
+        try expectAction(self.action, saved.action);
+        if (self.source == .configure) {
+            try std.testing.expectEqual(.applied, storage.receiveCreate(self.key, .{}));
+        } else try receiveOnlyChild(storage, &saved);
+    }
+};
+
+const task = "inspect the build";
+const initial: skills.Initial = .{ .ready = .{ .encoded = "catalog metadata", .instruction = "catalog instruction" } };
+const bound: skills.MessageCapture = .{ .bound = .{
+    .skills = &.{ .{ .name = "review", .bytes = "review notes" }, .{ .name = "build", .bytes = "build notes" } },
+    .agents_md = &.{
+        .{ .directory = "/work", .text = "first" },
+        .{ .directory = "/work/lib", .text = "first" },
+        .{ .directory = "/work", .text = "first" },
+        .{ .directory = "/work", .text = "other" },
+        .{ .directory = "/work", .text = "first" },
+        .{ .directory = "/work", .text = "first" },
+    },
+} };
+
+fn compareChild(storage: *store.Store, prior: []const u8, source: creation.Source, catalog: bool) !void {
+    const settings = (try store.readSessionForTesting(storage, prior)).?;
+    var actual = (try store.readSessionForTesting(storage, "v948er")).?;
+    actual.created_at = settings.created_at;
+    try expectSettings(&settings, &actual);
+    try std.testing.expectEqual(1, actual.revision);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const revisions = try testing.tableRows(storage, arena.allocator(), "session_revision");
+    const previous = try findSession(revisions, prior);
+    const revision = try findSession(revisions, "v948er");
+    for (revisions.names, previous, revision) |name, before, after| {
+        if (std.mem.eql(u8, name, "session_ref") or std.mem.eql(u8, name, "command_key")) continue;
+        for (@import("../catalog.zig").stamp_columns) |stamp| {
+            if (std.mem.eql(u8, name, stamp)) break;
+        } else try std.testing.expectEqualDeep(before, after);
+    }
+    try std.testing.expectEqual(1, try testing.queryU64(storage, "SELECT count(*) FROM session s JOIN session p ON p.session_ref=?1 JOIN session_state ss ON ss.session_ref=s.session_ref JOIN session_state ps ON ps.session_ref=p.session_ref " ++
+        "WHERE s.session_ref='v948er' AND s.creator_ref=p.creator_ref AND s.workspace_digest=p.workspace_digest AND ss.offer_key=ps.offer_key AND ss.offer_set=ps.offer_set AND coalesce(s.compaction_default_derived,-1)=coalesce(p.compaction_default_derived,-1)", .{prior}));
+    try std.testing.expectEqual(1, try testing.queryU64(storage, "SELECT count(*) FROM command c JOIN command p ON p.target=?1 WHERE c.target='v948er' AND c.input_digest=p.input_digest AND c.kind=p.kind AND c.created=p.created AND c.revision=p.revision AND coalesce(c.primary_content_id,0)=coalesce(p.primary_content_id,0)", .{prior}));
+    try std.testing.expectEqual(@intFromBool(catalog), try testing.queryU64(storage, "SELECT count(*) FROM conversation_entry WHERE session_ref='v948er'", .{}));
+    try std.testing.expectEqual(@intFromBool(catalog), try testing.queryU64(storage, "SELECT count(*) FROM conversation_entry e JOIN conversation_entry p ON p.session_ref=?1 AND e.entry_ordinal=p.entry_ordinal AND e.session_position=p.session_position AND e.entry_kind=p.entry_kind AND e.catalog_content_id=p.catalog_content_id AND e.content_id=p.content_id WHERE e.session_ref='v948er'", .{prior}));
+    if (source == .configure) {
+        try std.testing.expectEqual(0, try testing.queryU64(storage, "SELECT count(*) FROM admission WHERE session_ref='v948er'", .{}));
+        return;
+    }
+    try std.testing.expectEqual(1, try testing.queryU64(storage, "SELECT count(*) FROM admission m JOIN admission a ON a.session_ref=?1 WHERE m.session_ref='v948er' AND m.content_id=a.content_id AND m.admission_position=a.admission_position AND m.source_kind=a.source_kind AND coalesce(m.sender_session_ref,'')=coalesce(a.sender_session_ref,'')", .{prior}));
+    try std.testing.expectEqual(6, try testing.queryU64(storage, "SELECT count(*) FROM context_capture WHERE session_ref='v948er'", .{}));
+    try std.testing.expectEqual(6, try testing.queryU64(storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1", .{prior}));
+    try std.testing.expectEqual(6, try testing.queryU64(storage, "SELECT count(*) FROM context_capture k JOIN context_capture p ON p.session_ref=?1 AND k.sequence=p.sequence AND k.kind=p.kind AND k.content_id=p.content_id WHERE k.session_ref='v948er' AND ((k.position=p.position AND k.name=p.name) OR (k.directory=p.directory AND k.directory_digest=p.directory_digest))", .{prior}));
+}
+
+test "creation request freezes Configure and Message before receiving the same child as local creation" {
+    try testing.forEachEngine(clientCreation);
+}
+
+fn clientCreation(case: *testing.Case) !void {
+    for ([_]creation.Source{ .configure, .message }) |source| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: store.Store = undefined;
+        try testing.testingStore(case, &storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        const parent = try testing.configureTestSession(&storage, "parent");
+        var spec = try fixtures.testingAgentSpec(&.{"bash"}, "ask");
+        spec.parent.state = .value;
+        try spec.parent.value.set(parent.slice());
+        if (source == .configure) spec.instructions = .{ .state = .value, .length = 0, .digest = @import("../../content_string.zig").digest("") };
+        var configure: wire.ConfigureCommand = .{ .configuration = spec, .key = try .from("config\x00key") };
+        var message: wire.MessageCommand = .{
+            .configuration = spec,
+            .key = try .from("message\x00key"),
+            .text = .{ .state = .value, .borrowed = task.ptr, .length = task.len, .digest = @import("../../content_string.zig").digest(task) },
+        };
+        const configuring = source == .configure;
+        var receipt: @import("../../command_reply.zig").CreationConfiguration = undefined;
+        try receipt.tools.set("unpublished");
+        var reserve: Reserve = .{
+            .configuring = .{ .storage = &storage, .session = "", .configuration = &spec, .initial_skills = &initial, .receipt = &receipt },
+            .source = source,
+            .command_key = if (configuring) configure.key.slice() else message.key.slice(),
+            .digest = if (configuring) configure.semanticDigest() else message.semanticDigest(),
+            .message = if (configuring) null else &message.text,
+            .bound = if (configuring) &.{} else &bound.bound,
+        };
+        try reserve.run();
+        try std.testing.expectEqualStrings("unpublished", receipt.tools.slice());
+        try configure.key.set("local-config");
+        try message.key.set("local-message");
+        const prior = if (configuring)
+            (try storage.configureWithInitialSkills(&configure, null, &initial, .{})).accepted.session
+        else
+            storage.submitMessageCapturedSkills(&message, null, &initial, &bound, .{}).accepted.session;
+        try compareChild(&storage, prior.slice(), source, true);
+    }
 }
 
 test "creation request matches start_agent settings, task receipt and captures in both attachment modes" {
@@ -413,7 +752,6 @@ test "creation request matches start_agent settings, task receipt and captures i
 }
 
 fn agentTask(case: *testing.Case) !void {
-    const fixtures = @import("../tests.zig");
     for ([_]bool{ true, false }) |attached| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -424,41 +762,33 @@ fn agentTask(case: *testing.Case) !void {
         var create = try testing.completeConfiguration("parent", "", try testing.canonicalCwd(std.testing.io, &path), "model-a");
         create.configuration.tools = try .of(&.{"start_agent"});
         const parent = (try storage.configure(&create, .{})).accepted.session;
-        const task = "inspect the build";
-        try testing.submitTestMessage(&storage, &tmp, "input", "input", parent.slice(), task);
+        try testing.submitTestMessage(&storage, &tmp, "input", "input", parent.slice(), "start the agent");
         const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
         try fixtures.settleCallsForTesting(&storage, &tmp, model, "call", &.{.{ .item_id = "item", .name = "start_agent", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }});
         const action = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
         var spec = try fixtures.testingAgentSpec(&.{}, "ask");
         var commits: fixtures.TestingCommits = .{};
-        const bound: @import("../domain/skills.zig").MessageCapture = .{ .bound = .{ .skills = &.{.{ .name = "review", .bytes = task }}, .agents_md = &.{.{ .directory = "/work", .text = task }} } };
-        try std.testing.expectEqual(.started, try storage.startAgentWithInitialSkills(action.binding, parent.slice(), task, attached, &spec, commits.callback(), null, &bound, .{}));
-        const prior = commits.calls[0].session.slice();
-        const text = try testing.queryU64(&storage, "SELECT content_id FROM admission WHERE session_ref=?1", .{prior});
-        const seq = try testing.queryU64(&storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{parent.slice()});
-        const settings = (try store.readSessionForTesting(&storage, prior)).?;
-        var digest = std.crypto.hash.sha2.Sha256.init(.{});
-        digest.update("rui/core/start_agent/v1");
-        digest.update(&@import("../../content_string.zig").digest(task));
-        const request: creation.Request = .{
-            .key = .{ .sender = .{ .ref = parent.slice()[0..6].*, .seq = seq }, .target = .{ .ref = "v948er".*, .seq = seq + 2 }, .outbox_id = 1 },
-            .creator = parent.slice()[0..6].*,
-            .source = if (attached) .attached_agent else .standalone_agent,
-            .command_key = try .from("rui.core/start_agent/999"),
-            .input_digest = digest.finalResult(),
-            .workspace_digest = store.workspaceDigest(settings.workspace.slice()),
-            .settings = settings,
-            .task_content_id = text,
-            .action = .{ .action_id = 999, .parent_operation_id = 23, .turn_id = 34, .choice = .{ .model = settings.model, .connection = settings.provider } },
-            .captures = &.{ .{ .kind = .skill, .name_or_directory = "review", .content_id = text }, .{ .kind = .agents_md, .name_or_directory = "/work", .content_id = text } },
+        spec.parent.state = .value;
+        try spec.parent.value.set(parent.slice());
+        var buffer: [@import("../../idempotency_key.zig").max_bytes]u8 = undefined;
+        const binding: creation.Action = .{
+            .action_id = 999,
+            .parent_operation_id = action.binding.parent_operation_id,
+            .turn_id = action.binding.turn_id,
+            .choice = if (attached) null else .{ .model = try .from("model-a"), .connection = connection.Name.parse("codex").? },
         };
-        try receiveOnlyChild(&storage, &request);
-        var actual = (try store.readSessionForTesting(&storage, "v948er")).?;
-        actual.created_at = settings.created_at;
-        try expectSettings(&settings, &actual);
-        try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM admission m JOIN command c ON c.command_key=m.command_key JOIN admission a ON a.session_ref=?1 JOIN command p ON p.command_key=a.command_key " ++
-            "WHERE m.session_ref='v948er' AND m.command_key=?2 AND m.content_id=a.content_id AND m.admission_position=a.admission_position AND m.source_kind=a.source_kind AND m.sender_session_ref=a.sender_session_ref AND c.kind=p.kind AND c.created=p.created AND c.revision=p.revision AND c.primary_content_id=p.primary_content_id AND c.input_digest=p.input_digest", .{ prior, request.command_key.slice() }));
-        try std.testing.expectEqual(2, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture k JOIN context_capture p ON p.session_ref=?1 AND k.sequence=p.sequence AND k.kind=p.kind AND k.content_id=p.content_id WHERE k.session_ref='v948er' AND ((k.position=p.position AND k.name=p.name) OR (k.directory=p.directory AND k.directory_digest=p.directory_digest))", .{prior}));
+        const catalog = if (attached) &initial else null;
+        var reserve: Reserve = .{
+            .configuring = .{ .storage = &storage, .session = "", .configuration = &spec, .initial_skills = catalog },
+            .source = if (attached) .attached_agent else .standalone_agent,
+            .command_key = commands.startAgentKey(&buffer, binding.action_id),
+            .digest = commands.startAgentDigest(&@import("../../content_string.zig").digest(task)),
+            .action = binding,
+            .bound = &bound.bound,
+        };
+        try reserve.run();
+        try std.testing.expectEqual(.started, try storage.startAgentWithInitialSkills(action.binding, parent.slice(), task, attached, &spec, commits.callback(), catalog, &bound, .{}));
+        try compareChild(&storage, commits.calls[0].session.slice(), reserve.source, catalog != null);
     }
 }
 
