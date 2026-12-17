@@ -2828,4 +2828,19 @@ pub const steps = [_]Step{
             "ALTER TABLE session ADD COLUMN follow_defaults TINYINT",
         },
     },
+    .{
+        .sqlite = &.{
+            "ALTER TABLE session_child ADD COLUMN since INTEGER CHECK(since IS NULL OR since>0)",
+            "ALTER TABLE session_child ADD COLUMN last_mail_id INTEGER CHECK(last_mail_id IS NULL OR last_mail_id>0)",
+            "ALTER TABLE session_outbox ADD COLUMN since INTEGER CHECK(since IS NULL OR since>0)",
+            "CREATE INDEX session_child_since ON session_child(sender_ref,sender_seq,retired,since)",
+            "CREATE INDEX session_outbox_sender ON session_outbox(sender_ref,sender_seq,outbox_id)",
+        },
+        .mysql = &.{
+            "ALTER TABLE session_child ADD COLUMN since BIGINT, ADD COLUMN last_mail_id BIGINT",
+            "ALTER TABLE session_outbox ADD COLUMN since BIGINT",
+            "CREATE INDEX session_child_since ON session_child(sender_ref,sender_seq,retired,since)",
+            "CREATE INDEX session_outbox_sender ON session_outbox(sender_ref,sender_seq,outbox_id)",
+        },
+    },
 };

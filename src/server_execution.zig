@@ -1553,7 +1553,7 @@ const NativeTurn = struct {
         defer arena.deinit();
         const receipt = switch (mail.row.kind) {
             .stop => store.receiveStop(&mail, faults),
-            .ending, .input, .event => blk: {
+            .ending, .input, .event, .owed => blk: {
                 const answer = if (mail.ending) |*ending| ending.answer else null;
                 const captured: ?store_module.MessageCapture = if (answer) |reference|
                     session_skills.bindTo(arena.allocator(), self.run.shared.io, store, mail.target(), .{ .stored = .{ .store = store, .reference = reference } }) catch |err| switch (err) {
