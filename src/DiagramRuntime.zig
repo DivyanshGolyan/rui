@@ -155,6 +155,12 @@ const Workspace = struct {
     }
 };
 
+fn stopped(raw: ?*anyopaque) bool {
+    const task: *ClientTask = @ptrCast(@alignCast(raw.?));
+    task.requests().check() catch return true;
+    return false;
+}
+
 fn convert(raw: *anyopaque, task: *ClientTask) !void {
     if (!enabled) return error.Disabled;
     const self = runtime(raw);
@@ -169,7 +175,10 @@ fn convert(raw: *anyopaque, task: *ClientTask) !void {
         try self.io.sleep(.fromMilliseconds(4), .awake);
         try task.requests().check();
     }
-    const png = try request.png(pele, profile, graph.allocator(), raster.allocator(), if (self.cache) |*cache| cache else null);
+    const png = try request.png(pele, profile, graph.allocator(), raster.allocator(), .{
+        .cache = if (self.cache) |*cache| cache else null,
+        .stop = .{ .context = task, .check = stopped },
+    });
     defer raster.allocator().free(png);
     try task.requests().check();
     if (png.len < 24 or png.len > 256 * 1024 or !std.mem.eql(u8, png[0..8], "\x89PNG\r\n\x1a\n") or !std.mem.eql(u8, png[12..16], "IHDR")) return error.InvalidImage;
@@ -342,11 +351,18 @@ test "Mermaid scratch hit needs only PNG bytes and failed rasterization releases
     const file = try tmp.dir.createFile(t.io, "cache", .{ .read = true });
     defer file.close(t.io);
     var cache = Cache.init(t.io, file, 1024 * 1024);
-    try t.expectError(error.OutOfMemory, request.png(pele, profile, graph.allocator(), raster.allocator(), &cache));
+    try t.expectError(error.OutOfMemory, request.png(pele, profile, graph.allocator(), raster.allocator(), .{ .cache = &cache }));
     try t.expectEqual(0, graph.used);
     try t.expectEqual(0, raster.used);
     raster.budget = raster_limit;
-    const cold = try request.png(pele, profile, graph.allocator(), raster.allocator(), &cache);
+    var obsolete: ClientTask = .{ .io = t.io };
+    obsolete.cancel();
+    try t.expectError(error.Canceled, request.png(pele, profile, t.allocator, t.allocator, .{
+        .cache = &cache,
+        .stop = .{ .context = &obsolete, .check = stopped },
+    }));
+    try t.expect(try cache.get(t.allocator, request.digest(profile)) == null);
+    const cold = try request.png(pele, profile, graph.allocator(), raster.allocator(), .{ .cache = &cache });
     const len = cold.len;
     const digest = std.hash.Wyhash.hash(0, cold);
     try t.expectEqual(0, graph.used);
@@ -354,7 +370,7 @@ test "Mermaid scratch hit needs only PNG bytes and failed rasterization releases
     raster.allocator().free(cold);
     graph.budget = 0;
     raster.budget = len;
-    const hit = try request.png(pele, profile, graph.allocator(), raster.allocator(), &cache);
+    const hit = try request.png(pele, profile, graph.allocator(), raster.allocator(), .{ .cache = &cache });
     try t.expectEqual(digest, std.hash.Wyhash.hash(0, hit));
     try t.expectEqual(len, raster.used);
     raster.allocator().free(hit);

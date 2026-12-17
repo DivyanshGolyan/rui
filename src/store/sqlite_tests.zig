@@ -415,7 +415,7 @@ pub fn writeRows(database: *c.sqlite3, out: *std.Io.Writer) !void {
 
 pub fn marksAtRows() [:0]const u8 {
     comptime {
-        var sql: []const u8 = "UPDATE store SET ";
+        var sql: []const u8 = "UPDATE store_lane SET ";
         for (store_schema.issued_identities, 0..) |issued, index| sql = sql ++ (if (index == 0) "" else ",") ++ issued.mark() ++ "=(SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table ++ ")";
         const terminated = sql ++ "\x00";
         return terminated[0..sql.len :0];

@@ -154,6 +154,7 @@ pieces: reads.Env.Pieces = .{},
 pace: FeedPolicy.Pace = .{},
 answering_read: ?host_link.Ticket = null,
 answering_reveal: ?Asks.Reading = null,
+restoring_pin: ?feed_window.Feed.Pin = null,
 reading: struct {
     opening: FeedPolicy.Opening = .{},
     fills: FeedPolicy.Fills = .{},
@@ -442,7 +443,41 @@ pub fn retryOpening(self: *Self) void {
     _ = self.reading.opening.retry();
 }
 
+pub const ReadingPosition = @import("relaunch_window.zig").ReadingPosition;
+
+pub fn readingPosition(self: *const Self) ?ReadingPosition {
+    if (self.session.len != session_id.bytes) return null;
+    const saved: ReadingPosition = .{ .session = self.session[0..session_id.bytes].*, .pin = self.restoring_pin orelse switch (self.screen.anchor.anchor) {
+        .end => return null,
+        .at => |pin| pin,
+    } };
+    return if (saved.valid()) saved else null;
+}
+
+pub fn restoreReadingPosition(self: *Self, saved: ReadingPosition) void {
+    if (!saved.valid() or !std.mem.eql(u8, &saved.session, self.session) or self.asks.reveal != .none) return;
+    self.revealActivity(saved.pin.key);
+    self.restoring_pin = saved.pin;
+}
+
+fn cancelReadingPosition(self: *Self) void {
+    if (self.restoring_pin != null) self.dropOpenRequest();
+}
+
+fn installReadingPosition(self: *Self) bool {
+    const pin = self.restoring_pin orelse return false;
+    const window = &self.screen.feed;
+    if (window.indexOf(pin.key) == null) return false;
+    const anchor = &self.screen.anchor;
+    anchor.* = .{ .anchor = .{ .at = pin } };
+    const entries = window.anchored(anchor, self.screen.textLayout(), self.app_content.presentation());
+    anchor.replace(entries[window.indexOf(anchor.anchor.at.key).?]);
+    self.cancelReadingPosition();
+    return true;
+}
+
 pub fn revealActivity(self: *Self, key: feed_window.Key) void {
+    self.restoring_pin = null;
     _ = self.asks.update(.{ .reveal = key });
 }
 
@@ -1026,6 +1061,7 @@ fn blurDraft(self: *Self) bool {
 
 fn appCapture(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    if (event == .mouse and event.mouse.type == .press) self.cancelReadingPosition();
     if (event == .focus_out) {
         if (self.blurDraft()) ctx.redraw = true;
         if (self.cancelSelections(.interaction)) ctx.redraw = true;
@@ -1225,6 +1261,7 @@ pub fn keyOwner(self: *Self) Root.Keys {
 
 fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @import("app_input.zig").Effects.Delivery) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    self.cancelReadingPosition();
     const clear_armed = self.clear_arm.take();
     if (self.presence != .here) return;
     if (self.keptViewing()) |viewing| return self.viewerKey(ctx, event, viewing);
@@ -3534,7 +3571,7 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !reader_policy.Progress {
                 const job = self.freeze(.fill);
                 job.request.feed_read = .fill_below;
                 job.request.reveal = key;
-                try self.launch(job, reads.reveal);
+                try self.launch(job, if (self.restoring_pin != null) reads.readPosition else reads.reveal);
             },
             .open => |request| {
                 const job = self.freeze(.tool);
@@ -3937,6 +3974,7 @@ fn shownWork(self: *const Self) protocol.session_work.Kind {
 }
 
 fn scroll(self: *Self, down: bool, rows: usize) !void {
+    self.restoring_pin = null;
     _ = self.asks.update(.scrolled);
     const screen = self.screen;
     if (screen.view == .feed) {
@@ -3995,6 +4033,7 @@ fn imageRefresh(self: *Self) ?feed_window.Window.ImageRefresh {
 }
 
 fn dropOpenRequest(self: *Self) void {
+    self.restoring_pin = null;
     _ = self.asks.update(.dropped);
 }
 
@@ -4126,6 +4165,7 @@ fn feedStateAt(self: *Self, now_ns: @FieldType(FeedPolicy.State, "now_ns")) Feed
 }
 
 fn jumpToEnd(self: *Self) !void {
+    self.cancelReadingPosition();
     try self.screen.latest();
     if (self.prospective != null) return;
     switch (self.reading.opening.jumpToEnd(self.screen.feed.at_end)) {
@@ -4365,21 +4405,26 @@ fn settleReader(self: *Self) !void {
     if (plan.capture_failed) self.app_info.capture(.failed);
     if (plan.failure) |err| return err;
     switch (plan.then) {
-        .lost => {
-            if (joined.reveal) |read| _ = self.asks.update(.{ .reveal_settled = .{ .read = read, .completed = null } });
-            self.reading.diagnostic.update(.lost);
-            self.inspection.update(.ended);
-            self.pace.update(.poll_now);
-        },
-        .reveal => {
-            if (plan.retry) {
-                self.revealActivity(request.reveal.?);
-            } else if (end != .complete or self.job.result.landed == null or request.feed_page == null) {
-                _ = self.asks.update(.{ .reveal_settled = .{ .read = joined.reveal.?, .completed = null } });
-                self.notice.update(.{ .post = Say.attention("Activity target unavailable.") });
-            } else {
-                const effect = self.asks.update(.{ .reveal_settled = .{ .read = joined.reveal.?, .completed = self.pageAsked() } });
-                if (effect == .show_reveal) _ = try self.resumeReveal(effect.show_reveal);
+        .lost, .reveal => {
+            if (joined.reveal) |read| switch (self.asks.settleReveal(read, .{
+                .restoring = self.restoring_pin != null,
+                .lost = plan.lose_host,
+                .retry = plan.retry,
+                .complete = end == .complete,
+                .landed = self.job.result.landed != null,
+                .has_page = request.feed_page != null,
+                .current_request = self.pageAsked(),
+            })) {
+                .none => {},
+                .discard_pin => self.cancelReadingPosition(),
+                .retry => |key| self.revealActivity(key),
+                .unavailable => self.notice.update(.{ .post = Say.attention("Activity target unavailable.") }),
+                .install => |accepted| _ = try self.resumeReveal(accepted),
+            };
+            if (plan.lose_host) {
+                self.reading.diagnostic.update(.lost);
+                self.inspection.update(.ended);
+                self.pace.update(.poll_now);
             }
         },
         .show => |show| {
@@ -4401,6 +4446,7 @@ fn settleReader(self: *Self) !void {
 }
 
 fn failReveal(self: *Self, accepted: Asks.Acceptance) void {
+    if (self.restoring_pin != null) return self.cancelReadingPosition();
     _ = self.asks.update(.{ .installation_failed = accepted });
     self.notice.update(.{ .post = Say.attention("Activity target unavailable.") });
 }
@@ -4414,7 +4460,10 @@ fn resumeReveal(self: *Self, accepted: Asks.Acceptance) !reader_policy.Progress 
 fn installReveal(self: *Self, accepted: Asks.Acceptance) !void {
     const request = &self.job.request;
     if (!std.meta.eql(accepted.read.key, request.reveal.?)) return self.failReveal(accepted);
-    if (!self.watchValid(.complete)) return self.revealActivity(accepted.read.key);
+    if (!self.watchValid(.complete)) {
+        if (self.restoring_pin != null) return self.cancelReadingPosition();
+        return self.revealActivity(accepted.read.key);
+    }
     if (!reader_policy.answerShows(accepted.read.request, self.pageAsked())) return self.failReveal(accepted);
     const key = self.job.result.landed.?;
     if (self.job.result.near and key.order(request.reveal.?) != .lt) return self.failReveal(accepted);
@@ -4423,6 +4472,7 @@ fn installReveal(self: *Self, accepted: Asks.Acceptance) !void {
         else => return err,
     };
     if (self.screen.feed.indexOf(key) == null) return self.failReveal(accepted);
+    if (self.installReadingPosition()) return;
     self.landOn(key, self.job.result.near);
     _ = self.asks.update(.{ .installed = accepted });
 }
@@ -4470,7 +4520,7 @@ fn showStaged(self: *Self) !void {
         .stale, .count_only => return,
         .stage => |stage| stage,
     };
-    const keep_open = stage.revealed() orelse window.openGroupAt(self.screen.anchor.anchor);
+    const keep_open = if (self.restoring_pin != null) null else stage.revealed() orelse window.openGroupAt(self.screen.anchor.anchor);
     switch (stage.start) {
         .append => {},
         .reveal => |reveal| {
@@ -4534,6 +4584,7 @@ fn showStaged(self: *Self) !void {
         };
     }
     if (stage.revealed()) |key| self.screen.anchor.apply(.{ .pin = .{ .key = key } });
+    if (stage.start == .opening) _ = self.installReadingPosition();
     if (stage.backward) {
         self.screen.anchor.prepend(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation()), self.screen.height, window.edges());
     } else {
@@ -4658,6 +4709,66 @@ fn insertFeed(self: *Self, entry: feed_window.Entry, backward: bool) bool {
         const inserted = if (backward) window.prepend(&.{entry}) else window.append(&.{entry});
         if (inserted) |_| return true else |_| {}
         if (!self.makeFeedRoom(if (backward) .prepend else .append)) return false;
+    }
+}
+
+test "upgrade reading position round trips a wrapped pin, rejects another chat and follows by default" {
+    const held = try HeldFrontend.createWithDrafts("k7m2qx", null);
+    defer held.destroy();
+    const self = &held.self;
+    try seedFeed(held.screen, "first\n" ++ @as([240]u8, @splat('x')) ++ "\n");
+    try seedFeed(held.screen, "newer\n");
+    _ = try held.draw();
+    try std.testing.expect(self.readingPosition() == null);
+    const pin: feed_window.Feed.Pin = .{ .key = .{ .position = 1 }, .line = 1, .row = 1 };
+    held.screen.anchor.apply(.{ .pin = pin });
+    const bytes = try std.json.Stringify.valueAlloc(std.testing.allocator, self.readingPosition().?, .{});
+    defer std.testing.allocator.free(bytes);
+    const parsed = try std.json.parseFromSlice(ReadingPosition, std.testing.allocator, bytes, .{});
+    defer parsed.deinit();
+    held.screen.anchor.follow();
+    self.restoreReadingPosition(.{ .session = "abcdef".*, .pin = pin });
+    self.restoreReadingPosition(.{ .session = parsed.value.session, .pin = .{ .key = .{ .position = 0 } } });
+    try std.testing.expect(self.asks.reveal == .none);
+    self.restoreReadingPosition(parsed.value);
+    try std.testing.expect(self.installReadingPosition());
+    try std.testing.expectEqualDeep(pin, held.screen.anchor.anchor.at);
+    try std.testing.expect(self.asks.reveal == .none);
+}
+
+test "upgrade reading position handles an older page, missing target and input during lookup" {
+    const Worker = struct {
+        fn complete(_: *anyopaque, _: *Task) !void {}
+    };
+    const Case = enum { found, missing, scroll };
+    for (std.enums.values(Case)) |case| {
+        const held = try HeldFrontend.createWithDrafts("k7m2qx", null);
+        defer held.destroy();
+        const self = &held.self;
+        try seedFeed(held.screen, "new tail\n");
+        const file = try held.tmp.dir.createFile(std.testing.io, "target", .{ .read = true });
+        defer file.close(std.testing.io);
+        self.files.inspection = file;
+        const text = "first\nsecond\n";
+        try file.writePositionalAll(std.testing.io, text, 0);
+        const key: feed_window.Key = .{ .position = 9, .ordinal = 2 };
+        self.restoreReadingPosition(.{ .session = "k7m2qx".*, .pin = .{ .key = key, .line = 1 } });
+        const target = (try self.nextRead(.allow_margin)).?.reveal;
+        self.job = .{ .request = .{ .phase = .fill, .feed_read = .fill_below, .reveal = target, .feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = null, .from = null } } };
+        self.job.result.rows[0] = .{ .key = key, .offset = 0, .length = text.len, .tight = false };
+        self.job.result.row_count = 1;
+        self.job.result.low = key;
+        self.job.result.high = key;
+        if (case != .missing) self.job.result.landed = key;
+        try self.launch(&self.job, Worker.complete);
+        if (case == .scroll) try self.scroll(true, 1);
+        try self.settleReader();
+        try std.testing.expectEqual(Landing.ready, landing(self, null));
+        try std.testing.expect(self.restoring_pin == null);
+        try std.testing.expect(self.app_content.selectedSpot() == null);
+        if (case == .found) {
+            try std.testing.expectEqualDeep(feed_window.Feed.Pin{ .key = key, .line = 1 }, held.screen.anchor.anchor.at);
+        } else try std.testing.expect(held.screen.feed.indexOf(.{ .position = 1 }) != null);
     }
 }
 

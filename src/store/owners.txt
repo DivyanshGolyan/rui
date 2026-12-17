@@ -1,4 +1,5 @@
 store store
+store_lane store
 content interned
 content_chunk interned
 content_part interned
