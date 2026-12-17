@@ -16,8 +16,8 @@ pub const Parser = struct {
         destination: Destination = .{},
         saw_delimiter: bool = false,
     };
-    const Hold = enum { literal_at_limit, replay_at_limit };
     const Match = struct { kind: Kind, label: Destination.Range, target: Destination.Range };
+    const Hold = union(enum) { literal, bare: u16, replay_image };
     const Outcome = union(enum) { hold: Hold, match: Match, reject };
     const Finish = enum { lookahead, bare_web, bare_only, replay };
 
@@ -36,10 +36,39 @@ pub const Parser = struct {
     }
 
     pub fn step(self: *Parser, retained: []const u8, input: Input) Outcome {
-        const offset: u16 = @intCast(retained.len);
+        return self.advance(retained, input);
+    }
+
+    pub fn angleDestination(self: *const Parser, retained: []const u8) bool {
+        if (!self.pendingDestination()) return false;
+        const offset = self.phase.tail.destination.start;
+        return offset > 0 and offset <= retained.len and retained[offset - 1] == '<';
+    }
+
+    fn overflow(self: *const Parser) Hold {
+        if (!self.pendingDestination()) return .literal;
+        const destination = self.phase.tail.destination;
+        if (self.kind == .image and destination.phase == .after_title) return .replay_image;
+        if (self.kind == .link and destination.phase == .bare) return .{ .bare = destination.start };
+        return .literal;
+    }
+
+    pub fn literalByte(self: *Parser, byte: u8) enum { more, start_bare, complete, reject } {
+        if (byte == '[' and self.inLabel() and self.label.code.unclosed()) return .reject;
+        self.angle = null;
+        const leading = self.pendingDestination() and self.phase.tail.destination.phase == .leading;
+        return switch (self.advance(null, .{ .byte = byte })) {
+            .hold => |fallback| if (leading and fallback == .bare) .start_bare else .more,
+            .match => .complete,
+            .reject => .reject,
+        };
+    }
+
+    fn advance(self: *Parser, retained: ?[]const u8, input: Input) Outcome {
+        const offset: u16 = if (retained) |bytes| @intCast(bytes.len) else 0;
         const byte = input.byte;
         const in_label = self.inLabel();
-        if (self.angle) |candidate| switch (angleByte(retained[candidate.begin..], byte)) {
+        if (self.angle) |candidate| switch (angleByte(retained.?[candidate.begin..], byte)) {
             .hold => {},
             .reject => self.angle = null,
             .match => {
@@ -54,15 +83,15 @@ pub const Parser = struct {
             .image_mark => {
                 if (byte != '[') return .reject;
                 self.phase = .label;
-                return .{ .hold = .literal_at_limit };
+                return .{ .hold = .literal };
             },
             .label => {},
             .tail => |*tail| {
                 switch (tail.destination.push(offset, byte)) {
                     .hold => {
-                        if (!in_label) return .{ .hold = .replay_at_limit };
+                        if (!in_label) return .{ .hold = self.overflow() };
                         if (std.mem.indexOfScalar(u8, "[]`", byte) != null) tail.saw_delimiter = true;
-                        return .{ .hold = .literal_at_limit };
+                        return .{ .hold = .literal };
                     },
                     .complete => |target| {
                         switch (tail.close) {
@@ -77,7 +106,7 @@ pub const Parser = struct {
                             },
                         }
                         self.phase = .label;
-                        return .{ .hold = .literal_at_limit };
+                        return .{ .hold = .literal };
                     },
                     .reject => {
                         const kind = switch (tail.close) {
@@ -98,11 +127,11 @@ pub const Parser = struct {
                 self.angle = null;
                 if (self.usage == .top_level and self.kind == .link and offset == self.labelStart()) return .reject;
                 self.phase = .{ .tail = .{ .close = .{ .root = offset } } };
-                return .{ .hold = .replay_at_limit };
+                return .{ .hold = .literal };
             },
             .close_nested => |kind| self.phase = .{ .tail = .{ .close = .{ .nested = kind } } },
         }
-        return .{ .hold = .literal_at_limit };
+        return .{ .hold = .literal };
     }
 
     fn settleImage(self: *Parser, valid: bool) bool {
@@ -241,6 +270,7 @@ const Destination = struct {
                     self.end = offset;
                     self.phase = .gap;
                 } else if (byte == '(') {
+                    if (self.depth == std.math.maxInt(u16)) return .reject;
                     self.depth += 1;
                 } else if (byte == ')') {
                     if (self.depth == 0) return .{ .complete = .{ .start = self.start, .end = offset } };
