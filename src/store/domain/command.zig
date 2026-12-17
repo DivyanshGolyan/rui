@@ -954,7 +954,6 @@ pub const DeliverChildEnding = struct {
             .facts => {
                 if (try t.receipt.verdict(mail)) |reply| return .{ .done = reply };
                 if (mail.row.kind == .owed) {
-                    try DeliveryFacts.queueReceipt(r, mail);
                     try t.receipt.owed.apply(r, &mail.row);
                     if (r.faults().before_commit) return error.InjectedCommitFailure;
                     return .commit;
@@ -976,7 +975,7 @@ pub const DeliverChildEnding = struct {
                 } else {
                     const position = try (try r.positions(parent.session)).take(1);
                     r.write(record_ending, .{ .id = try r.identity(.inbox_id), .target = mail.target(), .source = mail.row.origin_ref.slice(), .turn = turn, .position = position });
-                    peer.publish(r, mail.target(), turn, mail);
+                    try peer.publish(r, mail.target(), turn, mail);
                 }
                 if (mail.message()) |payload| try t.admit(r, payload, parent);
             },
@@ -1909,7 +1908,7 @@ pub const StopSession = struct {
                 t.reply.accepted.interrupted_operation_id = open.operation_id.get();
             }
         }
-        peer.propagate(r, &head.ref, found.created_seq.get(), stop_position, found.child_count, t.input.incoming);
+        try peer.propagate(r, &head.ref, found.created_seq.get(), stop_position, found.child_count, t.input.incoming);
         if (found.cancellable != 0) {
             content_domain.lookup(r, &t.cancellation);
             r.readEach(cancellable_actions, .{ .session = t.input.session, .after = 0, .cutoff = found.action_cutoff }, cancel_chunk, &t.cancellations);
@@ -1972,8 +1971,9 @@ const DeliveryFacts = struct {
     owed: peer.Owed = .{},
 
     fn read(facts: *DeliveryFacts, a: anytype, mail: *const peer.Envelope) void {
+        if (mail.row.kind == .owed) return facts.owed.check(a, &mail.row, &facts.target);
         lookupCommand(a, mail.key.slice(), &facts.receipt);
-        if (mail.row.kind == .owed) facts.owed.check(a, &mail.row, &facts.target) else peer.checkTarget(a, mail, &facts.target);
+        peer.checkTarget(a, mail, &facts.target);
     }
 
     fn kind(mail: *const peer.Envelope) cli_value.CommandKind {
@@ -1986,10 +1986,13 @@ const DeliveryFacts = struct {
     }
 
     fn verdict(facts: *const DeliveryFacts, mail: *const peer.Envelope) !?peer.Receipt {
-        if (mail.row.kind == .owed and !facts.target.present) return .gone;
+        if (mail.row.kind == .owed) {
+            if (!facts.target.present) return .gone;
+            return if (facts.target.applied) .replayed else null;
+        }
         return switch (try classify(mutation_answer.SessionStopRejection, &facts.receipt, kind(mail), mail.target(), &mail.digest())) {
             .accepted => .replayed,
-            .fresh => if (mail.row.kind == .owed and facts.target.applied) .replayed else if (facts.target.canApply(mail)) null else .gone,
+            .fresh => if (facts.target.canApply(mail)) null else .gone,
             .conflict, .rejected => .conflict,
         };
     }
