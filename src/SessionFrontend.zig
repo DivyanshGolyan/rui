@@ -2570,7 +2570,6 @@ test "late image support replaces resident pieces together without moving the an
         .{ .key = .{ .position = 3 }, .text = .{ .bytes = "later\n" } },
     });
     held.screen.anchor.apply(.{ .pin = .{ .key = second } });
-    const anchor = held.screen.anchor.anchor;
     try std.testing.expect(self.imageRefresh() == null);
     held.caps.images = true;
     const refresh = self.imageRefresh().?;
@@ -2590,7 +2589,8 @@ test "late image support replaces resident pieces together without moving the an
     try std.testing.expectEqualStrings("caption\n", window.text(key).bytes);
     try std.testing.expectEqualStrings("end\n", window.text(second).bytes);
     try std.testing.expectEqual(1, window.entries[1].images.count);
-    try std.testing.expectEqualDeep(anchor, held.screen.anchor.anchor);
+    try std.testing.expectEqual(key, held.screen.anchor.anchor.at.key);
+    try std.testing.expectEqual(0, held.screen.anchor.anchor.at.line);
     try std.testing.expect(self.imageRefresh() == null);
     window.trim(0, 3);
     try window.append(&.{.{ .key = key, .text = .{ .bytes = "new row\n" }, .images = .{ .labelled = true } }});
@@ -4550,15 +4550,9 @@ fn showImages(self: *Self, refresh: feed_window.Window.ImageRefresh) !void {
             entry.text.styles = try temporary.dupe(viewport.RetainedStyle, entry.text.styles);
         }
     }
-    window.refreshRows(index, refresh, entries) catch return;
+    window.refreshRows(index, refresh, entries, &self.screen.anchor, self.screen.textLayout(), self.app_content.presentation()) catch return;
     if (self.app_hooks.diagrams) |diagrams| diagrams.install(window, refresh.key);
     self.showImageFailure(&rows[0]);
-    const anchor = &self.screen.anchor;
-    if (anchor.anchor == .at and anchor.anchor.at.key.item().order(refresh.key) == .eq) {
-        const piece = @min(anchor.anchor.at.key.piece, entries.len - 1);
-        anchor.anchor.at.key = entries[piece].key;
-        anchor.replace(window.anchored(anchor, self.screen.textLayout(), self.app_content.presentation())[index + piece]);
-    }
 }
 
 fn showTool(self: *Self, key: feed_window.Key, open: bool, parts: tool_fold.Parts) !void {
