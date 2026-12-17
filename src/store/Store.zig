@@ -1350,7 +1350,7 @@ pub const Store = struct {
         const result = transition.apply(self, command_domain.StopSession, .{
             .key = mail.key.slice(),
             .session = mail.target(),
-            .digest = mail.digest(),
+            .digest = command_domain.mailDigest(mail),
             .incoming = mail,
         }, faults) catch return .infrastructure_failure;
         return switch (result) {
@@ -2529,8 +2529,20 @@ pub const Store = struct {
         const values = self.identities();
         if (address == null and values.peer_mail.quiet()) return;
         const seen = values.peer_mail.writes;
-        try entry.finish(Ordinary.none, command_domain.nextDelivery(&entry, &values.discovery, address, out));
+        try entry.finish(Ordinary.none, nextMail(&entry, &values.discovery, address, out));
         if (address == null) values.peer_mail.found(seen, out.* != null);
+    }
+
+    fn nextMail(entry: *const Entry, discovery: *peer.Discovery, address: ?peer.Address, out: *?peer.Envelope) !void {
+        {
+            var access: ReadAccess = .open(entry);
+            defer access.deinit();
+            out.* = try command_domain.nextDelivery(&access, discovery, address);
+        }
+        const mail = if (out.*) |*value| value else return;
+        var payload: reads_domain.EdgeReadAccess = .open(entry);
+        defer payload.deinit();
+        try command_domain.loadPayload(&payload, mail);
     }
 
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {

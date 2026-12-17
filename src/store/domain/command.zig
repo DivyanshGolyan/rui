@@ -45,6 +45,7 @@ const reads_domain = @import("reads.zig");
 const report_domain = @import("report.zig");
 const store_schema = @import("../schema.zig");
 const rsql = @import("../rsql.zig");
+const action_read = @import("action_read.zig");
 const tool_fulfillment = @import("tool_fulfillment.zig");
 const store_access = @import("../access.zig");
 const sqlite = @import("../sqlite.zig");
@@ -721,12 +722,30 @@ fn reachTarget(target: []const u8, key: []const u8, receiver: ?*const target_ses
     return message_admission.reach(target, hold == .refused, found);
 }
 
+pub const Reply = struct {
+    accepted: bool,
+    present: bool,
+    reply_code: ?Bounded(32) = null,
+    diagnostic: ?rsql.Blob(120) = null,
+
+    fn code(reply: *const Reply) ?[]const u8 {
+        return if (reply.reply_code) |*value| value.slice() else null;
+    }
+};
+
 pub const SendResult = union(enum) { stopped, failed, queued: peer.Address };
+
+const session_birth = rsql.Read(.{
+    .sql = "SELECT created_seq FROM session WHERE session_ref=?1",
+    .Args = struct { session: []const u8 },
+    .Row = struct { created_seq: u64 },
+    .cardinality = .optional,
+});
 
 pub fn targetBirth(a: anytype, target: []const u8) !?u64 {
     if (!session_id.valid(target)) return null;
-    var found: peer.session_birth.Result = null;
-    a.read(peer.session_birth, .{ .session = target }, &found);
+    var found: session_birth.Result = null;
+    a.read(session_birth, .{ .session = target }, &found);
     try a.run();
     return if (found) |row| row.created_seq else null;
 }
@@ -767,7 +786,7 @@ pub const SendAgentMessage = struct {
             const birth = t.input.birth orelse return t.lookupRefusal(r);
             t.address = .{ .sender = try .from(&caller.session.ref), .sender_seq = caller.created_seq, .target = try .from(t.input.target), .target_seq = birth, .id = try r.identity(.outbox_id) };
             try action_domain.claimPeerAction(r, binding, caller.session, t.address.id);
-            peer.queueAction(r, t.address, binding.action_id, .message);
+            peer.queueMessage(r, t.address, binding.action_id);
         } else {
             const id = try content_parts.Saving.saveBytes(r, &t.outcome, t.text, r.faults());
             try action_domain.queueResolution(r, binding, caller.session, .failed, id, t.outcome.sized(), .call_line, caller.background);
@@ -843,10 +862,10 @@ const MessageReceipts = struct {
             .digest = row.input_digest,
             .accepted = row.accepted,
             .code = row.code.slice(),
-        }, .message, mail.target(), &mail.digest());
+        }, .message, mail.target(), &mailDigest(mail));
     }
 
-    fn reply(facts: *const MessageReceipts, mail: *const peer.Envelope) !?peer.Reply {
+    fn reply(facts: *const MessageReceipts, mail: *const peer.Envelope) !?Reply {
         if (facts.fallback) |*fallback| {
             const local = if (facts.local) |*row| row else return error.CorruptStore;
             if (try replay(local, mail) != .conflict) return error.CorruptStore;
@@ -866,14 +885,14 @@ const MessageReceipts = struct {
         };
     }
 
-    fn refusal(row: *const message_receipt.Row, code: MessageRefusal) !peer.Reply {
+    fn refusal(row: *const message_receipt.Row, code: MessageRefusal) !Reply {
         if (row.primary_content_id != null or (row.secondary_content_id != null) != code.needsDiagnostic() or
             (row.diagnostic != null) != code.needsDiagnostic()) return error.CorruptStore;
         return .{ .accepted = false, .present = code != .unknown_session, .reply_code = try Bounded(32).from(@tagName(code)), .diagnostic = row.diagnostic };
     }
 };
 
-fn messageOutcome(buffer: []u8, target: []const u8, reply: *const peer.Reply) ![]const u8 {
+fn messageOutcome(buffer: []u8, target: []const u8, reply: *const Reply) ![]const u8 {
     const code = if (reply.reply_code) |*value| value.slice() else return error.CorruptStore;
     if (reply.accepted) {
         if (!std.mem.eql(u8, code, "delivered") or reply.diagnostic != null or !reply.present) return error.CorruptStore;
@@ -952,7 +971,7 @@ pub const ReceiveAgentMessage = struct {
         const receiver = &t.receiver.?.session;
         if (reach == .restore_and_admit) archive_membership.restore(r, receiver.*);
         const text_id = try content_parts.Saving.saveBytes(r, &t.content, t.bytes, r.faults());
-        const admission_id = try admitFromSession(r, mail.row.origin_ref.slice(), receiver, key, text_id, &mail.digest(), null, &.{ .accepted = true }, skillTotals(t.input.captured), t.content.sized());
+        const admission_id = try admitFromSession(r, mail.row.origin_ref.slice(), receiver, key, text_id, &mailDigest(mail), null, &.{ .accepted = true }, skillTotals(t.input.captured), t.content.sized());
         t.input.scratch.skills = .of(admission_id, receiver, boundOf(t.input.captured));
     }
 
@@ -961,7 +980,7 @@ pub const ReceiveAgentMessage = struct {
         const key = if (t.input.scratch.receipts.local != null) mail.key.slice() else mail.local_key.slice();
         const diagnostic = if (code.needsDiagnostic()) try content_parts.Saving.saveBytes(r, &t.content, t.bytes, r.faults()) else null;
         try t.refusal.code.set(@tagName(code));
-        try queueCommand(r, key, .message, mail.target(), &mail.digest(), null, diagnostic, &t.refusal, .{});
+        try queueCommand(r, key, .message, mail.target(), &mailDigest(mail), null, diagnostic, &t.refusal, .{});
     }
 
     pub fn committed(_: *const ReceiveAgentMessage) Result {
@@ -1016,19 +1035,11 @@ fn endingText(buffer: []u8, ending: turn_ending.TurnEnding, report: ?[]const u8,
     }) catch unreachable;
 }
 
-pub fn nextDelivery(entry: *const store_core.Entry, discovery: *peer.Discovery, address: ?peer.Address, out: *?peer.Envelope) !void {
-    {
-        var access: reads_domain.ReadAccess = .open(entry);
-        defer access.deinit();
-        out.* = if (address) |pair| try discovery.nextOnPair(&access, pair) else try discovery.next(&access);
-    }
-    const mail = if (out.*) |*value| value else return;
-    var payload: reads_domain.EdgeReadAccess = .open(entry);
-    defer payload.deinit();
-    try loadPayload(&payload, mail);
+pub fn nextDelivery(a: anytype, discovery: *peer.Discovery, address: ?peer.Address) !?peer.Envelope {
+    return if (address) |pair| try discovery.nextOnPair(a, pair) else try discovery.next(a);
 }
 
-fn loadPayload(a: anytype, mail: *peer.Envelope) !void {
+pub fn loadPayload(a: anytype, mail: *peer.Envelope) !void {
     switch (mail.row.kind) {
         .message => {
             const row = &mail.row;
@@ -1774,8 +1785,8 @@ pub const ResolveCoreCall = struct {
 const stop_target = rsql.Read(.{
     .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",(SELECT coalesce(max(admission_id),0) FROM admission WHERE session_ref=?1) AS admission_cutoff," ++
         "(SELECT coalesce(max(action_id),0) FROM action_operation WHERE session_ref=?1) AS action_cutoff," ++
-        "(SELECT count(*) FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_domain.unstarted("") ++ ") AS cancellable," ++
-        "EXISTS(SELECT 1 FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_domain.inFlight("") ++ ") AS in_flight," ++
+        "(SELECT count(*) FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_read.unstarted("") ++ ") AS cancellable," ++
+        "EXISTS(SELECT 1 FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_read.inFlight("") ++ ") AS in_flight," ++
         "session.created_seq," ++ peer.countSql("session.session_ref", "session.created_seq") ++ " AS child_count " ++
         "FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1",
     .Args = struct { session: []const u8 },
@@ -1793,8 +1804,8 @@ const stop_target = rsql.Read(.{
 
 const stop_turn = rsql.Read(.{
     .sql = "SELECT t.turn_id,t.operation_id,o.resolution_code IS NULL AS running," ++
-        "(SELECT count(*) FROM action_operation a WHERE a.parent_operation_id=t.operation_id AND a.resolution_code IS NULL AND " ++ action_domain.unstarted("a") ++ ") AS cancellable," ++
-        "EXISTS(SELECT 1 FROM action_operation a WHERE a.parent_operation_id=t.operation_id AND a.resolution_code IS NULL AND " ++ action_domain.inFlight("a") ++ ") AS in_flight " ++
+        "(SELECT count(*) FROM action_operation a WHERE a.parent_operation_id=t.operation_id AND a.resolution_code IS NULL AND " ++ action_read.unstarted("a") ++ ") AS cancellable," ++
+        "EXISTS(SELECT 1 FROM action_operation a WHERE a.parent_operation_id=t.operation_id AND a.resolution_code IS NULL AND " ++ action_read.inFlight("a") ++ ") AS in_flight " ++
         "FROM turn t JOIN model_call o ON o.operation_id=t.operation_id WHERE t.session_ref=?1 AND t.outcome_at=0 LIMIT 1",
     .Args = struct { session: []const u8 },
     .Row = struct { turn_id: rsql.Positive, operation_id: rsql.Positive, running: bool, cancellable: u64, in_flight: bool },
@@ -1803,7 +1814,7 @@ const stop_turn = rsql.Read(.{
 
 const cancellable_actions = rsql.Read(.{
     .plan_debt = .mysql,
-    .sql = "SELECT action_id,parent_operation_id,background_position IS NOT NULL AS background FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_domain.unstarted("") ++
+    .sql = "SELECT action_id,parent_operation_id,background_position IS NOT NULL AS background FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_read.unstarted("") ++
         " AND action_id>=?2 AND action_id<=?3 ORDER BY action_id",
     .Args = struct { session: []const u8, after: u64, cutoff: u64 },
     .Row = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, background: bool },
@@ -1834,7 +1845,7 @@ fn cancelSql(comptime n: usize) []const u8 {
             ids = ids ++ (if (k == 0) "" else ",") ++ std.fmt.comptimePrint("?{d}", .{k + 4});
         }
         return "UPDATE action_operation SET resolution_code='cancelled',resolution_content_id=?1,acceptance_position=?2+CASE action_id" ++ offsets ++
-            " END,resolved_at=@now WHERE action_id IN (" ++ ids ++ ") AND session_ref=@session(?3) AND resolution_code IS NULL AND " ++ action_domain.unstarted("");
+            " END,resolved_at=@now WHERE action_id IN (" ++ ids ++ ") AND session_ref=@session(?3) AND resolution_code IS NULL AND " ++ action_read.unstarted("");
     }
 }
 
@@ -2135,7 +2146,7 @@ const DeliveryFacts = struct {
     }
 
     fn queueReceipt(r: anytype, mail: *const peer.Envelope) !void {
-        try queueCommand(r, mail.key.slice(), kind(mail), mail.target(), &mail.digest(), null, null, &.{ .accepted = true }, .{});
+        try queueCommand(r, mail.key.slice(), kind(mail), mail.target(), &mailDigest(mail), null, null, &.{ .accepted = true }, .{});
         r.peerChanged();
     }
 
@@ -2144,14 +2155,14 @@ const DeliveryFacts = struct {
             if (!facts.target.present) return .gone;
             return if (facts.target.applied) .replayed else null;
         }
-        return switch (try classify(mutation_answer.SessionStopRejection, &facts.receipt, kind(mail), mail.target(), &mail.digest())) {
+        return switch (try classify(mutation_answer.SessionStopRejection, &facts.receipt, kind(mail), mail.target(), &mailDigest(mail))) {
             .accepted => .replayed,
             .fresh => if (facts.target.canApply(mail)) null else .gone,
             .conflict, .rejected => .conflict,
         };
     }
 
-    fn reply(a: anytype, mail: *const peer.Envelope) !?peer.Reply {
+    fn reply(a: anytype, mail: *const peer.Envelope) !?Reply {
         switch (mail.row.kind) {
             .message => {
                 var receipts: MessageReceipts = .{};
@@ -2173,6 +2184,19 @@ const DeliveryFacts = struct {
     }
 };
 
+pub fn mailDigest(mail: *const peer.Envelope) [32]u8 {
+    var bytes: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(if (mail.row.kind == .stop) "" else mail.key.slice(), &bytes, .{});
+    return bytes;
+}
+
+fn claimsAction(mail: *const peer.Envelope, saved: *const peer.pending_completion.Row) bool {
+    const row = &mail.row;
+    return saved.kind == row.kind and saved.cause_position == row.cause_position and
+        saved.origin_ref.eql(row.sender_ref.slice()) and saved.origin_seq == row.sender_seq and
+        saved.origin_ref.eql(row.origin_ref.slice()) and saved.origin_seq == row.origin_seq;
+}
+
 pub const AcknowledgeDelivery = struct {
     pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{ .facts = .{.branch}, .completion = .{.branch} });
@@ -2181,7 +2205,7 @@ pub const AcknowledgeDelivery = struct {
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct {
         mail: *const peer.Envelope,
-        reply: peer.Reply,
+        reply: Reply,
     };
     pub const Result = bool;
     pub const Ordinary = store_core.Ordinary.none;
@@ -2203,7 +2227,7 @@ pub const AcknowledgeDelivery = struct {
     pub fn step(t: *AcknowledgeDelivery, r: *transition.Round(AcknowledgeDelivery), ran: ?rounds.At) !transition.Next(AcknowledgeDelivery) {
         const input = &t.input;
         switch (input.mail.row.kind) {
-            .stop, .ending, .input, .event, .owed => peer.record(r, input.mail, input.reply.accepted, input.reply.present),
+            .stop, .ending, .input, .event, .owed => try peer.record(r, input.mail, input.reply.accepted, input.reply.present, input.reply.code()),
             .message => if (try t.completeAction(r, ran, .message_agent)) |next| return next,
         }
         if (r.faults().before_commit) return error.InjectedCommitFailure;
@@ -2226,7 +2250,7 @@ pub const AcknowledgeDelivery = struct {
         };
         if (at == .facts) {
             const pending = t.pending orelse return .{ .done = true };
-            if (!mail.matchesAction(&pending)) return error.CorruptStore;
+            if (!claimsAction(mail, &pending)) return error.CorruptStore;
             if (pending.live) {
                 const claim = t.claim orelse return error.CorruptStore;
                 t.text = try messageOutcome(&t.buffer, mail.target(), &t.input.reply);
@@ -2236,7 +2260,7 @@ pub const AcknowledgeDelivery = struct {
                 return .{ .round = .completion };
             }
         }
-        try peer.recordAction(r, mail, &t.input.reply);
+        try peer.record(r, mail, t.input.reply.accepted, t.input.reply.present, t.input.reply.code());
         if (at == .completion) try t.resolveClaim(r);
         return null;
     }

@@ -21,13 +21,6 @@ pub fn countSql(comptime parent: []const u8, comptime birth: []const u8) []const
     return "(SELECT count(*)" ++ active_children ++ parent ++ " AND c.sender_seq=" ++ birth ++ ")";
 }
 
-pub const session_birth = rsql.Read(.{
-    .sql = "SELECT created_seq FROM session WHERE session_ref=?1",
-    .Args = struct { session: []const u8 },
-    .Row = struct { created_seq: u64 },
-    .cardinality = .optional,
-});
-
 const insert_action_mail = rsql.Write(.{
     .sql = "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) " ++
         "VALUES(?1,?2,?3,?4,?5,?1,?2,?6,?7)",
@@ -35,8 +28,8 @@ const insert_action_mail = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-pub fn queueAction(r: anytype, address: Address, action: u64, kind: Kind) void {
-    r.write(insert_action_mail, .{ .sender = address.sender, .sender_seq = address.sender_seq, .target = address.target, .target_seq = address.target_seq, .id = address.id, .action = action, .kind = kind });
+pub fn queueMessage(r: anytype, address: Address, action: u64) void {
+    r.write(insert_action_mail, .{ .sender = address.sender, .sender_seq = address.sender_seq, .target = address.target, .target_seq = address.target_seq, .id = address.id, .action = action, .kind = .message });
 }
 
 const send = rsql.Write(.{
@@ -182,7 +175,7 @@ pub const Receipt = enum { applied, replayed, deferred, gone, conflict, infrastr
 
 const Key = Bounded(idempotency_key.max_bytes);
 
-pub fn agentMessageKey(buffer: *[idempotency_key.max_bytes]u8, action_id: u64) []const u8 {
+fn agentMessageKey(buffer: *[idempotency_key.max_bytes]u8, action_id: u64) []const u8 {
     return std.fmt.bufPrint(buffer, "rui.core/message_agent/{d}", .{action_id}) catch unreachable;
 }
 
@@ -225,13 +218,6 @@ pub const Envelope = struct {
         return .{ .sender = row.sender_ref, .sender_seq = row.sender_seq, .target = row.target_ref, .target_seq = row.target_seq, .id = row.outbox_id.get() };
     }
 
-    pub fn matchesAction(mail: *const Envelope, saved: *const pending_completion.Row) bool {
-        const row = &mail.row;
-        return saved.kind == row.kind and saved.cause_position == row.cause_position and
-            saved.origin_ref.eql(row.sender_ref.slice()) and saved.origin_seq == row.sender_seq and
-            saved.origin_ref.eql(row.origin_ref.slice()) and saved.origin_seq == row.origin_seq;
-    }
-
     pub fn needsEnding(mail: *const Envelope) bool {
         return switch (mail.row.kind) {
             .ending, .input => true,
@@ -246,12 +232,6 @@ pub const Envelope = struct {
 
     pub fn target(mail: *const Envelope) []const u8 {
         return mail.row.target_ref.slice();
-    }
-
-    pub fn digest(mail: *const Envelope) [32]u8 {
-        var bytes: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(if (mail.row.kind == .stop) "" else mail.key.slice(), &bytes, .{});
-        return bytes;
     }
 };
 
@@ -370,13 +350,6 @@ pub fn checkTarget(r: anytype, mail: *const Envelope, found: *Evidence) void {
     }
 }
 
-pub const Reply = struct {
-    accepted: bool,
-    present: bool,
-    reply_code: ?Bounded(32) = null,
-    diagnostic: ?rsql.Blob(120) = null,
-};
-
 pub const pending_completion = rsql.Read(.{
     .sql = "SELECT kind,origin_ref,origin_seq,cause_position,EXISTS(SELECT 1 FROM session WHERE session_ref=?1 AND created_seq=?2) AS live " ++
         "FROM session_outbox WHERE " ++ address_sql ++ " AND answer IS NULL",
@@ -391,13 +364,6 @@ const answer_action = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.DeliveryAlreadyAnswered } },
 });
 
-pub fn recordAction(r: anytype, mail: *const Envelope, reply: *const Reply) !void {
-    const code = if (reply.reply_code) |*value| value.slice() else return error.CorruptStore;
-    if (code.len == 0) return error.CorruptStore;
-    const row = &mail.row;
-    r.write(answer_action, .{ .sender = row.sender_ref, .sender_seq = row.sender_seq, .target = row.target_ref, .target_seq = row.target_seq, .id = row.outbox_id.get(), .accepted = reply.accepted, .code = code });
-}
-
 const answer = rsql.Write(.{
     .sql = "UPDATE session_outbox SET answer=?6 WHERE " ++ address_sql ++ " AND answer IS NULL",
     .Args = struct { sender: Ref, sender_seq: u64, target: Ref, target_seq: u64, id: u64, accepted: bool },
@@ -410,8 +376,13 @@ const retire = rsql.Write(.{
     .expect = .{ .at_most = 1 },
 });
 
-pub fn record(r: anytype, mail: *const Envelope, accepted: bool, present: bool) void {
+pub fn record(r: anytype, mail: *const Envelope, accepted: bool, present: bool, code: ?[]const u8) !void {
     const row = &mail.row;
+    if (row.kind == .message) {
+        const text = code orelse return error.CorruptStore;
+        if (text.len == 0) return error.CorruptStore;
+        return r.write(answer_action, .{ .sender = row.sender_ref, .sender_seq = row.sender_seq, .target = row.target_ref, .target_seq = row.target_seq, .id = row.outbox_id.get(), .accepted = accepted, .code = text });
+    }
     r.write(answer, .{ .sender = row.sender_ref, .sender_seq = row.sender_seq, .target = row.target_ref, .target_seq = row.target_seq, .id = row.outbox_id.get(), .accepted = accepted });
     if (!present and row.kind == .stop) retireChild(r, row);
 }

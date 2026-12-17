@@ -1,5 +1,4 @@
 const std = @import("std");
-const action = @import("action.zig");
 const read = @import("../../action_read.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 const outcome_code = @import("../../outcome_code.zig");
@@ -8,9 +7,19 @@ const content = @import("content.zig");
 const content_parts = @import("content_parts.zig");
 const utf8 = @import("../../utf8_validation.zig");
 
+pub fn unstarted(comptime alias: []const u8) []const u8 {
+    const prefix = if (alias.len == 0) "" else alias ++ ".";
+    return prefix ++ "attempt_ordinal=0 AND " ++ prefix ++ "peer_outbox_id IS NULL";
+}
+
+pub fn inFlight(comptime alias: []const u8) []const u8 {
+    const prefix = if (alias.len == 0) "" else alias ++ ".";
+    return "(" ++ prefix ++ "attempt_ordinal<>0 OR " ++ prefix ++ "peer_outbox_id IS NOT NULL)";
+}
+
 const metadata = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT action.authorized," ++ action.inFlight("action") ++ " AS in_flight,action.acceptance_position,action.resolution_code," ++ content.Field.columns("final", "action.resolution_content_id") ++
+    .sql = "SELECT action.authorized," ++ inFlight("action") ++ " AS in_flight,action.acceptance_position,action.resolution_code," ++ content.Field.columns("final", "action.resolution_content_id") ++
         " FROM action_operation action JOIN session s ON s.session_ref=action.session_ref " ++ content.Field.join("final", "action.resolution_content_id") ++ "WHERE action.session_ref=?1 AND action.action_id=?2",
     .Args = struct { session: []const u8, action_id: u64 },
     .Row = struct {
