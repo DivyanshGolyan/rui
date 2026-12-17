@@ -1553,6 +1553,7 @@ const NativeTurn = struct {
         defer arena.deinit();
         const receipt = switch (mail.row.kind) {
             .stop => store.receiveStop(&mail, faults),
+            .create => store.receiveCreateMail(&mail, faults),
             .message => return self.deliveryFailure(error.CorruptStore),
             .ending, .input, .event, .owed => blk: {
                 const answer = if (mail.ending) |*ending| ending.answer else null;

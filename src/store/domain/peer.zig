@@ -12,15 +12,7 @@ const attach = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-pub fn register(a: anytype, parent: *const [session_id.bytes]u8, child: *const [session_id.bytes]u8, created_seq: u64) void {
-    a.write(attach, .{ .parent = parent, .child = child, .created_seq = created_seq });
-}
-
 const active_children = " FROM session_child c WHERE c.retired=0 AND c.sender_ref=";
-
-pub fn countSql(comptime parent: []const u8, comptime birth: []const u8) []const u8 {
-    return "(SELECT count(*)" ++ active_children ++ parent ++ " AND c.sender_seq=" ++ birth ++ ")";
-}
 
 const send = rsql.Write(.{
     .sql = "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) " ++
@@ -47,7 +39,7 @@ fn takeIds(a: anytype, count: u64) !u64 {
     return first;
 }
 
-pub const Kind = enum { stop, ending, event, input, owed, message };
+pub const Kind = enum { stop, ending, event, input, owed, message, create };
 
 const publish_owed = rsql.Write(.{
     .sql = "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind,since) " ++
@@ -188,6 +180,17 @@ const older_on_pair = rsql.Read(.{
     .cardinality = .optional,
 });
 
+pub const Reply = struct {
+    accepted: bool,
+    present: bool,
+    reply_code: ?Bounded(32) = null,
+    diagnostic: ?rsql.Blob(120) = null,
+
+    fn code(reply: *const Reply) ?[]const u8 {
+        return if (reply.reply_code) |*value| value.slice() else null;
+    }
+};
+
 pub const Receipt = enum { applied, replayed, deferred, gone, conflict, infrastructure_failure };
 
 const Key = Bounded(idempotency_key.max_bytes);
@@ -223,7 +226,7 @@ pub const Envelope = struct {
             .row = row,
             .key = try deliveryKey(&row, store_id, ""),
             .local_key = switch (row.kind) {
-                .stop, .ending, .event, .input, .owed => try deliveryKey(&row, store_id, local_prefix),
+                .stop, .ending, .event, .input, .owed, .create => try deliveryKey(&row, store_id, local_prefix),
                 .message => try Key.from(agentMessageKey(&buffer, row.cause_position.get())),
             },
         };
@@ -237,7 +240,7 @@ pub const Envelope = struct {
     pub fn needsEnding(mail: *const Envelope) bool {
         return switch (mail.row.kind) {
             .ending, .input => true,
-            .stop, .event, .owed, .message => false,
+            .stop, .event, .owed, .message, .create => false,
         };
     }
 
@@ -357,7 +360,15 @@ pub const Owed = struct {
     }
 };
 
-pub const Retirement = struct {
+pub const Children = struct {
+    pub fn register(a: anytype, parent: *const [session_id.bytes]u8, child: *const [session_id.bytes]u8, created_seq: u64) void {
+        a.write(attach, .{ .parent = parent, .child = child, .created_seq = created_seq });
+    }
+
+    pub fn countSql(comptime parent: []const u8, comptime birth: []const u8) []const u8 {
+        return "(SELECT count(*)" ++ active_children ++ parent ++ " AND c.sender_seq=" ++ birth ++ ")";
+    }
+
     pub const Edge = struct { session: Id, parent_seq: u64, child: Ref, child_seq: u64 };
     const live = rsql.Read(.{
         .sql = "SELECT DISTINCT s.session_ref,r.parent_seq,r.child,r.child_seq FROM @rows(?1) r " ++
@@ -377,18 +388,18 @@ pub const Retirement = struct {
     matches: live.Args.Buffer = .{},
     owners: [live.Args.max]Id = undefined,
 
-    pub fn check(self: *Retirement, r: anytype, edges: []const Edge) void {
+    pub fn check(self: *Children, r: anytype, edges: []const Edge) void {
         for (edges) |edge| self.keys.add(edge);
         r.readEach(live, self.keys.args(), self.keys.count, self);
     }
 
-    pub fn visit(self: *Retirement, row: *const live.Row) bool {
+    pub fn visit(self: *Children, row: *const live.Row) bool {
         self.owners[self.matches.count] = row.session_ref.bytes;
         self.matches.add(.{ .session = row.session_ref.bytes, .parent_seq = row.parent_seq, .child = row.child, .child_seq = row.child_seq });
         return true;
     }
 
-    pub fn apply(self: *Retirement, r: anytype) !void {
+    pub fn apply(self: *Children, r: anytype) !void {
         if (self.matches.count == 0) return;
         r.writeCount(clear, self.matches.args(), self.matches.count);
         try r.reconcileEdges(self.owners[0..self.matches.count]);
@@ -400,7 +411,7 @@ pub fn checkTarget(r: anytype, mail: *const Envelope, found: *Evidence) void {
     switch (row.kind) {
         .stop => r.read(stop_evidence, .{ .target = row.target_ref, .target_seq = row.target_seq, .local_key = mail.local_key.slice() }, found),
         .ending, .input, .event => r.read(ending_evidence, .{ .target = row.target_ref, .target_seq = row.target_seq, .local_key = mail.local_key.slice(), .cause = row.cause_position.get() }, found),
-        .owed, .message => unreachable,
+        .owed, .message, .create => unreachable,
     }
 }
 
@@ -412,7 +423,16 @@ pub const pending_completion = rsql.Read(.{
     .cardinality = .optional,
 });
 
-const answer_action = rsql.Write(.{
+pub const answered_create = rsql.Read(.{
+    .sql = "SELECT answer,reply_code FROM session_outbox WHERE " ++ address_sql ++
+        " AND kind='create' AND origin_ref=?1 AND origin_seq=?2 AND cause_position=?4 AND answer IS NOT NULL " ++
+        "AND EXISTS(SELECT 1 FROM session s JOIN session_state h ON h.session_ref=s.session_ref WHERE s.session_ref=?1 AND s.created_seq=?2)",
+    .Args = Address,
+    .Row = struct { answer: bool, reply_code: ?Bounded(32) },
+    .cardinality = .optional,
+});
+
+const answer_request = rsql.Write(.{
     .sql = "UPDATE session_outbox SET answer=?6,reply_code=?7 WHERE " ++ address_sql ++ " AND answer IS NULL",
     .Args = struct { sender: Ref, sender_seq: u64, target: Ref, target_seq: u64, id: u64, accepted: bool, code: []const u8 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.DeliveryAlreadyAnswered } },
@@ -430,15 +450,20 @@ const retire = rsql.Write(.{
     .expect = .{ .at_most = 1 },
 });
 
-pub fn record(r: anytype, mail: *const Envelope, accepted: bool, present: bool, code: ?[]const u8) !void {
+pub fn record(r: anytype, mail: *const Envelope, reply: *const Reply) !void {
     const row = &mail.row;
-    if (row.kind == .message) {
-        const text = code orelse return error.CorruptStore;
-        if (text.len == 0) return error.CorruptStore;
-        return r.write(answer_action, .{ .sender = row.sender_ref, .sender_seq = row.sender_seq, .target = row.target_ref, .target_seq = row.target_seq, .id = row.outbox_id.get(), .accepted = accepted, .code = text });
-    }
-    r.write(answer, .{ .sender = row.sender_ref, .sender_seq = row.sender_seq, .target = row.target_ref, .target_seq = row.target_seq, .id = row.outbox_id.get(), .accepted = accepted });
-    if (!present and row.kind == .stop) retireChild(r, row);
+    if (row.kind == .message or row.kind == .create) return recordRequest(r, mail, reply);
+    r.write(answer, .{ .sender = row.sender_ref, .sender_seq = row.sender_seq, .target = row.target_ref, .target_seq = row.target_seq, .id = row.outbox_id.get(), .accepted = reply.accepted });
+    if (!reply.present and row.kind == .stop) retireChild(r, row);
+}
+
+fn recordRequest(r: anytype, mail: *const Envelope, reply: *const Reply) !void {
+    const row = &mail.row;
+    const text = reply.code() orelse return error.CorruptStore;
+    if (text.len == 0) return error.CorruptStore;
+    if (row.kind == .create and (reply.accepted != reply.present or
+        !std.mem.eql(u8, text, if (reply.accepted) "created" else "aborted"))) return error.CorruptStore;
+    r.write(answer_request, .{ .sender = row.sender_ref, .sender_seq = row.sender_seq, .target = row.target_ref, .target_seq = row.target_seq, .id = row.outbox_id.get(), .accepted = reply.accepted, .code = text });
 }
 
 fn retireChild(r: anytype, row: *const pending.Row) void {

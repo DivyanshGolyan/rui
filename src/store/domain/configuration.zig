@@ -1659,7 +1659,7 @@ fn finishCreation(a: anytype, request: *const Request, faults: Faults, reads: *C
     const head = try creation.install(a);
     if (creation.parent) |*parent| {
         a.grant(.child_registration, &parent.ref);
-        @import("peer.zig").register(a, &parent.ref, &creation.birth.ref, creation.birth.seq);
+        @import("peer.zig").Children.register(a, &parent.ref, &creation.birth.ref, creation.birth.seq);
         (try a.positions(reads.inherited.head)).event(.child_started);
     }
     try accept(reads, head, &creation.birth.ref);

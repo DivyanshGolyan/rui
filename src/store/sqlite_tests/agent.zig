@@ -624,3 +624,18 @@ test "outbox completion abandons the whole write if either exact guard loses" {
         try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM action_operation WHERE peer_outbox_id=1 AND resolution_code IS NULL", .{}));
     }
 }
+
+test "creation delivery rolls back abort retirement when the answer guard loses" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const mail = try @import("../tests/creation.zig").postConfigure(&storage);
+    try std.testing.expectEqual(.aborted, storage.abortCreate(try command_domain.CreateIdentity.mailKey(&mail), .{}));
+    try @import("../sqlite.zig").exec(storage.sqliteDatabase(), "CREATE TEMP TRIGGER lose_guard BEFORE UPDATE OF answer ON main.session_outbox BEGIN SELECT RAISE(IGNORE); END");
+    try std.testing.expectError(error.CorruptStore, storage.acknowledgeDelivery(&mail, .{}));
+    try std.testing.expect(storage.isFenced());
+    try std.testing.expectEqual(1, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_child WHERE retired=0", .{}));
+    try std.testing.expectEqual(1, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE answer IS NULL AND reply_code IS NULL", .{}));
+}
