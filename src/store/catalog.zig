@@ -69,7 +69,6 @@ pub const Column = struct {
     initial: ?[]const u8 = null,
     charset: ?[]const u8 = null,
     check: ?r.Expr = null,
-    read_by: ReadBy = .recipient,
     engines: Engines = .all,
     sqlite_added: bool = false,
     stamp: bool = false,
@@ -90,8 +89,6 @@ pub const Engines = enum {
         };
     }
 };
-
-pub const ReadBy = enum { recipient, both };
 
 pub const ForeignKey = struct {
     columns: []const []const u8,
@@ -586,16 +583,16 @@ const written_tables = blk: {
         .{
             .name = "admission",
             .columns = &.{
-                .{ .name = "admission_id", .type = .int, .range = .{ .min = 1 }, .read_by = .both },
-                .{ .name = "session_ref", .text_role = .exact, .type = .{ .text = null }, .read_by = .both },
-                .{ .name = "command_key", .text_role = .exact, .type = .{ .text = null }, .read_by = .both },
+                .{ .name = "admission_id", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "session_ref", .text_role = .exact, .type = .{ .text = null } },
+                .{ .name = "command_key", .text_role = .exact, .type = .{ .text = null } },
                 .{ .name = "turn_id", .type = .int, .nullable = true },
-                .{ .name = "admitted_at", .type = .int, .range = .{ .min = 1 }, .read_by = .both },
+                .{ .name = "admitted_at", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "retry_turn_id", .type = .int, .nullable = true },
                 .{ .name = "source_kind", .type = .int, .nullable = true, .range = .{ .min = 1, .max = 5 } },
-                .{ .name = "content_id", .type = .int, .nullable = true, .read_by = .both, .holds = .value },
+                .{ .name = "content_id", .type = .int, .nullable = true, .holds = .value },
                 .{ .name = "admission_position", .type = .int, .nullable = true, .check = r.of("admission_position>0", .{}) },
-                .{ .name = "sender_session_ref", .text_role = .exact, .type = .{ .text = null }, .nullable = true, .read_by = .both },
+                .{ .name = "sender_session_ref", .text_role = .exact, .type = .{ .text = null }, .nullable = true },
                 .{ .name = "source_action_id", .type = .int, .nullable = true },
             },
             .primary_key = &.{"admission_id"},
