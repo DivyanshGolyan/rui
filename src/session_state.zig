@@ -187,6 +187,10 @@ pub const Owed = struct { since: ?u64 };
 
 pub fn owed(state: State) ?Owed {
     if (state.tree) return null;
+    return localOwed(state);
+}
+
+pub fn localOwed(state: State) ?Owed {
     const turn: ?u64 = if (state.turn) |turn| turn.admitted orelse return null else null;
     const queued: ?u64 = if (state.queue) |queue| (queue.at orelse return null).earliest else null;
     return .{ .since = obligation_rule.since(.{ .open_turn = turn, .queued_input = queued }) };

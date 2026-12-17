@@ -1,4 +1,5 @@
 const peer = @import("peer.zig");
+const creation_domain = @import("creation.zig");
 const Sized = @import("../../history_totals.zig").Sized;
 const connection = @import("../../connection.zig");
 const session_state = @import("../../session_state.zig");
@@ -222,9 +223,25 @@ fn replayedReceipt(row: *const creation_receipt_read.Row, out: *command_reply.Cr
     out.compaction_trigger = row.compaction_trigger orelse 115200;
 }
 
+fn admitPerson(
+    a: anytype,
+    target: *const rsql.SessionHead,
+    key: []const u8,
+    content_id: u64,
+    digest: *const [32]u8,
+    configured: ?*const configuration_domain.Applied,
+    answer: *StoredAnswer,
+    skills: sourced_input.Skills,
+    sized: Sized,
+) !u64 {
+    answer.* = .{ .accepted = true };
+    try queueMessageCommand(a, target, key, content_id, digest, configured, answer);
+    return sourced_input.queue(a, target, .{ .person = .{ .key = key, .skills = skills } }, content_id, sized);
+}
+
 fn admitFromSession(
     a: anytype,
-    sender: *const rsql.SessionHead,
+    sender: sourced_input.Sender,
     target: *const rsql.SessionHead,
     key: []const u8,
     content_id: u64,
@@ -235,8 +252,8 @@ fn admitFromSession(
     sized: Sized,
 ) !u64 {
     try queueMessageCommand(a, target, key, content_id, digest, configured, answer);
-    if (!std.mem.eql(u8, &sender.ref, &target.ref)) a.write(name_first_sender_creator, .{ .target = target.*, .sender = &sender.ref });
-    return sourced_input.queue(a, target, .{ .peer = .{ .key = key, .session = sender.*, .skills = skills } }, content_id, sized);
+    if (!std.mem.eql(u8, sender.ref(), &target.ref)) a.write(name_first_sender_creator, .{ .target = target.*, .sender = sender.ref() });
+    return sourced_input.queue(a, target, .{ .peer = .{ .key = key, .sender = sender, .skills = skills } }, content_id, sized);
 }
 
 const name_first_sender_creator = rsql.Write(.{
@@ -642,9 +659,7 @@ pub const SubmitMessage = struct {
         const command = t.input.command;
         const message = t.reads();
         const configured: ?*const configuration_domain.Applied = if (command.configuration != null) t.applied.? else null;
-        t.answer = .{ .accepted = true };
-        try queueMessageCommand(r, &t.head, command.key.slice(), text_id, &message.digest, configured, &t.answer);
-        const admission_id = try sourced_input.queue(r, &t.head, .{ .person = .{ .key = command.key.slice(), .skills = skillTotals(t.input.captured) } }, text_id, sized);
+        const admission_id = try admitPerson(r, &t.head, command.key.slice(), text_id, &message.digest, configured, &t.answer, skillTotals(t.input.captured), sized);
         if (t.input.import_step) |own| own.queueAdvance(r, t.head, .{ .operation = null });
         t.later = .{ .skills = .of(admission_id, &t.head, boundOf(t.input.captured)) };
         t.admission_id = admission_id;
@@ -783,7 +798,7 @@ pub const DeliverAgentMessage = struct {
                 if (t.reach == .restore_and_admit) archive_membership.restore(r, receiver.session);
                 const text_id = try content_parts.Saving.saveBytes(r, &t.message, t.input.text, r.faults());
                 const digest = sentDigest("rui/core/message_agent/v1", &content_string.digest(t.input.text));
-                const admission_id = try admitFromSession(r, &t.facts.?.session, &receiver.session, t.key, text_id, &digest, null, &.{ .accepted = true }, skillTotals(t.input.captured), t.message.sized());
+                const admission_id = try admitFromSession(r, .{ .session = &t.facts.?.session }, &receiver.session, t.key, text_id, &digest, null, &.{ .accepted = true }, skillTotals(t.input.captured), t.message.sized());
                 t.input.skills.* = .of(admission_id, &receiver.session, boundOf(t.input.captured));
                 return t.saveSkills(r);
             },
@@ -992,7 +1007,7 @@ pub const DeliverChildEnding = struct {
         if (r.faults().content_import) return error.InjectedContentImportFailure;
         const content_id = if (payload.content_id) |id| try content_parts.Saving.saveRetained(&t.message, id, r.faults()) else try content_parts.Saving.saveBytes(r, &t.message, payload.text.slice(), r.faults());
         const digest = sentDigest("rui/core/child_ending/v1", &t.message.digest);
-        const admission_id = try admitFromSession(r, &payload.child, &parent.session, t.input.mail.local_key.slice(), content_id, &digest, null, &.{ .accepted = true }, skillTotals(t.input.captured), t.message.sized());
+        const admission_id = try admitFromSession(r, .{ .session = &payload.child }, &parent.session, t.input.mail.local_key.slice(), content_id, &digest, null, &.{ .accepted = true }, skillTotals(t.input.captured), t.message.sized());
         t.skills = .of(admission_id, &parent.session, boundOf(t.input.captured));
     }
 
@@ -1031,6 +1046,150 @@ const insert_model_connection_choice = rsql.Write(.{
     .Args = struct { session: rsql.SessionHead, model: []const u8, provider: []const u8 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
+
+fn startAgentKey(buffer: *[idempotency_key.max_bytes]u8, action_id: u64) []const u8 {
+    return std.fmt.bufPrint(buffer, "rui.core/start_agent/{d}", .{action_id}) catch unreachable;
+}
+
+fn startAgentDigest(digest: *const [32]u8) [32]u8 {
+    return sentDigest("rui/core/start_agent/v1", digest);
+}
+
+fn admitAgentTask(
+    a: anytype,
+    sender: sourced_input.Sender,
+    applied: *const configuration_domain.Applied,
+    key: []const u8,
+    content_id: u64,
+    digest: *const [32]u8,
+    answer: *StoredAnswer,
+    skills: sourced_input.Skills,
+    sized: Sized,
+) !u64 {
+    answer.* = .{ .accepted = true, .revision = applied.revision, .created = true };
+    return try admitFromSession(a, sender, &applied.head, key, content_id, digest, applied, answer, skills, sized);
+}
+
+pub const ReceiveCreate = struct {
+    pub const path: transition.Path = .edge;
+    pub const rounds = transition.rounds(.{ .command = .{.always}, .receipt = .{.always}, .request = .{.branch}, .content = .{.branch} });
+    pub const round_budget = 3;
+    pub const commit: transition.Commit = .transaction;
+    pub const begin: ?rounds.At = .command;
+    pub const Input = struct { key: creation_domain.Key, mode: union(enum) { receive: *@import("../../change_ring.zig").Touched, abort } };
+    pub const Result = enum { applied, replayed, aborted, infrastructure_failure };
+    pub const Ordinary = store_core.Ordinary.none;
+    pub const Guards = error{};
+    pub const Declined = error{};
+
+    const occupied = rsql.Read(.{
+        .sql = "SELECT EXISTS(SELECT 1 FROM session WHERE session_ref=?1) OR EXISTS(SELECT 1 FROM session WHERE created_seq=?2) OR " ++
+            "EXISTS(SELECT 1 FROM session_state WHERE session_ref=?1) OR EXISTS(SELECT 1 FROM session_revision WHERE session_ref=?1) OR " ++
+            "EXISTS(SELECT 1 FROM admission WHERE session_ref=?1) OR EXISTS(SELECT 1 FROM context_capture WHERE session_ref=?1) OR " ++
+            "EXISTS(SELECT 1 FROM conversation_entry WHERE session_ref=?1) AS taken",
+        .Args = struct { target: []const u8, seq: u64 },
+        .Row = struct { taken: bool },
+        .cardinality = .one,
+    });
+
+    input: Input,
+    command: creation_domain.Command = undefined,
+    saved: saved_command.Result = null,
+    target: occupied.Result = undefined,
+    loading: *creation_domain.Loading = undefined,
+    answer: StoredAnswer = undefined,
+
+    pub fn step(t: *ReceiveCreate, r: *transition.Round(ReceiveCreate), ran: ?rounds.At) !transition.Next(ReceiveCreate) {
+        const key = &t.input.key;
+        const at = ran orelse {
+            r.resetDeclarations();
+            try creation_domain.readCommand(r, key.*, &t.command);
+            return .{ .round = .command };
+        };
+        const command_key = t.command.command_key.slice();
+        const kind: cli_value.CommandKind = if (t.command.source == .configure) .configure else .message;
+        switch (at) {
+            .command => {
+                lookupCommand(r, command_key, &t.saved);
+                r.read(occupied, .{ .target = &key.target.ref, .seq = key.target.seq }, &t.target);
+                return .{ .round = .receipt };
+            },
+            .receipt => {
+                switch (try classify(enum { aborted }, &t.saved, kind, &key.target.ref, &t.command.input_digest)) {
+                    .accepted => return .{ .done = .replayed },
+                    .rejected => return .{ .done = .aborted },
+                    .conflict => return error.CorruptStore,
+                    .fresh => {},
+                }
+                if (t.target.taken) return error.CorruptStore;
+                if (t.input.mode == .receive) {
+                    t.loading = try creation_domain.load(r, r.declarationArena(), key.*);
+                    return .{ .round = .request };
+                }
+                t.answer = .{ .accepted = false, .code = try .from("aborted") };
+                try queueCommand(r, command_key, kind, &key.target.ref, &t.command.input_digest, null, null, &t.answer, .{});
+            },
+            .request => {
+                try t.loading.readContent(r);
+                return .{ .round = .content };
+            },
+            .content => try t.install(r),
+        }
+        if (r.faults().before_commit) return error.InjectedCommitFailure;
+        return .commit;
+    }
+
+    fn install(t: *ReceiveCreate, r: *transition.Round(ReceiveCreate)) !void {
+        const arena = r.declarationArena();
+        const request = try arena.create(creation_domain.Request);
+        request.* = try t.loading.finish();
+        const frozen = request.creation();
+        const applied = try arena.create(configuration_domain.Applied);
+        applied.* = .{
+            .head = try frozen.install(r),
+            .session = try .from(&frozen.birth.ref),
+            .revision = request.settings.revision,
+            .codec = request.settings.codec,
+            .instructions_id = if (request.supplied_instructions) @intCast(request.settings.instructions_id.?) else null,
+            .output_schema_id = if (request.settings.output_schema_id) |id| @intCast(id) else null,
+            .instructions_updated = true,
+            .beside = &request.settings,
+        };
+        (try r.positions(applied.head)).new_leaf = true;
+        const key = request.command_key.slice();
+        const digest = &request.input_digest;
+        const task = t.loading.task orelse {
+            t.answer = .{ .accepted = true, .created = true, .revision = applied.revision };
+            return configuration_domain.queueConfiguredCommand(r, applied, key, .configure, digest, applied.instructions_id, applied.output_schema_id, &t.answer);
+        };
+        var totals: sourced_input.Skills = .{ .count = 0, .bytes = 0 };
+        for (request.captures) |capture| if (capture.kind == .skill) {
+            totals.count += 1;
+            totals.bytes += capture.bytes;
+        };
+        const admission_id = if (request.action) |action| agent: {
+            var buffer: [idempotency_key.max_bytes]u8 = undefined;
+            if (!request.command_key.eql(startAgentKey(&buffer, action.action_id)) or task.reference != .bytes or
+                !std.mem.eql(u8, digest, &startAgentDigest(&task.reference.bytes.digest))) return error.CorruptStore;
+            break :agent try admitAgentTask(r, .{ .origin = &request.key.sender.ref }, applied, key, task.content_id, digest, &t.answer, totals, task.sized());
+        } else try admitPerson(r, &applied.head, key, task.content_id, digest, applied, &t.answer, totals, task.sized());
+        var position: u64 = 0;
+        for (request.captures) |capture| switch (capture.kind) {
+            .skill => {
+                position += 1;
+                skills_domain.insertBound(r, applied.head, admission_id, position, capture.name_or_directory, capture.content_id);
+            },
+            .agents_md => try @import("agents_md.zig").insert(r, applied.head, capture.name_or_directory, capture.content_id, capture.bytes),
+        };
+    }
+
+    pub fn committed(t: *const ReceiveCreate) Result {
+        if (t.input.mode == .abort) return .aborted;
+        if (t.command.source == .attached_agent or t.command.source == .standalone_agent)
+            t.input.mode.receive.touch(&t.input.key.sender.ref, t.loading.row.workspace_key);
+        return .applied;
+    }
+};
 
 pub const StartAgent = struct {
     pub const path: transition.Path = .edge;
@@ -1115,7 +1274,7 @@ pub const StartAgent = struct {
         r.resetDeclarations();
         const binding = t.input.binding;
         const configuration = t.input.configuration;
-        t.key = std.fmt.bufPrint(&t.key_buffer, "rui.core/start_agent/{d}", .{binding.action_id}) catch unreachable;
+        t.key = startAgentKey(&t.key_buffer, binding.action_id);
         const names: action_domain.CoreNames = .of();
         r.read(action_domain.core_facts, names.args(.{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .turn_id = binding.turn_id }), &t.facts);
         if (t.input.choice) |choice| r.read(current_model_connection_matches, .{ .session = t.input.caller, .model = choice.model, .provider = choice.connection }, &t.previous_choice);
@@ -1235,9 +1394,8 @@ pub const StartAgent = struct {
         if (r.faults().content_import) return error.InjectedContentImportFailure;
         const task = t.input.task;
         const text_id = try content_parts.Saving.saveBytes(r, &t.message, task, r.faults());
-        const digest = sentDigest("rui/core/start_agent/v1", &content_string.digest(task));
-        t.answer = .{ .accepted = true, .revision = applied.revision, .created = true };
-        t.admission_id = try admitFromSession(r, &t.facts.?.session, &applied.head, t.key, text_id, &digest, applied, &t.answer, skillTotals(t.input.captured), t.message.sized());
+        const digest = startAgentDigest(&content_string.digest(task));
+        t.admission_id = try admitAgentTask(r, .{ .session = &t.facts.?.session }, applied, t.key, text_id, &digest, &t.answer, skillTotals(t.input.captured), t.message.sized());
         t.later = .{ .skills = .of(t.admission_id, &applied.head, boundOf(t.input.captured)) };
         return t.saveSkills(r);
     }

@@ -9,9 +9,23 @@ const SourceKind = @import("../../source_kind.zig").SourceKind;
 
 pub const Skills = struct { count: u64, bytes: u64 };
 
+const Id = @import("../../change_ring.zig").Id;
+
+pub const Sender = union(enum) {
+    session: *const rsql.SessionHead,
+    origin: *const Id,
+
+    pub fn ref(sender: Sender) *const Id {
+        return switch (sender) {
+            .session => |head| &head.ref,
+            .origin => |id| id,
+        };
+    }
+};
+
 pub const Source = union(enum) {
     person: struct { key: []const u8, skills: Skills },
-    peer: struct { key: []const u8, session: rsql.SessionHead, skills: Skills },
+    peer: struct { key: []const u8, sender: Sender, skills: Skills },
     action_final: struct { key: []const u8, action_id: u64 },
     action_value: struct { key: []const u8, action_id: u64, ordinal: u64 },
 
@@ -75,6 +89,13 @@ const admit_sent_message = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
+const admit_from_origin = rsql.Write(.{
+    .sql = "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,sender_session_ref,source_kind) " ++
+        "SELECT r.admission_id,r.session,r.command_key,r.content_id,r.position,@now,r.sender,r.source_kind FROM @rows(?1) r",
+    .Args = rsql.RowListOf(struct { admission_id: u64, session: Id, command_key: @import("../../bounded.zig").Bounded(idempotency_key.max_bytes), content_id: u64, position: u64, sender: @import("../../bounded.zig").Bounded(@sizeOf(Id)), source_kind: u8 }, 1),
+    .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
+});
+
 const admit_action_final = rsql.Write(.{
     .sql = "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_action_id,source_kind) VALUES(?1,@session(?2),?3,?4,?5,@now,?6,?7)",
     .Args = struct { admission_id: u64, session: rsql.SessionHead, key: []const u8, content_id: u64, position: u64, action_id: u64, source_kind: u8 },
@@ -125,15 +146,22 @@ pub fn queue(a: anytype, target: *const rsql.SessionHead, source: Source, conten
             .position = position,
             .source_kind = source_kind,
         }),
-        .peer => |peer| a.write(admit_sent_message, .{
-            .admission_id = admission_id,
-            .session = target.*,
-            .key = peer.key,
-            .content_id = content_id,
-            .position = position,
-            .source_kind = source_kind,
-            .sender = peer.session,
-        }),
+        .peer => |peer| switch (peer.sender) {
+            .session => |sender| a.write(admit_sent_message, .{
+                .admission_id = admission_id,
+                .session = target.*,
+                .key = peer.key,
+                .content_id = content_id,
+                .position = position,
+                .source_kind = source_kind,
+                .sender = sender.*,
+            }),
+            .origin => |sender| {
+                var rows: admit_from_origin.Args.Buffer = .{};
+                rows.add(.{ .admission_id = admission_id, .session = target.ref, .command_key = try .from(peer.key), .content_id = content_id, .position = position, .sender = try .from(sender), .source_kind = source_kind });
+                a.writeCount(admit_from_origin, .{ .rows = try a.declarationArena().dupe(u8, rows.args().rows) }, 1);
+            },
+        },
     }
     const skills: Skills = switch (source) {
         .person => |person_source| person_source.skills,
