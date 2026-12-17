@@ -376,7 +376,7 @@ fn reservedFloor(case: *testing.Case) !void {
         const seq = try issueBirth(&storage, &request);
         try std.testing.expectEqual(seq, try testing.queryU64(&storage, "SELECT target_seq FROM session_create", .{}));
         try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM session WHERE created_seq=?1", .{seq}));
-        try testing.exec(&storage, "UPDATE store SET created_seq_mark=?1 WHERE slot=1", .{request.key.sender.seq});
+        try testing.exec(&storage, "UPDATE store_lane SET created_seq_mark=?1", .{request.key.sender.seq});
         break :blk seq;
     };
     try testing.testingStore(case, &storage, &tmp, std.testing.io);

@@ -1604,9 +1604,10 @@ fn masked(table: []const u8, name: []const u8, mask_link_id: bool) bool {
     if (std.mem.eql(u8, table, "action_value") and std.mem.eql(u8, name, "handle")) return true;
     if (std.mem.eql(u8, table, "action_operation") and std.mem.eql(u8, name, "sender_handle")) return true;
     for (clock_columns) |clock| if (std.mem.eql(u8, name, clock)) return true;
-    if (std.mem.eql(u8, table, "store")) for ([_][]const u8{ "store_selector", "store_id", "epoch", "commit_seq", "catalog_fetched_at" }) |column| {
+    if (std.mem.eql(u8, table, "store")) for ([_][]const u8{ "store_selector", "store_id", "epoch", "catalog_fetched_at" }) |column| {
         if (std.mem.eql(u8, name, column)) return true;
     };
+    if (std.mem.eql(u8, table, "store_lane") and std.mem.eql(u8, name, "commit_seq")) return true;
     return false;
 }
 
