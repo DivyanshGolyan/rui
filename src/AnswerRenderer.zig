@@ -63,6 +63,64 @@ const LinkNeighbor = enum(u8) {
         return std.ascii.isWhitespace(byte) or std.mem.indexOfScalar(u8, "(<'\"[", byte) != null;
     }
 };
+const MethodContext = struct {
+    word: [7]u8 = undefined,
+    len: u8 = 0,
+    separated: bool = false,
+
+    fn push(self: *MethodContext, byte: u8) bool {
+        if (byte == ' ' or byte == '\t') {
+            self.separated = true;
+            return false;
+        }
+        if (self.separated) {
+            if (byte == '\'' or byte == '"') return false;
+            self.separated = false;
+            const length = self.len;
+            self.len = 0;
+            if (byte == '/' and length > 0 and length <= self.word.len) {
+                for ([_][]const u8{ "GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH" }) |method| {
+                    if (std.mem.eql(u8, self.word[0..length], method)) return true;
+                }
+            }
+        }
+        if (byte == '(' or byte == '\'' or byte == '"') {
+            self.len = 0;
+        } else if (self.len <= self.word.len) {
+            if (self.len < self.word.len) self.word[self.len] = byte;
+            self.len += 1;
+        }
+        return false;
+    }
+};
+
+const LocalCandidate = struct {
+    route: bool,
+    quote: ?u8,
+
+    fn ambiguous(path: []const u8) bool {
+        var braces: usize = 0;
+        var expansion = false;
+        for (path, 0..) |byte, i| switch (byte) {
+            '*' => return true,
+            '{' => braces += 1,
+            '}' => if (braces > 0) {
+                if (expansion) return true;
+                braces -= 1;
+            },
+            ',' => {
+                if (i + 1 < path.len and path[i + 1] == '/') return true;
+                if (braces > 0) expansion = true;
+            },
+            '.' => if (braces > 0 and path[i - 1] == '.') {
+                expansion = true;
+            },
+            else => {},
+        };
+        return false;
+    }
+};
+
 const LinkMode = enum { normal, replay, bare_only, bare_web, literal_emphasis, literal_ticks };
 const LabelStyle = enum { none, link, image };
 
@@ -75,7 +133,7 @@ home: []const u8 = "",
 prefix: [prefix_limit]u8 = undefined,
 prefix_len: u8 = 0,
 span: [span_limit]u8 = undefined,
-span_len: usize = 0,
+span_len: u16 = 0,
 code_bytes: Inline.Bits = @splat(0),
 syntax_bytes: Inline.Bits = @splat(0),
 inline_state: Inline = .{},
@@ -95,11 +153,13 @@ table_progress: union(enum) {
 } = .header,
 table_header: bool = false,
 link: Link = .none,
-link_len: usize = 0,
+link_len: u16 = 0,
 inline_link: MarkdownLink.Parser = undefined,
 adjacent: MarkdownLink.Adjacent = .{},
 label_style: LabelStyle = .none,
 link_neighbor: LinkNeighbor = .start,
+method: MethodContext = .{},
+local: LocalCandidate = undefined,
 fence_len: u16 = 0,
 fence_body_start: u16 = 0,
 fence_line_start: u16 = 0,
@@ -723,6 +783,7 @@ fn retryEmphasis(self: *Renderer, marker: u8, mode: LinkMode) (std.Io.Writer.Err
 fn proseByte(self: *Renderer, input: MarkdownLink.Input, mode: LinkMode) (std.Io.Writer.Error || error{NoSpaceLeft})!void {
     if (self.link != .none) return self.linkByte(input);
     const byte = input.byte;
+    const route = self.method.push(byte);
     const before = self.link_neighbor;
     self.link_neighbor = @fromBackingInt(@intCast(byte));
     if (!self.inline_state.plainByte(byte) and
@@ -742,7 +803,11 @@ fn proseByte(self: *Renderer, input: MarkdownLink.Input, mode: LinkMode) (std.Io
         '<' => return self.startLink(.start_autolink, byte),
         'h', 'H' => if (before.beforeWeb()) return self.startLink(.start_bare, byte),
         'f' => if (local) return self.startLink(.start_bare, byte),
-        '/', '~' => if (local) return self.startLink(.start_local, byte),
+        '/', '~' => if (local) {
+            const neighbor = @backingInt(before);
+            self.local = .{ .route = route, .quote = if (neighbor == '\'' or neighbor == '"') neighbor else null };
+            return self.startLink(.start_local, byte);
+        },
         else => {},
     }
     return self.safe(byte);
@@ -846,7 +911,12 @@ fn linkByte(self: *Renderer, input: MarkdownLink.Input) !void {
             }
         },
         .bare, .local => {
-            const delimiter = if (self.link == .local) localEnds(byte) else switch (MarkdownLink.bareByte(self.held[0..self.link_len], byte)) {
+            const quote = if (self.link == .local) self.local.quote else null;
+            if (quote == byte and self.adjacent.label == null) {
+                try self.showBare(true);
+                return self.prose(byte);
+            }
+            const delimiter = if (self.link == .local) quote == byte or (localEnds(byte) and !(quote != null and byte == ' ')) else switch (MarkdownLink.bareByte(self.held[0..self.link_len], byte)) {
                 .hold => false,
                 .reject => return self.dropLink(byte),
                 .end => true,
@@ -976,18 +1046,22 @@ fn dropHeld(self: *Renderer, mode: LinkMode) !void {
 
 fn finishBare(self: *Renderer, end: usize) !void {
     const bytes = self.held[0..self.link_len];
-    self.link_len = end;
+    const quoted = self.link == .local and self.local.quote != null;
+    const closed = quoted and end < bytes.len and self.local.quote == bytes[end];
+    self.link_len = @intCast(if (quoted and !closed) std.mem.indexOfScalar(u8, bytes[0..end], ' ') orelse end else end);
     const tail = bytes[self.link_len..];
-    try self.showBare();
+    try self.showBare(closed);
     try self.proseSlice(tail);
 }
 
-fn showBare(self: *Renderer) !void {
+fn showBare(self: *Renderer, quoted: bool) !void {
     const length = self.link_len;
-    const punctuation: []const u8 = if (self.link == .local) ".,:;!?'\"" else ".,:;!?'\"*";
-    const end = trimmedEnd(self.held[0..length], 1, punctuation);
-    const closer = self.inline_state.beforeCloser(self.held[0..end]);
+    const file = self.link == .local or std.mem.startsWith(u8, self.held[0..length], "file:///");
+    const punctuation: []const u8 = if (file) ".,:;!?'\"" else ".,:;!?'\"*";
+    const end = if (quoted) length else trimmedEnd(self.held[0..length], 1, punctuation);
+    const closer = if (quoted) end else self.inline_state.beforeCloser(self.held[0..end]);
     const label = self.held[0..if (closer < end) trimmedEnd(self.held[0..closer], 1, punctuation) else end];
+    if (self.link == .local and (self.local.route or (self.local.quote != null and !quoted) or LocalCandidate.ambiguous(label))) return self.literalLink(.end);
     const target: Target = switch (self.link) {
         .local => .{ .local = self.localParts(label) orelse return self.literalLink(.end) },
         .bare => .{ .address = MarkdownLink.Address.parse(label, label) orelse return self.literalLink(.end) },
@@ -1155,6 +1229,7 @@ fn finishLabel(self: *Renderer, last_byte: u8) !void {
     try self.setLabelStyle(.none);
     try self.terminal_text.finish(self.out);
     if (linked_label) try self.out.writeAll(TerminalText.link_close);
+    self.method = .{};
     self.link_neighbor = .linked;
 }
 
@@ -1262,6 +1337,7 @@ fn emitLiteralSpan(self: *Renderer) !void {
 }
 
 fn resetProseContext(self: *Renderer) void {
+    self.method = .{};
     self.link_neighbor = .start;
     _ = self.inline_state.step(.{ .reset_context = ' ' }, "");
 }
@@ -1285,7 +1361,7 @@ fn replayUnmatchedCode(self: *Renderer, end_of_opener: usize, emit_prefix: bool)
     var storage: [span_limit]u8 = undefined;
     const suffix = storage[end_of_opener..self.span_len];
     @memcpy(suffix, self.span[end_of_opener..self.span_len]);
-    self.span_len = end_of_opener;
+    self.span_len = @intCast(end_of_opener);
     if (emit_prefix) try self.emitLiteralSpan();
     self.link_neighbor = @fromBackingInt(@intCast('`'));
     var index: usize = 0;
@@ -1701,7 +1777,7 @@ test "content_link_render SUI-26 link targets and labels" {
     {
         try expectRendered("/tmp/report_;", comptime linked("file:///tmp/report_", "/tmp/report_") ++ ";");
         try expectRendered("/tmp/backup~;", comptime linked("file:///tmp/backup~", "/tmp/backup~") ++ ";");
-        try expectRendered("/tmp/name*;", comptime linked("file:///tmp/name%2A", "/tmp/name*") ++ ";");
+        try expectRendered("/tmp/name*;", "/tmp/name*;");
     }
     {
         try expectRenderedHome("/ ~/ /; ~/;", "/ ~/ /; ~/;", "/home/test");
@@ -1756,6 +1832,58 @@ test "content_link_render emphasized images, autolinks and escaped brackets obey
     const end = "\x1b[0m\x1b[1m" ++ TerminalText.link_close ++ "\x1b[0m";
     try expectRendered("**<https://x.y>**", start ++ "https://x.y" ++ end);
     try expectRendered("**[![x](/b)](https://x.y)**", start ++ "x" ++ end);
+}
+
+test "content_link_render automatic paths distinguish HTTP routes from local files" {
+    const local = comptime linked("file:///a/b", "/a/b");
+    inline for (.{ "GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "TRACE", "OPTIONS", "CONNECT" }) |method| {
+        try expectSplitRendering("try " ++ method ++ "   /a/b /a/b", "try " ++ method ++ "   /a/b " ++ local);
+    }
+    inline for (.{ "patch", "Patch", "TARGET", "FORGET", "GETTING", "re-GET", "don't" }) |word| {
+        try expectRendered(word ++ " /a/b", word ++ " " ++ local);
+    }
+    try expectRendered("GET /a/b[next](/a/b)", "GET /a/b" ++ comptime linked("file:///a/b", "next"));
+    try expectRendered("GET [x](/a/b) GET file:///a/b", "GET " ++ comptime linked("file:///a/b", "x") ++ " GET " ++ linked("file:///a/b", "file:///a/b"));
+    try expectRendered("GET \"/a/b\"", "GET \"/a/b\"");
+    try expectRendered("GET\n/a/b", "GET\n" ++ local);
+    try expectRendered("*/a/b*", "\x1b[3m/a/b\x1b[0m");
+}
+
+test "content_link_render automatic paths leave patterns and joined names whole" {
+    inline for (.{ "/a/*.js", "/a/**/b", "/a/{x,y}", "/a/{1..3}.txt", "/a,/b", "~/a/*" }) |pattern| {
+        try expectRenderedHome(pattern ++ " /ok", pattern ++ " " ++ comptime linked("file:///ok", "/ok"), "/home/test");
+    }
+    try expectSplitRendering("[x](/a/*) [y](/a/{b,c}) file:///a/*", comptime linked("file:///a/%2A", "x") ++ " " ++ linked("file:///a/%7Bb%2Cc%7D", "y") ++ " " ++ linked("file:///a/*", "file:///a/*"));
+}
+
+test "content_link_render abandoned spans keep brace alternatives literal" {
+    const patterns = " ~/dir/{a.md,b.md} ~/logs/run{a,b,c}.log";
+    inline for (.{ "See *open", "See _open", "See [open" }) |prefix| {
+        const long = prefix ++ @as([fence_limit]u8, @splat('a'));
+        try expectRenderedHome(prefix ++ patterns, prefix ++ patterns, "/home/test");
+        try expectRenderedHome(long ++ patterns, long ++ patterns, "/home/test");
+    }
+}
+
+test "content_link_render file URI stars respect emphasis ownership at overflow" {
+    try expectSplitRendering("*see file:///a/b*", "\x1b[3msee file:///a/b\x1b[0m");
+    const long = "*" ++ @as([span_limit]u8, @splat('x')) ++ " file:///a/b*";
+    try expectRendered(long, "*" ++ @as([span_limit]u8, @splat('x')) ++ " " ++ comptime linked("file:///a/b", "file:///a/b") ++ "*");
+    try expectRendered("[x](file:///a/*)", comptime linked("file:///a/*", "x"));
+}
+
+test "content_link_render balanced quotes preserve exact local bytes" {
+    inline for (.{ "\"", "'" }) |quote| {
+        const path = "/a/λ %25(b):12:4.";
+        const link = comptime linked("file:///a/%CE%BB%20%2525%28b%29%3A12%3A4.", path);
+        try expectSplitRendering("(" ++ quote ++ path ++ quote ++ "),", "(" ++ quote ++ link ++ quote ++ "),");
+        try expectRenderedHome(quote ++ "~/a b" ++ quote, quote ++ comptime linked("file:///home/test/a%20b", "~/a b") ++ quote, "/home/test");
+        try expectRendered(quote ++ "/a b and /ok", quote ++ "/a b and " ++ comptime linked("file:///ok", "/ok"));
+        try expectRendered(quote ++ "/a b [x](/ok)", quote ++ "/a b " ++ comptime linked("file:///ok", "x"));
+    }
+    const long = "\"/a " ++ @as([fence_limit]u8, @splat('x')) ++ "\" ";
+    try expectRendered(long ++ "/ok", long ++ comptime linked("file:///ok", "/ok"));
+    try expectRendered("\"/a/I'm here\"", "\"" ++ comptime linked("file:///a/I%27m%20here", "/a/I'm here") ++ "\"");
 }
 
 test "content_link_render delimiter ownership keeps markers in targets" {
