@@ -2027,7 +2027,7 @@ const Settlement = struct {
         });
         s.positions.actionBound(s.binding.operation_id, action_id, runner, action.authorized, s.started);
         if (action.app) app_call_domain.record(a, action_id, s.session, s.binding.operation_id, call.facts.tool.?.name, action.authorized);
-        if (!action.authorized) try peer.publishApproval(a, &s.session.ref, action_id, null);
+        if (!action.authorized) try peer.publishApproval(a, &s.session.ref, action_id, &s.session.ref, null);
     }
 };
 
