@@ -998,6 +998,28 @@ pub fn liveWrite(storage: *Store, comptime S: type, args: S.Args) !u64 {
     return changed;
 }
 
+test "store.mysql live a pass sent, then read once its answer has arrived, reads what a blocking pass reads" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try openLive(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    const engine = &storage.engine;
+    for (0..3) |_| {
+        try engine.mysql.bind(live_noop, &.{}, 0);
+        try engine.sendPass();
+        while (!try engine.answered()) {
+            var fds = [_]std.c.pollfd{.{ .fd = engine.socket().?, .events = std.c.POLL.IN, .revents = 0 }};
+            try std.testing.expectEqual(@as(c_int, 1), std.c.poll(&fds, 1, 10_000));
+        }
+        try engine.receivePass();
+        try std.testing.expectEqual(@as(u64, 1), try engine.mysql.stepWrite());
+        engine.mysql.endStatement();
+        try engine.finishPass();
+        try std.testing.expectEqual(@as(u64, 1), try liveWrite(&storage, live_noop, .{}));
+    }
+}
+
 pub fn handlerReads(storage: *Store) !u64 {
     return connectionReads(&storage.engine.mysql.state.connection);
 }

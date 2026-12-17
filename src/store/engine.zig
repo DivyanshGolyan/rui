@@ -130,6 +130,34 @@ pub const Engine = union(Kind) {
         }
     }
 
+    pub inline fn sendPass(e: *Engine) Failure!void {
+        switch (e.*) {
+            .sqlite => {},
+            .mysql => |*s| try s.sendPass(),
+        }
+    }
+
+    pub inline fn answered(e: *Engine) Failure!bool {
+        return switch (e.*) {
+            .sqlite => true,
+            .mysql => |*s| s.answered(),
+        };
+    }
+
+    pub inline fn socket(e: *const Engine) ?std.c.fd_t {
+        return switch (e.*) {
+            .sqlite => null,
+            .mysql => |*s| s.socket(),
+        };
+    }
+
+    pub inline fn receivePass(e: *Engine) Failure!void {
+        switch (e.*) {
+            .sqlite => {},
+            .mysql => |*s| try s.receivePass(),
+        }
+    }
+
     pub inline fn finishPass(e: *Engine) Failure!void {
         switch (e.*) {
             .sqlite => {},
