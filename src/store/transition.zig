@@ -142,6 +142,11 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             r.get().writer.obligationsChanged(head);
         }
 
+        pub fn reconcileEdges(r: *Self, keys: []const @import("../change_ring.zig").Id) !void {
+            transacts("reconciles parent obligations");
+            try @import("domain/session_obligation.zig").ReconcileSet.fromEdges(&r.get().writer, keys, store_access.HeadChange.ObligationStatement);
+        }
+
         pub fn readRaw(r: *Self, content_id: u64, offset: u64, destination: []u8) error{}!void {
             const core = r.get();
             if (core.raw != null) @panic("a raw round reads one window");

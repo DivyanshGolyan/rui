@@ -115,9 +115,9 @@ pub const Positions = struct {
         if (key != stored_key or set != stored_set) self.offer = .{ .key = key, .set = set };
     }
 
-    pub fn closed(self: *Positions, a: anytype, position: u64, turn_id: u64) void {
+    pub fn closed(self: *Positions, a: anytype, turn_id: u64) void {
         self.event(.turn_closed);
-        @import("domain/peer.zig").publish(a, &self.head.ref, position, turn_id, null);
+        @import("domain/peer.zig").publish(a, &self.head.ref, turn_id, null);
     }
 
     pub fn firstTaken(self: *const Positions) u64 {
