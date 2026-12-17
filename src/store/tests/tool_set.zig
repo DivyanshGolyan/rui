@@ -2166,6 +2166,56 @@ test "SH-191 in ask mode an app call's wait starts when it is allowed, and a den
     }.run);
 }
 
+test "a stale app call expiry writes nothing and an unresolved call wins before wait cleanup" {
+    try store_testing.forEachEngine(struct {
+        fn expectStale(storage: *Store, pick: app_call_steps.Pick, now_ms: u64) !void {
+            const generation = storage.commitGeneration();
+            const waits = storage.appCallWaits();
+            const transition = @import("../transition.zig");
+            try std.testing.expect(!try transition.apply(storage, app_call_steps.ExpireOne, .{ .pick = pick, .now_ms = now_ms }, .{}));
+            try std.testing.expectEqual(generation, storage.commitGeneration());
+            try std.testing.expectEqual(waits, storage.appCallWaits());
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var buffers: [2][128]u8 = undefined;
+            const first = try appCall(&storage, &tmp, "first-expiry", "bypass", two_app_tools, &buffers[0]);
+            const second = try appCall(&storage, &tmp, "second-expiry", "bypass", two_app_tools, &buffers[1]);
+            for ([_]u64{ first.action_id, second.action_id }) |id|
+                try store_testing.exec(&storage, "UPDATE action_operation SET app_wait_until=5 WHERE action_id=?1", .{id});
+            const pick = blk: {
+                const entry = try store_core.enter(&storage, .none);
+                defer entry.release();
+                var access: @import("../domain/reads.zig").ReadAccess = .open(&entry);
+                defer access.deinit();
+                break :blk (try entry.finish(store_core.Ordinary.none, app_call_steps.nextExpiry(&access, 5))).?;
+            };
+            try std.testing.expectEqual(first.action_id, pick.action_id);
+            try std.testing.expectEqualStrings(first.root, &pick.owner);
+            try store_testing.exec(&storage, "UPDATE action_operation SET app_wait_until=6 WHERE action_id=?1", .{first.action_id});
+            try expectStale(&storage, pick, 5);
+
+            try store_testing.exec(&storage, "UPDATE action_operation SET app_wait_until=5 WHERE action_id=?1", .{first.action_id});
+            var stop: command_input.ActionStopCommand = .{ .action_id = first.action_id };
+            try stop.key.set("first-expiry-stop");
+            try stop.session.set(first.root);
+            try std.testing.expect(storage.requestActionStop(&stop, .{}) == .accepted);
+            try expectStale(&storage, pick, 5);
+            try std.testing.expect(try storage.expireAppCall(5, .{}));
+            try std.testing.expectEqual(@as(?u64, null), try waitUntil(&storage, second.action_id));
+            try std.testing.expectEqual(@as(?u64, 5), try waitUntil(&storage, first.action_id));
+            try std.testing.expect(try storage.expireAppCall(5, .{}));
+            try store_testing.withoutForeignKeys(&storage, "DELETE FROM action_operation WHERE action_id=?1", .{first.action_id});
+            try expectStale(&storage, pick, 5);
+        }
+    }.run);
+}
+
 test "SH-192 a passed wait whose app call already resolved only ends, and a deleted Action takes its wait with it" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

@@ -2445,11 +2445,24 @@ pub const Store = struct {
     }
 
     pub fn expireAppCall(self: *Store, now_ms: u64, faults: Faults) !bool {
-        return self.queue().write(expireAppCallHeld, .{ self, now_ms, faults });
+        const slice = self.shard().slice;
+        std.debug.assert(slice.index == store_slice.discovery_lane);
+        const pick = try self.queue().run(nextExpiryHeld, .{ self, now_ms }) orelse return false;
+        const lane = store_slice.route(slice.count, &pick.owner);
+        std.debug.assert(lane == slice.index);
+        return self.queue().write(expireAppCallHeld, .{ self, pick, now_ms, faults });
     }
 
-    fn expireAppCallHeld(self: *Store, now_ms: u64, faults: Faults) !bool {
-        return transition.apply(self, app_call_steps.ExpireOne, .{ .now_ms = now_ms }, faults);
+    fn nextExpiryHeld(self: *Store, now_ms: u64) !?app_call_steps.Pick {
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: ReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finish(Ordinary.none, app_call_steps.nextExpiry(&access, now_ms));
+    }
+
+    fn expireAppCallHeld(self: *Store, pick: app_call_steps.Pick, now_ms: u64, faults: Faults) !bool {
+        return transition.apply(self, app_call_steps.ExpireOne, .{ .pick = pick, .now_ms = now_ms }, faults);
     }
 
     pub fn receiveEnding(self: *Store, mail: *const peer.Envelope, captured: ?*const skills_domain.MessageCapture, faults: Faults) !peer.Receipt {

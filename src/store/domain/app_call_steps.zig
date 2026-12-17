@@ -8,31 +8,59 @@ const content = @import("content.zig");
 const sourced_input = @import("sourced_input.zig");
 const tool_set = @import("tool_set.zig");
 const turn_domain = @import("turn.zig");
+const change_ring = @import("../../change_ring.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 const tool_record = @import("../../tool_record.zig");
 const rules = @import("../rules/rule.zig");
 const ActionAttemptBinding = @import("../../attempt.zig").ActionAttemptBinding;
 
-const oldest_due = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT action.action_id," ++ rsql.session_head_columns ++ " FROM action_operation action JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
-        "WHERE action.app_wait_until IS NOT NULL AND action.app_wait_until<=?1 ORDER BY action.app_wait_until,action.action_id LIMIT 1",
-    .Args = struct { now_ms: u64 },
-    .Row = struct { action_id: rsql.Positive, session: rsql.SessionHead },
-    .cardinality = .optional,
-});
+pub const Pick = struct {
+    owner: change_ring.Id,
+    action_id: u64,
+    kind: enum { resolve, end_wait },
+};
 
-const oldest_waiting = rsql.Read(.{
+const due_sql = "action.app_wait_until IS NOT NULL AND action.app_wait_until<=?1";
+const oldest_due = oldestExpiry("");
+const oldest_waiting = oldestExpiry(" AND action.resolution_code IS NULL");
+
+const Candidate = struct { action_id: rsql.Positive, session_ref: Bounded(change_ring.id_bytes) };
+
+fn oldestExpiry(comptime condition: []const u8) type {
+    return rsql.Read(.{
+        .sql = "SELECT action.action_id,action.session_ref FROM action_operation action WHERE " ++ due_sql ++ condition ++
+            " ORDER BY action.app_wait_until,action.action_id LIMIT 1",
+        .Args = struct { now_ms: u64 },
+        .Row = Candidate,
+        .cardinality = .optional,
+    });
+}
+
+pub fn nextExpiry(a: anytype, now_ms: u64) !?Pick {
+    var due: oldest_due.Result = null;
+    var waiting: oldest_waiting.Result = null;
+    a.read(oldest_due, .{ .now_ms = now_ms }, &due);
+    a.read(oldest_waiting, .{ .now_ms = now_ms }, &waiting);
+    try a.run();
+    const winner = waiting orelse due orelse return null;
+    if (winner.session_ref.len != change_ring.id_bytes) return error.CorruptStore;
+    return .{
+        .owner = winner.session_ref.bytes,
+        .action_id = winner.action_id.get(),
+        .kind = if (waiting != null) .resolve else .end_wait,
+    };
+}
+
+const expiry_facts = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT action.action_id,action.app_wait_ms AS wait_ms,action.parent_operation_id,operation.turn_id,action.background_position IS NOT NULL AS background," ++
+    .sql = "SELECT action.app_wait_ms AS wait_ms,action.parent_operation_id,operation.turn_id,action.background_position IS NOT NULL AS background," ++
         "action.attempt_ordinal<>0 AS claimed," ++ rules.render(action.directStop("action")) ++ " AS direct_stop," ++
         rsql.session_head_columns ++ " " ++
         "FROM action_operation action " ++
         "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
-        "WHERE action.app_wait_until IS NOT NULL AND action.app_wait_until<=?1 AND action.resolution_code IS NULL " ++
-        "ORDER BY action.app_wait_until,action.action_id LIMIT 1",
-    .Args = struct { now_ms: u64 },
-    .Row = struct { action_id: rsql.Positive, wait_ms: u64, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, background: bool, claimed: bool, direct_stop: bool, session: rsql.SessionHead },
+        "WHERE action.action_id=?2 AND action.session_ref=?3 AND " ++ due_sql ++ " AND (action.resolution_code IS NULL)=?4",
+    .Args = struct { now_ms: u64, action_id: u64, owner: []const u8, unresolved: bool },
+    .Row = struct { wait_ms: u64, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, background: bool, claimed: bool, direct_stop: bool, session: rsql.SessionHead },
     .cardinality = .optional,
 });
 
@@ -89,42 +117,37 @@ pub const ExpireOne = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
-    pub fn owner(_: *const ExpireOne) transition.Owner {
-        return .chosen;
+    pub fn owner(t: *const ExpireOne) transition.Owner {
+        return transition.ownerOf(&t.input.pick.owner);
     }
     pub const begin: ?rounds.At = .facts;
-    pub const Input = struct { now_ms: u64 };
+    pub const Input = struct { pick: Pick, now_ms: u64 };
     pub const Result = bool;
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{ActionSelectionChanged};
     pub const Declined = error{};
 
     input: Input,
-    due: oldest_due.Result = null,
-    waiting: oldest_waiting.Result = null,
+    facts: expiry_facts.Result = null,
     held: action.held_facts.Result = null,
     completion: turn_domain.stopped_turn.Result = null,
     content: content.Import = undefined,
     text_bytes: [max_expired_text_bytes]u8 = undefined,
     text: []const u8 = &.{},
     final_input: sourced_input.Final = .{},
-    ended: bool = false,
 
     pub fn step(t: *ExpireOne, r: *transition.Round(ExpireOne), ran: ?rounds.At) !transition.Next(ExpireOne) {
+        const pick = &t.input.pick;
+        const action_id = pick.action_id;
         const at = ran orelse {
-            r.read(oldest_due, .{ .now_ms = t.input.now_ms }, &t.due);
-            r.read(oldest_waiting, .{ .now_ms = t.input.now_ms }, &t.waiting);
+            r.read(expiry_facts, .{ .now_ms = t.input.now_ms, .action_id = action_id, .owner = &pick.owner, .unresolved = pick.kind == .resolve }, &t.facts);
             return .{ .round = .facts };
         };
-        const due = t.due orelse return .{ .done = false };
-        const waiting = t.waiting orelse {
-            r.own(&due.session.ref);
-            app_call.endWait(r, due.action_id.get(), due.session);
-            t.ended = true;
+        const waiting = t.facts orelse return .{ .done = false };
+        if (pick.kind == .end_wait) {
+            app_call.endWait(r, action_id, waiting.session);
             return .commit;
-        };
-        const action_id = waiting.action_id.get();
-        r.own(&waiting.session.ref);
+        }
         if (at == .facts) {
             t.text = if (waiting.claimed and waiting.direct_stop) action.stopped_text else expiredText(if (waiting.claimed) .claimed else .unclaimed, waiting.wait_ms, &t.text_bytes);
             t.content = .ofBytes(t.text, false);
@@ -146,12 +169,11 @@ pub const ExpireOne = struct {
         }
         app_call.endWait(r, action_id, waiting.session);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
-        t.ended = true;
         return .commit;
     }
 
-    pub fn committed(t: *const ExpireOne) Result {
-        return t.ended;
+    pub fn committed(_: *const ExpireOne) Result {
+        return true;
     }
 };
 
