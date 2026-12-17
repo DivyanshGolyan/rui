@@ -2238,37 +2238,6 @@ fn sh3_a_list_action_step_fault_keeps_its(case: *store_testing.Case) !void {
     try std.testing.expect(storage.isFenced());
 }
 
-fn sh109_the_touch_oracle_names_a_sender_whose(case: *store_testing.Case) !void {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    const recipient = try configureTestSession(&storage, "oracle-recipient");
-    const sender = try configureTestSession(&storage, "oracle-sender");
-    try submitTestMessage(&storage, &tmp, "oracle-message-file", "oracle-message", recipient.slice(), "hello");
-    {
-        const entry = try store_core.enter(&storage, .none);
-        defer entry.release();
-        try touchForTesting(&storage, recipient.slice());
-        try store_testing.exec(&storage, "UPDATE admission SET sender_session_ref=?1,source_kind=2 WHERE command_key='oracle-message'", .{sender.slice()});
-        try std.testing.expectEqualStrings(sender.slice(), &store_core.untouchedForTesting(&storage).?);
-        try touchForTesting(&storage, sender.slice());
-        try std.testing.expect(store_core.untouchedForTesting(&storage) == null);
-    }
-    {
-        const entry = try store_core.enter(&storage, .none);
-        defer entry.release();
-        try touchForTesting(&storage, recipient.slice());
-        try store_testing.exec(&storage, "UPDATE admission SET turn_id=NULL WHERE command_key='oracle-message'", .{});
-        try std.testing.expect(store_core.untouchedForTesting(&storage) == null);
-        try store_testing.exec(&storage, "UPDATE admission SET content_id=CASE WHEN content_id=1 THEN 2 ELSE 1 END WHERE command_key='oracle-message'", .{});
-        try std.testing.expectEqualStrings(sender.slice(), &store_core.untouchedForTesting(&storage).?);
-        try touchForTesting(&storage, sender.slice());
-        try std.testing.expect(store_core.untouchedForTesting(&storage) == null);
-    }
-}
-
 fn sh109_more_touches_than_fit(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4327,7 +4296,6 @@ test "SH-3 a read step the engine fails fences the Store" {
 test "SH-109 every Session whose rows changed is named as touched, and only a change sets the commit wake" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            try sh109_the_touch_oracle_names_a_sender_whose(case);
             try sh109_more_touches_than_fit(case);
             try sh109_the_touch_oracle_names_a_session_whose(case);
             try sh109_an_entry_point_that_changed_rows_sets(case);

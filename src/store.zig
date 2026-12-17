@@ -186,6 +186,7 @@ test {
     _ = @import("store/tests/context_window.zig");
     _ = @import("store/tests/controls.zig");
     _ = @import("store/tests/conversation.zig");
+    _ = @import("store/tests/creation.zig");
     _ = @import("store/tests/effort.zig");
     _ = @import("store/tests/fixtures.zig");
     _ = @import("store/tests/full.zig");

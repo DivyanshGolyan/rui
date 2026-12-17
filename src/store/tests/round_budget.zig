@@ -80,6 +80,7 @@ test "every function that enters the Store has a round budget" {
         @embedFile("../domain/command.zig"),
         @embedFile("../domain/compaction_writer.zig"),
         @embedFile("../domain/configuration.zig"),
+        @embedFile("../domain/creation.zig"),
         @embedFile("../domain/content.zig"),
         @embedFile("../domain/content_parts.zig"),
         @embedFile("../domain/diagnostic.zig"),

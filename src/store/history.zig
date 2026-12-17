@@ -278,10 +278,10 @@ fn copySqliteHistory(seed: *const Built, tmp: *std.testing.TmpDir, format: u32) 
     return copy;
 }
 
-test "schema 168 preserves prior sessions without inventing failure facts" {
+test "schema 170 preserves prior sessions without inventing failure facts" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            for ([_]u32{ 166, 167 }) |format| {
+            for ([_]u32{ 166, 167, 168, 169 }) |format| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: store_core.Store = undefined;
