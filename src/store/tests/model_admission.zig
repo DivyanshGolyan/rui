@@ -3559,6 +3559,7 @@ test "retry admission takes the same due calls from the ready set and from the s
                 try store_testing.testingStore(store_case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
                 const sessions = ready_set.max_due_picks + 4;
+                const displaced = 2;
                 var operations: [sessions]u64 = undefined;
                 for (&operations, 0..) |*operation, index| {
                     var key_buffer: [32]u8 = undefined;
@@ -3568,14 +3569,15 @@ test "retry admission takes the same due calls from the ready set and from the s
                     const message = try std.fmt.bufPrint(&message_buffer, "retry-wide-message-{d}", .{index});
                     try submitTestMessage(&storage, &tmp, message, message, session.slice(), "r");
                     const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                    try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "retry-wide" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
                     operation.* = binding.operation_id;
+                    if (index == displaced) continue;
+                    try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "retry-wide" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
                 }
                 const future = std.math.maxInt(i63);
                 for (operations, 0..) |operation, index| {
                     const due: u64 = switch (index) {
                         0, 1 => future,
-                        2 => 0,
+                        displaced => 0,
                         else => 1 + (sessions - index),
                     };
                     try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=?2,attempt_at=CASE WHEN ?2=0 THEN 1 END,retry_scheduled_at=CASE WHEN ?2>0 THEN 1 END WHERE operation_id=?1", .{ operation, due });
@@ -3609,7 +3611,7 @@ test "retry admission takes the same due calls from the ready set and from the s
                     admitted[index] = true;
                     try std.testing.expectEqual(@as(u64, 2), admission.permit.binding.attempt_ordinal);
                 }
-                try std.testing.expectEqual(operations[2], out[0].permit.binding.operation_id);
+                try std.testing.expectEqual(operations[displaced], out[0].permit.binding.operation_id);
                 for (out[0..first]) |admission| held.add(admission.permit.binding.operation_id);
                 running.maximum_exclusions = held.len;
                 try std.testing.expect(!admitted[0] and !admitted[1] and !admitted[3]);
