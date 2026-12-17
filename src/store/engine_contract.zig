@@ -3150,7 +3150,9 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     try meter.stop(.receiveApproval);
     try std.testing.expect(try storage.acknowledgeDelivery(&approval_mail, .{}));
     const second = (try storage.nextDelivery()).?;
-    try store_testing.exec(storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id) VALUES(900000,?1,?2,'approval',?3)", .{ parent.slice(), session.slice(), second.row.cause_position.get() });
+    const legacy_id = 1 + try store_testing.queryU64(storage, "SELECT max(inbox_id) FROM session_inbox", .{});
+    try store_testing.exec(storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id) VALUES(?1,?2,?3,'approval',?4)", .{ legacy_id, parent.slice(), session.slice(), second.row.cause_position.get() });
+    try store_core.reloadIdentitiesForTesting(storage);
     meter.start();
     const legacy = (try opening.nextLegacyApproval(storage)).?;
     try meter.stop(.nextLegacyApproval);
