@@ -3,6 +3,7 @@ const Bounded = @import("../../bounded.zig").Bounded;
 const session_id = @import("../../session_id.zig");
 const idempotency_key = @import("../../idempotency_key.zig");
 const rsql = @import("../rsql.zig");
+const Id = @import("../../change_ring.zig").Id;
 const Ref = Bounded(session_id.bytes);
 
 const active_children = " FROM session_child c WHERE c.retired=0 AND c.sender_ref=";
@@ -48,6 +49,33 @@ fn takeIds(a: anytype, count: u64) !u64 {
 }
 
 pub const Kind = enum { stop, ending, event, input, owed, message, approval };
+
+const publish_owed = rsql.Write(.{
+    .sql = "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind,since) " ++
+        "SELECT r.session,r.birth,r.parent,r.parent_seq,r.id,r.session,r.birth,r.id,'owed',r.since FROM @rows(?1) r",
+    .Args = rsql.RowList(struct { session: Id, birth: u64, parent: Ref, parent_seq: u64, id: u64, since: ?u64 }),
+    .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
+});
+
+pub const Snapshots = struct {
+    rows: publish_owed.Args.Buffer = .{},
+
+    pub fn add(batch: *Snapshots, writer: anytype, owner: anytype, since: ?u64) !void {
+        const parent = owner.parent_ref orelse return;
+        batch.rows.add(.{
+            .session = owner.session_ref.bytes,
+            .birth = owner.created_seq,
+            .parent = parent,
+            .parent_seq = owner.parent_seq orelse 0,
+            .id = try writer.identity(.outbox_id),
+            .since = since,
+        });
+    }
+
+    pub fn publish(batch: *Snapshots, writer: anytype) void {
+        if (batch.rows.count != 0) writer.writeCount(publish_owed, batch.rows.args(), batch.rows.count);
+    }
+};
 
 const publish_parent = rsql.Write(.{
     .loop_debt = true,
@@ -298,13 +326,43 @@ pub const Discovery = struct {
     }
 };
 
-pub const Evidence = struct {
+pub fn Target(comptime carries_owed: bool) type {
+    return struct {
+        found: Evidence = undefined,
+        owed: if (carries_owed) Owed else void = if (carries_owed) .{} else {},
+
+        const Self = @This();
+
+        pub fn read(target: *Self, r: anytype, mail: *const Envelope) void {
+            if (mail.row.kind == .owed) {
+                if (!carries_owed) unreachable;
+                return target.owed.check(r, &mail.row, &target.found);
+            }
+            checkTarget(r, mail, &target.found);
+        }
+
+        pub fn present(target: *const Self) bool {
+            return target.found.present;
+        }
+
+        pub fn applied(target: *const Self) bool {
+            return target.found.applied;
+        }
+
+        pub fn canApply(target: *const Self, mail: *const Envelope) bool {
+            return target.found.present and !target.found.applied and (!mail.needsEnding() or mail.ending != null);
+        }
+
+        pub fn applyOwed(target: *Self, r: anytype, row: *const pending.Row) !void {
+            if (!carries_owed) unreachable;
+            try target.owed.apply(r, row);
+        }
+    };
+}
+
+const Evidence = struct {
     present: bool,
     applied: bool,
-
-    pub fn canApply(self: @This(), mail: *const Envelope) bool {
-        return self.present and !self.applied and (!mail.needsEnding() or mail.ending != null);
-    }
 };
 
 const live_target = "EXISTS(SELECT 1 FROM session s JOIN session_state h ON h.session_ref=s.session_ref WHERE s.session_ref=?1 AND s.created_seq=?2)";
@@ -332,7 +390,7 @@ const owed_evidence = rsql.Read(.{
         "coalesce(session_child.last_mail_id,0)>=r.id AS applied FROM @rows(?1) r " ++
         "LEFT JOIN session s ON s.session_ref=r.session AND s.created_seq=r.parent_seq " ++
         "LEFT JOIN session_state h ON h.session_ref=s.session_ref LEFT JOIN session_child ON " ++ edge_key,
-    .Args = rsql.RowListOf(struct { session: @import("../../change_ring.zig").Id, parent_seq: u64, child: Ref, child_seq: u64, id: u64, since: ?u64 }, 1),
+    .Args = rsql.RowListOf(struct { session: Id, parent_seq: u64, child: Ref, child_seq: u64, id: u64, since: ?u64 }, 1),
     .Row = Evidence,
     .cardinality = .one,
 });
@@ -344,10 +402,10 @@ const replace_owed = rsql.Write(.{
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
 });
 
-pub const Owed = struct {
+const Owed = struct {
     changes: owed_evidence.Args.Buffer = .{},
 
-    pub fn check(owed: *Owed, r: anytype, row: *const pending.Row, found: *Evidence) void {
+    fn check(owed: *Owed, r: anytype, row: *const pending.Row, found: *Evidence) void {
         owed.changes.add(.{
             .session = row.target_ref.bytes,
             .parent_seq = row.target_seq,
@@ -359,13 +417,51 @@ pub const Owed = struct {
         r.read(owed_evidence, owed.changes.args(), found);
     }
 
-    pub fn apply(owed: *Owed, r: anytype, row: *const pending.Row) !void {
+    fn apply(owed: *Owed, r: anytype, row: *const pending.Row) !void {
         r.writeCount(replace_owed, owed.changes.args(), owed.changes.count);
         try r.reconcileEdges(&.{row.target_ref.bytes});
     }
 };
 
-pub fn checkTarget(r: anytype, mail: *const Envelope, found: *Evidence) void {
+pub const Retirement = struct {
+    pub const Edge = struct { session: Id, parent_seq: u64, child: Ref, child_seq: u64 };
+    const live = rsql.Read(.{
+        .sql = "SELECT DISTINCT s.session_ref,r.parent_seq,r.child,r.child_seq FROM @rows(?1) r " ++
+            "JOIN session s ON s.session_ref=r.session AND s.created_seq=r.parent_seq " ++
+            "JOIN session_state h ON h.session_ref=s.session_ref JOIN session_child ON " ++ edge_key,
+        .Args = rsql.RowList(Edge),
+        .Row = struct { session_ref: Ref, parent_seq: u64, child: Ref, child_seq: u64 },
+        .cardinality = .each,
+    });
+    const clear = rsql.Write(.{
+        .sql = "UPDATE session_child SET retired=1,since=NULL FROM @rows(?1) r WHERE " ++ edge_key,
+        .Args = live.Args,
+        .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
+    });
+
+    keys: live.Args.Buffer = .{},
+    matches: live.Args.Buffer = .{},
+    owners: [live.Args.max]Id = undefined,
+
+    pub fn check(self: *Retirement, r: anytype, edges: []const Edge) void {
+        for (edges) |edge| self.keys.add(edge);
+        r.readEach(live, self.keys.args(), self.keys.count, self);
+    }
+
+    pub fn visit(self: *Retirement, row: *const live.Row) bool {
+        self.owners[self.matches.count] = row.session_ref.bytes;
+        self.matches.add(.{ .session = row.session_ref.bytes, .parent_seq = row.parent_seq, .child = row.child, .child_seq = row.child_seq });
+        return true;
+    }
+
+    pub fn apply(self: *Retirement, r: anytype) !void {
+        if (self.matches.count == 0) return;
+        r.writeCount(clear, self.matches.args(), self.matches.count);
+        try r.reconcileEdges(self.owners[0..self.matches.count]);
+    }
+};
+
+fn checkTarget(r: anytype, mail: *const Envelope, found: *Evidence) void {
     const row = &mail.row;
     switch (row.kind) {
         .stop => r.read(stop_evidence, .{ .target = row.target_ref, .target_seq = row.target_seq, .local_key = mail.local_key.slice() }, found),

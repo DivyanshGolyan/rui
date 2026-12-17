@@ -2249,6 +2249,9 @@ pub const AdmitModel = struct {
         pub const begin: ?rounds.At = null;
         pub const round_budget = 1;
         pub const commit: transition.Commit = .transaction;
+        pub fn owner(_: *const InsertOffer) transition.Owner {
+            return .host;
+        }
         pub const Guards = error{CorruptStore};
         pub const Declined = error{};
         pub const Result = u64;

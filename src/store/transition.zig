@@ -11,6 +11,11 @@ const metrics = @import("engine/mysql_metrics.zig");
 pub const Kind = round_order.Kind;
 pub const Path = store_access.Path;
 pub const Commit = round_order.Commit;
+pub const Owner = store_access.Owner;
+
+pub fn ownerOf(ref: []const u8) Owner {
+    return if (ref.len == @sizeOf(store_access.Id)) .{ .session = ref[0..@sizeOf(store_access.Id)].* } else .chosen;
+}
 
 pub const Pass = enum {
     ordinary,
@@ -115,6 +120,20 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
         pub fn readEachFrom(r: *Self, comptime S: type, args: *const S.Args, limit: u64, visitor: anytype) void {
             const core = r.get();
             if (core.inside()) core.writer.readEachFrom(S, args, limit, visitor) else core.reader.readEachFrom(S, args, limit, visitor);
+        }
+
+        pub fn own(r: *Self, ref: *const store_access.Id) void {
+            if (commit != .none) r.get().writer.own(ref);
+        }
+
+        pub fn grant(r: *Self, crossing: store_access.Crossing, ref: *const store_access.Id) void {
+            writes("crosses into no Session: " ++ @typeName(store_access.Crossing));
+            r.get().writer.grant(crossing, ref);
+        }
+
+        pub fn cross(r: *Self, crossing: ?store_access.Crossing) ?store_access.Crossing {
+            writes("crosses into no Session: " ++ @typeName(store_access.Crossing));
+            return r.get().writer.cross(crossing);
         }
 
         pub fn write(r: *Self, comptime S: type, args: S.Args) void {
@@ -339,6 +358,12 @@ fn ErrorsOf(comptime f: anytype) type {
     };
 }
 
+fn ownerFor(comptime T: type, t: *const T) Owner {
+    if (@hasDecl(T, "owner")) return T.owner(t);
+    if (comptime builtin.is_test and !std.mem.startsWith(u8, @typeName(T), "store.domain.")) return .fixture;
+    @compileError(@typeName(T) ++ " declares no owner");
+}
+
 pub fn Run(comptime T: type) type {
     comptime check(T);
     const State = CoreFor(T);
@@ -396,7 +421,14 @@ pub fn Run(comptime T: type) type {
                 r.core.reader = &r.reader;
                 r.reader.init(entry);
             }
-            if (T.commit != .none) r.core.writer.init(entry);
+            if (T.commit != .none) {
+                r.core.writer.init(entry);
+                switch (ownerFor(T, t)) {
+                    .session => |*ref| r.core.writer.own(ref),
+                    .fixture => r.core.writer.unit.on(.fixture),
+                    .host, .chosen => {},
+                }
+            }
             if (has_reader and T.commit != .none) r.reader.readHeadsFor(&r.core.writer);
         }
 
@@ -801,6 +833,12 @@ pub fn Plan(comptime T: type) type {
 
         const Reader = store_access.AccessOn(pathOf(T), .read, error{});
 
+        fn holds(context: *const anyopaque, ref: *const store_access.Id) bool {
+            const plan: *const Self = @ptrCast(@alignCast(context));
+            for (plan.inputs) |input| if (std.mem.eql(u8, &input.session, ref)) return true;
+            return false;
+        }
+
         fn queueRead(plan: *Self, r: *Resumable) void {
             const inputs = plan.inputs;
             const keys = &plan.keys;
@@ -1053,6 +1091,7 @@ pub fn Plan(comptime T: type) type {
                 r.plan.prepare(r.selected.len, r.extra orelse &r.plan.single);
                 for (r.selected.slice(), 0..) |index, i| r.plan.inputs[i] = r.inputs[index];
                 r.writer = Writer.open(entry);
+                r.writer.ownCohort(.{ .context = r.plan, .holds = Self.holds });
                 r.opened = true;
                 r.follow = .{};
                 r.plan.queueRead(r);

@@ -1217,6 +1217,9 @@ pub const RecordSeal = struct {
     pub const rounds = transition.rounds(.{});
     pub const round_budget = 1;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(t: *const RecordSeal) transition.Owner {
+        return .{ .session = t.input.session.ref };
+    }
     pub const begin: ?rounds.At = null;
     pub const Input = struct { binding: AttemptBinding, session: rsql.SessionHead, seal: *const PrefixSeal };
     pub const Result = void;

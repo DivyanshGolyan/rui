@@ -180,7 +180,12 @@ def failed_response_export_case(state, processes, endpoints):
                                 preexec_fn=fd256)
         if error is not None:
             assert result.returncode == status and result.stdout == b"", result
-            assert all(part.encode() in result.stderr for part in ((error,) if isinstance(error, str) else error)), result
+            if status == 1:
+                kind = "observation_error" if error == "report_scratch_cleanup_failed" else "failed_response_unavailable"
+                expected = {"version": host_process.WIRE_VERSION, "type": kind, "code": error}
+                assert result.stderr == json.dumps(expected, separators=(",", ":")).encode() + b"\n", result
+            else:
+                assert all(part.encode() in result.stderr for part in ((error,) if isinstance(error, str) else error)), result
         else:
             assert result.returncode == 0 and result.stderr == b"", result
         return result.stdout

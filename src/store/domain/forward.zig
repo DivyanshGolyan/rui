@@ -72,6 +72,9 @@ pub const Receive = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(t: *const Receive) transition.Owner {
+        return transition.ownerOf(t.input.mail.target());
+    }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { mail: *const peer.Envelope, origin_birth: ?u64 };
     pub const Result = peer.Receipt;
@@ -139,6 +142,9 @@ pub const FinishLegacy = struct {
     pub const rounds = transition.rounds(.{ .pending = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(t: *const FinishLegacy) transition.Owner {
+        return transition.ownerOf(t.input.row.target.slice());
+    }
     pub const begin: ?rounds.At = .pending;
     pub const Input = struct { row: next_legacy.Row, origin_birth: ?u64 };
     pub const Result = void;

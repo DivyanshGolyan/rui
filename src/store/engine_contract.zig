@@ -2463,6 +2463,7 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
         std.debug.print("stop budget setup failed: {s}\n", .{@errorName(err)});
         return err;
     };
+    try @import("tests/creation.zig").measureCreate(&meter, &replies);
     if (case.engine == .sqlite) {
         sh110_sqlite_digest = .{
             .plain = try store_testing.logicalDigest(&storage, false),

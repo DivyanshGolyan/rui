@@ -1391,7 +1391,7 @@ def overview_args(binary, c):
     return [str(binary), "--store", str(c.store), "--connection", "codex", "--model", "gpt-6-luna"]
 
 
-def proof_relaunched(c, screen, process):
+def proof_exec(c, screen, process):
     installed = c.link.resolve(strict=True)
     assert installed != c.binary
     def observed():
@@ -1401,6 +1401,10 @@ def proof_relaunched(c, screen, process):
 
     wait_for(observed, "selected release replaced the original TUI PID after terminal restoration",
              timeout=15, ready=lambda value: value[:3] == (installed, 2, 1))
+
+
+def proof_relaunched(c, screen, process):
+    proof_exec(c, screen, process)
     screen.sidebar()
     assert screen.capture.alternate
 
@@ -1549,9 +1553,97 @@ def conversation_case(root, binary, releases, artifacts):
         assert (c.home / ".config/rui/codex.json").read_bytes() == credential
 
 
+def browsing_case(root, binary, releases, artifacts):
+    import model_fixture as model
+    import overview_tree_counts_cases as tree
+
+    name = "gpt-6-luna"
+    spec = {"model": name, "connection": "codex", "effort": tree.start_effort(name),
+            "compactAt": tree.compaction_trigger("codex", name), "permissionMode": "bypass", "tools": ["start_agent"]}
+    child = json.dumps({"task": "Child branch", "attached": False, "spec": spec})
+    replies = tree.Replies({
+        "make branch": [model.sse_tool_calls("branch", [("start_agent", "branch", child)]), tree.answer("Root ready")],
+        "Child branch": [tree.answer("Child ready")],
+        "peer": [tree.answer("Completion received")],
+    })
+    replies.update({f"topic {i:02}": [tree.answer(f"Note {i:02}")] for i in range(17)})
+    with model.SuccessEndpoint([], replies) as endpoint, contextlib.ExitStack() as stack:
+        threading.Thread(target=endpoint.serve_forever, daemon=True).start()
+        stack.callback(endpoint.shutdown)
+        c = stack.enter_context(case(root, binary, releases, "terminal-browsing"))
+        c.old_selection()
+        url = f"http://127.0.0.1:{endpoint.server_port}/responses"
+        args = model.host_arguments(c.store, url, accelerated_retries=False, call_ceiling=None)
+        old_host, previous = c.start_host(extra=args[5:])
+        session, _ = terminal_setup(c)
+        c.json("session", "configure", "--store", c.store, "--session", session, "--label", "OtherNode")
+        parent = c.json("session", "configure", "--store", c.store, "--workspace", c.root, "--connection", "codex",
+                        "--model", name, "--label", "RootNode", "--permission-mode", "bypass", "--tools", "start_agent")["answer"]["session"]
+
+        def send(reference, text):
+            c.json("session", "send", "--store", c.store, "--session", reference, input=text)
+            wait_for(lambda: c.json("session", "inspect", "--store", c.store, "--session", reference)["work"]["state"]["kind"],
+                     f"finished {text}", ready=lambda state: state == "finished")
+
+        send(parent, "make branch")
+        for i in range(15):
+            send(session, f"topic {i:02}")
+        resume = [str(binary), "session", "resume", "--store", str(c.store), session]
+        with terminal_process(resume, env=c.env, cwd=c.root, columns=TERMINAL_COLUMNS) as (process, master):
+            screen = TerminalScreen(master, process)
+
+            def click(marker):
+                frame = screen.contains(marker)
+                row, line = next((i, line) for i, line in enumerate(frame.splitlines(), 1) if marker in line)
+                col = line.index(marker) + 1
+                screen.send(f"\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m")
+
+            def notes(frame):
+                return [(i, match[0]) for i, row in enumerate(frame.splitlines()) if (match := re.search(r"Note \d+", row))]
+
+            screen.contains("Note 14")
+            screen.send("beforeβafter\x01\x1b[C\x1b[C")
+            screen.draft("beforeβafter", 2)
+            screen.send("\x1b[<0;40;9M\x1b[<32;50;9M\x1b[<0;50;9m")
+            screen.contains("│" + " " * 48 + "│")
+            click("▸")
+            screen.contains("Child branch")
+            click("Note 14")
+            screen.send("\x1b[5~")
+            visible = notes(screen.contains("Note 05"))
+            send(session, "topic 15")
+            assert notes(screen.contains("2 new")) == visible
+            click("Chats")
+            screen.send("\x1b[B\x1b[B")
+            screen.until(lambda: screen.capture.style("RootNode").bg != screen.capture.style("Child branch").bg,
+                         "list highlight on parent while chat stays open")
+            screen.save(artifacts, "browsing-before")
+            screen.start_upgrade()
+            screen.until(lambda: screen.entries == 2, "Upgrade reentered the alternate screen")
+            proof_exec(c, screen, process)
+            proof_ready(c, previous, old_host)
+            screen.contains("beforeβafter")
+            screen.contains("Child branch")
+            frame = screen.contains("Note 05")
+            assert "│" + " " * 48 + "│" in frame and notes(frame) == visible, frame
+            screen.save(artifacts, "browsing-installed")
+            send(session, "topic 16")
+            frame = screen.contains("2 new")
+            assert notes(frame) == visible, frame
+            assert screen.capture.style("RootNode").bg != screen.capture.style("Child branch").bg, frame
+            screen.send("\r")
+            screen.contains("Root ready")
+            click("OtherNode")
+            screen.contains("beforeβafter")
+            screen.send("X")
+            screen.contains("beXforeβafter")
+            exit_on_sigint(screen, process, "browsing exit after Upgrade")
+
+
 def terminal_handoffs(root, binary, releases, artifacts):
     terminal_cases(root, binary, releases, artifacts)
     conversation_case(root, binary, releases, artifacts)
+    browsing_case(root, binary, releases, artifacts)
 
 
 def terminal_download_recovery(root, binary, releases, artifacts):
