@@ -4410,7 +4410,7 @@ fn settleReader(self: *Self) !void {
                 .complete = end == .complete,
                 .landed = self.job.result.landed != null,
                 .has_page = request.feed_page != null,
-                .now = self.pageAsked(),
+                .current_request = self.pageAsked(),
             })) {
                 .none => {},
                 .discard_pin => self.cancelReadingPosition(),

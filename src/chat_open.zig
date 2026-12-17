@@ -217,7 +217,7 @@ pub fn Opening(comptime Target: type, comptime Key: type) type {
             complete: bool,
             landed: bool,
             has_page: bool,
-            now: Asked,
+            current_request: Asked,
         };
 
         pub const RevealEffect = union(enum) { none, discard_pin, retry: Key, unavailable, install: Acceptance };
@@ -226,7 +226,7 @@ pub fn Opening(comptime Target: type, comptime Key: type) type {
             if (!self.owns(read)) return .none;
             if (result.retry and !result.restoring) return .{ .retry = read.key };
             const ready = !result.lost and !result.retry and result.complete and result.landed and result.has_page;
-            const effect = self.update(.{ .reveal_settled = .{ .read = read, .completed = if (ready) result.now else null } });
+            const effect = self.update(.{ .reveal_settled = .{ .read = read, .completed = if (ready) result.current_request else null } });
             if (effect == .show_reveal) return .{ .install = effect.show_reveal };
             if (result.restoring) return .discard_pin;
             return if (result.lost or ready) .none else .unavailable;
@@ -372,7 +372,7 @@ test "Activity reveal retries search but discards a failed upgrade reading posit
             .complete = outcome != .stale,
             .landed = outcome != .missing,
             .has_page = outcome != .no_page,
-            .now = open.asked(.feed),
+            .current_request = open.asked(.feed),
         });
         const expected: Open.RevealEffect = switch (outcome) {
             .landed => .{ .install = .{ .read = read } },
