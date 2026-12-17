@@ -482,6 +482,16 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         const max_queued = pass_plan.capacity(mode);
         const checks_calls = keeps_heads and @import("builtin").is_test;
 
+        pub const Writes = struct {
+            shape: union(enum) {
+                plain,
+                refused: Error,
+                writes: struct { commits: bool, carries: bool },
+            } = .plain,
+            follows: bool = false,
+            survey: store_core.SurveyPass = undefined,
+        };
+
         store: *Store,
         phase: enum { lazy, opened, ended } = .lazy,
         failure: ?Error = null,
@@ -899,17 +909,41 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn commitFollowed(a: *Self, follow: anytype) Error!void {
+            var writes: Writes = .{};
+            a.sendCommit(&writes, follow);
+            a.awaitAnswer();
+            return a.receiveCommit(&writes, follow);
+        }
+
+        pub fn sendCommit(a: *Self, writes: *Writes, follow: anytype) void {
             comptime std.debug.assert(transacts or mode == .single);
             if (comptime @import("builtin").is_test) a.store.testing_content_work.rounds += 1;
             if (comptime mode == .single) if (a.failure == null and a.queued != 1)
                 @panic("a single Access commits exactly one write");
             if (!a.transactional()) {
-                a.pass();
-                if (a.failure) |err| return err;
-                a.phase = .ended;
-                return;
+                writes.shape = .plain;
+                return a.sendPass();
             }
-            try a.finishWrites(follow);
+            a.ensureOpen();
+            if (!a.store.engine.batches()) a.pass();
+            a.publishWrites() catch |err| {
+                writes.shape = .{ .refused = err };
+                return;
+            };
+            a.sendWrites(writes, a.bindCommit(), follow);
+        }
+
+        pub fn receiveCommit(a: *Self, writes: *Writes, follow: anytype) Error!void {
+            switch (writes.shape) {
+                .plain => {
+                    a.receivePass(null);
+                    if (a.failure) |err| return err;
+                    a.phase = .ended;
+                    return;
+                },
+                .refused => |err| return err,
+                .writes => _ = try a.receiveWrites(writes, follow),
+            }
             store_core.commit(a.store) catch |err| {
                 a.failure = err;
                 return err;
@@ -945,13 +979,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (a.transactional() and a.phase == .opened) @panic("a write Access neither committed nor abandoned its transaction");
         }
 
-        fn finishWrites(a: *Self, follow: anytype) Error!void {
-            a.ensureOpen();
-            if (!a.store.engine.batches()) a.pass();
-            try a.publishWrites();
-            _ = try a.sendWrites(a.bindCommit(), follow);
-        }
-
         fn publishWrites(a: *Self) Error!void {
             for (a.pending_rows) |row| if (row != null) {
                 a.failure = a.failure orelse error.ContentWriteFailed;
@@ -980,13 +1007,24 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             }
         }
 
-        fn sendWrites(a: *Self, commits: bool, follow: anytype) Error!bool {
+        fn sendWrites(a: *Self, writes: *Writes, commits: bool, follow: anytype) void {
             const carries = transacts and write_batch.carriesSurvey(commits, a.store.engine.batches(), a.queued);
-            if (carries) store_core.commitWithSurvey(a.store, a, follow) else a.pass();
+            writes.shape = .{ .writes = .{ .commits = commits, .carries = carries } };
+            if (carries) writes.survey.prepare(a.store, a.heads_read, follow);
+            a.sendPass();
+        }
+
+        fn receiveWrites(a: *Self, writes: *Writes, follow: anytype) Error!bool {
+            const sent = writes.shape.writes;
+            if (sent.carries) {
+                defer writes.survey.deinit();
+                a.receivePass(writes.survey.tail());
+                writes.survey.complete(a.failure != null, follow);
+            } else a.receivePass(null);
             a.claimed = 0;
-            if (commits) a.failure = pass_plan.afterSettle(Error, a.failure, a.store.engine.settleCommit());
+            if (sent.commits) a.failure = pass_plan.afterSettle(Error, a.failure, a.store.engine.settleCommit());
             if (a.failure) |err| return err;
-            return carries;
+            return sent.carries;
         }
 
         fn transactional(a: *const Self) bool {
@@ -1072,18 +1110,43 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn stepLastWrites(a: *Self, follow: anytype) Error!bool {
+            var writes: Writes = .{};
+            a.sendLastWrites(&writes, follow);
+            a.awaitAnswer();
+            return a.receiveLastWrites(&writes, follow);
+        }
+
+        pub fn sendLastWrites(a: *Self, writes: *Writes, follow: anytype) void {
             comptime std.debug.assert(transacts);
             if (!a.store.engine.batches()) {
-                try a.stepQueued();
-                return false;
+                writes.shape = .plain;
+                return a.sendPass();
             }
             a.ensureOpen();
-            try a.publishWrites();
-            if (store_core.commitsWithWrites(a.store, .asked)) {
-                _ = try a.sendWrites(false, null);
-                return false;
+            a.publishWrites() catch |err| {
+                writes.shape = .{ .refused = err };
+                return;
+            };
+            writes.follows = !store_core.commitsWithWrites(a.store, .asked);
+            if (writes.follows) a.sendWrites(writes, false, follow) else a.sendWrites(writes, false, null);
+        }
+
+        pub fn receiveLastWrites(a: *Self, writes: *Writes, follow: anytype) Error!bool {
+            switch (writes.shape) {
+                .plain => {
+                    a.receivePass(null);
+                    if (a.failure) |err| return err;
+                    return false;
+                },
+                .refused => |err| return err,
+                .writes => {
+                    if (!writes.follows) {
+                        _ = try a.receiveWrites(writes, null);
+                        return false;
+                    }
+                    return a.receiveWrites(writes, follow);
+                },
             }
-            return a.sendWrites(false, follow);
         }
 
         noinline fn reconcileObligations(a: *Self) Error!void {
