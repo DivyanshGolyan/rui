@@ -914,25 +914,28 @@ fn linkByte(self: *Renderer, input: MarkdownLink.Input) !void {
         },
         .bare, .local => {
             const quote = if (self.link == .local) self.local.quote else null;
-            if (quote == byte and self.adjacent.label == null) {
-                try self.showBare(true);
-                return self.prose(byte);
-            }
-            const delimiter = if (self.link == .local) quote == byte or (localEnds(byte) and !(quote != null and byte == ' ')) else switch (MarkdownLink.bareByte(self.held[0..self.link_len], byte)) {
-                .hold => false,
-                .reject => return self.dropLink(byte),
-                .end => true,
-            };
-            if (self.adjacent.step(&self.inline_link, self.held[0..self.link_len], input, delimiter)) |end| {
-                try self.finishBare(end);
-                return self.prose(byte);
-            }
-            if (self.link_len == self.held.len) {
-                if (self.adjacent.boundary) |end| {
+            if (quote) |close| {
+                if (byte == close) {
+                    try self.showBare(true);
+                    return self.prose(byte);
+                }
+            } else {
+                const delimiter = if (self.link == .local) localEnds(byte) else switch (MarkdownLink.bareByte(self.held[0..self.link_len], byte)) {
+                    .hold => false,
+                    .reject => return self.dropLink(byte),
+                    .end => true,
+                };
+                if (self.adjacent.step(&self.inline_link, self.held[0..self.link_len], input, delimiter)) |end| {
                     try self.finishBare(end);
                     return self.prose(byte);
                 }
-                if (self.link == .bare) return self.dropLink(byte);
+                if (self.link_len == self.held.len) {
+                    if (self.adjacent.boundary) |end| {
+                        try self.finishBare(end);
+                        return self.prose(byte);
+                    }
+                    if (self.link == .bare) return self.dropLink(byte);
+                }
             }
             if (self.link == .local and ((self.link_len == 1 and ((self.held[0] == '~' and byte != '/') or
                 (self.held[0] == '/' and byte == '/'))) or self.link_len == self.held.len))
@@ -943,7 +946,8 @@ fn linkByte(self: *Renderer, input: MarkdownLink.Input) !void {
             }
         },
         .local_literal => {
-            if (localEnds(byte)) {
+            const end = if (self.local.quote) |close| byte == close else localEnds(byte);
+            if (end) {
                 self.moveLink(.end);
                 self.link_neighbor = .literal_path;
                 return self.prose(byte);
@@ -1083,10 +1087,9 @@ fn dropHeld(self: *Renderer, mode: LinkMode) !void {
 fn finishBare(self: *Renderer, end: usize) !void {
     const bytes = self.held[0..self.link_len];
     const quoted = self.link == .local and self.local.quote != null;
-    const closed = quoted and end < bytes.len and self.local.quote == bytes[end];
-    self.link_len = @intCast(if (quoted and !closed) std.mem.indexOfScalar(u8, bytes[0..end], ' ') orelse end else end);
+    self.link_len = @intCast(if (quoted) std.mem.indexOfScalar(u8, bytes[0..end], ' ') orelse end else end);
     const tail = bytes[self.link_len..];
-    try self.showBare(closed);
+    try self.showBare(false);
     try self.proseSlice(tail);
 }
 
@@ -1985,6 +1988,20 @@ test "content_link_render file URI stars respect emphasis ownership at overflow"
     const long = "*" ++ @as([span_limit]u8, @splat('x')) ++ " file:///a/b*";
     try expectRendered(long, "*" ++ @as([span_limit]u8, @splat('x')) ++ " " ++ comptime linked("file:///a/b", "file:///a/b") ++ "*");
     try expectRendered("[x](file:///a/*)", comptime linked("file:///a/*", "x"));
+}
+
+test "content_link_render quoted filenames own inner Markdown until the closing quote" {
+    const path = "/tmp/[draft](/other).txt";
+    const target = comptime linked("file:///tmp/%5Bdraft%5D%28/other%29.txt", path);
+    const next = comptime linked("file:///ok", "next");
+    inline for (.{ "\"", "'" }) |quote| {
+        const other = if (quote[0] == '"') "'" else "\"";
+        try expectSplitRendering(quote ++ path ++ quote ++ "[next](/ok)", quote ++ target ++ quote ++ next);
+        try expectRendered(quote ++ "/tmp/unfinished" ++ other ++ " [next](/ok)", quote ++ "/tmp/unfinished" ++ other ++ " " ++ next);
+        const full = quote ++ "/" ++ @as([fence_limit - 1]u8, @splat('x')) ++ " [inner](/other) /hidden " ++ quote;
+        try expectRendered(full ++ " [next](/ok)", full ++ " " ++ next);
+    }
+    try expectSplitRendering("/tmp/a[next](/ok)", comptime linked("file:///tmp/a", "/tmp/a") ++ next);
 }
 
 test "content_link_render balanced quotes preserve exact local bytes" {
