@@ -306,90 +306,251 @@ fn check(comptime T: type) void {
     };
 }
 
-pub noinline fn run(entry: *const store_core.Entry, comptime T: type, t: *T, faults: Faults) !T.Result {
-    comptime check(T);
-    const trips = if (comptime store_core.metrics_enabled) entry.store.metricTrips() else {};
-    defer if (comptime store_core.metrics_enabled) entry.store.noteTransition(comptime metrics.transitionName(T), trips);
-    const State = CoreFor(T);
-    var core: State = undefined;
-    var reader: if (@FieldType(State, "reader") != void) @typeInfo(@FieldType(State, "reader")).pointer.child else void = undefined;
-    if (@FieldType(State, "reader") != void) core.reader = &reader;
-    core.faults = faults;
-    core.last = null;
-    core.raw = null;
-    if (@FieldType(State, "reader") != void) core.reader.init(entry);
-    if (T.commit != .none) core.writer.init(entry);
-    if (@FieldType(State, "reader") != void and T.commit != .none) core.reader.readHeadsFor(&core.writer);
-    defer if (@FieldType(State, "reader") != void) core.reader.deinit();
-    defer if (T.commit != .none) core.writer.deinit();
-    const result = drive(T, t, &core);
-    if (comptime @hasDecl(T, "failed")) if (result) |_| {} else |_| T.failed(t);
-    if (T.commit != .none) return core.writer.end(core.faults, result) else return result;
-}
-
-fn drive(comptime T: type, t: *T, core: *CoreFor(T)) !T.Result {
-    var round: Round(T) = .{ .core = core };
-    while (true) switch (try T.step(t, &round, core.last)) {
-        .round => |at| try runRound(T, core, at),
-        .commit => if (T.commit == .none) unreachable else switch (round_order.ending(T.commit, .commit, .none)) {
-            .commit => return commitRun(T, t, core),
-            else => unreachable,
-        },
-        .done => |result| {
-            if (comptime round_order.ending(T.commit, .done, .none) == .abandon_then_answer) try core.writer.abandon(core.faults);
-            return result;
-        },
+pub noinline fn run(entry: *const store_core.Entry, comptime T: type, t: *T, faults: Faults) Run(T).Error!T.Result {
+    var resumable: Run(T) = undefined;
+    resumable.start(entry, t, faults);
+    defer resumable.deinit();
+    while (true) switch (resumable.advance()) {
+        .pending => if (!resumable.answered()) resumable.awaitAnswer(),
+        .done => |result| return result,
     };
 }
 
-noinline fn runRound(comptime T: type, core: *CoreFor(T), at: T.rounds.At) !void {
-    if (builtin.is_test and !T.rounds.follows(core.last, at)) std.debug.panic(
-        "{s} asked for round {s} after {s}: rounds run in declared order, and only a .paged one repeats",
-        .{ @typeName(T), @tagName(at), if (core.last) |before| @tagName(before) else "none" },
-    );
-    const begin = comptime beginIndex(T);
-    const inside = if (begin) |first| @backingInt(at) >= first else false;
-    std.debug.assert(inside == core.opened());
-    if (T.rounds.kind(at) == .raw) {
-        const window = core.raw orelse @panic("a raw round reads the window Round.readRaw asked for");
-        core.raw = null;
-        if (@FieldType(CoreFor(T), "reader") != void and !inside) {
-            core.reader.readRaw(window.content_id, window.offset, window.destination) catch |err| return named(T, at, err, core.reader);
-        } else if (T.commit != .none) {
-            core.writer.readRaw(window.content_id, window.offset, window.destination) catch |err| return named(T, at, err, &core.writer);
-        } else unreachable;
-    } else if (core.raw != null) {
-        @panic("a window Round.readRaw asked for is read only by a .raw round");
-    } else if (@FieldType(CoreFor(T), "reader") != void and !inside) {
-        if (T.commit != .none) std.debug.assert(core.writer.queued == 0);
-        core.reader.run() catch |err| return named(T, at, err, core.reader);
-    } else {
-        core.writer.run() catch |err| return named(T, at, err, &core.writer);
-    }
-    core.last = at;
+var testing_holds = std.atomic.Value(u32).init(0);
+
+pub fn Progress(comptime Result: type) type {
+    return union(enum) { pending, done: Result };
 }
 
-noinline fn commitRun(comptime T: type, t: *T, core: *CoreFor(T)) !T.Result {
-    if (@FieldType(CoreFor(T), "reader") != void) std.debug.assert(core.reader.queued == 0);
-    std.debug.assert(core.raw == null);
-    const follow = if (comptime @hasDecl(T, "follow")) T.follow(t) else @as(?*store_access.Unfollowed, null);
-    const committing = core.writer.commitFollowed(follow);
-    committing catch |err| {
-        const declined: ?T.Declined = if (comptime @typeInfo(T.Declined).error_set.error_names.?.len != 0)
-            declinedBy(T, err)
-        else
-            null;
-        switch (round_order.ending(T.commit, .commit, if (declined != null) .declined else .other)) {
-            .declined_abandon_then_answer => if (comptime @typeInfo(T.Declined).error_set.error_names.?.len != 0) {
-                try core.writer.abandon(core.faults);
-                return T.declined(t, declined.?);
-            } else unreachable,
-            .fail => return err,
-            else => unreachable,
+fn ErrorsOf(comptime f: anytype) type {
+    return switch (@typeInfo(@typeInfo(@TypeOf(f)).@"fn".return_type.?)) {
+        .error_union => |u| u.error_set,
+        else => error{},
+    };
+}
+
+pub fn Run(comptime T: type) type {
+    comptime check(T);
+    const State = CoreFor(T);
+    const has_reader = @FieldType(State, "reader") != void;
+    const Reader = if (has_reader) @typeInfo(@FieldType(State, "reader")).pointer.child else void;
+    const Writer = @FieldType(State, "writer");
+    const Declines = if (T.commit != .none and @typeInfo(T.Declined).error_set.error_names.?.len != 0) ErrorsOf(T.declined) else error{};
+    const Commits = if (T.commit != .none) ErrorsOf(T.committed) else error{};
+    return struct {
+        const Self = @This();
+        pub const Error = ErrorsOf(T.step) || T.rounds.Error || store_access.Failure || GuardsOf(T) || Commits || Declines;
+
+        const Window = struct { at: T.rounds.At, content_id: u64, offset: u64, destination: []u8 };
+        const Waiting = union(enum) {
+            none,
+            round: T.rounds.At,
+            raw: Window,
+            commit: if (T.commit != .none) struct { writes: store_access.WritePass(Writer.Error), survey: store_core.SurveyPass } else void,
+
+            const Event = union(enum) { round: T.rounds.At, raw: Window, commit, received };
+
+            fn on(waiting: *Waiting, event: Event) void {
+                std.debug.assert((waiting.* == .none) == (event != .received));
+                waiting.* = switch (event) {
+                    .round => |at| .{ .round = at },
+                    .raw => |window| .{ .raw = window },
+                    .commit => if (T.commit != .none) .{ .commit = .{ .writes = .{}, .survey = undefined } } else unreachable,
+                    .received => .none,
+                };
+            }
+        };
+
+        t: *T,
+        core: State,
+        reader: Reader,
+        waiting: Waiting,
+        trips: if (store_core.metrics_enabled) u64 else void,
+        testing_holds: if (builtin.is_test) u8 else void,
+
+        pub fn start(r: *Self, entry: *const store_core.Entry, t: *T, faults: Faults) void {
+            r.* = .{
+                .t = t,
+                .core = undefined,
+                .reader = undefined,
+                .waiting = .none,
+                .trips = if (comptime store_core.metrics_enabled) entry.store.metricTrips() else {},
+                .testing_holds = if (builtin.is_test) 0 else {},
+            };
+            r.core.faults = faults;
+            r.core.last = null;
+            r.core.raw = null;
+            if (has_reader) {
+                r.core.reader = &r.reader;
+                r.reader.init(entry);
+            }
+            if (T.commit != .none) r.core.writer.init(entry);
+            if (has_reader and T.commit != .none) r.reader.readHeadsFor(&r.core.writer);
+        }
+
+        pub fn deinit(r: *Self) void {
+            if (T.commit != .none) r.core.writer.deinit();
+            if (has_reader) r.reader.deinit();
+        }
+
+        pub fn advance(r: *Self) Progress(Error!T.Result) {
+            while (true) {
+                if (r.waiting != .none) {
+                    if (builtin.is_test) if (r.testing_holds != 0) {
+                        r.testing_holds -= 1;
+                        return .pending;
+                    };
+                    if (!r.answered()) return .pending;
+                    if (r.receive()) |ended| return .{ .done = r.finish(ended) };
+                }
+                var round: Round(T) = .{ .core = &r.core };
+                const next = T.step(r.t, &round, r.core.last) catch |err| return .{ .done = r.finish(err) };
+                switch (next) {
+                    .round => |at| r.send(at),
+                    .commit => if (T.commit == .none) unreachable else switch (round_order.ending(T.commit, .commit, .none)) {
+                        .commit => r.sendCommit(),
+                        else => unreachable,
+                    },
+                    .done => |result| {
+                        if (comptime round_order.ending(T.commit, .done, .none) == .abandon_then_answer) r.core.writer.abandon(r.core.faults) catch |err| return .{ .done = r.finish(err) };
+                        return .{ .done = r.finish(result) };
+                    },
+                }
+            }
+        }
+
+        pub fn answered(r: *Self) bool {
+            return switch (r.waiting) {
+                .none => true,
+                .round => |at| if (r.onReader(at)) r.reader.answered() else r.core.writer.answered(),
+                .raw => |raw| if (r.onReader(raw.at)) r.reader.rawAnswered() else r.core.writer.rawAnswered(),
+                .commit => if (T.commit != .none) r.core.writer.answered() else unreachable,
+            };
+        }
+
+        pub fn awaitAnswer(r: *Self) void {
+            switch (r.waiting) {
+                .none => {},
+                .round => |at| if (r.onReader(at)) r.reader.awaitAnswer() else r.core.writer.awaitAnswer(),
+                .raw => |raw| if (r.onReader(raw.at)) r.reader.awaitRaw() else r.core.writer.awaitRaw(),
+                .commit => if (T.commit != .none) r.core.writer.awaitAnswer() else unreachable,
+            }
+        }
+
+        fn inside(r: *const Self, at: T.rounds.At) bool {
+            _ = r;
+            const begin = comptime beginIndex(T);
+            return if (begin) |first| @backingInt(at) >= first else false;
+        }
+
+        inline fn onReader(r: *const Self, at: T.rounds.At) bool {
+            if (comptime !has_reader) return false;
+            if (comptime T.commit == .none) return true;
+            return !r.inside(at);
+        }
+
+        fn hold(r: *Self) void {
+            if (builtin.is_test) r.testing_holds = @intCast(testing_holds.fetchAdd(1, .monotonic) % 4);
+        }
+
+        fn send(r: *Self, at: T.rounds.At) void {
+            const core = &r.core;
+            if (builtin.is_test and !T.rounds.follows(core.last, at)) std.debug.panic(
+                "{s} asked for round {s} after {s}: rounds run in declared order, and only a .paged one repeats",
+                .{ @typeName(T), @tagName(at), if (core.last) |before| @tagName(before) else "none" },
+            );
+            const in = r.inside(at);
+            std.debug.assert(in == core.opened());
+            if (T.rounds.kind(at) == .raw) {
+                const window = core.raw orelse @panic("a raw round reads the window Round.readRaw asked for");
+                core.raw = null;
+                if (has_reader and !in) {
+                    r.reader.sendRaw(window.content_id, window.offset, window.destination.len);
+                } else if (T.commit != .none) {
+                    core.writer.sendRaw(window.content_id, window.offset, window.destination.len);
+                } else unreachable;
+                r.waiting.on(.{ .raw = .{ .at = at, .content_id = window.content_id, .offset = window.offset, .destination = window.destination } });
+            } else if (core.raw != null) {
+                @panic("a window Round.readRaw asked for is read only by a .raw round");
+            } else if (has_reader and !in) {
+                if (T.commit != .none) std.debug.assert(core.writer.queued == 0);
+                r.reader.sendRound();
+                r.waiting.on(.{ .round = at });
+            } else if (T.commit != .none) {
+                core.writer.sendRound();
+                r.waiting.on(.{ .round = at });
+            } else unreachable;
+            r.hold();
+        }
+
+        fn sendCommit(r: *Self) void {
+            if (T.commit == .none) unreachable;
+            if (has_reader) std.debug.assert(r.reader.queued == 0);
+            std.debug.assert(r.core.raw == null);
+            r.waiting.on(.commit);
+            r.core.writer.sendCommit(&r.waiting.commit.writes, &r.waiting.commit.survey, r.follow());
+            r.hold();
+        }
+
+        fn follow(r: *Self) if (@hasDecl(T, "follow")) @TypeOf(T.follow(r.t)) else ?*store_access.Unfollowed {
+            return if (comptime @hasDecl(T, "follow")) T.follow(r.t) else null;
+        }
+
+        fn receive(r: *Self) ?(Error!T.Result) {
+            defer r.waiting.on(.received);
+            switch (r.waiting) {
+                .none => unreachable,
+                .round => |at| {
+                    if (r.onReader(at)) {
+                        r.reader.receiveRound() catch |err| return named(T, at, err, r.reader);
+                    } else r.core.writer.receiveRound() catch |err| return named(T, at, err, &r.core.writer);
+                    r.core.last = at;
+                    return null;
+                },
+                .raw => |raw| {
+                    if (r.onReader(raw.at)) {
+                        r.reader.receiveRaw(raw.content_id, raw.offset, raw.destination) catch |err| return named(T, raw.at, err, r.reader);
+                    } else r.core.writer.receiveRaw(raw.content_id, raw.offset, raw.destination) catch |err| return named(T, raw.at, err, &r.core.writer);
+                    r.core.last = raw.at;
+                    return null;
+                },
+                .commit => if (T.commit == .none) unreachable else {
+                    return r.committed(r.core.writer.receiveCommit(&r.waiting.commit.writes, &r.waiting.commit.survey, r.follow()));
+                },
+            }
+        }
+
+        fn committed(r: *Self, committing: anytype) Error!T.Result {
+            const t = r.t;
+            committing catch |err| {
+                const declined: ?T.Declined = if (comptime @typeInfo(T.Declined).error_set.error_names.?.len != 0)
+                    declinedBy(T, err)
+                else
+                    null;
+                switch (round_order.ending(T.commit, .commit, if (declined != null) .declined else .other)) {
+                    .declined_abandon_then_answer => if (comptime @typeInfo(T.Declined).error_set.error_names.?.len != 0) {
+                        try r.core.writer.abandon(r.core.faults);
+                        return T.declined(t, declined.?);
+                    } else unreachable,
+                    .fail => return err,
+                    else => unreachable,
+                }
+            };
+            if (comptime @hasDecl(T, "announced")) if (T.announced(t)) |announcement| store_core.announce(r.core.writer.store, announcement);
+            return T.committed(t);
+        }
+
+        fn finish(r: *Self, ended: anytype) Error!T.Result {
+            const result: Error!T.Result = ended;
+            if (comptime store_core.metrics_enabled) r.storeOf().noteTransition(comptime metrics.transitionName(T), r.trips);
+            if (comptime @hasDecl(T, "failed")) if (result) |_| {} else |_| T.failed(r.t);
+            if (T.commit != .none) return r.core.writer.end(r.core.faults, result) else return result;
+        }
+
+        fn storeOf(r: *Self) *Store {
+            return if (T.commit != .none) r.core.writer.store else r.reader.store;
         }
     };
-    if (comptime @hasDecl(T, "announced")) if (T.announced(t)) |announcement| store_core.announce(core.writer.store, announcement);
-    return T.committed(t);
 }
 
 fn named(comptime T: type, at: T.rounds.At, err: anytype, access: anytype) (@TypeOf(err) || T.rounds.Error) {

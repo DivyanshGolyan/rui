@@ -612,8 +612,18 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn run(a: *Self) Error!void {
+            a.sendRound();
+            a.awaitAnswer();
+            return a.receiveRound();
+        }
+
+        pub fn sendRound(a: *Self) void {
             if (@import("builtin").is_test) a.store.testing_content_work.rounds += 1;
-            a.pass();
+            a.sendPass();
+        }
+
+        pub fn receiveRound(a: *Self) Error!void {
+            a.receivePass(null);
             if (a.failure) |err| return err;
         }
 
@@ -858,8 +868,12 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         pub fn readRaw(a: *Self, content_id: u64, offset: u64, destination: []u8) Error!void {
             a.sendRaw(content_id, offset, destination.len);
-            if (a.raw == .sent) a.store.engine.awaitRaw() catch |err| a.raw.on(.{ .fail = err });
+            a.awaitRaw();
             return a.receiveRaw(content_id, offset, destination);
+        }
+
+        pub fn awaitRaw(a: *Self) void {
+            if (a.raw == .sent) a.store.engine.awaitRaw() catch |err| a.raw.on(.{ .fail = err });
         }
 
         pub fn sendRaw(a: *Self, content_id: u64, offset: u64, length: usize) void {
