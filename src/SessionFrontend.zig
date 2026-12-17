@@ -2332,8 +2332,7 @@ pub fn settleDeparture(self: *Self, ended: anyerror!Outcome, restored: anyerror!
     _ = self.submission.send(.dispose) catch unreachable;
     var result = departure.exit(settled, ended, self.leaving());
     const failure = result.failure orelse return result;
-    const pending = self.reading.diagnostic.owing() orelse return result;
-    if (failure == error.CanonicalStoreFailure and pending.failure.err() == failure) result.end = error.CallerFailure;
+    if (failure == error.CanonicalStoreFailure and self.reading.diagnostic.reportsCanonicalFailure()) result.end = error.CallerFailure;
     return result;
 }
 
