@@ -6,7 +6,6 @@ const tool_defs = @import("../../tools.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const MessageCutoff = @import("../../attempt.zig").MessageCutoff;
-const command_domain = @import("../domain/command.zig");
 const action_domain = @import("../domain/action.zig");
 const content_domain = @import("../domain/content.zig");
 const store_testing = @import("../testing.zig");
@@ -1134,7 +1133,7 @@ const NativePromotion = struct {
 
     fn sendPeer(storage: *Store, tmp: *std.testing.TmpDir, sender: []const u8, target: []const u8, text: []const u8) !u64 {
         const binding = try shared_fixtures.proposeMessageAgent(storage, tmp, sender, target, text);
-        try std.testing.expectEqual(command_domain.AgentDelivery.delivered, try storage.deliverAgentMessage(binding, target, text, .{}));
+        try std.testing.expect(try store_testing.sendMessage(storage, binding, target, null));
         return binding.action_id;
     }
 
@@ -2243,7 +2242,7 @@ test "background stop receipt excludes person peer and previously admitted final
                     configure.configuration.parent.state = .value;
                     try configure.configuration.parent.value.set(parent.slice());
                     const child = (try storage.configure(&configure, .{})).accepted.session;
-                    const peer_send = if (source == .peer) try shared_fixtures.proposeMessageAgent(&storage, &tmp, parent.slice(), child.slice(), "") else null;
+                    const peer_send = if (source == .peer) try shared_fixtures.proposeMessageAgent(&storage, &tmp, parent.slice(), child.slice(), "Pending peer input") else null;
                     const promoted = try NativePromotion.promoted(&storage, &tmp, child.slice());
                     const binding = (try storage.admitActionAttempt(.{ .action_id = promoted, .runner = .bash, .background = true }, 30_000, .{})).?.permit.binding;
                     if (idle) {
@@ -2253,7 +2252,7 @@ test "background stop receipt excludes person peer and previously admitted final
                     switch (source) {
                         .person => try submitTestMessage(&storage, &tmp, "late-person", "late-person-key", child.slice(), "Pending person input"),
                         .peer => {
-                            try std.testing.expectEqual(command_domain.AgentDelivery.delivered, try storage.deliverAgentMessage(peer_send.?, child.slice(), "Pending peer input", .{}));
+                            try std.testing.expect(try store_testing.sendMessage(&storage, peer_send.?, child.slice(), null));
                             const continuation = (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
                             try NativePromotion.finishModel(&storage, &tmp, continuation);
                         },
@@ -2449,7 +2448,7 @@ test "interrupt regression: person and peer Messages decline approval alongside 
                 try std.testing.expect(!storage.sessionMessaged(&watch.session, watch.generation, storage.recordedGeneration()));
                 const before_message = storage.recordedGeneration();
                 if (peer) {
-                    try std.testing.expectEqual(command_domain.AgentDelivery.delivered, try storage.deliverAgentMessage(sender_action, target.slice(), "new peer message", .{}));
+                    try std.testing.expect(try store_testing.sendMessage(&storage, sender_action, target.slice(), null));
                 } else {
                     try submitTestMessage(&storage, &tmp, "person-message", "person-message", target.slice(), "new person message");
                 }
@@ -3120,7 +3119,7 @@ test "APV-10 Activity keeps Action values as received rows and, once applied, as
             defer storage.close() catch unreachable;
             const session = try shared_fixtures.configureTestSessionWithMode(&storage, "value-provenance", "bypass");
             const peer = try shared_fixtures.configurePeerSender(&storage, "value-provenance-peer");
-            const peer_send = try shared_fixtures.proposeMessageAgent(&storage, &tmp, peer.slice(), session.slice(), "");
+            const peer_send = try shared_fixtures.proposeMessageAgent(&storage, &tmp, peer.slice(), session.slice(), "visible peer");
             const action_id = try NativePromotion.promoted(&storage, &tmp, session.slice());
             var input: action_domain.ActionExecutionInput = undefined;
             const binding = (try storage.admitNextBash(.fromFree(2, true), 30_000, .{}, &input)).?.permit.binding;
@@ -3135,7 +3134,7 @@ test "APV-10 Activity keeps Action values as received rows and, once applied, as
                 const key = try std.fmt.bufPrint(&key_buffer, "visible-person-{d}", .{index});
                 try submitTestMessage(&storage, &tmp, key, key, session.slice(), "visible person");
             }
-            try std.testing.expectEqual(command_domain.AgentDelivery.delivered, try storage.deliverAgentMessage(peer_send, session.slice(), "visible peer", .{}));
+            try std.testing.expect(try store_testing.sendMessage(&storage, peer_send, session.slice(), null));
             _ = try storage.settleActionAttempt(binding, .succeeded, "visible final", .{});
 
             var queued_request: protocol.ActivityPage = .{ .session = session, .direction = .forward, .kinds = .initOne(.received) };
@@ -3388,7 +3387,7 @@ test "a picked core call's arguments are read from the content the pick names, i
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const sender = try shared_fixtures.configurePeerSender(&storage, "core-arguments");
-            _ = try shared_fixtures.proposeMessageAgentCalls(&storage, &tmp, sender.slice(), &.{"k7m2qx"});
+            _ = try shared_fixtures.proposeMessageAgent(&storage, &tmp, sender.slice(), "k7m2qx", "hello");
             const action = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
             const expected = "{\"id\":\"k7m2qx\",\"text\":\"hello\"}";
             try std.testing.expectEqual(expected.len, action.arguments.reference.length);

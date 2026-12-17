@@ -14,6 +14,17 @@ const attach = rsql.Write(.{
 
 const active_children = " FROM session_child c WHERE c.retired=0 AND c.sender_ref=";
 
+const insert_action_mail = rsql.Write(.{
+    .sql = "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) " ++
+        "VALUES(?1,?2,?3,?4,?5,?1,?2,?6,?7)",
+    .Args = struct { sender: Ref, sender_seq: u64, target: Ref, target_seq: u64, id: u64, action: u64, kind: Kind },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+pub fn queueMessage(r: anytype, address: Address, action: u64) void {
+    r.write(insert_action_mail, .{ .sender = address.sender, .sender_seq = address.sender_seq, .target = address.target, .target_seq = address.target_seq, .id = address.id, .action = action, .kind = .message });
+}
+
 const send = rsql.Write(.{
     .sql = "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) " ++
         "SELECT sender_ref,sender_seq,child_ref,child_seq,?6-1+row_number() OVER (ORDER BY child_ref,child_seq),?3,?4,?5,'stop'" ++ active_children ++ "?1 AND c.sender_seq=?2",
@@ -180,17 +191,6 @@ const older_on_pair = rsql.Read(.{
     .cardinality = .optional,
 });
 
-pub const Reply = struct {
-    accepted: bool,
-    present: bool,
-    reply_code: ?Bounded(32) = null,
-    diagnostic: ?rsql.Blob(120) = null,
-
-    fn code(reply: *const Reply) ?[]const u8 {
-        return if (reply.reply_code) |*value| value.slice() else null;
-    }
-};
-
 pub const Receipt = enum { applied, replayed, deferred, gone, conflict, infrastructure_failure };
 
 const Key = Bounded(idempotency_key.max_bytes);
@@ -216,6 +216,7 @@ pub const Ending = struct {
 
 pub const Envelope = struct {
     ending: ?Ending = null,
+    arguments: ?@import("content.zig").StoredContent = null,
     row: pending.Row,
     key: Key,
     local_key: Key,
@@ -450,20 +451,17 @@ const retire = rsql.Write(.{
     .expect = .{ .at_most = 1 },
 });
 
-pub fn record(r: anytype, mail: *const Envelope, reply: *const Reply) !void {
+pub fn record(r: anytype, mail: *const Envelope, accepted: bool, present: bool, code: ?[]const u8) !void {
     const row = &mail.row;
-    if (row.kind == .message or row.kind == .create) return recordRequest(r, mail, reply);
-    r.write(answer, .{ .sender = row.sender_ref, .sender_seq = row.sender_seq, .target = row.target_ref, .target_seq = row.target_seq, .id = row.outbox_id.get(), .accepted = reply.accepted });
-    if (!reply.present and row.kind == .stop) retireChild(r, row);
-}
-
-fn recordRequest(r: anytype, mail: *const Envelope, reply: *const Reply) !void {
-    const row = &mail.row;
-    const text = reply.code() orelse return error.CorruptStore;
-    if (text.len == 0) return error.CorruptStore;
-    if (row.kind == .create and (reply.accepted != reply.present or
-        !std.mem.eql(u8, text, if (reply.accepted) "created" else "aborted"))) return error.CorruptStore;
-    r.write(answer_request, .{ .sender = row.sender_ref, .sender_seq = row.sender_seq, .target = row.target_ref, .target_seq = row.target_seq, .id = row.outbox_id.get(), .accepted = reply.accepted, .code = text });
+    if (row.kind == .message or row.kind == .create) {
+        const text = code orelse return error.CorruptStore;
+        if (text.len == 0) return error.CorruptStore;
+        if (row.kind == .create and (accepted != present or
+            !std.mem.eql(u8, text, if (accepted) "created" else "aborted"))) return error.CorruptStore;
+        return r.write(answer_request, .{ .sender = row.sender_ref, .sender_seq = row.sender_seq, .target = row.target_ref, .target_seq = row.target_seq, .id = row.outbox_id.get(), .accepted = accepted, .code = text });
+    }
+    r.write(answer, .{ .sender = row.sender_ref, .sender_seq = row.sender_seq, .target = row.target_ref, .target_seq = row.target_seq, .id = row.outbox_id.get(), .accepted = accepted });
+    if (!present and row.kind == .stop) retireChild(r, row);
 }
 
 fn retireChild(r: anytype, row: *const pending.Row) void {

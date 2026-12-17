@@ -6,7 +6,6 @@ const history_import = @import("../domain/history_import.zig");
 const store_testing = @import("../testing.zig");
 const fixtures = @import("../tests.zig");
 const wire_request = @import("../../wire_request.zig");
-const command_domain = @import("../domain/command.zig");
 const retry_policy = @import("../../retry_policy.zig");
 const tool_record = @import("../../tool_record.zig");
 const import_open = @import("../domain/import_open.zig");
@@ -115,21 +114,19 @@ fn sessionTakesMessagesOnlyOnceItsImportIsSealed(case: *store_testing.Case) !voi
     const sender = (try storage.configure(&sender_config, .{})).accepted.session;
     try store_testing.submitTestMessage(&storage, &tmp, "import-busy-sender-input", "import-busy-sender-input", sender.slice(), "send");
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-    var decoded_buffer: [96]u8 = undefined;
-    const decoded = try std.fmt.bufPrint(&decoded_buffer, "{{\"id\":\"{s}\",\"text\":\"hello\"}}", .{session.slice()});
-    var encoded_buffer: [128]u8 = undefined;
-    const encoded = try std.fmt.bufPrint(&encoded_buffer, "{{\\\"id\\\":\\\"{s}\\\",\\\"text\\\":\\\"hello\\\"}}", .{session.slice()});
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
     const calls = [_]fixtures.TestingCall{
-        .{ .item_id = "import-one", .name = "message_agent", .encoded_call_id = "import-one", .decoded_call_id = "import-one", .encoded_arguments = encoded, .decoded_arguments = decoded },
-        .{ .item_id = "import-two", .name = "message_agent", .encoded_call_id = "import-two", .decoded_call_id = "import-two", .encoded_arguments = encoded, .decoded_arguments = decoded },
+        try fixtures.messageCall(arena.allocator(), "import-one", .{ .id = session.slice(), .text = "blocked" }),
+        try fixtures.messageCall(arena.allocator(), "import-two", .{ .id = session.slice(), .text = "fresh" }),
     };
     try fixtures.settleCallsForTesting(&storage, &tmp, model, "import-busy-calls", &calls);
     const blocked = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) orelse return error.ExpectedCoreWork).action;
-    try std.testing.expectEqual(command_domain.AgentDelivery.failed, try storage.deliverAgentMessage(blocked.binding, session.slice(), "blocked", .{}));
+    try std.testing.expect(!try store_testing.sendMessage(&storage, blocked.binding, session.slice(), null));
 
     try std.testing.expect(try storage.sealHistoryImport(import.import_id, 0, .{}) == .sealed);
     const fresh = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) orelse return error.ExpectedCoreWork).action;
-    try std.testing.expectEqual(command_domain.AgentDelivery.delivered, try storage.deliverAgentMessage(fresh.binding, session.slice(), "fresh", .{}));
+    try std.testing.expect(try store_testing.sendMessage(&storage, fresh.binding, session.slice(), null));
     try store_testing.submitTestMessage(&storage, &tmp, "import-busy-later", "import-busy-later", session.slice(), "hello");
     var later_child = try childCommand("import-busy-later-child", session.slice());
     try std.testing.expect(try storage.configure(&later_child, .{}) == .accepted);

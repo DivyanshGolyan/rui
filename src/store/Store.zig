@@ -72,7 +72,6 @@ const Mysql = @import("engine/Mysql.zig");
 const mysql_connection = @import("wire/mysql_connection.zig");
 const ActionAttemptAdmission = action_domain.ActionAttemptAdmission;
 const ActionAttemptBinding = action_domain.ActionAttemptBinding;
-const AgentDelivery = command_domain.AgentDelivery;
 const AgentStart = command_domain.AgentStart;
 const CoreActionInput = action_domain.CoreActionInput;
 const forward_domain = @import("domain/forward.zig");
@@ -2649,10 +2648,20 @@ pub const Store = struct {
         const values = self.identities();
         if (address == null and values.peer_mail.quiet()) return;
         const seen = values.peer_mail.writes;
-        var access: ReadAccess = .open(&entry);
-        defer access.deinit();
-        try entry.finish(Ordinary.none, command_domain.nextDelivery(&access, &values.discovery, address, out));
+        try entry.finish(Ordinary.none, nextMail(&entry, &values.discovery, address, out));
         if (address == null) values.peer_mail.found(seen, out.* != null);
+    }
+
+    fn nextMail(entry: *const Entry, discovery: *peer.Discovery, address: ?peer.Address, out: *?peer.Envelope) !void {
+        {
+            var access: ReadAccess = .open(entry);
+            defer access.deinit();
+            out.* = try command_domain.nextDelivery(&access, discovery, address);
+        }
+        const mail = if (out.*) |*value| value else return;
+        var payload: reads_domain.EdgeReadAccess = .open(entry);
+        defer payload.deinit();
+        try command_domain.loadPayload(&payload, mail);
     }
 
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
@@ -2692,17 +2701,35 @@ pub const Store = struct {
         }
     }
 
-    pub fn deliverAgentMessage(self: *Store, binding: ActionAttemptBinding, target: []const u8, text: []const u8, faults: Faults) !AgentDelivery {
-        return self.deliverAgentMessageBound(binding, target, text, null, faults);
+    pub fn sendAgentMessage(self: *Store, binding: ActionAttemptBinding, target: []const u8, faults: Faults) !command_domain.SendResult {
+        const birth = try self.targetBirth(target);
+        return self.queue().write(sendAgentMessageHeld, .{ self, binding, target, birth, faults });
     }
 
-    pub fn deliverAgentMessageBound(self: *Store, binding: ActionAttemptBinding, target: []const u8, text: []const u8, captured: ?*const skills_domain.MessageCapture, faults: Faults) !AgentDelivery {
-        return self.queue().write(deliverAgentMessageHeld, .{ self, binding, target, text, captured, faults });
+    pub fn targetBirth(self: *Store, target: []const u8) !?u64 {
+        return self.queue().run(targetBirthHeld, .{ self, target });
     }
 
-    fn deliverAgentMessageHeld(self: *Store, binding: ActionAttemptBinding, target: []const u8, text: []const u8, captured: ?*const skills_domain.MessageCapture, faults: Faults) !AgentDelivery {
-        var skills: skills_domain.SavingBound = .{};
-        return transition.apply(self, command_domain.DeliverAgentMessage, .{ .binding = binding, .target = target, .text = text, .captured = captured, .skills = &skills }, faults);
+    fn targetBirthHeld(self: *Store, target: []const u8) !?u64 {
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: ReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finish(Ordinary.none, command_domain.targetBirth(&access, target));
+    }
+
+    fn sendAgentMessageHeld(self: *Store, binding: ActionAttemptBinding, target: []const u8, birth: ?u64, faults: Faults) !command_domain.SendResult {
+        return transition.apply(self, command_domain.SendAgentMessage, .{ .binding = binding, .target = target, .birth = birth }, faults);
+    }
+
+    pub fn receiveAgentMessage(self: *Store, mail: *const peer.Envelope, text: []const u8, captured: ?*const skills_domain.MessageCapture, faults: Faults) !peer.Receipt {
+        if (mail.row.kind != .message) return error.CorruptStore;
+        return self.queue().write(receiveAgentMessageHeld, .{ self, mail, text, captured, faults });
+    }
+
+    fn receiveAgentMessageHeld(self: *Store, mail: *const peer.Envelope, text: []const u8, captured: ?*const skills_domain.MessageCapture, faults: Faults) !peer.Receipt {
+        var work: command_domain.ReceiveAgentMessage.Scratch = .{};
+        return transition.apply(self, command_domain.ReceiveAgentMessage, .{ .mail = mail, .text = text, .captured = captured, .scratch = &work }, faults);
     }
 
     pub fn startAgent(self: *Store, binding: ActionAttemptBinding, caller: []const u8, task: []const u8, attached: bool, configuration: *content_custody.Configuration, committed: ?MessageCommitted, faults: Faults) !AgentStart {
@@ -3242,8 +3269,34 @@ pub const Store = struct {
     }
 
     pub fn readCoreArguments(self: *Store, input: *const CoreActionInput, bytes: []u8) !void {
+        return self.readArguments(input.arguments, bytes);
+    }
+
+    pub const AgentMessage = struct { id: Bounded(session_id.bytes), text: []const u8 };
+
+    pub fn decodeAgentMessage(self: *Store, arena: std.mem.Allocator, arguments: content_domain.StoredContent) !AgentMessage {
+        const tools = @import("../core_tools.zig");
+        const bytes = try arena.alloc(u8, std.math.cast(usize, arguments.reference.length) orelse return error.CorruptStore);
+        try self.readArguments(arguments, bytes);
+        var source: tools.SliceSource = .{ .bytes = bytes };
+        var text: std.Io.Writer.Allocating = .init(arena);
+        const check = tools.checkMessageAgent(&source, &text.writer) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+            else => return err,
+        };
+        if (check != .accepted) return error.CorruptStore;
+        return .{ .id = check.accepted.id, .text = text.written() };
+    }
+
+    pub fn readPeerMessage(self: *Store, arena: std.mem.Allocator, mail: *const peer.Envelope) ![]const u8 {
+        const message = try self.decodeAgentMessage(arena, mail.arguments orelse return error.CorruptStore);
+        if (!message.id.eql(mail.target())) return error.CorruptStore;
+        return message.text;
+    }
+
+    fn readArguments(self: *Store, arguments: content_domain.StoredContent, bytes: []u8) !void {
         var reader: content_domain.ContentReader = undefined;
-        reader.open(self.locate(input.arguments));
+        reader.open(self.locate(arguments));
         defer reader.close();
         var offset: usize = 0;
         while (offset < bytes.len) {
