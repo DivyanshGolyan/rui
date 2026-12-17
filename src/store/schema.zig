@@ -263,8 +263,7 @@ pub const marks_at_rows = blk: {
     break :blk values;
 };
 
-// MySQL: the Host's grant has no DELETE, so a missing store row replaces lane 0's row in place.
-const fresh_lane_row = blk: {
+const upsert_lane_zero = blk: {
     var assignments: []const u8 = "commit_seq=0";
     for (issued_identities) |issued| assignments = assignments ++ "," ++ issued.mark() ++ "=fresh." ++ issued.mark();
     break :blk "INSERT INTO store_lane(" ++ lane_columns ++ ") SELECT * FROM (SELECT 0 AS lane,0 AS commit_seq," ++ marks_at_rows ++ ") AS fresh ON DUPLICATE KEY UPDATE " ++ assignments ++ ";";
@@ -275,7 +274,7 @@ pub fn writeStoreRow(w: *std.Io.Writer, id: *const [2 * store_id_bytes]u8, selec
     try w.writeAll(id);
     try w.writeAll("',_utf8mb4 X'");
     try @import("mysql_literal.zig").writeHex(w, selector);
-    try w.writeAll("' COLLATE utf8mb4_0900_bin,0;" ++ fresh_lane_row);
+    try w.writeAll("' COLLATE utf8mb4_0900_bin,0;" ++ upsert_lane_zero);
 }
 
 pub const content_chunk_bytes = catalog.content_chunk_bytes;

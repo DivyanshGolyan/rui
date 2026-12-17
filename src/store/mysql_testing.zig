@@ -827,7 +827,7 @@ test "store.mysql live store row failures precede ownership writes" {
     try run("DELETE FROM store;INSERT INTO store SELECT * FROM store_saved;DROP TEMPORARY TABLE store_saved;" ++ comptime storeChecks(true));
 }
 
-test "store.mysql live store row repair rolls back with a refused ownership update" {
+test "store.mysql live store row repair rolls back with a refused ownership update, then rewrites lane 0 in place under the Host grant" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -840,7 +840,7 @@ test "store.mysql live store row repair rolls back with a refused ownership upda
     defer mutex.unlock(std.testing.io);
     var buffer: [128]u8 = undefined;
     try run(try std.fmt.bufPrint(&buffer, "USE {s}", .{name}));
-    try run("DELETE FROM store;CREATE TRIGGER refuse_owner_update BEFORE UPDATE ON store FOR EACH ROW SIGNAL SQLSTATE '45000'");
+    try run("DELETE FROM store;UPDATE store_lane SET commit_seq=41 WHERE lane=0;CREATE TRIGGER refuse_owner_update BEFORE UPDATE ON store FOR EACH ROW SIGNAL SQLSTATE '45000'");
     {
         defer run("DROP TRIGGER refuse_owner_update") catch @panic("cannot restore ownership updates");
         try refusesMetadata(name, name, error.StatementFailed);
@@ -854,6 +854,8 @@ test "store.mysql live store row repair rolls back with a refused ownership upda
     try std.testing.expectEqual(@as(u64, 1), repaired.state.epoch);
     try repaired.close();
     try root.query("SELECT count(*) FROM store");
+    try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
+    try root.query("SELECT count(*) FROM store_lane WHERE lane=0 AND commit_seq<41");
     try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
     inline for (schema.issued_identities) |issued| {
         try root.query("SELECT " ++ comptime issued.mark() ++ "=(SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table ++ ") FROM store_lane");

@@ -110,11 +110,12 @@ def main():
         assert "CREATE TABLE store(" in ddl
         sql(f"USE {database};" + ddl)
         marks = ("turn_id", "operation_id", "action_id", "content_id", "created_seq", "command_seq",
-                 "admission_id", "tool_record_id", "tool_set_id", "inbox_id")
+                 "admission_id", "tool_record_id", "tool_set_id", "inbox_id", "outbox_id")
         saved_id = secrets.token_hex(16)
-        sql(f"INSERT INTO {database}.store(slot,format,store_id,store_selector,epoch,commit_seq,"
-            + ",".join(f"{mark}_mark" for mark in marks)
-            + f") VALUES(1,{host_process.STORE_SCHEMA},'{saved_id}','{database}',7,9" + ",0" * len(marks) + ")")
+        sql(f"INSERT INTO {database}.store(slot,format,store_id,store_selector,epoch)"
+            + f" VALUES(1,{host_process.STORE_SCHEMA},'{saved_id}','{database}',7);"
+            + f"INSERT INTO {database}.store_lane(lane,commit_seq," + ",".join(f"{mark}_mark" for mark in marks)
+            + ") VALUES(0,9" + ",0" * len(marks) + ")")
 
         def admission_snapshot():
             return sql(f"SELECT * FROM {database}.store;"
