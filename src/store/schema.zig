@@ -250,16 +250,24 @@ pub fn drawStoreId(io: std.Io) [2 * store_id_bytes]u8 {
     return std.fmt.bytesToHex(random, .lower);
 }
 
-const seeded_columns = blk: {
-    var columns: []const u8 = "slot,format,store_id,store_selector,epoch,commit_seq";
+const seeded_columns = "slot,format,store_id,store_selector,epoch";
+const lane_columns = blk: {
+    var columns: []const u8 = "lane,commit_seq";
     for (issued_identities) |issued| columns = columns ++ "," ++ issued.mark();
     break :blk columns;
 };
 
 pub const marks_at_rows = blk: {
     var values: []const u8 = "";
-    for (issued_identities, 0..) |issued, index| values = values ++ (if (index == 0) "" else ",") ++ "(SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table ++ ")";
+    for (issued_identities, 0..) |issued, index| values = values ++ (if (index == 0) "" else ",") ++ "(SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table ++ ") AS " ++ issued.mark();
     break :blk values;
+};
+
+// MySQL: the Host's grant has no DELETE, so a missing store row replaces lane 0's row in place.
+const fresh_lane_row = blk: {
+    var assignments: []const u8 = "commit_seq=0";
+    for (issued_identities) |issued| assignments = assignments ++ "," ++ issued.mark() ++ "=fresh." ++ issued.mark();
+    break :blk "INSERT INTO store_lane(" ++ lane_columns ++ ") SELECT * FROM (SELECT 0 AS lane,0 AS commit_seq," ++ marks_at_rows ++ ") AS fresh ON DUPLICATE KEY UPDATE " ++ assignments ++ ";";
 };
 
 pub fn writeStoreRow(w: *std.Io.Writer, id: *const [2 * store_id_bytes]u8, selector: []const u8) !void {
@@ -267,7 +275,7 @@ pub fn writeStoreRow(w: *std.Io.Writer, id: *const [2 * store_id_bytes]u8, selec
     try w.writeAll(id);
     try w.writeAll("',_utf8mb4 X'");
     try @import("mysql_literal.zig").writeHex(w, selector);
-    try w.writeAll("' COLLATE utf8mb4_0900_bin,0,0," ++ marks_at_rows ++ ";");
+    try w.writeAll("' COLLATE utf8mb4_0900_bin,0;" ++ fresh_lane_row);
 }
 
 pub const content_chunk_bytes = catalog.content_chunk_bytes;
@@ -825,14 +833,15 @@ pub fn digest() u64 {
 const identity_sql = std.fmt.comptimePrint("PRAGMA application_id={d}", .{application_id});
 const version_sql = std.fmt.comptimePrint("PRAGMA user_version={d}", .{schema_version});
 const format_text = std.fmt.comptimePrint("{d}", .{schema_version});
-pub const store_row_sql: [:0]const u8 = blk: {
+pub const store_row_sql: [:0]const u8 = std.fmt.comptimePrint("INSERT INTO store({s},corpus_generation,corpus_indexed,corpus_initial,corpus_field,corpus_byte_offset,corpus_chunk,corpus_skipping) " ++
+    "VALUES(1,{s},lower(hex(randomblob({d}))),?1,0,lower(hex(randomblob(16))),0,0,0,0,0,0)", .{ seeded_columns, format_text, store_id_bytes });
+const store_lane_row_sql: [:0]const u8 = blk: {
     var marks: []const u8 = "";
     for (issued_identities) |_| marks = marks ++ ",0";
-    break :blk std.fmt.comptimePrint("INSERT INTO store({s},corpus_generation,corpus_indexed,corpus_initial,corpus_field,corpus_byte_offset,corpus_chunk,corpus_skipping) " ++
-        "VALUES(1,{s},lower(hex(randomblob({d}))),?1,0,0{s},lower(hex(randomblob(16))),0,0,0,0,0,0)", .{ seeded_columns, format_text, store_id_bytes, marks });
+    break :blk "INSERT INTO store_lane(" ++ lane_columns ++ ") VALUES(0,0" ++ marks ++ ")";
 };
 pub const store_id_bytes = 16;
-const bootstrap_sql = [_][:0]const u8{ ddl(.sqlite), identity_sql, version_sql, store_row_sql };
+const bootstrap_sql = [_][:0]const u8{ ddl(.sqlite), identity_sql, version_sql, store_row_sql, store_lane_row_sql };
 
 fn createTable(comptime table: Table, comptime form: Form) []const u8 {
     if (!table.engines.on(.sqlite)) @compileError("schema: " ++ table.name ++ " is not on SQLite");
@@ -993,6 +1002,7 @@ pub fn bootstrapIn(database: *c.sqlite3, selector: []const u8, comptime form: Fo
     defer _ = c.sqlite3_finalize(statement);
     try sqlite.bindText(statement, 1, selector);
     try sqlite.expectDone(statement);
+    try sqlite.exec(database, store_lane_row_sql);
     try sqlite.exec(database, "COMMIT");
 }
 

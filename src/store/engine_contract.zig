@@ -3468,7 +3468,7 @@ fn sh2_store_mysql_live_a_commit_and_the() !void {
     try std.testing.expectEqual(queries + 1, state.connection.queries);
     try std.testing.expectEqual(seq + 1, state.commit_seq);
     try std.testing.expect(!mysql.inTransaction());
-    try std.testing.expectEqual(state.commit_seq, try mt.queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
+    try std.testing.expectEqual(state.commit_seq, try mt.queryU64(&storage, "SELECT commit_seq FROM store_lane WHERE lane=0", .{}));
     try mysql.control(.begin);
     try std.testing.expectEqual(@as(u64, 1), try mt.liveWrite(&storage, mt.live_noop, .{}));
     try mysql.control(.commit);
@@ -3498,7 +3498,7 @@ fn sh2_store_mysql_live_a_connection_lost_after() !void {
     try std.testing.expect(!mysql.recover());
     try std.testing.expect(!mysql.rewinds());
     try std.testing.expectEqual(@as(u64, 1), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{@as(u64, 9000410)}));
-    try std.testing.expectEqual(seq + 1, try mt.queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
+    try std.testing.expectEqual(seq + 1, try mt.queryU64(&storage, "SELECT commit_seq FROM store_lane WHERE lane=0", .{}));
 }
 
 fn sh2_store_mysql_live_a_commit_lost_with() !void {
@@ -3544,7 +3544,7 @@ fn sh2_store_mysql_live_a_commit_lost_with() !void {
             .none, .next_pass, .after_commit_answer => unreachable,
         }
         try std.testing.expectEqual(seq + 1, state.commit_seq);
-        try std.testing.expectEqual(seq + 1, try mt.queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
+        try std.testing.expectEqual(seq + 1, try mt.queryU64(&storage, "SELECT commit_seq FROM store_lane WHERE lane=0", .{}));
         try std.testing.expectEqual(@as(u64, 1), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{id}));
         try std.testing.expect(!mysql.inTransaction());
         try std.testing.expectEqual(@as(u64, 1), try mt.liveWrite(&storage, mt.live_noop, .{}));
@@ -4236,7 +4236,7 @@ fn sh202_store_mysql_live_a_lost_group_commit() !void {
             try expectGroupCommit(state, .explicit_close);
             try std.testing.expect(!storage.redoPending());
             try std.testing.expectEqual(store_core.TicketState.durable, storage.ticketState(ticket.?));
-            try std.testing.expectEqual(seq + 1, try mt.queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
+            try std.testing.expectEqual(seq + 1, try mt.queryU64(&storage, "SELECT commit_seq FROM store_lane WHERE lane=0", .{}));
             try std.testing.expectEqual(@as(u64, sessions), try mt.queryU64(&storage, "SELECT count(*) AS value FROM session", .{}));
             continue;
         }
@@ -4250,7 +4250,7 @@ fn sh202_store_mysql_live_a_lost_group_commit() !void {
         try std.testing.expectError(error.StoreFenced, storage.commandExists("pass-0"));
         try storage.finishRedo();
         try std.testing.expect(!storage.redoPending());
-        try std.testing.expectEqual(seq, try mt.queryU64(&storage, "SELECT commit_seq FROM store WHERE slot=1", .{}));
+        try std.testing.expectEqual(seq, try mt.queryU64(&storage, "SELECT commit_seq FROM store_lane WHERE lane=0", .{}));
         try std.testing.expectEqual(@as(u64, 0), try mt.queryU64(&storage, "SELECT count(*) AS value FROM session", .{}));
         for (0..sessions) |n| try configureInPass(&storage, workspace, n);
         try storage.closeGroup();
