@@ -7,7 +7,7 @@ const stop_signals = @import("stop_signals.zig");
 const Self = @This();
 
 app: vaxis.vxfw.App = undefined,
-output: [4096]u8 = undefined,
+output: Output = .{},
 previous: stop_signals.Previous = undefined,
 attention: Attention = undefined,
 
@@ -15,12 +15,14 @@ pub fn init(self: *Self, io: std.Io, environ: *std.process.Environ.Map) !*Attent
     self.* = .{};
     stop_signals.install(&self.previous);
     errdefer stop_signals.restore(&self.previous, .all);
-    self.app = try .init(io, std.heap.page_allocator, environ, &self.output);
-    self.attention = .{ .vx = &self.app.vx, .out = self.app.tty.writer() };
+    self.app = try .init(io, std.heap.page_allocator, environ, &self.output.buffer);
+    if (!@import("builtin").is_test) self.output.tty = &self.app.tty.tty_writer;
+    self.attention = .{ .vx = &self.app.vx, .out = self.app.tty.writer(), .output = if (@import("builtin").is_test) null else &self.output };
     return &self.attention;
 }
 
 pub fn deinit(self: *Self) void {
+    self.output.stop();
     self.app.deinit();
     stop_signals.restore(&self.previous, .keep_hangup);
 }
@@ -38,9 +40,78 @@ pub fn detached(store: []const u8, opened: ?[]const u8, action: ?u64) void {
     _ = @import("stderr.zig").write(notice.buffered());
 }
 
+const Output = struct {
+    const capacity = 1024 * 1024;
+    buffer: [4096]u8 = undefined,
+    tty: *std.Io.File.Writer = undefined,
+    original: *const std.Io.Writer.VTable = undefined,
+    storage: []u8 = &.{},
+    queue: std.Io.Queue(u8) = undefined,
+    thread: ?std.Thread = null,
+    failure: ?std.Io.File.Writer.Error = null,
+    submitted: u64 = 0,
+    transfer_end: u64 = 0,
+    written: std.atomic.Value(u64) = .init(0),
+
+    fn start(self: *Output) !void {
+        if (self.thread != null) return;
+        self.storage = try std.heap.page_allocator.alloc(u8, capacity);
+        errdefer std.heap.page_allocator.free(self.storage);
+        self.queue = .init(self.storage);
+        self.thread = try @import("signal_stack.zig").spawn(.{}, pump, .{self});
+        self.original = self.tty.interface.vtable;
+        self.tty.interface.vtable = &.{ .drain = drain };
+    }
+
+    fn stop(self: *Output) void {
+        const thread = self.thread orelse return;
+        self.queue.close(self.tty.io);
+        thread.join();
+        self.tty.interface.vtable = self.original;
+        self.thread = null;
+        std.heap.page_allocator.free(self.storage);
+    }
+
+    fn pump(self: *Output) void {
+        var chunk: [16384]u8 = undefined;
+        while (true) {
+            const n = self.queue.getUncancelable(self.tty.io, &chunk, 1) catch return;
+            self.tty.file.writeStreamingAll(self.tty.io, chunk[0..n]) catch |err| {
+                self.failure = err;
+                self.queue.close(self.tty.io);
+                self.written.store(std.math.maxInt(u64), .release);
+                return;
+            };
+            _ = self.written.fetchAdd(n, .release);
+        }
+    }
+
+    fn send(self: *Output, bytes: []const u8) std.Io.Writer.Error!void {
+        if (bytes.len == 0) return;
+        const n = self.queue.putUncancelable(self.tty.io, bytes, bytes.len) catch 0;
+        if (n != bytes.len) {
+            self.tty.err = self.failure;
+            return error.WriteFailed;
+        }
+        self.submitted += n;
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const buffer: *[4096]u8 = w.buffer[0..4096];
+        const self: *Output = @alignCast(@fieldParentPtr("buffer", buffer));
+        try self.send(w.buffered());
+        w.end = 0;
+        for (data[0 .. data.len - 1]) |bytes| try self.send(bytes);
+        const pattern = data[data.len - 1];
+        if (pattern.len != 0) for (0..splat) |_| try self.send(pattern);
+        return std.Io.Writer.countSplat(data, splat);
+    }
+};
+
 pub const Attention = struct {
     vx: *vaxis.Vaxis,
     out: *std.Io.Writer,
+    output: ?*Output = null,
 
     pub fn report(self: *Attention, session: *const [session_id.bytes]u8, name: []const u8, status: ?alert.Status) !bool {
         var id: ["rui/".len + session_id.bytes]u8 = undefined;
@@ -82,7 +153,7 @@ pub const Attention = struct {
     }
 
     pub fn images(self: *const Attention) Images {
-        return .{ .vx = self.vx, .out = self.out };
+        return .{ .vx = self.vx, .out = self.out, .output = self.output };
     }
 
     pub fn paint(self: *Attention, target: enum { cursor, ground }, colour: [3]u8) !void {
@@ -101,6 +172,7 @@ pub const Attention = struct {
 pub const Images = struct {
     vx: *vaxis.Vaxis,
     out: *std.Io.Writer,
+    output: ?*Output = null,
 
     pub fn upload(self: Images, gpa: std.mem.Allocator, png: anytype, width: u16, height: u16) !?vaxis.Image {
         if (!self.vx.caps.kitty_graphics) return null;
@@ -109,8 +181,20 @@ pub const Images = struct {
         return try self.vx.transmitImage(gpa, self.out, bytes, width, height, .png);
     }
 
+    pub fn uploading(self: Images) bool {
+        const output = self.output orelse return false;
+        return output.written.load(.acquire) < output.transfer_end;
+    }
+
     pub fn uploadEncoded(self: Images, encoded: []const u8, width: u16, height: u16) !vaxis.Image {
         if (!self.vx.caps.kitty_graphics) return error.NoGraphicsCapability;
+        if (self.output) |output| try output.start();
+        const image = try self.transmit(encoded, width, height);
+        if (self.output) |output| output.transfer_end = output.submitted;
+        return image;
+    }
+
+    fn transmit(self: Images, encoded: []const u8, width: u16, height: u16) !vaxis.Image {
         const full_kitty_chunk = 4096;
         if (encoded.len != full_kitty_chunk) return self.vx.transmitPreEncodedImage(self.out, encoded, width, height, .png);
         const id = self.vx.next_img_id;
@@ -347,4 +431,42 @@ test "Mermaid terminal upload closes the Kitty transfer on either side of one fu
         try std.testing.expectEqual(n > 4096, std.mem.indexOf(u8, sent, ",m=1;") != null);
         if (n > 4096) try std.testing.expect(std.mem.endsWith(u8, sent, "\x1b_Gm=0;AAAA\x1b\\"));
     }
+}
+
+test "Mermaid terminal upload drains before redraw, deletion and terminal reset" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "terminal", .{ .read = true });
+    defer file.close(t.io);
+    var output: Output = .{};
+    var tty = file.writerStreaming(t.io, &output.buffer);
+    output.tty = &tty;
+    const w = &tty.interface;
+    var environment: std.process.Environ.Map = .init(t.allocator);
+    defer environment.deinit();
+    var vx = try vaxis.init(t.io, t.allocator, &environment, .{});
+    defer vx.deinit(t.allocator, w);
+    vx.caps.kitty_graphics = true;
+    const images: Images = .{ .vx = &vx, .out = w, .output = &output };
+    const payload = try t.allocator.alloc(u8, 350000);
+    defer t.allocator.free(payload);
+    @memset(payload, 'A');
+    try w.writeAll("before");
+    defer output.stop();
+    const image = try images.uploadEncoded(payload, 100, 40);
+    @memset(payload, 'B');
+    try w.writeAll("redraw");
+    images.forget(image.id);
+    try w.flush();
+    output.stop();
+    try w.writeAll("reset");
+    try w.flush();
+    const bytes = try t.allocator.alloc(u8, payload.len + 4096);
+    defer t.allocator.free(bytes);
+    const sent = bytes[0..try file.readPositionalAll(t.io, bytes, 0)];
+    try t.expect(std.mem.startsWith(u8, sent, "before\x1b_Gf=100,"));
+    try t.expectEqual(payload.len, std.mem.count(u8, sent, "A"));
+    try t.expect(std.mem.endsWith(u8, sent, "AAAA\x1b\\redraw\x1b_Ga=d,d=I,i=1;\x1b\\reset"));
+    try t.expect(!images.uploading());
 }
