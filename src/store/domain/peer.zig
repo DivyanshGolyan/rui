@@ -22,8 +22,43 @@ pub fn countSql(comptime parent: []const u8, comptime birth: []const u8) []const
 }
 
 fn lastMailIdSql(comptime sender: []const u8, comptime birth: []const u8) []const u8 {
-    return "coalesce((SELECT o.outbox_id FROM session_outbox o @index(session_outbox_sender) WHERE o.sender_ref=" ++ sender ++
-        " AND o.sender_seq=" ++ birth ++ " ORDER BY o.outbox_id DESC LIMIT 1),0)";
+    return "coalesce((" ++ lastMailSql(sender, birth) ++ "),0)";
+}
+
+fn lastMailSql(comptime sender: []const u8, comptime birth: []const u8) []const u8 {
+    return "SELECT o.outbox_id FROM session_outbox o @index(session_outbox_sender) WHERE o.sender_ref=" ++ sender ++
+        " AND o.sender_seq=" ++ birth ++ " ORDER BY o.outbox_id DESC LIMIT 1";
+}
+
+pub const session_birth = rsql.Read(.{
+    .sql = "SELECT created_seq FROM session WHERE session_ref=?1",
+    .Args = struct { session: []const u8 },
+    .Row = struct { created_seq: u64 },
+    .cardinality = .optional,
+});
+
+pub const last_mail = rsql.Read(.{
+    .sql = lastMailSql("?1", "?2"),
+    .Args = struct { sender: Ref, birth: u64 },
+    .Row = struct { outbox_id: rsql.Positive },
+    .cardinality = .optional,
+});
+
+pub fn nextMailId(last: last_mail.Result) !u64 {
+    const id = if (last) |row| row.outbox_id.get() else return 1;
+    if (id >= std.math.maxInt(i64)) return error.CorruptStore;
+    return id + 1;
+}
+
+const insert_action_mail = rsql.Write(.{
+    .sql = "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) " ++
+        "VALUES(?1,?2,?3,?4,?5,?1,?2,?6,?7)",
+    .Args = struct { sender: Ref, sender_seq: u64, target: Ref, target_seq: u64, id: u64, action: u64, kind: Kind },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+pub fn queueAction(r: anytype, address: Address, action: u64, kind: Kind) void {
+    r.write(insert_action_mail, .{ .sender = address.sender, .sender_seq = address.sender_seq, .target = address.target, .target_seq = address.target_seq, .id = address.id, .action = action, .kind = kind });
 }
 
 const send = rsql.Write(.{
@@ -201,6 +236,7 @@ pub const Ending = struct {
 
 pub const Envelope = struct {
     ending: ?Ending = null,
+    arguments: ?@import("content.zig").StoredContent = null,
     row: pending.Row,
     key: Key,
     local_key: Key,

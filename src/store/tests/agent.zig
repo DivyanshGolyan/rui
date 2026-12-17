@@ -613,14 +613,19 @@ test "session message writer covers message_agent start_agent and ending with wa
                     key = try std.fmt.bufPrint(&key_buffer, "{s}", .{mail.local_key.slice()});
                 } else {
                     const name = @tagName(source);
-                    var arguments_buffer: [128]u8 = undefined;
-                    const arguments = if (source == .message_agent) try std.fmt.bufPrint(&arguments_buffer, "{{\"id\":\"{s}\",\"text\":\"hello\"}}", .{receiver.slice()}) else "{}";
-                    var encoded_buffer: [192]u8 = undefined;
-                    const encoded = if (source == .message_agent) try std.fmt.bufPrint(&encoded_buffer, "{{\\\"id\\\":\\\"{s}\\\",\\\"text\\\":\\\"hello\\\"}}", .{receiver.slice()}) else "{}";
-                    const calls = [_]TestingCall{
-                        .{ .item_id = "send", .name = name, .encoded_call_id = "send", .decoded_call_id = "send", .encoded_arguments = encoded, .decoded_arguments = arguments },
-                        .{ .item_id = "missing", .name = name, .encoded_call_id = "missing", .decoded_call_id = "missing", .encoded_arguments = encoded, .decoded_arguments = arguments },
-                    };
+                    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+                    defer arena.deinit();
+                    var calls: [2]TestingCall = undefined;
+                    for (&calls, [_][]const u8{ "send", "missing" }, [_][]const u8{ receiver.slice(), "zzzzzz" }) |*call, id, target| {
+                        call.* = if (source == .message_agent) try shared_fixtures.messageCall(arena.allocator(), id, .{ .id = target, .text = text }) else .{
+                            .item_id = id,
+                            .name = name,
+                            .encoded_call_id = id,
+                            .decoded_call_id = id,
+                            .encoded_arguments = "{}",
+                            .decoded_arguments = "{}",
+                        };
+                    }
                     try settleCallsForTesting(&storage, &tmp, model, "writer-core-calls", &calls);
                     action = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
                     key = try std.fmt.bufPrint(&key_buffer, "rui.core/{s}/{d}", .{ name, action.binding.action_id });
@@ -631,7 +636,14 @@ test "session message writer covers message_agent start_agent and ending with wa
                 var commits: TestingCommits = .{};
                 switch (source) {
                     .message_agent => {
-                        try std.testing.expectEqual(command_domain.AgentDelivery.delivered, try storage.deliverAgentMessage(action.binding, receiver.slice(), text, .{}));
+                        const sent = try storage.sendAgentMessage(action.binding, receiver.slice(), .{});
+                        try std.testing.expect(wake.isSet());
+                        wake.reset();
+                        const mail = (try storage.nextDeliveryOnPair(sent.queued)).?;
+                        try std.testing.expectEqual(.applied, try store_testing.applyMessage(&storage, &mail, null, .{}));
+                        try std.testing.expect(wake.isSet());
+                        wake.reset();
+                        try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
                         try expectOutcomeLine(&storage, action.binding.action_id, "Messaged ", receiver.slice());
                         const constraint_error = if (case.engine == .mysql) error.MysqlFixtureFailed else error.StatementFailed;
                         try std.testing.expectError(constraint_error, store_testing.exec(&storage, "UPDATE action_operation SET outcome_completion=NULL WHERE action_id=?1", .{action.binding.action_id}));
@@ -667,7 +679,7 @@ test "session message writer covers message_agent start_agent and ending with wa
                 try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT next_position-1 FROM session_state WHERE session_ref=?1", .{receiver.slice()}), try store_testing.queryU64(&storage, "SELECT m.admission_position FROM admission m WHERE m.command_key=?1", .{key}));
                 if (source == .message_agent) {
                     const missing = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
-                    try std.testing.expectEqual(command_domain.AgentDelivery.failed, try storage.deliverAgentMessage(missing.binding, "zzzzzz", text, .{}));
+                    try std.testing.expect(try storage.sendAgentMessage(missing.binding, "zzzzzz", .{}) == .failed);
                     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NOT NULL AND outcome_text IS NULL AND outcome_link_at IS NULL AND outcome_link_session IS NULL AND outcome_completion IS NULL", .{missing.binding.action_id}));
                 }
             }
@@ -731,16 +743,32 @@ test "core call writes roll back on injected faults and save every bound skill" 
             };
 
             const bound: skills_fixture_domain.MessageCapture = .{ .bound = .{ .skills = &.{ .{ .name = "first", .bytes = "first body" }, .{ .name = "second", .bytes = "second body" } } } };
-            for (injected) |fault| for ([_]?*const skills_fixture_domain.MessageCapture{ null, &bound }) |captured| {
-                const send = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
-                try std.testing.expectError(fault[1], storage.deliverAgentMessageBound(send.binding, receiver.slice(), "hello", captured, fault[0]));
-                try reopen(case, &storage, &tmp, &opened);
-                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{receiver.slice()}));
-                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE kind='skill'", .{}));
-                try std.testing.expectEqual(send.binding.action_id, (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action.binding.action_id);
-            };
             const send = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
-            try std.testing.expectEqual(command_domain.AgentDelivery.delivered, try storage.deliverAgentMessageBound(send.binding, receiver.slice(), "hello", &bound, .{}));
+            try std.testing.expectError(error.InjectedCommitFailure, storage.sendAgentMessage(send.binding, receiver.slice(), .{ .before_commit = true }));
+            try reopen(case, &storage, &tmp, &opened);
+            try std.testing.expectEqual(send.binding, try shared_fixtures.nextMessageAgent(&storage));
+            const sent = try storage.sendAgentMessage(send.binding, receiver.slice(), .{});
+            try reopen(case, &storage, &tmp, &opened);
+            const queued = (try storage.nextDeliveryOnPair(sent.queued)).?;
+            for (injected) |fault| for ([_]?*const skills_fixture_domain.MessageCapture{ null, &bound }) |captured| {
+                try std.testing.expectError(fault[1], store_testing.applyMessage(&storage, &queued, captured, fault[0]));
+                try reopen(case, &storage, &tmp, &opened);
+                try std.testing.expect(try storage.readReceipt(&queued) == null);
+                try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{receiver.slice()}));
+                try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE kind='skill'", .{}));
+                try std.testing.expect(send.binding.action_id != (try shared_fixtures.nextMessageAgent(&storage)).action_id);
+            };
+            try std.testing.expectEqual(.applied, try store_testing.applyMessage(&storage, &queued, &bound, .{}));
+            try reopen(case, &storage, &tmp, &opened);
+            try std.testing.expectEqual(.replayed, try store_testing.applyMessage(&storage, &queued, null, .{}));
+            const saved = (try storage.readReceipt(&queued)).?;
+            for (injected) |fault| {
+                try std.testing.expectError(fault[1], storage.recordReceipt(saved, fault[0]));
+                try reopen(case, &storage, &tmp, &opened);
+                try std.testing.expect((try storage.readReceipt(&queued)).?.reply.accepted);
+            }
+            try std.testing.expect(try storage.recordReceipt(saved, .{}));
+            try std.testing.expect(try storage.recordReceipt(saved, .{}));
             try expectSkills(&storage, receiver.slice(), &.{ "first", "second" });
 
             const Resolution = struct { code: []const u8, result: []const u8 };
@@ -761,7 +789,15 @@ test "core call writes roll back on injected faults and save every bound skill" 
             const detail = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
             const long_diagnostic = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx雪 trailing";
             const failed_capture: skills_fixture_domain.MessageCapture = .{ .failed = .{ .skill = .{ .code = .skill_file_unavailable, .bytes = long_diagnostic } } };
-            try std.testing.expectEqual(command_domain.AgentDelivery.failed, try storage.deliverAgentMessageBound(detail.binding, receiver.slice(), "hello", &failed_capture, .{}));
+            const refusal = try storage.sendAgentMessage(detail.binding, receiver.slice(), .{});
+            const refused = (try storage.nextDeliveryOnPair(refusal.queued)).?;
+            try std.testing.expectEqual(.applied, try store_testing.applyMessage(&storage, &refused, &failed_capture, .{}));
+            try reopen(case, &storage, &tmp, &opened);
+            try std.testing.expectEqual(.replayed, try store_testing.applyMessage(&storage, &refused, &bound, .{}));
+            const decision = (try storage.readReceipt(&refused)).?;
+            try std.testing.expectEqualStrings("skill_file_unavailable", decision.reply.reply_code.?.slice());
+            try std.testing.expectEqualStrings(long_diagnostic[0..120], decision.reply.diagnostic.?.slice());
+            try std.testing.expect(try storage.recordReceipt(decision, .{}));
             try expectFailedOutcomeLine(&storage, detail.binding.action_id, "Messaged ", receiver.slice());
             const detail_digest = protocol.contentDigest("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\xe9 Nothing was sent.");
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE a.action_id=?1 AND a.resolution_code='failed' AND c.digest=?2", .{ detail.binding.action_id, store_testing.Blob{ .bytes = &detail_digest } }));
@@ -770,7 +806,13 @@ test "core call writes roll back on injected faults and save every bound skill" 
             var key_buffer: [128]u8 = undefined;
             const key = try std.fmt.bufPrint(&key_buffer, "rui.core/message_agent/{d}", .{taken.binding.action_id});
             try store_testing.exec(&storage, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq) VALUES(?1,2,?2,?3,1,'',0,0,1000000)", .{ key, receiver.slice(), store_testing.Blob{ .bytes = &protocol.contentDigest("taken") } });
-            try std.testing.expectEqual(command_domain.AgentDelivery.failed, try storage.deliverAgentMessage(taken.binding, receiver.slice(), "hello", .{}));
+            const collision = try storage.sendAgentMessage(taken.binding, receiver.slice(), .{});
+            const occupied = (try storage.nextDeliveryOnPair(collision.queued)).?;
+            try std.testing.expect(try storage.readReceipt(&occupied) == null);
+            try std.testing.expectEqual(.applied, try store_testing.applyMessage(&storage, &occupied, &failed_capture, .{}));
+            try std.testing.expectEqual(.replayed, try store_testing.applyMessage(&storage, &occupied, null, .{}));
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key=?1 AND code='command_key_taken' AND accepted=0", .{occupied.key.slice()}));
+            try std.testing.expect(try storage.acknowledgeDelivery(&occupied, .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{receiver.slice()}));
             try expectFailedOutcomeLine(&storage, taken.binding.action_id, "Messaged ", receiver.slice());
             const taken_id = try store_testing.queryU64(&storage, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1 AND resolution_code='failed'", .{taken.binding.action_id});
@@ -1357,14 +1399,13 @@ test "received Activity rejects disagreement with their accepted Message source"
                     const receiver = try configureTestSession(&storage, "source-check-receiver");
                     try submitTestMessage(&storage, &tmp, "source-check-task", "source-check-task", sender.slice(), "send");
                     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                    var arguments_buffer: [128]u8 = undefined;
-                    const arguments = try std.fmt.bufPrint(&arguments_buffer, "{{\"id\":\"{s}\",\"text\":\"hello\"}}", .{receiver.slice()});
-                    var encoded_buffer: [192]u8 = undefined;
-                    const encoded = try std.fmt.bufPrint(&encoded_buffer, "{{\\\"id\\\":\\\"{s}\\\",\\\"text\\\":\\\"hello\\\"}}", .{receiver.slice()});
-                    try settleCallsForTesting(&storage, &tmp, model, "source-check-call", &.{.{ .item_id = "send", .name = "message_agent", .encoded_call_id = "send", .decoded_call_id = "send", .encoded_arguments = encoded, .decoded_arguments = arguments }});
-                    const action = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
                     const original = "\xef\xbb\xbfexact\x00peer";
-                    try std.testing.expectEqual(command_domain.AgentDelivery.delivered, try storage.deliverAgentMessage(action.binding, receiver.slice(), original, .{}));
+                    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+                    defer arena.deinit();
+                    const call = try shared_fixtures.messageCall(arena.allocator(), "send", .{ .id = receiver.slice(), .text = original });
+                    try settleCallsForTesting(&storage, &tmp, model, "source-check-call", &.{call});
+                    const action = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+                    try std.testing.expect(try store_testing.sendMessage(&storage, action.binding, receiver.slice(), null));
                     const request: protocol.ActivityPage = .{ .session = receiver, .kinds = .initOne(.received) };
                     const page = try store_core.activityPageForTesting(&storage, request);
                     try std.testing.expectEqual(@as(usize, 1), page.count);
@@ -2070,7 +2111,7 @@ test "outbox claim survives reopen, skips ready picks and recovery, and answers 
             var opened = true;
             defer if (opened) storage.close() catch unreachable;
             const session = try shared_fixtures.configurePeerSender(&storage, "claimed");
-            const first = try shared_fixtures.proposeMessageAgentCalls(&storage, &tmp, session.slice(), &.{ session.slice(), session.slice() });
+            const first = try shared_fixtures.proposeMessageAgentCalls(&storage, &tmp, session.slice(), &.{ .{ .id = session.slice(), .text = "first" }, .{ .id = session.slice(), .text = "second" } });
             try ClaimedMail.seed(&storage, first.action_id, 1);
             const second = try shared_fixtures.nextMessageAgent(&storage);
             try std.testing.expect(second.action_id > first.action_id);
@@ -2124,7 +2165,7 @@ test "outbox pair head checks both births and stops at the requested row" {
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const session = try shared_fixtures.configurePeerSender(&storage, "pair");
-            const first = try shared_fixtures.proposeMessageAgentCalls(&storage, &tmp, session.slice(), &.{ session.slice(), session.slice() });
+            const first = try shared_fixtures.proposeMessageAgentCalls(&storage, &tmp, session.slice(), &.{ .{ .id = session.slice(), .text = "first" }, .{ .id = session.slice(), .text = "second" } });
             try ClaimedMail.seed(&storage, first.action_id, 1);
             const second = try shared_fixtures.nextMessageAgent(&storage);
             try ClaimedMail.seed(&storage, second.action_id, 2);
@@ -2184,7 +2225,7 @@ test "outbox claims hold direct and Session stop open across cancellation pages"
             try settleCallsForTesting(&storage, &tmp, model, "stop-claim-calls", &calls);
             try std.testing.expectEqual(calls.len, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation", .{}));
             const target = try shared_fixtures.nextMessageAgent(&storage);
-            try ClaimedMail.seed(&storage, target.action_id, 1);
+            _ = try storage.sendAgentMessage(target, session.slice(), .{});
             const source = (try storage.nextCoreWork(.fromFree(1, true))).?.action.binding;
             try std.testing.expect(try storage.stopAction(source, target.action_id, .{}) == .selected);
             try std.testing.expect((try shared_fixtures.nextMessageAgent(&storage)).action_id > source.action_id);
@@ -2200,7 +2241,9 @@ test "outbox claims hold direct and Session stop open across cancellation pages"
             try expectClaimCounts(&storage, session.slice(), 1, 0);
             try std.testing.expect(try storage.nextCoreWork(.fromFree(1, true)) == null);
             const mail = (try storage.nextDelivery()).?;
-            try std.testing.expect(try storage.recordReceipt(try ClaimedMail.reply(&mail, false), .{}));
+            const failed: skills_fixture_domain.MessageCapture = .{ .failed = .{ .skill = .{ .code = .skill_text_invalid, .bytes = "invalid skill" } } };
+            try std.testing.expectEqual(.applied, try store_testing.applyMessage(&storage, &mail, &failed, .{}));
+            try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='failed' AND peer_outbox_id=1", .{}));
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM turn WHERE outcome_code='cancelled'", .{}));
             try std.testing.expectEqual(.completed, storage.stopSession(&stop, .{}).accepted.completion);
@@ -2219,7 +2262,7 @@ test "outbox completion requires the exact claim of the sender birth" {
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
                 const session = try shared_fixtures.configurePeerSender(&storage, "mail-identity");
-                const binding = try shared_fixtures.proposeMessageAgentCalls(&storage, &tmp, session.slice(), &.{session.slice()});
+                const binding = try shared_fixtures.proposeMessageAgent(&storage, &tmp, session.slice(), session.slice(), "hello");
                 try ClaimedMail.seed(&storage, binding.action_id, 1);
                 if (old_birth) {
                     try store_testing.exec(&storage, "UPDATE session_outbox SET sender_seq=0,origin_seq=0", .{});
@@ -2237,6 +2280,74 @@ test "outbox completion requires the exact claim of the sender birth" {
                 }
                 try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE peer_outbox_id=1 AND resolution_code IS NULL", .{}));
             }
+        }
+    }.run);
+}
+
+test "message_agent delivery precedes a later stop on the same pair across deferred commits" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const sender = try shared_fixtures.configurePeerSender(&storage, "mail-parent");
+            const target = try configureTestSession(&storage, "mail-child");
+            try store_testing.attach(&storage, sender.slice(), target.slice());
+            const action = try shared_fixtures.proposeMessageAgent(&storage, &tmp, sender.slice(), target.slice(), "ordered");
+            const deferral = storage.queue().deferOnThisThread();
+            defer deferral.end();
+            try std.testing.expect(try storage.nextDelivery() == null);
+            const sent = try storage.sendAgentMessage(action, target.slice(), .{});
+            try expectPeerCommitReleased(&storage);
+            var stop = try completeSessionStop("later-stop", sender.slice());
+            try std.testing.expectEqual(.pending, storage.stopSession(&stop, .{}).accepted.completion);
+            const first = (try storage.nextDelivery()).?;
+            try std.testing.expectEqual(sent.queued.id, first.row.outbox_id.get());
+            try std.testing.expectEqual(.applied, try store_testing.applyMessage(&storage, &first, null, .{}));
+            try expectPeerCommitReleased(&storage);
+            try std.testing.expectEqualStrings(first.key.slice(), (try storage.nextDelivery()).?.key.slice());
+            try std.testing.expect(try storage.acknowledgeDelivery(&first, .{}));
+            try expectPeerCommitReleased(&storage);
+            try std.testing.expect(try storage.nextDeliveryOnPair(sent.queued) == null);
+            const later = (try storage.nextDelivery()).?;
+            try std.testing.expectEqual(.stop, later.row.kind);
+            try std.testing.expect(later.row.outbox_id.get() > first.row.outbox_id.get());
+            try store_testing.deliverStop(&storage, &later);
+            try std.testing.expectEqual(.completed, storage.stopSession(&stop, .{}).accepted.completion);
+        }
+    }.run);
+}
+
+test "message_agent acceptance survives an archived target and lost commit replies" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const caller = try shared_fixtures.configurePeerSender(&storage, "archive-caller");
+            const target = try configureTestSession(&storage, "archive-target");
+            const action = try shared_fixtures.proposeMessageAgent(&storage, &tmp, caller.slice(), target.slice(), "saved");
+            if (case.engine == .mysql and !case.rerun) storage.engine.mysql.state.testing_drop = .after_commit;
+            const sent = try storage.sendAgentMessage(action, target.slice(), .{});
+            const mail = (try storage.nextDeliveryOnPair(sent.queued)).?;
+            if (case.engine == .mysql and !case.rerun) storage.engine.mysql.state.testing_drop = .after_commit;
+            try std.testing.expectEqual(.applied, try store_testing.applyMessage(&storage, &mail, null, .{}));
+            var archive: protocol.SessionArchiveCommand = .{};
+            try archive.key.set("archive-between");
+            try archive.session.set(target.slice());
+            try std.testing.expect(storage.archiveSession(&archive, .{}) == .accepted);
+            try std.testing.expectEqual(.replayed, try store_testing.applyMessage(&storage, &mail, null, .{}));
+            if (case.engine == .mysql and !case.rerun) storage.engine.mysql.state.testing_drop = .after_commit;
+            try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
+            const count = store_testing.queryU64;
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_outbox WHERE answer=1 AND reply_code='delivered'", .{}));
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM admission WHERE command_key=?1", .{mail.local_key.slice()}));
+            const admission = try count(&storage, "SELECT admission_id FROM admission WHERE command_key=?1", .{mail.local_key.slice()});
+            try std.testing.expectError(error.ContentIsText, storage.openPublicPart(caller.slice(), .{ .message = admission }, 0, 0));
         }
     }.run);
 }

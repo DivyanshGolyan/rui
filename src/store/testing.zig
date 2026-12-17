@@ -639,10 +639,34 @@ pub fn deliverChildEndingBound(storage: *Store, turn_id: u64, captured: ?*const 
     return receipt == .applied;
 }
 
+const peer = @import("domain/peer.zig");
+const MessageCapture = @import("domain/skills.zig").MessageCapture;
+
+pub fn applyMessage(storage: *Store, mail: *const peer.Envelope, captured: ?*const MessageCapture, faults: store_core.Faults) !peer.Receipt {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const text = try storage.readPeerMessage(arena.allocator(), mail);
+    return storage.receiveAgentMessage(mail, text, captured, faults);
+}
+
+fn finishMessage(storage: *Store, mail: *const peer.Envelope, captured: ?*const MessageCapture) !bool {
+    if (try storage.readReceipt(mail) == null) try std.testing.expectEqual(.applied, try applyMessage(storage, mail, captured, .{}));
+    const receipt = try storage.readReceipt(mail) orelse return error.ExpectedReceipt;
+    try std.testing.expect(try storage.recordReceipt(receipt, .{}));
+    return receipt.reply.accepted;
+}
+
+pub fn sendMessage(storage: *Store, binding: action_domain.ActionAttemptBinding, target: []const u8, captured: ?*const MessageCapture) !bool {
+    const sent = try storage.sendAgentMessage(binding, target, .{});
+    const mail = try storage.nextDeliveryOnPair(sent.queued) orelse return error.ExpectedMessage;
+    try std.testing.expectEqual(sent.queued.id, mail.row.outbox_id.get());
+    return finishMessage(storage, &mail, captured);
+}
+
 pub fn drainPeerMail(storage: *Store) !void {
     while (try storage.nextDelivery()) |mail| switch (mail.row.kind) {
         .stop => try deliverStop(storage, &mail),
-        .message => return error.CorruptStore,
+        .message => _ = try finishMessage(storage, &mail, null),
         .ending, .input, .event, .owed => {
             try std.testing.expectEqual(.applied, try storage.receiveEnding(&mail, null, .{}));
             try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));

@@ -215,7 +215,7 @@ test "MCP permission and core authorization coexist in one Turn" {
     try std.testing.expect(std.mem.indexOf(u8, report, "\"tool\":\"start_agent\",\"permission_revision\":\"1\",\"authorization\":\"core\"") != null);
     const message = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
     try std.testing.expect(message.tool == .message_agent);
-    try std.testing.expect(try storage.deliverAgentMessage(message.binding, recipient.slice(), "hi", .{}) == .delivered);
+    try std.testing.expect(try store_testing.sendMessage(&storage, message.binding, recipient.slice(), null));
     const start = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
     try std.testing.expect(start.tool == .start_agent);
     try std.testing.expect(try storage.failCoreCall(start.binding, "Nothing was started.", .{}));
