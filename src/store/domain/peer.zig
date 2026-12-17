@@ -425,11 +425,11 @@ pub const pending_completion = rsql.Read(.{
 });
 
 pub const answered_create = rsql.Read(.{
-    .sql = "SELECT answer,reply_code FROM session_outbox WHERE " ++ address_sql ++
-        " AND kind='create' AND origin_ref=?1 AND origin_seq=?2 AND cause_position=?4 AND answer IS NOT NULL " ++
+    .sql = "SELECT answer,reply_code,cause_position FROM session_outbox WHERE " ++ address_sql ++
+        " AND kind='create' AND origin_ref=?1 AND origin_seq=?2 AND answer IS NOT NULL " ++
         "AND EXISTS(SELECT 1 FROM session s JOIN session_state h ON h.session_ref=s.session_ref WHERE s.session_ref=?1 AND s.created_seq=?2)",
     .Args = Address,
-    .Row = struct { answer: bool, reply_code: ?Bounded(32) },
+    .Row = struct { answer: bool, reply_code: ?Bounded(32), cause_position: rsql.Positive },
     .cardinality = .optional,
 });
 

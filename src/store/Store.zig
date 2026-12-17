@@ -1344,7 +1344,7 @@ pub const Store = struct {
     }
 
     const ReceiveCreate = command_domain.ReceiveCreate;
-    const CreateMode = enum { receive, abort, delivery };
+    const CreateMode = union(enum) { receive, abort, delivery: u64 };
 
     pub fn receiveCreate(self: *Store, key: creation_domain.Key, faults: Faults) ReceiveCreate.Result {
         return self.decideCreate(key, .receive, faults);
@@ -1352,7 +1352,7 @@ pub const Store = struct {
 
     pub fn receiveCreateMail(self: *Store, mail: *const peer.Envelope, faults: Faults) peer.Receipt {
         const key = command_domain.CreateIdentity.mailKey(mail) catch return .infrastructure_failure;
-        return switch (self.decideCreate(key, .delivery, faults)) {
+        return switch (self.decideCreate(key, .{ .delivery = mail.row.cause_position.get() }, faults)) {
             .applied => .applied,
             .replayed, .aborted => .replayed,
             .infrastructure_failure => .infrastructure_failure,
@@ -1400,9 +1400,9 @@ pub const Store = struct {
         {
             var access: EdgeReadAccess = .open(entry);
             defer access.deinit();
-            try creation_domain.readCommand(&access, key, &identity.command);
+            try creation_domain.readCommand(&access, key, &identity.command, null);
             try access.run();
-            if (mode == .delivery) try identity.checkClient();
+            if (mode == .delivery) try identity.checkCause(mode.delivery);
         }
         {
             var access: EdgeReadAccess = .open(entry);
@@ -1460,13 +1460,13 @@ pub const Store = struct {
 
     const Ack = command_domain.AcknowledgeDelivery;
 
-    pub fn finishCreate(self: *Store, mail: *const peer.Envelope, configuration: ?*command_reply.CreationConfiguration, faults: Faults) !?command_domain.ClientCreation {
+    pub fn finishCreate(self: *Store, mail: *const peer.Envelope, configuration: ?*command_reply.CreationConfiguration, faults: Faults) !?command_domain.CreationResult {
         var projection: command_domain.CreateProjection = .{ .configuration = configuration };
         const receipt = try self.queue().run(readReceiptHeld, .{ self, mail, &projection }) orelse return null;
         if (try self.completeReceipt(receipt, faults) == .verify_create) switch (projection.result) {
             .configure => |*reply| reply.replayed = true,
             .message => |*reply| reply.replayed = true,
-            .aborted => {},
+            .agent, .aborted => {},
         };
         return projection.result;
     }

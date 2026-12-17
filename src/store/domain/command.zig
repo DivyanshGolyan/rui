@@ -1192,8 +1192,6 @@ pub const AgentStart = enum {
     stopped,
 };
 
-pub const ModelConnectionChoice = struct { model: []const u8, connection: []const u8 };
-
 pub const model_connection_choice = rsql.Read(.{
     .sql = "SELECT provider FROM session_model_choice WHERE session_ref=?1 AND model=?2",
     .Args = struct { session: []const u8, model: []const u8 },
@@ -1216,6 +1214,29 @@ const insert_model_connection_choice = rsql.Write(.{
     .Args = struct { session: rsql.SessionHead, model: []const u8, provider: []const u8 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
+
+pub const ModelConnectionChoice = struct {
+    model: []const u8,
+    connection: []const u8,
+
+    const Previous = current_model_connection_matches.Result;
+
+    fn read(choice: ModelConnectionChoice, r: anytype, session: []const u8, previous: *Previous) void {
+        r.read(current_model_connection_matches, .{ .session = session, .model = choice.model, .provider = choice.connection }, previous);
+    }
+
+    fn apply(choice: ModelConnectionChoice, r: anytype, session: rsql.SessionHead, previous: Previous) void {
+        if (previous) |saved| {
+            if (!saved.matches) r.write(update_model_connection_choice, .{ .session = session, .model = choice.model, .provider = choice.connection });
+        } else {
+            r.write(insert_model_connection_choice, .{ .session = session, .model = choice.model, .provider = choice.connection });
+        }
+    }
+};
+
+fn startedText(buffer: []u8, child: []const u8) []const u8 {
+    return std.fmt.bufPrint(buffer, "Started {s}.", .{child}) catch unreachable;
+}
 
 pub fn startAgentKey(buffer: *[idempotency_key.max_bytes]u8, action_id: u64) []const u8 {
     return std.fmt.bufPrint(buffer, "rui.core/start_agent/{d}", .{action_id}) catch unreachable;
@@ -1267,7 +1288,7 @@ pub const CreateIdentity = struct {
         const address = mail.address();
         if (mail.row.kind != .create or !session_id.valid(address.sender.slice()) or !session_id.valid(address.target.slice()) or
             !mail.row.origin_ref.eql(address.sender.slice()) or mail.row.origin_seq != address.sender_seq or
-            mail.row.cause_position.get() != address.target_seq or mail.row.since != null) return error.CorruptStore;
+            mail.row.since != null) return error.CorruptStore;
         return .{
             .sender = .{ .ref = address.sender.bytes, .seq = address.sender_seq },
             .target = .{ .ref = address.target.bytes, .seq = address.target_seq },
@@ -1275,10 +1296,14 @@ pub const CreateIdentity = struct {
         };
     }
 
-    pub fn checkClient(id: *const CreateIdentity) !void {
+    pub fn checkCause(id: *const CreateIdentity, cause: u64) !void {
         const c = &id.command;
-        if ((c.source != .configure and c.source != .message) or (c.source == .configure) != (c.task_content_id == null) or
-            c.task_content_id == 0 or c.action_id != null or c.parent_operation_id != null or c.turn_id != null) return error.CorruptStore;
+        try creation_domain.checkBinding(c);
+        if (cause != (c.action_id orelse id.key.target.seq)) return error.CorruptStore;
+        if (c.action_id) |action| {
+            var buffer: [idempotency_key.max_bytes]u8 = undefined;
+            if (!c.command_key.eql(startAgentKey(&buffer, action))) return error.CorruptStore;
+        }
     }
 
     fn probe(id: *const CreateIdentity, a: anytype) !?CreateResult {
@@ -1464,7 +1489,7 @@ pub const StartAgent = struct {
     key_buffer: [idempotency_key.max_bytes]u8 = undefined,
     key: []const u8 = &.{},
     facts: action_domain.core_facts.Result = undefined,
-    previous_choice: current_model_connection_matches.Result = null,
+    previous_choice: ModelConnectionChoice.Previous = null,
     creation: *configuration_domain.ConfigurationReads = undefined,
     result: []const u8 = &.{},
     applied: ?*const configuration_domain.Applied = null,
@@ -1504,7 +1529,7 @@ pub const StartAgent = struct {
         t.key = startAgentKey(&t.key_buffer, binding.action_id);
         const names: action_domain.CoreNames = .of();
         r.read(action_domain.core_facts, names.args(.{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .turn_id = binding.turn_id }), &t.facts);
-        if (t.input.choice) |choice| r.read(current_model_connection_matches, .{ .session = t.input.caller, .model = choice.model, .provider = choice.connection }, &t.previous_choice);
+        if (t.input.choice) |choice| choice.read(r, t.input.caller, &t.previous_choice);
         t.later = .{ .taken = undefined };
         lookupCommand(r, t.key, &t.later.taken);
         configuration.parent.state = .value;
@@ -1592,14 +1617,8 @@ pub const StartAgent = struct {
             .frozen => unreachable,
         };
         t.applied = applied;
-        if (t.input.choice) |choice| {
-            if (t.previous_choice) |previous| {
-                if (!previous.matches) r.write(update_model_connection_choice, .{ .session = t.facts.?.session, .model = choice.model, .provider = choice.connection });
-            } else {
-                r.write(insert_model_connection_choice, .{ .session = t.facts.?.session, .model = choice.model, .provider = choice.connection });
-            }
-        }
-        t.result = std.fmt.bufPrint(t.input.result_buffer, "Started {s}.", .{applied.session.slice()}) catch unreachable;
+        if (t.input.choice) |choice| choice.apply(r, t.facts.?.session, t.previous_choice);
+        t.result = startedText(t.input.result_buffer, applied.session.slice());
         t.message = .ofBytes(t.input.task, false);
         t.outcome = .ofBytes(t.result, false);
         content_domain.lookupPair(r, &t.message, &t.outcome, &t.rows);
@@ -2444,15 +2463,16 @@ fn matchesRequest(mail: *const peer.Envelope, saved: *const peer.pending_complet
         saved.origin_ref.eql(row.origin_ref.slice()) and saved.origin_seq == row.origin_seq;
 }
 
-pub const ClientCreation = union(enum) {
+pub const CreationResult = union(enum) {
     configure: command_reply.AcceptedConfiguration,
     message: command_reply.AcceptedMessage,
+    agent: AgentStart,
     aborted,
 };
 
 pub const CreateProjection = struct {
     configuration: ?*command_reply.CreationConfiguration,
-    result: ClientCreation = .aborted,
+    result: CreationResult = .aborted,
 
     fn read(projection: *CreateProjection, a: anytype, id: *const CreateIdentity) !void {
         const key = id.command.command_key.slice();
@@ -2518,7 +2538,13 @@ pub const AcknowledgeDelivery = struct {
     buffer: [160]u8 = undefined,
     text: []const u8 = &.{},
     pending: peer.pending_completion.Result = null,
-    create: *struct { header: creation_domain.Command = undefined, edge: peer.Children = .{} } = undefined,
+    create: *struct {
+        header: creation_domain.Command = undefined,
+        edge: peer.Children = .{},
+        saved: creation_domain.Choice = .{ .model = null, .provider = null },
+        choice: ?ModelConnectionChoice = null,
+        previous: ModelConnectionChoice.Previous = null,
+    } = undefined,
     claim: action_domain.claimed_action.Result = null,
     stopped: turn_domain.stopped_turn.Result = null,
     result: content_domain.Import = undefined,
@@ -2528,14 +2554,16 @@ pub const AcknowledgeDelivery = struct {
         if (mail.row.kind == .create) {
             input.creation = .{ .key = try CreateIdentity.mailKey(mail), .command = undefined };
             const id = &input.creation.?;
-            try creation_domain.readCommand(a, id.key, &id.command);
+            try creation_domain.readCommand(a, id.key, &id.command, null);
             try a.run();
-            try id.checkClient();
+            try id.checkCause(mail.row.cause_position.get());
         }
         input.reply = try DeliveryFacts.reply(a, mail, if (input.creation) |*id| id else null) orelse return null;
         if (projection) |out| {
-            if (input.creation == null) return error.CorruptStore;
-            if (input.reply.accepted) try out.read(a, &input.creation.?);
+            const id = if (input.creation) |*id| id else return error.CorruptStore;
+            if (id.command.source.agent()) {
+                out.result = .{ .agent = if (input.reply.accepted) .started else .failed };
+            } else if (input.reply.accepted) try out.read(a, id);
         }
         return input;
     }
@@ -2546,7 +2574,7 @@ pub const AcknowledgeDelivery = struct {
         try a.run();
         const row = answer orelse return error.CorruptStore;
         const code = row.reply_code orelse return error.CorruptStore;
-        if (row.answer != input.reply.accepted or !code.eql((input.reply.reply_code orelse return error.CorruptStore).slice())) return error.CorruptStore;
+        if (row.cause_position != input.mail.row.cause_position or row.answer != input.reply.accepted or !code.eql((input.reply.reply_code orelse return error.CorruptStore).slice())) return error.CorruptStore;
     }
 
     pub fn step(t: *AcknowledgeDelivery, r: *transition.Round(AcknowledgeDelivery), ran: ?rounds.At) !transition.Next(AcknowledgeDelivery) {
@@ -2569,18 +2597,20 @@ pub const AcknowledgeDelivery = struct {
             if (row.kind == .create) {
                 const id = if (t.input.creation) |*value| value else return error.CorruptStore;
                 if (!std.meta.eql(id.key, try CreateIdentity.mailKey(mail))) return error.CorruptStore;
-                try id.checkClient();
+                try id.checkCause(mail.row.cause_position.get());
                 r.resetDeclarations();
                 t.create = try r.declarationArena().create(@TypeOf(t.create.*));
                 t.create.* = .{};
-                try creation_domain.readCommand(r, id.key, &t.create.header);
+                const with_choice = id.command.source.agent() and t.input.reply.accepted;
+                try creation_domain.readCommand(r, id.key, &t.create.header, if (with_choice) &t.create.saved else null);
                 t.create.edge.check(r, &.{.{ .session = row.sender_ref.bytes, .parent_seq = row.sender_seq, .child = row.target_ref, .child_seq = row.target_seq }});
-            } else r.read(action_domain.claimed_action, .{
+            }
+            if (t.claimTool()) |tool| r.read(action_domain.claimed_action, .{
                 .action_id = row.cause_position.get(),
                 .sender = row.sender_ref.slice(),
                 .birth = row.sender_seq,
                 .outbox_id = row.outbox_id.get(),
-                .name_digest = content_string.digest(@tagName(action_domain.CoreTool.message_agent)),
+                .name_digest = content_string.digest(@tagName(tool)),
             }, &t.claim);
             return .{ .round = .facts };
         };
@@ -2589,10 +2619,15 @@ pub const AcknowledgeDelivery = struct {
             const pending = t.pending orelse return .{ .done = t.declined(error.DeliveryAlreadyAnswered) };
             if (!matchesRequest(mail, &pending)) return error.CorruptStore;
             if (row.kind == .create) {
-                if (!pending.live or t.create.edge.matches.count != 1) return error.CorruptStore;
-            } else if (pending.live) {
-                const claim = t.claim orelse return error.CorruptStore;
-                t.text = try messageOutcome(&t.buffer, mail.target(), &t.input.reply);
+                const attached = t.create.header.source != .standalone_agent;
+                if (!pending.live or t.create.edge.matches.count != @intFromBool(attached)) return error.CorruptStore;
+            }
+            if (pending.live and t.claimTool() != null) {
+                const claim = if (t.claim) |*value| value else return error.CorruptStore;
+                t.text = if (row.kind == .create)
+                    try t.agentOutcome(r, claim)
+                else
+                    try messageOutcome(&t.buffer, mail.target(), &t.input.reply);
                 r.read(turn_domain.stopped_turn, .{ .turn_id = claim.turn_id.get(), .resolving_action_id = row.cause_position.get() }, &t.stopped);
                 t.result = .ofBytes(t.text, false);
                 content_domain.lookup(r, &t.result);
@@ -2603,9 +2638,31 @@ pub const AcknowledgeDelivery = struct {
         return null;
     }
 
+    fn claimTool(t: *const AcknowledgeDelivery) ?action_domain.CoreTool {
+        if (t.input.mail.row.kind == .message) return .message_agent;
+        return if (t.input.creation.?.command.source.agent()) .start_agent else null;
+    }
+
+    fn agentOutcome(t: *AcknowledgeDelivery, r: *transition.Round(AcknowledgeDelivery), claim: *const action_domain.claimed_action.Row) ![]const u8 {
+        const header = &t.create.header;
+        if (header.parent_operation_id != claim.parent_operation_id.get() or header.turn_id != claim.turn_id.get()) return error.CorruptStore;
+        if (!t.input.reply.accepted) return "Agent creation aborted.";
+        const saved = &t.create.saved;
+        if ((saved.model == null) != (saved.provider == null)) return error.CorruptStore;
+        if (saved.model) |*model| {
+            if (model.len == 0) return error.CorruptStore;
+            t.create.choice = .{ .model = model.slice(), .connection = saved.provider.?.slice() };
+            t.create.choice.?.read(r, t.input.mail.row.sender_ref.slice(), &t.create.previous);
+        }
+        return startedText(&t.buffer, t.input.mail.target());
+    }
+
     fn resolveClaim(t: *AcknowledgeDelivery, r: *transition.Round(AcknowledgeDelivery)) !void {
         const row = &t.input.mail.row;
         const claim = t.claim.?;
+        if (row.kind == .create) {
+            if (t.create.choice) |choice| choice.apply(r, claim.session, t.create.previous);
+        }
         if (r.faults().content_import) return error.InjectedContentImportFailure;
         const id = try content_domain.importBytes(r, &t.result, t.text);
         try action_domain.queueLocalResolution(r, .{
@@ -2616,7 +2673,7 @@ pub const AcknowledgeDelivery = struct {
             .code = if (t.input.reply.accepted) .succeeded else .failed,
             .content_id = id,
             .sized = t.result.sized(),
-            .shown = if (t.input.reply.present) .{ .outcome = .sent("Messaged ", t.input.mail.target()) } else .call_line,
+            .shown = if (t.input.reply.present) .{ .outcome = .sent(if (row.kind == .create) "Started " else "Messaged ", t.input.mail.target()) } else .call_line,
         }, claim.background, .{ .outbox_id = row.outbox_id.get(), .stopped = t.stopped });
     }
 
