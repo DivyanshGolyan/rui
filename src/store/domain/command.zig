@@ -596,6 +596,7 @@ pub const SubmitMessage = struct {
                 inline else => |tag| @field(rounds.At, @tagName(tag)),
             } },
             .accepted => |value| value,
+            .frozen => unreachable,
         };
         t.applied = applied;
         if (t.input.parts_saving != null) {
@@ -1045,11 +1046,11 @@ const insert_model_connection_choice = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-fn startAgentKey(buffer: *[idempotency_key.max_bytes]u8, action_id: u64) []const u8 {
+pub fn startAgentKey(buffer: *[idempotency_key.max_bytes]u8, action_id: u64) []const u8 {
     return std.fmt.bufPrint(buffer, "rui.core/start_agent/{d}", .{action_id}) catch unreachable;
 }
 
-fn startAgentDigest(digest: *const [32]u8) [32]u8 {
+pub fn startAgentDigest(digest: *const [32]u8) [32]u8 {
     return sentDigest("rui/core/start_agent/v1", digest);
 }
 
@@ -1373,6 +1374,7 @@ pub const StartAgent = struct {
                 inline else => |tag| @field(rounds.At, @tagName(tag)),
             } },
             .accepted => |value| value,
+            .frozen => unreachable,
         };
         t.applied = applied;
         if (t.input.choice) |choice| {
@@ -1650,6 +1652,7 @@ pub const Configure = struct {
                 inline else => |tag| @field(rounds.At, @tagName(tag)),
             } },
             .accepted => |value| value,
+            .frozen => unreachable,
         };
         t.applied = applied;
         const command = t.input.command;
