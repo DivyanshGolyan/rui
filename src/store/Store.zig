@@ -3620,9 +3620,29 @@ const GroupCommit = struct {
     engine: *Engine,
     failure: ?anyerror = null,
 
-    pub fn passCommit(closing: *GroupCommit, tail: ?store_access.Tail) void {
+    pub fn sendPass(closing: *GroupCommit) void {
+        closing.engine.sendPass() catch |err| {
+            closing.failure = err;
+        };
+    }
+
+    pub fn answered(closing: *GroupCommit) bool {
+        if (closing.failure != null) return true;
+        return closing.engine.answered() catch |err| {
+            closing.failure = err;
+            return true;
+        };
+    }
+
+    pub fn awaitAnswer(closing: *GroupCommit) void {
+        if (closing.failure == null) closing.engine.awaitAnswer() catch |err| {
+            closing.failure = err;
+        };
+    }
+
+    pub fn receivePass(closing: *GroupCommit, tail: ?store_access.Tail) void {
         const engine = closing.engine;
-        engine.startPass() catch |err| {
+        if (closing.failure == null) engine.receivePass() catch |err| {
             closing.failure = err;
         };
         if (closing.failure == null) if (tail) |reads| {
@@ -3655,65 +3675,107 @@ pub fn commitsWithWrites(self: *Store, comptime why: enum { asked, committing })
 }
 
 pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype) void {
-    const kept = &self.identities().survey;
-    const surveyed = kept.asked != .never;
-    if (!surveyed and follow == null) return writer.passCommit(null);
-    kept.kept = .none;
-    self.engine.markTail();
-    var reads: store_access.Access(.survey, error{}) = .{ .store = self, .tail = true };
-    defer reads.deinit();
-    if (follow) |after| after.queue(&reads);
-    var survey: model_admission_domain.DispatchSurvey = .{};
-    if (surveyed) survey.queue(&reads, false);
-    const ready = &self.identities().ready;
     const committed: ?*const rsql.HeadsRead = if (comptime @hasField(@TypeOf(writer.*), "heads_read")) writer.heads_read else null;
-    const queued = if (surveyed and ready.trusted()) self.catchUpReady(&reads, true, committed) else null;
-    const oracle_fits_tail = @import("builtin").is_test and surveyed and ready.trusted() and !self.engine.batches();
-    var oracle: readiness_domain.Oracle = .{};
-    defer if (@import("builtin").is_test) oracle.deinit();
-    if (@import("builtin").is_test) if (oracle_fits_tail) {
-        oracle.queue(&reads, self.servedSet(), kept.asked == .paused, kept.capacity);
-        oracle.queueChecks(&reads, ready, queued);
-    };
-    if (reads.failure != null) {
-        self.engine.dropTail();
-        return writer.passCommit(null);
-    }
-    writer.passCommit(reads.asTail());
-    if (writer.failure != null) return ready.distrust();
-    if (reads.failure) |err| {
-        ready.distrust();
-        @as(anyerror!void, fence(self, err)) catch {};
-        return;
-    }
-    if (follow) |after| after.followed();
-    if (!surveyed) return;
-    survey.actions.settle(self.links());
-    if (@import("builtin").is_test) if (oracle_fits_tail)
-        oracle.expectConsistent(ready) catch |err| std.debug.panic("the idle statements disagree with the ready set's facts: {s}", .{@errorName(err)});
-    if (ready.trusted()) ready.settle(queued, self.servedSet()) catch |err| {
-        @as(anyerror!void, fence(self, err)) catch {};
-        return;
-    };
-    const answered = self.readyKept(kept.asked == .paused, kept.capacity);
-    if (oracle_fits_tail and ready.trusted()) {
-        if (@import("builtin").is_test)
-            oracle.expect(ready, answered, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), kept.capacity) catch |err| {
-                oracle.report(ready, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), kept.capacity);
-                std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
-            };
-    }
-    if (!ready.trusted()) return;
-    const found = survey.work(answered);
-    kept.core = found.core;
-    kept.mcp = found.mcp;
-    kept.bash = found.bash;
-    kept.message = found.message;
-    kept.tool_continuation = found.tool_continuation;
-    kept.retry = found.retry;
-    kept.retry_waiting = found.retry_waiting;
-    kept.kept = .fresh;
+    var survey: SurveyPass = undefined;
+    survey.prepare(self, committed, follow);
+    defer survey.deinit();
+    writer.sendPass();
+    writer.awaitAnswer();
+    writer.receivePass(survey.tail());
+    survey.complete(writer.failure != null, follow);
 }
+
+pub const SurveyPass = struct {
+    store: *Store,
+    carried: enum { none, dropped, carried },
+    surveyed: bool,
+    reads: store_access.Access(.survey, error{}),
+    survey: model_admission_domain.DispatchSurvey,
+    queued: ?readiness_domain.Ready.Queued,
+    oracle_fits_tail: bool,
+    oracle: readiness_domain.Oracle,
+
+    pub fn prepare(pass: *SurveyPass, store: *Store, committed: ?*const rsql.HeadsRead, follow: anytype) void {
+        const kept = &store.identities().survey;
+        const surveyed = kept.asked != .never;
+        pass.* = .{
+            .store = store,
+            .carried = .none,
+            .surveyed = surveyed,
+            .reads = .{ .store = store, .tail = true },
+            .survey = .{},
+            .queued = null,
+            .oracle_fits_tail = false,
+            .oracle = .{},
+        };
+        if (!surveyed and follow == null) return;
+        pass.carried = .carried;
+        kept.kept = .none;
+        store.engine.markTail();
+        if (follow) |after| after.queue(&pass.reads);
+        if (surveyed) pass.survey.queue(&pass.reads, false);
+        const ready = &store.identities().ready;
+        pass.queued = if (surveyed and ready.trusted()) store.catchUpReady(&pass.reads, true, committed) else null;
+        pass.oracle_fits_tail = @import("builtin").is_test and surveyed and ready.trusted() and !store.engine.batches();
+        if (@import("builtin").is_test) if (pass.oracle_fits_tail) {
+            pass.oracle.queue(&pass.reads, store.servedSet(), kept.asked == .paused, kept.capacity);
+            pass.oracle.queueChecks(&pass.reads, ready, pass.queued);
+        };
+        if (pass.reads.failure != null) {
+            store.engine.dropTail();
+            pass.carried = .dropped;
+        }
+    }
+
+    pub fn tail(pass: *SurveyPass) ?store_access.Tail {
+        return if (pass.carried == .carried) pass.reads.asTail() else null;
+    }
+
+    pub fn complete(pass: *SurveyPass, writer_failed: bool, follow: anytype) void {
+        if (pass.carried != .carried) return;
+        const self = pass.store;
+        const kept = &self.identities().survey;
+        const ready = &self.identities().ready;
+        if (writer_failed) return ready.distrust();
+        if (pass.reads.failure) |err| {
+            ready.distrust();
+            @as(anyerror!void, fence(self, err)) catch {};
+            return;
+        }
+        if (follow) |after| after.followed();
+        if (!pass.surveyed) return;
+        pass.survey.actions.settle(self.links());
+        if (@import("builtin").is_test) if (pass.oracle_fits_tail)
+            pass.oracle.expectConsistent(ready) catch |err| std.debug.panic("the idle statements disagree with the ready set's facts: {s}", .{@errorName(err)});
+        if (ready.trusted()) ready.settle(pass.queued, self.servedSet()) catch |err| {
+            @as(anyerror!void, fence(self, err)) catch {};
+            return;
+        };
+        const answered = self.readyKept(kept.asked == .paused, kept.capacity);
+        if (pass.oracle_fits_tail and ready.trusted()) {
+            if (@import("builtin").is_test)
+                pass.oracle.expect(ready, answered, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), kept.capacity) catch |err| {
+                    pass.oracle.report(ready, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), kept.capacity);
+                    std.debug.panic("ready set disagrees with the survey: {s}", .{@errorName(err)});
+                };
+        }
+        if (!ready.trusted()) return;
+        const found = pass.survey.work(answered);
+        kept.core = found.core;
+        kept.mcp = found.mcp;
+        kept.bash = found.bash;
+        kept.message = found.message;
+        kept.tool_continuation = found.tool_continuation;
+        kept.retry = found.retry;
+        kept.retry_waiting = found.retry_waiting;
+        kept.kept = .fresh;
+    }
+
+    pub fn deinit(pass: *SurveyPass) void {
+        if (@import("builtin").is_test) pass.oracle.deinit();
+        if (pass.carried != .none) pass.reads.deinit();
+    }
+};
 
 fn batchClosed(context: *anyopaque) bool {
     const self: *Store = @ptrCast(@alignCast(context));

@@ -587,10 +587,14 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         fn passWith(a: *Self, tail: ?Tail) void {
             a.sendPass();
+            a.awaitAnswer();
+            a.receivePass(tail);
+        }
+
+        pub fn awaitAnswer(a: *Self) void {
             if (a.sent and a.failure == null) a.store.engine.awaitAnswer() catch |err| {
                 a.failure = err;
             };
-            a.receivePass(tail);
         }
 
         pub fn sendPass(a: *Self) void {
@@ -987,11 +991,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         fn transactional(a: *const Self) bool {
             return transacts or (mode == .single and a.store.engine.batches());
-        }
-
-        pub fn passCommit(a: *Self, tail: ?Tail) void {
-            comptime std.debug.assert(transacts);
-            a.passWith(tail);
         }
 
         pub fn asTail(a: *Self) Tail {
