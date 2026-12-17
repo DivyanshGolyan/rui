@@ -217,6 +217,39 @@ test "opening derives again a stored head that is neither idle nor decodable" {
     }.run);
 }
 
+test "opening derives the heads of its own slice only, past pages that hold none of them" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena_state.deinit();
+            const idle = @import("../../session_state.zig").detail.idle_text;
+            const damaged = "{\"v\":3}";
+            var sessions: [12]@TypeOf(try store_testing.configureTestSession(&storage, "slice-head-0")) = undefined;
+            for (&sessions, 0..) |*session, i| {
+                var name: [16]u8 = undefined;
+                session.* = try store_testing.configureTestSession(&storage, try std.fmt.bufPrint(&name, "slice-head-{d}", .{i}));
+                try store_testing.writeHeadForTesting(&storage, session.slice(), damaged);
+            }
+            defer storage.shard().slice = .whole;
+            for ([_]u8{ 1, 0 }) |index| {
+                storage.shard().slice = .of(index, 2);
+                try @import("../opening.zig").deriveHeads(&storage);
+                try std.testing.expect(!storage.isFenced());
+                for (&sessions) |*session| {
+                    const ref = session.slice()[0..6];
+                    const done = index == 0 or @import("../../store_slice.zig").home(ref, 2) == 1;
+                    try std.testing.expectEqualSlices(u8, if (done) idle else damaged, (try store_testing.headForTesting(&storage, arena_state.allocator(), session.slice())).?);
+                }
+            }
+        }
+    }.run);
+}
+
 test "a Store slice fences rather than write a Session homed on another slice, and saves nothing for it" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
