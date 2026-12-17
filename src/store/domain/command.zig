@@ -1081,20 +1081,10 @@ pub const ReceiveCreate = struct {
     pub const Guards = error{};
     pub const Declined = error{};
 
-    const occupied = rsql.Read(.{
-        .sql = "SELECT EXISTS(SELECT 1 FROM session WHERE session_ref=?1) OR EXISTS(SELECT 1 FROM session WHERE created_seq=?2) OR " ++
-            "EXISTS(SELECT 1 FROM session_state WHERE session_ref=?1) OR EXISTS(SELECT 1 FROM session_revision WHERE session_ref=?1) OR " ++
-            "EXISTS(SELECT 1 FROM admission WHERE session_ref=?1) OR EXISTS(SELECT 1 FROM context_capture WHERE session_ref=?1) OR " ++
-            "EXISTS(SELECT 1 FROM conversation_entry WHERE session_ref=?1) AS taken",
-        .Args = struct { target: []const u8, seq: u64 },
-        .Row = struct { taken: bool },
-        .cardinality = .one,
-    });
-
     input: Input,
     command: creation_domain.Command = undefined,
     saved: saved_command.Result = null,
-    target: occupied.Result = undefined,
+    occupied: creation_domain.Occupied = undefined,
     loading: *creation_domain.Loading = undefined,
     answer: StoredAnswer = undefined,
 
@@ -1110,23 +1100,23 @@ pub const ReceiveCreate = struct {
         switch (at) {
             .command => {
                 lookupCommand(r, command_key, &t.saved);
-                r.read(occupied, .{ .target = &key.target.ref, .seq = key.target.seq }, &t.target);
+                creation_domain.readOccupied(r, key, &t.occupied);
                 return .{ .round = .receipt };
             },
             .receipt => {
-                switch (try classify(enum { aborted }, &t.saved, kind, &key.target.ref, &t.command.input_digest)) {
+                switch (try classify(enum { aborted }, &t.saved, kind, key.child(), &t.command.input_digest)) {
                     .accepted => return .{ .done = .replayed },
                     .rejected => return .{ .done = .aborted },
                     .conflict => return error.CorruptStore,
                     .fresh => {},
                 }
-                if (t.target.taken) return error.CorruptStore;
+                if (t.occupied.taken) return error.CorruptStore;
                 if (t.input.mode == .receive) {
                     t.loading = try creation_domain.load(r, r.declarationArena(), key.*);
                     return .{ .round = .request };
                 }
                 t.answer = .{ .accepted = false, .code = try .from("aborted") };
-                try queueCommand(r, command_key, kind, &key.target.ref, &t.command.input_digest, null, null, &t.answer, .{});
+                try queueCommand(r, command_key, kind, key.child(), &t.command.input_digest, null, null, &t.answer, .{});
             },
             .request => {
                 try t.loading.readContent(r);
@@ -1142,7 +1132,7 @@ pub const ReceiveCreate = struct {
         const arena = r.declarationArena();
         const request = try arena.create(creation_domain.Request);
         request.* = try t.loading.finish();
-        const frozen = request.creation();
+        const frozen = configuration_domain.Creation.of(request);
         const applied = try arena.create(configuration_domain.Applied);
         applied.* = .{
             .head = try frozen.install(r),
@@ -3109,7 +3099,13 @@ pub fn observeCommand(a: anytype, key: []const u8, observation: *CommandObservat
             var found: MessageObservation = .{ .content = accepted.content, .queue = accepted.queue, .admitted_at = accepted.row.admitted_at.get() };
             if (accepted.row.has_recovery) try readRecovery(a, key, &found.recovery);
             switch (accepted.queue.state) {
-                .queued, .processing => found.work = try readMessageWork(a, &work, command.target.slice(), accepted.row.created_at.get(), accepted.queue.state),
+                .queued, .processing => {
+                    try work.advanceFor(command.target.slice());
+                    try report_domain.readWorks(a, (&work)[0..1]);
+                    const current = try work.work(accepted.row.created_at.get(), std.math.cast(u64, try store_core.readUnixMilliseconds(a.store.io)) orelse return error.IntegerOutOfRange);
+                    if (accepted.queue.state == .processing and current.turn != accepted.queue.state.processing.turn_id) return error.CorruptStore;
+                    found.work = current;
+                },
                 else => {},
             }
             observation.kind.message = found;
@@ -3299,14 +3295,6 @@ fn messageQueue(row: *const message_observation.Row) !AcceptedMessageQueue {
             };
         },
     };
-}
-
-fn readMessageWork(a: *report_domain.ReadAccess, read: *report_domain.WorkRead, session_ref: []const u8, created_at: u64, state: AcceptedMessageQueue.State) !session_work.Work {
-    try read.advanceFor(session_ref);
-    try report_domain.readWorks(a, read[0..1]);
-    const work = try read.work(created_at, std.math.cast(u64, try store_core.readUnixMilliseconds(a.store.io)) orelse return error.IntegerOutOfRange);
-    if (state == .processing and work.turn != state.processing.turn_id) return error.CorruptStore;
-    return work;
 }
 
 const recovery_actions = rsql.Read(.{

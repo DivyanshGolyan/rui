@@ -154,7 +154,7 @@ fn expectRoundTrip(storage: *store.Store, expected: *const creation.Request) !vo
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const actual = try load(storage, arena.allocator(), expected.key);
-    const install = actual.creation();
+    const install = @import("../domain/configuration.zig").Creation.of(&actual);
     try std.testing.expect(install.settings == &actual.settings);
     try std.testing.expectEqualDeep(expected.key.target, install.birth);
     try std.testing.expectEqualDeep(if (expected.source == .standalone_agent) null else expected.key.sender, install.parent);
@@ -162,7 +162,9 @@ fn expectRoundTrip(storage: *store.Store, expected: *const creation.Request) !vo
     try std.testing.expectEqual(expected.settings.workspace_key, install.workspace_key);
     try std.testing.expectEqualDeep(actual.settings.app_lane, install.lane);
     try std.testing.expectEqualDeep(expected.offer, install.offer);
-    try std.testing.expectEqualDeep(expected.catalog, install.catalog);
+    if (expected.catalog) |catalog| {
+        try std.testing.expectEqualDeep(@import("../domain/skills.zig").Entry{ .catalog_content_id = catalog.catalog_content_id, .content_id = catalog.content_id, .text = catalog.text }, install.catalog.?);
+    } else try std.testing.expect(install.catalog == null);
     try std.testing.expectEqualDeep(expected.compaction_choice, install.compaction_choice);
     try std.testing.expectEqualDeep(expected.workspace_digest, install.workspace_digest);
     try std.testing.expectEqualDeep(expected.key, actual.key);

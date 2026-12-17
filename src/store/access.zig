@@ -68,7 +68,9 @@ pub const Positions = struct {
     }
 
     fn obligation(self: *const Positions, state: session_state.State) ?session_state.Owed {
-        return if (self.new_leaf) session_state.localOwed(state) else session_state.owed(state);
+        var own = state;
+        if (self.new_leaf) own.tree = false;
+        return session_state.owed(own);
     }
 
     pub fn messageAdmitted(self: *Positions) void {

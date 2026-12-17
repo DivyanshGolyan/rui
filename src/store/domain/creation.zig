@@ -6,25 +6,28 @@ const connection = @import("../../connection.zig");
 const session_id = @import("../../session_id.zig");
 const skill = @import("../../skill_reference.zig");
 const rsql = @import("../rsql.zig");
-const configuration = @import("configuration.zig");
-const skills = @import("skills.zig");
+const saved_configuration = @import("saved_configuration.zig");
 const tool_offer = @import("tool_offer.zig");
 
 const Id = @import("../../change_ring.zig").Id;
 const Ref = Bounded(session_id.bytes);
 const CommandKey = Bounded(@import("../../idempotency_key.zig").max_bytes);
-const Settings = configuration.CurrentConfiguration;
+const Settings = saved_configuration.CurrentConfiguration;
 const Model = @FieldType(Settings, "model");
 const Path = @FieldType(Settings, "workspace");
 
 pub const Key = struct {
-    sender: configuration.Birth,
-    target: configuration.Birth,
+    sender: saved_configuration.Birth,
+    target: saved_configuration.Birth,
     outbox_id: u64,
 
     fn check(key: Key) !void {
         if (!session_id.valid(&key.sender.ref) or !session_id.valid(&key.target.ref) or
             key.sender.seq == 0 or key.target.seq == 0 or key.outbox_id == 0) return error.CorruptStore;
+    }
+
+    pub fn child(key: *const Key) *const [session_id.bytes]u8 {
+        return &key.target.ref;
     }
 };
 
@@ -43,6 +46,12 @@ pub const Capture = struct {
     bytes: u64 = 0,
 };
 
+pub const Instruction = struct {
+    catalog_content_id: u64,
+    content_id: u64,
+    text: @import("../../history_totals.zig").Sized,
+};
+
 pub const Request = struct {
     key: Key,
     source: Source,
@@ -54,24 +63,17 @@ pub const Request = struct {
     offer: tool_offer.Stored = .{},
     compaction_choice: ?bool = null,
     supplied_instructions: bool = false,
-    catalog: ?skills.Entry = null,
+    catalog: ?Instruction = null,
     task_content_id: ?u64 = null,
     action: ?Action = null,
     captures: []const Capture = &.{},
 
-    pub fn creation(request: *const Request) configuration.Creation {
-        return .{
-            .birth = request.key.target,
-            .workspace_key = request.settings.workspace_key,
-            .workspace_digest = request.workspace_digest,
-            .settings = &request.settings,
-            .parent = if (request.source == .standalone_agent) null else request.key.sender,
-            .creator = request.creator,
-            .lane = request.settings.app_lane,
-            .offer = request.offer,
-            .compaction_choice = request.compaction_choice,
-            .catalog = request.catalog,
-        };
+    pub fn birth(request: *const Request) saved_configuration.Birth {
+        return request.key.target;
+    }
+
+    pub fn parent(request: *const Request) ?saved_configuration.Birth {
+        return if (request.source == .standalone_agent) null else request.key.sender;
     }
 };
 
@@ -243,6 +245,22 @@ const read_command = rsql.Read(.{
 
 pub const Command = read_command.Row;
 
+const read_occupied = rsql.Read(.{
+    .sql = "SELECT EXISTS(SELECT 1 FROM session WHERE session_ref=?1) OR EXISTS(SELECT 1 FROM session WHERE created_seq=?2) OR " ++
+        "EXISTS(SELECT 1 FROM session_state WHERE session_ref=?1) OR EXISTS(SELECT 1 FROM session_revision WHERE session_ref=?1) OR " ++
+        "EXISTS(SELECT 1 FROM admission WHERE session_ref=?1) OR EXISTS(SELECT 1 FROM context_capture WHERE session_ref=?1) OR " ++
+        "EXISTS(SELECT 1 FROM conversation_entry WHERE session_ref=?1) AS taken",
+    .Args = struct { target: []const u8, seq: u64 },
+    .Row = struct { taken: bool },
+    .cardinality = .one,
+});
+
+pub const Occupied = read_occupied.Row;
+
+pub fn readOccupied(a: anytype, key: *const Key, out: *Occupied) void {
+    a.read(read_occupied, .{ .target = &key.target.ref, .seq = key.target.seq }, out);
+}
+
 pub fn readCommand(a: anytype, key: Key, out: *Command) !void {
     a.read(read_command, try lookup(key), out);
 }
@@ -389,7 +407,7 @@ fn decode(key: Key, row: *const read_request.Row, captures: []const Capture) !Re
     if (row.app_lane) |*ref| if (!session_id.valid(ref.slice())) return error.CorruptStore;
     if (row.label) |label| if (label.len == 0) return error.CorruptStore;
     if (row.choice_model) |model| if (model.len == 0) return error.CorruptStore;
-    _ = try configuration.permissionMode(row.permission_mode);
+    _ = try saved_configuration.permissionMode(row.permission_mode);
     return .{
         .key = key,
         .source = row.source,
