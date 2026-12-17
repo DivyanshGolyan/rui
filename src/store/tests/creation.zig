@@ -293,11 +293,6 @@ fn receiveOnlyChild(storage: *store.Store, request: *const creation.Request) !vo
         const ring = storage.lockChanges();
         defer storage.unlockChanges();
         var changed = ring.walk(since).entries;
-        if (request.action != null) {
-            const sender = changed.next().?;
-            try std.testing.expectEqualDeep(parent.*, sender.session);
-            try std.testing.expect(!sender.moved and !sender.messaged and !sender.controlled);
-        }
         try std.testing.expectEqualDeep(request.key.target.ref, changed.next().?.session);
         try std.testing.expect(changed.next() == null);
     }

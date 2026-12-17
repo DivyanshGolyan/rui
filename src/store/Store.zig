@@ -1348,7 +1348,7 @@ pub const Store = struct {
     }
 
     fn receiveCreateHeld(self: *Store, key: creation_domain.Key, faults: Faults) command_domain.ReceiveCreate.Result {
-        return transition.apply(self, command_domain.ReceiveCreate, .{ .key = key, .mode = .{ .receive = self.touchedSessions() } }, faults) catch .infrastructure_failure;
+        return transition.apply(self, command_domain.ReceiveCreate, .{ .key = key, .mode = .receive }, faults) catch .infrastructure_failure;
     }
 
     pub fn abortCreate(self: *Store, key: creation_domain.Key, faults: Faults) command_domain.ReceiveCreate.Result {
