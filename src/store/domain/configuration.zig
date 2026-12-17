@@ -1329,7 +1329,37 @@ pub const Applying = union(enum) {
 
 const ApplyState = struct {
     created_seq: u64,
-    catalog: skills_domain.Appending,
+    catalog: ?skills_domain.Saving,
+    creation: Creation,
+};
+
+pub const Birth = struct { ref: [session_id.bytes]u8, seq: u64 };
+
+/// Everything installing a new Session writes, as values: no row of another Session is read to install it.
+pub const Creation = struct {
+    birth: Birth,
+    workspace_key: u64,
+    workspace_digest: [32]u8,
+    settings: *const CurrentConfiguration,
+    parent: ?Birth,
+    creator: ?[session_id.bytes]u8,
+    lane: ?Bounded(session_id.bytes),
+    offer: tool_offer.Stored,
+    compaction_choice: ?bool,
+    catalog: ?skills_domain.Entry,
+
+    pub fn head(creation: *const Creation) rsql.SessionHead {
+        return .{ .ref = creation.birth.ref, .workspace_key = .of(creation.workspace_key), .next_position = .of(1) };
+    }
+
+    pub fn install(creation: *const Creation, a: anytype) !rsql.SessionHead {
+        const session = creation.head();
+        const parent = if (creation.parent) |*value| &value.ref else null;
+        insertSession(a, session, creation.settings, &creation.workspace_digest, creation.birth.seq, parent, if (creation.parent) |value| value.seq else null, if (creation.creator) |*reference| reference else null, creation.lane, creation.offer);
+        writeCompactionChoice(a, session, null, creation.compaction_choice);
+        if (creation.catalog) |*entry| try entry.insert(a, session, 1);
+        return session;
+    }
 };
 
 const receipt_max_members = std.fmt.comptimePrint("{d}", .{@import("../../tool_name.zig").max_tools});
@@ -1480,12 +1510,15 @@ fn applyRound(a: anytype, request: *const Request, faults: Faults, reads: *Confi
         .app_records => return appInsert(a, request, faults, reads),
         .creation => {
             if (reads.creation.taken) return drawReference(a, request.io, reads);
-            return insertCreated(a, request, reads);
+            if (try skills_domain.Saving.initial(request.initial_skills)) |saving| {
+                reads.step.applying.catalog = saving;
+                reads.step.applying.catalog.?.queue(a);
+                return .{ .round = .catalog };
+            }
+            reads.step.applying.catalog = null;
+            return insertCreated(a, request, faults, reads);
         },
-        .catalog => {
-            try reads.step.applying.catalog.finish(a, faults);
-            return .{ .accepted = &reads.applied };
-        },
+        .catalog => return insertCreated(a, request, faults, reads),
     }
 }
 
@@ -1605,33 +1638,35 @@ fn drawReference(a: anytype, io: std.Io, reads: *ConfigurationReads) !Applying {
     return .{ .round = .creation };
 }
 
-fn insertCreated(a: anytype, request: *const Request, reads: *ConfigurationReads) !Applying {
-    const created_seq = reads.step.applying.created_seq;
-    const head: rsql.SessionHead = .{
-        .ref = reads.reference,
-        .workspace_key = if (reads.creation.workspace_key) |key| key else .of(created_seq),
-        .next_position = .of(1),
-    };
-    const creator = if (reads.creator) |*reference| reference else null;
-    const lane: ?Bounded(session_id.bytes) = if (reads.inherits_parent) reads.parent_lane else null;
-    const parent = if (request.parent_creation == .standalone_agent) null else creator;
-    const lane_apps = if (reads.inherits_parent) reads.inherited.lane_apps else reads.next.app_tool_set_id != null;
-    const mode: u64 = if (reads.next.follow_defaults != true) 0 else if (reads.inherits_parent) 2 else 1;
-    const offer = tool_offer.created(reads.next.tool_set_id, reads.next.loaded_tool_set_id, request.tools.set_id, lane_apps, mode);
-    const parent_seq = if (parent != null) reads.inherited.created_seq.get() else null;
-    insertSession(a, head, &reads.next, &reads.workspace_digest, created_seq, parent, parent_seq, creator, lane, offer);
-    if (parent != null) {
-        @import("peer.zig").register(a, &reads.inherited.head.ref, &reads.reference, created_seq);
+fn insertCreated(a: anytype, request: *const Request, faults: Faults, reads: *ConfigurationReads) !Applying {
+    const creation = &reads.step.applying.creation;
+    creation.* = try freeze(a, request, faults, reads);
+    const head = try creation.install(a);
+    if (creation.parent) |*parent| {
+        @import("peer.zig").register(a, &parent.ref, &creation.birth.ref, creation.birth.seq);
         (try a.positions(reads.inherited.head)).event(.child_started);
     }
-    writeCompactionChoice(a, head, null, reads.compaction_choice_after);
-    try accept(reads, head, &reads.reference);
-    if (try skills_domain.Appending.initial(head, request.initial_skills)) |appending| {
-        reads.step.applying.catalog = appending;
-        reads.step.applying.catalog.queue(a);
-        return .{ .round = .catalog };
-    }
+    try accept(reads, head, &creation.birth.ref);
     return .{ .accepted = &reads.applied };
+}
+
+fn freeze(a: anytype, request: *const Request, faults: Faults, reads: *ConfigurationReads) !Creation {
+    const created_seq = reads.step.applying.created_seq;
+    const lane_apps = if (reads.inherits_parent) reads.inherited.lane_apps else reads.next.app_tool_set_id != null;
+    const mode: u64 = if (reads.next.follow_defaults != true) 0 else if (reads.inherits_parent) 2 else 1;
+    const attached = reads.creator != null and request.parent_creation != .standalone_agent;
+    return .{
+        .birth = .{ .ref = reads.reference, .seq = created_seq },
+        .workspace_key = if (reads.creation.workspace_key) |key| key.get() else created_seq,
+        .workspace_digest = reads.workspace_digest,
+        .settings = &reads.next,
+        .parent = if (attached) .{ .ref = reads.creator.?, .seq = reads.inherited.created_seq.get() } else null,
+        .creator = reads.creator,
+        .lane = if (reads.inherits_parent) reads.parent_lane else null,
+        .offer = tool_offer.created(reads.next.tool_set_id, reads.next.loaded_tool_set_id, request.tools.set_id, lane_apps, mode),
+        .compaction_choice = reads.compaction_choice_after,
+        .catalog = if (reads.step.applying.catalog) |*saving| try saving.save(a, faults) else null,
+    };
 }
 
 fn accept(reads: *ConfigurationReads, head: rsql.SessionHead, target: []const u8) !void {
