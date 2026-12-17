@@ -1,0 +1,153 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "markdown",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "markdown",
+        "size": "140x40",
+        "files": {
+          "png": "markdown@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "bd95beb7ed15cb7d8063c8e602b026e7f563dcbc",
+        "note": "12b-markdown-code-table-link",
+        "cells_sha256": "8ce3724c658abaa6738b6ee55f4b882dcc0d8ad90be2cc4e89f3174c3f18552d"
+      }
+    },
+    {
+      "name": "markdown",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "markdown",
+        "size": "46x30",
+        "files": {
+          "png": "markdown@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "bd95beb7ed15cb7d8063c8e602b026e7f563dcbc",
+        "note": "12b-markdown-code-table-link",
+        "cells_sha256": "016cdbf4aa2096099a103c25fc8a9609a070db342ab43637d493a8cdec26cccf"
+      }
+    },
+    {
+      "name": "markdown-wrapped",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "markdown-wrapped",
+        "size": "46x30",
+        "files": {
+          "png": "markdown-wrapped@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "bd95beb7ed15cb7d8063c8e602b026e7f563dcbc",
+        "note": "12c-markdown-wrapped: pin the four-space code continuation while narrow, then resize to the sidebar layout",
+        "cells_sha256": "016cdbf4aa2096099a103c25fc8a9609a070db342ab43637d493a8cdec26cccf"
+      }
+    },
+    {
+      "name": "markdown-wrapped",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "markdown-wrapped",
+        "size": "140x40",
+        "files": {
+          "png": "markdown-wrapped@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "bd95beb7ed15cb7d8063c8e602b026e7f563dcbc",
+        "note": "12c-markdown-wrapped: pin the four-space code continuation while narrow, then resize to the sidebar layout",
+        "cells_sha256": "9421cf7b493482ac76e5024adcb0e7aa4e232c4da8cde0fc5d0445086fd6c56c"
+      }
+    },
+    {
+      "name": "markdown-links",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "markdown-links",
+        "size": "140x40",
+        "files": {
+          "png": "markdown-links@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "bd95beb7ed15cb7d8063c8e602b026e7f563dcbc",
+        "note": "An inner autolink, a local file URI, a titled path link, nested link text after unmatched backticks in alt text, and brackets in matched inline code",
+        "cells_sha256": "0b7421623910b91e297d5814b0c5b9bc284c72215ff860371769e84f2120a9c4"
+      }
+    },
+    {
+      "name": "markdown-links",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "markdown-links",
+        "size": "46x30",
+        "files": {
+          "png": "markdown-links@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "bd95beb7ed15cb7d8063c8e602b026e7f563dcbc",
+        "note": "An inner autolink, a local file URI, a titled path link, nested link text after unmatched backticks in alt text, and brackets in matched inline code",
+        "cells_sha256": "5ce9070b3b9418396608109b3b4583ed650a21f42e6dfec7bd9a2e2f97cabfe2"
+      }
+    },
+    {
+      "name": "markdown-blocks",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "markdown-blocks",
+        "size": "140x40",
+        "files": {
+          "png": "markdown-blocks@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "bd95beb7ed15cb7d8063c8e602b026e7f563dcbc",
+        "note": "Setext with a rejected table candidate, a thematic break, a list continuation, and a confirmed table",
+        "cells_sha256": "d3055998d3fb099798b8ad11c158e9e9b08a062a7f9b0543d43403087c764e76"
+      }
+    },
+    {
+      "name": "markdown-blocks",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "markdown-blocks",
+        "size": "46x30",
+        "files": {
+          "png": "markdown-blocks@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "bd95beb7ed15cb7d8063c8e602b026e7f563dcbc",
+        "note": "Setext with a rejected table candidate, a thematic break, a list continuation, and a confirmed table",
+        "cells_sha256": "b74ca4eecd32439d1a8c0c57ce0cf82a31abf685d96fd0a27cbb8da4d0e44c7e"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
