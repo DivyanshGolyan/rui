@@ -1,4 +1,5 @@
 const std = @import("std");
+const defaults = @import("../../configuration_defaults.zig");
 const command_input = @import("../../command_input.zig");
 const content_string = @import("../../content_string.zig");
 const tool_name = @import("../../tool_name.zig");
@@ -71,6 +72,19 @@ pub fn offeredSetSql(comptime revision_alias: []const u8) []const u8 {
 
 pub fn namesSql(comptime set_column: []const u8) []const u8 {
     return matchingNamesSql(set_column, "");
+}
+
+pub fn currentNamesSql(comptime session: []const u8, comptime loaded: bool) []const u8 {
+    const host = "(SELECT host_tool_set_id FROM store WHERE slot=1)";
+    const saved = session ++ ".tool_set_id";
+    const filter = if (loaded) " AND " ++ loadedSql(session ++ ".loaded_tool_set_id", "tool") else "";
+    return "(SELECT @list(tool.name) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
+        "WHERE member.tool_set_id IN (" ++ saved ++ "," ++ host ++ ") AND " ++ effectiveSql("tool", saved, host, modeSql(session)) ++ filter ++
+        " AND NOT " ++ tool_record.sql.retired("tool.owner", "tool.name") ++ ")";
+}
+
+pub fn loadedSql(comptime loaded: []const u8, comptime record: []const u8) []const u8 {
+    return "EXISTS(SELECT 1 FROM tool_set_member lm JOIN tool_record lt ON lt.tool_record_id=lm.tool_record_id WHERE lm.tool_set_id=" ++ loaded ++ " AND lt.name=" ++ record ++ ".name)";
 }
 
 pub fn ownerNamesSql(comptime set_column: []const u8, comptime owner: tool_record.Owner) []const u8 {
@@ -497,9 +511,31 @@ pub const Selection = struct {
     }
 };
 
-pub fn withDiscoveredMcpSql(comptime record: []const u8, comptime host: []const u8) []const u8 {
-    return "(member.tool_set_id=?1 OR (member.tool_set_id=" ++ host ++ " AND " ++ record ++ ".owner='mcp' AND NOT EXISTS(" ++
-        "SELECT 1 FROM tool_set_member sm JOIN tool_record st ON st.tool_record_id=sm.tool_record_id WHERE sm.tool_set_id=?1 AND st.name=" ++ record ++ ".name)))";
+pub fn modeSql(comptime session: []const u8) []const u8 {
+    return "(CASE WHEN " ++ session ++ ".follow_defaults=1 THEN CASE WHEN " ++ session ++ ".app_lane=" ++ session ++ ".session_ref THEN 1 ELSE 2 END ELSE 0 END)";
+}
+
+fn productNames(comptime profile: *const command_input.ToolsField) []const u8 {
+    comptime {
+        @setEvalBranchQuota(10_000);
+        var names: []const u8 = "";
+        var each = profile.iterator();
+        while (each.next()) |name| names = names ++ (if (names.len == 0) "" else ",") ++ "'" ++ name ++ "'";
+        return "(" ++ names ++ ")";
+    }
+}
+
+fn absentSql(comptime record: []const u8, comptime saved: []const u8) []const u8 {
+    return "NOT EXISTS(SELECT 1 FROM tool_set_member sm JOIN tool_record st ON st.tool_record_id=sm.tool_record_id WHERE sm.tool_set_id=" ++ saved ++ " AND st.name=" ++ record ++ ".name)";
+}
+
+pub fn effectiveSql(comptime record: []const u8, comptime saved: []const u8, comptime host: []const u8, comptime mode: []const u8) []const u8 {
+    return "((member.tool_set_id=" ++ saved ++ " AND (" ++ mode ++ "=0 OR " ++ record ++ ".owner NOT IN ('rui','provider') OR " ++ record ++ ".name IN " ++ productNames(defaults.all_default_tools) ++ ")) OR " ++
+        "(member.tool_set_id=" ++ host ++ " AND " ++ mode ++ "=1 AND " ++ record ++ ".owner IN ('rui','provider') AND " ++ record ++ ".name IN " ++ productNames(defaults.unconditional_tools) ++ " AND " ++ absentSql(record, saved) ++ "))";
+}
+
+pub fn discoveredSql(comptime record: []const u8, comptime host: []const u8) []const u8 {
+    return "(member.tool_set_id=" ++ host ++ " AND " ++ record ++ ".owner='mcp' AND " ++ absentSql(record, "?1") ++ ")";
 }
 
 const selection_records = rsql.Read(.{
@@ -507,8 +543,9 @@ const selection_records = rsql.Read(.{
     .sql = "SELECT tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms,description.digest AS description,input_schema.digest AS input_schema " ++
         "FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
         content_domain.Field.join("description", "tool.description_content_id") ++ content_domain.Field.join("input_schema", "tool.input_schema_content_id") ++
-        "WHERE member.tool_set_id IN (?1,?2) AND " ++ withDiscoveredMcpSql("tool", "?2") ++ " ORDER BY member.tool_set_id,member.ordinal",
-    .Args = struct { set: u64, host: u64 },
+        "WHERE member.tool_set_id IN (?1,?2) AND (member.tool_set_id=?1 OR " ++ discoveredSql("tool", "?2") ++
+        " OR (?3=1 AND tool.owner IN ('rui','provider') AND " ++ absentSql("tool", "?1") ++ ")) ORDER BY member.tool_set_id,member.ordinal",
+    .Args = struct { set: u64, host: u64, defaults: bool = false },
     .Row = struct {
         name: Bounded(tool_record.max_name_bytes),
         remote_name: Bounded(tool_record.max_name_bytes),
@@ -647,6 +684,10 @@ pub const SavedSelection = struct {
 
     pub fn queue(self: *SavedSelection, a: anytype, source_set: u64) void {
         self.queueWithMcp(a, source_set, 0);
+    }
+
+    pub fn queueWithDefaults(self: *SavedSelection, a: anytype, source_set: u64, host: u64) void {
+        a.readEach(selection_records, .{ .set = source_set, .host = host, .defaults = true }, std.math.maxInt(u64), self);
     }
 
     pub fn queueWithMcp(self: *SavedSelection, a: anytype, source_set: u64, host: u64) void {

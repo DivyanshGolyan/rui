@@ -2820,4 +2820,12 @@ pub const steps = [_]Step{
             "UPDATE session_inbox SET applied_at=coalesce(updated_at,created_at,1),outcome='applied' WHERE applied_at=0 AND kind='ending' AND position IS NOT NULL",
         },
     },
+    .{
+        .sqlite = &.{
+            "ALTER TABLE session ADD COLUMN follow_defaults INTEGER CHECK(follow_defaults IS NULL OR follow_defaults IN (0,1))",
+        },
+        .mysql = &.{
+            "ALTER TABLE session ADD COLUMN follow_defaults TINYINT",
+        },
+    },
 };
