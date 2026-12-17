@@ -590,7 +590,7 @@ fn factsColumnsSql(comptime session: []const u8) []const u8 {
     return "s.revision,s.provider,(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec,s.model,s.compaction_trigger,s.output_reservation," ++ configuration_domain.reasoningEffortOverrideSql("s") ++ " AS reasoning_effort," ++
         configuration_domain.previousReasoningEffortSql("s") ++ " AS previous_reasoning_effort," ++
         compaction_writer.hostCompactsSql("s.session_ref", "s.revision") ++ " AS host_compacts," ++
-        "s.tool_set_id,s.loaded_tool_set_id,offer_lane.app_tool_set_id AS app_tool_set_id,coalesce(catalog.host_tool_set_id,0) AS host_tool_set_id,s_state.offer_key,s_state.offer_set," ++
+        @import("tool_set.zig").modeSql("s") ++ " AS tool_mode,s.tool_set_id,s.loaded_tool_set_id,offer_lane.app_tool_set_id AS app_tool_set_id,coalesce(catalog.host_tool_set_id,0) AS host_tool_set_id,s_state.offer_key,s_state.offer_set," ++
         (if (@import("builtin").is_test) tool_offer.stale_sql else "0") ++ " AS offer_stale," ++
         "latest.turn_id AS latest_turn,latest.outcome_code IS NULL AS latest_active,latest.first_admission_id AS latest_first," ++
         "current.operation_id AS latest_operation,current.purpose AS latest_compaction,current.resolution_code AS latest_resolution," ++ replay_wire.operationBindingAsSql("latest_revision", "latest") ++ "," ++
@@ -870,6 +870,7 @@ const SelectedRow = struct {
     reasoning_effort: ?model_capability.ReasoningEffort,
     previous_reasoning_effort: ?model_capability.ReasoningEffort,
     host_compacts: bool,
+    tool_mode: u64,
     tool_set_id: rsql.Positive,
     loaded_tool_set_id: ?rsql.Positive,
     app_tool_set_id: ?rsql.Positive,
@@ -2110,6 +2111,7 @@ pub const AdmitModel = struct {
         }
         const offered: tool_offer.Offered = .{
             .allowed = facts.tool_set_id.get(),
+            .mode = facts.tool_mode,
             .loaded = rsql.Positive.optional(facts.loaded_tool_set_id),
             .host = facts.host_tool_set_id,
             .app = rsql.Positive.optional(facts.app_tool_set_id) orelse 0,
@@ -2232,7 +2234,7 @@ pub const AdmitModel = struct {
             const freeze = entry.store.reportScratch(tool_offer.Freeze);
             var reader = store_access.Access(.read, error{}).open(entry);
             defer reader.deinit();
-            freeze.project(&reader, offered.allowed, offered.loaded, offered.app);
+            freeze.project(&reader, offered.allowed, offered.loaded, offered.app, offered.mode);
             try reader.run();
             try freeze.intern(&reader);
             try reader.run();

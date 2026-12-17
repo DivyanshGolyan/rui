@@ -2887,3 +2887,109 @@ test "case distinct app and built in names survive an offer" {
         }
     }.run);
 }
+
+test "model requests follow product defaults across Host restart within child and loaded limits while retries keep the old offer" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            const records = comptime testingHostToolRecords(&.{
+                .{ .name = "former_default", .owner = .rui, .description = "Former default.", .input_schema = "{\"type\":\"object\"}" },
+            });
+            var digests: [records.len][32]u8 = undefined;
+            for (&records, &digests) |*record, *digest| digest.* = tool_defs.recordDigest(record);
+            const historical: tool_defs.HostToolSet = .{ .records = &records, .digests = &digests };
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .host_tool_set = &historical });
+            var opened = true;
+            defer if (opened) storage.close() catch unreachable;
+
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const old_names: []const []const u8 = &.{ "bash", "find_tools", "former_default" };
+            const former = try configureMembership(&storage, old_names, null);
+            const old_set = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM session WHERE session_ref=?1", .{former.slice()});
+            const retry_names: []const []const u8 = &.{ "bash", "find_tools" };
+            var retry_create = try completeConfiguration("defaults-retry", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            retry_create.configuration.tools = try .of(retry_names);
+            const retry_root = (try storage.configure(&retry_create, .{})).accepted.session;
+            const first = try admitMessage(&storage, &tmp, "defaults-first", retry_root.slice());
+            try expectFrozenToolNames(&storage, first, retry_names);
+            try storage.settleModelAttemptFailure(first, .{ .uncorrelated = "temporary" }, .{ .retryable = .{ .waits_ms = .{ 1, 1, 1 } } }, .{});
+
+            var root_buffer: [128]u8 = undefined;
+            const root = try createRoot(&storage, "defaults-root", null, &root_buffer);
+            var child_buffer: [128]u8 = undefined;
+            const child = (try configureChild(&storage, "defaults-child", root, null, &child_buffer)).accepted;
+            var legacy_buffer: [128]u8 = undefined;
+            const legacy = try createRoot(&storage, "defaults-legacy", null, &legacy_buffer);
+            var create = try completeConfiguration("defaults-loaded", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            create.configuration.tools = .{};
+            create.configuration.loaded_tools = try .of(&.{"find_tools"});
+            const loaded = (try storage.configure(&create, .{})).accepted.session;
+            try create.key.set("defaults-restricted");
+            create.configuration.tools = try .of(&.{"bash"});
+            create.configuration.loaded_tools = .{};
+            const restricted = (try storage.configure(&create, .{})).accepted.session;
+
+            for ([_][]const u8{ root, child, legacy, loaded.slice() }) |session| {
+                try store_testing.exec(&storage, "UPDATE session SET tool_set_id=?2 WHERE session_ref=?1", .{ session, old_set });
+                try store_testing.exec(&storage, "UPDATE session_revision SET tool_set_id=?2 WHERE session_ref=?1", .{ session, old_set });
+            }
+            try store_testing.exec(&storage, "UPDATE session SET follow_defaults=NULL WHERE session_ref=?1", .{legacy});
+            try store_testing.exec(&storage, "UPDATE session SET follow_defaults=1 WHERE session_ref=?1", .{retry_root.slice()});
+            try store_testing.exec(&storage, "UPDATE session_state SET offer_key=0", .{});
+            try storage.close();
+            opened = false;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            opened = true;
+
+            try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE operation_id=?1", .{first.operation_id});
+            var retry = (try shared_fixtures.admitRetryForTesting(&storage)).?;
+            const retried = try retry.permit.consume();
+            try std.testing.expectEqual(first.operation_id, retried.operation_id);
+            try expectFrozenToolNames(&storage, retried, retry_names);
+            try settleItemsForTesting(&storage, &tmp, retried, &.{"{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}"}, "answer");
+
+            var fresh_buffer: [128]u8 = undefined;
+            const fresh = try createRoot(&storage, "defaults-fresh", null, &fresh_buffer);
+            var current: Offered = undefined;
+            try offerOf(&storage, try admitMessage(&storage, &tmp, "defaults-new", fresh), &current);
+            try std.testing.expect(current.owner("timer") == .rui);
+            try std.testing.expect(current.owner("former_default") == null);
+            var names: [tool_defs.built_in_tool_set.records.len][]const u8 = undefined;
+            var count: usize = 0;
+            for (current.names[0..current.count]) |*name| {
+                if (name.eql("read_image") or name.eql("web_search")) continue;
+                names[count] = name.slice();
+                count += 1;
+            }
+            var inherited_buffer: [128]u8 = undefined;
+            const inherited = (try configureChild(&storage, "defaults-inherited", root, null, &inherited_buffer)).accepted;
+            try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "defaults-current-parent", inherited), names[0..count]);
+            var blocked_buffer: [128]u8 = undefined;
+            const blocked = try configureChild(&storage, "defaults-blocked", child, &.{"timer"}, &blocked_buffer);
+            try std.testing.expectEqual(protocol.ConfigurationRejection.tools_not_in_parent, blocked.rejected);
+            try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "defaults-resume", root), names[0..count]);
+            try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "defaults-next", retry_root.slice()), names[0..count]);
+            try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "defaults-bounded", child), &.{ "bash", "find_tools" });
+            try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "defaults-subset", loaded.slice()), &.{"find_tools"});
+            var load: wire_request.ConfigureCommand = .{};
+            load.session = loaded;
+            try load.key.set("defaults-load");
+            load.configuration.loaded_tools = try .of(&.{ "find_tools", "timer" });
+            try std.testing.expect(try storage.configure(&load, .{}) == .accepted);
+            const bytes = try shared_fixtures.testingSessionReportWithProfile(&storage, &tmp, loaded.slice(), 1024 * 1024, .full);
+            defer std.testing.allocator.free(bytes);
+            const report = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+            defer report.deinit();
+            const settings = report.value.object.get("session").?.object;
+            try expectReportedToolNames(settings.get("tools").?, names[0..count]);
+            try expectReportedToolNames(settings.get("loaded_tools").?, &.{ "find_tools", "timer" });
+            const full = report.value.object.get("full").?.object;
+            try expectReportedToolNames(full.get("session_revisions").?.array.items[0].object.get("tools").?, old_names);
+            try expectReportedToolNames(full.get("model_operations").?.array.items[0].object.get("offered_tools").?, &.{"find_tools"});
+            try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "defaults-explicit", restricted.slice()), &.{"bash"});
+            try expectFrozenToolNames(&storage, try admitMessage(&storage, &tmp, "defaults-unknown", legacy), old_names);
+        }
+    }.run);
+}
