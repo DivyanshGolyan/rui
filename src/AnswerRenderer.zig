@@ -10,6 +10,56 @@ const session_id = @import("session_id.zig");
 const gwidth = @import("terminal_width");
 const display_text = @import("display_text.zig");
 const Renderer = @This();
+const skill_reference = @import("skill_reference.zig");
+
+pub const Commands = struct {
+    const Name = @import("bounded.zig").Bounded(skill_reference.max_name_bytes);
+    pub const capacity = 16;
+    names: [capacity]Name = undefined,
+    slashes: [capacity]u64 = undefined,
+    count: usize = 0,
+    bound: usize = 0,
+    seen: u64 = 0,
+    scanner: skill_reference.References = .{},
+    cursor: Cursor = .{},
+
+    const Cursor = struct {
+        slash: u64 = 0,
+        local: u64 = 0,
+    };
+
+    pub fn add(self: *Commands, name: []const u8) void {
+        if (self.count == capacity or !skill_reference.validName(name)) return;
+        self.names[self.count] = Name.from(name) catch unreachable;
+        self.count += 1;
+    }
+
+    fn feed(self: *Commands, bytes: []const u8) void {
+        for (bytes) |byte| {
+            if (self.bound == self.count) break;
+            if (byte == '/') self.seen += 1;
+            if (self.scanner.feed(byte)) |name| self.bind(name);
+        }
+    }
+
+    fn finish(self: *Commands) void {
+        if (self.bound < self.count) if (self.scanner.finish()) |name| self.bind(name);
+    }
+
+    fn bind(self: *Commands, name: []const u8) void {
+        if (!self.names[self.bound].eql(name)) return;
+        self.slashes[self.bound] = self.seen;
+        self.bound += 1;
+    }
+
+    fn matches(self: *const Commands, slash: u64, label: []const u8) bool {
+        if (label.len == 0 or label[0] != '/') return false;
+        for (self.slashes[0..self.bound], self.names[0..self.bound]) |position, name| {
+            if (position == slash) return name.eql(label[1..]);
+        }
+        return false;
+    }
+};
 
 pub const Diagrams = struct {
     context: *anyopaque,
@@ -132,6 +182,7 @@ out: *std.Io.Writer,
 destination: Destination = .terminal,
 colour: bool = true,
 home: []const u8 = "",
+commands: ?*Commands = null,
 prefix: [prefix_limit]u8 = undefined,
 prefix_len: u8 = 0,
 span: [span_limit]u8 = undefined,
@@ -145,7 +196,7 @@ raw_line_len: u8 = 0,
 fence: ?Fence = null,
 fence_literal: bool = false,
 held: [fence_limit]u8 = undefined,
-table_len: usize = 0,
+table_len: u16 = 0,
 table_progress: union(enum) {
     header,
     separator: u16,
@@ -176,6 +227,7 @@ terminal_text: TerminalText = .{ .mode = .multiline },
 citations: citation_marker.Filter = .{},
 
 pub fn feed(self: *Renderer, bytes: []const u8) !void {
+    if (self.commands) |commands| commands.feed(bytes);
     var drawn: Drawn = .{ .renderer = self };
     if (self.diagrams != null and self.destination == .viewport) {
         for (bytes) |byte| {
@@ -258,13 +310,16 @@ fn markdownByte(self: *Renderer, byte: u8) !void {
             self.fence_line_start = self.fence_len;
         } else try self.safe(byte);
     } else switch (self.line_mode) {
-        .prose => return self.prose(byte),
-        .literal => return self.safe(byte),
+        .prose => return self.sourceByte(byte),
+        .literal => {
+            self.skipSource(&.{byte});
+            return self.safe(byte);
+        },
         .indentation => {
             if (byte == ' ' or byte == '\t') return self.safe(byte);
             self.block.endIndentation(false);
             self.line_mode = .prose;
-            return self.prose(byte);
+            return self.sourceByte(byte);
         },
     }
     if (byte == '\n') {
@@ -289,7 +344,7 @@ fn paragraphText(self: *Renderer, bytes: []const u8, heading: bool) !void {
     while (start < bytes.len) {
         if (heading) try self.headingStyle(true);
         const end = std.mem.indexOfScalarPos(u8, bytes, start, '\n') orelse bytes.len;
-        try self.proseSlice(bytes[start..end]);
+        try self.sourceSlice(bytes[start..end]);
         if (end == bytes.len) break;
         try self.endProseLine();
         try self.safe('\n');
@@ -311,8 +366,13 @@ fn releaseParagraph(self: *Renderer, length: u16, heading: bool) !void {
     try self.paragraphText(storage[0..end], heading);
 }
 
+pub fn omitSource(self: *Renderer) void {
+    if (self.commands) |commands| commands.count = commands.bound;
+}
+
 pub fn finish(self: *Renderer) !void {
     var drawn: Drawn = .{ .renderer = self };
+    if (self.commands) |commands| commands.finish();
     try self.citations.finish(&drawn);
     if (self.table_progress == .fallback) try self.endTableFallback();
     if (self.fence_literal and self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_off);
@@ -338,14 +398,15 @@ fn flushPrefix(self: *Renderer, end: Block.End) !void {
     switch (kind) {
         .paragraph => unreachable,
         .setext => {},
-        .prose => try self.proseSlice(prefix),
+        .prose => try self.sourceSlice(prefix),
         .literal, .indentation => {
             self.line_mode = if (kind == .literal) .literal else .indentation;
+            self.skipSource(prefix);
             try self.safeSlice(prefix);
         },
         .atx => |start| {
             try self.headingStyle(true);
-            try self.proseSlice(prefix[start..]);
+            try self.sourceSlice(prefix[start..]);
         },
         .thematic_break => try self.safeSlice("───"),
         .list => |marker| {
@@ -357,9 +418,10 @@ fn flushPrefix(self: *Renderer, end: Block.End) !void {
             if (bullet) try self.out.writeAll(TerminalText.leader_off);
             try self.transition(.{});
             try self.safeSlice(prefix[marker.end .. marker.end + 1]);
-            try self.proseSlice(prefix[marker.end + 1 ..]);
+            try self.sourceSlice(prefix[marker.end + 1 ..]);
         },
         .fence => |fence| {
+            self.skipSource(prefix);
             @memcpy(self.held[0..prefix.len], prefix);
             self.fence_len = @intCast(prefix.len);
             self.fence = fence;
@@ -417,6 +479,7 @@ pub const LastCode = struct {
 };
 
 fn fencedByte(self: *Renderer, byte: u8) !void {
+    self.skipSource(&.{byte});
     const fence = self.fence.?;
     if (!self.fence_literal and self.fence_len == fence_limit) {
         if (self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_on);
@@ -470,6 +533,7 @@ fn collectTableByte(self: *Renderer, byte: u8) !void {
             const buffered = self.held;
             for (buffered) |held| try self.fallbackByte(held);
         } else {
+            self.skipSource(&self.held);
             try self.literalBlock(&self.held);
         }
         return self.fallbackByte(byte);
@@ -491,10 +555,12 @@ fn fallbackByte(self: *Renderer, byte: u8) !void {
             self.line_start = false;
             return;
         }
+        self.skipSource(&self.held);
         try self.literalBlock(&self.held);
         self.table_len = 0;
         try self.advanceTable(.overflow);
     }
+    self.skipSource(&.{byte});
     try self.literalBlock(&.{byte});
     if (byte == '\n') try self.advanceTable(.line_end);
 }
@@ -509,7 +575,7 @@ fn flushFallbackRow(self: *Renderer) !void {
     while (cells.next()) |cell| {
         const start = cell.ptr - line.ptr;
         try self.safeSlice(line[emitted..start]);
-        try self.proseSlice(cell);
+        try self.sourceSlice(cell);
         try self.endProseLine();
         emitted = start + cell.len;
     }
@@ -563,7 +629,11 @@ fn flushTable(self: *Renderer) !void {
     self.table_len = 0;
     const bytes = storage[0..length];
     if (self.table_progress != .confirmed) return self.replayProse(bytes);
-    if (self.destination == .viewport and try self.writeGrid(bytes)) return;
+    const before: Commands.Cursor = if (self.commands) |commands| commands.cursor else .{};
+    if (self.destination == .viewport) {
+        if (try self.writeGrid(bytes)) return;
+        if (self.commands) |commands| commands.cursor = before;
+    }
     var lines = std.mem.splitScalar(u8, bytes, '\n');
     var widths: [fence_limit]u16 = @splat(0);
     var row: usize = 0;
@@ -575,6 +645,7 @@ fn flushTable(self: *Renderer) !void {
             widths[column] = @max(widths[column], try self.tableCell(cell, false));
         }
     }
+    if (self.commands) |commands| commands.cursor = before;
     var start: usize = 0;
     row = 0;
     while (start < bytes.len) : (row += 1) {
@@ -661,7 +732,7 @@ fn tableCell(self: *Renderer, bytes: []const u8, forward: bool) !u16 {
     self.out = &measured.writer;
     defer self.out = output;
     try self.transition(self.base());
-    try self.proseSlice(bytes);
+    try self.sourceSlice(bytes);
     try self.finishProse();
     try self.transition(.{});
     try self.terminal_text.finish(self.out);
@@ -749,8 +820,27 @@ fn literalBlock(self: *Renderer, bytes: []const u8) !void {
     }
 }
 
-fn proseSlice(self: *Renderer, bytes: []const u8) !void {
-    for (bytes) |byte| try self.prose(byte);
+fn sourceSlice(self: *Renderer, bytes: []const u8) (std.Io.Writer.Error || error{NoSpaceLeft})!void {
+    for (bytes) |byte| try self.sourceByte(byte);
+}
+
+fn sourceByte(self: *Renderer, byte: u8) (std.Io.Writer.Error || error{NoSpaceLeft})!void {
+    self.sourceSlash(byte);
+    try self.prose(byte);
+}
+
+fn sourceSlash(self: *Renderer, byte: u8) void {
+    if (byte == '/') if (self.commands) |commands| {
+        commands.cursor.slash += 1;
+    };
+}
+
+fn skipSource(self: *Renderer, bytes: []const u8) void {
+    if (self.commands) |commands| commands.cursor.slash += std.mem.countScalar(u8, bytes, '/');
+}
+
+fn rewindSource(self: *Renderer, bytes: []const u8) void {
+    if (self.commands) |commands| commands.cursor.slash -= std.mem.countScalar(u8, bytes, '/');
 }
 
 fn prose(self: *Renderer, byte: u8) (std.Io.Writer.Error || error{NoSpaceLeft})!void {
@@ -771,11 +861,13 @@ fn retryEmphasis(self: *Renderer, marker: u8, mode: LinkMode) (std.Io.Writer.Err
     while (retry != null or cursor < saved.len) {
         if (retry) |start| {
             const suffix = self.span[start..self.span_len];
+            self.rewindSource(suffix);
             cursor -= suffix.len;
             @memcpy(saved[cursor..][0..suffix.len], suffix);
             self.span_len = start;
             self.link_neighbor = @fromBackingInt(@intCast(self.span[start - 1]));
         }
+        self.sourceSlash(saved[cursor]);
         try self.proseByte(.{ .byte = saved[cursor] }, mode);
         cursor += 1;
         retry = self.inline_state.settleLink(self.span[0..self.span_len], false);
@@ -1042,6 +1134,9 @@ fn recoverLabel(self: *Renderer) !void {
 }
 
 fn startLink(self: *Renderer, event: LinkEvent, opener: u8) void {
+    if (event == .start_local) if (self.commands) |commands| {
+        commands.cursor.local = commands.cursor.slash;
+    };
     self.moveLink(event);
     self.adjacent = .{};
     self.held[0] = opener;
@@ -1078,8 +1173,10 @@ fn dropHeld(self: *Renderer, mode: LinkMode) !void {
     try self.safe(self.held[0]);
     self.link_neighbor = @fromBackingInt(@intCast(self.held[0]));
     _ = self.inline_state.step(.{ .literal_byte = self.held[0] }, "");
+    if (mode == .bare_only) self.rewindSource(self.held[1..length]);
     for (1..length) |index| {
         const byte = self.held[index];
+        if (mode == .bare_only) self.sourceSlash(byte);
         try self.proseWithLinks(.{ .byte = byte }, mode);
     }
 }
@@ -1090,7 +1187,8 @@ fn finishBare(self: *Renderer, end: usize) !void {
     self.link_len = @intCast(if (quoted) unmatchedPathEnd(bytes[0..end]) else end);
     const tail = bytes[self.link_len..];
     try self.showBare(false);
-    try self.proseSlice(tail);
+    self.rewindSource(tail);
+    try self.sourceSlice(tail);
 }
 
 fn showBare(self: *Renderer, quoted: bool) !void {
@@ -1101,6 +1199,9 @@ fn showBare(self: *Renderer, quoted: bool) !void {
     const closer = if (quoted) end else self.inline_state.beforeCloser(self.held[0..end]);
     const label = self.held[0..if (closer < end) trimmedEnd(self.held[0..closer], 1, punctuation) else end];
     if (self.link == .local and (self.local.route or (self.local.quote != null and !quoted) or LocalCandidate.ambiguous(label))) return self.literalLink(.end);
+    if (self.link == .local) if (self.commands) |commands| {
+        if (commands.matches(commands.cursor.local, label)) return self.literalLink(.end);
+    };
     const target: Target = switch (self.link) {
         .local => .{ .local = self.localParts(label) orelse return self.literalLink(.end) },
         .bare => .{ .address = MarkdownLink.Address.parse(label, label) orelse return self.literalLink(.end) },
@@ -1350,8 +1451,9 @@ fn applyInline(self: *Renderer, input: Inline.Input) (std.Io.Writer.Error || err
             },
             .overflow => if (self.label_style == .none and self.inline_state.streamingEmphasis()) {
                 const width = self.inline_state.restartEmphasis();
+                self.rewindSource(&.{byte});
                 try self.replaySpanLinks(width, .normal);
-                try self.prose(byte);
+                try self.sourceByte(byte);
             } else {
                 try self.emitLiteralSpan();
                 try self.safe(byte);
@@ -1430,13 +1532,18 @@ fn replaySpanLinks(self: *Renderer, width: u3, mode: LinkMode) !void {
     self.clearSpan();
     try self.safeSlice(bytes[0..width]);
     self.link_neighbor = @fromBackingInt(@intCast(bytes[width - 1]));
-    for (bytes[width..]) |byte| try self.proseWithLinks(.{ .byte = byte }, mode);
+    self.rewindSource(bytes[width..]);
+    for (bytes[width..]) |byte| {
+        self.sourceSlash(byte);
+        try self.proseWithLinks(.{ .byte = byte }, mode);
+    }
 }
 
 fn replayUnmatchedCode(self: *Renderer, end_of_opener: usize, emit_prefix: bool) !void {
     var storage: [span_limit]u8 = undefined;
     const suffix = storage[end_of_opener..self.span_len];
     @memcpy(suffix, self.span[end_of_opener..self.span_len]);
+    self.rewindSource(suffix);
     self.span_len = @intCast(end_of_opener);
     if (emit_prefix) try self.emitLiteralSpan();
     self.link_neighbor = @fromBackingInt(@intCast('`'));
@@ -1446,7 +1553,7 @@ fn replayUnmatchedCode(self: *Renderer, end_of_opener: usize, emit_prefix: bool)
         if (width != 0) {
             index += width;
         } else {
-            try self.prose(suffix[index]);
+            try self.sourceByte(suffix[index]);
             index += 1;
         }
     }
@@ -2991,4 +3098,89 @@ test "Mermaid captures only complete bounded fences with unchanged source across
         @memcpy(bytes[n - end.len .. n], end);
         try Probe.check(bytes[0..n], n - 1, if (n <= fence_limit) bytes[open.len .. n - end.len + 1] else null);
     };
+}
+
+test "captured commands suppress only the first bound local target across input splits" {
+    try std.testing.expect(@sizeOf(Renderer) < 5 * 1024);
+    const link = comptime linked("file:///demo", "/demo");
+    const other = comptime linked("file:///tmp/x", "/tmp/x");
+    const Case = struct { text: []const u8, expected: []const u8 };
+    for ([_]Case{
+        .{ .text = "/demo", .expected = "/demo" },
+        .{ .text = "\"/tmp/a[n](/tmp/x) file\" /demo /demo", .expected = "\"" ++ comptime linked("file:///tmp/a%5Bn%5D%28/tmp/x%29%20file", "/tmp/a[n](/tmp/x) file") ++ "\" /demo " ++ link },
+        .{ .text = "\"/tmp/open\t/demo /demo", .expected = "\"/tmp/open\t/demo " ++ link },
+        .{ .text = "\"/tmp/open\t[tmp](/tmp/x) /demo /demo", .expected = "\"/tmp/open\t" ++ comptime linked("file:///tmp/x", "tmp") ++ " /demo " ++ link },
+        .{ .text = "/demo /tmp/x /demo", .expected = "/demo " ++ other ++ " " ++ link },
+        .{ .text = "try (/demo), /demo", .expected = "try (/demo), " ++ link },
+        .{ .text = "[label](/demo) /demo", .expected = comptime linked("file:///demo", "label") ++ " " ++ link },
+        .{ .text = "/demo [label](/demo)", .expected = "/demo " ++ comptime linked("file:///demo", "label") },
+        .{ .text = "[Image 1]\n/demo\n/demo", .expected = "[Image 1]\n/demo\n" ++ link },
+        .{ .text = "[bad /demo /demo", .expected = "[bad /demo " ++ link },
+        .{ .text = "*bad /demo /demo", .expected = "*bad /demo " ++ link },
+        .{ .text = "\"/demo\" /demo", .expected = "\"" ++ link ++ "\" /demo" },
+        .{ .text = "```\n/demo\n```\n/demo", .expected = "  /demo\n" ++ link },
+        .{ .text = " /demo.txt /demo", .expected = " " ++ comptime linked("file:///demo.txt", "/demo.txt") ++ " " ++ link },
+    }) |case| {
+        for (0..case.text.len + 1) |split| {
+            var output: [1024]u8 = undefined;
+            var writer: std.Io.Writer = .fixed(&output);
+            var commands: Commands = .{};
+            commands.add("demo");
+            var renderer: Renderer = .{ .out = &writer, .commands = &commands };
+            try renderer.feed(case.text[0..split]);
+            for (case.text[split..]) |byte| try renderer.feed(&.{byte});
+            try renderer.finish();
+            try std.testing.expectEqualStrings(case.expected, writer.buffered());
+        }
+    }
+    try expectRendered("/demo", link);
+}
+
+test "captured commands keep source order across code, multipart labels, citations and grids" {
+    for ([_][]const u8{
+        "| a | b |\n|---|---|\n| /path/a | /demo |\n/demo",
+        "` /demo ` /demo",
+        "[label](/path/a)\n[Image 1]\n/demo\n/demo",
+        "a\xee\x88\x80cite\xee\x88\x82id\xee\x88\x81 /demo /demo",
+        "```" ++ @as([prefix_limit]u8, @splat('z')) ++ "/foo\n/demo /demo",
+        "[broken /foo /demo /demo",
+        "*broken /foo /demo /demo",
+        "`broken /foo /demo /demo",
+        "\"/open /foo /demo /demo",
+        "*" ++ @as([254]u8, @splat('x')) ++ " /demo /demo",
+        "*x /demo " ++ @as([246]u8, @splat('x')) ++ " /demo",
+        "| a | b |\n|---|---|\n| /path/a | " ++ @as([fence_limit]u8, @splat('x')) ++ " /foo |\n| /demo | /demo |\n",
+        "| /other " ++ @as([fence_limit]u8, @splat('x')) ++ " /foo |\n/demo /demo",
+        "[" ++ @as([fence_limit]u8, @splat('x')) ++ "](/path/a) /demo /demo",
+        @as([fence_limit + 1]u8, @splat('x')) ++ " /demo /demo",
+    }) |text| {
+        for ([_]Destination{ .terminal, .{ .viewport = .wcwidth } }) |destination| {
+            for ([_]bool{ false, true }) |bytewise| {
+                var commands: Commands = .{};
+                commands.add("demo");
+                var output: [8192]u8 = undefined;
+                var writer: std.Io.Writer = .fixed(&output);
+                var renderer: Renderer = .{ .out = &writer, .commands = &commands, .destination = destination, .colour = false };
+                if (bytewise) {
+                    for (text) |byte| try renderer.feed(&.{byte});
+                } else try renderer.feed(text);
+                try renderer.finish();
+                try std.testing.expectEqual(std.mem.countScalar(u8, text, '/'), commands.cursor.slash);
+                try std.testing.expectEqual(1, std.mem.count(u8, writer.buffered(), TerminalText.link_open ++ "file:///demo"));
+            }
+        }
+    }
+}
+
+test "captured commands retain one page of ordered first references" {
+    var commands: Commands = .{};
+    const names = "abcdefghijklmnopq";
+    for (names) |name| commands.add(&.{name});
+    for (names, 1..) |name, ordinal| {
+        const label = [_]u8{ '/', name };
+        commands.feed(&label);
+        commands.feed(" ");
+        try std.testing.expectEqual(ordinal <= Commands.capacity, commands.matches(ordinal, &label));
+    }
+    try std.testing.expectEqual(Commands.capacity, commands.bound);
 }

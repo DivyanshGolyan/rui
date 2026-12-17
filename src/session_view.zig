@@ -329,6 +329,7 @@ pub fn UserBody(comptime Sink: type) type {
                 const ellipsis = @import("first_line.zig").ellipsis;
                 if (self.markdown) |answer| {
                     try answer.feed(ellipsis);
+                    answer.renderer.omitSource();
                 } else {
                     try self.escaped.finish();
                     try self.output().feed(Mark.reset ++ Mark.summary ++ ellipsis ++ Mark.reset ++ Mark.body);
@@ -1218,10 +1219,14 @@ pub fn Answer(comptime Sink: type) type {
         renderer: Renderer,
         failure: ?anyerror = null,
         pub fn init(self: *@This(), sink: Sink, home: []const u8, colour: bool, destination: Destination) void {
+            self.initWithCommands(sink, home, colour, destination, null);
+        }
+        fn initWithCommands(self: *@This(), sink: Sink, home: []const u8, colour: bool, destination: Destination, commands: ?*Commands) void {
             self.* = .{ .sink = sink, .writer = undefined, .renderer = undefined };
             self.writer = .{ .vtable = &.{ .drain = drain }, .buffer = &self.storage };
             self.renderer = .{
                 .out = &self.writer,
+                .commands = commands,
                 .home = home,
                 .colour = colour,
                 .destination = destination,
@@ -1406,7 +1411,67 @@ const Shown = enum {
     }
 };
 
+const Commands = Renderer.Commands;
+
+pub const Captures = struct {
+    page: *const protocol.ActivityFacts,
+    filtered: bool,
+    extra: ?protocol.ActivityFacts = null,
+    first: u64 = 0,
+
+    const Lookup = union(enum) { absent, missing, skill: *const protocol.ActivityItem.Skill };
+
+    fn lookup(page: *const protocol.ActivityFacts, position: u64, filtered: bool) Lookup {
+        if (position > page.end) return .absent;
+        var covered = false;
+        for (page.items[0..page.count]) |*item| {
+            if (item.position > position) covered = true;
+            if (item.position == position) return switch (item.value) {
+                .skill => |*skill| .{ .skill = skill },
+                else => .absent,
+            };
+        }
+        return if (!filtered and (covered or (page.direction == .forward and !page.more))) .absent else .missing;
+    }
+
+    fn next(self: *Captures, reads: client.SessionReads, position: u64) !?*const protocol.ActivityItem.Skill {
+        switch (lookup(self.page, position, self.filtered)) {
+            .absent => return null,
+            .skill => |skill| return skill,
+            .missing => {},
+        }
+        if (self.extra) |*extra| if (position >= self.first and position <= extra.end) switch (lookup(extra, position, false)) {
+            .absent => return null,
+            .skill => |skill| return skill,
+            .missing => {},
+        };
+        self.first = position;
+        const last = self.page.items[if (self.page.direction == .forward) self.page.count - 1 else 0].position;
+        const end = @min(self.page.end, last + Commands.capacity);
+        self.extra = switch (try reads.activityPage(.{ .position = position - 1, .end = end, .kinds = .initOne(.skill) })) {
+            .page => |page| page.facts,
+            .failure => |failure| return reads.failRead(failure),
+        };
+        return switch (lookup(&self.extra.?, position, false)) {
+            .skill => |skill| skill,
+            else => null,
+        };
+    }
+
+    fn collect(self: *Captures, reads: client.SessionReads, item: *const protocol.ActivityItem, commands: *Commands) !void {
+        if (item.value != .user) return;
+        const user = item.value.user;
+        if (user.origin != .person or user.state != .applied or user.turn == null) return;
+        for (1..Commands.capacity + 1) |ordinal| {
+            const skill = try self.next(reads, item.position + ordinal) orelse break;
+            if (skill.admission != user.admission or skill.turn != user.turn.? or skill.ordinal != ordinal) break;
+            commands.add(skill.name.slice());
+        }
+    }
+};
+
 const Format = struct {
+    captures: ?*Captures = null,
     colour: bool,
     home: []const u8,
     destination: Destination,
@@ -1438,11 +1503,17 @@ fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.
             var body: UserBody(@TypeOf(sink)) = undefined;
             try body.init(sink, opened.length, shown_as.opened());
             var answer: Answer(@TypeOf(body.output())) = undefined;
+            var commands: Commands = .{};
+            const buffered = !body.whole and body.length <= collapse_bytes;
+            if (buffered) try stream(reads, &opened, &body);
             if (value.origin == .person) {
-                answer.init(body.output(), format.home, format.colour, format.destination);
+                if (!buffered or std.mem.indexOfScalar(u8, body.small[0..body.received], '/') != null) {
+                    if (format.captures) |captures| try captures.collect(reads, &item, &commands);
+                }
+                answer.initWithCommands(body.output(), format.home, format.colour, format.destination, if (commands.count != 0) &commands else null);
                 body.markdown = &answer;
             }
-            try stream(reads, &opened, &body);
+            if (!buffered) try stream(reads, &opened, &body);
             if (try body.finishMessage(shown_as.mark(block))) {
                 try sink.feed("\n");
             } else try Text.writeBody(sink, "\n");
@@ -2123,12 +2194,12 @@ pub fn visibleMessage(value: protocol.ActivityItem.Message) bool {
 }
 
 pub fn render(requests: client.Requests, store: []const u8, session: []const u8, scratch: std.Io.File, provider: ?@import("connection.zig").Name, item: protocol.ActivityItem, held: bool, sink: anytype, colour: bool, home: []const u8, destination: Destination, fold: Fold, tiles: bool) !bool {
-    _ = try renderWith(client.SessionReads.selected(requests, store, session), scratch, provider, item, held, sink, colour, home, destination, fold, tiles);
+    _ = try renderWith(client.SessionReads.selected(requests, store, session), scratch, provider, item, held, sink, colour, home, destination, fold, tiles, null);
     return false;
 }
 
-pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@import("connection.zig").Name, item: protocol.ActivityItem, held: bool, sink: anytype, colour: bool, home: []const u8, destination: Destination, fold: Fold, tiles: bool) !Rendered {
-    const format: Format = .{ .colour = colour, .home = home, .destination = destination };
+pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@import("connection.zig").Name, item: protocol.ActivityItem, held: bool, sink: anytype, colour: bool, home: []const u8, destination: Destination, fold: Fold, tiles: bool, captures: ?*Captures) !Rendered {
+    const format: Format = .{ .captures = captures, .colour = colour, .home = home, .destination = destination };
     const projection = Projection.from(&item.value);
     const row = projection.row;
     switch (item.value) {

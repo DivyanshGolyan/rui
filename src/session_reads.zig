@@ -471,12 +471,13 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
     const holds_queue = page.facts.work.work.state.holdsQueue();
     var offset: u64 = 0;
     var stopped: ?Key = null;
+    var captures: View.Captures = .{ .page = &page.facts, .filtered = !page.kinds.contains(.skill) };
     for (0..page.facts.count) |index| {
         const item = page.facts.items[feed_scan.readingIndex(page.facts.direction, page.facts.count, index)];
         const key: Key = .{ .position = item.position, .ordinal = item.ordinal };
         if (job.result.low == null) job.result.low = key;
         job.result.high = key;
-        var row = try scanItem(job, task, reads, holds_queue, &item, offset, toggled) orelse continue;
+        var row = try scanItem(job, task, reads, &captures, holds_queue, &item, offset, toggled) orelse continue;
         if (FeedScan.restarts(plan, row.pieces)) {
             const room = job.env.pieces.?;
             row = try room.cache.copy(task.io, room.file, row.pieces - 1, job.env.files.inspection, row.offset);
@@ -629,7 +630,7 @@ fn watchedAdmission(page: *const activity_facts.Page, watched: ?[36]u8) ?@import
     return null;
 }
 
-fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, holds_queue: bool, item: *const activity_facts.Item, offset: u64, toggled: ?@FieldType(Target, "tool")) !?RenderedRow {
+fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, captures: *View.Captures, holds_queue: bool, item: *const activity_facts.Item, offset: u64, toggled: ?@FieldType(Target, "tool")) !?RenderedRow {
     const key: Key = .{ .position = item.position, .ordinal = item.ordinal };
     if (!FeedScan.considers(shownItem(item), toggled, key)) return null;
     var row = rowOf(item.*, key, offset, job.env.session);
@@ -643,7 +644,7 @@ fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, holds_queue: boo
         .pieces = pieceRoom(job, key, fold),
         .diagrams = job.env.diagrams,
     };
-    const rendered = try View.renderWith(reads, job.env.files.parts, job.sessionProvider(), item.*, holds_queue, &capture, job.request.colour, job.env.home, .{ .viewport = job.request.width_method }, fold, job.request.tiles);
+    const rendered = try View.renderWith(reads, job.env.files.parts, job.sessionProvider(), item.*, holds_queue, &capture, job.request.colour, job.env.home, .{ .viewport = job.request.width_method }, fold, job.request.tiles, captures);
     row.tight = rendered.tight;
     row.joins_group = rendered.joins_group;
     row.message_key = messageKeyOf(item);
@@ -4045,5 +4046,96 @@ test "Mermaid retains the same source for user, delivered peer and assistant Mar
         try std.testing.expectEqual(1, batch.count);
         try std.testing.expectEqualStrings("flowchart LR; Load --> Save\n", batch.items[0].bytes[0..batch.items[0].length]);
         try std.testing.expect(std.mem.indexOf(u8, host.shown, "Load --> Save") != null);
+    }
+}
+
+test "captured commands reuse Activity facts across direction, filtered pages and split admissions" {
+    const input = "/demo /demo";
+    var user = FakeHost.message(1).admission;
+    user.state = .applied;
+    user.turn = 1;
+    user.content = .{ .value = .{ .text = .{ .length = input.len, .digest = protocol.contentDigest(input) } } };
+    var skill: protocol.ActivityItem.Skill = .{ .admission = user.admission, .turn = 1, .ordinal = 1, .name = .{}, .content = .{ .value = FakeHost.textValue() } };
+    try skill.name.set("demo");
+    var second = user;
+    second.admission = 2;
+    var next = skill;
+    next.admission = 2;
+    const tail = [_]FakeHost.Tail{ .{ .value = .{ .user = user } }, .{ .value = .{ .skill = skill } }, .{ .value = .{ .user = second } }, .{ .value = .{ .skill = next } } };
+    for ([_]bool{ false, true }) |filtered| {
+        for ([_]bool{ false, true }) |backward| {
+            for ([_]u8{ 1, 16 }) |limit| {
+                var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len, .content_texts = &.{ input, "hidden", input, "hidden" } };
+                const edge: ?Key = if (backward and limit == 1) .{ .position = 4 } else null;
+                var job: Job = .{ .request = .{ .line_read = .{ .revision = 1, .end = tail.len }, .feed_page = .{ .direction = if (backward) .backward else .forward, .kinds = if (filtered) .visible else .all, .limit = limit, .started_from = edge, .from = edge } } };
+                try host.read(&job);
+                const expected: usize = if (limit == 1) 1 else 2;
+                try std.testing.expectEqual(expected, job.result.row_count);
+                try std.testing.expectEqual(expected, host.contents);
+                try std.testing.expectEqual(expected, std.mem.count(u8, host.shown, TerminalText.link_open ++ "file:///demo"));
+                try std.testing.expectEqual(@as(usize, if (filtered or limit == 1) 2 else 1), host.pages);
+            }
+        }
+    }
+}
+
+test "captured commands require the matching applied person admission across image labels" {
+    const texts = [_][]const u8{ "/demo /demo", "" };
+    const parts = [_]content_value.Part{ value_reads.PartsHost.textPart(0, texts[0]), value_reads.PartsHost.imagePart(1, 2, 2, 70) };
+    var user = FakeHost.message(1).admission;
+    user.state = .applied;
+    user.turn = 1;
+    user.content = .{ .value = value_reads.PartsHost.value };
+    user.content.value.parts.owner = .{ .message = 1 };
+    const Case = enum { captured, other_admission, other_turn, other_ordinal };
+    for (std.enums.values(Case)) |case| {
+        var skill: protocol.ActivityItem.Skill = .{ .admission = 1, .turn = 1, .ordinal = 1, .name = .{}, .content = .{ .value = FakeHost.textValue() } };
+        try skill.name.set("demo");
+        switch (case) {
+            .captured => {},
+            .other_admission => skill.admission += 1,
+            .other_turn => skill.turn += 1,
+            .other_ordinal => skill.ordinal += 1,
+        }
+        var parts_host: value_reads.PartsHost = .{ .parts = &parts, .texts = &texts, .served_owner = user.content.value.parts.owner };
+        var host: FakeHost = .{ .history = 0, .tail = &.{ .{ .value = .{ .user = user } }, .{ .value = .{ .skill = skill } } }, .end = 2, .parts = &parts_host };
+        var job: Job = .{ .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = 2 } } };
+        try host.read(&job);
+        try std.testing.expect(std.mem.indexOf(u8, host.shown, "[Image 1]") != null);
+        try std.testing.expectEqual(@as(usize, if (case == .captured) 1 else 2), std.mem.count(u8, host.shown, TerminalText.link_open ++ "file:///demo"));
+        try std.testing.expectEqual(0, host.contents);
+    }
+}
+
+test "captured commands keep their first binding across clipped and expanded Messages" {
+    const padding = @as([1100]u8, @splat('x'));
+    const Case = struct { text: []const u8, quoted: bool };
+    for ([_]Case{
+        .{ .text = padding ++ " /demo\n/demo", .quoted = false },
+        .{ .text = "\"/tmp/a[n](/tmp/x) file\" /demo /demo\n" ++ padding, .quoted = true },
+    }) |case| {
+        const text = case.text;
+        var user = FakeHost.message(1).admission;
+        user.state = .applied;
+        user.turn = 1;
+        user.content = .{ .value = .{ .text = .{ .length = text.len, .digest = protocol.contentDigest(text) } } };
+        var skill: protocol.ActivityItem.Skill = .{ .admission = 1, .turn = 1, .ordinal = 1, .name = .{}, .content = .{ .value = FakeHost.textValue() } };
+        try skill.name.set("demo");
+        var host: FakeHost = .{ .history = 0, .tail = &.{ .{ .value = .{ .user = user } }, .{ .value = .{ .skill = skill } } }, .end = 2, .content_texts = &.{text} };
+        for ([_]bool{ false, true }) |expanded| {
+            var job: Job = .{ .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = 2 } } };
+            var tools: feed_window.Tools = .{};
+            defer tools.deinit();
+            if (expanded) try tools.set(.{ .position = 1 }, .{ .open = true });
+            job.request.expansions = tools.read();
+            try host.read(&job);
+            if (case.quoted) {
+                try std.testing.expectEqual(1, std.mem.count(u8, host.shown, TerminalText.link_open ++ "file:///tmp/a%5Bn%5D%28/tmp/x%29%20file" ++ TerminalText.link_end));
+                try std.testing.expect(std.mem.indexOf(u8, host.shown, "\" /demo " ++ TerminalText.link_open ++ "file:///demo") != null);
+            } else {
+                try std.testing.expectEqual(expanded, std.mem.indexOf(u8, host.shown, "xxx /demo") != null);
+            }
+            try std.testing.expectEqual(1, std.mem.count(u8, host.shown, TerminalText.link_open ++ "file:///demo"));
+        }
     }
 }
