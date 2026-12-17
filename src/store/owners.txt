@@ -16,6 +16,8 @@ action_value parent
 turn sessions session_ref
 session_child sessions sender_ref
 session_outbox sessions sender_ref
+session_create sessions sender_ref
+session_create_capture sessions sender_ref
 session_inbox sessions target_ref source_ref
 model_call sessions session_ref
 context_capture sessions session_ref

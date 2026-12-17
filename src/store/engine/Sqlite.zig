@@ -23,6 +23,7 @@ const Sqlite = @This();
 const max_result_columns = 72;
 
 const column_limit = blk: {
+    @setEvalBranchQuota(2_000);
     var widest: usize = max_result_columns;
     for (store_schema.tables) |table| {
         if (!table.engines.on(.sqlite)) continue;
