@@ -464,8 +464,7 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
     self.diagram_runtime = null;
     _ = self.thumbnails.reconcile(self.init.gpa, &.{}, self.attention.images(), StoredImages{ .overview = self });
     if (self.state.statusesShown()) self.attention.clear() catch |err| std.log.err("clearing Rui terminal status: {}", .{err});
-    app.deinit();
-    return self.finishApp(ended);
+    return self.finishApp(app.deinit(ended));
 }
 
 fn prepareLaunch(self: *Self, intent: view.LaunchIntent) !void {
