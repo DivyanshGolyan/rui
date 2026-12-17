@@ -1087,7 +1087,7 @@ fn dropHeld(self: *Renderer, mode: LinkMode) !void {
 fn finishBare(self: *Renderer, end: usize) !void {
     const bytes = self.held[0..self.link_len];
     const quoted = self.link == .local and self.local.quote != null;
-    self.link_len = @intCast(if (quoted) std.mem.indexOfScalar(u8, bytes[0..end], ' ') orelse end else end);
+    self.link_len = @intCast(if (quoted) unmatchedPathEnd(bytes[0..end]) else end);
     const tail = bytes[self.link_len..];
     try self.showBare(false);
     try self.proseSlice(tail);
@@ -1217,6 +1217,15 @@ fn writeEncoded(out: *std.Io.Writer, bytes: []const u8) !void {
     for (bytes) |byte| {
         if (MarkdownLink.uriPlain(byte)) try out.writeByte(byte) else try out.writeAll(&.{ '%', hex[byte >> 4], hex[byte & 15] });
     }
+}
+
+fn unmatchedPathEnd(bytes: []const u8) usize {
+    var escaped = false;
+    for (bytes, 0..) |byte, i| {
+        if (localEnds(byte) and (!escaped or std.ascii.isWhitespace(byte))) return i;
+        escaped = byte == '\\' and !escaped;
+    }
+    return bytes.len;
 }
 
 fn localEnds(byte: u8) bool {
@@ -1998,6 +2007,19 @@ test "content_link_render quoted filenames own inner Markdown until the closing 
         const other = if (quote[0] == '"') "'" else "\"";
         try expectSplitRendering(quote ++ path ++ quote ++ "[next](/ok)", quote ++ target ++ quote ++ next);
         try expectRendered(quote ++ "/tmp/unfinished" ++ other ++ " [next](/ok)", quote ++ "/tmp/unfinished" ++ other ++ " " ++ next);
+        const name = quote ++ "/tmp/a";
+        inline for (.{ " ", "\t" }) |space| {
+            const separated = name ++ space ++ "[next](/ok)";
+            try expectSplitRendering(separated, name ++ space ++ next);
+            const matched = separated ++ quote;
+            const spaced = comptime linked("file:///tmp/a%20%5Bnext%5D%28/ok%29", "/tmp/a [next](/ok)");
+            try expectSplitRendering(matched, if (space[0] == ' ') quote ++ spaced ++ quote else matched);
+        }
+        try expectSplitRendering(name ++ "`/other`", name ++ "\x1b[94m/other\x1b[0m");
+        try expectSplitRendering(name ++ "<https://example.org>", name ++ comptime linked("https://example.org", "https://example.org"));
+        inline for (.{ "[draft](/other).txt", "\\<https://example.org>", "\\`literal", "/other" }) |fragment| {
+            try expectSplitRendering(name ++ fragment ++ " [next](/ok)", name ++ fragment ++ " " ++ next);
+        }
         const full = quote ++ "/" ++ @as([fence_limit - 1]u8, @splat('x')) ++ " [inner](/other) /hidden " ++ quote;
         try expectRendered(full ++ " [next](/ok)", full ++ " " ++ next);
     }
