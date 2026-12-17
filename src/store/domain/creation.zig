@@ -1,28 +1,33 @@
 const std = @import("std");
 const Bounded = @import("../../bounded.zig").Bounded;
+const content = @import("content.zig");
+const content_parts = @import("content_parts.zig");
 const connection = @import("../../connection.zig");
 const session_id = @import("../../session_id.zig");
 const skill = @import("../../skill_reference.zig");
 const rsql = @import("../rsql.zig");
-const configuration = @import("configuration.zig");
-const skills = @import("skills.zig");
+const saved_configuration = @import("saved_configuration.zig");
 const tool_offer = @import("tool_offer.zig");
 
 const Id = @import("../../change_ring.zig").Id;
 const Ref = Bounded(session_id.bytes);
 const CommandKey = Bounded(@import("../../idempotency_key.zig").max_bytes);
-const Settings = configuration.CurrentConfiguration;
+const Settings = saved_configuration.CurrentConfiguration;
 const Model = @FieldType(Settings, "model");
 const Path = @FieldType(Settings, "workspace");
 
 pub const Key = struct {
-    sender: configuration.Birth,
-    target: configuration.Birth,
+    sender: saved_configuration.Birth,
+    target: saved_configuration.Birth,
     outbox_id: u64,
 
     fn check(key: Key) !void {
         if (!session_id.valid(&key.sender.ref) or !session_id.valid(&key.target.ref) or
             key.sender.seq == 0 or key.target.seq == 0 or key.outbox_id == 0) return error.CorruptStore;
+    }
+
+    pub fn child(key: *const Key) *const [session_id.bytes]u8 {
+        return &key.target.ref;
     }
 };
 
@@ -38,6 +43,13 @@ pub const Capture = struct {
     kind: enum { skill, agents_md },
     name_or_directory: []const u8,
     content_id: u64,
+    bytes: u64 = 0,
+};
+
+pub const Instruction = struct {
+    catalog_content_id: u64,
+    content_id: u64,
+    text: @import("../../history_totals.zig").Sized,
 };
 
 pub const Request = struct {
@@ -51,24 +63,17 @@ pub const Request = struct {
     offer: tool_offer.Stored = .{},
     compaction_choice: ?bool = null,
     supplied_instructions: bool = false,
-    catalog: ?skills.Entry = null,
+    catalog: ?Instruction = null,
     task_content_id: ?u64 = null,
     action: ?Action = null,
     captures: []const Capture = &.{},
 
-    pub fn creation(request: *const Request) configuration.Creation {
-        return .{
-            .birth = request.key.target,
-            .workspace_key = request.settings.workspace_key,
-            .workspace_digest = request.workspace_digest,
-            .settings = &request.settings,
-            .parent = if (request.source == .standalone_agent) null else request.key.sender,
-            .creator = request.creator,
-            .lane = request.settings.app_lane,
-            .offer = request.offer,
-            .compaction_choice = request.compaction_choice,
-            .catalog = request.catalog,
-        };
+    pub fn birth(request: *const Request) saved_configuration.Birth {
+        return request.key.target;
+    }
+
+    pub fn parent(request: *const Request) ?saved_configuration.Birth {
+        return if (request.source == .standalone_agent) null else request.key.sender;
     }
 };
 
@@ -226,6 +231,40 @@ pub fn save(a: anytype, request: *const Request) !void {
 const Lookup = struct { sender_ref: Ref, sender_seq: u64, target_ref: Ref, target_seq: u64, outbox_id: u64 };
 const by_key = " WHERE sender_ref=?1 AND sender_seq=?2 AND target_ref=?3 AND target_seq=?4 AND outbox_id=?5";
 
+fn lookup(key: Key) !Lookup {
+    try key.check();
+    return .{ .sender_ref = try .from(&key.sender.ref), .sender_seq = key.sender.seq, .target_ref = try .from(&key.target.ref), .target_seq = key.target.seq, .outbox_id = key.outbox_id };
+}
+
+const read_command = rsql.Read(.{
+    .sql = "SELECT source,command_key,input_digest FROM session_create" ++ by_key,
+    .Args = Lookup,
+    .Row = struct { source: Source, command_key: CommandKey, input_digest: [32]u8 },
+    .cardinality = .one,
+});
+
+pub const Command = read_command.Row;
+
+const read_occupied = rsql.Read(.{
+    .sql = "SELECT EXISTS(SELECT 1 FROM session WHERE session_ref=?1) OR EXISTS(SELECT 1 FROM session WHERE created_seq=?2) OR " ++
+        "EXISTS(SELECT 1 FROM session_state WHERE session_ref=?1) OR EXISTS(SELECT 1 FROM session_revision WHERE session_ref=?1) OR " ++
+        "EXISTS(SELECT 1 FROM admission WHERE session_ref=?1) OR EXISTS(SELECT 1 FROM context_capture WHERE session_ref=?1) OR " ++
+        "EXISTS(SELECT 1 FROM conversation_entry WHERE session_ref=?1) AS taken",
+    .Args = struct { target: []const u8, seq: u64 },
+    .Row = struct { taken: bool },
+    .cardinality = .one,
+});
+
+pub const Occupied = read_occupied.Row;
+
+pub fn readOccupied(a: anytype, key: *const Key, out: *Occupied) void {
+    a.read(read_occupied, .{ .target = &key.target.ref, .seq = key.target.seq }, out);
+}
+
+pub fn readCommand(a: anytype, key: Key, out: *Command) !void {
+    a.read(read_command, try lookup(key), out);
+}
+
 const read_request = blk: {
     const fields = @typeInfo(Header).@"struct";
     const start = std.meta.fieldNames(Lookup).len;
@@ -241,9 +280,20 @@ const read_request = blk: {
 };
 
 const read_captures = rsql.Read(.{
-    .sql = "SELECT ordinal,kind,name,directory,content_id FROM session_create_capture" ++ by_key ++ " ORDER BY ordinal",
+    .sql = "SELECT ordinal,kind,name,directory," ++ content.Field.columns("body", "k.content_id") ++
+        " FROM session_create_capture k " ++ content.Field.join("body", "k.content_id") ++ by_key ++ " ORDER BY ordinal",
     .Args = Lookup,
-    .Row = struct { ordinal: rsql.Positive, kind: @FieldType(Capture, "kind"), name: ?Bounded(skill.max_name_bytes), directory: ?Path, content_id: rsql.Positive },
+    .Row = struct {
+        ordinal: rsql.Positive,
+        kind: @FieldType(Capture, "kind"),
+        name: ?Bounded(skill.max_name_bytes),
+        directory: ?Path,
+        body_ref: rsql.Positive,
+        body_length: ?u64,
+        body_digest: ?[32]u8,
+        body_private: ?bool,
+        body_form: ?u8,
+    },
     .cardinality = .each,
 });
 
@@ -266,61 +316,67 @@ const Captures = struct {
             (row.directory == null) != (row.kind == .skill)) return error.CorruptStore;
         const value = if (row.name) |*name| name.slice() else row.directory.?.slice();
         if (value.len == 0 or (row.kind == .skill and !skill.validName(value))) return error.CorruptStore;
+        const body = try content_parts.publicAvailable(try content.Field.of(row, "body"), null);
+        if (body == .unavailable) return error.CorruptStore;
         try self.items.ensureUnusedCapacity(self.allocator, 1);
-        self.items.appendAssumeCapacity(.{ .kind = row.kind, .name_or_directory = try self.allocator.dupe(u8, value), .content_id = row.content_id.get() });
+        self.items.appendAssumeCapacity(.{ .kind = row.kind, .name_or_directory = try self.allocator.dupe(u8, value), .content_id = row.body_ref.get(), .bytes = body.value.identity().length });
     }
 };
 
-const batch_size = 16;
-const content_batch = @import("content.zig").IdBatch(batch_size);
+const batch_size = 7;
+const content_batch = content.IdBatch(batch_size);
 const content_rows = rsql.Read(.{
-    .sql = "SELECT c.content_id,c.form,c.byte_length,c.private" ++ content_batch.from,
+    .sql = "SELECT c.content_id,c.form,c.byte_length,c.private,c.digest" ++ content_batch.from,
     .Args = content_batch.Args,
-    .Row = struct { content_id: rsql.Positive, form: u8, byte_length: u64, private: bool },
+    .Row = struct { content_id: rsql.Positive, form: u8, byte_length: u64, private: bool, digest: [32]u8 },
     .cardinality = .{ .at_most = batch_size },
 });
 
-fn checkContent(a: anytype, row: *const read_request.Row, captures: []const Capture) !?skills.Entry {
-    const RefKind = enum { setting, task, public_text };
-    const Reference = struct { id: ?u64 = null, kind: RefKind = .setting };
-    var refs: [batch_size]Reference = @splat(.{});
-    const settings = [_]Reference{
-        .{ .id = try contentId(row.instructions_content_id) },
-        .{ .id = try contentId(row.output_schema_content_id) },
-        .{ .id = try contentId(row.compaction_instructions_content_id) },
-        .{ .id = try contentId(row.metadata_content_id) },
-        .{ .id = row.task_content_id, .kind = .task },
-        .{ .id = row.catalog_content_id, .kind = .public_text },
-        .{ .id = row.instruction_entry_content_id, .kind = .public_text },
-    };
-    @memcpy(refs[0..settings.len], &settings);
-    var count: usize = settings.len;
-    var remaining = captures;
-    var entry: ?skills.Entry = null;
-    while (true) {
-        const take = @min(remaining.len, refs.len - count);
-        for (remaining[0..take], refs[count..][0..take]) |capture, *ref| ref.* = .{ .id = capture.content_id, .kind = .public_text };
-        count += take;
+pub const Loading = struct {
+    const Reference = struct { id: ?u64, kind: enum { setting, task, catalog, instruction } = .setting };
+    key: Key,
+    row: read_request.Row = undefined,
+    captures: Captures,
+    refs: [batch_size]Reference = undefined,
+    found: content_rows.Result = undefined,
+    task: ?content_parts.Saved = null,
+
+    pub fn readContent(self: *Loading, a: anytype) !void {
+        const row = &self.row;
+        if (self.captures.failed) |err| return err;
+        self.refs = .{
+            .{ .id = try contentId(row.instructions_content_id) },
+            .{ .id = try contentId(row.output_schema_content_id) },
+            .{ .id = try contentId(row.compaction_instructions_content_id) },
+            .{ .id = try contentId(row.metadata_content_id) },
+            .{ .id = row.task_content_id, .kind = .task },
+            .{ .id = row.catalog_content_id, .kind = .catalog },
+            .{ .id = row.instruction_entry_content_id, .kind = .instruction },
+        };
         var args: content_batch.Args = undefined;
-        inline for (comptime std.meta.fieldNames(content_batch.Args), 0..) |name, i| @field(args, name) = if (i < count) refs[i].id orelse 0 else 0;
-        var found: content_rows.Result = undefined;
-        a.read(content_rows, args, &found);
-        try a.run();
-        for (refs[0..count]) |ref| {
+        inline for (comptime std.meta.fieldNames(content_batch.Args), self.refs) |name, ref| @field(args, name) = ref.id orelse 0;
+        a.read(content_rows, args, &self.found);
+    }
+
+    pub fn finish(self: *Loading) !Request {
+        var request = try decode(self.key, &self.row, self.captures.items.items);
+        for (self.refs) |ref| {
             const id = ref.id orelse continue;
-            const item = for (found.slice()) |item| {
+            const item = for (self.found.slice()) |item| {
                 if (item.content_id.get() == id) break item;
             } else return error.CorruptStore;
+            const value = try content.Value.of(id, item.form, item.byte_length, item.digest);
             if (item.private and ref.kind != .setting) return error.CorruptStore;
-            const form = try @import("../../input_parts.zig").Form.decode(item.form);
-            if (form == .parts and ref.kind != .task) return error.CorruptStore;
-            if (row.instruction_entry_content_id == id) entry = .{ .catalog_content_id = row.catalog_content_id.?, .content_id = id, .text = .{ .bytes = item.byte_length } };
+            if (value.reference == .parts and ref.kind != .task) return error.CorruptStore;
+            switch (ref.kind) {
+                .task => self.task = .{ .content_id = id, .reference = value.reference },
+                .instruction => request.catalog = .{ .catalog_content_id = self.row.catalog_content_id.?, .content_id = id, .text = .{ .bytes = item.byte_length } },
+                .setting, .catalog => {},
+            }
         }
-        remaining = remaining[take..];
-        if (remaining.len == 0) return entry;
-        count = 0;
+        return request;
     }
-}
+};
 
 fn contentId(value: ?i64) !?u64 {
     const id = value orelse return null;
@@ -328,17 +384,18 @@ fn contentId(value: ?i64) !?u64 {
     return @intCast(id);
 }
 
-pub fn load(a: anytype, arena: std.mem.Allocator, key: Key) !Request {
-    try key.check();
-    const args: Lookup = .{ .sender_ref = try .from(&key.sender.ref), .sender_seq = key.sender.seq, .target_ref = try .from(&key.target.ref), .target_seq = key.target.seq, .outbox_id = key.outbox_id };
-    var row: read_request.Row = undefined;
-    var captures: Captures = .{ .allocator = arena };
-    a.read(read_request, args, &row);
-    a.readEach(read_captures, args, std.math.maxInt(u64), &captures);
-    try a.run();
-    if (captures.failed) |err| return err;
+pub fn load(a: anytype, arena: std.mem.Allocator, key: Key) !*Loading {
+    const args = try lookup(key);
+    const loading = try arena.create(Loading);
+    loading.* = .{ .key = key, .captures = .{ .allocator = arena } };
+    a.read(read_request, args, &loading.row);
+    a.readEach(read_captures, args, std.math.maxInt(u64), &loading.captures);
+    return loading;
+}
+
+fn decode(key: Key, row: *const read_request.Row, captures: []const Capture) !Request {
     const agent = row.source == .attached_agent or row.source == .standalone_agent;
-    if (row.capture_count != captures.items.items.len or (row.source == .configure and row.capture_count != 0) or
+    if (row.capture_count != captures.len or (row.source == .configure and row.capture_count != 0) or
         (row.source == .configure) != (row.task_content_id == null) or (row.catalog_content_id == null) != (row.instruction_entry_content_id == null) or
         agent != (row.action_id != null) or agent != (row.parent_operation_id != null) or agent != (row.turn_id != null) or
         (row.choice_model == null) != (row.choice_connection == null) or (!agent and row.choice_model != null)) return error.CorruptStore;
@@ -350,7 +407,7 @@ pub fn load(a: anytype, arena: std.mem.Allocator, key: Key) !Request {
     if (row.app_lane) |*ref| if (!session_id.valid(ref.slice())) return error.CorruptStore;
     if (row.label) |label| if (label.len == 0) return error.CorruptStore;
     if (row.choice_model) |model| if (model.len == 0) return error.CorruptStore;
-    _ = try configuration.permissionMode(row.permission_mode);
+    _ = try saved_configuration.permissionMode(row.permission_mode);
     return .{
         .key = key,
         .source = row.source,
@@ -384,7 +441,6 @@ pub fn load(a: anytype, arena: std.mem.Allocator, key: Key) !Request {
         .offer = .{ .key = row.offer_key, .set = row.offer_set },
         .compaction_choice = row.compaction_default_derived,
         .supplied_instructions = row.supplied_instructions,
-        .catalog = try checkContent(a, &row, captures.items.items),
         .task_content_id = row.task_content_id,
         .action = if (row.action_id) |id| .{
             .action_id = id,
@@ -392,6 +448,6 @@ pub fn load(a: anytype, arena: std.mem.Allocator, key: Key) !Request {
             .turn_id = row.turn_id.?,
             .choice = if (row.choice_model) |model| .{ .model = model, .connection = connection.Name.parse(row.choice_connection.?.slice()) orelse return error.CorruptStore } else null,
         } else null,
-        .captures = captures.items.items,
+        .captures = captures,
     };
 }

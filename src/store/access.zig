@@ -17,6 +17,11 @@ const session_state = @import("../session_state.zig");
 const session_facts = @import("domain/session_facts.zig");
 const readiness_rule = @import("../readiness_rule.zig");
 const tool_record = @import("../tool_record.zig");
+const unit_rule = @import("unit.zig");
+pub const Unit = unit_rule.Unit;
+pub const Id = change_ring.Id;
+pub const Crossing = unit_rule.Crossing;
+pub const Owner = unit_rule.Owner;
 
 pub const Mode = pass_plan.Mode;
 pub const max_claims = @import("../obligation_rule.zig").max_chains;
@@ -33,6 +38,7 @@ pub const Positions = struct {
     messaged: bool = false,
     bound: readiness_rule.Bound = .{},
     owed_written: ?session_state.Owed = null,
+    new_leaf: bool = false,
     context: ?struct { text: []const u8, base_position: u64, new_base: u64 } = null,
     offer: ?struct { key: u64, set: u64 } = null,
     history: history_totals.Totals = .{},
@@ -61,9 +67,15 @@ pub const Positions = struct {
             .folded => |folded| folded,
             else => return null,
         };
-        const before = self.owed_written orelse session_state.owed(folded.stored) orelse return null;
-        const after = session_state.owed(folded.state) orelse return null;
+        const before = self.owed_written orelse self.obligation(folded.stored) orelse return null;
+        const after = self.obligation(folded.state) orelse return null;
         return .{ .changed = before.since != after.since, .after = after };
+    }
+
+    fn obligation(self: *const Positions, state: session_state.State) ?session_state.Owed {
+        var own = state;
+        if (self.new_leaf) own.tree = false;
+        return session_state.owed(own);
     }
 
     pub fn messageAdmitted(self: *Positions) void {
@@ -545,6 +557,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         inserted: [if (reads_only or mode == .single) 0 else max_inserted]InsertedContent = undefined,
         inserted_count: u8 = 0,
         heads_read: ?*rsql.HeadsRead = null,
+        unit: Unit = .{},
 
         const max_inserted = app_declaration_rows + carried_rows;
         comptime {
@@ -722,6 +735,41 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.heads_read.?.created(&head.ref, state);
         }
 
+        pub fn own(a: *Self, ref: *const change_ring.Id) void {
+            a.unit.on(.{ .own = ref });
+        }
+
+        pub fn ownCohort(a: *Self, cohort: Unit.Cohort) void {
+            a.unit.on(.{ .cohort = cohort });
+        }
+
+        pub fn cross(a: *Self, crossing: ?Crossing) ?Crossing {
+            defer a.unit.on(.{ .cross = crossing });
+            return a.unit.crossing;
+        }
+
+        pub fn grant(a: *Self, crossing: Crossing, ref: *const change_ring.Id) void {
+            a.unit.on(.{ .grant = .{ .crossing = crossing, .ref = ref.* } });
+        }
+
+        pub fn outsider(a: *const Self, value: anytype) ?*const change_ring.Id {
+            const Value = @TypeOf(value.*);
+            inline for (comptime std.meta.fieldNames(Value)) |name| {
+                const ref: ?*const change_ring.Id = switch (@FieldType(Value, name)) {
+                    rsql.SessionHead => &@field(value, name).ref,
+                    change_ring.Id => if (comptime std.mem.eql(u8, name, "session")) &@field(value, name) else null,
+                    else => null,
+                };
+                if (ref) |owner| if (!a.unit.admits(owner)) return owner;
+            }
+            return null;
+        }
+
+        fn checkOwners(a: *const Self, comptime S: type, value: anytype) void {
+            if (comptime !@import("builtin").is_test) return;
+            if (a.outsider(value)) |owner| std.debug.panic("a write names Session {s} outside its unit: {s}", .{ owner, S.sql });
+        }
+
         pub fn write(a: *Self, comptime S: type, args: S.Args) void {
             if (S.expect == .counted) @compileError("rsql: a .counted write states its rows through writeCount: " ++ S.sql);
             a.queueWrite(S, &args, .{ .none = {} }, .unnamed);
@@ -759,6 +807,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         pub fn stageRow(a: *Self, comptime S: type, list: *S.Args.Slice, value: anytype, count: u64, single: bool) void {
             var encoded: session_state.detail.Bytes = undefined;
             const row = if (comptime HeadChange.isStatement(S)) value.asRow(S, &encoded, a.heads_read.?) else value;
+            a.checkOwners(S, &row);
             if (comptime session_facts.movesControl(S.sql)) a.markRowControl(row);
             if (!single or a.store.engine.batches()) return list.add(row);
             const target: @FieldType(Queued, "target") = .{ .counted = count };
@@ -1227,6 +1276,8 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.obligation_moved = false;
             a.reconciling = true;
             defer a.reconciling = false;
+            const crossing = a.cross(.ancestor_reconcile);
+            defer _ = a.cross(crossing);
             var unknown: usize = 0;
             for (heads[0..count]) |head| {
                 if (a.ownedObligation(head)) |claim| {
@@ -1249,6 +1300,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         fn queueStatement(a: *Self, comptime S: type, args: anytype, runner: Runner, target: @FieldType(Queued, "target")) bool {
             if (comptime path == .loop and !@import("builtin").is_test) if (comptime rsql.loopError(S)) |message| @compileError(message);
             if (comptime writesLinks(S)) a.store.links().wrote();
+            if (comptime S.kind == .write) a.checkOwners(S, args);
             a.ensureOpen();
             if (a.failure != null) return false;
             const one = @TypeOf(args.*) != S.Args;
@@ -1621,6 +1673,7 @@ test "SH-205 the set head write and record_state save the same Session claim" {
             defer entry.release();
             var writer: Access(.single, error{SetCountMiss}) = .open(&entry);
             defer writer.deinit();
+            writer.own(&claim.head.ref);
             var list: S.Args.Buffer = .{};
             if (change) |row| {
                 var heads: rsql.HeadsRead = .{};
@@ -1647,4 +1700,30 @@ test "SH-205 the set head write and record_state save the same Session claim" {
             claim.* = Positions.of(head, .{ .state = change.state });
         }
     }.run);
+}
+
+test {
+    _ = unit_rule;
+}
+
+test "a write names its Session outside the unit unless the decision owns it, its cohort holds it or a crossing grants it" {
+    var a: Access(.write, error{}) = .{ .store = undefined };
+    const one = rsql.Positive.of(1);
+    const Pair = struct { session: rsql.SessionHead, sender: rsql.SessionHead, ordinal: u64 };
+    const pair: Pair = .{
+        .session = .{ .ref = "aaaaaa".*, .workspace_key = one, .next_position = one },
+        .sender = .{ .ref = "pppppp".*, .workspace_key = one, .next_position = one },
+        .ordinal = 7,
+    };
+    const Row = struct { session: change_ring.Id, ordinal: u64 };
+    try std.testing.expectEqualSlices(u8, "aaaaaa", a.outsider(&pair).?);
+    a.own(&pair.session.ref);
+    try std.testing.expectEqualSlices(u8, "pppppp", a.outsider(&pair).?);
+    try std.testing.expectEqualSlices(u8, "bbbbbb", a.outsider(&Row{ .session = "bbbbbb".*, .ordinal = 1 }).?);
+    a.grant(.message_agent_delivery, &pair.sender.ref);
+    try std.testing.expectEqual(null, a.outsider(&pair));
+    const previous = a.cross(.ancestor_reconcile);
+    try std.testing.expectEqual(null, a.outsider(&Row{ .session = "bbbbbb".*, .ordinal = 1 }));
+    _ = a.cross(previous);
+    try std.testing.expect(a.outsider(&Row{ .session = "bbbbbb".*, .ordinal = 1 }) != null);
 }

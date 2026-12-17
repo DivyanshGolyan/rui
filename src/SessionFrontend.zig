@@ -2335,7 +2335,10 @@ pub fn settleDeparture(self: *Self, ended: anyerror!Outcome, restored: anyerror!
     const settled = self.settle(restored);
     self.submission.close();
     _ = self.submission.send(.dispose) catch unreachable;
-    return departure.exit(settled, ended, self.leaving());
+    var result = departure.exit(settled, ended, self.leaving());
+    const failure = result.failure orelse return result;
+    if (failure == error.CanonicalStoreFailure and self.reading.diagnostic.reportsCanonicalFailure()) result.end = error.CallerFailure;
+    return result;
 }
 
 pub fn hasDepartureGuidance(self: *const Self) bool {

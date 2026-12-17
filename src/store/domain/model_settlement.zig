@@ -333,6 +333,9 @@ pub const ClaimAuthRefresh = struct {
     pub const rounds = transition.rounds(.{ .facts = .{ .always, error.OperationReadFailed } });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(_: *const ClaimAuthRefresh) transition.Owner {
+        return .chosen;
+    }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { binding: AttemptBinding, evidence: Evidence };
     pub const Result = bool;
@@ -350,6 +353,7 @@ pub const ClaimAuthRefresh = struct {
             return .{ .round = .facts };
         }
         const row = try currentAttempt(&t.facts, binding);
+        r.own(&row.session.ref);
         if (row.retry_waiting or row.refresh_claimed or retry_policy.isFinal(binding.attempt_ordinal)) return .{ .done = false };
         r.write(claim_auth_refresh, .{ .operation_id = binding.operation_id, .attempt_ordinal = binding.attempt_ordinal, .session = row.session });
         facts_writer.queueModel(r, row.session, row.created_seq.get(), binding, .claim, t.input.evidence, null);
@@ -447,6 +451,9 @@ pub const SettleFailure = struct {
     });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(_: *const SettleFailure) transition.Owner {
+        return .chosen;
+    }
     pub const begin: ?rounds.At = .refusal;
     pub const Input = struct {
         entry: *const store_core.Entry,
@@ -523,6 +530,7 @@ pub const SettleFailure = struct {
         const code = failure.code();
         const row = try currentAttempt(&t.facts, binding);
         const session = row.session;
+        r.own(&session.ref);
         if (row.retry_waiting) return error.StaleAttemptBinding;
         var retry_due_ms: ?u64 = null;
         switch (try t.settling().settle(code, .{
@@ -623,6 +631,9 @@ pub const RecoverExhausted = struct {
     pub const rounds = transition.rounds(.{ .scan = .{ .always, error.RetryRecoveryFailed } });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(_: *const RecoverExhausted) transition.Owner {
+        return .chosen;
+    }
     pub const begin: ?rounds.At = null;
     pub const Input = struct { active: ActiveOperationFilter };
     pub const Result = bool;
@@ -640,6 +651,7 @@ pub const RecoverExhausted = struct {
             return .{ .round = .scan };
         }
         const chosen = t.choice.chosen orelse return .{ .done = false };
+        r.own(&chosen.session.ref);
         if (!chosen.turn_open) return error.SelectionChanged;
         try resolve_exhausted.queue(r, .{ .operation_id = chosen.operation_id.get(), .session = chosen.session });
         facts_writer.queueModel(r, chosen.session, chosen.created_seq.get(), .{
@@ -1525,6 +1537,9 @@ pub const SettleSuccess = struct {
     });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(_: *const SettleSuccess) transition.Owner {
+        return .chosen;
+    }
     pub const pass: transition.Pass = .wide;
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct {
@@ -1586,6 +1601,7 @@ pub const SettleSuccess = struct {
         const binding = t.input.binding;
         if (!t.found.get()) return error.StaleAttemptBinding;
         try attemptStanding(&t.facts, binding);
+        r.own(&t.facts.session.ref);
         const row = &t.facts;
         const batch = t.input.batch;
         batch.offered_names = try offeredNames(row.tool_detail.bytes[0..row.tool_detail.len]);

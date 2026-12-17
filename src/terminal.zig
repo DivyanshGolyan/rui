@@ -112,6 +112,48 @@ const known = [_]Known{
     .{ .name = "Terminal", .variable = "TERM_PROGRAM", .outer = true, .value = .{ .equals = "Apple_Terminal" }, .since = 470, .depth = .direct },
 };
 
+pub const ImageTransfer = struct {
+    submitted: u64 = 0,
+    image_end: u64 = 0,
+    written: u64 = 0,
+
+    pub fn queued(self: *ImageTransfer, bytes: usize) void {
+        self.submitted += bytes;
+    }
+
+    pub fn imageQueued(self: *ImageTransfer) void {
+        self.image_end = self.submitted;
+    }
+
+    pub fn sent(self: *ImageTransfer, bytes: usize) void {
+        self.written += bytes;
+    }
+
+    pub fn pending(self: *const ImageTransfer) bool {
+        return self.written < self.image_end;
+    }
+};
+
+test "Mermaid image transfer waits for preceding text and the complete image, not later redraws" {
+    var transfer: ImageTransfer = .{};
+    transfer.queued(12);
+    try std.testing.expect(!transfer.pending());
+    transfer.queued(4096);
+    transfer.queued(32);
+    transfer.imageQueued();
+    transfer.queued(100);
+    transfer.sent(4139);
+    try std.testing.expect(transfer.pending());
+    transfer.sent(1);
+    try std.testing.expect(!transfer.pending());
+    transfer.queued(10);
+    transfer.imageQueued();
+    transfer.sent(109);
+    try std.testing.expect(transfer.pending());
+    transfer.sent(1);
+    try std.testing.expect(!transfer.pending());
+}
+
 pub const Caps = struct {
     unicode: bool = true,
 

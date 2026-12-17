@@ -81,6 +81,7 @@ test "every function that enters the Store has a round budget" {
         @embedFile("../domain/compaction_writer.zig"),
         @embedFile("../domain/configuration.zig"),
         @embedFile("../domain/creation.zig"),
+        @embedFile("../domain/saved_configuration.zig"),
         @embedFile("../domain/content.zig"),
         @embedFile("../domain/content_parts.zig"),
         @embedFile("../domain/diagnostic.zig"),
@@ -142,6 +143,7 @@ test "every function that enters the Store has a round budget" {
         @embedFile("../schema_catalog.zig"),
         @embedFile("../sqlite_cell.zig"),
         @embedFile("../write_batch.zig"),
+        @embedFile("../unit.zig"),
         @embedFile("../transition.zig"),
     };
     var found: std.EnumSet(EntryPoint) = .empty;
