@@ -1110,6 +1110,9 @@ pub const RevokeSender = struct {
     pub const rounds = transition.rounds(.{ .attempt = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .single;
+    pub fn owner(_: *const RevokeSender) transition.Owner {
+        return .chosen;
+    }
     pub const begin: ?rounds.At = .attempt;
     pub const Input = struct { binding: ActionAttemptBinding };
     pub const Result = void;
@@ -1127,6 +1130,7 @@ pub const RevokeSender = struct {
             return .{ .round = .attempt };
         }
         const row = t.found orelse return .{ .done = {} };
+        r.own(&row.session.ref);
         r.write(revoke_sender, .{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .session = row.session });
         return .commit;
     }
@@ -1226,6 +1230,9 @@ pub const SettleAttempt = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.branch}, .parts = .{.paged}, .capture = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(_: *const SettleAttempt) transition.Owner {
+        return .chosen;
+    }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { binding: ActionAttemptBinding, code: ActionResolutionCode, result: []const u8, saving: *@import("content_parts.zig").Saving, captures: *agents_md.Saving, io: std.Io, claimant: ?*const [app_call.handle_bytes]u8 = null };
     pub const Result = ActionSettlement;
@@ -1249,6 +1256,7 @@ pub const SettleAttempt = struct {
             return .{ .round = .facts };
         };
         const found = if (t.facts) |*row| row else return error.StaleActionAttemptBinding;
+        r.own(&found.session.ref);
         switch (at) {
             .facts => {
                 const facts: attempt_settlement.Facts = .{
@@ -1428,6 +1436,9 @@ pub const RecoverUncertain = struct {
     pub const rounds = transition.rounds(.{ .scan = .{.always}, .facts = .{.always}, .completion = .{.branch} });
     pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(_: *const RecoverUncertain) transition.Owner {
+        return .chosen;
+    }
     pub const begin: ?rounds.At = .facts;
     pub const Scope = union(enum) { host: app_call.Range, closed: Closed };
     pub const Closed = struct { instance: app_call.Range, open: app_call.OpenLine };
@@ -1466,6 +1477,7 @@ pub const RecoverUncertain = struct {
             },
             .facts => {
                 const found = t.facts orelse return error.ActionSelectionChanged;
+                r.own(&found.session.ref);
                 t.cut = if (found.direct_stop or found.stopped or found.runner != .app) .indeterminate else app_call.cutOff(r, action_id, found.session, found.restarts_left);
                 if (t.cut == .offer_again) {
                     r.write(offer_again, .{ .action_id = action_id, .session = found.session });
@@ -1573,6 +1585,9 @@ pub const RetireOne = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(_: *const RetireOne) transition.Owner {
+        return .chosen;
+    }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { after: u64, authorized: bool };
     pub const Result = ?u64;
@@ -1592,6 +1607,7 @@ pub const RetireOne = struct {
             return .{ .round = .facts };
         };
         const found = if (t.facts) |*row| row else return .{ .done = null };
+        r.own(&found.session.ref);
         if (at == .facts) {
             t.content = .ofBytes(text, false);
             content_domain.lookup(r, &t.content);
@@ -1610,6 +1626,9 @@ pub const ResolveSelected = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(_: *const ResolveSelected) transition.Owner {
+        return .chosen;
+    }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { selected: ReadyAction, code: ActionResolutionCode, text: []const u8 };
     pub const Result = void;
@@ -1630,6 +1649,7 @@ pub const ResolveSelected = struct {
             return .{ .round = .facts };
         }
         const found = if (t.facts) |*row| row else return .commit;
+        r.own(&found.session.ref);
         try resolveUnattempted(r, found, t.input.code, t.input.text, &t.content, &t.final_input);
         return .commit;
     }
@@ -1641,6 +1661,9 @@ pub const AdmitSelected = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(_: *const AdmitSelected) transition.Owner {
+        return .chosen;
+    }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { io: std.Io, selected: ReadyAction, timeout_ms: u64 };
     pub const Result = ?ActionAttemptAdmission;
@@ -1658,6 +1681,7 @@ pub const AdmitSelected = struct {
             return .{ .round = .facts };
         }
         const found = t.facts orelse return .commit;
+        r.own(&found.session.ref);
         if (found.background != t.input.selected.background) {
             t.facts = null;
             return .commit;

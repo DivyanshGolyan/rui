@@ -165,6 +165,10 @@ fn convert(raw: *anyopaque, task: *ClientTask) !void {
     var raster: Workspace = .{ .budget = raster_limit, .task = task };
     defer std.debug.assert(graph.used == 0 and raster.used == 0);
     try task.requests().check();
+    while (self.terminal.uploading()) {
+        try self.io.sleep(.fromMilliseconds(4), .awake);
+        try task.requests().check();
+    }
     const png = try request.png(pele, profile, graph.allocator(), raster.allocator(), if (self.cache) |*cache| cache else null);
     defer raster.allocator().free(png);
     try task.requests().check();
@@ -362,7 +366,7 @@ test "Mermaid Session switch cannot replace a previous conversion until join" {
     const t = std.testing;
     const poll = @import("test_poll");
     const attachments: @import("composer_thumbnails.zig") = .{};
-    var self: Self = .{ .io = t.io, .terminal = undefined, .attachments = &attachments };
+    var self: Self = .{ .io = t.io, .terminal = .{ .out = undefined, .vx = undefined }, .attachments = &attachments };
     defer self.deinit();
     var first: Diagrams = undefined;
     var second: Diagrams = undefined;
