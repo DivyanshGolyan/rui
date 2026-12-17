@@ -346,7 +346,7 @@ pub fn Run(comptime T: type) type {
             none,
             round: T.rounds.At,
             raw: Window,
-            commit: if (T.commit != .none) struct { writes: store_access.WritePass(Writer.Error), survey: store_core.SurveyPass } else void,
+            commit: if (T.commit != .none) store_access.WritePass(Writer.Error) else void,
 
             const Event = union(enum) { round: T.rounds.At, raw: Window, commit, received };
 
@@ -355,7 +355,7 @@ pub fn Run(comptime T: type) type {
                 waiting.* = switch (event) {
                     .round => |at| .{ .round = at },
                     .raw => |window| .{ .raw = window },
-                    .commit => if (T.commit != .none) .{ .commit = .{ .writes = .{}, .survey = undefined } } else unreachable,
+                    .commit => if (T.commit != .none) .{ .commit = .{} } else unreachable,
                     .received => .none,
                 };
             }
@@ -365,6 +365,7 @@ pub fn Run(comptime T: type) type {
         core: State,
         reader: Reader,
         waiting: Waiting,
+        survey: if (T.commit != .none) store_core.SurveyPass else void,
         trips: if (store_core.metrics_enabled) u64 else void,
         testing_holds: if (builtin.is_test) u8 else void,
 
@@ -374,6 +375,7 @@ pub fn Run(comptime T: type) type {
                 .core = undefined,
                 .reader = undefined,
                 .waiting = .none,
+                .survey = undefined,
                 .trips = if (comptime store_core.metrics_enabled) entry.store.metricTrips() else {},
                 .testing_holds = if (builtin.is_test) 0 else {},
             };
@@ -488,7 +490,7 @@ pub fn Run(comptime T: type) type {
             if (has_reader) std.debug.assert(r.reader.queued == 0);
             std.debug.assert(r.core.raw == null);
             r.waiting.on(.commit);
-            r.core.writer.sendCommit(&r.waiting.commit.writes, &r.waiting.commit.survey, r.follow());
+            r.core.writer.sendCommit(&r.waiting.commit, &r.survey, r.follow());
             r.hold();
         }
 
@@ -515,7 +517,7 @@ pub fn Run(comptime T: type) type {
                     return null;
                 },
                 .commit => if (T.commit == .none) unreachable else {
-                    return r.committed(r.core.writer.receiveCommit(&r.waiting.commit.writes, &r.waiting.commit.survey, r.follow()));
+                    return r.committed(r.core.writer.receiveCommit(&r.waiting.commit, &r.survey, r.follow()));
                 },
             }
         }
@@ -641,6 +643,45 @@ pub fn WriteRows(comptime statements: anytype) type {
     return @Tuple(&types);
 }
 
+fn PlanGuards(comptime T: type) type {
+    return error{SetCountMiss} || if (@hasDecl(T, "Guards")) T.Guards else error{};
+}
+
+fn PlanDeferred(comptime T: type) type {
+    return if (@hasDecl(T, "Deferred")) T.Deferred else noreturn;
+}
+
+fn PlanAnswer(comptime T: type) type {
+    return struct {
+        verdict: union(enum) { committed: T.Result, declined, gone, deferred: PlanDeferred(T), failed: (T.Failure || PlanGuards(T) || error{ InvalidSession, StatementFailed, TooManyLookupKeys }) },
+        effect: ?T.Effect = null,
+    };
+}
+
+fn PlanWaiting(comptime Refusal: type) type {
+    return union(enum) {
+        none,
+        read,
+        queued,
+        last: store_access.WritePass(Refusal),
+        commit: store_access.WritePass(Refusal),
+
+        const Self = @This();
+        const Event = enum { read, queued, last, commit, received };
+
+        fn on(waiting: *Self, event: Event) void {
+            std.debug.assert((waiting.* == .none) == (event != .received));
+            waiting.* = switch (event) {
+                .read => .read,
+                .queued => .queued,
+                .last => .{ .last = .{} },
+                .commit => .{ .commit = .{} },
+                .received => .none,
+            };
+        }
+    };
+}
+
 pub fn Plan(comptime T: type) type {
     const lookups = if (@hasDecl(T, "lookups")) T.lookups else .{};
     const Head = store_access.HeadChange;
@@ -663,9 +704,9 @@ pub fn Plan(comptime T: type) type {
     }
     return struct {
         const Self = @This();
-        const Guards = error{SetCountMiss} || if (@hasDecl(T, "Guards")) T.Guards else error{};
+        const Guards = PlanGuards(T);
         const Writer = store_access.AccessOn(pathOf(T), .write, Guards);
-        const Deferred = if (@hasDecl(T, "Deferred")) T.Deferred else noreturn;
+        const Deferred = PlanDeferred(T);
         const Follow = struct {
             read: if (@hasDecl(T, "follow")) @typeInfo(@TypeOf(T.follow)).@"fn".return_type.? else ?*store_access.Unfollowed = null,
             sent: bool = false,
@@ -675,10 +716,7 @@ pub fn Plan(comptime T: type) type {
             }
         };
         pub const Decision = union(enum) { proceed: T.Values, declined, gone, failed: T.Failure, deferred: Deferred };
-        pub const Answer = struct {
-            verdict: union(enum) { committed: T.Result, declined, gone, deferred: Deferred, failed: (T.Failure || Guards || error{ InvalidSession, StatementFailed, TooManyLookupKeys }) },
-            effect: ?T.Effect = null,
-        };
+        pub const Answer = PlanAnswer(T);
         pub const Options = struct {
             cap: usize = cohort_max,
             credit: usize = cohort_max,
@@ -751,10 +789,12 @@ pub fn Plan(comptime T: type) type {
         };
         pub const Writes = WriteRows(T.writes);
 
-        fn read(plan: *Self, entry: *const store_core.Entry, inputs: []const T.Input, writer: *Writer) !void {
+        const Reader = store_access.AccessOn(pathOf(T), .read, error{});
+
+        fn queueRead(plan: *Self, r: *Resumable) void {
+            const inputs = plan.inputs;
             const keys = &plan.keys;
-            var lookup_keys: LookupKeys = undefined;
-            inline for (0..lookups.len) |k| lookup_keys[k] = .{};
+            inline for (0..lookups.len) |k| r.lookup_keys[k] = .{};
             for (inputs, 0..) |input, i| {
                 plan.answers[i] = .{ .verdict = .gone };
                 if (!@import("../session_id.zig").valid(&input.session)) {
@@ -766,21 +806,26 @@ pub fn Plan(comptime T: type) type {
                     @field(key, name) = @field(input, name);
                 }
                 keys.add(key);
-                if (lookups.len != 0) T.lookupKeys(&input, &lookup_keys);
+                if (lookups.len != 0) T.lookupKeys(&input, &r.lookup_keys);
             }
             if (keys.count == 0) return;
-            var reader = store_access.AccessOn(pathOf(T), .read, error{}).open(entry);
-            defer reader.deinit();
-            reader.readHeadsFor(writer);
-            var rows: PlanReader(T) = .{ .found = plan.found[0..inputs.len], .inputs = inputs };
-            if (@hasDecl(T, "ReadBuffer")) T.decodeInto(&rows.decoded, &plan.buffer);
-            reader.readEach(T.Read, keys.args(), inputs.len + 1, &rows);
+            r.reader = .open(r.entry);
+            r.reading = true;
+            r.reader.readHeadsFor(&r.writer);
+            r.rows = .{ .found = plan.found[0..inputs.len], .inputs = inputs };
+            if (@hasDecl(T, "ReadBuffer")) T.decodeInto(&r.rows.decoded, &plan.buffer);
+            r.reader.readEach(T.Read, keys.args(), inputs.len + 1, &r.rows);
             inline for (lookups, 0..) |S, k| {
                 plan.lookup_rows[k] = .{};
-                if (lookup_keys[k].count != 0) reader.read(S, lookup_keys[k].args(), &plan.lookup_rows[k]);
+                if (r.lookup_keys[k].count != 0) r.reader.read(S, r.lookup_keys[k].args(), &plan.lookup_rows[k]);
             }
-            try reader.run();
-            if (rows.invalid) return error.CorruptStore;
+            r.reader.sendRound();
+        }
+
+        fn checkRead(plan: *Self, r: *Resumable) !void {
+            const inputs = plan.inputs;
+            try r.reader.receiveRound();
+            if (r.rows.invalid) return error.CorruptStore;
             inline for (0..lookups.len) |k| for (plan.lookup_rows[k].slice()) |row| {
                 for (inputs) |input| {
                     if (input.id == row.id) break;
@@ -788,12 +833,14 @@ pub fn Plan(comptime T: type) type {
             };
         }
 
-        fn stage(plan: *Self, entry: *const store_core.Entry, inputs: []const T.Input, options: Options, writer: *Writer, follow: *Follow) !bool {
-            try plan.read(entry, inputs, writer);
+        fn stage(plan: *Self, r: *Resumable) !bool {
+            const entry = r.entry;
+            const inputs = plan.inputs;
+            const options = r.options;
+            const writer = &r.writer;
             if (builtin.is_test) if (options.testing) |hook| try hook.afterRead(hook.context, inputs);
             var counts: [T.writes.len]u64 = @splat(0);
-            var unknown: [rsql.HeadsRead.capacity]@import("../change_ring.zig").Id = undefined;
-            var pending: usize = 0;
+            r.pending = 0;
             for (inputs, 0..) |input, i| {
                 const answer = &plan.answers[i];
                 const row = if (plan.found[i]) |*found| found else continue;
@@ -833,8 +880,8 @@ pub fn Plan(comptime T: type) type {
                                         .unchanged => {},
                                         .changed => |change| plan.obligations.add(change),
                                         .unknown => {
-                                            unknown[pending] = row.head.ref;
-                                            pending += 1;
+                                            r.unknown[r.pending] = row.head.ref;
+                                            r.pending += 1;
                                         },
                                     }
                                 }
@@ -857,10 +904,12 @@ pub fn Plan(comptime T: type) type {
             }
             if (writer.phase == .lazy) return false;
             if (options.before_commit) |fault| return fault;
-            if (comptime @hasDecl(T, "follow")) follow.read = T.follow(plan.inputs[0], &plan.answers[0]);
-            if (moves and pending != 0) try writer.stepQueued() else follow.sent = try writer.stepLastWrites(follow.read);
-            if (moves) try T.Reconcile.run(writer, unknown[0..pending], Head.ObligationStatement);
+            if (comptime @hasDecl(T, "follow")) r.follow.read = T.follow(plan.inputs[0], &plan.answers[0]);
             return true;
+        }
+
+        fn reconcile(r: *Resumable) !void {
+            if (moves) try T.Reconcile.run(&r.writer, r.unknown[0..r.pending], Head.ObligationStatement);
         }
 
         fn matches(plan: *const Self, id: u64) Matches {
@@ -882,54 +931,232 @@ pub fn Plan(comptime T: type) type {
             return fitted;
         }
 
-        pub fn run(entry: *const store_core.Entry, inputs: []const T.Input, answers: []Answer, options: Options) !Selection {
-            const cap = if (entry.runsAlone()) @min(options.cap, 1) else @min(options.cap, cohort_max);
-            for ([_]usize{ cap, 1 }, 0..) |limit, attempt| {
-                const formed = form(inputs, limit, options.credit);
-                var selected = if (lookups.len == 0) formed else fit(inputs, formed);
-                if (selected.len == 0) {
+        pub fn run(entry: *const store_core.Entry, inputs: []const T.Input, answers: []Answer, options: Options) Resumable.Error!Selection {
+            var resumable: Resumable = undefined;
+            resumable.start(entry, inputs, answers, options);
+            defer resumable.deinit();
+            while (true) switch (resumable.advance()) {
+                .pending => if (!resumable.answered()) resumable.awaitAnswer(),
+                .done => |result| return result,
+            };
+        }
+
+        pub const Resumable = struct {
+            pub const Error = ErrorsOf(checkRead) || ErrorsOf(stage) || ErrorsOf(reconcile) || Writer.Error;
+
+            entry: *const store_core.Entry,
+            inputs: []const T.Input,
+            answers: []Answer,
+            options: Options,
+            attempt: u1,
+            selected: Selection,
+            extra: ?[]align(alignment) u8,
+            trips: if (store_core.metrics_enabled) u64 else void,
+            plan: *Self,
+            writer: Writer,
+            opened: bool,
+            reader: Reader,
+            reading: bool,
+            rows: PlanReader(T),
+            lookup_keys: LookupKeys,
+            follow: Follow,
+            unknown: [rsql.HeadsRead.capacity]@import("../change_ring.zig").Id,
+            pending: usize,
+            waiting: PlanWaiting(Writer.Error),
+            survey: store_core.SurveyPass,
+            testing_holds: if (builtin.is_test) u8 else void,
+
+            pub fn start(r: *Resumable, entry: *const store_core.Entry, inputs: []const T.Input, answers: []Answer, options: Options) void {
+                r.entry = entry;
+                r.inputs = inputs;
+                r.answers = answers;
+                r.options = options;
+                r.attempt = 0;
+                r.extra = null;
+                r.opened = false;
+                r.reading = false;
+                r.pending = 0;
+                r.waiting = .none;
+                r.testing_holds = if (builtin.is_test) 0 else {};
+            }
+
+            pub fn deinit(r: *Resumable) void {
+                r.endAttempt();
+            }
+
+            pub fn advance(r: *Resumable) Progress(Error!Selection) {
+                if (r.waiting == .none and !r.opened) if (r.begin()) |formed| return .{ .done = formed };
+                while (true) {
+                    if (builtin.is_test) if (r.testing_holds != 0) {
+                        r.testing_holds -= 1;
+                        return .pending;
+                    };
+                    if (!r.answered()) return .pending;
+                    const step = r.receive() catch |err| {
+                        if (r.failed(err)) |ended| return .{ .done = ended };
+                        if (r.begin()) |formed| return .{ .done = formed };
+                        continue;
+                    };
+                    if (step) |ended| return .{ .done = ended };
+                }
+            }
+
+            pub fn answered(r: *Resumable) bool {
+                return switch (r.waiting) {
+                    .none => true,
+                    .read => r.reader.answered(),
+                    .queued, .last, .commit => r.writer.answered(),
+                };
+            }
+
+            pub fn awaitAnswer(r: *Resumable) void {
+                switch (r.waiting) {
+                    .none => {},
+                    .read => r.reader.awaitAnswer(),
+                    .queued, .last, .commit => r.writer.awaitAnswer(),
+                }
+            }
+
+            fn hold(r: *Resumable, event: PlanWaiting(Writer.Error).Event) void {
+                r.waiting.on(event);
+                if (builtin.is_test) r.testing_holds = @intCast(testing_holds.fetchAdd(1, .monotonic) % 4);
+            }
+
+            fn begin(r: *Resumable) ?(Error!Selection) {
+                const entry = r.entry;
+                const options = r.options;
+                const cap = if (entry.runsAlone()) @min(options.cap, 1) else @min(options.cap, cohort_max);
+                const limit = if (r.attempt == 0) cap else 1;
+                const formed = form(r.inputs, limit, options.credit);
+                r.selected = if (lookups.len == 0) formed else fit(r.inputs, formed);
+                if (r.selected.len == 0) {
                     if (formed.len == 0) return formed;
-                    answers[formed.indices[0]] = .{ .verdict = .{ .failed = error.TooManyLookupKeys } };
+                    r.answers[formed.indices[0]] = .{ .verdict = .{ .failed = error.TooManyLookupKeys } };
                     return .{ .indices = formed.indices, .len = 1 };
                 }
-                std.debug.assert(answers.len >= inputs.len);
+                std.debug.assert(r.answers.len >= r.inputs.len);
                 const allocator = if (builtin.is_test) options.allocator else std.heap.page_allocator;
-                const extra = if (selected.len > 1) allocator.alignedAlloc(u8, .fromByteUnits(alignment), groupBytes(selected.len)) catch null else null;
-                defer if (extra) |space| allocator.free(space);
-                if (extra == null) selected.len = 1;
-                const trips = if (comptime store_core.metrics_enabled) entry.store.metricTrips() else {};
-                defer if (comptime store_core.metrics_enabled) entry.store.noteCohort(comptime metrics.transitionName(T), selected.len, trips);
-                const plan = entry.store.reportScratch(Self);
-                plan.prepare(selected.len, extra orelse &plan.single);
-                for (selected.slice(), 0..) |index, i| plan.inputs[i] = inputs[index];
-                var writer = Writer.open(entry);
-                defer writer.deinit();
-                var follow: Follow = .{};
-                const save = plan.stage(entry, plan.inputs, options, &writer, &follow) catch |err| {
-                    if (comptime @hasDecl(T, "follow")) T.followed(follow.read, null);
-                    try writer.abandon(options.faults);
-                    if (err != error.StatementFailed and !store_core.Ordinary.contains(Guards, err)) return err;
-                    if (attempt == 0) continue;
-                    const answer = &answers[selected.indices[0]];
-                    answer.* = .{ .verdict = .{ .failed = @errorCast(err) } };
-                    return selected;
-                };
-                if (save) {
-                    if (comptime @hasDecl(T, "follow")) {
-                        errdefer T.followed(follow.read, null);
-                        try writer.end(options.faults, writer.commitFollowed(follow.unsent()));
-                        T.followed(follow.read, &plan.answers[0]);
-                    } else try writer.end(options.faults, writer.commit());
+                r.extra = if (r.selected.len > 1) allocator.alignedAlloc(u8, .fromByteUnits(alignment), groupBytes(r.selected.len)) catch null else null;
+                if (r.extra == null) r.selected.len = 1;
+                r.trips = if (comptime store_core.metrics_enabled) entry.store.metricTrips() else {};
+                r.plan = entry.store.reportScratch(Self);
+                r.plan.prepare(r.selected.len, r.extra orelse &r.plan.single);
+                for (r.selected.slice(), 0..) |index, i| r.plan.inputs[i] = r.inputs[index];
+                r.writer = Writer.open(entry);
+                r.opened = true;
+                r.follow = .{};
+                r.plan.queueRead(r);
+                if (r.reading) r.hold(.read);
+                return null;
+            }
+
+            fn receive(r: *Resumable) !?(Error!Selection) {
+                const waiting = r.waiting;
+                switch (waiting) {
+                    .none => {},
+                    .read => {
+                        defer r.waiting.on(.received);
+                        defer r.closeReader();
+                        try r.plan.checkRead(r);
+                    },
+                    .queued => {
+                        r.waiting.on(.received);
+                        r.writer.receivePass(null);
+                        if (r.writer.failure) |err| return err;
+                        try reconcile(r);
+                        return r.sendCommit();
+                    },
+                    .last => {
+                        defer r.waiting.on(.received);
+                        r.follow.sent = try r.writer.receiveLastWrites(&r.waiting.last, &r.survey, r.follow.read);
+                    },
+                    .commit => {
+                        defer r.waiting.on(.received);
+                        return r.committed();
+                    },
                 }
-                if (Deferred != noreturn and options.stop_on_first_deferred and plan.answers[0].verdict == .deferred) {
-                    answers[selected.indices[0]] = plan.answers[0];
+                if (waiting == .last) {
+                    try reconcile(r);
+                    return r.sendCommit();
+                }
+                if (!try r.plan.stage(r)) return r.scatter();
+                if (moves and r.pending != 0) {
+                    r.writer.sendPass();
+                    r.hold(.queued);
+                } else {
+                    r.hold(.last);
+                    r.writer.sendLastWrites(&r.waiting.last, &r.survey, r.follow.read);
+                }
+                return null;
+            }
+
+            fn sendCommit(r: *Resumable) ?(Error!Selection) {
+                r.hold(.commit);
+                r.writer.sendCommit(&r.waiting.commit, &r.survey, r.follow.unsent());
+                return null;
+            }
+
+            fn committed(r: *Resumable) Error!Selection {
+                const result = r.writer.end(r.options.faults, r.writer.receiveCommit(&r.waiting.commit, &r.survey, r.follow.unsent()));
+                result catch |err| {
+                    if (comptime @hasDecl(T, "follow")) T.followed(r.follow.read, null);
+                    r.endAttempt();
+                    return err;
+                };
+                if (comptime @hasDecl(T, "follow")) T.followed(r.follow.read, &r.plan.answers[0]);
+                return r.scatter().?;
+            }
+
+            fn scatter(r: *Resumable) ?(Error!Selection) {
+                defer r.endAttempt();
+                const plan = r.plan;
+                const selected = r.selected;
+                if (Deferred != noreturn and r.options.stop_on_first_deferred and plan.answers[0].verdict == .deferred) {
+                    r.answers[selected.indices[0]] = plan.answers[0];
                     return .{ .indices = selected.indices, .len = 1 };
                 }
-                for (selected.slice(), 0..) |index, i| answers[index] = plan.answers[i];
+                for (selected.slice(), 0..) |index, i| r.answers[index] = plan.answers[i];
                 return selected;
             }
-            unreachable;
-        }
+
+            fn failed(r: *Resumable, err: Error) ?(Error!Selection) {
+                r.closeReader();
+                if (comptime @hasDecl(T, "follow")) T.followed(r.follow.read, null);
+                r.writer.abandon(r.options.faults) catch |abandoned| {
+                    r.endAttempt();
+                    return abandoned;
+                };
+                const selected = r.selected;
+                r.endAttempt();
+                if (err != error.StatementFailed and !store_core.Ordinary.contains(Guards, err)) return err;
+                if (r.attempt == 0) {
+                    r.attempt = 1;
+                    return null;
+                }
+                r.answers[selected.indices[0]] = .{ .verdict = .{ .failed = @errorCast(err) } };
+                return selected;
+            }
+
+            fn closeReader(r: *Resumable) void {
+                if (!r.reading) return;
+                r.reading = false;
+                r.reader.deinit();
+            }
+
+            fn endAttempt(r: *Resumable) void {
+                r.closeReader();
+                if (r.opened) {
+                    r.opened = false;
+                    r.writer.deinit();
+                    if (comptime store_core.metrics_enabled) r.entry.store.noteCohort(comptime metrics.transitionName(T), r.selected.len, r.trips);
+                }
+                if (r.extra) |space| {
+                    const allocator = if (builtin.is_test) r.options.allocator else std.heap.page_allocator;
+                    allocator.free(space);
+                    r.extra = null;
+                }
+            }
+        };
     };
 }
 
