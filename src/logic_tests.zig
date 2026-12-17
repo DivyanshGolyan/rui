@@ -183,6 +183,7 @@ const cores = .{
     .{ "defaults_report.zig", @import("defaults_report.zig") },
     .{ "descriptor_capacity.zig", @import("descriptor_capacity.zig") },
     .{ "diagnostic.zig", @import("diagnostic.zig") },
+    .{ "diagnostic_read.zig", @import("diagnostic_read.zig") },
     .{ "display_text.zig", @import("display_text.zig") },
     .{ "download_policy.zig", @import("download_policy.zig") },
     .{ "draft_check_scope.zig", @import("draft_check_scope.zig") },

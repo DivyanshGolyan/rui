@@ -49,3 +49,147 @@ test "retry settlement adds actual entropy after the provider deadline" {
         }
     }.run);
 }
+
+test "failure facts fold the winning 401 claim and its retry exactly once" {
+    const api = @import("../../diagnostic_read.zig");
+    const model = @import("../domain/model_settlement.zig");
+    const Evidence = @import("../../diagnostic.zig").Evidence;
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "facts-config");
+            try submitTestMessage(&storage, &tmp, "facts-input", "facts-message", session.slice(), "retry");
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const subject: api.Subject = .{ .model = .{ .operation = binding.operation_id, .attempt = binding.attempt_ordinal } };
+            var request: api.Request = .{ .selector = .{ .one = subject } };
+            try request.session.set(session.slice());
+            var page: api.Page = undefined;
+            const claim: Evidence = .{ .primary = .{ .cause = .{ .http = 401 }, .effect = .answered } };
+            try std.testing.expect(!try storage.claimModelAuthRefreshObserved(binding, .{}));
+            try storage.readDiagnostics(&request, &page);
+            try std.testing.expectEqual(0, page.count);
+            try std.testing.expect(try storage.claimModelAuthRefreshObserved(binding, claim));
+            try std.testing.expect(!try storage.claimModelAuthRefreshObserved(binding, claim));
+            try storage.readDiagnostics(&request, &page);
+            try std.testing.expectEqual(1, page.count);
+            try std.testing.expect(page.rows[0].claimed and !page.rows[0].settled);
+            try std.testing.expectEqualDeep(claim, page.rows[0].evidence.?);
+            const legacy: model.ModelFailure = .{ .uncorrelated = "provider_http_401" };
+            const failure = legacy.withEvidence(.{ .renewal = .{ .effect = .answered } });
+            try storage.settleModelAttemptFailure(binding, failure, .refreshed, .{});
+            try std.testing.expectError(error.StaleAttemptBinding, storage.settleModelAttemptFailure(binding, failure, .refreshed, .{}));
+            request.selector = .{ .list = null };
+            try storage.readDiagnostics(&request, &page);
+            try std.testing.expectEqual(1, page.count);
+            const row = page.rows[0];
+            try std.testing.expect(row.claimed and row.settled);
+            try std.testing.expectEqualDeep(subject, row.subject);
+            try std.testing.expectEqualDeep(claim.primary, row.evidence.?.primary);
+            try std.testing.expectEqual(.answered, row.evidence.?.renewal.?.effect);
+            try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT retry_due_at_ms FROM model_call", .{}), row.retry_due_ms.?);
+            try std.testing.expectEqual(2, try store_testing.queryU64(&storage, "SELECT count(*) FROM failure_fact", .{}));
+        }
+    }.run);
+}
+
+test "failure facts seek through action edges, missing owners and stale session incarnations" {
+    const api = @import("../../diagnostic_read.zig");
+    const shared = @import("../tests.zig");
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try shared.configureTestSessionAsk(&storage, "facts-action-config");
+            const other = try configureTestSession(&storage, "facts-other");
+            try submitTestMessage(&storage, &tmp, "facts-action-input", "facts-action-message", session.slice(), "propose");
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try shared.settleTwoActionsForTesting(&storage, &tmp, binding, "facts-action-metadata");
+            const id = try store_testing.queryU64(&storage, "SELECT min(action_id) FROM action_operation", .{});
+            const evidence: @import("../../diagnostic.zig").Evidence = .{ .primary = .{ .cause = .interrupted, .effect = .possible } };
+            const payload = store_testing.Blob{ .bytes = &evidence.encode() };
+            const insert = "INSERT INTO failure_fact(session_ref,session_created_seq,owner_kind,owner_id,occurrence,edge,observed_at,facts_v1) ";
+            try store_testing.exec(&storage, insert ++
+                "WITH RECURSIVE sequence(value) AS (SELECT 1 UNION ALL SELECT value+1 FROM sequence WHERE value<16) " ++
+                "SELECT session_ref,created_seq,2,?1,value,1,100,?2 FROM session CROSS JOIN sequence WHERE session_ref=?3", .{ id, payload, session.slice() });
+            try store_testing.exec(&storage, insert ++ "SELECT session_ref,created_seq,2,?1,16,2,101,zeroblob(64) FROM session WHERE session_ref=?2", .{ id, session.slice() });
+            try store_testing.exec(&storage, insert ++ "SELECT session_ref,created_seq+1,2,?1,16,3,102,?2 FROM session WHERE session_ref=?3", .{ id, payload, session.slice() });
+            try store_testing.exec(&storage, insert ++ "SELECT session_ref,created_seq,2,?1,1,1,103,?2 FROM session WHERE session_ref=?3", .{ id, payload, other.slice() });
+            var request: api.Request = .{};
+            try request.session.set(session.slice());
+            var page: api.Page = undefined;
+            try storage.readDiagnostics(&request, &page);
+            try std.testing.expectEqual(api.Page.capacity, page.count);
+            for (page.rows, 1..) |row, occurrence| {
+                try std.testing.expectEqual(occurrence, row.subject.action.occurrence);
+                try std.testing.expectEqual(.attempted, row.subject.action.edge);
+                try std.testing.expectEqualDeep(evidence, row.evidence.?);
+            }
+            const cursor = page.next.?;
+            request.selector = .{ .list = cursor };
+            try storage.readDiagnostics(&request, &page);
+            try std.testing.expectEqual(1, page.count);
+            try std.testing.expect(page.next == null);
+            try std.testing.expectEqual(.unattempted, page.rows[0].subject.action.edge);
+            try std.testing.expect(page.rows[0].evidence == null);
+            request.selector = .{ .one = cursor.after };
+            try storage.readDiagnostics(&request, &page);
+            try std.testing.expectEqual(1, page.count);
+            try std.testing.expectEqualDeep(cursor.after, page.rows[0].subject);
+            try request.session.set(other.slice());
+            try storage.readDiagnostics(&request, &page);
+            try std.testing.expectEqual(0, page.count);
+            request.selector = .{ .list = null };
+            try storage.readDiagnostics(&request, &page);
+            try std.testing.expectEqual(0, page.count);
+            request.selector = .{ .list = cursor };
+            try std.testing.expectError(error.InvalidCursor, storage.readDiagnostics(&request, &page));
+            try request.session.set(session.slice());
+            request.selector.list.?.created_seq += 1;
+            try std.testing.expectError(error.InvalidCursor, storage.readDiagnostics(&request, &page));
+        }
+    }.run);
+}
+
+test "failure facts mark only displaced model attempts and close without a fifth attempt" {
+    const api = @import("../../diagnostic_read.zig");
+    const shared = @import("../tests.zig");
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "lost-config");
+            try submitTestMessage(&storage, &tmp, "lost-input", "lost-message", session.slice(), "lost");
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            var request: api.Request = .{};
+            try request.session.set(session.slice());
+            var page: api.Page = undefined;
+            for (1..retry_policy.maximum_attempts) |attempt| {
+                const replacement = (try shared.admitRetryForTesting(&storage)).?.permit.binding;
+                try std.testing.expectEqual(attempt + 1, replacement.attempt_ordinal);
+                try storage.readDiagnostics(&request, &page);
+                try std.testing.expectEqual(attempt, page.count);
+            }
+            try std.testing.expect(try storage.recoverOneExhaustedModelAttempt(ActiveOperationFilter.empty()));
+            try std.testing.expect(!try storage.recoverOneExhaustedModelAttempt(ActiveOperationFilter.empty()));
+            try storage.readDiagnostics(&request, &page);
+            try std.testing.expectEqual(retry_policy.maximum_attempts, page.count);
+            for (page.rows[0..page.count], 1..) |row, ordinal| {
+                try std.testing.expectEqual(binding.operation_id, row.subject.model.operation);
+                try std.testing.expectEqual(ordinal, row.subject.model.attempt);
+                try std.testing.expect(row.evidence.?.primary.cause == .interrupted);
+                try std.testing.expectEqual(.possible, row.evidence.?.primary.effect);
+                try std.testing.expect(row.retry_due_ms == null);
+            }
+        }
+    }.run);
+}

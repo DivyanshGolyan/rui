@@ -278,6 +278,27 @@ fn copySqliteHistory(seed: *const Built, tmp: *std.testing.TmpDir, format: u32) 
     return copy;
 }
 
+test "schema 167 preserves prior sessions without inventing failure facts" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: store_core.Store = undefined;
+            try openAt(case, &storage, &tmp, std.testing.io, &.{ .format = 166 });
+            defer storage.close() catch unreachable;
+            const api = @import("../diagnostic_read.zig");
+            var request: api.Request = .{};
+            try request.session.set("d8mv7p");
+            var page: api.Page = undefined;
+            try storage.readDiagnostics(&request, &page);
+            try std.testing.expectEqual(0, page.count);
+            try std.testing.expect(page.next == null);
+            try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM failure_fact", .{}));
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref='d8mv7p' AND created_seq=1", .{}));
+        }
+    }.run);
+}
+
 test "schema 165 migrates only missing ending effects in sender position order" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

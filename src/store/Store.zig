@@ -92,6 +92,8 @@ const MessageReply = command_domain.MessageReply;
 const ModelAdmissionKind = model_admission_domain.ModelAdmissionKind;
 const DispatchWork = model_admission_domain.DispatchWork;
 const ModelFailure = model_settlement_domain.ModelFailure;
+const Evidence = @import("../diagnostic.zig").Evidence;
+const diagnostic_read = @import("../diagnostic_read.zig");
 const ModelFailureClass = model_settlement_domain.ModelFailureClass;
 const ModelInterruptionReply = command_domain.ModelInterruptionReply;
 const ModelOperationKind = historical_domain.ModelOperationKind;
@@ -1536,6 +1538,19 @@ pub const Store = struct {
         read,
     };
 
+    pub fn readDiagnostics(self: *Store, request: *const diagnostic_read.Request, out: *diagnostic_read.Page) !void {
+        try request.validate();
+        return self.queue().run(readDiagnosticsHeld, .{ self, request, out });
+    }
+
+    fn readDiagnosticsHeld(self: *Store, request: *const diagnostic_read.Request, out: *diagnostic_read.Page) !void {
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: EdgeReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finishSessionRead(Ordinary.page, @import("domain/diagnostic_read.zig").read(&access, request, out));
+    }
+
     pub fn activityPage(self: *Store, request: *const activity_read.ActivityPage, out: *activity_facts.Page) !void {
         try request.validate();
         const answer: ActivityAnswer = if (self.unchangedSession(activitySince(request))) |token| .{ .not_modified = token } else try self.queue().run(activityPageHeld, .{ self, request, out });
@@ -2937,11 +2952,16 @@ pub const Store = struct {
     }
 
     pub fn claimModelAuthRefresh(self: *Store, binding: AttemptBinding) !bool {
-        return self.queue().write(claimModelAuthRefreshHeld, .{ self, binding });
+        return self.claimModelAuthRefreshObserved(binding, .{ .primary = .{ .cause = .{ .http = 401 }, .effect = .answered } });
     }
 
-    fn claimModelAuthRefreshHeld(self: *Store, binding: AttemptBinding) !bool {
-        return transition.apply(self, model_settlement_domain.ClaimAuthRefresh, .{ .binding = binding }, .{});
+    pub fn claimModelAuthRefreshObserved(self: *Store, binding: AttemptBinding, evidence: Evidence) !bool {
+        if (!@import("domain/diagnostic.zig").validClaim(evidence)) return false;
+        return self.queue().write(claimModelAuthRefreshHeld, .{ self, binding, evidence });
+    }
+
+    fn claimModelAuthRefreshHeld(self: *Store, binding: AttemptBinding, evidence: Evidence) !bool {
+        return transition.apply(self, model_settlement_domain.ClaimAuthRefresh, .{ .binding = binding, .evidence = evidence }, .{});
     }
 
     pub fn settleModelAttemptFailure(

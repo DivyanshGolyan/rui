@@ -700,6 +700,24 @@ const written_tables = blk: {
             .without_rowid = true,
         },
         .{
+            .name = "failure_fact",
+            .columns = &.{
+                .{ .name = "session_ref", .type = .{ .text = .{ .min = 6, .max = 6 } }, .text_role = .exact },
+                .{ .name = "session_created_seq", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "owner_kind", .type = .int, .range = .{ .min = 1, .max = 2 } },
+                .{ .name = "owner_id", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "occurrence", .type = .int, .range = .{ .min = 0 } },
+                .{ .name = "edge", .type = .int, .range = .{ .min = 1, .max = 3 } },
+                .{ .name = "observed_at", .type = .int, .range = .{ .min = 0 } },
+                .{ .name = "retry_due_ms", .type = .int, .nullable = true, .range = .{ .min = 0 } },
+                .{ .name = "facts_v1", .type = .{ .bytes = .{ .min = 64, .max = 64 } } },
+            },
+            .primary_key = &.{ "session_ref", "session_created_seq", "owner_kind", "owner_id", "occurrence", "edge" },
+            .owned_through = &.{references("session_ref", "session", session_reference)},
+            .owner = "session_ref",
+            .without_rowid = true,
+        },
+        .{
             .name = "session_inbox",
             .columns = &.{
                 .{ .name = "inbox_id", .type = .int, .range = .{ .min = 1 } },
