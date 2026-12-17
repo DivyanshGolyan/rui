@@ -18,6 +18,27 @@ const TestingSteps = shared_fixtures.TestingSteps;
 const expectDenseSessionPositions = shared_fixtures.expectDenseSessionPositions;
 const expectOnlyForwardsThenIdle = shared_fixtures.expectOnlyForwardsThenIdle;
 
+const ApprovalTrace = struct {
+    database: *c.sqlite3,
+    positioned_reads: usize = 0,
+    transactional_reads: usize = 0,
+    receipts: usize = 0,
+    authorizations: usize = 0,
+
+    fn traced(_: c_uint, context: ?*anyopaque, _: ?*anyopaque, text: ?*anyopaque) callconv(.c) c_int {
+        const trace: *ApprovalTrace = @ptrCast(@alignCast(context.?));
+        const sql = std.mem.span(@as([*:0]const u8, @ptrCast(text.?)));
+        const inside = c.sqlite3_get_autocommit(trace.database) == 0;
+        if (std.mem.indexOf(u8, sql, "session_inbox") != null and std.mem.indexOf(u8, sql, "f.position IS NOT NULL") != null) {
+            trace.positioned_reads += 1;
+            if (inside) trace.transactional_reads += 1;
+        }
+        if (inside and std.mem.startsWith(u8, sql, "INSERT INTO command(")) trace.receipts += 1;
+        if (inside and std.mem.startsWith(u8, sql, "UPDATE action_operation ") and std.mem.indexOf(u8, sql, "authorized=1") != null) trace.authorizations += 1;
+        return 0;
+    }
+};
+
 test "K4 ancestor approvals preserve origin and require delivered authority" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -54,13 +75,45 @@ test "K4 ancestor approvals preserve origin and require delivered authority" {
         }
     }
     var allow: protocol.PermissionDecisionCommand = .{ .action_id = action, .decision = .allow_once };
-    try allow.key.set("k4-allow");
+    try allow.key.set("k4-undelivered");
     try allow.session.set(root.slice());
-    try std.testing.expect(storage.decidePermission(&allow, .{}) == .accepted);
+    const early = storage.decidePermission(&allow, .{}).rejected;
+    try std.testing.expect(early.replayed and early.code == .target_mismatch);
+    try allow.key.set("k4-allow");
+    {
+        const deferral = storage.queue().deferOnThisThread();
+        defer deferral.end();
+        var trace: ApprovalTrace = .{ .database = storage.sqliteDatabase() };
+        _ = c.sqlite3_trace_v2(trace.database, c.SQLITE_TRACE_STMT, ApprovalTrace.traced, &trace);
+        defer _ = c.sqlite3_trace_v2(trace.database, 0, null, null);
+        try std.testing.expect(storage.decidePermission(&allow, .{}) == .accepted);
+        try std.testing.expectEqual(1, trace.positioned_reads);
+        try std.testing.expectEqual(1, trace.receipts);
+        try std.testing.expectEqual(1, trace.authorizations);
+        const history = try store_core.activityPageForTesting(&storage, .{ .session = root, .kinds = .initOne(.approval_requested) });
+        try std.testing.expectEqualDeep(own.items[0].value.approval_requested, history.items[0].value.approval_requested);
+        try std.testing.expect(trace.positioned_reads > 1);
+        try std.testing.expectEqual(0, trace.transactional_reads);
+        try std.testing.expectEqual(storage.commitGeneration(), storage.settledGeneration());
+    }
     const replay = storage.decidePermission(&allow, .{});
     try std.testing.expect(replay == .accepted);
     try std.testing.expect(replay.accepted.replayed);
+    var changed = allow;
+    changed.session = child;
+    try std.testing.expect(storage.decidePermission(&changed, .{}) == .conflict);
+    changed = allow;
+    changed.decision = .deny;
+    try std.testing.expect(storage.decidePermission(&changed, .{}) == .conflict);
+    try changed.key.set("k4-stale");
+    try std.testing.expectEqual(.action_not_pending, storage.decidePermission(&changed, .{}).rejected.code);
+    try std.testing.expect(storage.decidePermission(&changed, .{}).rejected.replayed);
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT authorized FROM action_operation WHERE action_id=?1 AND session_ref=?2", .{ action, child.slice() }));
+    const other = own.items[1].value.approval_requested.action;
+    try store_testing.sqlite_only.exec(&storage, "UPDATE session_inbox SET source_ref=?1 WHERE target_ref=?2 AND kind='approval' AND source_id=?3", .{ stranger.slice(), root.slice(), other });
+    changed.action_id = other;
+    try changed.key.set("k4-wrong-origin");
+    try std.testing.expectEqual(.target_mismatch, storage.decidePermission(&changed, .{}).rejected.code);
 }
 
 test "K4 ancestor denial positions results in child and continues child turn" {
@@ -98,19 +151,18 @@ test "K4 ancestor denial positions results in child and continues child turn" {
             try std.testing.expectEqualStrings(child.slice(), actual.value.approval_requested.session.slice());
         }
     }
-    var allow: protocol.PermissionDecisionCommand = .{ .action_id = action, .decision = .deny };
-    try allow.key.set("k4-allow");
-    try allow.session.set(root.slice());
-    try std.testing.expect(storage.decidePermission(&allow, .{}) == .accepted);
-    const replay = storage.decidePermission(&allow, .{});
-    try std.testing.expect(replay == .accepted);
-    try std.testing.expect(replay.accepted.replayed);
-    const target_statement = try sqlite.prepare(storage.sqliteDatabase(), "SELECT target FROM command WHERE command_key='k4-allow'");
-    defer _ = c.sqlite3_finalize(target_statement);
-    try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(target_statement));
-    var target: protocol.Bounded(protocol.max_session_bytes) = .{};
-    try sqlite.readText(target_statement, 0, &target);
-    try std.testing.expectEqualStrings(root.slice(), target.slice());
+    var first: protocol.PermissionDecisionCommand = .{ .action_id = action, .decision = .deny, .session = root };
+    try first.key.set("k4-deny-first");
+    try std.testing.expect(storage.decidePermission(&first, .{ .before_commit = true }) == .infrastructure_failure);
+    try storage.close();
+    try testingStore(&storage, &tmp, std.testing.io);
+    try std.testing.expect(!try storage.commandExists(first.key.slice()));
+    try std.testing.expect(!storage.decidePermission(&first, .{}).accepted.replayed);
+    try std.testing.expect(storage.decidePermission(&first, .{}).accepted.replayed);
+    const saved = try store_testing.observeCommandForTesting(&storage, first.key.slice());
+    try std.testing.expectEqualStrings(root.slice(), saved.target.slice());
+    try std.testing.expectEqual(action, saved.kind.permission_decision.action_id);
+    try std.testing.expectEqual(.deny, saved.kind.permission_decision.decision);
     const second = own.items[1].value.approval_requested.action;
     var deny: protocol.PermissionDecisionCommand = .{ .action_id = second, .decision = .deny };
     try deny.key.set("k4-deny-second");
