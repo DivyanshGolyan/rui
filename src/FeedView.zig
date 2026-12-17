@@ -282,11 +282,13 @@ fn retireCopyOnMotion(self: *Self) bool {
     return true;
 }
 
-fn retireForNewPress(self: *Self) bool {
-    const held = self.selection orelse return false;
-    if (!held.replacedByPress()) return false;
-    self.selection = null;
+fn retireForPress(self: *Self, button: vaxis.Mouse.Button) bool {
+    self.tile_press = null;
     self.retry_press = null;
+    const held = self.selection orelse return false;
+    const wheel = @import("widgets/pointer.zig").isWheel(button);
+    if (!held.replacedByPress(if (wheel) .scroll else .button)) return false;
+    self.selection = null;
     return true;
 }
 
@@ -294,7 +296,7 @@ pub fn capturePointerLifecycle(self: *Self, ctx: *vxfw.EventContext, value: vaxi
     switch (value.type) {
         .press => {
             if (value.button != .left or buttonOf(value).modified) self.reveal.interrupt();
-            if (self.retireForNewPress()) ctx.redraw = true;
+            if (self.retireForPress(value.button)) ctx.redraw = true;
             return false;
         },
         .motion => {
@@ -755,7 +757,6 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse, hit: ?Hit) !v
         ctx.consumeAndRedraw();
         return;
     };
-    if (value.type == .press) _ = self.cancelQuote();
     if (try self.tilePressed(ctx, handler, value, at, hit)) return;
     if (try self.retryPressed(ctx, handler, value, at, hit)) return;
     switch (value.type) {
@@ -786,8 +787,7 @@ fn tilePressed(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: va
             }
             return true;
         },
-        .press => self.tile_press = null,
-        .motion => {},
+        .press, .motion => {},
     }
     return false;
 }
@@ -809,8 +809,7 @@ fn retryPressed(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: v
             if (handler.on_retry) |retry| try retry(handler.userdata, ctx, target.retry);
             return true;
         },
-        .press => self.retry_press = null,
-        .motion => {},
+        .press, .motion => {},
     }
     return false;
 }
@@ -1630,7 +1629,7 @@ test "FeedView retry click cancels drag departure and lost eligibility or ending
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = gpa, .cmds = .empty };
     defer ctx.cmds.deinit(gpa);
     const at: Cell = .{ .row = 3, .col = 42 };
-    const Cases = enum { drag_same, drag_away_back, release_elsewhere, leave, held, unkeyed, other_ending, hidden_press, disabled, no_press };
+    const Cases = enum { drag_same, drag_away_back, release_elsewhere, leave, scroll, held, unkeyed, other_ending, hidden_press, disabled, no_press };
     for (std.enums.values(Cases)) |case| {
         var props: Self.Props = .{ .caps = .{ .width = .unicode }, .retry = if (case != .disabled) latest else null };
         try presentFrame(&view, arena.allocator(), props);
@@ -1640,6 +1639,7 @@ test "FeedView retry click cancels drag departure and lost eligibility or ending
         }
         if (case != .no_press) try retryMouse(&view, &ctx, at, .press);
         switch (case) {
+            .scroll => try std.testing.expect(!view.capturePointerLifecycle(&ctx, .{ .row = 0, .col = 0, .button = .wheel_up, .type = .press, .mods = .{} })),
             .drag_same => try retryMouse(&view, &ctx, at, .drag),
             .drag_away_back => {
                 try retryMouse(&view, &ctx, .{ .row = 3, .col = 0 }, .drag);
@@ -3174,6 +3174,7 @@ fn quoteIntentWitness() !void {
         try quoteReport(&view, &ctx, if (backwards) "\x1b[<8;4;3M" else "\x1b[<8;1;1M");
         try std.testing.expect(view.selection.?.purpose == .quote);
         try quoteReport(&view, &ctx, if (backwards) "\x1b[<32;1;1M" else "\x1b[<32;4;3M");
+        if (backwards) try quoteReport(&view, &ctx, "\x1b[<64;1;1M");
         _ = try testFrame(&view, arena.allocator(), 16, 4);
         try quoteReport(&view, &ctx, if (backwards) "\x1b[<0;1;1m" else "\x1b[<0;4;3m");
         try std.testing.expectEqualStrings("left\n> 雪e\u{301}\n>\n> last\nRIGHT", input.composition().bytes);
@@ -3588,6 +3589,11 @@ test "a click on a drawn tile opens its image once, on release on the same cell,
     try std.testing.expectEqual(@as(usize, 2), clicks.at);
     try std.testing.expectEqual(@as(usize, 6), clicks.total);
 
+    try retryMouse(&view, &ctx, .{ .row = 2, .col = 45 }, .press);
+    try std.testing.expect(!view.capturePointerLifecycle(&ctx, .{ .row = 0, .col = 0, .button = .wheel_down, .type = .press, .mods = .{} }));
+    try retryMouse(&view, &ctx, .{ .row = 2, .col = 45 }, .release);
+    try std.testing.expectEqual(@as(usize, 1), clicks.count);
+
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 23 }, .press);
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 34 }, .drag);
     try retryMouse(&view, &ctx, .{ .row = 2, .col = 34 }, .release);
@@ -3904,6 +3910,11 @@ test "SUI-112 painted message links open on plain clicks while drags select" {
         try std.testing.expectEqualStrings(url, actions.uri[0..actions.len]);
         try std.testing.expectEqual(@as(usize, 0), clipboardCommands(&ctx));
     }
+    try retryMouse(&view, &ctx, at, .press);
+    try quoteReport(&view, &ctx, "\x1b[<64;3;1M");
+    try retryMouse(&view, &ctx, at, .release);
+    try std.testing.expectEqual(@as(usize, 2), actions.count);
+    try std.testing.expectEqual(@as(usize, 0), clipboardCommands(&ctx));
     const link_space: Cell = .{ .row = at.row, .col = at.col + 3 };
     for ([_]Cell{ link_space, adjacent orelse return error.MissingAdjacent, other orelse return error.MissingLocal }) |inert| {
         try retryMouse(&view, &ctx, inert, .motion);
@@ -4478,7 +4489,10 @@ test "FeedView semantic selection follows a column through scrolling and prepend
         try quoteReport(&view, &ctx, "\x1b[<0;9;2M");
         try quoteReport(&view, &ctx, "\x1b[<32;9;7M");
         switch (case) {
-            .scroll => view.scroll(1),
+            .scroll => {
+                try quoteReport(&view, &ctx, "\x1b[<65;9;3M");
+                view.scroll(1);
+            },
             .unchanged_pointer, .moved_pointer => {
                 try window.prepend(&.{.{ .key = .{ .position = 10 }, .text = .{ .bytes = "older\n" } }});
                 try quoteReport(&view, &ctx, if (case == .unchanged_pointer) "\x1b[<0;9;7m" else "\x1b[<0;3;2m");
