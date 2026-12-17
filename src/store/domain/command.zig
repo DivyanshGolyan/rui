@@ -2369,13 +2369,14 @@ pub const AcknowledgeDelivery = struct {
         creation: ?CreateIdentity = null,
     };
     pub const Outcome = struct { text: rsql.Blob(160) = .{}, shown: action_domain.Shown };
-    pub const Result = enum { recorded, verify_create };
+    pub const Result = enum { recorded, verify_create, deferred };
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = Declined || error{SetCountMiss};
     pub const Declined = error{DeliveryAlreadyAnswered};
 
     input: Input,
     pending: peer.pending_completion.Result = null,
+    retirement: *peer.Children = undefined,
     create: *struct {
         header: creation_domain.Command = undefined,
         edge: peer.Children = .{},
@@ -2418,7 +2419,18 @@ pub const AcknowledgeDelivery = struct {
     pub fn step(t: *AcknowledgeDelivery, r: *transition.Round(AcknowledgeDelivery), ran: ?rounds.At) !transition.Next(AcknowledgeDelivery) {
         const input = &t.input;
         switch (input.mail.row.kind) {
-            .stop, .ending, .input, .event, .owed => try peer.record(r, input.mail, &input.reply),
+            .stop => {
+                if (!input.reply.accepted or !input.reply.present) {
+                    if (ran == null) {
+                        t.retirement = try peer.Children.checkStop(r, input.mail, &input.reply);
+                        return .{ .round = .facts };
+                    }
+                    if (t.retirement.order.blocked) return .{ .done = .deferred };
+                    try t.retirement.apply(r);
+                }
+                try peer.record(r, input.mail, &input.reply);
+            },
+            .ending, .input, .event, .owed => try peer.record(r, input.mail, &input.reply),
             .message, .create => if (try t.completeRequest(r, ran)) |next| return next,
         }
         if (r.faults().before_commit) return error.InjectedCommitFailure;
@@ -2439,7 +2451,7 @@ pub const AcknowledgeDelivery = struct {
                 t.create.* = .{};
                 const with_choice = id.command.source.agent() and t.input.reply.accepted;
                 try creation_domain.readCommand(r, id.key, &t.create.header, if (with_choice) &t.create.saved else null);
-                t.create.edge.check(r, &.{.{ .session = row.sender_ref.bytes, .parent_seq = row.sender_seq, .child = row.target_ref, .child_seq = row.target_seq }});
+                t.create.edge.checkCreate(r, mail);
             }
             if (t.claimTool()) |tool| r.read(action_domain.claimed_action, .{
                 .action_id = row.cause_position.get(),

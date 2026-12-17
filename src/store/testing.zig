@@ -1148,7 +1148,7 @@ fn planRows(storage: *Store, arena: std.mem.Allocator, name: []const u8) ![]cons
     return rows;
 }
 
-fn storeIdentity(storage: *Store, arena: std.mem.Allocator) ![32]u8 {
+pub fn storeIdentity(storage: *Store, arena: std.mem.Allocator) ![32]u8 {
     const info = try tableRows(storage, arena, "store");
     if (info.rows.len != 1) return error.CorruptStore;
     const id = info.rows[0][columnIndex(info.names, "store_id")] orelse return error.CorruptStore;

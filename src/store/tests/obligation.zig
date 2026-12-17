@@ -1158,3 +1158,45 @@ test "a stop that selected no Turn decides work only through the input it exclud
         }
     }.run);
 }
+
+test "creation Stop cleanup skips pending births in mixed batches through installation and abort" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ false, true }) |abort| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const create = try @import("creation.zig").postConfigure(&storage);
+                const pending: peer.Children.Edge = .{
+                    .session = create.row.sender_ref.bytes,
+                    .parent_seq = create.row.sender_seq,
+                    .child = create.row.target_ref,
+                    .child_seq = create.row.target_seq,
+                };
+                const prior = try configureTestSession(&storage, "prior");
+                try store_testing.attach(&storage, &pending.session, prior.slice());
+                var other = pending;
+                other.child = try .from(prior.slice());
+                other.child_seq = try store_testing.queryU64(&storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{prior.slice()});
+                try store_testing.exec(&storage, "UPDATE session_child SET last_mail_id=41 WHERE child_ref=?1", .{prior.slice()});
+                try LocalChanges.run(&storage, .{ .retire = &.{ pending, other, pending, other } });
+                try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_child WHERE child_ref=?1 AND retired=1 AND since IS NULL AND last_mail_id=41", .{prior.slice()}));
+                try expectPending(&storage, &create);
+                if (abort) {
+                    const key = try @import("../domain/command.zig").CreateIdentity.mailKey(&create);
+                    try std.testing.expectEqual(.aborted, storage.abortCreate(key, .{}));
+                } else try std.testing.expectEqual(.applied, storage.receiveCreateMail(&create, .{}));
+                try LocalChanges.run(&storage, .{ .retire = &.{pending} });
+                try expectPending(&storage, &create);
+                try std.testing.expect(try storage.acknowledgeDelivery(&create, .{}));
+                try std.testing.expectEqual(@intFromBool(abort), try store_testing.queryU64(&storage, "SELECT retired FROM session_child WHERE child_ref=?1 AND child_seq=?2", .{ create.target(), create.row.target_seq }));
+            }
+        }
+
+        fn expectPending(storage: *Store, create: *const peer.Envelope) !void {
+            try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM session_child WHERE child_ref=?1 AND child_seq=?2 AND retired=0 AND since IS NULL", .{ create.target(), create.row.target_seq }));
+        }
+    }.run);
+}
