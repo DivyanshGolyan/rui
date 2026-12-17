@@ -5231,8 +5231,9 @@ test "paged session edges show inert directions even at the loaded boundary" {
     const state = &rig.overview.state;
     const rows: SessionRows = .{ .state = state, .width = 40, .caps = .{}, .frame = 0 };
     const end = SessionRows.count(&rows, 0);
-    const range = .{ .first = 1, .end = end };
-    const counts = .{ .above = end - SessionRows.count(&rows, 1), .below = SessionRows.count(&rows, end) };
+    const List = @import("widgets/List.zig").List(view.Target);
+    const range: List.Range = .{ .first = 1, .end = end };
+    const counts: List.Counts = .{ .above = end - SessionRows.count(&rows, 1), .below = SessionRows.count(&rows, end) };
     const counted_marker = (try SessionRows.edge(&rows, .above, range, counts, arena.allocator())).?;
     try std.testing.expectEqualStrings("↑ 1 more", counted_marker.line[0].text);
     try std.testing.expect(try SessionRows.edge(&rows, .below, range, counts, arena.allocator()) == null);
