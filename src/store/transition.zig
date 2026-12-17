@@ -952,7 +952,10 @@ pub fn Plan(comptime T: type) type {
         }
 
         fn reconcile(r: *Resumable) !void {
-            if (moves) try T.Reconcile.run(&r.writer, r.unknown[0..r.pending], Head.ObligationStatement);
+            if (!moves) return;
+            const crossing = r.writer.cross(.ancestor_reconcile);
+            defer _ = r.writer.cross(crossing);
+            try T.Reconcile.run(&r.writer, r.unknown[0..r.pending], Head.ObligationStatement);
         }
 
         fn matches(plan: *const Self, id: u64) Matches {
@@ -1087,11 +1090,9 @@ pub fn Plan(comptime T: type) type {
                 for (r.selected.slice(), 0..) |index, i| r.plan.inputs[i] = r.inputs[index];
                 r.writer = Writer.open(entry);
                 r.writer.ownCohort(.{ .context = r.plan, .holds = Self.holds });
-                for (r.plan.inputs) |*input| if (!entry.store.shard().slice.contains(&input.session)) {
-                    r.writer.failure = error.SessionOutsideSlice;
-                };
                 r.opened = true;
                 r.follow = .{};
+                for (r.plan.inputs) |*input| if (!entry.store.shard().slice.contains(&input.session)) return r.failed(error.SessionOutsideSlice);
                 r.plan.queueRead(r);
                 if (r.reading) r.hold(.read);
                 return null;

@@ -775,18 +775,30 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             return count;
         }
 
-        pub fn outsider(a: *const Self, value: anytype) ?*const change_ring.Id {
-            for (sessionsOf(value)) |ref| if (!a.unit.admits(ref)) return ref;
+        pub fn outsider(a: *const Self, value: anytype) ?change_ring.Id {
+            for (sessionsOf(value)) |ref| if (!a.unit.admits(ref)) return ref.*;
+            if (comptime @hasDecl(@TypeOf(value.*), "Sessions")) {
+                var rows = value.sessions();
+                while (rows.next()) |ref| if (!a.unit.admits(&ref)) return ref;
+            }
             return null;
         }
 
         fn checkOwners(a: *Self, comptime S: type, value: anytype) void {
             const slice = a.store.shard().slice;
-            for (sessionsOf(value)) |ref| if (!slice.contains(ref)) {
-                a.failure = a.failure orelse error.SessionOutsideSlice;
-            };
+            if (slice.count > 1) {
+                for (sessionsOf(value)) |ref| a.checkSlice(slice, ref);
+                if (comptime @hasDecl(@TypeOf(value.*), "Sessions")) {
+                    var rows = value.sessions();
+                    while (rows.next()) |ref| a.checkSlice(slice, &ref);
+                }
+            }
             if (comptime !@import("builtin").is_test) return;
-            if (a.outsider(value)) |owner| std.debug.panic("a write names Session {s} outside its unit: {s}", .{ owner, S.sql });
+            if (a.outsider(value)) |owner| std.debug.panic("a write names Session {s} outside its unit: {s}", .{ &owner, S.sql });
+        }
+
+        fn checkSlice(a: *Self, slice: anytype, ref: *const change_ring.Id) void {
+            if (!slice.contains(ref)) a.failure = a.failure orelse error.SessionOutsideSlice;
         }
 
         pub fn write(a: *Self, comptime S: type, args: S.Args) void {
@@ -1735,10 +1747,14 @@ test "a write names its Session outside the unit unless the decision owns it, it
         .ordinal = 7,
     };
     const Row = struct { session: change_ring.Id, ordinal: u64 };
-    try std.testing.expectEqualSlices(u8, "aaaaaa", a.outsider(&pair).?);
+    try std.testing.expectEqualSlices(u8, "aaaaaa", &a.outsider(&pair).?);
     a.own(&pair.session.ref);
-    try std.testing.expectEqualSlices(u8, "pppppp", a.outsider(&pair).?);
-    try std.testing.expectEqualSlices(u8, "bbbbbb", a.outsider(&Row{ .session = "bbbbbb".*, .ordinal = 1 }).?);
+    try std.testing.expectEqualSlices(u8, "pppppp", &a.outsider(&pair).?);
+    try std.testing.expectEqualSlices(u8, "bbbbbb", &a.outsider(&Row{ .session = "bbbbbb".*, .ordinal = 1 }).?);
+    var rows: rsql.RowList(Row).Buffer = .{};
+    rows.add(.{ .session = "aaaaaa".*, .ordinal = 1 });
+    rows.add(.{ .session = "cccccc".*, .ordinal = 2 });
+    try std.testing.expectEqualSlices(u8, "cccccc", &a.outsider(&rows.args()).?);
     a.grant(.message_agent_delivery, &pair.sender.ref);
     try std.testing.expectEqual(null, a.outsider(&pair));
     const previous = a.cross(.ancestor_reconcile);

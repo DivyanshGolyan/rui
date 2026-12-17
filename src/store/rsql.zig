@@ -397,6 +397,30 @@ pub fn RowListOf(comptime Item: type, comptime capacity: usize) type {
         pub const max = capacity;
         rows: []const u8,
 
+        const session_column: ?usize = for (fields.field_names, fields.field_types, 0..) |name, Field, i| {
+            if (rowKind(name, Field) == .session) break i;
+        } else null;
+
+        pub const Sessions = struct {
+            rows: std.mem.SplitIterator(u8, .sequence),
+
+            pub fn next(each: *Sessions) ?change_ring.Id {
+                const column = session_column orelse return null;
+                while (each.rows.next()) |row| {
+                    var values = std.mem.splitScalar(u8, std.mem.trim(u8, row, "[]"), ',');
+                    for (0..column) |_| _ = values.next();
+                    const value = values.next() orelse unreachable;
+                    if (std.mem.eql(u8, value, "null")) continue;
+                    return value[1..][0..@sizeOf(change_ring.Id)].*;
+                }
+                return null;
+            }
+        };
+
+        pub fn sessions(list: @This()) Sessions {
+            return .{ .rows = std.mem.splitSequence(u8, list.rows[1 .. list.rows.len - 1], "],[") };
+        }
+
         pub fn bufferBytes(n: usize) usize {
             std.debug.assert(n <= capacity);
             return 1 + width * n;
@@ -5673,6 +5697,18 @@ test "row list slices and buffers encode the same prefixes" {
         try std.testing.expectEqualStrings(buffer.args().rows, slice.args().rows);
     }
     try std.testing.expectEqualStrings("[[1,null],[2,3]]", slice.args().rows);
+}
+
+test "a row list gives back the Session of every row it encoded" {
+    const List = RowListOf(struct { id: u64, text: RowText(4), session: ?change_ring.Id, digest: [2]u8 }, 4);
+    var list: List.Buffer = .{};
+    list.add(.{ .id = 1, .text = .{ .bytes = "],[," }, .session = "aaaaaa".*, .digest = "[]".* });
+    list.add(.{ .id = 2, .text = .{ .bytes = "" }, .session = null, .digest = "\"\"".* });
+    list.add(.{ .id = 3, .text = .{ .bytes = "x" }, .session = "zzzzzz".*, .digest = ",,".* });
+    var found = list.args().sessions();
+    try std.testing.expectEqualSlices(u8, "aaaaaa", &found.next().?);
+    try std.testing.expectEqualSlices(u8, "zzzzzz", &found.next().?);
+    try std.testing.expectEqual(null, found.next());
 }
 
 test "a model projection numbers each input Session independently" {
