@@ -352,7 +352,7 @@ pub const Window = struct {
     pub const Stored = struct {
         key: Key,
         inserted: u64,
-        refresh_failed: bool = false,
+        refresh: enum { ready, failed, full } = .ready,
         offset: usize,
         length: usize,
         tight: bool,
@@ -439,7 +439,8 @@ pub const Window = struct {
 
     fn labelledItem(self: *const Window, index: usize) ?ImageRefresh {
         const entry = &self.entries[index];
-        if (entry.key.piece != 0 or !entry.images.labelled or entry.refresh_failed) return null;
+        if (entry.key.piece != 0 or !entry.images.labelled) return null;
+        if (entry.refresh != .ready) return null;
         var end = index + 1;
         while (end < self.count and self.entries[end].key.item().order(entry.key) == .eq) end += 1;
         return .{ .key = entry.key, .inserted = entry.inserted, .resident = @intCast(end - index), .pieces = entry.pieces };
@@ -453,7 +454,7 @@ pub const Window = struct {
     }
 
     pub fn settleImageFailure(self: *Window, request: ?ImageRefresh, failed: bool) void {
-        if (failed) _ = self.finishImageRefresh(request orelse return);
+        if (failed) self.stopImageRefresh(self.imageRefreshIndex(request orelse return) orelse return, .failed);
     }
 
     pub fn nextImageRefresh(self: *Window) ?ImageRefresh {
@@ -463,11 +464,20 @@ pub const Window = struct {
         return null;
     }
 
-    pub fn finishImageRefresh(self: *Window, request: ImageRefresh) ?usize {
+    pub fn imageRefreshIndex(self: *const Window, request: ImageRefresh) ?usize {
         const index = self.indexOf(request.key) orelse return null;
         if (!std.meta.eql(request, self.labelledItem(index) orelse return null)) return null;
-        self.entries[index].refresh_failed = true;
         return index;
+    }
+
+    pub fn stopImageRefresh(self: *Window, index: usize, reason: enum { failed, full }) void {
+        self.entries[index].refresh = if (reason == .full) .full else .failed;
+    }
+
+    fn spaceReleased(self: *Window) void {
+        for (self.entries[0..self.count]) |*entry| {
+            if (entry.refresh == .full) entry.refresh = .ready;
+        }
     }
 
     fn captionPin(self: *const Window, index: usize, pin: Feed.Pin, rows: []const Entry) ?Feed.Pin {
@@ -625,6 +635,26 @@ pub const Window = struct {
         return index;
     }
 
+    pub const Room = union(enum) { prepend, append, replace: Key };
+
+    pub fn makeRoom(window: *Window, need: Room, anchor: *Feed, height: u16, layout: viewport.Layout, presentation: Presentation) bool {
+        var drops = anchor.trim(window.anchored(anchor, layout, presentation)[0..window.count], height, window.count -| 1, window.edges());
+        switch (need) {
+            .prepend => drops.drop_front = 0,
+            .append => {
+                drops.drop_back = 0;
+                if (drops.dropsNothing() and window.count != 0 and anchor.following()) drops.drop_front = 1;
+            },
+            .replace => |key| {
+                if (drops.drop_front != 0 and window.entries[0].key.item().order(key.item()) == .eq) drops.drop_front = 0;
+                if (drops.drop_back != 0 and window.entries[window.count - 1].key.item().order(key.item()) == .eq) drops.drop_back = 0;
+            },
+        }
+        if (drops.dropsNothing()) return false;
+        window.trim(drops.drop_front, drops.drop_back);
+        return true;
+    }
+
     pub fn trim(self: *Window, drop_front: usize, drop_back: usize) void {
         if (drop_front != 0 or drop_back != 0) self.revision +%= 1;
         std.debug.assert(drop_front + drop_back <= self.count);
@@ -649,6 +679,7 @@ pub const Window = struct {
             kept += 1;
         };
         self.target_count = kept;
+        if (drop_front != 0 or drop_back != 0) self.spaceReleased();
     }
 
     pub fn retained(self: *const Window, key: Key) ?struct { index: usize, inserted: u64, offset: usize, length: usize } {
@@ -1777,6 +1808,7 @@ pub const Window = struct {
             }
         }
         if (targets_needed > self.targets.len) return error.WindowFull;
+        if (remove > incoming.len or length < self.document.length or targets_needed < self.target_count) self.spaceReleased();
         var kept_targets: usize = 0;
         for (self.targets[0..self.target_count]) |target| {
             const index = self.indexOf(target.point.key) orelse continue;

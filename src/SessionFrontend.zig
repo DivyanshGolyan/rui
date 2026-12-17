@@ -2556,6 +2556,46 @@ fn drawPictured(held: *HeldFrontend) !vxfw.Surface {
     return held.self.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{ .width = 10, .height = 20 } });
 }
 
+test "late image support makes room for a growing partial prefix or waits for space" {
+    for ([_]bool{ true, false }) |reclaimable| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        const self = &held.self;
+        held.caps.images = true;
+        held.screen.vx.screen.width = 80;
+        held.screen.height = if (reclaimable) 1 else 2000;
+        const window = &held.screen.feed;
+        const filler = @as([21999]u8, @splat('f')) ++ "\n";
+        for (1..4) |position| try window.append(&.{.{ .key = .{ .position = position }, .text = .{ .bytes = filler } }});
+        const key: feed_window.Key = .{ .position = 4 };
+        try window.append(&.{.{ .key = key, .pieces = 3, .text = .{ .bytes = "[Image 1]\ncaption\n" }, .images = .{ .labelled = true } }});
+        held.screen.anchor.apply(.{ .pin = .{ .key = key, .line = 1 } });
+        const payload = TerminalText.tiles_on ++ "caption\n" ++ @as([1024]u8, @splat('x')) ++ "\n";
+        self.files.inspection = try held.tmp.dir.createFile(std.testing.io, "image", .{ .read = true });
+        defer self.files.inspection.close(std.testing.io);
+        try self.files.inspection.writePositionalAll(std.testing.io, payload, 0);
+        self.job = .{};
+        self.job.result.row_count = 1;
+        const row = &self.job.result.rows[0];
+        row.* = .{ .key = key, .pieces = 3, .length = payload.len, .offset = 0, .tight = false };
+        row.images.add(.{ .owner = .{ .message = 1 }, .ordinal = 0, .reference = .{ .digest = @splat(1), .length = 1 }, .media = .{ .format = .png, .width = 4, .height = 3 } });
+        try self.showImages(self.imageRefresh().?);
+        if (!reclaimable) {
+            try std.testing.expectEqual(4, window.count);
+            try std.testing.expectEqualStrings("[Image 1]\ncaption\n", window.text(key).bytes);
+            try std.testing.expectEqual(1, held.screen.anchor.anchor.at.line);
+            try std.testing.expect(self.imageRefresh() == null);
+            window.trim(1, 0);
+            try self.showImages(self.imageRefresh().?);
+        }
+        try std.testing.expectEqual(3, window.count);
+        try std.testing.expectEqual(1, window.entries[2].images.count);
+        try std.testing.expectEqual(key, held.screen.anchor.anchor.at.key);
+        try std.testing.expectEqual(0, held.screen.anchor.anchor.at.line);
+        try std.testing.expect(self.imageRefresh() == null);
+    }
+}
+
 test "late image support replaces resident pieces together without moving the anchor or retrying stale results" {
     const held = try HeldFrontend.create();
     defer held.destroy();
@@ -4533,10 +4573,13 @@ fn rowTargets(row: *const reads.RenderedRow, document: *const viewport.Document,
 fn showImages(self: *Self, refresh: feed_window.Window.ImageRefresh) !void {
     if (!self.viewCaps().placesImages() or self.app_content.selectionHeld()) return;
     const window = &self.screen.feed;
-    const index = window.finishImageRefresh(refresh) orelse return;
+    var index = window.imageRefreshIndex(refresh) orelse return;
     const rows = self.job.result.shownRows();
-    if (rows.len == 0 or rows[0].key.order(refresh.key) != .eq or rows.len != refresh.replacementCount(rows[0].pieces)) return;
-    if (rows[0].images.count == 0) return self.showImageFailure(&rows[0]);
+    if (rows.len == 0 or rows[0].key.order(refresh.key) != .eq or rows.len != refresh.replacementCount(rows[0].pieces)) return window.stopImageRefresh(index, .failed);
+    if (rows[0].images.count == 0) {
+        window.stopImageRefresh(index, .failed);
+        return self.showImageFailure(&rows[0]);
+    }
     var arena = std.heap.ArenaAllocator.init(self.init.gpa);
     defer arena.deinit();
     const temporary = arena.allocator();
@@ -4550,7 +4593,14 @@ fn showImages(self: *Self, refresh: feed_window.Window.ImageRefresh) !void {
             entry.text.styles = try temporary.dupe(viewport.RetainedStyle, entry.text.styles);
         }
     }
-    window.refreshRows(index, refresh, entries, &self.screen.anchor, self.screen.textLayout(), self.app_content.presentation()) catch return;
+    while (true) {
+        window.refreshRows(index, refresh, entries, &self.screen.anchor, self.screen.textLayout(), self.app_content.presentation()) catch {
+            if (!self.makeFeedRoom(.{ .replace = refresh.key })) return window.stopImageRefresh(index, .full);
+            index = window.indexOf(refresh.key).?;
+            continue;
+        };
+        break;
+    }
     if (self.app_hooks.diagrams) |diagrams| diagrams.install(window, refresh.key);
     self.showImageFailure(&rows[0]);
 }
@@ -4574,13 +4624,14 @@ fn showTool(self: *Self, key: feed_window.Key, open: bool, parts: tool_fold.Part
             error.OutOfMemory => return self.notice.update(.{ .post = Say.attention("Not enough memory to open this row.") }),
             error.WindowFull => {},
         }
-        const trim = self.screen.anchor.trim(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[0..window.count], self.screen.height, window.count -| 1, window.edges());
-        if (trim.dropsNothing()) {
-            self.notice.update(.{ .show = .{ .say = Say.attention("This row does not fit this view; scroll and try again."), .now_ms = self.nowMs() } });
-            break;
-        }
-        window.trim(trim.drop_front, trim.drop_back);
+        if (!self.makeFeedRoom(.{ .replace = key })) break;
     }
+}
+
+fn makeFeedRoom(self: *Self, need: feed_window.Window.Room) bool {
+    if (self.screen.feed.makeRoom(need, &self.screen.anchor, self.screen.height, self.screen.textLayout(), self.app_content.presentation())) return true;
+    if (need == .replace) self.notice.update(.{ .show = .{ .say = Say.attention("This row does not fit this view; scroll and try again."), .now_ms = self.nowMs() } });
+    return false;
 }
 
 fn insertFeed(self: *Self, entry: feed_window.Entry, backward: bool) bool {
@@ -4588,13 +4639,7 @@ fn insertFeed(self: *Self, entry: feed_window.Entry, backward: bool) bool {
     while (true) {
         const inserted = if (backward) window.prepend(&.{entry}) else window.append(&.{entry});
         if (inserted) |_| return true else |_| {}
-        var trim = self.screen.anchor.trim(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[0..window.count], self.screen.height, window.count -| 1, window.edges());
-        if (backward) trim.drop_front = 0 else trim.drop_back = 0;
-        if (trim.dropsNothing()) {
-            if (backward or window.count == 0 or !self.screen.anchor.following()) return false;
-            trim.drop_front = 1;
-        }
-        window.trim(trim.drop_front, trim.drop_back);
+        if (!self.makeFeedRoom(if (backward) .prepend else .append)) return false;
     }
 }
 
