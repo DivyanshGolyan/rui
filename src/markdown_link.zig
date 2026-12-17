@@ -19,7 +19,7 @@ pub const Parser = struct {
     const Hold = enum { literal_at_limit, replay_at_limit };
     const Match = struct { kind: Kind, label: Destination.Range, target: Destination.Range };
     const Outcome = union(enum) { hold: Hold, match: Match, reject };
-    const Finish = enum { lookahead, bare_web, replay };
+    const Finish = enum { lookahead, bare_web, bare_only, replay };
 
     kind: Kind,
     usage: Usage,
@@ -124,7 +124,7 @@ pub const Parser = struct {
     pub fn finish(self: *const Parser, retained: []const u8, replayed_with_lookahead: bool) Finish {
         if (!self.inLabel()) return .replay;
         if (!replayed_with_lookahead and self.label.code.unclosed() and std.mem.indexOf(u8, retained, "](") != null) return .lookahead;
-        return .bare_web;
+        return if (std.mem.indexOf(u8, retained, "](") == null) .bare_only else .bare_web;
     }
 
     fn inLabel(self: *const Parser) bool {
@@ -539,7 +539,7 @@ test "inline link recovery uses bounded lookahead once" {
     const cases = [_]struct { input: []const u8, outcome: Parser.Finish }{
         .{ .input = "!", .outcome = .replay },
         .{ .input = "[a](x", .outcome = .replay },
-        .{ .input = "[a `b", .outcome = .bare_web },
+        .{ .input = "[a `b", .outcome = .bare_only },
         .{ .input = "[a `b](/x)", .outcome = .lookahead },
         .{ .input = "[a `b](/x)`", .outcome = .bare_web },
     };
