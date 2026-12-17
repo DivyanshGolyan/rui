@@ -637,7 +637,7 @@ test "outbox IDs survive outbox deletion and keep new owed mail ahead of the edg
                 try std.testing.expectEqual(id, next.row.outbox_id.get());
                 try store_testing.deliverStop(&storage, &next);
             }
-            try std.testing.expectEqual(4, try store_testing.queryU64(&storage, "SELECT outbox_id_mark FROM store WHERE slot=1", .{}));
+            try std.testing.expectEqual(4, try store_testing.queryU64(&storage, "SELECT outbox_id_mark FROM store_lane WHERE lane=0", .{}));
         }
     }.run);
 }
