@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -43,11 +43,18 @@ test("the packed tarballs install and start a Host from the platform package", {
 	const work = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-pkg-")));
 	try {
 		const packs = join(work, "packs");
-		execFileSync("node", ["scripts/pack.mjs", "0.0.1", packs, `${releasePlatform}=${resolve(binary as string)}`], { stdio: "inherit" });
+		const release = join(work, "release");
+		mkdirSync(join(release, "bin"), { recursive: true });
+		const executablePath = join(release, "bin", "rui");
+		copyFileSync(resolve(binary as string), executablePath);
+		const notices = "Third-party notices for this release\n";
+		writeFileSync(join(release, "THIRD_PARTY_NOTICES.md"), notices);
+		execFileSync("node", ["scripts/pack.mjs", "0.0.1", packs, `${releasePlatform}=${executablePath}`], { stdio: "inherit" });
 		const app = join(work, "app");
 		mkdirSync(app);
 		writeFileSync(join(app, "package.json"), '{"name":"app","private":true,"type":"module"}');
 		execFileSync("npm", ["install", "--offline", "--no-audit", "--no-fund", "--ignore-scripts", join(packs, "rui-0.0.1.tgz"), join(packs, `rui${(platform as string).slice("ruicode".length)}-0.0.1.tgz`)], { cwd: app, stdio: "inherit" });
+		assert.equal(readFileSync(join(app, "node_modules", platform as string, "THIRD_PARTY_NOTICES.md"), "utf8"), notices);
 		const installed = JSON.parse(readFileSync(join(app, "node_modules", "ruicode", "package.json"), "utf8"));
 		assert.deepEqual(Object.keys(installed.optionalDependencies).sort(), ["ruicode-darwin-arm64", "ruicode-linux-arm64", "ruicode-linux-x64"]);
 		assert.deepEqual(installed.os, ["linux", "darwin"]);

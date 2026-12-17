@@ -274,6 +274,7 @@ RUI_BINARY=../../zig-out/bin/rui npm test
 ```
 
 `node scripts/pack.mjs <version> <outdir> <platform>=<executable> ...` builds the release tarballs (the compiled client and one package per platform).
+Pass `bin/rui` from each unpacked release so its platform package includes the matching `THIRD_PARTY_NOTICES.md` from the release root.
 It publishes nothing. The `npm_publish` job downloads the public release tarballs and runs `node scripts/publish.mjs <dir> <version> <digests-json>`.
 Both verification and publication use the workflow commit so a reused qualification cannot select an older publisher. If its package set differs from the workflow’s inventory, publication stops.
 The publisher checks every package name and version and compares the tarballs with the filename-to-SHA256 map from release verification. It publishes dependencies first and skips versions npm already has.

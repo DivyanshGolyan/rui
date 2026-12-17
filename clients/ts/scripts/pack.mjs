@@ -34,6 +34,8 @@ export function platformPackage(directory, version, platform, executable) {
 	const target = PLATFORMS[platform];
 	if (target === undefined) throw new Error(`unknown platform ${platform}`);
 	mkdirSync(join(directory, "bin"), { recursive: true });
+	const notices = "THIRD_PARTY_NOTICES.md";
+	copyFileSync(join(dirname(executable), "..", notices), join(directory, notices));
 	copyFileSync(executable, join(directory, "bin", "rui"));
 	chmodSync(join(directory, "bin", "rui"), 0o755);
 	writeJson(join(directory, "package.json"), {
@@ -43,7 +45,7 @@ export function platformPackage(directory, version, platform, executable) {
 		os: [target.os],
 		cpu: [target.cpu],
 		...(target.os === "linux" ? { libc: ["glibc"] } : {}),
-		files: ["bin"],
+		files: ["bin", notices],
 		repository: REPOSITORY,
 		homepage: HOMEPAGE,
 	});
