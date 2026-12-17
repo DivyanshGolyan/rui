@@ -154,29 +154,33 @@ test "Store distinguishes noncanonical Session references from canonical unknown
     }.run);
 }
 
+const SessionInsert = struct {
+    pub const Guards = error{};
+    current: *const configuration_domain.CurrentConfiguration,
+    ref: *const [protocol.session_id_bytes]u8,
+    then: TestingAsk,
+
+    pub fn step(b: *@This(), r: anytype, ran: u32) !TestingAsk {
+        if (ran != 0) return b.then;
+        const head: rsql.SessionHead = .{ .ref = b.ref.*, .workspace_key = .of(b.current.workspace_key), .next_position = .of(1) };
+        const digest = store_core.workspaceDigest(b.current.workspace.slice());
+        configuration_domain.insertSession(r, head, b.current, &digest, 1_000_000, null, null, null, null, .{});
+        return .round;
+    }
+};
+
 fn insertSessionForTesting(storage: *Store, current: *const configuration_domain.CurrentConfiguration, ref: *const [protocol.session_id_bytes]u8) !void {
-    return writeSessionForTesting(storage, current, ref, .done);
+    const entry = try store_core.enter(storage, .none);
+    defer entry.release();
+    var insert: SessionInsert = .{ .current = current, .ref = ref, .then = .done };
+    return TestingScript(SessionInsert).run(&entry, &insert);
 }
 
 fn writeSessionForTesting(storage: *Store, current: *const configuration_domain.CurrentConfiguration, ref: *const [protocol.session_id_bytes]u8, then: TestingAsk) !void {
-    const Insert = struct {
-        pub const Guards = error{};
-        current: *const configuration_domain.CurrentConfiguration,
-        ref: *const [protocol.session_id_bytes]u8,
-        then: TestingAsk,
-
-        pub fn step(b: *@This(), r: anytype, ran: u32) !TestingAsk {
-            if (ran != 0) return b.then;
-            const head: rsql.SessionHead = .{ .ref = b.ref.*, .workspace_key = .of(b.current.workspace_key), .next_position = .of(1) };
-            const digest = store_core.workspaceDigest(b.current.workspace.slice());
-            configuration_domain.insertSession(r, head, b.current, &digest, 1_000_000, null, null, null, null, .{});
-            return .round;
-        }
-    };
     const entry = try store_core.enter(storage, .none);
     defer entry.release();
-    var insert: Insert = .{ .current = current, .ref = ref, .then = then };
-    return entry.finish(store_core.Ordinary.none, TestingScript(Insert).run(&entry, &insert));
+    var insert: SessionInsert = .{ .current = current, .ref = ref, .then = then };
+    return entry.finish(store_core.Ordinary.none, TestingScript(SessionInsert).run(&entry, &insert));
 }
 
 test "existing Store rejects a different canonical identity" {
