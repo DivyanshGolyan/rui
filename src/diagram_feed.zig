@@ -120,15 +120,20 @@ pub const Request = struct {
         return request;
     }
 
-    pub fn png(self: Request, comptime pele: type, profile: Profile, scratch: std.mem.Allocator, output: std.mem.Allocator, cache: ?*@import("render_scratch.zig").Cache) ![]u8 {
+    pub fn png(self: Request, comptime pele: type, profile: Profile, scratch: std.mem.Allocator, output: std.mem.Allocator, control: struct {
+        cache: ?*@import("render_scratch.zig").Cache = null,
+        stop: ?struct { context: *anyopaque, check: *const fn (?*anyopaque) bool } = null,
+    }) ![]u8 {
         const key = self.digest(profile);
-        if (cache) |files| if (files.get(output, key) catch null) |bytes| return bytes;
+        if (control.cache) |files| if (files.get(output, key) catch null) |bytes| return bytes;
         const mode: theme.Mode = if (self.light) .light else .dark;
         const paper = switch (theme.background(mode, if (self.indexed) .indexed else .direct, if (self.sent) .user_message else .ground)) {
             .direct => |rgb| rgb,
             .indexed => |index| theme.xtermRgb(index),
         };
         const bytes = try pele.renderPng(scratch, output, self.source, .{
+            .cancelled = if (control.stop) |stop| stop.check else null,
+            .cancel_context = if (control.stop) |stop| stop.context else null,
             .max_width = self.pixels.width,
             .max_height = self.pixels.height,
             .now_ms = self.gantt_day_ms,
@@ -145,7 +150,7 @@ pub const Request = struct {
                 .accent = theme.text(mode, .direct, .indigo, .ground).direct,
             },
         });
-        if (cache) |files| files.put(key, bytes) catch {};
+        if (control.cache) |files| files.put(key, bytes) catch {};
         return bytes;
     }
 
@@ -425,15 +430,15 @@ test "Mermaid Gantt renders with the frontend clock and misses yesterday's cache
     const slot: Size = .{ .width = 80, .height = 20 };
     const day = std.time.ms_per_day;
     const first = block.request(cell, slot, .{}, utcDay(day));
-    const png = try first.png(pele, profile, t.allocator, t.allocator, &cache);
+    const png = try first.png(pele, profile, t.allocator, t.allocator, .{ .cache = &cache });
     defer t.allocator.free(png);
     var empty = std.heap.FixedBufferAllocator.init(&.{});
     const same = block.request(cell, slot, .{}, utcDay(day + 100));
-    const hit = try same.png(pele, profile, empty.allocator(), t.allocator, &cache);
+    const hit = try same.png(pele, profile, empty.allocator(), t.allocator, .{ .cache = &cache });
     defer t.allocator.free(hit);
     try t.expectEqualSlices(u8, png, hit);
     const next = block.request(cell, slot, .{}, utcDay(day * 2));
-    const changed = try next.png(pele, profile, t.allocator, t.allocator, &cache);
+    const changed = try next.png(pele, profile, t.allocator, t.allocator, .{ .cache = &cache });
     defer t.allocator.free(changed);
     try t.expect(!std.mem.eql(u8, png, changed));
 }
@@ -445,7 +450,7 @@ test "Mermaid paper matches the feed in direct and indexed light and dark modes"
     const profile: Profile = .{ .renderer = "test", .backend = "test", .options = "", .fonts = "", .metrics = "" };
     for (std.enums.values(theme.Mode)) |mode| for (std.enums.values(theme.Depth)) |depth| for ([_]bool{ false, true }) |sent| {
         const request: Request = .{ .source = "graph TD\nA --> B", .light = mode == .light, .indexed = depth == .indexed, .sent = sent, .pixels = .{ .width = 320, .height = 160 } };
-        const png = try request.png(pele, profile, t.allocator, t.allocator, null);
+        const png = try request.png(pele, profile, t.allocator, t.allocator, .{});
         defer t.allocator.free(png);
         const paper = switch (theme.background(mode, depth, if (sent) .user_message else .ground)) {
             .direct => |rgb| rgb,
