@@ -3,6 +3,7 @@ const action = @import("action.zig");
 const content_domain = @import("content.zig");
 const agents_md = @import("agents_md.zig");
 const rsql = @import("../rsql.zig");
+const action_read = @import("action_read.zig");
 const change_ring = @import("../../change_ring.zig");
 const connection = @import("../../connection.zig");
 const connection_pause = @import("../../connection_pause.zig");
@@ -91,7 +92,7 @@ pub const session_facts = rsql.Read(.{
         "queued AS (SELECT m.session_ref,min(m.admission_id) AS admission_id,max(m.admission_id) AS last,min(m.admitted_at) AS earliest_at," ++ waiting_totals_sql ++
         " FROM admission m LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++ content_domain.Field.join("message", "m.content_id") ++
         "WHERE " ++ uncoveredInputSql(in_batch) ++ " GROUP BY m.session_ref)," ++
-        "opened AS (SELECT session_ref,count(*) AS actions,sum(CASE WHEN " ++ action.unstarted("") ++ " THEN 1 ELSE 0 END) AS unattempted FROM action_operation WHERE resolved_at=0 AND session_ref" ++ in_batch ++ " GROUP BY session_ref) " ++
+        "opened AS (SELECT session_ref,count(*) AS actions,sum(CASE WHEN " ++ action_read.unstarted("") ++ " THEN 1 ELSE 0 END) AS unattempted FROM action_operation WHERE resolved_at=0 AND session_ref" ++ in_batch ++ " GROUP BY session_ref) " ++
         "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,queued.admission_id AS queued,queued.last AS queued_last,coalesce(queued.skills,0) AS queued_skills," ++
         "coalesce(queued.message_bytes,0) AS message_bytes,coalesce(queued.message_parts,0) AS message_parts,coalesce(queued.skill_bytes,0) AS skill_bytes," ++
         "NOT " ++ changedSinceStoredBaseSql("s.session_ref", "coalesce(state.context_base_position,0)") ++ " AS at_base," ++

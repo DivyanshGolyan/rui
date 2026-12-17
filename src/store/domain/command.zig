@@ -45,6 +45,7 @@ const reads_domain = @import("reads.zig");
 const report_domain = @import("report.zig");
 const store_schema = @import("../schema.zig");
 const rsql = @import("../rsql.zig");
+const action_read = @import("action_read.zig");
 const tool_fulfillment = @import("tool_fulfillment.zig");
 const store_access = @import("../access.zig");
 const sqlite = @import("../sqlite.zig");
@@ -727,6 +728,10 @@ fn reachTarget(target: []const u8, key: []const u8, receiver: ?*const target_ses
     return message_admission.reach(target, hold == .refused, found);
 }
 
+fn agentMessageKey(buffer: *[idempotency_key.max_bytes]u8, action_id: u64) []const u8 {
+    return std.fmt.bufPrint(buffer, "rui.core/message_agent/{d}", .{action_id}) catch unreachable;
+}
+
 pub const DeliverAgentMessage = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .outcome = .{.always}, .skill = .{.paged} });
     pub const round_budget = 3;
@@ -760,7 +765,7 @@ pub const DeliverAgentMessage = struct {
     pub fn step(t: *DeliverAgentMessage, r: *transition.Round(DeliverAgentMessage), ran: ?rounds.At) !transition.Next(DeliverAgentMessage) {
         const binding = t.input.binding;
         const at = ran orelse {
-            t.key = peer.agentMessageKey(&t.key_buffer, binding.action_id);
+            t.key = agentMessageKey(&t.key_buffer, binding.action_id);
             const names: action_domain.CoreNames = .of();
             r.read(action_domain.core_facts, names.args(.{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .turn_id = binding.turn_id }), &t.facts);
             lookupCommand(r, t.key, &t.saved);
@@ -1623,8 +1628,8 @@ pub const ResolveCoreCall = struct {
 const stop_target = rsql.Read(.{
     .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",(SELECT coalesce(max(admission_id),0) FROM admission WHERE session_ref=?1) AS admission_cutoff," ++
         "(SELECT coalesce(max(action_id),0) FROM action_operation WHERE session_ref=?1) AS action_cutoff," ++
-        "(SELECT count(*) FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_domain.unstarted("") ++ ") AS cancellable," ++
-        "EXISTS(SELECT 1 FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_domain.inFlight("") ++ ") AS in_flight," ++
+        "(SELECT count(*) FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_read.unstarted("") ++ ") AS cancellable," ++
+        "EXISTS(SELECT 1 FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_read.inFlight("") ++ ") AS in_flight," ++
         "session.created_seq," ++ peer.countSql("session.session_ref", "session.created_seq") ++ " AS child_count " ++
         "FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1",
     .Args = struct { session: []const u8 },
@@ -1642,8 +1647,8 @@ const stop_target = rsql.Read(.{
 
 const stop_turn = rsql.Read(.{
     .sql = "SELECT t.turn_id,t.operation_id,o.resolution_code IS NULL AS running," ++
-        "(SELECT count(*) FROM action_operation a WHERE a.parent_operation_id=t.operation_id AND a.resolution_code IS NULL AND " ++ action_domain.unstarted("a") ++ ") AS cancellable," ++
-        "EXISTS(SELECT 1 FROM action_operation a WHERE a.parent_operation_id=t.operation_id AND a.resolution_code IS NULL AND " ++ action_domain.inFlight("a") ++ ") AS in_flight " ++
+        "(SELECT count(*) FROM action_operation a WHERE a.parent_operation_id=t.operation_id AND a.resolution_code IS NULL AND " ++ action_read.unstarted("a") ++ ") AS cancellable," ++
+        "EXISTS(SELECT 1 FROM action_operation a WHERE a.parent_operation_id=t.operation_id AND a.resolution_code IS NULL AND " ++ action_read.inFlight("a") ++ ") AS in_flight " ++
         "FROM turn t JOIN model_call o ON o.operation_id=t.operation_id WHERE t.session_ref=?1 AND t.outcome_at=0 LIMIT 1",
     .Args = struct { session: []const u8 },
     .Row = struct { turn_id: rsql.Positive, operation_id: rsql.Positive, running: bool, cancellable: u64, in_flight: bool },
@@ -1652,7 +1657,7 @@ const stop_turn = rsql.Read(.{
 
 const cancellable_actions = rsql.Read(.{
     .plan_debt = .mysql,
-    .sql = "SELECT action_id,parent_operation_id,background_position IS NOT NULL AS background FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_domain.unstarted("") ++
+    .sql = "SELECT action_id,parent_operation_id,background_position IS NOT NULL AS background FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_read.unstarted("") ++
         " AND action_id>=?2 AND action_id<=?3 ORDER BY action_id",
     .Args = struct { session: []const u8, after: u64, cutoff: u64 },
     .Row = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, background: bool },
@@ -1683,7 +1688,7 @@ fn cancelSql(comptime n: usize) []const u8 {
             ids = ids ++ (if (k == 0) "" else ",") ++ std.fmt.comptimePrint("?{d}", .{k + 4});
         }
         return "UPDATE action_operation SET resolution_code='cancelled',resolution_content_id=?1,acceptance_position=?2+CASE action_id" ++ offsets ++
-            " END,resolved_at=@now WHERE action_id IN (" ++ ids ++ ") AND session_ref=@session(?3) AND resolution_code IS NULL AND " ++ action_domain.unstarted("");
+            " END,resolved_at=@now WHERE action_id IN (" ++ ids ++ ") AND session_ref=@session(?3) AND resolution_code IS NULL AND " ++ action_read.unstarted("");
     }
 }
 
@@ -1984,7 +1989,7 @@ const DeliveryFacts = struct {
     }
 
     fn queueReceipt(r: anytype, mail: *const peer.Envelope) !void {
-        try queueCommand(r, mail.key.slice(), kind(mail), mail.target(), &mail.digest(), null, null, &.{ .accepted = true }, .{});
+        try queueCommand(r, mail.key.slice(), kind(mail), mail.target(), &mailDigest(mail), null, null, &.{ .accepted = true }, .{});
         r.peerChanged();
     }
 
@@ -1993,7 +1998,7 @@ const DeliveryFacts = struct {
             if (!facts.target.present) return .gone;
             return if (facts.target.applied) .replayed else null;
         }
-        return switch (try classify(mutation_answer.SessionStopRejection, &facts.receipt, kind(mail), mail.target(), &mail.digest())) {
+        return switch (try classify(mutation_answer.SessionStopRejection, &facts.receipt, kind(mail), mail.target(), &mailDigest(mail))) {
             .accepted => .replayed,
             .fresh => if (facts.target.canApply(mail)) null else .gone,
             .conflict, .rejected => .conflict,
@@ -2016,6 +2021,19 @@ const DeliveryFacts = struct {
         return .{ .accepted = accepted, .present = facts.target.present };
     }
 };
+
+pub fn mailDigest(mail: *const peer.Envelope) [32]u8 {
+    var bytes: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(if (mail.row.kind == .stop) "" else mail.key.slice(), &bytes, .{});
+    return bytes;
+}
+
+fn claimsAction(mail: *const peer.Envelope, saved: *const peer.pending_completion.Row) bool {
+    const row = &mail.row;
+    return saved.kind == row.kind and saved.cause_position == row.cause_position and
+        saved.origin_ref.eql(row.sender_ref.slice()) and saved.origin_seq == row.sender_seq and
+        saved.origin_ref.eql(row.origin_ref.slice()) and saved.origin_seq == row.origin_seq;
+}
 
 pub const AcknowledgeDelivery = struct {
     pub const path: transition.Path = .edge;
@@ -2047,7 +2065,7 @@ pub const AcknowledgeDelivery = struct {
     pub fn step(t: *AcknowledgeDelivery, r: *transition.Round(AcknowledgeDelivery), ran: ?rounds.At) !transition.Next(AcknowledgeDelivery) {
         const input = &t.input;
         switch (input.mail.row.kind) {
-            .stop, .ending, .input, .event, .owed => peer.record(r, input.mail, input.reply.accepted, input.reply.present),
+            .stop, .ending, .input, .event, .owed => try peer.record(r, input.mail, &input.reply),
             .message => if (try t.completeAction(r, ran, .message_agent)) |next| return next,
         }
         if (r.faults().before_commit) return error.InjectedCommitFailure;
@@ -2070,7 +2088,7 @@ pub const AcknowledgeDelivery = struct {
         };
         if (at == .facts) {
             const pending = t.pending orelse return .{ .done = true };
-            if (!mail.matchesAction(&pending)) return error.CorruptStore;
+            if (!claimsAction(mail, &pending)) return error.CorruptStore;
             if (pending.live) {
                 const claim = t.claim orelse return error.CorruptStore;
                 const outcome = if (t.input.outcome) |*result| result else return error.CorruptStore;
@@ -2080,7 +2098,7 @@ pub const AcknowledgeDelivery = struct {
                 return .{ .round = .completion };
             }
         }
-        try peer.recordAction(r, mail, &t.input.reply);
+        try peer.record(r, mail, &t.input.reply);
         if (at == .completion) try t.resolveClaim(r);
         return null;
     }

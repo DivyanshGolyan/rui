@@ -1351,7 +1351,7 @@ pub const Store = struct {
         const result = transition.apply(self, command_domain.StopSession, .{
             .key = mail.key.slice(),
             .session = mail.target(),
-            .digest = mail.digest(),
+            .digest = command_domain.mailDigest(mail),
             .incoming = mail,
         }, faults) catch return .infrastructure_failure;
         return switch (result) {
