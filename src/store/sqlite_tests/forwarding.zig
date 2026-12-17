@@ -28,8 +28,8 @@ test "K4 ancestor approvals preserve origin and require delivered authority" {
     const parent = try configureTestSession(&storage, "k4-parent");
     const child = try configureTestSessionAsk(&storage, "k4-child");
     const stranger = try configureTestSession(&storage, "k4-stranger");
-    try store_testing.sqlite_only.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ root.slice(), parent.slice() });
-    try store_testing.sqlite_only.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
+    try store_testing.attach(&storage, root.slice(), parent.slice());
+    try store_testing.attach(&storage, parent.slice(), child.slice());
     try submitTestMessage(&storage, &tmp, "k4-input", "k4-input", child.slice(), "propose");
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try tests.settleTwoActionsForTesting(&storage, &tmp, model, "k4-calls");
@@ -73,8 +73,8 @@ test "K4 ancestor denial positions results in child and continues child turn" {
     const parent = try configureTestSession(&storage, "k4-parent");
     const child = try configureTestSessionAsk(&storage, "k4-child");
     const stranger = try configureTestSession(&storage, "k4-stranger");
-    try store_testing.sqlite_only.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ root.slice(), parent.slice() });
-    try store_testing.sqlite_only.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
+    try store_testing.attach(&storage, root.slice(), parent.slice());
+    try store_testing.attach(&storage, parent.slice(), child.slice());
     try submitTestMessage(&storage, &tmp, "k4-input", "k4-input", child.slice(), "propose");
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try tests.settleTwoActionsForTesting(&storage, &tmp, model, "k4-calls");

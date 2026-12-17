@@ -256,7 +256,6 @@ pub fn execWithoutForeignKeys(storage: *Store, comptime sql: []const u8, args: a
 }
 
 fn execFixture(storage: *Store, comptime sql: []const u8, args: anytype, comptime disable_foreign_keys: bool) !void {
-    storage.links().forget();
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
     try use(storage);
@@ -313,7 +312,6 @@ pub fn storeRawExec(storage: *Store, sql: []const u8) !void {
 }
 
 pub fn rawExec(storage: *Store, sql: []const u8) !void {
-    storage.links().forget();
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
     for (databases.items) |*entry| {
@@ -1471,6 +1469,7 @@ const LiveInsert = struct {
     refuse: ?u64 = null,
     room: ?usize = null,
     limit: ?usize = null,
+    survey: bool = false,
 
     pub fn step(b: *@This(), r: anytype, ran: u32) !TestingAsk {
         if (ran == 0) r.write(live_insert, .{ .id = b.id, .digest = protocol.contentDigest(std.mem.asBytes(&b.id)), .length = 0 });
@@ -1479,6 +1478,7 @@ const LiveInsert = struct {
             b.limit = wire_connection.batch_limit;
             wire_connection.batch_limit = b.limit.? - (wire_connection.batchRoom() - room);
         }
+        if (b.survey) b.storage.touchedSessions().add(.{ .session = "survey".*, .workspace = 1, .moved = true, .actions = .none });
         if (b.touch) |other| r.write(live_touch, .{ .id = other });
         if (b.refuse) |other| r.write(live_refuse, .{ .id = other });
         return .commit;
@@ -1700,14 +1700,14 @@ fn insertTouchingWithRoom(storage: *Store, id: u64, other: u64, room: usize) !vo
     return insert.run(&entry, store_core.Ordinary.none);
 }
 
-fn insertWithRoom(storage: *Store, id: u64, room: usize) !void {
+fn insertWithSurvey(storage: *Store, id: u64, room: ?usize) !void {
     const entry = try store_core.enter(storage, .none);
     defer entry.release();
-    var insert: LiveInsert = .{ .storage = storage, .id = id, .room = room };
+    var insert: LiveInsert = .{ .storage = storage, .id = id, .room = room, .survey = true };
     return insert.run(&entry, store_core.Ordinary.none);
 }
 
-test "store.mysql live a lone write saves in one message and carries the survey at every room its COMMIT fits" {
+test "store.mysql live a lone write saves in one message and carries the survey whenever it fits behind the COMMIT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -1716,18 +1716,22 @@ test "store.mysql live a lone write saves in one message and carries the survey 
     const queries = &storage.engine.mysql.state.connection.queries;
     _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
     var id: u64 = 9000900;
+    var carried: [2]bool = .{ false, false };
     var room: usize = Mysql.fence_bytes + 8;
     while (room <= 32768) : (room *= 2) {
-        storage.links().forget();
         const before = queries.*;
-        try storage.queue().write(insertWithRoom, .{ &storage, id, room });
+        try storage.queue().write(insertWithSurvey, .{ &storage, id, room });
         try std.testing.expectEqual(before + 1, queries.*);
         try std.testing.expect(!storage.isFenced());
         _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
-        try std.testing.expectEqual(before + 1, queries.*);
+        const asked = queries.* - before - 1;
+        try std.testing.expect(asked <= 1);
+        carried[@intFromBool(asked == 0)] = true;
+        if (asked == 1) try std.testing.expect(!carried[1]);
         try std.testing.expectEqual(@as(u64, 1), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{id}));
         id += 1;
     }
+    try std.testing.expect(carried[1]);
 }
 
 test "store.mysql live a held write keeps its message whole whether or not the batch has room for the survey" {
@@ -1744,9 +1748,8 @@ test "store.mysql live a held write keeps its message whole whether or not the b
     var carried: [2]bool = .{ false, false };
     var room: usize = 32;
     while (room <= 32768) : (room *= 2) {
-        storage.links().forget();
         const before = queries.*;
-        try storage.queue().write(insertWithRoom, .{ &storage, id, room });
+        try storage.queue().write(insertWithSurvey, .{ &storage, id, room });
         try std.testing.expectEqual(before + 1, queries.*);
         try std.testing.expect(storage.engine.inTransaction());
         try std.testing.expect(!storage.isFenced());
@@ -1773,13 +1776,13 @@ test "store.mysql live a carried survey whose read fails fences as the Host's ow
     };
     _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
     const generation = storage.commitGeneration();
-    try rawExec(&storage, "RENAME TABLE session_inbox TO session_inbox_gone");
-    try storage.queue().write(insertHeld, .{ &storage, 9000950 });
+    try rawExec(&storage, "RENAME TABLE session_state TO session_state_gone");
+    try storage.queue().write(insertWithSurvey, .{ &storage, 9000950, null });
     try std.testing.expect(storage.isFenced());
     try std.testing.expectEqual(generation + 1, storage.commitGeneration());
     try std.testing.expectEqual(generation, storage.settledGeneration());
     try std.testing.expectError(error.StoreFenced, storage.diagnostic());
-    try rawExec(&storage, "RENAME TABLE session_inbox_gone TO session_inbox");
+    try rawExec(&storage, "RENAME TABLE session_state_gone TO session_state");
     try std.testing.expectEqual(@as(u64, 1), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000950", .{}));
 }
 

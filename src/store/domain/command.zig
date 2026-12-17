@@ -1073,7 +1073,7 @@ pub fn loadPayload(a: anytype, mail: *peer.Envelope) !void {
             mail.arguments = try action_domain.claimedArguments(a, .{ .action = row.cause_position.get(), .sender = row.origin_ref.slice(), .birth = row.origin_seq, .claim = row.outbox_id.get() });
             return;
         },
-        .stop, .event, .owed, .create => return,
+        .stop, .event, .owed, .create, .approval => return,
         .ending, .input => {},
     }
     var row: ending_facts.Row = undefined;
@@ -1141,7 +1141,7 @@ pub const DeliverChildEnding = struct {
             .facts => {
                 if (try t.receipt.verdict(mail)) |reply| return .{ .done = reply };
                 if (mail.row.kind == .owed) {
-                    try t.receipt.owed.apply(r, &mail.row);
+                    try t.receipt.target.applyOwed(r, &mail.row);
                     if (r.faults().before_commit) return error.InjectedCommitFailure;
                     return .commit;
                 }
@@ -2229,7 +2229,7 @@ pub const StopSession = struct {
     input: Input,
     saved: saved_command.Result = undefined,
     target: stop_target.Result = null,
-    recipient: peer.Evidence = undefined,
+    recipient: peer.Target(false) = .{},
     turn: stop_turn.Result = null,
     selection: stop_selection.Result = undefined,
     interrupted: stop_interrupted.Result = undefined,
@@ -2243,7 +2243,7 @@ pub const StopSession = struct {
         const at = ran orelse {
             const session = t.input.session;
             lookupCommand(r, t.input.key, &t.saved);
-            if (t.input.incoming) |mail| peer.checkTarget(r, mail, &t.recipient);
+            if (t.input.incoming) |mail| t.recipient.read(r, mail);
             if (session_id.valid(session)) {
                 r.read(stop_target, .{ .session = session }, &t.target);
                 r.read(stop_turn, .{ .session = session }, &t.turn);
@@ -2385,23 +2385,18 @@ pub const StopSession = struct {
 
 const DeliveryFacts = struct {
     receipt: saved_command.Result = null,
-    target: peer.Evidence = undefined,
-    owed: peer.Owed = .{},
+    target: peer.Target(true) = .{},
 
     fn read(facts: *DeliveryFacts, a: anytype, mail: *const peer.Envelope) void {
-        if (mail.row.kind == .owed) return facts.owed.check(a, &mail.row, &facts.target);
-        lookupCommand(a, mail.key.slice(), &facts.receipt);
-        switch (mail.row.kind) {
-            .stop, .ending, .event, .input => peer.checkTarget(a, mail, &facts.target),
-            .owed, .message, .create => unreachable,
-        }
+        if (mail.row.kind != .owed) lookupCommand(a, mail.key.slice(), &facts.receipt);
+        facts.target.read(a, mail);
     }
 
     fn kind(mail: *const peer.Envelope) cli_value.CommandKind {
         return switch (mail.row.kind) {
             .stop => .session_stop,
             .ending, .event, .input, .owed => .message,
-            .message, .create => unreachable,
+            .message, .create, .approval => unreachable,
         };
     }
 
@@ -2412,8 +2407,8 @@ const DeliveryFacts = struct {
 
     fn verdict(facts: *const DeliveryFacts, mail: *const peer.Envelope) !?peer.Receipt {
         if (mail.row.kind == .owed) {
-            if (!facts.target.present) return .gone;
-            return if (facts.target.applied) .replayed else null;
+            if (!facts.target.present()) return .gone;
+            return if (facts.target.applied()) .replayed else null;
         }
         return switch (try classify(mutation_answer.SessionStopRejection, &facts.receipt, kind(mail), mail.target(), &mailDigest(mail))) {
             .accepted => .replayed,
@@ -2424,6 +2419,7 @@ const DeliveryFacts = struct {
 
     fn reply(a: anytype, mail: *const peer.Envelope, creation: ?*const CreateIdentity) !?Reply {
         switch (mail.row.kind) {
+            .approval => unreachable,
             .create => {
                 const id = creation orelse return error.CorruptStore;
                 const result = try id.probe(a) orelse return null;
@@ -2446,7 +2442,7 @@ const DeliveryFacts = struct {
             .gone => false,
             else => return error.CorruptStore,
         };
-        return .{ .accepted = accepted, .present = facts.target.present };
+        return .{ .accepted = accepted, .present = facts.target.present() };
     }
 };
 
@@ -2580,7 +2576,7 @@ pub const AcknowledgeDelivery = struct {
     pub fn step(t: *AcknowledgeDelivery, r: *transition.Round(AcknowledgeDelivery), ran: ?rounds.At) !transition.Next(AcknowledgeDelivery) {
         const input = &t.input;
         switch (input.mail.row.kind) {
-            .stop, .ending, .input, .event, .owed => {},
+            .stop, .ending, .input, .event, .owed, .approval => {},
             .message, .create => if (try t.prepareRequest(r, ran)) |next| return next,
         }
         try peer.record(r, input.mail, input.reply.accepted, input.reply.present, input.reply.code());

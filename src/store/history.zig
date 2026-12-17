@@ -312,7 +312,7 @@ test "schema 165 migrates only missing ending effects in sender position order" 
                 "(outbox_id=6 AND origin_ref='d8mv7p' AND origin_seq=1 AND cause_position=1 AND kind='event') OR " ++
                 "(outbox_id=7 AND origin_ref='brhkcj' AND origin_seq=2 AND cause_position=3 AND kind='event'))", .{}));
             try std.testing.expectEqual(@as(u64, 3), try count(&storage, "SELECT count(*) FROM session_inbox", .{}));
-            try std.testing.expectEqual(@as(u64, 3), try count(&storage, "SELECT count(*) FROM session_inbox WHERE (inbox_id=101 AND position=6 AND applied_at>0 AND outcome='applied' AND message_delivered=0) OR (inbox_id=105 AND kind='approval' AND applied_at=0) OR (inbox_id=106 AND position=4 AND applied_at=123 AND message_delivered=1 AND created_at=121 AND updated_at=123)", .{}));
+            try std.testing.expectEqual(@as(u64, 3), try count(&storage, "SELECT count(*) FROM session_inbox WHERE (inbox_id=101 AND position=6 AND applied_at>0 AND outcome='applied' AND message_delivered=0) OR (inbox_id=105 AND kind='approval' AND applied_at>0 AND position IS NULL AND outcome='gone') OR (inbox_id=106 AND position=4 AND applied_at=123 AND message_delivered=1 AND created_at=121 AND updated_at=123)", .{}));
         }
     }.run);
 }

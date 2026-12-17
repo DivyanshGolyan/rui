@@ -50,7 +50,7 @@ fn takeIds(a: anytype, count: u64) !u64 {
     return first;
 }
 
-pub const Kind = enum { stop, ending, event, input, owed, message, create };
+pub const Kind = enum { stop, ending, event, input, owed, message, create, approval };
 
 const publish_owed = rsql.Write(.{
     .sql = "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind,since) " ++
@@ -79,24 +79,53 @@ pub const Snapshots = struct {
     }
 };
 
-const publish_ending = rsql.Write(.{
+const publish_parent = rsql.Write(.{
     .loop_debt = true,
     .sql = "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) " ++
         "SELECT s.session_ref,s.created_seq,s.parent_ref,coalesce(s.parent_seq,0),?6,?2,coalesce(?3,s.created_seq),?4,?5 " ++
         "FROM session s WHERE s.session_ref=?1 AND s.parent_ref IS NOT NULL",
-    .Args = struct { sender: []const u8, origin: []const u8, origin_seq: ?u64, turn_id: u64, kind: Kind, id: u64 },
+    .Args = struct { sender: []const u8, origin: []const u8, origin_seq: ?u64, cause: u64, kind: Kind, id: u64 },
     .expect = .{ .at_most = 1 },
 });
 
+const Origin = struct { ref: []const u8, seq: u64 };
+
 pub fn publish(a: anytype, sender: []const u8, turn_id: u64, relay: ?*const Envelope) !void {
-    a.write(publish_ending, .{
+    try publishParent(a, sender, turn_id, if (relay) |mail| mail.origin() else null, if (relay == null) .ending else .event);
+}
+
+pub fn publishApproval(a: anytype, sender: []const u8, action_id: u64, origin_ref: []const u8, origin_seq: ?u64) !void {
+    try publishParent(a, sender, action_id, if (origin_seq) |seq| .{ .ref = origin_ref, .seq = seq } else null, .approval);
+}
+
+fn publishParent(a: anytype, sender: []const u8, cause: u64, origin: ?Origin, kind: Kind) !void {
+    a.write(publish_parent, .{
         .sender = sender,
-        .origin = if (relay) |mail| mail.row.origin_ref.slice() else sender,
-        .origin_seq = if (relay) |mail| mail.row.origin_seq else null,
-        .turn_id = turn_id,
+        .origin = if (origin) |owner| owner.ref else sender,
+        .origin_seq = if (origin) |owner| owner.seq else null,
+        .cause = cause,
+        .kind = kind,
         .id = try a.identity(.outbox_id),
-        .kind = if (relay == null) .ending else .event,
     });
+}
+
+test "child ending publication takes a Store mail id and names the Turn as cause" {
+    const Recorder = struct {
+        row: publish_parent.Args = undefined,
+        pub fn write(self: *@This(), comptime S: type, args: S.Args) void {
+            self.row = args;
+        }
+        pub fn identity(_: *@This(), comptime _: anytype) !u64 {
+            return 7;
+        }
+    };
+    var recorded: Recorder = .{};
+    try publish(&recorded, "abc123", 42, null);
+    try std.testing.expectEqualStrings("abc123", recorded.row.sender);
+    try std.testing.expectEqualStrings(recorded.row.sender, recorded.row.origin);
+    try std.testing.expectEqual(42, recorded.row.cause);
+    try std.testing.expectEqual(7, recorded.row.id);
+    try std.testing.expectEqual(.ending, recorded.row.kind);
 }
 
 const store_id_length = 2 * @import("../schema.zig").store_id_bytes;
@@ -201,9 +230,10 @@ fn agentMessageKey(buffer: *[idempotency_key.max_bytes]u8, action_id: u64) []con
 
 fn deliveryKey(row: *const pending.Row, store_id: []const u8, prefix: []const u8) !Key {
     var buffer: [idempotency_key.max_bytes]u8 = undefined;
+    const tag = if (row.kind == .approval) "ask" else @tagName(row.kind);
     return Key.from(try std.fmt.bufPrint(&buffer, key_format, .{
-        prefix,                 @tagName(row.kind), store_id,                                                                 row.target_ref.slice(), row.target_seq,
-        row.origin_ref.slice(), row.origin_seq,     if (row.kind == .owed) row.outbox_id.get() else row.cause_position.get(),
+        prefix,                 tag,            store_id,                                                                 row.target_ref.slice(), row.target_seq,
+        row.origin_ref.slice(), row.origin_seq, if (row.kind == .owed) row.outbox_id.get() else row.cause_position.get(),
     }));
 }
 
@@ -227,10 +257,14 @@ pub const Envelope = struct {
             .row = row,
             .key = try deliveryKey(&row, store_id, ""),
             .local_key = switch (row.kind) {
-                .stop, .ending, .event, .input, .owed, .create => try deliveryKey(&row, store_id, local_prefix),
+                .stop, .ending, .event, .input, .owed, .create, .approval => try deliveryKey(&row, store_id, local_prefix),
                 .message => try Key.from(agentMessageKey(&buffer, row.cause_position.get())),
             },
         };
+    }
+
+    fn origin(mail: *const Envelope) Origin {
+        return .{ .ref = mail.row.origin_ref.slice(), .seq = mail.row.origin_seq };
     }
 
     pub fn address(mail: *const Envelope) Address {
@@ -241,7 +275,7 @@ pub const Envelope = struct {
     pub fn needsEnding(mail: *const Envelope) bool {
         return switch (mail.row.kind) {
             .ending, .input => true,
-            .stop, .event, .owed, .message, .create => false,
+            .stop, .event, .owed, .message, .create, .approval => false,
         };
     }
 
@@ -294,13 +328,43 @@ pub const Discovery = struct {
     }
 };
 
-pub const Evidence = struct {
+pub fn Target(comptime carries_owed: bool) type {
+    return struct {
+        found: Evidence = undefined,
+        owed: if (carries_owed) Owed else void = if (carries_owed) .{} else {},
+
+        const Self = @This();
+
+        pub fn read(target: *Self, r: anytype, mail: *const Envelope) void {
+            if (mail.row.kind == .owed) {
+                if (!carries_owed) unreachable;
+                return target.owed.check(r, &mail.row, &target.found);
+            }
+            checkTarget(r, mail, &target.found);
+        }
+
+        pub fn present(target: *const Self) bool {
+            return target.found.present;
+        }
+
+        pub fn applied(target: *const Self) bool {
+            return target.found.applied;
+        }
+
+        pub fn canApply(target: *const Self, mail: *const Envelope) bool {
+            return target.found.present and !target.found.applied and (!mail.needsEnding() or mail.ending != null);
+        }
+
+        pub fn applyOwed(target: *Self, r: anytype, row: *const pending.Row) !void {
+            if (!carries_owed) unreachable;
+            try target.owed.apply(r, row);
+        }
+    };
+}
+
+const Evidence = struct {
     present: bool,
     applied: bool,
-
-    pub fn canApply(self: @This(), mail: *const Envelope) bool {
-        return self.present and !self.applied and (!mail.needsEnding() or mail.ending != null);
-    }
 };
 
 const live_target = "EXISTS(SELECT 1 FROM session s JOIN session_state h ON h.session_ref=s.session_ref WHERE s.session_ref=?1 AND s.created_seq=?2)";
@@ -340,10 +404,10 @@ const replace_owed = rsql.Write(.{
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
 });
 
-pub const Owed = struct {
+const Owed = struct {
     changes: owed_evidence.Args.Buffer = .{},
 
-    pub fn check(owed: *Owed, r: anytype, row: *const pending.Row, found: *Evidence) void {
+    fn check(owed: *Owed, r: anytype, row: *const pending.Row, found: *Evidence) void {
         owed.changes.add(.{
             .session = row.target_ref.bytes,
             .parent_seq = row.target_seq,
@@ -355,7 +419,7 @@ pub const Owed = struct {
         r.read(owed_evidence, owed.changes.args(), found);
     }
 
-    pub fn apply(owed: *Owed, r: anytype, row: *const pending.Row) !void {
+    fn apply(owed: *Owed, r: anytype, row: *const pending.Row) !void {
         r.writeCount(replace_owed, owed.changes.args(), owed.changes.count);
         try r.reconcileEdges(&.{row.target_ref.bytes});
     }
@@ -407,12 +471,12 @@ pub const Children = struct {
     }
 };
 
-pub fn checkTarget(r: anytype, mail: *const Envelope, found: *Evidence) void {
+fn checkTarget(r: anytype, mail: *const Envelope, found: *Evidence) void {
     const row = &mail.row;
     switch (row.kind) {
         .stop => r.read(stop_evidence, .{ .target = row.target_ref, .target_seq = row.target_seq, .local_key = mail.local_key.slice() }, found),
         .ending, .input, .event => r.read(ending_evidence, .{ .target = row.target_ref, .target_seq = row.target_seq, .local_key = mail.local_key.slice(), .cause = row.cause_position.get() }, found),
-        .owed, .message, .create => unreachable,
+        .owed, .message, .create, .approval => unreachable,
     }
 }
 
@@ -475,6 +539,11 @@ test "outbox keys fit every kind and preserve existing command identities" {
         var row = largestRow(kind);
         const full = try Envelope.fromRow(row, store);
         try std.testing.expect(full.key.len <= 128 and full.local_key.len <= 128);
+        if (kind == .approval) {
+            try std.testing.expectEqual(125, full.local_key.len);
+            try std.testing.expect(std.mem.startsWith(u8, full.key.slice(), "rui.core/ask/"));
+            try std.testing.expect(std.mem.startsWith(u8, full.local_key.slice(), "rui.core/do/ask/"));
+        }
         if (kind == .message) {
             try std.testing.expectEqual(126, full.key.len);
             try std.testing.expectEqualStrings("rui.core/message_agent/18446744073709551615", full.local_key.slice());

@@ -671,6 +671,13 @@ pub fn drainPeerMail(storage: *Store) !void {
             else => return error.CanonicalStoreFailure,
         },
         .message => _ = try finishMessage(storage, &mail, null),
+        .approval => {
+            switch (try storage.receiveApproval(&mail, .{})) {
+                .applied, .replayed, .gone => {},
+                else => return error.ExpectedReceipt,
+            }
+            try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
+        },
         .ending, .input, .event, .owed => {
             try std.testing.expectEqual(.applied, try storage.receiveEnding(&mail, null, .{}));
             try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
@@ -689,7 +696,6 @@ pub fn deliverStop(storage: *Store, mail: *const @import("domain/peer.zig").Enve
 pub fn exec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
     _ = fixtureText(sql);
     if (storage.engine == .mysql) try mysql_testing.exec(storage, sql, args) else try sqliteExec(storage.sqliteDatabase(), sql, args);
-    if (comptime !std.mem.startsWith(u8, sql, "SELECT")) storage.links().forget();
     if (comptime editsItems(sql)) try syncItemEntries(storage);
     if (comptime editsEffort(sql)) try forgetEffort(storage);
     if (comptime !std.mem.startsWith(u8, sql, "SELECT")) try rederiveHeads(storage);
@@ -960,7 +966,6 @@ pub fn withoutForeignKeys(storage: *Store, comptime sql: [:0]const u8, args: any
 }
 
 pub fn handDelete(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
-    storage.links().forget();
     if (storage.engine == .mysql) return mysql_testing.execWithoutForeignKeys(storage, sql, args);
     return sqlite_only.withoutForeignKeys(storage, sql, args);
 }
@@ -993,7 +998,6 @@ pub const sqlite_only = struct {
     }
 
     pub fn exec(storage: *Store, sql: [:0]const u8, args: anytype) !void {
-        storage.links().forget();
         try sqliteExec(storage.sqliteDatabase(), sql, args);
         if (std.mem.indexOf(u8, sql, "SET parent_ref") != null) try rederiveHeads(storage);
     }
