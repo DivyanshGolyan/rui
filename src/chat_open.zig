@@ -210,6 +210,28 @@ pub fn Opening(comptime Target: type, comptime Key: type) type {
             };
         }
 
+        pub const RevealResult = struct {
+            restoring: bool,
+            lost: bool,
+            retry: bool,
+            complete: bool,
+            landed: bool,
+            has_page: bool,
+            current_request: Asked,
+        };
+
+        pub const RevealEffect = union(enum) { none, discard_pin, retry: Key, unavailable, install: Acceptance };
+
+        pub fn settleReveal(self: *Self, read: Reading, result: RevealResult) RevealEffect {
+            if (!self.owns(read)) return .none;
+            if (result.retry and !result.restoring) return .{ .retry = read.key };
+            const ready = !result.lost and !result.retry and result.complete and result.landed and result.has_page;
+            const effect = self.update(.{ .reveal_settled = .{ .read = read, .completed = if (ready) result.current_request else null } });
+            if (effect == .show_reveal) return .{ .install = effect.show_reveal };
+            if (result.restoring) return .discard_pin;
+            return if (result.lost or ready) .none else .unavailable;
+        }
+
         pub fn update(self: *Self, event: Event) Effect {
             const newer_ask = switch (event) {
                 .dropped, .reveal => true,
@@ -332,6 +354,35 @@ test "a reveal waits until nothing covers the feed and the reader is free, and s
         const failed = case.settled == .failed or (case.between != null and case.between.? == .message_sent);
         try std.testing.expectEqual(if (failed) Landing.unavailable else Landing.ready, open.landing(.ready, false, null));
     }
+}
+
+test "Activity reveal retries search but discards a failed upgrade reading position" {
+    const Outcome = enum { landed, missing, no_page, stale, lost, sent, superseded };
+    for ([_]bool{ false, true }) |restoring| for (std.enums.values(Outcome)) |outcome| {
+        var open: Open = .{};
+        _ = open.update(.{ .reveal = 7 });
+        _ = open.update(.{ .reader_idle = .{ .covered = false } });
+        const read = open.reveal.reading;
+        if (outcome == .sent) _ = open.update(.message_sent);
+        if (outcome == .superseded) _ = open.update(.{ .reveal = 8 });
+        const effect = open.settleReveal(read, .{
+            .restoring = restoring,
+            .lost = outcome == .lost,
+            .retry = outcome == .stale,
+            .complete = outcome != .stale,
+            .landed = outcome != .missing,
+            .has_page = outcome != .no_page,
+            .current_request = open.asked(.feed),
+        });
+        const expected: Open.RevealEffect = switch (outcome) {
+            .landed => .{ .install = .{ .read = read } },
+            .superseded => .none,
+            .sent, .lost => if (restoring) .discard_pin else .none,
+            .stale => if (restoring) .discard_pin else .{ .retry = 7 },
+            .missing, .no_page => if (restoring) .discard_pin else .unavailable,
+        };
+        try std.testing.expectEqualDeep(expected, effect);
+    };
 }
 
 test "late success and failure cannot settle a newer reader even for the same hit" {
