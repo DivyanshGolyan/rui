@@ -116,8 +116,10 @@ pub fn serviceLifecycle(state: *State, context: anytype) bool {
     return made_progress;
 }
 
+pub const peer_delivery_limit = 16;
+
 fn deliverPeerWork(context: anytype) error{Fence}!bool {
-    for (0..16) |delivered| {
+    for (0..peer_delivery_limit) |delivered| {
         if (!try context.deliverOnePeerMessage()) return delivered != 0;
     }
     return true;

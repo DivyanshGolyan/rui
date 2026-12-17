@@ -620,7 +620,7 @@ fn address(key: creation.Key) !peer.Address {
 }
 
 const Reserve = struct {
-    pub const Guards = error{ SessionUpdateFailed, ActionSelectionChanged };
+    pub const Guards = error{ SessionUpdateFailed, StaleActionAttemptBinding };
     configuring: fixtures.TestingConfiguring(struct {}),
     publish: bool = false,
     source: creation.Source,
@@ -672,12 +672,11 @@ const Reserve = struct {
                 peer.Children.register(r, &request.key.sender.ref, request.key.child(), request.key.target.seq);
                 (try r.positions(parent.head)).event(.child_started);
             }
-            if (request.action) |action| try actions.claimMail(r, .{
+            if (request.action) |action| try actions.claimPeerAction(r, .{
                 .action_id = action.action_id,
                 .parent_operation_id = action.parent_operation_id,
-                .session = parent.head,
-                .outbox_id = request.key.outbox_id,
-            });
+                .turn_id = action.turn_id,
+            }, parent.head, request.key.outbox_id);
             r.write(send_create, try address(request.key));
         }
         return .commit;

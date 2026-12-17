@@ -231,22 +231,20 @@ test "Session archive gates core peer sends and restores only fresh delivered wo
             const sender = (try storage.configure(&config, .{})).accepted.session;
             try testing.submitTestMessage(&storage, &tmp, "archive-core-input", "archive-core-message", sender.slice(), "send two messages");
             const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            var decoded_buffer: [96]u8 = undefined;
-            const decoded = try std.fmt.bufPrint(&decoded_buffer, "{{\"id\":\"{s}\",\"text\":\"hello\"}}", .{receiver.session.slice()});
-            var encoded_buffer: [128]u8 = undefined;
-            const encoded = try std.fmt.bufPrint(&encoded_buffer, "{{\\\"id\\\":\\\"{s}\\\",\\\"text\\\":\\\"hello\\\"}}", .{receiver.session.slice()});
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
             const calls = [_]fixtures.TestingCall{
-                .{ .item_id = "core-one", .name = "message_agent", .encoded_call_id = "core-one", .decoded_call_id = "core-one", .encoded_arguments = encoded, .decoded_arguments = decoded },
-                .{ .item_id = "core-two", .name = "message_agent", .encoded_call_id = "core-two", .decoded_call_id = "core-two", .encoded_arguments = encoded, .decoded_arguments = decoded },
+                try fixtures.messageCall(arena.allocator(), "core-one", .{ .id = receiver.session.slice(), .text = "blocked" }),
+                try fixtures.messageCall(arena.allocator(), "core-two", .{ .id = receiver.session.slice(), .text = "fresh" }),
             };
             try fixtures.settleCallsForTesting(&storage, &tmp, model, "archive-core-calls", &calls);
             const blocked = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) orelse return error.ExpectedBlockedCoreWork).action;
-            try std.testing.expectEqual(@as(@import("domain/command.zig").AgentDelivery, .failed), try storage.deliverAgentMessage(blocked.binding, receiver.session.slice(), "blocked", .{}));
+            try std.testing.expect(!try testing.sendMessage(&storage, blocked.binding, receiver.session.slice(), null));
             try expectState(&storage, receiver.session.slice(), .archiving);
             try std.testing.expectEqual(action.ActionSettlement.Outcome.session_stop, (try storage.settleActionAttempt(receiver.binding, .cancelled, "Bash stopped.", .{})).outcome);
             try expectState(&storage, receiver.session.slice(), .archived);
             const fresh = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) orelse return error.ExpectedFreshCoreWork).action;
-            try std.testing.expectEqual(@as(@import("domain/command.zig").AgentDelivery, .delivered), try storage.deliverAgentMessage(fresh.binding, receiver.session.slice(), "fresh", .{}));
+            try std.testing.expect(try testing.sendMessage(&storage, fresh.binding, receiver.session.slice(), null));
             try expectState(&storage, receiver.session.slice(), .active);
             try std.testing.expect(storage.archiveSession(&archive, .{}).accepted.replayed);
             try expectState(&storage, receiver.session.slice(), .active);
