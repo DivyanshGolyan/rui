@@ -464,6 +464,19 @@ fn writesLinks(comptime S: type) bool {
 
 pub const Path = enum { loop, edge };
 
+pub fn WritePass(comptime Refusal: type) type {
+    return struct {
+        shape: Shape = .plain,
+        follows: bool = false,
+
+        pub const Shape = union(enum) {
+            plain,
+            refused: Refusal,
+            writes: struct { commits: bool, carries: bool },
+        };
+    };
+}
+
 pub fn Access(comptime mode: Mode, comptime Guards: type) type {
     return AccessOn(.loop, mode, Guards);
 }
@@ -899,17 +912,36 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn commitFollowed(a: *Self, follow: anytype) Error!void {
+            var writes: WritePass(Error) = .{};
+            var survey: store_core.SurveyPass = undefined;
+            a.sendCommit(&writes, &survey, follow);
+            a.awaitAnswer();
+            return a.receiveCommit(&writes, &survey, follow);
+        }
+
+        pub fn sendCommit(a: *Self, writes: *WritePass(Error), survey: *store_core.SurveyPass, follow: anytype) void {
             comptime std.debug.assert(transacts or mode == .single);
             if (comptime @import("builtin").is_test) a.store.testing_content_work.rounds += 1;
             if (comptime mode == .single) if (a.failure == null and a.queued != 1)
                 @panic("a single Access commits exactly one write");
-            if (!a.transactional()) {
-                a.pass();
-                if (a.failure) |err| return err;
-                a.phase = .ended;
-                return;
+            if (!a.transactional()) return a.sendShaped(writes, survey, .plain, follow);
+            a.ensureOpen();
+            if (!a.store.engine.batches()) a.pass();
+            a.publishWrites() catch |err| return a.sendShaped(writes, survey, .{ .refused = err }, follow);
+            a.sendShaped(writes, survey, a.writesShape(a.bindCommit()), follow);
+        }
+
+        pub fn receiveCommit(a: *Self, writes: *WritePass(Error), survey: *store_core.SurveyPass, follow: anytype) Error!void {
+            switch (writes.shape) {
+                .plain => {
+                    a.receivePass(null);
+                    if (a.failure) |err| return err;
+                    a.phase = .ended;
+                    return;
+                },
+                .refused => |err| return err,
+                .writes => _ = try a.receiveWrites(writes, survey, follow),
             }
-            try a.finishWrites(follow);
             store_core.commit(a.store) catch |err| {
                 a.failure = err;
                 return err;
@@ -945,13 +977,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (a.transactional() and a.phase == .opened) @panic("a write Access neither committed nor abandoned its transaction");
         }
 
-        fn finishWrites(a: *Self, follow: anytype) Error!void {
-            a.ensureOpen();
-            if (!a.store.engine.batches()) a.pass();
-            try a.publishWrites();
-            _ = try a.sendWrites(a.bindCommit(), follow);
-        }
-
         fn publishWrites(a: *Self) Error!void {
             for (a.pending_rows) |row| if (row != null) {
                 a.failure = a.failure orelse error.ContentWriteFailed;
@@ -980,21 +1005,34 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             }
         }
 
-        fn sendWrites(a: *Self, commits: bool, follow: anytype) Error!bool {
+        fn writesShape(a: *const Self, commits: bool) WritePass(Error).Shape {
             const carries = transacts and write_batch.carriesSurvey(commits, a.store.engine.batches(), a.queued);
-            if (carries) {
-                var survey: store_core.SurveyPass = undefined;
-                survey.prepare(a.store, a.heads_read, follow);
+            return .{ .writes = .{ .commits = commits, .carries = carries } };
+        }
+
+        fn sendShaped(a: *Self, writes: *WritePass(Error), survey: *store_core.SurveyPass, shape: WritePass(Error).Shape, follow: anytype) void {
+            writes.shape = shape;
+            switch (shape) {
+                .plain => a.sendPass(),
+                .refused => {},
+                .writes => |sent| {
+                    if (sent.carries) survey.prepare(a.store, a.heads_read, follow);
+                    a.sendPass();
+                },
+            }
+        }
+
+        fn receiveWrites(a: *Self, writes: *const WritePass(Error), survey: *store_core.SurveyPass, follow: anytype) Error!bool {
+            const sent = writes.shape.writes;
+            if (sent.carries) {
                 defer survey.deinit();
-                a.sendPass();
-                a.awaitAnswer();
                 a.receivePass(survey.tail());
                 survey.complete(a.failure != null, follow);
-            } else a.pass();
+            } else a.receivePass(null);
             a.claimed = 0;
-            if (commits) a.failure = pass_plan.afterSettle(Error, a.failure, a.store.engine.settleCommit());
+            if (sent.commits) a.failure = pass_plan.afterSettle(Error, a.failure, a.store.engine.settleCommit());
             if (a.failure) |err| return err;
-            return carries;
+            return sent.carries;
         }
 
         fn transactional(a: *const Self) bool {
@@ -1080,18 +1118,39 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn stepLastWrites(a: *Self, follow: anytype) Error!bool {
+            var writes: WritePass(Error) = .{};
+            var survey: store_core.SurveyPass = undefined;
+            a.sendLastWrites(&writes, &survey, follow);
+            a.awaitAnswer();
+            return a.receiveLastWrites(&writes, &survey, follow);
+        }
+
+        pub fn sendLastWrites(a: *Self, writes: *WritePass(Error), survey: *store_core.SurveyPass, follow: anytype) void {
             comptime std.debug.assert(transacts);
-            if (!a.store.engine.batches()) {
-                try a.stepQueued();
-                return false;
-            }
+            if (!a.store.engine.batches()) return a.sendShaped(writes, survey, .plain, follow);
             a.ensureOpen();
-            try a.publishWrites();
-            if (store_core.commitsWithWrites(a.store, .asked)) {
-                _ = try a.sendWrites(false, null);
-                return false;
+            a.publishWrites() catch |err| return a.sendShaped(writes, survey, .{ .refused = err }, follow);
+            writes.follows = !store_core.commitsWithWrites(a.store, .asked);
+            const shape = a.writesShape(false);
+            if (writes.follows) a.sendShaped(writes, survey, shape, follow) else a.sendShaped(writes, survey, shape, null);
+        }
+
+        pub fn receiveLastWrites(a: *Self, writes: *WritePass(Error), survey: *store_core.SurveyPass, follow: anytype) Error!bool {
+            switch (writes.shape) {
+                .plain => {
+                    a.receivePass(null);
+                    if (a.failure) |err| return err;
+                    return false;
+                },
+                .refused => |err| return err,
+                .writes => {
+                    if (!writes.follows) {
+                        _ = try a.receiveWrites(writes, survey, null);
+                        return false;
+                    }
+                    return a.receiveWrites(writes, survey, follow);
+                },
             }
-            return a.sendWrites(false, follow);
         }
 
         noinline fn reconcileObligations(a: *Self) Error!void {
