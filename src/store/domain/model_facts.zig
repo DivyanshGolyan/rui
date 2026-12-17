@@ -177,6 +177,9 @@ pub const Save = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(_: *const Save) transition.Owner {
+        return .host;
+    }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { entries: []const catalog.Entry, etag: ?[]const u8 };
     pub const Result = void;

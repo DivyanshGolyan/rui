@@ -636,6 +636,7 @@ const insert_session = rsql.Write(.{
 });
 
 pub fn insertSession(a: anytype, head: rsql.SessionHead, next: *const CurrentConfiguration, workspace_digest: *const [32]u8, created_seq: u64, parent: ?*const [session_id.bytes]u8, parent_seq: ?u64, creator: ?*const [session_id.bytes]u8, lane: ?Bounded(session_id.bytes), offer: tool_offer.Stored) void {
+    a.own(&head.ref);
     var parent_ref: ?Bounded(session_id.bytes) = null;
     if (parent) |reference| {
         parent_ref = .{};
@@ -1610,6 +1611,7 @@ fn insertCreated(a: anytype, request: *const Request, faults: Faults, reads: *Co
     creation.* = try freeze(a, request, faults, reads);
     const head = try creation.install(a);
     if (creation.parent) |*parent| {
+        a.grant(.child_registration, &parent.ref);
         @import("peer.zig").register(a, &parent.ref, &creation.birth.ref, creation.birth.seq);
         (try a.positions(reads.inherited.head)).event(.child_started);
     }

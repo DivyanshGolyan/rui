@@ -133,6 +133,9 @@ pub const FindTools = struct {
     });
     pub const round_budget = 4;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(_: *const FindTools) transition.Owner {
+        return .chosen;
+    }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct {
         binding: action.ActionAttemptBinding,
@@ -195,6 +198,7 @@ pub const FindTools = struct {
     noinline fn decide(t: *FindTools, r: *transition.Round(FindTools)) !transition.Next(FindTools) {
         if (t.early.saved != null) return .{ .done = false };
         const found = if (t.facts) |*row| row else return error.StaleActionAttemptBinding;
+        r.own(&found.session.ref);
         if (found.stopped) return .{ .done = false };
         r.read(settings, .{ .session = &found.session.ref }, &t.current);
         r.read(host_catalog, .{}, &t.catalog);

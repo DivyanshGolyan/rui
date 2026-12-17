@@ -205,6 +205,9 @@ pub const SaveHostToolSet = struct {
     pub const rounds = transition.rounds(.{ .set = .{.branch}, .texts = .{.branch}, .records = .{.branch} });
     pub const round_budget = 1;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(_: *const SaveHostToolSet) transition.Owner {
+        return .host;
+    }
     pub const begin: ?rounds.At = .set;
     pub const Input = struct {
         offered: *const tool_record.HostToolSet,
