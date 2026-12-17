@@ -243,10 +243,6 @@ fn viewer(raw: *anyopaque, key: Key) ?vaxis.Image {
     return self.lookup(expanded.key);
 }
 
-fn matches(request: Request, active: Request) bool {
-    return request.inserted == active.inserted and std.meta.eql(request.point, active.point) and std.mem.eql(u8, &request.digest(profile), &active.digest(profile));
-}
-
 fn expandedRequest(entry: *const Live, day_ms: i64) Request {
     var request = entry.source.request;
     request.pixels = .{ .width = 1600, .height = 800 };
@@ -294,11 +290,7 @@ fn frame(raw: *anyopaque, d: *Diagrams, visible: []const Request, viewing: ?Key,
     }
     var attempted: ?Key = null;
     if (self.task.thread != null) {
-        if (d.running != null) {
-            for (missing[0..if (priority != 0) priority else n]) |request| {
-                if (matches(request, self.job.source.request)) break;
-            } else d.reconcile(&.{});
-        }
+        if (d.running != null) d.reconcile(missing[0..if (priority != 0) priority else n]);
         if (!self.completed()) return redraw;
         if (d.running != null and !d.cancelled) attempted = self.job.ticket.digest;
         self.finish(if (d.running != null) d else null);
@@ -348,7 +340,7 @@ test "Mermaid scratch hit needs only PNG bytes and failed rasterization releases
     var task: ClientTask = .{ .io = t.io };
     var graph: Workspace = .{ .budget = graph_limit, .task = &task, .backing = t.allocator };
     var raster: Workspace = .{ .budget = 1, .task = &task, .backing = t.allocator };
-    const request: Request = .{ .source = "flowchart LR\nLoad --> Save\n", .pixels = .{ .width = 800, .height = 400 }, .point = .{ .key = .{ .position = 1 }, .offset = 0 }, .inserted = 1, .light = false };
+    const request: Request = .{ .source = "flowchart LR\nLoad --> Save\n", .pixels = .{ .width = 800, .height = 400 }, .light = false };
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const file = try tmp.dir.createFile(t.io, "cache", .{ .read = true });
@@ -382,7 +374,7 @@ test "Mermaid Session switch cannot replace a previous conversion until join" {
     defer self.deinit();
     var first: Diagrams = undefined;
     var second: Diagrams = undefined;
-    const old: Request = .{ .source = "flowchart LR\nStart --> End\n", .pixels = .{ .width = 800, .height = 400 }, .point = .{ .key = .{ .position = 1 }, .offset = 0 }, .inserted = 1, .light = false };
+    const old: Request = .{ .source = "flowchart LR\nStart --> End\n", .pixels = .{ .width = 800, .height = 400 }, .light = false };
     var next = old;
     next.source = "flowchart LR\nNew --> Session\n";
     self.attach(&first);
@@ -402,4 +394,56 @@ test "Mermaid Session switch cannot replace a previous conversion until join" {
     try poll.waitUntil(t.io, poll.after(t.io, .fromSeconds(10)), &self, completed);
     try t.expect(!self.wake());
     try t.expect(self.task.thread == null);
+}
+
+test "Mermaid conversion follows identical visible content through row replacement and duplicate departure" {
+    const t = std.testing;
+    const Held = struct {
+        fn capture(raw: *anyopaque, ticket: Diagrams.Ticket, request: Request) void {
+            const owner = runtime(raw);
+            owner.job = .{ .ticket = ticket };
+            owner.job.source.set(request);
+        }
+
+        fn wait(raw: *anyopaque, task: *ClientTask) !void {
+            const resume_gate: *std.Io.Event = @ptrCast(@alignCast(raw));
+            resume_gate.waitUncancelable(task.io);
+            return error.Cancelled;
+        }
+
+        fn renderRequest(block: *const feed.Block) Request {
+            return block.request(.{ .width = 10, .height = 20 }, .{ .width = 80, .height = 5 }, false, 0);
+        }
+    };
+    const attachments: @import("composer_thumbnails.zig") = .{};
+    var self: Self = .{ .io = t.io, .terminal = undefined, .attachments = &attachments };
+    var diagrams: Diagrams = undefined;
+    self.attach(&diagrams);
+    defer self.deinit();
+    diagrams.start = Held.capture;
+    const body = "flowchart LR\nStart --> End\n";
+    const batch = diagrams.beginRead();
+    batch.add(.{ .position = 1 }, 0, body);
+    batch.add(.{ .position = 2 }, 0, body);
+    var original: feed.Block = .{ .source = batch.items[0], .inserted = 1, .start = 0, .end = body.len };
+    const duplicate: feed.Block = .{ .source = batch.items[1], .inserted = 2, .start = 0, .end = body.len };
+    const initial = diagrams.beginFrame(0);
+    initial.add(Held.renderRequest(&original));
+    initial.add(Held.renderRequest(&duplicate));
+    _ = diagrams.finishFrame(null, true, false);
+    const ticket = diagrams.running.?;
+    var resume_gate: std.Io.Event = .unset;
+    try self.task.start(t.io, &resume_gate, Held.wait);
+    defer resume_gate.set(t.io);
+
+    original.inserted = 3;
+    for ([_]*const feed.Block{ &original, &duplicate }) |remaining| {
+        diagrams.beginFrame(0).add(Held.renderRequest(remaining));
+        _ = diagrams.finishFrame(null, true, false);
+        try t.expectEqualDeep(ticket, diagrams.running.?);
+        try t.expect(!diagrams.cancelled);
+    }
+    _ = diagrams.beginFrame(0);
+    _ = diagrams.finishFrame(null, true, false);
+    try t.expect(diagrams.cancelled);
 }

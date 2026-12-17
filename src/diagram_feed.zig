@@ -90,8 +90,6 @@ pub const Request = struct {
     pixels: Size,
     light: bool,
     indexed: bool = false,
-    point: feed.Point,
-    inserted: u64,
     gantt_day_ms: ?i64 = null,
 
     pub fn png(self: Request, comptime pele: type, profile: Profile, scratch: std.mem.Allocator, output: std.mem.Allocator, cache: ?*@import("render_scratch.zig").Cache) ![]u8 {
@@ -155,8 +153,6 @@ pub const Block = struct {
     pub fn request(self: *const Block, cell: Size, slot: Size, light: bool, day_ms: i64) Request {
         return .{
             .source = self.source.body(),
-            .point = .{ .key = self.source.key, .offset = self.start },
-            .inserted = self.inserted,
             .pixels = .{ .width = @min(800, cell.width *| slot.width), .height = @min(400, cell.height *| slot.height) },
             .light = light,
             .gantt_day_ms = if (isGantt(self.source.body())) day_ms else null,
@@ -285,7 +281,7 @@ pub const Diagrams = struct {
 
 test "Mermaid render cache keys separate exact source, palette, profiles and pixel targets" {
     const profile: Profile = .{ .renderer = "pele", .backend = "direct", .options = "default", .fonts = "a", .metrics = "b" };
-    const request: Request = .{ .point = .{ .key = .{ .position = 1 }, .offset = 0 }, .inserted = 2, .source = "A --> B", .light = false, .pixels = .{ .width = 800, .height = 400 } };
+    const request: Request = .{ .source = "A --> B", .light = false, .pixels = .{ .width = 800, .height = 400 } };
     const digest = request.digest(profile);
     inline for (@typeInfo(Profile).@"struct".field_names) |field| {
         var changed = profile;
@@ -323,7 +319,7 @@ test "Mermaid conversions coalesce, cancel on last departure, reject stale work 
     };
     var probe: Probe = .{};
     var jobs: Diagrams = .{ .context = &probe, .profile = .{ .renderer = "pele", .backend = "direct", .options = "default", .fonts = "a", .metrics = "b" }, .start = Probe.start, .cancel = Probe.cancel };
-    const one: Request = .{ .point = .{ .key = .{ .position = 1 }, .offset = 0 }, .inserted = 2, .source = "A --> B", .light = false, .pixels = .{ .width = 800, .height = 400 } };
+    const one: Request = .{ .source = "A --> B", .light = false, .pixels = .{ .width = 800, .height = 400 } };
     var other = one;
     other.pixels.width -= 1;
     jobs.reconcile(&.{ one, one, other });
@@ -408,7 +404,7 @@ test "Mermaid paper matches the feed in direct and indexed light and dark modes"
     const t = std.testing;
     const profile: Profile = .{ .renderer = "test", .backend = "test", .options = "", .fonts = "", .metrics = "" };
     for (std.enums.values(theme.Mode)) |mode| for (std.enums.values(theme.Depth)) |depth| {
-        const request: Request = .{ .point = .{ .key = .{ .position = 1 }, .offset = 0 }, .inserted = 1, .source = "graph TD\nA --> B", .light = mode == .light, .indexed = depth == .indexed, .pixels = .{ .width = 320, .height = 160 } };
+        const request: Request = .{ .source = "graph TD\nA --> B", .light = mode == .light, .indexed = depth == .indexed, .pixels = .{ .width = 320, .height = 160 } };
         const png = try request.png(pele, profile, t.allocator, t.allocator, null);
         defer t.allocator.free(png);
         const paper = switch (theme.background(mode, depth, .ground)) {
