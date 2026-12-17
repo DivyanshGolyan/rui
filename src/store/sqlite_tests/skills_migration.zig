@@ -198,7 +198,7 @@ test "skills schema 58 wire 10 upgrades populated archive and refusal rows to th
         const raw = try openRaw(fresh);
         defer _ = c.sqlite3_close(raw);
         try Extra.seed(raw, &archive, &refused, true);
-        try sqlite.exec(raw, "UPDATE store SET command_seq_mark=max(command_seq_mark,(SELECT max(command_seq) FROM command))");
+        try sqlite.exec(raw, "UPDATE store_lane SET command_seq_mark=max(command_seq_mark,(SELECT max(command_seq) FROM command))");
     }
     var migrated_rows: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer migrated_rows.deinit();

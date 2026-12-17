@@ -359,10 +359,10 @@ const before_identity_mark: u32 = blk: {
 
 fn expectMarksAtRows(storage: *store_core.Store) !void {
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(storage, "SELECT count(*) FROM store", .{}));
-    try std.testing.expect(try store_testing.queryU64(storage, "SELECT content_id_mark FROM store", .{}) != 0);
+    try std.testing.expect(try store_testing.queryU64(storage, "SELECT content_id_mark FROM store_lane", .{}) != 0);
     inline for (schema.issued_identities) |issued| try std.testing.expectEqual(
         try store_testing.queryU64(storage, "SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table, .{}),
-        try store_testing.queryU64(storage, "SELECT " ++ comptime issued.mark() ++ " FROM store WHERE slot=1", .{}),
+        try store_testing.queryU64(storage, "SELECT " ++ comptime issued.mark() ++ " FROM store_lane WHERE lane=0", .{}),
     );
 }
 
@@ -398,7 +398,7 @@ test "the store row keeps each single-row table's facts from the format before i
             defer storage.close() catch unreachable;
             try std.testing.expectEqual(@as(u64, schema.schema_version), try store_testing.queryU64(&storage, "SELECT format FROM store", .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM store WHERE store_id='0123456789abcdef0123456789abcdef' AND store_selector=?1", .{root}));
-            try std.testing.expect(try store_testing.queryU64(&storage, "SELECT content_id_mark FROM store", .{}) >= 1000000);
+            try std.testing.expect(try store_testing.queryU64(&storage, "SELECT content_id_mark FROM store_lane", .{}) >= 1000000);
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id BETWEEN 1000 AND 1000000", .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM store WHERE catalog_etag='v1' AND catalog_generation=3 AND catalog_fetched_at=1793781800", .{}));
             try std.testing.expect(try storage.readModelCatalogSource() != null);
