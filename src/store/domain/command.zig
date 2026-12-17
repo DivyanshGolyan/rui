@@ -746,6 +746,17 @@ fn reachTarget(target: []const u8, key: []const u8, receiver: ?*const target_ses
     return message_admission.reach(target, hold == .refused, found);
 }
 
+pub const Reply = struct {
+    accepted: bool,
+    present: bool,
+    reply_code: ?Bounded(32) = null,
+    diagnostic: ?rsql.Blob(120) = null,
+
+    fn code(reply: *const Reply) ?[]const u8 {
+        return if (reply.reply_code) |*value| value.slice() else null;
+    }
+};
+
 fn agentMessageKey(buffer: *[idempotency_key.max_bytes]u8, action_id: u64) []const u8 {
     return std.fmt.bufPrint(buffer, "rui.core/message_agent/{d}", .{action_id}) catch unreachable;
 }
@@ -2177,7 +2188,7 @@ const DeliveryFacts = struct {
         };
     }
 
-    fn reply(a: anytype, mail: *const peer.Envelope) !?peer.Reply {
+    fn reply(a: anytype, mail: *const peer.Envelope) !?Reply {
         switch (mail.row.kind) {
             .message => return null,
             .stop, .ending, .input, .event, .owed => {},
@@ -2218,7 +2229,7 @@ pub const AcknowledgeDelivery = struct {
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct {
         mail: *const peer.Envelope,
-        reply: peer.Reply,
+        reply: Reply,
         outcome: ?Outcome = null,
     };
     pub const Outcome = struct { text: rsql.Blob(160) = .{}, shown: action_domain.Shown };
@@ -2240,7 +2251,7 @@ pub const AcknowledgeDelivery = struct {
     pub fn step(t: *AcknowledgeDelivery, r: *transition.Round(AcknowledgeDelivery), ran: ?rounds.At) !transition.Next(AcknowledgeDelivery) {
         const input = &t.input;
         switch (input.mail.row.kind) {
-            .stop, .ending, .input, .event, .owed => try peer.record(r, input.mail, &input.reply),
+            .stop, .ending, .input, .event, .owed => try peer.record(r, input.mail, input.reply.accepted, input.reply.present, input.reply.code()),
             .message => if (try t.completeAction(r, ran, .message_agent)) |next| return next,
         }
         if (r.faults().before_commit) return error.InjectedCommitFailure;
@@ -2273,7 +2284,7 @@ pub const AcknowledgeDelivery = struct {
                 return .{ .round = .completion };
             }
         }
-        try peer.record(r, mail, &t.input.reply);
+        try peer.record(r, mail, t.input.reply.accepted, t.input.reply.present, t.input.reply.code());
         if (at == .completion) try t.resolveClaim(r);
         return null;
     }

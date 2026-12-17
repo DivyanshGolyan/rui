@@ -404,13 +404,6 @@ pub fn checkTarget(r: anytype, mail: *const Envelope, found: *Evidence) void {
     }
 }
 
-pub const Reply = struct {
-    accepted: bool,
-    present: bool,
-    reply_code: ?Bounded(32) = null,
-    diagnostic: ?rsql.Blob(120) = null,
-};
-
 pub const pending_completion = rsql.Read(.{
     .sql = "SELECT kind,origin_ref,origin_seq,cause_position,EXISTS(SELECT 1 FROM session WHERE session_ref=?1 AND created_seq=?2) AS live " ++
         "FROM session_outbox WHERE " ++ address_sql ++ " AND answer IS NULL",
@@ -437,15 +430,15 @@ const retire = rsql.Write(.{
     .expect = .{ .at_most = 1 },
 });
 
-pub fn record(r: anytype, mail: *const Envelope, reply: *const Reply) !void {
+pub fn record(r: anytype, mail: *const Envelope, accepted: bool, present: bool, code: ?[]const u8) !void {
     const row = &mail.row;
     if (row.kind == .message) {
-        const code = if (reply.reply_code) |*value| value.slice() else return error.CorruptStore;
-        if (code.len == 0) return error.CorruptStore;
-        return r.write(answer_action, .{ .sender = row.sender_ref, .sender_seq = row.sender_seq, .target = row.target_ref, .target_seq = row.target_seq, .id = row.outbox_id.get(), .accepted = reply.accepted, .code = code });
+        const text = code orelse return error.CorruptStore;
+        if (text.len == 0) return error.CorruptStore;
+        return r.write(answer_action, .{ .sender = row.sender_ref, .sender_seq = row.sender_seq, .target = row.target_ref, .target_seq = row.target_seq, .id = row.outbox_id.get(), .accepted = accepted, .code = text });
     }
-    r.write(answer, .{ .sender = row.sender_ref, .sender_seq = row.sender_seq, .target = row.target_ref, .target_seq = row.target_seq, .id = row.outbox_id.get(), .accepted = reply.accepted });
-    if (!reply.present and row.kind == .stop) retireChild(r, row);
+    r.write(answer, .{ .sender = row.sender_ref, .sender_seq = row.sender_seq, .target = row.target_ref, .target_seq = row.target_seq, .id = row.outbox_id.get(), .accepted = accepted });
+    if (!present and row.kind == .stop) retireChild(r, row);
 }
 
 fn retireChild(r: anytype, row: *const pending.Row) void {
