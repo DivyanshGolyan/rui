@@ -1,5 +1,6 @@
 const std = @import("std");
 const rsql = @import("../rsql.zig");
+const action_read = @import("action_read.zig");
 const transition = @import("../transition.zig");
 const store_core = @import("../Store.zig");
 const content_string = @import("../../content_string.zig");
@@ -36,7 +37,7 @@ const open_call = rsql.Read(.{
         "JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
         content_domain.Field.joinStored("call_id", "tool_call.call_id_content_id") ++ action_domain.callOfferJoinsSql("operation") ++
-        "WHERE action.resolved_at=0 AND action.session_ref=?1 AND action.authorized=1 AND action.attempt_ordinal=0 " ++
+        "WHERE action.resolved_at=0 AND action.session_ref=?1 AND action.authorized=1 AND " ++ action_read.unstarted("action") ++ " " ++
         "AND call_id.digest=?2 AND call_id.byte_length=?3 AND call_id.private=0 AND " ++
         action_domain.offered_name_sql ++ " AND " ++ tool_record.sql.runnerTest("tool.owner", "tool.name", .imported) ++ " ORDER BY action.action_id LIMIT 1",
     .Args = struct { session: []const u8, digest: [32]u8, length: u64 },
