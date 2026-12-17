@@ -2009,7 +2009,7 @@ pub const Store = struct {
                 break :width 1;
             } else width: {
                 const gate = connection_pause.Gate.of(store.servedSet(), store.connectionPauses());
-                const run = ready.oldestModels(gate, admission_kind, picks[0..@min(out.len, picks.len)]);
+                const run = ready.oldestModels(store.shard().slice, gate, admission_kind, picks[0..@min(out.len, picks.len)]);
                 var count: usize = 0;
                 for (run) |pick| {
                     if (work.select.skip) |owner| if (std.mem.eql(u8, &pick.session, &owner)) continue;
@@ -2089,7 +2089,7 @@ pub const Store = struct {
         const ready = &self.identities().ready;
         if (!ready.current(self.recordedGeneration())) return @min(most, 1);
         var picks: [transition.cohort_max]ready_set.ActionPick = undefined;
-        return ready.oldestBash(capacity, picks[0..@min(most, picks.len)]).len;
+        return ready.oldestBash(self.shard().slice, capacity, picks[0..@min(most, picks.len)]).len;
     }
 
     pub fn admitBash(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
@@ -2134,7 +2134,7 @@ pub const Store = struct {
         while (free_len != 0) {
             var picks: [transition.cohort_max]ready_set.ActionPick = undefined;
             const surveyed = !ready.current(store.recordedGeneration());
-            const run = if (surveyed) try oldestBash(entry, capacity, &picks) else ready.oldestBash(capacity, picks[0..free_len]);
+            const run = if (surveyed) try oldestBash(entry, capacity, &picks) else ready.oldestBash(store.shard().slice, capacity, picks[0..free_len]);
             if (run.len == 0) return;
             var inputs: [transition.cohort_max]T.Input = undefined;
             var answers: [transition.cohort_max]Group.Answer = undefined;
@@ -2581,7 +2581,7 @@ pub const Store = struct {
     fn readyKept(self: *Store, paused: bool, capacity: action_domain.Capacity) model_admission_domain.Kept {
         const ready = &self.identities().ready;
         if (!ready.trusted()) return .unknown;
-        return ready.answers(connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), paused, capacity).kept();
+        return ready.answers(self.shard().slice, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), paused, capacity).kept();
     }
 
     fn catchUpReady(self: *Store, reader: anytype, touching: bool, committed: ?*const rsql.HeadsRead) ?readiness_domain.Ready.Queued {
@@ -2623,7 +2623,7 @@ pub const Store = struct {
         const ready = &store.identities().ready;
         var refreshed = false;
         while (true) {
-            const answers = ready.answers(connection_pause.Gate.of(store.servedSet(), store.connectionPauses()), false, capacity);
+            const answers = ready.answers(store.shard().slice, connection_pause.Gate.of(store.servedSet(), store.connectionPauses()), false, capacity);
             const picks: ?action_domain.Picks = if (ready.current(store.recordedGeneration())) .{
                 .call = if (answers.call) |pick| pick.key else null,
                 .declined = if (answers.declined) |pick| pick.key else null,
@@ -2837,7 +2837,7 @@ pub const Store = struct {
         const sessions = if (ready.current(store.recordedGeneration())) ready: {
             const admitted = readiness_domain.admitted(connection_pause.Gate.of(store.servedSet(), store.connectionPauses()));
             if (scheduled) |next| next.* = ready.set.nextRetryDue(now_ms, admitted);
-            break :ready ready.set.pickDueRetries(now_ms, admitted, active, picked[0..width]);
+            break :ready ready.set.pickDueRetries(store.shard().slice, now_ms, admitted, active, picked[0..width]);
         } else surveyed: {
             var access: ReadAccess = .open(entry);
             defer access.deinit();
@@ -3145,7 +3145,7 @@ pub const Store = struct {
 
     fn bashOffer(self: *Store, reserved: BashReservation) ?action_domain.BashOffer {
         const ready = &self.identities().ready;
-        if (!ready.canStartBash(self.recordedGeneration(), reserved.capacity)) return null;
+        if (!ready.canStartBash(self.shard().slice, self.recordedGeneration(), reserved.capacity)) return null;
         return .{ .timeout_ms = reserved.timeout_ms, .out = reserved.out, .head = reserved.head };
     }
 
