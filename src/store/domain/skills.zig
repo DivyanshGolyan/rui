@@ -67,44 +67,64 @@ const insert_instruction = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-pub const Appending = struct {
-    session: rsql.SessionHead,
+pub const Entry = struct {
+    catalog_content_id: u64,
+    content_id: u64,
+    text: @import("../../history_totals.zig").Sized,
+
+    pub fn insert(entry: *const Entry, a: anytype, session: rsql.SessionHead, entry_ordinal: u64) !void {
+        const positions = try a.positions(session);
+        const position = try positions.take(1);
+        positions.added(.{ .entry = entry.text });
+        a.write(insert_instruction, .{ .session = session, .ordinal = entry_ordinal, .position = position, .catalog_content_id = entry.catalog_content_id, .content_id = entry.content_id });
+    }
+};
+
+pub const Saving = struct {
     encoded: []const u8,
-    instruction: ?[]const u8,
+    instruction: []const u8,
     metadata: content.Import = undefined,
     text: content.Import = undefined,
     rows: content.Pair = undefined,
-    last: ordinal.Row = undefined,
 
-    pub fn initial(session: rsql.SessionHead, captured: ?*const Initial) error{SkillCatalogUnavailable}!?Appending {
+    pub fn initial(captured: ?*const Initial) error{SkillCatalogUnavailable}!?Saving {
         const value = captured orelse return null;
         const ready = switch (value.*) {
             .ready => |prepared| prepared,
             .unavailable => return error.SkillCatalogUnavailable,
         };
-        return .{ .session = session, .encoded = ready.encoded, .instruction = ready.instruction };
+        return .{ .encoded = ready.encoded, .instruction = ready.instruction orelse return null };
     }
 
-    pub fn queue(appending: *Appending, a: anytype) void {
-        appending.metadata = .ofBytes(appending.encoded, false);
-        appending.text = .ofBytes(appending.instruction orelse "", false);
-        appending.rows = .{ .first = null, .second = null };
-        content.lookupPair(a, &appending.metadata, &appending.text, &appending.rows);
-        if (appending.instruction != null) a.read(ordinal, .{ .session = &appending.session.ref }, &appending.last);
+    pub fn queue(saving: *Saving, a: anytype) void {
+        saving.metadata = .ofBytes(saving.encoded, false);
+        saving.text = .ofBytes(saving.instruction, false);
+        saving.rows = .{ .first = null, .second = null };
+        content.lookupPair(a, &saving.metadata, &saving.text, &saving.rows);
     }
 
-    pub fn finish(appending: *Appending, a: anytype, faults: store_core.Faults) !void {
-        const session = appending.session;
-        content.foundPair(&appending.rows, &appending.metadata, &appending.text);
+    pub fn save(saving: *Saving, a: anytype, faults: store_core.Faults) !Entry {
+        content.foundPair(&saving.rows, &saving.metadata, &saving.text);
         if (faults.content_import) return error.InjectedContentImportFailure;
-        if (appending.instruction) |bytes| {
-            const metadata_id = try content.importBytes(a, &appending.metadata, appending.encoded);
-            const positions = try a.positions(session);
-            const position = try positions.take(1);
-            const text_id = try content.importBytes(a, &appending.text, bytes);
-            positions.added(.{ .entry = appending.text.sized() });
-            a.write(insert_instruction, .{ .session = session, .ordinal = appending.last.ordinal + 1, .position = position, .catalog_content_id = metadata_id, .content_id = text_id });
-        }
+        const metadata_id = try content.importBytes(a, &saving.metadata, saving.encoded);
+        const text_id = try content.importBytes(a, &saving.text, saving.instruction);
+        return .{ .catalog_content_id = metadata_id, .content_id = text_id, .text = saving.text.sized() };
+    }
+};
+
+const Appending = struct {
+    session: rsql.SessionHead,
+    saving: Saving,
+    last: ordinal.Row = undefined,
+
+    fn queue(appending: *Appending, a: anytype) void {
+        appending.saving.queue(a);
+        a.read(ordinal, .{ .session = &appending.session.ref }, &appending.last);
+    }
+
+    fn finish(appending: *Appending, a: anytype, faults: store_core.Faults) !void {
+        const entry = try appending.saving.save(a, faults);
+        try entry.insert(a, appending.session, appending.last.ordinal + 1);
     }
 };
 
@@ -216,7 +236,7 @@ pub const Reloading = struct {
         if (delta.isEmpty()) return reloading.advance(a, .{ .settled = .{ .bytes = "Skills are unchanged.", .succeeded = true, .reload_status = .unchanged } });
         const encoded = try catalog.encodeCatalog(allocator, reloading.candidate);
         const instruction = try catalog.deltaInstruction(allocator, delta);
-        return reloading.advance(a, .{ .changed = .{ .session = reloading.session, .encoded = encoded, .instruction = instruction } });
+        return reloading.advance(a, .{ .changed = .{ .session = reloading.session, .saving = .{ .encoded = encoded, .instruction = instruction } } });
     }
 
     const Event = union(enum) { changed: Appending, settled: Result };
