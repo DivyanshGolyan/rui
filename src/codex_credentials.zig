@@ -1,3 +1,4 @@
+const diagnostic = @import("diagnostic.zig");
 const std = @import("std");
 const private_file = @import("private_file.zig");
 const policy = @import("codex_credential_policy.zig");
@@ -67,18 +68,30 @@ pub fn nowSeconds(clock_io: std.Io) i64 {
 }
 
 pub fn leaseInto(path: []const u8, destination: *Lease, scratch: *Scratch) !void {
-    destination.owner = try Owner.open(path);
-    errdefer destination.owner.close();
-    destination.lock = try destination.owner.acquireLock(.shared);
-    errdefer destination.lock.close(io);
-    try destination.owner.readRecordInto(&destination.record, &scratch.file);
-    errdefer std.crypto.secureZero(u8, std.mem.asBytes(&destination.record));
-    try destination.owner.syncDirectory();
-    try policy.requireReady(&destination.record);
+    var fact: diagnostic.Fact = .{};
+    try leaseObserved(path, destination, scratch, &fact);
 }
 
-pub fn acquireInto(path: []const u8, destination: *Lease, scratch: *Scratch, admission: Admission, context: anytype, refresh: anytype) !void {
-    try leaseInto(path, destination, scratch);
+fn leaseObserved(path: []const u8, destination: *Lease, scratch: *Scratch, fact: *diagnostic.Fact) !void {
+    fact.cause = .{ .credential = .read };
+    destination.owner = try Owner.open(path);
+    errdefer destination.owner.close();
+    fact.cause = .{ .credential = .lock };
+    destination.lock = try destination.owner.acquireLock(.shared);
+    errdefer destination.lock.close(io);
+    try destination.owner.readObserved(&destination.record, &scratch.file, fact);
+    errdefer std.crypto.secureZero(u8, std.mem.asBytes(&destination.record));
+    fact.cause = .{ .credential = .read };
+    try destination.owner.syncDirectory();
+    fact.cause = .{ .credential = .validation };
+    policy.requireReady(&destination.record) catch |err| {
+        fact.cause = .{ .credential = .login_required };
+        return err;
+    };
+}
+
+pub fn acquireInto(path: []const u8, destination: *Lease, scratch: *Scratch, admission: Admission, evidence: *diagnostic.Evidence, context: anytype, refresh: anytype) !void {
+    try leaseObserved(path, destination, scratch, &evidence.primary);
     const selection = destination.select(admission) catch |err| {
         destination.release();
         return err;
@@ -86,8 +99,9 @@ pub fn acquireInto(path: []const u8, destination: *Lease, scratch: *Scratch, adm
     if (selection == .refresh) {
         const generation = destination.record.generation;
         destination.release();
+        evidence.primary.cause = .{ .credential = .renewal };
         try refresh(context, generation);
-        try leaseInto(path, destination, scratch);
+        try leaseObserved(path, destination, scratch, &evidence.primary);
     }
     errdefer destination.release();
     try destination.launchCheck(admission);
@@ -139,25 +153,46 @@ pub fn install(path: []const u8, record: *Record, expected_generation: ?u64, scr
 }
 
 pub fn exchangeRefresh(path: []const u8, expected_generation: u64, scratch: *Scratch, replacement: *Record, context: anytype, exchange: anytype) !bool {
+    var evidence: diagnostic.Evidence = .{};
+    return exchangeObserved(path, expected_generation, scratch, replacement, &evidence, context, exchange);
+}
+
+pub fn exchangeObserved(path: []const u8, expected_generation: u64, scratch: *Scratch, replacement: *Record, evidence: *diagnostic.Evidence, context: anytype, exchange: anytype) !bool {
+    evidence.renewal = .{ .cause = .{ .credential = .read }, .effect = .excluded };
+    const fact = &evidence.renewal.?;
     var owner = try Owner.open(path);
     defer owner.close();
+    fact.cause = .{ .credential = .lock };
     const lock = try owner.acquireLock(.exclusive);
     defer lock.close(io);
     const record = &scratch.current;
-    try owner.readRecordInto(record, &scratch.file);
+    try owner.readObserved(record, &scratch.file, fact);
     defer std.crypto.secureZero(u8, std.mem.asBytes(record));
-    if (try policy.claimRefresh(record, expected_generation) == .superseded) return false;
+    const claim = policy.claimRefresh(record, expected_generation) catch |err| {
+        fact.cause = .{ .credential = .login_required };
+        return err;
+    };
+    if (claim == .superseded) {
+        fact.* = .{ .cause = .unknown, .effect = .excluded };
+        return false;
+    }
+    fact.cause = .{ .credential = .publication };
     try owner.publish(record, &scratch.file);
     defer std.crypto.secureZero(u8, std.mem.asBytes(replacement));
+    fact.cause = .{ .credential = .validation };
     exchange(context, record, replacement) catch |err| {
         if (err == error.RefreshRequestNotSent) {
+            errdefer evidence.cleanup = .{ .credential = .publication };
             try policy.apply(record, .refresh_rolled_back);
             try owner.publish(record, &scratch.file);
         }
         return err;
     };
+    fact.cause = .{ .credential = .validation };
     replacement.generation = try policy.admitReplacement(record, replacement, expected_generation);
+    fact.cause = .{ .credential = .publication };
     try owner.publish(replacement, &scratch.file);
+    fact.* = .{ .cause = .unknown, .effect = .committed };
     return true;
 }
 
@@ -295,8 +330,15 @@ const Owner = struct {
     }
 
     fn readRecordInto(self: *Owner, destination: *Record, buffer: *[max_file_bytes + 1]u8) !void {
+        var fact: diagnostic.Fact = .{};
+        try self.readObserved(destination, buffer, &fact);
+    }
+
+    fn readObserved(self: *Owner, destination: *Record, buffer: *[max_file_bytes + 1]u8, fact: *diagnostic.Fact) !void {
+        fact.cause = .{ .credential = .read };
         const bytes = try self.readBytes(buffer);
         defer std.crypto.secureZero(u8, bytes);
+        fact.cause = .{ .credential = .validation };
         try policy.parseInto(bytes, destination);
     }
 
@@ -473,6 +515,44 @@ test "installed local credential status completes under the exclusive mutation l
     var after_buffer: [4096]u8 = undefined;
     defer std.crypto.secureZero(u8, &after_buffer);
     try std.testing.expectEqualStrings(before, try private.readFile(io, "auth", &after_buffer));
+}
+
+test "renewal retains exchange effect when publication or rollback fails" {
+    const Exchange = struct {
+        dir: std.Io.Dir,
+        evidence: *diagnostic.Evidence,
+        answered: bool,
+
+        fn run(self: @This(), current: *const Record, replacement: *Record) !void {
+            try self.dir.symLink(io, "auth", "private/.auth.tmp", .{});
+            if (!self.answered) {
+                self.evidence.renewal = .{ .cause = .{ .transport = .proxy }, .effect = .excluded };
+                return error.RefreshRequestNotSent;
+            }
+            self.evidence.renewal = .{ .cause = .{ .credential = .validation }, .status = 200, .effect = .answered };
+            replacement.* = current.*;
+            replacement.state = .ready;
+        }
+    };
+    for ([_]bool{ true, false }) |answered| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var scratch: Scratch = undefined;
+        var built: Record = undefined;
+        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try testPath(&tmp, "auth", &path_buffer);
+        var original = try testRecord("acct", 0);
+        try install(path, &original, null, &scratch);
+        var evidence: diagnostic.Evidence = .{};
+        const context: Exchange = .{ .dir = tmp.dir, .evidence = &evidence, .answered = answered };
+        try std.testing.expectError(error.SymLinkLoop, exchangeObserved(path, 1, &scratch, &built, &evidence, context, Exchange.run));
+        try std.testing.expectEqual(State.refresh_pending, (try testLoad(path, &scratch)).state);
+        const expected: diagnostic.Evidence = if (answered)
+            .{ .renewal = .{ .cause = .{ .credential = .publication }, .effect = .answered, .status = 200 } }
+        else
+            .{ .renewal = .{ .cause = .{ .transport = .proxy }, .effect = .excluded }, .cleanup = .{ .credential = .publication } };
+        try std.testing.expectEqualDeep(expected, evidence);
+    }
 }
 
 test "a rejected refresh replacement leaves the claim pending until login" {
@@ -763,12 +843,18 @@ test "private file, lock, directory, and abandoned temp are validated" {
     var private = try tmp.dir.openDir(io, "private", .{ .iterate = true });
     defer private.close(io);
     const file = try private.openFile(io, "auth", .{ .mode = .read_write });
+    var selected: Lease = undefined;
+    var fact: diagnostic.Fact = .{ .effect = .excluded };
     try file.setPermissions(io, .fromMode(0o644));
+    try std.testing.expectError(error.InsecureCredentialFile, leaseObserved(path, &selected, &scratch, &fact));
+    try std.testing.expectEqualDeep(diagnostic.Cause{ .credential = .read }, fact.cause);
     try std.testing.expectError(error.InsecureCredentialFile, testLoad(path, &scratch));
     try file.setPermissions(io, .fromMode(0o600));
     file.close(io);
     const lock = try private.openFile(io, ".auth.lock", .{ .mode = .read_write });
     try lock.setPermissions(io, .fromMode(0o644));
+    try std.testing.expectError(error.InsecureCredentialFile, leaseObserved(path, &selected, &scratch, &fact));
+    try std.testing.expectEqualDeep(diagnostic.Cause{ .credential = .lock }, fact.cause);
     try std.testing.expectError(error.InsecureCredentialFile, testLoad(path, &scratch));
     try lock.setPermissions(io, .fromMode(0o600));
     lock.close(io);
