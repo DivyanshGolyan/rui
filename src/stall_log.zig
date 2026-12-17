@@ -31,42 +31,12 @@ fn append(io: std.Io, home: []const u8, entry: Entry) !void {
     };
     var dir = try parent.openDir(io, directory, .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io);
-    try private_file.validateJournalDirectory(io, dir);
-    for (0..50) |_| {
-        if (try @import("platform.zig").lockExclusive(dir.handle)) break;
-        try io.sleep(.fromMilliseconds(5), .awake);
-    } else return error.LogBusy;
-
     var line: [128]u8 = undefined;
     var writer = std.Io.Writer.fixed(&line);
     try std.json.Stringify.value(entry, .{}, &writer);
     try writer.writeByte('\n');
     var buffer: [capacity + 1]u8 = undefined;
-    var previous = try readPrevious(io, dir, &buffer);
-    while (previous.len + writer.buffered().len > capacity) {
-        const end = std.mem.indexOfScalar(u8, previous, '\n') orelse return error.InvalidLog;
-        previous = previous[end + 1 ..];
-    }
-
-    dir.deleteFile(io, pending) catch |err| switch (err) {
-        error.FileNotFound => {},
-        else => return err,
-    };
-    const file = try dir.createFile(io, pending, .{ .exclusive = true, .permissions = .fromMode(0o600) });
-    defer file.close(io);
-    try private_file.validateJournalFile(io, file);
-    try file.writeStreamingAll(io, previous);
-    try file.writeStreamingAll(io, writer.buffered());
-    try dir.rename(pending, dir, records, io);
-}
-
-fn readPrevious(io: std.Io, dir: std.Io.Dir, buffer: []u8) ![]const u8 {
-    const previous = private_file.readJournalAt(io, dir, records, buffer) catch |err| switch (err) {
-        error.FileNotFound => return "",
-        else => return err,
-    };
-    if (previous.len != 0 and previous[previous.len - 1] != '\n') return error.InvalidLog;
-    return previous;
+    try private_file.appendJournalLine(io, dir, "records", writer.buffered(), &buffer);
 }
 
 const sample: Entry = .{ .unix_ms = 42, .awake_ms = 1234, .phase = .render, .recovered = false };

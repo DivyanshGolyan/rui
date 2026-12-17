@@ -37,9 +37,44 @@ pub fn readAt(io: std.Io, parent: std.Io.Dir, name: []const u8, buffer: []u8) ![
     return try readAllocAt(io, parent, name, fixed.allocator(), buffer.len, .private);
 }
 
-pub fn readJournalAt(io: std.Io, parent: std.Io.Dir, name: []const u8, buffer: []u8) ![]u8 {
+pub fn appendJournalLine(io: std.Io, dir: std.Io.Dir, comptime stem: []const u8, line: []const u8, buffer: []u8) !void {
+    const records = stem ++ ".jsonl";
+    const pending = stem ++ ".tmp";
+    if (line.len == 0 or line.len >= buffer.len or std.mem.indexOfScalar(u8, line, '\n') != line.len - 1) return error.InvalidJournalLine;
+    try validateJournalDirectory(io, dir);
+    const lock: std.Io.File = .{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
+    for (0..50) |_| {
+        if (try lock.tryLock(io, .exclusive)) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    } else return error.LogBusy;
+    defer lock.unlock(io);
+
+    var previous = try readJournalAt(io, dir, records, buffer);
+    while (previous.len + line.len >= buffer.len) {
+        const end = std.mem.indexOfScalar(u8, previous, '\n') orelse return error.InvalidLog;
+        previous = previous[end + 1 ..];
+    }
+
+    dir.deleteFile(io, pending) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+    const file = try dir.createFile(io, pending, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+    defer file.close(io);
+    try validateJournalFile(io, file);
+    try file.writeStreamingAll(io, previous);
+    try file.writeStreamingAll(io, line);
+    try dir.rename(pending, dir, records, io);
+}
+
+fn readJournalAt(io: std.Io, dir: std.Io.Dir, name: []const u8, buffer: []u8) ![]const u8 {
     var fixed: std.heap.FixedBufferAllocator = .init(buffer);
-    return try readAllocAt(io, parent, name, fixed.allocator(), buffer.len, .journal);
+    const previous = readAllocAt(io, dir, name, fixed.allocator(), buffer.len, .journal) catch |err| switch (err) {
+        error.FileNotFound => return "",
+        else => return err,
+    };
+    if (previous.len != 0 and previous[previous.len - 1] != '\n') return error.InvalidLog;
+    return previous;
 }
 
 fn readAllocAt(io: std.Io, parent: std.Io.Dir, name: []const u8, allocator: std.mem.Allocator, capacity: usize, policy: Policy) ![:0]u8 {
@@ -68,7 +103,7 @@ pub fn validateDirectory(io: std.Io, dir: std.Io.Dir) !void {
     _ = try directoryStat(io, dir);
 }
 
-pub fn validateJournalDirectory(io: std.Io, dir: std.Io.Dir) !void {
+fn validateJournalDirectory(io: std.Io, dir: std.Io.Dir) !void {
     const stat = try directoryStat(io, dir);
     if (stat.permissions.toMode() & 0o7777 != 0o700) return error.InsecureJournalDirectory;
 }
@@ -85,7 +120,7 @@ pub fn validateFile(io: std.Io, file: std.Io.File) !void {
     _ = try fileStat(io, file, .private);
 }
 
-pub fn validateJournalFile(io: std.Io, file: std.Io.File) !void {
+fn validateJournalFile(io: std.Io, file: std.Io.File) !void {
     _ = try fileStat(io, file, .journal);
 }
 
@@ -167,4 +202,19 @@ test "stall journal adds exact modes and a single link to private file validatio
     try tmp.dir.hardLink("record", tmp.dir, "second", io, .{});
     try validateFile(io, file);
     try std.testing.expectError(error.InsecureJournalFile, validateJournalFile(io, file));
+}
+
+test "stall journal append keeps whole lines up to the exact byte limit" {
+    if (!@import("os").supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(io, .fromMode(0o700));
+    var buffer: [7]u8 = undefined;
+    for ([_][]const u8{ "", "1", "1\n2\n", "123456\n" }) |invalid|
+        try std.testing.expectError(error.InvalidJournalLine, appendJournalLine(io, tmp.dir, "sample", invalid, &buffer));
+    for ([_][]const u8{ "1\n", "234\n" }) |line| try appendJournalLine(io, tmp.dir, "sample", line, &buffer);
+    try std.testing.expectEqualStrings("1\n234\n", try tmp.dir.readFile(io, "sample.jsonl", &buffer));
+    try appendJournalLine(io, tmp.dir, "sample", "5\n", &buffer);
+    try std.testing.expectEqualStrings("234\n5\n", try tmp.dir.readFile(io, "sample.jsonl", &buffer));
 }
