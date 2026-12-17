@@ -30,6 +30,7 @@ pub const Failure = error{
     CanonicalStorageFull,
     CanonicalRollbackFailed,
     CorruptStore,
+    SessionOutsideSlice,
     ContentWriteFailed,
     ContentReadFailed,
     ContentNotFound,
