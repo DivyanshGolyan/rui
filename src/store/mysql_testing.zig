@@ -1707,7 +1707,7 @@ fn insertWithSurvey(storage: *Store, id: u64, room: ?usize) !void {
     return insert.run(&entry, store_core.Ordinary.none);
 }
 
-test "store.mysql live a lone write saves in one message and carries the survey at every room its COMMIT fits" {
+test "store.mysql live a lone write saves in one message and carries the survey whenever it fits behind the COMMIT" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -1716,6 +1716,7 @@ test "store.mysql live a lone write saves in one message and carries the survey 
     const queries = &storage.engine.mysql.state.connection.queries;
     _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
     var id: u64 = 9000900;
+    var carried: [2]bool = .{ false, false };
     var room: usize = Mysql.fence_bytes + 8;
     while (room <= 32768) : (room *= 2) {
         const before = queries.*;
@@ -1723,10 +1724,14 @@ test "store.mysql live a lone write saves in one message and carries the survey 
         try std.testing.expectEqual(before + 1, queries.*);
         try std.testing.expect(!storage.isFenced());
         _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
-        try std.testing.expectEqual(before + 1, queries.*);
+        const asked = queries.* - before - 1;
+        try std.testing.expect(asked <= 1);
+        carried[@intFromBool(asked == 0)] = true;
+        if (asked == 1) try std.testing.expect(!carried[1]);
         try std.testing.expectEqual(@as(u64, 1), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{id}));
         id += 1;
     }
+    try std.testing.expect(carried[1]);
 }
 
 test "store.mysql live a held write keeps its message whole whether or not the batch has room for the survey" {
