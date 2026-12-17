@@ -214,6 +214,23 @@ fn reservation(storage: *store.Store) !creation.Request {
     };
 }
 
+pub fn measureCreate(meter: *@import("../tests.zig").RoundMeter, replies: *testing.ReplyDigest) !void {
+    const storage = meter.storage;
+    var request = try reservation(storage);
+    try save(storage, &request);
+    meter.start();
+    try std.testing.expectEqual(.applied, replies.keep(storage.receiveCreate(request.key, .{})));
+    try meter.stop(.receiveCreate);
+
+    request.key.target = .{ .ref = "k7m2qx".*, .seq = request.key.target.seq + 1 };
+    request.key.outbox_id += 1;
+    request.command_key = try .from("budget-abort-create");
+    try save(storage, &request);
+    meter.start();
+    try std.testing.expectEqual(.aborted, replies.keep(storage.abortCreate(request.key, .{})));
+    try meter.stop(.abortCreate);
+}
+
 test "creation request commits exactly one terminal decision across receives and aborts" {
     try testing.forEachEngine(terminalDecision);
 }
