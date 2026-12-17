@@ -3596,7 +3596,13 @@ const BatchExecutor = struct {
         if (store.engine != .mysql) return store.engine.control(.commit);
         try store.engine.mysql.queueCommit();
         var closing: GroupCommit = .{ .engine = &store.engine };
-        commitWithSurvey(store, &closing, executor.follow);
+        var survey: SurveyPass = undefined;
+        survey.prepare(store, null, executor.follow);
+        defer survey.deinit();
+        closing.sendPass();
+        closing.awaitAnswer();
+        closing.receivePass(survey.tail());
+        survey.complete(closing.failure != null, executor.follow);
         if (closing.failure) |err| return err;
         if (store.identities().survey.kept == .fresh) store.identities().survey.kept = .ready;
     }
@@ -3672,17 +3678,6 @@ pub fn commitsWithWrites(self: *Store, comptime why: enum { asked, committing })
     const inline_commit = write_batch.commitsWithWrites(state, armed, facts);
     if (why == .committing and inline_commit and self.engine == .mysql) self.engine.mysql.noteCommitCause(facts, .standalone);
     return inline_commit;
-}
-
-pub noinline fn commitWithSurvey(self: *Store, writer: anytype, follow: anytype) void {
-    const committed: ?*const rsql.HeadsRead = if (comptime @hasField(@TypeOf(writer.*), "heads_read")) writer.heads_read else null;
-    var survey: SurveyPass = undefined;
-    survey.prepare(self, committed, follow);
-    defer survey.deinit();
-    writer.sendPass();
-    writer.awaitAnswer();
-    writer.receivePass(survey.tail());
-    survey.complete(writer.failure != null, follow);
 }
 
 pub const SurveyPass = struct {
