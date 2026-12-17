@@ -87,7 +87,7 @@ fence_literal: bool = false,
 held: [fence_limit]u8 = undefined,
 table_len: usize = 0,
 table_progress: union(enum) { header, separator: u16, confirmed, rejected } = .header,
-table_literal: bool = false,
+table_fallback: enum { none, rows, literal } = .none,
 table_header: bool = false,
 link: Link = .none,
 link_len: usize = 0,
@@ -143,25 +143,25 @@ const Drawn = struct {
 
 fn drawBytes(self: *Renderer, bytes: []const u8) !void {
     for (bytes) |byte| {
+        if (self.table_fallback != .none) {
+            if (!self.line_start or byte == '|') {
+                try self.fallbackByte(byte);
+                continue;
+            }
+            try self.endTableFallback();
+        }
         if (self.table_len != 0) {
             const offset = self.block.retainedLength();
             if (self.held[offset + self.table_len - 1] == '\n' and byte != '|') {
                 try self.flushTable();
-            } else if (try self.collectTableByte(byte)) continue;
-        }
-        if (self.table_literal) {
-            if (self.line_start and byte != '|') {
-                if (self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_off);
-                self.table_literal = false;
             } else {
-                try self.literalBlock(&.{byte});
+                try self.collectTableByte(byte);
                 continue;
             }
         }
         if (self.line_start and self.prefix_len == 0 and self.fence == null and byte == '|') {
             try self.advanceTable(.begin);
-            const collecting = try self.collectTableByte(byte);
-            std.debug.assert(collecting);
+            try self.collectTableByte(byte);
             continue;
         }
         try self.markdownByte(byte);
@@ -247,7 +247,8 @@ fn releaseParagraph(self: *Renderer, length: u16, heading: bool) !void {
 pub fn finish(self: *Renderer) !void {
     var drawn: Drawn = .{ .renderer = self };
     try self.citations.finish(&drawn);
-    if ((self.table_literal or self.fence_literal) and self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_off);
+    if (self.table_fallback != .none) try self.endTableFallback();
+    if (self.fence_literal and self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_off);
     if (self.table_len != 0) try self.flushTable();
     if (self.line_start and self.prefix_len != 0) try self.flushPrefix(.eof);
     if (self.fence != null and !self.fence_literal) {
@@ -387,7 +388,7 @@ fn renderFenceBody(self: *Renderer) !void {
     try self.codeBlock(body, self.fence.?.indent);
 }
 
-fn collectTableByte(self: *Renderer, byte: u8) !bool {
+fn collectTableByte(self: *Renderer, byte: u8) !void {
     var offset = self.block.retainedLength();
     if (offset != 0 and offset + self.table_len == self.held.len) {
         try self.releaseTablePrefix(.overflow);
@@ -396,15 +397,63 @@ fn collectTableByte(self: *Renderer, byte: u8) !bool {
     if (self.table_len == self.held.len) {
         _ = self.block.release(.table);
         if (self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_on);
-        try self.literalBlock(&self.held);
         self.table_len = 0;
-        self.table_literal = true;
-        return false;
+        if (self.table_progress == .confirmed) {
+            self.table_fallback = .rows;
+            const buffered = self.held;
+            for (buffered) |held| try self.fallbackByte(held);
+        } else {
+            self.table_fallback = .literal;
+            try self.literalBlock(&self.held);
+        }
+        return self.fallbackByte(byte);
     }
     self.held[offset + self.table_len] = byte;
     self.table_len += 1;
     if (byte == '\n') try self.advanceTable(.line_end);
-    return true;
+}
+
+fn fallbackByte(self: *Renderer, byte: u8) !void {
+    if (self.table_fallback == .rows) {
+        if (byte == '\n') {
+            try self.flushFallbackRow();
+            return self.literalBlock("\n");
+        }
+        if (self.table_len < self.held.len) {
+            self.held[self.table_len] = byte;
+            self.table_len += 1;
+            self.line_start = false;
+            return;
+        }
+        try self.literalBlock(&self.held);
+        self.table_len = 0;
+        self.table_fallback = .literal;
+    }
+    try self.literalBlock(&.{byte});
+    if (byte == '\n' and self.table_progress == .confirmed) self.table_fallback = .rows;
+}
+
+fn flushFallbackRow(self: *Renderer) !void {
+    var storage: [fence_limit]u8 = undefined;
+    const line = storage[0..self.table_len];
+    @memcpy(line, self.held[0..line.len]);
+    self.table_len = 0;
+    var cells: Table.Cells = .{ .line = line };
+    var emitted: usize = 0;
+    while (cells.next()) |cell| {
+        const start = cell.ptr - line.ptr;
+        try self.safeSlice(line[emitted..start]);
+        try self.proseSlice(cell);
+        try self.endProseLine();
+        emitted = start + cell.len;
+    }
+    try self.safeSlice(line[emitted..]);
+}
+
+fn endTableFallback(self: *Renderer) !void {
+    if (self.table_len != 0) try self.flushFallbackRow();
+    if (self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_off);
+    self.table_fallback = .none;
 }
 
 fn advanceTable(self: *Renderer, event: enum { begin, line_end, boundary }) !void {
@@ -2390,7 +2439,7 @@ test "rejected pipe lines continue a retained paragraph at every split" {
     try expectSplitRendering("before\n|ordinary prose\n\nTitle\n===", "before\n|ordinary prose\n\n\x1b[1mTitle\x1b[0m");
 }
 
-test "confirmed table runs keep the full bound and overflow literally until a different block" {
+test "confirmed table runs keep the full bound and render inline cells until a different block" {
     const quiet_head = "\x1b[90m  \x1b[0m\x1b[90mh\x1b[0m\n";
     try expectSplitRendering("before\n| h |\n| --- |", "before\n" ++ quiet_head);
     try expectSplitRendering("- item\n| h |\n| --- |\nTitle\n===", "\x1b[1m-\x1b[0m item\n" ++ quiet_head ++ "\x1b[1mTitle\x1b[0m");
@@ -2432,7 +2481,7 @@ test "confirmed table runs keep the full bound and overflow literally until a di
     }
 
     const columns = "| a | b |\n| --- | --- |\n| ";
-    const rest = " | `literal` |\n| **still literal** | x |\n";
+    const rest = " | `literal` |\n| **bold** | x |\n";
     for ([_]bool{ false, true }) |line_boundary| {
         const row = fill[0 .. 4096 - columns.len - @intFromBool(line_boundary)];
         const boundary: []const u8 = if (line_boundary) "\n| next " else "";
@@ -2441,8 +2490,53 @@ test "confirmed table runs keep the full bound and overflow literally until a di
         var input: [4200]u8 = undefined;
         var expected: [4200]u8 = undefined;
         const raw = try std.fmt.bufPrint(&input, "{s}# after\n", .{literal});
-        const shown = try std.fmt.bufPrint(&expected, "{s}\x1b[1mafter\x1b[0m\n", .{literal});
-        for ([_]bool{ false, true }) |colour| try expectBlockAtBoundaries(raw, shown, colour);
+        for ([_]bool{ false, true }) |colour| {
+            const code: []const u8 = if (colour) "\x1b[94mliteral\x1b[0m" else "literal";
+            const shown = try std.fmt.bufPrint(&expected, "{s}{s}{s} | {s} |\n| \x1b[1mbold\x1b[0m | x |\n\x1b[1mafter\x1b[0m\n", .{ columns, row, boundary, code });
+            try expectBlockAtBoundaries(raw, shown, colour);
+        }
+    }
+}
+
+test "short and overflowing tables link each row once" {
+    const row = "|[label](/target:9)|`/skip`|/path|\n";
+    for ([_]usize{ 8, 250 }) |count| {
+        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer output.deinit();
+        var renderer: Renderer = .{ .out = &output.writer };
+        try renderer.feed("|A|B|C|\n|-|-|-|\n");
+        for (0..count) |_| try renderer.feed(row);
+        try renderer.finish();
+        try std.testing.expectEqual(count, std.mem.count(u8, output.written(), linked("file:///target", "label")));
+        try std.testing.expectEqual(count, std.mem.count(u8, output.written(), linked("file:///path", "/path")));
+        try std.testing.expectEqual(2 * count, std.mem.count(u8, output.written(), TerminalText.link_close));
+    }
+}
+
+test "table overflow preserves cell targets across the buffer boundary and resumes after an oversized row" {
+    const head = "|a|b|\n|-|-|\n";
+    const row = "|`/skip|x`|[雪](/target:9)|\n";
+    const fill = @as([Block.payload_limit]u8, @splat('x'));
+    const prefix = "|" ++ fill[0 .. Block.payload_limit - head.len - row.len - 4].* ++ "|\n";
+    const oversized = "|/skip " ++ fill ++ "|\n";
+    const input = head ++ row ++ prefix ++ "|雪\\|x|/path|\n" ++ oversized ++ row ++ "|/last|";
+    inline for ([_]bool{ false, true }) |colour| {
+        const code = if (colour) "\x1b[94m/skip|x\x1b[0m" else "/skip|x";
+        const shown = comptime "|" ++ code ++ "|" ++ linked("file:///target", "雪") ++ "|\n";
+        const rendered = comptime TerminalText.full_width_on ++ head ++ shown ++ prefix ++
+            "|雪\\|x|" ++ linked("file:///path", "/path") ++ "|\n" ++ oversized ++ shown ++
+            "|" ++ linked("file:///last", "/last") ++ "|" ++ TerminalText.full_width_off;
+        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer output.deinit();
+        for ([_]bool{ false, true }) |single| {
+            output.clearRetainingCapacity();
+            var renderer: Renderer = .{ .out = &output.writer, .colour = colour, .destination = .{ .viewport = .unicode } };
+            if (single) {
+                for (input) |byte| try renderer.feed(&.{byte});
+            } else try renderer.feed(input);
+            try renderer.finish();
+            try std.testing.expectEqualStrings(rendered, output.written());
+        }
     }
 }
 
