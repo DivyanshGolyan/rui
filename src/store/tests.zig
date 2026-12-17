@@ -875,6 +875,11 @@ pub fn TestingConfiguring(comptime Check: type) type {
         session: []const u8,
         configuration: *const @FieldType(wire_request.ConfigureCommand, "configuration"),
         check: Check = .{},
+        reserved_ref: @FieldType(configuration_domain.Request, "reserved_ref") = null,
+        parent_creation: configuration_domain.ParentCreation = .configure,
+        initial_skills: ?*const skills_fixture_domain.Initial = null,
+        receipt: @FieldType(configuration_domain.Request, "receipt") = null,
+        frozen: ?*const configuration_domain.Creation = null,
         reads: *configuration_domain.ConfigurationReads = undefined,
         saved: tool_set_domain.SavedSelection = undefined,
         plan: *const configuration_domain.ValidatedConfiguration = undefined,
@@ -893,7 +898,10 @@ pub fn TestingConfiguring(comptime Check: type) type {
                 .served = b.storage.servedSet(),
                 .session = b.session,
                 .configuration = b.configuration,
-                .initial_skills = null,
+                .initial_skills = b.initial_skills,
+                .parent_creation = b.parent_creation,
+                .reserved_ref = b.reserved_ref,
+                .receipt = b.receipt,
                 .saved = &b.saved,
             };
             while (true) switch (b.at) {
@@ -919,6 +927,10 @@ pub fn TestingConfiguring(comptime Check: type) type {
                     .round => |next| {
                         b.at = .{ .apply = next };
                         return .round;
+                    },
+                    .frozen => |creation| {
+                        b.frozen = creation;
+                        return .done;
                     },
                     .accepted => |applied| {
                         if (comptime @hasDecl(Check, "applied")) try b.check.applied(b.plan, b.reads, applied);

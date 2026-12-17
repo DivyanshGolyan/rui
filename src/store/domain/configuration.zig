@@ -924,6 +924,7 @@ pub const Request = struct {
     saved: *tool_set.SavedSelection,
     declarations: std.mem.Allocator,
     parent_creation: ParentCreation = .configure,
+    reserved_ref: ?[session_id.bytes]u8 = null,
     receipt: ?*command_reply.CreationConfiguration = null,
 };
 
@@ -1274,6 +1275,7 @@ pub const ApplyRound = enum { app_set, app_texts, app_records, creation, catalog
 pub const Applying = union(enum) {
     round: ApplyRound,
     accepted: *const Applied,
+    frozen: *const Creation,
 };
 
 const ApplyState = struct {
@@ -1295,6 +1297,7 @@ pub const Creation = struct {
     offer: tool_offer.Stored,
     compaction_choice: ?bool,
     catalog: ?skills_domain.Entry,
+    supplied_instructions: bool,
 
     pub fn of(request: *const creation_domain.Request) Creation {
         return .{
@@ -1307,8 +1310,44 @@ pub const Creation = struct {
             .lane = request.settings.app_lane,
             .offer = request.offer,
             .compaction_choice = request.compaction_choice,
+            .supplied_instructions = request.supplied_instructions,
             .catalog = if (request.catalog) |catalog| .{ .catalog_content_id = catalog.catalog_content_id, .content_id = catalog.content_id, .text = catalog.text } else null,
         };
+    }
+
+    pub const Caller = struct {
+        sender: Birth,
+        outbox_id: u64,
+        source: creation_domain.Source,
+        command_key: []const u8,
+        input_digest: [32]u8,
+        task_content_id: ?u64 = null,
+        action: ?creation_domain.Action = null,
+        captures: []const creation_domain.Capture = &.{},
+    };
+
+    pub fn reservation(creation: *const Creation, arena: std.mem.Allocator, caller: Caller) !*const creation_domain.Request {
+        const request = try arena.create(creation_domain.Request);
+        request.* = .{
+            .key = .{ .sender = caller.sender, .target = creation.birth, .outbox_id = caller.outbox_id },
+            .source = caller.source,
+            .command_key = try .from(caller.command_key),
+            .input_digest = caller.input_digest,
+            .workspace_digest = creation.workspace_digest,
+            .settings = creation.settings.*,
+            .creator = creation.creator,
+            .offer = creation.offer,
+            .compaction_choice = creation.compaction_choice,
+            .supplied_instructions = creation.supplied_instructions,
+            .catalog = if (creation.catalog) |entry| .{ .catalog_content_id = entry.catalog_content_id, .content_id = entry.content_id, .text = entry.text } else null,
+            .task_content_id = caller.task_content_id,
+            .action = caller.action,
+            .captures = caller.captures,
+        };
+        request.settings.workspace_key = creation.workspace_key;
+        request.settings.app_lane = creation.lane;
+        if (!std.meta.eql(request.parent(), creation.parent)) return error.CorruptStore;
+        return request;
     }
 
     pub fn head(creation: *const Creation) rsql.SessionHead {
@@ -1443,10 +1482,12 @@ pub fn applyStep(a: anytype, request: *const Request, faults: Faults, reads: *Co
     const step = try applyRound(a, request, faults, reads, ran);
     if (receipt) |out| switch (step) {
         .round => |round| if (round == .creation and !reads.fresh.checked) {
-            prepareFreshSelection(&reads.fresh.row, out);
+            const selection = if (request.reserved_ref != null) try request.declarations.create(command_reply.CreationConfiguration) else out;
+            prepareFreshSelection(&reads.fresh.row, selection);
             a.readInto(fresh_selection_read, .{ .tools = reads.next.tool_set_id, .loaded = reads.next.loaded_tool_set_id orelse reads.next.tool_set_id }, &reads.fresh.row, &reads.fresh.found);
         },
         .accepted => try creationReceipt(reads, out),
+        .frozen => {},
     };
     return step;
 }
@@ -1473,16 +1514,19 @@ fn applyRound(a: anytype, request: *const Request, faults: Faults, reads: *Confi
         .app_records => return appInsert(a, request, faults, reads),
         .creation => {
             if (reads.creation.taken) return drawReference(a, request.io, reads);
-            if (try skills_domain.Saving.initial(request.initial_skills)) |saving| {
-                reads.step.applying.catalog = saving;
-                reads.step.applying.catalog.?.queue(a);
-                return .{ .round = .catalog };
-            }
-            reads.step.applying.catalog = null;
-            return insertCreated(a, request, faults, reads);
+            return prepareCatalog(a, request, faults, reads);
         },
-        .catalog => return insertCreated(a, request, faults, reads),
+        .catalog => return finishCreation(a, request, faults, reads),
     }
+}
+
+fn prepareCatalog(a: anytype, request: *const Request, faults: Faults, reads: *ConfigurationReads) !Applying {
+    reads.step.applying.catalog = try skills_domain.Saving.initial(request.initial_skills);
+    if (reads.step.applying.catalog) |*saving| {
+        saving.queue(a);
+        return .{ .round = .catalog };
+    }
+    return finishCreation(a, request, faults, reads);
 }
 
 fn appInsert(a: anytype, request: *const Request, faults: Faults, reads: *ConfigurationReads) !Applying {
@@ -1566,6 +1610,13 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
     if (created) {
         std.debug.assert(next.revision == 1);
         reads.step.applying.created_seq = try a.identity(.created_seq);
+        if (request.reserved_ref) |ref| {
+            if (!reads.inherits_parent or !reads.parent_found.get()) return error.CorruptStore;
+            reads.reference = ref;
+            reads.creation = .{ .taken = false, .workspace_key = reads.inherited.head.workspace_key };
+            if (request.receipt != null) return .{ .round = .creation };
+            return prepareCatalog(a, request, faults, reads);
+        }
         return drawReference(a, io, reads);
     }
     const head: rsql.SessionHead = .{ .ref = session[0..session_id.bytes].*, .workspace_key = .of(next.workspace_key), .next_position = .of(next.next_position) };
@@ -1601,9 +1652,10 @@ fn drawReference(a: anytype, io: std.Io, reads: *ConfigurationReads) !Applying {
     return .{ .round = .creation };
 }
 
-fn insertCreated(a: anytype, request: *const Request, faults: Faults, reads: *ConfigurationReads) !Applying {
+fn finishCreation(a: anytype, request: *const Request, faults: Faults, reads: *ConfigurationReads) !Applying {
     const creation = &reads.step.applying.creation;
     creation.* = try freeze(a, request, faults, reads);
+    if (request.reserved_ref != null) return .{ .frozen = creation };
     const head = try creation.install(a);
     if (creation.parent) |*parent| {
         a.grant(.child_registration, &parent.ref);
@@ -1629,6 +1681,7 @@ fn freeze(a: anytype, request: *const Request, faults: Faults, reads: *Configura
         .lane = if (reads.inherits_parent) reads.parent_lane else null,
         .offer = tool_offer.created(reads.next.tool_set_id, reads.next.loaded_tool_set_id, request.tools.set_id, lane_apps, mode),
         .compaction_choice = reads.compaction_choice_after,
+        .supplied_instructions = reads.configuration.instructions.state == .value,
         .catalog = if (reads.step.applying.catalog) |*saving| try saving.save(a, faults) else null,
     };
 }
