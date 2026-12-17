@@ -35,11 +35,10 @@ pub fn deinit(self: *Self, ended: anyerror!void) anyerror!void {
 fn finishOutput(self: *Self, ended: anyerror!void) anyerror!void {
     self.output.stop();
     const failure = self.output.failure orelse return ended;
-    if (!@import("builtin").is_test and failure == error.InputOutput and self.app.tty.hungUp()) {
-        self.app.terminal_disconnected = true;
-    }
+    self.output.tty.err = failure;
+    const classified = self.app.terminalWriteError(error.WriteFailed);
     try ended;
-    if (!self.app.terminal_disconnected) return error.WriteFailed;
+    if (!self.app.terminal_disconnected) return classified;
 }
 
 pub fn run(self: *Self, root: vaxis.vxfw.Widget, options: vaxis.vxfw.App.Options) !void {
@@ -541,7 +540,8 @@ test "Mermaid terminal writer wakes an idle app and reports a failed final frame
     var vtable = t.io.vtable.*;
     vtable.operate = Sink.operate;
     const io: std.Io = .{ .userdata = t.io.userdata, .vtable = &vtable };
-    for ([_]bool{ true, false }) |idle| {
+    const Observation = enum { producer, idle, shutdown, prior_error };
+    for (std.enums.values(Observation)) |observed| {
         Sink.fail.reset();
         var app: Self = .{};
         app.app.terminal_disconnected = false;
@@ -558,13 +558,24 @@ test "Mermaid terminal writer wakes an idle app and reports a failed final frame
         try tty.interface.flush();
         try t.expect(!wake.activity.isSet());
         Sink.fail.set(t.io);
-        if (idle) {
+        if (observed == .idle or observed == .producer) {
             try wake.activity.waitTimeout(t.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
-            var ctx: vaxis.vxfw.EventContext = undefined;
-            ctx.quit = false;
-            try listener.callback(listener.userdata, &ctx);
-            try t.expect(ctx.quit);
+            if (observed == .producer) {
+                try tty.interface.writeAll("next frame");
+                try t.expectError(error.WriteFailed, tty.interface.flush());
+                try t.expect(tty.err != null and tty.err.? == error.InputOutput);
+            } else {
+                var ctx: vaxis.vxfw.EventContext = undefined;
+                ctx.quit = false;
+                try listener.callback(listener.userdata, &ctx);
+                try t.expect(ctx.quit);
+            }
         }
-        try t.expectError(error.WriteFailed, app.finishOutput({}));
+        if (observed == .prior_error) {
+            try t.expectError(error.EarlierFailure, app.finishOutput(error.EarlierFailure));
+        } else {
+            try t.expectError(error.WriteFailed, app.finishOutput({}));
+        }
+        try t.expect(tty.err != null and tty.err.? == error.InputOutput);
     }
 }
