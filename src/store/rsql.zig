@@ -5604,7 +5604,7 @@ test "a cohort member writes only its own Session's rows of the tables it names,
         .{ .kind = StatementKind.read, .sql = "SELECT next_position FROM session_state WHERE next_position>?1", .touches = "reads session_state without tying it to one Session parameter" },
         .{ .kind = StatementKind.write, .sql = "UPDATE turn SET outcome_at=@now WHERE turn_id=?1 AND session_ref=@session(?2)", .touches = null },
         .{ .kind = StatementKind.write, .sql = "UPDATE action_operation SET resolved_at=@now WHERE action_id=?1 AND session_ref=@session(?2)", .touches = "writes action_operation, which writes does not name" },
-        .{ .kind = StatementKind.write, .sql = "UPDATE store SET commit_seq=?1 WHERE slot=1", .touches = "writes store, which no Session owns" },
+        .{ .kind = StatementKind.write, .sql = "UPDATE store SET epoch=?1 WHERE slot=1", .touches = "writes store, which no Session owns" },
     };
     inline for (cases) |case| {
         const S = struct {

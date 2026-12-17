@@ -7,6 +7,10 @@ const store_path = @import("../../store_path.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 const policy = @import("mysql_refusal.zig");
 
+pub const Lane = u8;
+
+const lane_owner_sql = "SELECT s.epoch,l.commit_seq FROM store s JOIN store_lane l ON l.lane=";
+
 pub const Options = struct {
     database: []const u8,
     found_schema_version: ?*u32 = null,
@@ -41,7 +45,7 @@ pub fn open(conn: *wire.Connection, io: std.Io, options: Options, selector: []co
     conn.useSettings(session_settings);
     const w = conn.batch();
     try w.writeAll(facts_sql ++ ";SELECT GET_LOCK(");
-    try text(w, options.database);
+    try lockName(w, options.database, 0);
     try w.writeAll(",0)");
     try conn.sendBatch();
     const facts = try one(FactsRow, conn);
@@ -83,10 +87,10 @@ pub fn open(conn: *wire.Connection, io: std.Io, options: Options, selector: []co
         store_id = schema.drawStoreId(io);
         try schema.writeStoreRow(batch, &store_id, selector);
     }
-    try batch.writeAll("UPDATE store SET epoch=epoch+1 WHERE slot=1;UPDATE action_operation SET sender_handle=NULL WHERE sender_handle IS NOT NULL;SELECT epoch,commit_seq FROM store WHERE slot=1;COMMIT");
+    try batch.writeAll("UPDATE store SET epoch=epoch+1 WHERE slot=1;UPDATE action_operation SET sender_handle=NULL WHERE sender_handle IS NOT NULL;" ++ lane_owner_sql ++ "0 WHERE s.slot=1;COMMIT");
     try conn.sendBatch();
     try expectOk(conn);
-    if (!found_row) try expectOk(conn);
+    if (!found_row) for (0..2) |_| try expectOk(conn);
     const updated = try expectOkCount(conn);
     if (updated != 1) return error.OwnershipLost;
     try expectOk(conn);
@@ -138,7 +142,7 @@ pub fn closeOwned(conn: *wire.Connection) void {
 
 pub const Reclaimed = struct { epoch: u64, commit_seq: u64, connection_id: u64 };
 
-pub fn reclaim(conn: *wire.Connection, database: []const u8, store_id: *const [2 * schema.store_id_bytes]u8, epoch: u64, old_connection_id: u64) !Reclaimed {
+pub fn reclaim(conn: *wire.Connection, database: []const u8, store_id: *const [2 * schema.store_id_bytes]u8, lane: Lane, epoch: u64, old_connection_id: u64) !Reclaimed {
     errdefer {
         releaseLock(conn);
         conn.disconnect();
@@ -146,7 +150,7 @@ pub fn reclaim(conn: *wire.Connection, database: []const u8, store_id: *const [2
     conn.useSettings(session_settings);
     var w = conn.batch();
     try w.writeAll(facts_sql ++ ";SELECT IS_USED_LOCK(");
-    try text(w, database);
+    try lockName(w, database, lane);
     try w.writeAll(");SELECT epoch,store_id FROM store WHERE slot=1");
     try conn.sendBatch();
     const facts = try one(FactsRow, conn);
@@ -166,8 +170,8 @@ pub fn reclaim(conn: *wire.Connection, database: []const u8, store_id: *const [2
     }
     w = conn.batch();
     try w.writeAll("SELECT @@max_allowed_packet,CONNECTION_ID(),GET_LOCK(");
-    try text(w, database);
-    try w.print(",{d});SELECT epoch,commit_seq FROM store WHERE slot=1", .{reclaim_lock_wait_s});
+    try lockName(w, database, lane);
+    try w.print(",{d});" ++ lane_owner_sql ++ "{d} WHERE s.slot=1", .{ reclaim_lock_wait_s, lane });
     try conn.sendBatch();
     const lock = try one(struct { max_allowed_packet: u64, connection_id: u64, acquired: ?u64 }, conn);
     const owner = try one(struct { epoch: u64, commit_seq: u64 }, conn);
@@ -177,6 +181,14 @@ pub fn reclaim(conn: *wire.Connection, database: []const u8, store_id: *const [2
 }
 
 const reclaim_lock_wait_s = 10;
+
+// MySQL: lock names are at most 64 characters, as are database names, so lanes other than 0 hash the name.
+fn lockName(w: *std.Io.Writer, database: []const u8, lane: Lane) !void {
+    if (lane == 0) return text(w, database);
+    try w.writeAll("SHA2(CONCAT(");
+    try text(w, database);
+    try w.print(",'#{d}'),224)", .{lane});
+}
 
 fn text(w: *std.Io.Writer, value: []const u8) !void {
     if (!std.unicode.utf8ValidateSlice(value)) return error.WrongStoreIdentity;

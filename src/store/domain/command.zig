@@ -1079,69 +1079,86 @@ fn admitAgentTask(
     return try admitFromSession(a, sender, &applied.head, key, content_id, digest, applied, answer, skills, sized);
 }
 
+const CreateResult = enum { applied, replayed, aborted, infrastructure_failure };
+
+pub const CreateIdentity = struct {
+    key: creation_domain.Key,
+    command: creation_domain.Command,
+
+    fn kind(id: *const CreateIdentity) cli_value.CommandKind {
+        return if (id.command.source == .configure) .configure else .message;
+    }
+
+    fn receipt(id: *const CreateIdentity, saved: *const saved_command.Result) !?CreateResult {
+        return switch (try classify(enum { aborted }, saved, id.kind(), id.key.child(), &id.command.input_digest)) {
+            .accepted => .replayed,
+            .rejected => .aborted,
+            .conflict => error.CorruptStore,
+            .fresh => null,
+        };
+    }
+
+    pub fn hasReceipt(id: *const CreateIdentity, a: anytype) !bool {
+        var saved: saved_command.Result = undefined;
+        var collision: creation_domain.sequence_collision.Row = undefined;
+        lookupCommand(a, id.command.command_key.slice(), &saved);
+        a.read(creation_domain.sequence_collision, .{ .seq = id.key.target.seq, .target = id.key.child() }, &collision);
+        try a.run();
+        if (collision.taken) return error.CorruptStore;
+        return try id.receipt(&saved) != null;
+    }
+};
+
 pub const ReceiveCreate = struct {
     pub const path: transition.Path = .edge;
-    pub const rounds = transition.rounds(.{ .command = .{.always}, .receipt = .{.always}, .request = .{.branch}, .content = .{.branch} });
-    pub const round_budget = 3;
+    pub const rounds = transition.rounds(.{ .receipt = .{.always} });
+    pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
-    pub const begin: ?rounds.At = .command;
-    pub const Input = struct { key: creation_domain.Key, mode: enum { receive, abort } };
-    pub const Result = enum { applied, replayed, aborted, infrastructure_failure };
+    pub const begin: ?rounds.At = .receipt;
+    pub const Input = struct {
+        identity: *const CreateIdentity,
+        operation: union(enum) { abort, replay, install: creation_domain.Frozen },
+    };
+    pub const Result = CreateResult;
     pub const Ordinary = store_core.Ordinary.none;
+
+    pub fn owner(t: *const ReceiveCreate) transition.Owner {
+        return .{ .session = t.input.identity.key.child().* };
+    }
     pub const Guards = error{};
     pub const Declined = error{};
 
     input: Input,
-    command: creation_domain.Command = undefined,
     saved: saved_command.Result = null,
     occupied: creation_domain.Occupied = undefined,
-    loading: *creation_domain.Loading = undefined,
     answer: StoredAnswer = undefined,
 
     pub fn step(t: *ReceiveCreate, r: *transition.Round(ReceiveCreate), ran: ?rounds.At) !transition.Next(ReceiveCreate) {
-        const key = &t.input.key;
-        const at = ran orelse {
+        const id = t.input.identity;
+        const command_key = id.command.command_key.slice();
+        if (ran == null) {
             r.resetDeclarations();
-            try creation_domain.readCommand(r, key.*, &t.command);
-            return .{ .round = .command };
-        };
-        const command_key = t.command.command_key.slice();
-        const kind: cli_value.CommandKind = if (t.command.source == .configure) .configure else .message;
-        switch (at) {
-            .command => {
-                lookupCommand(r, command_key, &t.saved);
-                creation_domain.readOccupied(r, key, &t.occupied);
-                return .{ .round = .receipt };
-            },
-            .receipt => {
-                switch (try classify(enum { aborted }, &t.saved, kind, key.child(), &t.command.input_digest)) {
-                    .accepted => return .{ .done = .replayed },
-                    .rejected => return .{ .done = .aborted },
-                    .conflict => return error.CorruptStore,
-                    .fresh => {},
-                }
-                if (t.occupied.taken) return error.CorruptStore;
-                if (t.input.mode == .receive) {
-                    t.loading = try creation_domain.load(r, r.declarationArena(), key.*);
-                    return .{ .round = .request };
-                }
+            r.read(target_command, .{ .key = command_key, .target = id.key.child() }, &t.saved);
+            creation_domain.readOccupied(r, &id.key, &t.occupied);
+            return .{ .round = .receipt };
+        }
+        if (try id.receipt(&t.saved)) |result| return .{ .done = result };
+        if (t.occupied.taken) return error.CorruptStore;
+        switch (t.input.operation) {
+            .replay => return error.CorruptStore,
+            .abort => {
                 t.answer = .{ .accepted = false, .code = try .from("aborted") };
-                try queueCommand(r, command_key, kind, key.child(), &t.command.input_digest, null, null, &t.answer, .{});
+                try queueCommand(r, command_key, id.kind(), id.key.child(), &id.command.input_digest, null, null, &t.answer, .{});
             },
-            .request => {
-                try t.loading.readContent(r);
-                return .{ .round = .content };
-            },
-            .content => try t.install(r),
+            .install => |*payload| try t.install(r, payload),
         }
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
     }
 
-    fn install(t: *ReceiveCreate, r: *transition.Round(ReceiveCreate)) !void {
+    fn install(t: *ReceiveCreate, r: *transition.Round(ReceiveCreate), payload: *const creation_domain.Frozen) !void {
         const arena = r.declarationArena();
-        const request = try arena.create(creation_domain.Request);
-        request.* = try t.loading.finish();
+        const request = payload.request;
         const frozen = configuration_domain.Creation.of(request);
         const applied = try arena.create(configuration_domain.Applied);
         applied.* = .{
@@ -1157,7 +1174,7 @@ pub const ReceiveCreate = struct {
         (try r.positions(applied.head)).new_leaf = true;
         const key = request.command_key.slice();
         const digest = &request.input_digest;
-        const task = t.loading.task orelse {
+        const task = payload.task orelse {
             t.answer = .{ .accepted = true, .created = true, .revision = applied.revision };
             return configuration_domain.queueConfiguredCommand(r, applied, key, .configure, digest, applied.instructions_id, applied.output_schema_id, &t.answer);
         };
@@ -1183,7 +1200,7 @@ pub const ReceiveCreate = struct {
     }
 
     pub fn committed(t: *const ReceiveCreate) Result {
-        return if (t.input.mode == .abort) .aborted else .applied;
+        return if (t.input.operation == .abort) .aborted else .applied;
     }
 };
 
@@ -2862,8 +2879,16 @@ fn Replay(comptime Rejection: type) type {
     };
 }
 
+const command_by_key = "SELECT kind,target,input_digest,accepted,code,revision,created,primary_content_id,missing_settings FROM command WHERE command_key=?1";
+const target_command = rsql.Read(.{
+    .sql = command_by_key ++ " AND target=?2",
+    .Args = struct { key: []const u8, target: []const u8 },
+    .Row = saved_command.Row,
+    .cardinality = .optional,
+});
+
 pub const saved_command = rsql.Read(.{
-    .sql = "SELECT kind,target,input_digest,accepted,code,revision,created,primary_content_id,missing_settings FROM command WHERE command_key=?1",
+    .sql = command_by_key,
     .Args = struct { key: []const u8 },
     .Row = struct {
         kind: u8,
