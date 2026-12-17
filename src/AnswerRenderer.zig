@@ -86,8 +86,13 @@ fence: ?Fence = null,
 fence_literal: bool = false,
 held: [fence_limit]u8 = undefined,
 table_len: usize = 0,
-table_progress: union(enum) { header, separator: u16, confirmed, rejected } = .header,
-table_fallback: enum { none, rows, literal } = .none,
+table_progress: union(enum) {
+    header,
+    separator: u16,
+    confirmed,
+    rejected,
+    fallback: enum { rows, oversized, literal },
+} = .header,
 table_header: bool = false,
 link: Link = .none,
 link_len: usize = 0,
@@ -143,7 +148,7 @@ const Drawn = struct {
 
 fn drawBytes(self: *Renderer, bytes: []const u8) !void {
     for (bytes) |byte| {
-        if (self.table_fallback != .none) {
+        if (self.table_progress == .fallback) {
             if (!self.line_start or byte == '|') {
                 try self.fallbackByte(byte);
                 continue;
@@ -247,7 +252,7 @@ fn releaseParagraph(self: *Renderer, length: u16, heading: bool) !void {
 pub fn finish(self: *Renderer) !void {
     var drawn: Drawn = .{ .renderer = self };
     try self.citations.finish(&drawn);
-    if (self.table_fallback != .none) try self.endTableFallback();
+    if (self.table_progress == .fallback) try self.endTableFallback();
     if (self.fence_literal and self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_off);
     if (self.table_len != 0) try self.flushTable();
     if (self.line_start and self.prefix_len != 0) try self.flushPrefix(.eof);
@@ -398,12 +403,11 @@ fn collectTableByte(self: *Renderer, byte: u8) !void {
         _ = self.block.release(.table);
         if (self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_on);
         self.table_len = 0;
-        if (self.table_progress == .confirmed) {
-            self.table_fallback = .rows;
+        try self.advanceTable(.overflow);
+        if (self.table_progress.fallback == .rows) {
             const buffered = self.held;
             for (buffered) |held| try self.fallbackByte(held);
         } else {
-            self.table_fallback = .literal;
             try self.literalBlock(&self.held);
         }
         return self.fallbackByte(byte);
@@ -414,7 +418,7 @@ fn collectTableByte(self: *Renderer, byte: u8) !void {
 }
 
 fn fallbackByte(self: *Renderer, byte: u8) !void {
-    if (self.table_fallback == .rows) {
+    if (self.table_progress.fallback == .rows) {
         if (byte == '\n') {
             try self.flushFallbackRow();
             return self.literalBlock("\n");
@@ -427,10 +431,10 @@ fn fallbackByte(self: *Renderer, byte: u8) !void {
         }
         try self.literalBlock(&self.held);
         self.table_len = 0;
-        self.table_fallback = .literal;
+        try self.advanceTable(.overflow);
     }
     try self.literalBlock(&.{byte});
-    if (byte == '\n' and self.table_progress == .confirmed) self.table_fallback = .rows;
+    if (byte == '\n') try self.advanceTable(.line_end);
 }
 
 fn flushFallbackRow(self: *Renderer) !void {
@@ -453,13 +457,18 @@ fn flushFallbackRow(self: *Renderer) !void {
 fn endTableFallback(self: *Renderer) !void {
     if (self.table_len != 0) try self.flushFallbackRow();
     if (self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_off);
-    self.table_fallback = .none;
+    try self.advanceTable(.boundary);
 }
 
-fn advanceTable(self: *Renderer, event: enum { begin, line_end, boundary }) !void {
+fn advanceTable(self: *Renderer, event: enum { begin, line_end, boundary, overflow }) !void {
     const before = self.table_progress;
     self.table_progress = switch (event) {
         .begin => .header,
+        .overflow => .{ .fallback = switch (before) {
+            .confirmed => .rows,
+            .fallback => .oversized,
+            else => .literal,
+        } },
         .line_end, .boundary => switch (before) {
             .header => if (event == .line_end) .{ .separator = @intCast(self.table_len) } else .rejected,
             .separator => |start| confirmed: {
@@ -468,6 +477,7 @@ fn advanceTable(self: *Renderer, event: enum { begin, line_end, boundary }) !voi
                 break :confirmed if (Table.confirms(bytes[0 .. start - 1], bytes[start..])) .confirmed else .rejected;
             },
             .confirmed, .rejected => before,
+            .fallback => |mode| if (event == .boundary) .header else if (mode == .oversized) .{ .fallback = .rows } else before,
         },
     };
     if (before != .confirmed and self.table_progress == .confirmed) try self.releaseTablePrefix(.table);
