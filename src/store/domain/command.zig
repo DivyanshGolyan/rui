@@ -1121,6 +1121,10 @@ pub const ReceiveCreate = struct {
     };
     pub const Result = CreateResult;
     pub const Ordinary = store_core.Ordinary.none;
+
+    pub fn owner(t: *const ReceiveCreate) transition.Owner {
+        return .{ .session = t.input.identity.key.child().* };
+    }
     pub const Guards = error{};
     pub const Declined = error{};
 
