@@ -224,7 +224,7 @@ fn replayedReceipt(row: *const creation_receipt_read.Row, out: *command_reply.Cr
 
 fn admitFromSession(
     a: anytype,
-    sender: *const rsql.SessionHead,
+    sender: []const u8,
     target: *const rsql.SessionHead,
     key: []const u8,
     content_id: u64,
@@ -235,8 +235,8 @@ fn admitFromSession(
     sized: Sized,
 ) !u64 {
     try queueMessageCommand(a, target, key, content_id, digest, configured, answer);
-    if (!std.mem.eql(u8, &sender.ref, &target.ref)) a.write(name_first_sender_creator, .{ .target = target.*, .sender = &sender.ref });
-    return sourced_input.queue(a, target, .{ .peer = .{ .key = key, .session = sender.*, .skills = skills } }, content_id, sized);
+    if (!std.mem.eql(u8, sender, &target.ref)) a.write(name_first_sender_creator, .{ .target = target.*, .sender = sender });
+    return sourced_input.queue(a, target, .{ .peer = .{ .key = key, .sender = sender, .skills = skills } }, content_id, sized);
 }
 
 const name_first_sender_creator = rsql.Write(.{
@@ -783,7 +783,7 @@ pub const DeliverAgentMessage = struct {
                 if (t.reach == .restore_and_admit) archive_membership.restore(r, receiver.session);
                 const text_id = try content_parts.Saving.saveBytes(r, &t.message, t.input.text, r.faults());
                 const digest = sentDigest("rui/core/message_agent/v1", &content_string.digest(t.input.text));
-                const admission_id = try admitFromSession(r, &t.facts.?.session, &receiver.session, t.key, text_id, &digest, null, &.{ .accepted = true }, skillTotals(t.input.captured), t.message.sized());
+                const admission_id = try admitFromSession(r, &t.facts.?.session.ref, &receiver.session, t.key, text_id, &digest, null, &.{ .accepted = true }, skillTotals(t.input.captured), t.message.sized());
                 t.input.skills.* = .of(admission_id, &receiver.session, boundOf(t.input.captured));
                 return t.saveSkills(r);
             },
@@ -842,14 +842,13 @@ pub const DeliverAgentMessage = struct {
 
 const ending_facts = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("child") ++ ",t.outcome_code,t.outcome_content_id,c.digest,c.byte_length," ++ turn_domain.report_columns ++ "," ++
+    .sql = "SELECT t.outcome_code,t.outcome_content_id,c.digest,c.byte_length," ++ turn_domain.report_columns ++ "," ++
         "EXISTS(SELECT 1 FROM command st WHERE st.selected_turn_id=t.turn_id) AS stopped," ++
         TurnOutcome.confirmsParentSql("t") ++ " AS confirmation " ++
         "FROM turn t JOIN session child ON child.session_ref=t.session_ref JOIN session_state child_state ON child_state.session_ref=child.session_ref " ++ content_domain.Field.join("c", "t.outcome_content_id") ++
         "WHERE t.turn_id=?1 AND child.session_ref=?2 AND child.created_seq=?3 AND t.outcome_code IS NOT NULL",
     .Args = struct { turn_id: u64, origin: Bounded(session_id.bytes), birth: u64 },
     .Row = struct {
-        child: rsql.SessionHead,
         outcome_code: Bounded(outcome_code.max_bytes),
         outcome_content_id: ?rsql.Positive,
         digest: ?[32]u8,
@@ -903,7 +902,7 @@ pub fn nextDelivery(a: anytype, discovery: *peer.Discovery, out: *?peer.Envelope
 fn endingPayload(row: *const ending_facts.Row) !peer.Ending {
     const outcome = try TurnOutcome.decode(row.outcome_code.slice(), if (row.outcome_content_id) |id| @intCast(id.get()) else null);
     const information = message_admission.Information.fromCommand(row.confirmation);
-    var payload: peer.Ending = .{ .child = row.child, .wakes = information.wakes() };
+    var payload: peer.Ending = .{ .wakes = information.wakes() };
     if (!payload.wakes) return payload;
     switch (try outcome.answer(row.byte_length, row.digest)) {
         .present => |answer| {
@@ -991,7 +990,7 @@ pub const DeliverChildEnding = struct {
         if (r.faults().content_import) return error.InjectedContentImportFailure;
         const content_id = if (payload.content_id) |id| try content_parts.Saving.saveRetained(&t.message, id, r.faults()) else try content_parts.Saving.saveBytes(r, &t.message, payload.text.slice(), r.faults());
         const digest = sentDigest("rui/core/child_ending/v1", &t.message.digest);
-        const admission_id = try admitFromSession(r, &payload.child, &parent.session, t.input.mail.local_key.slice(), content_id, &digest, null, &.{ .accepted = true }, skillTotals(t.input.captured), t.message.sized());
+        const admission_id = try admitFromSession(r, t.input.mail.row.origin_ref.slice(), &parent.session, t.input.mail.local_key.slice(), content_id, &digest, null, &.{ .accepted = true }, skillTotals(t.input.captured), t.message.sized());
         t.skills = .of(admission_id, &parent.session, boundOf(t.input.captured));
     }
 
@@ -1236,7 +1235,7 @@ pub const StartAgent = struct {
         const text_id = try content_parts.Saving.saveBytes(r, &t.message, task, r.faults());
         const digest = sentDigest("rui/core/start_agent/v1", &content_string.digest(task));
         t.answer = .{ .accepted = true, .revision = applied.revision, .created = true };
-        t.admission_id = try admitFromSession(r, &t.facts.?.session, &applied.head, t.key, text_id, &digest, applied, &t.answer, skillTotals(t.input.captured), t.message.sized());
+        t.admission_id = try admitFromSession(r, &t.facts.?.session.ref, &applied.head, t.key, text_id, &digest, applied, &t.answer, skillTotals(t.input.captured), t.message.sized());
         t.later = .{ .skills = .of(t.admission_id, &applied.head, boundOf(t.input.captured)) };
         return t.saveSkills(r);
     }
