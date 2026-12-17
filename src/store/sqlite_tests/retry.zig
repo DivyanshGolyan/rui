@@ -219,11 +219,18 @@ test "a refresh claim whose UPDATE changes no row answers false and does not fen
     {
         const entry = try store_core.enter(&storage, .none);
         defer entry.release();
-        var interposed: Interposed = .{ .inner = .{ .input = .{ .binding = binding } }, .storage = &storage };
+        var interposed: Interposed = .{
+            .inner = .{ .input = .{
+                .binding = binding,
+                .evidence = .{ .primary = .{ .cause = .{ .http = 401 }, .effect = .answered } },
+            } },
+            .storage = &storage,
+        };
         try std.testing.expect(!try entry.finishTransaction(store_core.Ordinary.attempt_binding, .{}, transition.run(&entry, Interposed, &interposed, .{})));
     }
     try std.testing.expect(!storage.isFenced());
     try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM model_call WHERE auth_refresh_claimed=1", .{}));
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM failure_fact", .{}));
 }
 
 test "temporary model failures conserve allowance and exhaust after four Attempts" {
