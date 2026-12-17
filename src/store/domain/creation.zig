@@ -348,16 +348,20 @@ const read_occupied = rsql.Read(.{
     .sql = "SELECT EXISTS(SELECT 1 FROM session WHERE session_ref=?1) OR " ++
         "EXISTS(SELECT 1 FROM session_state WHERE session_ref=?1) OR EXISTS(SELECT 1 FROM session_revision WHERE session_ref=?1) OR " ++
         "EXISTS(SELECT 1 FROM admission WHERE session_ref=?1) OR EXISTS(SELECT 1 FROM context_capture WHERE session_ref=?1) OR " ++
-        "EXISTS(SELECT 1 FROM conversation_entry WHERE session_ref=?1) AS taken",
-    .Args = struct { target: []const u8 },
-    .Row = struct { taken: bool },
+        "EXISTS(SELECT 1 FROM conversation_entry WHERE session_ref=?1) AS taken," ++
+        "EXISTS(SELECT 1 FROM session s JOIN session_state h ON h.session_ref=s.session_ref " ++
+        "JOIN session_revision v ON v.session_ref=s.session_ref AND v.revision=1 " ++
+        "WHERE s.session_ref=?1 AND s.created_seq=?2 AND v.command_key=?3) AS installed," ++
+        "(SELECT content_id FROM admission WHERE session_ref=?1 AND command_key=?3 AND source_kind IS NOT NULL) AS task",
+    .Args = struct { target: []const u8, seq: u64, command_key: []const u8 },
+    .Row = struct { taken: bool, installed: bool, task: ?u64 },
     .cardinality = .one,
 });
 
 pub const Occupied = read_occupied.Row;
 
-pub fn readOccupied(a: anytype, key: *const Key, out: *Occupied) void {
-    a.read(read_occupied, .{ .target = key.child() }, out);
+pub fn readOccupied(a: anytype, key: *const Key, command: *const Command, out: *Occupied) void {
+    a.read(read_occupied, .{ .target = key.child(), .seq = key.target.seq, .command_key = command.command_key.slice() }, out);
 }
 
 pub fn readCommand(a: anytype, key: Key, out: *Command) !void {
@@ -497,14 +501,18 @@ pub const Frozen = struct {
     task: ?content_parts.Saved,
 };
 
+pub fn matchesCommand(command: *const Command, row: anytype) bool {
+    if (!command.command_key.eql(row.command_key.slice())) return false;
+    inline for (.{ "source", "input_digest", "task_content_id", "action_id", "parent_operation_id", "turn_id" }) |field| {
+        if (!std.meta.eql(@field(command, field), @field(row, field))) return false;
+    }
+    return true;
+}
+
 pub fn freeze(a: anytype, arena: std.mem.Allocator, key: Key, command: *const Command) !Frozen {
     const loading = try load(a, arena, key);
     try a.run();
-    const row = &loading.row;
-    if (!command.command_key.eql(row.command_key.slice())) return error.CorruptStore;
-    inline for (.{ "source", "input_digest", "task_content_id", "action_id", "parent_operation_id", "turn_id" }) |field| {
-        if (!std.meta.eql(@field(command, field), @field(row, field))) return error.CorruptStore;
-    }
+    if (!matchesCommand(command, &loading.row)) return error.CorruptStore;
     try loading.readContent(a);
     try a.run();
     const request = try arena.create(Request);

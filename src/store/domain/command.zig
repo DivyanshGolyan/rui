@@ -235,7 +235,6 @@ fn admitPerson(
     skills: sourced_input.Skills,
     sized: Sized,
 ) !u64 {
-    answer.* = .{ .accepted = true };
     try queueMessageCommand(a, target, key, content_id, digest, configured, answer);
     return sourced_input.queue(a, target, .{ .person = .{ .key = key, .skills = skills } }, content_id, sized);
 }
@@ -664,6 +663,7 @@ pub const SubmitMessage = struct {
         const command = t.input.command;
         const message = t.reads();
         const configured: ?*const configuration_domain.Applied = if (command.configuration != null) t.applied.? else null;
+        t.answer = .{ .accepted = true };
         const admission_id = try admitPerson(r, &t.head, command.key.slice(), text_id, &message.digest, configured, &t.answer, skillTotals(t.input.captured), sized);
         if (t.input.import_step) |own| own.queueAdvance(r, t.head, .{ .operation = null });
         t.later = .{ .skills = .of(admission_id, &t.head, boundOf(t.input.captured)) };
@@ -1073,7 +1073,7 @@ pub fn loadPayload(a: anytype, mail: *peer.Envelope) !void {
             mail.arguments = try action_domain.claimedArguments(a, .{ .action = row.cause_position.get(), .sender = row.origin_ref.slice(), .birth = row.origin_seq, .claim = row.outbox_id.get() });
             return;
         },
-        .stop, .event, .owed, .approval => return,
+        .stop, .event, .owed, .create, .approval => return,
         .ending, .input => {},
     }
     var row: ending_facts.Row = undefined;
@@ -1263,23 +1263,62 @@ pub const CreateIdentity = struct {
         return if (id.command.source == .configure) .configure else .message;
     }
 
-    fn receipt(id: *const CreateIdentity, saved: *const saved_command.Result) !?CreateResult {
-        return switch (try classify(enum { aborted }, saved, id.kind(), id.key.child(), &id.command.input_digest)) {
-            .accepted => .replayed,
-            .rejected => .aborted,
-            .conflict => error.CorruptStore,
-            .fresh => null,
+    pub fn mailKey(mail: *const peer.Envelope) !creation_domain.Key {
+        const address = mail.address();
+        if (mail.row.kind != .create or !session_id.valid(address.sender.slice()) or !session_id.valid(address.target.slice()) or
+            !mail.row.origin_ref.eql(address.sender.slice()) or mail.row.origin_seq != address.sender_seq or
+            mail.row.cause_position.get() != address.target_seq or mail.row.since != null) return error.CorruptStore;
+        return .{
+            .sender = .{ .ref = address.sender.bytes, .seq = address.sender_seq },
+            .target = .{ .ref = address.target.bytes, .seq = address.target_seq },
+            .outbox_id = address.id,
         };
     }
 
-    pub fn hasReceipt(id: *const CreateIdentity, a: anytype) !bool {
-        var saved: saved_command.Result = undefined;
+    pub fn checkClient(id: *const CreateIdentity) !void {
+        const c = &id.command;
+        if ((c.source != .configure and c.source != .message) or (c.source == .configure) != (c.task_content_id == null) or
+            c.task_content_id == 0 or c.action_id != null or c.parent_operation_id != null or c.turn_id != null) return error.CorruptStore;
+    }
+
+    fn probe(id: *const CreateIdentity, a: anytype) !?CreateResult {
+        var proof: CreateProof = .{};
         var collision: creation_domain.sequence_collision.Row = undefined;
-        lookupCommand(a, id.command.command_key.slice(), &saved);
+        lookupCommand(a, id.command.command_key.slice(), &proof.saved);
+        creation_domain.readOccupied(a, &id.key, &id.command, &proof.child);
         a.read(creation_domain.sequence_collision, .{ .seq = id.key.target.seq, .target = id.key.child() }, &collision);
         try a.run();
         if (collision.taken) return error.CorruptStore;
-        return try id.receipt(&saved) != null;
+        return proof.receipt(id);
+    }
+
+    pub fn hasReceipt(id: *const CreateIdentity, a: anytype) !bool {
+        return try id.probe(a) != null;
+    }
+};
+
+const CreateProof = struct {
+    saved: saved_command.Result = null,
+    child: creation_domain.Occupied = undefined,
+
+    fn receipt(proof: *const CreateProof, id: *const CreateIdentity) !?CreateResult {
+        const c = &id.command;
+        switch (try classify(enum { aborted }, &proof.saved, id.kind(), id.key.child(), &c.input_digest)) {
+            .accepted => |saved| {
+                if (!saved.created or saved.revision != 1 or saved.code.len != 0 or !proof.child.installed or
+                    proof.child.task != c.task_content_id) return error.CorruptStore;
+                if (id.kind() == .message and (c.task_content_id == null or
+                    rsql.Positive.optional(proof.saved.?.primary_content_id) != c.task_content_id)) return error.CorruptStore;
+                return .replayed;
+            },
+            .rejected => {
+                const saved = &proof.saved.?;
+                if (proof.child.taken or saved.created or saved.revision != 0 or saved.primary_content_id != null) return error.CorruptStore;
+                return .aborted;
+            },
+            .conflict => return error.CorruptStore,
+            .fresh => return if (proof.child.taken) error.CorruptStore else null,
+        }
     }
 };
 
@@ -1303,8 +1342,7 @@ pub const ReceiveCreate = struct {
     pub const Declined = error{};
 
     input: Input,
-    saved: saved_command.Result = null,
-    occupied: creation_domain.Occupied = undefined,
+    proof: CreateProof = .{},
     answer: StoredAnswer = undefined,
 
     pub fn step(t: *ReceiveCreate, r: *transition.Round(ReceiveCreate), ran: ?rounds.At) !transition.Next(ReceiveCreate) {
@@ -1312,12 +1350,11 @@ pub const ReceiveCreate = struct {
         const command_key = id.command.command_key.slice();
         if (ran == null) {
             r.resetDeclarations();
-            r.read(target_command, .{ .key = command_key, .target = id.key.child() }, &t.saved);
-            creation_domain.readOccupied(r, &id.key, &t.occupied);
+            r.read(target_command, .{ .key = command_key, .target = id.key.child() }, &t.proof.saved);
+            creation_domain.readOccupied(r, &id.key, &id.command, &t.proof.child);
             return .{ .round = .receipt };
         }
-        if (try id.receipt(&t.saved)) |result| return .{ .done = result };
-        if (t.occupied.taken) return error.CorruptStore;
+        if (try t.proof.receipt(id)) |result| return .{ .done = result };
         switch (t.input.operation) {
             .replay => return error.CorruptStore,
             .abort => {
@@ -1348,8 +1385,8 @@ pub const ReceiveCreate = struct {
         (try r.positions(applied.head)).new_leaf = true;
         const key = request.command_key.slice();
         const digest = &request.input_digest;
+        t.answer = .{ .accepted = true, .created = true, .revision = applied.revision };
         const task = payload.task orelse {
-            t.answer = .{ .accepted = true, .created = true, .revision = applied.revision };
             return configuration_domain.queueConfiguredCommand(r, applied, key, .configure, digest, applied.instructions_id, applied.output_schema_id, &t.answer);
         };
         var totals: sourced_input.Skills = .{ .count = 0, .bytes = 0 };
@@ -1988,7 +2025,7 @@ const stop_target = rsql.Read(.{
         "(SELECT coalesce(max(action_id),0) FROM action_operation WHERE session_ref=?1) AS action_cutoff," ++
         "(SELECT count(*) FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_read.unstarted("") ++ ") AS cancellable," ++
         "EXISTS(SELECT 1 FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_read.inFlight("") ++ ") AS in_flight," ++
-        "session.created_seq," ++ peer.countSql("session.session_ref", "session.created_seq") ++ " AS child_count " ++
+        "session.created_seq," ++ peer.Children.countSql("session.session_ref", "session.created_seq") ++ " AS child_count " ++
         "FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct {
@@ -2340,7 +2377,7 @@ const DeliveryFacts = struct {
         return switch (mail.row.kind) {
             .stop => .session_stop,
             .ending, .event, .input, .owed => .message,
-            .message, .approval => unreachable,
+            .message, .create, .approval => unreachable,
         };
     }
 
@@ -2361,9 +2398,15 @@ const DeliveryFacts = struct {
         };
     }
 
-    fn reply(a: anytype, mail: *const peer.Envelope) !?Reply {
+    fn reply(a: anytype, mail: *const peer.Envelope, creation: ?*const CreateIdentity) !?Reply {
         switch (mail.row.kind) {
             .approval => unreachable,
+            .create => {
+                const id = creation orelse return error.CorruptStore;
+                const result = try id.probe(a) orelse return null;
+                const accepted = result == .replayed;
+                return .{ .accepted = accepted, .present = accepted, .reply_code = try Bounded(32).from(if (accepted) "created" else "aborted") };
+            },
             .message => {
                 var receipts: MessageReceipts = .{};
                 receipts.read(a, mail);
@@ -2390,12 +2433,63 @@ pub fn mailDigest(mail: *const peer.Envelope) [32]u8 {
     return bytes;
 }
 
-fn claimsAction(mail: *const peer.Envelope, saved: *const peer.pending_completion.Row) bool {
+fn matchesRequest(mail: *const peer.Envelope, saved: *const peer.pending_completion.Row) bool {
     const row = &mail.row;
     return saved.kind == row.kind and saved.cause_position == row.cause_position and
         saved.origin_ref.eql(row.sender_ref.slice()) and saved.origin_seq == row.sender_seq and
         saved.origin_ref.eql(row.origin_ref.slice()) and saved.origin_seq == row.origin_seq;
 }
+
+pub const ClientCreation = union(enum) {
+    configure: command_reply.AcceptedConfiguration,
+    message: command_reply.AcceptedMessage,
+    aborted,
+};
+
+pub const CreateProjection = struct {
+    configuration: ?*command_reply.CreationConfiguration,
+    result: ClientCreation = .aborted,
+
+    fn read(projection: *CreateProjection, a: anytype, id: *const CreateIdentity) !void {
+        const key = id.command.command_key.slice();
+        const session = id.key.child();
+        var receipt: creation_receipt_read.Row = undefined;
+        var found: store_access.Found = .pending;
+        var message: message_replay.Row = undefined;
+        if (projection.configuration) |out| {
+            prepareReceipt(&receipt, out);
+            a.readInto(creation_receipt_read, .{ .session = session, .key = key }, &receipt, &found);
+        }
+        if (id.command.source == .message) a.read(message_replay, .{ .key = key }, &message);
+        if (projection.configuration != null or id.command.source == .message) try a.run();
+        if (projection.configuration) |out| {
+            if (!found.get()) return error.CorruptStore;
+            try replayedReceipt(&receipt, out);
+        }
+        if (id.command.source == .configure) {
+            projection.result = .{ .configure = .{
+                .session = try .from(session),
+                .created = true,
+                .revision = 1,
+                .configuration = projection.configuration,
+                .replayed = false,
+            } };
+            return;
+        }
+        if (!message.session_ref.eql(session) or message.input_ref.get() != id.command.task_content_id) return error.CorruptStore;
+        const admission = message.admission_id.get();
+        projection.result = .{ .message = .{
+            .session = message.session_ref,
+            .admission_id = admission,
+            .configuration = projection.configuration,
+            .replayed = false,
+            .content = switch (try content_parts.publicAvailable(try content_domain.Field.of(&message, "input"), .{ .message = admission })) {
+                .value => |value| value,
+                .unavailable => return error.CorruptStore,
+            },
+        } };
+    }
+};
 
 pub const AcknowledgeDelivery = struct {
     pub const path: transition.Path = .edge;
@@ -2409,52 +2503,90 @@ pub const AcknowledgeDelivery = struct {
     pub const Input = struct {
         mail: *const peer.Envelope,
         reply: Reply,
+        creation: ?CreateIdentity = null,
     };
-    pub const Result = bool;
+    pub const Result = enum { recorded, verify_create };
     pub const Ordinary = store_core.Ordinary.none;
-    pub const Guards = Declined;
+    pub const Guards = Declined || error{SetCountMiss};
     pub const Declined = error{DeliveryAlreadyAnswered};
 
     input: Input,
     buffer: [160]u8 = undefined,
     text: []const u8 = &.{},
     pending: peer.pending_completion.Result = null,
+    create: *struct { header: creation_domain.Command = undefined, edge: peer.Children = .{} } = undefined,
     claim: action_domain.claimed_action.Result = null,
     stopped: turn_domain.stopped_turn.Result = null,
     result: content_domain.Import = undefined,
 
-    pub fn readReceipt(a: anytype, mail: *const peer.Envelope) !?Input {
-        return .{ .mail = mail, .reply = try DeliveryFacts.reply(a, mail) orelse return null };
+    pub fn readReceipt(a: anytype, mail: *const peer.Envelope, projection: ?*CreateProjection) !?Input {
+        var input: Input = .{ .mail = mail, .reply = undefined };
+        if (mail.row.kind == .create) {
+            input.creation = .{ .key = try CreateIdentity.mailKey(mail), .command = undefined };
+            const id = &input.creation.?;
+            try creation_domain.readCommand(a, id.key, &id.command);
+            try a.run();
+            try id.checkClient();
+        }
+        input.reply = try DeliveryFacts.reply(a, mail, if (input.creation) |*id| id else null) orelse return null;
+        if (projection) |out| {
+            if (input.creation == null) return error.CorruptStore;
+            if (input.reply.accepted) try out.read(a, &input.creation.?);
+        }
+        return input;
+    }
+
+    pub fn verifyCreate(a: anytype, input: *const Input) !void {
+        var answer: peer.answered_create.Result = null;
+        a.read(peer.answered_create, input.mail.address(), &answer);
+        try a.run();
+        const row = answer orelse return error.CorruptStore;
+        const code = row.reply_code orelse return error.CorruptStore;
+        if (row.answer != input.reply.accepted or !code.eql((input.reply.reply_code orelse return error.CorruptStore).slice())) return error.CorruptStore;
     }
 
     pub fn step(t: *AcknowledgeDelivery, r: *transition.Round(AcknowledgeDelivery), ran: ?rounds.At) !transition.Next(AcknowledgeDelivery) {
         const input = &t.input;
         switch (input.mail.row.kind) {
-            .stop, .ending, .input, .event, .owed, .approval => try peer.record(r, input.mail, input.reply.accepted, input.reply.present, input.reply.code()),
-            .message => if (try t.completeAction(r, ran, .message_agent)) |next| return next,
+            .stop, .ending, .input, .event, .owed, .approval => {},
+            .message, .create => if (try t.prepareRequest(r, ran)) |next| return next,
         }
+        try peer.record(r, input.mail, input.reply.accepted, input.reply.present, input.reply.code());
+        if (ran == .completion) try t.resolveClaim(r);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
     }
 
-    fn completeAction(t: *AcknowledgeDelivery, r: *transition.Round(AcknowledgeDelivery), ran: ?rounds.At, tool: action_domain.CoreTool) !?transition.Next(AcknowledgeDelivery) {
+    fn prepareRequest(t: *AcknowledgeDelivery, r: *transition.Round(AcknowledgeDelivery), ran: ?rounds.At) !?transition.Next(AcknowledgeDelivery) {
         const mail = t.input.mail;
         const row = &mail.row;
         const at = ran orelse {
             r.read(peer.pending_completion, mail.address(), &t.pending);
-            r.read(action_domain.claimed_action, .{
+            if (row.kind == .create) {
+                const id = if (t.input.creation) |*value| value else return error.CorruptStore;
+                if (!std.meta.eql(id.key, try CreateIdentity.mailKey(mail))) return error.CorruptStore;
+                try id.checkClient();
+                r.resetDeclarations();
+                t.create = try r.declarationArena().create(@TypeOf(t.create.*));
+                t.create.* = .{};
+                try creation_domain.readCommand(r, id.key, &t.create.header);
+                t.create.edge.check(r, &.{.{ .session = row.sender_ref.bytes, .parent_seq = row.sender_seq, .child = row.target_ref, .child_seq = row.target_seq }});
+            } else r.read(action_domain.claimed_action, .{
                 .action_id = row.cause_position.get(),
                 .sender = row.sender_ref.slice(),
                 .birth = row.sender_seq,
                 .outbox_id = row.outbox_id.get(),
-                .name_digest = content_string.digest(@tagName(tool)),
+                .name_digest = content_string.digest(@tagName(action_domain.CoreTool.message_agent)),
             }, &t.claim);
             return .{ .round = .facts };
         };
         if (at == .facts) {
-            const pending = t.pending orelse return .{ .done = true };
-            if (!claimsAction(mail, &pending)) return error.CorruptStore;
-            if (pending.live) {
+            if (row.kind == .create and !creation_domain.matchesCommand(&t.input.creation.?.command, &t.create.header)) return error.CorruptStore;
+            const pending = t.pending orelse return .{ .done = t.declined(error.DeliveryAlreadyAnswered) };
+            if (!matchesRequest(mail, &pending)) return error.CorruptStore;
+            if (row.kind == .create) {
+                if (!pending.live or t.create.edge.matches.count != 1) return error.CorruptStore;
+            } else if (pending.live) {
                 const claim = t.claim orelse return error.CorruptStore;
                 t.text = try messageOutcome(&t.buffer, mail.target(), &t.input.reply);
                 r.read(turn_domain.stopped_turn, .{ .turn_id = claim.turn_id.get(), .resolving_action_id = row.cause_position.get() }, &t.stopped);
@@ -2463,8 +2595,7 @@ pub const AcknowledgeDelivery = struct {
                 return .{ .round = .completion };
             }
         }
-        try peer.record(r, mail, t.input.reply.accepted, t.input.reply.present, t.input.reply.code());
-        if (at == .completion) try t.resolveClaim(r);
+        if (row.kind == .create and !t.input.reply.accepted) try t.create.edge.apply(r);
         return null;
     }
 
@@ -2485,12 +2616,12 @@ pub const AcknowledgeDelivery = struct {
         }, claim.background, .{ .outbox_id = row.outbox_id.get(), .stopped = t.stopped });
     }
 
-    pub fn declined(_: *const AcknowledgeDelivery, _: Declined) Result {
-        return true;
+    pub fn declined(t: *const AcknowledgeDelivery, _: Declined) Result {
+        return if (t.input.mail.row.kind == .create) .verify_create else .recorded;
     }
 
     pub fn committed(_: *const AcknowledgeDelivery) Result {
-        return true;
+        return .recorded;
     }
 };
 

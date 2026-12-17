@@ -20,6 +20,16 @@ pub fn firstTextLine(bytes: []const u8) []const u8 {
     return "";
 }
 
+pub fn clippedPrefix(shown: []const u8, source: []const u8) bool {
+    return std.mem.endsWith(u8, shown, ellipsis) and std.mem.startsWith(u8, source, shown[0 .. shown.len - ellipsis.len]);
+}
+
+test "captured commands distinguish clipped prefixes from other labels" {
+    try std.testing.expect(clippedPrefix("de" ++ ellipsis, "demo"));
+    try std.testing.expect(!clippedPrefix("de", "demo"));
+    try std.testing.expect(!clippedPrefix("do" ++ ellipsis, "demo"));
+}
+
 pub fn cut(comptime limit: usize, bytes: []const u8) Bounded(limit) {
     var value: Bounded(limit) = .{};
     var out = std.Io.Writer.fixed(&value.bytes);

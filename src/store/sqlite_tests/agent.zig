@@ -696,3 +696,18 @@ test "message_agent requires its argument content only until a durable target de
         try std.testing.expectEqual(@as(u64, @intFromBool(applied)), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE sender_session_ref=?1", .{caller.slice()}));
     }
 }
+
+test "creation delivery rolls back abort retirement when the answer guard loses" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const mail = try @import("../tests/creation.zig").postConfigure(&storage);
+    try std.testing.expectEqual(.aborted, storage.abortCreate(try command_domain.CreateIdentity.mailKey(&mail), .{}));
+    try @import("../sqlite.zig").exec(storage.sqliteDatabase(), "CREATE TEMP TRIGGER lose_guard BEFORE UPDATE OF answer ON main.session_outbox BEGIN SELECT RAISE(IGNORE); END");
+    try std.testing.expectError(error.CorruptStore, storage.acknowledgeDelivery(&mail, .{}));
+    try std.testing.expect(storage.isFenced());
+    try std.testing.expectEqual(1, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_child WHERE retired=0", .{}));
+    try std.testing.expectEqual(1, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE answer IS NULL AND reply_code IS NULL", .{}));
+}
