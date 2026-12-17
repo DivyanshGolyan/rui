@@ -172,15 +172,13 @@ pub const issued_identities = [_]IssuedIdentity{
     .{ .column = "outbox_id", .table = "session_outbox" },
 };
 const store_columns = blk: {
-    var columns: []const Column = &.{
+    const columns: []const Column = &.{
         .{ .name = "slot", .type = .int, .range = .{ .min = 1, .max = 1 } },
         .{ .name = "format", .type = .int, .range = .{ .min = 1 } },
         .{ .name = "store_id", .text_role = .exact, .type = .{ .text = .{ .min = 32, .max = 32 } }, .charset = "0123456789abcdef" },
         .{ .name = "store_selector", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = store_path.max_bytes } } },
         .{ .name = "epoch", .type = .int, .range = .{ .min = 0 } },
-        .{ .name = "commit_seq", .type = .int, .range = .{ .min = 0 } },
     };
-    for (issued_identities) |issued| columns = columns ++ .{Column{ .name = issued.mark(), .type = .int, .range = .{ .min = 0 } }};
     break :blk columns ++ &[_]Column{
         .{ .name = "host_tool_set_id", .type = .int, .nullable = true },
         .{ .name = "catalog_etag", .text_role = .exact, .type = .{ .text = .{ .min = 0, .max = 512 } }, .nullable = true },
@@ -194,6 +192,17 @@ const store_columns = blk: {
         .{ .name = "corpus_chunk", .type = .int, .nullable = true },
         .{ .name = "corpus_skipping", .type = .flag, .nullable = true },
     };
+};
+
+pub const max_lanes = 16;
+
+const store_lane_columns = blk: {
+    var columns: []const Column = &.{
+        .{ .name = "lane", .type = .int, .range = .{ .min = 0, .max = max_lanes - 1 } },
+        .{ .name = "commit_seq", .type = .int, .range = .{ .min = 0 } },
+    };
+    for (issued_identities) |issued| columns = columns ++ .{Column{ .name = issued.mark(), .type = .int, .range = .{ .min = 0 } }};
+    break :blk columns;
 };
 
 pub const session_context_max_bytes = 2048;
@@ -256,6 +265,12 @@ const written_tables = blk: {
             .foreign_keys = &.{
                 references("host_tool_set_id", "tool_set", &.{"tool_set_id"}),
             },
+        },
+        .{
+            .name = "store_lane",
+            .class = .store,
+            .columns = store_lane_columns,
+            .primary_key = &.{"lane"},
         },
         .{
             .name = "content",

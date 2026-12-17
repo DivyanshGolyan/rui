@@ -3096,6 +3096,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
                 state.sidebar = frame.sidebar;
                 try arrange(state);
             }
+            return effects;
         },
         .presentation_start => |now_ms| state.started(.{ .presentation_start = now_ms }),
         .presentation_presented => state.started(.presented),
@@ -3118,6 +3119,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
         .launch_size => |frame| {
             state.size = frame.size;
             state.started(.{ .sized = .{ .width = frame.size.width, .wide = frame.wide } });
+            return effects;
         },
         .launch_poll => {
             if (state.startup.waiting() and state.walk.listed and !state.walk.stale) {
@@ -5409,6 +5411,20 @@ pub fn searchFieldSegments(arena: Allocator, shown: []const u8, empty: bool, wid
 }
 
 pub const Edge = enum { above, below };
+
+pub const Overflow = enum { none, counted, directional };
+
+pub fn edgeOverflow(state: *const State, side: Edge, hidden: u32) Overflow {
+    const local: Overflow = if (hidden == 0) .none else .counted;
+    if (state.searchPresentation() != null or state.order.items.len == 0) return local;
+    const archive = state.showsArchived();
+    const above = if (archive) !state.archived.at_head else state.newer;
+    const below = if (archive) state.archived.more_below else state.older;
+    if (hidden == 0 and !(if (side == .above) above else below)) return .none;
+    if (above or below or (archive and state.order.items.len > archived_page_rows)) return .directional;
+    return .counted;
+}
+
 pub fn edgeAttention(state: *const State, edge: Edge, first: usize, end: usize) usize {
     if (state.searchPresentation() != null) return 0;
     var result: usize = 0;
@@ -9814,6 +9830,46 @@ test "archive filter switch keeps the roster and reads the window once per entry
     try std.testing.expectEqual(@as(usize, 1), state.order.items.len);
 }
 
+test "paged session edges stay directional across archive reads and trims" {
+    var refs: [1200][6]u8 = undefined;
+    var host: [1200]Listed = undefined;
+    var state = try archivedWheelFixture(&refs, &host);
+    defer testRelease(&state);
+    try std.testing.expectEqual(Overflow.none, edgeOverflow(&state, .above, 0));
+    try std.testing.expectEqual(Overflow.directional, edgeOverflow(&state, .below, @intCast(Lines.sessionsFrom(&state, 10))));
+    try std.testing.expectEqual(Overflow.directional, edgeOverflow(&state, .below, 0));
+    var first = refs[0];
+    for (0..50) |_| _ = try wheelRows(&state, &host, &first, true);
+    try std.testing.expectEqual(Overflow.directional, edgeOverflow(&state, .above, 0));
+    for (0..50) |_| _ = try wheelRows(&state, &host, &first, false);
+    try std.testing.expectEqual(Overflow.none, edgeOverflow(&state, .above, 0));
+    try std.testing.expectEqual(Overflow.directional, edgeOverflow(&state, .below, @intCast(Lines.sessionsFrom(&state, 10))));
+}
+
+test "paged session edges resize leaves archive reads for the next tick" {
+    for ([_]bool{ true, false }) |whole| {
+        var refs: [1200][6]u8 = undefined;
+        var host: [1200]Listed = undefined;
+        var state = try archivedWheelFixture(&refs, &host);
+        defer testRelease(&state);
+        const size: Size = .{ .width = 80, .height = 58 };
+        for (0..2) |_| {
+            if (whole) try expectEffects(&.{}, try step(&state, .{ .launch_size = .{ .size = size, .wide = false } }));
+            try expectEffects(&.{}, try step(&state, .{ .layout = .{ .size = size } }));
+            try std.testing.expect(state.archived.inflight == null);
+        }
+        const asked = try step(&state, .{ .tick = state.now_ms });
+        try std.testing.expectEqual(@as(usize, 1), countReads(asked));
+        try serveWindowWith(archived_page_rows, &state, host[0..41], asked);
+        try std.testing.expectEqual(@as(usize, 41), state.order.items.len);
+        try std.testing.expect(!state.archived.more_below);
+        try std.testing.expectEqual(Overflow.none, edgeOverflow(&state, .below, 0));
+        try std.testing.expectEqual(Overflow.directional, edgeOverflow(&state, .above, 1));
+        try expectEffects(&.{}, try step(&state, .{ .layout = .{ .size = size } }));
+        try std.testing.expectEqual(@as(usize, 0), countReads(try step(&state, .{ .tick = state.now_ms })));
+    }
+}
+
 test "archived window stays bounded when scrolled far down and back up" {
     try scrollArchiveWindow(false);
     try scrollArchiveWindow(true);
@@ -14204,6 +14260,9 @@ test "scrolling past the held chats reads the older ones, and back up reads the 
     var state = try opened(rows);
     defer testRelease(&state);
     try std.testing.expect(state.older and !state.newer);
+    try std.testing.expectEqual(Overflow.none, edgeOverflow(&state, .above, 0));
+    try std.testing.expectEqual(Overflow.directional, edgeOverflow(&state, .below, 0));
+    try std.testing.expectEqual(Overflow.directional, edgeOverflow(&state, .above, 1));
     try std.testing.expect(state.find(refs[total - 1]) == null);
 
     const order = state.order.items;
@@ -14223,6 +14282,9 @@ test "scrolling past the held chats reads the older ones, and back up reads the 
     try std.testing.expect(state.find(refs[total - 1]) != null);
     try std.testing.expect(state.find(refs[0]) == null);
     try std.testing.expect(state.newer and !state.older);
+    try std.testing.expectEqual(Overflow.directional, edgeOverflow(&state, .above, 0));
+    try std.testing.expectEqual(Overflow.none, edgeOverflow(&state, .below, 0));
+    try std.testing.expectEqual(Overflow.directional, edgeOverflow(&state, .below, 1));
 
     const finished = total - 2;
     const working = total - 3;
@@ -14528,6 +14590,7 @@ test "sidebar dates keep family counts, headings, focus and visible positions to
         try std.testing.expectEqual(2 * i + 1, lineOfReference(&state, chat.target.?.open).?);
         try std.testing.expectEqual(4 - i, Lines.sessionsFrom(&state, 2 * i));
         try std.testing.expectEqual(4 - i, Lines.sessionsFrom(&state, 2 * i + 1));
+        try std.testing.expectEqual(Overflow.counted, edgeOverflow(&state, .below, @intCast(Lines.sessionsFrom(&state, 2 * i + 1))));
     }
     const unfocused = (try Lines.at(alloc, &state, 1, 34, .{}, 0)).?;
     try std.testing.expectEqualStrings("Root                     ▸ 1", std.mem.trim(u8, try segmentText(alloc, unfocused.segments), " "));
