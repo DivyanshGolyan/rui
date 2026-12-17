@@ -57,6 +57,7 @@ pub const State = struct {
     prefix_results: u8 = 0,
     committing: bool = false,
     commit_stood: bool = false,
+    pass_settled: bool = false,
     commit_result: u8 = 0,
     inline_commit: enum { none, buffered, sent } = .none,
     commit_out: bool = false,
@@ -583,9 +584,39 @@ fn appendControls(self: *Mysql) Failure!void {
 }
 
 pub fn startPass(self: *Mysql) Failure!void {
-    self.sendMessage() catch |err| return self.passFailed(err);
-    self.state.connection.awaitAnswer() catch return self.passFailed(self.lost());
+    try self.sendPass();
+    while (!try self.answered()) self.state.connection.awaitReadable() catch try self.settleFailure(self.lost());
+    try self.receivePass();
+}
+
+pub fn sendPass(self: *Mysql) Failure!void {
+    self.sendMessage() catch |err| try self.settleFailure(err);
+}
+
+pub fn answered(self: *Mysql) Failure!bool {
+    if (self.state.pass_settled) return true;
+    const arrived = self.state.connection.arrived() catch {
+        try self.settleFailure(self.lost());
+        return true;
+    };
+    return arrived;
+}
+
+pub fn socket(self: *const Mysql) std.c.fd_t {
+    return self.state.connection.fd;
+}
+
+pub fn receivePass(self: *Mysql) Failure!void {
+    if (self.state.pass_settled) {
+        self.state.pass_settled = false;
+        return;
+    }
     self.readPrefix() catch |err| return self.passFailed(err);
+}
+
+fn settleFailure(self: *Mysql, err: Failure) Failure!void {
+    try self.passFailed(err);
+    self.state.pass_settled = true;
 }
 
 fn passFailed(self: *Mysql, err: Failure) Failure!void {

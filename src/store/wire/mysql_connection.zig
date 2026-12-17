@@ -276,11 +276,10 @@ pub const Connection = struct {
         }
     }
 
-    pub fn awaitAnswer(self: *Connection) Error!void {
-        while (!try self.arrived()) self.wait(std.c.POLL.IN) catch |err| {
-            self.lost = true;
-            return err;
-        };
+    pub fn awaitReadable(self: *Connection) Error!void {
+        if (self.lost) return error.ConnectionLost;
+        errdefer self.lost = true;
+        try self.wait(std.c.POLL.IN);
     }
 
     pub fn batchRoom(self: *const Connection) usize {
