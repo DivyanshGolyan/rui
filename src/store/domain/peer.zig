@@ -3,6 +3,7 @@ const Bounded = @import("../../bounded.zig").Bounded;
 const session_id = @import("../../session_id.zig");
 const idempotency_key = @import("../../idempotency_key.zig");
 const rsql = @import("../rsql.zig");
+const Id = @import("../../change_ring.zig").Id;
 const Ref = Bounded(session_id.bytes);
 
 const attach = rsql.Write(.{
@@ -21,67 +22,78 @@ pub fn countSql(comptime parent: []const u8, comptime birth: []const u8) []const
     return "(SELECT count(*)" ++ active_children ++ parent ++ " AND c.sender_seq=" ++ birth ++ ")";
 }
 
-fn lastMailIdSql(comptime sender: []const u8, comptime birth: []const u8) []const u8 {
-    return "coalesce((SELECT o.outbox_id FROM session_outbox o @index(session_outbox_sender) WHERE o.sender_ref=" ++ sender ++
-        " AND o.sender_seq=" ++ birth ++ " ORDER BY o.outbox_id DESC LIMIT 1),0)";
-}
-
 const send = rsql.Write(.{
     .sql = "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) " ++
-        "SELECT sender_ref,sender_seq,child_ref,child_seq," ++ lastMailIdSql("?1", "?2") ++
-        "+row_number() OVER (ORDER BY child_ref,child_seq),?3,?4,?5,'stop'" ++ active_children ++ "?1 AND c.sender_seq=?2",
-    .Args = struct { sender: []const u8, sender_seq: u64, origin: []const u8, origin_seq: u64, cause: u64 },
+        "SELECT sender_ref,sender_seq,child_ref,child_seq,?6-1+row_number() OVER (ORDER BY child_ref,child_seq),?3,?4,?5,'stop'" ++ active_children ++ "?1 AND c.sender_seq=?2",
+    .Args = struct { sender: []const u8, sender_seq: u64, origin: []const u8, origin_seq: u64, cause: u64, first: u64 },
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
 });
 
-pub fn propagate(a: anytype, sender: *const [session_id.bytes]u8, seq: u64, position: u64, count: u64, incoming: ?*const Envelope) void {
+pub fn propagate(a: anytype, sender: *const [session_id.bytes]u8, seq: u64, position: u64, count: u64, incoming: ?*const Envelope) !void {
     if (count == 0) return;
     a.writeCount(send, .{
         .sender = sender,
         .sender_seq = seq,
+        .first = try takeIds(a, count),
         .origin = if (incoming) |mail| mail.row.origin_ref.slice() else sender,
         .origin_seq = if (incoming) |mail| mail.row.origin_seq else seq,
         .cause = if (incoming) |mail| mail.row.cause_position.get() else position,
     }, count);
 }
 
+fn takeIds(a: anytype, count: u64) !u64 {
+    const first = try a.identity(.outbox_id);
+    for (1..count) |offset| if (try a.identity(.outbox_id) != first + offset) return error.CorruptStore;
+    return first;
+}
+
 const Kind = enum { stop, ending, event, input, owed };
+
+const publish_owed = rsql.Write(.{
+    .sql = "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind,since) " ++
+        "SELECT r.session,r.birth,r.parent,r.parent_seq,r.id,r.session,r.birth,r.id,'owed',r.since FROM @rows(?1) r",
+    .Args = rsql.RowList(struct { session: Id, birth: u64, parent: Ref, parent_seq: u64, id: u64, since: ?u64 }),
+    .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
+});
+
+pub const Snapshots = struct {
+    rows: publish_owed.Args.Buffer = .{},
+
+    pub fn add(batch: *Snapshots, writer: anytype, owner: anytype, since: ?u64) !void {
+        const parent = owner.parent_ref orelse return;
+        batch.rows.add(.{
+            .session = owner.session_ref.bytes,
+            .birth = owner.created_seq,
+            .parent = parent,
+            .parent_seq = owner.parent_seq orelse 0,
+            .id = try writer.identity(.outbox_id),
+            .since = since,
+        });
+    }
+
+    pub fn publish(batch: *Snapshots, writer: anytype) void {
+        if (batch.rows.count != 0) writer.writeCount(publish_owed, batch.rows.args(), batch.rows.count);
+    }
+};
 
 const publish_ending = rsql.Write(.{
     .loop_debt = true,
     .sql = "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) " ++
-        "SELECT s.session_ref,s.created_seq,s.parent_ref,coalesce(s.parent_seq,0)," ++ lastMailIdSql("s.session_ref", "s.created_seq") ++
-        "+1,?2,coalesce(?3,s.created_seq),?4,?5 " ++
+        "SELECT s.session_ref,s.created_seq,s.parent_ref,coalesce(s.parent_seq,0),?6,?2,coalesce(?3,s.created_seq),?4,?5 " ++
         "FROM session s WHERE s.session_ref=?1 AND s.parent_ref IS NOT NULL",
-    .Args = struct { sender: []const u8, origin: []const u8, origin_seq: ?u64, turn_id: u64, kind: Kind },
+    .Args = struct { sender: []const u8, origin: []const u8, origin_seq: ?u64, turn_id: u64, kind: Kind, id: u64 },
     .expect = .{ .at_most = 1 },
 });
 
-pub fn publish(a: anytype, sender: []const u8, turn_id: u64, relay: ?*const Envelope) void {
+pub fn publish(a: anytype, sender: []const u8, turn_id: u64, relay: ?*const Envelope) !void {
     a.write(publish_ending, .{
         .sender = sender,
         .origin = if (relay) |mail| mail.row.origin_ref.slice() else sender,
         .origin_seq = if (relay) |mail| mail.row.origin_seq else null,
         .turn_id = turn_id,
+        .id = try a.identity(.outbox_id),
         .kind = if (relay == null) .ending else .event,
     });
-}
-
-test "child ending publication uses the sender outbox for order and the Turn for cause" {
-    const Recorder = struct {
-        row: publish_ending.Args = undefined,
-        pub fn write(self: *@This(), comptime S: type, args: S.Args) void {
-            self.row = args;
-        }
-    };
-    var recorded: Recorder = .{};
-    publish(&recorded, "abc123", 42, null);
-    try std.testing.expectEqualStrings("abc123", recorded.row.sender);
-    try std.testing.expectEqualStrings(recorded.row.sender, recorded.row.origin);
-    try std.testing.expectEqual(42, recorded.row.turn_id);
-    try std.testing.expectEqual(.ending, recorded.row.kind);
-    try std.testing.expect(std.mem.containsAtLeast(u8, publish_ending.sql, 1, "session_outbox_sender"));
-    try std.testing.expect(std.mem.endsWith(u8, publish_ending.sql, "FROM session s WHERE s.session_ref=?1 AND s.parent_ref IS NOT NULL"));
 }
 
 const store_id_length = 2 * @import("../schema.zig").store_id_bytes;
@@ -147,8 +159,8 @@ const Key = Bounded(idempotency_key.max_bytes);
 fn deliveryKey(row: *const pending.Row, store_id: []const u8, prefix: []const u8) !Key {
     var buffer: [idempotency_key.max_bytes]u8 = undefined;
     return Key.from(try std.fmt.bufPrint(&buffer, key_format, .{
-        prefix,                 @tagName(row.kind), store_id,                 row.target_ref.slice(), row.target_seq,
-        row.origin_ref.slice(), row.origin_seq,     row.cause_position.get(),
+        prefix,                 @tagName(row.kind), store_id,                                                                 row.target_ref.slice(), row.target_seq,
+        row.origin_ref.slice(), row.origin_seq,     if (row.kind == .owed) row.outbox_id.get() else row.cause_position.get(),
     }));
 }
 
@@ -245,7 +257,7 @@ const owed_evidence = rsql.Read(.{
         "coalesce(session_child.last_mail_id,0)>=r.id AS applied FROM @rows(?1) r " ++
         "LEFT JOIN session s ON s.session_ref=r.session AND s.created_seq=r.parent_seq " ++
         "LEFT JOIN session_state h ON h.session_ref=s.session_ref LEFT JOIN session_child ON " ++ edge_key,
-    .Args = rsql.RowListOf(struct { session: @import("../../change_ring.zig").Id, parent_seq: u64, child: Ref, child_seq: u64, id: u64, since: ?u64 }, 1),
+    .Args = rsql.RowListOf(struct { session: Id, parent_seq: u64, child: Ref, child_seq: u64, id: u64, since: ?u64 }, 1),
     .Row = Evidence,
     .cardinality = .one,
 });
@@ -275,6 +287,44 @@ pub const Owed = struct {
     pub fn apply(owed: *Owed, r: anytype, row: *const pending.Row) !void {
         r.writeCount(replace_owed, owed.changes.args(), owed.changes.count);
         try r.reconcileEdges(&.{row.target_ref.bytes});
+    }
+};
+
+pub const Retirement = struct {
+    pub const Edge = struct { session: Id, parent_seq: u64, child: Ref, child_seq: u64 };
+    const live = rsql.Read(.{
+        .sql = "SELECT DISTINCT s.session_ref,r.parent_seq,r.child,r.child_seq FROM @rows(?1) r " ++
+            "JOIN session s ON s.session_ref=r.session AND s.created_seq=r.parent_seq " ++
+            "JOIN session_state h ON h.session_ref=s.session_ref JOIN session_child ON " ++ edge_key,
+        .Args = rsql.RowList(Edge),
+        .Row = struct { session_ref: Ref, parent_seq: u64, child: Ref, child_seq: u64 },
+        .cardinality = .each,
+    });
+    const clear = rsql.Write(.{
+        .sql = "UPDATE session_child SET retired=1,since=NULL FROM @rows(?1) r WHERE " ++ edge_key,
+        .Args = live.Args,
+        .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
+    });
+
+    keys: live.Args.Buffer = .{},
+    matches: live.Args.Buffer = .{},
+    owners: [live.Args.max]Id = undefined,
+
+    pub fn check(self: *Retirement, r: anytype, edges: []const Edge) void {
+        for (edges) |edge| self.keys.add(edge);
+        r.readEach(live, self.keys.args(), self.keys.count, self);
+    }
+
+    pub fn visit(self: *Retirement, row: *const live.Row) bool {
+        self.owners[self.matches.count] = row.session_ref.bytes;
+        self.matches.add(.{ .session = row.session_ref.bytes, .parent_seq = row.parent_seq, .child = row.child, .child_seq = row.child_seq });
+        return true;
+    }
+
+    pub fn apply(self: *Retirement, r: anytype) !void {
+        if (self.matches.count == 0) return;
+        r.writeCount(clear, self.matches.args(), self.matches.count);
+        try r.reconcileEdges(self.owners[0..self.matches.count]);
     }
 };
 

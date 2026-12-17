@@ -335,6 +335,10 @@ const insert_message_skill = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
+pub fn insertBound(a: anytype, session: rsql.SessionHead, admission_id: u64, position: u64, name: []const u8, content_id: u64) void {
+    a.write(insert_message_skill, .{ .session = session, .admission_id = admission_id, .position = position, .name = name, .content_id = content_id });
+}
+
 pub const SavingBound = struct {
     admission_id: u64 = 0,
     skills: []const BoundSkill = &.{},
@@ -359,7 +363,7 @@ pub const SavingBound = struct {
         const skill = saving.skills[saving.saved];
         saving.saved += 1;
         const content_id = try content.importSequential(a, &saving.body, skill.bytes);
-        a.write(insert_message_skill, .{ .session = saving.agents_md.session, .admission_id = saving.admission_id, .position = saving.saved, .name = skill.name, .content_id = content_id });
+        insertBound(a, saving.agents_md.session, saving.admission_id, saving.saved, skill.name, content_id);
     }
 };
 

@@ -1,5 +1,5 @@
 {
-  "revision": "b45c520c9bad872a292b0b46c84de9ebe71e1159",
+  "revision": "bede7017032b05de57eb1765d44c791ff37bddd0",
   "sources": {
     "Parser.zig": {
       "sha256": "85a81e11039b547f106be9390efbff02862a6b8e820b43cdfe22358afca536a7",
@@ -8,7 +8,7 @@
       ]
     },
     "vxfw/App.zig": {
-      "sha256": "cfbe150857ab9936be543554e8f165c54d1c7237541beda4a1c1071386cd3342",
+      "sha256": "02d136167909fa0aec8efa785b7f246961bbe5d7550bc9a6ff51daa1742d5b46",
       "tests": [
         "SUI-128 OSC 5522 transport delivers copied frames only to the current App root"
       ]

@@ -113,6 +113,25 @@ Normal exit, Ctrl-C and SIGTERM restore the previous screen.
 SIGKILL and native crashes cannot run cleanup.
 If that happens, run your terminal's reset command.
 
+### Diagnose a frozen terminal
+
+After a freeze, even after restarting Rui, check the latest local records from a shell.
+
+```sh
+tail -n 10 "$HOME/.rui-tui-stalls/records.jsonl"
+```
+
+Rui samples progress every quarter second. If the interface makes no observed progress for two seconds of awake time, Rui tries to save a record while the window is still stuck.
+The normal idle loop keeps ticking. A slow reply in a responsive window produces no record.
+A pause of the whole process can stop the observer too. A missing file can also mean Rui exited too quickly or could not write privately.
+
+`unix_ms` is the observation time in Unix milliseconds. `awake_ms` estimates how long progress has stopped.
+`recovered` is false at detection. A later true record means the observer saw progress resume.
+`phase` gives the last observed operation, a clue to where to investigate. `input` means routing events, `dispatch` includes periodic work, `render` means drawing, `write` means waiting on terminal output and `host` means joining a client task.
+
+All Rui terminals for the same home directory share the file. Rui keeps the newest complete records that fit in 16 KiB, with one temporary file of the same limit during replacement.
+Rui never sends these records or writes them to the Store. They contain no keys, conversation text, identifiers or stack traces.
+
 ## Sessions
 
 Rui calls a saved conversation a **Session**.

@@ -715,7 +715,7 @@ const Shown = struct {
 };
 
 const Cursor = struct {
-    opening_target: ?Reference = null,
+    pending_entry: ?Reference = null,
     selected: Selection = .new_session,
 
     const Step = enum { first, last, next, previous };
@@ -987,7 +987,7 @@ const WalkEffect = struct {
 const Walk = struct {
     phase: union(enum) {
         idle,
-        walking: struct { since: bool, wanted: bool, ticket: host_link.Ticket },
+        walking: struct { since: bool, wanted: bool, ticket: host_link.Ticket, predates_admission: bool = false },
     } = .idle,
     listed: bool = false,
     stale: bool = false,
@@ -3037,7 +3037,10 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
         },
         .conversation, .composer_admitted => {
             const ref: ?Reference = if (event == .conversation) event.conversation else event.composer_admitted;
-            if (event == .composer_admitted) state.listSoon(&effects);
+            if (event == .composer_admitted) {
+                if (state.walk.phase == .walking) state.walk.phase.walking.predates_admission = true;
+                state.listSoon(&effects);
+            }
             const selected_at = if (state.cursor.selected == .session) position(state, state.cursor.selected.session) else null;
             state.conversing = ref;
             state.linked(.{ .interest = state.interest() }, &effects);
@@ -4208,15 +4211,29 @@ fn cursorFacts(state: *const State) Shown {
 }
 
 fn selectCursor(state: *State, event: Cursor.Transition) void {
-    const target = state.cursor.opening_target;
-    state.cursor.opening_target = switch (event) {
-        .entered => |ref| if (state.walk.token == null) ref else null,
-        else => null,
-    };
+    const before = state.cursor.selected;
     state.cursor.apply(event, cursorFacts(state));
-    if (event == .listed and event.listed.opening) if (target) |ref| {
-        state.cursor.apply(.{ .entered = ref }, cursorFacts(state));
-    };
+    switch (event) {
+        .entered => |current| {
+            state.cursor.pending_entry = null;
+            const ref = current orelse return;
+            if (state.archive == .active and position(state, ref) == null and
+                (!state.walk.listed or state.walk.phase == .walking or state.walk.stale))
+            {
+                state.cursor.pending_entry = ref;
+            }
+        },
+        .listed => {
+            const ref = state.cursor.pending_entry orelse return;
+            if (state.walk.phase.walking.predates_admission and position(state, ref) == null) return;
+            state.cursor.pending_entry = null;
+            state.cursor.apply(.{ .entered = ref }, cursorFacts(state));
+        },
+        .tab_left, .tab_right => if (!std.meta.eql(before, state.cursor.selected)) {
+            state.cursor.pending_entry = null;
+        },
+        else => state.cursor.pending_entry = null,
+    }
 }
 
 fn readFirstLines(state: *State, effects: *Effects) error{OutOfMemory}!void {
@@ -8768,6 +8785,39 @@ fn segmentText(arena: Allocator, segments: []const Segment) ![]const u8 {
     var texts = try arena.alloc([]const u8, segments.len);
     for (segments, 0..) |segment, n| texts[n] = segment.text;
     return std.mem.concat(arena, u8, texts);
+}
+
+test "keyboard pane admission resolves the requested Session once across a delayed refresh" {
+    const old = session("aaaaaa", .{ .finished = ago(2) }, .{ .label = "old" });
+    const fresh = session("bbbbbb", .{ .finished = ago(1) }, .{ .label = "fresh" });
+    const Case = enum { admission, earlier_read, moved, replaced, missing };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case {s}\n", .{@tagName(case)});
+        var state = try opened(&.{old});
+        defer testRelease(&state);
+        _ = try press(&state, .new_session);
+        if (case == .earlier_read) _ = try testWalk(&state);
+        _ = try step(&state, .{ .composer_admitted = fresh.reference });
+        _ = try step(&state, .{ .observed = .{ .reference = fresh.reference, .read_version = testToken(2), .work = fixtureWork(.{ .state = .{ .finished = ago(1) } }), .opening = true } });
+        _ = try step(&state, .current_chat);
+        _ = try step(&state, .{ .input = .{ .key = .left } });
+        _ = try press(&state, .open_session);
+        switch (case) {
+            .admission => {},
+            .earlier_read, .missing => _ = try respond(&state, .not_modified, testToken(1), &.{}),
+            .moved => _ = try press(&state, .last),
+            .replaced => _ = try step(&state, .{ .conversation = old.reference }),
+        }
+        const before = state.cursor.selected;
+        _ = try refresh(&state, .changed, testToken(2), &.{fresh});
+        if (case == .admission or case == .earlier_read) {
+            try std.testing.expectEqualDeep(Selection{ .session = fresh.reference }, state.cursor.selected);
+            try std.testing.expect(hasEffect(try press(&state, .open_session), .focus_chat));
+        } else try std.testing.expectEqualDeep(before, state.cursor.selected);
+        _ = try press(&state, .last);
+        _ = try refresh(&state, .not_modified, testToken(2), &.{});
+        try std.testing.expectEqual(Selection.settings, state.cursor.selected);
+    }
 }
 
 test "keyboard pane entry before the first list follows the current chat unless the cursor moves" {

@@ -32,6 +32,11 @@ pub fn Owed(comptime Failure: type) type {
             return if (self.pending) |pending| pending.failure.fenced() else false;
         }
 
+        pub fn reportsCanonicalFailure(self: *const Self) bool {
+            const pending = self.pending orelse return false;
+            return pending.failure.err() == error.CanonicalStoreFailure;
+        }
+
         pub fn writeFailure(self: *const Self, out: *std.Io.Writer) !bool {
             const pending = self.pending orelse return false;
             try pending.failure.write(out);
@@ -64,6 +69,9 @@ test "a read's diagnostic is owed until said or the Host is lost" {
     };
     const Failure = struct {
         id: u8,
+        pub fn err(self: @This()) anyerror {
+            return if (self.id == 2) error.CanonicalStoreFailure else error.HostInvocationFailed;
+        }
         pub fn fenced(self: @This()) bool {
             return self.id == 3;
         }
@@ -82,5 +90,6 @@ test "a read's diagnostic is owed until said or the Host is lost" {
         try std.testing.expectEqual(case.owed, if (diagnostic.owing()) |owed| owed.failure.id else null);
         try std.testing.expectEqual(case.recoverable, diagnostic.recoverable());
         try std.testing.expectEqual(case.fenced, diagnostic.fenced());
+        try std.testing.expectEqual(case.owed == 2, diagnostic.reportsCanonicalFailure());
     }
 }

@@ -38,6 +38,7 @@ pub const Positions = struct {
     messaged: bool = false,
     bound: readiness_rule.Bound = .{},
     owed_written: ?session_state.Owed = null,
+    new_leaf: bool = false,
     context: ?struct { text: []const u8, base_position: u64, new_base: u64 } = null,
     offer: ?struct { key: u64, set: u64 } = null,
     history: history_totals.Totals = .{},
@@ -66,9 +67,15 @@ pub const Positions = struct {
             .folded => |folded| folded,
             else => return null,
         };
-        const before = self.owed_written orelse session_state.owed(folded.stored) orelse return null;
-        const after = session_state.owed(folded.state) orelse return null;
+        const before = self.owed_written orelse self.obligation(folded.stored) orelse return null;
+        const after = self.obligation(folded.state) orelse return null;
         return .{ .changed = before.since != after.since, .after = after };
+    }
+
+    fn obligation(self: *const Positions, state: session_state.State) ?session_state.Owed {
+        var own = state;
+        if (self.new_leaf) own.tree = false;
+        return session_state.owed(own);
     }
 
     pub fn messageAdmitted(self: *Positions) void {
@@ -120,9 +127,9 @@ pub const Positions = struct {
         if (key != stored_key or set != stored_set) self.offer = .{ .key = key, .set = set };
     }
 
-    pub fn closed(self: *Positions, a: anytype, turn_id: u64) void {
+    pub fn closed(self: *Positions, a: anytype, turn_id: u64) !void {
         self.event(.turn_closed);
-        @import("domain/peer.zig").publish(a, &self.head.ref, turn_id, null);
+        try @import("domain/peer.zig").publish(a, &self.head.ref, turn_id, null);
     }
 
     pub fn firstTaken(self: *const Positions) u64 {

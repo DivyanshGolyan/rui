@@ -143,10 +143,14 @@ pub const Saving = struct {
         saving.next += 1;
         if (!try admits(saving.found)) return;
         const content_id = try content.importSequential(a, &saving.body, candidate.text);
-        a.write(insert_capture, .{ .session = saving.session, .directory = candidate.directory, .directory_digest = candidate.digest(), .content_id = content_id });
-        (try a.positions(saving.session)).event(.{ .agents_md_added = saving.body.length });
+        try insert(a, saving.session, candidate.directory, content_id, saving.body.length);
     }
 };
+
+pub fn insert(a: anytype, session: rsql.SessionHead, directory: []const u8, content_id: u64, bytes: u64) !void {
+    a.write(insert_capture, .{ .session = session, .directory = directory, .directory_digest = directoryDigest(directory), .content_id = content_id });
+    (try a.positions(session)).event(.{ .agents_md_added = bytes });
+}
 
 fn admits(found: holds.Result) error{CorruptStore}!bool {
     const capture = found orelse return true;
