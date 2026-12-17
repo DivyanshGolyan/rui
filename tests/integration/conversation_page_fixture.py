@@ -108,7 +108,7 @@ def corrupt_empty_message_digest(database):
         "JOIN conversation_entry e ON e.source_admission_id=a.admission_id WHERE e.entry_kind=1"
     ).fetchone()
     damaged = database.execute(
-        "UPDATE store SET content_id_mark=content_id_mark+1 RETURNING content_id_mark"
+        "UPDATE store_lane SET content_id_mark=content_id_mark+1 WHERE lane=0 RETURNING content_id_mark"
     ).fetchone()[0]
     database.execute(
         "INSERT INTO content(content_id,digest,byte_length,private,payload,form) "

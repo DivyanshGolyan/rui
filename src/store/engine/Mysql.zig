@@ -43,6 +43,7 @@ pub const State = struct {
     pauses: *const @import("../../connection_pause.zig").Pauses = &@import("../../connection_pause.zig").none,
     epoch: u64 = 0,
     issued: ?*const engine.Marks = null,
+    lane: Lane = 0,
     commit_seq: u64 = 0,
     changes: i64 = 0,
     failure: ?Failure = null,
@@ -433,11 +434,18 @@ pub fn fits(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failu
     return self.state.connection.batchLen() == 0 or n + 1 <= room;
 }
 
+pub const Lane = mysql_open.Lane;
+
 pub const fence_bytes = blk: {
-    var n = "UPDATE store SET commit_seq=IF(epoch= AND commit_seq=,commit_seq+1,NULL) WHERE slot=1;".len + 2 * 20 + fence_guard.len;
-    for (engine.issued_identities) |issued| n += ",=".len + issued.mark().len + 20;
+    var n = fence_head.len + fence_epoch.len + fence_tail.len + " WHERE lane=;".len + 3 * 20 + fence_guard.len;
+    for (engine.issued_identities) |issued| n += ",=GREATEST(,)".len + 2 * issued.mark().len + 20;
     break :blk n;
 };
+
+// MySQL: FOR SHARE locks from several lanes never wait for each other, but a Host raising the epoch waits for them.
+const fence_head = "UPDATE store_lane SET commit_seq=IF(commit_seq=";
+const fence_epoch = " AND (SELECT epoch FROM store WHERE slot=1 FOR SHARE)=";
+const fence_tail = ",commit_seq+1,NULL)";
 
 // MySQL: under STRICT_ALL_TABLES a NULL into a NOT NULL column fails the UPDATE with error 1048, and the
 // server runs nothing after it in the message.
@@ -478,9 +486,9 @@ pub fn stepRowGuard(self: *Mysql) Failure!bool {
 
 fn writeSave(s: *State) !void {
     const w = s.connection.batch();
-    try w.print("UPDATE store SET commit_seq=IF(epoch={d} AND commit_seq={d},commit_seq+1,NULL)", .{ s.epoch, s.commit_seq });
-    if (s.issued) |counters| inline for (engine.issued_identities, counters) |issued, value| try w.print("," ++ issued.mark() ++ "={d}", .{value - 1});
-    try w.writeAll(" WHERE slot=1;" ++ fence_guard);
+    try w.print(fence_head ++ "{d}" ++ fence_epoch ++ "{d}" ++ fence_tail, .{ s.commit_seq, s.epoch });
+    if (s.issued) |counters| inline for (engine.issued_identities, counters) |issued, value| try w.print("," ++ issued.mark() ++ "=GREATEST(" ++ issued.mark() ++ ",{d})", .{value - 1});
+    try w.print(" WHERE lane={d};" ++ fence_guard, .{s.lane});
     try s.connection.writeCommit();
 }
 
@@ -1144,7 +1152,7 @@ fn reconnect(self: *Mysql) !mysql_open.Reclaimed {
         s.connection.reopen(login.options(), &refusal) catch continue;
         s.generation = prepared.newGeneration();
         s.prepares_building.clear();
-        const owner = mysql_open.reclaim(&s.connection, login.database.slice(), &s.store_id, s.epoch, s.connection_id) catch |err| switch (err) {
+        const owner = mysql_open.reclaim(&s.connection, login.database.slice(), &s.store_id, s.lane, s.epoch, s.connection_id) catch |err| switch (err) {
             error.WrongStoreIdentity, error.OwnershipLost, error.StoreLocked, error.MysqlTooOld, error.MysqlIsMariadb, error.MysqlReadOnly, error.MysqlFlushLogUnsafe, error.MysqlSyncBinlogUnsafe, error.MysqlStatementBinlog => return error.StoreConnectionLost,
             else => continue,
         };

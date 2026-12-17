@@ -1926,6 +1926,105 @@ fn markRow(gpa: Allocator, state: *State, ref: Reference, range: bool, from: Sel
     selectCursor(state, .{ .row = ref });
 }
 
+const ListTop = struct {
+    reference: Reference,
+    heading: bool,
+    archive_seq: ?u64 = null,
+};
+
+pub const Snapshot = struct {
+    archive: ArchiveFilter = .active,
+    selected: Selection = .new_session,
+    folds: []const Fold = &.{},
+    top: ?ListTop = null,
+    band: Slice = .head,
+
+    pub fn valid(self: Snapshot) bool {
+        const id = @import("session_id.zig");
+        if (self.archive == .all or self.folds.len > max_rows) return false;
+        if (self.selected == .session and !id.valid(&self.selected.session)) return false;
+        if (self.top) |top| {
+            if (!id.valid(&top.reference)) return false;
+            if (top.archive_seq) |seq| if (self.archive != .archived or seq == 0 or seq > std.math.maxInt(i64)) return false;
+        }
+        for (self.folds, 0..) |choice, at| {
+            if (!id.valid(&choice.reference)) return false;
+            for (self.folds[0..at]) |previous| if (std.mem.eql(u8, &previous.reference, &choice.reference)) return false;
+        }
+        return true;
+    }
+};
+
+pub fn saveView(state: *const State, first: usize) Snapshot {
+    var saved: Snapshot = .{
+        .archive = state.archive,
+        .selected = state.restoring_selection orelse state.cursor.selected,
+        .folds = state.folded.items,
+        .band = if (state.archive == .active) state.band else .head,
+        .top = state.restoring_top orelse state.drawn_top,
+    };
+    if (saved.top != null or state.searchPresentation() != null) return saved;
+    saved.top = listTop(state, first);
+    return saved;
+}
+
+fn listTop(state: *const State, first: usize) ?ListTop {
+    const at = Lines.rowsBefore(state, first);
+    if (at == state.order.items.len) return null;
+    const row = &state.rows.items[state.order.items[at]];
+    return .{
+        .reference = row.reference,
+        .heading = Lines.lineOf(state, at) != first,
+        .archive_seq = if (state.archive == .archived) row.archive_seq else null,
+    };
+}
+
+pub fn rememberTop(state: *State, first: usize) void {
+    if (state.searchPresentation() == null) state.drawn_top = listTop(state, first);
+}
+
+pub fn restore(state: *State, saved: Snapshot) error{OutOfMemory}!void {
+    if (!saved.valid()) return;
+    try state.folded.ensure(saved.folds.len);
+    state.folded.items.len = saved.folds.len;
+    @memcpy(state.folded.items, saved.folds);
+    state.archive = saved.archive;
+    state.band = saved.band;
+    state.restoring_selection = saved.selected;
+    state.restoring_top = saved.top;
+}
+
+pub fn cancelRestore(state: *State) void {
+    state.restoring_selection = null;
+    state.restoring_top = null;
+}
+
+fn reconcileView(state: *State, complete: bool) void {
+    if (state.restoring_top) |top| {
+        if (position(state, top.reference) != null) {
+            state.viewport = .{ .first = top.reference, .last = top.reference };
+        } else if (complete) state.restoring_top = null;
+    }
+    const selected = state.restoring_selection orelse return;
+    if (selected != .session) {
+        state.cursor.selected = selected;
+    } else if (position(state, selected.session)) |at| {
+        selectCursor(state, .{ .row = state.rows.items[state.order.items[at]].reference });
+    } else if (!complete) return;
+    state.restoring_selection = null;
+    state.presentation_revision +%= 1;
+}
+
+pub fn takeRestoredTop(state: *State) ?u32 {
+    const top = state.restoring_top orelse return null;
+    if (state.searchPresentation() != null or !state.walk.listed) return null;
+    const at = position(state, top.reference) orelse return null;
+    const line = Lines.lineOf(state, at);
+    if (state.archived.inflight == null and state.walk.phase == .idle) state.restoring_top = null;
+    const heading = top.heading and (if (at == 0) line != 0 else Lines.lineOf(state, at - 1) + 1 < line);
+    return @intCast(line - @intFromBool(heading));
+}
+
 pub const State = struct {
     multi: *Multi = undefined,
 
@@ -1949,6 +2048,9 @@ pub const State = struct {
     summary: Summary = .{},
 
     cursor: Cursor = .{},
+    restoring_selection: ?Selection = null,
+    restoring_top: ?ListTop = null,
+    drawn_top: ?ListTop = null,
 
     conversing: ?Reference = null,
     opening: Opening = .idle,
@@ -2772,7 +2874,7 @@ pub fn stepWithAllocator(gpa: Allocator, state: *State, event: Event) error{OutO
     if (state.archive == .archived and state.order.items.len == 0 and state.archived.empty() != archived_before) state.presentation_revision +%= 1;
     if (upgrading_before != state.upgrading()) state.linked(.{ .upgrade = if (state.upgrading()) .holds else .released }, &effects);
     const moved = !std.meta.eql(selected_before, state.cursor.selected);
-    if (event == .clicked or (event != .viewport and moved)) state.viewport = null;
+    if (event == .clicked or (event != .viewport and moved and state.restoring_top == null)) state.viewport = null;
     return effects;
 }
 
@@ -2791,6 +2893,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
         .input => |input| {
             if (!input.pasted and input.key != .ignored) endCarry(state);
             if (input.list_origin and !input.pasted and !input.under and input.key != .ignored) {
+                cancelRestore(state);
                 const was_held = holding(state);
                 state.now_ms = @max(state.now_ms, input.at_ms orelse state.now_ms);
                 if (was_held and !holding(state)) try releaseOrder(state);
@@ -2800,6 +2903,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
             try listInput(gpa, state, input, &effects);
         },
         .viewport => |span| {
+            cancelRestore(state);
             state.viewport = viewportRows(state, span);
             try archivedReads(state, &effects);
         },
@@ -2810,6 +2914,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
             if (was_held and !holding(state)) try releaseOrder(state);
         },
         .list_entered, .current_chat => {
+            if (event == .current_chat) cancelRestore(state);
             const before = state.cursor.selected;
             selectCursor(state, .{ .entered = if (event == .current_chat) state.conversing else null });
             if (!std.meta.eql(before, state.cursor.selected)) state.presentation_revision +%= 1;
@@ -2826,6 +2931,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
         .archived => |answer| try archivedAnswer(state, answer, &effects),
         .pointer => |pointer| try carryPointer(gpa, state, pointer, &effects),
         .clicked => |input| {
+            cancelRestore(state);
             state.started(.engaged);
             endCarry(state);
             switch (input.target) {
@@ -2990,6 +3096,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
                 state.sidebar = frame.sidebar;
                 try arrange(state);
             }
+            return effects;
         },
         .presentation_start => |now_ms| state.started(.{ .presentation_start = now_ms }),
         .presentation_presented => state.started(.presented),
@@ -3012,6 +3119,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
         .launch_size => |frame| {
             state.size = frame.size;
             state.started(.{ .sized = .{ .width = frame.size.width, .wide = frame.wide } });
+            return effects;
         },
         .launch_poll => {
             if (state.startup.waiting() and state.walk.listed and !state.walk.stale) {
@@ -3268,6 +3376,12 @@ fn listPage(gpa: Allocator, state: *State, page: Page, effects: *Effects) error{
     if (held != state.holdsHost()) state.presentation_revision +%= 1;
     try readFirstLines(state, effects);
     if (answer.delta == .full) state.archived.restart();
+    if (state.archive == .active and (state.restoring_selection != null or state.restoring_top != null)) {
+        if (state.band != .head and state.order.items.len == 0 and (state.newer or state.older)) {
+            return requestBand(state, effects, .head);
+        }
+        reconcileView(state, true);
+    }
 }
 
 fn rejectPage(state: *State, page: Page, effects: *Effects) void {
@@ -3525,15 +3639,30 @@ fn archivedAnswer(state: *State, answer: ArchivedAnswer, effects: *Effects) erro
     }
     if (page.rows.len == 0 and answer.read.from != .head) {
         state.archived.restart();
+        state.restoring_top = null;
         return;
     }
     try placeArchived(state, answer.read, page);
+    if (state.restoring_selection != null or state.restoring_top != null) {
+        reconcileView(state, false);
+        try archivedReads(state, effects);
+        if (state.archived.inflight == null) reconcileView(state, true);
+    }
     state.presentation_revision +%= 1;
     try readFirstLines(state, effects);
 }
 
 fn archivedReads(state: *State, effects: *Effects) error{OutOfMemory}!void {
     if (state.archive != .archived or state.archived.inflight != null or state.archived.retry != null) return;
+    if (state.restoring_selection != null or state.restoring_top != null) {
+        if (!state.walk.listed) return;
+        if (state.archived.reanchor) if (state.restoring_top) |top| if (top.archive_seq) |seq| {
+            if (seq < std.math.maxInt(i64)) {
+                state.archived.reanchor = false;
+                return readArchived(state, effects, .{ .below = seq + 1 });
+            }
+        };
+    }
     if (state.archived.reanchor) return readArchived(state, effects, .head);
     if (state.archived.refresh) |from| {
         state.archived.refresh = null;
@@ -3679,11 +3808,12 @@ pub const Rank = struct {
 const Kept = struct {
     open: ?Reference,
     selected: ?Reference,
+    top: ?Reference,
 
     const Hold = enum { none, standing, always };
 
     fn hold(self: Kept, row: *const Row) Hold {
-        for ([_]?Reference{ self.open, self.selected }) |held| if (held) |reference| if (std.mem.eql(u8, &reference, &row.reference)) return .always;
+        for ([_]?Reference{ self.open, self.selected, self.top }) |held| if (held) |reference| if (std.mem.eql(u8, &reference, &row.reference)) return .always;
         if (row.pin_order != null or row.list_needs_you or row.descendant_needs_you_count != 0) return .standing;
         return switch (session_work.standing(row.state, row.actions.decide != null)) {
             .needs_you, .working, .queued => .standing,
@@ -3740,7 +3870,12 @@ const Window = struct {
 };
 
 fn windowOf(state: *const State) Window {
-    return .{ .band = state.band, .kept = .{ .open = state.conversing, .selected = if (state.cursor.selected == .session) state.cursor.selected.session else null } };
+    const selected = state.restoring_selection orelse state.cursor.selected;
+    return .{ .band = state.band, .kept = .{
+        .open = state.conversing,
+        .selected = if (selected == .session) selected.session else null,
+        .top = if (state.restoring_top) |top| top.reference else null,
+    } };
 }
 
 fn trimActive(rows: *[]Row, window: Window) Dropped {
@@ -3813,6 +3948,10 @@ fn rosterPages(state: *State, effects: *Effects) void {
         .{ .above = edgeRank(state, @min(focus.end + half, order.len - 1), .up) orelse return }
     else
         return;
+    requestBand(state, effects, next);
+}
+
+fn requestBand(state: *State, effects: *Effects, next: Slice) void {
     state.band = next;
     state.presentation_revision +%= 1;
     state.walk.token = null;
@@ -4599,6 +4738,7 @@ fn changeArchiveView(state: *State, filter: ArchiveFilter, effects: *Effects) er
     if (state.archive == .archived) state.archived.leave();
     state.multi.clear();
     state.archive = filter;
+    state.drawn_top = null;
     state.viewport = null;
     selectCursor(state, .view_changed);
     try arrange(state);
@@ -5271,6 +5411,20 @@ pub fn searchFieldSegments(arena: Allocator, shown: []const u8, empty: bool, wid
 }
 
 pub const Edge = enum { above, below };
+
+pub const Overflow = enum { none, counted, directional };
+
+pub fn edgeOverflow(state: *const State, side: Edge, hidden: u32) Overflow {
+    const local: Overflow = if (hidden == 0) .none else .counted;
+    if (state.searchPresentation() != null or state.order.items.len == 0) return local;
+    const archive = state.showsArchived();
+    const above = if (archive) !state.archived.at_head else state.newer;
+    const below = if (archive) state.archived.more_below else state.older;
+    if (hidden == 0 and !(if (side == .above) above else below)) return .none;
+    if (above or below or (archive and state.order.items.len > archived_page_rows)) return .directional;
+    return .counted;
+}
+
 pub fn edgeAttention(state: *const State, edge: Edge, first: usize, end: usize) usize {
     if (state.searchPresentation() != null) return 0;
     var result: usize = 0;
@@ -9676,6 +9830,46 @@ test "archive filter switch keeps the roster and reads the window once per entry
     try std.testing.expectEqual(@as(usize, 1), state.order.items.len);
 }
 
+test "paged session edges stay directional across archive reads and trims" {
+    var refs: [1200][6]u8 = undefined;
+    var host: [1200]Listed = undefined;
+    var state = try archivedWheelFixture(&refs, &host);
+    defer testRelease(&state);
+    try std.testing.expectEqual(Overflow.none, edgeOverflow(&state, .above, 0));
+    try std.testing.expectEqual(Overflow.directional, edgeOverflow(&state, .below, @intCast(Lines.sessionsFrom(&state, 10))));
+    try std.testing.expectEqual(Overflow.directional, edgeOverflow(&state, .below, 0));
+    var first = refs[0];
+    for (0..50) |_| _ = try wheelRows(&state, &host, &first, true);
+    try std.testing.expectEqual(Overflow.directional, edgeOverflow(&state, .above, 0));
+    for (0..50) |_| _ = try wheelRows(&state, &host, &first, false);
+    try std.testing.expectEqual(Overflow.none, edgeOverflow(&state, .above, 0));
+    try std.testing.expectEqual(Overflow.directional, edgeOverflow(&state, .below, @intCast(Lines.sessionsFrom(&state, 10))));
+}
+
+test "paged session edges resize leaves archive reads for the next tick" {
+    for ([_]bool{ true, false }) |whole| {
+        var refs: [1200][6]u8 = undefined;
+        var host: [1200]Listed = undefined;
+        var state = try archivedWheelFixture(&refs, &host);
+        defer testRelease(&state);
+        const size: Size = .{ .width = 80, .height = 58 };
+        for (0..2) |_| {
+            if (whole) try expectEffects(&.{}, try step(&state, .{ .launch_size = .{ .size = size, .wide = false } }));
+            try expectEffects(&.{}, try step(&state, .{ .layout = .{ .size = size } }));
+            try std.testing.expect(state.archived.inflight == null);
+        }
+        const asked = try step(&state, .{ .tick = state.now_ms });
+        try std.testing.expectEqual(@as(usize, 1), countReads(asked));
+        try serveWindowWith(archived_page_rows, &state, host[0..41], asked);
+        try std.testing.expectEqual(@as(usize, 41), state.order.items.len);
+        try std.testing.expect(!state.archived.more_below);
+        try std.testing.expectEqual(Overflow.none, edgeOverflow(&state, .below, 0));
+        try std.testing.expectEqual(Overflow.directional, edgeOverflow(&state, .above, 1));
+        try expectEffects(&.{}, try step(&state, .{ .layout = .{ .size = size } }));
+        try std.testing.expectEqual(@as(usize, 0), countReads(try step(&state, .{ .tick = state.now_ms })));
+    }
+}
+
 test "archived window stays bounded when scrolled far down and back up" {
     try scrollArchiveWindow(false);
     try scrollArchiveWindow(true);
@@ -14066,6 +14260,9 @@ test "scrolling past the held chats reads the older ones, and back up reads the 
     var state = try opened(rows);
     defer testRelease(&state);
     try std.testing.expect(state.older and !state.newer);
+    try std.testing.expectEqual(Overflow.none, edgeOverflow(&state, .above, 0));
+    try std.testing.expectEqual(Overflow.directional, edgeOverflow(&state, .below, 0));
+    try std.testing.expectEqual(Overflow.directional, edgeOverflow(&state, .above, 1));
     try std.testing.expect(state.find(refs[total - 1]) == null);
 
     const order = state.order.items;
@@ -14085,6 +14282,9 @@ test "scrolling past the held chats reads the older ones, and back up reads the 
     try std.testing.expect(state.find(refs[total - 1]) != null);
     try std.testing.expect(state.find(refs[0]) == null);
     try std.testing.expect(state.newer and !state.older);
+    try std.testing.expectEqual(Overflow.directional, edgeOverflow(&state, .above, 0));
+    try std.testing.expectEqual(Overflow.none, edgeOverflow(&state, .below, 0));
+    try std.testing.expectEqual(Overflow.directional, edgeOverflow(&state, .below, 1));
 
     const finished = total - 2;
     const working = total - 3;
@@ -14390,6 +14590,7 @@ test "sidebar dates keep family counts, headings, focus and visible positions to
         try std.testing.expectEqual(2 * i + 1, lineOfReference(&state, chat.target.?.open).?);
         try std.testing.expectEqual(4 - i, Lines.sessionsFrom(&state, 2 * i));
         try std.testing.expectEqual(4 - i, Lines.sessionsFrom(&state, 2 * i + 1));
+        try std.testing.expectEqual(Overflow.counted, edgeOverflow(&state, .below, @intCast(Lines.sessionsFrom(&state, 2 * i + 1))));
     }
     const unfocused = (try Lines.at(alloc, &state, 1, 34, .{}, 0)).?;
     try std.testing.expectEqualStrings("Root                     ▸ 1", std.mem.trim(u8, try segmentText(alloc, unfocused.segments), " "));
@@ -14841,4 +15042,133 @@ test "multi-select retains a root marked between full traversal pages" {
     _ = try answerWalk(&state, .full, testToken(2), &.{});
     try std.testing.expect(state.marked(root.reference));
     try std.testing.expect(state.multi.roster.contains(root.reference));
+}
+
+test "upgrade list round trips explicit opposite folds, selection and origin apart from the open chat" {
+    const rows = [_]Listed{
+        session("a1b2c3", .{ .idle = ago(5) }, .{ .descendant_count = 2 }),
+        session("b4n8wd", .{ .idle = ago(4) }, .{ .creator = "a1b2c3".*, .descendant_count = 1 }),
+        session("c5d9xe", .{ .idle = ago(3) }, .{ .creator = "b4n8wd".* }),
+        session("k7m2qx", .{ .idle = ago(1) }, .{}),
+    };
+    var source = try opened(&rows);
+    defer testRelease(&source);
+    try foldRow(std.testing.allocator, &source, .{ .reference = rows[0].reference, .folded = false });
+    try foldRow(std.testing.allocator, &source, .{ .reference = rows[1].reference, .folded = true });
+    selectCursor(&source, .{ .row = rows[1].reference });
+    try markRow(std.testing.allocator, &source, rows[1].reference, false, source.selection());
+    try std.testing.expect(source.hasMarks());
+    const saved = saveView(&source, lineOfReference(&source, rows[0].reference).?);
+    const bytes = try std.json.Stringify.valueAlloc(std.testing.allocator, saved, .{});
+    defer std.testing.allocator.free(bytes);
+    var state = try testState();
+    defer testRelease(&state);
+    {
+        const parsed = try std.json.parseFromSlice(Snapshot, std.testing.allocator, bytes, .{});
+        defer parsed.deinit();
+        try restore(&state, parsed.value);
+    }
+    _ = try step(&state, .{ .open = rows[3].reference });
+    _ = try step(&state, .{ .conversation = rows[3].reference });
+    state.sidebar = test_sidebar_days;
+    _ = try respond(&state, .full, testToken(1), &rows);
+    try expectSelected(&state, "b4n8wd");
+    try std.testing.expectEqual(rows[3].reference, state.conversing.?);
+    try std.testing.expectEqualSlices(Fold, source.folded.items, state.folded.items);
+    try std.testing.expectEqual(@as(usize, 2), state.folded.items.len);
+    try std.testing.expectEqual(position(&state, rows[1].reference), position(&state, rows[2].reference));
+    try std.testing.expectEqual(lineOfReference(&state, rows[0].reference).?, takeRestoredTop(&state).?);
+    try std.testing.expect(takeRestoredTop(&state) == null and !state.hasMarks() and state.search == null);
+}
+
+test "upgrade list validates references, fold capacity and duplicates" {
+    const choice: Fold = .{ .reference = "a1b2c3".*, .folded = false };
+    var folds: [max_rows + 1]Fold = undefined;
+    for (&folds, 0..) |*item, at| {
+        item.folded = at % 2 == 0;
+        _ = try std.fmt.bufPrint(&item.reference, "a{d:0>5}", .{at});
+    }
+    try std.testing.expect((Snapshot{ .folds = folds[0..max_rows] }).valid());
+    try std.testing.expect(!(Snapshot{ .folds = &folds }).valid());
+    try std.testing.expect(!(Snapshot{ .folds = &.{ choice, choice } }).valid());
+    try std.testing.expect(!(Snapshot{ .selected = .{ .session = "------".* } }).valid());
+    try std.testing.expect(!(Snapshot{ .archive = .all }).valid());
+}
+
+test "upgrade list resolves a hidden selection or yields to input before listing" {
+    const rows = [_]Listed{
+        session("a1b2c3", .{ .idle = ago(5) }, .{ .descendant_count = 1 }),
+        session("b4n8wd", .{ .idle = ago(4) }, .{ .creator = "a1b2c3".* }),
+    };
+    for ([_]bool{ false, true }) |navigation| {
+        var state = try testState();
+        defer testRelease(&state);
+        try restore(&state, .{ .selected = .{ .session = rows[1].reference }, .top = .{ .reference = rows[1].reference, .heading = false } });
+        state.sidebar = test_sidebar_days;
+        if (navigation) _ = try step(&state, .{ .input = .{ .key = .{ .action = .next } } });
+        const before = state.selection();
+        _ = try respond(&state, .full, testToken(1), &rows);
+        if (navigation) {
+            try std.testing.expectEqualDeep(before, state.selection());
+            try std.testing.expect(takeRestoredTop(&state) == null);
+        } else {
+            try expectSelected(&state, "a1b2c3");
+            try std.testing.expectEqual(lineOfReference(&state, rows[0].reference).?, takeRestoredTop(&state).?);
+        }
+    }
+}
+
+test "upgrade list seeks into archived pages without opening or restoring a chat" {
+    var host: [120]Listed = undefined;
+    for (&host, 0..) |*row, at| {
+        var ref: Reference = undefined;
+        _ = try std.fmt.bufPrint(&ref, "a{d:0>5}", .{at});
+        row.* = session(&ref, .{ .idle = ago(at + 1) }, .{ .archive_state = .archived, .archive_seq = host.len - at });
+    }
+    var state = try testState();
+    defer testRelease(&state);
+    state.size = .{ .width = 80, .height = 6 };
+    try restore(&state, .{ .archive = .archived, .selected = .{ .session = host[83].reference }, .top = .{ .reference = host[80].reference, .archive_seq = host[80].archive_seq, .heading = false } });
+    const effects = try respond(&state, .full, testToken(1), &.{});
+    try std.testing.expectEqual(@as(u64, 41), state.archived.inflight.?.from.below);
+    try serveWindowWith(archived_page_rows, &state, &host, effects);
+    try expectSelected(&state, &host[83].reference);
+    try std.testing.expectEqual(lineOfReference(&state, host[80].reference).?, takeRestoredTop(&state).?);
+    try std.testing.expect(state.conversing == null and state.archive == .archived);
+}
+
+test "upgrade list drops missing references and retains a control independently of opening" {
+    const row = session("k7m2qx", .{ .idle = ago(1) }, .{});
+    const missing = session("b4n8wd", .{ .idle = ago(2) }, .{});
+    for ([_]Selection{ .sessions, .new_session, .settings, .{ .session = missing.reference } }) |selected| {
+        var state = try testState();
+        defer testRelease(&state);
+        try restore(&state, .{ .selected = selected, .top = .{ .reference = missing.reference, .heading = false } });
+        _ = try step(&state, .{ .open = row.reference });
+        _ = try respond(&state, .full, testToken(1), &.{row});
+        try std.testing.expect(state.restoring_top == null and state.restoring_selection == null);
+        if (selected == .session) {
+            try expectSelected(&state, &row.reference);
+            _ = try refresh(&state, .changed, testToken(2), &.{missing});
+            try expectSelected(&state, &row.reference);
+            try std.testing.expect(takeRestoredTop(&state) == null);
+        } else try std.testing.expectEqualDeep(selected, state.selection());
+    }
+}
+
+test "upgrade list yields to explicit current chat entry before the first page" {
+    const rows = [_]Listed{
+        session("aaaaaa", .{ .finished = ago(1) }, .{ .label = "first" }),
+        session("bbbbbb", .{ .finished = ago(2) }, .{ .label = "second" }),
+    };
+    for ([_]bool{ false, true }) |user_entry| {
+        var state = try testState();
+        defer testRelease(&state);
+        try restore(&state, .{ .selected = .{ .session = rows[0].reference }, .top = .{ .reference = rows[0].reference, .heading = false } });
+        state.conversing = rows[1].reference;
+        _ = try step(&state, if (user_entry) .current_chat else .list_entered);
+        _ = try respond(&state, .full, testToken(1), &rows);
+        try expectSelected(&state, if (user_entry) &rows[1].reference else &rows[0].reference);
+        try std.testing.expectEqual(!user_entry, takeRestoredTop(&state) != null);
+    }
 }
