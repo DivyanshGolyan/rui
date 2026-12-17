@@ -14,7 +14,6 @@ const CommandKey = Bounded(@import("../../idempotency_key.zig").max_bytes);
 const Settings = configuration.CurrentConfiguration;
 const Model = @FieldType(Settings, "model");
 const Path = @FieldType(Settings, "workspace");
-const allocator = if (@import("builtin").is_test) std.testing.allocator else std.heap.smp_allocator;
 
 pub const Key = struct {
     sender: configuration.Birth,
@@ -70,11 +69,6 @@ pub const Request = struct {
             .compaction_choice = request.compaction_choice,
             .catalog = request.catalog,
         };
-    }
-
-    pub fn deinitLoaded(request: *const Request) void {
-        for (request.captures) |capture| allocator.free(capture.name_or_directory);
-        allocator.free(request.captures);
     }
 };
 
@@ -254,6 +248,7 @@ const read_captures = rsql.Read(.{
 });
 
 const Captures = struct {
+    allocator: std.mem.Allocator,
     decoded: read_captures.Row = undefined,
     items: std.ArrayList(Capture) = .empty,
     failed: ?error{ CorruptStore, OutOfMemory } = null,
@@ -271,8 +266,8 @@ const Captures = struct {
             (row.directory == null) != (row.kind == .skill)) return error.CorruptStore;
         const value = if (row.name) |*name| name.slice() else row.directory.?.slice();
         if (value.len == 0 or (row.kind == .skill and !skill.validName(value))) return error.CorruptStore;
-        try self.items.ensureUnusedCapacity(allocator, 1);
-        self.items.appendAssumeCapacity(.{ .kind = row.kind, .name_or_directory = try allocator.dupe(u8, value), .content_id = row.content_id.get() });
+        try self.items.ensureUnusedCapacity(self.allocator, 1);
+        self.items.appendAssumeCapacity(.{ .kind = row.kind, .name_or_directory = try self.allocator.dupe(u8, value), .content_id = row.content_id.get() });
     }
 };
 
@@ -333,15 +328,11 @@ fn contentId(value: ?i64) !?u64 {
     return @intCast(id);
 }
 
-pub fn load(a: anytype, key: Key) !Request {
+pub fn load(a: anytype, arena: std.mem.Allocator, key: Key) !Request {
     try key.check();
     const args: Lookup = .{ .sender_ref = try .from(&key.sender.ref), .sender_seq = key.sender.seq, .target_ref = try .from(&key.target.ref), .target_seq = key.target.seq, .outbox_id = key.outbox_id };
     var row: read_request.Row = undefined;
-    var captures: Captures = .{};
-    errdefer {
-        for (captures.items.items) |item| allocator.free(item.name_or_directory);
-        captures.items.deinit(allocator);
-    }
+    var captures: Captures = .{ .allocator = arena };
     a.read(read_request, args, &row);
     a.readEach(read_captures, args, std.math.maxInt(u64), &captures);
     try a.run();
@@ -401,6 +392,6 @@ pub fn load(a: anytype, key: Key) !Request {
             .turn_id = row.turn_id.?,
             .choice = if (row.choice_model) |model| .{ .model = model, .connection = connection.Name.parse(row.choice_connection.?.slice()) orelse return error.CorruptStore } else null,
         } else null,
-        .captures = try captures.items.toOwnedSlice(allocator),
+        .captures = captures.items.items,
     };
 }

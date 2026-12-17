@@ -26,12 +26,12 @@ fn save(storage: *store.Store, request: *const creation.Request) !void {
     try fixtures.TestingScript(Insert).run(&entry, &insert);
 }
 
-fn load(storage: *store.Store, key: creation.Key) !creation.Request {
+fn load(storage: *store.Store, arena: std.mem.Allocator, key: creation.Key) !creation.Request {
     const entry = try store.enter(storage, .none);
     defer entry.release();
     var reader: access.Access(.read, error{}) = .open(&entry);
     defer reader.deinit();
-    return creation.load(&reader, key);
+    return creation.load(&reader, arena, key);
 }
 
 test "creation request preserves each source, receipt, frozen settings and ordered captures" {
@@ -114,20 +114,23 @@ fn roundTrip(case: *testing.Case) !void {
     request.command_key = try .from("standalone");
     request.action.?.choice = .{ .model = try .from("model-b"), .connection = connection.Name.parse("saved").? };
     try expectRoundTrip(&storage, &request);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
     var wrong = request.key;
     wrong.sender.seq += 1;
-    try std.testing.expectError(error.CorruptStore, load(&storage, wrong));
+    try std.testing.expectError(error.CorruptStore, load(&storage, arena.allocator(), wrong));
     try testing.exec(&storage, "UPDATE session_create SET capture_count=capture_count+1 WHERE target_ref=?1", .{@as([]const u8, &request.key.target.ref)});
-    try std.testing.expectError(error.CorruptStore, load(&storage, request.key));
+    try std.testing.expectError(error.CorruptStore, load(&storage, arena.allocator(), request.key));
     try testing.exec(&storage, "UPDATE session_create SET capture_count=capture_count-1 WHERE target_ref=?1", .{@as([]const u8, &request.key.target.ref)});
     try testing.exec(&storage, "UPDATE session_create_capture SET ordinal=6 WHERE target_ref=?1 AND ordinal=2", .{@as([]const u8, &request.key.target.ref)});
-    try std.testing.expectError(error.CorruptStore, load(&storage, request.key));
+    try std.testing.expectError(error.CorruptStore, load(&storage, arena.allocator(), request.key));
 }
 
 fn expectRoundTrip(storage: *store.Store, expected: *const creation.Request) !void {
     try save(storage, expected);
-    const actual = try load(storage, expected.key);
-    defer actual.deinitLoaded();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const actual = try load(storage, arena.allocator(), expected.key);
     const install = actual.creation();
     try std.testing.expect(install.settings == &actual.settings);
     try std.testing.expectEqualDeep(expected.key.target, install.birth);
