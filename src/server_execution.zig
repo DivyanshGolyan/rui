@@ -2579,6 +2579,7 @@ noinline fn deliverPeerMessage(run: *Run, mail: *const store_module.Delivery) !b
     defer arena.deinit();
     const receipt = switch (mail.row.kind) {
         .stop => store.receiveStop(mail, faults),
+        .create => store.receiveCreateMail(mail, faults),
         .message => blk: {
             if (try store.readReceipt(mail)) |saved| return store.recordReceipt(saved, faults);
             const text = try store.readPeerMessage(arena.allocator(), mail);

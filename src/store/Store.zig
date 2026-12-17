@@ -1344,10 +1344,19 @@ pub const Store = struct {
     }
 
     const ReceiveCreate = command_domain.ReceiveCreate;
-    const CreateMode = enum { receive, abort };
+    const CreateMode = enum { receive, abort, delivery };
 
     pub fn receiveCreate(self: *Store, key: creation_domain.Key, faults: Faults) ReceiveCreate.Result {
         return self.decideCreate(key, .receive, faults);
+    }
+
+    pub fn receiveCreateMail(self: *Store, mail: *const peer.Envelope, faults: Faults) peer.Receipt {
+        const key = command_domain.CreateIdentity.mailKey(mail) catch return .infrastructure_failure;
+        return switch (self.decideCreate(key, .delivery, faults)) {
+            .applied => .applied,
+            .replayed, .aborted => .replayed,
+            .infrastructure_failure => .infrastructure_failure,
+        };
     }
 
     pub fn abortCreate(self: *Store, key: creation_domain.Key, faults: Faults) ReceiveCreate.Result {
@@ -1393,6 +1402,7 @@ pub const Store = struct {
             defer access.deinit();
             try creation_domain.readCommand(&access, key, &identity.command);
             try access.run();
+            if (mode == .delivery) try identity.checkClient();
         }
         {
             var access: EdgeReadAccess = .open(entry);
@@ -1448,24 +1458,54 @@ pub const Store = struct {
         return self.recordReceipt(receipt, faults);
     }
 
-    pub fn readReceipt(self: *Store, mail: *const peer.Envelope) !?command_domain.AcknowledgeDelivery.Input {
-        return self.queue().run(readReceiptHeld, .{ self, mail });
+    const Ack = command_domain.AcknowledgeDelivery;
+
+    pub fn finishCreate(self: *Store, mail: *const peer.Envelope, configuration: ?*command_reply.CreationConfiguration, faults: Faults) !?command_domain.ClientCreation {
+        var projection: command_domain.CreateProjection = .{ .configuration = configuration };
+        const receipt = try self.queue().run(readReceiptHeld, .{ self, mail, &projection }) orelse return null;
+        if (try self.completeReceipt(receipt, faults) == .verify_create) switch (projection.result) {
+            .configure => |*reply| reply.replayed = true,
+            .message => |*reply| reply.replayed = true,
+            .aborted => {},
+        };
+        return projection.result;
     }
 
-    pub fn recordReceipt(self: *Store, receipt: command_domain.AcknowledgeDelivery.Input, faults: Faults) !bool {
-        return self.queue().write(recordReceiptHeld, .{ self, receipt, faults });
+    pub fn readReceipt(self: *Store, mail: *const peer.Envelope) !?Ack.Input {
+        return self.queue().run(readReceiptHeld, .{ self, mail, null });
     }
 
-    fn readReceiptHeld(self: *Store, mail: *const peer.Envelope) !?command_domain.AcknowledgeDelivery.Input {
+    pub fn recordReceipt(self: *Store, receipt: Ack.Input, faults: Faults) !bool {
+        _ = try self.completeReceipt(receipt, faults);
+        return true;
+    }
+
+    fn completeReceipt(self: *Store, receipt: Ack.Input, faults: Faults) !Ack.Result {
+        const result = try self.queue().write(recordReceiptHeld, .{ self, receipt, faults });
+        if (receipt.mail.row.kind == .create) try self.settle();
+        if (result == .verify_create) try self.queue().run(verifyCreateHeld, .{ self, &receipt });
+        return result;
+    }
+
+    fn readReceiptHeld(self: *Store, mail: *const peer.Envelope, projection: ?*command_domain.CreateProjection) !?Ack.Input {
+        if (mail.row.kind == .create and self.queue().defers()) try self.settleHeld(.settle);
         const entry = try enter(self, .none);
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.none, command_domain.AcknowledgeDelivery.readReceipt(&access, mail));
+        return entry.finish(Ordinary.none, Ack.readReceipt(&access, mail, projection));
     }
 
-    fn recordReceiptHeld(self: *Store, receipt: command_domain.AcknowledgeDelivery.Input, faults: Faults) !bool {
-        return transition.apply(self, command_domain.AcknowledgeDelivery, receipt, faults);
+    fn recordReceiptHeld(self: *Store, receipt: Ack.Input, faults: Faults) !Ack.Result {
+        return transition.apply(self, Ack, receipt, faults);
+    }
+
+    fn verifyCreateHeld(self: *Store, receipt: *const Ack.Input) !void {
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: EdgeReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finish(Ordinary.none, Ack.verifyCreate(&access, receipt));
     }
 
     pub fn interruptModel(
@@ -2515,7 +2555,7 @@ pub const Store = struct {
     pub fn receiveEnding(self: *Store, mail: *const peer.Envelope, captured: ?*const skills_domain.MessageCapture, faults: Faults) !peer.Receipt {
         switch (mail.row.kind) {
             .ending, .input, .event, .owed => {},
-            .stop, .message => return error.CorruptStore,
+            .stop, .message, .create => return error.CorruptStore,
         }
         return self.queue().write(receiveEndingHeld, .{ self, mail, captured, faults });
     }
