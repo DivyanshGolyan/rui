@@ -318,6 +318,10 @@ pub noinline fn run(entry: *const store_core.Entry, comptime T: type, t: *T, fau
 
 var testing_holds = std.atomic.Value(u32).init(0);
 
+pub fn Progress(comptime Result: type) type {
+    return union(enum) { pending, done: Result };
+}
+
 fn ErrorsOf(comptime f: anytype) type {
     return switch (@typeInfo(@typeInfo(@TypeOf(f)).@"fn".return_type.?)) {
         .error_union => |u| u.error_set,
@@ -336,25 +340,43 @@ pub fn Run(comptime T: type) type {
     return struct {
         const Self = @This();
         pub const Error = ErrorsOf(T.step) || T.rounds.Error || store_access.Failure || GuardsOf(T) || Commits || Declines;
-        pub const Progress = union(enum) { pending, done: Error!T.Result };
+
+        const Window = struct { at: T.rounds.At, content_id: u64, offset: u64, destination: []u8 };
+        const Waiting = union(enum) {
+            none,
+            round: T.rounds.At,
+            raw: Window,
+            commit: if (T.commit != .none) struct { writes: store_access.WritePass(Writer.Error), survey: store_core.SurveyPass } else void,
+
+            const Event = union(enum) { round: T.rounds.At, raw: Window, commit, received };
+
+            fn on(waiting: *Waiting, event: Event) void {
+                std.debug.assert((waiting.* == .none) == (event != .received));
+                waiting.* = switch (event) {
+                    .round => |at| .{ .round = at },
+                    .raw => |window| .{ .raw = window },
+                    .commit => if (T.commit != .none) .{ .commit = .{ .writes = .{}, .survey = undefined } } else unreachable,
+                    .received => .none,
+                };
+            }
+        };
 
         t: *T,
         core: State,
         reader: Reader,
-        waiting: union(enum) {
-            none,
-            round: T.rounds.At,
-            raw: struct { at: T.rounds.At, content_id: u64, offset: u64, destination: []u8 },
-            commit: if (T.commit != .none) Writer.Writes else void,
-        },
+        waiting: Waiting,
         trips: if (store_core.metrics_enabled) u64 else void,
         testing_holds: if (builtin.is_test) u8 else void,
 
         pub fn start(r: *Self, entry: *const store_core.Entry, t: *T, faults: Faults) void {
-            r.t = t;
-            r.waiting = .none;
-            r.trips = if (comptime store_core.metrics_enabled) entry.store.metricTrips() else {};
-            r.testing_holds = if (builtin.is_test) 0 else {};
+            r.* = .{
+                .t = t,
+                .core = undefined,
+                .reader = undefined,
+                .waiting = .none,
+                .trips = if (comptime store_core.metrics_enabled) entry.store.metricTrips() else {},
+                .testing_holds = if (builtin.is_test) 0 else {},
+            };
             r.core.faults = faults;
             r.core.last = null;
             r.core.raw = null;
@@ -371,7 +393,7 @@ pub fn Run(comptime T: type) type {
             if (has_reader) r.reader.deinit();
         }
 
-        pub fn advance(r: *Self) Progress {
+        pub fn advance(r: *Self) Progress(Error!T.Result) {
             while (true) {
                 if (r.waiting != .none) {
                     if (builtin.is_test) if (r.testing_holds != 0) {
@@ -447,16 +469,16 @@ pub fn Run(comptime T: type) type {
                 } else if (T.commit != .none) {
                     core.writer.sendRaw(window.content_id, window.offset, window.destination.len);
                 } else unreachable;
-                r.waiting = .{ .raw = .{ .at = at, .content_id = window.content_id, .offset = window.offset, .destination = window.destination } };
+                r.waiting.on(.{ .raw = .{ .at = at, .content_id = window.content_id, .offset = window.offset, .destination = window.destination } });
             } else if (core.raw != null) {
                 @panic("a window Round.readRaw asked for is read only by a .raw round");
             } else if (has_reader and !in) {
                 if (T.commit != .none) std.debug.assert(core.writer.queued == 0);
                 r.reader.sendRound();
-                r.waiting = .{ .round = at };
+                r.waiting.on(.{ .round = at });
             } else if (T.commit != .none) {
                 core.writer.sendRound();
-                r.waiting = .{ .round = at };
+                r.waiting.on(.{ .round = at });
             } else unreachable;
             r.hold();
         }
@@ -465,8 +487,8 @@ pub fn Run(comptime T: type) type {
             if (T.commit == .none) unreachable;
             if (has_reader) std.debug.assert(r.reader.queued == 0);
             std.debug.assert(r.core.raw == null);
-            r.waiting = .{ .commit = .{} };
-            r.core.writer.sendCommit(&r.waiting.commit, r.follow());
+            r.waiting.on(.commit);
+            r.core.writer.sendCommit(&r.waiting.commit.writes, &r.waiting.commit.survey, r.follow());
             r.hold();
         }
 
@@ -475,7 +497,7 @@ pub fn Run(comptime T: type) type {
         }
 
         fn receive(r: *Self) ?(Error!T.Result) {
-            defer r.waiting = .none;
+            defer r.waiting.on(.received);
             switch (r.waiting) {
                 .none => unreachable,
                 .round => |at| {
@@ -493,7 +515,7 @@ pub fn Run(comptime T: type) type {
                     return null;
                 },
                 .commit => if (T.commit == .none) unreachable else {
-                    return r.committed(r.core.writer.receiveCommit(&r.waiting.commit, r.follow()));
+                    return r.committed(r.core.writer.receiveCommit(&r.waiting.commit.writes, &r.waiting.commit.survey, r.follow()));
                 },
             }
         }

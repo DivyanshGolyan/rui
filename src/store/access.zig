@@ -464,6 +464,28 @@ fn writesLinks(comptime S: type) bool {
 
 pub const Path = enum { loop, edge };
 
+const RawRead = union(enum) {
+    idle,
+    sent,
+    failed: Failure,
+
+    const Event = union(enum) { send, fail: Failure, take };
+
+    fn on(raw: *RawRead, event: Event) void {
+        raw.* = switch (event) {
+            .send => sent: {
+                std.debug.assert(raw.* == .idle);
+                break :sent .sent;
+            },
+            .fail => |err| failed: {
+                std.debug.assert(raw.* == .sent);
+                break :failed .{ .failed = err };
+            },
+            .take => .idle,
+        };
+    }
+};
+
 pub fn WritePass(comptime Refusal: type) type {
     return struct {
         shape: Shape = .plain,
@@ -499,7 +521,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         phase: enum { lazy, opened, ended } = .lazy,
         failure: ?Error = null,
         sent: bool = false,
-        raw: union(enum) { idle, sent, failed: Failure } = .idle,
+        raw: RawRead = .idle,
         failed_sql: ?[*:0]const u8 = null,
         queue: [max_queued]Queued = undefined,
         queued: u8 = 0,
@@ -851,33 +873,28 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn awaitRaw(a: *Self) void {
-            if (a.raw == .sent) a.store.engine.awaitRaw() catch |err| {
-                a.raw = .{ .failed = err };
-            };
+            if (a.raw == .sent) a.store.engine.awaitRaw() catch |err| a.raw.on(.{ .fail = err });
         }
 
         pub fn sendRaw(a: *Self, content_id: u64, offset: u64, length: usize) void {
             if (a.queued != 0) @panic("readRaw is a round of its own; run what is queued first");
-            std.debug.assert(a.raw == .idle);
             if (a.failure != null or length == 0) return;
             if (@import("builtin").is_test) a.store.testing_content_work.content_rounds += 1;
-            a.raw = .sent;
-            a.store.engine.sendRaw(content_id, offset, length) catch |err| {
-                a.raw = .{ .failed = err };
-            };
+            a.raw.on(.send);
+            a.store.engine.sendRaw(content_id, offset, length) catch |err| a.raw.on(.{ .fail = err });
         }
 
         pub fn rawAnswered(a: *Self) bool {
             if (a.raw != .sent) return true;
             return a.store.engine.rawAnswered() catch |err| {
-                a.raw = .{ .failed = err };
+                a.raw.on(.{ .fail = err });
                 return true;
             };
         }
 
         pub fn receiveRaw(a: *Self, content_id: u64, offset: u64, destination: []u8) Error!void {
             const raw = a.raw;
-            a.raw = .idle;
+            a.raw.on(.take);
             switch (raw) {
                 .idle => if (a.failure) |err| return err,
                 .failed => |err| return err,
