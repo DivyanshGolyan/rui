@@ -6,12 +6,11 @@ pub const Outcome = enum {
     detached,
     interrupted,
     returned,
-    list,
     new_session,
 
     pub fn staysInApp(self: Outcome) bool {
         return switch (self) {
-            .returned, .list, .new_session => true,
+            .returned, .new_session => true,
             .detached, .interrupted => false,
         };
     }
@@ -21,7 +20,7 @@ pub const Presence = union(enum) {
     here,
     leaving: Outcome,
 
-    pub const Ask = enum { close, list, follow, new_chat, detach };
+    pub const Ask = enum { close, follow, new_chat, detach };
     pub const Facts = struct {
         held: ?submission_state.State,
         published: bool,
@@ -41,8 +40,8 @@ pub const Presence = union(enum) {
         if (presence == .leaving) return .ignored;
         return switch (ask) {
             .detach => .{ .leave = .detached },
-            .close, .list => switch (session_notice.close(facts.held, facts.published, facts.draft_empty)) {
-                .leave => .{ .leave = if (ask == .list) .list else .returned },
+            .close => switch (session_notice.close(facts.held, facts.published, facts.draft_empty)) {
+                .leave => .{ .leave = .returned },
                 .stay => |why| .{ .stay = why },
             },
             .follow, .new_chat => switch (session_notice.follow(facts.held, facts.published, facts.draft_empty, facts.action, facts.command)) {
@@ -155,7 +154,7 @@ pub const Close = struct {
         const end = settled.end catch |e| return .{ .notice = if (settled.failure_notice) .guide else failed, .err = e };
         return switch (end) {
             .detached, .interrupted => .{ .notice = .guide },
-            .returned, .list, .new_session => unreachable,
+            .returned, .new_session => unreachable,
         };
     }
 };
@@ -276,7 +275,6 @@ fn expectedAnswer(presence: Presence, ask: Presence.Ask, facts: Presence.Facts) 
         if (facts.command) return .{ .stay = "Links open once the command ends." };
     }
     const outcome: Outcome = switch (ask) {
-        .list => .list,
         .new_chat => .new_session,
         .close, .follow => .returned,
         .detach => unreachable,
@@ -293,7 +291,7 @@ fn expectedAnswer(presence: Presence, ask: Presence.Ask, facts: Presence.Facts) 
 
 test "SUI-231 a Session leaves only on a departure its guards allow, and never twice" {
     const held_states = [_]?submission_state.State{ null, .not_started, .submitting, .unconfirmed, .rejected };
-    const presences = [_]Presence{ .here, .{ .leaving = .detached }, .{ .leaving = .interrupted }, .{ .leaving = .returned }, .{ .leaving = .list }, .{ .leaving = .new_session } };
+    const presences = [_]Presence{ .here, .{ .leaving = .detached }, .{ .leaving = .interrupted }, .{ .leaving = .returned }, .{ .leaving = .new_session } };
     for (presences) |presence| for (std.enums.values(Presence.Ask)) |ask| for (held_states) |held| {
         for ([_]bool{ false, true }) |published| for ([_]bool{ false, true }) |draft_empty| for ([_]bool{ false, true }) |action| for ([_]bool{ false, true }) |command| {
             const facts: Presence.Facts = .{ .held = held, .published = published, .draft_empty = draft_empty, .action = action, .command = command };

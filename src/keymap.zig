@@ -3,6 +3,7 @@ const unicode = @import("terminal_unicode");
 
 pub const Key = enum {
     escape,
+    f6,
     ctrl_c,
     ctrl_d,
     ctrl_n,
@@ -132,6 +133,7 @@ pub const list = [_]Reference{
     .{ .key = "enter", .meaning = "open / send", .keys = &.{.enter} },
     .{ .key = "esc", .meaning = "back", .keys = &.{.{ .key = .escape }} },
     .{ .key = "⇧enter", .meaning = "new line", .keys = &.{.newline} },
+    .{ .key = "F6", .meaning = "switch chat / overview", .keys = &.{.{ .key = .f6 }} },
     .{ .key = "tab", .meaning = "next focus", .keys = &.{.{ .key = .tab }} },
     .{ .key = "⇧tab", .meaning = "previous focus · chat items", .keys = &.{.{ .key = .shift_tab }} },
     .{ .key = "ctrl+x", .meaning = "stop", .keys = &.{.{ .key = .ctrl_x }} },
