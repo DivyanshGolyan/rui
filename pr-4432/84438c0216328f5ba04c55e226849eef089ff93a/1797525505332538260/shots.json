@@ -1,0 +1,132 @@
+[
+  {
+    "name": "archived-view",
+    "size": "140x40",
+    "files": {
+      "png": "archived-view@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "84438c0216328f5ba04c55e226849eef089ff93a",
+    "note": "Enter on Archived opens the existing archived view: plain names, no archived marker",
+    "cells_sha256": "4613597bfee55b0846fb0dba4bf65f8840bfcecb22a43199e76926633db37846"
+  },
+  {
+    "name": "archived-view",
+    "size": "46x30",
+    "files": {
+      "png": "archived-view@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "84438c0216328f5ba04c55e226849eef089ff93a",
+    "note": "Enter on Archived opens the existing archived view: plain names, no archived marker",
+    "cells_sha256": "aa555e10b64ffdab8815aafd201b7f34b856421e1ef29c96b8eeabc77078bf5b"
+  },
+  {
+    "name": "many-sessions",
+    "size": "140x40",
+    "files": {
+      "png": "many-sessions@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "84438c0216328f5ba04c55e226849eef089ff93a",
+    "note": "51-many-sessions",
+    "cells_sha256": "44dd536934679b69f6fea9db460aae460df4d78889b966d3b91ba25ea93a8678"
+  },
+  {
+    "name": "many-sessions",
+    "size": "46x30",
+    "files": {
+      "png": "many-sessions@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "84438c0216328f5ba04c55e226849eef089ff93a",
+    "note": "51-many-sessions",
+    "cells_sha256": "fcad4a5fa3be4783dcb49dac3c8e3c59b06b414a2c78f8aac384364080152443"
+  },
+  {
+    "name": "many-sessions-middle",
+    "size": "46x30",
+    "files": {
+      "png": "many-sessions-middle@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "84438c0216328f5ba04c55e226849eef089ff93a",
+    "note": "51a-many-sessions-middle",
+    "cells_sha256": "edc5b4472fc04c128d7461a440684bdb492f4e99827b36143dfbdb465a09a2fc"
+  },
+  {
+    "name": "many-sessions-middle",
+    "size": "140x40",
+    "files": {
+      "png": "many-sessions-middle@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "84438c0216328f5ba04c55e226849eef089ff93a",
+    "note": "51a-many-sessions-middle",
+    "cells_sha256": "79c9c56a6066ccc410642ad50289e90affdf7b65b3a71416ee2f968e2b250918"
+  },
+  {
+    "name": "many-sessions-end",
+    "size": "46x30",
+    "files": {
+      "png": "many-sessions-end@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "84438c0216328f5ba04c55e226849eef089ff93a",
+    "note": "51b-many-sessions-end",
+    "cells_sha256": "7b20939aa16b3aa59f58d0170b467dd69beb2482c30a26f86b2f314584659a05"
+  },
+  {
+    "name": "many-sessions-end",
+    "size": "140x40",
+    "files": {
+      "png": "many-sessions-end@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "84438c0216328f5ba04c55e226849eef089ff93a",
+    "note": "51b-many-sessions-end",
+    "cells_sha256": "d25c7082e88a004828205e03d103266931abcb2c997e519b8cdca6d2f7a74a12"
+  },
+  {
+    "name": "many-sessions-pinned-end",
+    "size": "46x30",
+    "files": {
+      "png": "many-sessions-pinned-end@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "84438c0216328f5ba04c55e226849eef089ff93a",
+    "note": "51c-many-sessions-pinned-end",
+    "cells_sha256": "3811ee90da6fbb2ff16cf5834d9a81ad2230d5e91c14f69ee657e8d0e152d160"
+  },
+  {
+    "name": "many-sessions-pinned-end",
+    "size": "140x40",
+    "files": {
+      "png": "many-sessions-pinned-end@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "84438c0216328f5ba04c55e226849eef089ff93a",
+    "note": "51c-many-sessions-pinned-end",
+    "cells_sha256": "28c5e45fd49ff2f979002cd656551eff46c9fc8ebfc469f54cb01c9143f31865"
+  }
+]
