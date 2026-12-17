@@ -191,13 +191,13 @@ test "session creator names the Session that sent a creatorless Session's first 
 
             const configured = try testing.configureTestSession(&storage, "creator-configured");
             const personal = try testing.configureTestSession(&storage, "creator-personal");
-            const first = try fixtures.proposeMessageAgentCalls(&storage, &tmp, sender, &.{ configured.slice(), personal.slice() });
+            const first = try fixtures.proposeMessageAgentCalls(&storage, &tmp, sender, &.{ .{ .id = configured.slice(), .text = "work on this" }, .{ .id = personal.slice(), .text = "work on this too" } });
             try testing.submitTestMessage(&storage, &tmp, "creator-personal-first", "creator-personal-first", personal.slice(), "work on this");
 
-            try std.testing.expectEqual(@import("domain/command.zig").AgentDelivery.delivered, try storage.deliverAgentMessage(first, configured.slice(), "work on this", .{}));
+            try std.testing.expect(try testing.sendMessage(&storage, first, configured.slice(), null));
             try expectOrigin(&storage, configured.slice(), sender, null, .all, true);
             const second = try fixtures.nextMessageAgent(&storage);
-            try std.testing.expectEqual(@import("domain/command.zig").AgentDelivery.delivered, try storage.deliverAgentMessage(second, personal.slice(), "work on this too", .{}));
+            try std.testing.expect(try testing.sendMessage(&storage, second, personal.slice(), null));
             try expectOrigin(&storage, personal.slice(), null, null, .all, true);
         }
     }.run);

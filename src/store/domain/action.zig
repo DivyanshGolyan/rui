@@ -558,6 +558,43 @@ fn readyAction(found: *const @typeInfo(next_ready_action.Result).optional.child)
     return .{ .action_id = found.action_id.get(), .runner = found.runner, .background = found.background, .server = if (found.runner == .mcp) found.server else .{} };
 }
 
+const claimed_arguments = rsql.Read(.{
+    .sql = "SELECT arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++
+        reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" }) ++
+        " FROM action_operation action JOIN session s ON s.session_ref=action.session_ref " ++
+        "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id " ++
+        "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
+        content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++ content_domain.Field.join("name", "tool_call.name_content_id") ++
+        content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++ content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++
+        "WHERE action.action_id=?1 AND action.session_ref=?2 AND s.created_seq=?3 AND action.peer_outbox_id=?4 AND action.resolution_code IS NULL",
+    .Args = struct { action: u64, sender: []const u8, birth: u64, claim: u64 },
+    .Row = struct {
+        arguments_content: ?rsql.Positive,
+        arguments_form: ?u8,
+        consistent: bool,
+        field_metadata: activity_read.FieldCertificate.Bytes,
+        length0: ?u64,
+        digest0: ?[32]u8,
+        private0: ?bool,
+        length1: ?u64,
+        digest1: ?[32]u8,
+        private1: ?bool,
+        length2: ?u64,
+        digest2: ?[32]u8,
+        private2: ?bool,
+    },
+    .cardinality = .optional,
+});
+
+pub fn claimedArguments(a: anytype, args: claimed_arguments.Args) !?content_domain.StoredContent {
+    var saved: claimed_arguments.Result = null;
+    a.read(claimed_arguments, args, &saved);
+    try a.run();
+    const found = saved orelse return null;
+    if (found.arguments_content == null) return null;
+    return try certifiedArguments(found);
+}
+
 fn certifiedArguments(found: anytype) error{CorruptStore}!content_domain.StoredContent {
     const content = found.arguments_content orelse return error.CorruptStore;
     if (found.arguments_form != @backingInt(@import("../../input_parts.zig").Form.bytes)) return error.CorruptStore;
@@ -933,29 +970,34 @@ pub fn readLocalExecutionInput(a: anytype, comptime runner: tool_defs.Runner, bi
     out.timeout_ms = row.timeout_ms.get();
 }
 
-pub const core_facts = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT " ++ rsql.session_head_columns ++ ",action.background_position IS NOT NULL AS background," ++
-        rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ coreCaseSql(4) ++
-        "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
-        "JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
-        "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND operation.turn_id=?3 " ++
-        "AND action.authorized=1 AND " ++ action_read.unstarted("action") ++ " AND action.resolution_code IS NULL AND " ++ coreCallSql(4),
-    .Args = CoreNames.Args(struct { action_id: u64, parent_operation_id: u64, turn_id: u64 }),
-    .Row = struct { session: rsql.SessionHead, background: bool, stopped: bool, tool: CoreTool },
-    .cardinality = .optional,
+pub const core_facts = CoreFacts(false);
+pub const sending_facts = CoreFacts(true);
+
+fn CoreFacts(comptime with_birth: bool) type {
+    return rsql.Read(.{
+        .loop_debt = true,
+        .sql = "SELECT " ++ rsql.session_head_columns ++ (if (with_birth) ",s.created_seq" else "") ++ ",action.background_position IS NOT NULL AS background," ++
+            rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ coreCaseSql(4) ++
+            "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
+            "JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
+            "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND operation.turn_id=?3 " ++
+            "AND action.authorized=1 AND " ++ action_read.unstarted("action") ++ " AND action.resolution_code IS NULL AND " ++ coreCallSql(4),
+        .Args = CoreNames.Args(struct { action_id: u64, parent_operation_id: u64, turn_id: u64 }),
+        .Row = if (with_birth) struct { session: rsql.SessionHead, created_seq: u64, background: bool, stopped: bool, tool: CoreTool } else struct { session: rsql.SessionHead, background: bool, stopped: bool, tool: CoreTool },
+        .cardinality = .optional,
+    });
+}
+
+const claim_peer_action = rsql.Write(.{
+    .sql = "UPDATE action_operation SET peer_outbox_id=?4 WHERE action_id=?1 AND parent_operation_id=?2 AND session_ref=@session(?3) " ++
+        "AND authorized=1 AND resolution_code IS NULL AND " ++ action_read.unstarted(""),
+    .Args = struct { action_id: u64, parent_operation_id: u64, session: rsql.SessionHead, outbox_id: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleActionAttemptBinding } },
 });
 
-const claim_mail = rsql.Write(.{
-    .sql = "UPDATE action_operation SET peer_outbox_id=?2 WHERE action_id=?1 AND session_ref=@session(?3) " ++
-        "AND parent_operation_id=?4 AND authorized=1 AND resolution_code IS NULL AND " ++ action_read.unstarted(""),
-    .Args = struct { action_id: u64, outbox_id: u64, session: rsql.SessionHead, parent_operation_id: u64 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.ActionSelectionChanged } },
-});
-
-pub fn claimMail(r: anytype, args: claim_mail.Args) !void {
-    r.write(claim_mail, args);
-    (try r.positions(args.session)).event(.action_attempted);
+pub fn claimPeerAction(r: anytype, binding: ActionAttemptBinding, session: rsql.SessionHead, outbox_id: u64) !void {
+    r.write(claim_peer_action, .{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .session = session, .outbox_id = outbox_id });
+    (try r.positions(session)).event(.action_attempted);
 }
 
 pub const claimed_action = rsql.Read(.{

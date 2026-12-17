@@ -72,7 +72,6 @@ pub const Owner = union(enum) {
 pub const Crossing = enum {
     ancestor_reconcile,
     child_registration,
-    message_agent_delivery,
     sourced_sender_head,
     approval_forward,
 };

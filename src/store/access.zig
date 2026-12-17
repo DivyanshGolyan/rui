@@ -1762,7 +1762,7 @@ test "a write names its Session outside the unit unless the decision owns it, it
     rows.add(.{ .session = "aaaaaa".*, .ordinal = 1 });
     rows.add(.{ .session = "cccccc".*, .ordinal = 2 });
     try std.testing.expectEqualSlices(u8, "cccccc", &a.outsider(&rows.args()).?);
-    a.grant(.message_agent_delivery, &pair.sender.ref);
+    a.grant(.child_registration, &pair.sender.ref);
     try std.testing.expectEqual(null, a.outsider(&pair));
     const previous = a.cross(.ancestor_reconcile);
     try std.testing.expectEqual(null, a.outsider(&Row{ .session = "bbbbbb".*, .ordinal = 1 }));
