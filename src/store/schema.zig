@@ -249,16 +249,23 @@ pub fn drawStoreId(io: std.Io) [2 * store_id_bytes]u8 {
     return std.fmt.bytesToHex(random, .lower);
 }
 
-const seeded_columns = blk: {
-    var columns: []const u8 = "slot,format,store_id,store_selector,epoch,commit_seq";
+const seeded_columns = "slot,format,store_id,store_selector,epoch";
+const lane_columns = blk: {
+    var columns: []const u8 = "lane,commit_seq";
     for (issued_identities) |issued| columns = columns ++ "," ++ issued.mark();
     break :blk columns;
 };
 
 pub const marks_at_rows = blk: {
     var values: []const u8 = "";
-    for (issued_identities, 0..) |issued, index| values = values ++ (if (index == 0) "" else ",") ++ "(SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table ++ ")";
+    for (issued_identities, 0..) |issued, index| values = values ++ (if (index == 0) "" else ",") ++ "(SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table ++ ") AS " ++ issued.mark();
     break :blk values;
+};
+
+const upsert_lane_zero = blk: {
+    var assignments: []const u8 = "commit_seq=0";
+    for (issued_identities) |issued| assignments = assignments ++ "," ++ issued.mark() ++ "=fresh." ++ issued.mark();
+    break :blk "INSERT INTO store_lane(" ++ lane_columns ++ ") SELECT * FROM (SELECT 0 AS lane,0 AS commit_seq," ++ marks_at_rows ++ ") AS fresh ON DUPLICATE KEY UPDATE " ++ assignments ++ ";";
 };
 
 pub fn writeStoreRow(w: *std.Io.Writer, id: *const [2 * store_id_bytes]u8, selector: []const u8) !void {
@@ -266,7 +273,7 @@ pub fn writeStoreRow(w: *std.Io.Writer, id: *const [2 * store_id_bytes]u8, selec
     try w.writeAll(id);
     try w.writeAll("',_utf8mb4 X'");
     try @import("mysql_literal.zig").writeHex(w, selector);
-    try w.writeAll("' COLLATE utf8mb4_0900_bin,0,0," ++ marks_at_rows ++ ";");
+    try w.writeAll("' COLLATE utf8mb4_0900_bin,0;" ++ upsert_lane_zero);
 }
 
 pub const content_chunk_bytes = catalog.content_chunk_bytes;
@@ -822,14 +829,15 @@ pub fn digest() u64 {
 const identity_sql = std.fmt.comptimePrint("PRAGMA application_id={d}", .{application_id});
 const version_sql = std.fmt.comptimePrint("PRAGMA user_version={d}", .{schema_version});
 const format_text = std.fmt.comptimePrint("{d}", .{schema_version});
-pub const store_row_sql: [:0]const u8 = blk: {
+pub const store_row_sql: [:0]const u8 = std.fmt.comptimePrint("INSERT INTO store({s},corpus_generation,corpus_indexed,corpus_initial,corpus_field,corpus_byte_offset,corpus_chunk,corpus_skipping) " ++
+    "VALUES(1,{s},lower(hex(randomblob({d}))),?1,0,lower(hex(randomblob(16))),0,0,0,0,0,0)", .{ seeded_columns, format_text, store_id_bytes });
+const store_lane_row_sql: [:0]const u8 = blk: {
     var marks: []const u8 = "";
     for (issued_identities) |_| marks = marks ++ ",0";
-    break :blk std.fmt.comptimePrint("INSERT INTO store({s},corpus_generation,corpus_indexed,corpus_initial,corpus_field,corpus_byte_offset,corpus_chunk,corpus_skipping) " ++
-        "VALUES(1,{s},lower(hex(randomblob({d}))),?1,0,0{s},lower(hex(randomblob(16))),0,0,0,0,0,0)", .{ seeded_columns, format_text, store_id_bytes, marks });
+    break :blk "INSERT INTO store_lane(" ++ lane_columns ++ ") VALUES(0,0" ++ marks ++ ")";
 };
 pub const store_id_bytes = 16;
-const bootstrap_sql = [_][:0]const u8{ ddl(.sqlite), identity_sql, version_sql, store_row_sql };
+const bootstrap_sql = [_][:0]const u8{ ddl(.sqlite), identity_sql, version_sql, store_row_sql, store_lane_row_sql };
 
 fn createTable(comptime table: Table, comptime form: Form) []const u8 {
     if (!table.engines.on(.sqlite)) @compileError("schema: " ++ table.name ++ " is not on SQLite");
@@ -990,6 +998,7 @@ pub fn bootstrapIn(database: *c.sqlite3, selector: []const u8, comptime form: Fo
     defer _ = c.sqlite3_finalize(statement);
     try sqlite.bindText(statement, 1, selector);
     try sqlite.expectDone(statement);
+    try sqlite.exec(database, store_lane_row_sql);
     try sqlite.exec(database, "COMMIT");
 }
 
@@ -2460,6 +2469,15 @@ pub const unstamp_for_testing = blk: {
     break :blk sql;
 };
 
+pub const unfold_lane_for_testing = blk: {
+    var columns: []const u8 = "commit_seq";
+    for (issued_identities) |issued| columns = columns ++ "," ++ issued.mark();
+    var added: []const u8 = "";
+    var it = std.mem.splitScalar(u8, columns, ',');
+    while (it.next()) |column| added = added ++ "ALTER TABLE store ADD COLUMN " ++ column ++ " INTEGER NOT NULL DEFAULT 0;";
+    break :blk added ++ "UPDATE store SET (" ++ columns ++ ")=(SELECT " ++ columns ++ " FROM store_lane WHERE lane=0);DROP TABLE store_lane;";
+};
+
 pub const unfold_store_row_for_testing = blk: {
     var marks: []const u8 = "";
     var mark_columns: []const u8 = "";
@@ -2592,7 +2610,7 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(path, &raw));
         const database = raw.?;
         try bootstrapIn(database, root, form);
-        try sqlite.exec(database, drop_import_ordinal_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_model_choice;DROP TABLE session_state;ALTER TABLE session ADD COLUMN next_position INTEGER NOT NULL DEFAULT 1;ALTER TABLE session ADD COLUMN prefix_seal BLOB;ALTER TABLE tool_set DROP COLUMN detail;ALTER TABLE model_call DROP COLUMN starting_effort;ALTER TABLE turn ADD COLUMN continuation_operation_id INTEGER;" ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_child;DROP TABLE session_outbox;DROP TABLE session_create_capture;DROP TABLE session_create;DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;" ++ unfold_output_items_for_testing ++ "DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        try sqlite.exec(database, drop_import_ordinal_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_model_choice;DROP TABLE session_state;ALTER TABLE session ADD COLUMN next_position INTEGER NOT NULL DEFAULT 1;ALTER TABLE session ADD COLUMN prefix_seal BLOB;ALTER TABLE tool_set DROP COLUMN detail;ALTER TABLE model_call DROP COLUMN starting_effort;ALTER TABLE turn ADD COLUMN continuation_operation_id INTEGER;" ++ unfold_lane_for_testing ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_child;DROP TABLE session_outbox;DROP TABLE session_create_capture;DROP TABLE session_create;DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;" ++ unfold_output_items_for_testing ++ "DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2615,7 +2633,7 @@ test "the imported owner step keeps every tool record and lets a strict SQLite S
         try bootstrapIn(database, root, form);
         try sqlite.exec(database, "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(1,zeroblob(32),0,0,x'');" ++
             "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(7,'deploy','','app','','safe',2,60000,1,1);" ++
-            drop_import_ordinal_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_model_choice;DROP TABLE session_state;ALTER TABLE session ADD COLUMN next_position INTEGER NOT NULL DEFAULT 1;ALTER TABLE session ADD COLUMN prefix_seal BLOB;ALTER TABLE tool_set DROP COLUMN detail;ALTER TABLE model_call DROP COLUMN starting_effort;ALTER TABLE turn ADD COLUMN continuation_operation_id INTEGER;" ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ unfold_output_items_for_testing ++
+            drop_import_ordinal_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_model_choice;DROP TABLE session_state;ALTER TABLE session ADD COLUMN next_position INTEGER NOT NULL DEFAULT 1;ALTER TABLE session ADD COLUMN prefix_seal BLOB;ALTER TABLE tool_set DROP COLUMN detail;ALTER TABLE model_call DROP COLUMN starting_effort;ALTER TABLE turn ADD COLUMN continuation_operation_id INTEGER;" ++ unfold_lane_for_testing ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ unfold_output_items_for_testing ++
             "CREATE INDEX model_output_reasoning_history ON model_output_item(session_ref,session_position) WHERE item_kind=1;DROP TABLE session_child;DROP TABLE session_outbox;DROP TABLE session_create_capture;DROP TABLE session_create;DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++
             "PRAGMA user_version=112;UPDATE store_meta SET meta_value='112' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
