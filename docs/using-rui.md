@@ -305,7 +305,9 @@ GitHub activity that starts and disappears between observations can go undetecte
 ### Loading tools on demand
 
 The built-in catalog, in name order, is `bash`, `configure_mcp_server`, `find_tools`, `list_mcp_servers`, `list_models`, `message_agent`, `read_image`, `read_transcript`, `search_sessions`, `skill`, `start_agent`, `stop_action`, `timer`, `watch_github`, `web_search`.
-Fresh CLI and TUI Sessions allow and load every built-in tool, except `read_image` when the model does not support images or the Host cannot read them.
+Fresh CLI and TUI Sessions allow and load every built-in tool, except `read_image` when images are unsupported and `web_search` when the connection cannot run it.
+
+When you omit `--tools` on a new Session, future model requests follow additions and removals in Rui’s default tools. A child stays within the tools its parent allowed at creation. Older Sessions keep their saved lists. Retrying an existing request keeps its original tools.
 
 Set `--tools` to the tools a Session may use, and `--loaded-tools` to offer its model a smaller
 initial subset.

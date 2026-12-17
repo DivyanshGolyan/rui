@@ -181,7 +181,7 @@
     },
     {
       "name": "fold-peer-exchange",
-      "note": "Incoming and outgoing peer messages appear in one activity group",
+      "note": "Opening the activity group shows both peer summaries with their bodies closed",
       "open": "Peer exchange witness",
       "cast": [
         {
@@ -203,8 +203,26 @@
         {"mouse": {"at": "✓ 2 steps", "do": "click"}},
         {"wait": "Messaged Fixture sender"}
       ],
-      "expect": ["▾ 2 steps", "← Received message from Fixture sender", "Run the peer exchange specimen.", "› → Messaged Fixture sender"],
-      "absent": ["**Run**"],
+      "expect": ["▾ 2 steps", "› ← Received message from Fixture sender", "› → Messaged Fixture sender"],
+      "absent": ["peer exchange specimen", "Fixture reply."],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "fold-peer-exchange-open",
+      "note": "Opening the incoming message renders Markdown and leaves the outgoing message closed",
+      "open": "Peer exchange witness",
+      "needs": ["fold-peer-exchange"],
+      "steps": [
+        {"wait": "✓ 2 steps"},
+        {"mouse": {"at": "✓ 2 steps", "do": "click"}},
+        {"wait": "Received message from"},
+        {"mouse": {"at": "Received message from", "do": "click"}},
+        {"wait": "Run the peer exchange specimen."}
+      ],
+      "expect": ["▾ 2 steps", "▾ ← Received message from Fixture sender", "Run the peer exchange specimen.", "› → Messaged Fixture sender"],
+      "absent": ["**Run**", "Fixture reply."],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]

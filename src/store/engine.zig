@@ -374,10 +374,31 @@ pub const Engine = union(Kind) {
         };
     }
 
-    pub inline fn readRaw(e: *Engine, content_id: u64, offset: u64, destination: []u8) Failure!void {
+    pub inline fn sendRaw(e: *Engine, content_id: u64, offset: u64, length: usize) Failure!void {
+        switch (e.*) {
+            .sqlite => {},
+            .mysql => |*s| try s.sendRaw(content_id, offset, length),
+        }
+    }
+
+    pub inline fn rawAnswered(e: *Engine) Failure!bool {
+        return switch (e.*) {
+            .sqlite => true,
+            .mysql => |*s| s.rawAnswered(),
+        };
+    }
+
+    pub inline fn awaitRaw(e: *Engine) Failure!void {
+        switch (e.*) {
+            .sqlite => {},
+            .mysql => |*s| try s.awaitRaw(),
+        }
+    }
+
+    pub inline fn receiveRaw(e: *Engine, content_id: u64, offset: u64, destination: []u8) Failure!void {
         return switch (e.*) {
             .sqlite => |*s| s.readRaw(content_id, offset, destination),
-            .mysql => |*s| s.readRaw(content_id, offset, destination),
+            .mysql => |*s| s.receiveRaw(offset, destination),
         };
     }
 

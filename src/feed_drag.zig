@@ -102,7 +102,8 @@ pub fn Selection(comptime Spot: type, comptime Quote: type, comptime Link: type,
             return copy_gesture.step(self.phase, .motion).effect == .retire;
         }
 
-        pub fn replacedByPress(self: *const Self) bool {
+        pub fn replacedByPress(self: *const Self, kind: enum { button, scroll }) bool {
+            if (kind == .scroll) return self.phase == .pressed;
             if (self.purpose == .quote) return true;
             return copy_gesture.step(self.phase, .press).effect == .restart;
         }
@@ -196,11 +197,12 @@ test "feed drag: a held press copies, clicks, or quotes, and a cancelled copy sw
 test "feed drag: what ends a held press" {
     const size: TestSize = .{ .width = 80, .height = 24 };
     var copy: Held = .begin(.copy, .{ .left = true }, true, .{ .row = 0, .col = 0 }, size, 1, null);
-    try std.testing.expect(copy.retiredByMotion() and copy.replacedByPress() and !copy.outdated(size, true));
+    try std.testing.expect(copy.retiredByMotion() and copy.replacedByPress(.button) and !copy.outdated(size, true));
     try std.testing.expect(copy.outdated(.{ .width = 40, .height = 24 }, true) and copy.outdated(size, false));
     try std.testing.expectEqual(interruption.Held.feed_copy, copy.held());
     try std.testing.expectEqual(Held.Cancel.cancelled, copy.cancel());
     try std.testing.expect(copy.cancelled() and !copy.holding());
+    try std.testing.expect(!copy.replacedByPress(.scroll) and copy.replacedByPress(.button));
     try std.testing.expectEqual(Held.Stale.end, copy.stale(.motion));
     var pressed: Held = .begin(.copy, .{ .left = true }, true, .{ .row = 0, .col = 0 }, size, 1, null);
     try std.testing.expectEqual(Held.Stale.pass, pressed.stale(.motion));
@@ -211,7 +213,7 @@ test "feed drag: what ends a held press" {
     try std.testing.expectEqual(Held.Stale.consume_and_end, released.stale(.{ .release = false }));
 
     var quote: Held = .begin(.{ .quote = 3 }, .{ .left = true }, true, .{ .row = 0, .col = 0 }, size, 1, null);
-    try std.testing.expect(!quote.retiredByMotion() and quote.replacedByPress() and quote.isQuote() and quote.quoted().? == 3 and copy.quoted() == null);
+    try std.testing.expect(!quote.retiredByMotion() and quote.replacedByPress(.button) and quote.isQuote() and quote.quoted().? == 3 and copy.quoted() == null);
     try std.testing.expect(!quote.outdated(.{ .width = 40, .height = 24 }, true) and quote.outdated(size, false));
     try std.testing.expectEqual(interruption.Held.feed_quote, quote.held());
     try std.testing.expectEqual(Held.Stale.pass, quote.stale(.motion));

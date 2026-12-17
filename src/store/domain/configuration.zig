@@ -39,6 +39,11 @@ const history_import_domain = @import("history_import.zig");
 const rsql = @import("../rsql.zig");
 const session_state = @import("../../session_state.zig");
 const store_access = @import("../access.zig");
+const saved_configuration = @import("saved_configuration.zig");
+const creation_domain = @import("creation.zig");
+pub const CurrentConfiguration = saved_configuration.CurrentConfiguration;
+pub const permissionMode = saved_configuration.permissionMode;
+pub const checkSaved = saved_configuration.checkSaved;
 const Faults = store_core.Faults;
 const StoredAnswer = command_domain.StoredAnswer;
 
@@ -77,50 +82,6 @@ pub fn missingToolMessage(host_tool_set: *const tool_defs.HostToolSet, code: any
 fn permissionModeCode(mode: []const u8) u8 {
     return if (std.mem.eql(u8, mode, "ask")) 0 else 1;
 }
-
-pub fn permissionMode(code: u8) error{CorruptStore}!cli_value.PermissionMode {
-    return switch (code) {
-        0 => .ask,
-        1 => .bypass,
-        else => error.CorruptStore,
-    };
-}
-
-pub const CurrentConfiguration = struct {
-    workspace: Bounded(workspace_path.max_bytes) = .{},
-    provider: connection.Name = undefined,
-    codec: provider_name.Codec = undefined,
-    model: Bounded(model_capability.max_model_bytes) = .{},
-    instructions_id: ?i64 = null,
-    tool_set_id: u64 = 0,
-    loaded_tool_set_id: ?u64 = null,
-    permission_mode: u8 = 0,
-    output_schema_id: ?i64 = null,
-    revision: u64 = 0,
-    next_position: u64 = 1,
-    compaction_trigger: ?u64 = null,
-    output_reservation: ?u64 = null,
-    reasoning_effort: ?model_capability.ReasoningEffort = null,
-    label: ?Bounded(tool_presentation.max_label_bytes) = null,
-    created_at: u64 = 0,
-    workspace_key: u64 = 0,
-    parent_ref: ?Bounded(session_id.bytes) = null,
-    app_tool_set_id: ?u64 = null,
-    app_lane: ?Bounded(session_id.bytes) = null,
-    compaction_instructions_id: ?i64 = null,
-    metadata_id: ?i64 = null,
-    previous_reasoning_effort: ?model_capability.ReasoningEffort = null,
-    discover_mcp: ?bool = null,
-
-    pub fn savedConnection(self: *const CurrentConfiguration) configuration_admission.SavedConnection {
-        return .{ .provider = self.provider, .codec = self.codec };
-    }
-
-    pub fn checkForReport(self: *CurrentConfiguration) error{CorruptStore}!void {
-        try checkSaved(self);
-        self.label = saved_label.labelWords(self.label);
-    }
-};
 
 pub const SessionFacts = struct {
     provider: connection.Name,
@@ -312,6 +273,7 @@ const Settings = struct {
     instructions_id: ?i64,
     tool_set_id: u64,
     discover_mcp: ?bool,
+    follow_defaults: ?bool,
     loaded_tool_set_id: ?u64,
     permission_mode: u8,
     output_schema_id: ?i64,
@@ -330,6 +292,7 @@ const Settings = struct {
             .instructions_id = current.instructions_id,
             .tool_set_id = current.tool_set_id,
             .discover_mcp = current.discover_mcp,
+            .follow_defaults = current.follow_defaults,
             .loaded_tool_set_id = current.loaded_tool_set_id,
             .permission_mode = current.permission_mode,
             .output_schema_id = current.output_schema_id,
@@ -360,7 +323,7 @@ const Settings = struct {
                 fields.setPresent(@field(session_settings.SessionField, entry.field), !same);
             }
         }
-        if (before.discover_mcp != after.discover_mcp) fields.insert(.tools);
+        if (before.discover_mcp != after.discover_mcp or (before.follow_defaults == true) != (after.follow_defaults == true)) fields.insert(.tools);
         return fields;
     }
 };
@@ -383,11 +346,11 @@ const parent_settings = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("parent") ++ ",parent.created_seq,parent.workspace,parent.provider,parent.permission_mode,parent.app_lane," ++
         "(SELECT m.metadata_content_id FROM session_revision m WHERE m.session_ref=parent.session_ref AND m.revision=parent.revision) AS metadata_id," ++
-        history_import_domain.importingSql("parent.session_ref") ++ " AS importing,parent.discover_mcp," ++
+        history_import_domain.importingSql("parent.session_ref") ++ " AS importing,parent.discover_mcp,parent.follow_defaults," ++
         "EXISTS(SELECT 1 FROM session lane WHERE lane.session_ref=parent.app_lane AND lane.app_tool_set_id IS NOT NULL) AS lane_apps FROM session parent JOIN session_state parent_state ON parent_state.session_ref=parent.session_ref WHERE parent.session_ref=?1 " ++
         "AND parent.archive_seq IS NULL",
     .Args = struct { session: []const u8 },
-    .Row = struct { head: rsql.SessionHead, created_seq: rsql.Positive, workspace: *Bounded(workspace_path.max_bytes), provider: connection.Name, permission_mode: u8, app_lane: *Bounded(session_id.bytes), metadata_id: ?i64, importing: bool, discover_mcp: ?bool, lane_apps: bool },
+    .Row = struct { head: rsql.SessionHead, created_seq: rsql.Positive, workspace: *Bounded(workspace_path.max_bytes), provider: connection.Name, permission_mode: u8, app_lane: *Bounded(session_id.bytes), metadata_id: ?i64, importing: bool, discover_mcp: ?bool, follow_defaults: ?bool, lane_apps: bool },
     .cardinality = .optional,
 });
 
@@ -415,7 +378,7 @@ pub const ParentFailure = struct {
 
 fn prepareParent(a: anytype, reference: []const u8, reads: *ConfigurationReads) void {
     reads.inherits_parent = true;
-    reads.inherited = .{ .head = undefined, .created_seq = undefined, .workspace = &reads.next.workspace, .provider = undefined, .permission_mode = undefined, .app_lane = &reads.parent_lane, .metadata_id = null, .importing = undefined, .discover_mcp = undefined, .lane_apps = undefined };
+    reads.inherited = .{ .head = undefined, .created_seq = undefined, .workspace = &reads.next.workspace, .provider = undefined, .permission_mode = undefined, .app_lane = &reads.parent_lane, .metadata_id = null, .importing = undefined, .discover_mcp = undefined, .follow_defaults = undefined, .lane_apps = undefined };
     a.readInto(parent_settings, .{ .session = reference }, &reads.inherited, &reads.parent_found);
     reads.parent_names = .{
         .tools = NameSelection.init(&reads.saved_tools, null),
@@ -425,8 +388,8 @@ fn prepareParent(a: anytype, reference: []const u8, reads: *ConfigurationReads) 
         reads.host.borrow(&reads.saved_tools);
         reads.parent_names.tools.host = &reads.host;
     }
-    reads.parent_names.tools.queue(a, .{ .parent = reference });
-    reads.parent_names.loaded.queue(a, .{ .parent = reference, .loaded = true });
+    reads.parent_names.tools.queue(a, .{ .session = reference, .host = reads.host.id });
+    reads.parent_names.loaded.queue(a, .{ .session = reference, .host = reads.host.id, .loaded = true });
 }
 
 fn preferences(configuration: *const content_custody.Configuration) configuration_defaults.Preferences {
@@ -625,7 +588,7 @@ const saved_session = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT workspace,provider,(SELECT r.codec FROM session_revision r WHERE r.session_ref=session.session_ref AND r.revision=session.revision) AS codec,model,instructions_content_id AS instructions_id,tool_set_id,loaded_tool_set_id,permission_mode," ++
         "output_schema_content_id AS output_schema_id,revision,(SELECT state.next_position FROM session_state state WHERE state.session_ref=session.session_ref) AS next_position,compaction_trigger,output_reservation," ++
-        reasoningEffortOverrideSql("session") ++ " AS reasoning_effort,label,created_at,workspace_key,parent_ref,app_tool_set_id,app_lane," ++ compaction_writer.instructionsSql("session.session_ref", "session.revision") ++ " AS compaction_instructions_id,(SELECT m.metadata_content_id FROM session_revision m WHERE m.session_ref=session.session_ref AND m.revision=session.revision) AS metadata_id," ++ previousReasoningEffortSql("session") ++ " AS previous_reasoning_effort,discover_mcp FROM session WHERE session_ref=?1",
+        reasoningEffortOverrideSql("session") ++ " AS reasoning_effort,label,created_at,workspace_key,parent_ref,app_tool_set_id,app_lane," ++ compaction_writer.instructionsSql("session.session_ref", "session.revision") ++ " AS compaction_instructions_id,(SELECT m.metadata_content_id FROM session_revision m WHERE m.session_ref=session.session_ref AND m.revision=session.revision) AS metadata_id," ++ previousReasoningEffortSql("session") ++ " AS previous_reasoning_effort,discover_mcp,follow_defaults FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = CurrentConfiguration,
     .cardinality = .optional,
@@ -642,8 +605,8 @@ const creation_facts = rsql.Read(.{
 
 const insert_session = rsql.Write(.{
     .sql = "INSERT INTO session(session_ref,workspace,model,instructions_content_id,tool_set_id,permission_mode,output_schema_content_id,revision," ++
-        "provider,compaction_trigger,output_reservation,reasoning_effort,label,workspace_digest,created_seq,workspace_key,parent_ref,loaded_tool_set_id,creator_ref,app_lane,app_tool_set_id,discover_mcp,parent_seq) " ++
-        "VALUES(@session(?1),?2,?3,?4,?5,?6,?7,1,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,COALESCE(?19,@session(?1)),?20,?21,?22)",
+        "provider,compaction_trigger,output_reservation,reasoning_effort,label,workspace_digest,created_seq,workspace_key,parent_ref,loaded_tool_set_id,creator_ref,app_lane,app_tool_set_id,discover_mcp,parent_seq,follow_defaults) " ++
+        "VALUES(@session(?1),?2,?3,?4,?5,?6,?7,1,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,COALESCE(?19,@session(?1)),?20,?21,?22,?23)",
     .Args = struct {
         session: rsql.SessionHead,
         workspace: []const u8,
@@ -667,6 +630,7 @@ const insert_session = rsql.Write(.{
         app_tool_set_id: ?u64,
         discover_mcp: ?bool,
         parent_seq: ?u64,
+        follow_defaults: ?bool,
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
@@ -700,6 +664,7 @@ pub fn insertSession(a: anytype, head: rsql.SessionHead, next: *const CurrentCon
         .lane = lane,
         .app_tool_set_id = next.app_tool_set_id,
         .discover_mcp = next.discover_mcp,
+        .follow_defaults = next.follow_defaults,
     });
     const state: session_state.State = if (parent == null) .idle else .in_tree;
     a.write(insert_state, .{ .session = head, .detail = if (parent == null) session_state.detail.idle_text else session_state.detail.tree_text, .offer_key = offer.key, .offer_set = offer.set });
@@ -732,7 +697,7 @@ fn writeCompactionChoice(a: anytype, head: rsql.SessionHead, before: ?bool, afte
 
 const update_session = rsql.Write(.{
     .sql = "UPDATE session SET model=?2,instructions_content_id=?3,tool_set_id=?4,permission_mode=?5,output_schema_content_id=?6,revision=?7,provider=?8," ++
-        "compaction_trigger=?9,output_reservation=?10,reasoning_effort=?11,label=?12,loaded_tool_set_id=?13,app_tool_set_id=?14,discover_mcp=?15 WHERE session_ref=@session(?1)",
+        "compaction_trigger=?9,output_reservation=?10,reasoning_effort=?11,label=?12,loaded_tool_set_id=?13,app_tool_set_id=?14,discover_mcp=?15,follow_defaults=?16 WHERE session_ref=@session(?1)",
     .Args = struct {
         session: rsql.SessionHead,
         model: []const u8,
@@ -749,6 +714,7 @@ const update_session = rsql.Write(.{
         loaded_tool_set_id: ?u64,
         app_tool_set_id: ?u64,
         discover_mcp: ?bool,
+        follow_defaults: ?bool,
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.SessionUpdateFailed } },
 });
@@ -784,13 +750,6 @@ const insert_revision = rsql.Write(.{
 
 pub fn readSaved(a: anytype, session_ref: []const u8, current: *CurrentConfiguration, found: *store_access.Found) void {
     a.readInto(saved_session, .{ .session = session_ref }, current, found);
-}
-
-pub fn checkSaved(current: *const CurrentConfiguration) error{CorruptStore}!void {
-    const instructions = current.instructions_id orelse return error.CorruptStore;
-    if (instructions == 0 or current.output_schema_id == @as(?i64, 0) or current.revision == 0 or current.next_position == 0 or
-        current.compaction_trigger == @as(?u64, 0) or current.created_at == 0 or current.workspace_key == 0 or current.tool_set_id == 0 or current.loaded_tool_set_id == @as(?u64, 0)) return error.CorruptStore;
-    _ = try permissionMode(current.permission_mode);
 }
 
 fn newReference(io: std.Io, reference: *[session_id.bytes]u8) !void {
@@ -830,12 +789,18 @@ pub noinline fn prepareConfiguration(a: anytype, session: []const u8, configurat
 const selected_names = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT tool.name,ht.tool_record_id IS NOT NULL AS available,coalesce(ht.remote_name,'') AS remote_name,coalesce(ht.owner,'rui') AS owner,coalesce(ht.server,'') AS server,coalesce(ht.replay,'') AS replay,coalesce(ht.restart_limit,0) AS restart_limit,coalesce(ht.wait_ms,0) AS wait_ms,hd.digest AS description,hs.digest AS input_schema " ++
-        "FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
-        "LEFT JOIN tool_record ht ON ht.tool_record_id=(SELECT m.tool_record_id FROM tool_set_member m JOIN tool_record t ON t.tool_record_id=m.tool_record_id WHERE m.tool_set_id=?4 AND t.name=tool.name) " ++
+        "FROM session s JOIN tool_set_member member ON member.tool_set_id IN (s.tool_set_id,s.loaded_tool_set_id,?3) JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
+        "LEFT JOIN tool_record ht ON ht.tool_record_id=(SELECT m.tool_record_id FROM tool_set_member m JOIN tool_record t ON t.tool_record_id=m.tool_record_id WHERE m.tool_set_id=?3 AND t.name=tool.name) " ++
         content_domain.Field.join("hd", "ht.description_content_id") ++ content_domain.Field.join("hs", "ht.input_schema_content_id") ++
-        "WHERE member.tool_set_id=coalesce(?1,(SELECT CASE WHEN ?3=1 THEN coalesce(loaded_tool_set_id,tool_set_id) ELSE tool_set_id END FROM session WHERE session_ref=?2 AND archive_seq IS NULL)) " ++
+        "WHERE s.session_ref=?1 AND " ++
+        tool_set.effectiveSql(
+            "tool",
+            "(CASE WHEN ?2=1 THEN " ++ tool_set.offeredSetSql("s") ++ " ELSE s.tool_set_id END)",
+            "?3",
+            "(CASE WHEN ?2=1 AND s.loaded_tool_set_id IS NOT NULL THEN 0 ELSE " ++ tool_set.modeSql("s") ++ " END)",
+        ) ++ " " ++
         "AND NOT " ++ tool_defs.sql.retired("tool.owner", "tool.name") ++ " ORDER BY tool.name",
-    .Args = struct { set: ?u64 = null, parent: ?[]const u8 = null, loaded: bool = false, host: u64 = 0 },
+    .Args = struct { session: []const u8, loaded: bool = false, host: u64 },
     .Row = struct { name: Bounded(tool_defs.max_name_bytes), available: bool, remote_name: Bounded(tool_defs.max_name_bytes), owner: tool_defs.Owner, server: Bounded(tool_defs.max_server_bytes), replay: Bounded(6), restart_limit: u64, wait_ms: u64, description: ?[32]u8, input_schema: ?[32]u8 },
     .cardinality = .each,
 });
@@ -852,9 +817,7 @@ const NameSelection = struct {
     }
 
     fn queue(self: *NameSelection, a: anytype, args: selected_names.Args) void {
-        var bound = args;
-        if (self.host) |host| bound.host = host.id;
-        a.readEach(selected_names, bound, tool_name.max_tools + 1, self);
+        a.readEach(selected_names, args, tool_name.max_tools + 1, self);
     }
 
     pub fn visit(self: *NameSelection, row: *const selected_names.Row) bool {
@@ -898,7 +861,7 @@ fn loadedTools(a: anytype, request: *const Request, reads: *ConfigurationReads) 
         reads.host.borrow(&reads.saved_tools);
         v.names.host = &reads.host;
     }
-    v.names.queue(a, .{ .set = reads.next.tool_set_id });
+    v.names.queue(a, .{ .session = request.session, .host = reads.host.id });
     return .{ .round = .saved_tools };
 }
 
@@ -909,7 +872,7 @@ fn loadedNames(a: anytype, request: *const Request, reads: *ConfigurationReads) 
         return selectLoaded(a, request, reads);
     }
     v.names = NameSelection.init(&reads.saved_loaded, v.tools);
-    v.names.queue(a, .{ .set = reads.next.loaded_tool_set_id.? });
+    v.names.queue(a, .{ .session = request.session, .host = reads.host.id, .loaded = true });
     return .{ .round = .saved_loaded };
 }
 
@@ -924,15 +887,19 @@ fn selectLoaded(a: anytype, request: *const Request, reads: *ConfigurationReads)
         }
         return .{ .rejected = rejection };
     }
-    if (v.loaded.count == v.tools.count) return finishValidation(request, reads);
-    if (request.session.len == 0 or reads.configuration.tools.state == .value) {
+    const selecting_tools = request.session.len == 0 or reads.configuration.tools.state == .value;
+    if (v.loaded.count == v.tools.count and (selecting_tools or reads.next.follow_defaults != true)) return finishValidation(request, reads);
+    if (selecting_tools) {
         reads.loaded_tools = tool_set.Selection.of(&reads.lane_tools, v.loaded, try request.declarations.create(tool_set.SelectionDetail)) orelse return error.CorruptStore;
         tool_set.lookupSelection(a, &reads.loaded_tools.?);
         return .{ .round = .loaded };
     }
     reads.lane_tools.requested = null;
     request.saved.* = reads.host.savedSelection(v.loaded);
-    request.saved.queue(a, reads.next.tool_set_id);
+    if (reads.next.follow_defaults == true)
+        request.saved.queueWithDefaults(a, reads.next.tool_set_id, request.tools.set_id)
+    else
+        request.saved.queue(a, reads.next.tool_set_id);
     return .{ .round = .loaded_source };
 }
 
@@ -1315,7 +1282,51 @@ pub const Applying = union(enum) {
 
 const ApplyState = struct {
     created_seq: u64,
-    catalog: skills_domain.Appending,
+    catalog: ?skills_domain.Saving,
+    creation: Creation,
+};
+
+pub const Birth = saved_configuration.Birth;
+
+pub const Creation = struct {
+    birth: Birth,
+    workspace_key: u64,
+    workspace_digest: [32]u8,
+    settings: *const CurrentConfiguration,
+    parent: ?Birth,
+    creator: ?[session_id.bytes]u8,
+    lane: ?Bounded(session_id.bytes),
+    offer: tool_offer.Stored,
+    compaction_choice: ?bool,
+    catalog: ?skills_domain.Entry,
+
+    pub fn of(request: *const creation_domain.Request) Creation {
+        return .{
+            .birth = request.birth(),
+            .workspace_key = request.settings.workspace_key,
+            .workspace_digest = request.workspace_digest,
+            .settings = &request.settings,
+            .parent = request.parent(),
+            .creator = request.creator,
+            .lane = request.settings.app_lane,
+            .offer = request.offer,
+            .compaction_choice = request.compaction_choice,
+            .catalog = if (request.catalog) |catalog| .{ .catalog_content_id = catalog.catalog_content_id, .content_id = catalog.content_id, .text = catalog.text } else null,
+        };
+    }
+
+    pub fn head(creation: *const Creation) rsql.SessionHead {
+        return .{ .ref = creation.birth.ref, .workspace_key = .of(creation.workspace_key), .next_position = .of(1) };
+    }
+
+    pub fn install(creation: *const Creation, a: anytype) !rsql.SessionHead {
+        const session = creation.head();
+        const parent = if (creation.parent) |*value| &value.ref else null;
+        insertSession(a, session, creation.settings, &creation.workspace_digest, creation.birth.seq, parent, if (creation.parent) |value| value.seq else null, if (creation.creator) |*reference| reference else null, creation.lane, creation.offer);
+        writeCompactionChoice(a, session, null, creation.compaction_choice);
+        if (creation.catalog) |*entry| try entry.insert(a, session, 1);
+        return session;
+    }
 };
 
 const receipt_max_members = std.fmt.comptimePrint("{d}", .{@import("../../tool_name.zig").max_tools});
@@ -1466,12 +1477,15 @@ fn applyRound(a: anytype, request: *const Request, faults: Faults, reads: *Confi
         .app_records => return appInsert(a, request, faults, reads),
         .creation => {
             if (reads.creation.taken) return drawReference(a, request.io, reads);
-            return insertCreated(a, request, reads);
+            if (try skills_domain.Saving.initial(request.initial_skills)) |saving| {
+                reads.step.applying.catalog = saving;
+                reads.step.applying.catalog.?.queue(a);
+                return .{ .round = .catalog };
+            }
+            reads.step.applying.catalog = null;
+            return insertCreated(a, request, faults, reads);
         },
-        .catalog => {
-            try reads.step.applying.catalog.finish(a, faults);
-            return .{ .accepted = &reads.applied };
-        },
+        .catalog => return insertCreated(a, request, faults, reads),
     }
 }
 
@@ -1541,13 +1555,15 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
         .lane_set = reads.lane.set,
     }, reads.loaded_tools);
     if (writes.tools) {
-        next.discover_mcp = creating and request.configuration.tools.state == .omitted and (!reads.inherits_parent or reads.inherited.discover_mcp == true);
+        const omitted = creating and request.configuration.tools.state == .omitted;
+        next.follow_defaults = omitted and (!reads.inherits_parent or reads.inherited.follow_defaults == true);
+        next.discover_mcp = omitted and (!reads.inherits_parent or reads.inherited.discover_mcp == true);
         const tools = &(reads.tools orelse return error.CorruptStore);
         next.tool_set_id = try tool_set.finishSelection(a, tools, request.tools.set_id, writes.app_set);
     }
     switch (writes.loaded) {
-        .select => |*loaded| next.loaded_tool_set_id = try tool_set.finishSelection(a, loaded, next.tool_set_id, writes.app_set),
-        .clear => next.loaded_tool_set_id = null,
+        .select => |*loaded| next.loaded_tool_set_id = try tool_set.finishSelection(a, loaded, next.tool_set_id, if (next.follow_defaults == true) request.tools.set_id else writes.app_set),
+        .clear => next.loaded_tool_set_id = if (next.follow_defaults == true and request.configuration.loaded_tools.state == .value) next.tool_set_id else null,
         .keep => {},
     }
     if (writes.app_tools) next.app_tool_set_id = reads.apps.set_id;
@@ -1573,6 +1589,7 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
         .label = if (next.label) |*label| label.slice() else null,
         .app_tool_set_id = next.app_tool_set_id,
         .discover_mcp = next.discover_mcp,
+        .follow_defaults = next.follow_defaults,
     });
     writeCompactionChoice(a, head, reads.compaction_choice_before, reads.compaction_choice_after);
     try accept(reads, head, session);
@@ -1588,32 +1605,35 @@ fn drawReference(a: anytype, io: std.Io, reads: *ConfigurationReads) !Applying {
     return .{ .round = .creation };
 }
 
-fn insertCreated(a: anytype, request: *const Request, reads: *ConfigurationReads) !Applying {
-    const created_seq = reads.step.applying.created_seq;
-    const head: rsql.SessionHead = .{
-        .ref = reads.reference,
-        .workspace_key = if (reads.creation.workspace_key) |key| key else .of(created_seq),
-        .next_position = .of(1),
-    };
-    const creator = if (reads.creator) |*reference| reference else null;
-    const lane: ?Bounded(session_id.bytes) = if (reads.inherits_parent) reads.parent_lane else null;
-    const parent = if (request.parent_creation == .standalone_agent) null else creator;
-    const lane_apps = if (reads.inherits_parent) reads.inherited.lane_apps else reads.next.app_tool_set_id != null;
-    const offer = tool_offer.created(reads.next.tool_set_id, reads.next.loaded_tool_set_id, request.tools.set_id, lane_apps);
-    const parent_seq = if (parent != null) reads.inherited.created_seq.get() else null;
-    insertSession(a, head, &reads.next, &reads.workspace_digest, created_seq, parent, parent_seq, creator, lane, offer);
-    if (parent != null) {
-        @import("peer.zig").register(a, &reads.inherited.head.ref, &reads.reference, created_seq);
+fn insertCreated(a: anytype, request: *const Request, faults: Faults, reads: *ConfigurationReads) !Applying {
+    const creation = &reads.step.applying.creation;
+    creation.* = try freeze(a, request, faults, reads);
+    const head = try creation.install(a);
+    if (creation.parent) |*parent| {
+        @import("peer.zig").register(a, &parent.ref, &creation.birth.ref, creation.birth.seq);
         (try a.positions(reads.inherited.head)).event(.child_started);
     }
-    writeCompactionChoice(a, head, null, reads.compaction_choice_after);
-    try accept(reads, head, &reads.reference);
-    if (try skills_domain.Appending.initial(head, request.initial_skills)) |appending| {
-        reads.step.applying.catalog = appending;
-        reads.step.applying.catalog.queue(a);
-        return .{ .round = .catalog };
-    }
+    try accept(reads, head, &creation.birth.ref);
     return .{ .accepted = &reads.applied };
+}
+
+fn freeze(a: anytype, request: *const Request, faults: Faults, reads: *ConfigurationReads) !Creation {
+    const created_seq = reads.step.applying.created_seq;
+    const lane_apps = if (reads.inherits_parent) reads.inherited.lane_apps else reads.next.app_tool_set_id != null;
+    const mode: u64 = if (reads.next.follow_defaults != true) 0 else if (reads.inherits_parent) 2 else 1;
+    const attached = reads.creator != null and request.parent_creation != .standalone_agent;
+    return .{
+        .birth = .{ .ref = reads.reference, .seq = created_seq },
+        .workspace_key = if (reads.creation.workspace_key) |key| key.get() else created_seq,
+        .workspace_digest = reads.workspace_digest,
+        .settings = &reads.next,
+        .parent = if (attached) .{ .ref = reads.creator.?, .seq = reads.inherited.created_seq.get() } else null,
+        .creator = reads.creator,
+        .lane = if (reads.inherits_parent) reads.parent_lane else null,
+        .offer = tool_offer.created(reads.next.tool_set_id, reads.next.loaded_tool_set_id, request.tools.set_id, lane_apps, mode),
+        .compaction_choice = reads.compaction_choice_after,
+        .catalog = if (reads.step.applying.catalog) |*saving| try saving.save(a, faults) else null,
+    };
 }
 
 fn accept(reads: *ConfigurationReads, head: rsql.SessionHead, target: []const u8) !void {
@@ -1727,6 +1747,16 @@ test "Session settings cover every hand-written Store SQL and schema projection"
             try missing.print("{s}: CurrentConfiguration.{s}\n", .{ entry.field, settingsField(entry) });
     }
     try std.testing.expectEqualStrings("", missing.buffered());
+}
+
+test "pinning the same tool set changes tools only when following defaults" {
+    var current: CurrentConfiguration = .{ .provider = connection.Name.parse("openai").?, .tool_set_id = 1, .follow_defaults = true };
+    const following = Settings.of(&current);
+    current.follow_defaults = null;
+    const legacy = Settings.of(&current);
+    current.follow_defaults = false;
+    try std.testing.expect(following.changed(&current).contains(.tools));
+    try std.testing.expect(!legacy.changed(&current).contains(.tools));
 }
 
 test "Session settings changed detects each mutable value without comparing bounded tails" {

@@ -1260,7 +1260,12 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
 fn applyKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @import("app_input.zig").Effects.Delivery, take: session_keys.Take, row: MenuRow, facts: session_keys.Facts, previous: @import("session_consent.zig").Row) anyerror!void {
     switch (take) {
         .tile_enter, .tile => unreachable,
-        .feed => |key| try self.follow(ctx, self.feedKey(key)),
+        .feed => |key| switch (self.feedKey(key)) {
+            .stay => {},
+            .peer => |peer| try self.follow(ctx, peer),
+            .overview => try self.app_hooks.root.enterOverview(ctx),
+            .compose => try self.app_hooks.root.focusInput(ctx),
+        },
         .quote_ended => {
             ctx.consumeEvent();
             return;
@@ -1293,7 +1298,7 @@ fn applyKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @
             try ctx.requestFocus(self.app_input.composer.widget());
         },
         .perform => |action| try self.perform(action),
-        .back_to_list => if (!try self.app_hooks.root.focusList(ctx)) try self.perform(.back_to_list),
+        .back_to_list => try self.app_hooks.root.enterOverview(ctx),
         .open_choice => try self.startFooterChoice(ctx),
         .start_host => {
             const host = self.app_hooks.host.?;
@@ -3871,7 +3876,7 @@ fn perform(self: *Self, action: ConversationAction) !void {
         } else try self.scroll(action == .scroll_down, session_chrome.halfScreen(screen.height)),
         .page_up, .page_down => try self.scroll(action == .page_down, session_chrome.halfScreen(screen.height)),
         .new_chat => try self.newChat(),
-        .latest, .close, .back_to_list => unreachable,
+        .latest, .close => unreachable,
         .detach => _ = try self.requestLeave(null, .detach, null),
         .recover => try self.recover(null),
         .stop => if (self.reading.opening.owing()) {
@@ -3895,7 +3900,7 @@ fn goBack(self: *Self, going: session_action.Back) !void {
     self.screen.moveRow(.selector);
     switch (going) {
         .latest => {},
-        .history, .list => if (try self.requestLeave(null, if (going == .list) .list else .close, null)) return,
+        .history => if (try self.requestLeave(null, .close, null)) return,
     }
     try self.jumpToEnd();
 }
@@ -3995,7 +4000,7 @@ fn landOn(self: *Self, landed: ?feed_window.Key, near: bool) void {
     if (self.screen.feed.closedGroupAround(key)) |head| self.toggleGroup(head);
     self.app_content.land(key, !near, self.input.revision);
     if (near) return self.notice.update(.{ .post = Say.quiet("That item has no row in the chat; showing where it was.") });
-    const item = self.screen.feed.itemAct(key) orelse return;
+    const item = self.screen.feed.spotAct(.{ .key = key }) orelse return;
     if (item.open) return;
     switch (item.act) {
         .group => {},
@@ -4005,33 +4010,41 @@ fn landOn(self: *Self, landed: ?feed_window.Key, near: bool) void {
     }
 }
 
-fn feedKey(self: *Self, key: session_keys.FeedKey) ?[session_id.bytes]u8 {
+const FeedResult = union(enum) { stay, overview, compose, peer: [session_id.bytes]u8 };
+
+fn feedKey(self: *Self, key: session_keys.FeedKey) FeedResult {
     const window = &self.screen.feed;
     const current = if (self.app_content.selectedSpot()) |at| if (window.indexOf(at.key) != null) at else null else null;
     switch (key) {
         .previous, .next => {
             const step: feed_window.Window.ItemStep = if (current == null) .newest else if (key == .previous) .previous else .next;
-            self.app_content.select(window.spot(current, step) orelse return null);
+            self.app_content.select(window.spot(current, step) orelse return .stay);
         },
         .toggle, .open, .close => {
-            const at = current orelse return null;
+            const unbound: FeedResult = switch (key) {
+                .close => .overview,
+                .open => .compose,
+                else => .stay,
+            };
+            const at = current orelse return unbound;
             if (at.part) |side| if (window.partLine(at.key, side) != null) {
                 const open = window.expansions().shown(at.key).parts.of(side);
-                if ((key == .open and open) or (key == .close and !open)) return null;
+                if ((key == .open and open) or (key == .close and !open)) return .stay;
                 self.togglePart(at.key, side);
-                return null;
+                return .stay;
             };
-            const item = window.itemAct(at.key) orelse return null;
-            if ((key == .open and item.open) or (key == .close and !item.open)) return null;
+            const item = window.spotAct(at) orelse return unbound;
+            if (item.act == .session) return if (key == .close) unbound else .{ .peer = item.act.session };
+            if ((key == .open and item.open) or (key == .close and !item.open)) return .stay;
             switch (item.act) {
                 .group => |group| self.toggleGroup(group),
                 .tool => |tool| self.toggleTool(tool),
                 .message => |target| self.openCollapsed(target),
-                .session => |peer| return if (key == .close) null else peer,
+                .session => unreachable,
             }
         },
     }
-    return null;
+    return .stay;
 }
 
 fn foldOpen(self: *Self, hit: feed_window.FoldHit) void {
@@ -4900,6 +4913,55 @@ test "a landed reveal selects its row and opens a closed tool row or a collapsed
             try std.testing.expect(held.self.asks.queued == .ready);
             try std.testing.expectEqualDeep(asked, held.self.asks.queued.ready.target);
         } else try std.testing.expect(held.self.asks.queued == .none);
+    }
+}
+
+test "grouped keyboard disclosure separates the heading from the first tool or peer and ignores repeated Left" {
+    const peer = "← Received message from " ++ TerminalText.link_open ++ TerminalText.session_link ++ "m3n4p5" ++ TerminalText.link_end ++ "Plan" ++ TerminalText.link_close ++ "\n";
+    for ([_][]const u8{ "✓ Read configuration\n", peer }) |label| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        const self = &held.self;
+        const window = &held.screen.feed;
+        const key: feed_window.Key = .{ .position = 20 };
+        var header: viewport.Sized(512, true) = .{};
+        try header.append(tool_fold.heading_marker);
+        try header.append(label);
+        try header.prepare();
+        const text = feed_window.Text.fromDocument(&header);
+        try window.append(&.{
+            .{ .key = key, .text = text, .tight = true, .joins_group = true },
+            .{ .key = .{ .position = 30 }, .text = .{ .bytes = "→ Messaged Plan\n" }, .tight = true, .joins_group = true },
+        });
+        const heading: feed_window.Window.Spot = .{ .key = key, .group = true };
+        const first: feed_window.Window.Spot = .{ .key = key };
+        _ = self.feedKey(.next);
+        try std.testing.expectEqualDeep(heading, self.app_content.selectedSpot().?);
+        _ = self.feedKey(.open);
+        try std.testing.expect(window.groupOpen(key));
+        _ = self.feedKey(.next);
+        try std.testing.expectEqualDeep(first, self.app_content.selectedSpot().?);
+        for ([_]bool{ true, false }) |open| {
+            _ = self.feedKey(if (open) .toggle else .close);
+            try std.testing.expect(self.asks.queued == .ready);
+            try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = key, .open = open } }, self.asks.queued.ready.target);
+            self.dropOpenRequest();
+            _ = try window.showTool(key, open, .{}, text, .{}, &.{}, 1);
+        }
+        _ = self.feedKey(.close);
+        try std.testing.expect(self.asks.queued == .none);
+        try std.testing.expect(window.groupOpen(key));
+        _ = self.feedKey(.next);
+        try std.testing.expectEqual(@as(u64, 30), self.app_content.selectedSpot().?.key.position);
+        _ = self.feedKey(.previous);
+        try std.testing.expectEqualDeep(first, self.app_content.selectedSpot().?);
+        _ = self.feedKey(.previous);
+        try std.testing.expectEqualDeep(heading, self.app_content.selectedSpot().?);
+        for (0..2) |_| {
+            _ = self.feedKey(.close);
+            try std.testing.expect(!window.groupOpen(key));
+            try std.testing.expect(self.asks.queued == .none);
+        }
     }
 }
 
@@ -11096,7 +11158,7 @@ test "SessionFrontend End returns a browsed feed to its end only when the editor
     }
 }
 
-test "SessionFrontend Esc from browsed feed returns to end, Esc there asks before clearing, and Left at the draft's start leaves keeping it" {
+test "SessionFrontend Esc from browsed feed returns to end, Esc there asks before clearing, and Left at the draft's start keeps it through a later departure" {
     for ([_][]const u8{"\x1b"}) |close| {
         var drafts: session_drafts.Drafts = .{};
         defer drafts.deinit(std.testing.allocator);
@@ -11125,7 +11187,9 @@ test "SessionFrontend Esc from browsed feed returns to end, Esc there asks befor
             try std.testing.expectEqual(@as(usize, 0), held.self.input.composition().cursor);
             try std.testing.expect(held.left == null);
             try held.keys("\x1b[D");
-            try std.testing.expectEqual(@as(?Outcome, .list), held.left);
+            try std.testing.expect(held.root.input.listFocused());
+            try std.testing.expect(held.left == null);
+            try departHeld(held);
         }
         const reopened = try HeldFrontend.createWithDrafts("aaaaaa", &drafts);
         defer reopened.destroy();
@@ -11439,6 +11503,39 @@ test "SessionFrontend summary targets keep clicks exact on landed pages, and an 
     try Domain.click(held, 3, 0, Domain.target(3, 0));
     try Domain.click(held, 3, 15, Domain.target(3, 15));
     try std.testing.expect(held.screen.anchor.following());
+}
+
+test "keyboard pane travel keeps the draft and disclosure keys local in both layouts" {
+    for ([_]u16{ 80, 140 }) |width| {
+        const fixture = try FeedFixture.create();
+        defer fixture.destroy();
+        const held = fixture.held;
+        held.size = .{ .width = width, .height = 24 };
+        held.root.size = .{ .width = width, .height = 24 };
+        try fixture.page(.opening, &.{
+            .{ .key = 10, .text = tool_fold.heading_marker ++ "✓ List files\n" },
+            .{ .key = 50, .text = "plain answer\n" },
+        }, true, true);
+        try held.keys("abc\x1b[D");
+        var ctx = held.context();
+        const frame = try held.draw();
+        const at = screenTextPoint(frame, "plain answer", 0, 0) orelse return error.MissingFeedRow;
+        for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, frame, .{ .row = at.row, .col = at.col, .button = .left, .type = kind, .mods = .{} });
+        try std.testing.expectEqual(.feed, held.root.input.mainField());
+        try held.keys("\x1b[D");
+        try std.testing.expect(held.root.input.listFocused());
+        try std.testing.expect(held.root.listVisible());
+        try std.testing.expect(held.left == null);
+        try held.keys("\x1b[17~");
+        try std.testing.expectEqual(.feed, held.root.input.mainField());
+        try held.keys("\x1b[A\x1b[D\x1b[D");
+        try std.testing.expectEqual(.feed, held.root.input.mainField());
+        try std.testing.expect(held.self.asks.queued == .none);
+        try held.keys("\x1b[17~");
+        try std.testing.expect(held.root.input.listFocused());
+        try held.keys("\x1b[17~\x1b[B\x1b[Cz");
+        try std.testing.expectEqualStrings("abzc", held.self.input.composition().bytes);
+    }
 }
 
 test "clicking an ordinary row focuses the feed and the keyboard can open the previous tool" {
@@ -13128,7 +13225,7 @@ test "App Session copy button feedback follows only its own clipboard completion
     try std.testing.expect(!self.infoProps(self.nowMs()).copied);
 }
 
-test "App Session Left at the draft's start focuses the list when wide and leaves when narrow, while Esc leaves only an empty draft" {
+test "App Session Left at the draft's start focuses the list in both layouts, while Esc leaves only an empty draft" {
     const Key = enum { left, escape };
     for ([_]struct { width: u16, draft: struct { bytes: []const u8, cursor: usize }, key: Key }{
         .{ .width = 140, .draft = .{ .bytes = "draft", .cursor = 0 }, .key = .left },
@@ -13153,7 +13250,7 @@ test "App Session Left at the draft's start focuses the list when wide and leave
         });
         const empty = draft.bytes.len == 0;
         const at_start = key == .left and draft.cursor == 0;
-        const to_list = at_start and width >= Root.split_at;
+        const to_list = at_start;
         try std.testing.expectEqual(to_list, held.root.input.listFocused());
         if (to_list) {
             try std.testing.expectEqual(@as(?Outcome, null), held.left);
@@ -13161,7 +13258,7 @@ test "App Session Left at the draft's start focuses the list when wide and leave
             try std.testing.expect(!try composerShowsCaret(held.arena.allocator(), &held.self.app_input.composer, held.size.width.?));
             try std.testing.expect(held.root.session != null);
         } else if (empty) {
-            try std.testing.expectEqual(@as(?Outcome, if (key == .left) .list else .returned), held.left);
+            try std.testing.expectEqual(@as(?Outcome, .returned), held.left);
         } else {
             try std.testing.expectEqual(@as(?Outcome, null), held.left);
             try std.testing.expectEqualStrings(draft.bytes, held.self.input.composition().bytes);

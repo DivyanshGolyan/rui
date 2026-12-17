@@ -69,7 +69,6 @@ pub const Column = struct {
     initial: ?[]const u8 = null,
     charset: ?[]const u8 = null,
     check: ?r.Expr = null,
-    read_by: ReadBy = .recipient,
     engines: Engines = .all,
     sqlite_added: bool = false,
     stamp: bool = false,
@@ -90,8 +89,6 @@ pub const Engines = enum {
         };
     }
 };
-
-pub const ReadBy = enum { recipient, both };
 
 pub const ForeignKey = struct {
     columns: []const []const u8,
@@ -172,6 +169,7 @@ pub const issued_identities = [_]IssuedIdentity{
     .{ .column = "tool_record_id", .table = "tool_record" },
     .{ .column = "tool_set_id", .table = "tool_set" },
     .{ .column = "inbox_id", .table = "session_inbox" },
+    .{ .column = "outbox_id", .table = "session_outbox" },
 };
 const store_columns = blk: {
     var columns: []const Column = &.{
@@ -237,6 +235,15 @@ fn streamsPayload(comptime table: Table) bool {
     }
     return false;
 }
+
+const create_key = [_][]const u8{ "sender_ref", "sender_seq", "target_ref", "target_seq", "outbox_id" };
+const create_columns = [_]Column{
+    .{ .name = "sender_ref", .type = .{ .text = .{ .min = 6, .max = 6 } }, .text_role = .exact },
+    .{ .name = "sender_seq", .type = .int, .range = .{ .min = 1 } },
+    .{ .name = "target_ref", .type = .{ .text = .{ .min = 6, .max = 6 } }, .text_role = .exact },
+    .{ .name = "target_seq", .type = .int, .range = .{ .min = 1 } },
+    .{ .name = "outbox_id", .type = .int, .range = .{ .min = 1 } },
+};
 
 const written_tables = blk: {
     @setEvalBranchQuota(200_000);
@@ -416,6 +423,7 @@ const written_tables = blk: {
                 .{ .name = "import_sealed_at", .type = .int, .nullable = true, .range = .{ .min = 1 } },
                 .{ .name = "discover_mcp", .type = .flag, .nullable = true, .after_stamps = true },
                 .{ .name = "parent_seq", .type = .int, .nullable = true, .range = .{ .min = 0 }, .after_stamps = true },
+                .{ .name = "follow_defaults", .type = .flag, .nullable = true, .after_stamps = true },
             },
             .primary_key = &.{"session_ref"},
             .uniques = &.{ &.{"created_seq"}, &.{"import_id"}, &.{ "import_source_system", "import_source_id" } },
@@ -585,16 +593,16 @@ const written_tables = blk: {
         .{
             .name = "admission",
             .columns = &.{
-                .{ .name = "admission_id", .type = .int, .range = .{ .min = 1 }, .read_by = .both },
-                .{ .name = "session_ref", .text_role = .exact, .type = .{ .text = null }, .read_by = .both },
-                .{ .name = "command_key", .text_role = .exact, .type = .{ .text = null }, .read_by = .both },
+                .{ .name = "admission_id", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "session_ref", .text_role = .exact, .type = .{ .text = null } },
+                .{ .name = "command_key", .text_role = .exact, .type = .{ .text = null } },
                 .{ .name = "turn_id", .type = .int, .nullable = true },
-                .{ .name = "admitted_at", .type = .int, .range = .{ .min = 1 }, .read_by = .both },
+                .{ .name = "admitted_at", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "retry_turn_id", .type = .int, .nullable = true },
                 .{ .name = "source_kind", .type = .int, .nullable = true, .range = .{ .min = 1, .max = 5 } },
-                .{ .name = "content_id", .type = .int, .nullable = true, .read_by = .both, .holds = .value },
+                .{ .name = "content_id", .type = .int, .nullable = true, .holds = .value },
                 .{ .name = "admission_position", .type = .int, .nullable = true, .check = r.of("admission_position>0", .{}) },
-                .{ .name = "sender_session_ref", .text_role = .exact, .type = .{ .text = null }, .nullable = true, .read_by = .both },
+                .{ .name = "sender_session_ref", .text_role = .exact, .type = .{ .text = null }, .nullable = true },
                 .{ .name = "source_action_id", .type = .int, .nullable = true },
             },
             .primary_key = &.{"admission_id"},
@@ -673,6 +681,8 @@ const written_tables = blk: {
                 .{ .name = "child_ref", .type = .{ .text = .{ .min = 6, .max = 6 } }, .text_role = .exact },
                 .{ .name = "child_seq", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "retired", .type = .flag, .default = "0" },
+                .{ .name = "since", .type = .int, .nullable = true, .range = .{ .min = 1 }, .after_stamps = true },
+                .{ .name = "last_mail_id", .type = .int, .nullable = true, .range = .{ .min = 1 }, .after_stamps = true },
             },
             .primary_key = &.{ "sender_ref", "sender_seq", "child_ref", "child_seq" },
             .owned_through = &.{references("sender_ref", "session", session_reference)},
@@ -692,8 +702,95 @@ const written_tables = blk: {
                 .{ .name = "cause_position", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "kind", .type = .{ .text = .{ .min = 1, .max = 16 } }, .text_role = .exact },
                 .{ .name = "answer", .type = .flag, .nullable = true },
+                .{ .name = "since", .type = .int, .nullable = true, .range = .{ .min = 1 }, .after_stamps = true },
             },
             .primary_key = &.{ "sender_ref", "sender_seq", "target_ref", "target_seq", "outbox_id" },
+            .owned_through = &.{references("sender_ref", "session", session_reference)},
+            .owner = "sender_ref",
+            .without_rowid = true,
+        },
+        .{
+            .name = "session_create",
+            .columns = &(create_columns ++ [_]Column{
+                .{ .name = "source", .type = .{ .tag = &.{ "configure", "message", "attached_agent", "standalone_agent" } } },
+                .{ .name = "command_key", .text_role = .exact, .type = .{ .text = .{ .max = 128 } } },
+                .{ .name = "input_digest", .type = .{ .bytes = .{ .min = 32, .max = 32 } } },
+                .{ .name = "workspace", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 4096 } } },
+                .{ .name = "workspace_digest", .type = .{ .bytes = .{ .min = 32, .max = 32 } } },
+                .{ .name = "workspace_key", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "creator_ref", .text_role = .exact, .type = .{ .text = .{ .min = 6, .max = 6 } }, .nullable = true },
+                .{ .name = "app_lane", .text_role = .exact, .type = .{ .text = .{ .min = 6, .max = 6 } }, .nullable = true },
+                provider_column,
+                codec_column,
+                .{ .name = "model", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 256 } } },
+                .{ .name = "instructions_content_id", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "output_schema_content_id", .type = .int, .nullable = true, .range = .{ .min = 1 } },
+                .{ .name = "compaction_instructions_content_id", .type = .int, .nullable = true, .range = .{ .min = 1 } },
+                .{ .name = "metadata_content_id", .type = .int, .nullable = true, .range = .{ .min = 1 } },
+                tool_set_column,
+                .{ .name = "loaded_tool_set_id", .type = .int, .nullable = true, .range = .{ .min = 1 } },
+                .{ .name = "app_tool_set_id", .type = .int, .nullable = true, .range = .{ .min = 1 } },
+                permission_mode_column,
+                compaction_trigger_column,
+                .{ .name = "output_reservation", .type = .int, .nullable = true, .range = .{ .min = 0 } },
+                reasoning_effort_column,
+                label_column,
+                .{ .name = "discover_mcp", .type = .flag, .nullable = true },
+                .{ .name = "follow_defaults", .type = .flag, .nullable = true },
+                .{ .name = "offer_key", .type = .int, .range = .{ .min = 0 } },
+                .{ .name = "offer_set", .type = .int, .range = .{ .min = 0 } },
+                .{ .name = "compaction_default_derived", .type = .flag, .nullable = true },
+                .{ .name = "supplied_instructions", .type = .flag },
+                .{ .name = "catalog_content_id", .type = .int, .nullable = true, .range = .{ .min = 1 } },
+                .{ .name = "instruction_entry_content_id", .type = .int, .nullable = true, .range = .{ .min = 1 } },
+                .{ .name = "task_content_id", .type = .int, .nullable = true, .range = .{ .min = 1 }, .holds = .value },
+                .{ .name = "action_id", .type = .int, .nullable = true, .range = .{ .min = 1 } },
+                .{ .name = "parent_operation_id", .type = .int, .nullable = true, .range = .{ .min = 1 } },
+                .{ .name = "turn_id", .type = .int, .nullable = true, .range = .{ .min = 1 } },
+                .{ .name = "choice_model", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 256 } }, .nullable = true },
+                .{ .name = "choice_connection", .text_role = .exact, .type = provider_column.type, .nullable = true, .check = r.of("@initial(choice_connection,'a-z') AND @charset(choice_connection,'a-z0-9_-')", .{}) },
+                .{ .name = "capture_count", .type = .int, .range = .{ .min = 0 } },
+            }),
+            .primary_key = &create_key,
+            .uniques = &.{ &.{"target_ref"}, &.{"target_seq"} },
+            .checks = &.{
+                r.of("(source='configure')=(task_content_id IS NULL)", .{}),
+                r.of("task_content_id IS NOT NULL OR capture_count=0", .{}),
+                r.of("(catalog_content_id IS NULL)=(instruction_entry_content_id IS NULL)", .{}),
+                r.of("(source IN ('attached_agent','standalone_agent'))=(action_id IS NOT NULL)", .{}),
+                r.of("(action_id IS NULL)=(parent_operation_id IS NULL) AND (action_id IS NULL)=(turn_id IS NULL)", .{}),
+                r.of("(choice_model IS NULL)=(choice_connection IS NULL) AND (choice_model IS NULL OR action_id IS NOT NULL)", .{}),
+            },
+            .foreign_keys = &.{
+                references("instructions_content_id", "content", content_reference),
+                references("output_schema_content_id", "content", content_reference),
+                references("compaction_instructions_content_id", "content", content_reference),
+                references("metadata_content_id", "content", content_reference),
+                references("tool_set_id", "tool_set", &.{"tool_set_id"}),
+                references("loaded_tool_set_id", "tool_set", &.{"tool_set_id"}),
+                references("app_tool_set_id", "tool_set", &.{"tool_set_id"}),
+                references("catalog_content_id", "content", content_reference),
+                references("instruction_entry_content_id", "content", content_reference),
+                references("task_content_id", "content", content_reference),
+            },
+            .owned_through = &.{references("sender_ref", "session", session_reference)},
+            .owner = "sender_ref",
+            .without_rowid = true,
+        },
+        .{
+            .name = "session_create_capture",
+            .columns = &(create_columns ++ [_]Column{
+                .{ .name = "ordinal", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "kind", .type = .{ .tag = &.{ "skill", "agents_md" } } },
+                .{ .name = "name", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 64 } }, .nullable = true, .charset = "a-z0-9-" },
+                .{ .name = "directory", .text_role = .content, .type = .{ .text = .{ .min = 1, .max = 4096 } }, .nullable = true },
+                .{ .name = "content_id", .type = .int, .range = .{ .min = 1 } },
+            }),
+            .primary_key = &(create_key ++ .{"ordinal"}),
+            .checks = &.{
+                r.of("(kind='skill')=(name IS NOT NULL) AND (kind='agents_md')=(directory IS NOT NULL)", .{}),
+            },
+            .foreign_keys = &.{references("content_id", "content", content_reference)},
             .owned_through = &.{references("sender_ref", "session", session_reference)},
             .owner = "sender_ref",
             .without_rowid = true,
@@ -1098,6 +1195,8 @@ const written_indexes = [_]Index{
     .{ .name = "command_stop_exclusion", .table = "command", .columns = &.{ "session_ref", "admission_cutoff", "stop_position" } },
     .{ .name = "command_stop_position", .table = "command", .columns = &.{ "session_ref", "stop_position" } },
     .{ .name = "command_stop_turn", .table = "command", .columns = &.{"selected_turn_id"} },
+    .{ .name = "session_child_since", .table = "session_child", .columns = &.{ "sender_ref", "sender_seq", "retired", "since" } },
+    .{ .name = "session_create_command", .table = "session_create", .columns = &.{ "command_key", "target_seq" } },
     .{ .name = "session_outbox_pending", .table = "session_outbox", .columns = &.{ "answer", "outbox_id", "sender_ref", "sender_seq", "target_ref", "target_seq" } },
     .{ .name = "session_outbox_target", .table = "session_outbox", .columns = &.{ "answer", "target_ref", "sender_ref", "outbox_id" } },
     .{ .name = "session_inbox_open", .table = "session_inbox", .columns = &.{ "applied_at", "kind", "target_ref", "inbox_id" } },

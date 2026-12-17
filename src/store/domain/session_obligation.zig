@@ -4,6 +4,7 @@ const change_ring = @import("../../change_ring.zig");
 const obligation_rule = @import("../../obligation_rule.zig");
 const session_id = @import("../../session_id.zig");
 const rsql = @import("../rsql.zig");
+const peer = @import("peer.zig");
 const session_inbox = @import("session_inbox.zig");
 
 pub const read = rsql.Read(.{
@@ -24,8 +25,8 @@ pub fn firstChildSql(comptime parent: []const u8, comptime exclusion: []const u8
         " AND obligation_since IS NOT NULL" ++ exclusion ++ " ORDER BY obligation_since,session_ref LIMIT 1)";
 }
 
-fn openTurnSql(comptime session: []const u8) []const u8 {
-    return "(SELECT admitted_at FROM admission WHERE admission_id=(SELECT t.first_admission_id FROM turn t @index(turn_open) WHERE t.outcome_at=0 AND t.session_ref=" ++ session ++ "))";
+fn openTurnSql(comptime session: []const u8, comptime owner: []const u8) []const u8 {
+    return "(SELECT admitted_at FROM admission WHERE " ++ owner ++ "admission_id=(SELECT t.first_admission_id FROM turn t @index(turn_open) WHERE t.outcome_at=0 AND t.session_ref=" ++ session ++ "))";
 }
 
 fn queuedInputSql(comptime session: []const u8) []const u8 {
@@ -92,9 +93,13 @@ comptime {
     std.debug.assert(obligation_rule.max_chains == @typeInfo(Args).@"struct".field_names.len);
 }
 
-const fact_columns = ",s.parent_ref,s.obligation_since AS saved," ++
-    openTurnSql("s.session_ref") ++ " AS open_turn," ++
-    queuedInputSql("s.session_ref") ++ " AS queued_input," ++
+fn localColumns(comptime owner: []const u8) []const u8 {
+    return ",s.parent_ref,s.obligation_since AS saved," ++
+        openTurnSql("s.session_ref", owner) ++ " AS open_turn," ++
+        queuedInputSql("s.session_ref") ++ " AS queued_input,";
+}
+
+const fact_columns = localColumns("") ++
     publicationSql("s.session_ref") ++ " AS publication," ++
     owedMessageSql("s.session_ref") ++ " AS owed_message," ++
     firstChildSql("s.session_ref", "") ++ " AS child ";
@@ -202,11 +207,12 @@ pub fn reconcile(a: anytype, changed: []const rsql.SessionHead) !void {
 const Update = struct { since: ?u64 };
 
 fn decide(found: anytype) ?Update {
+    const local = @TypeOf(found.*) == ReconcileSet.edge_facts.Row;
     const decided = obligation_rule.since(.{
         .open_turn = rsql.Positive.optional(found.open_turn),
         .queued_input = rsql.Positive.optional(found.queued_input),
-        .publication = rsql.Positive.optional(found.publication),
-        .owed_message = rsql.Positive.optional(found.owed_message),
+        .publication = if (local) null else rsql.Positive.optional(found.publication),
+        .owed_message = if (local) null else rsql.Positive.optional(found.owed_message),
         .child = rsql.Positive.optional(found.child),
     });
     if (obligation_rule.differs(decided, rsql.Positive.optional(found.saved)))
@@ -235,6 +241,27 @@ pub const ReconcileSet = struct {
         .cardinality = .each,
     });
 
+    const edge_facts = rsql.Read(.{
+        .sql = "SELECT k.id,s.session_ref,s.workspace_key,s.created_seq,s.parent_seq" ++ localColumns("session_ref=s.session_ref AND ") ++
+            "(SELECT c.since FROM session_child c @index(session_child_since) WHERE c.sender_ref=s.session_ref AND c.sender_seq=s.created_seq " ++
+            "AND c.retired=0 AND c.since IS NOT NULL ORDER BY c.since LIMIT 1) AS child " ++
+            "FROM @rows(?1) k JOIN session s ON s.session_ref=k.session",
+        .Args = Read.Args,
+        .Row = struct {
+            id: u64,
+            session_ref: Ref,
+            workspace_key: rsql.Positive,
+            created_seq: u64,
+            parent_seq: ?u64,
+            parent_ref: ?Ref,
+            saved: ?rsql.Positive,
+            open_turn: ?rsql.Positive,
+            queued_input: ?rsql.Positive,
+            child: ?rsql.Positive,
+        },
+        .cardinality = .each,
+    });
+
     const SetLevel = LevelFor(Read.Row, Read.Args.max);
 
     pub fn run(writer: anytype, keys: []const change_ring.Id, comptime Write: type) !void {
@@ -245,24 +272,38 @@ pub const ReconcileSet = struct {
         while (true) {
             var level = SetLevel.gather(chains);
             if (level.count == 0) return;
-            var batch: Read.Args.Buffer = .{};
-            for (level.places[0..level.count], 0..) |place, i| batch.add(.{ .id = i, .session = place });
-            writer.readEach(Read, batch.args(), batch.count, &level);
-            try writer.stepQueued();
-
-            var changes: Write.Args.Buffer = .{};
-            for (level.rows[0..level.count], level.places[0..level.count], 0..) |*row, *place, i| {
-                const found = if (row.*) |*each| each else continue;
-                if (found.id != i) return error.CorruptStore;
-                writer.store.touchedSessions().touch(place, found.workspace_key.get());
-                const update = decide(found) orelse continue;
-                changes.add(.{ .session = place.*, .since = update.since });
-            }
-            if (changes.count != 0) {
-                writer.writeCount(Write, changes.args(), changes.count);
-                try writer.stepQueued();
-            }
+            try reconcileLevel(Read, writer, &level, Write);
             try level.advance(chains);
+        }
+    }
+
+    pub fn fromEdges(writer: anytype, keys: []const change_ring.Id, comptime Write: type) !void {
+        if (keys.len == 0) return;
+        var level: LevelFor(edge_facts.Row, Read.Args.max) = .{};
+        for (keys) |key| level.add(key);
+        try reconcileLevel(edge_facts, writer, &level, Write);
+    }
+
+    fn reconcileLevel(comptime Source: type, writer: anytype, level: anytype, comptime Write: type) !void {
+        var batch: Read.Args.Buffer = .{};
+        for (level.places[0..level.count], 0..) |place, i| batch.add(.{ .id = i, .session = place });
+        writer.readEach(Source, batch.args(), batch.count, level);
+        try writer.stepQueued();
+
+        var changes: Write.Args.Buffer = .{};
+        var mail: peer.Snapshots = .{};
+        for (level.rows[0..level.count], level.places[0..level.count], 0..) |*row, *place, i| {
+            const found = if (row.*) |*each| each else if (Source == edge_facts) return error.CorruptStore else continue;
+            if (found.id != i) return error.CorruptStore;
+            writer.store.touchedSessions().touch(place, found.workspace_key.get());
+            const update = decide(found) orelse continue;
+            changes.add(.{ .session = place.*, .since = update.since });
+            if (Source == edge_facts) try mail.add(writer, found, update.since);
+        }
+        if (changes.count != 0) {
+            writer.writeCount(Write, changes.args(), changes.count);
+            if (Source == edge_facts) mail.publish(writer);
+            try writer.stepQueued();
         }
     }
 };
@@ -274,27 +315,31 @@ fn refOf(value: ?Ref) ?obligation_rule.Ref {
     return bytes[0..session_id.bytes].*;
 }
 
-fn parentUnlessGone(comptime column: []const u8) []const u8 {
-    return "CASE WHEN " ++ session_inbox.present(column) ++ " THEN " ++ column ++ " END";
-}
-
 pub const Oracle = if (@import("builtin").is_test) struct {
-    const path_sql = "WITH RECURSIVE obligation_walk(origin_ref,session_ref,parent_ref) AS (" ++
-        "SELECT origin.session_ref,origin.session_ref," ++ parentUnlessGone("origin.parent_ref") ++ " FROM session origin WHERE origin.session_ref IN (?1,?2,?3,?4) UNION " ++
-        "SELECT p.origin_ref,s.session_ref," ++ parentUnlessGone("s.parent_ref") ++ " FROM session s JOIN obligation_walk p ON s.session_ref=p.parent_ref)," ++
-        "obligation_path(session_ref,parent_ref) AS (SELECT DISTINCT session_ref,parent_ref FROM obligation_walk) ";
-    const projection_sql = path_sql[0 .. path_sql.len - 1] ++ "," ++
-        "obligation_inputs(session_ref,since) AS (" ++
-        "SELECT p.session_ref," ++ openTurnSql("p.session_ref") ++ " FROM obligation_path p UNION ALL " ++
-        "SELECT p.session_ref," ++ queuedInputSql("p.session_ref") ++ " FROM obligation_path p),obligation_publications(session_ref,since) AS (" ++
-        "SELECT p.session_ref," ++ publicationSql("p.session_ref") ++ " FROM obligation_path p UNION ALL " ++
-        "SELECT p.session_ref," ++ owedMessageSql("p.session_ref") ++ " FROM obligation_path p)," ++
-        "obligation_seeds(session_ref,since) AS (SELECT session_ref,since FROM obligation_inputs UNION ALL SELECT session_ref,since FROM obligation_publications UNION ALL " ++
-        "SELECT p.session_ref," ++ firstChildSql("p.session_ref", " AND session_ref NOT IN (SELECT session_ref FROM obligation_path)") ++ " FROM obligation_path p)," ++
-        "obligation_owed(session_ref,since) AS (SELECT session_ref,since FROM obligation_seeds WHERE since IS NOT NULL UNION " ++
-        "SELECT p.parent_ref,o.since FROM obligation_owed o JOIN obligation_path p ON p.session_ref=o.session_ref WHERE p.parent_ref IS NOT NULL) " ++
-        "SELECT s.session_ref,CASE WHEN NOT EXISTS(SELECT origin_ref FROM obligation_walk GROUP BY origin_ref HAVING sum(CASE WHEN parent_ref IS NULL THEN 1 ELSE 0 END)=0) THEN (SELECT min(o.since) FROM obligation_owed o WHERE o.session_ref=s.session_ref) ELSE 0 END AS owed_since " ++
-        "FROM session s JOIN obligation_path p ON p.session_ref=s.session_ref";
+    const projection_sql = "WITH RECURSIVE obligation_walk(root_ref,session_ref,birth) AS (" ++
+        "SELECT session_ref,session_ref,created_seq FROM session WHERE session_ref" ++ in_level ++ " UNION " ++
+        "SELECT w.root_ref,c.session_ref,c.created_seq FROM obligation_walk w JOIN session c ON c.parent_ref=w.session_ref AND c.parent_seq=w.birth)," ++
+        "seeds(session_ref,since) AS (" ++
+        "SELECT t.session_ref,m.admitted_at FROM turn t JOIN admission m ON m.admission_id=t.first_admission_id WHERE t.outcome_at=0 UNION ALL " ++
+        "SELECT m.session_ref,m.admitted_at FROM admission m WHERE m.turn_id IS NULL AND NOT EXISTS(" ++
+        "SELECT 1 FROM command stop WHERE stop.session_ref=m.session_ref AND stop.admission_cutoff>=m.admission_id) UNION ALL " ++
+        "SELECT f.target_ref,m.admitted_at FROM session_inbox f JOIN session origin ON origin.session_ref=f.source_ref " ++
+        "JOIN action_operation a ON a.action_id=f.source_id JOIN model_call op ON op.operation_id=a.parent_operation_id " ++
+        "JOIN turn t ON t.turn_id=op.turn_id JOIN admission m ON m.admission_id=t.first_admission_id " ++
+        "WHERE f.position IS NULL AND f.applied_at=0 AND f.kind='approval' UNION ALL " ++
+        "SELECT f.target_ref,m.admitted_at FROM session_outbox f JOIN session origin ON origin.session_ref=f.origin_ref AND origin.created_seq=f.origin_seq " ++
+        "JOIN session_state h ON h.session_ref=origin.session_ref JOIN turn t ON t.turn_id=f.cause_position AND t.session_ref=f.origin_ref " ++
+        "JOIN admission m ON m.admission_id=t.first_admission_id WHERE f.kind IN ('ending','input') AND f.answer IS NULL AND t.outcome_code IS NOT NULL " ++
+        "AND NOT (t.outcome_code='cancelled' AND EXISTS(SELECT 1 FROM command st WHERE st.selected_turn_id=t.turn_id AND st.parent_caused=1)) " ++
+        "AND NOT EXISTS(SELECT 1 FROM session_inbox i WHERE i.target_ref=f.target_ref AND i.kind='ending' AND i.source_id=f.cause_position AND i.message_delivered=1)) " ++
+        "SELECT w.root_ref AS session_ref,min(d.since) AS owed_since FROM obligation_walk w LEFT JOIN seeds d ON d.session_ref=w.session_ref GROUP BY w.root_ref";
+
+    const stored = rsql.Read(.{
+        .sql = "SELECT session_ref,obligation_since AS saved FROM session WHERE session_ref" ++ in_level,
+        .Args = Args,
+        .Row = struct { session_ref: Ref, saved: ?rsql.Positive },
+        .cardinality = .each,
+    });
 
     pub const projection = rsql.Read(.{
         .sql = projection_sql,
@@ -317,8 +362,8 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         var level: Level = .{};
         for (sessions) |*session| level.add(session.*);
         const args = scalarArgs(&level);
-        reader.readEach(Oracle.projection, args, std.math.maxInt(u64), oracle);
-        reader.readEach(facts, args, level.count, oracle);
+        reader.readEach(Oracle.projection, args, level.count, oracle);
+        reader.readEach(stored, args, level.count, oracle);
     }
 
     pub fn answers(oracle: *const @This(), at: usize) Answers {
@@ -330,8 +375,8 @@ pub const Oracle = if (@import("builtin").is_test) struct {
             Oracle.projection.Row => for (oracle.held[0..oracle.count], oracle.derived[0..oracle.count]) |*held, *into| {
                 if (std.mem.eql(u8, held, row.session_ref.slice())) into.* = rsql.Positive.optional(row.owed_since);
             },
-            FactsRow => for (oracle.held[0..oracle.count], oracle.saved[0..oracle.count]) |*held, *into| {
-                if (std.mem.eql(u8, held, &row.session.ref)) into.* = rsql.Positive.optional(row.saved);
+            stored.Row => for (oracle.held[0..oracle.count], oracle.saved[0..oracle.count]) |*held, *into| {
+                if (std.mem.eql(u8, held, row.session_ref.slice())) into.* = rsql.Positive.optional(row.saved);
             },
             else => @compileError("the obligation oracle reads no " ++ @typeName(@TypeOf(row.*))),
         }
@@ -352,6 +397,17 @@ test "the oracle walks the tree in one recursive statement and answers one row p
     const rendered = Oracle.projection.sql;
     try std.testing.expect(std.mem.startsWith(u8, rendered, "WITH RECURSIVE obligation_walk("));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered, "WITH RECURSIVE obligation_walk("));
-    try std.testing.expect(std.mem.endsWith(u8, rendered, "FROM session s JOIN obligation_path p ON p.session_ref=s.session_ref"));
+    for ([_][]const u8{ "session_child", "obligation_since", "last_mail_id" }) |name| {
+        try std.testing.expect(std.mem.indexOf(u8, rendered, name) == null);
+    }
     try std.testing.expectEqual(@as(usize, 2), @typeInfo(Oracle.projection.Row).@"struct".field_types.len);
+}
+
+test "one hop reads only the owner's work and live registered child times" {
+    const rendered = ReconcileSet.edge_facts.sql;
+    try std.testing.expectEqual(1, std.mem.count(u8, rendered, "JOIN session "));
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "session_child_since") != null);
+    for ([_][]const u8{ "RECURSIVE", "FROM session ", "session_outbox", "session_inbox", "session_obligation_parent" }) |name| {
+        try std.testing.expect(std.mem.indexOf(u8, rendered, name) == null);
+    }
 }

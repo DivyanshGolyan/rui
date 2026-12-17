@@ -42,7 +42,7 @@ pub const Input = union(enum) {
 
 const Boundary = enum { prose, label };
 const LabelNeighbor = enum(u8) { bang = '!', bracket = '[', alt_end = ']' };
-const Byte = struct { value: u8, literal_ticks: bool, code_bytes: ?*const Bits = null };
+const Byte = struct { value: u8, literal_ticks: bool, literal_emphasis: bool = false, code_bytes: ?*const Bits = null };
 const Code = struct { start: usize, width: usize };
 const Replay = struct { end_of_opener: usize, emit_prefix: bool };
 
@@ -60,7 +60,7 @@ pub const Effect = union(enum) {
     render_code: usize,
     mark_code: Code,
     replay_code: Replay,
-    replay_links: u3,
+    replay_links: struct { width: u3, literal_emphasis: bool },
     retry_emphasis: u8,
 };
 
@@ -134,6 +134,7 @@ fn push(self: *Inline, input: Byte, span: []const u8) Step {
             return .{ .effect = .text };
         }
         if (byte == '*' or byte == '_') {
+            if (input.literal_emphasis) return .{ .effect = .text };
             self.run = .{ .emphasis = .{ .marker = byte, .left = previous } };
         } else if (tick) {
             self.run = .code;
@@ -152,7 +153,8 @@ fn push(self: *Inline, input: Byte, span: []const u8) Step {
         }
         emphasis.opening = false;
         const eligible = !escaped and !self.ticks.active();
-        if (eligible and (byte == emphasis.marker or tick) and retained < limit) {
+        if (self.retention == .literal and eligible and !tick and byte != emphasis.marker) return .{ .effect = .prose };
+        if (self.retention == .candidate and eligible and (byte == emphasis.marker or tick) and retained < limit) {
             if (input.code_bytes) |bits| if (pendingLinkStart(span, bits, emphasis.links.search_from)) |start| {
                 emphasis.links = .{ .deferred = .{ .start = @intCast(start), .marker = @intCast(retained) } };
                 return .{ .effect = .append };
@@ -172,6 +174,30 @@ fn push(self: *Inline, input: Byte, span: []const u8) Step {
     if (retained < limit) return .{ .effect = .append };
     self.retention = .literal;
     return .{ .effect = .overflow };
+}
+
+pub fn streamingEmphasis(self: *const Inline) bool {
+    return self.run == .emphasis and self.retention == .literal;
+}
+
+pub fn restartEmphasis(self: *Inline) u3 {
+    const emphasis = self.run.emphasis;
+    self.* = .{
+        .run = .{ .emphasis = .{ .marker = emphasis.marker, .width = emphasis.width, .left = emphasis.marker, .opening = false } },
+        .previous = emphasis.marker,
+        .retention = .literal,
+    };
+    return emphasis.width;
+}
+
+pub fn beforeCloser(self: *const Inline, bytes: []const u8) usize {
+    if (!self.streamingEmphasis()) return bytes.len;
+    var emphasis = self.run.emphasis;
+    const text = std.mem.trimEnd(u8, bytes, &.{emphasis.marker});
+    if (text.len == 0 or bytes.len - text.len != emphasis.width) return bytes.len;
+    emphasis.left = text[text.len - 1];
+    emphasis.closer = emphasis.width;
+    return if (emphasis.closes(' ')) text.len else bytes.len;
 }
 
 pub fn bit(bits: *const Bits, index: usize) bool {
@@ -253,10 +279,12 @@ fn closeEmphasisBefore(self: *Inline, following: u8) ?Effect {
 fn recoverLinks(self: *Inline, span: []const u8) ?Effect {
     if (self.run == .emphasis and self.retention == .candidate) {
         const width = self.run.emphasis.width;
-        if (span.len > width and std.mem.indexOfAny(u8, span[width..], "[<") != null) {
+        const suffix = span[width..];
+        const explicit = std.mem.indexOfAny(u8, suffix, "[<") != null;
+        if (explicit or std.mem.indexOfScalar(u8, suffix, '/') != null) {
             self.clearRun();
             self.previous = span[width - 1];
-            return .{ .replay_links = width };
+            return .{ .replay_links = .{ .width = width, .literal_emphasis = !explicit } };
         }
     }
     return null;
@@ -374,8 +402,9 @@ test "inline delimiter recovery settles a complete span before handing an unesca
 }
 
 test "inline delimiter recovery retries abandoned code and replays link candidates only in prose" {
-    const cases = [_]struct { suffix: []const u8, has_link_candidate: bool }{
+    const cases = [_]struct { suffix: []const u8, has_link_candidate: bool, literal_emphasis: bool = false }{
         .{ .suffix = "plain text", .has_link_candidate = false },
+        .{ .suffix = "/tmp/demo.zig", .has_link_candidate = true, .literal_emphasis = true },
         .{ .suffix = "[ok](/p)", .has_link_candidate = true },
         .{ .suffix = "![ok](/p)", .has_link_candidate = true },
         .{ .suffix = "<https://x.test>", .has_link_candidate = true },
@@ -395,7 +424,7 @@ test "inline delimiter recovery retries abandoned code and replays link candidat
                     const replayed = span[ticks.len + 1 ..];
                     try expectBytes(&state, replayed, .append);
                     const expected: Step = if (boundary == .prose and case.has_link_candidate)
-                        .{ .effect = .{ .replay_links = emphasis.len }, .again = true }
+                        .{ .effect = .{ .replay_links = .{ .width = emphasis.len, .literal_emphasis = case.literal_emphasis } }, .again = true }
                     else
                         .{ .effect = .emit_unmatched_emphasis };
                     try std.testing.expectEqualDeep(expected, state.step(end, replayed));

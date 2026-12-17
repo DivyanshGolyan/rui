@@ -166,7 +166,7 @@ pub fn queueCloseOr(a: anytype, positions: *store_access.Positions, turn_id: u64
         .report_code_cut = report.code.cut,
         .report_message_cut = report.message.cut,
     });
-    positions.closed(a, position, turn_id);
+    try positions.closed(a, turn_id);
 }
 
 pub fn queueStopCompletion(a: anytype, ready: stopped_turn.Result, turn_id: u64) !void {

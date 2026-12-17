@@ -1316,37 +1316,6 @@ pub const schema = struct {
         }
     }
 
-    pub fn sessionColumns(comptime table: []const u8) []const []const u8 {
-        comptime {
-            @setEvalBranchQuota(100_000);
-            if (!carriesSessions(table)) return &.{};
-            const owning = "session_ref";
-            var columns: []const []const u8 = &.{owning};
-            for (session_references[tableAt(table)]) |column| {
-                if (std.mem.eql(u8, column, owning)) continue;
-                for (tables[tableAt(table)].columns) |each| if (std.mem.eql(u8, each.name, column) and each.read_by == .both) {
-                    columns = columns ++ .{column};
-                };
-            }
-            return columns;
-        }
-    }
-
-    pub fn readByBoth(comptime table: []const u8) []const []const u8 {
-        comptime {
-            for (tables) |candidate| {
-                if (!std.mem.eql(u8, candidate.name, table)) continue;
-                var columns: []const []const u8 = &.{};
-                for (candidate.columns) |column| if (column.read_by == .both) {
-                    columns = columns ++ .{column.name};
-                };
-                if (columns.len != 0 and sessionColumns(table).len != 2) @compileError("schema: only a table that names two Sessions reads a column by both: " ++ table);
-                return columns;
-            }
-            @compileError("schema: no table named " ++ table);
-        }
-    }
-
     pub fn isNullable(comptime table: []const u8, comptime column: []const u8) bool {
         comptime {
             for (tables) |candidate| {
@@ -2954,7 +2923,7 @@ fn sessionError(comptime parsed: Parsed, comptime Args: type) ?[]const u8 {
             if (parsed.statement == .insert and schema.ownerOf(table) == .interned) return null;
             if (!writesByKey(parsed)) return "rsql: a set write pins its owning Session to @rows.session";
             if (parsed.statement == .update) for (parsed.statement.update.assigned) |name| {
-                for (schema.sessionColumns(table)) |column| if (std.mem.eql(u8, name, column)) return "rsql: a set update cannot move a Session";
+                if (std.mem.eql(u8, name, "session_ref")) return "rsql: a set update cannot move a Session";
             };
             return null;
         }
@@ -2965,51 +2934,33 @@ fn sessionError(comptime parsed: Parsed, comptime Args: type) ?[]const u8 {
             if (heads != 0) return "rsql: " ++ table ++ " carries no Sessions; bind no SessionHead";
             return null;
         }
-        const columns = schema.sessionColumns(table);
         const named = distinct(parsed.sessions);
-        const sessionless = named.len == 0 and parsed.statement == .insert and parsed.statement.insert.values == .row and
-            for (columns) |column| (if (!schema.isNullable(table, column)) break false) else true;
-        if ((named.len == 0 and !sessionless) or named.len > columns.len) return if (columns.len == 1)
-            "rsql: a write to " ++ table ++ " names its Session exactly once, as @session(?k)"
-        else
-            "rsql: a write to " ++ table ++ " names each of its Sessions at most once, and one at least, as @session(?k)";
+        const sessionless = named.len == 0 and parsed.statement == .insert and parsed.statement.insert.values == .row and schema.isNullable(table, "session_ref");
+        if ((named.len == 0 and !sessionless) or named.len > 1) return "rsql: a write to " ++ table ++ " names its Session exactly once, as @session(?k)";
         for (named) |k| {
-            if (k > fields.len or fields[k - 1] != SessionHead or (columns.len == 1 and heads != 1))
-                return if (columns.len == 1) "rsql: @session(?k) binds the one SessionHead field of Args" else "rsql: @session(?k) binds a SessionHead field of Args";
+            if (k > fields.len or fields[k - 1] != SessionHead or heads != 1) return "rsql: @session(?k) binds the one SessionHead field of Args";
             if (parsed.uses[k - 1] != occurrences(parsed.sessions, k)) return "rsql: the SessionHead ?k binds is used only in @session(?k)";
         }
         if (heads != named.len) return "rsql: every SessionHead of Args is bound by its own @session(?k)";
         const refs = tableRefs(parsed.queries);
         const tied = tiedRefs(parsed.queries, null);
-        const misplaced = "rsql: an UPDATE or DELETE names its Session as the conjunct " ++ columns[0] ++ "=@session(?k) of its WHERE";
+        const misplaced = "rsql: an UPDATE or DELETE names its Session as the conjunct session_ref=@session(?k) of its WHERE";
         const refusal: ?[]const u8 = switch (parsed.statement) {
             .select => unreachable,
             .insert => |insert| switch (insert.values) {
-                .row => |row| insertSessionError(table, columns, insert.columns, row, named.len),
+                .row => |row| insertSessionError(table, insert.columns, row, named.len),
                 .select => |select| copy: {
-                    if (columns.len != 1 or !std.mem.eql(u8, columns[0], "session_ref") or schema.isNullable(table, "session_ref"))
+                    if (schema.isNullable(table, "session_ref"))
                         break :copy "rsql: an INSERT ... SELECT copies one Session's row; " ++ table ++ " names its Sessions otherwise";
                     const at = (sessionSlot(insert.columns, "session_ref") catch break :copy copied_message) orelse break :copy copied_message;
                     break :copy copyError(parsed.queries, select, at, insert.columns.len);
                 },
             },
             .update => |update| update: {
-                for (update.assigned) |name| for (columns) |column| if (std.mem.eql(u8, name, column)) break :update misplaced;
-                if (!tied[refIndex(refs, .{ .query = queryAt(parsed.queries, update.query), .source = 0 })]) break :update misplaced;
-                if (columns.len == 1) break :update null;
-                const sender_tied = ties(update.where, table, columns[1]);
-                if (named.len == 2 and !sender_tied)
-                    break :update "rsql: an UPDATE of " ++ table ++ " names its second Session as the conjunct " ++ columns[1] ++ "=@session(?j) of its WHERE";
-                if (sender_tied or nulls(update.where, table, columns[1])) break :update null;
-                for (update.assigned) |name| for (schema.readByBoth(table)) |both| if (std.mem.eql(u8, name, both))
-                    break :update "rsql: " ++ table ++ "." ++ both ++ " is read by its sender too; an UPDATE of it has the conjunct " ++
-                        columns[1] ++ "=@session(?j) or " ++ columns[1] ++ " IS NULL";
-                break :update null;
+                for (update.assigned) |name| if (std.mem.eql(u8, name, "session_ref")) break :update misplaced;
+                break :update if (tied[refIndex(refs, .{ .query = queryAt(parsed.queries, update.query), .source = 0 })]) null else misplaced;
             },
-            .delete => |delete| delete: {
-                if (columns.len > 1) break :delete "rsql: a DELETE from " ++ table ++ " would drop two Sessions' facts; no writer deletes them";
-                break :delete if (tied[refIndex(refs, .{ .query = queryAt(parsed.queries, delete.query), .source = 0 })]) null else misplaced;
-            },
+            .delete => |delete| if (tied[refIndex(refs, .{ .query = queryAt(parsed.queries, delete.query), .source = 0 })]) null else misplaced,
         };
         if (refusal) |message| return message;
         for (refs, tied) |ref, done| {
@@ -3038,7 +2989,7 @@ fn occurrences(comptime markers: []const usize, comptime k: usize) usize {
 
 fn untiedMessage(comptime table: []const u8, comptime alias: []const u8) []const u8 {
     comptime {
-        const column = schema.sessionColumns(table)[0];
+        const column = "session_ref";
         const named = if (std.mem.eql(u8, alias, table)) table else table ++ " " ++ alias;
         return "rsql: a write ties every table it reads to its Session; " ++ named ++ " needs, in its own query, the conjunct " ++
             alias ++ "." ++ column ++ "=@session(?k) or " ++ alias ++ "." ++ column ++ " equal to a tied table's Session column";
@@ -3056,27 +3007,21 @@ fn sessionSlot(comptime listed: []const []const u8, comptime column: []const u8)
 
 fn insertSessionError(
     comptime table: []const u8,
-    comptime columns: []const []const u8,
     comptime listed: []const []const u8,
     comptime row: []const Expr,
     comptime heads: usize,
 ) ?[]const u8 {
     comptime {
         if (row.len != listed.len) return "rsql: an INSERT gives one value per column";
-        var placed: []const usize = &.{};
-        for (columns) |column| {
-            const inserted = "rsql: an INSERT names its Session as the " ++ column ++ " value of its VALUES row";
-            const slot = sessionSlot(listed, column) catch return inserted;
-            if (slot) |at| switch (row[at]) {
-                .session => |k| {
-                    if (occurrences(placed, k) != 0) return "rsql: an INSERT names each of its Sessions with its own SessionHead";
-                    placed = placed ++ .{k};
-                },
-                .constant => |text| if (!std.ascii.eqlIgnoreCase(text, "NULL") or !schema.isNullable(table, column)) return inserted,
-                else => return inserted,
-            } else if (!schema.isNullable(table, column)) return inserted;
-        }
-        if (placed.len != heads) return "rsql: an INSERT gives each SessionHead as a Session column's value";
+        const inserted = "rsql: an INSERT names its Session as the session_ref value of its VALUES row";
+        var placed: usize = 0;
+        const slot = sessionSlot(listed, "session_ref") catch return inserted;
+        if (slot) |at| switch (row[at]) {
+            .session => placed = 1,
+            .constant => |text| if (!std.ascii.eqlIgnoreCase(text, "NULL") or !schema.isNullable(table, "session_ref")) return inserted,
+            else => return inserted,
+        } else if (!schema.isNullable(table, "session_ref")) return inserted;
+        if (placed != heads) return "rsql: an INSERT gives each SessionHead as a Session column's value";
         return null;
     }
 }
@@ -3132,24 +3077,6 @@ fn tiedRefs(comptime queries: []const Query, comptime seed: ?usize) []const bool
         @setEvalBranchQuota(1_000_000);
         return ownerTies(queries, tableRefs(queries), seed).pinned;
     }
-}
-
-fn ties(comptime where: Expr, comptime table: []const u8, comptime column: []const u8) bool {
-    for (conjuncts(where)) |term| {
-        if (term != .equality) continue;
-        const named = term.equality[0];
-        if (named == .column and std.mem.eql(u8, named.column.name, column) and
-            (named.column.table == null or std.mem.eql(u8, named.column.table.?, table)) and term.equality[1] == .session) return true;
-    }
-    return false;
-}
-
-fn nulls(comptime where: Expr, comptime table: []const u8, comptime column: []const u8) bool {
-    for (conjuncts(where)) |term| {
-        if (term == .is_null and std.mem.eql(u8, term.is_null.name, column) and
-            (term.is_null.table == null or std.mem.eql(u8, term.is_null.table.?, table))) return true;
-    }
-    return false;
 }
 
 fn conjuncts(comptime condition: Expr) []const Expr {
@@ -4622,7 +4549,6 @@ test "tableDigest moves with every field of a table, a column and an index, and 
             .initial = "a-z",
             .charset = "a-z",
             .check = .{ .int = 1 },
-            .read_by = .both,
             .engines = .sqlite,
             .sqlite_added = true,
             .holds = .value,
@@ -4978,42 +4904,25 @@ test "a write names its Session with @session on its table's own session_ref" {
     try std.testing.expectEqualStrings("rsql: an INSERT writes one VALUES row", comptime statementError(.write, "INSERT INTO command(command_key,session_ref,selected_turn_id,admission_cutoff,stopped_at) VALUES(?1,@session(?2),?3,0,@now),(?1,'other',?3,0,@now)", Stop, void).?);
 }
 
-test "a Message's write names its two Sessions, each on its own column" {
-    const Sent = struct { id: u64, session: SessionHead, key: []const u8, content_id: u64, position: u64, sender: SessionHead };
+test "a Message's write names only its target; the sender is data" {
+    const Sent = struct { id: u64, session: SessionHead, key: []const u8, content_id: u64, position: u64, sender: []const u8 };
     const Person = struct { id: u64, session: SessionHead, key: []const u8, content_id: u64, position: u64 };
     const columns = "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,sender_session_ref) ";
-    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, columns ++ "VALUES(?1,@session(?2),?3,?4,?5,@now,@session(?6))", Sent, void));
+    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, columns ++ "VALUES(?1,@session(?2),?3,?4,?5,@now,?6)", Sent, void));
     try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, columns ++ "VALUES(?1,@session(?2),?3,?4,?5,@now,NULL)", Person, void));
-    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at) VALUES(?1,@session(?2),?3,?4,?5,@now)", Person, void));
-    try std.testing.expectEqual(2, Write(.{ .sql = columns ++ "VALUES(?1,@session(?2),?3,?4,?5,@now,@session(?6))", .Args = Sent, .expect = .{ .at_most = 1 } }).session_fields.len);
+    try std.testing.expectEqual(1, Write(.{ .sql = columns ++ "VALUES(?1,@session(?2),?3,?4,?5,@now,?6)", .Args = Sent, .expect = .{ .at_most = 1 } }).session_fields.len);
 
-    const sender = "rsql: an INSERT names its Session as the sender_session_ref value of its VALUES row";
-    try std.testing.expectEqualStrings("rsql: every SessionHead of Args is bound by its own @session(?k)", comptime statementError(.write, columns ++ "VALUES(?1,@session(?2),?3,?4,?5,@now,?6)", Sent, void).?);
-    try std.testing.expectEqualStrings(sender, comptime statementError(.write, columns ++ "VALUES(?1,@session(?2),?3,?4,?5,@now,coalesce(@session(?6),NULL))", Sent, void).?);
+    const Both = struct { id: u64, session: SessionHead, key: []const u8, content_id: u64, position: u64, sender: SessionHead };
+    try std.testing.expectEqualStrings("rsql: a write to admission names its Session exactly once, as @session(?k)", comptime statementError(.write, columns ++ "VALUES(?1,@session(?2),?3,?4,?5,@now,@session(?6))", Both, void).?);
     try std.testing.expectEqualStrings("rsql: an INSERT names its Session as the session_ref value of its VALUES row", comptime statementError(.write, columns ++ "VALUES(?1,NULL,?3,?4,?5,@now,@session(?2))", Person, void).?);
-    try std.testing.expectEqualStrings("rsql: an INSERT names each of its Sessions with its own SessionHead", comptime statementError(.write, columns ++ "VALUES(?1,@session(?2),?3,?4,?5,@now,@session(?2))", Person, void).?);
-    try std.testing.expectEqualStrings("rsql: an INSERT gives each SessionHead as a Session column's value", comptime statementError(.write, columns ++ "VALUES(?1,@session(?2),?3,@session(?4),?5,@now,NULL)", struct { id: u64, session: SessionHead, key: []const u8, sender: SessionHead, position: u64 }, void).?);
-    try std.testing.expectEqualStrings("rsql: a write to admission names each of its Sessions at most once, and one at least, as @session(?k)", comptime statementError(.write, columns ++ "VALUES(?1,?2,?3,?4,?5,@now,NULL)", struct { id: u64, session: []const u8, key: []const u8, content_id: u64, position: u64 }, void).?);
-    try std.testing.expectEqualStrings("rsql: an INSERT ... SELECT copies one Session's row; admission names its Sessions otherwise", comptime statementError(.write, "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admitted_at) SELECT ?1,session_ref,?3,?4,@now FROM session WHERE session_ref=@session(?2)", struct { id: u64, session: SessionHead, key: []const u8, content_id: u64 }, void).?);
+    try std.testing.expectEqualStrings("rsql: a write to admission names its Session exactly once, as @session(?k)", comptime statementError(.write, columns ++ "VALUES(?1,?2,?3,?4,?5,@now,NULL)", struct { id: u64, session: []const u8, key: []const u8, content_id: u64, position: u64 }, void).?);
 
     const Update = struct { turn_id: u64, session: SessionHead };
     const tie = "rsql: an UPDATE or DELETE names its Session as the conjunct session_ref=@session(?k) of its WHERE";
     try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "UPDATE admission SET turn_id=?1 WHERE session_ref=@session(?2) AND turn_id IS NULL", Update, void));
     try std.testing.expectEqualStrings(tie, comptime statementError(.write, "UPDATE admission SET turn_id=?1 WHERE sender_session_ref=@session(?2)", Update, void).?);
-    try std.testing.expectEqualStrings(tie, comptime statementError(.write, "UPDATE admission SET sender_session_ref=NULL,turn_id=?1 WHERE session_ref=@session(?2)", Update, void).?);
     try std.testing.expectEqualStrings("rsql: expected a name at '('", comptime statementError(.write, "UPDATE admission SET (sender_session_ref,turn_id)=(NULL,?1) WHERE session_ref=@session(?2)", Update, void).?);
-    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "UPDATE admission SET turn_id=?1 WHERE session_ref=@session(?2) AND sender_session_ref IS NULL", Update, void));
-    try std.testing.expectEqualStrings("rsql: a DELETE from admission would drop two Sessions' facts; no writer deletes them", comptime statementError(.write, "DELETE FROM admission WHERE session_ref=@session(?2) AND turn_id=?1", Update, void).?);
-    const sender_reads = "rsql: admission.admitted_at is read by its sender too; an UPDATE of it has the conjunct sender_session_ref=@session(?j) or sender_session_ref IS NULL";
-    try std.testing.expectEqualStrings(sender_reads, comptime statementError(.write, "UPDATE admission SET admitted_at=@now WHERE session_ref=@session(?1)", struct { session: SessionHead }, void).?);
-    try std.testing.expectEqualStrings(sender_reads, comptime statementError(.write, "UPDATE admission SET admitted_at=@now WHERE session_ref=@session(?1) AND sender_session_ref IS NOT NULL", struct { session: SessionHead }, void).?);
-    try std.testing.expectEqualStrings(sender_reads, comptime statementError(.write, "UPDATE admission SET admitted_at=@now WHERE session_ref=@session(?1) AND (sender_session_ref IS NULL OR turn_id=1)", struct { session: SessionHead }, void).?);
-    const Both = struct { session: SessionHead, sender: SessionHead };
-    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "UPDATE admission SET admitted_at=@now WHERE session_ref=@session(?1) AND sender_session_ref=@session(?2)", Both, void));
-    try std.testing.expectEqual(2, Write(.{ .sql = "UPDATE admission SET admitted_at=@now WHERE session_ref=@session(?1) AND sender_session_ref=@session(?2)", .Args = Both, .expect = .{ .at_most = 1 } }).session_fields.len);
-    try std.testing.expectEqual(@as(?[]const u8, null), comptime statementError(.write, "UPDATE admission SET admitted_at=@now WHERE session_ref=@session(?1) AND sender_session_ref IS NULL", struct { session: SessionHead }, void));
-    try std.testing.expectEqualStrings("rsql: an UPDATE of admission names its second Session as the conjunct sender_session_ref=@session(?j) of its WHERE", comptime statementError(.write, "UPDATE admission SET turn_id=?1 WHERE session_ref=@session(?2) AND turn_id IN (SELECT turn_id FROM turn WHERE session_ref=@session(?3))", struct { turn_id: u64, session: SessionHead, sender: SessionHead }, void).?);
-    try std.testing.expectEqualStrings("rsql: an UPDATE or DELETE names its Session as the conjunct session_ref=@session(?k) of its WHERE", comptime statementError(.write, "UPDATE turn SET session_ref=(SELECT session_ref FROM session) WHERE turn_id=?1 AND session_ref=@session(?2)", Update, void).?);
+    try std.testing.expectEqualStrings(tie, comptime statementError(.write, "UPDATE turn SET session_ref=(SELECT session_ref FROM session) WHERE turn_id=?1 AND session_ref=@session(?2)", Update, void).?);
 }
 
 test "a write to a table that carries no Sessions names no Session" {
@@ -5455,11 +5364,6 @@ test "a copy takes session_ref from a table its SELECT reads, and every table a 
 test "a copy's other refusals come from the rule that owns each" {
     const tied = "FROM admission WHERE session_ref=@session(?1) AND turn_id=?2 AND admission_id>=?5";
     try std.testing.expectEqualStrings("rsql: a write holds no compound SELECT", comptime writeError(messagesCopy("session_ref", tied ++ " UNION ALL SELECT 'zzzzzz',1,1,1,?2,1,NULL,NULL,1,1"), MessagesCopy, counted_copy).?);
-    try std.testing.expectEqualStrings("rsql: an INSERT ... SELECT copies one Session's row; admission names its Sessions otherwise", comptime writeError(
-        "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admitted_at) SELECT ?1,session_ref,?3,?4,@now FROM admission WHERE session_ref=@session(?2)",
-        struct { id: u64, session: SessionHead, key: []const u8, content_id: u64 },
-        counted_copy,
-    ).?);
     try std.testing.expectEqualStrings("rsql: the SessionHead ?k binds is used only in @session(?k)", comptime writeError(
         entry_columns ++ "SELECT session_ref,coalesce((SELECT max(entry_ordinal) FROM conversation_entry WHERE session_ref=?1),0)+row_number() OVER (ORDER BY admission_id)," ++
             "?3+row_number() OVER (ORDER BY admission_id)-1,1,?2,admission_id,NULL,NULL,content_id,@now FROM admission WHERE session_ref=@session(?1) AND turn_id=?2 AND admission_id>=?4",
@@ -5491,10 +5395,6 @@ test "a copy's other refusals come from the rule that owns each" {
     const Bind = struct { turn_id: u64, session: SessionHead };
     const counted_bind: Expect = .{ .counted = .{ .otherwise = error.SelectionChanged } };
     try std.testing.expectEqual(@as(?[]const u8, null), comptime writeError("UPDATE admission SET turn_id=?1 WHERE session_ref=@session(?2) AND turn_id IS NULL", Bind, counted_bind));
-    try std.testing.expectEqualStrings(
-        "rsql: admission.admitted_at is read by its sender too; an UPDATE of it has the conjunct sender_session_ref=@session(?j) or sender_session_ref IS NULL",
-        comptime writeError("UPDATE admission SET turn_id=?1,admitted_at=@now WHERE session_ref=@session(?2) AND turn_id IS NULL", Bind, counted_bind).?,
-    );
 }
 
 test "SQLite-only spellings MySQL would refuse at PREPARE are refused at build time" {
@@ -5899,16 +5799,15 @@ test "a cohort member never changes the rows of an interned table every Session 
     try std.testing.expectEqual(null, comptime cohortError(Foreign, &.{}));
 }
 
-test "a table's Session columns are its owning reference and the references both Sessions read" {
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "session_ref", "sender_session_ref" }), comptime schema.sessionColumns("admission"));
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"session_ref"}), comptime schema.sessionColumns("session"));
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{}), comptime schema.sessionColumns("session_inbox"));
+test "a table carries Sessions when it names one in session_ref" {
+    try std.testing.expect(comptime schema.carriesSessions("admission"));
+    try std.testing.expect(!comptime schema.carriesSessions("session_inbox"));
     try std.testing.expect(!comptime schema.carriesSessions("action_stop"));
 }
 
 test "a command is owned by the Session it targets, and a stop's session_ref names that same Session" {
     try std.testing.expectEqualStrings("target", comptime schema.owningColumn("command").?);
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"session_ref"}), comptime schema.sessionColumns("command"));
+    try std.testing.expect(comptime schema.carriesSessions("command"));
     const written: []const []const u8 = &.{"command"};
     const cases = .{
         .{ .sql = "SELECT command_seq FROM command WHERE target=?1", .refused = false },
