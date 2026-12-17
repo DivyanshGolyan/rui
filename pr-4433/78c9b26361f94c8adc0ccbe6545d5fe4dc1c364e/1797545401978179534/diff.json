@@ -1,0 +1,81 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "message-revealed",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "message-revealed",
+        "size": "140x40",
+        "files": {
+          "png": "message-revealed@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "78c9b26361f94c8adc0ccbe6545d5fe4dc1c364e",
+        "note": "10b-message-revealed: a click on a sent message shows its time and the copy mark \u29c9 in the blank row under its bubble, and nothing moves",
+        "cells_sha256": "8b42f459195ecc9a700c5c295974efd1394784612cdc9c635300361008592788"
+      }
+    },
+    {
+      "name": "message-revealed",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "message-revealed",
+        "size": "46x30",
+        "files": {
+          "png": "message-revealed@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "78c9b26361f94c8adc0ccbe6545d5fe4dc1c364e",
+        "note": "10b-message-revealed: a click on a sent message shows its time and the copy mark \u29c9 in the blank row under its bubble, and nothing moves",
+        "cells_sha256": "6b70e7829a8bc35d03a1083e1c8ca5a4219b84b775a72f9b492a39613630d85e"
+      }
+    },
+    {
+      "name": "markdown-links",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "markdown-links",
+        "size": "140x40",
+        "files": {
+          "png": "markdown-links@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "78c9b26361f94c8adc0ccbe6545d5fe4dc1c364e",
+        "note": "An inner autolink, a local file URI, a titled path link, nested link text after unmatched backticks in alt text, and brackets in matched inline code",
+        "cells_sha256": "00550df59439cdb18658c0a7c0756ec58328139065c3f5345b47c71841f3a4e8"
+      }
+    },
+    {
+      "name": "markdown-links",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "markdown-links",
+        "size": "46x30",
+        "files": {
+          "png": "markdown-links@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "78c9b26361f94c8adc0ccbe6545d5fe4dc1c364e",
+        "note": "An inner autolink, a local file URI, a titled path link, nested link text after unmatched backticks in alt text, and brackets in matched inline code",
+        "cells_sha256": "5ce9070b3b9418396608109b3b4583ed650a21f42e6dfec7bd9a2e2f97cabfe2"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
