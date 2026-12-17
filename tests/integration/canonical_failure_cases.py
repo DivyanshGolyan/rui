@@ -447,15 +447,19 @@ def interactive_cases(state, binding=False, null_code=False):
                 if line is None:
                     started = json.loads(proxy.exchanges[0][0])["key"]
                     assert f"Use rui request recover {started} to retry the exact original" in errors, errors
-                if not binding:
+                if route == "/v1/activity-page":
+                    assert caller.returncode == 1, caller.returncode
+                    assert errors == (
+                        "\nrui: Read failed: HTTP 500; type: invocation_error; code: canonical_store_failure\n"
+                        f"\nrui: Message accepted; do not resubmit it. Use rui request read-result {accepted_key} for the same Message's answer.\n"
+                    ), errors
+                elif not binding:
                     assert "[internal_unexpected]" in errors, errors
                 elif route == "/v1/configure" and line is not None:
                     assert reason in output and reason not in errors, (output, errors)
                 else:
                     assert "CanonicalStoreFailure" not in errors, errors
                 if route == "/v1/activity-page":
-                    assert f"Message accepted; do not resubmit it. Use rui request read-result {accepted_key} for the same Message's answer." in errors, errors
-                    assert "outcome unconfirmed" not in errors and "Ctrl-R" not in errors, errors
                     assert "Original reserved request:" not in output and "Not confirmed" not in output, output
                     assert BOX_TOP_RIGHT not in output, "fatal Activity read resumed the composer"
                     assert proxy.mutations == [("/v1/message", accepted_request)], "fatal read retransmitted Message"
