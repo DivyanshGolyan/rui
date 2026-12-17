@@ -67,7 +67,6 @@ const insert_instruction = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-/// A catalog instruction entry whose content is already saved.
 pub const Entry = struct {
     catalog_content_id: u64,
     content_id: u64,
@@ -81,7 +80,6 @@ pub const Entry = struct {
     }
 };
 
-/// Saves a catalog and its instruction as content before any Session row is written.
 pub const Saving = struct {
     encoded: []const u8,
     instruction: []const u8,
@@ -89,7 +87,6 @@ pub const Saving = struct {
     text: content.Import = undefined,
     rows: content.Pair = undefined,
 
-    /// A new Session's catalog: its first entry, when the capture has an instruction.
     pub fn initial(captured: ?*const Initial) error{SkillCatalogUnavailable}!?Saving {
         const value = captured orelse return null;
         const ready = switch (value.*) {

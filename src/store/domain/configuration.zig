@@ -1335,7 +1335,6 @@ const ApplyState = struct {
 
 pub const Birth = struct { ref: [session_id.bytes]u8, seq: u64 };
 
-/// Everything installing a new Session writes, as values: no row of another Session is read to install it.
 pub const Creation = struct {
     birth: Birth,
     workspace_key: u64,
