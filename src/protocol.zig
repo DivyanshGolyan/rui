@@ -849,8 +849,8 @@ fn RequestOf(comptime Custody: type) type {
         read_action_arguments: ReadActionArguments,
         inspect_session: InspectSession,
         list_sessions: ListSessions,
-        diagnostics: struct { store: Bounded(max_store_bytes), request: @import("diagnostic_read.zig").Request = .{} },
         session_search: struct { store: Bounded(max_store_bytes) = .{}, request: session_search.Request = undefined },
+        diagnostics: struct { store: Bounded(max_store_bytes), request: @import("diagnostic_read.zig").Request = .{} },
         activity_page: ActivityPage,
         activity_search: ActivitySearch,
         activity_content: ReadActivityContent,
@@ -4562,6 +4562,32 @@ test "model list refresh and observation require unambiguous selectors" {
         var source: MetadataSource = .{ .input = json };
         var parser = Tested.Parser{ .source = &source };
         if (case.failure) |err| try std.testing.expectError(err, parseForTest(&parser)) else _ = try parseForTest(&parser);
+    }
+}
+
+test "diagnostics requests separate exact subjects from page cursors" {
+    const head = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"diagnostics\",\"store\":\"s\",\"session\":\"k7m2qx\",";
+    const exact = "\"owner\":\"model\",\"id\":\"9\",\"occurrence\":\"1\"";
+    const cases = [_]struct { json: []const u8, one: bool = false, failure: ?anyerror = null }{
+        .{ .json = head ++ exact ++ "}", .one = true },
+        .{ .json = head ++ "\"cursor\":null}" },
+        .{ .json = head ++ exact ++ ",\"cursor\":null}", .failure = error.UnexpectedField },
+        .{ .json = head ++ "\"owner\":\"model\",\"id\":\"9\"}", .failure = error.MissingField },
+        .{ .json = head ++ "\"owner\":\"attempted\",\"id\":\"9\",\"occurrence\":\"0\"}", .failure = error.InvalidCursor },
+    };
+    for (cases) |case| {
+        var source: MetadataSource = .{ .input = case.json };
+        var parser = Tested.Parser{ .source = &source };
+        if (case.failure) |failure| {
+            try std.testing.expectError(failure, parseForTest(&parser));
+            continue;
+        }
+        const request = (try parseForTest(&parser)).diagnostics.request;
+        try std.testing.expectEqualStrings("k7m2qx", request.session.slice());
+        if (case.one) {
+            try std.testing.expectEqual(9, request.selector.one.model.operation);
+            try std.testing.expectEqual(1, request.selector.one.model.attempt);
+        } else try std.testing.expect(request.selector.list == null);
     }
 }
 
