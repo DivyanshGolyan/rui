@@ -14131,7 +14131,7 @@ test "late image support preserves a mixed Mermaid answer and defers replacement
     previews.beginRead().add(key, 1, code);
     previews.install(window, key);
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };
-    const before = previews.retainedBlocks()[0].request(cell, held.size.size(), false, 0);
+    const before = previews.retainedBlocks()[0].request(cell, held.size.size(), false, 0).digest(previews.profile);
     held.screen.anchor.apply(.{ .pin = .{ .key = key } });
     const anchor = held.screen.anchor.anchor;
     const refresh = self.imageRefresh().?;
@@ -14156,14 +14156,15 @@ test "late image support preserves a mixed Mermaid answer and defers replacement
     try std.testing.expectEqualStrings(code, window.text(key).bytes);
     try std.testing.expectEqualDeep(anchor, held.screen.anchor.anchor);
     try std.testing.expectEqual(1, window.entries[0].images.count);
-    try std.testing.expectEqual(2, previews.retainedBlocks().len);
-    const block = &previews.retainedBlocks()[1];
+    try std.testing.expectEqual(1, previews.retainedBlocks().len);
+    const block = &previews.retainedBlocks()[0];
     try std.testing.expectEqual(window.entries[0].inserted, block.inserted);
     try std.testing.expectEqual(0, block.start);
     const after = block.request(cell, held.size.size(), false, 0);
-    try std.testing.expectEqual(before.digest(previews.profile), after.digest(previews.profile));
+    try std.testing.expectEqual(before, after.digest(previews.profile));
+    _ = previews.beginRead();
     try self.showImages(refresh);
-    try std.testing.expectEqual(2, previews.retainedBlocks().len);
+    try std.testing.expectEqual(1, previews.retainedBlocks().len);
     try std.testing.expect(self.imageRefresh() == null);
 }
 

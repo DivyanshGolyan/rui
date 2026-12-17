@@ -4829,7 +4829,7 @@ pub fn testMermaid(comptime pele: ?type) !void {
     anchor.follow();
     const narrow = try testFrameCell(&view, arena.allocator(), 20, 4, cell);
     try std.testing.expectEqual(0, narrow.children.len);
-    try std.testing.expectEqual(200, probe.pending.?.pixels.width);
+    try std.testing.expectEqual(viewport.feedColumn(narrow.size.width, 0).width * cell.width, probe.pending.?.pixels.width);
     _ = try testFrameCell(&view, arena.allocator(), 80, 4, .{});
     try std.testing.expect(probe.pending == null);
     try std.testing.expect(!diagrams.settle(diagrams.running.?, .retry));
