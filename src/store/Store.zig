@@ -1316,7 +1316,8 @@ pub const Store = struct {
         command: *const command_input.SessionStopCommand,
         faults: Faults,
     ) SessionStopReply {
-        const result = transition.apply(self, command_domain.StopSession, .ofStop(command), faults) catch return .infrastructure_failure;
+        var cancel_batch: command_domain.CancellationBatch = undefined;
+        const result = transition.apply(self, command_domain.StopSession, .ofStop(command, &cancel_batch), faults) catch return .infrastructure_failure;
         return self.noteControl(result.reply);
     }
 
@@ -1342,7 +1343,8 @@ pub const Store = struct {
     }
 
     fn archiveSessionHeld(self: *Store, command: *const command_input.SessionArchiveCommand, faults: Faults) SessionArchiveReply {
-        return self.noteControl(transition.apply(self, command_domain.ArchiveSession, .{ .command = command }, faults) catch .infrastructure_failure);
+        var cancel_batch: command_domain.CancellationBatch = undefined;
+        return self.noteControl(transition.apply(self, command_domain.ArchiveSession, .{ .command = command, .scratch = &cancel_batch }, faults) catch .infrastructure_failure);
     }
 
     const ReceiveCreate = command_domain.ReceiveCreate;
@@ -1414,7 +1416,9 @@ pub const Store = struct {
     }
 
     fn receiveStopHeld(self: *Store, mail: *const peer.Envelope, faults: Faults) peer.Receipt {
+        var cancel_batch: command_domain.CancellationBatch = undefined;
         const result = transition.apply(self, command_domain.StopSession, .{
+            .scratch = &cancel_batch,
             .key = mail.key.slice(),
             .session = mail.target(),
             .digest = mail.digest(),
@@ -2341,6 +2345,7 @@ pub const Store = struct {
     };
 
     pub const AttemptResult = struct {
+        evidence: ?@import("../diagnostic.zig").Evidence = null,
         value: ActionValue,
         agents_md: []const agents_md_domain.Candidate = &.{},
         claimant: ?*const [app_call_domain.handle_bytes]u8 = null,
@@ -2368,7 +2373,7 @@ pub const Store = struct {
             .parts => &.{},
         };
         var captures: agents_md_domain.Saving = .{ .candidates = result.agents_md };
-        return transition.apply(self, action_domain.SettleAttempt, .{ .binding = binding, .code = code, .result = text, .saving = saving, .captures = &captures, .io = self.io, .claimant = result.claimant }, faults);
+        return transition.apply(self, action_domain.SettleAttempt, .{ .binding = binding, .code = code, .result = text, .saving = saving, .captures = &captures, .io = self.io, .claimant = result.claimant, .evidence = result.evidence }, faults);
     }
 
     pub fn handActionToServer(self: *Store, binding: ActionAttemptBinding, handle: action_task_domain.Handle, faults: Faults) !void {

@@ -365,6 +365,33 @@ fn run(case: Case) !void {
         try expectNextRequest(storage, &tmp, continuation, "", 1, true, case);
         return;
     }
+    if (case == .timeout or case == .down or case == .stop or case == .stop_unsent or case == .image_exhausted or case == .success) {
+        const api = @import("diagnostic_read.zig");
+        var request: api.Request = .{};
+        try request.session.set(session.slice());
+        var page: api.Page = undefined;
+        try storage.readDiagnostics(&request, &page);
+        try std.testing.expectEqual(@as(u8, @intFromBool(case != .success)), page.count);
+        if (case != .success) {
+            const row = page.rows[0];
+            try std.testing.expectEqual(.attempted, row.subject.action.edge);
+            try std.testing.expectEqual(1, row.subject.action.occurrence);
+            const evidence = row.evidence.?;
+            switch (case) {
+                .timeout => {
+                    try std.testing.expectEqual(.timeout, evidence.primary.cause.transport);
+                    try std.testing.expectEqual(.possible, evidence.primary.effect);
+                },
+                .down, .stop_unsent => try std.testing.expectEqual(.excluded, evidence.primary.effect),
+                .stop => try std.testing.expectEqual(.possible, evidence.primary.effect),
+                .image_exhausted => {
+                    try std.testing.expectEqual(.capacity, evidence.primary.cause.storage);
+                    try std.testing.expectEqual(.failed, evidence.capture);
+                },
+                else => unreachable,
+            }
+        }
+    }
     if (case == .image or case == .image_bad or case == .image_exhausted) {
         try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
         try std.testing.expect(host.lifecycle.launchAllowed());

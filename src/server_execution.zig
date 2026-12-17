@@ -2986,12 +2986,12 @@ fn finishBashPreparationFailure(run: *Run, slot: *ExecutionSlot, failure: *bash.
     const canonical_failure = failure.cause == error.InvalidCanonicalBashDescriptor or
         failure.cause == error.ShortCanonicalRead;
     if (failure.cause == error.BashCommandTooLong) {
-        settleActionFailure(slot, .spawn_failed, std.fmt.comptimePrint(
+        settleActionFailure(slot, .prepare, std.fmt.comptimePrint(
             "Bash was not started: the decoded command exceeds {d} bytes. Split long content across several smaller commands.",
             .{tools.bash_max_command_bytes},
         ));
     } else if (failure.cause == error.BashStdinTooLong) {
-        settleActionFailure(slot, .spawn_failed, std.fmt.comptimePrint(
+        settleActionFailure(slot, .prepare, std.fmt.comptimePrint(
             "Bash was not started: decoded stdin exceeds {d} bytes. Split the input across smaller calls or read an existing file.",
             .{tools.bash_max_stdin_bytes},
         ));
@@ -3031,7 +3031,7 @@ fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared)
         return;
     }
     prepared.copyEnvironment(run.shared.environments) catch {
-        settleActionFailure(slot, .spawn_failed, "Bash was not started: the Host could not copy the Session's environment.");
+        settleActionFailure(slot, .prepare, "Bash was not started: the Host could not copy the Session's environment.");
         discardBashResources(run, slot, prepared.takeCleanup());
         return;
     };
@@ -3121,7 +3121,7 @@ fn startDurableBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared, t
         },
         .handoff => |err| {
             switch (err) {
-                error.BashSpawnFailed => settleActionFailure(slot, .spawn_failed, "Bash process creation failed."),
+                error.BashSpawnFailed => settleActionFailure(slot, .spawn, "Bash process creation failed."),
                 error.BashArgumentsTooLarge => settleArgumentsTooLarge(slot, refused),
                 else => switch (result_fault.storeFailure(run.shared.store.isFenced(), err)) {
                     .fence, .unproven => run.shared.lifecycle.fenceDispatch("Bash dispatch handoff", err),
@@ -3168,7 +3168,7 @@ noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
     const reached = reachedAgentsMd(run, reached_memory.allocator(), active.execution.session.slice(), &run.bash_places.usable()[active.attempt.token.index]);
     run.shared.probes.holdAt(.{ .action_result = binding });
     if (comptime test_pause.enabled) reachAction(run, .action_result_ready, binding);
-    const resolution: action_attempt.Resolution = .{ .result = .{ .code = code, .value = value, .retained = result, .agents_md = reached } };
+    const resolution: action_attempt.Resolution = .{ .result = .{ .code = code, .value = value, .retained = result, .agents_md = reached, .evidence = bashResultEvidence(code) } };
     const delivered = active.attempt.settle(resolution);
     run.shared.probes.traceAction("bash_result_returned", binding);
     switch (delivered) {
@@ -3267,15 +3267,45 @@ fn retainBashPreparedCleanup(
 
 noinline fn settleArgumentsTooLarge(slot: *ExecutionSlot, sizes: bash.ArgumentSizes) void {
     var message: [bash.arguments_message_bytes]u8 = undefined;
-    settleActionFailure(slot, .spawn_failed, bash.argumentsTooLargeMessage(&message, sizes));
+    settleActionFailure(slot, .prepare, bash.argumentsTooLargeMessage(&message, sizes));
 }
 
-fn settleActionFailure(
-    slot: *ExecutionSlot,
-    code: store_module.ActionResolutionCode,
-    result: []const u8,
-) void {
-    _ = slot.bash_preparing.attempt.settle(.{ .text = .{ .code = code, .text = result } });
+const BashBeforeLaunch = enum { prepare, spawn, storage_failed, cancelled };
+
+fn settleActionFailure(slot: *ExecutionSlot, failure: BashBeforeLaunch, result: []const u8) void {
+    const code: store_module.ActionResolutionCode = switch (failure) {
+        .prepare, .spawn => .spawn_failed,
+        .storage_failed => .storage_failed,
+        .cancelled => .cancelled,
+    };
+    _ = slot.bash_preparing.attempt.settle(.{ .text = .{ .code = code, .text = result, .evidence = bashBeforeLaunch(failure) } });
+}
+
+fn bashBeforeLaunch(failure: BashBeforeLaunch) @import("diagnostic.zig").Evidence {
+    return .{ .primary = .{ .effect = .excluded, .cause = switch (failure) {
+        .prepare, .storage_failed => .{ .tool = .prepare },
+        .spawn => .{ .tool = .spawn },
+        .cancelled => .interrupted,
+    } }, .capture = .inapplicable };
+}
+
+fn bashResultEvidence(code: store_module.ActionResolutionCode) ?@import("diagnostic.zig").Evidence {
+    return switch (code) {
+        .storage_failed => .{ .primary = .{ .cause = .{ .tool = .capture }, .effect = .possible }, .capture = .failed },
+        .failed => .{ .primary = .{ .effect = .answered } },
+        else => null,
+    };
+}
+
+test "Action diagnostics distinguish Bash preparation from lost output after launch" {
+    try std.testing.expectEqual(.spawn, bashBeforeLaunch(.spawn).primary.cause.tool);
+    const before = bashBeforeLaunch(.storage_failed);
+    try std.testing.expectEqual(.excluded, before.primary.effect);
+    try std.testing.expectEqual(.prepare, before.primary.cause.tool);
+    const after = bashResultEvidence(.storage_failed).?;
+    try std.testing.expectEqual(.possible, after.primary.effect);
+    try std.testing.expectEqual(.capture, after.primary.cause.tool);
+    try std.testing.expectEqual(.failed, after.capture);
 }
 
 test "model request start requires both preparing and authenticating slots to be idle" {

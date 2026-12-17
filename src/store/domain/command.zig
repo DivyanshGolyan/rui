@@ -1847,6 +1847,7 @@ const cancellable_actions = rsql.Read(.{
 });
 
 const cancel_chunk = 13;
+pub const CancellationBatch = rsql.RowListOf(action_domain.cancelled_facts.Args.Row, cancel_chunk).Buffer;
 
 const cancel_actions = blk: {
     // Zig: the comptime branch quota counts every backward branch in the block, across every call it makes.
@@ -1978,15 +1979,16 @@ pub const StopSession = struct {
         key: []const u8,
         session: []const u8,
         digest: [32]u8,
+        scratch: *CancellationBatch,
         incoming: ?*const peer.Envelope = null,
         archive: bool = false,
 
-        pub fn ofStop(command: *const command_input.SessionStopCommand) Input {
-            return .{ .key = command.key.slice(), .session = command.session.slice(), .digest = command.semanticDigest() };
+        pub fn ofStop(command: *const command_input.SessionStopCommand, scratch: *CancellationBatch) Input {
+            return .{ .scratch = scratch, .key = command.key.slice(), .session = command.session.slice(), .digest = command.semanticDigest() };
         }
 
-        pub fn ofArchive(command: *const command_input.SessionArchiveCommand) Input {
-            return .{ .key = command.key.slice(), .session = command.session.slice(), .digest = command.semanticDigest(), .archive = true };
+        pub fn ofArchive(command: *const command_input.SessionArchiveCommand, scratch: *CancellationBatch) Input {
+            return .{ .scratch = scratch, .key = command.key.slice(), .session = command.session.slice(), .digest = command.semanticDigest(), .archive = true };
         }
 
         fn kind(input: *const Input) cli_value.CommandKind {
@@ -2116,6 +2118,7 @@ pub const StopSession = struct {
                     args.session = t.target.?.session;
                     inline for (0..n) |k| @field(args, cancelField(k)) = chunk.action_ids[k];
                     r.write(cancel_actions[n - 1], args);
+                    action_domain.queueCancellations(r, t.input.scratch, args.session, chunk.action_ids[0..n]);
                     const positions = try r.positions(t.target.?.session);
                     const cancellation = t.cancellation.sized();
                     for (0..chunk.answered.foreground) |_| positions.added(.{ .result = cancellation });
@@ -2255,7 +2258,7 @@ pub const ArchiveSession = struct {
         return transition.ownerOf(t.input.command.session.slice());
     }
     pub const begin = StopSession.begin;
-    pub const Input = struct { command: *const command_input.SessionArchiveCommand };
+    pub const Input = struct { command: *const command_input.SessionArchiveCommand, scratch: *CancellationBatch };
     pub const Result = SessionArchiveReply;
     pub const Ordinary = StopSession.Ordinary;
     pub const Guards = StopSession.Guards;
@@ -2266,7 +2269,7 @@ pub const ArchiveSession = struct {
 
     pub fn step(t: *ArchiveSession, r: *transition.Round(ArchiveSession), ran: ?rounds.At) !transition.Next(ArchiveSession) {
         const command = t.input.command;
-        if (ran == null) t.way = if (command.archived) .{ .stop = .{ .input = .ofArchive(command) } } else .{ .restore = .{ .command = command } };
+        if (ran == null) t.way = if (command.archived) .{ .stop = .{ .input = .ofArchive(command, t.input.scratch) } } else .{ .restore = .{ .command = command } };
         switch (t.way) {
             .stop => |*stop| return switch (try stop.step(r, ran)) {
                 .round => |at| .{ .round = at },
@@ -2840,6 +2843,10 @@ pub const DecidePermission = struct {
                     const position = try positions.take(1);
                     if (!found.background) positions.added(.{ .result = t.content.sized() });
                     r.write(deny_action, .{ .action_id = command.action_id, .content_id = content_id, .position = position, .session = head });
+                    action_domain.queueAction(r, head, command.action_id, .unattempted, .{ .primary = .{
+                        .cause = .{ .tool = if (t.input.denial_reason == null) .denied else .superseded },
+                        .effect = .excluded,
+                    } });
                     positions.event(.{ .call_answered = .{ .operation = found.parent_operation_id.get(), .background = found.background, .attempted = false } });
                     if (!found.background) tool_fulfillment.placeGroup(r, positions, found.parent_operation_id.get(), position);
                     try t.final_input.admit(r, &found.session, command.action_id, content_id, t.content.sized(), .{ .background = found.background, .stopped = found.stopped });

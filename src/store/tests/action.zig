@@ -29,6 +29,16 @@ const testingHostToolRecords = shared_fixtures.testingHostToolRecords;
 const testingSessionReport = shared_fixtures.testingSessionReport;
 const testingSessionReportWithProfile = shared_fixtures.testingSessionReportWithProfile;
 
+fn expectActionEvidence(storage: *Store, session: []const u8, id: u64, edge: @import("../../diagnostic_read.zig").ActionEdge, expected: ?@import("../../diagnostic.zig").Evidence) !void {
+    const api = @import("../../diagnostic_read.zig");
+    var request: api.Request = .{ .selector = .{ .one = .{ .action = .{ .id = id, .occurrence = @intFromBool(edge == .attempted), .edge = edge } } } };
+    try request.session.set(session);
+    var page: api.Page = undefined;
+    try storage.readDiagnostics(&request, &page);
+    try std.testing.expectEqual(@as(u8, @intFromBool(expected != null)), page.count);
+    if (expected) |evidence| try std.testing.expectEqualDeep(evidence, page.rows[0].evidence.?);
+}
+
 test "allow once survives mode changes and reopen without granting another Attempt" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -406,6 +416,7 @@ test "a stop cancels an unattempted core tool" {
             var read: @import("../../action_read.zig").Read = undefined;
             try storage.readAction(&.{ .session = session, .action_id = action.binding.action_id }, &read);
             try std.testing.expectEqualStrings("cancelled", read.status.resolved.resolution.code.slice());
+            try expectActionEvidence(&storage, session.slice(), action.binding.action_id, .unattempted, .{ .primary = .{ .cause = .interrupted, .effect = .excluded } });
         }
     }.run);
 }
@@ -462,6 +473,7 @@ test "Bash proposals retain exact order permission provenance denial and stop te
             try std.testing.expect(accepted == .accepted and !accepted.accepted.replayed);
             try std.testing.expectEqual(@as(usize, 1), (try store_core.activityPageForTesting(&storage, .{ .session = session, .kinds = rows })).count);
             try std.testing.expect(storage.decidePermission(&deny, .{}).accepted.replayed);
+            try expectActionEvidence(&storage, session.slice(), first_action_id, .unattempted, .{ .primary = .{ .cause = .{ .tool = .denied }, .effect = .excluded } });
             deny.action_id += 1;
             try std.testing.expect(storage.decidePermission(&deny, .{}) == .conflict);
 
@@ -931,7 +943,9 @@ test "PRW-60 a settled watch call is selected only as a watch and reads its raw 
                     .stopped => {
                         var stop = try completeSessionStop("watch-stop", session.slice());
                         try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-                        try std.testing.expectEqual(ActionSettlement.Outcome.session_stop, (try storage.settleActionAttempt(binding, .succeeded, "Watch finished.", .{})).outcome);
+                        const late: Store.AttemptResult = .{ .value = .{ .text = "Watch finished." }, .evidence = .{ .primary = .{ .cause = .{ .tool = .capture }, .effect = .possible }, .capture = .failed } };
+                        try std.testing.expectEqual(ActionSettlement.Outcome.session_stop, (try storage.settleActionAttemptResult(binding, .storage_failed, late, .{})).outcome);
+                        try expectActionEvidence(&storage, session.slice(), binding.action_id, .attempted, .{ .primary = .{ .cause = .interrupted, .effect = .possible } });
                     },
                 }
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE a.action_id=?1 AND a.resolution_code=?2 AND c.digest=?3", .{ selected.action_id, code, store_testing.Blob{ .bytes = &protocol.contentDigest(text) } }));
@@ -1978,15 +1992,17 @@ test "background final input and Resolution roll back together then recover once
             const effect = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
             const current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try NativePromotion.finishModel(&storage, &tmp, current);
-            try std.testing.expectError(error.InjectedCommitFailure, storage.settleActionAttempt(effect, .succeeded, "Rolled back", .{ .before_commit = true }));
+            try std.testing.expectError(error.InjectedCommitFailure, storage.settleActionAttempt(effect, .storage_failed, "Rolled back", .{ .before_commit = true }));
             try storage.close();
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE source_action_id=?1", .{action}));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NOT NULL", .{action}));
+            try expectActionEvidence(&storage, session.slice(), action, .attempted, null);
             try std.testing.expect(try storage.recoverOneUncertainAction(.empty()));
             for (0..2) |_| {
                 try storage.close();
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                try expectActionEvidence(&storage, session.slice(), action, .attempted, .{ .primary = .{ .cause = .interrupted, .effect = .possible } });
                 try std.testing.expect(!try storage.recoverOneUncertainAction(.empty()));
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE source_action_id=?1", .{action}));
             }
@@ -2350,6 +2366,7 @@ test "interrupt regression: a new Message declines pending approvals through the
                 const key = try std.fmt.bufPrint(&decision.key.bytes, "rui.core/message-decline/{d}", .{decision.action_id});
                 decision.key.len = key.len;
                 try std.testing.expect(storage.declineForMessage(&decision, .{}) == .accepted);
+                try expectActionEvidence(&storage, session.slice(), decision.action_id, .unattempted, .{ .primary = .{ .cause = .{ .tool = .superseded }, .effect = .excluded } });
                 const content_id = try store_testing.queryU64(&storage, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1 AND resolution_code='denied'", .{decision.action_id});
                 try expectContent(&storage, try testingContentReference(&storage, content_id), "declined: a new message arrived; ask again if still needed");
             }

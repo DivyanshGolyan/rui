@@ -80,16 +80,12 @@ pub const restart_limit_text = "The app lost this call after every restart its t
 
 pub const CutOff = enum { indeterminate, offer_again, restart_limit };
 
-pub fn cutOff(a: anytype, action_id: u64, session: rsql.SessionHead, restarts_left: ?u64) CutOff {
-    const cut = decide(restarts_left);
-    if (cut == .offer_again) {
-        a.write(restart, .{ .action_id = action_id, .session = session });
-        noteWaits(a);
-    }
-    return cut;
+pub fn restartWait(a: anytype, action_id: u64, session: rsql.SessionHead) void {
+    a.write(restart, .{ .action_id = action_id, .session = session });
+    noteWaits(a);
 }
 
-fn decide(restarts_left: ?u64) CutOff {
+pub fn decide(restarts_left: ?u64) CutOff {
     const left = restarts_left orelse return .indeterminate;
     return if (left > 0) .offer_again else .restart_limit;
 }

@@ -78,6 +78,31 @@ const ResultSink = struct {
     }
 };
 
+fn outcomeEvidence(ending: @import("mcp/result_text.zig").Ending, code: store.ActionResolutionCode) @import("diagnostic.zig").Evidence {
+    return switch (ending) {
+        .not_sent => .{ .primary = .{ .cause = .{ .tool = .disconnected }, .effect = .excluded } },
+        .lost => .{ .primary = .{ .cause = .{ .tool = .disconnected }, .effect = .possible } },
+        .timed_out => |timeout| .{ .primary = .{ .cause = .{ .transport = .timeout }, .effect = if (timeout.sent) .possible else .excluded } },
+        .outcome, .truncated, .oversized => .{
+            .primary = .{ .cause = if (code == .cancelled) .interrupted else .unknown, .effect = if (code == .indeterminate) .possible else .answered },
+            .capture = if (ending == .outcome) .unknown else .partial,
+        },
+    };
+}
+
+test "Action diagnostics distinguish unsent MCP calls from lost replies" {
+    const before = outcomeEvidence(.{ .not_sent = error.ConnectFailed }, .spawn_failed);
+    try std.testing.expectEqual(.excluded, before.primary.effect);
+    const after = outcomeEvidence(.{ .lost = error.ConnectionResetByPeer }, .indeterminate);
+    try std.testing.expectEqual(.disconnected, after.primary.cause.tool);
+    try std.testing.expectEqual(.possible, after.primary.effect);
+    for ([_]bool{ false, true }) |sent| {
+        const timeout = outcomeEvidence(.{ .timed_out = .{ .sent = sent, .after_ms = 100 } }, if (sent) .indeterminate else .spawn_failed);
+        try std.testing.expectEqual(if (sent) after.primary.effect else before.primary.effect, timeout.primary.effect);
+        try std.testing.expectEqual(.timeout, timeout.primary.cause.transport);
+    }
+}
+
 pub noinline fn complete(results: tool_result.Results, settler: anytype, profile: @import("tool_record.zig").Profile, ended: @import("mcp/result_text.zig").Ended) void {
     const result = results.create(settler.binding.action_id, profile) catch |err| {
         _ = settler.settle(.{ .fence = .{ .phase = "MCP result creation", .fault = .{ .capture = err } } });
@@ -102,7 +127,7 @@ pub noinline fn complete(results: tool_result.Results, settler: anytype, profile
     const finished = result.finish();
     switch (finished) {
         .failed => |failed| settleFailure(settler, failed.failure, failed.seal),
-        .value => |value| _ = settler.settle(.{ .result = .{ .code = resolution, .value = value, .retained = result } }),
+        .value => |value| _ = settler.settle(.{ .result = .{ .code = resolution, .value = value, .retained = result, .evidence = outcomeEvidence(ended.ended, resolution) } }),
     }
 }
 
