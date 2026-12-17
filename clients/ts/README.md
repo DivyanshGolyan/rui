@@ -167,6 +167,25 @@ An empty page can still carry a continuation. `catchingUp` means the Host is ind
 
 Each witness identifies the matching field and optional Text part. Its `byteOffset` gives the start of the snippet as a decimal string. Highlight ranges count UTF-8 bytes within that snippet. For an ordinary text hit, `rui.getSession(hit.sessionId).readContent(hit)` reads the whole entry. For a multipart entry, use the feed entry and witness part ordinal with `session.readPart`. The search excerpt for a tool call can quote its description. Opening the call reads its saved arguments.
 
+## Session diagnostics
+
+Use `session.diagnostics()` to inspect recorded failures through the Host. No access to the Host filesystem is needed. The result excludes response bodies, credential values and tool output.
+
+```ts
+let page = await session.diagnostics();
+for (;;) {
+    for (const row of page.rows) {
+        console.log(row.owner, row.id, row.occurrence, row.evidence?.primary);
+    }
+    if (page.next === null) break;
+    page = await session.diagnostics({ kind: "list", cursor: page.next });
+}
+```
+
+Keep the cursor with the same Store and Session. An empty page can still have a continuation. To look up one model attempt, pass `{ kind: "model", operation: "7", attempt: "1" }`. For an Action, use its recorded identity, for example `{ kind: "action", action: "9", occurrence: "1", edge: "attempted" }`. Identifiers are decimal strings.
+
+An exact lookup returns an empty `rows` array when no record matches. A row with `evidence: null` has no usable details. For a model failure, `primary` describes the model request and `renewal` describes the separate credential exchange. A recorded retry deadline describes a past decision. Check the current Session before repeating work.
+
 ## Session feed
 
 `session.listActivity()` reads to the current end. `session.watch({ after })` follows new entries; `listActivity({ follow: true })` is the same iterator.

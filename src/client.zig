@@ -265,6 +265,40 @@ pub const Requests = struct {
         return readReportResponse(self, fd, sink, reply_buffer, null);
     }
 
+    pub const DiagnosticsReply = union(enum) { page: @import("diagnostic_wire.zig").ClientPage, failure: protocol_reply.ReadFailure };
+
+    pub fn diagnosticsAt(self: Requests, paths: *const platform.Paths, query: *const @import("diagnostic_wire.zig").Query) !DiagnosticsReply {
+        const wire = @import("diagnostic_wire.zig");
+        try self.check();
+        try protocol_reply.validateIdentityInputs("", query.session.slice());
+        const store = paths.store_identity.slice();
+        _ = try query.validate(store);
+        var body: protocol.RequestBuffer = .{};
+        switch (query.selector) {
+            .one => |subject| {
+                const key = @import("diagnostic_key.zig").Key.of(subject);
+                try body.appendShape(protocol.diagnostics_request.one, .{ store, query.session.slice(), key.owner, key.id, key.occurrence });
+            },
+            .list => |token| {
+                try body.appendShape(protocol.diagnostics_request.list, .{ store, query.session.slice(), if (token) |*t| t.slice() else null });
+            },
+        }
+        const fd = try openRead(self, paths, "/v1/diagnostics", body.slice(), null);
+        defer closeSocket(self.io, fd);
+        const Sink = struct {
+            buffer: protocol.FixedJsonBuffer(wire.max_bytes) = .{},
+            pub fn feed(s: *@This(), bytes: []const u8) !void {
+                try s.buffer.append(bytes);
+            }
+        };
+        var sink: Sink = .{};
+        var buffer: ReplyBuffer = .{};
+        return switch (try readReportResponse(self, fd, &sink, &buffer, null)) {
+            .report => .{ .page = try wire.parsePage(sink.buffer.slice(), store, query) },
+            .command => |reply| .{ .failure = try protocol_reply.decodeDiagnosticsFailure(reply) },
+        };
+    }
+
     pub fn searchSessions(self: Requests, store_path: []const u8, request: *const @import("session_search.zig").Request, sink: anytype, reply_buffer: *ReplyBuffer) !protocol_reply.ReportReply {
         reply_buffer.len = 0;
         try self.check();

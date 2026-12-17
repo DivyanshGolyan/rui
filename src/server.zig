@@ -1618,6 +1618,7 @@ const Route = enum {
     inspect,
     list_sessions,
     session_search,
+    diagnostics,
     activity_page,
     activity_search,
     activity_content,
@@ -1676,6 +1677,7 @@ fn requestLimit(target: Route) u64 {
         .mcp_manage => protocol.shapeBytes(protocol.mcp_manage.request),
         .tools_reload => protocol.max_tools_reload_request_bytes,
         .session_search => protocol.max_session_search_request_bytes,
+        .diagnostics => protocol.diagnostics_request.max_bytes,
         .action_publish => protocol.shapeBytes(protocol.action_publish_request),
         .app_call_claim => protocol.app_call_claim_request_bytes,
         .app_call_result => protocol.shapeBytes(protocol.app_call_result_request),
@@ -1784,6 +1786,8 @@ const HeaderReader = struct {
             .inspect
         else if (std.mem.eql(u8, path, "/v1/list-sessions"))
             .list_sessions
+        else if (std.mem.eql(u8, path, "/v1/diagnostics"))
+            .diagnostics
         else if (std.mem.eql(u8, path, "/v1/session-search"))
             .session_search
         else if (std.mem.eql(u8, path, "/v1/activity-search"))
