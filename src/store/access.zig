@@ -745,20 +745,46 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.unit.on(.{ .grant = .{ .crossing = crossing, .ref = ref.* } });
         }
 
-        pub fn outsider(a: *const Self, value: anytype) ?*const change_ring.Id {
+        fn sessionsOf(value: anytype) [sessionCount(@TypeOf(value.*))]*const change_ring.Id {
             const Value = @TypeOf(value.*);
+            var refs: [sessionCount(Value)]*const change_ring.Id = undefined;
+            var at: usize = 0;
             inline for (comptime std.meta.fieldNames(Value)) |name| {
-                const ref: ?*const change_ring.Id = switch (@FieldType(Value, name)) {
-                    rsql.SessionHead => &@field(value, name).ref,
-                    change_ring.Id => if (comptime std.mem.eql(u8, name, "session")) &@field(value, name) else null,
-                    else => null,
-                };
-                if (ref) |owner| if (!a.unit.admits(owner)) return owner;
+                switch (@FieldType(Value, name)) {
+                    rsql.SessionHead => {
+                        refs[at] = &@field(value, name).ref;
+                        at += 1;
+                    },
+                    change_ring.Id => if (comptime std.mem.eql(u8, name, "session")) {
+                        refs[at] = &@field(value, name);
+                        at += 1;
+                    },
+                    else => {},
+                }
             }
+            return refs;
+        }
+
+        fn sessionCount(comptime Value: type) usize {
+            var count: usize = 0;
+            for (std.meta.fieldNames(Value)) |name| switch (@FieldType(Value, name)) {
+                rsql.SessionHead => count += 1,
+                change_ring.Id => count += @intFromBool(std.mem.eql(u8, name, "session")),
+                else => {},
+            };
+            return count;
+        }
+
+        pub fn outsider(a: *const Self, value: anytype) ?*const change_ring.Id {
+            for (sessionsOf(value)) |ref| if (!a.unit.admits(ref)) return ref;
             return null;
         }
 
-        fn checkOwners(a: *const Self, comptime S: type, value: anytype) void {
+        fn checkOwners(a: *Self, comptime S: type, value: anytype) void {
+            const slice = a.store.shard().slice;
+            for (sessionsOf(value)) |ref| if (!slice.contains(ref)) {
+                a.failure = a.failure orelse error.SessionOutsideSlice;
+            };
             if (comptime !@import("builtin").is_test) return;
             if (a.outsider(value)) |owner| std.debug.panic("a write names Session {s} outside its unit: {s}", .{ owner, S.sql });
         }

@@ -1,4 +1,5 @@
 const peer = @import("domain/peer.zig");
+const store_slice = @import("../store_slice.zig");
 const std = @import("std");
 const stderr = @import("../stderr.zig");
 const command_reply = @import("../command_reply.zig");
@@ -3288,6 +3289,7 @@ const Loss = struct {
 };
 
 pub const Shard = struct {
+    slice: store_slice.Slice = .whole,
     batch: write_batch.State = .none,
     transaction: Transaction = .{},
     touched: change_ring.Touched = .{},
