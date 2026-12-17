@@ -1014,9 +1014,11 @@ fn frameDrawn(raw: *anyopaque) void {
     self.frames.frameDrawn();
 }
 
-fn appListEntered(raw: *anyopaque) !void {
+fn appListEntered(raw: *anyopaque, align_current: bool) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const next = try self.event(.list_entered);
+    const select_current = align_current and self.search.presentation() == null;
+    const next = try self.event(if (select_current) .current_chat else .list_entered);
+    if (select_current) self.app_sessions.followSelection();
     std.debug.assert(next == null);
 }
 
@@ -1051,7 +1053,7 @@ fn cancelDestination(self: *Self, ctx: *vxfw.EventContext) !void {
         if (std.mem.eql(u8, &resident, &current.session)) {
             current.frontend.?.cancelReveal();
             self.cancelOpen();
-            if (self.search.presentation() != null) return self.root.focusSearch(ctx);
+            if (self.search.presentation() != null or held.list_visible) return self.root.focusSearch(ctx);
             return self.root.focusInput(ctx);
         }
     };
@@ -8482,6 +8484,7 @@ fn checkAcceptedEmptyCreation() !void {
 }
 
 const key_encodings = std.enums.EnumArray(keymap.Key, []const []const u8).init(.{
+    .f6 = &.{"\x1b[17~"},
     .escape = &.{ "\x1b", "\x1b[27u", "\x1b[27;3u", "\x1b[27;1;27~" },
     .ctrl_c = &.{ "\x03", "\x1b[99;5u", "\x1b[27;5;99~" },
     .ctrl_d = &.{ "\x04", "\x1b[100;5u", "\x1b[27;5;100~" },
@@ -9521,6 +9524,88 @@ test "App settings live memory follows Overview readings while chat info stays c
     try std.testing.expect(!@hasField(SessionFrontend.Lender, "memory"));
 }
 
+test "keyboard pane cancellation keeps the compact overview over the original draft" {
+    const rig = try openListed();
+    defer rig.close();
+    const overview = rig.overview;
+    overview.ops.open = openSession;
+    const source = shownRow(rig, 0);
+    const target = shownRow(rig, 1);
+    try std.testing.expect(try rig.next(.{ .open = .{ .reference = source } }) == null);
+    const chat = overview.app_session.?.frontend.?;
+    chat.reading.opening.on(.{ .landed = .opening });
+    chat.pace.update(.hold);
+    var shown = try rig.shown(80, 30);
+    defer shown.deinit();
+    var ctx = rig.context();
+    defer ctx.cmds.deinit(std.testing.allocator);
+    const root = overview.root.widget();
+    try app_events.send(&ctx, "abc\x1b[D\x1b[17~", root, chat.widget());
+    var listing = try rig.shown(80, 30);
+    defer listing.deinit();
+    try app_events.send(&ctx, "\x1b[B\x1b[C", root, root);
+    try rig.finishOpen(&ctx);
+    try std.testing.expectEqualStrings(&target, overview.app_session.?.frontend.?.session);
+    var pending = try rig.shown(80, 30);
+    defer pending.deinit();
+    try std.testing.expect(overview.root.holdingList());
+    try app_events.send(&ctx, "\x1b[17~x\x1b", root, root);
+    try rig.finishOpen(&ctx);
+    const restored = overview.app_session.?.frontend.?;
+    try std.testing.expectEqualStrings(&source, restored.session);
+    restored.reading.opening.on(.{ .landed = .opening });
+    restored.pace.update(.hold);
+    var ready = try rig.shown(80, 30);
+    defer ready.deinit();
+    try std.testing.expect(overview.root.switching == null and overview.root.input.listFocused());
+    try app_events.send(&ctx, "\x1b[17~", root, root);
+    try std.testing.expect(overview.root.input.draftFocused());
+    try std.testing.expectEqualStrings("abc", restored.input.composition().bytes);
+    try std.testing.expectEqual(2, restored.input.composition().cursor);
+}
+
+test "keyboard pane travel selects the resident chat, opens the highlighted neighbor and restores each caret" {
+    for ([_]u16{ 80, 140 }) |width| {
+        const rig = try openListed();
+        defer rig.close();
+        const overview = rig.overview;
+        overview.ops.open = openSession;
+        const first = shownRow(rig, 0);
+        const second = shownRow(rig, 1);
+        try std.testing.expect(try rig.next(.{ .open = .{ .reference = first } }) == null);
+        var ctx = rig.context();
+        defer ctx.cmds.deinit(std.testing.allocator);
+        for ([_]struct { text: []const u8, enter: []const u8, move: []const u8, from: view.Reference, to: view.Reference, saved: []const u8, cursor: usize }{
+            .{ .text = "abc\x1b[H", .enter = "\x1b[D", .move = "", .from = first, .to = first, .saved = "abc", .cursor = 0 },
+            .{ .text = "\x1b[C", .enter = "\x1b[17~", .move = "\x1b[B", .from = first, .to = second, .saved = "", .cursor = 0 },
+            .{ .text = "xyz\x1b[H", .enter = "\x1b[D", .move = "\x1b[A", .from = second, .to = first, .saved = "abc", .cursor = 1 },
+            .{ .text = "", .enter = "\x1b[17~", .move = "\x1b[B", .from = first, .to = second, .saved = "xyz", .cursor = 0 },
+        }) |case| {
+            const chat = overview.app_session.?.frontend.?;
+            chat.reading.opening.on(.{ .landed = .opening });
+            chat.pace.update(.hold);
+            var shown = try rig.shown(width, 30);
+            defer shown.deinit();
+            try app_events.send(&ctx, case.text, overview.root.widget(), chat.widget());
+            try app_events.send(&ctx, case.enter, overview.root.widget(), chat.widget());
+            try std.testing.expect(overview.root.input.listFocused());
+            try std.testing.expectEqual(case.from, overview.state.cursor.selected.session);
+            var listing = try rig.shown(width, 30);
+            defer listing.deinit();
+            try app_events.send(&ctx, case.move, overview.root.widget(), overview.root.widget());
+            try std.testing.expectEqual(case.to, overview.state.cursor.selected.session);
+            try std.testing.expectEqualStrings(&case.from, overview.app_session.?.frontend.?.session);
+            try app_events.send(&ctx, "\x1b[C", overview.root.widget(), overview.root.widget());
+            try rig.finishOpen(&ctx);
+            const target = overview.app_session.?.frontend.?;
+            try std.testing.expectEqualStrings(&case.to, target.session);
+            try std.testing.expectEqualStrings(case.saved, target.input.composition().bytes);
+            try std.testing.expectEqual(case.cursor, target.input.composition().cursor);
+            try std.testing.expect(overview.root.input.draftFocused());
+        }
+    }
+}
+
 test "narrow Option switch then Left opens the list at the start of an empty or saved draft, while Esc goes back" {
     const Action = enum { escape, empty, draft };
     for ([_]struct { key: []const u8, from: usize, to: usize }{
@@ -9560,10 +9645,13 @@ test "narrow Option switch then Left opens the list at the start of an empty or 
             try std.testing.expectEqualStrings(&source, overview.app_session.?.frontend.?.session);
             continue;
         }
-        try std.testing.expect(overview.app_session == null);
         try std.testing.expect(overview.root.listVisible());
+        try std.testing.expect(overview.root.input.listFocused());
+        try std.testing.expectEqual(target, overview.state.cursor.selected.session);
+        try app_events.send(&ctx, "\x1b[C", overview.root.widget(), overview.root.widget());
+        try std.testing.expect(overview.root.input.draftFocused());
+        try std.testing.expectEqualStrings(&target, overview.app_session.?.frontend.?.session);
         if (action == .draft) {
-            try std.testing.expect(try rig.next(.{ .open = .{ .reference = target } }) == null);
             const restored = overview.app_session.?.frontend.?.input.composition();
             try std.testing.expectEqualStrings("x", restored.bytes);
             try std.testing.expectEqual(0, restored.cursor);

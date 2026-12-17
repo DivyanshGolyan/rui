@@ -93,7 +93,7 @@ main_presentation: ?MainPresentation = null,
 presentation_hold: ?struct { context: *anyopaque, held: *const fn (*anyopaque, u16) bool } = null,
 pointer_free: ?struct { context: *anyopaque, free: *const fn (*anyopaque, *vxfw.EventContext) anyerror!void } = null,
 frame_drawn: ?struct { context: *anyopaque, drawn: *const fn (*anyopaque) void } = null,
-list_entered: ?struct { context: *anyopaque, entered: *const fn (*anyopaque) anyerror!void } = null,
+list_entered: ?struct { context: *anyopaque, entered: *const fn (*anyopaque, bool) anyerror!void } = null,
 settle: ?struct { state: tui_settle.State = .{}, context: *anyopaque, report: *const fn (*anyopaque, u16) anyerror!void } = null,
 
 overview: vxfw.Widget,
@@ -197,8 +197,8 @@ pub const Link = struct {
         return self.root().focusInput(ctx);
     }
 
-    pub fn focusList(self: Link, ctx: *vxfw.EventContext) !bool {
-        return self.root().focusList(ctx);
+    pub fn enterOverview(self: Link, ctx: *vxfw.EventContext) !void {
+        return self.root().navigate(ctx, .back_to_list);
     }
 
     pub fn ownSessionFocus(self: Link, owner: FocusOwner) void {
@@ -349,12 +349,14 @@ fn apply(self: *Self, ctx: *vxfw.EventContext, effects: app_input.Effects, route
     };
     if (effects.focus) |focus| try ctx.requestFocus(switch (focus) {
         .main => self.session orelse if (self.input.listCaret() and self.search != null and self.search.?.presentation() != null) self.widget() else self.overview,
-        .list => self.widget(),
+        .list, .current_chat => self.widget(),
         .settings => self.settings_page.widget(),
         .sign_in => self.sign_in.?,
     });
     const pointed = if (routed) |input| input == .mouse else false;
-    if (effects.focus == .list and !pointed) if (self.list_entered) |hook| try hook.entered(hook.context);
+    if (!pointed and (effects.focus == .list or effects.focus == .current_chat)) {
+        if (self.list_entered) |hook| try hook.entered(hook.context, effects.focus == .current_chat);
+    }
     switch (effects.route) {
         .pass => {},
         .sign_in, .connection_editor => {
@@ -380,7 +382,7 @@ fn apply(self: *Self, ctx: *vxfw.EventContext, effects: app_input.Effects, route
 }
 
 pub fn focusList(self: *Self, ctx: *vxfw.EventContext) !bool {
-    const effect = app_input.step(&self.input, self.facts(null), .back_to_list);
+    const effect = app_input.step(&self.input, self.facts(null), .focus_sidebar);
     try self.apply(ctx, effect, null);
     return effect.focus == .list;
 }

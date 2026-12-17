@@ -133,6 +133,10 @@ A collapsed message opens in place under the same open set as tool rows, and end
 Row text is a function of its Activity row and the open facts.
 The open sets change only when a toggle's read lands: a failed, cancelled or superseded read leaves the row as it was.
 Neither open set nor any output is saved.
+Left on an ordinary feed item or at the very start of a draft focuses the overview. The draft may contain text. At a later line or wrap, Left still moves the caret. A foldable item keeps both arrows, including Left when already closed. Right on an ordinary item returns to the composer. F6 switches between chat and overview without activating a row.
+
+The overview starts on the open Session when its row is visible in the list. Right opens the highlighted Session. In a narrow terminal the overview fills the screen while the chat stays open. Returning to the same chat preserves its focused field. Switching chats saves the draft and caret for each Session.
+
 A tool group or tool opens or closes from a click anywhere on its heading row, a long part or message from a click on its "more lines" or "show less" row, and any feed row from Enter once Shift+Tab has put the keys on it. A click anywhere else on a row selects it and puts the keys on the feed. A long tool part has one control, its "more lines" row; the Input and Output labels are plain.
 NO_COLOR removes colours and backgrounds, not the indent.
 
