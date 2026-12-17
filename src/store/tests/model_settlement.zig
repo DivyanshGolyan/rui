@@ -914,6 +914,40 @@ test "model rejection diagnostic cannot masquerade as assistant content" {
     }.run);
 }
 
+test "a stale exhausted retry pick writes nothing after recovery" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var operations: [2]u64 = undefined;
+            var sessions: [2]protocol.Bounded(protocol.max_session_bytes) = undefined;
+            for (&operations, &sessions, [_][]const u8{ "first", "second" }, [_][]const u8{ "first-input", "second-input" }) |*operation, *session, key, input| {
+                session.* = try configureTestSession(&storage, key);
+                try submitTestMessage(&storage, &tmp, input, input, session.slice(), "run");
+                operation.* = (try storage.admitNextModelAttempt(.{})).?.permit.binding.operation_id;
+            }
+            try store_testing.exec(&storage, "UPDATE model_call SET attempt_ordinal=?1", .{@import("../../retry_policy.zig").maximum_attempts});
+            const active = shared_fixtures.activeOnly(&operations[0]);
+            const pick = blk: {
+                const entry = try store_core.enter(&storage, .none);
+                defer entry.release();
+                var access: @import("../domain/reads.zig").ReadAccess = .open(&entry);
+                defer access.deinit();
+                break :blk (try entry.finish(store_core.Ordinary.none, model_settlement_domain.nextExhausted(&access, active))).?;
+            };
+            try std.testing.expectEqual(operations[1], pick.operation_id);
+            try std.testing.expectEqualStrings(sessions[1].slice(), &pick.owner);
+            try std.testing.expect(try storage.recoverOneExhaustedModelAttempt(active));
+            try shared_fixtures.expectStaleRecovery(&storage, model_settlement_domain.RecoverExhausted, .{ .pick = pick });
+            try std.testing.expect(try storage.recoverOneExhaustedModelAttempt(.empty()));
+            try std.testing.expect(!try storage.recoverOneExhaustedModelAttempt(.empty()));
+        }
+    }.run);
+}
+
 test "retryable stream rejections retain only the settling Attempt diagnostic through reopen" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

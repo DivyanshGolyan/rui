@@ -1733,6 +1733,32 @@ test "native promotion Session stop reaches old background Actions through attac
     }.run);
 }
 
+test "a stale uncertain Action pick writes nothing after settlement" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try shared_fixtures.configureTestSessionWithMode(&storage, "uncertain", "bypass");
+            try submitTestMessage(&storage, &tmp, "input", "uncertain-input", session.slice(), "run");
+            const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try settleTwoActionsForTesting(&storage, &tmp, model, "uncertain-calls");
+            const first = (try storage.admitNextActionAttempt(.fromFree(2, false), 30_000, .{})).?.permit.binding;
+            const second = (try storage.admitNextActionAttempt(.fromFree(2, false), 30_000, .{})).?.permit.binding;
+            const instance = @import("../domain/app_call.zig").Claimant.instanceRange(storage.instance);
+            const input = try shared_fixtures.pickUncertainForTesting(&storage, shared_fixtures.activeOnly(&first.action_id), .{ .host = instance });
+            try std.testing.expectEqual(second.action_id, input.pick.action_id);
+            try std.testing.expectEqualStrings(session.slice(), &input.pick.owner);
+            _ = try storage.settleActionAttempt(second, .succeeded, "done", .{});
+            try shared_fixtures.expectStaleRecovery(&storage, action_domain.RecoverUncertain, input);
+            try std.testing.expect(try storage.recoverOneUncertainAction(.empty()));
+            try std.testing.expect(!try storage.recoverOneUncertainAction(.empty()));
+        }
+    }.run);
+}
+
 test "native promotion Host death delivers one final Resolution without resuming or retrying the Action" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

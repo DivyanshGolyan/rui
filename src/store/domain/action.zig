@@ -1237,40 +1237,60 @@ pub const SettleAttempt = struct {
     }
 };
 
-const uncertain_actions = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT action.action_id,action.sender_handle FROM action_operation action @index(action_operation_ready) " ++
-        "JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
-        "WHERE action.resolved_at=0 AND action." ++ action_attempted_sql ++
-        " AND NOT (action.sender_handle IS NOT NULL AND action.sender_handle>=?1 AND action.sender_handle<?2 AND " ++ builtinCallSql(.app) ++ ")" ++
-        " AND action.task_handed_at IS NULL ORDER BY action.action_id",
-    .Args = struct { live_low: []const u8, live_high: []const u8 },
-    .Row = HeldRow,
-    .cardinality = .each,
-});
+pub const Pick = struct { owner: change_ring.Id, action_id: u64 };
 
-const HeldRow = struct { action_id: rsql.Positive, sender_handle: ?Bounded(app_call.handle_bytes) };
+pub const RecoveryScope = union(enum) {
+    host: app_call.Range,
+    closed: struct { instance: app_call.Range, open: app_call.OpenLine },
 
-const line_claims = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT action.action_id,action.sender_handle FROM action_operation action " ++
-        "JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
-        "WHERE action.sender_handle>=?1 AND action.sender_handle<?2 AND action.resolution_code IS NULL AND action." ++ action_attempted_sql ++
-        " AND " ++ builtinCallSql(.app) ++ " ORDER BY action.action_id",
-    .Args = struct { low: []const u8, high: []const u8 },
-    .Row = HeldRow,
-    .cardinality = .each,
-});
+    fn eligible(scope: *const RecoveryScope, sender: ?Bounded(app_call.handle_bytes)) bool {
+        if (scope.* == .host) return true;
+        const handle = sender orelse return false;
+        return !scope.closed.open.holds(handle.slice());
+    }
+};
+
+const uncertain_sql = "action.resolved_at=0 AND action.resolution_code IS NULL AND action." ++ action_attempted_sql ++
+    " AND NOT (action.sender_handle IS NOT NULL AND action.sender_handle>=?1 AND action.sender_handle<?2 AND " ++ builtinCallSql(.app) ++ ")" ++
+    " AND action.task_handed_at IS NULL";
+const line_claim_sql = "action.sender_handle>=?1 AND action.sender_handle<?2 AND action.resolution_code IS NULL AND action." ++ action_attempted_sql ++
+    " AND " ++ builtinCallSql(.app);
+
+const HeldRow = struct { action_id: rsql.Positive, session_ref: Bounded(change_ring.id_bytes), sender_handle: ?Bounded(app_call.handle_bytes) };
+
+const held_facts_sql = "SELECT " ++ rsql.session_head_columns ++ ",action.parent_operation_id,operation.turn_id,action.background_position IS NOT NULL AS background," ++ attemptRunnerSql() ++ " AS runner," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ rules.render(directStop("action")) ++ " AS direct_stop,action.app_restarts_left AS restarts_left,action.sender_handle FROM action_operation action " ++
+    "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref ";
 
 pub const held_facts = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT " ++ rsql.session_head_columns ++ ",action.parent_operation_id,operation.turn_id,action.background_position IS NOT NULL AS background," ++ attemptRunnerSql() ++ " AS runner," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ rules.render(directStop("action")) ++ " AS direct_stop,action.app_restarts_left AS restarts_left FROM action_operation action " ++
-        "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
-        "WHERE action.action_id=?1 AND action.resolution_code IS NULL AND action." ++ action_attempted_sql,
+    .sql = held_facts_sql ++ "WHERE action.action_id=?1 AND action.resolution_code IS NULL AND action." ++ action_attempted_sql,
     .Args = struct { action_id: u64 },
-    .Row = struct { session: rsql.SessionHead, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, background: bool, runner: ?tool_defs.Runner, stopped: bool, direct_stop: bool, restarts_left: ?u64 },
+    .Row = struct { session: rsql.SessionHead, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, background: bool, runner: ?tool_defs.Runner, stopped: bool, direct_stop: bool, restarts_left: ?u64, sender_handle: ?Bounded(app_call.handle_bytes) },
     .cardinality = .optional,
 });
+
+fn RecoveryReads(comptime index: []const u8, comptime condition: []const u8) type {
+    return struct {
+        const candidates = rsql.Read(.{
+            .loop_debt = true,
+            .sql = "SELECT action.action_id,action.session_ref,action.sender_handle FROM action_operation action " ++ index ++
+                "JOIN model_call operation ON operation.operation_id=action.parent_operation_id WHERE " ++ condition ++ " ORDER BY action.action_id",
+            .Args = struct { low: []const u8, high: []const u8 },
+            .Row = HeldRow,
+            .cardinality = .each,
+        });
+        const facts = rsql.Read(.{
+            .loop_debt = true,
+            .sql = held_facts_sql ++ "WHERE action.action_id=?3 AND action.session_ref=?4 AND " ++ condition,
+            .Args = struct { low: []const u8, high: []const u8, action_id: u64, owner: []const u8 },
+            .Row = held_facts.Row,
+            .cardinality = .optional,
+        });
+    };
+}
+
+const uncertain_actions = RecoveryReads("@index(action_operation_ready) ", uncertain_sql);
+const line_claims = RecoveryReads("", line_claim_sql);
 
 const resolve_uncertain = rsql.Write(.{
     .sql = "UPDATE action_operation SET resolution_code=?5,resolution_content_id=?2,acceptance_position=?3,resolved_at=@now " ++
@@ -1332,31 +1352,37 @@ pub fn endHeld(r: anytype, final_input: *sourced_input.Final, action_id: u64, fo
 
 const UncertainChoice = struct {
     active: ActiveOperationFilter,
-    open: ?app_call.OpenLine = null,
-    chosen: ?u64 = null,
+    scope: *const RecoveryScope,
+    chosen: ?HeldRow = null,
 
     pub fn visit(choice: *UncertainChoice, row: *const HeldRow) bool {
-        if (choice.active.contains(row.action_id.get())) return true;
-        if (choice.open) |open| {
-            const handle = row.sender_handle orelse return true;
-            if (open.holds(handle.slice())) return true;
-        }
-        choice.chosen = row.action_id.get();
+        if (choice.active.contains(row.action_id.get()) or !choice.scope.eligible(row.sender_handle)) return true;
+        choice.chosen = row.*;
         return false;
     }
 };
 
+pub fn nextUncertain(a: anytype, active: ActiveOperationFilter, scope: RecoveryScope) !?Pick {
+    var choice: UncertainChoice = .{ .active = active, .scope = &scope };
+    switch (scope) {
+        .host => |*live| a.readEach(uncertain_actions.candidates, .{ .low = &live.low, .high = &live.high }, try std.math.add(u64, active.maximum_exclusions, 1), &choice),
+        .closed => |*closed| a.readEach(line_claims.candidates, .{ .low = &closed.instance.low, .high = &closed.instance.high }, std.math.maxInt(u64), &choice),
+    }
+    try a.run();
+    const chosen = choice.chosen orelse return null;
+    if (chosen.session_ref.len != change_ring.id_bytes) return error.CorruptStore;
+    return .{ .owner = chosen.session_ref.bytes, .action_id = chosen.action_id.get() };
+}
+
 pub const RecoverUncertain = struct {
-    pub const rounds = transition.rounds(.{ .scan = .{.always}, .facts = .{.always}, .completion = .{.branch} });
-    pub const round_budget = 3;
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .completion = .{.branch} });
+    pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
-    pub fn owner(_: *const RecoverUncertain) transition.Owner {
-        return .chosen;
+    pub fn owner(t: *const RecoverUncertain) transition.Owner {
+        return transition.ownerOf(&t.input.pick.owner);
     }
     pub const begin: ?rounds.At = .facts;
-    pub const Scope = union(enum) { host: app_call.Range, closed: Closed };
-    pub const Closed = struct { instance: app_call.Range, open: app_call.OpenLine };
-    pub const Input = struct { active: ActiveOperationFilter, scope: Scope };
+    pub const Input = struct { pick: Pick, scope: RecoveryScope };
     pub const Result = bool;
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{ActionSelectionChanged};
@@ -1364,34 +1390,25 @@ pub const RecoverUncertain = struct {
 
     input: Input,
     final_input: sourced_input.Final = .{},
-    choice: UncertainChoice = undefined,
     facts: held_facts.Result = undefined,
     cut: app_call.CutOff = .indeterminate,
     content: content_domain.Import = undefined,
     completion: turn_domain.stopped_turn.Result = undefined,
 
     pub fn step(t: *RecoverUncertain, r: *transition.Round(RecoverUncertain), ran: ?rounds.At) !transition.Next(RecoverUncertain) {
+        const pick = &t.input.pick;
+        const action_id = pick.action_id;
         const at = ran orelse {
-            t.choice = .{ .active = t.input.active };
-            const limit = try std.math.add(u64, t.input.active.maximum_exclusions, 1);
             switch (t.input.scope) {
-                .host => |*live| r.readEach(uncertain_actions, .{ .live_low = &live.low, .live_high = &live.high }, limit, &t.choice),
-                .closed => |*closed| {
-                    t.choice.open = closed.open;
-                    r.readEach(line_claims, .{ .low = &closed.instance.low, .high = &closed.instance.high }, std.math.maxInt(u64), &t.choice);
-                },
+                .host => |*live| r.read(uncertain_actions.facts, .{ .low = &live.low, .high = &live.high, .action_id = action_id, .owner = &pick.owner }, &t.facts),
+                .closed => |*closed| r.read(line_claims.facts, .{ .low = &closed.instance.low, .high = &closed.instance.high, .action_id = action_id, .owner = &pick.owner }, &t.facts),
             }
-            return .{ .round = .scan };
+            return .{ .round = .facts };
         };
-        const action_id = t.choice.chosen orelse return .{ .done = false };
         switch (at) {
-            .scan => {
-                r.read(held_facts, .{ .action_id = action_id }, &t.facts);
-                return .{ .round = .facts };
-            },
             .facts => {
-                const found = t.facts orelse return error.ActionSelectionChanged;
-                r.own(&found.session.ref);
+                const found = t.facts orelse return .{ .done = false };
+                if (!t.input.scope.eligible(found.sender_handle)) return .{ .done = false };
                 t.cut = if (found.direct_stop or found.stopped or found.runner != .app) .indeterminate else app_call.cutOff(r, action_id, found.session, found.restarts_left);
                 if (t.cut == .offer_again) {
                     r.write(offer_again, .{ .action_id = action_id, .session = found.session });

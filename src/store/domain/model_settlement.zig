@@ -568,15 +568,24 @@ fn optionalText(text: []const u8) ?[]const u8 {
     return if (text.len == 0) null else text;
 }
 
+pub const Pick = struct { owner: change_ring.Id, operation_id: u64 };
+
+const exhausted_sql = rules.render(store_schema.retryExhausted("o"));
 const exhausted_attempts = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT o.turn_id,o.operation_id," ++ rsql.session_head_columns ++ "," ++
-        open_call_sql ++ " AS turn_open " ++
-        "FROM model_call o @index(model_call_retry) JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
-        "WHERE o." ++ rules.render(store_schema.retryExhausted("")) ++ " ORDER BY o.operation_id",
+    .sql = "SELECT o.operation_id,o.session_ref FROM model_call o @index(model_call_retry) WHERE " ++ exhausted_sql ++ " ORDER BY o.operation_id",
     .Args = struct {},
-    .Row = struct { turn_id: rsql.Positive, operation_id: rsql.Positive, session: rsql.SessionHead, turn_open: bool },
+    .Row = struct { operation_id: rsql.Positive, session_ref: Bounded(change_ring.id_bytes) },
     .cardinality = .each,
+});
+
+const exhausted_facts = rsql.Read(.{
+    .loop_debt = true,
+    .sql = "SELECT o.turn_id," ++ rsql.session_head_columns ++ "," ++ open_call_sql ++ " AS turn_open " ++
+        "FROM model_call o JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
+        "WHERE o.operation_id=?1 AND o.session_ref=?2 AND " ++ exhausted_sql,
+    .Args = struct { operation_id: u64, owner: []const u8 },
+    .Row = struct { turn_id: rsql.Positive, session: rsql.SessionHead, turn_open: bool },
+    .cardinality = .optional,
 });
 
 const resolve_exhausted = model_attempt.Write(.{
@@ -599,33 +608,41 @@ const ExhaustedChoice = struct {
     }
 };
 
+pub fn nextExhausted(a: anytype, active: ActiveOperationFilter) !?Pick {
+    var choice: ExhaustedChoice = .{ .active = active };
+    a.readEach(exhausted_attempts, .{}, try std.math.add(u64, active.maximum_exclusions, 1), &choice);
+    try store_access.runAs(a, error.RetryRecoveryFailed);
+    const chosen = choice.chosen orelse return null;
+    if (chosen.session_ref.len != change_ring.id_bytes) return error.CorruptStore;
+    return .{ .owner = chosen.session_ref.bytes, .operation_id = chosen.operation_id.get() };
+}
+
 pub const RecoverExhausted = struct {
-    pub const rounds = transition.rounds(.{ .scan = .{ .always, error.RetryRecoveryFailed } });
+    pub const rounds = transition.rounds(.{ .facts = .{ .always, error.RetryRecoveryFailed } });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
-    pub fn owner(_: *const RecoverExhausted) transition.Owner {
-        return .chosen;
+    pub fn owner(t: *const RecoverExhausted) transition.Owner {
+        return transition.ownerOf(&t.input.pick.owner);
     }
-    pub const begin: ?rounds.At = null;
-    pub const Input = struct { active: ActiveOperationFilter };
+    pub const begin: ?rounds.At = .facts;
+    pub const Input = struct { pick: Pick };
     pub const Result = bool;
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{SelectionChanged};
     pub const Declined = error{};
 
     input: Input,
-    choice: ExhaustedChoice = undefined,
+    facts: exhausted_facts.Result = null,
 
     pub fn step(t: *RecoverExhausted, r: *transition.Round(RecoverExhausted), ran: ?rounds.At) !transition.Next(RecoverExhausted) {
+        const pick = &t.input.pick;
         if (ran == null) {
-            t.choice = .{ .active = t.input.active };
-            r.readEach(exhausted_attempts, .{}, try std.math.add(u64, t.input.active.maximum_exclusions, 1), &t.choice);
-            return .{ .round = .scan };
+            r.read(exhausted_facts, .{ .operation_id = pick.operation_id, .owner = &pick.owner }, &t.facts);
+            return .{ .round = .facts };
         }
-        const chosen = t.choice.chosen orelse return .{ .done = false };
-        r.own(&chosen.session.ref);
+        const chosen = t.facts orelse return .{ .done = false };
         if (!chosen.turn_open) return error.SelectionChanged;
-        try resolve_exhausted.queue(r, .{ .operation_id = chosen.operation_id.get(), .session = chosen.session });
+        try resolve_exhausted.queue(r, .{ .operation_id = pick.operation_id, .session = chosen.session });
         try turn_domain.queueCloseOr(r, try r.positions(chosen.session), chosen.turn_id.get(), .retry_exhausted, &failure_report.Report.empty, error.SelectionChanged);
         return .commit;
     }

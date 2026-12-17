@@ -1499,7 +1499,7 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .withActionDispatchHandoff = 1,
     .messageAfterActionLaunch = 1,
     .settleActionAttempt = 2,
-    .recoverOneUncertainAction = 1,
+    .recoverOneUncertainAction = 4,
     .admitRetries = 1,
     .dispatchWork = 1,
     .operationSupersededByControl = 1,
@@ -1508,7 +1508,7 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .claimModelAuthRefresh = 2,
     .settleModelAttemptFailurePrepared = 2,
     .advanceHistoryFloor = 1,
-    .recoverOneExhaustedModelAttempt = 1,
+    .recoverOneExhaustedModelAttempt = 3,
     .settleModelSuccess = 2,
     .settleModelSuccessForBash = 2,
     .openContentIdentity = 1,
@@ -1676,6 +1676,30 @@ test {
     _ = @import("engine/mysql_content.zig");
     _ = @import("engine/mysql_prepared.zig");
     _ = @import("mysql_testing.zig");
+}
+
+pub fn activeOnly(id: *const u64) ActiveOperationFilter {
+    return .{ .context = id, .maximum_exclusions = 1, .containsFn = struct {
+        fn contains(context: *const anyopaque, candidate: u64) bool {
+            const active: *const u64 = @ptrCast(@alignCast(context));
+            return active.* == candidate;
+        }
+    }.contains };
+}
+
+pub fn pickUncertainForTesting(storage: *Store, active: ActiveOperationFilter, scope: action_domain.RecoveryScope) !action_domain.RecoverUncertain.Input {
+    const entry = try store_core.enter(storage, .none);
+    defer entry.release();
+    var access: reads_domain.ReadAccess = .open(&entry);
+    defer access.deinit();
+    const pick = (try entry.finish(store_core.Ordinary.none, action_domain.nextUncertain(&access, active, scope))).?;
+    return .{ .pick = pick, .scope = scope };
+}
+
+pub fn expectStaleRecovery(storage: *Store, comptime T: type, input: T.Input) !void {
+    const generation = storage.commitGeneration();
+    try std.testing.expect(!try transition.apply(storage, T, input, .{}));
+    try std.testing.expectEqual(generation, storage.commitGeneration());
 }
 
 pub fn recoverPairForTesting(storage: *Store, tmp: *std.testing.TmpDir, binding: AttemptBinding, prefix: []const u8) ![2]u64 {

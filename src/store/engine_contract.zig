@@ -2769,6 +2769,18 @@ fn localRunnerTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *stor
         try std.testing.expectEqual(meter.measured.get(.readLocalExecutionInput).?, measured);
     }
     _ = replies.keep(&input);
+    if (runner == .timer) {
+        sample.start();
+        try std.testing.expect(try replies.keep(storage.recoverOneUncertainAction(.empty())));
+        try sample.stop(.recoverOneUncertainAction);
+        meter.measured.set(.recoverOneUncertainAction, sample.measured.get(.recoverOneUncertainAction));
+        const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        try store_testing.exec(&storage, "UPDATE model_call SET attempt_ordinal=?1 WHERE operation_id=?2", .{ @import("../retry_policy.zig").maximum_attempts, continuation.operation_id });
+        sample.start();
+        try std.testing.expect(try replies.keep(storage.recoverOneExhaustedModelAttempt(.empty())));
+        try sample.stop(.recoverOneExhaustedModelAttempt);
+        meter.measured.set(.recoverOneExhaustedModelAttempt, sample.measured.get(.recoverOneExhaustedModelAttempt));
+    }
 }
 
 fn mcpTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testing.ReplyDigest) !void {
@@ -3181,9 +3193,7 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     meter.start();
     try std.testing.expect(replies.keep(storage.declineForMessage(&deny, .{})) == .accepted);
     try meter.stop(.declineForMessage);
-    meter.start();
     try std.testing.expect(!try replies.keep(storage.recoverOneUncertainAction(ActiveOperationFilter.empty())));
-    try meter.stop(.recoverOneUncertainAction);
 
     var add_search: wire_request.ConfigureCommand = .{};
     try add_search.key.set("budget-add-search");
@@ -3257,9 +3267,7 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     meter.start();
     _ = try replies.keep(storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
     try meter.stop(.dispatchWork);
-    meter.start();
     try std.testing.expect(!try replies.keep(storage.recoverOneExhaustedModelAttempt(ActiveOperationFilter.empty())));
-    try meter.stop(.recoverOneExhaustedModelAttempt);
 
     meter.start();
     _ = try replies.keep(storage.inspectSessionForTesting(session.slice()));

@@ -2444,13 +2444,16 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, app_call_steps.heldBy(&access, handle));
     }
 
-    pub fn expireAppCall(self: *Store, now_ms: u64, faults: Faults) !bool {
+    fn routed(self: *Store, comptime discover: anytype, discover_args: anytype, comptime write: anytype, write_args: anytype) !bool {
         const slice = self.shard().slice;
         std.debug.assert(slice.index == store_slice.discovery_lane);
-        const pick = try self.queue().run(nextExpiryHeld, .{ self, now_ms }) orelse return false;
-        const lane = store_slice.route(slice.count, &pick.owner);
-        std.debug.assert(lane == slice.index);
-        return self.queue().write(expireAppCallHeld, .{ self, pick, now_ms, faults });
+        const pick = try self.queue().run(discover, .{self} ++ discover_args) orelse return false;
+        std.debug.assert(store_slice.route(slice.count, &pick.owner) == slice.index);
+        return self.queue().write(write, .{ self, pick } ++ write_args);
+    }
+
+    pub fn expireAppCall(self: *Store, now_ms: u64, faults: Faults) !bool {
+        return self.routed(nextExpiryHeld, .{now_ms}, expireAppCallHeld, .{ now_ms, faults });
     }
 
     fn nextExpiryHeld(self: *Store, now_ms: u64) !?app_call_steps.Pick {
@@ -2728,7 +2731,7 @@ pub const Store = struct {
     }
 
     pub fn recoverOneUncertainAction(self: *Store, active: ActiveOperationFilter) !bool {
-        return self.queue().write(recoverOneUncertainActionHeld, .{ self, active });
+        return self.recoverUncertain(active, .{ .host = app_call_domain.Claimant.instanceRange(self.instance) });
     }
 
     pub fn appClaimant(self: *const Store, line: u32) app_call_domain.Claimant {
@@ -2736,16 +2739,24 @@ pub const Store = struct {
     }
 
     pub fn cutOffAppCall(self: *Store, open: app_call_domain.OpenLine) !bool {
-        return self.queue().write(cutOffAppCallHeld, .{ self, open });
-    }
-
-    fn cutOffAppCallHeld(self: *Store, open: app_call_domain.OpenLine) !bool {
         const instance = app_call_domain.Claimant.instanceRange(self.instance);
-        return transition.apply(self, action_domain.RecoverUncertain, .{ .active = ActiveOperationFilter.empty(), .scope = .{ .closed = .{ .instance = instance, .open = open } } }, .{});
+        return self.recoverUncertain(.empty(), .{ .closed = .{ .instance = instance, .open = open } });
     }
 
-    fn recoverOneUncertainActionHeld(self: *Store, active: ActiveOperationFilter) !bool {
-        return transition.apply(self, action_domain.RecoverUncertain, .{ .active = active, .scope = .{ .host = app_call_domain.Claimant.instanceRange(self.instance) } }, .{});
+    fn recoverUncertain(self: *Store, active: ActiveOperationFilter, scope: action_domain.RecoveryScope) !bool {
+        return self.routed(nextUncertainHeld, .{ active, scope }, recoverOneUncertainActionHeld, .{scope});
+    }
+
+    fn nextUncertainHeld(self: *Store, active: ActiveOperationFilter, scope: action_domain.RecoveryScope) !?action_domain.Pick {
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: ReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finish(Ordinary.none, action_domain.nextUncertain(&access, active, scope));
+    }
+
+    fn recoverOneUncertainActionHeld(self: *Store, pick: action_domain.Pick, scope: action_domain.RecoveryScope) !bool {
+        return transition.apply(self, action_domain.RecoverUncertain, .{ .pick = pick, .scope = scope }, .{});
     }
 
     pub fn claimAppCall(self: *Store, lane: []const u8, served: []const [32]u8, handle: *const [app_call_domain.handle_bytes]u8, now_ms: u64, faults: Faults) !?app_call_steps.Claimed {
@@ -3049,14 +3060,19 @@ pub const Store = struct {
         self: *Store,
         active: ActiveOperationFilter,
     ) !bool {
-        return self.queue().write(recoverOneExhaustedModelAttemptHeld, .{ self, active });
+        return self.routed(nextExhaustedHeld, .{active}, recoverOneExhaustedModelAttemptHeld, .{});
     }
 
-    fn recoverOneExhaustedModelAttemptHeld(
-        self: *Store,
-        active: ActiveOperationFilter,
-    ) !bool {
-        return transition.apply(self, model_settlement_domain.RecoverExhausted, .{ .active = active }, .{});
+    fn nextExhaustedHeld(self: *Store, active: ActiveOperationFilter) !?model_settlement_domain.Pick {
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: ReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finish(Ordinary.none, model_settlement_domain.nextExhausted(&access, active));
+    }
+
+    fn recoverOneExhaustedModelAttemptHeld(self: *Store, pick: model_settlement_domain.Pick) !bool {
+        return transition.apply(self, model_settlement_domain.RecoverExhausted, .{ .pick = pick }, .{});
     }
 
     pub fn recordPrefixSeal(self: *Store, binding: AttemptBinding, session: rsql.SessionHead, seal: *const PrefixSeal) !void {

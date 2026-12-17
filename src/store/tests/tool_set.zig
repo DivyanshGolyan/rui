@@ -2710,6 +2710,10 @@ test "SH-193 the first claim of an offered app call wins, only for its record, a
     }.run);
 }
 
+fn onlyLineTwo(_: *const anyopaque, line: u64) bool {
+    return line == 2;
+}
+
 test "SH-194 a claimed call ends indeterminate when its line closes, after a Host start, or at its wait; other lines' claims stay" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -2729,12 +2733,7 @@ test "SH-194 a claimed call ends indeterminate when its line closes, after a Hos
             const handles = [_][32]u8{ live.handle(1), neighbour.handle(1), gone.handle(1), neighbour.handle(2) };
             for (calls, handles) |call, handle| try std.testing.expectEqual(call.action_id, (try storage.claimAppCall(call.root, &.{askDigest()}, &handle, now, .{})).?.binding.action_id);
             storage.instance[0..4].* = .{ 0, 0, 0, 7 };
-            const OnlyLineTwo = struct {
-                fn contains(_: *const anyopaque, line: u64) bool {
-                    return line == 2;
-                }
-            };
-            const open: app_call_domain.OpenLine = .{ .context = &storage, .contains = OnlyLineTwo.contains };
+            const open: app_call_domain.OpenLine = .{ .context = &storage, .contains = onlyLineTwo };
             try std.testing.expect(try storage.cutOffAppCall(open));
             try std.testing.expect(!try storage.cutOffAppCall(open));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='indeterminate'", .{calls[0].action_id}));
@@ -2782,17 +2781,17 @@ test "SH-195 a cut-off safe call is offered again under its id while it has rest
             const first = (app_call_domain.Claimant{ .instance = hostId(7), .line = 1 }).handle(1);
             const second = (app_call_domain.Claimant{ .instance = hostId(7), .line = 2 }).handle(1);
             const binding = (try storage.claimAppCall(call.root, &.{safeAskDigest()}, &first, now, .{})).?.binding;
-            const NoLine = struct {
-                fn contains(_: *const anyopaque, _: u64) bool {
-                    return false;
-                }
-            };
-            try std.testing.expect(try storage.cutOffAppCall(.{ .context = &storage, .contains = NoLine.contains }));
+            const open: app_call_domain.OpenLine = .{ .context = &storage, .contains = onlyLineTwo };
+            const instance = app_call_domain.Claimant.instanceRange(storage.instance);
+            const input = try shared_fixtures.pickUncertainForTesting(&storage, .empty(), .{ .closed = .{ .instance = instance, .open = open } });
+            try std.testing.expectEqual(call.action_id, input.pick.action_id);
+            try std.testing.expect(try storage.cutOffAppCall(open));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, offered_again_text, .{call.action_id}));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT app_restarts_left FROM action_operation WHERE action_id=?1", .{call.action_id}));
             try std.testing.expect((try waitUntil(&storage, call.action_id)) != null);
             try std.testing.expectError(error.StaleActionAttemptBinding, storage.settleActionAttemptResult(binding, .succeeded, .{ .value = .{ .text = "late" }, .claimant = &first }, .{}));
             try std.testing.expectEqual(call.action_id, (try storage.claimAppCall(call.root, &.{safeAskDigest()}, &second, now, .{})).?.binding.action_id);
+            try shared_fixtures.expectStaleRecovery(&storage, @import("../domain/action.zig").RecoverUncertain, input);
             storage.instance[0..4].* = .{ 0, 0, 0, 8 };
             try std.testing.expect(try storage.recoverOneUncertainAction(.empty()));
             try std.testing.expect(!try storage.recoverOneUncertainAction(.empty()));
@@ -2805,7 +2804,7 @@ test "SH-195 a cut-off safe call is offered again under its id while it has rest
             _ = (try storage.claimAppCall(stopped.root, &.{safeAskDigest()}, &held, now, .{})).?;
             var stop = try shared_fixtures.completeSessionStop("sh195-stop", stopped.root);
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-            try std.testing.expect(try storage.cutOffAppCall(.{ .context = &storage, .contains = NoLine.contains }));
+            try std.testing.expect(try storage.cutOffAppCall(open));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, offered_again_text, .{stopped.action_id}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NOT NULL", .{stopped.action_id}));
         }
