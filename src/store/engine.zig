@@ -151,6 +151,13 @@ pub const Engine = union(Kind) {
         };
     }
 
+    pub inline fn awaitAnswer(e: *Engine) Failure!void {
+        switch (e.*) {
+            .sqlite => {},
+            .mysql => |*s| try s.awaitAnswer(),
+        }
+    }
+
     pub inline fn receivePass(e: *Engine) Failure!void {
         switch (e.*) {
             .sqlite => {},
