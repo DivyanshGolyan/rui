@@ -531,7 +531,7 @@ fn drawnTiles(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface) std.me
             const slot_column: u16 = @intCast(column);
             column += size.width + strip.gap;
             if (arranged.placements[index]) |known| {
-                try self.appendTile(ctx, &tiles, row, slot_column, size, known);
+                try self.appendTile(ctx, &tiles, row, slot_column, size, known, self.look.style);
             } else {
                 const label = try ctx.arena.alloc(u8, part_text.max_compact_label_bytes);
                 self.writeText(surface, row, slot_column, end, part_text.compactLabel(@intCast(index + 1), label));
@@ -561,16 +561,16 @@ fn writeText(self: *const Self, surface: *vxfw.Surface, row: usize, column: usiz
     }
 }
 
-fn appendTile(self: *Self, ctx: vxfw.DrawContext, tiles: *std.ArrayList(vxfw.SubSurface), row: usize, slot_column: u16, size: vxfw.Size, known: vaxis.Image.Placement) !void {
+fn appendTile(self: *Self, ctx: vxfw.DrawContext, tiles: *std.ArrayList(vxfw.SubSurface), row: usize, slot_column: u16, size: vxfw.Size, known: vaxis.Image.Placement, paper: vaxis.Style) !void {
     const placement = try ctx.cell_arena.create(vaxis.Image.Placement);
     placement.* = known;
     const tile = try vxfw.Surface.init(ctx.cell_arena, tileWidget(self), size);
-    @memset(tile.buffer, .{ .style = self.look.style });
-    tile.writeCell(0, 0, .{ .image = placement, .style = self.look.style });
+    @memset(tile.buffer, .{ .style = paper });
+    tile.writeCell(0, 0, .{ .image = placement, .style = paper });
     try tiles.append(ctx.arena, .{ .origin = .{ .row = @intCast(row), .col = slot_column }, .surface = tile, .z_index = 1 });
 }
 
-fn diagramRows(self: *const Self, base: usize, index: usize, lines: []const u32, block: *const diagram_feed.Block, at: viewport.Position, visible: u16) ?struct { height: u16, skipped: u16 } {
+fn diagramRows(self: *const Self, base: usize, index: usize, lines: []const u32, block: *const diagram_feed.Block, at: viewport.Position, visible: u16) ?struct { height: u16, skipped: u16, trim: usize, rows: u16, column: viewport.Span, sent: bool } {
     const text = self.window.document.text()[base + block.start .. base + block.end];
     const end = block.source.first + std.mem.count(u8, text, "\n");
     if (end > lines.len) return null;
@@ -583,8 +583,17 @@ fn diagramRows(self: *const Self, base: usize, index: usize, lines: []const u32,
     }
     if (end == lines.len) total -|= self.window.gapAfter(index);
     if (total < hidden + visible) return null;
-    const height = @min(total, self.size.height);
-    return .{ .height = @intCast(height), .skipped = @intCast(hidden -| (total - height)) };
+    const offset = base + block.start;
+    const last = self.window.document.previousLine(base + block.end) orelse return null;
+    const head = self.window.contentBand(index, offset, self.layout(), self.presentation()) orelse return null;
+    const tail = if (last == offset) head else self.window.contentBand(index, last, self.layout(), self.presentation()) orelse return null;
+    if (!std.meta.eql(head.box.text, tail.box.text) or head.sent != tail.sent) return null;
+    const from = @max(hidden, head.top);
+    const to = @min(hidden + visible, total -| tail.bottom);
+    if (to <= from) return null;
+    const body = total - head.top - tail.bottom;
+    const height = @min(body, self.size.height);
+    return .{ .height = @intCast(height), .skipped = @intCast((from - head.top) -| (body - height)), .trim = from - hidden, .rows = @intCast(to - from), .column = head.box.text, .sent = head.sent };
 }
 
 fn drawnDiagrams(self: *Self, diagrams: *diagram_feed.Diagrams, ctx: vxfw.DrawContext, surface: *vxfw.Surface, rows: []const ?viewport.Position, tiles: *std.ArrayList(vxfw.SubSurface)) !void {
@@ -611,15 +620,15 @@ fn drawnDiagrams(self: *Self, diagrams: *diagram_feed.Diagrams, ctx: vxfw.DrawCo
             };
             if (first != null) break;
         }
-        const top = first orelse continue;
-        const start = entry.offset + block.start;
-        const inset = self.window.lineInset(start, self.layout(), self.presentation());
-        const column = viewport.feedColumn(self.size.width, inset);
+        const first_row = first orelse continue;
+        const span = self.diagramRows(entry.offset, index, entries[index].lines, block, rows[first_row].?, height) orelse continue;
+        const top = first_row + span.trim;
+        const column = span.column;
         if (column.width == 0) continue;
-        const span = self.diagramRows(entry.offset, index, entries[index].lines, block, rows[top].?, height) orelse continue;
         const slot: vxfw.Size = .{ .width = column.width, .height = span.height };
         var request = block.request(cell, slot, self.props.caps.skin() == .day, diagrams.day_ms);
         request.indexed = self.props.caps.depth == .indexed;
+        request.sent = span.sent;
         demand.add(request);
         const digest = request.digest(diagrams.profile);
         const image = lookup.at(lookup.userdata, digest) orelse {
@@ -628,16 +637,17 @@ fn drawnDiagrams(self: *Self, diagrams: *diagram_feed.Diagrams, ctx: vxfw.DrawCo
             continue;
         };
         if (image.width == 0 or image.height == 0 or image.width > request.pixels.width or image.height > request.pixels.height) continue;
-        for (top..top + height) |r| {
-            const cells = surface.buffer[r * self.size.width + inset ..][0 .. self.size.width - inset];
-            @memset(cells, .{ .style = self.look.style });
+        const paper = if (span.sent) style.of(self.props.caps, .{ .background = .user_message }) else self.look.style;
+        for (top..top + span.rows) |r| {
+            const cells = surface.buffer[r * self.size.width + column.x ..][0..column.width];
+            @memset(cells, .{ .style = paper });
         }
-        const clip = @import("tile_layout.zig").visiblePreview(image, cell, slot, span.skipped, height) orelse continue;
+        const clip = @import("tile_layout.zig").visiblePreview(image, cell, slot, span.skipped, span.rows) orelse continue;
         const preview = clip.preview;
         const row = top + clip.row;
         const col = column.x + (column.width - preview.size.width) / 2;
         self.keepTileImage(.{ .diagram = true, .digest = digest, .media = .{ .format = .png, .width = image.width, .height = image.height } }, .{ .row = @intCast(row), .col = col, .size = preview.size, .at = 0, .count = 1 });
-        try self.appendTile(ctx, tiles, row, col, preview.size, .{ .img_id = image.id, .options = preview.options });
+        try self.appendTile(ctx, tiles, row, col, preview.size, .{ .img_id = image.id, .options = preview.options }, paper);
     }
 }
 
@@ -4827,9 +4837,9 @@ pub fn testMermaid(comptime pele: ?type) !void {
     try std.testing.expectEqual(probe.ready.?, view.tileAt(.{ .row = 1, .col = upper_tile.origin.col }).?.digest);
     try std.testing.expect(probe.pending == null);
     anchor.follow();
-    const narrow = try testFrameCell(&view, arena.allocator(), 20, 4, cell);
+    const narrow = try testFrameCell(&view, arena.allocator(), viewport.feedColumn(20, 0).width, 4, cell);
     try std.testing.expectEqual(0, narrow.children.len);
-    try std.testing.expectEqual(viewport.feedColumn(narrow.size.width, 0).width * cell.width, probe.pending.?.pixels.width);
+    try std.testing.expectEqual(narrow.size.width * cell.width, probe.pending.?.pixels.width);
     _ = try testFrameCell(&view, arena.allocator(), 80, 4, .{});
     try std.testing.expect(probe.pending == null);
     try std.testing.expect(!diagrams.settle(diagrams.running.?, .retry));
@@ -4849,4 +4859,78 @@ pub fn testMermaid(comptime pele: ?type) !void {
     try window.replace(key, .{ .bytes = "before\nchanged\nchanged\nafter\n" });
     _ = try testFrameCell(&view, arena.allocator(), 80, 4, cell);
     try std.testing.expect(probe.pending == null);
+}
+
+test "Mermaid placement respects leading and interior message text, caps, wraps and partial scrolling" {
+    const t = std.testing;
+    const Probe = struct {
+        image: ?vaxis.Image = null,
+        fn at(raw: *anyopaque, _: [32]u8) ?vaxis.Image {
+            const probe: *@This() = @ptrCast(@alignCast(raw));
+            return probe.image;
+        }
+        fn start(_: *anyopaque, _: diagram_feed.Diagrams.Ticket, _: diagram_feed.Request) void {}
+        fn cancel(_: *anyopaque, _: diagram_feed.Diagrams.Ticket) void {}
+    };
+    const source = "graph TD\nAlpha --> Beta\n";
+    const cell: vxfw.Size = .{ .width = 10, .height = 20 };
+    for ([_]bool{ true, false }) |sent| for ([_]bool{ false, true }) |interior| for ([_]u16{ 40, 12 }) |width| {
+        var document: viewport.Sized(512, true) = .{};
+        if (sent) try document.append(PendingText.user_message_on);
+        try document.append(PendingText.body_on);
+        if (interior) try document.append("before\n");
+        try document.append(source);
+        if (interior) try document.append("after\n");
+        try document.append(PendingText.body_off);
+        if (sent) try document.append(PendingText.user_message_off);
+        try document.prepare();
+        const window = try testWindow();
+        defer t.allocator.destroy(window);
+        const key: resident.Key = .{ .position = 1 };
+        try window.append(&.{.{ .key = key, .text = resident.Text.fromDocument(&document) }});
+        var probe: Probe = .{};
+        var diagrams: diagram_feed.Diagrams = .{ .context = &probe, .start = Probe.start, .cancel = Probe.cancel, .profile = .{ .renderer = "test", .backend = "test", .options = "", .fonts = "", .metrics = "" } };
+        diagrams.beginRead().add(key, @intFromBool(interior), source);
+        diagrams.install(window, key);
+        var anchor: Feed = .{};
+        var view: Self = .{ .window = window, .anchor = &anchor };
+        view.present(.{ .caps = .{ .images = true, .width = .unicode, .depth = .direct }, .diagrams = &diagrams, .thumbnails = .{ .userdata = &probe, .at = Probe.at } });
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const demand = diagrams.beginFrame(0);
+        const fallback = try testFrameCell(&view, alloc, width, 10, cell);
+        try t.expectEqual(0, fallback.children.len);
+        const band = viewport.box(width, if (sent) 14 else null).text;
+        const trailing = @as(u16, @intCast(window.tail_rows)) + @as(u16, @intFromBool(sent)) + @as(u16, @intFromBool(interior));
+        const top: u16 = for (0..fallback.size.height) |row| {
+            if (std.mem.eql(u8, "g", testCell(fallback, row, band.x))) break @intCast(row);
+        } else return error.MissingSource;
+        const height = fallback.size.height - top - trailing;
+        if (width == 40) try t.expectEqual(2, height) else try t.expect(height > 2);
+        const request = demand.requests()[0];
+        try t.expectEqual(band.width * cell.width, request.pixels.width);
+        try t.expectEqual(height * cell.height, request.pixels.height);
+        try t.expect(diagrams.settle(diagrams.running.?, .ready));
+        probe.image = .init(77, request.pixels.width, request.pixels.height);
+        const frame = try testFrameCell(&view, alloc, width, 10, cell);
+        try t.expectEqual(1, frame.children.len);
+        const tile = frame.children[0];
+        try t.expectEqual(top, tile.origin.row);
+        try t.expectEqual(band.x, tile.origin.col);
+        try t.expectEqual(height, tile.surface.size.height);
+        for (0..10) |row| for (0..width) |col| {
+            const inside = row >= top and row < top + height and col >= band.x and col < band.x + band.width;
+            try t.expectEqual(inside, view.tileAt(.{ .row = @intCast(row), .col = @intCast(col) }) != null);
+            if (!inside) try t.expectEqualDeep(fallback.readCell(col, row), frame.readCell(col, row));
+        };
+        try t.expectEqualStrings(document.text(), window.document.text());
+        if (width == 40) {
+            const partial = try testFrameCell(&view, alloc, width, trailing + 1, cell);
+            try t.expectEqual(1, partial.children.len);
+            try t.expectEqual(1, partial.children[0].surface.size.height);
+            try t.expect(view.tileAt(.{ .row = 0, .col = band.x }) != null);
+            try t.expect(view.tileAt(.{ .row = 1, .col = band.x }) == null);
+        }
+    };
 }

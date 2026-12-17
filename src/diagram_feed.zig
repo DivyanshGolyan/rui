@@ -90,13 +90,14 @@ pub const Request = struct {
     pixels: Size,
     light: bool,
     indexed: bool = false,
+    sent: bool = false,
     gantt_day_ms: ?i64 = null,
 
     pub fn png(self: Request, comptime pele: type, profile: Profile, scratch: std.mem.Allocator, output: std.mem.Allocator, cache: ?*@import("render_scratch.zig").Cache) ![]u8 {
         const key = self.digest(profile);
         if (cache) |files| if (files.get(output, key) catch null) |bytes| return bytes;
         const mode: theme.Mode = if (self.light) .light else .dark;
-        const paper = switch (theme.background(mode, if (self.indexed) .indexed else .direct, .ground)) {
+        const paper = switch (theme.background(mode, if (self.indexed) .indexed else .direct, if (self.sent) .user_message else .ground)) {
             .direct => |rgb| rgb,
             .indexed => |index| theme.xtermRgb(index),
         };
@@ -134,7 +135,7 @@ pub const Request = struct {
         std.mem.writeInt(u16, dimensions[0..2], self.pixels.width, .little);
         std.mem.writeInt(u16, dimensions[2..4], self.pixels.height, .little);
         hash.update(&dimensions);
-        hash.update(&.{ @intFromBool(self.light), @intFromBool(self.indexed) });
+        hash.update(&.{ @intFromBool(self.light), @intFromBool(self.indexed), @intFromBool(self.sent) });
         if (self.gantt_day_ms) |ms| {
             var date: [8]u8 = undefined;
             std.mem.writeInt(i64, &date, ms, .little);
@@ -303,6 +304,9 @@ test "Mermaid render cache keys separate exact source, palette, profiles and pix
     changed.source = "A --> B\n";
     try std.testing.expect(!std.mem.eql(u8, &digest, &changed.digest(profile)));
     changed = request;
+    changed.sent = true;
+    try std.testing.expect(!std.mem.eql(u8, &digest, &changed.digest(profile)));
+    changed = request;
     changed.indexed = true;
     try std.testing.expect(!std.mem.eql(u8, &digest, &changed.digest(profile)));
     changed = request;
@@ -414,11 +418,11 @@ test "Mermaid paper matches the feed in direct and indexed light and dark modes"
     if (!@hasDecl(pele, "renderPng")) return error.SkipZigTest;
     const t = std.testing;
     const profile: Profile = .{ .renderer = "test", .backend = "test", .options = "", .fonts = "", .metrics = "" };
-    for (std.enums.values(theme.Mode)) |mode| for (std.enums.values(theme.Depth)) |depth| {
-        const request: Request = .{ .source = "graph TD\nA --> B", .light = mode == .light, .indexed = depth == .indexed, .pixels = .{ .width = 320, .height = 160 } };
+    for (std.enums.values(theme.Mode)) |mode| for (std.enums.values(theme.Depth)) |depth| for ([_]bool{ false, true }) |sent| {
+        const request: Request = .{ .source = "graph TD\nA --> B", .light = mode == .light, .indexed = depth == .indexed, .sent = sent, .pixels = .{ .width = 320, .height = 160 } };
         const png = try request.png(pele, profile, t.allocator, t.allocator, null);
         defer t.allocator.free(png);
-        const paper = switch (theme.background(mode, depth, .ground)) {
+        const paper = switch (theme.background(mode, depth, if (sent) .user_message else .ground)) {
             .direct => |rgb| rgb,
             .indexed => |index| theme.xtermRgb(index),
         };
