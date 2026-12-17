@@ -29,6 +29,7 @@ pub const Options = struct {
     password_to_wipe: ?[]u8 = null,
     database: []const u8,
     deadline_ms: u32 = round_deadline_ms,
+    meter: if (metered) ?Meter else void = if (metered) null else {},
 };
 
 pub const Error = error{
@@ -143,7 +144,7 @@ pub const Connection = struct {
 
     pub fn open(self: *Connection, options: Options, refusal: *std.Io.Writer) OpenError!void {
         defer if (options.password_to_wipe) |bytes| std.crypto.secureZero(u8, bytes);
-        if (metered) self.meter = null;
+        if (metered) self.meter = options.meter;
         self.context = null;
         if (options.address == .tcp_tls) self.context = switch (options.address.tcp_tls.trust) {
             .system => try .init(.system),

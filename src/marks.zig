@@ -48,6 +48,7 @@ pub const Cause = struct {
 pub fn cause(code: []const u8, provider: ?connection.Name) Cause {
     if (std.mem.eql(u8, code, failure_class.ordered_input_not_supported)) return .{ .words = "This Host cannot send this input yet; no provider request was sent" };
     if (std.mem.eql(u8, code, failure_class.ordered_input_limit)) return .{ .words = "Input exceeds this Host's request limit; no provider request was sent" };
+    if (std.mem.eql(u8, code, failure_class.authentication_backend_failed)) return .{ .words = "Rui couldn't get credentials for the provider" };
     if (std.mem.eql(u8, code, "malformed_provider_output")) return .{ .words = "The model's reply didn't come through" };
     if (std.mem.eql(u8, code, failure_class.reasoning_deadline_exceeded)) return .{ .words = "The turn ran out of its time budget" };
     return switch (failure_class.of(code)) {
@@ -119,6 +120,7 @@ test "MRK-2 failure causes provide the appropriate explanation and advice" {
         .{ .code = "provider_model_unavailable", .words = "Model not served" },
         .{ .code = "provider_http_401", .words = "Sign-in expired", .place = "Settings" },
         .{ .code = "provider_http_401", .words = "Sign-in expired", .provider = connection.Name.parse("chatgpt"), .place = "Settings" },
+        .{ .code = "provider_authentication_backend_failed", .words = "Rui couldn't get credentials for the provider" },
         .{ .code = "provider_api_key_rejected", .words = "API key rejected", .place = "Settings" },
         .{ .code = "ResourceExceeded", .words = "Context full" },
         .{ .code = "provider_tls_verification_failed", .words = "Provider unreachable" },

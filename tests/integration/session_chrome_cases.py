@@ -207,13 +207,17 @@ def configure_refresh_case():
     print("session chrome: a pending Current refresh does not display stale settings for a send", flush=True)
 
 
-def sidebar_click(frame, label):
+def sidebar_point(frame, label):
     for row, line in enumerate(frame.splitlines(), 1):
         left = split_pane_row(line)[0] or line
         if label in left:
-            col = left.index(label) + 1
-            return f"\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m".encode()
+            return cell_width(left[:left.index(label)]), row - 1
     raise AssertionError((label, frame))
+
+
+def sidebar_click(frame, label):
+    col, row = sidebar_point(frame, label)
+    return f"\x1b[<0;{col+1};{row+1}M\x1b[<0;{col+1};{row+1}m".encode()
 
 
 def sidebar_switch_case():
@@ -248,16 +252,27 @@ def sidebar_switch_case():
             assert "LEAK" not in frame and "PASTED" not in frame, "input reached a hidden composer"
             return bodies[0]
 
+        capture = terminal_capture(master)
+
+        def point(action, label, **kwargs):
+            return capture.mouse(action, *sidebar_point(capture.completed, label), **kwargs)
+
+        def gesture(keys):
+            chrome.send_while_held(master, keys)
+            chrome.await_release(master)
+
         for route in ("/v1/inspect-session", "/v1/activity-page"):
+            gesture(point("move", "beta"))
+            current = capture.frame.colors(capture.style("alpha"))
             captured.clear()
             release.clear()
             proxy = canonical_fixture.ReplyProxy(chrome.host, route, lambda response: response, before_forward=hold_destination)
             try:
-                capture = terminal_capture(master)
                 capture.listener = lambda frame, *_: visible(frame)
                 chrome.send_while_held(master, sidebar_click(draft, "beta"))
                 fixture.wait_for(draining(master, captured.is_set), "pending beta read")
                 assert visible(capture.completed) == "alpha"
+                assert capture.frame.colors(capture.style("alpha")) == current, "the held chat lost its current row"
                 stale = b"\x1b[<0;78;23M\x1b[<0;78;23mLEAK\x1b[200~PASTED\x1b[201~\r"
                 chrome.frame(master, stale, lambda frame:
                     visible(frame) == "alpha" and "Input ignored while opening chat." in frame)
@@ -275,7 +290,32 @@ def sidebar_switch_case():
             chrome.await_release(master)
             draft = chrome.frame(master, sidebar_click(switched, "alpha"), lambda frame: visible(frame) == "alpha")
             assert composing(draft, "saved draft")
-        beta = chrome.frame(master, sidebar_click(draft, "beta"), lambda frame: visible(frame) == "beta")
+        gesture(point("move", "beta"))
+        gesture(point("press", "beta"))
+        gesture(b"x")
+        gesture(point("release", "beta"))
+        assert visible(capture.completed) == "alpha" and composing(capture.completed, "saved draftx")
+        gesture(b"\x7f")
+        gesture(point("move", "beta"))
+        kept = capture.frame.colors(capture.style("alpha"))
+
+        def still_composing(frame, *_):
+            assert visible(frame) == "alpha" and composing(frame, "saved draft")
+            assert capture.frame.visible, "sidebar gesture took the composer caret"
+            assert capture.frame.colors(capture.style("alpha")) == kept, "sidebar gesture flashed the previous row"
+
+        capture.listener = still_composing
+        try:
+            gesture(point("press", "beta"))
+            gesture(point("release", "gamma"))
+            gesture(point("press", "beta"))
+            gesture(point("move", "gamma", pressed=True))
+            gesture(point("release", "beta"))
+            gesture(point("press", "beta"))
+            still_composing(capture.completed)
+        finally:
+            capture.listener = None
+        beta = chrome.frame(master, point("release", "beta"), lambda frame: visible(frame) == "beta")
         assert "Input ignored" not in beta
         chrome.frame(master, b"other draft", lambda frame: composing(frame, "other draft"))
         draft = chrome.frame(master, sidebar_click(beta, "alpha"), lambda frame: visible(frame) == "alpha")

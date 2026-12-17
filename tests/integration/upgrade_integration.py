@@ -1792,6 +1792,54 @@ def cancel_selected_version_check(root, binary, releases, artifacts):
                 dispose_all(release_version)
 
 
+def terminal_prefetch(root, binary, releases):
+    version = f"0.{int(releases.version.split('.')[1]) + 1}.0"
+    payload = ReleaseArchive.build(binary, version)
+    for outcome in ("wrong-version", "corrupt", "cancel"):
+        with contextlib.closing(Releases(payload)) as fixture:
+            with case(root, binary, fixture, "terminal-prefetch-" + outcome) as c:
+                c.select(c.build("selected"))
+                host, previous = c.start_host()
+                terminal_setup(c)
+                cache = c.home / ".local/lib/rui/.prefetch"
+                cached = cache / payload.name
+                if outcome == "wrong-version":
+                    with terminal_process(overview_args(c.original, c), env=c.env, cwd=c.root, columns=TERMINAL_COLUMNS) as (process, master):
+                        screen = TerminalScreen(master, process)
+                        screen.until(cached.is_file, "completed archive on disk before the first terminal exits")
+                        assert cached.stat().st_size == len(payload.archive)
+                        assert stat.S_IMODE(cache.stat().st_mode) == 0o700
+                        assert not (cache / "partial").exists()
+                        c.assert_unchanged()
+                        exit_on_sigint(screen, process, "leave the completed download for the next terminal")
+                gate = fixture.gate_archive()
+                with terminal_process(overview_args(c.original, c), env=c.env, cwd=c.root, columns=TERMINAL_COLUMNS) as (process, master):
+                    screen = TerminalScreen(master, process)
+                    screen.contains("Update to " + version)
+                    if outcome != "wrong-version":
+                        screen.until(gate.entered.is_set, "archive transfer before clicking Upgrade")
+                    assert fixture.sums_path not in fixture.requests, fixture.requests
+                    c.assert_unchanged()
+                    assert host.poll() is None and c.status()["instance"] == previous["instance"]
+                    if outcome == "corrupt":
+                        fixture.archive = b"corrupt archive"
+                    screen.start_upgrade(fixture)
+                    if outcome != "wrong-version":
+                        screen.contains("preparing Upgrade")
+                    if outcome == "cancel":
+                        screen.cancel_upgrade_outside_settings()
+                        assert not gate.release.is_set()
+                    else:
+                        gate.release.set()
+                        screen.contains(" · upgrade failed")
+                    assert fixture.requests.count(fixture.archive_path) == (2 if outcome == "corrupt" else 1), fixture.requests
+                    assert fixture.requests.count(fixture.sums_path) == 1, fixture.requests
+                    c.assert_unchanged()
+                    assert host.poll() is None and c.status()["instance"] == previous["instance"]
+                    exit_on_sigint(screen, process, "exit after prefetch " + outcome)
+                assert not cached.exists() and not (cache / "partial").exists()
+
+
 def first_click_watch_cases(root, binary, releases):
     from codex_fixture import credentials
 
@@ -1925,6 +1973,7 @@ def main():
     complete = False
     try:
         if selection in ("all", "terminal", "first-click-watch"):
+            terminal_prefetch(root, binary, releases)
             first_click_watch_cases(root, binary, releases)
             print("upgrade native: first_click_watch_cases passed", flush=True)
         if selection == "frozen-settings":

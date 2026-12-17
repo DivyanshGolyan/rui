@@ -185,9 +185,8 @@ pub const insert_head = rsql.Write(.{
 });
 
 pub fn open(io: std.Io, options: wire.Options, selector: []const u8, store_options: Store.OpenOptions) !Mysql {
-    const state = try allocator.create(State);
-    errdefer allocator.destroy(state);
-    state.* = .{ .connection = undefined, .login = Login.of(options), .io = io };
+    const state = try createState(Login.of(options), io);
+    errdefer destroyState(state);
     errdefer std.crypto.secureZero(u8, std.mem.asBytes(state));
     var refusal_buffer: [1024]u8 = undefined;
     var refusal = std.Io.Writer.fixed(&refusal_buffer);
@@ -196,17 +195,15 @@ pub fn open(io: std.Io, options: wire.Options, selector: []const u8, store_optio
         @memcpy(state.testing_database[0..options.database.len], options.database);
         state.testing_oracle = store_options.testing_oracle;
     }
-    try state.connection.open(options, &refusal);
-    state.generation = prepared.newGeneration();
+    var connect = options;
     if (metrics.enabled) {
-        const counters = metrics.Counters.create(io) catch |err| {
-            state.connection.close();
-            return err;
-        };
+        const counters = try metrics.Counters.create(io);
         state.counters = counters;
-        state.connection.meter = .{ .round_trips = &counters.round_trips, .sql_bytes = &counters.sql_bytes, .query_ns = &counters.query_ns, .io = io };
+        connect.meter = .{ .round_trips = &counters.round_trips, .sql_bytes = &counters.sql_bytes, .query_ns = &counters.query_ns, .io = io };
     }
     errdefer if (metrics.enabled) state.counters.destroy();
+    try state.connection.open(connect, &refusal);
+    state.generation = prepared.newGeneration();
     const opened = try @import("mysql_open.zig").open(&state.connection, io, .{ .database = options.database, .found_schema_version = store_options.found_schema_version }, selector);
     state.doublewrite = opened.doublewrite;
     state.store_id = opened.store_id;
@@ -214,6 +211,25 @@ pub fn open(io: std.Io, options: wire.Options, selector: []const u8, store_optio
     state.commit_seq = opened.commit_seq;
     state.connection_id = opened.connection_id;
     return .{ .state = state };
+}
+
+/// std.mem: Allocator.create, destroy and `= undefined` fill memory with 0xAA in safe builds, which would make
+/// every page of the connection's 4 MiB send buffer resident; the raw calls leave untouched pages unbacked.
+fn createState(login: ?Login, io: std.Io) error{OutOfMemory}!*State {
+    const state: *State = @ptrCast(@alignCast(allocator.rawAlloc(@sizeOf(State), .of(State), @returnAddress()) orelse return error.OutOfMemory));
+    const info = @typeInfo(State).@"struct";
+    inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
+        if (comptime std.mem.eql(u8, name, "connection")) continue;
+        const default: *const Field = @ptrCast(@alignCast(attrs.default_value_ptr orelse @compileError("State." ++ name ++ " needs a default")));
+        @field(state, name) = default.*;
+    }
+    state.login = login;
+    state.io = io;
+    return state;
+}
+
+fn destroyState(state: *State) void {
+    allocator.rawFree(std.mem.asBytes(state), .of(State), @returnAddress());
 }
 
 fn touchOracle(self: *const Mysql) Store.TestingOracle {
@@ -289,7 +305,7 @@ pub fn close(self: *Mysql) error{StoreCloseFailed}!void {
     if (metrics.enabled) self.state.counters.destroy();
     allocator.free(self.state.kinds);
     std.crypto.secureZero(u8, std.mem.asBytes(&self.state.login));
-    allocator.destroy(self.state);
+    destroyState(self.state);
     if (failed) return error.StoreCloseFailed;
 }
 
@@ -1163,6 +1179,25 @@ pub fn diagnostic(self: *const Mysql) Diagnostic {
 
 fn refused(code: u16) wire.mysql.ServerError {
     return .{ .code = code, .sql_state = "HY000".*, .message = "refused" };
+}
+
+test "a new MySQL State starts from its defaults and leaves the send buffer unwritten" {
+    const state = try createState(null, std.testing.io);
+    defer destroyState(state);
+    try std.testing.expectEqual(@as(u64, 0), state.epoch);
+    try std.testing.expectEqual(@as(?Failure, null), state.failure);
+    try std.testing.expectEqual(@as(?Login, null), state.login);
+    try std.testing.expectEqual(@as(usize, 0), state.kinds.len);
+    const page = std.heap.pageSize();
+    const buffer = &state.connection.send_buffer;
+    const start = std.mem.alignForward(usize, @intFromPtr(buffer), page);
+    const end = std.mem.alignBackward(usize, @intFromPtr(buffer) + buffer.len, page);
+    var residency: [1024]u8 = undefined;
+    const pages = @min((end - start) / page, residency.len);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.mincore(@ptrFromInt(start), pages * page, &residency));
+    var resident: usize = 0;
+    for (residency[0..pages]) |flags| resident += flags & 1;
+    try std.testing.expectEqual(@as(usize, 0), resident);
 }
 
 test "a MySQL refusal keeps the server's code and words for the failure log" {

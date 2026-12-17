@@ -98,7 +98,10 @@ pub fn localSignIn(path: []const u8, now_seconds: i64, shown: *Shown) !void {
     policy.emailOf(record.id_token.slice(), &work.claims, &shown.email) catch {};
 }
 
-pub fn acquireInto(io: std.Io, source: Source, work: *Work, destination: *credentials.Lease) !void {
+pub fn acquireInto(io: std.Io, source: Source, destination: *credentials.Lease) !void {
+    const mapped = try pages.Mapped(Work).map();
+    defer mapped.unmap();
+    const work = mapped.value;
     try credentials.acquireInto(source.path, destination, &work.credentials, .{
         .io = io,
         .synthetic = source.synthetic(),

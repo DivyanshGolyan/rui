@@ -916,6 +916,7 @@ fn appScrolled(raw: *anyopaque, ctx: *vxfw.EventContext, top: u32, height: u32) 
 
 fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, click: view.Click) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    if (click.takesListFocus() and self.root.switching == null) _ = try self.root.focusList(ctx);
     if (click == .search) {
         const View = enum { search };
         switch (disclosure.press(View, if (self.search.presentation() != null) .search else null, .search)) {
@@ -1371,7 +1372,7 @@ fn appCopy(raw: *anyopaque, file: std.Io.File, start: u64, length: u64) !void {
 }
 
 fn appReleaseWatch(self: *Self, ctx: *vxfw.EventContext) !void {
-    const release = self.release_watch.poll(self.init, self.animationMs());
+    const release = self.release_watch.poll(self.init, self.animationMs(), self.state.upgrading());
     if (!release.replaces(self.state.release(), self.root.input.settingsOpen())) return;
     _ = try self.event(.{ .release = release });
     ctx.redraw = true;
@@ -1379,7 +1380,7 @@ fn appReleaseWatch(self: *Self, ctx: *vxfw.EventContext) !void {
 
 fn appUpgrade(self: *Self, ctx: *vxfw.EventContext) !void {
     const job = &self.upgrade_job;
-    if (!job.life.started() and try self.quiesceUpgrade() and self.conversationSettled()) job.begin(self.init, self.options.store) catch {};
+    if (!job.life.started() and try self.quiesceUpgrade() and self.conversationSettled()) job.begin(self.init, self.options.store, self.release_watch.pendingArchive()) catch {};
     const done = job.life.started() and try job.advance();
     const stands = job.status();
     if (!std.meta.eql(stands, self.state.upgradeRun().?)) {
@@ -1761,6 +1762,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
         .card = card != null,
         .host_line = host != null,
         .pending_footer = self.holdingList(),
+        .held_origin = self.root.heldOrigin(),
     } });
     const awake_ms = self.animationMs();
     const frame = awake_ms / view.spin_interval_ms;

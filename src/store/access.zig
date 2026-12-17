@@ -945,8 +945,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.store.touchedSessions().mark(null, .{ .moved = a.readiness_moved });
             a.readiness_moved = false;
             if (comptime mode != .single) {
-                const values = a.store.identities();
-                if (identityMarks(values.taken.count() != 0, values.next, a.store.engine.batches())) |marks| a.write(store_core.IdentityMarks, marks);
+                if (identityMarks(a.store.shard().transaction.taken.count() != 0, a.store.identities().next, a.store.engine.batches())) |marks| a.write(store_core.IdentityMarks, marks);
             }
         }
 

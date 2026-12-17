@@ -5,26 +5,25 @@ const auth_file = @import("auth_file.zig");
 const auth_record = @import("auth_record.zig");
 const auth_machine = @import("auth_machine.zig");
 const refresh_outcome = @import("refresh_outcome.zig");
+const pages = @import("../os/pages.zig");
 
 const response_limit = 64 * 1024;
 
-pub const Room = struct {
+const Room = struct {
     file: auth_file.Scratch,
     current: auth_record.Record,
     form: [8 * 1024]u8,
     authorization: [grant.max_authorization_bytes]u8,
     response: [response_limit]u8,
     arena: [response_limit]u8,
-
-    fn wipe(self: *Room) void {
-        std.crypto.secureZero(u8, std.mem.asBytes(self));
-    }
 };
 
 pub const Timeouts = struct { connect_ns: u64 = 15 * std.time.ns_per_s, total_ns: u64 = 60 * std.time.ns_per_s };
 
-pub fn refresh(io: std.Io, path: []const u8, generation: u64, room: *Room, trust: http.Trust, proxy: ?http.Proxy, timeouts: Timeouts, now_seconds: i64) auth_machine.Ended {
-    defer room.wipe();
+pub fn refresh(io: std.Io, path: []const u8, generation: u64, trust: http.Trust, proxy: ?http.Proxy, timeouts: Timeouts, now_seconds: i64) auth_machine.Ended {
+    const mapped = pages.Mapped(Room).map() catch return .unknown;
+    defer mapped.unmap();
+    const room = mapped.value;
     _ = auth_file.change(path, &room.file, generation, .refresh_claimed, now_seconds) catch |err| return switch (refresh_outcome.afterRefusedChange(err, .claim)) {
         .report_current => current(path, room),
         .unknown => .unknown,
@@ -103,8 +102,6 @@ fn testPath(tmp: *std.testing.TmpDir, buffer: []u8) ![]const u8 {
 
 test "a refresh stores the server's new tokens, rolls back when unsent, and keeps the claim when refused" {
     const gpa = std.testing.allocator;
-    const room = try gpa.create(Room);
-    defer gpa.destroy(room);
     const scratch = try gpa.create(auth_file.Scratch);
     defer gpa.destroy(scratch);
     var tmp = std.testing.tmpDir(.{});
@@ -131,7 +128,7 @@ test "a refresh stores the server's new tokens, rolls back when unsent, and keep
         _ = try auth_file.signIn(path, scratch, &fresh);
         const generation = (try auth_file.read(path, scratch)).?.generation;
 
-        const ended = refresh(io_for_tests, path, generation, room, .system, null, .{ .connect_ns = std.time.ns_per_s, .total_ns = 5 * std.time.ns_per_s }, 1_000);
+        const ended = refresh(io_for_tests, path, generation, .system, null, .{ .connect_ns = std.time.ns_per_s, .total_ns = 5 * std.time.ns_per_s }, 1_000);
         try std.testing.expectEqual(case.want, std.meta.activeTag(ended));
         const stored = (try auth_file.read(path, scratch)).?;
         try std.testing.expectEqual(case.state, stored.state);
@@ -149,11 +146,11 @@ test "a refresh stores the server's new tokens, rolls back when unsent, and keep
     _ = try auth_file.signIn(path, scratch, &fresh);
     const generation = (try auth_file.read(path, scratch)).?.generation;
     _ = try auth_file.change(path, scratch, generation, .refresh_claimed, 0);
-    const ended = refresh(io_for_tests, path, generation, room, .system, null, .{}, 0);
+    const ended = refresh(io_for_tests, path, generation, .system, null, .{}, 0);
     try std.testing.expectEqual(auth_record.State.refresh_pending, ended.unsent.state);
 
     var private = try tmp.dir.openDir(io_for_tests, "private", .{});
     defer private.close(io_for_tests);
     try private.writeFile(io_for_tests, .{ .sub_path = std.fs.path.basename(path), .data = "not a record\n" });
-    try std.testing.expectEqual(auth_machine.Ended.unknown, refresh(io_for_tests, path, generation + 1, room, .system, null, .{}, 0));
+    try std.testing.expectEqual(auth_machine.Ended.unknown, refresh(io_for_tests, path, generation + 1, .system, null, .{}, 0));
 }

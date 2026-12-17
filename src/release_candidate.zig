@@ -159,6 +159,17 @@ fn parseTag(url: []const u8, final_origin: []const u8) !ParsedTag {
 
 pub fn fromEffectiveUrl(allocator: std.mem.Allocator, effective: []const u8, final_origin: []const u8, origin: []const u8, target: []const u8) !ReleaseCandidate {
     const parsed = try parseTag(effective, final_origin);
+    return forTag(allocator, parsed, origin, target);
+}
+
+pub fn forVersion(allocator: std.mem.Allocator, endpoint: []const u8, version: upgrade_status.Version) !ReleaseCandidate {
+    const found = try origins(endpoint);
+    var buffer: [32]u8 = undefined;
+    const tag = try std.fmt.bufPrint(&buffer, "v{f}", .{version});
+    return forTag(allocator, .{ .tag = tag, .version = .{ .schema = version.schema, .patch = version.patch } }, found.origin, try platform());
+}
+
+fn forTag(allocator: std.mem.Allocator, parsed: ParsedTag, origin: []const u8, target: []const u8) !ReleaseCandidate {
     const tag = parsed.tag;
     if (!isReleasePlatform(target)) return error.UnsupportedReleasePlatform;
     const archive_name = try std.fmt.allocPrint(allocator, "rui-{s}-{s}.tar.gz", .{ tag[1..], target });

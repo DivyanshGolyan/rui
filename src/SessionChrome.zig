@@ -175,9 +175,13 @@ pub fn place(self: *Self, screen: *AppScreen.Session, input: *@import("InputArea
         input.facts = .{ .userdata = self, .drawFn = drawInfoEdge };
         input.status = null;
     }
-    const column = ConversationViewport.feedColumn(view.width, feedInset(view.list_visible));
+    const inset = feedInset(view.list_visible);
+    const column = ConversationViewport.feedColumn(view.width, inset);
     screen.column = column;
-    input.column = column;
+    input.column = if (view.overlay != null and view.overlay.? == .instead)
+        ConversationViewport.centredColumn(view.width, inset)
+    else
+        column;
     screen.tail = null;
     self.marker.label = chrome.marker(&self.marker_text, view.new_entries);
     self.marker.style = widget_style.of(caps, .{ .colour = .ink });

@@ -22,6 +22,8 @@ pub const reasoning_deadline_exceeded = "provider_reasoning_deadline_exceeded";
 
 pub const sign_in_prefix = "provider_sign_in_";
 
+pub const authentication_backend_failed = "provider_authentication_backend_failed";
+
 pub const api_key_rejected = "provider_api_key_rejected";
 
 pub const sign_in_required = "provider_sign_in_required";

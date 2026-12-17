@@ -1671,6 +1671,7 @@ test "an ended Turn shows one plain cause line for every failure class, and its 
         .{ "provider_model_unavailable", null, "× Model not served" },
         .{ "provider_http_401", null, "× Sign-in expired · Settings" },
         .{ "provider_http_401", @import("connection.zig").Name.parse("chatgpt"), "× Sign-in expired · Settings" },
+        .{ "provider_authentication_backend_failed", null, "× Rui couldn't get credentials for the provider" },
         .{ "provider_api_key_rejected", null, "× API key rejected · Settings" },
         .{ "ResourceExceeded", null, "× Context full" },
         .{ "provider_tls_verification_failed", null, "× Provider unreachable" },
