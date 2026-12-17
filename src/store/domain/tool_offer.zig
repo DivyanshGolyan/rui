@@ -12,20 +12,21 @@ const projected = rsql.Read(.{
     .compound = true,
     .sql = "SELECT tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms,input_schema.digest AS input_schema," ++
         content.Field.textColumns("description", "tool.description_content_id") ++ ",CASE WHEN intended.owner='mcp' THEN host.host_tool_set_id ELSE member.tool_set_id END AS source," ++
-        "EXISTS(SELECT 1 FROM tool_set_member lm JOIN tool_record lt ON lt.tool_record_id=lm.tool_record_id WHERE lm.tool_set_id=?2 AND lt.name=tool.name) AS loaded " ++
+        "((?2=0 AND (member.tool_set_id=?1 OR intended.owner<>'mcp')) OR " ++ tool_set.loadedSql("?2", "tool") ++ ") AS loaded " ++
         "FROM tool_set_member member JOIN tool_record intended ON intended.tool_record_id=member.tool_record_id " ++
         "JOIN store host ON host.slot=1 AND host.host_tool_set_id IS NOT NULL " ++
         "JOIN tool_record tool ON tool.tool_record_id=CASE WHEN intended.owner='mcp' THEN " ++
         "(SELECT hm.tool_record_id FROM tool_set_member hm JOIN tool_record ht ON ht.tool_record_id=hm.tool_record_id WHERE hm.tool_set_id=host.host_tool_set_id AND ht.name=intended.name) " ++
         "ELSE intended.tool_record_id END " ++
         content.Field.join("description", "tool.description_content_id") ++ content.Field.join("input_schema", "tool.input_schema_content_id") ++
-        "WHERE " ++ tool_set.withDiscoveredMcpSql("intended", "?4") ++ " AND intended.owner<>'app' AND " ++ tools.sql.offered("intended.owner") ++ " AND NOT " ++ tools.sql.retired("intended.owner", "intended.name") ++ " " ++
+        "WHERE member.tool_set_id IN (?1,?4,host.host_tool_set_id) AND (" ++ tool_set.effectiveSql("intended", "?1", "host.host_tool_set_id", "?5") ++
+        " OR " ++ tool_set.discoveredSql("intended", "?4") ++ ") AND intended.owner<>'app' AND " ++ tools.sql.offered("intended.owner") ++ " AND NOT " ++ tools.sql.retired("intended.owner", "intended.name") ++ " " ++
         "UNION ALL SELECT tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms,input_schema.digest AS input_schema," ++
         content.Field.textColumns("description", "tool.description_content_id") ++ ",member.tool_set_id AS source,1 AS loaded " ++
         "FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
         content.Field.join("description", "tool.description_content_id") ++ content.Field.join("input_schema", "tool.input_schema_content_id") ++
         "WHERE member.tool_set_id=?3 AND tool.owner='app' AND " ++ eligibleAppSql("?1", "tool") ++ " ORDER BY name",
-    .Args = struct { allowed: u64, loaded: u64, app: u64, discover: u64 },
+    .Args = struct { allowed: u64, loaded: u64, app: u64, discover: u64, mode: u64 },
     .Row = struct {
         name: Bounded(tools.max_name_bytes),
         remote_name: Bounded(tools.max_name_bytes),
@@ -46,8 +47,8 @@ const projected = rsql.Read(.{
 });
 pub const OfferedRecord = projected.Row;
 
-pub fn project(a: anytype, allowed: u64, loaded: ?u64, app: u64, discover: u64, sink: anytype) void {
-    a.readEach(projected, .{ .allowed = allowed, .loaded = loaded orelse allowed, .app = app, .discover = discover }, if (discover == 0) tool_name.max_offered_tools + 1 else std.math.maxInt(u64), sink);
+pub fn project(a: anytype, allowed: u64, loaded: ?u64, app: u64, discover: u64, mode: u64, sink: anytype) void {
+    a.readEach(projected, .{ .allowed = allowed, .loaded = loaded orelse 0, .app = app, .discover = discover, .mode = mode }, if (discover == 0) tool_name.max_offered_tools + 1 else std.math.maxInt(u64), sink);
 }
 
 const Projection = struct {
@@ -81,7 +82,7 @@ const Projection = struct {
 };
 
 pub fn roundTripDigestsOf(a: anytype, set: u64, freeze: *Freeze, selection: *tool_set.SavedSelection) !void {
-    freeze.project(a, set, set, set);
+    freeze.project(a, set, set, set, 0);
     selection.queue(a, set);
     try a.run();
 }
@@ -113,7 +114,11 @@ const lane_mismatch_sql = "EXISTS(SELECT 1 FROM tool_set_member lm JOIN tool_rec
     "WHERE lm.tool_set_id=offer_lane.app_tool_set_id AND lt.owner='app' AND (" ++ eligibleAppSql("s.tool_set_id", "lt") ++ ") <> " ++
     "(lm.tool_record_id IN (SELECT om.tool_record_id FROM tool_set_member om WHERE om.tool_set_id=" ++ offered ++ ")))";
 
-pub const stale_sql = obsolete_record_sql ++ " OR " ++ lane_mismatch_sql;
+const changed_defaults_sql = "(coalesce(s.follow_defaults,0)=1 AND EXISTS(SELECT 1 FROM tool_set_member member JOIN tool_record def ON def.tool_record_id=member.tool_record_id " ++
+    "JOIN store catalog_defaults ON catalog_defaults.slot=1 WHERE member.tool_set_id IN (" ++ offered ++ ",catalog_defaults.host_tool_set_id) AND def.owner IN ('rui','provider') AND " ++
+    tool_set.effectiveSql("def", offered, "catalog_defaults.host_tool_set_id", "(CASE WHEN s.loaded_tool_set_id IS NULL THEN " ++ tool_set.modeSql("s") ++ " ELSE 2 END)") ++ " <> (member.tool_set_id=" ++ offered ++ ")))";
+
+pub const stale_sql = obsolete_record_sql ++ " OR " ++ lane_mismatch_sql ++ " OR " ++ changed_defaults_sql;
 
 fn offeredAppSql(comptime set: []const u8) []const u8 {
     return "SELECT o_member.tool_record_id FROM tool_set_member o_member JOIN tool_record o_tool ON o_tool.tool_record_id=o_member.tool_record_id " ++
@@ -145,6 +150,7 @@ pub const Offered = struct {
     loaded: ?u64,
     host: u64,
     app: u64,
+    mode: u64,
 
     const rules = rules: {
         @setEvalBranchQuota(100_000);
@@ -152,7 +158,7 @@ pub const Offered = struct {
     };
 
     pub fn key(sets: Offered) u64 {
-        const ids = [_]u64{ sets.allowed, sets.loaded orelse 0, sets.host, sets.app };
+        const ids = [_]u64{ sets.allowed, sets.loaded orelse 0, sets.host, sets.app, sets.mode };
         return std.hash.Wyhash.hash(rules, std.mem.sliceAsBytes(&ids)) >> 1 | 1;
     }
 
@@ -165,9 +171,9 @@ pub const Offered = struct {
 
 pub const Stored = struct { key: u64 = 0, set: u64 = 0 };
 
-pub fn created(allowed: u64, loaded: ?u64, host: u64, lane_apps: bool) Stored {
+pub fn created(allowed: u64, loaded: ?u64, host: u64, lane_apps: bool, mode: u64) Stored {
     if (lane_apps) return .{};
-    const sets: Offered = .{ .allowed = allowed, .loaded = loaded, .host = host, .app = 0 };
+    const sets: Offered = .{ .allowed = allowed, .loaded = loaded, .host = host, .app = 0, .mode = mode };
     return .{ .key = sets.key(), .set = loaded orelse allowed };
 }
 
@@ -175,9 +181,9 @@ pub const Freeze = struct {
     projection: Projection = .{},
     interning: tool_set.Interning = .{},
 
-    pub fn project(freeze: *Freeze, a: anytype, allowed: u64, loaded: ?u64, app: u64) void {
+    pub fn project(freeze: *Freeze, a: anytype, allowed: u64, loaded: ?u64, app: u64, mode: u64) void {
         freeze.* = .{};
-        tool_offer.project(a, allowed, loaded, app, 0, &freeze.projection);
+        tool_offer.project(a, allowed, loaded, app, 0, mode, &freeze.projection);
     }
 
     pub fn intern(freeze: *Freeze, a: anytype) !void {

@@ -1,3 +1,4 @@
+const diagnostic = @import("diagnostic.zig");
 const std = @import("std");
 const protocol = @import("protocol.zig");
 const http = @import("http");
@@ -178,12 +179,12 @@ pub const SignIn = struct {
     }
 };
 
-pub fn acquire(source: Authentication, io: std.Io, lease: *Lease) !void {
-    try codex_auth.acquireInto(io, source, lease);
+pub fn acquire(source: Authentication, io: std.Io, lease: *Lease, evidence: *diagnostic.Evidence) !void {
+    try codex_auth.acquireInto(io, source, lease, evidence);
 }
 
-pub fn refresh(source: Authentication, io: std.Io, generation: u64) !bool {
-    return codex_auth.forceRefresh(io, source, generation);
+pub fn refresh(source: Authentication, io: std.Io, generation: u64, evidence: *diagnostic.Evidence) !bool {
+    return codex_auth.forceRefresh(io, source, generation, evidence);
 }
 
 pub const Lease = codex_credentials.Lease;

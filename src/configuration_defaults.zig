@@ -15,6 +15,8 @@ pub const ToolCapabilities = struct {
 
 const image_profile = profiles(product.creationTools(true, true));
 const text_profile = profiles(product.creationTools(false, false));
+pub const unconditional_tools = &text_profile.without_search;
+pub const all_default_tools = &image_profile.with_search;
 const product_permission = choice(.value, product.permission_mode);
 
 const Profiles = struct { with_search: input.ToolsField, without_search: input.ToolsField };

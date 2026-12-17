@@ -367,8 +367,8 @@ const app_names = rsql.Read(.{
 });
 
 const set_names = rsql.Read(.{
-    .sql = "SELECT " ++ tool_set.namesSql("s.tool_set_id") ++ " AS names,CASE WHEN ?2=s.tool_set_id THEN NULL ELSE " ++ tool_set.namesSql("?2") ++ " END AS loaded_names FROM tool_set s WHERE s.tool_set_id=?1",
-    .Args = struct { set: u64, loaded: u64 },
+    .sql = "SELECT " ++ tool_set.currentNamesSql("s", false) ++ " AS names,CASE WHEN s.loaded_tool_set_id IS NULL THEN NULL ELSE " ++ tool_set.currentNamesSql("s", true) ++ " END AS loaded_names FROM session s WHERE s.session_ref=?1",
+    .Args = struct { session: []const u8 },
     .Row = struct { names: ?Bounded(tool_set.max_names_bytes), loaded_names: ?Bounded(tool_set.max_names_bytes) },
     .cardinality = .optional,
 });
@@ -425,7 +425,7 @@ fn queueCurrent(a: *EdgeReadAccess, session_ref: []const u8, current: *const Cur
     _ = facts.compaction.queue(a);
     _ = facts.work.queue(a);
     a.read(report_domain.person_message, .{ .session = session_ref }, &facts.person);
-    a.readInto(set_names, .{ .set = current.tool_set_id, .loaded = current.loaded_tool_set_id orelse current.tool_set_id }, &facts.tools.row, &facts.tools_found);
+    a.readInto(set_names, .{ .session = session_ref }, &facts.tools.row, &facts.tools_found);
     if (current.app_lane == null) return error.CorruptStore;
     a.readInto(app_names, .{ .lane = current.app_lane.?.slice() }, &facts.tools.app_row, &facts.tools.app_found);
     a.read(report_domain.first_message, .{ .session = session_ref }, &facts.first_row);
@@ -459,7 +459,7 @@ fn currentValues(session_ref: []const u8, current: *const CurrentConfiguration, 
     if (!facts.tools_found.get()) return error.CorruptStore;
     const names = facts.tools;
     const tools = try report_domain.sortedToolNames(if (names.row.names) |*joined| joined.slice() else null, &names.tools);
-    const loaded_tools = if ((current.loaded_tool_set_id orelse current.tool_set_id) == current.tool_set_id)
+    const loaded_tools = if (current.loaded_tool_set_id == null)
         tools
     else
         try report_domain.sortedToolNames(if (names.row.loaded_names) |*joined| joined.slice() else null, &names.loaded);

@@ -416,6 +416,7 @@ const written_tables = blk: {
                 .{ .name = "import_sealed_at", .type = .int, .nullable = true, .range = .{ .min = 1 } },
                 .{ .name = "discover_mcp", .type = .flag, .nullable = true, .after_stamps = true },
                 .{ .name = "parent_seq", .type = .int, .nullable = true, .range = .{ .min = 0 }, .after_stamps = true },
+                .{ .name = "follow_defaults", .type = .flag, .nullable = true, .after_stamps = true },
             },
             .primary_key = &.{"session_ref"},
             .uniques = &.{ &.{"created_seq"}, &.{"import_id"}, &.{ "import_source_system", "import_source_id" } },

@@ -2822,6 +2822,14 @@ pub const steps = [_]Step{
     },
     .{
         .sqlite = &.{
+            "ALTER TABLE session ADD COLUMN follow_defaults INTEGER CHECK(follow_defaults IS NULL OR follow_defaults IN (0,1))",
+        },
+        .mysql = &.{
+            "ALTER TABLE session ADD COLUMN follow_defaults TINYINT",
+        },
+    },
+    .{
+        .sqlite = &.{
             "ALTER TABLE session_child ADD COLUMN since INTEGER CHECK(since IS NULL OR since>0)",
             "ALTER TABLE session_child ADD COLUMN last_mail_id INTEGER CHECK(last_mail_id IS NULL OR last_mail_id>0)",
             "ALTER TABLE session_outbox ADD COLUMN since INTEGER CHECK(since IS NULL OR since>0)",

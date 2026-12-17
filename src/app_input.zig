@@ -69,7 +69,7 @@ pub const Frame = struct {
     }
 };
 
-pub const Intent = enum { exit, escape, overview, next, previous };
+pub const Intent = enum { exit, escape, overview, pane, next, previous };
 
 pub fn tabNext(order: []const Target, current: Target, reverse: bool) ?Target {
     return tabNextValue(Target, order, current, reverse);
@@ -228,6 +228,7 @@ pub const Input = union(enum) {
     colors,
     other,
     back_to_list,
+    focus_sidebar,
     focus_search,
     session_closed,
     focus_chat,
@@ -286,7 +287,7 @@ pub const Effects = struct {
         back,
         reset,
     };
-    pub const Focus = enum { main, list, settings, sign_in };
+    pub const Focus = enum { main, list, current_chat, settings, sign_in };
     pub const Delivery = struct { under: Layer.Covered, pasted: bool, list_origin: bool = true };
     pub const Route = union(enum) {
         pass,
@@ -391,15 +392,12 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
             state.area = .main;
             return .{ .field = if (input == .focus_feed) .feed else .input, .focus = .main, .redraw = true };
         },
-        .back_to_list => {
-            if (!facts.wide or !facts.session_open or state.layer != .main) return .{};
-            state.area = .list;
-            return .{ .focus = .list, .redraw = true };
-        },
-        .focus_search => {
+        .back_to_list, .focus_sidebar, .focus_search => {
             if (state.layer != .main) return .{};
+            if (input != .focus_search and !facts.session_open) return .{};
+            if (input == .focus_sidebar and !facts.wide) return .{};
             state.area = .list;
-            return .{ .focus = .list, .redraw = true };
+            return .{ .focus = if (input == .back_to_list) .current_chat else .list, .redraw = true };
         },
         .session_closed => {
             state.area = .list;
@@ -487,9 +485,15 @@ fn transition(state: *State, facts: Facts, input: Input) Effects {
     if (state.layer == .main and !state.inPaste() and input == .key and !(facts.frame.modal and facts.session_open) and input.key.intent == .overview)
         return .{ .route = .{ .overview = .{ .under = .main, .pasted = false, .list_origin = state.listFocused() or !facts.session_open } } };
     if (input == .key and !state.inPaste() and !facts.frame.modal) {
+        if (input.key.intent == .pane) {
+            if (!facts.session_open) return .{ .route = .swallow };
+            var effects = transition(state, facts, if (state.chatKeys()) .back_to_list else .focus_chat);
+            effects.route = .swallow;
+            return effects;
+        }
         const move: ?Intent = if (facts.accepts_tab and state.area == .main and state.field == .input and input.key.intent == .next) null else if (input.key.intent) |intent| switch (intent) {
             .next, .previous => intent,
-            .exit, .escape, .overview => null,
+            .exit, .escape, .overview, .pane => null,
         } else null;
         if (move) |direction| if (tabNext(facts.frame.slice(), currentFocus(state.*), direction == .previous)) |target| {
             const focus = focusFor(target, .{ .route = .swallow, .redraw = true });
@@ -734,7 +738,7 @@ pub fn sui4RootRouting() !void {
         try std.testing.expectEqual(main_pane, backgroundPane(state, session, true));
         const tag = std.meta.activeTag(state.layer);
         if (effects.focus) |focus| try std.testing.expect(switch (focus) {
-            .main, .list => tag == .main,
+            .main, .list, .current_chat => tag == .main,
             .settings => state.settingsOpen(),
             .sign_in => tag == .sign_in,
         });
@@ -917,6 +921,31 @@ pub const DraftTake = enum { edit, list };
 
 pub fn draftKey(at_start: bool, key: DraftKey) DraftTake {
     return if (at_start and key == .left) .list else .edit;
+}
+
+test "keyboard pane travel respects modals, paste, resize and the remembered chat field" {
+    for ([_]bool{ false, true }) |wide| for ([_]Field{ .feed, .input, .model, .effort }) |field| {
+        var state: State = .{ .field = field };
+        const pane: Input = .{ .key = .{ .intent = .pane } };
+        var facts: Facts = .{ .wide = wide, .session_open = true };
+        facts.frame.markModal(true);
+        _ = step(&state, facts, pane);
+        try std.testing.expect(state.mainField() == field);
+        facts.frame.markModal(false);
+        _ = step(&state, facts, .paste_start);
+        _ = step(&state, facts, pane);
+        try std.testing.expect(state.mainFocused());
+        _ = step(&state, facts, .paste_end);
+        state.field = field;
+        const list = step(&state, facts, pane);
+        try std.testing.expect(list.focus == .current_chat and list.route == .swallow);
+        try std.testing.expect(layout(state, true, wide).showsList());
+        try std.testing.expect(layout(state, true, !wide).showsList());
+        facts.wide = !wide;
+        const chat = step(&state, facts, pane);
+        try std.testing.expect(chat.focus == .main and chat.route == .swallow);
+        try std.testing.expect(state.mainField() == field);
+    };
 }
 
 test "App input draft list domain sends Left at the draft's start to the list" {

@@ -17,9 +17,9 @@ const store_core = @import("../Store.zig");
 const transition = @import("../transition.zig");
 
 const settings = rsql.Read(.{
-    .sql = "SELECT revision,tool_set_id,loaded_tool_set_id,discover_mcp FROM session WHERE session_ref=?1",
+    .sql = "SELECT revision,tool_set_id,loaded_tool_set_id,discover_mcp," ++ tool_set.modeSql("s") ++ " AS tool_mode FROM session s WHERE s.session_ref=?1",
     .Args = struct { session: []const u8 },
-    .Row = struct { revision: rsql.Positive, tool_set_id: rsql.Positive, loaded_tool_set_id: ?rsql.Positive, discover_mcp: ?bool },
+    .Row = struct { revision: rsql.Positive, tool_set_id: rsql.Positive, loaded_tool_set_id: ?rsql.Positive, discover_mcp: ?bool, tool_mode: u64 },
     .cardinality = .one,
 });
 
@@ -64,8 +64,9 @@ const LoadedNames = struct {
     names: command_input.ToolsField = .{ .state = .value },
     invalid: bool = false,
 
-    fn queue(self: *LoadedNames, r: anytype, source: u64, host: u64, digests: *tool_set.SavedSelection.Digests) void {
+    fn queue(self: *LoadedNames, r: anytype, source: u64, host: u64, mode: u64, digests: *tool_set.SavedSelection.Digests) void {
         self.selection = .{ .saved = .of(&self.names, digests) };
+        if (mode == 1) return self.selection.saved.queueWithDefaults(r, source, host);
         self.selection.saved.queueWithMcp(r, source, host);
     }
 
@@ -220,7 +221,7 @@ pub const FindTools = struct {
         if (t.input.refusal != null or t.input.words.count == 0) return t.writeResult(r);
         t.pending = try arena.create(Candidates);
         t.pending.* = .{ .arena = arena };
-        tool_offer.project(r, t.configured(), t.loadedIntent(), 0, t.discoverySet(), t.pending);
+        tool_offer.project(r, t.configured(), t.loadedIntent(), 0, t.discoverySet(), t.current.tool_mode, t.pending);
         return .{ .round = .offer };
     }
 
@@ -391,8 +392,8 @@ pub const FindTools = struct {
         const found = &t.facts.?;
         if (t.matches.count > 0) {
             const digests: *[2]tool_set.SavedSelection.Digests = @ptrCast(t.scratch.window[0..@sizeOf([2]tool_set.SavedSelection.Digests)]);
-            t.loaded.queue(r, t.configured(), t.discoverySet(), &digests[0]);
-            if (t.expansion == .separate) t.allowed.?.queue(r, t.configured(), t.discoverySet(), &digests[1]);
+            t.loaded.queue(r, t.configured(), t.discoverySet(), t.current.tool_mode, &digests[0]);
+            if (t.expansion == .separate) t.allowed.?.queue(r, t.configured(), t.discoverySet(), t.current.tool_mode, &digests[1]);
             t.outcome_id = outcome_id;
             return .{ .round = .selection };
         }
@@ -415,7 +416,7 @@ pub const FindTools = struct {
             .same_as_loaded => selected_set,
             .separate => try tool_set.finishSelection(r, &t.allowed.?.selection.selected, t.configured(), t.discoverySet()),
         };
-        r.write(update_loaded, .{ .session = found.session, .configured = configured_set, .loaded = if (selected_set == configured_set) null else selected_set, .revision = revision });
+        r.write(update_loaded, .{ .session = found.session, .configured = configured_set, .loaded = if (t.loadedIntent() == null or (t.current.tool_mode == 0 and selected_set == configured_set)) null else selected_set, .revision = revision });
         const applied = try t.input.arena.create(configuration.Applied);
         applied.* = .{
             .session = .{},
