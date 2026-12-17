@@ -1,4 +1,5 @@
 const std = @import("std");
+const stall = @import("tui_stall.zig");
 const glyphs = @import("widgets/glyphs.zig");
 const Caps = @import("terminal.zig").Caps;
 const vaxis = @import("vaxis");
@@ -565,6 +566,7 @@ fn routeSwitchControl(self: *Self, ctx: *vxfw.EventContext, routed: vxfw.Event) 
 }
 
 fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
+    _ = stall.mark(.input);
     const self: *Self = @ptrCast(@alignCast(raw));
     if (routed == .focus_out and self.input.signInOpen() and self.input.settingsOpen()) return self.sign_in.?.handleEvent(ctx, routed);
     if (self.settle) |*settle| if (routed == .key_press and settle.state.take(routed.key_press.codepoint)) {
@@ -691,6 +693,7 @@ fn captureSelection(self: *Self, ctx: *vxfw.EventContext, mouse: vaxis.Mouse) !b
 }
 
 fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
+    _ = stall.mark(.dispatch);
     const self: *Self = @ptrCast(@alignCast(raw));
     switch (input) {
         .clipboard_read => |result| try self.deliverClipboard(ctx, result),
@@ -956,6 +959,7 @@ fn projectVisitFocus(self: *Self) void {
 }
 
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+    _ = stall.mark(.render);
     const self: *Self = @ptrCast(@alignCast(raw));
     const size = ctx.max.size();
     self.size = size;

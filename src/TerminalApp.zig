@@ -1,4 +1,5 @@
 const std = @import("std");
+const stall = @import("tui_stall.zig");
 const vaxis = @import("vaxis");
 const terminal = @import("terminal.zig");
 const alert = @import("attention.zig");
@@ -16,13 +17,17 @@ pub fn init(self: *Self, io: std.Io, environ: *std.process.Environ.Map) !*Attent
     stop_signals.install(&self.previous);
     errdefer stop_signals.restore(&self.previous, .all);
     self.app = try .init(io, std.heap.page_allocator, environ, &self.output.buffer);
-    if (!@import("builtin").is_test) self.output.tty = &self.app.tty.tty_writer;
+    if (!@import("builtin").is_test) {
+        self.output.tty = &self.app.tty.tty_writer;
+        stall.start(environ, self.output.tty);
+    }
     self.attention = .{ .vx = &self.app.vx, .out = self.app.tty.writer(), .output = if (@import("builtin").is_test) null else &self.output };
     return &self.attention;
 }
 
 pub fn deinit(self: *Self, ended: anyerror!void) anyerror!void {
     defer stop_signals.restore(&self.previous, .keep_hangup);
+    defer stall.stop();
     defer self.app.deinit();
     return self.finishOutput(ended);
 }
@@ -99,6 +104,8 @@ const Output = struct {
 
     fn stop(self: *Output) void {
         const thread = self.thread orelse return;
+        const prior = stall.mark(.write);
+        defer _ = stall.mark(prior);
         self.queue.close(self.tty.io);
         thread.join();
         self.tty.interface.vtable = self.original;
@@ -135,6 +142,8 @@ const Output = struct {
     }
 
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const prior = stall.mark(.write);
+        defer _ = stall.mark(prior);
         const buffer: *[4096]u8 = w.buffer[0..4096];
         const self: *Output = @alignCast(@fieldParentPtr("buffer", buffer));
         try self.send(w.buffered());
