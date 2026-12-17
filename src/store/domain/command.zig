@@ -1084,6 +1084,9 @@ pub const ReceiveCreate = struct {
     pub const rounds = transition.rounds(.{ .command = .{.always}, .receipt = .{.always}, .request = .{.branch}, .content = .{.branch} });
     pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(t: *const ReceiveCreate) transition.Owner {
+        return .{ .session = t.input.key.target.ref };
+    }
     pub const begin: ?rounds.At = .command;
     pub const Input = struct { key: creation_domain.Key, mode: enum { receive, abort } };
     pub const Result = enum { applied, replayed, aborted, infrastructure_failure };
