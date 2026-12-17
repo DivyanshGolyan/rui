@@ -4,6 +4,10 @@
     .fingerprint = 0xce12316328c0bfb1,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
+        .pele = .{
+            .url = "git+https://github.com/DivyanshGolyan/pele-zig#f87c8d18d67c134b735edcd38bbdebe1617b8e40",
+            .hash = "pele_zig-0.0.1-WqHh_Z-uGgCV567guvMxU4-h_3xkpvK55dvBUsDEPKJs",
+        },
         .yaml = .{
             .url = "https://github.com/yaml/libyaml/archive/refs/tags/0.2.5.tar.gz",
             .hash = "N-V-__8AAFisCAAMQCHLFuzfjTcHCY_2lOFAyfksvXa7HzDL",
