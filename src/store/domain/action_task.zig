@@ -51,6 +51,9 @@ pub const HandToServer = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(_: *const HandToServer) transition.Owner {
+        return .chosen;
+    }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { binding: action.ActionAttemptBinding, handle: Handle };
     pub const Result = void;
@@ -74,6 +77,7 @@ pub const HandToServer = struct {
             return .{ .round = .facts };
         }
         const found = t.facts orelse return error.StaleActionAttemptBinding;
+        r.own(&found.session.ref);
         if (found.turn_id.get() != binding.turn_id) return error.StaleActionAttemptBinding;
         if (found.stopped) return error.SupersededByControl;
         const handle = t.input.handle;

@@ -53,6 +53,9 @@ pub const Deliver = struct {
     pub const rounds = transition.rounds(.{ .pending = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(_: *const Deliver) transition.Owner {
+        return .chosen;
+    }
     pub const begin: ?rounds.At = .pending;
     pub const Input = struct { inbox_id: u64 };
     pub const Result = bool;
@@ -77,6 +80,7 @@ pub const Deliver = struct {
             return t.finish(r);
         }
         const found = if (t.facts) |*row| row else return .{ .done = false };
+        r.own(&found.session.ref);
         const positions = try r.positions(found.session);
         r.write(position, .{ .inbox_id = inbox_id, .position = try positions.take(1) });
         try queue(r, &found.session.ref, found.source_ref.slice(), found.source_id.get());

@@ -166,7 +166,7 @@ pub fn dbConfig(database: *c.sqlite3, operation: c_int, value: c_int) !void {
 pub const touch_oracle_tables = .{
     "session",       "session_revision",     "admission",          "turn",              "command",
     "model_call",    "action_operation",     "conversation_entry", "model_output_item", "context_capture",
-    "session_state", "session_model_choice",
+    "session_state", "session_model_choice", "failure_fact",
 };
 
 pub fn createTouchOracleForTesting(database: *c.sqlite3) !void {
@@ -180,21 +180,11 @@ pub fn touchOracleTriggers(comptime dialect: rsql.Dialect, comptime oracle: []co
     comptime {
         var result: []const [:0]const u8 = &.{};
         for (touch_oracle_tables) |table| {
-            const sessions = store_schema.sessionColumns(table);
             for ([_][]const u8{ "INSERT", "UPDATE", "DELETE" }) |event| {
-                const columns = if (std.mem.eql(u8, event, "UPDATE")) sessions[0..1] else sessions;
-                const body = oracleBody(event, columns, oracle);
+                const body = oracleBody(event, oracle);
                 result = result ++ .{switch (dialect) {
                     .sqlite => std.fmt.comptimePrint("CREATE TEMP TRIGGER touched_{s}_{s} AFTER {s} ON main.{s} BEGIN {s} END", .{ table, event, event, table, body }),
                     .mysql => std.fmt.comptimePrint("CREATE TRIGGER touched_{s}_{s} AFTER {s} ON {s} FOR EACH ROW BEGIN {s} END", .{ table, event, event, table, body }),
-                }};
-            }
-            const both = store_schema.readByBoth(table);
-            if (both.len != 0) {
-                const body = oracleBody("UPDATE", sessions[1..], oracle);
-                result = result ++ .{switch (dialect) {
-                    .sqlite => std.fmt.comptimePrint("CREATE TEMP TRIGGER touched_{s}_UPDATE_sender AFTER UPDATE OF {s} ON main.{s} BEGIN {s} END", .{ table, joined(both, ","), table, body }),
-                    .mysql => std.fmt.comptimePrint("CREATE TRIGGER touched_{s}_UPDATE_sender AFTER UPDATE ON {s} FOR EACH ROW BEGIN IF {s} THEN {s} END IF; END", .{ table, table, changed(both), body }),
                 }};
             }
         }
@@ -202,28 +192,10 @@ pub fn touchOracleTriggers(comptime dialect: rsql.Dialect, comptime oracle: []co
     }
 }
 
-fn joined(comptime columns: []const []const u8, comptime separator: []const u8) []const u8 {
-    comptime {
-        var text: []const u8 = "";
-        for (columns) |column| text = text ++ (if (text.len == 0) "" else separator) ++ column;
-        return text;
-    }
-}
-
-fn changed(comptime columns: []const []const u8) []const u8 {
-    comptime {
-        var tests: []const []const u8 = &.{};
-        for (columns) |column| tests = tests ++ .{"NOT (OLD." ++ column ++ " <=> NEW." ++ column ++ ")"};
-        return joined(tests, " OR ");
-    }
-}
-
-fn oracleBody(comptime event: []const u8, comptime columns: []const []const u8, comptime oracle: []const u8) []const u8 {
+fn oracleBody(comptime event: []const u8, comptime oracle: []const u8) []const u8 {
     var text: []const u8 = "";
-    for (columns) |column| {
-        if (!std.mem.eql(u8, event, "DELETE")) text = text ++ "INSERT INTO " ++ oracle ++ " VALUES(NEW." ++ column ++ ");";
-        if (!std.mem.eql(u8, event, "INSERT")) text = text ++ "INSERT INTO " ++ oracle ++ " VALUES(OLD." ++ column ++ ");";
-    }
+    if (!std.mem.eql(u8, event, "DELETE")) text = text ++ "INSERT INTO " ++ oracle ++ " VALUES(NEW.session_ref);";
+    if (!std.mem.eql(u8, event, "INSERT")) text = text ++ "INSERT INTO " ++ oracle ++ " VALUES(OLD.session_ref);";
     return text;
 }
 

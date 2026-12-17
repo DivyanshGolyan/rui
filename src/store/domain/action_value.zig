@@ -41,6 +41,9 @@ pub const Publish = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .backlog = .{.always}, .fault = .{.branch} });
     pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(_: *const Publish) transition.Owner {
+        return .chosen;
+    }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { handle: []const u8, key: []const u8, bytes: []const u8 };
     pub const Result = PublishResult;
@@ -84,6 +87,7 @@ pub const Publish = struct {
             return .{ .round = .backlog };
         }
         const found = if (t.live) |*live| live else unreachable;
+        r.own(&found.session.ref);
         if (found.background and t.facts.pending >= max_pending) return .{ .done = .{ .refused = .backlog_full } };
         const ordinal = t.facts.last_ordinal + 1;
         const content_id = try content.importBytes(r, &t.imported, t.input.bytes);

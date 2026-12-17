@@ -89,6 +89,9 @@ pub const ExpireOne = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(_: *const ExpireOne) transition.Owner {
+        return .chosen;
+    }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { now_ms: u64 };
     pub const Result = bool;
@@ -115,11 +118,13 @@ pub const ExpireOne = struct {
         };
         const due = t.due orelse return .{ .done = false };
         const waiting = t.waiting orelse {
+            r.own(&due.session.ref);
             app_call.endWait(r, due.action_id.get(), due.session);
             t.ended = true;
             return .commit;
         };
         const action_id = waiting.action_id.get();
+        r.own(&waiting.session.ref);
         if (at == .facts) {
             t.text = if (waiting.claimed and waiting.direct_stop) action.stopped_text else expiredText(if (waiting.claimed) .claimed else .unclaimed, waiting.wait_ms, &t.text_bytes);
             t.content = .ofBytes(t.text, false);
@@ -253,6 +258,9 @@ pub const ClaimNext = struct {
     pub const rounds = transition.rounds(.{ .scan = .{.always}, .facts = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(_: *const ClaimNext) transition.Owner {
+        return .chosen;
+    }
     pub const begin: ?rounds.At = .scan;
     pub const Input = struct { lane: []const u8, served: []const [32]u8, handle: *const [app_call.handle_bytes]u8, now_ms: u64 };
     pub const Result = ?Claimed;
@@ -285,6 +293,7 @@ pub const ClaimNext = struct {
             return .{ .round = .facts };
         }
         const found = t.facts orelse return error.ActionSelectionChanged;
+        r.own(&found.session.ref);
         try action.queueAttempt(r, .{ .action_id = chosen.action_id, .sender_handle = t.input.handle, .session = found.session, .timeout_ms = chosen.wait_ms });
         t.claimed = .{
             .binding = .{ .action_id = chosen.action_id, .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() },

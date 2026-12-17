@@ -163,6 +163,9 @@ pub const Begin = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(t: *const Begin) transition.Owner {
+        return transition.ownerOf(t.input.session);
+    }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { session: []const u8, source: Source, transcript_version: u32 };
     pub const Result = BeginAnswer;
@@ -227,6 +230,9 @@ pub const Seal = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(_: *const Seal) transition.Owner {
+        return .chosen;
+    }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { import_id: u64, items: u64 };
     pub const Result = SealAnswer;
@@ -243,6 +249,7 @@ pub const Seal = struct {
             return .{ .round = .facts };
         }
         const found = t.facts orelse return .{ .done = .import_not_found };
+        r.own(&found.session.ref);
         if (found.sealed) return .{ .done = .sealed };
         if (found.next_ordinal != t.input.items) return .{ .done = .{ .count_mismatch = .{ .landed = found.next_ordinal } } };
         r.write(seal, .{ .import_id = t.input.import_id, .session = found.session });
