@@ -533,7 +533,7 @@ pub const SettleFailure = struct {
                         const outcome = closedOutcome(close);
                         const positions = try r.positions(session);
                         try turn_domain.queueCloseOr(r, positions, binding.turn_id, outcome, failure.report(), error.StaleAttemptBinding);
-                        if (close.fillsContext()) peer.propagate(r, &row.session.ref, row.created_seq.get(), positions.head.next_position.get() + positions.taken - 1, row.child_count, null);
+                        if (close.fillsContext()) try peer.propagate(r, &row.session.ref, row.created_seq.get(), positions.head.next_position.get() + positions.taken - 1, row.child_count, null);
                     },
                 }
             },

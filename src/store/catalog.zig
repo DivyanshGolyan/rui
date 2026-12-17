@@ -172,6 +172,7 @@ pub const issued_identities = [_]IssuedIdentity{
     .{ .column = "tool_record_id", .table = "tool_record" },
     .{ .column = "tool_set_id", .table = "tool_set" },
     .{ .column = "inbox_id", .table = "session_inbox" },
+    .{ .column = "outbox_id", .table = "session_outbox" },
 };
 const store_columns = blk: {
     var columns: []const Column = &.{
@@ -1103,7 +1104,6 @@ const written_indexes = [_]Index{
     .{ .name = "command_stop_position", .table = "command", .columns = &.{ "session_ref", "stop_position" } },
     .{ .name = "command_stop_turn", .table = "command", .columns = &.{"selected_turn_id"} },
     .{ .name = "session_child_since", .table = "session_child", .columns = &.{ "sender_ref", "sender_seq", "retired", "since" } },
-    .{ .name = "session_outbox_sender", .table = "session_outbox", .columns = &.{ "sender_ref", "sender_seq", "outbox_id" } },
     .{ .name = "session_outbox_pending", .table = "session_outbox", .columns = &.{ "answer", "outbox_id", "sender_ref", "sender_seq", "target_ref", "target_seq" } },
     .{ .name = "session_outbox_target", .table = "session_outbox", .columns = &.{ "answer", "target_ref", "sender_ref", "outbox_id" } },
     .{ .name = "session_inbox_open", .table = "session_inbox", .columns = &.{ "applied_at", "kind", "target_ref", "inbox_id" } },

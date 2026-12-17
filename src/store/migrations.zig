@@ -2843,4 +2843,23 @@ pub const steps = [_]Step{
             "CREATE INDEX session_outbox_sender ON session_outbox(sender_ref,sender_seq,outbox_id)",
         },
     },
+    .{
+        .sqlite = &.{
+            "ALTER TABLE store RENAME TO store_before_outbox",
+            "CREATE TABLE store(\n slot INTEGER PRIMARY KEY NOT NULL CHECK(slot=1),\n format INTEGER NOT NULL CHECK(format>0),\n store_id TEXT NOT NULL CHECK(length(CAST(store_id AS BLOB))=32 AND (store_id NOT GLOB '*[^0123456789abcdef]*' AND length(store_id)=length(CAST(store_id AS BLOB)))),\n store_selector TEXT NOT NULL CHECK(length(CAST(store_selector AS BLOB)) BETWEEN 1 AND 492),\n epoch INTEGER NOT NULL CHECK(epoch>=0),\n commit_seq INTEGER NOT NULL CHECK(commit_seq>=0),\n turn_id_mark INTEGER NOT NULL CHECK(turn_id_mark>=0),\n operation_id_mark INTEGER NOT NULL CHECK(operation_id_mark>=0),\n action_id_mark INTEGER NOT NULL CHECK(action_id_mark>=0),\n content_id_mark INTEGER NOT NULL CHECK(content_id_mark>=0),\n created_seq_mark INTEGER NOT NULL CHECK(created_seq_mark>=0),\n command_seq_mark INTEGER NOT NULL CHECK(command_seq_mark>=0),\n admission_id_mark INTEGER NOT NULL CHECK(admission_id_mark>=0),\n tool_record_id_mark INTEGER NOT NULL CHECK(tool_record_id_mark>=0),\n tool_set_id_mark INTEGER NOT NULL CHECK(tool_set_id_mark>=0),\n inbox_id_mark INTEGER NOT NULL CHECK(inbox_id_mark>=0),\n outbox_id_mark INTEGER NOT NULL CHECK(outbox_id_mark>=0),\n host_tool_set_id INTEGER REFERENCES tool_set(tool_set_id),\n catalog_etag TEXT CHECK(catalog_etag IS NULL OR length(CAST(catalog_etag AS BLOB))<=512),\n catalog_generation INTEGER,\n catalog_fetched_at INTEGER,\n corpus_generation TEXT CHECK(corpus_generation IS NULL OR length(CAST(corpus_generation AS BLOB))=32),\n corpus_indexed INTEGER,\n corpus_initial INTEGER,\n corpus_field INTEGER,\n corpus_byte_offset INTEGER,\n corpus_chunk INTEGER,\n corpus_skipping INTEGER CHECK(corpus_skipping IS NULL OR corpus_skipping IN (0,1))\n) STRICT",
+            "ALTER TABLE store ADD COLUMN created_at INTEGER",
+            "ALTER TABLE store ADD COLUMN updated_at INTEGER",
+            "INSERT INTO store(slot,format,store_id,store_selector,epoch,commit_seq,turn_id_mark,operation_id_mark,action_id_mark,content_id_mark,created_seq_mark,command_seq_mark,admission_id_mark,tool_record_id_mark,tool_set_id_mark,inbox_id_mark,outbox_id_mark,host_tool_set_id,catalog_etag,catalog_generation,catalog_fetched_at,corpus_generation,corpus_indexed,corpus_initial,corpus_field,corpus_byte_offset,corpus_chunk,corpus_skipping,created_at,updated_at) SELECT slot,format,store_id,store_selector,epoch,commit_seq,turn_id_mark,operation_id_mark,action_id_mark,content_id_mark,created_seq_mark,command_seq_mark,admission_id_mark,tool_record_id_mark,tool_set_id_mark,inbox_id_mark,(SELECT coalesce(max(outbox_id),0) FROM session_outbox),host_tool_set_id,catalog_etag,catalog_generation,catalog_fetched_at,corpus_generation,corpus_indexed,corpus_initial,corpus_field,corpus_byte_offset,corpus_chunk,corpus_skipping,created_at,updated_at FROM store_before_outbox",
+            "DROP TABLE store_before_outbox",
+            "CREATE INDEX store_created_at ON store(created_at)",
+            "CREATE INDEX store_updated_at ON store(updated_at)",
+            "DROP INDEX session_outbox_sender",
+        },
+        .mysql = &.{
+            "ALTER TABLE store ADD COLUMN outbox_id_mark BIGINT NOT NULL DEFAULT 0 AFTER inbox_id_mark",
+            "ALTER TABLE store ALTER COLUMN outbox_id_mark DROP DEFAULT",
+            "UPDATE store SET outbox_id_mark=(SELECT coalesce(max(outbox_id),0) FROM session_outbox) WHERE slot=1",
+            "DROP INDEX session_outbox_sender ON session_outbox",
+        },
+    },
 };
