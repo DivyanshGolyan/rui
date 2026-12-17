@@ -1,4 +1,5 @@
 const peer = @import("peer.zig");
+const creation_domain = @import("creation.zig");
 const Sized = @import("../../history_totals.zig").Sized;
 const connection = @import("../../connection.zig");
 const session_state = @import("../../session_state.zig");
@@ -220,6 +221,22 @@ fn replayedReceipt(row: *const creation_receipt_read.Row, out: *command_reply.Cr
     try configuration_domain.receiptNames(row.loaded_tools, row.loaded_count, &out.loaded_tools);
     out.permission_mode = try configuration_domain.permissionMode(row.permission_mode);
     out.compaction_trigger = row.compaction_trigger orelse 115200;
+}
+
+fn admitPerson(
+    a: anytype,
+    target: *const rsql.SessionHead,
+    key: []const u8,
+    content_id: u64,
+    digest: *const [32]u8,
+    configured: ?*const configuration_domain.Applied,
+    answer: *StoredAnswer,
+    skills: sourced_input.Skills,
+    sized: Sized,
+) !u64 {
+    answer.* = .{ .accepted = true };
+    try queueMessageCommand(a, target, key, content_id, digest, configured, answer);
+    return sourced_input.queue(a, target, .{ .person = .{ .key = key, .skills = skills } }, content_id, sized);
 }
 
 fn admitFromSession(
@@ -642,9 +659,7 @@ pub const SubmitMessage = struct {
         const command = t.input.command;
         const message = t.reads();
         const configured: ?*const configuration_domain.Applied = if (command.configuration != null) t.applied.? else null;
-        t.answer = .{ .accepted = true };
-        try queueMessageCommand(r, &t.head, command.key.slice(), text_id, &message.digest, configured, &t.answer);
-        const admission_id = try sourced_input.queue(r, &t.head, .{ .person = .{ .key = command.key.slice(), .skills = skillTotals(t.input.captured) } }, text_id, sized);
+        const admission_id = try admitPerson(r, &t.head, command.key.slice(), text_id, &message.digest, configured, &t.answer, skillTotals(t.input.captured), sized);
         if (t.input.import_step) |own| own.queueAdvance(r, t.head, .{ .operation = null });
         t.later = .{ .skills = .of(admission_id, &t.head, boundOf(t.input.captured)) };
         t.admission_id = admission_id;
@@ -1030,6 +1045,137 @@ const insert_model_connection_choice = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
+fn startAgentKey(buffer: *[idempotency_key.max_bytes]u8, action_id: u64) []const u8 {
+    return std.fmt.bufPrint(buffer, "rui.core/start_agent/{d}", .{action_id}) catch unreachable;
+}
+
+fn startAgentDigest(digest: *const [32]u8) [32]u8 {
+    return sentDigest("rui/core/start_agent/v1", digest);
+}
+
+fn admitAgentTask(
+    a: anytype,
+    sender: []const u8,
+    applied: *const configuration_domain.Applied,
+    key: []const u8,
+    content_id: u64,
+    digest: *const [32]u8,
+    answer: *StoredAnswer,
+    skills: sourced_input.Skills,
+    sized: Sized,
+) !u64 {
+    answer.* = .{ .accepted = true, .revision = applied.revision, .created = true };
+    return try admitFromSession(a, sender, &applied.head, key, content_id, digest, applied, answer, skills, sized);
+}
+
+pub const ReceiveCreate = struct {
+    pub const path: transition.Path = .edge;
+    pub const rounds = transition.rounds(.{ .command = .{.always}, .receipt = .{.always}, .request = .{.branch}, .content = .{.branch} });
+    pub const round_budget = 3;
+    pub const commit: transition.Commit = .transaction;
+    pub const begin: ?rounds.At = .command;
+    pub const Input = struct { key: creation_domain.Key, mode: enum { receive, abort } };
+    pub const Result = enum { applied, replayed, aborted, infrastructure_failure };
+    pub const Ordinary = store_core.Ordinary.none;
+    pub const Guards = error{};
+    pub const Declined = error{};
+
+    input: Input,
+    command: creation_domain.Command = undefined,
+    saved: saved_command.Result = null,
+    occupied: creation_domain.Occupied = undefined,
+    loading: *creation_domain.Loading = undefined,
+    answer: StoredAnswer = undefined,
+
+    pub fn step(t: *ReceiveCreate, r: *transition.Round(ReceiveCreate), ran: ?rounds.At) !transition.Next(ReceiveCreate) {
+        const key = &t.input.key;
+        const at = ran orelse {
+            r.resetDeclarations();
+            try creation_domain.readCommand(r, key.*, &t.command);
+            return .{ .round = .command };
+        };
+        const command_key = t.command.command_key.slice();
+        const kind: cli_value.CommandKind = if (t.command.source == .configure) .configure else .message;
+        switch (at) {
+            .command => {
+                lookupCommand(r, command_key, &t.saved);
+                creation_domain.readOccupied(r, key, &t.occupied);
+                return .{ .round = .receipt };
+            },
+            .receipt => {
+                switch (try classify(enum { aborted }, &t.saved, kind, key.child(), &t.command.input_digest)) {
+                    .accepted => return .{ .done = .replayed },
+                    .rejected => return .{ .done = .aborted },
+                    .conflict => return error.CorruptStore,
+                    .fresh => {},
+                }
+                if (t.occupied.taken) return error.CorruptStore;
+                if (t.input.mode == .receive) {
+                    t.loading = try creation_domain.load(r, r.declarationArena(), key.*);
+                    return .{ .round = .request };
+                }
+                t.answer = .{ .accepted = false, .code = try .from("aborted") };
+                try queueCommand(r, command_key, kind, key.child(), &t.command.input_digest, null, null, &t.answer, .{});
+            },
+            .request => {
+                try t.loading.readContent(r);
+                return .{ .round = .content };
+            },
+            .content => try t.install(r),
+        }
+        if (r.faults().before_commit) return error.InjectedCommitFailure;
+        return .commit;
+    }
+
+    fn install(t: *ReceiveCreate, r: *transition.Round(ReceiveCreate)) !void {
+        const arena = r.declarationArena();
+        const request = try arena.create(creation_domain.Request);
+        request.* = try t.loading.finish();
+        const frozen = configuration_domain.Creation.of(request);
+        const applied = try arena.create(configuration_domain.Applied);
+        applied.* = .{
+            .head = try frozen.install(r),
+            .session = try .from(&frozen.birth.ref),
+            .revision = request.settings.revision,
+            .codec = request.settings.codec,
+            .instructions_id = if (request.supplied_instructions) @intCast(request.settings.instructions_id.?) else null,
+            .output_schema_id = if (request.settings.output_schema_id) |id| @intCast(id) else null,
+            .instructions_updated = true,
+            .beside = &request.settings,
+        };
+        (try r.positions(applied.head)).new_leaf = true;
+        const key = request.command_key.slice();
+        const digest = &request.input_digest;
+        const task = t.loading.task orelse {
+            t.answer = .{ .accepted = true, .created = true, .revision = applied.revision };
+            return configuration_domain.queueConfiguredCommand(r, applied, key, .configure, digest, applied.instructions_id, applied.output_schema_id, &t.answer);
+        };
+        var totals: sourced_input.Skills = .{ .count = 0, .bytes = 0 };
+        for (request.captures) |capture| if (capture.kind == .skill) {
+            totals.count += 1;
+            totals.bytes += capture.bytes;
+        };
+        const admission_id = if (request.action) |action| agent: {
+            var buffer: [idempotency_key.max_bytes]u8 = undefined;
+            if (!request.command_key.eql(startAgentKey(&buffer, action.action_id)) or task.reference != .bytes or
+                !std.mem.eql(u8, digest, &startAgentDigest(&task.reference.bytes.digest))) return error.CorruptStore;
+            break :agent try admitAgentTask(r, &request.key.sender.ref, applied, key, task.content_id, digest, &t.answer, totals, task.sized());
+        } else try admitPerson(r, &applied.head, key, task.content_id, digest, applied, &t.answer, totals, task.sized());
+        var position: u64 = 0;
+        for (request.captures) |capture| switch (capture.kind) {
+            .skill => {
+                position += 1;
+                skills_domain.insertBound(r, applied.head, admission_id, position, capture.name_or_directory, capture.content_id);
+            },
+            .agents_md => try @import("agents_md.zig").insert(r, applied.head, capture.name_or_directory, capture.content_id, capture.bytes),
+        };
+    }
+
+    pub fn committed(t: *const ReceiveCreate) Result {
+        return if (t.input.mode == .abort) .aborted else .applied;
+    }
+};
+
 pub const StartAgent = struct {
     pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{
@@ -1113,7 +1259,7 @@ pub const StartAgent = struct {
         r.resetDeclarations();
         const binding = t.input.binding;
         const configuration = t.input.configuration;
-        t.key = std.fmt.bufPrint(&t.key_buffer, "rui.core/start_agent/{d}", .{binding.action_id}) catch unreachable;
+        t.key = startAgentKey(&t.key_buffer, binding.action_id);
         const names: action_domain.CoreNames = .of();
         r.read(action_domain.core_facts, names.args(.{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .turn_id = binding.turn_id }), &t.facts);
         if (t.input.choice) |choice| r.read(current_model_connection_matches, .{ .session = t.input.caller, .model = choice.model, .provider = choice.connection }, &t.previous_choice);
@@ -1233,9 +1379,8 @@ pub const StartAgent = struct {
         if (r.faults().content_import) return error.InjectedContentImportFailure;
         const task = t.input.task;
         const text_id = try content_parts.Saving.saveBytes(r, &t.message, task, r.faults());
-        const digest = sentDigest("rui/core/start_agent/v1", &content_string.digest(task));
-        t.answer = .{ .accepted = true, .revision = applied.revision, .created = true };
-        t.admission_id = try admitFromSession(r, &t.facts.?.session.ref, &applied.head, t.key, text_id, &digest, applied, &t.answer, skillTotals(t.input.captured), t.message.sized());
+        const digest = startAgentDigest(&content_string.digest(task));
+        t.admission_id = try admitAgentTask(r, &t.facts.?.session.ref, applied, t.key, text_id, &digest, &t.answer, skillTotals(t.input.captured), t.message.sized());
         t.later = .{ .skills = .of(t.admission_id, &applied.head, boundOf(t.input.captured)) };
         return t.saveSkills(r);
     }
@@ -2957,7 +3102,13 @@ pub fn observeCommand(a: anytype, key: []const u8, observation: *CommandObservat
             var found: MessageObservation = .{ .content = accepted.content, .queue = accepted.queue, .admitted_at = accepted.row.admitted_at.get() };
             if (accepted.row.has_recovery) try readRecovery(a, key, &found.recovery);
             switch (accepted.queue.state) {
-                .queued, .processing => found.work = try readMessageWork(a, &work, command.target.slice(), accepted.row.created_at.get(), accepted.queue.state),
+                .queued, .processing => {
+                    try work.advanceFor(command.target.slice());
+                    try report_domain.readWorks(a, (&work)[0..1]);
+                    const current = try work.work(accepted.row.created_at.get(), std.math.cast(u64, try store_core.readUnixMilliseconds(a.store.io)) orelse return error.IntegerOutOfRange);
+                    if (accepted.queue.state == .processing and current.turn != accepted.queue.state.processing.turn_id) return error.CorruptStore;
+                    found.work = current;
+                },
                 else => {},
             }
             observation.kind.message = found;
@@ -3147,14 +3298,6 @@ fn messageQueue(row: *const message_observation.Row) !AcceptedMessageQueue {
             };
         },
     };
-}
-
-fn readMessageWork(a: *report_domain.ReadAccess, read: *report_domain.WorkRead, session_ref: []const u8, created_at: u64, state: AcceptedMessageQueue.State) !session_work.Work {
-    try read.advanceFor(session_ref);
-    try report_domain.readWorks(a, read[0..1]);
-    const work = try read.work(created_at, std.math.cast(u64, try store_core.readUnixMilliseconds(a.store.io)) orelse return error.IntegerOutOfRange);
-    if (state == .processing and work.turn != state.processing.turn_id) return error.CorruptStore;
-    return work;
 }
 
 const recovery_actions = rsql.Read(.{
