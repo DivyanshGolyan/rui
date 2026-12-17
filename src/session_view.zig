@@ -150,9 +150,11 @@ fn peerLink(comptime id: []const u8, comptime name: []const u8) []const u8 {
     return Text.link_open ++ Text.session_link ++ id ++ Text.link_end ++ "\x1b[4m" ++ name ++ Text.link_close ++ Mark.reset ++ Mark.summary;
 }
 
+pub const peer_prefix = "← Received message from ";
+
 pub fn peerLine(sink: anytype, peer: protocol.NamedPeer, admitted_at: u64) !void {
     try sink.feed(Mark.summary);
-    try sink.feed("← Received message from ");
+    try sink.feed(peer_prefix);
     try peerName(sink, peer, Mark.summary);
     var buffer: [5]u8 = undefined;
     if (clock(admitted_at, &buffer)) |time| {
@@ -2157,8 +2159,9 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
                 }
             },
             .received => |received| {
+                if (fold != .none) try sink.feed(tool_fold.heading_marker);
                 try peerLine(sink, received.origin.peer, received.admitted_at);
-                try renderAnswer(reads, scratch, item, received.content, tiles, sink, format);
+                if (fold != .closed) try renderAnswer(reads, scratch, item, received.content, tiles, sink, format);
             },
         }
         return row;

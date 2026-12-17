@@ -1072,8 +1072,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
 }
 
 pub fn selectedSpot(self: *const Self) ?Window.Spot {
-    const at = self.reveal.spot() orelse return null;
-    return .{ .key = at.key, .part = at.part };
+    return self.reveal.spot();
 }
 
 pub fn land(self: *Self, key: resident.Key, exact: bool, draft_revision: u64) void {
@@ -1082,7 +1081,7 @@ pub fn land(self: *Self, key: resident.Key, exact: bool, draft_revision: u64) vo
 }
 
 pub fn select(self: *Self, at: Window.Spot) void {
-    self.reveal = Reveal.update(self.reveal, .{ .select = .{ .key = at.key, .part = at.part } }, 0).state;
+    self.reveal = Reveal.update(self.reveal, .{ .select = at }, 0).state;
     const line: ?u32 = if (at.part) |side| if (self.window.partLine(at.key, side)) |part| part.index else null else null;
     self.anchor.show(self.laidEntries(), self.drawn.height, at.key, .{ .reveal = line }, self.window.edges());
 }
@@ -1272,7 +1271,13 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, pin_care
             if (next.rect.row != region.rect.row + @as(i32, @intCast(count)) or next.offset != region.offset or !std.meta.eql(next.action, region.action)) break;
             over = over or self.hover.contains(next.rect);
         }
-        const on_item = if (part_line) |offset| region.offset == offset else region.heading and if (selected) |at| if (self.window.pointAt(region.offset)) |point| point.key.order(at.key) == .eq else false else false;
+        const on_item = if (part_line) |offset| region.offset == offset else match: {
+            const at = selected orelse break :match false;
+            if (!region.heading) break :match false;
+            const point = self.window.pointAt(region.offset) orelse break :match false;
+            const group = region.action == .fold and region.action.fold == .group;
+            break :match point.key.order(at.key) == .eq and group == at.group;
+        };
         if (on_item or (region.lit and over)) for (remaining[0..count]) |part| {
             const rect = part.rect;
             const start = @as(usize, @intCast(rect.row)) * width + @as(usize, @intCast(rect.col));
@@ -1864,6 +1869,16 @@ test "FeedView open grouped step row keeps its selection background under the po
         const initial = try testFrame(&view, arena.allocator(), 48, 6);
         try std.testing.expectEqualStrings("▾", testCell(initial, open_step, 2));
         for (0..48) |col| try std.testing.expectEqual(if (colour) selection else vaxis.Color.default, initial.readCell(@intCast(col), open_step).style.bg);
+        view.props.keys = true;
+        for ([_]bool{ true, false }) |group| {
+            view.select(.{ .key = .{ .position = 20 }, .group = group });
+            const focused = try testFrame(&view, arena.allocator(), 48, 6);
+            for ([_]u16{ header, closed_step }) |row| {
+                const changed = !std.meta.eql(initial.readCell(6, row).style, focused.readCell(6, row).style);
+                try std.testing.expectEqual(group == (row == header), changed);
+            }
+        }
+        view.props.keys = false;
         try view.widget().handleEvent(&ctx, .mouse_enter);
         for ([_]u16{ header, closed_step, open_step }) |row| {
             try view.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(row), .col = 6, .button = .none, .mods = .{}, .type = .motion } });
