@@ -606,7 +606,7 @@ test "outbox completion abandons the whole write if either exact guard loses" {
         defer storage.close() catch unreachable;
         const session = try tests.configurePeerSender(&storage, "claim-race");
         const binding = try tests.proposeMessageAgentCalls(&storage, &tmp, session.slice(), &.{session.slice()});
-        try tests.ClaimedMail.seed(&storage, binding.action_id, 1);
+        try tests.ClaimedMail.seed(&storage, binding, 1);
         const mail = (try storage.nextDelivery()).?;
         const receipt = try tests.ClaimedMail.reply(&mail, true);
         const position = try count(&storage, "SELECT next_position FROM session_state", .{});

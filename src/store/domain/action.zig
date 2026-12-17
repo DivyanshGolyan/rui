@@ -946,6 +946,18 @@ pub const core_facts = rsql.Read(.{
     .cardinality = .optional,
 });
 
+const claim_mail = rsql.Write(.{
+    .sql = "UPDATE action_operation SET peer_outbox_id=?2 WHERE action_id=?1 AND session_ref=@session(?3) " ++
+        "AND parent_operation_id=?4 AND authorized=1 AND resolution_code IS NULL AND " ++ action_read.unstarted(""),
+    .Args = struct { action_id: u64, outbox_id: u64, session: rsql.SessionHead, parent_operation_id: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.ActionSelectionChanged } },
+});
+
+pub fn claimMail(r: anytype, args: claim_mail.Args) !void {
+    r.write(claim_mail, args);
+    (try r.positions(args.session)).event(.action_attempted);
+}
+
 pub const claimed_action = rsql.Read(.{
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",action.parent_operation_id,operation.turn_id,action.background_position IS NOT NULL AS background " ++
         "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++

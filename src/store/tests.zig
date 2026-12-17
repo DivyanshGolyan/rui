@@ -293,11 +293,30 @@ pub fn configurePeerSender(
 pub const ClaimedMail = struct {
     const peer = @import("domain/peer.zig");
 
-    pub fn seed(storage: *Store, id: u64, outbox: u64) !void {
+    pub const Guards = error{ActionSelectionChanged};
+    binding: ActionAttemptBinding,
+    outbox: u64,
+    facts: action_domain.core_facts.Result = null,
+
+    pub fn step(self: *ClaimedMail, r: anytype, ran: u32) !TestingAsk {
+        const binding = self.binding;
+        if (ran == 0) {
+            const names: action_domain.CoreNames = .of();
+            r.read(action_domain.core_facts, names.args(.{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .turn_id = binding.turn_id }), &self.facts);
+            return .round;
+        }
+        try action_domain.claimMail(r, .{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .outbox_id = self.outbox, .session = self.facts.?.session });
+        return .commit;
+    }
+
+    pub fn seed(storage: *Store, binding: ActionAttemptBinding, outbox: u64) !void {
         try store_testing.exec(storage, "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) " ++
             "SELECT s.session_ref,s.created_seq,s.session_ref,s.created_seq,?2,s.session_ref,s.created_seq,a.action_id,'message' " ++
-            "FROM session s JOIN action_operation a ON a.session_ref=s.session_ref WHERE a.action_id=?1", .{ id, outbox });
-        try store_testing.exec(storage, "UPDATE action_operation SET peer_outbox_id=?2,updated_at=123456 WHERE action_id=?1", .{ id, outbox });
+            "FROM session s JOIN action_operation a ON a.session_ref=s.session_ref WHERE a.action_id=?1", .{ binding.action_id, outbox });
+        const entry = try store_core.enter(storage, .none);
+        defer entry.release();
+        var claim: ClaimedMail = .{ .binding = binding, .outbox = outbox };
+        try TestingScript(ClaimedMail).run(&entry, &claim);
     }
 
     pub fn reply(mail: *const peer.Envelope, accepted: bool) !command_domain.AcknowledgeDelivery.Input {
@@ -1427,6 +1446,7 @@ pub const EntryPoint = enum {
     recordReceipt,
     readCreateReceipt,
     recordCreateReceipt,
+    recordAgentCreation,
     verifyCreate,
     resolveCoreCall,
     actionSupersededByStop,
@@ -1540,6 +1560,7 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .recordReceipt = 1,
     .readCreateReceipt = 2,
     .recordCreateReceipt = 2,
+    .recordAgentCreation = 3,
     .verifyCreate = 2,
     .resolveCoreCall = 2,
     .actionSupersededByStop = 1,

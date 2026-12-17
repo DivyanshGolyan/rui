@@ -2072,7 +2072,7 @@ test "outbox claim survives reopen, skips ready picks and recovery, and answers 
             defer if (opened) storage.close() catch unreachable;
             const session = try shared_fixtures.configurePeerSender(&storage, "claimed");
             const first = try shared_fixtures.proposeMessageAgentCalls(&storage, &tmp, session.slice(), &.{ session.slice(), session.slice() });
-            try ClaimedMail.seed(&storage, first.action_id, 1);
+            try ClaimedMail.seed(&storage, first, 1);
             const second = try shared_fixtures.nextMessageAgent(&storage);
             try std.testing.expect(second.action_id > first.action_id);
             try storage.close();
@@ -2091,7 +2091,7 @@ test "outbox claim survives reopen, skips ready picks and recovery, and answers 
             try compared.status;
             const actions = compared.one.inputs.latest.?.actions;
             try std.testing.expectEqual(1, actions.running);
-            try std.testing.expectEqual(123456, actions.oldest_running.?.at);
+            try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT updated_at FROM action_operation WHERE action_id=?1", .{first.action_id}), actions.oldest_running.?.at);
             const mail = (try storage.nextDelivery()).?;
             try std.testing.expectEqual(.message, mail.row.kind);
             try std.testing.expect(mail.ending == null and try storage.readReceipt(&mail) == null);
@@ -2126,9 +2126,9 @@ test "outbox pair head checks both births and stops at the requested row" {
             defer storage.close() catch unreachable;
             const session = try shared_fixtures.configurePeerSender(&storage, "pair");
             const first = try shared_fixtures.proposeMessageAgentCalls(&storage, &tmp, session.slice(), &.{ session.slice(), session.slice() });
-            try ClaimedMail.seed(&storage, first.action_id, 1);
+            try ClaimedMail.seed(&storage, first, 1);
             const second = try shared_fixtures.nextMessageAgent(&storage);
-            try ClaimedMail.seed(&storage, second.action_id, 2);
+            try ClaimedMail.seed(&storage, second, 2);
             const one = (try storage.nextDelivery()).?;
             var address = one.address();
             address.id = 2;
@@ -2185,7 +2185,7 @@ test "outbox claims hold direct and Session stop open across cancellation pages"
             try settleCallsForTesting(&storage, &tmp, model, "stop-claim-calls", &calls);
             try std.testing.expectEqual(calls.len, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation", .{}));
             const target = try shared_fixtures.nextMessageAgent(&storage);
-            try ClaimedMail.seed(&storage, target.action_id, 1);
+            try ClaimedMail.seed(&storage, target, 1);
             const source = (try storage.nextCoreWork(.fromFree(1, true))).?.action.binding;
             try std.testing.expect(try storage.stopAction(source, target.action_id, .{}) == .selected);
             try std.testing.expect((try shared_fixtures.nextMessageAgent(&storage)).action_id > source.action_id);
@@ -2221,7 +2221,7 @@ test "outbox completion requires the exact claim of the sender birth" {
                 defer storage.close() catch unreachable;
                 const session = try shared_fixtures.configurePeerSender(&storage, "mail-identity");
                 const binding = try shared_fixtures.proposeMessageAgentCalls(&storage, &tmp, session.slice(), &.{session.slice()});
-                try ClaimedMail.seed(&storage, binding.action_id, 1);
+                try ClaimedMail.seed(&storage, binding, 1);
                 if (old_birth) {
                     try store_testing.exec(&storage, "UPDATE session_outbox SET sender_seq=0,origin_seq=0", .{});
                 } else {
