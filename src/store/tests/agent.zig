@@ -1813,6 +1813,12 @@ test "schema 164 stop delivery replays a seeded receipt on relay and applies the
             try std.testing.expectEqualStrings("rhvzwc", first.target());
             try std.testing.expect(storage.receiveStop(&first, .{}) == .applied);
             try std.testing.expect(try storage.acknowledgeDelivery(&first, .{}));
+            const pending = (try storage.nextDelivery()).?;
+            try std.testing.expectEqualStrings("d8mv7p", pending.row.sender_ref.slice());
+            try std.testing.expectEqualStrings("brhkcj", pending.target());
+            try std.testing.expectEqual(@as(u64, 502), pending.row.cause_position.get());
+            try std.testing.expect(storage.receiveStop(&pending, .{}) == .applied);
+            try std.testing.expect(try storage.acknowledgeDelivery(&pending, .{}));
             const relay = (try storage.nextDelivery()).?;
             try std.testing.expectEqualStrings("rhvzwc", relay.row.sender_ref.slice());
             try std.testing.expectEqualStrings("brhkcj", relay.target());
@@ -1821,11 +1827,6 @@ test "schema 164 stop delivery replays a seeded receipt on relay and applies the
             try store_testing.handDelete(&storage, "DELETE FROM command WHERE command_key=?1", .{relay.key.slice()});
             try std.testing.expectEqual(.gone, storage.receiveStop(&relay, .{}));
             try std.testing.expect(try storage.acknowledgeDelivery(&relay, .{}));
-            const pending = (try storage.nextDelivery()).?;
-            try std.testing.expectEqualStrings("brhkcj", pending.target());
-            try std.testing.expectEqual(@as(u64, 502), pending.row.cause_position.get());
-            try std.testing.expect(storage.receiveStop(&pending, .{}) == .applied);
-            try std.testing.expect(try storage.acknowledgeDelivery(&pending, .{}));
             const confirmation = (try storage.nextDelivery()).?;
             try std.testing.expect(confirmation.row.kind == .ending and !confirmation.ending.?.wakes);
             try store_testing.drainPeerMail(&storage);

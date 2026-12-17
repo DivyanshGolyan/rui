@@ -26,7 +26,7 @@ pub fn readAlloc(io: std.Io, path: []const u8, allocator: std.mem.Allocator, cap
         else => return err,
     };
     defer parent.close(io);
-    return readAllocAt(io, parent, std.fs.path.basename(path), allocator, capacity) catch |err| switch (err) {
+    return readAllocAt(io, parent, std.fs.path.basename(path), allocator, capacity, .private) catch |err| switch (err) {
         error.FileNotFound => null,
         else => err,
     };
@@ -34,10 +34,50 @@ pub fn readAlloc(io: std.Io, path: []const u8, allocator: std.mem.Allocator, cap
 
 pub fn readAt(io: std.Io, parent: std.Io.Dir, name: []const u8, buffer: []u8) ![]u8 {
     var fixed: std.heap.FixedBufferAllocator = .init(buffer);
-    return try readAllocAt(io, parent, name, fixed.allocator(), buffer.len);
+    return try readAllocAt(io, parent, name, fixed.allocator(), buffer.len, .private);
 }
 
-fn readAllocAt(io: std.Io, parent: std.Io.Dir, name: []const u8, allocator: std.mem.Allocator, capacity: usize) ![:0]u8 {
+pub fn appendJournalLine(io: std.Io, dir: std.Io.Dir, comptime stem: []const u8, line: []const u8, buffer: []u8) !void {
+    const records = stem ++ ".jsonl";
+    const pending = stem ++ ".tmp";
+    if (line.len == 0 or line.len >= buffer.len or std.mem.indexOfScalar(u8, line, '\n') != line.len - 1) return error.InvalidJournalLine;
+    try validateJournalDirectory(io, dir);
+    const lock: std.Io.File = .{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
+    for (0..50) |_| {
+        if (try lock.tryLock(io, .exclusive)) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    } else return error.LogBusy;
+    defer lock.unlock(io);
+
+    var previous = try readJournalAt(io, dir, records, buffer);
+    while (previous.len + line.len >= buffer.len) {
+        const end = std.mem.indexOfScalar(u8, previous, '\n') orelse return error.InvalidLog;
+        previous = previous[end + 1 ..];
+    }
+
+    dir.deleteFile(io, pending) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+    const file = try dir.createFile(io, pending, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+    defer file.close(io);
+    try validateJournalFile(io, file);
+    try file.writeStreamingAll(io, previous);
+    try file.writeStreamingAll(io, line);
+    try dir.rename(pending, dir, records, io);
+}
+
+fn readJournalAt(io: std.Io, dir: std.Io.Dir, name: []const u8, buffer: []u8) ![]const u8 {
+    var fixed: std.heap.FixedBufferAllocator = .init(buffer);
+    const previous = readAllocAt(io, dir, name, fixed.allocator(), buffer.len, .journal) catch |err| switch (err) {
+        error.FileNotFound => return "",
+        else => return err,
+    };
+    if (previous.len != 0 and previous[previous.len - 1] != '\n') return error.InvalidLog;
+    return previous;
+}
+
+fn readAllocAt(io: std.Io, parent: std.Io.Dir, name: []const u8, allocator: std.mem.Allocator, capacity: usize, policy: Policy) ![:0]u8 {
     const file: std.Io.File = .{ .handle = try std.posix.openat(parent.handle, name, .{
         .ACCMODE = .RDONLY,
         .NONBLOCK = true,
@@ -45,8 +85,7 @@ fn readAllocAt(io: std.Io, parent: std.Io.Dir, name: []const u8, allocator: std.
         .CLOEXEC = true,
     }, 0), .flags = .{ .nonblocking = true } };
     defer file.close(io);
-    try validateFile(io, file);
-    const stat = try file.stat(io);
+    const stat = try fileStat(io, file, policy);
     if (stat.size >= capacity) return error.CredentialFileTooLarge;
     return readSized(io, file, @intCast(stat.size), allocator);
 }
@@ -61,24 +100,50 @@ fn readSized(io: std.Io, file: std.Io.File, size: usize, allocator: std.mem.Allo
 }
 
 pub fn validateDirectory(io: std.Io, dir: std.Io.Dir) !void {
+    _ = try directoryStat(io, dir);
+}
+
+fn validateJournalDirectory(io: std.Io, dir: std.Io.Dir) !void {
+    const stat = try directoryStat(io, dir);
+    if (stat.permissions.toMode() & 0o7777 != 0o700) return error.InsecureJournalDirectory;
+}
+
+fn directoryStat(io: std.Io, dir: std.Io.Dir) !std.Io.File.Stat {
     const stat = try dir.stat(io);
     if (stat.kind != .directory or !private_mode.keepsOthersOut(stat.permissions.toMode()))
         return error.InsecureCredentialDirectory;
     try validateOwner(dir.handle);
+    return stat;
 }
 
 pub fn validateFile(io: std.Io, file: std.Io.File) !void {
+    _ = try fileStat(io, file, .private);
+}
+
+fn validateJournalFile(io: std.Io, file: std.Io.File) !void {
+    _ = try fileStat(io, file, .journal);
+}
+
+const Policy = enum { private, journal };
+
+fn fileStat(io: std.Io, file: std.Io.File, policy: Policy) !std.Io.File.Stat {
     const stat = try file.stat(io);
     if (stat.kind != .file or !private_mode.keepsOthersOut(stat.permissions.toMode()))
         return error.InsecureCredentialFile;
     try validateOwner(file.handle);
+    if (policy == .journal and (stat.permissions.toMode() & 0o7777 != 0o600 or stat.nlink != 1)) return error.InsecureJournalFile;
+    return stat;
 }
 
 fn validateOwner(handle: anytype) !void {
     if (!@import("os").supported) return error.UnsupportedPlatform;
     var stat: c.struct_stat = undefined;
     if (c.fstat(handle, &stat) != 0) return error.StatFailed;
-    if (stat.st_uid != c.geteuid()) return error.NotOwnedByCurrentUser;
+    try validateUid(stat.st_uid);
+}
+
+fn validateUid(uid: @TypeOf(c.geteuid())) !void {
+    if (uid != c.geteuid()) return error.NotOwnedByCurrentUser;
 }
 
 test "private file read detects growth and shrinkage and wipes the attempted read" {
@@ -110,4 +175,46 @@ test "private file storage includes one byte beyond the document even when empty
         try std.testing.expectEqualStrings(document, result);
         try std.testing.expectEqual(@as(u8, 0), bytes[document.len]);
     }
+}
+
+test "stall journal adds exact modes and a single link to private file validation" {
+    if (!@import("os").supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try std.testing.expectError(error.NotOwnedByCurrentUser, validateUid(c.geteuid() +% 1));
+    try tmp.dir.setPermissions(io, .fromMode(0o500));
+    try validateDirectory(io, tmp.dir);
+    try std.testing.expectError(error.InsecureJournalDirectory, validateJournalDirectory(io, tmp.dir));
+    try tmp.dir.setPermissions(io, .fromMode(0o700));
+    try validateJournalDirectory(io, tmp.dir);
+    const file = try tmp.dir.createFile(io, "record", .{ .permissions = .fromMode(0o600) });
+    defer file.close(io);
+    try validateJournalFile(io, file);
+    try std.testing.expectError(error.InsecureCredentialFile, validateJournalFile(io, .{ .handle = tmp.dir.handle, .flags = .{ .nonblocking = false } }));
+    try std.testing.expectError(error.InsecureCredentialDirectory, validateJournalDirectory(io, .{ .handle = file.handle }));
+    try file.setPermissions(io, .fromMode(0o644));
+    try std.testing.expectError(error.InsecureCredentialFile, validateJournalFile(io, file));
+    try file.setPermissions(io, .fromMode(0o400));
+    try validateFile(io, file);
+    try std.testing.expectError(error.InsecureJournalFile, validateJournalFile(io, file));
+    try file.setPermissions(io, .fromMode(0o600));
+    try tmp.dir.hardLink("record", tmp.dir, "second", io, .{});
+    try validateFile(io, file);
+    try std.testing.expectError(error.InsecureJournalFile, validateJournalFile(io, file));
+}
+
+test "stall journal append keeps whole lines up to the exact byte limit" {
+    if (!@import("os").supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(io, .fromMode(0o700));
+    var buffer: [7]u8 = undefined;
+    for ([_][]const u8{ "", "1", "1\n2\n", "123456\n" }) |invalid|
+        try std.testing.expectError(error.InvalidJournalLine, appendJournalLine(io, tmp.dir, "sample", invalid, &buffer));
+    for ([_][]const u8{ "1\n", "234\n" }) |line| try appendJournalLine(io, tmp.dir, "sample", line, &buffer);
+    try std.testing.expectEqualStrings("1\n234\n", try tmp.dir.readFile(io, "sample.jsonl", &buffer));
+    try appendJournalLine(io, tmp.dir, "sample", "5\n", &buffer);
+    try std.testing.expectEqualStrings("234\n5\n", try tmp.dir.readFile(io, "sample.jsonl", &buffer));
 }

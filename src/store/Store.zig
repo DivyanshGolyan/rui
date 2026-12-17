@@ -33,6 +33,7 @@ const import_result = @import("domain/import_result.zig");
 const app_call_domain = @import("domain/app_call.zig");
 const app_call_steps = @import("domain/app_call_steps.zig");
 const action_control_domain = @import("domain/action_control.zig");
+const creation_domain = @import("domain/creation.zig");
 const command_domain = @import("domain/command.zig");
 const configuration_domain = @import("domain/configuration.zig");
 const skills_domain = @import("domain/skills.zig");
@@ -1341,6 +1342,22 @@ pub const Store = struct {
 
     fn archiveSessionHeld(self: *Store, command: *const command_input.SessionArchiveCommand, faults: Faults) SessionArchiveReply {
         return self.noteControl(transition.apply(self, command_domain.ArchiveSession, .{ .command = command }, faults) catch .infrastructure_failure);
+    }
+
+    pub fn receiveCreate(self: *Store, key: creation_domain.Key, faults: Faults) command_domain.ReceiveCreate.Result {
+        return self.queue().write(receiveCreateHeld, .{ self, key, faults });
+    }
+
+    fn receiveCreateHeld(self: *Store, key: creation_domain.Key, faults: Faults) command_domain.ReceiveCreate.Result {
+        return transition.apply(self, command_domain.ReceiveCreate, .{ .key = key, .mode = .receive }, faults) catch .infrastructure_failure;
+    }
+
+    pub fn abortCreate(self: *Store, key: creation_domain.Key, faults: Faults) command_domain.ReceiveCreate.Result {
+        return self.queue().write(abortCreateHeld, .{ self, key, faults });
+    }
+
+    fn abortCreateHeld(self: *Store, key: creation_domain.Key, faults: Faults) command_domain.ReceiveCreate.Result {
+        return transition.apply(self, command_domain.ReceiveCreate, .{ .key = key, .mode = .abort }, faults) catch .infrastructure_failure;
     }
 
     pub fn receiveStop(self: *Store, mail: *const peer.Envelope, faults: Faults) peer.Receipt {
@@ -3932,7 +3949,7 @@ pub fn activityPageForTesting(self: *Store, request: activity_read.ActivityPage)
     return page;
 }
 
-pub const Identity = enum { turn_id, operation_id, action_id, content_id, created_seq, command_seq, admission_id, tool_record_id, tool_set_id, inbox_id };
+pub const Identity = enum { turn_id, operation_id, action_id, content_id, created_seq, command_seq, admission_id, tool_record_id, tool_set_id, inbox_id, outbox_id };
 comptime {
     const values = std.enums.values(Identity);
     if (values.len != store_schema.issued_identities.len) @compileError("Identity and the store row's marks differ: a new identity is a Store format step");
