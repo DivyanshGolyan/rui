@@ -551,6 +551,13 @@ pub const Window = struct {
         self.target_count = kept;
     }
 
+    pub fn retained(self: *const Window, key: Key) ?struct { index: usize, inserted: u64, offset: usize, length: usize } {
+        const index = self.indexOf(key) orelse return null;
+        const entry = &self.entries[index];
+        if (entry.pieces != 1) return null;
+        return .{ .index = index, .inserted = entry.inserted, .offset = entry.offset, .length = entry.length };
+    }
+
     pub fn text(self: *const Window, key: Key) Text {
         const entry = self.entries[self.indexOf(key) orelse unreachable];
         return .{ .bytes = self.document.bytes[entry.offset..][0..entry.length], .styles = self.document.styles[entry.offset..][0..entry.length] };
@@ -724,6 +731,25 @@ pub const Window = struct {
     fn tileRows(self: *const Window, entry: Stored, offset: usize, width: u16, presentation: Presentation) u16 {
         const band = self.document.tileBand(offset, width) orelse return 0;
         return entry.images.arrange(band.text.width, presentation).rows();
+    }
+
+    pub fn contentBand(self: *const Window, index: usize, offset: usize, layout: viewport.Layout, presentation: Presentation) ?viewport.ContentBand {
+        const entry = self.entries[index];
+        const fold = self.foldFor(index, layout, presentation);
+        const leads = fold.leads(entry, offset);
+        if (leads and fold.first != null) return null;
+        const inset: u16 = if (leads) 0 else fold.inset;
+        const width = layout.width -| inset;
+        if (width == 0) return null;
+        var content = self.document.contentBand(offset, width, self.tileRows(entry, offset, width, presentation));
+        content.box.text.x += inset;
+        content.box.band.x += inset;
+        if (leads) if (fold.prefix) |*prefix| {
+            content.top +|= prefix.lineRows(layout, 0);
+        };
+        var note: NoteLine = .{};
+        if (note.init(self, entry, offset, presentation)) content.bottom +|= note.document.lineRows(layout, 0);
+        return content;
     }
 
     pub fn lineRows(self: *const Window, entry: Stored, fold: *const Fold, layout: viewport.Layout, offset: usize, presentation: Presentation) u16 {

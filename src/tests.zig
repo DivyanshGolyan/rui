@@ -1,4 +1,6 @@
 test {
+    _ = @import("DiagramRuntime.zig");
+    _ = @import("diagram_feed.zig");
     _ = @import("github_checkpoint.zig");
     _ = @import("github_ci.zig");
     _ = @import("github_client.zig");
@@ -262,4 +264,10 @@ test {
     _ = @import("value_reads.zig");
     _ = @import("session_view_store_tests.zig");
     _ = @import("ClientTask.zig");
+}
+
+test "Mermaid optional native Pele converts a captured flowchart to PNG" {
+    const pele = @import("pele");
+    if (!@hasDecl(pele, "renderPng")) return error.SkipZigTest;
+    try @import("FeedView.zig").testMermaid(pele);
 }

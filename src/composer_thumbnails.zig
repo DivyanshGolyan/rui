@@ -62,6 +62,14 @@ pub fn reconcile(self: *Self, gpa: std.mem.Allocator, held: []const Held, termin
     return shown;
 }
 
+pub fn liveBytes(self: *const Self) u64 {
+    var bytes: u64 = 0;
+    for (self.entries) |slot| if (slot) |entry| if (entry.image) |image| {
+        bytes += 4 * @as(u64, image.width) * image.height;
+    };
+    return bytes;
+}
+
 pub fn clearUnread(self: *Self) void {
     for (&self.entries) |*slot| if (slot.*) |entry| {
         if (entry.unread) slot.* = null;

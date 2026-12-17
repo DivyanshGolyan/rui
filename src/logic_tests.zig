@@ -29,6 +29,9 @@ const per_client = .{
     .{ "connections_cache.zig", @import("connections_cache.zig") },
     .{ "connections_panel.zig", @import("connections_panel.zig") },
     .{ "ConversationViewport.zig", @import("ConversationViewport.zig") },
+    .{ "DiagramRuntime.zig", @import("DiagramRuntime.zig") },
+    .{ "diagram_feed.zig", @import("diagram_feed.zig") },
+    .{ "render_scratch.zig", @import("render_scratch.zig") },
     .{ "Dialog.zig", @import("Dialog.zig") },
     .{ "DocumentView.zig", @import("DocumentView.zig") },
     .{ "DraftEditor.zig", @import("DraftEditor.zig") },
@@ -489,6 +492,7 @@ const cores = .{
 };
 
 test {
+    _ = @import("render_scratch.zig");
     _ = @import("credential_location.zig");
     _ = @import("testing/host_settings.zig");
     _ = @import("testing/app_events.zig");

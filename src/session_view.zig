@@ -1218,7 +1218,13 @@ pub fn Answer(comptime Sink: type) type {
         pub fn init(self: *@This(), sink: Sink, home: []const u8, colour: bool, destination: Destination) void {
             self.* = .{ .sink = sink, .writer = undefined, .renderer = undefined };
             self.writer = .{ .vtable = &.{ .drain = drain }, .buffer = &self.storage };
-            self.renderer = .{ .out = &self.writer, .home = home, .colour = colour, .destination = destination };
+            self.renderer = .{
+                .out = &self.writer,
+                .home = home,
+                .colour = colour,
+                .destination = destination,
+                .diagrams = if (@typeInfo(Sink) == .pointer and @hasDecl(@TypeOf(sink.*), "diagramCapture")) sink.diagramCapture() else null,
+            };
         }
         pub fn feed(self: *@This(), bytes: []const u8) anyerror!void {
             if (self.failure) |err| return err;

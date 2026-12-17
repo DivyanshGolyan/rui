@@ -268,6 +268,9 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
     };
 
     const job = &self.job;
+    if (self.app_hooks.diagrams) |diagrams| {
+        job.env.diagrams = diagrams.beginRead();
+    }
     job.request.local_message_key = self.watchedMessageKey();
     if (self.reading.opening.feedRead(phase == .activity) == .opening) job.request.accepted = self.submission.facts().queue.openingProbe();
     if (phase == .inspection and self.inspection.kind() == .requests) if (self.lender.configure_keys) |keys| {
@@ -492,6 +495,7 @@ pub const AppHooks = struct {
     keep_image: ?*const fn (*anyopaque, Input.Image, []const u8) anyerror!void = null,
     thumbnails: ?*const fn (*anyopaque, []const feed_window.Image) composer_thumbnails.Shown = null,
     thumbnails_retry: ?*const fn (*anyopaque) void = null,
+    diagrams: ?*@import("diagram_feed.zig").Diagrams = null,
     thumbnail_at: ?*const fn (*anyopaque, [32]u8) ?vaxis.Image = null,
     notice: ?Say = null,
 };
@@ -531,6 +535,9 @@ fn permissionSelector(raw: *anyopaque) ?Root.PermissionSelector {
 
 fn hiddenFrame(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    if (self.history_viewing == null) if (self.app_hooks.diagrams) |diagrams| {
+        _ = diagrams.finishFrame(null, .{}, true);
+    };
     self.app_content.retireFrame();
     self.app_info.retireFrame();
     _ = self.cancelSelections(.interaction);
@@ -1497,7 +1504,11 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
             try self.app_info.widget().handleEvent(ctx, .tick);
             if (!choice_was_open and self.app_info.standaloneOpen()) self.app_hooks.root.input().invalidateClipboardDestination();
             try self.openFooterChoice(ctx);
-            if (self.notice.expire(self.nowMs())) ctx.redraw = true;
+            const now_ms = self.nowMs();
+            if (self.notice.expire(now_ms)) ctx.redraw = true;
+            if (self.app_hooks.diagrams) |diagrams| if (diagrams.day_ms != @import("diagram_feed.zig").utcDay(now_ms)) {
+                ctx.redraw = true;
+            };
             try self.advanceViews(ctx, @intCast(@max(std.Io.Clock.awake.now(ctx.io).toMilliseconds(), 0)));
         },
         .key_press, .paste_start, .paste_end => return appKey(raw, ctx, event, .{ .under = .main, .pasted = false }),
@@ -1537,7 +1548,7 @@ fn wantedThumbnails(self: *Self) composer_thumbnails.Holding {
             break;
         }
     }
-    for (self.app_content.tileImages()) |image| wanted.add(image, .distinct);
+    for (self.app_content.tileImages()) |image| if (!image.diagram) wanted.add(image, .distinct);
     return wanted;
 }
 
@@ -1552,6 +1563,10 @@ fn drawScreen(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.S
     if (self.updateDrawnThumbnails()) {
         surface = try self.app_screen.widget().draw(ctx);
         _ = self.updateDrawnThumbnails();
+    }
+    if (self.app_hooks.diagrams) |diagrams| {
+        const viewer = if (self.history_viewing) |opened| opened.digest else null;
+        if (diagrams.finishFrame(viewer, self.viewCaps(), self.keptViewing() != null)) surface = try self.app_screen.widget().draw(ctx);
     }
     return surface;
 }
@@ -1601,6 +1616,12 @@ fn keptViewing(self: *Self) ?Viewing {
     return .{ .history = opened };
 }
 
+fn expandedDiagram(self: *Self, digest: [32]u8) ?vaxis.Image {
+    const diagrams = self.app_hooks.diagrams orelse return null;
+    const viewer = diagrams.viewer orelse return null;
+    return viewer(diagrams.context, digest);
+}
+
 fn imageCover(raw: *anyopaque) ?vxfw.Widget {
     const self: *Self = @ptrCast(@alignCast(raw));
     const viewing = self.keptViewing() orelse return null;
@@ -1609,7 +1630,7 @@ fn imageCover(raw: *anyopaque) ?vxfw.Widget {
             const held = self.input.images().len;
             self.image_view.present(.{ .image = if (at < self.thumbnails_shown.len) self.thumbnails_shown[at] else null, .at = at, .count = held, .caps = self.app_hooks.caps.* });
         },
-        .history => |opened| self.image_view.present(.{ .image = thumbnailAt(self, opened.digest), .at = opened.at, .count = opened.count, .caps = self.app_hooks.caps.*, .keys = .history }),
+        .history => |opened| self.image_view.present(.{ .image = expandedDiagram(self, opened.digest) orelse thumbnailAt(self, opened.digest), .at = opened.at, .count = opened.count, .caps = self.app_hooks.caps.*, .keys = .history }),
     }
     return self.image_view.widget();
 }
@@ -1722,6 +1743,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
 
 fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(FeedPolicy.State, "now_ns")) std.mem.Allocator.Error!vxfw.Surface {
     const caps = self.viewCaps();
+    if (self.app_hooks.diagrams) |diagrams| _ = diagrams.beginFrame(now_ms);
     self.screen.setWidth(caps.measure());
     const screen = self.screen;
     if (!self.selectionContextActive()) _ = self.app_content.cancelInteraction();
@@ -1791,6 +1813,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
     self.app_content.present(.{
         .caps = caps,
         .thumbnails = .{ .userdata = self, .at = thumbnailAt },
+        .diagrams = self.app_hooks.diagrams,
         .welcome = !unavailable and (self.prospective != null or (self.line.empty() and self.line.firstMessage() == null)) and self.submission.message() == null,
         .message_note = if (message_note) |note| .{ .key = self.submission.facts().message_key.?, .say = note } else null,
         .tail = chrome.activityWidget(),
@@ -4362,6 +4385,7 @@ fn showStaged(self: *Self) !void {
             break;
         }
         self.showImageFailure(row);
+        if (self.app_hooks.diagrams) |diagrams| diagrams.install(window, entry.key);
         if (keep_open) |key| {
             window.openGroupContaining(key) catch {
                 self.notice.update(.{ .post = Say.attention("Activity row could not be opened.") });
@@ -13990,4 +14014,184 @@ test "a sparse tail reconciles the permission scan before publishing the latest 
         try fixture.page(.scan, &.{.{ .key = edge + 1, .text = "next message" }}, false, true);
         try std.testing.expectEqual(edge + 1, self.screen.feed.high.?.position);
     }
+}
+
+test "Mermaid tile opens the history viewer and Escape restores the same feed anchor" {
+    const diagrams = @import("diagram_feed.zig");
+    const Ready = struct {
+        fn at(_: *anyopaque, _: [32]u8) ?vaxis.Image {
+            return vaxis.Image.init(42, 100, 40);
+        }
+        fn start(_: *anyopaque, _: diagrams.Diagrams.Ticket, _: diagrams.Request) void {
+            unreachable;
+        }
+        fn cancel(_: *anyopaque, _: diagrams.Diagrams.Ticket) void {
+            unreachable;
+        }
+    };
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    try held.settle();
+    held.caps.images = true;
+    var previews: diagrams.Diagrams = .{ .context = held, .start = Ready.start, .cancel = Ready.cancel, .profile = .{ .renderer = "test", .backend = "test", .options = "", .fonts = "", .metrics = "" } };
+    const self = &held.self;
+    self.app_hooks.diagrams = &previews;
+    self.app_hooks.thumbnail_at = Ready.at;
+    self.app_hooks.thumbnails = fakeThumbnails;
+    const key: feed_window.Key = .{ .position = 1 };
+    const code = "flowchart LR\nA-->B\n";
+    try held.screen.feed.append(&.{.{ .key = key, .text = .{ .bytes = code } }});
+    previews.staging.add(key, 0, code);
+    previews.install(&held.screen.feed, key);
+    _ = try drawPictured(held);
+    const before = held.screen.anchor.anchor;
+    const images = self.app_content.tileImages();
+    try std.testing.expectEqual(1, images.len);
+    const digest = images[0].digest;
+    var ctx = held.context();
+    try appImage(self, &ctx, .{ .digest = digest, .at = 0, .count = 1 });
+    const cover = try held.shownThroughRoot();
+    try std.testing.expect(std.mem.indexOf(u8, cover, "Image 1 of 1") != null);
+    try std.testing.expectEqual(42, self.image_view.props.image.?.id);
+    try std.testing.expectEqual(.history, self.image_view.props.keys);
+    try held.keys("\x1b");
+    _ = try drawPictured(held);
+    try std.testing.expect(self.history_viewing == null);
+    try std.testing.expectEqualDeep(before, held.screen.anchor.anchor);
+    try std.testing.expectEqual(digest, self.app_content.tileImages()[0].digest);
+}
+
+test "Mermaid runtime uploads rendered Markdown once, expands, releases and reconnects from frontend scratch" {
+    const Runtime = @import("DiagramRuntime.zig");
+    if (!Runtime.enabled) return error.SkipZigTest;
+    const Helper = struct {
+        fn at(raw: *anyopaque, digest: [32]u8) ?vaxis.Image {
+            const fixture: *HeldFrontend = @ptrCast(@alignCast(raw));
+            const runtime: *Runtime = @ptrCast(@alignCast(fixture.self.app_hooks.diagrams.?.context));
+            return runtime.lookup(digest);
+        }
+        fn capture(raw: *anyopaque, body: []const u8) void {
+            const batch: *@import("diagram_feed.zig").Batch = @ptrCast(@alignCast(raw));
+            batch.add(.{ .position = 1 }, 0, body);
+        }
+        fn drawRoot(fixture: *HeldFrontend) !void {
+            _ = try fixture.root.widget().draw(.{ .arena = fixture.arena.allocator(), .cell_arena = fixture.arena.allocator(), .min = .{}, .max = fixture.size, .cell_size = .{ .width = 10, .height = 20 } });
+        }
+        fn wait(runtime: *Runtime) !void {
+            if (runtime.task.thread == null) return error.MissingConversion;
+            try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), runtime, Runtime.completed);
+        }
+    };
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    try held.settle();
+    held.caps.images = true;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var vx = try vaxis.init(io, a, &held.environ, .{});
+    vx.caps.kitty_graphics = true;
+    var bytes = std.Io.Writer.Allocating.init(a);
+    defer bytes.deinit();
+    defer vx.deinit(a, &bytes.writer);
+    var terminal: @import("TerminalApp.zig").Attention = .{ .vx = &vx, .out = &bytes.writer };
+    var attachments: composer_thumbnails = .{};
+    const file = try held.tmp.dir.createFile(io, "render", .{ .read = true });
+    var runtime: Runtime = .{ .io = io, .terminal = terminal.images(), .attachments = &attachments, .cache = .init(io, file, 1024 * 1024) };
+    defer runtime.deinit();
+    var previews: @import("diagram_feed.zig").Diagrams = undefined;
+    runtime.attach(&previews);
+    const self = &held.self;
+    self.app_hooks.diagrams = &previews;
+    self.app_hooks.thumbnail_at = Helper.at;
+    self.app_hooks.thumbnails = fakeThumbnails;
+    var output = std.Io.Writer.Allocating.init(a);
+    defer output.deinit();
+    var renderer: @import("AnswerRenderer.zig") = .{ .out = &output.writer, .destination = .{ .viewport = .unicode }, .diagrams = .{ .context = &previews.staging, .capture = Helper.capture } };
+    try renderer.feed("```mermaid\nflowchart LR\nLoad --> Save\n```\n");
+    try renderer.finish();
+    var document: viewport.Sized(512, true) = .{};
+    try document.append(output.written());
+    try document.prepare();
+    const key: feed_window.Key = .{ .position = 1 };
+    try held.screen.feed.append(&.{.{ .key = key, .text = feed_window.Text.fromDocument(&document) }});
+    previews.install(&held.screen.feed, key);
+    attachments.entries[0] = .{ .digest = @splat(42), .image = .init(99, 4096, 2048) };
+    _ = try drawPictured(held);
+    try std.testing.expect(runtime.task.thread == null);
+    try std.testing.expectEqual(99, attachments.lookup(@splat(42)).?.id);
+    attachments.entries[0] = null;
+    _ = try drawPictured(held);
+    try Helper.wait(&runtime);
+    try std.testing.expectEqual(0, bytes.written().len);
+    _ = try drawPictured(held);
+    try std.testing.expect(std.mem.indexOf(u8, bytes.written(), ";iVBORw0KGgo") != null);
+    const sent = bytes.written().len;
+    const digest = self.app_content.tileImages()[0].digest;
+    const first = runtime.lookup(digest).?;
+    _ = try drawPictured(held);
+    try std.testing.expectEqual(sent, bytes.written().len);
+    try std.testing.expectEqual(0, self.held_thumbnails.count);
+    var ctx = held.context();
+    try appImage(self, &ctx, .{ .digest = digest, .at = 0, .count = 1 });
+    try Helper.drawRoot(held);
+    try Helper.wait(&runtime);
+    try Helper.drawRoot(held);
+    try std.testing.expectEqual(first, runtime.lookup(digest).?);
+    try std.testing.expect(self.image_view.props.image.?.width > first.width);
+    try held.keys("\x1b");
+    _ = try drawPictured(held);
+    try std.testing.expectEqual(first, runtime.lookup(digest).?);
+    try std.testing.expectEqual(1, runtime.count);
+    held.caps.images = false;
+    _ = try drawPictured(held);
+    try std.testing.expectEqual(0, runtime.count);
+    try std.testing.expectEqual(2, std.mem.count(u8, bytes.written(), "\x1b_Ga=d,d=I"));
+    const cursor = runtime.cache.?.cursor;
+    held.caps.images = true;
+    _ = try drawPictured(held);
+    try Helper.wait(&runtime);
+    _ = try drawPictured(held);
+    try std.testing.expect(runtime.lookup(digest).?.id != first.id);
+    try std.testing.expectEqual(cursor, runtime.cache.?.cursor);
+    const original_caps = held.caps;
+    const fallback = runtime.lookup(digest).?;
+    try appImage(self, &ctx, .{ .digest = digest, .at = 0, .count = 1 });
+    try Helper.drawRoot(held);
+    try Helper.wait(&runtime);
+    const pending = bytes.written().len;
+    held.caps.backgroundReported(if (original_caps.skin() == .night) @splat(255) else @splat(0));
+    held.caps.depth = .indexed;
+    try Helper.drawRoot(held);
+    try std.testing.expectEqual(pending, bytes.written().len);
+    try std.testing.expectEqual(fallback, self.image_view.props.image.?);
+    try Helper.wait(&runtime);
+    try std.testing.expectEqual(held.caps.skin() == .day, runtime.job.source.request.light);
+    try std.testing.expect(runtime.job.source.request.indexed);
+    try Helper.drawRoot(held);
+    const themed = self.image_view.props.image.?;
+    try std.testing.expect(themed.width > fallback.width);
+    held.caps = original_caps;
+    try Helper.drawRoot(held);
+    try std.testing.expectEqual(fallback, self.image_view.props.image.?);
+    try std.testing.expectEqual(1, runtime.count);
+    try Helper.wait(&runtime);
+    try std.testing.expectEqual(held.caps.skin() == .day, runtime.job.source.request.light);
+    try std.testing.expectEqual(held.caps.depth == .indexed, runtime.job.source.request.indexed);
+    try Helper.drawRoot(held);
+    try std.testing.expect(self.image_view.props.image.?.id != themed.id);
+    try std.testing.expect(self.image_view.props.image.?.width > fallback.width);
+    try held.keys("\x1b");
+    _ = try drawPictured(held);
+    try std.testing.expectEqual(fallback, runtime.lookup(digest).?);
+    runtime.detach();
+    runtime.attach(&previews);
+    previews.staging.add(key, 0, "flowchart LR\nLoad --> Save\n");
+    previews.install(&held.screen.feed, key);
+    _ = try drawPictured(held);
+    try Helper.wait(&runtime);
+    const before = bytes.written().len;
+    previews.count = 0;
+    _ = try drawPictured(held);
+    try std.testing.expectEqual(before, bytes.written().len);
+    try std.testing.expectEqual(0, runtime.count);
 }

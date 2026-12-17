@@ -7,7 +7,10 @@ pub fn configurePauses(b: *std.Build, compile: *std.Build.Step.Compile, enabled:
     configureOptions(b, compile, enabled, "");
 }
 
+pub var pele_root: ?std.Build.LazyPath = null;
+
 fn configureOptions(b: *std.Build, compile: *std.Build.Step.Compile, enabled: bool, reach_prefix: []const u8) void {
+    compile.root_module.addImport("pele", if (pele_root) |path| b.createModule(.{ .root_source_file = path, .target = compile.root_module.resolved_target, .optimize = compile.root_module.optimize }) else b.addOptions().createModule());
     const options = b.addOptions();
     options.addOption(bool, "test_pauses", enabled);
     if (metrics_prefix == null) metrics_prefix = b.option([]const u8, "store-metrics-prefix", "Absolute path prefix for per-process MySQL benchmark counters") orelse "";

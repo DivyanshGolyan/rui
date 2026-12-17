@@ -4,6 +4,7 @@ const Size = vaxis.vxfw.Size;
 const input_media = @import("input_media.zig");
 
 pub const Held = struct {
+    diagram: bool = false,
     digest: [32]u8,
     media: input_media.Metadata,
 };
@@ -33,6 +34,22 @@ pub fn fitted(width: u32, height: u32, cell: Size, slot: Size) Preview {
         .size = .{ .width = @intCast(ceiling(horizontal * slot.height, vertical)), .height = slot.height },
         .options = .{ .size = .{ .rows = slot.height } },
     };
+}
+
+pub fn visiblePreview(image: vaxis.Image, cell: Size, slot: Size, skipped: u16, visible: u16) ?struct { row: u16, preview: Preview } {
+    var fit = fitted(image.width, image.height, cell, slot);
+    const inset = (slot.height - fit.size.height) / 2;
+    const start = @max(inset, skipped);
+    const end = @min(inset + fit.size.height, skipped + visible);
+    if (start >= end) return null;
+    if (end - start != fit.size.height) {
+        const y = @as(u32, image.height) * (start - inset) / fit.size.height;
+        const bottom = ceiling(@as(u64, image.height) * (end - inset), fit.size.height);
+        fit.size.height = end - start;
+        fit.options.clip_region = .{ .y = @intCast(y), .height = @intCast(bottom - y) };
+        fit.options.size = .{ .rows = fit.size.height, .cols = fit.size.width };
+    }
+    return .{ .row = start - skipped, .preview = fit };
 }
 
 pub fn preview(width: u32, height: u32, cell: Size) Preview {

@@ -81,15 +81,8 @@ pub const Attention = struct {
         try self.out.flush();
     }
 
-    pub fn upload(self: *Attention, gpa: std.mem.Allocator, png: anytype, width: u16, height: u16) !?vaxis.Image {
-        if (!self.vx.caps.kitty_graphics) return null;
-        const bytes = try png.read(gpa);
-        defer gpa.free(bytes);
-        return try self.vx.transmitImage(gpa, self.out, bytes, width, height, .png);
-    }
-
-    pub fn forget(self: *Attention, id: u32) void {
-        self.vx.freeImage(self.out, id);
+    pub fn images(self: *const Attention) Images {
+        return .{ .vx = self.vx, .out = self.out };
     }
 
     pub fn paint(self: *Attention, target: enum { cursor, ground }, colour: [3]u8) !void {
@@ -102,6 +95,33 @@ pub const Attention = struct {
     pub fn readCaps(self: *const Attention, caps: *terminal.Caps) void {
         const screen = &self.vx.screen;
         caps.answered(self.vx.caps.unicode, .{ .kitty = self.vx.caps.kitty_graphics, .columns = screen.width, .rows = screen.height, .width_pix = screen.width_pix, .height_pix = screen.height_pix });
+    }
+};
+
+pub const Images = struct {
+    vx: *vaxis.Vaxis,
+    out: *std.Io.Writer,
+
+    pub fn upload(self: Images, gpa: std.mem.Allocator, png: anytype, width: u16, height: u16) !?vaxis.Image {
+        if (!self.vx.caps.kitty_graphics) return null;
+        const bytes = try png.read(gpa);
+        defer gpa.free(bytes);
+        return try self.vx.transmitImage(gpa, self.out, bytes, width, height, .png);
+    }
+
+    pub fn uploadEncoded(self: Images, encoded: []const u8, width: u16, height: u16) !vaxis.Image {
+        if (!self.vx.caps.kitty_graphics) return error.NoGraphicsCapability;
+        const full_kitty_chunk = 4096;
+        if (encoded.len != full_kitty_chunk) return self.vx.transmitPreEncodedImage(self.out, encoded, width, height, .png);
+        const id = self.vx.next_img_id;
+        self.vx.next_img_id += 1;
+        try self.out.print("\x1b_Gf=100,s={d},v={d},i={d};{s}\x1b\\", .{ width, height, id, encoded });
+        try self.out.flush();
+        return .init(id, width, height);
+    }
+
+    pub fn forget(self: Images, id: u32) void {
+        self.vx.freeImage(self.out, id);
     }
 };
 
@@ -260,15 +280,15 @@ test "TerminalApp Attention reads and sends thumbnails only for a terminal that 
     var bytes: [256]u8 = undefined;
     var out = std.Io.Writer.fixed(&bytes);
     var attention: Attention = .{ .vx = &vx, .out = &out };
-    try std.testing.expectEqual(null, try attention.upload(allocator, Png{ .reads = &reads }, 3, 2));
+    try std.testing.expectEqual(null, try attention.images().upload(allocator, Png{ .reads = &reads }, 3, 2));
     try std.testing.expectEqualStrings("", out.buffered());
     try std.testing.expectEqual(0, reads);
     vx.caps.kitty_graphics = true;
-    const sent = (try attention.upload(allocator, Png{ .reads = &reads }, 3, 2)).?;
+    const sent = (try attention.images().upload(allocator, Png{ .reads = &reads }, 3, 2)).?;
     try std.testing.expectEqual(1, reads);
     try std.testing.expectEqualStrings(try std.fmt.bufPrint(&discard_bytes, "\x1b_Gf=100,s=3,v=2,i={d};cG5n\x1b\\", .{sent.id}), out.buffered());
     out.end = 0;
-    attention.forget(sent.id);
+    attention.images().forget(sent.id);
     try std.testing.expectEqualStrings(try std.fmt.bufPrint(&discard_bytes, "\x1b_Ga=d,d=I,i={d};\x1b\\", .{sent.id}), out.buffered());
 }
 
@@ -305,4 +325,26 @@ test "TerminalApp Attention paints and queries through the terminal's bytes" {
     attention.readCaps(&read);
     try std.testing.expectEqual(vaxis.gwidth.Method.unicode, read.width);
     try std.testing.expect(read.placesImages());
+}
+
+test "Mermaid terminal upload closes the Kitty transfer on either side of one full chunk" {
+    const a = std.testing.allocator;
+    var environment: std.process.Environ.Map = .init(a);
+    defer environment.deinit();
+    var output = std.Io.Writer.Allocating.init(a);
+    defer output.deinit();
+    var vx = try vaxis.init(std.testing.io, a, &environment, .{});
+    defer vx.deinit(a, &output.writer);
+    var attention: Attention = .{ .vx = &vx, .out = &output.writer };
+    vx.caps.kitty_graphics = true;
+    const payload: [4100]u8 = @splat('A');
+    for ([_]usize{ 4092, 4096, 4100 }) |n| {
+        const start = output.written().len;
+        _ = try attention.images().uploadEncoded(payload[0..n], 10, 10);
+        const sent = output.written()[start..];
+        try std.testing.expectEqual(n, std.mem.count(u8, sent, "A"));
+        try std.testing.expectEqual(@as(usize, if (n > 4096) 2 else 1), std.mem.count(u8, sent, "\x1b\\"));
+        try std.testing.expectEqual(n > 4096, std.mem.indexOf(u8, sent, ",m=1;") != null);
+        if (n > 4096) try std.testing.expect(std.mem.endsWith(u8, sent, "\x1b_Gm=0;AAAA\x1b\\"));
+    }
 }
