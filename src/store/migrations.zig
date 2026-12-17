@@ -2869,4 +2869,14 @@ pub const steps = [_]Step{
             "CREATE INDEX session_create_command ON session_create(command_key,target_seq)",
         },
     },
+    .{
+        .sqlite = &.{
+            "ALTER TABLE session_outbox ADD COLUMN reply_code TEXT CHECK(reply_code IS NULL OR length(CAST(reply_code AS BLOB)) BETWEEN 1 AND 32)",
+            "ALTER TABLE action_operation ADD COLUMN peer_outbox_id INTEGER CHECK(peer_outbox_id IS NULL OR peer_outbox_id>0)",
+        },
+        .mysql = &.{
+            "ALTER TABLE session_outbox ADD COLUMN reply_code VARBINARY(32)",
+            "ALTER TABLE action_operation ADD COLUMN peer_outbox_id BIGINT",
+        },
+    },
 };

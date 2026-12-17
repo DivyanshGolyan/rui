@@ -13,7 +13,7 @@ const rules = @import("../rules/rule.zig");
 
 const target = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT " ++ rsql.session_head_columns ++ ",a.parent_operation_id,op.turn_id,a.attempt_ordinal,a.acceptance_position,a.background_position IS NOT NULL AS background," ++
+    .sql = "SELECT " ++ rsql.session_head_columns ++ ",a.parent_operation_id,op.turn_id," ++ action.inFlight("a") ++ " AS in_flight,a.acceptance_position,a.background_position IS NOT NULL AS background," ++
         rules.render(action.directStop("a")) ++ " AS selected " ++
         "FROM action_operation a JOIN model_call op ON op.operation_id=a.parent_operation_id " ++
         "JOIN session s ON s.session_ref=a.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE a.action_id=?1",
@@ -22,7 +22,7 @@ const target = rsql.Read(.{
         session: rsql.SessionHead,
         parent_operation_id: rsql.Positive,
         turn_id: rsql.Positive,
-        attempt_ordinal: u64,
+        in_flight: bool,
         acceptance_position: ?rsql.Positive,
         background: bool,
         selected: bool,
@@ -157,7 +157,7 @@ pub const Stop = struct {
             },
             .command => _ = try t.record(r, .{ .accepted = .{ .replayed = false, .action_id = id, .resolution = null } }),
         }
-        if (found.attempt_ordinal == 0) {
+        if (!found.in_flight) {
             content.lookup(r, &t.content);
             return .{ .round = .content };
         }

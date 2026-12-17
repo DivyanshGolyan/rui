@@ -413,7 +413,7 @@ test "owed mail replaces one live edge in id order and reconciles only the paren
                     .retire => {
                         try store_testing.exec(&storage, "UPDATE session_child SET retired=1 WHERE child_ref=?1", .{child});
                         try std.testing.expectEqual(.gone, try storage.receiveEnding(&prior.?, null, .{}));
-                        try std.testing.expect(!(try storage.readReceipt(&prior.?)).?.accepted);
+                        try std.testing.expect(!(try storage.readReceipt(&prior.?)).?.reply.accepted);
                     },
                     .detach => try store_testing.exec(&storage, "DELETE FROM session_child WHERE child_ref=?1", .{child}),
                     .queue_input => {
@@ -423,7 +423,7 @@ test "owed mail replaces one live edge in id order and reconciles only the paren
                     .delete_parent => {
                         try store_testing.handDelete(&storage, "DELETE FROM session WHERE session_ref=?1", .{parent.slice()});
                         try std.testing.expectEqual(.gone, try storage.receiveEnding(&prior.?, null, .{}));
-                        try std.testing.expect(!(try storage.readReceipt(&prior.?)).?.accepted);
+                        try std.testing.expect(!(try storage.readReceipt(&prior.?)).?.reply.accepted);
                     },
                     else => {},
                 }

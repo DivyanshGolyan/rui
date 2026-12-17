@@ -472,7 +472,7 @@ comptime {
 
 const unresolved_action = "a.resolution_code IS NULL";
 const awaiting_action = unresolved_action ++ " AND a.authorized=0";
-const running_action = unresolved_action ++ " AND a.attempt_ordinal=1";
+const running_action = unresolved_action ++ " AND " ++ action_domain.inFlight("a");
 const decided_action = unresolved_action ++ " AND r.permission_mode=0";
 
 fn actionProbeSql(comptime select: []const u8, comptime operation: []const u8, comptime predicate: []const u8) []const u8 {
@@ -501,9 +501,13 @@ fn latestResolutionAtSql(comptime session: []const u8, comptime operation: []con
 
 const session_revision_of_action = "session_revision r ON r.session_ref=a.session_ref AND r.revision=a.permission_revision";
 
+fn runningAt(comptime alias: []const u8) []const u8 {
+    return "CASE WHEN " ++ alias ++ ".peer_outbox_id IS NULL THEN " ++ alias ++ ".attempt_at ELSE " ++ alias ++ ".updated_at END";
+}
+
 fn oldestRunningSql(comptime columns: []const u8, comptime joins: []const u8, comptime operation: []const u8) []const u8 {
     return "SELECT " ++ columns ++ " FROM action_operation a JOIN model_output_item tool_call ON tool_call.operation_id=a.parent_operation_id AND tool_call.call_ordinal=a.call_ordinal " ++ joins ++
-        "WHERE a.parent_operation_id=" ++ operation ++ " AND " ++ running_action ++ " ORDER BY a.attempt_at,a.action_id LIMIT 1";
+        "WHERE a.parent_operation_id=" ++ operation ++ " AND " ++ running_action ++ " ORDER BY " ++ runningAt("a") ++ ",a.action_id LIMIT 1";
 }
 
 fn pendingAfterSql(comptime columns: []const u8, comptime session: []const u8, comptime cutoff: []const u8) []const u8 {
@@ -623,7 +627,7 @@ const work_oldest = WorkOldest(struct { operation: u64 }, "?1");
 fn WorkOldest(comptime Args: type, comptime operation: []const u8) type {
     return rsql.Read(.{
         .loop_debt = true,
-        .sql = oldestRunningSql("a.attempt_at,a.call_ordinal," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_"), reads_domain.call_line_joins("tool_call", "call_name", "call_subject") ++ " ", operation),
+        .sql = oldestRunningSql(runningAt("a") ++ " AS attempt_at,a.call_ordinal," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_"), reads_domain.call_line_joins("tool_call", "call_name", "call_subject") ++ " ", operation),
         .Args = Args,
         .Row = WorkOldestRow,
         .cardinality = .each,
@@ -689,7 +693,7 @@ pub const work_columns = latestColumnsSql("work_turn", "work_operation", work_se
     latestResolutionAtSql(work_session_ref, work_live_operation) ++ " AS actions_latest_resolution_at," ++
     "(SELECT max(a.decided_at) FROM action_operation a JOIN " ++ session_revision_of_action ++ " " ++
     "WHERE a.parent_operation_id=" ++ work_live_operation ++ " AND " ++ decided_action ++ ") AS actions_latest_decision_at," ++
-    "work_running.action_id AS running_action,work_running.attempt_at AS running_at," ++
+    "work_running.action_id AS running_action," ++ runningAt("work_running") ++ " AS running_at," ++
     reads_domain.call_line_columns("work_running_call", "work_running_name", "work_running_subject", "running_") ++ ",work_running.call_ordinal AS running_call," ++
     rules.render(command_domain.newestStopCutoff(rules.of(work_session_ref, .{}))) ++ " AS stop_cutoff," ++
     "work_queued.admitted_at AS queued_at,CASE WHEN work_queued.retry_turn_id IS NULL THEN coalesce(work_queued.admission_position,0) END AS queued_position," ++

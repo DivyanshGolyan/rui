@@ -721,10 +721,6 @@ pub const AgentDelivery = enum {
     stopped,
 };
 
-fn agentMessageKey(buffer: *[idempotency_key.max_bytes]u8, action_id: u64) []const u8 {
-    return std.fmt.bufPrint(buffer, "rui.core/message_agent/{d}", .{action_id}) catch unreachable;
-}
-
 fn reachTarget(target: []const u8, key: []const u8, receiver: ?*const target_session.Row) message_admission.Reach {
     const found: ?message_admission.Target = if (receiver) |row| .{ .archive = row.archive_state, .served = row.served } else null;
     const hold = history_import_domain.Step.hold(null, key, if (receiver) |row| row.importing else false, false);
@@ -764,7 +760,7 @@ pub const DeliverAgentMessage = struct {
     pub fn step(t: *DeliverAgentMessage, r: *transition.Round(DeliverAgentMessage), ran: ?rounds.At) !transition.Next(DeliverAgentMessage) {
         const binding = t.input.binding;
         const at = ran orelse {
-            t.key = agentMessageKey(&t.key_buffer, binding.action_id);
+            t.key = peer.agentMessageKey(&t.key_buffer, binding.action_id);
             const names: action_domain.CoreNames = .of();
             r.read(action_domain.core_facts, names.args(.{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .turn_id = binding.turn_id }), &t.facts);
             lookupCommand(r, t.key, &t.saved);
@@ -888,10 +884,10 @@ fn endingText(buffer: []u8, ending: turn_ending.TurnEnding, report: ?[]const u8,
     }) catch unreachable;
 }
 
-pub fn nextDelivery(a: anytype, discovery: *peer.Discovery, out: *?peer.Envelope) !void {
-    out.* = try discovery.next(a);
+pub fn nextDelivery(a: anytype, discovery: *peer.Discovery, address: ?peer.Address, out: *?peer.Envelope) !void {
+    out.* = if (address) |pair| try discovery.nextOnPair(a, pair) else try discovery.next(a);
     const mail = if (out.*) |*value| value else return;
-    if (!mail.needsPayload()) return;
+    if (!mail.needsEnding()) return;
     var row: ending_facts.Row = undefined;
     var found: store_access.Found = .pending;
     a.readInto(ending_facts, .{ .turn_id = mail.row.cause_position.get(), .origin = mail.row.origin_ref, .birth = mail.row.origin_seq }, &row, &found);
@@ -944,7 +940,7 @@ pub const DeliverChildEnding = struct {
             t.receipt.read(r, mail);
             if (mail.row.kind == .owed) return .{ .round = .facts };
             readTarget(r, mail.target(), &t.receiver);
-            if (mail.message()) |payload| {
+            if (mail.wakingEnding()) |payload| {
                 t.message = if (payload.answer) |answer| .{ .length = answer.length, .digest = answer.digest, .private = false } else .ofBytes(payload.text.slice(), false);
                 content_domain.lookup(r, &t.message);
             }
@@ -960,7 +956,7 @@ pub const DeliverChildEnding = struct {
                     return .commit;
                 }
                 const parent = if (t.receiver) |*row| row else return .{ .done = .gone };
-                if (mail.message() != null) switch (reachTarget(mail.target(), mail.local_key.slice(), parent)) {
+                if (mail.wakingEnding() != null) switch (reachTarget(mail.target(), mail.local_key.slice(), parent)) {
                     .refuse => |code| switch (code) {
                         .session_archiving, .session_importing => return .{ .done = .deferred },
                         .invalid_session_reference, .unknown_session => return .{ .done = .gone },
@@ -978,7 +974,7 @@ pub const DeliverChildEnding = struct {
                     r.write(record_ending, .{ .id = try r.identity(.inbox_id), .target = mail.target(), .source = mail.row.origin_ref.slice(), .turn = turn, .position = position });
                     peer.publish(r, mail.target(), turn, mail);
                 }
-                if (mail.message()) |payload| try t.admit(r, payload, parent);
+                if (mail.wakingEnding()) |payload| try t.admit(r, payload, parent);
             },
             .skill => try t.skills.save(r, r.faults()),
         }
@@ -1628,8 +1624,8 @@ pub const ResolveCoreCall = struct {
 const stop_target = rsql.Read(.{
     .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",(SELECT coalesce(max(admission_id),0) FROM admission WHERE session_ref=?1) AS admission_cutoff," ++
         "(SELECT coalesce(max(action_id),0) FROM action_operation WHERE session_ref=?1) AS action_cutoff," ++
-        "(SELECT count(*) FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND attempt_ordinal=0) AS cancellable," ++
-        "EXISTS(SELECT 1 FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND attempt_ordinal=1) AS in_flight," ++
+        "(SELECT count(*) FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_domain.unstarted("") ++ ") AS cancellable," ++
+        "EXISTS(SELECT 1 FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_domain.inFlight("") ++ ") AS in_flight," ++
         "session.created_seq," ++ peer.countSql("session.session_ref", "session.created_seq") ++ " AS child_count " ++
         "FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1",
     .Args = struct { session: []const u8 },
@@ -1647,8 +1643,8 @@ const stop_target = rsql.Read(.{
 
 const stop_turn = rsql.Read(.{
     .sql = "SELECT t.turn_id,t.operation_id,o.resolution_code IS NULL AS running," ++
-        "(SELECT count(*) FROM action_operation a WHERE a.parent_operation_id=t.operation_id AND a.resolution_code IS NULL AND a.attempt_ordinal=0) AS cancellable," ++
-        "EXISTS(SELECT 1 FROM action_operation a WHERE a.parent_operation_id=t.operation_id AND a.resolution_code IS NULL AND a.attempt_ordinal<>0) AS in_flight " ++
+        "(SELECT count(*) FROM action_operation a WHERE a.parent_operation_id=t.operation_id AND a.resolution_code IS NULL AND " ++ action_domain.unstarted("a") ++ ") AS cancellable," ++
+        "EXISTS(SELECT 1 FROM action_operation a WHERE a.parent_operation_id=t.operation_id AND a.resolution_code IS NULL AND " ++ action_domain.inFlight("a") ++ ") AS in_flight " ++
         "FROM turn t JOIN model_call o ON o.operation_id=t.operation_id WHERE t.session_ref=?1 AND t.outcome_at=0 LIMIT 1",
     .Args = struct { session: []const u8 },
     .Row = struct { turn_id: rsql.Positive, operation_id: rsql.Positive, running: bool, cancellable: u64, in_flight: bool },
@@ -1657,8 +1653,8 @@ const stop_turn = rsql.Read(.{
 
 const cancellable_actions = rsql.Read(.{
     .plan_debt = .mysql,
-    .sql = "SELECT action_id,parent_operation_id,background_position IS NOT NULL AS background FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND attempt_ordinal=0 " ++
-        "AND action_id>=?2 AND action_id<=?3 ORDER BY action_id",
+    .sql = "SELECT action_id,parent_operation_id,background_position IS NOT NULL AS background FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_domain.unstarted("") ++
+        " AND action_id>=?2 AND action_id<=?3 ORDER BY action_id",
     .Args = struct { session: []const u8, after: u64, cutoff: u64 },
     .Row = struct { action_id: rsql.Positive, parent_operation_id: rsql.Positive, background: bool },
     .cardinality = .each,
@@ -1688,7 +1684,7 @@ fn cancelSql(comptime n: usize) []const u8 {
             ids = ids ++ (if (k == 0) "" else ",") ++ std.fmt.comptimePrint("?{d}", .{k + 4});
         }
         return "UPDATE action_operation SET resolution_code='cancelled',resolution_content_id=?1,acceptance_position=?2+CASE action_id" ++ offsets ++
-            " END,resolved_at=@now WHERE action_id IN (" ++ ids ++ ") AND session_ref=@session(?3) AND resolution_code IS NULL AND attempt_ordinal=0";
+            " END,resolved_at=@now WHERE action_id IN (" ++ ids ++ ") AND session_ref=@session(?3) AND resolution_code IS NULL AND " ++ action_domain.unstarted("");
     }
 }
 
@@ -1973,11 +1969,19 @@ const DeliveryFacts = struct {
 
     fn read(facts: *DeliveryFacts, a: anytype, mail: *const peer.Envelope) void {
         lookupCommand(a, mail.key.slice(), &facts.receipt);
-        if (mail.row.kind == .owed) facts.owed.check(a, &mail.row, &facts.target) else peer.checkTarget(a, mail, &facts.target);
+        switch (mail.row.kind) {
+            .owed => facts.owed.check(a, &mail.row, &facts.target),
+            .stop, .ending, .event, .input => peer.checkTarget(a, mail, &facts.target),
+            .message => unreachable,
+        }
     }
 
     fn kind(mail: *const peer.Envelope) cli_value.CommandKind {
-        return if (mail.row.kind == .stop) .session_stop else .message;
+        return switch (mail.row.kind) {
+            .stop => .session_stop,
+            .ending, .event, .input, .owed => .message,
+            .message => unreachable,
+        };
     }
 
     fn queueReceipt(r: anytype, mail: *const peer.Envelope) !void {
@@ -1993,23 +1997,12 @@ const DeliveryFacts = struct {
             .conflict, .rejected => .conflict,
         };
     }
-};
 
-pub const AcknowledgeDelivery = struct {
-    pub const path: transition.Path = .edge;
-    pub const rounds = transition.rounds(.{});
-    pub const round_budget = 1;
-    pub const commit: transition.Commit = .transaction;
-    pub const begin: ?rounds.At = null;
-    pub const Input = struct { mail: *const peer.Envelope, accepted: bool, present: bool };
-    pub const Result = bool;
-    pub const Ordinary = store_core.Ordinary.none;
-    pub const Guards = error{};
-    pub const Declined = error{};
-
-    input: Input,
-
-    pub fn readReceipt(a: anytype, mail: *const peer.Envelope) !?AcknowledgeDelivery.Input {
+    fn reply(a: anytype, mail: *const peer.Envelope) !?peer.Reply {
+        switch (mail.row.kind) {
+            .message => return null,
+            .stop, .ending, .input, .event, .owed => {},
+        }
         var facts: DeliveryFacts = .{};
         facts.read(a, mail);
         try a.run();
@@ -2018,13 +2011,98 @@ pub const AcknowledgeDelivery = struct {
             .gone => false,
             else => return error.CorruptStore,
         };
-        return .{ .mail = mail, .accepted = accepted, .present = facts.target.present };
+        return .{ .accepted = accepted, .present = facts.target.present };
+    }
+};
+
+pub const AcknowledgeDelivery = struct {
+    pub const path: transition.Path = .edge;
+    pub const rounds = transition.rounds(.{ .facts = .{.branch}, .completion = .{.branch} });
+    pub const round_budget = 1;
+    pub const commit: transition.Commit = .transaction;
+    pub const begin: ?rounds.At = .facts;
+    pub const Input = struct {
+        mail: *const peer.Envelope,
+        reply: peer.Reply,
+        outcome: ?Outcome = null,
+    };
+    pub const Outcome = struct { text: rsql.Blob(160) = .{}, shown: action_domain.Shown };
+    pub const Result = bool;
+    pub const Ordinary = store_core.Ordinary.none;
+    pub const Guards = Declined;
+    pub const Declined = error{DeliveryAlreadyAnswered};
+
+    input: Input,
+    pending: peer.pending_completion.Result = null,
+    claim: action_domain.claimed_action.Result = null,
+    stopped: turn_domain.stopped_turn.Result = null,
+    result: content_domain.Import = undefined,
+
+    pub fn readReceipt(a: anytype, mail: *const peer.Envelope) !?Input {
+        return .{ .mail = mail, .reply = try DeliveryFacts.reply(a, mail) orelse return null };
     }
 
-    pub fn step(t: *AcknowledgeDelivery, r: *transition.Round(AcknowledgeDelivery), _: ?rounds.At) !transition.Next(AcknowledgeDelivery) {
-        peer.record(r, t.input.mail, t.input.accepted, t.input.present);
+    pub fn step(t: *AcknowledgeDelivery, r: *transition.Round(AcknowledgeDelivery), ran: ?rounds.At) !transition.Next(AcknowledgeDelivery) {
+        const input = &t.input;
+        switch (input.mail.row.kind) {
+            .stop, .ending, .input, .event, .owed => peer.record(r, input.mail, input.reply.accepted, input.reply.present),
+            .message => if (try t.completeAction(r, ran, .message_agent)) |next| return next,
+        }
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
+    }
+
+    fn completeAction(t: *AcknowledgeDelivery, r: *transition.Round(AcknowledgeDelivery), ran: ?rounds.At, tool: action_domain.CoreTool) !?transition.Next(AcknowledgeDelivery) {
+        const mail = t.input.mail;
+        const row = &mail.row;
+        const at = ran orelse {
+            r.read(peer.pending_completion, mail.address(), &t.pending);
+            r.read(action_domain.claimed_action, .{
+                .action_id = row.cause_position.get(),
+                .sender = row.sender_ref.slice(),
+                .birth = row.sender_seq,
+                .outbox_id = row.outbox_id.get(),
+                .name_digest = content_string.digest(@tagName(tool)),
+            }, &t.claim);
+            return .{ .round = .facts };
+        };
+        if (at == .facts) {
+            const pending = t.pending orelse return .{ .done = true };
+            if (!mail.matchesAction(&pending)) return error.CorruptStore;
+            if (pending.live) {
+                const claim = t.claim orelse return error.CorruptStore;
+                const outcome = if (t.input.outcome) |*result| result else return error.CorruptStore;
+                r.read(turn_domain.stopped_turn, .{ .turn_id = claim.turn_id.get(), .resolving_action_id = row.cause_position.get() }, &t.stopped);
+                t.result = .ofBytes(outcome.text.slice(), false);
+                content_domain.lookup(r, &t.result);
+                return .{ .round = .completion };
+            }
+        }
+        try peer.recordAction(r, mail, &t.input.reply);
+        if (at == .completion) try t.resolveClaim(r);
+        return null;
+    }
+
+    fn resolveClaim(t: *AcknowledgeDelivery, r: *transition.Round(AcknowledgeDelivery)) !void {
+        const row = &t.input.mail.row;
+        const claim = t.claim.?;
+        const outcome = &t.input.outcome.?;
+        if (r.faults().content_import) return error.InjectedContentImportFailure;
+        const id = try content_domain.importBytes(r, &t.result, outcome.text.slice());
+        try action_domain.queueLocalResolution(r, .{
+            .action_id = row.cause_position.get(),
+            .parent_operation_id = claim.parent_operation_id.get(),
+            .turn_id = claim.turn_id.get(),
+        }, claim.session, .{
+            .code = if (t.input.reply.accepted) .succeeded else .failed,
+            .content_id = id,
+            .sized = t.result.sized(),
+            .shown = outcome.shown,
+        }, claim.background, .{ .outbox_id = row.outbox_id.get(), .stopped = t.stopped });
+    }
+
+    pub fn declined(_: *const AcknowledgeDelivery, _: Declined) Result {
+        return true;
     }
 
     pub fn committed(_: *const AcknowledgeDelivery) Result {

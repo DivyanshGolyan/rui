@@ -1,4 +1,5 @@
 const std = @import("std");
+const action = @import("action.zig");
 const read = @import("../../action_read.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 const outcome_code = @import("../../outcome_code.zig");
@@ -9,12 +10,12 @@ const utf8 = @import("../../utf8_validation.zig");
 
 const metadata = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT action.authorized,action.attempt_ordinal,action.acceptance_position,action.resolution_code," ++ content.Field.columns("final", "action.resolution_content_id") ++
+    .sql = "SELECT action.authorized," ++ action.inFlight("action") ++ " AS in_flight,action.acceptance_position,action.resolution_code," ++ content.Field.columns("final", "action.resolution_content_id") ++
         " FROM action_operation action JOIN session s ON s.session_ref=action.session_ref " ++ content.Field.join("final", "action.resolution_content_id") ++ "WHERE action.session_ref=?1 AND action.action_id=?2",
     .Args = struct { session: []const u8, action_id: u64 },
     .Row = struct {
         authorized: bool,
-        attempt_ordinal: u64,
+        in_flight: bool,
         acceptance_position: ?rsql.Positive,
         resolution_code: ?Bounded(outcome_code.max_bytes),
         final_ref: ?rsql.Positive,
@@ -93,7 +94,7 @@ pub fn actionRead(a: anytype, request: *const read.Request, out: *read.Read) !vo
     const row = selected orelse return error.ActionNotFound;
     out.session = request.session;
     out.action_id = request.action_id;
-    out.status = .{ .pending = if (row.attempt_ordinal != 0) .attempted else if (row.authorized) .queued else .waiting_approval };
+    out.status = .{ .pending = if (row.in_flight) .attempted else if (row.authorized) .queued else .waiting_approval };
     try readValues(a, request.after, &values, &out.values);
     const final = try resolution(row) orelse {
         if (request.offset != 0) return error.InvalidCursor;

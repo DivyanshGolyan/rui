@@ -2230,6 +2230,32 @@ test "open admits a Store of either form and refuses a Store with another object
     }
 }
 
+const strict_rebuilds: []const Object = blk: {
+    @setEvalBranchQuota(objects_quota);
+    var result: []const Object = &.{};
+    for (migration_steps.steps, 0..) |step, index| {
+        if (!step.sqlite_strict_only) continue;
+        for (onEngine(&tables, .sqlite)) |table| {
+            for (step.sqlite) |sql| {
+                if (createsTable(sql, table.name)) break;
+            } else continue;
+            var rebuilt = table;
+            rebuilt.columns = &.{};
+            columns: for (table.columns) |column| {
+                if (column.after_stamps) {
+                    const add = "ALTER TABLE " ++ table.name ++ " ADD COLUMN " ++ column.name ++ " ";
+                    for (migration_steps.steps[index + 1 ..]) |later| for (later.sqlite) |sql| {
+                        if (std.mem.startsWith(u8, sql, add)) continue :columns;
+                    };
+                }
+                rebuilt.columns = rebuilt.columns ++ .{column};
+            }
+            result = result ++ .{Object{ .kind = .table, .name = table.name, .sql = createTable(rebuilt, .strict) }};
+        }
+    }
+    break :blk result;
+};
+
 test "a step from format 106 on creates each catalog table exactly as a fresh Store does" {
     @setEvalBranchQuota(4 * objects_quota);
     const plain_mysql = comptime objectsAsCreated(.mysql, .plain);
@@ -2249,9 +2275,9 @@ test "a step from format 106 on creates each catalog table exactly as a fresh St
                 const kept = try withoutDroppedColumns(std.testing.allocator, statement, .sqlite, plain.name, steps[index + 1 ..]);
                 defer std.testing.allocator.free(kept);
                 if (migration_steps.steps[step.from - migration_baseline].sqlite_strict_only) {
-                    for (comptime objects(.sqlite)) |full| {
-                        if (full.kind == .table and std.mem.eql(u8, full.name, strict.name)) {
-                            try std.testing.expectEqualStrings(full.sql, kept);
+                    for (strict_rebuilds) |rebuilt| {
+                        if (std.mem.eql(u8, rebuilt.name, strict.name)) {
+                            try std.testing.expectEqualStrings(rebuilt.sql, kept);
                             break;
                         }
                     } else return error.MissingTable;
@@ -2521,6 +2547,7 @@ pub const unfold_link_for_testing: []const u8 =
     "DROP TABLE session_link;";
 
 pub const unfold_action_for_testing: []const u8 =
+    "ALTER TABLE action_operation DROP COLUMN peer_outbox_id;" ++
     "CREATE TABLE app_call(action_id INTEGER PRIMARY KEY NOT NULL, wait_ms INTEGER NOT NULL, wait_until INTEGER, restarts_left INTEGER) STRICT, WITHOUT ROWID;" ++
     "INSERT INTO app_call SELECT action_id,app_wait_ms,app_wait_until,app_restarts_left FROM action_operation WHERE app_wait_ms IS NOT NULL;" ++
     "CREATE TABLE action_task(action_id INTEGER PRIMARY KEY NOT NULL, server TEXT NOT NULL, task_id TEXT NOT NULL, ttl_ms INTEGER, poll_interval_ms INTEGER, handed_at INTEGER NOT NULL) STRICT, WITHOUT ROWID;" ++
@@ -2747,7 +2774,7 @@ test "schema migrations rebuild canonical admission, conversation, Session, mode
     const canonical = comptime objectsAsCreated(.sqlite, .strict);
     for (rebuilt_tables) |table| {
         const step = migration_steps.steps[table.step - migration_baseline];
-        const expected = if (step.sqlite_strict_only) comptime objects(.sqlite) else canonical;
+        const expected = if (step.sqlite_strict_only) strict_rebuilds else canonical;
         const object = for (expected) |object| {
             if (std.mem.eql(u8, object.name, table.name)) break object;
         } else return error.MissingTable;

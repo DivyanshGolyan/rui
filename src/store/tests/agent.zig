@@ -1124,7 +1124,7 @@ test "ending receipt and positioned input completion work stays flat with receiv
             try counter.begin(case, &storage);
             const applied = try storage.readReceipt(&input);
             const applied_work = try counter.finish();
-            try std.testing.expect(applied != null and applied.?.accepted);
+            try std.testing.expect(applied != null and applied.?.reply.accepted);
             std.debug.print("{d} received endings ({s}): pending receipt={d} positioned input completion with obligations={?d} applied receipt={d}\n", .{
                 received,
                 switch (case.engine) {
@@ -2046,6 +2046,197 @@ test "a missing stop command answers gone without selecting fresh input in every
             try std.testing.expect(try storage.admitNextModelAttempt(.{}) != null);
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE command_key='fresh-input' AND turn_id IS NOT NULL", .{}));
             if (receiver == .queued) try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE command_key='old-input' AND turn_id IS NULL", .{}));
+        }
+    }.run);
+}
+
+const ClaimedMail = shared_fixtures.ClaimedMail;
+
+fn expectClaimCounts(storage: *Store, session: []const u8, open: u64, unstarted: u64) !void {
+    var heads: [1]?@import("../../session_state.zig").State = undefined;
+    try store_core.deriveHeadsForTesting(storage, &.{session[0..@import("../../session_id.zig").bytes].*}, &heads);
+    try std.testing.expectEqual(open, heads[0].?.open_actions);
+    try std.testing.expectEqual(unstarted, heads[0].?.unattempted);
+    try std.testing.expectEqual(open, try store_testing.queryU64(storage, "SELECT open_action_count FROM session_state WHERE session_ref=?1", .{session}));
+}
+
+test "outbox claim survives reopen, skips ready picks and recovery, and answers once" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            var opened = true;
+            defer if (opened) storage.close() catch unreachable;
+            const session = try shared_fixtures.configurePeerSender(&storage, "claimed");
+            const first = try shared_fixtures.proposeMessageAgentCalls(&storage, &tmp, session.slice(), &.{ session.slice(), session.slice() });
+            try ClaimedMail.seed(&storage, first.action_id, 1);
+            const second = try shared_fixtures.nextMessageAgent(&storage);
+            try std.testing.expect(second.action_id > first.action_id);
+            try storage.close();
+            opened = false;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            opened = true;
+            try std.testing.expectEqual(second, try shared_fixtures.nextMessageAgent(&storage));
+            try std.testing.expect(!try storage.recoverOneUncertainAction(.empty()));
+            try std.testing.expectError(error.StaleActionAttemptBinding, storage.succeedCoreCall(first, "stale", .{}));
+            try std.testing.expectError(error.StaleActionAttemptBinding, storage.failCoreCall(first, "stale", .{}));
+            try expectClaimCounts(&storage, session.slice(), 2, 1);
+            var read: @import("../../action_read.zig").Read = undefined;
+            try storage.readAction(&.{ .session = session, .action_id = first.action_id }, &read);
+            try std.testing.expectEqual(.attempted, read.status.pending);
+            const compared = try shared_fixtures.compareWorkForTesting(&storage, session.slice());
+            try compared.status;
+            const actions = compared.one.inputs.latest.?.actions;
+            try std.testing.expectEqual(1, actions.running);
+            try std.testing.expectEqual(123456, actions.oldest_running.?.at);
+            const mail = (try storage.nextDelivery()).?;
+            try std.testing.expectEqual(.message, mail.row.kind);
+            try std.testing.expect(mail.ending == null and try storage.readReceipt(&mail) == null);
+            try std.testing.expectError(error.CorruptStore, storage.receiveEnding(&mail, null, .{}));
+            const receipt = try ClaimedMail.reply(&mail, true);
+            try std.testing.expectError(error.InjectedCommitFailure, storage.recordReceipt(receipt, .{ .before_commit = true }));
+            try storage.close();
+            opened = false;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            opened = true;
+            const count = store_testing.queryU64;
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_outbox WHERE answer IS NULL AND reply_code IS NULL", .{}));
+            const position = try count(&storage, "SELECT next_position FROM session_state", .{});
+            try std.testing.expect(try storage.recordReceipt(receipt, .{}));
+            try std.testing.expect(try storage.recordReceipt(try ClaimedMail.reply(&mail, false), .{}));
+            try std.testing.expectEqual(position + 1, try count(&storage, "SELECT next_position FROM session_state", .{}));
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_outbox WHERE answer=1 AND reply_code='delivered'", .{}));
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='succeeded' AND peer_outbox_id=1 AND attempt_ordinal=0 AND attempt_at IS NULL", .{}));
+            try expectClaimCounts(&storage, session.slice(), 1, 1);
+            try std.testing.expectEqual(second, try shared_fixtures.nextMessageAgent(&storage));
+        }
+    }.run);
+}
+
+test "outbox pair head checks both births and stops at the requested row" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try shared_fixtures.configurePeerSender(&storage, "pair");
+            const first = try shared_fixtures.proposeMessageAgentCalls(&storage, &tmp, session.slice(), &.{ session.slice(), session.slice() });
+            try ClaimedMail.seed(&storage, first.action_id, 1);
+            const second = try shared_fixtures.nextMessageAgent(&storage);
+            try ClaimedMail.seed(&storage, second.action_id, 2);
+            const one = (try storage.nextDelivery()).?;
+            var address = one.address();
+            address.id = 2;
+            var stale = address;
+            stale.sender_seq += 1;
+            try std.testing.expect(try storage.nextDeliveryOnPair(stale) == null);
+            stale = address;
+            stale.target_seq += 1;
+            try std.testing.expect(try storage.nextDeliveryOnPair(stale) == null);
+            const directed = (try storage.nextDeliveryOnPair(address)).?;
+            try std.testing.expectEqualStrings(one.key.slice(), directed.key.slice());
+            try std.testing.expectEqualStrings(one.local_key.slice(), directed.local_key.slice());
+            try std.testing.expect(try storage.recordReceipt(try ClaimedMail.reply(&directed, false), .{}));
+            try std.testing.expect(try storage.nextDeliveryOnPair(one.address()) == null);
+            const two = (try storage.nextDelivery()).?;
+            try std.testing.expectEqualStrings(two.key.slice(), (try storage.nextDeliveryOnPair(address)).?.key.slice());
+            try std.testing.expectEqual(address.id, two.address().id);
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE answer=0 AND reply_code='session_archiving'", .{}));
+        }
+    }.run);
+}
+
+test "outbox claims hold direct and Session stop open across cancellation pages" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var workspace: [protocol.max_workspace_bytes]u8 = undefined;
+            var create = try completeConfiguration("stop-claim", "", try canonicalCwd(std.testing.io, &workspace), "model-a");
+            create.configuration.tools = try .of(&.{ "message_agent", "stop_action" });
+            const session = (try storage.configure(&create, .{})).accepted.session;
+            try submitTestMessage(&storage, &tmp, "stop-claim-input", "stop-claim-key", session.slice(), "Send messages");
+            const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            var message: [64]u8 = undefined;
+            const arguments = try std.fmt.bufPrint(&message, "{{\"id\":\"{s}\",\"text\":\"hi\"}}", .{session.slice()});
+            const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
+            defer std.testing.allocator.free(encoded);
+            var ids: [16][8]u8 = undefined;
+            var calls: [ids.len]TestingCall = undefined;
+            for (&calls, &ids, 0..) |*call, *buffer, i| {
+                const id = try std.fmt.bufPrint(buffer, "call-{d}", .{i});
+                call.* = .{
+                    .item_id = id,
+                    .name = if (i == 1) "stop_action" else "message_agent",
+                    .encoded_call_id = id,
+                    .decoded_call_id = id,
+                    .encoded_arguments = if (i == 1) "{\\\"action\\\":\\\"1\\\"}" else encoded[1 .. encoded.len - 1],
+                    .decoded_arguments = if (i == 1) "{\"action\":\"1\"}" else arguments,
+                };
+            }
+            try settleCallsForTesting(&storage, &tmp, model, "stop-claim-calls", &calls);
+            try std.testing.expectEqual(calls.len, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation", .{}));
+            const target = try shared_fixtures.nextMessageAgent(&storage);
+            try ClaimedMail.seed(&storage, target.action_id, 1);
+            const source = (try storage.nextCoreWork(.fromFree(1, true))).?.action.binding;
+            try std.testing.expect(try storage.stopAction(source, target.action_id, .{}) == .selected);
+            try std.testing.expect((try shared_fixtures.nextMessageAgent(&storage)).action_id > source.action_id);
+            var direct: @import("../../command_input.zig").ActionStopCommand = .{ .action_id = target.action_id };
+            try direct.session.set(session.slice());
+            try direct.key.set("direct-stop");
+            try std.testing.expect(storage.requestActionStop(&direct, .{}).accepted.resolution == null);
+            var stop = try completeSessionStop("stop-mail-turn", session.slice());
+            try std.testing.expectEqual(.pending, storage.stopSession(&stop, .{}).accepted.completion);
+            const count = store_testing.queryU64;
+            try std.testing.expectEqual(15, try count(&storage, "SELECT count(DISTINCT acceptance_position) FROM action_operation WHERE resolution_code='cancelled'", .{}));
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM turn WHERE outcome_code IS NULL", .{}));
+            try expectClaimCounts(&storage, session.slice(), 1, 0);
+            try std.testing.expect(try storage.nextCoreWork(.fromFree(1, true)) == null);
+            const mail = (try storage.nextDelivery()).?;
+            try std.testing.expect(try storage.recordReceipt(try ClaimedMail.reply(&mail, false), .{}));
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='failed' AND peer_outbox_id=1", .{}));
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM turn WHERE outcome_code='cancelled'", .{}));
+            try std.testing.expectEqual(.completed, storage.stopSession(&stop, .{}).accepted.completion);
+            try expectClaimCounts(&storage, session.slice(), 0, 0);
+        }
+    }.run);
+}
+
+test "outbox completion requires the exact claim of the sender birth" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ false, true }) |old_birth| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const session = try shared_fixtures.configurePeerSender(&storage, "mail-identity");
+                const binding = try shared_fixtures.proposeMessageAgentCalls(&storage, &tmp, session.slice(), &.{session.slice()});
+                try ClaimedMail.seed(&storage, binding.action_id, 1);
+                if (old_birth) {
+                    try store_testing.exec(&storage, "UPDATE session_outbox SET sender_seq=0,origin_seq=0", .{});
+                } else {
+                    try store_testing.exec(&storage, "UPDATE session_outbox SET outbox_id=2", .{});
+                }
+                const mail = (try storage.nextDelivery()).?;
+                const receipt = try ClaimedMail.reply(&mail, true);
+                if (old_birth) {
+                    try std.testing.expect(try storage.recordReceipt(receipt, .{}));
+                    try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE answer=1 AND reply_code='delivered'", .{}));
+                } else {
+                    try std.testing.expectError(error.CorruptStore, storage.recordReceipt(receipt, .{}));
+                    try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE answer IS NULL AND reply_code IS NULL", .{}));
+                }
+                try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE peer_outbox_id=1 AND resolution_code IS NULL", .{}));
+            }
         }
     }.run);
 }

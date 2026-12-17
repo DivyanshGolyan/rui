@@ -81,7 +81,7 @@ const unstarted_calls = rsql.Read(.{
         action_stops_selected ++ ",target.action_id IS NOT NULL AND target.resolution_code IS NULL AS waits " ++
         action_domain.ready_call_from_sql ++ action_stops_joins ++
         "LEFT JOIN action_stop waiting ON waiting.source_action_id=action.action_id LEFT JOIN action_operation target ON target.action_id=waiting.target_action_id " ++
-        "WHERE action.session_ref" ++ in_batch ++ " AND action.resolved_at=0 AND action.authorized=1 AND action.attempt_ordinal=0 AND " ++ action_domain.offered_name_sql,
+        "WHERE action.session_ref" ++ in_batch ++ " AND action.resolved_at=0 AND action.authorized=1 AND " ++ action_domain.unstarted("action") ++ " AND " ++ action_domain.offered_name_sql,
     .Args = Named,
     .Row = CallRow,
     .cardinality = .each,

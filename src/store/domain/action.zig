@@ -275,7 +275,17 @@ pub fn eligible(comptime action: []const u8, comptime operation: []const u8, com
     });
 }
 
-pub const ready_sql = "action.authorized=1 AND action.attempt_ordinal=0 AND " ++ rules.render(eligible("action", "operation", "active"));
+pub fn unstarted(comptime alias: []const u8) []const u8 {
+    const prefix = if (alias.len == 0) "" else alias ++ ".";
+    return prefix ++ "attempt_ordinal=0 AND " ++ prefix ++ "peer_outbox_id IS NULL";
+}
+
+pub fn inFlight(comptime alias: []const u8) []const u8 {
+    const prefix = if (alias.len == 0) "" else alias ++ ".";
+    return "(" ++ prefix ++ "attempt_ordinal<>0 OR " ++ prefix ++ "peer_outbox_id IS NOT NULL)";
+}
+
+pub const ready_sql = "action.authorized=1 AND " ++ unstarted("action") ++ " AND " ++ rules.render(eligible("action", "operation", "active"));
 
 fn runnerIs(comptime runner: tool_defs.Runner) []const u8 {
     return tool_defs.sql.runnerTest("tool.owner", "tool.name", runner);
@@ -600,7 +610,7 @@ pub fn nextCoreWork(a: anytype, capacity: Capacity, picks: ?*const Picks, missed
 
 const attempt_action = rsql.Write(.{
     .sql = "UPDATE action_operation SET " ++ action_attempted_sql ++ ",attempt_at=@now,attempt_timeout_ms=?2,sender_handle=?3 " ++
-        "WHERE action_id=?1 AND session_ref=@session(?4) AND authorized=1 AND resolution_code IS NULL AND attempt_ordinal=0",
+        "WHERE action_id=?1 AND session_ref=@session(?4) AND authorized=1 AND resolution_code IS NULL AND " ++ unstarted(""),
     .Args = struct { action_id: u64, timeout_ms: u64, sender_handle: []const u8, session: rsql.SessionHead },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.ActionSelectionChanged } },
 });
@@ -831,7 +841,7 @@ pub const AdmitNextBash = struct {
     pub const writes = .{
         rsql.Write(.{
             .sql = "UPDATE action_operation SET " ++ action_attempted_sql ++ ",attempt_at=@now,attempt_timeout_ms=r.timeout_ms,sender_handle=r.sender FROM @rows(?1) r " ++
-                "WHERE action_operation.action_id=r.id AND action_operation.session_ref=r.session AND authorized=1 AND resolution_code IS NULL AND attempt_ordinal=0",
+                "WHERE action_operation.action_id=r.id AND action_operation.session_ref=r.session AND authorized=1 AND resolution_code IS NULL AND " ++ unstarted(""),
             .Args = rsql.RowList(struct { id: u64, session: change_ring.Id, timeout_ms: u64, sender: rsql.RowText(32) }),
             .expect = .{ .counted = .{ .otherwise = error.SetCountMiss } },
         }),
@@ -939,16 +949,28 @@ pub const core_facts = rsql.Read(.{
         "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND operation.turn_id=?3 " ++
-        "AND action.authorized=1 AND action.attempt_ordinal=0 AND action.resolution_code IS NULL AND " ++ coreCallSql(4),
+        "AND action.authorized=1 AND " ++ unstarted("action") ++ " AND action.resolution_code IS NULL AND " ++ coreCallSql(4),
     .Args = CoreNames.Args(struct { action_id: u64, parent_operation_id: u64, turn_id: u64 }),
     .Row = struct { session: rsql.SessionHead, background: bool, stopped: bool, tool: CoreTool },
     .cardinality = .optional,
 });
 
-const resolve_unattempted_action = rsql.Write(.{
+pub const claimed_action = rsql.Read(.{
+    .sql = "SELECT " ++ rsql.session_head_columns ++ ",action.parent_operation_id,operation.turn_id,action.background_position IS NOT NULL AS background " ++
+        "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
+        "JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
+        "WHERE action.action_id=?1 AND action.session_ref=?2 AND s.created_seq=?3 AND action.peer_outbox_id=?4 " ++
+        "AND action.resolution_code IS NULL AND action.authorized=1 AND action.attempt_ordinal=0 AND " ++ callNameSql("=?5"),
+    .Args = struct { action_id: u64, sender: []const u8, birth: u64, outbox_id: u64, name_digest: [32]u8 },
+    .Row = struct { session: rsql.SessionHead, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, background: bool },
+    .cardinality = .optional,
+});
+
+const resolve_local_action = rsql.Write(.{
     .sql = "UPDATE action_operation SET resolution_code=?2,resolution_content_id=?3,acceptance_position=?4,resolved_at=@now," ++
         "outcome_text=?7,outcome_link_at=?8,outcome_link_session=?9,outcome_completion=?10 " ++
-        "WHERE action_id=?1 AND parent_operation_id=?5 AND session_ref=@session(?6) AND attempt_ordinal=0 AND resolution_code IS NULL",
+        "WHERE action_id=?1 AND parent_operation_id=?5 AND session_ref=@session(?6) AND resolution_code IS NULL AND " ++
+        "((?11 IS NULL AND " ++ unstarted("") ++ ") OR peer_outbox_id=?11)",
     .Args = struct {
         action_id: u64,
         code: ActionResolutionCode,
@@ -960,6 +982,7 @@ const resolve_unattempted_action = rsql.Write(.{
         outcome_link_at: ?u64,
         outcome_link_session: ?[]const u8,
         outcome_completion: ?u8,
+        claim: ?u64,
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
@@ -981,16 +1004,33 @@ pub const ShownOutcome = struct {
 };
 
 pub fn queueResolution(a: anytype, binding: ActionAttemptBinding, session: rsql.SessionHead, code: ActionResolutionCode, content_id: u64, sized: history_totals.Sized, shown: Shown, background: bool) !void {
-    const outcome: ?ShownOutcome = switch (shown) {
+    try queueLocalResolution(a, binding, session, .{ .code = code, .content_id = content_id, .sized = sized, .shown = shown }, background, null);
+}
+
+pub const LocalResult = struct {
+    code: ActionResolutionCode,
+    content_id: u64,
+    sized: history_totals.Sized,
+    shown: Shown,
+};
+
+pub const Claim = struct {
+    outbox_id: u64,
+    stopped: turn_domain.stopped_turn.Result,
+};
+
+pub fn queueLocalResolution(a: anytype, binding: ActionAttemptBinding, session: rsql.SessionHead, result: LocalResult, background: bool, claim: ?Claim) !void {
+    const outcome: ?ShownOutcome = switch (result.shown) {
         .call_line => null,
         .outcome => |value| value,
     };
     const position = try (try a.positions(session)).take(1);
-    a.write(resolve_unattempted_action, .{
+    a.write(resolve_local_action, .{
         .action_id = binding.action_id,
-        .code = code,
-        .content_id = content_id,
+        .code = result.code,
+        .content_id = result.content_id,
         .position = position,
+        .claim = if (claim) |c| c.outbox_id else null,
         .parent_operation_id = binding.parent_operation_id,
         .session = session,
         .outcome_text = if (outcome) |value| value.words else null,
@@ -999,9 +1039,10 @@ pub fn queueResolution(a: anytype, binding: ActionAttemptBinding, session: rsql.
         .outcome_completion = if (outcome) |value| @backingInt(value.completion) else null,
     });
     const positions = try a.positions(session);
-    if (!background) positions.added(.{ .result = sized });
-    positions.event(.{ .call_answered = .{ .operation = binding.parent_operation_id, .background = background, .attempted = false } });
+    if (!background) positions.added(.{ .result = result.sized });
+    positions.event(.{ .call_answered = .{ .operation = binding.parent_operation_id, .background = background, .attempted = claim != null } });
     if (!background) tool_fulfillment.placeGroup(a, positions, binding.parent_operation_id, position);
+    if (claim) |c| try turn_domain.queueStopCompletion(a, c.stopped, binding.turn_id);
     try turn_domain.queueContinuation(a, binding.turn_id, session);
 }
 
@@ -1474,7 +1515,7 @@ pub const retired_action_sql = retired_action.sql;
 const retired_action = rsql.Read(.{
     .sql = ready_facts_sql ++ "NULL AS timeout_override_ms " ++ ready_facts_from_sql ++
         "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ callOfferJoinsSql("operation") ++
-        "WHERE action.action_id>?1 AND action.authorized=?2 AND action.attempt_ordinal=0 AND " ++ rules.render(eligible("action", "operation", "active")) ++
+        "WHERE action.action_id>?1 AND action.authorized=?2 AND " ++ unstarted("action") ++ " AND " ++ rules.render(eligible("action", "operation", "active")) ++
         " AND (action.authorized=1 OR NOT " ++ rules.render(messageDeclinesApproval("action", "admission_position")) ++ ")" ++
         " AND " ++ frozen_name_sql ++ " AND " ++ retired_sql ++ " ORDER BY action.action_id LIMIT 1",
     .Args = RetireOne.Input,
