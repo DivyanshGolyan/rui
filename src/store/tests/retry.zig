@@ -78,6 +78,9 @@ test "failure facts fold the winning 401 claim and its retry exactly once" {
             try std.testing.expectEqual(1, page.count);
             try std.testing.expect(page.rows[0].claimed and !page.rows[0].settled);
             try std.testing.expectEqualDeep(claim, page.rows[0].evidence.?);
+            try store_testing.exec(&storage, "UPDATE failure_fact SET retry_due_ms=1 WHERE edge=1", .{});
+            try std.testing.expectError(error.SessionDamaged, storage.readDiagnostics(&request, &page));
+            try store_testing.exec(&storage, "UPDATE failure_fact SET retry_due_ms=NULL WHERE edge=1", .{});
             const legacy: model.ModelFailure = .{ .uncorrelated = "provider_http_401" };
             const failure = legacy.withEvidence(.{ .renewal = .{ .effect = .answered } });
             try storage.settleModelAttemptFailure(binding, failure, .refreshed, .{});
@@ -92,6 +95,9 @@ test "failure facts fold the winning 401 claim and its retry exactly once" {
             try std.testing.expectEqual(.answered, row.evidence.?.renewal.?.effect);
             try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT retry_due_at_ms FROM model_call", .{}), row.retry_due_ms.?);
             try std.testing.expectEqual(2, try store_testing.queryU64(&storage, "SELECT count(*) FROM failure_fact", .{}));
+            try store_testing.exec(&storage, "UPDATE failure_fact SET retry_due_ms=1 WHERE edge=1", .{});
+            try std.testing.expectError(error.SessionDamaged, storage.readDiagnostics(&request, &page));
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }
@@ -153,6 +159,9 @@ test "failure facts seek through action edges, missing owners and stale session 
             try request.session.set(session.slice());
             request.selector.list.?.created_seq += 1;
             try std.testing.expectError(error.InvalidCursor, storage.readDiagnostics(&request, &page));
+            request.selector = .{ .one = cursor.after };
+            try store_testing.exec(&storage, "UPDATE failure_fact SET retry_due_ms=1 WHERE owner_kind=2", .{});
+            try std.testing.expectError(error.SessionDamaged, storage.readDiagnostics(&request, &page));
         }
     }.run);
 }
@@ -190,6 +199,11 @@ test "failure facts mark only displaced model attempts and close without a fifth
                 try std.testing.expectEqual(.possible, row.evidence.?.primary.effect);
                 try std.testing.expect(row.retry_due_ms == null);
             }
+            try store_testing.exec(&storage, "UPDATE failure_fact SET retry_due_ms=1 WHERE occurrence=?1", .{retry_policy.maximum_attempts});
+            try std.testing.expectError(error.SessionDamaged, storage.readDiagnostics(&request, &page));
+            try store_testing.exec(&storage, "UPDATE failure_fact SET retry_due_ms=NULL,edge=3 WHERE occurrence=?1", .{retry_policy.maximum_attempts});
+            try std.testing.expectError(error.SessionDamaged, storage.readDiagnostics(&request, &page));
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }

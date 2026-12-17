@@ -36,6 +36,7 @@ const Saved = struct {
     retry_due_ms: ?u64,
     payload: ?rsql.Blob(Evidence.encoded_len),
     paired: bool,
+    claim_retry: bool,
     claim: ?rsql.Blob(Evidence.encoded_len),
     present: bool,
 
@@ -45,7 +46,15 @@ const Saved = struct {
             .model => .{ .model = .{ .operation = self.owner_id, .attempt = self.occurrence } },
             .action => .{ .action = .{ .id = self.owner_id, .occurrence = self.occurrence, .edge = std.enums.fromInt(api.ActionEdge, self.edge) orelse return error.CorruptStore } },
         };
-        if (!value.valid()) return error.CorruptStore;
+        if (!value.valid() or self.claim_retry) return error.CorruptStore;
+        switch (owner) {
+            .model => {
+                const edge = std.enums.fromInt(facts.ModelEdge, self.edge) orelse return error.CorruptStore;
+                if (edge == .claim and self.retry_due_ms != null) return error.CorruptStore;
+                if (@import("../../retry_policy.zig").isFinal(self.occurrence) and (self.retry_due_ms != null or self.paired or edge == .claim)) return error.CorruptStore;
+            },
+            .action => if (self.retry_due_ms != null) return error.CorruptStore,
+        }
         return value;
     }
 
@@ -59,7 +68,7 @@ const Saved = struct {
 const scan_limit = api.Page.capacity + 1;
 const select = "SELECT f.owner_kind,f.owner_id,f.occurrence,f.edge,f.observed_at,f.retry_due_ms," ++
     "CASE WHEN @octets(f.facts_v1)=64 THEN f.facts_v1 END AS payload," ++
-    "c.edge IS NOT NULL AS paired,CASE WHEN @octets(c.facts_v1)=64 THEN c.facts_v1 END AS claim," ++
+    "c.edge IS NOT NULL AS paired,c.retry_due_ms IS NOT NULL AS claim_retry,CASE WHEN @octets(c.facts_v1)=64 THEN c.facts_v1 END AS claim," ++
     "CASE WHEN f.owner_kind=1 THEN EXISTS(SELECT 1 FROM model_call m WHERE m.operation_id=f.owner_id AND m.session_ref=f.session_ref AND m.attempt_ordinal>=f.occurrence) " ++
     "ELSE EXISTS(SELECT 1 FROM action_operation a WHERE a.action_id=f.owner_id AND a.session_ref=f.session_ref) END AS present " ++
     "FROM failure_fact f LEFT JOIN failure_fact c ON f.owner_kind=1 AND c.session_ref=f.session_ref AND c.session_created_seq=f.session_created_seq " ++
