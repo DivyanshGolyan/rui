@@ -1489,7 +1489,7 @@ const rebuilt_tables = [_]struct { name: []const u8, step: u32 }{
     .{ .name = "model_output_part", .step = 120 },
     .{ .name = "action_operation", .step = 157 },
     .{ .name = "session_inbox", .step = 164 },
-    .{ .name = "store", .step = 134 },
+    .{ .name = "store", .step = 167 },
     .{ .name = "model_fact", .step = 154 },
     .{ .name = "session_state", .step = 154 },
 };
