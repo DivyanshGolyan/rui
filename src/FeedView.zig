@@ -4764,7 +4764,7 @@ pub fn testMermaid(comptime pele: ?type) !void {
         const file = try tmp.dir.createFile(std.testing.io, "render", .{ .read = true });
         defer file.close(std.testing.io);
         var cache = @import("render_scratch.zig").Cache.init(std.testing.io, file, 1024 * 1024);
-        const bytes = try request.png(library, diagrams.profile, a, a, &cache);
+        const bytes = try request.png(library, diagrams.profile, a, a, .{ .cache = &cache });
         defer a.free(bytes);
         var scanner = try @import("input_media.zig").Scanner.init(bytes.len, .png, .{});
         var room = bytes.len;
@@ -4772,7 +4772,7 @@ pub fn testMermaid(comptime pele: ?type) !void {
         const metadata = try scanner.finish();
         probe.image = vaxis.Image.init(77, @intCast(metadata.width), @intCast(metadata.height));
         var empty = std.heap.FixedBufferAllocator.init(&.{});
-        const cached = try request.png(library, diagrams.profile, empty.allocator(), a, &cache);
+        const cached = try request.png(library, diagrams.profile, empty.allocator(), a, .{ .cache = &cache });
         defer a.free(cached);
         try std.testing.expectEqualSlices(u8, bytes, cached);
     }
