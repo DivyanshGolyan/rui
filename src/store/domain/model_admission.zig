@@ -870,7 +870,7 @@ const SelectedRow = struct {
     reasoning_effort: ?model_capability.ReasoningEffort,
     previous_reasoning_effort: ?model_capability.ReasoningEffort,
     host_compacts: bool,
-    tool_mode: u64,
+    tool_mode: u8,
     tool_set_id: rsql.Positive,
     loaded_tool_set_id: ?rsql.Positive,
     app_tool_set_id: ?rsql.Positive,
