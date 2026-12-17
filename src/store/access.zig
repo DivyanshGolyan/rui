@@ -496,6 +496,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         phase: enum { lazy, opened, ended } = .lazy,
         failure: ?Error = null,
         sent: bool = false,
+        raw: union(enum) { idle, sent, failed: Failure } = .idle,
         failed_sql: ?[*:0]const u8 = null,
         queue: [max_queued]Queued = undefined,
         queued: u8 = 0,
@@ -831,12 +832,43 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         };
 
         pub fn readRaw(a: *Self, content_id: u64, offset: u64, destination: []u8) Error!void {
+            a.sendRaw(content_id, offset, destination.len);
+            if (a.raw == .sent) a.store.engine.awaitRaw() catch |err| {
+                a.raw = .{ .failed = err };
+            };
+            return a.receiveRaw(content_id, offset, destination);
+        }
+
+        pub fn sendRaw(a: *Self, content_id: u64, offset: u64, length: usize) void {
             if (a.queued != 0) @panic("readRaw is a round of its own; run what is queued first");
-            if (a.failure) |err| return err;
-            if (destination.len == 0) return;
+            std.debug.assert(a.raw == .idle);
+            if (a.failure != null or length == 0) return;
             if (@import("builtin").is_test) a.store.testing_content_work.content_rounds += 1;
-            try a.store.engine.readRaw(content_id, offset, destination);
-            if (@import("builtin").is_test) _ = a.store.testing_content_work.blob.fetchAdd(destination.len, .monotonic);
+            a.raw = .sent;
+            a.store.engine.sendRaw(content_id, offset, length) catch |err| {
+                a.raw = .{ .failed = err };
+            };
+        }
+
+        pub fn rawAnswered(a: *Self) bool {
+            if (a.raw != .sent) return true;
+            return a.store.engine.rawAnswered() catch |err| {
+                a.raw = .{ .failed = err };
+                return true;
+            };
+        }
+
+        pub fn receiveRaw(a: *Self, content_id: u64, offset: u64, destination: []u8) Error!void {
+            const raw = a.raw;
+            a.raw = .idle;
+            switch (raw) {
+                .idle => if (a.failure) |err| return err,
+                .failed => |err| return err,
+                .sent => {
+                    try a.store.engine.receiveRaw(content_id, offset, destination);
+                    if (@import("builtin").is_test) _ = a.store.testing_content_work.blob.fetchAdd(destination.len, .monotonic);
+                },
+            }
         }
 
         pub fn pendContentRow(a: *Self, row: *const ContentRow) bool {

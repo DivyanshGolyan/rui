@@ -1165,12 +1165,26 @@ pub fn totalChanges(self: *const Mysql) i64 {
     return self.state.changes;
 }
 pub fn releaseEntry(_: *Mysql) void {}
-pub fn readRaw(self: *Mysql, id: u64, offset: u64, destination: []u8) Failure!void {
+pub fn awaitRaw(self: *Mysql) Failure!void {
+    while (!try self.rawAnswered()) self.state.connection.awaitReadable() catch return self.rawLost(error.StoreConnectionLost);
+}
+
+pub fn sendRaw(self: *Mysql, id: u64, offset: u64, length: usize) Failure!void {
     try self.check();
-    content.readRaw(&self.state.connection, id, offset, destination, self.contentObserver()) catch |err| {
-        if (err == error.StoreConnectionLost) _ = @errorName(self.lost());
-        return err;
-    };
+    content.sendRaw(&self.state.connection, id, offset, length, self.contentObserver()) catch |err| return self.rawLost(err);
+}
+
+pub fn rawAnswered(self: *Mysql) Failure!bool {
+    return self.state.connection.arrived() catch self.rawLost(error.StoreConnectionLost);
+}
+
+pub fn receiveRaw(self: *Mysql, offset: u64, destination: []u8) Failure!void {
+    content.receiveRaw(&self.state.connection, offset, destination, self.contentObserver()) catch |err| return self.rawLost(err);
+}
+
+fn rawLost(self: *Mysql, err: Failure) Failure {
+    if (err == error.StoreConnectionLost) _ = @errorName(self.lost());
+    return err;
 }
 pub fn openSink(self: *Mysql, id: u64, length: u64, host: content.Host) Failure!ContentSink {
     try self.check();
