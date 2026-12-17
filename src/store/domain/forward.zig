@@ -103,7 +103,7 @@ pub const Receive = struct {
                 .action = action,
                 .position = try r.activityPosition(t.facts.receiver.?.session),
             });
-            peer.publishApproval(r, mail.target(), action, mail.origin());
+            try peer.publishApproval(r, mail.target(), action, mail.origin());
         }
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
@@ -161,7 +161,7 @@ pub const FinishLegacy = struct {
         } else {
             const positions = try r.positions(t.receiver.?.session);
             r.write(position, .{ .inbox_id = row.inbox_id.get(), .position = try positions.take(1) });
-            peer.publishApproval(r, row.target.slice(), row.action.get(), .{ .ref = row.source.slice(), .seq = t.input.origin_birth.? });
+            try peer.publishApproval(r, row.target.slice(), row.action.get(), .{ .ref = row.source.slice(), .seq = t.input.origin_birth.? });
         }
         return .commit;
     }

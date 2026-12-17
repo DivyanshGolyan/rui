@@ -736,8 +736,8 @@ fn unknownSession(buffer: []u8, target: []const u8) ![]const u8 {
 }
 
 pub const SendAgentMessage = struct {
-    pub const rounds = transition.rounds(.{ .facts = .{.always}, .prepare = .{.always} });
-    pub const round_budget = 3;
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .unknown = .{.branch} });
+    pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { binding: action_domain.ActionAttemptBinding, target: []const u8, birth: ?u64 };
@@ -748,7 +748,6 @@ pub const SendAgentMessage = struct {
 
     input: Input,
     facts: action_domain.sending_facts.Result = null,
-    last: peer.last_mail.Result = null,
     address: peer.Address = undefined,
     buffer: [session_id.max_reference_bytes + 64]u8 = undefined,
     text: []const u8 = &.{},
@@ -764,9 +763,9 @@ pub const SendAgentMessage = struct {
         const caller = t.facts orelse return error.StaleActionAttemptBinding;
         if (caller.tool != .message_agent) return error.StaleActionAttemptBinding;
         if (caller.stopped) return .{ .done = .stopped };
-        if (at == .facts) return t.prepare(r);
-        if (t.input.birth != null) {
-            t.address.id = try peer.nextMailId(t.last);
+        if (at == .facts) {
+            const birth = t.input.birth orelse return t.lookupRefusal(r);
+            t.address = .{ .sender = try .from(&caller.session.ref), .sender_seq = caller.created_seq, .target = try .from(t.input.target), .target_seq = birth, .id = try r.identity(.outbox_id) };
             try action_domain.claimPeerAction(r, binding, caller.session, t.address.id);
             peer.queueAction(r, t.address, binding.action_id, .message);
         } else {
@@ -777,17 +776,11 @@ pub const SendAgentMessage = struct {
         return .commit;
     }
 
-    fn prepare(t: *SendAgentMessage, r: *transition.Round(SendAgentMessage)) !transition.Next(SendAgentMessage) {
-        if (t.input.birth) |birth| {
-            const caller = t.facts.?;
-            t.address = .{ .sender = try .from(&caller.session.ref), .sender_seq = caller.created_seq, .target = try .from(t.input.target), .target_seq = birth, .id = undefined };
-            r.read(peer.last_mail, .{ .sender = t.address.sender, .birth = caller.created_seq }, &t.last);
-        } else {
-            t.text = try unknownSession(&t.buffer, t.input.target);
-            t.outcome = .ofBytes(t.text, false);
-            content_domain.lookup(r, &t.outcome);
-        }
-        return .{ .round = .prepare };
+    fn lookupRefusal(t: *SendAgentMessage, r: *transition.Round(SendAgentMessage)) !transition.Next(SendAgentMessage) {
+        t.text = try unknownSession(&t.buffer, t.input.target);
+        t.outcome = .ofBytes(t.text, false);
+        content_domain.lookup(r, &t.outcome);
+        return .{ .round = .unknown };
     }
 
     pub fn committed(t: *const SendAgentMessage) Result {
@@ -1108,7 +1101,6 @@ pub const DeliverChildEnding = struct {
             .facts => {
                 if (try t.receipt.verdict(mail)) |reply| return .{ .done = reply };
                 if (mail.row.kind == .owed) {
-                    try DeliveryFacts.queueReceipt(r, mail);
                     try t.receipt.owed.apply(r, &mail.row);
                     if (r.faults().before_commit) return error.InjectedCommitFailure;
                     return .commit;
@@ -1130,7 +1122,7 @@ pub const DeliverChildEnding = struct {
                 } else {
                     const position = try (try r.positions(parent.session)).take(1);
                     r.write(record_ending, .{ .id = try r.identity(.inbox_id), .target = mail.target(), .source = mail.row.origin_ref.slice(), .turn = turn, .position = position });
-                    peer.publish(r, mail.target(), turn, mail);
+                    try peer.publish(r, mail.target(), turn, mail);
                 }
                 if (mail.wakingEnding()) |payload| try t.admit(r, payload, parent);
             },
@@ -2063,7 +2055,7 @@ pub const StopSession = struct {
                 t.reply.accepted.interrupted_operation_id = open.operation_id.get();
             }
         }
-        peer.propagate(r, &head.ref, found.created_seq.get(), stop_position, found.child_count, t.input.incoming);
+        try peer.propagate(r, &head.ref, found.created_seq.get(), stop_position, found.child_count, t.input.incoming);
         if (found.cancellable != 0) {
             content_domain.lookup(r, &t.cancellation);
             r.readEach(cancellable_actions, .{ .session = t.input.session, .after = 0, .cutoff = found.action_cutoff }, cancel_chunk, &t.cancellations);
@@ -2126,11 +2118,11 @@ const DeliveryFacts = struct {
     owed: peer.Owed = .{},
 
     fn read(facts: *DeliveryFacts, a: anytype, mail: *const peer.Envelope) void {
+        if (mail.row.kind == .owed) return facts.owed.check(a, &mail.row, &facts.target);
         lookupCommand(a, mail.key.slice(), &facts.receipt);
         switch (mail.row.kind) {
-            .owed => facts.owed.check(a, &mail.row, &facts.target),
             .stop, .ending, .event, .input => peer.checkTarget(a, mail, &facts.target),
-            .message, .approval => unreachable,
+            .owed, .message, .approval => unreachable,
         }
     }
 
@@ -2148,10 +2140,13 @@ const DeliveryFacts = struct {
     }
 
     fn verdict(facts: *const DeliveryFacts, mail: *const peer.Envelope) !?peer.Receipt {
-        if (mail.row.kind == .owed and !facts.target.present) return .gone;
+        if (mail.row.kind == .owed) {
+            if (!facts.target.present) return .gone;
+            return if (facts.target.applied) .replayed else null;
+        }
         return switch (try classify(mutation_answer.SessionStopRejection, &facts.receipt, kind(mail), mail.target(), &mail.digest())) {
             .accepted => .replayed,
-            .fresh => if (mail.row.kind == .owed and facts.target.applied) .replayed else if (facts.target.canApply(mail)) null else .gone,
+            .fresh => if (facts.target.canApply(mail)) null else .gone,
             .conflict, .rejected => .conflict,
         };
     }

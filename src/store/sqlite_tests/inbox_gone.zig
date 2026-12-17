@@ -284,10 +284,11 @@ test "approval mail rechecks both births and the original Action after pick, inc
         const pair = try forwardPair(&storage, &tmp, .approval, "approval-birth");
         const root = try configureTestSession(&storage, "approval-birth-root");
         try store_testing.attach(&storage, root.slice(), pair.parent.slice());
-        const direct = (try storage.nextDelivery()).?;
-        try std.testing.expectEqual(.applied, try storage.receiveApproval(&direct, .{}));
-        try std.testing.expect(try storage.acknowledgeDelivery(&direct, .{}));
-        const relay = (try storage.nextDelivery()).?;
+        var relay = (try storage.nextDelivery()).?;
+        while (std.mem.eql(u8, relay.target(), pair.parent.slice())) : (relay = (try storage.nextDelivery()).?) {
+            try std.testing.expectEqual(.applied, try storage.receiveApproval(&relay, .{}));
+            try std.testing.expect(try storage.acknowledgeDelivery(&relay, .{}));
+        }
         try std.testing.expectEqualStrings(root.slice(), relay.target());
         switch (missing) {
             .target_birth, .origin_birth => try store_testing.sqlite_only.exec(&storage, "UPDATE session SET created_seq=created_seq+100 WHERE session_ref=?1", .{if (missing == .target_birth) root.slice() else pair.child.slice()}),
@@ -342,12 +343,12 @@ test "queued approvals precede the quiet ending and do not keep the parent owing
         .sender_seq = first.row.target_seq,
         .target = first.row.sender_ref,
         .target_seq = first.row.sender_seq,
-        .id = 1,
+        .id = try store_testing.sqlite_only.queryU64(&storage, "SELECT outbox_id FROM session_outbox WHERE kind='stop' AND sender_ref=?1", .{pair.parent.slice()}),
     })).?;
     try store_testing.deliverStop(&storage, &control);
     try std.testing.expectEqual(0, try obligationOf(&storage, pair.parent.slice()));
     var last = first.address();
-    last.id += 2;
+    last.id = try store_testing.sqlite_only.queryU64(&storage, "SELECT outbox_id FROM session_outbox WHERE kind='ending' AND sender_ref=?1", .{first.row.sender_ref.slice()});
     for (0..2) |_| {
         const approval = (try storage.nextDeliveryOnPair(last)).?;
         try std.testing.expectEqual(.approval, approval.row.kind);

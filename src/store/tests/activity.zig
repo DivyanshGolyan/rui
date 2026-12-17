@@ -2456,7 +2456,13 @@ test "approval mail places Activity and relays once across rollback and reopen b
             const retry = (try storage.nextDeliveryOnPair(direct.address())).?;
             try std.testing.expectEqual(.replayed, try storage.receiveApproval(&retry, .{}));
             try std.testing.expect(try storage.acknowledgeDelivery(&retry, .{}));
-            const relay = (try storage.nextDelivery()).?;
+            const relay = (try storage.nextDeliveryOnPair(.{
+                .sender = direct.row.target_ref,
+                .sender_seq = direct.row.target_seq,
+                .target = try .from(root.slice()),
+                .target_seq = try store_testing.queryU64(&storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{root.slice()}),
+                .id = try store_testing.queryU64(&storage, "SELECT outbox_id FROM session_outbox WHERE sender_ref=?1", .{parent.slice()}),
+            })).?;
             try std.testing.expectEqual(.approval, relay.row.kind);
             try std.testing.expectEqualStrings(root.slice(), relay.target());
             try std.testing.expectEqualStrings(parent.slice(), relay.row.sender_ref.slice());
