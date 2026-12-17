@@ -443,15 +443,7 @@ pub fn retryOpening(self: *Self) void {
     _ = self.reading.opening.retry();
 }
 
-pub const ReadingPosition = struct {
-    session: [session_id.bytes]u8,
-    pin: feed_window.Feed.Pin,
-
-    fn valid(self: ReadingPosition) bool {
-        const key = self.pin.key;
-        return session_id.valid(&self.session) and key.position > 0 and key.position <= std.math.maxInt(i64) and key.ordinal <= std.math.maxInt(i64);
-    }
-};
+pub const ReadingPosition = @import("relaunch_window.zig").ReadingPosition;
 
 pub fn readingPosition(self: *const Self) ?ReadingPosition {
     if (self.session.len != session_id.bytes) return null;
@@ -4410,26 +4402,26 @@ fn settleReader(self: *Self) !void {
     if (plan.capture_failed) self.app_info.capture(.failed);
     if (plan.failure) |err| return err;
     switch (plan.then) {
-        .lost => {
-            if (joined.reveal != null) self.cancelReadingPosition();
-            if (joined.reveal) |read| _ = self.asks.update(.{ .reveal_settled = .{ .read = read, .completed = null } });
-            self.reading.diagnostic.update(.lost);
-            self.inspection.update(.ended);
-            self.pace.update(.poll_now);
-        },
-        .reveal => {
-            if (self.restoring_pin != null and (plan.retry or end != .complete or self.job.result.landed == null or request.feed_page == null)) {
-                self.cancelReadingPosition();
-            } else if (plan.retry) {
-                self.revealActivity(request.reveal.?);
-            } else if (end != .complete or self.job.result.landed == null or request.feed_page == null) {
-                _ = self.asks.update(.{ .reveal_settled = .{ .read = joined.reveal.?, .completed = null } });
-                self.notice.update(.{ .post = Say.attention("Activity target unavailable.") });
-            } else {
-                const effect = self.asks.update(.{ .reveal_settled = .{ .read = joined.reveal.?, .completed = self.pageAsked() } });
-                if (effect == .show_reveal) {
-                    _ = try self.resumeReveal(effect.show_reveal);
-                } else self.cancelReadingPosition();
+        .lost, .reveal => {
+            if (joined.reveal) |read| switch (self.asks.settleReveal(read, .{
+                .restoring = self.restoring_pin != null,
+                .lost = plan.lose_host,
+                .retry = plan.retry,
+                .complete = end == .complete,
+                .landed = self.job.result.landed != null,
+                .has_page = request.feed_page != null,
+                .now = self.pageAsked(),
+            })) {
+                .none => {},
+                .discard_pin => self.cancelReadingPosition(),
+                .retry => |key| self.revealActivity(key),
+                .unavailable => self.notice.update(.{ .post = Say.attention("Activity target unavailable.") }),
+                .install => |accepted| _ = try self.resumeReveal(accepted),
+            };
+            if (plan.lose_host) {
+                self.reading.diagnostic.update(.lost);
+                self.inspection.update(.ended);
+                self.pace.update(.poll_now);
             }
         },
         .show => |show| {

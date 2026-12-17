@@ -268,20 +268,23 @@ pub fn focusInput(self: *Self, ctx: *vxfw.EventContext) !void {
     try self.navigate(ctx, .focus_input);
 }
 
-pub const WindowFocus = struct {
-    list: bool = false,
-    feed: bool = false,
-};
+const WindowFocus = app_input.WindowFocus;
+
+pub fn preferredWidth(self: *const Self) u16 {
+    return self.sidebar.width;
+}
+
+pub fn restoreWidth(self: *Self, width: u16) void {
+    if (width >= self.sidebar.min_width) self.sidebar.width = width;
+}
 
 pub fn windowFocus(self: *const Self) WindowFocus {
     if (self.input.settingsOpen()) return self.before_settings;
-    return .{ .list = self.input.listFocused() or self.input.area == .settings_row, .feed = self.input.field == .feed };
+    return self.input.windowFocus();
 }
 
 pub fn resumeFocus(self: *Self, ctx: *vxfw.EventContext, saved: WindowFocus, draft: bool) !void {
-    if (!self.input.onMain() or self.session == null) return;
-    if (saved.feed and !draft) try self.navigate(ctx, .focus_feed);
-    if (saved.list) try self.focusSearch(ctx);
+    try self.navigate(ctx, .{ .restore_window = .{ .focus = saved, .draft = draft } });
 }
 
 pub fn openSettings(self: *Self, ctx: *vxfw.EventContext) !void {

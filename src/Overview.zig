@@ -408,31 +408,21 @@ opened: view.Reference = @splat(0),
 opening_notice: ?@import("marks.zig").Say = null,
 started: ?view.Reference = null,
 initial_next: ?Next = null,
-initial_chat: ?ChatView = null,
-departure_focus: ?Root.WindowFocus = null,
+initial_chat: ?WindowView.Chat = null,
+departure_focus: ?app_input.WindowFocus = null,
 
-const ChatView = struct {
-    focus: Root.WindowFocus,
-    reading: ?SessionFrontend.ReadingPosition = null,
-};
-
-const WindowView = struct {
-    version: u8,
-    width: u16,
-    overview: view.Snapshot,
-    chat: ?ChatView,
-};
+const WindowView = @import("relaunch_window.zig");
 
 test "upgrade window restores preferred width and independent list intent without replacing a parked draft" {
     var cancellation: client.Cancellation = .{};
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, fake_operations, &cancellation);
     defer rig.close();
     const overview = rig.overview;
-    overview.root.sidebar.width = 57;
+    overview.root.restoreWidth(57);
     overview.root.input = .{ .area = .list, .field = .feed };
-    const window = try overview.saveWindow(std.testing.allocator, .{ .session = "aaaaaa".*, .frontend = null, .files = null, .ended = .detached });
+    const window = overview.saveWindow(std.testing.allocator, .{ .session = "aaaaaa".*, .frontend = null, .files = null, .ended = .detached });
     defer std.testing.allocator.free(window.bytes);
-    overview.root.sidebar.width = Root.list_width;
+    overview.root.restoreWidth(Root.list_width);
     const payload: handoff.Payload = .{
         .v = 1,
         .store = "/store",
@@ -444,12 +434,12 @@ test "upgrade window restores preferred width and independent list intent withou
     };
     overview.options.restoration = &payload;
     try overview.restoreRelaunch();
-    try std.testing.expectEqual(57, overview.root.sidebar.width);
-    try std.testing.expectEqualDeep(Root.WindowFocus{ .list = true, .feed = true }, overview.initial_chat.?.focus);
-    overview.root.sidebar.width = 48;
+    try std.testing.expectEqual(57, overview.root.preferredWidth());
+    try std.testing.expectEqualDeep(app_input.WindowFocus{ .list = true, .feed = true }, overview.initial_chat.?.focus);
+    overview.root.restoreWidth(48);
     for ([_][]const u8{ "{", "{\"version\":2,\"overview\":{},\"width\":59,\"chat\":null}" }) |bad| {
         overview.restoreWindow(.{ .bytes = bad });
-        try std.testing.expectEqual(48, overview.root.sidebar.width);
+        try std.testing.expectEqual(48, overview.root.preferredWidth());
     }
     var drafts = overview.session_drafts.iterator();
     const entry = drafts.next().?;
@@ -1635,7 +1625,7 @@ fn makeRelaunch(self: *Self, left: ?Left, guided: bool) !Relaunch {
         .line = self.kept.line.slice(),
         .prospect = prospect,
         .image_store = image_store,
-        .window = self.saveWindow(temporary, left) catch .{},
+        .window = self.saveWindow(temporary, left),
     });
     errdefer gpa.free(bytes);
     const executable = try std.fmt.allocPrint(gpa, "{s}/bin/rui", .{self.kept.build.?});
@@ -1646,27 +1636,22 @@ fn makeRelaunch(self: *Self, left: ?Left, guided: bool) !Relaunch {
     return .{ .executable = executable, .handoff = bytes, .fallback = fallback };
 }
 
-fn saveWindow(self: *Self, temporary: std.mem.Allocator, left: ?Left) !handoff.Window {
+fn saveWindow(self: *Self, temporary: std.mem.Allocator, left: ?Left) handoff.Window {
     const saved: WindowView = .{
         .version = 1,
-        .width = self.root.sidebar.width,
+        .width = self.root.preferredWidth(),
         .overview = view.saveView(&self.state, self.app_sessions.shown.first),
         .chat = if (left) |held| .{
             .focus = self.departure_focus orelse self.root.windowFocus(),
             .reading = if (held.frontend) |frontend| frontend.readingPosition() else null,
         } else null,
     };
-    return .{ .bytes = try std.json.Stringify.valueAlloc(temporary, saved, .{}) };
+    return saved.encode(temporary);
 }
 
 fn restoreWindow(self: *Self, window: handoff.Window) void {
-    if (window.bytes.len == 0 or window.bytes.len > handoff.Window.limit) return;
-    const parsed = std.json.parseFromSlice(WindowView, self.init.gpa, window.bytes, .{}) catch return;
-    defer parsed.deinit();
-    const saved = parsed.value;
-    if (saved.version != 1 or !saved.overview.valid()) return;
-    view.restore(&self.state, saved.overview) catch return;
-    if (saved.width >= self.root.sidebar.min_width) self.root.sidebar.width = saved.width;
+    const saved = WindowView.restore(self.init.gpa, window, &self.state) orelse return;
+    self.root.restoreWidth(saved.width);
     self.initial_chat = saved.chat;
 }
 

@@ -2914,6 +2914,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
             if (was_held and !holding(state)) try releaseOrder(state);
         },
         .list_entered, .current_chat => {
+            if (event == .current_chat) cancelRestore(state);
             const before = state.cursor.selected;
             selectCursor(state, .{ .entered = if (event == .current_chat) state.conversing else null });
             if (!std.meta.eql(before, state.cursor.selected)) state.presentation_revision +%= 1;
@@ -3372,10 +3373,7 @@ fn listPage(gpa: Allocator, state: *State, page: Page, effects: *Effects) error{
     if (answer.delta == .full) state.archived.restart();
     if (state.archive == .active and (state.restoring_selection != null or state.restoring_top != null)) {
         if (state.band != .head and state.order.items.len == 0 and (state.newer or state.older)) {
-            state.band = .head;
-            state.walk.token = null;
-            state.listSoon(effects);
-            return;
+            return requestBand(state, effects, .head);
         }
         reconcileView(state, true);
     }
@@ -3945,6 +3943,10 @@ fn rosterPages(state: *State, effects: *Effects) void {
         .{ .above = edgeRank(state, @min(focus.end + half, order.len - 1), .up) orelse return }
     else
         return;
+    requestBand(state, effects, next);
+}
+
+fn requestBand(state: *State, effects: *Effects, next: Slice) void {
     state.band = next;
     state.presentation_revision +%= 1;
     state.walk.token = null;
@@ -15038,5 +15040,22 @@ test "upgrade list drops missing references and retains a control independently 
             try expectSelected(&state, &row.reference);
             try std.testing.expect(takeRestoredTop(&state) == null);
         } else try std.testing.expectEqualDeep(selected, state.selection());
+    }
+}
+
+test "upgrade list yields to explicit current chat entry before the first page" {
+    const rows = [_]Listed{
+        session("aaaaaa", .{ .finished = ago(1) }, .{ .label = "first" }),
+        session("bbbbbb", .{ .finished = ago(2) }, .{ .label = "second" }),
+    };
+    for ([_]bool{ false, true }) |user_entry| {
+        var state = try testState();
+        defer testRelease(&state);
+        try restore(&state, .{ .selected = .{ .session = rows[0].reference }, .top = .{ .reference = rows[0].reference, .heading = false } });
+        state.conversing = rows[1].reference;
+        _ = try step(&state, if (user_entry) .current_chat else .list_entered);
+        _ = try respond(&state, .full, testToken(1), &rows);
+        try expectSelected(&state, if (user_entry) &rows[1].reference else &rows[0].reference);
+        try std.testing.expectEqual(!user_entry, takeRestoredTop(&state) != null);
     }
 }
