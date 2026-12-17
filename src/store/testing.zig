@@ -666,10 +666,7 @@ pub fn sendMessage(storage: *Store, binding: action_domain.ActionAttemptBinding,
 pub fn drainPeerMail(storage: *Store) !void {
     while (try storage.nextDelivery()) |mail| switch (mail.row.kind) {
         .stop => try deliverStop(storage, &mail),
-        .create => switch (storage.receiveCreateMail(&mail, .{})) {
-            .applied, .replayed => try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{})),
-            else => return error.CanonicalStoreFailure,
-        },
+        .create => try storage.deliverCreate(&mail, .{}),
         .message => _ = try finishMessage(storage, &mail, null),
         .ending, .input, .event, .owed => {
             try std.testing.expectEqual(.applied, try storage.receiveEnding(&mail, null, .{}));
@@ -1083,6 +1080,31 @@ pub fn failReadsExcept(storage: *Store, comptime table: []const u8, comptime col
     try sqlite.exec(storage.sqliteDatabase(), "ALTER TABLE " ++ table ++ " RENAME TO " ++ hidden);
     try sqlite.exec(storage.sqliteDatabase(), view);
 }
+
+pub const LostCommitReply = struct {
+    committed: bool = false,
+
+    pub fn arm(loss: *LostCommitReply, storage: *Store) void {
+        switch (storage.engine) {
+            .sqlite => _ = sqlite.c.sqlite3_wal_hook(storage.sqliteDatabase(), loseWalReply, loss),
+            .mysql => |*mysql| mysql.loseCommitReplyForTesting(),
+        }
+    }
+
+    fn loseWalReply(context: ?*anyopaque, db: ?*sqlite.c.sqlite3, _: [*c]const u8, _: c_int) callconv(.c) c_int {
+        const loss: *LostCommitReply = @ptrCast(@alignCast(context.?));
+        loss.committed = true;
+        _ = sqlite.c.sqlite3_wal_hook(db, null, null);
+        return sqlite.c.SQLITE_IOERR;
+    }
+
+    pub fn expectLost(loss: *const LostCommitReply, storage: *Store) !void {
+        switch (storage.engine) {
+            .sqlite => try std.testing.expect(loss.committed),
+            .mysql => |mysql| try std.testing.expectEqual(error.CommitOutcomeUnknown, mysql.state.failure.?),
+        }
+    }
+};
 
 pub fn failCommits(storage: *Store, armed: bool) void {
     const hook: ?*const fn (?*anyopaque) callconv(.c) c_int = if (armed) refuseCommit else null;

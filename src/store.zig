@@ -154,6 +154,7 @@ pub const testingBytesContent = store_test_fixtures.testingBytesContent;
 pub const testingContentReference = store_test_fixtures.testingContentReference;
 pub const testingConfigurePeerSender = store_test_fixtures.configurePeerSender;
 pub const testingProposeMessageAgentCalls = store_test_fixtures.proposeMessageAgentCalls;
+pub const testingPostConfigure = store_test_fixtures.TestingReservation.postConfigure;
 pub const testingConflictingStop = store_test_fixtures.conflictingStop;
 pub const testingCompleteSessionStop = store_test_fixtures.completeSessionStop;
 pub const ActionSettlement = action_domain.ActionSettlement;

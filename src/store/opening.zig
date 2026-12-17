@@ -23,6 +23,7 @@ pub fn openTarget(self: *Store, io: std.Io, target: Target, selector: []const u8
     if (options.host_tool_set) |offered| try saveHostToolSet(self, offered) else {
         self.adoptHostTools(.{ .set_id = 0, .verified_builtins = true });
     }
+    try self.recoverCreates();
     for ([_]bool{ false, true }) |authorized| {
         var after: u64 = 0;
         while (try retireOne(self, .{ .after = after, .authorized = authorized })) |id| after = id;

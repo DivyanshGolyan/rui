@@ -2579,7 +2579,10 @@ noinline fn deliverPeerMessage(run: *Run, mail: *const store_module.Delivery) !b
     defer arena.deinit();
     const receipt = switch (mail.row.kind) {
         .stop => store.receiveStop(mail, faults),
-        .create => store.receiveCreateMail(mail, faults),
+        .create => {
+            store.deliverCreate(mail, faults) catch return error.CanonicalStoreFailure;
+            return true;
+        },
         .message => blk: {
             if (try store.readReceipt(mail)) |saved| return store.recordReceipt(saved, faults);
             const text = try store.readPeerMessage(arena.allocator(), mail);
@@ -6298,6 +6301,38 @@ test "message_agent live delivery drains the older pair head and the pump resume
     try std.testing.expectEqual(4, try count(&storage, "SELECT count(*) FROM admission WHERE sender_session_ref=?1", .{caller.slice()}));
     try std.testing.expectEqual(4, try count(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='succeeded'", .{}));
     try std.testing.expect(host.lifecycle.launchAllowed());
+}
+
+test "creation pump installs and acknowledges once or fences dispatch on damaged mail" {
+    const testing = store_module.testing;
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            for ([_]bool{ false, true }) |damaged| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: store_module.Store = undefined;
+                try testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const mail = try store_module.testingPostConfigure(&storage);
+                if (damaged) {
+                    try testing.exec(&storage, "UPDATE session_outbox SET cause_position=cause_position+1 WHERE kind='create'", .{});
+                    try expectDeliveryFence(&storage);
+                    try std.testing.expect(storage.isFenced());
+                    continue;
+                }
+                var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage };
+                var parts: TestParts = undefined;
+                parts.attach(&host, undefined);
+                var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .custody = undefined };
+                var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .mcp = undefined, .attempts = undefined, .fenced = false };
+                try std.testing.expect(try native.deliverOnePeerMessage());
+                try std.testing.expect(!try native.deliverOnePeerMessage());
+                try std.testing.expect(host.lifecycle.launchAllowed());
+                try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND created_seq=?2", .{ mail.target(), mail.row.target_seq }));
+                try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE kind='create' AND answer=1 AND reply_code='created'", .{}));
+            }
+        }
+    }.run);
 }
 
 test "stop delivery fences dispatch on a conflicting receipt and still fences after restart" {

@@ -1344,7 +1344,51 @@ pub const Store = struct {
     }
 
     const ReceiveCreate = command_domain.ReceiveCreate;
-    const CreateMode = union(enum) { receive, abort, delivery: u64 };
+    const CreateMode = union(enum) { receive, abort, delivery: u64, pending: *const peer.Envelope };
+
+    pub fn recoverCreates(self: *Store) !void {
+        return self.queue().run(recoverCreatesHeld, .{self});
+    }
+
+    fn recoverCreatesHeld(self: *Store) !void {
+        try self.settle();
+        var mail: ?peer.Envelope = null;
+        {
+            const entry = try enter(self, .none);
+            defer entry.release();
+            var access: EdgeReadAccess = .open(&entry);
+            defer access.deinit();
+            try entry.finish(Ordinary.none, command_domain.pendingCreate(&access, &self.identities().discovery, &mail));
+        }
+        if (mail) |*pending| try self.deliverCreateHeld(pending, .{});
+    }
+
+    pub fn deliverCreate(self: *Store, mail: *const peer.Envelope, faults: Faults) !void {
+        return self.queue().run(deliverCreateHeld, .{ self, mail, faults });
+    }
+
+    fn deliverCreateHeld(self: *Store, requested: *const peer.Envelope, faults: Faults) !void {
+        errdefer self.loss().fence(&self.fenced);
+        try self.settle();
+        std.debug.assert(self.shard().batch == .none);
+        const key = try command_domain.CreateIdentity.mailKey(requested);
+        var head: ?peer.Envelope = null;
+        try self.nextDeliveryHeld(requested.address(), &head);
+        const mail = if (head) |*value| value else {
+            const saved = try self.readReceiptHeld(requested, null) orelse return error.CorruptStore;
+            return self.verifyCreateHeld(&saved);
+        };
+        if (!std.meta.eql(mail.row, requested.row)) return error.CorruptStore;
+        var arena: std.heap.ArenaAllocator = .init(std.heap.c_allocator);
+        defer arena.deinit();
+        const input = try self.prepareCreateHeld(key, .{ .pending = mail }, arena.allocator());
+        if (input.operation != .replay) {
+            _ = try self.receiveCreateHeld(input, faults);
+            try self.settle();
+        }
+        const receipt = try self.readReceiptHeld(mail, null) orelse return error.CorruptStore;
+        _ = try self.completeCreateHeld(receipt, faults);
+    }
 
     pub fn receiveCreate(self: *Store, key: creation_domain.Key, faults: Faults) ReceiveCreate.Result {
         return self.decideCreate(key, .receive, faults);
@@ -1360,6 +1404,7 @@ pub const Store = struct {
     }
 
     pub fn abortCreate(self: *Store, key: creation_domain.Key, faults: Faults) ReceiveCreate.Result {
+        if (!@import("builtin").is_test) @compileError("test-only creation cancellation");
         return self.decideCreate(key, .abort, faults);
     }
 
@@ -1400,9 +1445,13 @@ pub const Store = struct {
         {
             var access: EdgeReadAccess = .open(entry);
             defer access.deinit();
-            try creation_domain.readCommand(&access, key, &identity.command, null);
-            try access.run();
-            if (mode == .delivery) try identity.checkCause(mode.delivery);
+            if (mode == .pending) {
+                try identity.readSender(&access, mode.pending, arena);
+            } else {
+                try creation_domain.readCommand(&access, key, &identity.command, null);
+                try access.run();
+                if (mode == .delivery) try identity.checkCause(mode.delivery);
+            }
         }
         {
             var access: EdgeReadAccess = .open(entry);
@@ -1417,11 +1466,11 @@ pub const Store = struct {
     }
 
     fn writeCreate(self: *Store, input: ReceiveCreate.Input, faults: Faults) ReceiveCreate.Result {
-        return self.queue().write(receiveCreateHeld, .{ self, input, faults });
+        return self.queue().write(receiveCreateHeld, .{ self, input, faults }) catch .infrastructure_failure;
     }
 
-    fn receiveCreateHeld(self: *Store, input: ReceiveCreate.Input, faults: Faults) ReceiveCreate.Result {
-        return transition.apply(self, ReceiveCreate, input, faults) catch .infrastructure_failure;
+    fn receiveCreateHeld(self: *Store, input: ReceiveCreate.Input, faults: Faults) !ReceiveCreate.Result {
+        return transition.apply(self, ReceiveCreate, input, faults);
     }
 
     pub const CreateForTesting = if (@import("builtin").is_test) struct {
@@ -1490,9 +1539,16 @@ pub const Store = struct {
     }
 
     fn completeReceipt(self: *Store, receipt: Ack.Input, faults: Faults) !Ack.Result {
-        const result = try self.queue().write(recordReceiptHeld, .{ self, receipt, faults });
-        if (receipt.mail.row.kind == .create) try self.settle();
-        if (result == .verify_create) try self.queue().run(verifyCreateHeld, .{ self, &receipt });
+        if (receipt.mail.row.kind == .create) return self.queue().run(completeCreateHeld, .{ self, receipt, faults });
+        return self.queue().write(recordReceiptHeld, .{ self, receipt, faults });
+    }
+
+    fn completeCreateHeld(self: *Store, receipt: Ack.Input, faults: Faults) !Ack.Result {
+        try self.settle();
+        std.debug.assert(self.shard().batch == .none);
+        const result = try self.recordReceiptHeld(receipt, faults);
+        try self.settle();
+        if (result == .verify_create) try self.verifyCreateHeld(&receipt);
         return result;
     }
 

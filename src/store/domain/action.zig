@@ -1000,6 +1000,14 @@ pub fn claimPeerAction(r: anytype, binding: ActionAttemptBinding, session: rsql.
     (try r.positions(session)).event(.action_attempted);
 }
 
+pub const pending_start = rsql.Read(.{
+    .sql = "SELECT action.session_ref,action.action_id,action.peer_outbox_id FROM action_operation action @index(action_operation_open) " ++
+        "WHERE " ++ rules.render(unresolved("action")) ++ " AND action.peer_outbox_id IS NOT NULL AND " ++ callNameSql("=?1") ++ " LIMIT 2",
+    .Args = struct { name_digest: [32]u8 },
+    .Row = struct { session_ref: Bounded(session_id.bytes), action_id: rsql.Positive, peer_outbox_id: rsql.Positive },
+    .cardinality = .optional,
+});
+
 pub const claimed_action = rsql.Read(.{
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",action.parent_operation_id,operation.turn_id,action.background_position IS NOT NULL AS background " ++
         "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++

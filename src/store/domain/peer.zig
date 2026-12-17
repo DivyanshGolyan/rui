@@ -136,8 +136,9 @@ const identity = rsql.Read(.{
 });
 
 const mail_columns = "SELECT sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind,since FROM session_outbox ";
+const pending_mail = mail_columns ++ "@index(session_outbox_pending) WHERE answer IS NULL ";
 const pending = rsql.Read(.{
-    .sql = mail_columns ++ "@index(session_outbox_pending) WHERE answer IS NULL ORDER BY outbox_id,sender_ref,sender_seq,target_ref,target_seq LIMIT 1",
+    .sql = pending_mail ++ "ORDER BY outbox_id,sender_ref,sender_seq,target_ref,target_seq LIMIT 1",
     .Args = struct {},
     .Row = struct {
         sender_ref: Ref,
@@ -151,6 +152,13 @@ const pending = rsql.Read(.{
         kind: Kind,
         since: ?rsql.Positive,
     },
+    .cardinality = .optional,
+});
+
+const pending_create = rsql.Read(.{
+    .sql = pending_mail ++ "AND kind='create' LIMIT 2",
+    .Args = struct {},
+    .Row = pending.Row,
     .cardinality = .optional,
 });
 
@@ -282,6 +290,13 @@ pub const Discovery = struct {
         try a.run();
         if (order.blocked) self.skipPairOnce(mail);
         return order.blocked;
+    }
+
+    pub fn pendingCreate(self: *Discovery, a: anytype) !?Envelope {
+        var found: pending.Result = null;
+        a.read(pending_create, .{}, &found);
+        const id = try self.run(a);
+        return try Envelope.fromRow(found orelse return null, id);
     }
 
     pub fn nextOnPair(self: *Discovery, a: anytype, address: Address) !?Envelope {

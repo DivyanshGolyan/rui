@@ -395,6 +395,9 @@ fn reservedFloor(case: *testing.Case) !void {
 
 pub fn measureCreate(meter: *@import("../tests.zig").RoundMeter, replies: *testing.ReplyDigest) !void {
     const storage = meter.storage;
+    meter.start();
+    try storage.recoverCreates();
+    try meter.stop(.recoverCreates);
     var request = try reservation(storage);
     try save(storage, &request);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -412,7 +415,7 @@ pub fn measureCreate(meter: *@import("../tests.zig").RoundMeter, replies: *testi
 
     try enqueue(storage);
     try testing.exec(storage, "INSERT INTO session_child(sender_ref,sender_seq,child_ref,child_seq) SELECT sender_ref,sender_seq,target_ref,target_seq FROM session_create", .{});
-    const mail = (try storage.nextDeliveryOnPair(try address(request.key))).?;
+    const mail = (try storage.nextDeliveryOnPair(try Reserve.address(request.key))).?;
     meter.start();
     const receipt = (try storage.readReceipt(&mail)).?;
     try meter.stop(.readCreateReceipt);
@@ -436,21 +439,30 @@ pub fn measureCreate(meter: *@import("../tests.zig").RoundMeter, replies: *testi
 }
 
 pub fn measureAgentFinish(case: *testing.Case, meter: *fixtures.RoundMeter, replies: *testing.ReplyDigest) !void {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: store.Store = undefined;
-    try testing.testingStore(case, &storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
-    const previous = meter.storage;
-    meter.storage = &storage;
-    defer meter.storage = previous;
-    const agent = try Agent.propose(&storage, &tmp, false);
-    const mail = try agent.post(&storage, true, true);
-    try std.testing.expectEqual(.applied, storage.receiveCreateMail(&mail, .{}));
-    const receipt = (try storage.readReceipt(&mail)).?;
-    meter.start();
-    try std.testing.expect(try replies.keep(storage.recordReceipt(receipt, .{})));
-    try meter.stop(.recordAgentCreation);
+    const Path = enum { record, deliver, installed };
+    for (std.enums.values(Path)) |path| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: store.Store = undefined;
+        try testing.testingStore(case, &storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        const previous = meter.storage;
+        meter.storage = &storage;
+        defer meter.storage = previous;
+        const agent = try Agent.propose(&storage, &tmp, false);
+        const mail = try agent.post(&storage, true, true);
+        if (path != .deliver) try std.testing.expectEqual(.applied, storage.receiveCreateMail(&mail, .{}));
+        if (path == .record) {
+            const receipt = (try storage.readReceipt(&mail)).?;
+            meter.start();
+            try std.testing.expect(try replies.keep(storage.recordReceipt(receipt, .{})));
+            try meter.stop(.recordAgentCreation);
+        } else {
+            meter.start();
+            try storage.deliverCreate(&mail, .{});
+            try meter.stop(if (path == .deliver) .deliverCreate else .resumeCreate);
+        }
+    }
 }
 
 test "creation request writers recheck the winning receipt without reading sender rows" {
@@ -607,136 +619,38 @@ fn personMessage(case: *testing.Case) !void {
         "WHERE s.session_ref='v948er' AND s.compaction_default_derived=1 AND r.revision=1 AND c.kind=2 AND c.accepted=1 AND c.created=1 AND c.revision=1 AND c.primary_content_id=m.content_id AND m.content_id=?1 AND m.source_kind=1 AND m.sender_session_ref IS NULL AND e.session_position=1 AND e.catalog_content_id=?2 AND m.admission_position=2 AND k.name='review'", .{ request.task_content_id.?, text }));
 }
 
-const send_create = @import("../rsql.zig").Write(.{
-    .sql = "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) " ++
-        "SELECT ?1,?2,?3,?4,?5,?1,?2,coalesce(action_id,target_seq),'create' FROM session_create " ++
-        "WHERE sender_ref=?1 AND sender_seq=?2 AND target_ref=?3 AND target_seq=?4 AND outbox_id=?5",
-    .Args = peer.Address,
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
-});
+const Reserve = fixtures.TestingReservation;
+const task = Reserve.task;
+pub const postConfigure = Reserve.postConfigure;
 
-fn address(key: creation.Key) !peer.Address {
-    return .{ .sender = try .from(&key.sender.ref), .sender_seq = key.sender.seq, .target = try .from(key.child()), .target_seq = key.target.seq, .id = key.outbox_id };
+fn checkReservation(self: *Reserve) !void {
+    const storage = self.configuring.storage;
+    self.prepare();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const tables = [_][]const u8{ "session", "session_state", "session_revision", "command", "admission", "context_capture", "conversation_entry", "session_child", "session_outbox", "action_operation" };
+    var rows: [tables.len]testing.TableRows = undefined;
+    for (tables, &rows) |table, *before| before.* = try testing.tableRows(storage, arena.allocator(), table);
+    {
+        const entry = try store.enter(storage, .none);
+        defer entry.release();
+        try fixtures.TestingScript(Reserve).run(&entry, self);
+    }
+    for (tables, &rows) |table, *before| try std.testing.expectEqualDeep(before.*, try testing.tableRows(storage, arena.allocator(), table));
+    const saved = try load(storage, arena.allocator(), self.key);
+    try std.testing.expectEqualStrings("v948er", self.key.child());
+    try std.testing.expectEqualStrings(self.command_key, saved.command_key.slice());
+    try std.testing.expectEqualDeep(self.digest, saved.input_digest);
+    try std.testing.expectEqual(self.source, saved.source);
+    try std.testing.expectEqual(self.task_id, saved.task_content_id);
+    try std.testing.expectEqual(self.configuring.configuration.instructions.state == .value, saved.supplied_instructions);
+    try std.testing.expectEqualDeep(self.importing.captures.items, saved.captures);
+    try expectAction(self.action, saved.action);
+    if (self.source == .configure) {
+        try std.testing.expectEqual(.applied, storage.receiveCreate(self.key, .{}));
+    } else try receiveOnlyChild(storage, &saved);
 }
 
-const Reserve = struct {
-    pub const Guards = error{ SessionUpdateFailed, StaleActionAttemptBinding };
-    configuring: fixtures.TestingConfiguring(struct {}),
-    publish: bool = false,
-    source: creation.Source,
-    command_key: []const u8,
-    digest: [32]u8,
-    action: ?creation.Action = null,
-    message: ?*const wire.ContentField = null,
-    bound: *const skills.Bound = &.{},
-    text: content.Import = undefined,
-    task_id: ?u64 = null,
-    importing: skills.ImportingBound = undefined,
-    key: creation.Key = undefined,
-
-    pub fn step(self: *Reserve, r: anytype, ran: u32) !fixtures.TestingAsk {
-        const Saving = @import("../domain/content_parts.zig").Saving;
-        const preparing = &self.configuring;
-        if (ran == 0) r.resetDeclarations();
-        if (preparing.frozen == null) {
-            if (try preparing.step(r, ran) == .round) return .round;
-            try std.testing.expect(preparing.frozen != null);
-            self.importing = try .init(r.declarationArena(), self.bound);
-            if (self.source != .configure) {
-                self.text = if (self.message) |field| content.sealedIdentity(field) else .ofBytes(task, false);
-                content.lookup(r, &self.text);
-                return .round;
-            }
-        } else if (self.task_id == null) {
-            self.task_id = if (self.message) |field|
-                try Saving.saveSealed(r, preparing.storage.io, &self.text, field, r.faults())
-            else
-                try Saving.saveBytes(r, &self.text, task, r.faults());
-        } else try self.importing.save(r, r.faults());
-        if (self.importing.lookupNext(r)) return .round;
-        const parent = &preparing.reads.inherited;
-        const request = try preparing.frozen.?.reservation(r.declarationArena(), .{
-            .sender = .{ .ref = parent.head.ref, .seq = parent.created_seq.get() },
-            .outbox_id = try r.identity(.outbox_id),
-            .source = self.source,
-            .command_key = self.command_key,
-            .input_digest = self.digest,
-            .task_content_id = self.task_id,
-            .action = self.action,
-            .captures = self.importing.captures.items,
-        });
-        try creation.save(r, request);
-        self.key = request.key;
-        if (self.publish) {
-            if (request.parent() != null) {
-                peer.Children.register(r, &request.key.sender.ref, request.key.child(), request.key.target.seq);
-                (try r.positions(parent.head)).event(.child_started);
-            }
-            if (request.action) |action| try actions.claimPeerAction(r, .{
-                .action_id = action.action_id,
-                .parent_operation_id = action.parent_operation_id,
-                .turn_id = action.turn_id,
-            }, parent.head, request.key.outbox_id);
-            r.write(send_create, try address(request.key));
-        }
-        return .commit;
-    }
-
-    fn prepare(self: *Reserve) void {
-        self.configuring.reserved_ref = "v948er".*;
-        self.configuring.parent_creation = switch (self.source) {
-            .configure, .message => .configure,
-            .attached_agent => .attached_agent,
-            .standalone_agent => .standalone_agent,
-        };
-    }
-
-    fn post(self: *Reserve) !peer.Envelope {
-        self.prepare();
-        self.publish = true;
-        const storage = self.configuring.storage;
-        {
-            const entry = try store.enter(storage, .none);
-            defer entry.release();
-            try fixtures.TestingScript(Reserve).run(&entry, self);
-        }
-        const mail = (try storage.nextDeliveryOnPair(try address(self.key))).?;
-        try std.testing.expectEqual(.create, mail.row.kind);
-        try std.testing.expectEqualDeep(self.key, try commands.CreateIdentity.mailKey(&mail));
-        try std.testing.expect(!mail.needsEnding());
-        return mail;
-    }
-
-    fn run(self: *Reserve) !void {
-        const storage = self.configuring.storage;
-        self.prepare();
-        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-        defer arena.deinit();
-        const tables = [_][]const u8{ "session", "session_state", "session_revision", "command", "admission", "context_capture", "conversation_entry", "session_child", "session_outbox", "action_operation" };
-        var rows: [tables.len]testing.TableRows = undefined;
-        for (tables, &rows) |table, *before| before.* = try testing.tableRows(storage, arena.allocator(), table);
-        {
-            const entry = try store.enter(storage, .none);
-            defer entry.release();
-            try fixtures.TestingScript(Reserve).run(&entry, self);
-        }
-        for (tables, &rows) |table, *before| try std.testing.expectEqualDeep(before.*, try testing.tableRows(storage, arena.allocator(), table));
-        const saved = try load(storage, arena.allocator(), self.key);
-        try std.testing.expectEqualStrings("v948er", self.key.child());
-        try std.testing.expectEqualStrings(self.command_key, saved.command_key.slice());
-        try std.testing.expectEqualDeep(self.digest, saved.input_digest);
-        try std.testing.expectEqual(self.source, saved.source);
-        try std.testing.expectEqual(self.task_id, saved.task_content_id);
-        try std.testing.expectEqual(self.configuring.configuration.instructions.state == .value, saved.supplied_instructions);
-        try std.testing.expectEqualDeep(self.importing.captures.items, saved.captures);
-        try expectAction(self.action, saved.action);
-        if (self.source == .configure) {
-            try std.testing.expectEqual(.applied, storage.receiveCreate(self.key, .{}));
-        } else try receiveOnlyChild(storage, &saved);
-    }
-};
-
-const task = "inspect the build";
 const initial: skills.Initial = .{ .ready = .{ .encoded = "catalog metadata", .instruction = "catalog instruction" } };
 const bound: skills.MessageCapture = .{ .bound = .{
     .skills = &.{ .{ .name = "review", .bytes = "review notes" }, .{ .name = "build", .bytes = "build notes" } },
@@ -844,7 +758,7 @@ fn clientCreation(case: *testing.Case) !void {
             }
             try checkDelivery(&storage, true);
         } else {
-            try reserve.run();
+            try checkReservation(&reserve);
             try std.testing.expectEqualStrings("unpublished", receipt.tools.slice());
         }
         try configure.key.set("local-config");
@@ -877,27 +791,13 @@ fn checkDelivery(storage: *store.Store, created: bool) !void {
     const n: u64 = @intFromBool(created);
     const code: []const u8 = if (created) "created" else "aborted";
     try std.testing.expectEqual(n, try testing.queryU64(storage, "SELECT count(*) FROM session WHERE session_ref='v948er'", .{}));
-    try std.testing.expectEqual(1, try testing.queryU64(storage, "SELECT count(*) FROM command WHERE target='v948er' AND accepted=?1", .{n}));
+    try std.testing.expectEqual(1, try testing.queryU64(storage, "SELECT count(*) FROM command WHERE target='v948er' AND kind IN (1,2) AND accepted=?1", .{n}));
     try std.testing.expectEqual(1, try testing.queryU64(storage, "SELECT count(*) FROM session_outbox WHERE kind='create' AND answer=?1 AND reply_code=?2", .{ n, code }));
     try std.testing.expectEqual(1, try testing.queryU64(storage, "SELECT count(*) FROM session_child WHERE child_ref='v948er' AND retired=?1", .{1 - n}));
 }
 
-pub fn postConfigure(storage: *store.Store) !peer.Envelope {
-    const parent = try testing.configureTestSession(storage, "parent");
-    return postAttached(storage, parent.slice());
-}
-
 fn postAttached(storage: *store.Store, parent: []const u8) !peer.Envelope {
-    var configure: wire.ConfigureCommand = .{ .configuration = try fixtures.testingAgentSpec(&.{}, "ask"), .key = try .from("request") };
-    configure.configuration.parent.state = .value;
-    try configure.configuration.parent.value.set(parent);
-    var reserve: Reserve = .{
-        .configuring = .{ .storage = storage, .session = "", .configuration = &configure.configuration },
-        .source = .configure,
-        .command_key = configure.key.slice(),
-        .digest = configure.semanticDigest(),
-    };
-    return reserve.post();
+    return Reserve.postClient(storage, parent, .configure, "v948er".*);
 }
 
 test "creation delivery acknowledges an abort and retires only its attached birth" {
@@ -920,9 +820,7 @@ test "creation delivery acknowledges an abort and retires only its attached birt
             opened = false;
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             opened = true;
-            try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE answer IS NULL AND reply_code IS NULL", .{}));
-            try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM session_child WHERE retired=0", .{}));
-            try testing.drainPeerMail(&storage);
+            try checkDelivery(&storage, false);
             try std.testing.expectEqual(.replayed, storage.receiveCreateMail(&mail, .{}));
             try std.testing.expect(try storage.recordReceipt(pending, .{}));
             try std.testing.expectEqual(.aborted, (try storage.finishCreate(&mail, null, .{})).?);
@@ -964,7 +862,7 @@ fn agentTask(case: *testing.Case) !void {
             .action = binding,
             .bound = &bound.bound,
         };
-        try reserve.run();
+        try checkReservation(&reserve);
         try std.testing.expectEqual(.started, try storage.startAgentWithInitialSkills(action.binding, parent.slice(), task, attached, &spec, commits.callback(), catalog, &bound, .{}));
         try compareChild(&storage, commits.calls[0].session.slice(), reserve.source, catalog != null);
     }
@@ -1484,6 +1382,193 @@ test "creation Stop deferral skips the pair once, wraps to create and preserves 
             try deliverOnce(&storage, &stop);
             try testing.drainPeerMail(&storage);
             try std.testing.expectEqual(2, try testing.queryU64(&storage, "SELECT count(*) FROM command WHERE session_ref=?1 AND stop_position IS NOT NULL AND parent_caused=1", .{create.target()}));
+        }
+    }.run);
+}
+
+const Crash = enum { posted, rolled_back_c, lost_c, installed, rolled_back_f, lost_f, finished };
+
+fn crashAt(storage: *store.Store, mail: *const peer.Envelope, crash: Crash) !void {
+    switch (crash) {
+        .posted => return,
+        .installed, .rolled_back_f, .lost_f => {
+            try std.testing.expectEqual(.applied, storage.receiveCreateMail(mail, .{}));
+            if (crash == .installed) return;
+        },
+        .finished => return storage.deliverCreate(mail, .{}),
+        .rolled_back_c, .lost_c => {},
+    }
+    if (crash == .lost_c or crash == .lost_f) {
+        var loss: testing.LostCommitReply = .{};
+        loss.arm(storage);
+        if (storage.deliverCreate(mail, .{})) return error.ExpectedLostCommit else |_| {}
+        try loss.expectLost(storage);
+    } else {
+        try std.testing.expectError(error.InjectedCommitFailure, storage.deliverCreate(mail, .{ .before_commit = true }));
+    }
+    try std.testing.expect(storage.isFenced());
+    try std.testing.expectError(error.StoreFenced, storage.nextDelivery());
+}
+
+test "creation reopen settles each agent commit boundary and replays one answer twice" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            for (std.enums.values(Crash)) |crash| {
+                errdefer std.debug.print("creation crash at {s}\n", .{@tagName(crash)});
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: store.Store = undefined;
+                try testing.testingStore(case, &storage, &tmp, std.testing.io);
+                var opened = true;
+                defer if (opened) storage.close() catch {};
+                const agent = try Agent.propose(&storage, &tmp, false);
+                const attached = crash != .lost_f and crash != .posted and crash != .rolled_back_c;
+                const mail = try agent.post(&storage, attached, true);
+                const position = try testing.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{agent.parent.slice()});
+                try crashAt(&storage, &mail, crash);
+                if (crash == .installed) try testing.exec(&storage, "DELETE FROM session_create_capture", .{});
+                opened = false;
+                if (case.engine == .mysql and (crash == .lost_c or crash == .lost_f)) {
+                    try std.testing.expectError(error.StoreCloseFailed, storage.close());
+                } else try storage.close();
+                for (0..2) |_| {
+                    try testing.testingStore(case, &storage, &tmp, std.testing.io);
+                    defer storage.close() catch unreachable;
+                    try std.testing.expect(try storage.nextDelivery() == null);
+                    try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND created_seq=?2", .{ mail.target(), mail.row.target_seq }));
+                    try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM command WHERE target=?1 AND created=1 AND accepted=1", .{mail.target()}));
+                    try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{mail.target()}));
+                    try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE kind='create' AND answer=1 AND reply_code='created'", .{}));
+                    try std.testing.expectEqual(@intFromBool(attached), try testing.queryU64(&storage, "SELECT count(*) FROM session_child WHERE retired=0", .{}));
+                    try agent.expectResult(&storage, mail.target(), mail.address().id);
+                    try std.testing.expectEqual(position + 1, try testing.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{agent.parent.slice()}));
+                    const generation = storage.commitGeneration();
+                    try storage.deliverCreate(&mail, .{});
+                    try std.testing.expectEqual(generation, storage.commitGeneration());
+                }
+            }
+        }
+    }.run);
+}
+
+test "creation reopen finishes Configure and Message before a later Stop and leaves it for the pump" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            for ([_]creation.Source{ .configure, .message }) |source| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: store.Store = undefined;
+                const mail = blk: {
+                    try testing.testingStore(case, &storage, &tmp, std.testing.io);
+                    defer storage.close() catch unreachable;
+                    const parent = try testing.configureTestSession(&storage, "parent");
+                    const mail = try Reserve.postClient(&storage, parent.slice(), source, "v948er".*);
+                    var stop = try fixtures.completeSessionStop("later-stop", parent.slice());
+                    try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+                    break :blk mail;
+                };
+                for (0..2) |attempt| {
+                    try testing.testingStore(case, &storage, &tmp, std.testing.io);
+                    defer storage.close() catch unreachable;
+                    const stop = try pendingStop(&storage, &mail);
+                    try std.testing.expectEqualDeep(stop.address(), (try storage.nextDelivery()).?.address());
+                    const replay = (try storage.finishCreate(&mail, null, .{})).?;
+                    switch (source) {
+                        .configure => try std.testing.expect(replay.configure.replayed),
+                        .message => {
+                            try std.testing.expect(replay.message.replayed);
+                            try std.testing.expectEqual(replay.message.admission_id, try testing.queryU64(&storage, "SELECT admission_id FROM admission WHERE session_ref=?1", .{mail.target()}));
+                        },
+                        else => unreachable,
+                    }
+                    if (attempt == 1) {
+                        try deliverOnce(&storage, &stop);
+                        try checkDelivery(&storage, true);
+                    }
+                }
+            }
+        }
+    }.run);
+}
+
+test "creation open rejects orphan claims, multiple births and damaged sender evidence and closes the Store" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            const Damage = enum { orphan, multiple, header, claim, edge, birth };
+            for (std.enums.values(Damage)) |damage| {
+                errdefer std.debug.print("damaged creation {s}\n", .{@tagName(damage)});
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: store.Store = undefined;
+                {
+                    try testing.testingStore(case, &storage, &tmp, std.testing.io);
+                    defer storage.close() catch unreachable;
+                    const agent = try Agent.propose(&storage, &tmp, false);
+                    _ = try agent.post(&storage, true, false);
+                    switch (damage) {
+                        .orphan => try testing.exec(&storage, "DELETE FROM session_outbox WHERE kind='create'", .{}),
+                        .multiple => _ = try Reserve.postClient(&storage, agent.parent.slice(), .configure, "k7m2qx".*),
+                        .header => try testing.exec(&storage, "UPDATE session_create SET turn_id=turn_id+1", .{}),
+                        .claim => try testing.exec(&storage, "UPDATE action_operation SET peer_outbox_id=peer_outbox_id+1", .{}),
+                        .edge => try testing.exec(&storage, "UPDATE session_child SET retired=1", .{}),
+                        .birth => {
+                            try testing.exec(&storage, "UPDATE session_outbox SET sender_seq=sender_seq+1,origin_seq=origin_seq+1", .{});
+                            try testing.exec(&storage, "UPDATE session_create SET sender_seq=sender_seq+1", .{});
+                            try testing.exec(&storage, "UPDATE session_child SET sender_seq=sender_seq+1", .{});
+                        },
+                    }
+                }
+                for (0..2) |_| try std.testing.expectError(error.CorruptStore, testing.testingStore(case, &storage, &tmp, std.testing.io));
+            }
+        }
+    }.run);
+}
+
+test "creation directed delivery settles a deferred predecessor and commits C and F separately" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: store.Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const mail = try postConfigure(&storage);
+            const deferral = storage.queue().deferOnThisThread();
+            defer deferral.end();
+            _ = try testing.configureTestSession(&storage, "unrelated");
+            const ticket = try storage.durableTicket();
+            const before = storage.commitGeneration();
+            const commits = if (storage.engine == .mysql) storage.engine.mysql.state.commit_seq else 0;
+            const grouped = storage.engine.inTransaction();
+            try storage.deliverCreate(&mail, .{});
+            try std.testing.expectEqual(store.TicketState.durable, storage.ticketState(ticket));
+            try std.testing.expectEqual(before + 2, storage.commitGeneration());
+            try std.testing.expectEqual(storage.commitGeneration(), storage.settledGeneration());
+            try std.testing.expect(!storage.engine.inTransaction());
+            if (storage.engine == .mysql) try std.testing.expectEqual(commits + 2 + @intFromBool(grouped), storage.engine.mysql.state.commit_seq);
+            try checkDelivery(&storage, true);
+        }
+    }.run);
+}
+
+test "creation recovery ignores a quiet pump and directed replay requires the saved answer" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: store.Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const mail = try postConfigure(&storage);
+            try testing.exec(&storage, "UPDATE session_outbox SET answer=1,reply_code='created'", .{});
+            try std.testing.expect(try storage.nextDelivery() == null);
+            try testing.exec(&storage, "UPDATE session_outbox SET answer=NULL,reply_code=NULL", .{});
+            try std.testing.expect(try storage.nextDelivery() == null);
+            try storage.recoverCreates();
+            try checkDelivery(&storage, true);
+            try testing.exec(&storage, "UPDATE session_outbox SET answer=0,reply_code='aborted'", .{});
+            try std.testing.expectError(error.CorruptStore, storage.deliverCreate(&mail, .{}));
+            try std.testing.expect(storage.isFenced());
         }
     }.run);
 }

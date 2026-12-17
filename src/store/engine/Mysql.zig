@@ -259,6 +259,12 @@ pub fn loopPlanner(self: *const Mysql, now: i64) @import("../loop_plans.zig").Pl
     return .{ .mysql = .{ .bound = .{ .now = now, .served = self.state.served, .pauses = self.state.pauses }, .plan = self.touchOracle().plan } };
 }
 
+pub fn loseCommitReplyForTesting(self: *Mysql) void {
+    if (!is_test) @compileError("test-only commit fault");
+    self.state.testing_drop = .after_commit;
+    self.state.login = null;
+}
+
 pub fn clearTouchOracleForTesting(self: *Mysql) void {
     const oracle = self.touchOracle();
     oracle.lock();

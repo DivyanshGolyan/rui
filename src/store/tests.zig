@@ -877,6 +877,138 @@ pub fn TestingScript(comptime Body: type) type {
     };
 }
 
+pub const TestingReservation = struct {
+    const creation = @import("domain/creation.zig");
+    const peer = @import("domain/peer.zig");
+    const wire = @import("../content_custody.zig");
+    pub const task = "inspect the build";
+
+    pub const Guards = error{ SessionUpdateFailed, StaleActionAttemptBinding };
+    configuring: TestingConfiguring(struct {}),
+    publish: bool = false,
+    source: creation.Source,
+    command_key: []const u8,
+    digest: [32]u8,
+    action: ?creation.Action = null,
+    message: ?*const wire.ContentField = null,
+    bound: *const skills_fixture_domain.Bound = &.{},
+    text: content_domain.Import = undefined,
+    task_id: ?u64 = null,
+    importing: skills_fixture_domain.ImportingBound = undefined,
+    key: creation.Key = undefined,
+
+    pub fn step(self: *TestingReservation, r: anytype, ran: u32) !TestingAsk {
+        const Saving = @import("domain/content_parts.zig").Saving;
+        const preparing = &self.configuring;
+        if (ran == 0) r.resetDeclarations();
+        if (preparing.frozen == null) {
+            if (try preparing.step(r, ran) == .round) return .round;
+            try std.testing.expect(preparing.frozen != null);
+            self.importing = try .init(r.declarationArena(), self.bound);
+            if (self.source != .configure) {
+                self.text = if (self.message) |field| content_domain.sealedIdentity(field) else .ofBytes(task, false);
+                content_domain.lookup(r, &self.text);
+                return .round;
+            }
+        } else if (self.task_id == null) {
+            self.task_id = if (self.message) |field|
+                try Saving.saveSealed(r, preparing.storage.io, &self.text, field, r.faults())
+            else
+                try Saving.saveBytes(r, &self.text, task, r.faults());
+        } else try self.importing.save(r, r.faults());
+        if (self.importing.lookupNext(r)) return .round;
+        const parent = &preparing.reads.inherited;
+        const request = try preparing.frozen.?.reservation(r.declarationArena(), .{
+            .sender = .{ .ref = parent.head.ref, .seq = parent.created_seq.get() },
+            .outbox_id = try r.identity(.outbox_id),
+            .source = self.source,
+            .command_key = self.command_key,
+            .input_digest = self.digest,
+            .task_content_id = self.task_id,
+            .action = self.action,
+            .captures = self.importing.captures.items,
+        });
+        try creation.save(r, request);
+        self.key = request.key;
+        if (self.publish) {
+            if (request.parent() != null) {
+                peer.Children.register(r, &request.key.sender.ref, request.key.child(), request.key.target.seq);
+                (try r.positions(parent.head)).event(.child_started);
+            }
+            if (request.action) |action| try action_domain.claimPeerAction(r, .{
+                .action_id = action.action_id,
+                .parent_operation_id = action.parent_operation_id,
+                .turn_id = action.turn_id,
+            }, parent.head, request.key.outbox_id);
+            r.write(send_create, try address(request.key));
+        }
+        return .commit;
+    }
+
+    pub fn prepare(self: *TestingReservation) void {
+        if (self.configuring.reserved_ref == null) self.configuring.reserved_ref = "v948er".*;
+        self.configuring.parent_creation = switch (self.source) {
+            .configure, .message => .configure,
+            .attached_agent => .attached_agent,
+            .standalone_agent => .standalone_agent,
+        };
+    }
+
+    pub fn post(self: *TestingReservation) !peer.Envelope {
+        self.prepare();
+        self.publish = true;
+        const storage = self.configuring.storage;
+        {
+            const entry = try store_core.enter(storage, .none);
+            defer entry.release();
+            try TestingScript(TestingReservation).run(&entry, self);
+        }
+        const mail = (try storage.nextDeliveryOnPair(try address(self.key))).?;
+        try std.testing.expectEqual(.create, mail.row.kind);
+        try std.testing.expectEqualDeep(self.key, try command_domain.CreateIdentity.mailKey(&mail));
+        try std.testing.expect(!mail.needsEnding());
+        return mail;
+    }
+
+    const send_create = rsql.Write(.{
+        .sql = "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) " ++
+            "SELECT ?1,?2,?3,?4,?5,?1,?2,coalesce(action_id,target_seq),'create' FROM session_create " ++
+            "WHERE sender_ref=?1 AND sender_seq=?2 AND target_ref=?3 AND target_seq=?4 AND outbox_id=?5",
+        .Args = peer.Address,
+        .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+    });
+
+    pub fn address(key: creation.Key) !peer.Address {
+        return .{ .sender = try .from(&key.sender.ref), .sender_seq = key.sender.seq, .target = try .from(key.child()), .target_seq = key.target.seq, .id = key.outbox_id };
+    }
+
+    pub fn postConfigure(storage: *Store) !peer.Envelope {
+        const parent = try store_testing.configureTestSession(storage, "parent");
+        return postClient(storage, parent.slice(), .configure, "v948er".*);
+    }
+
+    pub fn postClient(storage: *Store, parent: []const u8, source: creation.Source, ref: [6]u8) !peer.Envelope {
+        var spec = try testingAgentSpec(&.{}, "ask");
+        spec.parent.state = .value;
+        try spec.parent.value.set(parent);
+        const key: []const u8 = if (source == .configure) "request" else "client-message";
+        const configure: wire.ConfigureCommand = .{ .configuration = spec, .key = try .from(key) };
+        const message: wire.MessageCommand = .{
+            .configuration = spec,
+            .key = try .from(key),
+            .text = .{ .state = .value, .borrowed = task.ptr, .length = task.len, .digest = @import("../content_string.zig").digest(task) },
+        };
+        var reserve: TestingReservation = .{
+            .configuring = .{ .storage = storage, .session = "", .configuration = &spec, .reserved_ref = ref },
+            .source = source,
+            .command_key = key,
+            .digest = if (source == .configure) configure.semanticDigest() else message.semanticDigest(),
+            .message = if (source == .configure) null else &message.text,
+        };
+        return reserve.post();
+    }
+};
+
 pub fn TestingConfiguring(comptime Check: type) type {
     return struct {
         const Self = @This();
@@ -1433,6 +1565,9 @@ pub const EntryPoint = enum {
     deliverSessionForward,
     startAgent,
     findTools,
+    deliverCreate,
+    resumeCreate,
+    recoverCreates,
     discoverCreate,
     prepareCreate,
     prepareAbortCreate,
@@ -1554,6 +1689,9 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .deliverSessionForward = 2,
     .startAgent = 5,
     .findTools = 5,
+    .deliverCreate = 12,
+    .resumeCreate = 8,
+    .recoverCreates = 1,
     .discoverCreate = 1,
     .prepareCreate = 4,
     .prepareAbortCreate = 2,

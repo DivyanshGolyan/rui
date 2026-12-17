@@ -1276,6 +1276,17 @@ pub const CreateDiscovery = struct {
 
 const CreateResult = enum { applied, replayed, aborted, infrastructure_failure };
 
+pub fn pendingCreate(a: anytype, discovery: *peer.Discovery, out: *?peer.Envelope) !void {
+    var start: action_domain.pending_start.Result = null;
+    a.read(action_domain.pending_start, .{ .name_digest = content_string.digest("start_agent") }, &start);
+    out.* = try discovery.pendingCreate(a);
+    if (start) |claim| {
+        const row = if (out.*) |*mail| &mail.row else return error.CorruptStore;
+        if (!claim.session_ref.eql(row.sender_ref.slice()) or claim.peer_outbox_id != row.outbox_id or
+            claim.action_id != row.cause_position) return error.CorruptStore;
+    }
+}
+
 pub const CreateIdentity = struct {
     key: creation_domain.Key,
     command: creation_domain.Command,
@@ -1304,6 +1315,22 @@ pub const CreateIdentity = struct {
             var buffer: [idempotency_key.max_bytes]u8 = undefined;
             if (!c.command_key.eql(startAgentKey(&buffer, action))) return error.CorruptStore;
         }
+    }
+
+    pub fn readSender(id: *CreateIdentity, a: anytype, mail: *const peer.Envelope, arena: std.mem.Allocator) !void {
+        const edge = try arena.create(peer.Children);
+        edge.* = .{};
+        var pending: peer.pending_completion.Result = null;
+        var claim: action_domain.claimed_action.Result = null;
+        try creation_domain.readCommand(a, id.key, &id.command, null);
+        a.read(peer.pending_completion, mail.address(), &pending);
+        edge.checkCreate(a, mail);
+        readClaim(a, mail, .start_agent, &claim);
+        try a.run();
+        try id.checkCause(mail.row.cause_position.get());
+        const saved = pending orelse return error.CorruptStore;
+        if (!matchesRequest(mail, &saved)) return error.CorruptStore;
+        try checkCreateSender(&id.command, &saved, edge, &claim);
     }
 
     fn probe(id: *const CreateIdentity, a: anytype) !?CreateResult {
@@ -2456,6 +2483,26 @@ pub fn mailDigest(mail: *const peer.Envelope) [32]u8 {
     return bytes;
 }
 
+fn readClaim(r: anytype, mail: *const peer.Envelope, tool: action_domain.CoreTool, claim: *action_domain.claimed_action.Result) void {
+    const row = &mail.row;
+    r.read(action_domain.claimed_action, .{
+        .action_id = row.cause_position.get(),
+        .sender = row.sender_ref.slice(),
+        .birth = row.sender_seq,
+        .outbox_id = row.outbox_id.get(),
+        .name_digest = content_string.digest(@tagName(tool)),
+    }, claim);
+}
+
+fn checkCreateSender(header: *const creation_domain.Command, pending: *const peer.pending_completion.Row, edge: *const peer.Children, claim: *const action_domain.claimed_action.Result) !void {
+    const attached = header.source != .standalone_agent;
+    if (!pending.live or edge.matches.count != @intFromBool(attached)) return error.CorruptStore;
+    if (header.source.agent() != (claim.* != null)) return error.CorruptStore;
+    if (claim.*) |start| {
+        if (header.parent_operation_id != start.parent_operation_id.get() or header.turn_id != start.turn_id.get()) return error.CorruptStore;
+    }
+}
+
 fn matchesRequest(mail: *const peer.Envelope, saved: *const peer.pending_completion.Row) bool {
     const row = &mail.row;
     return saved.kind == row.kind and saved.cause_position == row.cause_position and
@@ -2614,27 +2661,18 @@ pub const AcknowledgeDelivery = struct {
                 try creation_domain.readCommand(r, id.key, &t.create.header, if (with_choice) &t.create.saved else null);
                 t.create.edge.checkCreate(r, mail);
             }
-            if (t.claimTool()) |tool| r.read(action_domain.claimed_action, .{
-                .action_id = row.cause_position.get(),
-                .sender = row.sender_ref.slice(),
-                .birth = row.sender_seq,
-                .outbox_id = row.outbox_id.get(),
-                .name_digest = content_string.digest(@tagName(tool)),
-            }, &t.claim);
+            if (t.claimTool()) |tool| readClaim(r, mail, tool, &t.claim);
             return .{ .round = .facts };
         };
         if (at == .facts) {
             if (row.kind == .create and !creation_domain.matchesCommand(&t.input.creation.?.command, &t.create.header)) return error.CorruptStore;
             const pending = t.pending orelse return .{ .done = t.declined(error.DeliveryAlreadyAnswered) };
             if (!matchesRequest(mail, &pending)) return error.CorruptStore;
-            if (row.kind == .create) {
-                const attached = t.create.header.source != .standalone_agent;
-                if (!pending.live or t.create.edge.matches.count != @intFromBool(attached)) return error.CorruptStore;
-            }
+            if (row.kind == .create) try checkCreateSender(&t.create.header, &pending, &t.create.edge, &t.claim);
             if (pending.live and t.claimTool() != null) {
                 const claim = if (t.claim) |*value| value else return error.CorruptStore;
                 t.text = if (row.kind == .create)
-                    try t.agentOutcome(r, claim)
+                    try t.agentOutcome(r)
                 else
                     try messageOutcome(&t.buffer, mail.target(), &t.input.reply);
                 r.read(turn_domain.stopped_turn, .{ .turn_id = claim.turn_id.get(), .resolving_action_id = row.cause_position.get() }, &t.stopped);
@@ -2652,9 +2690,7 @@ pub const AcknowledgeDelivery = struct {
         return if (t.input.creation.?.command.source.agent()) .start_agent else null;
     }
 
-    fn agentOutcome(t: *AcknowledgeDelivery, r: *transition.Round(AcknowledgeDelivery), claim: *const action_domain.claimed_action.Row) ![]const u8 {
-        const header = &t.create.header;
-        if (header.parent_operation_id != claim.parent_operation_id.get() or header.turn_id != claim.turn_id.get()) return error.CorruptStore;
+    fn agentOutcome(t: *AcknowledgeDelivery, r: *transition.Round(AcknowledgeDelivery)) ![]const u8 {
         if (!t.input.reply.accepted) return "Agent creation aborted.";
         const saved = &t.create.saved;
         if ((saved.model == null) != (saved.provider == null)) return error.CorruptStore;
