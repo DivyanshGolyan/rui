@@ -120,6 +120,7 @@ switching: ?Switch = null,
 session_keys: ?Keys = null,
 session_readiness: Readiness = .immediate,
 settings_page: AppSettings = .{},
+before_settings: WindowFocus = .{},
 settings_hold: Dialog.Hold = .{},
 sign_in: ?vxfw.Widget = null,
 input: app_input.State = .{},
@@ -267,8 +268,25 @@ pub fn focusInput(self: *Self, ctx: *vxfw.EventContext) !void {
     try self.navigate(ctx, .focus_input);
 }
 
+pub const WindowFocus = struct {
+    list: bool = false,
+    feed: bool = false,
+};
+
+pub fn windowFocus(self: *const Self) WindowFocus {
+    if (self.input.settingsOpen()) return self.before_settings;
+    return .{ .list = self.input.listFocused() or self.input.area == .settings_row, .feed = self.input.field == .feed };
+}
+
+pub fn resumeFocus(self: *Self, ctx: *vxfw.EventContext, saved: WindowFocus, draft: bool) !void {
+    if (!self.input.onMain() or self.session == null) return;
+    if (saved.feed and !draft) try self.navigate(ctx, .focus_feed);
+    if (saved.list) try self.focusSearch(ctx);
+}
+
 pub fn openSettings(self: *Self, ctx: *vxfw.EventContext) !void {
     try self.settings_page.show();
+    self.before_settings = self.windowFocus();
     self.closeMainPresentation();
     try self.navigate(ctx, .open_settings);
 }
@@ -1242,7 +1260,10 @@ test "App root opens settings in both layouts and Escape, or a click on the edge
         const draw_context: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 20 }, .cell_size = .{} };
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         _ = try root.widget().draw(draw_context);
+        root.input.area = .list;
+        root.input.field = .feed;
         try root.openSettings(&ctx);
+        try std.testing.expectEqualDeep(WindowFocus{ .list = true, .feed = true }, root.windowFocus());
         try std.testing.expect(root.input.layer.settingsOpen());
         try std.testing.expect(ctx.cmds.items[0].request_focus.eql(root.settings_page.widget()));
         try std.testing.expectEqual(width >= split_at, root.listVisible());
@@ -1421,6 +1442,20 @@ test "App root closes settings with Escape even while an Upgrade could be cancel
     try std.testing.expect(ctx.consume_event);
     try std.testing.expectEqual(@as(usize, 1), fixture.escapes);
     try std.testing.expectEqual(@as(usize, 1), session.escapes);
+}
+
+test "upgrade window restores the chat field under list focus and drops unavailable feed focus" {
+    const pane: vxfw.Text = .{ .text = "Chat" };
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = std.testing.allocator, .cmds = .empty };
+    defer ctx.cmds.deinit(std.testing.allocator);
+    for ([_]bool{ false, true }) |list| {
+        for ([_]bool{ false, true }) |draft| {
+            var root: Self = .{ .overview = pane.widget(), .list = pane.widget(), .session = pane.widget() };
+            const intent: WindowFocus = .{ .list = list, .feed = true };
+            try root.resumeFocus(&ctx, intent, draft);
+            try std.testing.expectEqualDeep(WindowFocus{ .list = list, .feed = !draft }, root.windowFocus());
+        }
+    }
 }
 
 test "App root keeps settings focus while a hidden Session ticks and retains other commands" {
