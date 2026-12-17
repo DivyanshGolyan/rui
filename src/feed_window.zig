@@ -106,7 +106,7 @@ const ImageStrip = struct {
 };
 
 pub const Images = struct {
-    labelled: bool = false,
+    mode: part_text.ImageMode = .none,
     shown: [max_row_images]Image = undefined,
     count: u8 = 0,
     total: u32 = 0,
@@ -439,7 +439,7 @@ pub const Window = struct {
 
     fn labelledItem(self: *const Window, index: usize) ?ImageRefresh {
         const entry = &self.entries[index];
-        if (entry.key.piece != 0 or !entry.images.labelled) return null;
+        if (entry.key.piece != 0 or entry.images.mode != .labelled) return null;
         if (entry.refresh != .ready) return null;
         var end = index + 1;
         while (end < self.count and self.entries[end].key.item().order(entry.key) == .eq) end += 1;
@@ -450,7 +450,7 @@ pub const Window = struct {
         const next = page orelse return supported;
         if (!next.piece) return supported;
         const index = self.indexOf(next.from.?) orelse return supported;
-        return supported and !self.entries[index].images.labelled;
+        return supported and self.entries[index].images.mode != .labelled;
     }
 
     pub fn settleImageFailure(self: *Window, request: ?ImageRefresh, failed: bool) void {
@@ -935,7 +935,7 @@ pub const Window = struct {
                 if (View.clock(entry.at, &buffer)) |clock| time = clock[0..5].*;
             },
         }
-        return .{ .kind = kind, .tiled = entry.images.total != 0, .copyable = entry.has_source and (self.openMessage(entry) or self.document.collapsed(entry.offset, to).last == null), .time = time };
+        return .{ .kind = kind, .tiled = entry.images.mode == .tiled, .copyable = entry.has_source and (self.openMessage(entry) or self.document.collapsed(entry.offset, to).last == null), .time = time };
     }
 
     fn endingSuffix(self: *const Window, entry: Stored, offset: usize, presentation: Presentation) []const u8 {
@@ -1860,7 +1860,7 @@ test "late image refresh follows a numbered caption across unchanged and reduced
         var window: Window = .{};
         defer window.deinit();
         try window.append(&.{
-            .{ .key = key, .pieces = 2, .images = .{ .labelled = true }, .text = .{ .bytes = "caption 41\n[Image 1]\n" } },
+            .{ .key = key, .pieces = 2, .images = .{ .mode = .labelled }, .text = .{ .bytes = "caption 41\n[Image 1]\n" } },
             .{ .key = second, .pieces = 2, .text = .{ .bytes = "caption 42\ncaption 43\nOutput\n" }, .head_lines = 1 },
         });
         var feed: Feed = .{};

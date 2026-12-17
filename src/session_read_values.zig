@@ -28,10 +28,10 @@ pub const RenderedRow = struct {
     images: RowImages = .{},
     pieces: u32 = 1,
     head_lines: u2 = 0,
-    image_labels: bool = false,
+    image_mode: @import("part_text.zig").ImageMode = .none,
 
     pub fn residentImages(self: *const RenderedRow) feed_window.Images {
-        var images: feed_window.Images = .{ .total = self.images.total, .labelled = self.image_labels };
+        var images: feed_window.Images = .{ .total = self.images.total, .mode = self.image_mode };
         for (self.images.slice()) |image| images.addPart(image.reference, image.media);
         return images;
     }

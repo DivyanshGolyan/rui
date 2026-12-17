@@ -10,7 +10,7 @@ pub const Display = struct {
     length: u64,
     reads: client.SessionReads,
     labels: part_text.Labels,
-    images: enum { none, labelled, tiled } = .none,
+    images: part_text.ImageMode = .none,
     body: union(enum) {
         text: struct { at: At, reference: content_value.Reference },
         parts: protocol_reply.PartList,

@@ -2568,7 +2568,7 @@ test "late image support makes room for a growing partial prefix or waits for sp
         const filler = @as([21999]u8, @splat('f')) ++ "\n";
         for (1..4) |position| try window.append(&.{.{ .key = .{ .position = position }, .text = .{ .bytes = filler } }});
         const key: feed_window.Key = .{ .position = 4 };
-        try window.append(&.{.{ .key = key, .pieces = 3, .text = .{ .bytes = "[Image 1]\ncaption\n" }, .images = .{ .labelled = true } }});
+        try window.append(&.{.{ .key = key, .pieces = 3, .text = .{ .bytes = "[Image 1]\ncaption\n" }, .images = .{ .mode = .labelled } }});
         held.screen.anchor.apply(.{ .pin = .{ .key = key, .line = 1 } });
         const payload = TerminalText.tiles_on ++ "caption\n" ++ @as([1024]u8, @splat('x')) ++ "\n";
         self.files.inspection = try held.tmp.dir.createFile(std.testing.io, "image", .{ .read = true });
@@ -2605,8 +2605,8 @@ test "late image support replaces resident pieces together without moving the an
     try seedFeed(held.screen, "previous");
     const second: feed_window.Key = .{ .position = 2, .piece = 1 };
     try window.append(&.{
-        .{ .key = key, .pieces = 2, .text = .{ .bytes = "[Image 1]\n" }, .images = .{ .labelled = true } },
-        .{ .key = second, .pieces = 2, .text = .{ .bytes = "caption\nend\n" }, .images = .{ .labelled = true } },
+        .{ .key = key, .pieces = 2, .text = .{ .bytes = "[Image 1]\n" }, .images = .{ .mode = .labelled } },
+        .{ .key = second, .pieces = 2, .text = .{ .bytes = "caption\nend\n" }, .images = .{ .mode = .labelled } },
         .{ .key = .{ .position = 3 }, .text = .{ .bytes = "later\n" } },
     });
     held.screen.anchor.apply(.{ .pin = .{ .key = second } });
@@ -2633,7 +2633,7 @@ test "late image support replaces resident pieces together without moving the an
     try std.testing.expectEqual(0, held.screen.anchor.anchor.at.line);
     try std.testing.expect(self.imageRefresh() == null);
     window.trim(0, 3);
-    try window.append(&.{.{ .key = key, .text = .{ .bytes = "new row\n" }, .images = .{ .labelled = true } }});
+    try window.append(&.{.{ .key = key, .text = .{ .bytes = "new row\n" }, .images = .{ .mode = .labelled } }});
     const revision = window.revision;
     try self.showImages(refresh);
     try std.testing.expectEqual(revision, window.revision);
@@ -14172,7 +14172,7 @@ test "late image support preserves a mixed Mermaid answer and defers replacement
     const code = "flowchart LR\nA-->B\n";
     const window = &held.screen.feed;
     const original = "[Image 1]\n" ++ code;
-    try window.append(&.{.{ .key = key, .text = .{ .bytes = original }, .images = .{ .labelled = true } }});
+    try window.append(&.{.{ .key = key, .text = .{ .bytes = original }, .images = .{ .mode = .labelled } }});
     previews.beginRead().add(key, 1, code);
     previews.install(window, key);
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };

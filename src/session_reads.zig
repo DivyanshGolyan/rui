@@ -923,8 +923,8 @@ const RowCapture = struct {
         try self.write(bytes);
     }
 
-    pub fn labelledImages(self: *@This()) void {
-        self.row.image_labels = true;
+    pub fn imageMode(self: *@This(), mode: @import("part_text.zig").ImageMode) void {
+        self.row.image_mode = mode;
     }
 
     pub fn userMessage(self: *@This(), active: bool) !void {
@@ -2228,7 +2228,7 @@ test "late image support rereads only the labelled message and leaves bytes alon
     try std.testing.expect(!store.has(io, imageDigestOf(ImageMessage.first)));
     try std.testing.expect(!store.has(io, imageDigestOf(ImageMessage.second)));
     const original = job.result.rows[0];
-    try std.testing.expect(original.residentImages().labelled);
+    try std.testing.expect(original.residentImages().mode == .labelled);
     job.request = .{ .phase = .images, .tiles = true, .image_refresh = .{ .key = original.key, .inserted = 0 } };
     job.result = .{};
     try host.readWith(&job, refreshImages);
@@ -2236,7 +2236,23 @@ test "late image support rereads only the labelled message and leaves bytes alon
     const refreshed = job.result.rows[0];
     try std.testing.expectEqual(original.key, refreshed.key);
     try std.testing.expectEqual(2, refreshed.images.count);
-    try std.testing.expect(!refreshed.residentImages().labelled);
+    try std.testing.expect(refreshed.residentImages().mode == .tiled);
+    const cache = try std.testing.allocator.create(Env.Pieces);
+    defer std.testing.allocator.destroy(cache);
+    for ([_]RenderedRow{ original, refreshed }, [_]bool{ false, true }) |source, tiled| {
+        cache.* = .{ .row = source, .count = 2 };
+        cache.starts[0..3].* = .{ 0, 2, 4 };
+        cache.heads[0..2].* = .{ 0, 0 };
+        var window: feed_window.Window = .{};
+        for (0..2) |piece| {
+            const part = cache.rowOf(@intCast(piece), 0);
+            try window.append(&.{.{ .key = part.key, .pieces = 2, .has_source = true, .images = part.residentImages(), .text = .{ .bytes = "a\n" } }});
+            try std.testing.expectEqual(tiled, window.said(part.key).?.tiled);
+        }
+        window.trim(1, 0);
+        try std.testing.expectEqual(0, window.entries[0].images.count);
+        try std.testing.expectEqual(tiled, window.said(cache.rowOf(1, 0).key).?.tiled);
+    }
     try std.testing.expect(std.mem.indexOf(u8, host.shown, TerminalText.tiles_on) != null);
     try std.testing.expect(store.has(io, imageDigestOf(ImageMessage.first)));
     try std.testing.expect(store.has(io, imageDigestOf(ImageMessage.second)));
@@ -2427,7 +2443,7 @@ test "session_reads with tiles on leaves a closed tool result's images out of th
     try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
     try std.testing.expectEqual(@as(u32, 0), job.result.rows[0].images.total);
     try std.testing.expectEqual(@as(usize, 0), parts_host.part_reads);
-    try std.testing.expect(!job.result.rows[0].image_labels);
+    try std.testing.expect(job.result.rows[0].image_mode != .labelled);
     try std.testing.expect(!store.has(io, imageDigestOf(ImageMessage.first)));
 }
 
@@ -2451,7 +2467,7 @@ test "session_reads with tiles off keeps an opened tool result's image text and 
     try std.testing.expectEqual(@as(usize, 0), job.result.rows[0].images.slice().len);
     const row = job.result.rows[0];
     const text = host.shown[@intCast(row.offset)..][0..@intCast(row.length)];
-    try std.testing.expect(row.image_labels);
+    try std.testing.expect(row.image_mode == .labelled);
     try std.testing.expect(std.mem.indexOf(u8, text, "[image 1") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, TerminalText.tiles_on) == null);
     try std.testing.expectEqual(@as(usize, 1), parts_host.part_reads);

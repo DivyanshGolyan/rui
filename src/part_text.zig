@@ -5,6 +5,8 @@ const byte_size = @import("byte_size.zig");
 
 pub const separator = "\n";
 pub const first_image = "[Image 1]";
+pub const ImageMode = enum { none, labelled, tiled };
+
 pub const Labels = enum { compact, detailed, hidden };
 
 pub const max_placeholder_bytes = "[image ".len + 10 + ": ".len + "JPEG".len + " ".len + 10 + "x".len + 10 + ", ".len + byte_size.max_text_bytes + "]".len;
