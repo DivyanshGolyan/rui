@@ -1043,7 +1043,7 @@ fn loadPayload(a: anytype, mail: *peer.Envelope) !void {
             mail.arguments = try action_domain.claimedArguments(a, .{ .action = row.cause_position.get(), .sender = row.origin_ref.slice(), .birth = row.origin_seq, .claim = row.outbox_id.get() });
             return;
         },
-        .stop, .event, .owed => return,
+        .stop, .event, .owed, .approval => return,
         .ending, .input => {},
     }
     var row: ending_facts.Row = undefined;
@@ -2130,7 +2130,7 @@ const DeliveryFacts = struct {
         switch (mail.row.kind) {
             .owed => facts.owed.check(a, &mail.row, &facts.target),
             .stop, .ending, .event, .input => peer.checkTarget(a, mail, &facts.target),
-            .message => unreachable,
+            .message, .approval => unreachable,
         }
     }
 
@@ -2138,7 +2138,7 @@ const DeliveryFacts = struct {
         return switch (mail.row.kind) {
             .stop => .session_stop,
             .ending, .event, .input, .owed => .message,
-            .message => unreachable,
+            .message, .approval => unreachable,
         };
     }
 
@@ -2158,6 +2158,7 @@ const DeliveryFacts = struct {
 
     fn reply(a: anytype, mail: *const peer.Envelope) !?peer.Reply {
         switch (mail.row.kind) {
+            .approval => return @import("forward.zig").readReceipt(a, mail),
             .message => {
                 var receipts: MessageReceipts = .{};
                 receipts.read(a, mail);
@@ -2208,7 +2209,7 @@ pub const AcknowledgeDelivery = struct {
     pub fn step(t: *AcknowledgeDelivery, r: *transition.Round(AcknowledgeDelivery), ran: ?rounds.At) !transition.Next(AcknowledgeDelivery) {
         const input = &t.input;
         switch (input.mail.row.kind) {
-            .stop, .ending, .input, .event, .owed => peer.record(r, input.mail, input.reply.accepted, input.reply.present),
+            .stop, .ending, .input, .event, .owed, .approval => peer.record(r, input.mail, input.reply.accepted, input.reply.present),
             .message => if (try t.completeAction(r, ran, .message_agent)) |next| return next,
         }
         if (r.faults().before_commit) return error.InjectedCommitFailure;

@@ -80,31 +80,41 @@ pub fn propagate(a: anytype, sender: *const [session_id.bytes]u8, seq: u64, posi
     }, count);
 }
 
-pub const Kind = enum { stop, ending, event, input, owed, message };
+pub const Kind = enum { stop, ending, event, input, owed, message, approval };
 
-const publish_ending = rsql.Write(.{
+const publish_parent = rsql.Write(.{
     .loop_debt = true,
     .sql = "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) " ++
         "SELECT s.session_ref,s.created_seq,s.parent_ref,coalesce(s.parent_seq,0)," ++ lastMailIdSql("s.session_ref", "s.created_seq") ++
         "+1,?2,coalesce(?3,s.created_seq),?4,?5 " ++
         "FROM session s WHERE s.session_ref=?1 AND s.parent_ref IS NOT NULL",
-    .Args = struct { sender: []const u8, origin: []const u8, origin_seq: ?u64, turn_id: u64, kind: Kind },
+    .Args = struct { sender: []const u8, origin: []const u8, origin_seq: ?u64, cause: u64, kind: Kind },
     .expect = .{ .at_most = 1 },
 });
 
+pub const Origin = struct { ref: []const u8, seq: u64 };
+
 pub fn publish(a: anytype, sender: []const u8, turn_id: u64, relay: ?*const Envelope) void {
-    a.write(publish_ending, .{
+    publishParent(a, sender, turn_id, if (relay) |mail| mail.origin() else null, if (relay == null) .ending else .event);
+}
+
+pub fn publishApproval(a: anytype, sender: []const u8, action_id: u64, origin: ?Origin) void {
+    publishParent(a, sender, action_id, origin, .approval);
+}
+
+fn publishParent(a: anytype, sender: []const u8, cause: u64, origin: ?Origin, kind: Kind) void {
+    a.write(publish_parent, .{
         .sender = sender,
-        .origin = if (relay) |mail| mail.row.origin_ref.slice() else sender,
-        .origin_seq = if (relay) |mail| mail.row.origin_seq else null,
-        .turn_id = turn_id,
-        .kind = if (relay == null) .ending else .event,
+        .origin = if (origin) |owner| owner.ref else sender,
+        .origin_seq = if (origin) |owner| owner.seq else null,
+        .cause = cause,
+        .kind = kind,
     });
 }
 
 test "child ending publication uses the sender outbox for order and the Turn for cause" {
     const Recorder = struct {
-        row: publish_ending.Args = undefined,
+        row: publish_parent.Args = undefined,
         pub fn write(self: *@This(), comptime S: type, args: S.Args) void {
             self.row = args;
         }
@@ -113,10 +123,10 @@ test "child ending publication uses the sender outbox for order and the Turn for
     publish(&recorded, "abc123", 42, null);
     try std.testing.expectEqualStrings("abc123", recorded.row.sender);
     try std.testing.expectEqualStrings(recorded.row.sender, recorded.row.origin);
-    try std.testing.expectEqual(42, recorded.row.turn_id);
+    try std.testing.expectEqual(42, recorded.row.cause);
     try std.testing.expectEqual(.ending, recorded.row.kind);
-    try std.testing.expect(std.mem.containsAtLeast(u8, publish_ending.sql, 1, "session_outbox_sender"));
-    try std.testing.expect(std.mem.endsWith(u8, publish_ending.sql, "FROM session s WHERE s.session_ref=?1 AND s.parent_ref IS NOT NULL"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, publish_parent.sql, 1, "session_outbox_sender"));
+    try std.testing.expect(std.mem.endsWith(u8, publish_parent.sql, "FROM session s WHERE s.session_ref=?1 AND s.parent_ref IS NOT NULL"));
 }
 
 const store_id_length = 2 * @import("../schema.zig").store_id_bytes;
@@ -221,9 +231,10 @@ pub fn agentMessageKey(buffer: *[idempotency_key.max_bytes]u8, action_id: u64) [
 
 fn deliveryKey(row: *const pending.Row, store_id: []const u8, prefix: []const u8) !Key {
     var buffer: [idempotency_key.max_bytes]u8 = undefined;
+    const tag = if (row.kind == .approval) "ask" else @tagName(row.kind);
     return Key.from(try std.fmt.bufPrint(&buffer, key_format, .{
-        prefix,                 @tagName(row.kind), store_id,                 row.target_ref.slice(), row.target_seq,
-        row.origin_ref.slice(), row.origin_seq,     row.cause_position.get(),
+        prefix,                 tag,            store_id,                 row.target_ref.slice(), row.target_seq,
+        row.origin_ref.slice(), row.origin_seq, row.cause_position.get(),
     }));
 }
 
@@ -247,10 +258,14 @@ pub const Envelope = struct {
             .row = row,
             .key = try deliveryKey(&row, store_id, ""),
             .local_key = switch (row.kind) {
-                .stop, .ending, .event, .input, .owed => try deliveryKey(&row, store_id, local_prefix),
+                .stop, .ending, .event, .input, .owed, .approval => try deliveryKey(&row, store_id, local_prefix),
                 .message => try Key.from(agentMessageKey(&buffer, row.cause_position.get())),
             },
         };
+    }
+
+    pub fn origin(mail: *const Envelope) Origin {
+        return .{ .ref = mail.row.origin_ref.slice(), .seq = mail.row.origin_seq };
     }
 
     pub fn address(mail: *const Envelope) Address {
@@ -268,7 +283,7 @@ pub const Envelope = struct {
     pub fn needsEnding(mail: *const Envelope) bool {
         return switch (mail.row.kind) {
             .ending, .input => true,
-            .stop, .event, .owed, .message => false,
+            .stop, .event, .owed, .message, .approval => false,
         };
     }
 
@@ -399,7 +414,7 @@ pub fn checkTarget(r: anytype, mail: *const Envelope, found: *Evidence) void {
     switch (row.kind) {
         .stop => r.read(stop_evidence, .{ .target = row.target_ref, .target_seq = row.target_seq, .local_key = mail.local_key.slice() }, found),
         .ending, .input, .event => r.read(ending_evidence, .{ .target = row.target_ref, .target_seq = row.target_seq, .local_key = mail.local_key.slice(), .cause = row.cause_position.get() }, found),
-        .owed, .message => unreachable,
+        .owed, .message, .approval => unreachable,
     }
 }
 
@@ -460,6 +475,11 @@ test "outbox keys fit every kind and preserve existing command identities" {
         var row = largestRow(kind);
         const full = try Envelope.fromRow(row, store);
         try std.testing.expect(full.key.len <= 128 and full.local_key.len <= 128);
+        if (kind == .approval) {
+            try std.testing.expectEqual(125, full.local_key.len);
+            try std.testing.expect(std.mem.startsWith(u8, full.key.slice(), "rui.core/ask/"));
+            try std.testing.expect(std.mem.startsWith(u8, full.local_key.slice(), "rui.core/do/ask/"));
+        }
         if (kind == .message) {
             try std.testing.expectEqual(126, full.key.len);
             try std.testing.expectEqualStrings("rui.core/message_agent/18446744073709551615", full.local_key.slice());

@@ -146,9 +146,10 @@ test "a rolled-back transaction's identities are handed out again, a committed o
         defer storage.close() catch unreachable;
         const parent = try configureTestSession(&storage, "identity-parent");
         const first_session = try configureTestSessionAsk(&storage, "identity-config");
-        try store_testing.sqlite_only.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), first_session.slice() });
+        try store_testing.attach(&storage, parent.slice(), first_session.slice());
         try submitTestMessage(&storage, &tmp, "identity-message", "identity-message", first_session.slice(), "propose");
         try settleTwoActionsForTesting(&storage, &tmp, (try storage.admitNextModelAttempt(.{})).?.permit.binding, "identity-first");
+        try store_testing.drainPeerMail(&storage);
 
         const rolled_back = try takeEveryIdentityForTesting(&storage);
         try std.testing.expectEqual(rolled_back, try takeEveryIdentityForTesting(&storage));
@@ -158,9 +159,10 @@ test "a rolled-back transaction's identities are handed out again, a committed o
     try testingStoreToolSet(&storage, &tmp, std.testing.io, &testing_tool_set);
     defer storage.close() catch unreachable;
     const second_session = try configureTestSessionAsk(&storage, "identity-later");
-    try store_testing.sqlite_only.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ before.parent.slice(), second_session.slice() });
+    try store_testing.attach(&storage, before.parent.slice(), second_session.slice());
     try submitTestMessage(&storage, &tmp, "identity-later-message", "identity-later-message", second_session.slice(), "propose again");
     try settleTwoActionsForTesting(&storage, &tmp, (try storage.admitNextModelAttempt(.{})).?.permit.binding, "identity-second");
+    try store_testing.drainPeerMail(&storage);
     var tools: wire_request.ConfigureCommand = .{};
     try tools.key.set("identity-later-tools");
     tools.session = second_session;

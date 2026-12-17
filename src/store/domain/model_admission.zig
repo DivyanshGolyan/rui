@@ -2344,13 +2344,11 @@ pub const Kept = struct {
 };
 
 pub const DispatchSurvey = struct {
-    actions: action_domain.WorkProbe = .{},
     whole: ?WholeCheck = null,
 
     pub const named = .{.{ blocked_operation, error.CallReadFailed }};
 
     pub fn queue(survey: *DispatchSurvey, reader: anytype, whole: bool) void {
-        survey.actions.queue(reader);
         if (!whole) return;
         survey.whole = .{};
         survey.whole.?.queue(reader);
@@ -2361,14 +2359,13 @@ pub const DispatchSurvey = struct {
     }
 
     pub fn conclude(survey: *const DispatchSurvey, reader: anytype, kept: Kept) !DispatchWork {
-        survey.actions.settle(reader.store.links());
         if (survey.whole) |*check| try check.settle(reader);
-        return survey.work(kept);
+        return work(kept);
     }
 
-    pub fn work(survey: *const DispatchSurvey, kept: Kept) DispatchWork {
+    pub fn work(kept: Kept) DispatchWork {
         return .{
-            .core = survey.actions.linked() or kept.core_call,
+            .core = kept.core_call,
             .mcp = kept.mcp,
             .bash = kept.bash,
             .message = kept.message,

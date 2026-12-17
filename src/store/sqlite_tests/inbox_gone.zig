@@ -56,14 +56,6 @@ fn forwardPair(storage: *Store, tmp: *std.testing.TmpDir, kind: ForwardKind, com
     return pair;
 }
 
-fn goneSignalsFrom(storage: *Store, source: []const u8) !u64 {
-    return store_testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM session_inbox WHERE source_ref=?1 AND applied_at<>0 AND outcome='gone'", .{source});
-}
-
-fn unplacedForwardsFrom(storage: *Store, child: []const u8) !u64 {
-    return store_testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM session_inbox WHERE source_ref=?1 AND kind='approval' AND position IS NULL AND applied_at=0", .{child});
-}
-
 test "an approval forward with a gone endpoint is closed as gone once and later forwards run" {
     for (std.enums.values(GoneEnd)) |gone| for (std.enums.values(Deletion)) |deletion| {
         errdefer std.debug.print("gone={s} deletion={s}\n", .{ @tagName(gone), @tagName(deletion) });
@@ -74,17 +66,28 @@ test "an approval forward with a gone endpoint is closed as gone once and later 
         defer storage.close() catch unreachable;
         const absent = try forwardPair(&storage, &tmp, .approval, "inbox-gone-a");
         const present = try forwardPair(&storage, &tmp, .approval, "inbox-gone-b");
-        const absent_forwards = try unplacedForwardsFrom(&storage, absent.child.slice());
-        try std.testing.expect(absent_forwards > 0);
-        const picked: ?u64 = if (deletion == .after_pick) (try nextWork(&storage)).?.forward else null;
+        const address: @import("../domain/peer.zig").Address = .{
+            .sender = try .from(absent.child.slice()),
+            .sender_seq = (try storage.targetBirth(absent.child.slice())).?,
+            .target = try .from(absent.parent.slice()),
+            .target_seq = (try storage.targetBirth(absent.parent.slice())).?,
+            .id = 1,
+        };
+        const picked = if (deletion == .after_pick) (try storage.nextDeliveryOnPair(address)).? else null;
         if (gone == .target or gone == .both) try deleteSessionRow(&storage, absent.parent.slice());
         if (gone == .child or gone == .both) try deleteSessionRow(&storage, absent.child.slice());
-        if (picked) |forward| try std.testing.expect(try storage.deliverSessionForward(forward, .{}));
+        const mail = picked orelse (try storage.nextDeliveryOnPair(address)).?;
+        try std.testing.expectEqual(.approval, mail.row.kind);
+        const receipt = try storage.receiveApproval(&mail, .{});
+        try std.testing.expectEqual(if (gone == .none) @as(@TypeOf(receipt), .applied) else .gone, receipt);
+        try std.testing.expectEqual(if (gone == .none) @as(@TypeOf(receipt), .replayed) else .gone, try storage.receiveApproval(&mail, .{}));
+        try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
         try expectOnlyForwardsThenIdle(&storage);
-        try std.testing.expectEqual(@as(u64, 0), try unplacedForwardsFrom(&storage, present.child.slice()));
-        try std.testing.expectEqual(@as(u64, 0), try unplacedForwardsFrom(&storage, absent.child.slice()));
-        try std.testing.expectEqual(@as(u64, 0), try goneSignalsFrom(&storage, present.child.slice()));
-        try std.testing.expectEqual(if (gone == .none) 0 else absent_forwards, try goneSignalsFrom(&storage, absent.child.slice()));
+        const answers = "SELECT count(*) FROM session_outbox WHERE origin_ref=?1 AND kind='approval' AND answer=?2";
+        const placed = "SELECT count(*) FROM session_inbox WHERE target_ref=?1 AND kind='approval' AND position IS NOT NULL AND outcome='applied'";
+        try std.testing.expectEqual(2, try store_testing.sqlite_only.queryU64(&storage, answers, .{ absent.child.slice(), @as(u64, @intFromBool(gone == .none)) }));
+        try std.testing.expectEqual(if (gone == .none) @as(u64, 2) else 0, try store_testing.sqlite_only.queryU64(&storage, placed, .{absent.parent.slice()}));
+        try std.testing.expectEqual(2, try store_testing.sqlite_only.queryU64(&storage, placed, .{present.parent.slice()}));
         try std.testing.expectEqual(false, storage.isFenced());
     };
 }
@@ -268,4 +271,93 @@ test "a delivered forward from a gone child stays in its target's feed" {
         try std.testing.expectEqual(before.count, after.count);
         try std.testing.expectEqual(false, storage.isFenced());
     }
+}
+
+test "approval mail rechecks both births and the original Action after pick, including on a relay" {
+    const Missing = enum { target_birth, origin_birth, action, origin };
+    for (std.enums.values(Missing)) |missing| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testingStore(&storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        const pair = try forwardPair(&storage, &tmp, .approval, "approval-birth");
+        const root = try configureTestSession(&storage, "approval-birth-root");
+        try store_testing.attach(&storage, root.slice(), pair.parent.slice());
+        const direct = (try storage.nextDelivery()).?;
+        try std.testing.expectEqual(.applied, try storage.receiveApproval(&direct, .{}));
+        try std.testing.expect(try storage.acknowledgeDelivery(&direct, .{}));
+        const relay = (try storage.nextDelivery()).?;
+        try std.testing.expectEqualStrings(root.slice(), relay.target());
+        switch (missing) {
+            .target_birth, .origin_birth => try store_testing.sqlite_only.exec(&storage, "UPDATE session SET created_seq=created_seq+100 WHERE session_ref=?1", .{if (missing == .target_birth) root.slice() else pair.child.slice()}),
+            .action => try store_testing.sqlite_only.exec(&storage, "DELETE FROM action_operation WHERE action_id=?1", .{relay.row.cause_position.get()}),
+            .origin => try deleteSessionRow(&storage, pair.child.slice()),
+        }
+        try std.testing.expectEqual(.gone, try storage.receiveApproval(&relay, .{}));
+        try std.testing.expect(try storage.acknowledgeDelivery(&relay, .{}));
+        try std.testing.expectEqual(0, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref=?1", .{root.slice()}));
+        try std.testing.expectEqual(1, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE sender_ref=?1 AND answer=0", .{pair.parent.slice()}));
+    }
+}
+
+test "opening places legacy approvals once and sends only remaining hops by mail" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const pair = try forwardPair(&storage, &tmp, .approval, "approval-legacy");
+    const root = try configureTestSession(&storage, "approval-legacy-root");
+    try store_testing.attach(&storage, root.slice(), pair.parent.slice());
+    try store_testing.sqlite_only.exec(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id) SELECT outbox_id+40,target_ref,origin_ref,kind,cause_position FROM session_outbox WHERE kind='approval'", .{});
+    try store_testing.sqlite_only.exec(&storage, "DELETE FROM session_outbox WHERE kind='approval'", .{});
+    try store_testing.sqlite_only.exec(&storage, "UPDATE session_inbox SET source_id=9999 WHERE inbox_id=42", .{});
+    for (0..2) |_| {
+        try storage.close();
+        try testingStore(&storage, &tmp, std.testing.io);
+        try std.testing.expectEqual(1, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE inbox_id=41 AND position IS NOT NULL AND outcome='applied'", .{}));
+        try std.testing.expectEqual(1, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE inbox_id=42 AND position IS NULL AND outcome='gone'", .{}));
+        try std.testing.expectEqual(1, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE kind='approval' AND sender_ref=?1 AND target_ref=?2 AND origin_ref=?3", .{ pair.parent.slice(), root.slice(), pair.child.slice() }));
+    }
+    try store_testing.drainPeerMail(&storage);
+    const page = try store_core.activityPageForTesting(&storage, .{ .session = root, .kinds = .initOne(.approval_requested) });
+    try std.testing.expectEqual(1, page.count);
+    try std.testing.expectEqualStrings(pair.child.slice(), page.items[0].value.approval_requested.session.slice());
+}
+
+test "queued approvals precede the quiet ending and do not keep the parent owing after Turn closure" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const pair = try forwardPair(&storage, &tmp, .approval, "approval-quiet");
+    const first = (try storage.nextDelivery()).?;
+    try std.testing.expect(try obligationOf(&storage, pair.parent.slice()) > 0);
+    const stop = try completeSessionStop("approval-quiet-stop", pair.parent.slice());
+    try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+    const control = (try storage.nextDeliveryOnPair(.{
+        .sender = first.row.target_ref,
+        .sender_seq = first.row.target_seq,
+        .target = first.row.sender_ref,
+        .target_seq = first.row.sender_seq,
+        .id = 1,
+    })).?;
+    try store_testing.deliverStop(&storage, &control);
+    try std.testing.expectEqual(0, try obligationOf(&storage, pair.parent.slice()));
+    var last = first.address();
+    last.id += 2;
+    for (0..2) |_| {
+        const approval = (try storage.nextDeliveryOnPair(last)).?;
+        try std.testing.expectEqual(.approval, approval.row.kind);
+        try std.testing.expectEqual(.applied, try storage.receiveApproval(&approval, .{}));
+        try std.testing.expect(try storage.acknowledgeDelivery(&approval, .{}));
+    }
+    const ending = (try storage.nextDeliveryOnPair(last)).?;
+    try std.testing.expectEqual(.ending, ending.row.kind);
+    try std.testing.expectEqual(first.row.cause_position, ending.row.cause_position);
+    try store_testing.drainPeerMail(&storage);
+    try std.testing.expectEqual(0, try obligationOf(&storage, pair.parent.slice()));
+    try std.testing.expectEqual(3, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE position IS NOT NULL", .{}));
 }

@@ -2126,7 +2126,7 @@ test "call and forwarded approval rows expose saved identity description and ori
                 configure.configuration.permission_mode.state = .value;
                 try configure.configuration.permission_mode.value.set("ask");
                 const child = (try storage.configure(&configure, .{})).accepted.session;
-                try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
+                try store_testing.attach(&storage, parent.slice(), child.slice());
                 try submitTestMessage(&storage, &tmp, "inline-input", "inline-message", child.slice(), "call");
                 const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 const mcp = std.mem.eql(u8, tool, "fetch_page");
@@ -2151,7 +2151,7 @@ test "call and forwarded approval rows expose saved identity description and ori
                     try std.testing.expectEqualDeep(call.tool, approval.tool);
                     try std.testing.expectEqualDeep(call.server, approval.server);
                     try expectActivityArguments(&storage, child, own.items[1], arguments);
-                    try std.testing.expect(try storage.deliverSessionForward((try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.forward, .{}));
+                    try store_testing.drainPeerMail(&storage);
                     const forwarded = try store_core.activityPageForTesting(&storage, .{ .session = parent, .kinds = .initOne(.approval_requested) });
                     try std.testing.expectEqual(@as(usize, 1), forwarded.count);
                     try std.testing.expectEqualDeep(approval, forwarded.items[0].value.approval_requested);
@@ -2412,6 +2412,61 @@ test "reasoning cursors cross sparse and private packed pages in both directions
             defer reader.close();
             var text: [8]u8 = undefined;
             try std.testing.expectEqualStrings("shown", text[0..try reader.read(0, &text)]);
+        }
+    }.run);
+}
+
+test "approval mail places Activity and relays once across rollback and reopen before acknowledgment" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const root = try configureTestSession(&storage, "approval-root");
+            const parent = try configureTestSession(&storage, "approval-parent");
+            const child = try configureTestSessionAsk(&storage, "approval-child");
+            try store_testing.attach(&storage, root.slice(), parent.slice());
+            try store_testing.attach(&storage, parent.slice(), child.slice());
+            try submitTestMessage(&storage, &tmp, "approval-input", "approval-input", child.slice(), "propose");
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try settleTwoActionsForTesting(&storage, &tmp, binding, "approval-actions");
+            const direct = (try storage.nextDelivery()).?;
+            try std.testing.expectEqual(.approval, direct.row.kind);
+            try std.testing.expectEqualStrings(child.slice(), direct.row.sender_ref.slice());
+            try std.testing.expectEqualStrings(parent.slice(), direct.target());
+            try std.testing.expectEqualDeep(direct.row.sender_ref, direct.row.origin_ref);
+            try std.testing.expectEqual(direct.row.sender_seq, direct.row.origin_seq);
+            try std.testing.expect(direct.row.since == null);
+            try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox", .{}));
+            try std.testing.expectEqual(2, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE kind='approval' AND answer IS NULL", .{}));
+            try std.testing.expectError(error.InjectedCommitFailure, storage.receiveApproval(&direct, .{ .before_commit = true }));
+            try storage.close();
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            try std.testing.expect(try storage.readReceipt(&direct) == null);
+            try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE sender_ref=?1", .{parent.slice()}));
+            try std.testing.expectEqual(.applied, try storage.receiveApproval(&direct, .{}));
+            const placed = try store_core.activityPageForTesting(&storage, .{ .session = parent, .kinds = .initOne(.approval_requested) });
+            try std.testing.expectEqual(1, placed.count);
+            try std.testing.expectEqual(direct.row.cause_position.get(), placed.items[0].value.approval_requested.action);
+            try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
+            try storage.close();
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            const retry = (try storage.nextDeliveryOnPair(direct.address())).?;
+            try std.testing.expectEqual(.replayed, try storage.receiveApproval(&retry, .{}));
+            try std.testing.expect(try storage.acknowledgeDelivery(&retry, .{}));
+            const relay = (try storage.nextDelivery()).?;
+            try std.testing.expectEqual(.approval, relay.row.kind);
+            try std.testing.expectEqualStrings(root.slice(), relay.target());
+            try std.testing.expectEqualStrings(parent.slice(), relay.row.sender_ref.slice());
+            try std.testing.expectEqual(direct.row.target_seq, relay.row.sender_seq);
+            try std.testing.expectEqualDeep(direct.row.origin_ref, relay.row.origin_ref);
+            try std.testing.expectEqual(direct.row.origin_seq, relay.row.origin_seq);
+            try std.testing.expectEqual(direct.row.cause_position, relay.row.cause_position);
+            try store_testing.drainPeerMail(&storage);
+            try std.testing.expectEqual(4, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE kind='approval' AND position IS NOT NULL AND outcome='applied'", .{}));
+            try std.testing.expectEqual(4, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE kind='approval' AND answer=1 AND since IS NULL", .{}));
         }
     }.run);
 }

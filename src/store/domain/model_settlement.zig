@@ -50,7 +50,6 @@ const StoredContext = model_admission_domain.StoredContext;
 const replay_wire = @import("replay_wire.zig");
 const store_access = @import("../access.zig");
 const transition = @import("../transition.zig");
-const forward_domain = @import("forward.zig");
 const turn_domain = @import("turn.zig");
 const history_import = @import("history_import.zig");
 const failure_class = @import("../../failure_class.zig");
@@ -2028,7 +2027,7 @@ const Settlement = struct {
         });
         s.positions.actionBound(s.binding.operation_id, action_id, runner, action.authorized, s.started);
         if (action.app) app_call_domain.record(a, action_id, s.session, s.binding.operation_id, call.facts.tool.?.name, action.authorized);
-        if (!action.authorized) try forward_domain.queue(a, &s.session.ref, &s.session.ref, action_id);
+        if (!action.authorized) peer.publishApproval(a, &s.session.ref, action_id, null);
     }
 };
 
