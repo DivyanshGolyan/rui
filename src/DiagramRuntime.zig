@@ -4,6 +4,7 @@ const pele = @import("pele");
 const feed = @import("diagram_feed.zig");
 const Diagrams = feed.Diagrams;
 const Request = feed.Request;
+const Caps = @import("terminal.zig").Caps;
 const Key = [32]u8;
 const Cache = @import("render_scratch.zig").Cache;
 const ClientTask = @import("ClientTask.zig");
@@ -29,9 +30,7 @@ const Source = struct {
     bytes: [limit]u8 = undefined,
 
     fn set(self: *Source, request: Request) void {
-        self.request = request;
-        @memcpy(self.bytes[0..request.source.len], request.source);
-        self.request.source = self.bytes[0..request.source.len];
+        self.request = request.copyInto(&self.bytes);
     }
 };
 
@@ -172,7 +171,7 @@ fn convert(raw: *anyopaque, task: *ClientTask) !void {
     if (png.len < 24 or png.len > 256 * 1024 or !std.mem.eql(u8, png[0..8], "\x89PNG\r\n\x1a\n") or !std.mem.eql(u8, png[12..16], "IHDR")) return error.InvalidImage;
     const width = std.mem.readInt(u32, png[16..20], .big);
     const height = std.mem.readInt(u32, png[20..24], .big);
-    if (width == 0 or height == 0 or width > request.pixels.width or height > request.pixels.height) return error.InvalidImage;
+    if (!request.fits(width, height)) return error.InvalidImage;
     job.width = @intCast(width);
     job.height = @intCast(height);
     const encoder = std.base64.standard.Encoder;
@@ -222,9 +221,9 @@ fn release(self: *Self, index: usize) void {
     self.terminal.forget(self.live[index].image.id);
     self.count -= 1;
     if (index == self.count) return;
-    self.live[index] = self.live[self.count];
-    const source = &self.live[index].source;
-    source.request.source = source.bytes[0..source.request.source.len];
+    const last = &self.live[self.count];
+    self.live[index] = .{ .key = last.key, .image = last.image, .source = undefined };
+    self.live[index].source.set(last.source.request);
 }
 
 fn find(self: *const Self, key: Key) ?*const Live {
@@ -243,20 +242,13 @@ fn viewer(raw: *anyopaque, key: Key) ?vaxis.Image {
     return self.lookup(expanded.key);
 }
 
-fn expandedRequest(entry: *const Live, day_ms: i64) Request {
-    var request = entry.source.request;
-    request.pixels = .{ .width = 1600, .height = 800 };
-    if (request.gantt_day_ms != null) request.gantt_day_ms = day_ms;
-    return request;
-}
-
-fn frame(raw: *anyopaque, d: *Diagrams, visible: []const Request, viewing: ?Key, graphics: bool) bool {
+fn frame(raw: *anyopaque, d: *Diagrams, visible: []const Request, viewing: ?Key, caps: Caps) bool {
     const self = runtime(raw);
     if (self.current != d) return false;
     var redraw = false;
     self.expanded = null;
-    if (graphics) if (viewing) |key| if (self.find(key)) |entry| {
-        const request = expandedRequest(entry, d.day_ms);
+    if (caps.placesImages()) if (viewing) |key| if (self.find(key)) |entry| {
+        const request = entry.source.request.expanded(caps, d.day_ms);
         self.expanded = .{ .inline_key = key, .key = request.digest(profile) };
     };
     var keys: [feed.capacity]Key = undefined;
@@ -278,7 +270,7 @@ fn frame(raw: *anyopaque, d: *Diagrams, visible: []const Request, viewing: ?Key,
     const available = terminal_limit -| self.used();
     if (self.expanded) |pair| if (self.find(pair.inline_key)) |entry| {
         if (self.find(pair.key) == null and available >= charge(1600, 800)) {
-            missing[n] = expandedRequest(entry, d.day_ms);
+            missing[n] = entry.source.request.expanded(caps, d.day_ms);
             n += 1;
         }
     };
@@ -387,7 +379,7 @@ test "Mermaid Session switch cannot replace a previous conversion until join" {
     try t.expectEqualStrings(old.source, self.job.source.request.source);
     try poll.waitUntil(t.io, poll.after(t.io, .fromSeconds(10)), &self, completed);
     second.beginFrame(0).add(next);
-    _ = second.finishFrame(null, true, false);
+    _ = second.finishFrame(null, .{ .images = true }, false);
     try t.expectEqual(next.digest(profile), second.running.?.digest);
     try t.expectEqual(0, self.count);
     self.detach();
@@ -412,7 +404,7 @@ test "Mermaid conversion follows identical visible content through row replaceme
         }
 
         fn renderRequest(block: *const feed.Block) Request {
-            return block.request(.{ .width = 10, .height = 20 }, .{ .width = 80, .height = 5 }, false, 0);
+            return block.request(.{ .width = 10, .height = 20 }, .{ .width = 80, .height = 5 }, .{}, 0);
         }
     };
     const attachments: @import("composer_thumbnails.zig") = .{};
@@ -430,7 +422,7 @@ test "Mermaid conversion follows identical visible content through row replaceme
     const initial = diagrams.beginFrame(0);
     initial.add(Held.renderRequest(&original));
     initial.add(Held.renderRequest(&duplicate));
-    _ = diagrams.finishFrame(null, true, false);
+    _ = diagrams.finishFrame(null, .{ .images = true }, false);
     const ticket = diagrams.running.?;
     var resume_gate: std.Io.Event = .unset;
     try self.task.start(t.io, &resume_gate, Held.wait);
@@ -439,11 +431,11 @@ test "Mermaid conversion follows identical visible content through row replaceme
     original.inserted = 3;
     for ([_]*const feed.Block{ &original, &duplicate }) |remaining| {
         diagrams.beginFrame(0).add(Held.renderRequest(remaining));
-        _ = diagrams.finishFrame(null, true, false);
+        _ = diagrams.finishFrame(null, .{ .images = true }, false);
         try t.expectEqualDeep(ticket, diagrams.running.?);
         try t.expect(!diagrams.cancelled);
     }
     _ = diagrams.beginFrame(0);
-    _ = diagrams.finishFrame(null, true, false);
+    _ = diagrams.finishFrame(null, .{ .images = true }, false);
     try t.expect(diagrams.cancelled);
 }

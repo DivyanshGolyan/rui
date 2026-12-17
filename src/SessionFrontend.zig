@@ -536,7 +536,7 @@ fn permissionSelector(raw: *anyopaque) ?Root.PermissionSelector {
 fn hiddenFrame(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.history_viewing == null) if (self.app_hooks.diagrams) |diagrams| {
-        _ = diagrams.finishFrame(null, false, true);
+        _ = diagrams.finishFrame(null, .{}, true);
     };
     self.app_content.retireFrame();
     self.app_info.retireFrame();
@@ -1566,7 +1566,7 @@ fn drawScreen(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.S
     }
     if (self.app_hooks.diagrams) |diagrams| {
         const viewer = if (self.history_viewing) |opened| opened.digest else null;
-        if (diagrams.finishFrame(viewer, self.viewCaps().placesImages(), self.keptViewing() != null)) surface = try self.app_screen.widget().draw(ctx);
+        if (diagrams.finishFrame(viewer, self.viewCaps(), self.keptViewing() != null)) surface = try self.app_screen.widget().draw(ctx);
     }
     return surface;
 }
@@ -14176,7 +14176,7 @@ test "late image support preserves a mixed Mermaid answer and defers replacement
     previews.beginRead().add(key, 1, code);
     previews.install(window, key);
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };
-    const before = previews.retainedBlocks()[0].request(cell, held.size.size(), false, 0).digest(previews.profile);
+    const before = previews.retainedBlocks()[0].request(cell, held.size.size(), .{}, 0).digest(previews.profile);
     held.screen.anchor.apply(.{ .pin = .{ .key = key } });
     const anchor = held.screen.anchor.anchor;
     const refresh = self.imageRefresh().?;
@@ -14205,7 +14205,7 @@ test "late image support preserves a mixed Mermaid answer and defers replacement
     const block = &previews.retainedBlocks()[0];
     try std.testing.expectEqual(window.entries[0].inserted, block.inserted);
     try std.testing.expectEqual(0, block.start);
-    const after = block.request(cell, held.size.size(), false, 0);
+    const after = block.request(cell, held.size.size(), .{}, 0);
     try std.testing.expectEqual(before, after.digest(previews.profile));
     _ = previews.beginRead();
     try self.showImages(refresh);
@@ -14350,6 +14350,36 @@ test "Mermaid runtime uploads rendered Markdown once, expands, releases and reco
     _ = try drawPictured(held);
     try std.testing.expect(runtime.lookup(digest).?.id != first.id);
     try std.testing.expectEqual(cursor, runtime.cache.?.cursor);
+    const original_caps = held.caps;
+    const fallback = runtime.lookup(digest).?;
+    try appImage(self, &ctx, .{ .digest = digest, .at = 0, .count = 1 });
+    try Helper.drawRoot(held);
+    try Helper.wait(&runtime);
+    const pending = bytes.written().len;
+    held.caps.backgroundReported(if (original_caps.skin() == .night) @splat(255) else @splat(0));
+    held.caps.depth = .indexed;
+    try Helper.drawRoot(held);
+    try std.testing.expectEqual(pending, bytes.written().len);
+    try std.testing.expectEqual(fallback, self.image_view.props.image.?);
+    try Helper.wait(&runtime);
+    try std.testing.expectEqual(held.caps.skin() == .day, runtime.job.source.request.light);
+    try std.testing.expect(runtime.job.source.request.indexed);
+    try Helper.drawRoot(held);
+    const themed = self.image_view.props.image.?;
+    try std.testing.expect(themed.width > fallback.width);
+    held.caps = original_caps;
+    try Helper.drawRoot(held);
+    try std.testing.expectEqual(fallback, self.image_view.props.image.?);
+    try std.testing.expectEqual(1, runtime.count);
+    try Helper.wait(&runtime);
+    try std.testing.expectEqual(held.caps.skin() == .day, runtime.job.source.request.light);
+    try std.testing.expectEqual(held.caps.depth == .indexed, runtime.job.source.request.indexed);
+    try Helper.drawRoot(held);
+    try std.testing.expect(self.image_view.props.image.?.id != themed.id);
+    try std.testing.expect(self.image_view.props.image.?.width > fallback.width);
+    try held.keys("\x1b");
+    _ = try drawPictured(held);
+    try std.testing.expectEqual(fallback, runtime.lookup(digest).?);
     runtime.detach();
     runtime.attach(&previews);
     previews.staging.add(key, 0, "flowchart LR\nLoad --> Save\n");

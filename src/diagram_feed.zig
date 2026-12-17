@@ -1,6 +1,7 @@
 const std = @import("std");
 const theme = @import("theme.zig");
 const feed = @import("feed_window.zig");
+const Caps = @import("terminal.zig").Caps;
 const Size = @import("vaxis").vxfw.Size;
 const limit = @import("MarkdownBlock.zig").payload_limit;
 const Digest = [32]u8;
@@ -88,15 +89,42 @@ test "Mermaid series keep paper-colored labels legible in both themes" {
 pub const Request = struct {
     source: []const u8,
     pixels: Size,
-    light: bool,
+    light: bool = false,
     indexed: bool = false,
+    sent: bool = false,
     gantt_day_ms: ?i64 = null,
+
+    pub fn copyInto(self: Request, buffer: *[limit]u8) Request {
+        var copy = self;
+        const body = buffer[0..self.source.len];
+        @memcpy(body, self.source);
+        copy.source = body;
+        return copy;
+    }
+
+    pub fn fits(self: Request, width: u32, height: u32) bool {
+        return width != 0 and height != 0 and width <= self.pixels.width and height <= self.pixels.height;
+    }
+
+    fn presented(self: Request, caps: Caps) Request {
+        var request = self;
+        request.light = caps.skin() == .day;
+        request.indexed = caps.depth == .indexed;
+        return request;
+    }
+
+    pub fn expanded(self: Request, caps: Caps, day_ms: i64) Request {
+        var request = self.presented(caps);
+        request.pixels = .{ .width = 1600, .height = 800 };
+        if (request.gantt_day_ms != null) request.gantt_day_ms = day_ms;
+        return request;
+    }
 
     pub fn png(self: Request, comptime pele: type, profile: Profile, scratch: std.mem.Allocator, output: std.mem.Allocator, cache: ?*@import("render_scratch.zig").Cache) ![]u8 {
         const key = self.digest(profile);
         if (cache) |files| if (files.get(output, key) catch null) |bytes| return bytes;
         const mode: theme.Mode = if (self.light) .light else .dark;
-        const paper = switch (theme.background(mode, if (self.indexed) .indexed else .direct, .ground)) {
+        const paper = switch (theme.background(mode, if (self.indexed) .indexed else .direct, if (self.sent) .user_message else .ground)) {
             .direct => |rgb| rgb,
             .indexed => |index| theme.xtermRgb(index),
         };
@@ -134,7 +162,7 @@ pub const Request = struct {
         std.mem.writeInt(u16, dimensions[0..2], self.pixels.width, .little);
         std.mem.writeInt(u16, dimensions[2..4], self.pixels.height, .little);
         hash.update(&dimensions);
-        hash.update(&.{ @intFromBool(self.light), @intFromBool(self.indexed) });
+        hash.update(&.{ @intFromBool(self.light), @intFromBool(self.indexed), @intFromBool(self.sent) });
         if (self.gantt_day_ms) |ms| {
             var date: [8]u8 = undefined;
             std.mem.writeInt(i64, &date, ms, .little);
@@ -150,13 +178,14 @@ pub const Block = struct {
     start: usize,
     end: usize,
 
-    pub fn request(self: *const Block, cell: Size, slot: Size, light: bool, day_ms: i64) Request {
-        return .{
+    pub fn request(self: *const Block, cell: Size, slot: Size, presentation: struct { caps: Caps = .{}, sent: bool = false }, day_ms: i64) Request {
+        const captured: Request = .{
             .source = self.source.body(),
+            .sent = presentation.sent,
             .pixels = .{ .width = @min(800, cell.width *| slot.width), .height = @min(400, cell.height *| slot.height) },
-            .light = light,
             .gantt_day_ms = if (isGantt(self.source.body())) day_ms else null,
         };
+        return captured.presented(presentation.caps);
     }
 };
 
@@ -179,7 +208,7 @@ const Visible = struct {
 pub const Diagrams = struct {
     staging: Batch = .{},
     viewer: ?*const fn (*anyopaque, Digest) ?@import("vaxis").Image = null,
-    frame: ?*const fn (*anyopaque, *Diagrams, []const Request, ?Digest, bool) bool = null,
+    frame: ?*const fn (*anyopaque, *Diagrams, []const Request, ?Digest, Caps) bool = null,
     visible: Visible = .{},
     day_ms: i64 = 0,
     blocks: [capacity]Block = undefined,
@@ -214,10 +243,10 @@ pub const Diagrams = struct {
         return self.blocks[0..self.count];
     }
 
-    pub fn finishFrame(self: *Diagrams, viewing: ?Digest, graphics: bool, covered: bool) bool {
+    pub fn finishFrame(self: *Diagrams, viewing: ?Digest, caps: Caps, covered: bool) bool {
         const submit = self.frame orelse return false;
-        const visible: []const Request = if (graphics and !covered) self.visible.requests() else &.{};
-        return submit(self.context, self, visible, viewing, graphics);
+        const visible: []const Request = if (caps.placesImages() and !covered) self.visible.requests() else &.{};
+        return submit(self.context, self, visible, viewing, caps);
     }
 
     pub fn reconcile(self: *Diagrams, missing: []const Request) void {
@@ -234,10 +263,7 @@ pub const Diagrams = struct {
             self.sequence +%= 1;
             const ticket: Ticket = .{ .sequence = self.sequence, .digest = digest };
             self.running = ticket;
-            var active = request;
-            @memcpy(self.active_source[0..request.source.len], request.source);
-            active.source = self.active_source[0..request.source.len];
-            self.start(self.context, ticket, active);
+            self.start(self.context, ticket, request.copyInto(&self.active_source));
             return;
         }
     }
@@ -301,6 +327,9 @@ test "Mermaid render cache keys separate exact source, palette, profiles and pix
     }
     var changed = request;
     changed.source = "A --> B\n";
+    try std.testing.expect(!std.mem.eql(u8, &digest, &changed.digest(profile)));
+    changed = request;
+    changed.sent = true;
     try std.testing.expect(!std.mem.eql(u8, &digest, &changed.digest(profile)));
     changed = request;
     changed.indexed = true;
@@ -369,9 +398,9 @@ test "Mermaid Gantt clock is fixed within a UTC day and only Gantt cache keys ch
         var batch: Batch = .{};
         batch.add(.{ .position = 1 }, 0, case.source);
         const block: Block = .{ .source = batch.items[0], .inserted = 1, .start = 0, .end = case.source.len };
-        const morning = block.request(cell, slot, false, utcDay(day + 1));
-        const evening = block.request(cell, slot, false, utcDay(2 * day - 1));
-        const tomorrow = block.request(cell, slot, false, utcDay(2 * day));
+        const morning = block.request(cell, slot, .{}, utcDay(day + 1));
+        const evening = block.request(cell, slot, .{}, utcDay(2 * day - 1));
+        const tomorrow = block.request(cell, slot, .{}, utcDay(2 * day));
         try std.testing.expectEqual(@as(?i64, if (case.gantt) day else null), morning.gantt_day_ms);
         try std.testing.expectEqual(morning.digest(profile), evening.digest(profile));
         try std.testing.expectEqual(case.gantt, !std.mem.eql(u8, &morning.digest(profile), &tomorrow.digest(profile)));
@@ -395,15 +424,15 @@ test "Mermaid Gantt renders with the frontend clock and misses yesterday's cache
     const cell: Size = .{ .width = 10, .height = 20 };
     const slot: Size = .{ .width = 80, .height = 20 };
     const day = std.time.ms_per_day;
-    const first = block.request(cell, slot, false, utcDay(day));
+    const first = block.request(cell, slot, .{}, utcDay(day));
     const png = try first.png(pele, profile, t.allocator, t.allocator, &cache);
     defer t.allocator.free(png);
     var empty = std.heap.FixedBufferAllocator.init(&.{});
-    const same = block.request(cell, slot, false, utcDay(day + 100));
+    const same = block.request(cell, slot, .{}, utcDay(day + 100));
     const hit = try same.png(pele, profile, empty.allocator(), t.allocator, &cache);
     defer t.allocator.free(hit);
     try t.expectEqualSlices(u8, png, hit);
-    const next = block.request(cell, slot, false, utcDay(day * 2));
+    const next = block.request(cell, slot, .{}, utcDay(day * 2));
     const changed = try next.png(pele, profile, t.allocator, t.allocator, &cache);
     defer t.allocator.free(changed);
     try t.expect(!std.mem.eql(u8, png, changed));
@@ -414,11 +443,11 @@ test "Mermaid paper matches the feed in direct and indexed light and dark modes"
     if (!@hasDecl(pele, "renderPng")) return error.SkipZigTest;
     const t = std.testing;
     const profile: Profile = .{ .renderer = "test", .backend = "test", .options = "", .fonts = "", .metrics = "" };
-    for (std.enums.values(theme.Mode)) |mode| for (std.enums.values(theme.Depth)) |depth| {
-        const request: Request = .{ .source = "graph TD\nA --> B", .light = mode == .light, .indexed = depth == .indexed, .pixels = .{ .width = 320, .height = 160 } };
+    for (std.enums.values(theme.Mode)) |mode| for (std.enums.values(theme.Depth)) |depth| for ([_]bool{ false, true }) |sent| {
+        const request: Request = .{ .source = "graph TD\nA --> B", .light = mode == .light, .indexed = depth == .indexed, .sent = sent, .pixels = .{ .width = 320, .height = 160 } };
         const png = try request.png(pele, profile, t.allocator, t.allocator, null);
         defer t.allocator.free(png);
-        const paper = switch (theme.background(mode, depth, .ground)) {
+        const paper = switch (theme.background(mode, depth, if (sent) .user_message else .ground)) {
             .direct => |rgb| rgb,
             .indexed => |index| theme.xtermRgb(index),
         };

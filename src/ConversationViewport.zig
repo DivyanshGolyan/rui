@@ -24,6 +24,7 @@ const measured_message_bytes = 64;
 pub const Span = struct { x: u16, width: u16 };
 pub const Said = enum { sent, answer };
 pub const Box = struct { band: Span, text: Span };
+pub const ContentBand = struct { box: Box, top: u16, bottom: u16, sent: bool };
 pub const TileBand = struct { top: u16, text: Span };
 
 pub fn box(width: u16, message: ?u16) Box {
@@ -763,26 +764,35 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         }
 
         pub fn printLineWithSuffix(self: *const Self, window: vaxis.Window, row: i17, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours, suffix: []const u8, tile_rows: u16, projection: ?*Grid.Projection) u16 {
+            const content = self.contentBand(offset, window.width, tile_rows);
+            const top = content.top - tile_rows;
+            const body_row = row + @as(i17, content.top);
+            const can_colour = colour and !colours.no_depth;
+            const used = self.printBody(window, body_row, offset, commit, can_colour, base, colours, content.box, suffix, projection);
+            if (commit and content.sent) {
+                if (top != 0) paintCap(window, row, top, content.box.band, can_colour, base, colours);
+                if (tile_rows != 0) paintCap(window, row + @as(i17, top), tile_rows, content.box.band, can_colour, base, colours);
+                if (content.bottom != 0) paintCap(window, body_row + @as(i17, used), content.bottom, content.box.band, can_colour, base, colours);
+            }
+            return content.top + used + content.bottom;
+        }
+
+        pub fn contentBand(self: *const Self, offset: usize, width: u16, tile_rows: u16) ContentBand {
+            const kind = self.lineKind(offset, self.lineMarker(offset));
+            const sent = kind == .user_message;
+            return .{
+                .box = self.lineBox(width, offset, kind),
+                .top = self.textRow(offset, tile_rows),
+                .bottom = @intFromBool(sent and self.endsMessage(offset)),
+                .sent = sent,
+            };
+        }
+
+        fn endsMessage(self: *const Self, offset: usize) bool {
+            if (!styled) return false;
             const end = self.lineEnd(offset);
             const after = end + @intFromBool(end < self.length);
-            const kind = self.lineKind(offset, self.lineMarker(offset));
-            var lower_cap = false;
-            if (styled and kind == .user_message) {
-                lower_cap = self.lineHas(offset, user_end_bit) or (after == self.length and self.style & user_message_bit != 0);
-            }
-            const text_row = self.textRow(offset, tile_rows);
-            const top = text_row != tile_rows;
-            const band_row = row + @as(i17, @intFromBool(top));
-            const body_row = row + @as(i17, @intCast(text_row));
-            const can_colour = colour and !colours.no_depth;
-            const geometry = self.lineBox(window.width, offset, kind);
-            const used = self.printBody(window, body_row, offset, commit, can_colour, base, colours, geometry, suffix, projection);
-            if (commit and kind == .user_message) {
-                if (top) paintCap(window, row, 1, geometry.band, can_colour, base, colours);
-                if (tile_rows != 0) paintCap(window, band_row, tile_rows, geometry.band, can_colour, base, colours);
-                if (lower_cap) paintCap(window, body_row + @as(i17, @intCast(used)), 1, geometry.band, can_colour, base, colours);
-            }
-            return used + @as(u16, @intFromBool(top)) + tile_rows + @as(u16, @intFromBool(lower_cap));
+            return self.lineHas(offset, user_end_bit) or (after == self.length and self.style & user_message_bit != 0);
         }
 
         fn lineBox(self: *const Self, width: u16, offset: usize, kind: Line) Box {
@@ -950,11 +960,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             };
             if (!styled) return line;
             const end = self.lineEnd(position.offset);
-            const after = end + @intFromBool(end < self.length);
-            var lower = false;
-            for (self.styles[position.offset..after]) |value| lower = lower or value & user_end_bit != 0;
-            if (after == self.length and self.style & user_message_bit != 0) lower = true;
-            if (lower and position.row + 1 == self.lineRowsWithSuffix(layout, position.offset, "", tile_rows orelse self.labelRows(position.offset))) return .{ .offset = end };
+            if (self.endsMessage(position.offset) and position.row + 1 == self.lineRowsWithSuffix(layout, position.offset, "", tile_rows orelse self.labelRows(position.offset))) return .{ .offset = end };
             return line;
         }
 
