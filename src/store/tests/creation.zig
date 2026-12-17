@@ -26,6 +26,24 @@ fn save(storage: *store.Store, request: *const creation.Request) !void {
     try fixtures.TestingScript(Insert).run(&entry, &insert);
 }
 
+fn issueBirth(storage: *store.Store) !u64 {
+    const fixtures = @import("../tests.zig");
+    const Issue = struct {
+        pub const Guards = error{};
+        seq: u64 = 0,
+
+        pub fn step(self: *@This(), r: anytype, _: u32) !fixtures.TestingAsk {
+            self.seq = try r.identity(.created_seq);
+            return .commit;
+        }
+    };
+    const entry = try store.enter(storage, .none);
+    defer entry.release();
+    var issue: Issue = .{};
+    try fixtures.TestingScript(Issue).run(&entry, &issue);
+    return issue.seq;
+}
+
 fn load(storage: *store.Store, arena: std.mem.Allocator, key: creation.Key) !creation.Request {
     const entry = try store.enter(storage, .none);
     defer entry.release();
@@ -204,7 +222,7 @@ fn reservation(storage: *store.Store) !creation.Request {
     const seq = try testing.queryU64(storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{sender.slice()});
     const settings = (try store.readSessionForTesting(storage, sender.slice())).?;
     return .{
-        .key = .{ .sender = .{ .ref = sender.slice()[0..6].*, .seq = seq }, .target = .{ .ref = "v948er".*, .seq = seq + 1 }, .outbox_id = 1 },
+        .key = .{ .sender = .{ .ref = sender.slice()[0..6].*, .seq = seq }, .target = .{ .ref = "v948er".*, .seq = try issueBirth(storage) }, .outbox_id = 1 },
         .creator = sender.slice()[0..6].*,
         .source = .configure,
         .command_key = try .from("config\x00key"),
@@ -222,7 +240,7 @@ pub fn measureCreate(meter: *@import("../tests.zig").RoundMeter, replies: *testi
     try std.testing.expectEqual(.applied, replies.keep(storage.receiveCreate(request.key, .{})));
     try meter.stop(.receiveCreate);
 
-    request.key.target = .{ .ref = "k7m2qx".*, .seq = request.key.target.seq + 1 };
+    request.key.target = .{ .ref = "k7m2qx".*, .seq = try issueBirth(storage) };
     request.key.outbox_id += 1;
     request.command_key = try .from("budget-abort-create");
     try save(storage, &request);
