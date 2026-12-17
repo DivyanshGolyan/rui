@@ -357,8 +357,8 @@ test "a peer Message is recorded with the sender Session of the Action that deli
             tools.configuration.permission_mode.state = .value;
             try tools.configuration.permission_mode.value.set("bypass");
             try std.testing.expect(try storage.configure(&tools, .{}) == .accepted);
-            const action = try shared_fixtures.proposeMessageAgent(&storage, &tmp, sender, allocated_session_1.slice(), "look at this");
-            try std.testing.expectEqual(command_domain.AgentDelivery.delivered, try storage.deliverAgentMessage(action, allocated_session_1.slice(), "look at this\nsecond line", .{}));
+            const action = try shared_fixtures.proposeMessageAgent(&storage, &tmp, sender, allocated_session_1.slice(), "look at this\nsecond line");
+            try std.testing.expect(try store_testing.sendMessage(&storage, action, allocated_session_1.slice(), null));
             try std.testing.expectEqual(@as(u64, 1), (try storage.inspectSessionForTesting(allocated_session_1.slice())).pending_messages);
 
             var session: protocol.Bounded(protocol.max_session_bytes) = .{};
@@ -405,7 +405,7 @@ test "a Session may message itself: its own message_agent Action is admitted and
             try tools.configuration.permission_mode.value.set("bypass");
             try std.testing.expect(try storage.configure(&tools, .{}) == .accepted);
             const action = try shared_fixtures.proposeMessageAgent(&storage, &tmp, self_id.slice(), self_id.slice(), "note to self");
-            try std.testing.expectEqual(command_domain.AgentDelivery.delivered, try storage.deliverAgentMessage(action, self_id.slice(), "note to self", .{}));
+            try std.testing.expect(try store_testing.sendMessage(&storage, action, self_id.slice(), null));
             try std.testing.expectEqual(@as(u64, 1), (try storage.inspectSessionForTesting(self_id.slice())).pending_messages);
         }
     }.run);

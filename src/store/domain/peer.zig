@@ -6,20 +6,21 @@ const rsql = @import("../rsql.zig");
 const Id = @import("../../change_ring.zig").Id;
 const Ref = Bounded(session_id.bytes);
 
-const attach = rsql.Write(.{
-    .sql = "INSERT INTO session_child(sender_ref,sender_seq,child_ref,child_seq) SELECT session_ref,created_seq,?2,?3 FROM session WHERE session_ref=?1",
-    .Args = struct { parent: []const u8, child: []const u8, created_seq: u64 },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
-});
-
-pub fn register(a: anytype, parent: *const [session_id.bytes]u8, child: *const [session_id.bytes]u8, created_seq: u64) void {
-    a.write(attach, .{ .parent = parent, .child = child, .created_seq = created_seq });
-}
-
 const active_children = " FROM session_child c WHERE c.retired=0 AND c.sender_ref=";
 
 pub fn countSql(comptime parent: []const u8, comptime birth: []const u8) []const u8 {
     return "(SELECT count(*)" ++ active_children ++ parent ++ " AND c.sender_seq=" ++ birth ++ ")";
+}
+
+const insert_action_mail = rsql.Write(.{
+    .sql = "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) " ++
+        "VALUES(?1,?2,?3,?4,?5,?1,?2,?6,?7)",
+    .Args = struct { sender: Ref, sender_seq: u64, target: Ref, target_seq: u64, id: u64, action: u64, kind: Kind },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+pub fn queueMessage(r: anytype, address: Address, action: u64) void {
+    r.write(insert_action_mail, .{ .sender = address.sender, .sender_seq = address.sender_seq, .target = address.target, .target_seq = address.target_seq, .id = address.id, .action = action, .kind = .message });
 }
 
 const send = rsql.Write(.{
@@ -213,6 +214,7 @@ pub const Ending = struct {
 
 pub const Envelope = struct {
     ending: ?Ending = null,
+    arguments: ?@import("content.zig").StoredContent = null,
     row: pending.Row,
     key: Key,
     local_key: Key,

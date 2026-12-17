@@ -41,6 +41,12 @@ const session_state = @import("../../session_state.zig");
 const store_access = @import("../access.zig");
 const saved_configuration = @import("saved_configuration.zig");
 const creation_domain = @import("creation.zig");
+const attach_child = rsql.Write(.{
+    .sql = "INSERT INTO session_child(sender_ref,sender_seq,child_ref,child_seq) SELECT session_ref,created_seq,?2,?3 FROM session WHERE session_ref=?1",
+    .Args = struct { parent: []const u8, child: []const u8, created_seq: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
 pub const CurrentConfiguration = saved_configuration.CurrentConfiguration;
 pub const permissionMode = saved_configuration.permissionMode;
 pub const checkSaved = saved_configuration.checkSaved;
@@ -1659,7 +1665,7 @@ fn finishCreation(a: anytype, request: *const Request, faults: Faults, reads: *C
     const head = try creation.install(a);
     if (creation.parent) |*parent| {
         a.grant(.child_registration, &parent.ref);
-        @import("peer.zig").register(a, &parent.ref, &creation.birth.ref, creation.birth.seq);
+        a.write(attach_child, .{ .parent = &parent.ref, .child = &creation.birth.ref, .created_seq = creation.birth.seq });
         (try a.positions(reads.inherited.head)).event(.child_started);
     }
     try accept(reads, head, &creation.birth.ref);
