@@ -597,7 +597,7 @@ const saved_session = rsql.Read(.{
 const creation_facts = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT (SELECT workspace_key FROM session WHERE workspace_digest=?1 AND workspace=?2 LIMIT 1) AS workspace_key," ++
-        "EXISTS(SELECT 1 FROM session WHERE session_ref=?3) AS taken",
+        creation_domain.referenceTakenSql("?3") ++ " AS taken",
     .Args = struct { digest: [32]u8, workspace: []const u8, session: []const u8 },
     .Row = struct { workspace_key: ?rsql.Positive, taken: bool },
     .cardinality = .one,
@@ -750,11 +750,6 @@ const insert_revision = rsql.Write(.{
 
 pub fn readSaved(a: anytype, session_ref: []const u8, current: *CurrentConfiguration, found: *store_access.Found) void {
     a.readInto(saved_session, .{ .session = session_ref }, current, found);
-}
-
-fn newReference(io: std.Io, reference: *[session_id.bytes]u8) !void {
-    try std.Io.randomSecure(io, reference);
-    for (reference) |*byte| byte.* = session_id.alphabet[byte.* & 31];
 }
 
 pub noinline fn prepareConfiguration(a: anytype, session: []const u8, configuration: *const content_custody.Configuration, reads: *ConfigurationReads, host: *const store_core.HostTools) !void {
@@ -1600,7 +1595,7 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
 }
 
 fn drawReference(a: anytype, io: std.Io, reads: *ConfigurationReads) !Applying {
-    try newReference(io, &reads.reference);
+    try creation_domain.newReference(io, &reads.reference);
     readCreation(a, reads);
     return .{ .round = .creation };
 }

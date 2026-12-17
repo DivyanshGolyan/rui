@@ -1068,6 +1068,19 @@ fn admitAgentTask(
     return try admitFromSession(a, sender, &applied.head, key, content_id, digest, applied, answer, skills, sized);
 }
 
+pub const CreateDiscovery = struct {
+    pending: ?creation_domain.Pending,
+    receipt: saved_command.Result,
+    candidate: [session_id.bytes]u8,
+
+    pub fn read(a: anytype, io: std.Io, inquiry: creation_domain.Inquiry) !CreateDiscovery {
+        var result: CreateDiscovery = undefined;
+        lookupCommand(a, inquiry.command_key, &result.receipt);
+        result.pending = try creation_domain.discover(a, io, inquiry, &result.candidate);
+        return result;
+    }
+};
+
 const CreateResult = enum { applied, replayed, aborted, infrastructure_failure };
 
 pub const CreateIdentity = struct {
