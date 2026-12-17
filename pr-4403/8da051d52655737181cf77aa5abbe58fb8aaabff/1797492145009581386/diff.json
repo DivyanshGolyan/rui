@@ -1,0 +1,81 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "fold-peer-exchange",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "fold-peer-exchange",
+        "size": "140x40",
+        "files": {
+          "png": "fold-peer-exchange@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "8da051d52655737181cf77aa5abbe58fb8aaabff",
+        "note": "Opening the activity group shows both peer summaries with their bodies closed",
+        "cells_sha256": "1b53fbf4154b01387bc2ee113efba1ed7519f1d6400dc6c74019f46197f2ace8"
+      }
+    },
+    {
+      "name": "fold-peer-exchange",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "fold-peer-exchange",
+        "size": "46x30",
+        "files": {
+          "png": "fold-peer-exchange@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "8da051d52655737181cf77aa5abbe58fb8aaabff",
+        "note": "Opening the activity group shows both peer summaries with their bodies closed",
+        "cells_sha256": "031fde918538afae14f5c312d628648ad811d4faf99b7da088d4b90391a937ff"
+      }
+    },
+    {
+      "name": "fold-peer-exchange-open",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "fold-peer-exchange-open",
+        "size": "140x40",
+        "files": {
+          "png": "fold-peer-exchange-open@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "8da051d52655737181cf77aa5abbe58fb8aaabff",
+        "note": "Opening the incoming message renders Markdown and leaves the outgoing message closed",
+        "cells_sha256": "c0825233d8d4fa02ddc9caa1572f77114d18e3b600202cad70006587e9182d62"
+      }
+    },
+    {
+      "name": "fold-peer-exchange-open",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "fold-peer-exchange-open",
+        "size": "46x30",
+        "files": {
+          "png": "fold-peer-exchange-open@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "8da051d52655737181cf77aa5abbe58fb8aaabff",
+        "note": "Opening the incoming message renders Markdown and leaves the outgoing message closed",
+        "cells_sha256": "4eb04dc9d7cffce94e071c985872fee32c3eaa26810b20fb5769e4c602fadbe6"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
