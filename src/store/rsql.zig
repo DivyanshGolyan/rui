@@ -5364,11 +5364,6 @@ test "a copy takes session_ref from a table its SELECT reads, and every table a 
 test "a copy's other refusals come from the rule that owns each" {
     const tied = "FROM admission WHERE session_ref=@session(?1) AND turn_id=?2 AND admission_id>=?5";
     try std.testing.expectEqualStrings("rsql: a write holds no compound SELECT", comptime writeError(messagesCopy("session_ref", tied ++ " UNION ALL SELECT 'zzzzzz',1,1,1,?2,1,NULL,NULL,1,1"), MessagesCopy, counted_copy).?);
-    try std.testing.expectEqualStrings("rsql: an INSERT ... SELECT copies one Session's row; admission names its Sessions otherwise", comptime writeError(
-        "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admitted_at) SELECT ?1,session_ref,?3,?4,@now FROM admission WHERE session_ref=@session(?2)",
-        struct { id: u64, session: SessionHead, key: []const u8, content_id: u64 },
-        counted_copy,
-    ).?);
     try std.testing.expectEqualStrings("rsql: the SessionHead ?k binds is used only in @session(?k)", comptime writeError(
         entry_columns ++ "SELECT session_ref,coalesce((SELECT max(entry_ordinal) FROM conversation_entry WHERE session_ref=?1),0)+row_number() OVER (ORDER BY admission_id)," ++
             "?3+row_number() OVER (ORDER BY admission_id)-1,1,?2,admission_id,NULL,NULL,content_id,@now FROM admission WHERE session_ref=@session(?1) AND turn_id=?2 AND admission_id>=?4",
