@@ -9608,35 +9608,19 @@ test "archive filter switch keeps the roster and reads the window once per entry
 }
 
 test "paged session edges stay directional across archive reads and trims" {
-    const Rows = @import("overview_rows.zig");
-    const List = @import("widgets/List.zig").List(Target);
-    const Check = struct {
-        fn marker(state: *const State, side: List.Edge, range: List.Range, expected: ?[]const u8) !void {
-            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-            defer arena.deinit();
-            const rows: Rows = .{ .state = state, .width = 40, .caps = .{}, .frame = 0 };
-            const result = try Rows.edge(&rows, side, range, .{ .above = Rows.count(&rows, 0) - Rows.count(&rows, range.first), .below = Rows.count(&rows, range.end) }, arena.allocator());
-            if (expected) |text| {
-                const shown = result orelse return error.MissingEdge;
-                try std.testing.expectEqualStrings(text, shown.line[0].text);
-                try std.testing.expect(shown.target == null);
-            } else try std.testing.expect(result == null);
-        }
-    };
     var refs: [1200][6]u8 = undefined;
     var host: [1200]Listed = undefined;
     var state = try archivedWheelFixture(&refs, &host);
     defer testRelease(&state);
-    const top: List.Range = .{ .end = 10 };
-    try Check.marker(&state, .above, top, null);
-    try Check.marker(&state, .below, top, "↓ more");
-    try Check.marker(&state, .below, .{ .end = @intCast(Lines.count(&state)) }, "↓ more");
+    try std.testing.expectEqual(Overflow.none, edgeOverflow(&state, .above, 0));
+    try std.testing.expectEqual(Overflow.directional, edgeOverflow(&state, .below, @intCast(Lines.sessionsFrom(&state, 10))));
+    try std.testing.expectEqual(Overflow.directional, edgeOverflow(&state, .below, 0));
     var first = refs[0];
     for (0..50) |_| _ = try wheelRows(&state, &host, &first, true);
-    try Check.marker(&state, .above, top, "↑ more");
+    try std.testing.expectEqual(Overflow.directional, edgeOverflow(&state, .above, 0));
     for (0..50) |_| _ = try wheelRows(&state, &host, &first, false);
-    try Check.marker(&state, .above, top, null);
-    try Check.marker(&state, .below, top, "↓ more");
+    try std.testing.expectEqual(Overflow.none, edgeOverflow(&state, .above, 0));
+    try std.testing.expectEqual(Overflow.directional, edgeOverflow(&state, .below, @intCast(Lines.sessionsFrom(&state, 10))));
 }
 
 test "paged session edges resize leaves archive reads for the next tick" {

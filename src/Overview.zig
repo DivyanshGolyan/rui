@@ -5223,6 +5223,27 @@ test "overview Archived window effect runs one job and its reply becomes the win
     try std.testing.expectEqual(@as(u64, 3), Seen.now.line.position);
 }
 
+test "paged session edges show inert directions even at the loaded boundary" {
+    const rig = try openListed();
+    defer rig.close();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const state = &rig.overview.state;
+    const rows: SessionRows = .{ .state = state, .width = 40, .caps = .{}, .frame = 0 };
+    const end = SessionRows.count(&rows, 0);
+    const range = .{ .first = 1, .end = end };
+    const counts = .{ .above = end - SessionRows.count(&rows, 1), .below = SessionRows.count(&rows, end) };
+    const counted_marker = (try SessionRows.edge(&rows, .above, range, counts, arena.allocator())).?;
+    try std.testing.expectEqualStrings("↑ 1 more", counted_marker.line[0].text);
+    try std.testing.expect(try SessionRows.edge(&rows, .below, range, counts, arena.allocator()) == null);
+    state.older = true;
+    const above = (try SessionRows.edge(&rows, .above, range, counts, arena.allocator())).?;
+    const below = (try SessionRows.edge(&rows, .below, range, counts, arena.allocator())).?;
+    try std.testing.expectEqualStrings("↑ more", above.line[0].text);
+    try std.testing.expectEqualStrings("↓ more", below.line[0].text);
+    try std.testing.expect(above.target == null and below.target == null);
+}
+
 test "the needs-you edge of the session list is a click that opens the next question" {
     const Listing = struct {
         fn list(self: *Self, requests: client.Requests, cursor: protocol_reply.SessionListCursor, archive: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
