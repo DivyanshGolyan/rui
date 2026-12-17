@@ -68,6 +68,7 @@ pub const Request = struct {
     feed_read: feed_reads.Read = .opening,
     feed_page: ?FeedPolicy.Page = null,
     reveal: ?Key = null,
+    image_refresh: ?feed_window.Window.ImageRefresh = null,
     target: ?Target = null,
     expansions: feed_window.Tools.Read = .{},
     recall: ?Input.Step = null,

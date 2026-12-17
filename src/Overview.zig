@@ -484,6 +484,7 @@ fn reportSettled(raw: *anyopaque, fence: u16) !void {
 
 fn appReaderWake(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    self.refreshCapabilities(ctx);
     const current = self.app_session;
     if (self.diagram_runtime) |runtime| if (runtime.wake()) {
         ctx.redraw = true;
@@ -511,8 +512,9 @@ fn initScreen(self: *Self, screen: *SessionScreen) !void {
     try screen.init(self.init.io, self.init.environ_map, !self.caps.colourless());
 }
 
-fn holdInitialPresentation(raw: *anyopaque, _: u16) bool {
+fn prepareFrame(raw: *anyopaque, _: u16) bool {
     const self: *Self = @ptrCast(@alignCast(raw));
+    self.attention.readCaps(&self.caps);
     return self.state.initialPresentation(self.root.listVisible()) == .held;
 }
 
@@ -535,6 +537,12 @@ fn paintCursor(self: *Self) !void {
 fn paintGround(self: *Self) !void {
     const colour = @import("widget_style.zig").terminalGround(self.caps) orelse return;
     try self.attention.paint(.ground, colour);
+}
+
+fn refreshCapabilities(self: *Self, ctx: *vxfw.EventContext) void {
+    const before = self.caps.placesImages();
+    self.attention.readCaps(&self.caps);
+    if (before != self.caps.placesImages() and self.root.session != null) ctx.redraw = true;
 }
 
 fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
@@ -567,6 +575,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             try self.attention.queryGround(true);
         },
         .tick => {
+            self.refreshCapabilities(ctx);
             try self.pumpLine(ctx);
             try self.pumpSearch(ctx);
             if (self.state.pointerLeft(self.root.listVisible(), self.root.input.onMain())) {
@@ -1726,7 +1735,6 @@ fn appListDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!v
 fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) std.mem.Allocator.Error!vxfw.Surface {
     const size = ctx.max.size();
     if (part == .whole) _ = try view.stepWithAllocator(self.init.gpa, &self.state, .{ .launch_size = .{ .size = .{ .width = size.width, .height = size.height }, .wide = app_input.sideBySide(size.width) } });
-    self.attention.readCaps(&self.caps);
     const normal = @import("widget_style.zig").of(self.caps, .{});
     self.app_screen.style = normal;
     const scene: view.Scene = .of(.{
@@ -1877,7 +1885,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
         .caps = terminal.Environment.read(init.environ_map).caps(),
         .interrupted = interrupted,
     };
-    self.root = .{ .settings_control = self.app_settings_line.widget(), .settings_activate = OverviewLines.Settings.activate, .main_presentation = .{ .context = self, .close = closeMainPresentation }, .presentation_hold = .{ .context = self, .held = holdInitialPresentation }, .pointer_free = .{ .context = self, .free = appPointerFree }, .list_entered = .{ .context = self, .entered = appListEntered }, .frame_drawn = .{ .context = self, .drawn = frameDrawn }, .overview = self.widget(), .overview_keys = .{ .context = self, .take = appKey, .takes_text = takesListText }, .search = &self.search, .list = self.listWidget(), .settings_page = .{ .backend = self.settingsBackend(), .version = @import("build_identity.zig").version() }, .input = .{ .area = .list, .layer = if (options.sign_in) .{ .sign_in = .{ .over = .main } } else .main } };
+    self.root = .{ .settings_control = self.app_settings_line.widget(), .settings_activate = OverviewLines.Settings.activate, .main_presentation = .{ .context = self, .close = closeMainPresentation }, .presentation_hold = .{ .context = self, .held = prepareFrame }, .pointer_free = .{ .context = self, .free = appPointerFree }, .list_entered = .{ .context = self, .entered = appListEntered }, .frame_drawn = .{ .context = self, .drawn = frameDrawn }, .overview = self.widget(), .overview_keys = .{ .context = self, .take = appKey, .takes_text = takesListText }, .search = &self.search, .list = self.listWidget(), .settings_page = .{ .backend = self.settingsBackend(), .version = @import("build_identity.zig").version() }, .input = .{ .area = .list, .layer = if (options.sign_in) .{ .sign_in = .{ .over = .main } } else .main } };
     if (init.environ_map.get("RUI_TEST_SETTLE") != null) self.root.settle = .{ .context = self, .report = reportSettled };
     self.sign_in = .{ .clipboard = &self.clipboard, .init = init, .activate = hooks.activate, .ready = hooks.ready, .scratch = hooks.scratch, .userdata = self, .on_done = signedIn, .on_named = addNamed, .on_close = closeSignIn, .caps = &self.caps };
     try self.sign_in.open(options.selectors, options.store);
@@ -3480,6 +3488,41 @@ test "initial presentation release restores focus only to the active Session" {
         try std.testing.expect(ctx.redraw);
         try std.testing.expectEqual(.done, overview.state.initialPresentation(true));
     }
+}
+
+test "late image support reaches a compact session without drawing the list or invalidating every tick" {
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, fake_operations, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    const chat: vxfw.Text = .{ .text = "Chat" };
+    overview.root.session = chat.widget();
+    overview.root.input.area = .main;
+    const vx = rig.attention.vx;
+    vx.screen.width = 84;
+    vx.screen.height = 24;
+    vx.screen.width_pix = 840;
+    vx.screen.height_pix = 480;
+    var ctx = rig.context();
+    ctx.redraw = false;
+    overview.refreshCapabilities(&ctx);
+    try std.testing.expect(!overview.caps.placesImages() and !ctx.redraw);
+    vx.caps.kitty_graphics = true;
+    overview.refreshCapabilities(&ctx);
+    try std.testing.expect(overview.caps.placesImages() and ctx.redraw);
+    ctx.redraw = false;
+    overview.refreshCapabilities(&ctx);
+    try std.testing.expect(!ctx.redraw);
+    vx.screen.width_pix = 0;
+    var frame = try rig.shown(84, 24);
+    defer frame.deinit();
+    try std.testing.expect(!overview.caps.placesImages());
+    vx.screen.width_pix = 840;
+    var restored = try rig.shown(84, 24);
+    defer restored.deinit();
+    try std.testing.expect(overview.caps.placesImages());
+    overview.refreshCapabilities(&ctx);
+    try std.testing.expect(!ctx.redraw);
 }
 
 fn overviewGround() !void {

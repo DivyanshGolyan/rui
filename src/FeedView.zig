@@ -1119,7 +1119,7 @@ fn revealEvent(self: *Self, ctx: *vxfw.EventContext, happened: Reveal.Event, now
             const handler = self.handler orelse return true;
             const copy = handler.on_copy orelse return true;
             self.reveal = Reveal.update(self.reveal, .{ .select = .{ .key = key } }, now_ms).state;
-            try copy(handler.userdata, ctx, .{ .key = key, .selection_revision = self.selection_revision, .tiles = self.props.caps.placesImages() });
+            try copy(handler.userdata, ctx, .{ .key = key, .selection_revision = self.selection_revision, .tiles = said.tiled and self.props.caps.placesImages() });
         },
     }
     if (!std.meta.eql(before.mark, self.reveal.mark)) ctx.redraw = true;

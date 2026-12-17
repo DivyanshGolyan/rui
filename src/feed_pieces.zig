@@ -190,8 +190,8 @@ pub fn Pieces(comptime Row: type) type {
             }
 
             fn sideOf(line: []const u8) ?tool_fold.Side {
-                if (std.mem.startsWith(u8, line, tool_fold.input_marker)) return .input;
-                if (std.mem.startsWith(u8, line, tool_fold.output_marker)) return .output;
+                if (std.mem.indexOf(u8, line, tool_fold.input_marker) != null) return .input;
+                if (std.mem.indexOf(u8, line, tool_fold.output_marker) != null) return .output;
                 return null;
             }
 
@@ -352,7 +352,7 @@ test "feed_pieces carries an open tool's heading and its part's label, or a mess
         if (tool) {
             try writer.feed(tool_fold.input_marker ++ "  Input\n" ++ tool_fold.input_marker ++ "  command: seq\n" ++ tool_fold.output_marker);
             writer.mark(output);
-            try writer.feed("▾ Output\n");
+            try writer.feed("▾ Output\n" ++ Text.tiles_on ++ View.Mark.body);
         }
         for (0..40) |_| {
             if (tool) try writer.feed(tool_fold.output_marker);

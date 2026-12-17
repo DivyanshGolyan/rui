@@ -2558,6 +2558,94 @@ fn drawPictured(held: *HeldFrontend) !vxfw.Surface {
     return held.self.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{ .width = 10, .height = 20 } });
 }
 
+test "late image support makes room for a growing partial prefix or waits for space" {
+    for ([_]bool{ true, false }) |reclaimable| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        const self = &held.self;
+        held.caps.images = true;
+        held.screen.vx.screen.width = 80;
+        held.screen.height = if (reclaimable) 1 else 2000;
+        const window = &held.screen.feed;
+        const filler = @as([21999]u8, @splat('f')) ++ "\n";
+        for (1..4) |position| try window.append(&.{.{ .key = .{ .position = position }, .text = .{ .bytes = filler } }});
+        const key: feed_window.Key = .{ .position = 4 };
+        try window.append(&.{.{ .key = key, .pieces = 3, .text = .{ .bytes = "[Image 1]\ncaption\n" }, .images = .{ .mode = .labelled } }});
+        held.screen.anchor.apply(.{ .pin = .{ .key = key, .line = 1 } });
+        const payload = TerminalText.tiles_on ++ "caption\n" ++ @as([1024]u8, @splat('x')) ++ "\n";
+        self.files.inspection = try held.tmp.dir.createFile(std.testing.io, "image", .{ .read = true });
+        defer self.files.inspection.close(std.testing.io);
+        try self.files.inspection.writePositionalAll(std.testing.io, payload, 0);
+        self.job = .{};
+        self.job.result.row_count = 1;
+        const row = &self.job.result.rows[0];
+        row.* = .{ .key = key, .pieces = 3, .length = payload.len, .offset = 0, .tight = false };
+        row.images.add(.{ .owner = .{ .message = 1 }, .ordinal = 0, .reference = .{ .digest = @splat(1), .length = 1 }, .media = .{ .format = .png, .width = 4, .height = 3 } });
+        try self.showImages(self.imageRefresh().?);
+        if (!reclaimable) {
+            try std.testing.expectEqual(4, window.count);
+            try std.testing.expectEqualStrings("[Image 1]\ncaption\n", window.text(key).bytes);
+            try std.testing.expectEqual(1, held.screen.anchor.anchor.at.line);
+            try std.testing.expect(self.imageRefresh() == null);
+            window.trim(1, 0);
+            try self.showImages(self.imageRefresh().?);
+        }
+        try std.testing.expectEqual(3, window.count);
+        try std.testing.expectEqual(1, window.entries[2].images.count);
+        try std.testing.expectEqual(key, held.screen.anchor.anchor.at.key);
+        try std.testing.expectEqual(0, held.screen.anchor.anchor.at.line);
+        try std.testing.expect(self.imageRefresh() == null);
+    }
+}
+
+test "late image support replaces resident pieces together without moving the anchor or retrying stale results" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    const window = &held.screen.feed;
+    const key: feed_window.Key = .{ .position = 2 };
+    try seedFeed(held.screen, "previous");
+    const second: feed_window.Key = .{ .position = 2, .piece = 1 };
+    try window.append(&.{
+        .{ .key = key, .pieces = 2, .text = .{ .bytes = "[Image 1]\n" }, .images = .{ .mode = .labelled } },
+        .{ .key = second, .pieces = 2, .text = .{ .bytes = "caption\nend\n" }, .images = .{ .mode = .labelled } },
+        .{ .key = .{ .position = 3 }, .text = .{ .bytes = "later\n" } },
+    });
+    held.screen.anchor.apply(.{ .pin = .{ .key = second } });
+    try std.testing.expect(self.imageRefresh() == null);
+    held.caps.images = true;
+    const refresh = self.imageRefresh().?;
+    try std.testing.expectEqual(key, refresh.key);
+    const payload = TerminalText.tiles_on ++ "caption\n";
+    self.files.inspection = try held.tmp.dir.createFile(std.testing.io, "image", .{ .read = true });
+    defer self.files.inspection.close(std.testing.io);
+    try self.files.inspection.writePositionalAll(std.testing.io, payload ++ "end\n", 0);
+    self.job = .{};
+    self.job.result.row_count = 2;
+    self.job.result.rows[1] = .{ .key = second, .pieces = 2, .offset = payload.len, .length = 4, .tight = false };
+    const row = &self.job.result.rows[0];
+    row.* = .{ .key = key, .pieces = 2, .length = payload.len, .offset = 0, .tight = false };
+    row.images.add(.{ .owner = .{ .message = 1 }, .ordinal = 0, .reference = .{ .digest = @splat(1), .length = 1 }, .media = .{ .format = .png, .width = 4, .height = 3 } });
+    try self.showImages(refresh);
+    try std.testing.expectEqual(4, window.count);
+    try std.testing.expectEqualStrings("caption\n", window.text(key).bytes);
+    try std.testing.expectEqualStrings("end\n", window.text(second).bytes);
+    try std.testing.expectEqual(1, window.entries[1].images.count);
+    try std.testing.expectEqual(key, held.screen.anchor.anchor.at.key);
+    try std.testing.expectEqual(0, held.screen.anchor.anchor.at.line);
+    try std.testing.expect(self.imageRefresh() == null);
+    window.trim(0, 3);
+    try window.append(&.{.{ .key = key, .text = .{ .bytes = "new row\n" }, .images = .{ .mode = .labelled } }});
+    const revision = window.revision;
+    try self.showImages(refresh);
+    try std.testing.expectEqual(revision, window.revision);
+    try std.testing.expectEqualStrings("new row\n", window.text(key).bytes);
+    const retry = self.imageRefresh().?;
+    self.job.result.row_count = 0;
+    try self.showImages(retry);
+    try std.testing.expect(self.imageRefresh() == null);
+}
+
 test "a frame releases vanished feed images at once and preserves the open viewer and draft" {
     const held = try HeldFrontend.create();
     defer held.destroy();
@@ -3461,10 +3549,15 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !reader_policy.Progress {
                     else => {
                         job.request.feed_read = feed.read;
                         job.request.feed_page = feed.page;
+                        job.request.tiles = self.screen.feed.pageTiles(feed.page, job.request.tiles);
                         try self.launch(job, feedReader(feed.page));
                     },
                 }
             },
+        } else if (self.imageRefresh()) |refresh| {
+            const job = self.freeze(.images);
+            job.request.image_refresh = refresh;
+            try self.launch(job, reads.refreshImages);
         },
     };
     return .{ .phase = .active, .changed = changed };
@@ -3888,6 +3981,11 @@ fn nextRead(self: *Self, prefetch: feed_reads.Prefetch) !?ReadSchedule.Launch {
     return next;
 }
 
+fn imageRefresh(self: *Self) ?feed_window.Window.ImageRefresh {
+    if (!self.viewCaps().placesImages() or self.screen.view != .feed or self.app_content.selectionHeld()) return null;
+    return self.screen.feed.nextImageRefresh();
+}
+
 fn dropOpenRequest(self: *Self) void {
     _ = self.asks.update(.dropped);
 }
@@ -4234,6 +4332,7 @@ fn settleReader(self: *Self) !void {
         .inspection_queued = self.inspectionQueued(),
     });
     const end = plan.end;
+    self.screen.feed.settleImageFailure(request.image_refresh, end == .failed);
     try self.answerChatRead(joined, end);
     if (plan.lose_host) _ = self.hostFailure();
     if (plan.abandon_recall) self.input.abandonStep();
@@ -4273,6 +4372,7 @@ fn settleReader(self: *Self) !void {
                 .tool => if (opened) |shown| try self.showTool(shown.target.tool.key, shown.target.tool.open, shown.target.tool.parts),
                 .recalled => try self.showRecalled(),
                 .staged => try self.showStaged(),
+                .images => try self.showImages(request.image_refresh.?),
                 .copy => try self.showCopy(if (plan.panel == .copied) .panel_copy else .other),
                 .page => try self.showInspection(),
             }
@@ -4379,7 +4479,7 @@ fn showStaged(self: *Self) !void {
         const row = &rows[at_step.index];
         try self.stagedRow(row, document);
         var targets: [16]feed_window.MessageTarget = undefined;
-        const entry: feed_window.Entry = .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .messages = rowTargets(row, document, &targets), .message_key = row.message_key, .has_source = row.has_source, .ended_turn = row.ended_turn, .at = row.at, .joins_group = row.joins_group, .images = row.images.resident(), .pieces = row.pieces, .head_lines = row.head_lines };
+        const entry = stagedEntry(row, document, &targets);
         if (!self.insertFeed(entry, at_step.prepend)) {
             complete = false;
             break;
@@ -4464,8 +4564,47 @@ fn pinIfGone(self: *Self, key: feed_window.Key) void {
     if (self.screen.anchor.anchor == .at and self.screen.feed.indexOf(self.screen.anchor.anchor.at.key) == null) self.screen.anchor.apply(.{ .pin = .{ .key = key } });
 }
 
+fn stagedEntry(row: *const reads.RenderedRow, document: *viewport.Document, targets: *[16]feed_window.MessageTarget) feed_window.Entry {
+    return .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .messages = rowTargets(row, document, targets), .message_key = row.message_key, .has_source = row.has_source, .ended_turn = row.ended_turn, .at = row.at, .joins_group = row.joins_group, .images = row.residentImages(), .pieces = row.pieces, .head_lines = row.head_lines };
+}
+
 fn rowTargets(row: *const reads.RenderedRow, document: *const viewport.Document, targets: *[16]feed_window.MessageTarget) []const feed_window.MessageTarget {
     return feed_window.markTargets(document, row.collapsed_targets[0..row.collapsed_count], targets);
+}
+
+fn showImages(self: *Self, refresh: feed_window.Window.ImageRefresh) !void {
+    if (!self.viewCaps().placesImages() or self.app_content.selectionHeld()) return;
+    const window = &self.screen.feed;
+    var index = window.imageRefreshIndex(refresh) orelse return;
+    const rows = self.job.result.shownRows();
+    if (rows.len == 0 or rows[0].key.order(refresh.key) != .eq or rows.len != refresh.replacementCount(rows[0].pieces)) return window.stopImageRefresh(index, .failed);
+    if (rows[0].images.count == 0) {
+        window.stopImageRefresh(index, .failed);
+        return self.showImageFailure(&rows[0]);
+    }
+    var arena = std.heap.ArenaAllocator.init(self.init.gpa);
+    defer arena.deinit();
+    const temporary = arena.allocator();
+    const document = try temporary.create(viewport.Document);
+    const entries = try temporary.alloc(feed_window.Entry, rows.len);
+    for (rows, entries, 0..) |*row, *entry, i| {
+        try self.stagedRow(row, document);
+        entry.* = stagedEntry(row, document, try temporary.create([16]feed_window.MessageTarget));
+        if (i + 1 < rows.len) {
+            entry.text.bytes = try temporary.dupe(u8, entry.text.bytes);
+            entry.text.styles = try temporary.dupe(viewport.RetainedStyle, entry.text.styles);
+        }
+    }
+    while (true) {
+        window.refreshRows(index, refresh, entries, &self.screen.anchor, self.screen.textLayout(), self.app_content.presentation()) catch {
+            if (!self.makeFeedRoom(.{ .replace = refresh.key })) return window.stopImageRefresh(index, .full);
+            index = window.indexOf(refresh.key).?;
+            continue;
+        };
+        break;
+    }
+    if (self.app_hooks.diagrams) |diagrams| diagrams.install(window, refresh.key);
+    self.showImageFailure(&rows[0]);
 }
 
 fn showTool(self: *Self, key: feed_window.Key, open: bool, parts: tool_fold.Parts) !void {
@@ -4478,7 +4617,7 @@ fn showTool(self: *Self, key: feed_window.Key, open: bool, parts: tool_fold.Part
     defer self.pinIfGone(key);
     while (true) {
         var targets: [16]feed_window.MessageTarget = undefined;
-        if (window.showTool(key, open, parts, feed_window.Text.fromDocument(document), row.images.resident(), rowTargets(row, document, &targets), row.pieces)) |shown| {
+        if (window.showTool(key, open, parts, feed_window.Text.fromDocument(document), row.residentImages(), rowTargets(row, document, &targets), row.pieces)) |shown| {
             const index = shown orelse return;
             self.showImageFailure(row);
             self.screen.anchor.replace(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[index]);
@@ -4487,13 +4626,14 @@ fn showTool(self: *Self, key: feed_window.Key, open: bool, parts: tool_fold.Part
             error.OutOfMemory => return self.notice.update(.{ .post = Say.attention("Not enough memory to open this row.") }),
             error.WindowFull => {},
         }
-        const trim = self.screen.anchor.trim(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[0..window.count], self.screen.height, window.count -| 1, window.edges());
-        if (trim.dropsNothing()) {
-            self.notice.update(.{ .show = .{ .say = Say.attention("This row does not fit this view; scroll and try again."), .now_ms = self.nowMs() } });
-            break;
-        }
-        window.trim(trim.drop_front, trim.drop_back);
+        if (!self.makeFeedRoom(.{ .replace = key })) break;
     }
+}
+
+fn makeFeedRoom(self: *Self, need: feed_window.Window.Room) bool {
+    if (self.screen.feed.makeRoom(need, &self.screen.anchor, self.screen.height, self.screen.textLayout(), self.app_content.presentation())) return true;
+    if (need == .replace) self.notice.update(.{ .show = .{ .say = Say.attention("This row does not fit this view; scroll and try again."), .now_ms = self.nowMs() } });
+    return false;
 }
 
 fn insertFeed(self: *Self, entry: feed_window.Entry, backward: bool) bool {
@@ -4501,13 +4641,7 @@ fn insertFeed(self: *Self, entry: feed_window.Entry, backward: bool) bool {
     while (true) {
         const inserted = if (backward) window.prepend(&.{entry}) else window.append(&.{entry});
         if (inserted) |_| return true else |_| {}
-        var trim = self.screen.anchor.trim(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[0..window.count], self.screen.height, window.count -| 1, window.edges());
-        if (backward) trim.drop_front = 0 else trim.drop_back = 0;
-        if (trim.dropsNothing()) {
-            if (backward or window.count == 0 or !self.screen.anchor.following()) return false;
-            trim.drop_front = 1;
-        }
-        window.trim(trim.drop_front, trim.drop_back);
+        if (!self.makeFeedRoom(if (backward) .prepend else .append)) return false;
     }
 }
 
@@ -14014,6 +14148,73 @@ test "a sparse tail reconciles the permission scan before publishing the latest 
         try fixture.page(.scan, &.{.{ .key = edge + 1, .text = "next message" }}, false, true);
         try std.testing.expectEqual(edge + 1, self.screen.feed.high.?.position);
     }
+}
+
+test "late image support preserves a mixed Mermaid answer and defers replacement during selection" {
+    const diagrams = @import("diagram_feed.zig");
+    const Ready = struct {
+        fn at(_: *anyopaque, _: [32]u8) ?vaxis.Image {
+            return vaxis.Image.init(42, 100, 40);
+        }
+        fn start(_: *anyopaque, _: diagrams.Diagrams.Ticket, _: diagrams.Request) void {
+            unreachable;
+        }
+        fn cancel(_: *anyopaque, _: diagrams.Diagrams.Ticket) void {
+            unreachable;
+        }
+    };
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    try held.settle();
+    held.caps.images = true;
+    var previews: diagrams.Diagrams = .{ .context = held, .start = Ready.start, .cancel = Ready.cancel, .profile = .{ .renderer = "test", .backend = "test", .options = "", .fonts = "", .metrics = "" } };
+    const self = &held.self;
+    self.app_hooks.diagrams = &previews;
+    self.app_hooks.thumbnail_at = Ready.at;
+    self.app_hooks.thumbnails = fakeThumbnails;
+    const key: feed_window.Key = .{ .position = 1 };
+    const code = "flowchart LR\nA-->B\n";
+    const window = &held.screen.feed;
+    const original = "[Image 1]\n" ++ code;
+    try window.append(&.{.{ .key = key, .text = .{ .bytes = original }, .images = .{ .mode = .labelled } }});
+    previews.beginRead().add(key, 1, code);
+    previews.install(window, key);
+    const cell: vxfw.Size = .{ .width = 10, .height = 20 };
+    const before = previews.retainedBlocks()[0].request(cell, held.size.size(), .{}, 0).digest(previews.profile);
+    held.screen.anchor.apply(.{ .pin = .{ .key = key } });
+    const anchor = held.screen.anchor.anchor;
+    const refresh = self.imageRefresh().?;
+    const point: feed_window.Point = .{ .key = key, .offset = 1 };
+    self.app_content.selection = .{ .press = .{ .row = 0, .col = 0 }, .pointer = .{ .row = 0, .col = 1 }, .size = held.size.size(), .anchor = .{ .start = point, .end = point }, .head = .{ .start = point, .end = point }, .phase = .dragging };
+    try self.showImages(refresh);
+    try std.testing.expect(self.app_content.selectionHeld());
+    try std.testing.expect(self.imageRefresh() == null);
+    try std.testing.expectEqualStrings(original, window.text(key).bytes);
+    self.app_content.selection = null;
+    previews.beginRead().add(key, 0, code);
+    const payload = TerminalText.tiles_on ++ code;
+    self.files.inspection = try held.tmp.dir.createFile(std.testing.io, "image", .{ .read = true });
+    defer self.files.inspection.close(std.testing.io);
+    try self.files.inspection.writePositionalAll(std.testing.io, payload, 0);
+    self.job = .{};
+    self.job.result.row_count = 1;
+    const row = &self.job.result.rows[0];
+    row.* = .{ .key = key, .length = payload.len, .offset = 0, .tight = false };
+    row.images.add(.{ .owner = .{ .message = 1 }, .ordinal = 0, .reference = .{ .digest = @splat(1), .length = 1 }, .media = .{ .format = .png, .width = 4, .height = 3 } });
+    try self.showImages(refresh);
+    try std.testing.expectEqualStrings(code, window.text(key).bytes);
+    try std.testing.expectEqualDeep(anchor, held.screen.anchor.anchor);
+    try std.testing.expectEqual(1, window.entries[0].images.count);
+    try std.testing.expectEqual(1, previews.retainedBlocks().len);
+    const block = &previews.retainedBlocks()[0];
+    try std.testing.expectEqual(window.entries[0].inserted, block.inserted);
+    try std.testing.expectEqual(0, block.start);
+    const after = block.request(cell, held.size.size(), .{}, 0);
+    try std.testing.expectEqual(before, after.digest(previews.profile));
+    _ = previews.beginRead();
+    try self.showImages(refresh);
+    try std.testing.expectEqual(1, previews.retainedBlocks().len);
+    try std.testing.expect(self.imageRefresh() == null);
 }
 
 test "Mermaid tile opens the history viewer and Escape restores the same feed anchor" {

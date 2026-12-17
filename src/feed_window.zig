@@ -106,6 +106,7 @@ const ImageStrip = struct {
 };
 
 pub const Images = struct {
+    mode: part_text.ImageMode = .none,
     shown: [max_row_images]Image = undefined,
     count: u8 = 0,
     total: u32 = 0,
@@ -235,6 +236,7 @@ pub const RetryOffer = @import("session_work.zig").RetryOffer;
 
 pub const FoldHit = union(enum) { group: Key, step: Key };
 pub const Said = struct {
+    tiled: bool = false,
     kind: viewport.Said,
     copyable: bool,
     time: ?[5]u8,
@@ -350,6 +352,7 @@ pub const Window = struct {
     pub const Stored = struct {
         key: Key,
         inserted: u64,
+        refresh: enum { ready, failed, full } = .ready,
         offset: usize,
         length: usize,
         tight: bool,
@@ -371,6 +374,7 @@ pub const Window = struct {
     entries: [entry_capacity]Stored = undefined,
     count: usize = 0,
     revision: u64 = 0,
+    images_checked: ?u64 = null,
     tools: Tools = .{},
     at_start: bool = false,
     at_end: bool = false,
@@ -421,6 +425,112 @@ pub const Window = struct {
             return null;
         }
     };
+
+    pub const ImageRefresh = struct {
+        key: Key,
+        inserted: u64,
+        resident: u32 = 1,
+        pieces: u32 = 1,
+
+        pub fn replacementCount(self: ImageRefresh, pieces: u32) u32 {
+            return if (self.resident == self.pieces) pieces else @min(self.resident, pieces);
+        }
+    };
+
+    fn labelledItem(self: *const Window, index: usize) ?ImageRefresh {
+        const entry = &self.entries[index];
+        if (entry.key.piece != 0 or entry.images.mode != .labelled) return null;
+        if (entry.refresh != .ready) return null;
+        var end = index + 1;
+        while (end < self.count and self.entries[end].key.item().order(entry.key) == .eq) end += 1;
+        return .{ .key = entry.key, .inserted = entry.inserted, .resident = @intCast(end - index), .pieces = entry.pieces };
+    }
+
+    pub fn pageTiles(self: *const Window, page: ?@import("feed_reads.zig").Policy(Key).Page, supported: bool) bool {
+        const next = page orelse return supported;
+        if (!next.piece) return supported;
+        const index = self.indexOf(next.from.?) orelse return supported;
+        return supported and self.entries[index].images.mode != .labelled;
+    }
+
+    pub fn settleImageFailure(self: *Window, request: ?ImageRefresh, failed: bool) void {
+        if (failed) self.stopImageRefresh(self.imageRefreshIndex(request orelse return) orelse return, .failed);
+    }
+
+    pub fn nextImageRefresh(self: *Window) ?ImageRefresh {
+        if (self.images_checked == self.revision) return null;
+        for (0..self.count) |index| if (self.labelledItem(index)) |refresh| return refresh;
+        self.images_checked = self.revision;
+        return null;
+    }
+
+    pub fn imageRefreshIndex(self: *const Window, request: ImageRefresh) ?usize {
+        const index = self.indexOf(request.key) orelse return null;
+        if (!std.meta.eql(request, self.labelledItem(index) orelse return null)) return null;
+        return index;
+    }
+
+    pub fn stopImageRefresh(self: *Window, index: usize, reason: enum { failed, full }) void {
+        self.entries[index].refresh = if (reason == .full) .full else .failed;
+    }
+
+    fn spaceReleased(self: *Window) void {
+        for (self.entries[0..self.count]) |*entry| {
+            if (entry.refresh == .full) entry.refresh = .ready;
+        }
+    }
+
+    fn captionPin(self: *const Window, index: usize, pin: Feed.Pin, rows: []const Entry) ?Feed.Pin {
+        const pinned = self.indexOf(pin.key) orelse return null;
+        const start = self.topOf(.{ .first = pinned, .line = pin.line }) orelse return null;
+        const at = self.entries[pinned].offset + start.offset;
+        if (at >= self.entries[pinned].shownEnd()) return null;
+        const bytes = self.document.text();
+        const caption = bytes[at..self.document.lineEnd(at)];
+        var skip: usize = 0;
+        for (self.entries[index .. pinned + 1]) |entry| {
+            var offset = entry.offset;
+            while (offset < @min(at, entry.shownEnd())) {
+                const end = self.document.lineEnd(offset);
+                if (std.mem.eql(u8, bytes[offset..end], caption)) skip += 1;
+                offset = end + 1;
+            }
+        }
+        for (rows) |row| {
+            const body = row.text.bytes[0 .. row.text.bytes.len - lastLines(row.text.bytes, row.head_lines)];
+            var offset: usize = 0;
+            var line: u32 = 0;
+            while (offset < body.len) : (line += 1) {
+                const end = std.mem.indexOfScalarPos(u8, body, offset, '\n') orelse body.len;
+                if (std.mem.eql(u8, body[offset..end], caption)) {
+                    if (skip == 0) return .{ .key = row.key, .line = line, .row = pin.row };
+                    skip -= 1;
+                }
+                offset = end + 1;
+            }
+        }
+        return null;
+    }
+
+    pub fn refreshRows(self: *Window, index: usize, refresh: ImageRefresh, rows: []const Entry, anchor: *Feed, layout: viewport.Layout, presentation: Presentation) Error!void {
+        const pinned = anchor.anchor == .at and anchor.anchor.at.key.item().order(refresh.key) == .eq;
+        const caption = if (pinned) self.captionPin(index, anchor.anchor.at, rows) else null;
+        try self.splice(index, refresh.resident, rows);
+        if (self.high) |high| {
+            if (high.item().order(refresh.key) == .eq) self.high = rows[rows.len - 1].key;
+        }
+        if (!pinned) return;
+        const pin = &anchor.anchor.at;
+        if (caption) |mapped| {
+            pin.* = mapped;
+            const first = index + mapped.key.piece;
+            const entry = self.entries[first];
+            const point = self.topOf(.{ .first = first, .line = mapped.line }).?;
+            pin.row +|= self.tileRows(entry, entry.offset + point.offset, layout.width, presentation);
+        } else pin.key = rows[@min(pin.key.piece, rows.len - 1)].key;
+        const selected = index + pin.key.piece;
+        anchor.replace(self.anchored(anchor, layout, presentation)[selected]);
+    }
 
     pub fn imagesAt(self: *const Window, offset: usize) ?Images {
         for (self.entries[0..self.count]) |entry| {
@@ -525,6 +635,26 @@ pub const Window = struct {
         return index;
     }
 
+    pub const Room = union(enum) { prepend, append, replace: Key };
+
+    pub fn makeRoom(window: *Window, need: Room, anchor: *Feed, height: u16, layout: viewport.Layout, presentation: Presentation) bool {
+        var drops = anchor.trim(window.anchored(anchor, layout, presentation)[0..window.count], height, window.count -| 1, window.edges());
+        switch (need) {
+            .prepend => drops.drop_front = 0,
+            .append => {
+                drops.drop_back = 0;
+                if (drops.dropsNothing() and window.count != 0 and anchor.following()) drops.drop_front = 1;
+            },
+            .replace => |key| {
+                if (drops.drop_front != 0 and window.entries[0].key.item().order(key.item()) == .eq) drops.drop_front = 0;
+                if (drops.drop_back != 0 and window.entries[window.count - 1].key.item().order(key.item()) == .eq) drops.drop_back = 0;
+            },
+        }
+        if (drops.dropsNothing()) return false;
+        window.trim(drops.drop_front, drops.drop_back);
+        return true;
+    }
+
     pub fn trim(self: *Window, drop_front: usize, drop_back: usize) void {
         if (drop_front != 0 or drop_back != 0) self.revision +%= 1;
         std.debug.assert(drop_front + drop_back <= self.count);
@@ -549,6 +679,7 @@ pub const Window = struct {
             kept += 1;
         };
         self.target_count = kept;
+        if (drop_front != 0 or drop_back != 0) self.spaceReleased();
     }
 
     pub fn retained(self: *const Window, key: Key) ?struct { index: usize, inserted: u64, offset: usize, length: usize } {
@@ -823,7 +954,7 @@ pub const Window = struct {
                 if (View.clock(entry.at, &buffer)) |clock| time = clock[0..5].*;
             },
         }
-        return .{ .kind = kind, .copyable = entry.has_source and (self.openMessage(entry) or self.document.collapsed(entry.offset, to).last == null), .time = time };
+        return .{ .kind = kind, .tiled = entry.images.mode == .tiled, .copyable = entry.has_source and (self.openMessage(entry) or self.document.collapsed(entry.offset, to).last == null), .time = time };
     }
 
     fn endingSuffix(self: *const Window, entry: Stored, offset: usize, presentation: Presentation) []const u8 {
@@ -1696,6 +1827,7 @@ pub const Window = struct {
             }
         }
         if (targets_needed > self.targets.len) return error.WindowFull;
+        if (remove > incoming.len or length < self.document.length or targets_needed < self.target_count) self.spaceReleased();
         var kept_targets: usize = 0;
         for (self.targets[0..self.target_count]) |target| {
             const index = self.indexOf(target.point.key) orelse continue;
@@ -1738,6 +1870,30 @@ const test_layout: viewport.Layout = .{ .width = 3, .method = .unicode };
 
 fn testEntry(position: u64, bytes: []const u8) Entry {
     return .{ .key = .{ .position = position }, .text = .{ .bytes = bytes } };
+}
+
+test "late image refresh follows a numbered caption across unchanged and reduced piece counts" {
+    const key: Key = .{ .position = 4 };
+    const second: Key = .{ .position = 4, .piece = 1 };
+    for ([_]u32{ 2, 1 }) |pieces| {
+        var window: Window = .{};
+        defer window.deinit();
+        try window.append(&.{
+            .{ .key = key, .pieces = 2, .images = .{ .mode = .labelled }, .text = .{ .bytes = "caption 41\n[Image 1]\n" } },
+            .{ .key = second, .pieces = 2, .text = .{ .bytes = "caption 42\ncaption 43\nOutput\n" }, .head_lines = 1 },
+        });
+        var feed: Feed = .{};
+        feed.apply(.{ .pin = .{ .key = second, .row = 1 } });
+        const refresh = window.nextImageRefresh().?;
+        const rows = [_]Entry{
+            .{ .key = key, .pieces = pieces, .text = .{ .bytes = if (pieces == 2) "caption 41\ncaption 42\n" else "caption 41\ncaption 42\ncaption 43\n" } },
+            .{ .key = second, .pieces = pieces, .text = .{ .bytes = "caption 43\nOutput\n" }, .head_lines = 1 },
+        };
+        try window.refreshRows(0, refresh, rows[0..pieces], &feed, test_layout, .{});
+        try testing.expectEqualDeep(Feed.Pin{ .key = key, .line = 1, .row = 1 }, feed.anchor.at);
+        const top = window.topOf(.{ .first = 0, .line = feed.anchor.at.line }).?;
+        try testing.expect(std.mem.startsWith(u8, window.text(top.key).bytes[top.offset..], "caption 42\n"));
+    }
 }
 
 fn expectAnchor(window: *Window, feed: *Feed, expected: Feed.Anchor, tail: u64) !void {
