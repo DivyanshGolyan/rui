@@ -184,7 +184,6 @@ pub const Diagrams = struct {
     day_ms: i64 = 0,
     blocks: [capacity]Block = undefined,
     count: usize = 0,
-    next: usize = 0,
     context: *anyopaque,
     profile: Profile,
     active_source: [limit]u8 = undefined,
@@ -259,6 +258,15 @@ pub const Diagrams = struct {
     }
 
     pub fn install(self: *Diagrams, window: *const feed.Window, key: feed.Key) void {
+        var kept: usize = 0;
+        for (self.blocks[0..self.count], 0..) |*block, i| {
+            if (block.source.key.order(key) == .eq) continue;
+            const current = window.retained(block.source.key) orelse continue;
+            if (current.inserted != block.inserted) continue;
+            if (kept != i) self.blocks[kept] = block.*;
+            kept += 1;
+        }
+        self.count = kept;
         const entry = window.retained(key) orelse return;
         const text = window.document.text()[entry.offset..][0..entry.length];
         for (self.staging.items[0..self.staging.count]) |*source| {
@@ -266,9 +274,12 @@ pub const Diagrams = struct {
             const start = afterLines(text, source.first) orelse continue;
             const length = afterLines(text[start..], std.mem.count(u8, source.body(), "\n")) orelse continue;
             if (length == 0) continue;
-            self.blocks[self.next] = .{ .source = source.*, .inserted = entry.inserted, .start = start, .end = start + length };
-            self.next = (self.next + 1) % capacity;
-            self.count = @min(capacity, self.count + 1);
+            if (self.count == capacity) {
+                std.mem.copyForwards(Block, &self.blocks, self.blocks[1..]);
+                self.count -= 1;
+            }
+            self.blocks[self.count] = .{ .source = source.*, .inserted = entry.inserted, .start = start, .end = start + length };
+            self.count += 1;
         }
     }
 
@@ -414,4 +425,40 @@ test "Mermaid paper matches the feed in direct and indexed light and dark modes"
         const palette = (std.mem.indexOf(u8, png, "PLTE") orelse return error.MissingPalette) + 4;
         try t.expectEqualSlices(u8, &paper, png[palette..][0..3]);
     };
+}
+
+test "Mermaid retention replaces a streaming row without evicting a neighbor and reclaims departed rows" {
+    const t = std.testing;
+    const window = try t.allocator.create(feed.Window);
+    defer t.allocator.destroy(window);
+    window.initEmpty();
+    defer window.deinit();
+    var diagrams: Diagrams = .{ .context = undefined, .start = undefined, .cancel = undefined, .profile = undefined };
+    const first: feed.Key = .{ .position = 1 };
+    const live: feed.Key = .{ .position = 2 };
+    const body = "graph TD\nA --> B\n";
+    try window.append(&.{ .{ .key = first, .text = .{ .bytes = body } }, .{ .key = live, .text = .{ .bytes = body } } });
+    diagrams.beginRead().add(first, 0, body);
+    diagrams.install(window, first);
+    const held = window.retained(first).?.inserted;
+    for (0..capacity + 1) |_| {
+        try window.replace(live, .{ .bytes = body ++ body });
+        const batch = diagrams.beginRead();
+        batch.add(live, 0, body);
+        batch.add(live, 2, body);
+        diagrams.install(window, live);
+    }
+    const blocks = diagrams.retainedBlocks();
+    try t.expectEqual(3, blocks.len);
+    try t.expectEqual(held, blocks[0].inserted);
+    try t.expectEqual(window.retained(live).?.inserted, blocks[1].inserted);
+    try t.expectEqual(body.len, blocks[2].start);
+    window.trim(1, 0);
+    diagrams.install(window, live);
+    try t.expectEqual(2, diagrams.retainedBlocks().len);
+    for (diagrams.retainedBlocks()) |block| try t.expectEqual(window.retained(live).?.inserted, block.inserted);
+    try window.replace(live, .{ .bytes = "plain\n" });
+    _ = diagrams.beginRead();
+    diagrams.install(window, live);
+    try t.expectEqual(0, diagrams.retainedBlocks().len);
 }
