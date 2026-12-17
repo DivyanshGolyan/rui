@@ -7,6 +7,7 @@ const mutation_answer = @import("../../mutation_answer.zig");
 const message_admission = @import("../../message_admission.zig");
 const configuration_admission = @import("../../configuration_admission.zig");
 const content = @import("content.zig");
+const creation = @import("creation.zig");
 const content_parts = @import("content_parts.zig");
 const rsql = @import("../rsql.zig");
 const store_core = @import("../Store.zig");
@@ -357,13 +358,46 @@ pub const SavingBound = struct {
         return true;
     }
 
-    pub fn save(saving: *SavingBound, a: anytype, faults: store_core.Faults) !void {
-        if (saving.saved == saving.skills.len) return saving.agents_md.save(a, faults);
+    fn importNext(saving: *SavingBound, a: anytype, faults: store_core.Faults) !?creation.Capture {
+        if (saving.saved == saving.skills.len) return saving.agents_md.importNext(a, faults);
         if (faults.content_import) return error.InjectedContentImportFailure;
         const skill = saving.skills[saving.saved];
         saving.saved += 1;
-        const content_id = try content.importSequential(a, &saving.body, skill.bytes);
-        insertBound(a, saving.agents_md.session, saving.admission_id, saving.saved, skill.name, content_id);
+        return .{
+            .kind = .skill,
+            .name_or_directory = skill.name,
+            .content_id = try content.importSequential(a, &saving.body, skill.bytes),
+            .bytes = saving.body.length,
+        };
+    }
+
+    pub fn save(saving: *SavingBound, a: anytype, faults: store_core.Faults) !void {
+        const capture = try saving.importNext(a, faults) orelse return;
+        const session = saving.agents_md.session.?;
+        switch (capture.kind) {
+            .skill => insertBound(a, session, saving.admission_id, saving.saved, capture.name_or_directory, capture.content_id),
+            .agents_md => try agents_md.insert(a, session, capture.name_or_directory, capture.content_id, capture.bytes),
+        }
+    }
+};
+
+pub const ImportingBound = struct {
+    saving: SavingBound,
+    captures: std.ArrayList(creation.Capture),
+
+    pub fn init(arena: std.mem.Allocator, bound: *const Bound) !ImportingBound {
+        return .{
+            .saving = .{ .skills = bound.skills, .agents_md = .{ .candidates = bound.agents_md } },
+            .captures = try .initCapacity(arena, bound.skills.len + bound.agents_md.len),
+        };
+    }
+
+    pub fn lookupNext(importing: *ImportingBound, a: anytype) bool {
+        return importing.saving.lookupNext(a);
+    }
+
+    pub fn save(importing: *ImportingBound, a: anytype, faults: store_core.Faults) !void {
+        if (try importing.saving.importNext(a, faults)) |capture| importing.captures.appendAssumeCapacity(capture);
     }
 };
 

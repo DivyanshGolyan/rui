@@ -253,6 +253,90 @@ const read_command = rsql.Read(.{
 
 pub const Command = read_command.Row;
 
+pub const Inquiry = struct {
+    command_key: []const u8,
+    source: Source,
+    sender: saved_configuration.Birth,
+};
+
+pub const Pending = struct {
+    key: Key,
+    same_origin: bool,
+    input_digest: [32]u8,
+    task_content_id: ?u64,
+    action_id: ?u64,
+    parent_operation_id: ?u64,
+    turn_id: ?u64,
+};
+
+const unanswered = rsql.Read(.{
+    .sql = "SELECT c.sender_ref,c.sender_seq,c.target_ref,c.target_seq,c.outbox_id,c.source,c.input_digest," ++
+        "c.task_content_id,c.action_id,c.parent_operation_id,c.turn_id FROM session_create c @index(session_create_command) " ++
+        "JOIN session_outbox o ON o.sender_ref=c.sender_ref AND o.sender_seq=c.sender_seq " ++
+        "AND o.target_ref=c.target_ref AND o.target_seq=c.target_seq AND o.outbox_id=c.outbox_id " ++
+        "WHERE c.command_key=?1 AND o.answer IS NULL",
+    .Args = struct { key: []const u8 },
+    .Row = struct {
+        sender_ref: Ref,
+        sender_seq: u64,
+        target_ref: Ref,
+        target_seq: u64,
+        outbox_id: u64,
+        source: Source,
+        input_digest: [32]u8,
+        task_content_id: ?u64,
+        action_id: ?u64,
+        parent_operation_id: ?u64,
+        turn_id: ?u64,
+    },
+    .cardinality = .optional,
+});
+
+pub fn newReference(io: std.Io, reference: *[session_id.bytes]u8) !void {
+    try std.Io.randomSecure(io, reference);
+    for (reference) |*byte| byte.* = session_id.alphabet[byte.* & 31];
+}
+
+pub fn referenceTakenSql(comptime ref: []const u8) []const u8 {
+    return "EXISTS(SELECT 1 FROM session WHERE session_ref=" ++ ref ++ ") OR " ++
+        "EXISTS(SELECT 1 FROM session_create WHERE target_ref=" ++ ref ++ ")";
+}
+
+const reference_taken = rsql.Read(.{
+    .sql = "SELECT " ++ referenceTakenSql("?1") ++ " AS taken",
+    .Args = struct { reference: Ref },
+    .Row = struct { taken: bool },
+    .cardinality = .one,
+});
+
+pub fn discover(a: anytype, io: std.Io, inquiry: Inquiry, candidate: *Id) !?Pending {
+    var pending: unanswered.Result = undefined;
+    a.read(unanswered, .{ .key = inquiry.command_key }, &pending);
+    while (true) {
+        try newReference(io, candidate);
+        var occupied: reference_taken.Row = undefined;
+        a.read(reference_taken, .{ .reference = try .from(candidate) }, &occupied);
+        try a.run();
+        if (!occupied.taken) break;
+    }
+    const row = pending orelse return null;
+    const key: Key = .{
+        .sender = .{ .ref = row.sender_ref.bytes, .seq = row.sender_seq },
+        .target = .{ .ref = row.target_ref.bytes, .seq = row.target_seq },
+        .outbox_id = row.outbox_id,
+    };
+    try key.check();
+    return .{
+        .key = key,
+        .same_origin = row.source == inquiry.source and std.meta.eql(key.sender, inquiry.sender),
+        .input_digest = row.input_digest,
+        .task_content_id = row.task_content_id,
+        .action_id = row.action_id,
+        .parent_operation_id = row.parent_operation_id,
+        .turn_id = row.turn_id,
+    };
+}
+
 pub const sequence_collision = rsql.Read(.{
     .sql = "SELECT EXISTS(SELECT 1 FROM session WHERE created_seq=?1 AND session_ref<>?2) AS taken",
     .Args = struct { seq: u64, target: []const u8 },
