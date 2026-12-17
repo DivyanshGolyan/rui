@@ -1,0 +1,406 @@
+const std = @import("std");
+const Bounded = @import("../../bounded.zig").Bounded;
+const connection = @import("../../connection.zig");
+const session_id = @import("../../session_id.zig");
+const skill = @import("../../skill_reference.zig");
+const rsql = @import("../rsql.zig");
+const configuration = @import("configuration.zig");
+const skills = @import("skills.zig");
+const tool_offer = @import("tool_offer.zig");
+
+const Id = @import("../../change_ring.zig").Id;
+const Ref = Bounded(session_id.bytes);
+const CommandKey = Bounded(@import("../../idempotency_key.zig").max_bytes);
+const Settings = configuration.CurrentConfiguration;
+const Model = @FieldType(Settings, "model");
+const Path = @FieldType(Settings, "workspace");
+const allocator = if (@import("builtin").is_test) std.testing.allocator else std.heap.smp_allocator;
+
+pub const Key = struct {
+    sender: configuration.Birth,
+    target: configuration.Birth,
+    outbox_id: u64,
+
+    fn check(key: Key) !void {
+        if (!session_id.valid(&key.sender.ref) or !session_id.valid(&key.target.ref) or
+            key.sender.seq == 0 or key.target.seq == 0 or key.outbox_id == 0) return error.CorruptStore;
+    }
+};
+
+pub const Source = enum { configure, message, attached_agent, standalone_agent };
+pub const Action = struct {
+    action_id: u64,
+    parent_operation_id: u64,
+    turn_id: u64,
+    choice: ?struct { model: Model, connection: connection.Name } = null,
+};
+
+pub const Capture = struct {
+    kind: enum { skill, agents_md },
+    name_or_directory: []const u8,
+    content_id: u64,
+};
+
+pub const Request = struct {
+    key: Key,
+    source: Source,
+    command_key: CommandKey,
+    input_digest: [32]u8,
+    workspace_digest: [32]u8,
+    settings: Settings,
+    creator: ?Id = null,
+    offer: tool_offer.Stored = .{},
+    compaction_choice: ?bool = null,
+    supplied_instructions: bool = false,
+    catalog: ?skills.Entry = null,
+    task_content_id: ?u64 = null,
+    action: ?Action = null,
+    captures: []const Capture = &.{},
+
+    pub fn creation(request: *const Request) configuration.Creation {
+        return .{
+            .birth = request.key.target,
+            .workspace_key = request.settings.workspace_key,
+            .workspace_digest = request.workspace_digest,
+            .settings = &request.settings,
+            .parent = if (request.source == .standalone_agent) null else request.key.sender,
+            .creator = request.creator,
+            .lane = request.settings.app_lane,
+            .offer = request.offer,
+            .compaction_choice = request.compaction_choice,
+            .catalog = request.catalog,
+        };
+    }
+
+    pub fn deinitLoaded(request: *const Request) void {
+        for (request.captures) |capture| allocator.free(capture.name_or_directory);
+        allocator.free(request.captures);
+    }
+};
+
+const Header = struct {
+    session: Id,
+    sender_seq: u64,
+    target_ref: Ref,
+    target_seq: u64,
+    outbox_id: u64,
+    source: Source,
+    command_key: CommandKey,
+    input_digest: [32]u8,
+    workspace: Path,
+    workspace_digest: [32]u8,
+    workspace_key: u64,
+    creator_ref: ?Ref,
+    app_lane: ?Ref,
+    provider: Bounded(connection.max_name_bytes),
+    codec: connection.Codec,
+    model: Model,
+    instructions_content_id: i64,
+    output_schema_content_id: ?i64,
+    compaction_instructions_content_id: ?i64,
+    metadata_content_id: ?i64,
+    tool_set_id: u64,
+    loaded_tool_set_id: ?u64,
+    app_tool_set_id: ?u64,
+    permission_mode: u8,
+    compaction_trigger: ?u64,
+    output_reservation: ?u64,
+    reasoning_effort: @FieldType(Settings, "reasoning_effort"),
+    label: @FieldType(Settings, "label"),
+    discover_mcp: ?bool,
+    follow_defaults: ?bool,
+    offer_key: u64,
+    offer_set: u64,
+    compaction_default_derived: ?bool,
+    supplied_instructions: bool,
+    catalog_content_id: ?u64,
+    instruction_entry_content_id: ?u64,
+    task_content_id: ?u64,
+    action_id: ?u64,
+    parent_operation_id: ?u64,
+    turn_id: ?u64,
+    choice_model: ?Model,
+    choice_connection: ?Bounded(connection.max_name_bytes),
+    capture_count: u64,
+};
+
+const CaptureRow = struct {
+    session: Id,
+    sender_seq: u64,
+    target_ref: Ref,
+    target_seq: u64,
+    outbox_id: u64,
+    ordinal: u64,
+    kind: @FieldType(Capture, "kind"),
+    name: ?Bounded(skill.max_name_bytes),
+    directory: ?Path,
+    content_id: u64,
+};
+
+fn insert(comptime table: []const u8, comptime Row: type, comptime capacity: usize) type {
+    var columns: []const u8 = "sender_ref";
+    var values: []const u8 = "r.session";
+    for (std.meta.fieldNames(Row)[1..]) |field| {
+        columns = columns ++ "," ++ field;
+        values = values ++ ",r." ++ field;
+    }
+    return rsql.Write(.{
+        .sql = "INSERT INTO " ++ table ++ "(" ++ columns ++ ") SELECT " ++ values ++ " FROM @rows(?1) r",
+        .Args = rsql.RowListOf(Row, capacity),
+        .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
+    });
+}
+
+const insert_request = insert("session_create", Header, 1);
+const insert_captures = insert("session_create_capture", CaptureRow, 4);
+
+pub fn save(a: anytype, request: *const Request) !void {
+    const key = request.key;
+    try key.check();
+    const target = try Ref.from(&key.target.ref);
+    const settings = &request.settings;
+    const choice = if (request.action) |action| action.choice else null;
+    var header: insert_request.Args.Buffer = .{};
+    header.add(.{
+        .session = key.sender.ref,
+        .sender_seq = key.sender.seq,
+        .target_ref = target,
+        .target_seq = key.target.seq,
+        .outbox_id = key.outbox_id,
+        .source = request.source,
+        .command_key = request.command_key,
+        .input_digest = request.input_digest,
+        .workspace = settings.workspace,
+        .workspace_digest = request.workspace_digest,
+        .workspace_key = settings.workspace_key,
+        .creator_ref = if (request.creator) |ref| try Ref.from(&ref) else null,
+        .app_lane = settings.app_lane,
+        .provider = try .from(settings.provider.slice()),
+        .codec = settings.codec,
+        .model = settings.model,
+        .instructions_content_id = settings.instructions_id orelse return error.CorruptStore,
+        .output_schema_content_id = settings.output_schema_id,
+        .compaction_instructions_content_id = settings.compaction_instructions_id,
+        .metadata_content_id = settings.metadata_id,
+        .tool_set_id = settings.tool_set_id,
+        .loaded_tool_set_id = settings.loaded_tool_set_id,
+        .app_tool_set_id = settings.app_tool_set_id,
+        .permission_mode = settings.permission_mode,
+        .compaction_trigger = settings.compaction_trigger,
+        .output_reservation = settings.output_reservation,
+        .reasoning_effort = settings.reasoning_effort,
+        .label = settings.label,
+        .discover_mcp = settings.discover_mcp,
+        .follow_defaults = settings.follow_defaults,
+        .offer_key = request.offer.key,
+        .offer_set = request.offer.set,
+        .compaction_default_derived = request.compaction_choice,
+        .supplied_instructions = request.supplied_instructions,
+        .catalog_content_id = if (request.catalog) |entry| entry.catalog_content_id else null,
+        .instruction_entry_content_id = if (request.catalog) |entry| entry.content_id else null,
+        .task_content_id = request.task_content_id,
+        .action_id = if (request.action) |action| action.action_id else null,
+        .parent_operation_id = if (request.action) |action| action.parent_operation_id else null,
+        .turn_id = if (request.action) |action| action.turn_id else null,
+        .choice_model = if (choice) |value| value.model else null,
+        .choice_connection = if (choice) |value| try Bounded(connection.max_name_bytes).from(value.connection.slice()) else null,
+        .capture_count = request.captures.len,
+    });
+    const arena = a.declarationArena();
+    a.writeCount(insert_request, .{ .rows = try arena.dupe(u8, header.args().rows) }, 1);
+    var rows: insert_captures.Args.Buffer = .{};
+    for (request.captures, 1..) |capture, ordinal| {
+        rows.add(.{
+            .session = key.sender.ref,
+            .sender_seq = key.sender.seq,
+            .target_ref = target,
+            .target_seq = key.target.seq,
+            .outbox_id = key.outbox_id,
+            .ordinal = ordinal,
+            .kind = capture.kind,
+            .name = if (capture.kind == .skill) try Bounded(skill.max_name_bytes).from(capture.name_or_directory) else null,
+            .directory = if (capture.kind == .agents_md) try Path.from(capture.name_or_directory) else null,
+            .content_id = capture.content_id,
+        });
+        if (rows.count == insert_captures.Args.max or ordinal == request.captures.len) {
+            a.writeCount(insert_captures, .{ .rows = try arena.dupe(u8, rows.args().rows) }, rows.count);
+            rows = .{};
+        }
+    }
+}
+
+const Lookup = struct { sender_ref: Ref, sender_seq: u64, target_ref: Ref, target_seq: u64, outbox_id: u64 };
+const by_key = " WHERE sender_ref=?1 AND sender_seq=?2 AND target_ref=?3 AND target_seq=?4 AND outbox_id=?5";
+
+const read_request = blk: {
+    const fields = @typeInfo(Header).@"struct";
+    const start = std.meta.fieldNames(Lookup).len;
+    const names = fields.field_names[start..];
+    var columns: []const u8 = "";
+    for (names, 0..) |name, i| columns = columns ++ (if (i == 0) "" else ",") ++ name;
+    break :blk rsql.Read(.{
+        .sql = "SELECT " ++ columns ++ " FROM session_create" ++ by_key,
+        .Args = Lookup,
+        .Row = @Struct(.auto, null, names, fields.field_types[start..], &@splat(.{})),
+        .cardinality = .one,
+    });
+};
+
+const read_captures = rsql.Read(.{
+    .sql = "SELECT ordinal,kind,name,directory,content_id FROM session_create_capture" ++ by_key ++ " ORDER BY ordinal",
+    .Args = Lookup,
+    .Row = struct { ordinal: rsql.Positive, kind: @FieldType(Capture, "kind"), name: ?Bounded(skill.max_name_bytes), directory: ?Path, content_id: rsql.Positive },
+    .cardinality = .each,
+});
+
+const Captures = struct {
+    decoded: read_captures.Row = undefined,
+    items: std.ArrayList(Capture) = .empty,
+    failed: ?error{ CorruptStore, OutOfMemory } = null,
+
+    pub fn visit(self: *Captures, row: *const read_captures.Row) bool {
+        self.append(row) catch |err| {
+            self.failed = err;
+            return false;
+        };
+        return true;
+    }
+
+    fn append(self: *Captures, row: *const read_captures.Row) !void {
+        if (row.ordinal.get() != self.items.items.len + 1 or (row.name == null) != (row.kind == .agents_md) or
+            (row.directory == null) != (row.kind == .skill)) return error.CorruptStore;
+        const value = if (row.name) |*name| name.slice() else row.directory.?.slice();
+        if (value.len == 0 or (row.kind == .skill and !skill.validName(value))) return error.CorruptStore;
+        try self.items.ensureUnusedCapacity(allocator, 1);
+        self.items.appendAssumeCapacity(.{ .kind = row.kind, .name_or_directory = try allocator.dupe(u8, value), .content_id = row.content_id.get() });
+    }
+};
+
+const batch_size = 16;
+const content_batch = @import("content.zig").IdBatch(batch_size);
+const content_rows = rsql.Read(.{
+    .sql = "SELECT c.content_id,c.form,c.byte_length,c.private" ++ content_batch.from,
+    .Args = content_batch.Args,
+    .Row = struct { content_id: rsql.Positive, form: u8, byte_length: u64, private: bool },
+    .cardinality = .{ .at_most = batch_size },
+});
+
+fn checkContent(a: anytype, row: *const read_request.Row, captures: []const Capture) !?skills.Entry {
+    const RefKind = enum { setting, task, public_text };
+    const Reference = struct { id: ?u64 = null, kind: RefKind = .setting };
+    var refs: [batch_size]Reference = @splat(.{});
+    const settings = [_]Reference{
+        .{ .id = try contentId(row.instructions_content_id) },
+        .{ .id = try contentId(row.output_schema_content_id) },
+        .{ .id = try contentId(row.compaction_instructions_content_id) },
+        .{ .id = try contentId(row.metadata_content_id) },
+        .{ .id = row.task_content_id, .kind = .task },
+        .{ .id = row.catalog_content_id, .kind = .public_text },
+        .{ .id = row.instruction_entry_content_id, .kind = .public_text },
+    };
+    @memcpy(refs[0..settings.len], &settings);
+    var count: usize = settings.len;
+    var remaining = captures;
+    var entry: ?skills.Entry = null;
+    while (true) {
+        const take = @min(remaining.len, refs.len - count);
+        for (remaining[0..take], refs[count..][0..take]) |capture, *ref| ref.* = .{ .id = capture.content_id, .kind = .public_text };
+        count += take;
+        var args: content_batch.Args = undefined;
+        inline for (comptime std.meta.fieldNames(content_batch.Args), 0..) |name, i| @field(args, name) = if (i < count) refs[i].id orelse 0 else 0;
+        var found: content_rows.Result = undefined;
+        a.read(content_rows, args, &found);
+        try a.run();
+        for (refs[0..count]) |ref| {
+            const id = ref.id orelse continue;
+            const item = for (found.slice()) |item| {
+                if (item.content_id.get() == id) break item;
+            } else return error.CorruptStore;
+            if (item.private and ref.kind != .setting) return error.CorruptStore;
+            const form = try @import("../../input_parts.zig").Form.decode(item.form);
+            if (form == .parts and ref.kind != .task) return error.CorruptStore;
+            if (row.instruction_entry_content_id == id) entry = .{ .catalog_content_id = row.catalog_content_id.?, .content_id = id, .text = .{ .bytes = item.byte_length } };
+        }
+        remaining = remaining[take..];
+        if (remaining.len == 0) return entry;
+        count = 0;
+    }
+}
+
+fn contentId(value: ?i64) !?u64 {
+    const id = value orelse return null;
+    if (id <= 0) return error.CorruptStore;
+    return @intCast(id);
+}
+
+pub fn load(a: anytype, key: Key) !Request {
+    try key.check();
+    const args: Lookup = .{ .sender_ref = try .from(&key.sender.ref), .sender_seq = key.sender.seq, .target_ref = try .from(&key.target.ref), .target_seq = key.target.seq, .outbox_id = key.outbox_id };
+    var row: read_request.Row = undefined;
+    var captures: Captures = .{};
+    errdefer {
+        for (captures.items.items) |item| allocator.free(item.name_or_directory);
+        captures.items.deinit(allocator);
+    }
+    a.read(read_request, args, &row);
+    a.readEach(read_captures, args, std.math.maxInt(u64), &captures);
+    try a.run();
+    if (captures.failed) |err| return err;
+    const agent = row.source == .attached_agent or row.source == .standalone_agent;
+    if (row.capture_count != captures.items.items.len or (row.source == .configure and row.capture_count != 0) or
+        (row.source == .configure) != (row.task_content_id == null) or (row.catalog_content_id == null) != (row.instruction_entry_content_id == null) or
+        agent != (row.action_id != null) or agent != (row.parent_operation_id != null) or agent != (row.turn_id != null) or
+        (row.choice_model == null) != (row.choice_connection == null) or (!agent and row.choice_model != null)) return error.CorruptStore;
+    if (row.workspace.len == 0 or row.model.len == 0 or row.workspace_key == 0 or row.workspace_key > key.target.seq or row.tool_set_id == 0 or
+        row.loaded_tool_set_id == 0 or row.app_tool_set_id == 0 or row.compaction_trigger == 0 or
+        row.catalog_content_id == 0 or row.instruction_entry_content_id == 0 or row.task_content_id == 0 or
+        row.action_id == 0 or row.parent_operation_id == 0 or row.turn_id == 0) return error.CorruptStore;
+    if (row.creator_ref) |*ref| if (!session_id.valid(ref.slice())) return error.CorruptStore;
+    if (row.app_lane) |*ref| if (!session_id.valid(ref.slice())) return error.CorruptStore;
+    if (row.label) |label| if (label.len == 0) return error.CorruptStore;
+    if (row.choice_model) |model| if (model.len == 0) return error.CorruptStore;
+    _ = try configuration.permissionMode(row.permission_mode);
+    return .{
+        .key = key,
+        .source = row.source,
+        .command_key = row.command_key,
+        .input_digest = row.input_digest,
+        .workspace_digest = row.workspace_digest,
+        .settings = .{
+            .workspace = row.workspace,
+            .workspace_key = row.workspace_key,
+            .app_lane = row.app_lane,
+            .provider = connection.Name.parse(row.provider.slice()) orelse return error.CorruptStore,
+            .codec = row.codec,
+            .model = row.model,
+            .instructions_id = row.instructions_content_id,
+            .output_schema_id = row.output_schema_content_id,
+            .compaction_instructions_id = row.compaction_instructions_content_id,
+            .metadata_id = row.metadata_content_id,
+            .tool_set_id = row.tool_set_id,
+            .loaded_tool_set_id = row.loaded_tool_set_id,
+            .app_tool_set_id = row.app_tool_set_id,
+            .permission_mode = row.permission_mode,
+            .compaction_trigger = row.compaction_trigger,
+            .output_reservation = row.output_reservation,
+            .reasoning_effort = row.reasoning_effort,
+            .label = row.label,
+            .discover_mcp = row.discover_mcp,
+            .follow_defaults = row.follow_defaults,
+            .revision = 1,
+        },
+        .creator = if (row.creator_ref) |ref| ref.bytes else null,
+        .offer = .{ .key = row.offer_key, .set = row.offer_set },
+        .compaction_choice = row.compaction_default_derived,
+        .supplied_instructions = row.supplied_instructions,
+        .catalog = try checkContent(a, &row, captures.items.items),
+        .task_content_id = row.task_content_id,
+        .action = if (row.action_id) |id| .{
+            .action_id = id,
+            .parent_operation_id = row.parent_operation_id.?,
+            .turn_id = row.turn_id.?,
+            .choice = if (row.choice_model) |model| .{ .model = model, .connection = connection.Name.parse(row.choice_connection.?.slice()) orelse return error.CorruptStore } else null,
+        } else null,
+        .captures = try captures.items.toOwnedSlice(allocator),
+    };
+}
