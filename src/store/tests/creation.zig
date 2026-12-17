@@ -234,12 +234,19 @@ fn reservation(storage: *store.Store) !creation.Request {
     };
 }
 
+const Create = store.Store.CreateForTesting;
+
 pub fn measureCreate(meter: *@import("../tests.zig").RoundMeter, replies: *testing.ReplyDigest) !void {
     const storage = meter.storage;
     var request = try reservation(storage);
     try save(storage, &request);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
     meter.start();
-    try std.testing.expectEqual(.applied, replies.keep(storage.receiveCreate(request.key, .{})));
+    const receive = try Create.prepare(storage, request.key, .receive, arena.allocator());
+    try meter.stop(.prepareCreate);
+    meter.start();
+    try std.testing.expectEqual(.applied, replies.keep(Create.write(storage, receive, .{})));
     try meter.stop(.receiveCreate);
 
     request.key.target = .{ .ref = "k7m2qx".*, .seq = try issueBirth(storage) };
@@ -247,8 +254,45 @@ pub fn measureCreate(meter: *@import("../tests.zig").RoundMeter, replies: *testi
     request.command_key = try .from("budget-abort-create");
     try save(storage, &request);
     meter.start();
-    try std.testing.expectEqual(.aborted, replies.keep(storage.abortCreate(request.key, .{})));
+    const abort = try Create.prepare(storage, request.key, .abort, arena.allocator());
+    try meter.stop(.prepareAbortCreate);
+    meter.start();
+    try std.testing.expectEqual(.aborted, replies.keep(Create.write(storage, abort, .{})));
     try meter.stop(.abortCreate);
+}
+
+test "creation request writers recheck the winning receipt without reading sender rows" {
+    try testing.forEachEngine(isolatedWriters);
+}
+
+fn isolatedWriters(case: *testing.Case) !void {
+    for ([_]bool{ false, true }) |abort_first| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: store.Store = undefined;
+        try testing.testingStore(case, &storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        var request = try reservation(&storage);
+        const text = try testing.queryU64(&storage, "SELECT min(content_id) FROM content WHERE private=0 AND form=0", .{});
+        request.source = .message;
+        request.task_content_id = text;
+        request.captures = &.{.{ .kind = .skill, .name_or_directory = "review", .content_id = text }};
+        try save(&storage, &request);
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const receive = try Create.prepare(&storage, request.key, .receive, arena.allocator());
+        try testing.failReadsOf(&storage, "session_create_capture");
+        const abort = try Create.prepare(&storage, request.key, .abort, arena.allocator());
+        try testing.failReadsOf(&storage, "session_create");
+        if (abort_first) {
+            try std.testing.expectEqual(.aborted, Create.write(&storage, abort, .{}));
+            try std.testing.expectEqual(.aborted, Create.write(&storage, receive, .{}));
+        } else {
+            try std.testing.expectEqual(.applied, Create.write(&storage, receive, .{}));
+            try std.testing.expectEqual(.replayed, Create.write(&storage, abort, .{}));
+        }
+        try std.testing.expectEqual(@as(u64, @intFromBool(!abort_first)), try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref='v948er' AND name='review'", .{}));
+    }
 }
 
 test "creation request commits exactly one terminal decision across receives and aborts" {
@@ -423,7 +467,7 @@ test "creation request fences an occupied birth, orphan head or conflicting rece
 }
 
 fn damagedTarget(case: *testing.Case) !void {
-    const Damage = enum { occupied, orphan, collision };
+    const Damage = enum { occupied, sequence, orphan, collision };
     for (std.enums.values(Damage)) |damage| for ([_]bool{ false, true }) |abort| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -433,6 +477,7 @@ fn damagedTarget(case: *testing.Case) !void {
         var request = try reservation(&storage);
         switch (damage) {
             .occupied => request.key.target.ref = request.key.sender.ref,
+            .sequence => request.key.target.seq = request.key.sender.seq,
             .orphan => try testing.exec(&storage, "INSERT INTO session_state(session_ref,state_version,next_position,open_turn_id,open_call_id,open_action_count,detail) VALUES('v948er',1,1,0,0,0,?1)", .{@as([]const u8, @import("../../session_state.zig").detail.idle_text)}),
             .collision => request.command_key = try .from("sender"),
         }

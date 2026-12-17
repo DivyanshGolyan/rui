@@ -237,20 +237,35 @@ fn lookup(key: Key) !Lookup {
 }
 
 const read_command = rsql.Read(.{
-    .sql = "SELECT source,command_key,input_digest FROM session_create" ++ by_key,
+    .sql = "SELECT source,command_key,input_digest,task_content_id,action_id,parent_operation_id,turn_id FROM session_create" ++ by_key,
     .Args = Lookup,
-    .Row = struct { source: Source, command_key: CommandKey, input_digest: [32]u8 },
+    .Row = struct {
+        source: Source,
+        command_key: CommandKey,
+        input_digest: [32]u8,
+        task_content_id: ?u64,
+        action_id: ?u64,
+        parent_operation_id: ?u64,
+        turn_id: ?u64,
+    },
     .cardinality = .one,
 });
 
 pub const Command = read_command.Row;
 
+pub const sequence_collision = rsql.Read(.{
+    .sql = "SELECT EXISTS(SELECT 1 FROM session WHERE created_seq=?1 AND session_ref<>?2) AS taken",
+    .Args = struct { seq: u64, target: []const u8 },
+    .Row = struct { taken: bool },
+    .cardinality = .one,
+});
+
 const read_occupied = rsql.Read(.{
-    .sql = "SELECT EXISTS(SELECT 1 FROM session WHERE session_ref=?1) OR EXISTS(SELECT 1 FROM session WHERE created_seq=?2) OR " ++
+    .sql = "SELECT EXISTS(SELECT 1 FROM session WHERE session_ref=?1) OR " ++
         "EXISTS(SELECT 1 FROM session_state WHERE session_ref=?1) OR EXISTS(SELECT 1 FROM session_revision WHERE session_ref=?1) OR " ++
         "EXISTS(SELECT 1 FROM admission WHERE session_ref=?1) OR EXISTS(SELECT 1 FROM context_capture WHERE session_ref=?1) OR " ++
         "EXISTS(SELECT 1 FROM conversation_entry WHERE session_ref=?1) AS taken",
-    .Args = struct { target: []const u8, seq: u64 },
+    .Args = struct { target: []const u8 },
     .Row = struct { taken: bool },
     .cardinality = .one,
 });
@@ -258,7 +273,7 @@ const read_occupied = rsql.Read(.{
 pub const Occupied = read_occupied.Row;
 
 pub fn readOccupied(a: anytype, key: *const Key, out: *Occupied) void {
-    a.read(read_occupied, .{ .target = &key.target.ref, .seq = key.target.seq }, out);
+    a.read(read_occupied, .{ .target = key.child() }, out);
 }
 
 pub fn readCommand(a: anytype, key: Key, out: *Command) !void {
@@ -391,6 +406,26 @@ pub fn load(a: anytype, arena: std.mem.Allocator, key: Key) !*Loading {
     a.read(read_request, args, &loading.row);
     a.readEach(read_captures, args, std.math.maxInt(u64), &loading.captures);
     return loading;
+}
+
+pub const Frozen = struct {
+    request: *const Request,
+    task: ?content_parts.Saved,
+};
+
+pub fn freeze(a: anytype, arena: std.mem.Allocator, key: Key, command: *const Command) !Frozen {
+    const loading = try load(a, arena, key);
+    try a.run();
+    const row = &loading.row;
+    if (!command.command_key.eql(row.command_key.slice())) return error.CorruptStore;
+    inline for (.{ "source", "input_digest", "task_content_id", "action_id", "parent_operation_id", "turn_id" }) |field| {
+        if (!std.meta.eql(@field(command, field), @field(row, field))) return error.CorruptStore;
+    }
+    try loading.readContent(a);
+    try a.run();
+    const request = try arena.create(Request);
+    request.* = try loading.finish();
+    return .{ .request = request, .task = loading.task };
 }
 
 fn decode(key: Key, row: *const read_request.Row, captures: []const Capture) !Request {
