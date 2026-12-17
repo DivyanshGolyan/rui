@@ -585,8 +585,12 @@ fn appendControls(self: *Mysql) Failure!void {
 
 pub fn startPass(self: *Mysql) Failure!void {
     try self.sendPass();
-    while (!try self.answered()) self.state.connection.awaitReadable() catch try self.settleFailure(self.lost());
+    try self.awaitAnswer();
     try self.receivePass();
+}
+
+pub fn awaitAnswer(self: *Mysql) Failure!void {
+    while (!try self.answered()) self.state.connection.awaitReadable() catch try self.settleFailure(self.lost());
 }
 
 pub fn sendPass(self: *Mysql) Failure!void {
