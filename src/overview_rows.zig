@@ -27,15 +27,19 @@ pub fn count(raw: *const anyopaque, first: u32) u32 {
 
 pub fn edge(raw: *const anyopaque, side: @import("widgets/List.zig").List(view.Target).Edge, range: @import("widgets/List.zig").List(view.Target).Range, counts: @import("widgets/List.zig").List(view.Target).Counts, arena: std.mem.Allocator) std.mem.Allocator.Error!?@import("widgets/List.zig").List(view.Target).Marker {
     const self: *const Self = @ptrCast(@alignCast(raw));
-    const question_count = view.edgeAttention(self.state, if (side == .above) .above else .below, range.first, range.end);
+    const direction: view.Edge = if (side == .above) .above else .below;
+    const question_count = view.edgeAttention(self.state, direction, range.first, range.end);
     const more_count = if (side == .above) counts.above else counts.below;
-    if (question_count == 0 and more_count == 0) return null;
     const arrow = if (self.caps.drawsUnicode()) if (side == .above) "↑" else "↓" else if (side == .above) "^" else "v";
     if (question_count != 0) {
         const text = try std.fmt.allocPrint(arena, "{s} {d} needs you", .{ arrow, question_count });
         return .{ .line = try arena.dupe(vaxis.Segment, &.{.{ .text = text, .style = @import("widget_style.zig").of(self.caps, .{ .colour = .attention }) }}), .target = .next_question };
     }
-    const text = try std.fmt.allocPrint(arena, "{s} {d} more", .{ arrow, more_count });
+    const text = switch (view.edgeOverflow(self.state, direction, more_count)) {
+        .none => return null,
+        .directional => try std.fmt.allocPrint(arena, "{s} more", .{arrow}),
+        .counted => try std.fmt.allocPrint(arena, "{s} {d} more", .{ arrow, more_count }),
+    };
     return .{ .line = try arena.dupe(vaxis.Segment, &.{.{ .text = text, .style = @import("widget_style.zig").of(self.caps, .{ .colour = .quiet }) }}) };
 }
 
