@@ -75,6 +75,9 @@ pub const Stop = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.branch}, .replay = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(_: *const Stop) transition.Owner {
+        return .chosen;
+    }
     pub const begin: ?rounds.At = .facts;
     pub const Scratch = struct { stop_key: [130]u8 };
     pub const Input = struct { source: Source, scratch: *Scratch };
@@ -137,6 +140,7 @@ pub const Stop = struct {
             },
         }
         const found = t.target.?;
+        r.own(&found.session.ref);
         if (at == .content) {
             const content_id = try content.importBytes(r, &t.content, stopped_text);
             try action.queueResolution(r, .{ .action_id = id, .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() }, found.session, .cancelled, content_id, t.content.sized(), .call_line, found.background);

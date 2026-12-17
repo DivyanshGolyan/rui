@@ -425,6 +425,9 @@ pub const SettleTool = struct {
     });
     pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(_: *const SettleTool) transition.Owner {
+        return .chosen;
+    }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct {
         binding: action_domain.ActionAttemptBinding,
@@ -453,6 +456,7 @@ pub const SettleTool = struct {
         switch (at) {
             .facts => {
                 const found = t.facts orelse return error.StaleActionAttemptBinding;
+                r.own(&found.session.ref);
                 if (found.stopped) return .{ .done = false };
                 switch (t.input.captured.*) {
                     .invocation => |bytes| return t.lookupOutcome(r, bytes, true),
