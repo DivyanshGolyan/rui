@@ -126,7 +126,7 @@ fn takeLine(line: *?Line, current: *const protocol_reply.Current, moment: Moment
     line.* = .{
         .read = moment,
         .label = if (settings.label) |label| plain(protocol.max_label_bytes, label.slice()) else null,
-        .first = if (first) |message| .{ .position = message.value.position, .content = message.value.content } else null,
+        .first = if (first) |message| .{ .position = message.value.position, .content = message.value.content, .sender = message.value.sender } else null,
         .folder = if (first == null) plain(protocol.max_workspace_bytes, settings.workspace.slice()) else null,
         .model = plain(protocol.max_model_bytes, settings.model.slice()),
         .provider = @import("connection.zig").Name.parse(settings.connection.value.slice()),
@@ -138,6 +138,11 @@ fn takeLine(line: *?Line, current: *const protocol_reply.Current, moment: Moment
 }
 
 fn readHint(reads: client.SessionReads, job: *const Job, first: Line.First) !session_line.Hint.Found {
+    if (first.sender) |peer| {
+        var buffer: [View.peer_prefix.len + protocol.max_session_bytes]u8 = undefined;
+        const summary = std.fmt.bufPrint(&buffer, View.peer_prefix ++ "{s}", .{peer.session.slice()}) catch unreachable;
+        return .{ .line = plain(session_line.max_line_bytes, summary) };
+    }
     const value = switch (first.content) {
         .value => |value| value,
         .unavailable => return .absent,
@@ -655,7 +660,8 @@ fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, holds_queue: boo
 
 fn collectItemImages(job: *Job, task: *Task, reads: client.SessionReads, item: *const activity_facts.Item, open: bool, row: *RenderedRow) !void {
     switch (item.value) {
-        .admission, .received, .user => |message| try collectImages(job, task, reads, message.content, row),
+        .received => |message| if (open or message.origin != .peer) try collectImages(job, task, reads, message.content, row),
+        .admission, .user => |message| try collectImages(job, task, reads, message.content, row),
         .tool_result => |result| if (open) try collectImages(job, task, reads, result.content, row),
         else => {},
     }
@@ -1328,9 +1334,10 @@ test "session_reads the Session line takes archive and other facts from Current 
     const moment: Moment = .{ .revision = 3, .end = 40 };
     var page: protocol.ActivityFacts = .{ .end = 40, .work = .{ .revision = 3 } };
     try std.testing.expect(lineStale(null, &page));
-    for ([_]struct { label: []const u8, mode: []const u8, effort: []const u8, trigger: []const u8, estimate: []const u8, first: []const u8, name: []const u8, left: ?u8 }{
+    for ([_]struct { label: []const u8, mode: []const u8, effort: []const u8, trigger: []const u8, estimate: []const u8, first: []const u8, name: []const u8, left: ?u8, peer: bool = false }{
         .{ .label = "\"Fix \\u001b[31mtests\"", .mode = "ask", .effort = "\"low\"", .trigger = "\"1000\"", .estimate = "\"310\"", .first = "null", .name = "Fix \\x1b[31mtests", .left = 69 },
         .{ .label = "null", .mode = "bypass", .effort = "null", .trigger = "null", .estimate = "null", .first = "null", .name = "k7m2qx", .left = null },
+        .{ .label = "null", .mode = "bypass", .effort = "\"high\"", .trigger = "\"1000\"", .estimate = "\"1000\"", .first = "{\"position\":\"1\",\"admission\":\"4\",\"admitted_at\":\"1\",\"sender\":{\"session\":\"9f8e7d\"},\"content\":" ++ reference ++ "}", .name = "k7m2qx", .left = 0, .peer = true },
         .{ .label = "null", .mode = "bypass", .effort = "\"high\"", .trigger = "\"1000\"", .estimate = "\"1000\"", .first = "{\"position\":\"1\",\"admission\":\"4\",\"admitted_at\":\"1\",\"sender\":null,\"content\":" ++ reference ++ "}", .name = "k7m2qx", .left = 0 },
         .{ .label = "null", .mode = "bypass", .effort = "\"high\"", .trigger = "\"1000\"", .estimate = "\"1000\"", .first = "{\"position\":\"1\",\"admission\":\"4\",\"admitted_at\":\"1\",\"sender\":null,\"content\":{\"type\":\"unavailable\"}}", .name = "k7m2qx", .left = 0 },
     }) |case| {
@@ -1344,6 +1351,17 @@ test "session_reads the Session line takes archive and other facts from Current 
                 return err;
             };
             takeLine(&line, &reply.current, moment);
+            if (case.peer) {
+                var host: FakeHost = .{ .history = 0, .tail = &.{}, .end = 1 };
+                var job: Job = .{ .request = .{ .hint_first = line.?.first } };
+                try host.readWith(&job, readTitleHint);
+                try std.testing.expectEqual(0, host.contents);
+                const title = job.result.hint.?.line.slice();
+                try std.testing.expectEqualStrings("← Received message from 9f8e7d", line.?.title(title, "k7m2qx"));
+                var labelled = line.?;
+                labelled.label = plain(protocol.max_label_bytes, "Review");
+                try std.testing.expectEqualStrings("Review", labelled.title(title, "k7m2qx"));
+            }
             try std.testing.expectEqual(archive, line.?.archive_state);
             try std.testing.expect(!lineStale(line.?.read, &page));
             const facts = line.?.facts("/home/u").?;
@@ -2153,6 +2171,10 @@ test "session_reads cancelling image collection discards the row and a fresh sca
         const tail = ImageMessage.tail();
         var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1, .parts = &parts_host };
         var job: Job = .{ .env = .{ .session = "k7m2qx", .images = store, .init = imageInit(io) }, .request = .{ .opening = true, .tiles = true, .line_read = .{ .revision = 1, .end = 1 } } };
+        var tools: feed_window.Tools = .{};
+        defer tools.deinit();
+        try tools.set(.{ .position = 1 }, .{ .open = true });
+        job.request.expansions = tools.read();
         var task: Task = .{ .io = io };
         host.interrupt = .{ .task = &task, .stage = stage };
         try std.testing.expectError(error.Cancelled, host.read(&job));
@@ -2184,6 +2206,14 @@ test "session_reads with tiles on fills a sent message's image rows and stores e
     const tail = ImageMessage.tail();
     var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1, .parts = &parts_host };
     var job: Job = .{ .env = .{ .session = "k7m2qx", .images = store, .init = imageInit(io) }, .request = .{ .opening = true, .tiles = true, .line_read = .{ .revision = 1, .end = 1 } } };
+    try host.read(&job);
+    try std.testing.expectEqual(0, parts_host.part_reads);
+    try std.testing.expectEqual(0, job.result.rows[0].images.count);
+    job.result = .{};
+    var tools: feed_window.Tools = .{};
+    defer tools.deinit();
+    try tools.set(.{ .position = 1 }, .{ .open = true });
+    job.request.expansions = tools.read();
     try host.read(&job);
 
     try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
@@ -2219,6 +2249,10 @@ test "late image support rereads only the labelled message and leaves bytes alon
     const tail = ImageMessage.tail();
     var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1, .parts = &parts_host };
     var job: Job = .{ .env = .{ .session = "k7m2qx", .images = store, .init = imageInit(io) }, .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = 1 } } };
+    var tools: feed_window.Tools = .{};
+    defer tools.deinit();
+    try tools.set(.{ .position = 1 }, .{ .open = true });
+    job.request.expansions = tools.read();
     try host.read(&job);
 
     try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
@@ -2230,6 +2264,12 @@ test "late image support rereads only the labelled message and leaves bytes alon
     const original = job.result.rows[0];
     try std.testing.expect(original.residentImages().mode == .labelled);
     job.request = .{ .phase = .images, .tiles = true, .image_refresh = .{ .key = original.key, .inserted = 0 } };
+    job.result = .{};
+    try host.readWith(&job, refreshImages);
+    try std.testing.expectEqual(0, job.result.rows[0].images.count);
+    try std.testing.expectEqual(1, parts_host.part_reads);
+    try std.testing.expect(std.mem.indexOf(u8, host.shown, TerminalText.tiles_on) == null);
+    job.request.expansions = tools.read();
     job.result = .{};
     try host.readWith(&job, refreshImages);
     try std.testing.expectEqual(1, job.result.row_count);
@@ -2487,6 +2527,10 @@ test "session_reads a failed image content read leaves that image absent and the
     const tail = ImageMessage.tail();
     var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1, .parts = &parts_host };
     var job: Job = .{ .env = .{ .session = "k7m2qx", .images = store, .init = imageInit(io) }, .request = .{ .opening = true, .tiles = true, .line_read = .{ .revision = 1, .end = 1 } } };
+    var tools: feed_window.Tools = .{};
+    defer tools.deinit();
+    try tools.set(.{ .position = 1 }, .{ .open = true });
+    job.request.expansions = tools.read();
     try host.read(&job);
 
     try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
@@ -2894,7 +2938,7 @@ test "SUI-51 opening reads expose ordered rows and scan boundaries" {
         const body = host.shown[@intCast(row.offset)..][0..@intCast(row.length)];
         try std.testing.expect(index == 1 or (body.len != 0 and body[0] != '\n'));
         try std.testing.expectEqual(@as(usize, if (index == 0) 1 else 0), std.mem.count(u8, body, "Received message"));
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "please wait"));
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, body, "please wait"));
     }
     try std.testing.expectEqual(@as(usize, 1), job.result.new_rows);
 
@@ -3362,6 +3406,10 @@ test "SUI-56 selection extraction includes shown Messages and excludes undisplay
         };
         var host: FakeHost = .{ .history = 0, .tail = tail[0..if (case == .stopped) 3 else 1], .end = if (case == .stopped) 3 else 1, .content_texts = &.{ if (case == .peer) FakeHost.text else source, FakeHost.text } };
         var job: Job = .{ .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = host.end } } };
+        var tools: feed_window.Tools = .{};
+        defer tools.deinit();
+        if (case == .stopped) try tools.set(.{ .position = 2 }, .{ .open = true });
+        job.request.expansions = tools.read();
         try host.read(&job);
         try std.testing.expectEqual(@as(usize, if (case == .stopped) 2 else if (case == .peer) 1 else 0), job.result.row_count);
         const document = try gpa.create(Viewport.Sized(feed_window.row_capacity, true));
@@ -3388,7 +3436,7 @@ test "SUI-56 selection extraction includes shown Messages and excludes undisplay
         for ([_][]const u8{ "雪e\u{301}", "body\n\nlast", "not sent" }) |visible| {
             try std.testing.expectEqual(case == .stopped, std.mem.indexOf(u8, selected, visible) != null);
         }
-        try std.testing.expectEqual(case != .person, std.mem.indexOf(u8, selected, "please wait") != null);
+        try std.testing.expectEqual(case == .stopped, std.mem.indexOf(u8, selected, "please wait") != null);
         if (case != .person) try std.testing.expect(std.mem.indexOf(u8, selected, "Other Session") != null);
         try std.testing.expect(std.mem.indexOf(u8, selected, "rui-session:") == null);
     }
@@ -3456,7 +3504,7 @@ test "session_reads native queued personal bands preserve peer presentation and 
     try std.testing.expect(std.mem.indexOf(u8, host.shown, "Received message") != null);
     try std.testing.expect(std.mem.indexOf(u8, host.shown, "Background Action 19") == null);
     try std.testing.expect(std.mem.indexOf(u8, host.shown, TerminalText.user_message_on) == null);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host.shown, "please wait"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, host.shown, "please wait"));
     try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
     for (job.result.rows[0..job.result.row_count]) |row| {
         try std.testing.expect(row.length != 0);
@@ -3715,7 +3763,7 @@ test "peer activity joins settled work through the feed scan" {
     var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len };
     var job: Job = .{ .env = .{ .session = "k7m2qx" }, .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = tail.len } } };
     try host.read(&job);
-    try std.testing.expectEqual(@as(usize, 1), host.contents);
+    try std.testing.expectEqual(@as(usize, 0), host.contents);
     try std.testing.expectEqual(@as(usize, 3), job.result.row_count);
     var docs: [3]Viewport.Sized(1024, true) = .{ .{}, .{}, .{} };
     var entries: [3]feed_window.Entry = undefined;
@@ -3737,11 +3785,12 @@ test "peer activity joins settled work through the feed scan" {
     try window.toggleGroup(entries[0].key);
     const opened = window.heights(layout);
     try std.testing.expectEqual(@as(u32, 2), opened[0].lines[0]);
-    try std.testing.expectEqualSlices(u32, &.{ 1, 1, 1 }, opened[1].lines);
+    try std.testing.expectEqualSlices(u32, &.{1}, opened[1].lines);
     try std.testing.expectEqual(@as(u32, 1), opened[2].lines[0]);
     try std.testing.expect(std.mem.indexOf(u8, window.text(entries[0].key).bytes, "Messaged") != null);
     try std.testing.expect(std.mem.indexOf(u8, window.text(entries[1].key).bytes, "Received message") != null);
-    try std.testing.expect(std.mem.indexOf(u8, window.text(entries[1].key).bytes, "please wait") != null);
+    try std.testing.expect(std.mem.indexOf(u8, window.text(entries[1].key).bytes, "please wait") == null);
+    try std.testing.expect(window.itemAct(entries[1].key).?.act == .tool);
     try std.testing.expect(window.said(entries[1].key).?.copyable);
     try std.testing.expect(std.mem.indexOf(u8, window.text(entries[2].key).bytes, "Search") != null);
 }
@@ -3988,6 +4037,10 @@ test "Mermaid retains the same source for user, delivered peer and assistant Mar
         var host: FakeHost = .{ .history = 0, .tail = &.{.{ .value = value }}, .end = 1, .content_texts = &.{input} };
         var batch: @import("diagram_feed.zig").Batch = .{};
         var job: Job = .{ .env = .{ .diagrams = &batch }, .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = 1 } } };
+        var tools: feed_window.Tools = .{};
+        defer tools.deinit();
+        if (value == .received) try tools.set(.{ .position = 1 }, .{ .open = true });
+        job.request.expansions = tools.read();
         try host.read(&job);
         try std.testing.expectEqual(1, batch.count);
         try std.testing.expectEqualStrings("flowchart LR; Load --> Save\n", batch.items[0].bytes[0..batch.items[0].length]);

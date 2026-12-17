@@ -3995,7 +3995,7 @@ fn landOn(self: *Self, landed: ?feed_window.Key, near: bool) void {
     if (self.screen.feed.closedGroupAround(key)) |head| self.toggleGroup(head);
     self.app_content.land(key, !near, self.input.revision);
     if (near) return self.notice.update(.{ .post = Say.quiet("That item has no row in the chat; showing where it was.") });
-    const item = self.screen.feed.itemAct(key) orelse return;
+    const item = self.screen.feed.spotAct(.{ .key = key }) orelse return;
     if (item.open) return;
     switch (item.act) {
         .group => {},
@@ -4021,7 +4021,7 @@ fn feedKey(self: *Self, key: session_keys.FeedKey) ?[session_id.bytes]u8 {
                 self.togglePart(at.key, side);
                 return null;
             };
-            const item = window.itemAct(at.key) orelse return null;
+            const item = window.spotAct(at) orelse return null;
             if ((key == .open and item.open) or (key == .close and !item.open)) return null;
             switch (item.act) {
                 .group => |group| self.toggleGroup(group),
@@ -4900,6 +4900,55 @@ test "a landed reveal selects its row and opens a closed tool row or a collapsed
             try std.testing.expect(held.self.asks.queued == .ready);
             try std.testing.expectEqualDeep(asked, held.self.asks.queued.ready.target);
         } else try std.testing.expect(held.self.asks.queued == .none);
+    }
+}
+
+test "grouped keyboard disclosure separates the heading from the first tool or peer and ignores repeated Left" {
+    const peer = "← Received message from " ++ TerminalText.link_open ++ TerminalText.session_link ++ "m3n4p5" ++ TerminalText.link_end ++ "Plan" ++ TerminalText.link_close ++ "\n";
+    for ([_][]const u8{ "✓ Read configuration\n", peer }) |label| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        const self = &held.self;
+        const window = &held.screen.feed;
+        const key: feed_window.Key = .{ .position = 20 };
+        var header: viewport.Sized(512, true) = .{};
+        try header.append(tool_fold.heading_marker);
+        try header.append(label);
+        try header.prepare();
+        const text = feed_window.Text.fromDocument(&header);
+        try window.append(&.{
+            .{ .key = key, .text = text, .tight = true, .joins_group = true },
+            .{ .key = .{ .position = 30 }, .text = .{ .bytes = "→ Messaged Plan\n" }, .tight = true, .joins_group = true },
+        });
+        const heading: feed_window.Window.Spot = .{ .key = key, .group = true };
+        const first: feed_window.Window.Spot = .{ .key = key };
+        _ = self.feedKey(.next);
+        try std.testing.expectEqualDeep(heading, self.app_content.selectedSpot().?);
+        _ = self.feedKey(.open);
+        try std.testing.expect(window.groupOpen(key));
+        _ = self.feedKey(.next);
+        try std.testing.expectEqualDeep(first, self.app_content.selectedSpot().?);
+        for ([_]bool{ true, false }) |open| {
+            _ = self.feedKey(if (open) .toggle else .close);
+            try std.testing.expect(self.asks.queued == .ready);
+            try std.testing.expectEqualDeep(reads.Target{ .tool = .{ .key = key, .open = open } }, self.asks.queued.ready.target);
+            self.dropOpenRequest();
+            _ = try window.showTool(key, open, .{}, text, .{}, &.{}, 1);
+        }
+        _ = self.feedKey(.close);
+        try std.testing.expect(self.asks.queued == .none);
+        try std.testing.expect(window.groupOpen(key));
+        _ = self.feedKey(.next);
+        try std.testing.expectEqual(@as(u64, 30), self.app_content.selectedSpot().?.key.position);
+        _ = self.feedKey(.previous);
+        try std.testing.expectEqualDeep(first, self.app_content.selectedSpot().?);
+        _ = self.feedKey(.previous);
+        try std.testing.expectEqualDeep(heading, self.app_content.selectedSpot().?);
+        for (0..2) |_| {
+            _ = self.feedKey(.close);
+            try std.testing.expect(!window.groupOpen(key));
+            try std.testing.expect(self.asks.queued == .none);
+        }
     }
 }
 
