@@ -324,6 +324,9 @@ pub const SubmitMessage = struct {
     });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(t: *const SubmitMessage) transition.Owner {
+        return transition.ownerOf(t.input.command.session.slice());
+    }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct {
         io: std.Io,
@@ -750,6 +753,9 @@ pub const DeliverAgentMessage = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .outcome = .{.always}, .skill = .{.paged} });
     pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(_: *const DeliverAgentMessage) transition.Owner {
+        return .chosen;
+    }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct {
         binding: action_domain.ActionAttemptBinding,
@@ -789,12 +795,14 @@ pub const DeliverAgentMessage = struct {
             return .{ .round = .facts };
         };
         if (t.facts == null) return error.StaleActionAttemptBinding;
+        r.own(&t.facts.?.session.ref);
         switch (at) {
             .facts => return t.decide(r),
             .outcome => {
                 if (r.faults().content_import) return error.InjectedContentImportFailure;
                 if (!t.delivered) return t.resolve(r);
                 const receiver = &t.receiver.?;
+                r.grant(.message_agent_delivery, &receiver.session.ref);
                 if (t.reach == .restore_and_admit) archive_membership.restore(r, receiver.session);
                 const text_id = try content_parts.Saving.saveBytes(r, &t.message, t.input.text, r.faults());
                 const digest = sentDigest("rui/core/message_agent/v1", &content_string.digest(t.input.text));
@@ -940,6 +948,9 @@ pub const DeliverChildEnding = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .skill = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(t: *const DeliverChildEnding) transition.Owner {
+        return transition.ownerOf(t.input.mail.target());
+    }
     pub const begin: ?rounds.At = .skill;
     pub const Input = struct { mail: *const peer.Envelope, captured: ?*const skills_domain.MessageCapture };
     pub const Result = peer.Receipt;
@@ -1210,6 +1221,9 @@ pub const StartAgent = struct {
     });
     pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(t: *const StartAgent) transition.Owner {
+        return transition.ownerOf(t.input.caller);
+    }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct {
         io: std.Io,
@@ -1461,6 +1475,9 @@ pub const Configure = struct {
     });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(t: *const Configure) transition.Owner {
+        return transition.ownerOf(t.input.command.session.slice());
+    }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct {
         io: std.Io,
@@ -1748,6 +1765,9 @@ pub const ResolveCoreCall = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(_: *const ResolveCoreCall) transition.Owner {
+        return .chosen;
+    }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { binding: action_domain.ActionAttemptBinding, code: action_domain.ActionResolutionCode, result: []const u8 };
     pub const Result = bool;
@@ -1769,6 +1789,7 @@ pub const ResolveCoreCall = struct {
             return .{ .round = .facts };
         }
         const found = t.facts orelse return error.StaleActionAttemptBinding;
+        r.own(&found.session.ref);
         if (found.stopped) return .{ .done = false };
         if (r.faults().content_import) return error.InjectedContentImportFailure;
         const outcome_id = try content_domain.importBytes(r, &t.outcome, t.input.result);
@@ -1940,6 +1961,9 @@ pub const StopSession = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .replay = .{.branch}, .cancel = .{.branch}, .page = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(t: *const StopSession) transition.Owner {
+        return transition.ownerOf(t.input.session);
+    }
     pub const begin: ?rounds.At = .facts;
     pub const Result = union(enum) { reply: SessionStopReply, receipt_replayed };
     pub const Ordinary = store_core.Ordinary.none;
@@ -2161,6 +2185,9 @@ pub const AcknowledgeDelivery = struct {
     pub const rounds = transition.rounds(.{});
     pub const round_budget = 1;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(t: *const AcknowledgeDelivery) transition.Owner {
+        return transition.ownerOf(t.input.mail.row.sender_ref.slice());
+    }
     pub const begin: ?rounds.At = null;
     pub const Input = struct { mail: *const peer.Envelope, accepted: bool, present: bool };
     pub const Result = bool;
@@ -2220,6 +2247,9 @@ pub const ArchiveSession = struct {
     pub const rounds = StopSession.rounds;
     pub const round_budget = StopSession.round_budget;
     pub const commit = StopSession.commit;
+    pub fn owner(t: *const ArchiveSession) transition.Owner {
+        return transition.ownerOf(t.input.command.session.slice());
+    }
     pub const begin = StopSession.begin;
     pub const Input = struct { command: *const command_input.SessionArchiveCommand };
     pub const Result = SessionArchiveReply;
@@ -2392,6 +2422,9 @@ pub fn SaveSessionControl(comptime kind: cli_value.CommandKind) type {
         pub const rounds = transition.rounds(.{ .saved = .{.always}, .facts = .{.branch} });
         pub const round_budget = 2;
         pub const commit: transition.Commit = .transaction;
+        pub fn owner(t: *const Self) transition.Owner {
+            return transition.ownerOf(t.input.command.session.slice());
+        }
         pub const begin: ?rounds.At = .saved;
         pub const Input = struct { command: *const Request };
         pub const Result = spec.Reply;
@@ -2598,6 +2631,9 @@ pub const InterruptModel = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .replay = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(t: *const InterruptModel) transition.Owner {
+        return transition.ownerOf(t.input.command.session.slice());
+    }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { command: *const command_input.ModelInterruptionCommand };
     pub const Result = ModelInterruptionReply;
@@ -2731,6 +2767,9 @@ pub const DecidePermission = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn owner(t: *const DecidePermission) transition.Owner {
+        return transition.ownerOf(t.input.command.session.slice());
+    }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { command: *const command_input.PermissionDecisionCommand, denial_reason: ?[]const u8 = null };
     pub const Result = PermissionDecisionReply;
@@ -2784,6 +2823,7 @@ pub const DecidePermission = struct {
         if (t.rejection == null) {
             const found = &t.action.?;
             const head = found.session;
+            r.grant(.approval_forward, &head.ref);
             switch (command.decision) {
                 .allow_once => {
                     r.write(allow_action, .{ .action_id = command.action_id, .session = head });
