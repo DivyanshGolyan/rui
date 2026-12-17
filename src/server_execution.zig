@@ -5070,6 +5070,18 @@ test "authentication worker answers each job with that job's result" {
     const credentials = @import("codex_credentials.zig");
     const codex_auth = @import("codex_auth.zig");
     const io = std.testing.io;
+    const fixture_expiry = 4_102_444_800;
+    const Clock = struct {
+        var near_expiry: std.atomic.Value(bool) = .init(false);
+
+        fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            if (clock != .real) return std.testing.io.vtable.now(userdata, clock);
+            const remaining: i64 = if (near_expiry.load(.acquire)) 1 else 3600;
+            return .fromNanoseconds((fixture_expiry - remaining) * std.time.ns_per_s);
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.now = Clock.now;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var private = try tmp.dir.createDirPathOpen(io, "private", .{ .permissions = .fromMode(0o700) });
@@ -5084,14 +5096,14 @@ test "authentication worker answers each job with that job's result" {
         .id_token = .{},
         .access_token = .{},
         .refresh_token = .{},
-        .expires_at = 4_102_444_800,
+        .expires_at = fixture_expiry,
         .refreshed_at = 100,
     };
     try record.account_id.set(codex_auth.fixture_account_id);
     try record.id_token.set(codex_auth.fixture_id_token);
     try record.access_token.set(codex_auth.fixture_access_token);
     try record.refresh_token.set("synthetic-refresh");
-    var worker = AuthWorker{ .io = io };
+    var worker = AuthWorker{ .io = .{ .userdata = io.userdata, .vtable = &vtable } };
     const scratch = try std.testing.allocator.create(credentials.Scratch);
     defer std.testing.allocator.destroy(scratch);
     try credentials.install(path, &record, null, scratch);
@@ -5113,7 +5125,9 @@ test "authentication worker answers each job with that job's result" {
 
     worker.request(source);
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(5)), &worker, answered);
-    try std.testing.expect(worker.take().?.ready == &worker.credential);
+    const unchanged = worker.take().?.ready;
+    try std.testing.expect(unchanged == &worker.credential);
+    try std.testing.expectEqual(null, unchanged.renewal);
     try std.testing.expectEqualStrings("synthetic-refresh", worker.credential.record.refresh_token.slice());
     try std.testing.expectEqual(@as(u64, 1), worker.credential.record.generation);
     worker.finish();
@@ -5134,6 +5148,18 @@ test "authentication worker answers each job with that job's result" {
     worker.requestRefresh(.{ .source = source, .generation = 1 });
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(5)), &worker, answered);
     try std.testing.expect(!worker.take().?.refreshed.changed);
+    Clock.near_expiry.store(true, .release);
+    worker.request(source);
+    try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(5)), &worker, answered);
+    const renewed = worker.take().?.ready;
+    try std.testing.expectEqual(@as(u64, 3), renewed.record.generation);
+    try std.testing.expectEqualDeep(diagnostics.Fact{ .cause = .unknown, .effect = .committed }, renewed.renewal.?);
+    worker.finish();
+    Clock.near_expiry.store(false, .release);
+    worker.request(other);
+    try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(5)), &worker, answered);
+    try std.testing.expectEqual(null, worker.take().?.ready.renewal);
+    worker.finish();
     try tmp.dir.deleteFile(io, "private/codex.json");
     worker.requestRefresh(.{ .source = source, .generation = 2 });
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(5)), &worker, answered);

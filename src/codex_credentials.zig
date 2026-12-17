@@ -22,6 +22,7 @@ pub const Lease = struct {
     lock: std.Io.File,
     record: Record,
     email: policy.Email = .{},
+    renewal: ?diagnostic.Fact = null,
 
     pub fn release(self: *Lease) void {
         self.record.wipe();
@@ -74,6 +75,7 @@ pub fn leaseInto(path: []const u8, destination: *Lease, scratch: *Scratch) !void
 
 fn leaseObserved(path: []const u8, destination: *Lease, scratch: *Scratch, fact: *diagnostic.Fact) !void {
     fact.cause = .{ .credential = .read };
+    destination.renewal = null;
     destination.owner = try Owner.open(path);
     errdefer destination.owner.close();
     fact.cause = .{ .credential = .lock };
@@ -105,6 +107,7 @@ pub fn acquireInto(path: []const u8, destination: *Lease, scratch: *Scratch, adm
     }
     errdefer destination.release();
     try destination.launchCheck(admission);
+    destination.renewal = evidence.renewal;
     destination.readAccount(admission);
 }
 
