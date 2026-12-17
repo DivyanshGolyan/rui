@@ -600,6 +600,7 @@ pub const SubmitMessage = struct {
                 inline else => |tag| @field(rounds.At, @tagName(tag)),
             } },
             .accepted => |value| value,
+            .frozen => unreachable,
         };
         t.applied = applied;
         if (t.input.parts_saving != null) {
@@ -1216,11 +1217,11 @@ const insert_model_connection_choice = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-fn startAgentKey(buffer: *[idempotency_key.max_bytes]u8, action_id: u64) []const u8 {
+pub fn startAgentKey(buffer: *[idempotency_key.max_bytes]u8, action_id: u64) []const u8 {
     return std.fmt.bufPrint(buffer, "rui.core/start_agent/{d}", .{action_id}) catch unreachable;
 }
 
-fn startAgentDigest(digest: *const [32]u8) [32]u8 {
+pub fn startAgentDigest(digest: *const [32]u8) [32]u8 {
     return sentDigest("rui/core/start_agent/v1", digest);
 }
 
@@ -1238,6 +1239,19 @@ fn admitAgentTask(
     answer.* = .{ .accepted = true, .revision = applied.revision, .created = true };
     return try admitFromSession(a, sender, &applied.head, key, content_id, digest, applied, answer, skills, sized);
 }
+
+pub const CreateDiscovery = struct {
+    pending: ?creation_domain.Pending,
+    receipt: saved_command.Result,
+    candidate: [session_id.bytes]u8,
+
+    pub fn read(a: anytype, io: std.Io, inquiry: creation_domain.Inquiry) !CreateDiscovery {
+        var result: CreateDiscovery = undefined;
+        lookupCommand(a, inquiry.command_key, &result.receipt);
+        result.pending = try creation_domain.discover(a, io, inquiry, &result.candidate);
+        return result;
+    }
+};
 
 const CreateResult = enum { applied, replayed, aborted, infrastructure_failure };
 
@@ -1538,6 +1552,7 @@ pub const StartAgent = struct {
                 inline else => |tag| @field(rounds.At, @tagName(tag)),
             } },
             .accepted => |value| value,
+            .frozen => unreachable,
         };
         t.applied = applied;
         if (t.input.choice) |choice| {
@@ -1818,6 +1833,7 @@ pub const Configure = struct {
                 inline else => |tag| @field(rounds.At, @tagName(tag)),
             } },
             .accepted => |value| value,
+            .frozen => unreachable,
         };
         t.applied = applied;
         const command = t.input.command;

@@ -1072,10 +1072,16 @@ pub const TestingStatementFault = struct {
 };
 
 pub fn failReadsOf(storage: *Store, comptime table: []const u8) !void {
-    if (storage.engine == .mysql) return mysql_testing.rawExec(storage, "RENAME TABLE " ++ table ++ " TO " ++ table ++ "_unreadable;CREATE VIEW " ++ table ++ " AS SELECT * FROM " ++ table ++ "_unreadable WHERE abs(-9223372036854775808) IS NOT NULL");
-    try sqlite.exec(storage.sqliteDatabase(), "ALTER TABLE " ++ table ++ " RENAME TO " ++ table ++ "_unreadable");
-    try sqlite.exec(storage.sqliteDatabase(), "CREATE VIEW " ++ table ++ " AS SELECT * FROM " ++ table ++ "_unreadable " ++
-        "WHERE abs(-9223372036854775808) IS NOT NULL");
+    return failReadsExcept(storage, table, null);
+}
+
+pub fn failReadsExcept(storage: *Store, comptime table: []const u8, comptime column: ?[]const u8) !void {
+    const hidden = table ++ "_unreadable";
+    const view = "CREATE VIEW " ++ table ++ " AS SELECT " ++ (column orelse "*") ++ " FROM " ++ hidden ++
+        (if (column == null) " WHERE abs(-9223372036854775808) IS NOT NULL" else "");
+    if (storage.engine == .mysql) return mysql_testing.rawExec(storage, "RENAME TABLE " ++ table ++ " TO " ++ hidden ++ ";" ++ view);
+    try sqlite.exec(storage.sqliteDatabase(), "ALTER TABLE " ++ table ++ " RENAME TO " ++ hidden);
+    try sqlite.exec(storage.sqliteDatabase(), view);
 }
 
 pub fn failCommits(storage: *Store, armed: bool) void {
