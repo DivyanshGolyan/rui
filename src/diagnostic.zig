@@ -59,7 +59,8 @@ pub const Fact = struct {
         const cause = Cause.read(bytes[0..3]) orelse return null;
         const effect = std.enums.fromInt(Effect, bytes[3]) orelse return null;
         const status = httpStatus(bytes[4..6]);
-        if (cause == .http and (status != null or effect != .answered)) return null;
+        if (cause == .http and status != null) return null;
+        if ((cause == .http or status != null) and effect != .answered) return null;
         return .{
             .cause = cause,
             .effect = effect,
@@ -127,4 +128,18 @@ test "diagnostic evidence rejects corrupt, noncanonical and unknown records" {
         const invalid: Evidence = .{ .primary = .{ .cause = .{ .http = status }, .effect = .answered } };
         try std.testing.expect(Evidence.decode(&invalid.encode()) == null);
     }
+}
+
+test "diagnostic evidence requires an answer for every recorded HTTP status" {
+    for (std.enums.values(Effect)) |effect| {
+        const quota: Fact = .{ .cause = .{ .provider = .quota }, .status = 429, .effect = effect };
+        const response: Fact = .{ .cause = .{ .http = 401 }, .effect = effect };
+        for ([_]Fact{ quota, response }) |fact| {
+            for ([_]Evidence{ .{ .primary = fact }, .{ .renewal = fact } }) |value| {
+                try std.testing.expectEqual(effect == .answered, Evidence.decode(&value.encode()) != null);
+            }
+        }
+    }
+    const duplicate: Evidence = .{ .primary = .{ .cause = .{ .http = 401 }, .status = 429, .effect = .answered } };
+    try std.testing.expect(Evidence.decode(&duplicate.encode()) == null);
 }
