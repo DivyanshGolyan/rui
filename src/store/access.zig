@@ -982,7 +982,15 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         fn sendWrites(a: *Self, commits: bool, follow: anytype) Error!bool {
             const carries = transacts and write_batch.carriesSurvey(commits, a.store.engine.batches(), a.queued);
-            if (carries) store_core.commitWithSurvey(a.store, a, follow) else a.pass();
+            if (carries) {
+                var survey: store_core.SurveyPass = undefined;
+                survey.prepare(a.store, a.heads_read, follow);
+                defer survey.deinit();
+                a.sendPass();
+                a.awaitAnswer();
+                a.receivePass(survey.tail());
+                survey.complete(a.failure != null, follow);
+            } else a.pass();
             a.claimed = 0;
             if (commits) a.failure = pass_plan.afterSettle(Error, a.failure, a.store.engine.settleCommit());
             if (a.failure) |err| return err;
