@@ -420,6 +420,7 @@ pub const Scene = struct {
 pub const Event = union(enum) {
     input: InputDelivery,
     list_entered,
+    current_chat,
     list_presence: struct { at_ms: u64, pointer_over: bool },
     pointer: Pointer,
     viewport: Viewport,
@@ -714,6 +715,7 @@ const Shown = struct {
 };
 
 const Cursor = struct {
+    opening_target: ?Reference = null,
     selected: Selection = .new_session,
 
     const Step = enum { first, last, next, previous };
@@ -730,7 +732,7 @@ const Cursor = struct {
         listed: struct { opening: bool },
         conversation: struct { was_at: ?usize },
         window_trimmed: Reference,
-        entered,
+        entered: ?Reference,
     };
 
     fn apply(self: *Cursor, event: Transition, shown: Shown) void {
@@ -769,7 +771,15 @@ const Cursor = struct {
             .window_trimmed => |reference| if (self.selected == .session and std.mem.eql(u8, &self.selected.session, &reference)) {
                 self.selected = .none;
             },
-            .entered => if (self.selected == .none) self.move(.next, shown),
+            .entered => |current| {
+                if (current) |ref| for (shown.order) |index| {
+                    if (std.mem.eql(u8, &shown.rows[index].reference, &ref)) {
+                        self.selected = .{ .session = ref };
+                        return;
+                    }
+                };
+                if (self.selected == .none) self.move(.next, shown);
+            },
         }
     }
 
@@ -2768,7 +2778,7 @@ pub fn stepWithAllocator(gpa: Allocator, state: *State, event: Event) error{OutO
 
 fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Effects {
     switch (event) {
-        .tick, .list, .host, .host_seen, .link, .memory, .observed, .first_line, .archived, .layout, .launch_size, .launch_poll, .presentation_start, .presentation_presented, .presentation_tick, .list_entered, .list_presence => {},
+        .tick, .list, .host, .host_seen, .link, .memory, .observed, .first_line, .archived, .layout, .launch_size, .launch_poll, .presentation_start, .presentation_presented, .presentation_tick, .list_entered, .current_chat, .list_presence => {},
         else => state.presentation_revision +%= 1,
     }
     switch (event) {
@@ -2799,9 +2809,9 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
             state.pointer_over = presence.pointer_over;
             if (was_held and !holding(state)) try releaseOrder(state);
         },
-        .list_entered => {
+        .list_entered, .current_chat => {
             const before = state.cursor.selected;
-            selectCursor(state, .entered);
+            selectCursor(state, .{ .entered = if (event == .current_chat) state.conversing else null });
             if (!std.meta.eql(before, state.cursor.selected)) state.presentation_revision +%= 1;
         },
         .tick => |now_ms| try tick(state, now_ms, &effects),
@@ -4198,7 +4208,15 @@ fn cursorFacts(state: *const State) Shown {
 }
 
 fn selectCursor(state: *State, event: Cursor.Transition) void {
+    const target = state.cursor.opening_target;
+    state.cursor.opening_target = switch (event) {
+        .entered => |ref| if (state.walk.token == null) ref else null,
+        else => null,
+    };
     state.cursor.apply(event, cursorFacts(state));
+    if (event == .listed and event.listed.opening) if (target) |ref| {
+        state.cursor.apply(.{ .entered = ref }, cursorFacts(state));
+    };
 }
 
 fn readFirstLines(state: *State, effects: *Effects) error{OutOfMemory}!void {
@@ -8750,6 +8768,23 @@ fn segmentText(arena: Allocator, segments: []const Segment) ![]const u8 {
     var texts = try arena.alloc([]const u8, segments.len);
     for (segments, 0..) |segment, n| texts[n] = segment.text;
     return std.mem.concat(arena, u8, texts);
+}
+
+test "keyboard pane entry before the first list follows the current chat unless the cursor moves" {
+    const rows = [_]Listed{
+        session("aaaaaa", .{ .finished = ago(1) }, .{ .label = "first" }),
+        session("bbbbbb", .{ .finished = ago(2) }, .{ .label = "second" }),
+    };
+    for ([_]bool{ false, true }) |moved| {
+        var state = try testState();
+        defer testRelease(&state);
+        state.conversing = rows[1].reference;
+        _ = try step(&state, .current_chat);
+        if (moved) selectCursor(&state, .{ .view = .active });
+        _ = try respond(&state, .full, testToken(1), &rows);
+        const expected: Selection = if (moved) .sessions else .{ .session = rows[1].reference };
+        try std.testing.expectEqualDeep(expected, state.cursor.selected);
+    }
 }
 
 test "the keyboard entering the list lands where Down would only when nothing is selected" {

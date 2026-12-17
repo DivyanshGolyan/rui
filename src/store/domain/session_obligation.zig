@@ -92,9 +92,11 @@ comptime {
     std.debug.assert(obligation_rule.max_chains == @typeInfo(Args).@"struct".field_names.len);
 }
 
-const fact_columns = ",s.parent_ref,s.obligation_since AS saved," ++
+const local_columns = ",s.parent_ref,s.obligation_since AS saved," ++
     openTurnSql("s.session_ref") ++ " AS open_turn," ++
-    queuedInputSql("s.session_ref") ++ " AS queued_input," ++
+    queuedInputSql("s.session_ref") ++ " AS queued_input,";
+
+const fact_columns = local_columns ++
     publicationSql("s.session_ref") ++ " AS publication," ++
     owedMessageSql("s.session_ref") ++ " AS owed_message," ++
     firstChildSql("s.session_ref", "") ++ " AS child ";
@@ -235,6 +237,16 @@ pub const ReconcileSet = struct {
         .cardinality = .each,
     });
 
+    const edge_facts = rsql.Read(.{
+        .sql = "SELECT k.id,s.session_ref,s.workspace_key" ++ local_columns ++ "NULL AS publication,NULL AS owed_message," ++
+            "(SELECT c.since FROM session_child c @index(session_child_since) WHERE c.sender_ref=s.session_ref AND c.sender_seq=s.created_seq " ++
+            "AND c.retired=0 AND c.since IS NOT NULL ORDER BY c.since LIMIT 1) AS child " ++
+            "FROM @rows(?1) k JOIN session s ON s.session_ref=k.session",
+        .Args = Read.Args,
+        .Row = Read.Row,
+        .cardinality = .each,
+    });
+
     const SetLevel = LevelFor(Read.Row, Read.Args.max);
 
     pub fn run(writer: anytype, keys: []const change_ring.Id, comptime Write: type) !void {
@@ -245,24 +257,35 @@ pub const ReconcileSet = struct {
         while (true) {
             var level = SetLevel.gather(chains);
             if (level.count == 0) return;
-            var batch: Read.Args.Buffer = .{};
-            for (level.places[0..level.count], 0..) |place, i| batch.add(.{ .id = i, .session = place });
-            writer.readEach(Read, batch.args(), batch.count, &level);
-            try writer.stepQueued();
-
-            var changes: Write.Args.Buffer = .{};
-            for (level.rows[0..level.count], level.places[0..level.count], 0..) |*row, *place, i| {
-                const found = if (row.*) |*each| each else continue;
-                if (found.id != i) return error.CorruptStore;
-                writer.store.touchedSessions().touch(place, found.workspace_key.get());
-                const update = decide(found) orelse continue;
-                changes.add(.{ .session = place.*, .since = update.since });
-            }
-            if (changes.count != 0) {
-                writer.writeCount(Write, changes.args(), changes.count);
-                try writer.stepQueued();
-            }
+            try reconcileLevel(Read, writer, &level, Write);
             try level.advance(chains);
+        }
+    }
+
+    pub fn fromEdges(writer: anytype, keys: []const change_ring.Id, comptime Write: type) !void {
+        if (keys.len == 0) return;
+        var level: SetLevel = .{};
+        for (keys) |key| level.add(key);
+        try reconcileLevel(edge_facts, writer, &level, Write);
+    }
+
+    fn reconcileLevel(comptime Source: type, writer: anytype, level: *SetLevel, comptime Write: type) !void {
+        var batch: Read.Args.Buffer = .{};
+        for (level.places[0..level.count], 0..) |place, i| batch.add(.{ .id = i, .session = place });
+        writer.readEach(Source, batch.args(), batch.count, level);
+        try writer.stepQueued();
+
+        var changes: Write.Args.Buffer = .{};
+        for (level.rows[0..level.count], level.places[0..level.count], 0..) |*row, *place, i| {
+            const found = if (row.*) |*each| each else continue;
+            if (found.id != i) return error.CorruptStore;
+            writer.store.touchedSessions().touch(place, found.workspace_key.get());
+            const update = decide(found) orelse continue;
+            changes.add(.{ .session = place.*, .since = update.since });
+        }
+        if (changes.count != 0) {
+            writer.writeCount(Write, changes.args(), changes.count);
+            try writer.stepQueued();
         }
     }
 };

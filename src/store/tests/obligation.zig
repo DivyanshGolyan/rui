@@ -345,6 +345,128 @@ test "Session work includes only attached descendants with unfinished work" {
     }.run);
 }
 
+test "owed mail replaces one live edge in id order and reconciles only the parent's obligation" {
+    try store_testing.forEachEngine(struct {
+        const peer = @import("../domain/peer.zig");
+        const Step = struct {
+            child: usize,
+            id: u64,
+            since: ?u64,
+            minimum: ?u64,
+            receipt: peer.Receipt = .applied,
+            action: enum { deliver, rollback, forget_receipt, retire, detach, queue_input, delete_parent } = .deliver,
+        };
+
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const root = try configureTestSession(&storage, "owed-root");
+            const parent = try configureTestSession(&storage, "owed-parent");
+            const children = [_]protocol.Bounded(protocol.max_session_bytes){
+                try configureTestSession(&storage, "owed-left"),
+                try configureTestSession(&storage, "owed-right"),
+                try configureTestSession(&storage, "owed-other"),
+            };
+            try store_testing.attach(&storage, root.slice(), parent.slice());
+            for (&children) |*child| try store_testing.attach(&storage, parent.slice(), child.slice());
+            const steps = [_]Step{
+                .{ .child = 0, .id = 1, .since = null, .minimum = null },
+                .{ .child = 0, .id = 2, .since = 30, .minimum = 30, .action = .rollback },
+                .{ .child = 1, .id = 1, .since = 20, .minimum = 20 },
+                .{ .child = 0, .id = 3, .since = 10, .minimum = 10 },
+                .{ .child = 0, .id = 5, .since = 10, .minimum = 10, .action = .forget_receipt },
+                .{ .child = 0, .id = 4, .since = null, .minimum = 10, .receipt = .replayed },
+                .{ .child = 0, .id = 6, .since = 30, .minimum = 20 },
+                .{ .child = 1, .id = 2, .since = null, .minimum = 30 },
+                .{ .child = 0, .id = 7, .since = null, .minimum = null },
+                .{ .child = 1, .id = 3, .since = 5, .minimum = 5 },
+                .{ .child = 1, .id = 4, .since = 1, .minimum = 5, .receipt = .gone, .action = .retire },
+                .{ .child = 0, .id = 8, .since = 30, .minimum = 30 },
+                .{ .child = 1, .id = 5, .since = 2, .minimum = 30, .receipt = .gone, .action = .detach },
+                .{ .child = 0, .id = 9, .since = 50, .minimum = 15, .action = .queue_input },
+                .{ .child = 2, .id = 1, .since = 2, .minimum = null, .receipt = .gone, .action = .delete_parent },
+            };
+            var prior: ?peer.Envelope = null;
+            var ids: [children.len]u64 = @splat(0);
+            var times: [children.len]u64 = @splat(0);
+            for (steps) |step| {
+                errdefer std.debug.print("owed step {any}\n", .{step});
+                const child = children[step.child].slice();
+                try store_testing.exec(&storage, "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind,since) " ++
+                    "SELECT session_ref,created_seq,parent_ref,parent_seq,?2,session_ref,created_seq,?2,'owed',nullif(?3,0) FROM session WHERE session_ref=?1", .{ child, step.id, step.since orelse 0 });
+                store_core.announce(&storage, .peer);
+                const mail = (try storage.nextDelivery()).?;
+                try std.testing.expectEqual(.owed, mail.row.kind);
+                try std.testing.expectEqual(step.since, @import("../rsql.zig").Positive.optional(mail.row.since));
+                switch (step.action) {
+                    .rollback => {
+                        try std.testing.expectError(error.InjectedCommitFailure, storage.receiveEnding(&mail, null, .{ .before_commit = true }));
+                        try std.testing.expect(storage.isFenced());
+                        try storage.close();
+                        try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                        try std.testing.expect(try storage.readReceipt(&mail) == null);
+                        try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT obligation_since IS NULL FROM session WHERE session_ref=?1", .{parent.slice()}));
+                    },
+                    .retire => {
+                        try store_testing.exec(&storage, "UPDATE session_child SET retired=1 WHERE child_ref=?1", .{child});
+                        try std.testing.expectEqual(.gone, try storage.receiveEnding(&prior.?, null, .{}));
+                        try std.testing.expect(!(try storage.readReceipt(&prior.?)).?.accepted);
+                    },
+                    .detach => try store_testing.exec(&storage, "DELETE FROM session_child WHERE child_ref=?1", .{child}),
+                    .queue_input => {
+                        try submitTestMessage(&storage, &tmp, "owed-local", "owed-local", parent.slice(), "work");
+                        try store_testing.exec(&storage, "UPDATE admission SET admitted_at=15 WHERE session_ref=?1", .{parent.slice()});
+                    },
+                    .delete_parent => {
+                        try store_testing.handDelete(&storage, "DELETE FROM session WHERE session_ref=?1", .{parent.slice()});
+                        try std.testing.expectEqual(.gone, try storage.receiveEnding(&prior.?, null, .{}));
+                        try std.testing.expect(!(try storage.readReceipt(&prior.?)).?.accepted);
+                    },
+                    else => {},
+                }
+                var observed: store_core.Observed = undefined;
+                if (step.receipt == .applied) try storage.observeCommand("owed-parent", null, &observed);
+                const position = if (step.receipt == .applied) try store_testing.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{parent.slice()}) else 0;
+                const root_before = try store_testing.queryU64(&storage, "SELECT coalesce(obligation_since,0) FROM session WHERE session_ref=?1", .{root.slice()});
+                try std.testing.expectEqual(step.receipt, try storage.receiveEnding(&mail, null, .{}));
+                if (step.receipt == .applied) {
+                    try storage.observeCommand("owed-parent", observed.full.token.?, &observed);
+                    try std.testing.expect(observed == .full);
+                    try std.testing.expectEqual(position, try store_testing.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{parent.slice()}));
+                    try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key=?1", .{mail.key.slice()}));
+                    ids[step.child] = step.id;
+                    times[step.child] = step.since orelse 0;
+                    if (step.action == .forget_receipt) try store_testing.handDelete(&storage, "DELETE FROM command WHERE command_key=?1", .{mail.key.slice()});
+                    try std.testing.expectEqual(.replayed, try storage.receiveEnding(&mail, null, .{}));
+                }
+                try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
+                try std.testing.expectEqual(@as(u64, @intFromBool(step.receipt != .gone)), try store_testing.queryU64(&storage, "SELECT answer FROM session_outbox WHERE sender_ref=?1 AND outbox_id=?2", .{ child, step.id }));
+                if (step.action != .delete_parent) try std.testing.expectEqual(step.minimum orelse 0, try store_testing.queryU64(&storage, "SELECT coalesce(obligation_since,0) FROM session WHERE session_ref=?1", .{parent.slice()}));
+                if (step.action != .detach) try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_child WHERE child_ref=?1 AND coalesce(last_mail_id,0)=?2 AND coalesce(since,0)=?3", .{ child, ids[step.child], times[step.child] }));
+                try std.testing.expectEqual(root_before, try store_testing.queryU64(&storage, "SELECT coalesce(obligation_since,0) FROM session WHERE session_ref=?1", .{root.slice()}));
+                try std.testing.expect(try storage.nextDelivery() == null);
+                if (step.action == .queue_input) {
+                    const one = try configureTestSession(&storage, "owed-first-target");
+                    const two = try configureTestSession(&storage, "owed-second-target");
+                    try store_testing.attach(&storage, child, one.slice());
+                    try store_testing.attach(&storage, child, two.slice());
+                    var stop = try completeSessionStop("owed-stop", child);
+                    try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+                    for (1..3) |offset| {
+                        const next = (try storage.nextDelivery()).?;
+                        try std.testing.expectEqual(step.id + offset, next.row.outbox_id.get());
+                        try store_testing.deliverStop(&storage, &next);
+                    }
+                }
+                prior = mail;
+            }
+        }
+    }.run);
+}
+
 test "reopening after a child Session is deleted drops only its obligations" {
     try store_testing.forEachEngine(struct {
         const Session = protocol.Bounded(protocol.max_session_bytes);

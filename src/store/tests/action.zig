@@ -1814,7 +1814,11 @@ test "native promotion reports stopped Actions until settlement while suppressin
                         try NativePromotion.expectReported(&storage, &tmp, session.slice(), action, owed or attempted, owed and !attempted);
                         try std.testing.expect((try storage.nextAction(.bash, .fromFree(2, true))) == null);
                         if (owed) {
-                            const selected = (try storage.nextDelivery()).?;
+                            const selected = while (try storage.nextDelivery()) |mail| {
+                                if (mail.row.kind == .stop) break mail;
+                                try std.testing.expectEqual(.applied, try storage.receiveEnding(&mail, null, .{}));
+                                try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
+                            } else return error.TestExpectedStop;
                             try std.testing.expectEqualStrings(session.slice(), selected.target());
                             try store_testing.deliverStop(&storage, &selected);
                         }

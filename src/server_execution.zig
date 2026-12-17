@@ -1,3 +1,4 @@
+const diagnostics = @import("diagnostic.zig");
 const std = @import("std");
 const provider_route = @import("provider_route.zig");
 const connection = @import("connection.zig");
@@ -116,8 +117,10 @@ const AuthWorker = struct {
     const McpEnded = struct { server: *server_mcp_settings.Server, ended: auth_machine.Ended };
 
     const Job = union(enum) { acquire: providers.Authentication, refresh: providers.Credential.Refresh };
-    const State = union(enum) { idle, requested: Job, ready, in_use, refreshed: bool, failed: anyerror };
-    const Result = union(enum) { ready: *const providers.Lease, refreshed: bool, failed: anyerror };
+    const Failure = struct { err: anyerror, evidence: diagnostics.Evidence = .{} };
+    const Refreshed = struct { changed: bool, evidence: diagnostics.Evidence = .{} };
+    const State = union(enum) { idle, requested: Job, ready, in_use, refreshed: Refreshed, failed: Failure };
+    const Result = union(enum) { ready: *const providers.Lease, refreshed: Refreshed, failed: Failure };
 
     pub fn idle(self: *AuthWorker) bool {
         self.mutex.lockUncancelable(self.io);
@@ -216,9 +219,10 @@ const AuthWorker = struct {
             }
             const job = self.state.requested;
             self.mutex.unlock(self.io);
+            var evidence: diagnostics.Evidence = .{};
             const answer: State = switch (job) {
-                .acquire => |source| if (providers.acquire(source, self.io, &self.credential)) |_| .ready else |err| .{ .failed = err },
-                .refresh => |refresh| if (providers.refresh(refresh.source, self.io, refresh.generation)) |refreshed| .{ .refreshed = refreshed } else |err| .{ .failed = err },
+                .acquire => |source| if (providers.acquire(source, self.io, &self.credential, &evidence)) |_| .ready else |err| .{ .failed = .{ .err = err, .evidence = evidence } },
+                .refresh => |refresh| if (providers.refresh(refresh.source, self.io, refresh.generation, &evidence)) |changed| .{ .refreshed = .{ .changed = changed, .evidence = evidence } } else |err| .{ .failed = .{ .err = err, .evidence = evidence } },
             };
             self.mutex.lockUncancelable(self.io);
             self.state = answer;
@@ -1549,7 +1553,7 @@ const NativeTurn = struct {
         defer arena.deinit();
         const receipt = switch (mail.row.kind) {
             .stop => store.receiveStop(&mail, faults),
-            .ending, .input, .event => blk: {
+            .ending, .input, .event, .owed => blk: {
                 const answer = if (mail.ending) |*ending| ending.answer else null;
                 const captured: ?store_module.MessageCapture = if (answer) |reference|
                     session_skills.bindTo(arena.allocator(), self.run.shared.io, store, mail.target(), .{ .stored = .{ .store = store, .reference = reference } }) catch |err| switch (err) {
@@ -3581,7 +3585,7 @@ fn advanceCredentialWork(run: *Run, reactor: *provider.Reactor, worker: *AuthWor
 fn takeAuthentication(worker: *AuthWorker, reactor: *provider.Reactor, name: ?connection.Name) ?AuthWorker.Result {
     const result = worker.take() orelse return null;
     if (result == .failed) if (name) |selected| {
-        if (providers.Credential.routingOwnerAfterLeaseFailure(result.failed)) |owner| _ = reactor.bindOwner(selected, owner);
+        if (providers.Credential.routingOwnerAfterLeaseFailure(result.failed.err)) |owner| _ = reactor.bindOwner(selected, owner);
     };
     return result;
 }
@@ -3594,8 +3598,8 @@ noinline fn advanceListingAuthentication(run: *Run, reactor: *provider.Reactor, 
             defer worker.finish();
             startLeasedListing(run, reactor, kind, work, lease);
         },
-        .failed => |err| {
-            listingFailed(run, kind, work.generation, err);
+        .failed => |failure| {
+            listingFailed(run, kind, work.generation, failure.err);
             work.generation = null;
         },
         .refreshed => unreachable,
@@ -3609,8 +3613,8 @@ fn advanceRefresh(run: *Run, reactor: *provider.Reactor, claim: RefreshClaim) bo
     if (!active.cancelled) {
         const rejected: store_module.ModelFailure = .{ .correlated = .{ .code = "provider_http_401", .request_id = active.request_id, .report = .empty } };
         switch (result) {
-            .refreshed => |refreshed| settleFailure(run, active.owner.token, active.owner.binding, rejected, if (refreshed) .refreshed else .ordinary),
-            .failed => |err| settleFailure(run, active.owner.token, active.owner.binding, .{ .uncorrelated = providers.leaseFailureCode(err) }, .ordinary),
+            .refreshed => |refreshed| settleFailure(run, active.owner.token, active.owner.binding, rejected, if (refreshed.changed) .refreshed else .ordinary),
+            .failed => |failure| settleFailure(run, active.owner.token, active.owner.binding, .{ .uncorrelated = providers.leaseFailureCode(failure.err) }, .ordinary),
             .ready => unreachable,
         }
     }
@@ -3663,7 +3667,7 @@ fn advanceAuthentication(run: *Run, reactor: *provider.Reactor, claim: Authentic
         .abandon, .settle_authentication_failure => {
             request.deinit(run.shared.io, run.scratch_budget.?);
             if (decision == .settle_authentication_failure)
-                settleUnansweredFailure(run, owner.token, owner.binding, providers.leaseFailureCode(result.?.failed), .ordinary);
+                settleUnansweredFailure(run, owner.token, owner.binding, providers.leaseFailureCode(result.?.failed.err), .ordinary);
             finishCustodyNow(run, slot);
         },
         else => unreachable,
@@ -4656,7 +4660,7 @@ test "authentication handoff borrows the sole credential lease and releases it o
         if (ready) {
             try credentials.leaseInto(path, &worker.credential, scratch);
             worker.state = .ready;
-        } else worker.state = .{ .failed = error.AuthenticationFailed };
+        } else worker.state = .{ .failed = .{ .err = error.AuthenticationFailed } };
         try std.testing.expect(advanceAuthentication(&run, &reactor, .{ .slot = slot, .active = &slot.model_authenticating }, &request));
         try std.testing.expect(slot.* == .free);
         try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
@@ -4727,12 +4731,12 @@ test "definite signed-out listing and usage authentication drops only that conne
         var work: ListingWork = .{ .fetch = undefined, .credential = null, .response = null };
         for ([_]anyerror{ error.FileNotFound, error.AccessDenied, error.InvalidRecord, error.RefreshRequestNotSent, error.RefreshRequiresLogin, error.RefreshTokenExpired }) |err| {
             work.auth = .requested;
-            worker.state = .{ .failed = err };
+            worker.state = .{ .failed = .{ .err = err } };
             try std.testing.expect(advanceListingAuthentication(&run, &reactor, &worker, kind, &work));
             try std.testing.expectEqualDeep(old_fact, host.usage.fact(names[0]));
         }
         work.auth = .requested;
-        worker.state = .{ .failed = error.SignedOut };
+        worker.state = .{ .failed = .{ .err = error.SignedOut } };
         try std.testing.expect(advanceListingAuthentication(&run, &reactor, &worker, kind, &work));
         try std.testing.expectEqualDeep(ConnectionUsage.Fact{}, host.usage.fact(names[0]));
         recordUsage(&run, names[0], before, .of("ada@example.com"), body, &scratch);
@@ -4770,7 +4774,7 @@ test "definite signed-out model authentication and refresh clear usage even afte
                 var records: [1]execution.CustodyRecord = @splat(.{});
                 var execution_state: execution_owner.Execution = undefined;
                 execution_state.init(&records, null, &parts.lifecycle, &host.scratch_used, null);
-                var worker: AuthWorker = .{ .io = io, .state = .{ .failed = err } };
+                var worker: AuthWorker = .{ .io = io, .state = .{ .failed = .{ .err = err } } };
                 var run: Run = .{
                     .shared = testing_parts.sharedOf(&host),
                     .settings = testing_parts.settingsOf(&host),
@@ -4950,7 +4954,7 @@ test "a leased model list waits behind every model slot, and its lease always go
     run.slots.set(run.slots.at(0), waiting);
     try std.testing.expect(!advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
     try std.testing.expect(!run.slots.at(0).model_authenticating.requested);
-    worker.state = .{ .failed = error.SignedOut };
+    worker.state = .{ .failed = .{ .err = error.SignedOut } };
     try std.testing.expect(host.model_lists.live.get(chatgpt).? == .pending);
     try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
     try std.testing.expect(work.auth == .none and worker.state == .idle and !reactor.listingPending());
@@ -5049,7 +5053,7 @@ test "credential work frees a cancelled claim once the worker is idle and routes
     try std.testing.expect(slot.model_refreshing.requested);
     try std.testing.expectEqualDeep(refresh, worker.state.requested.refresh);
     slot.model_refreshing.cancelled = true;
-    worker.state = .{ .refreshed = true };
+    worker.state = .{ .refreshed = .{ .changed = true } };
     try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
     try std.testing.expect(slot.* == .free and worker.state == .idle);
     try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
@@ -5066,6 +5070,18 @@ test "authentication worker answers each job with that job's result" {
     const credentials = @import("codex_credentials.zig");
     const codex_auth = @import("codex_auth.zig");
     const io = std.testing.io;
+    const fixture_expiry = 4_102_444_800;
+    const Clock = struct {
+        var near_expiry: std.atomic.Value(bool) = .init(false);
+
+        fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            if (clock != .real) return std.testing.io.vtable.now(userdata, clock);
+            const remaining: i64 = if (near_expiry.load(.acquire)) 1 else 3600;
+            return .fromNanoseconds((fixture_expiry - remaining) * std.time.ns_per_s);
+        }
+    };
+    var vtable = io.vtable.*;
+    vtable.now = Clock.now;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var private = try tmp.dir.createDirPathOpen(io, "private", .{ .permissions = .fromMode(0o700) });
@@ -5080,14 +5096,14 @@ test "authentication worker answers each job with that job's result" {
         .id_token = .{},
         .access_token = .{},
         .refresh_token = .{},
-        .expires_at = 4_102_444_800,
+        .expires_at = fixture_expiry,
         .refreshed_at = 100,
     };
     try record.account_id.set(codex_auth.fixture_account_id);
     try record.id_token.set(codex_auth.fixture_id_token);
     try record.access_token.set(codex_auth.fixture_access_token);
     try record.refresh_token.set("synthetic-refresh");
-    var worker = AuthWorker{ .io = io };
+    var worker = AuthWorker{ .io = .{ .userdata = io.userdata, .vtable = &vtable } };
     const scratch = try std.testing.allocator.create(credentials.Scratch);
     defer std.testing.allocator.destroy(scratch);
     try credentials.install(path, &record, null, scratch);
@@ -5109,7 +5125,9 @@ test "authentication worker answers each job with that job's result" {
 
     worker.request(source);
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(5)), &worker, answered);
-    try std.testing.expect(worker.take().?.ready == &worker.credential);
+    const unchanged = worker.take().?.ready;
+    try std.testing.expect(unchanged == &worker.credential);
+    try std.testing.expectEqual(null, unchanged.renewal);
     try std.testing.expectEqualStrings("synthetic-refresh", worker.credential.record.refresh_token.slice());
     try std.testing.expectEqual(@as(u64, 1), worker.credential.record.generation);
     worker.finish();
@@ -5119,21 +5137,40 @@ test "authentication worker answers each job with that job's result" {
     worker.finish();
     worker.requestRefresh(.{ .source = source, .generation = 2 });
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(5)), &worker, answered);
-    try std.testing.expect(!worker.take().?.refreshed);
+    try std.testing.expect(!worker.take().?.refreshed.changed);
     worker.requestRefresh(.{ .source = other, .generation = 2 });
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(5)), &worker, answered);
-    try std.testing.expect(worker.take().?.refreshed);
+    try std.testing.expect(worker.take().?.refreshed.changed);
     worker.requestRefresh(.{ .source = source, .generation = 1 });
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(5)), &worker, answered);
-    try std.testing.expect(worker.take().?.refreshed);
+    try std.testing.expect(worker.take().?.refreshed.changed);
     try std.testing.expect(worker.take() == null);
     worker.requestRefresh(.{ .source = source, .generation = 1 });
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(5)), &worker, answered);
-    try std.testing.expect(!worker.take().?.refreshed);
+    try std.testing.expect(!worker.take().?.refreshed.changed);
+    Clock.near_expiry.store(true, .release);
+    worker.request(source);
+    try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(5)), &worker, answered);
+    const renewed = worker.take().?.ready;
+    try std.testing.expectEqual(@as(u64, 3), renewed.record.generation);
+    try std.testing.expectEqualDeep(diagnostics.Fact{ .cause = .unknown, .effect = .committed }, renewed.renewal.?);
+    worker.finish();
+    Clock.near_expiry.store(false, .release);
+    worker.request(other);
+    try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(5)), &worker, answered);
+    try std.testing.expectEqual(null, worker.take().?.ready.renewal);
+    worker.finish();
     try tmp.dir.deleteFile(io, "private/codex.json");
     worker.requestRefresh(.{ .source = source, .generation = 2 });
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(5)), &worker, answered);
-    try std.testing.expectEqual(error.FileNotFound, worker.take().?.failed);
+    const failure = worker.take().?.failed;
+    try std.testing.expectEqual(error.FileNotFound, failure.err);
+    try std.testing.expectEqualDeep(diagnostics.Fact{ .cause = .{ .credential = .read }, .effect = .excluded }, failure.evidence.renewal.?);
+    worker.request(source);
+    try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(5)), &worker, answered);
+    const missing = worker.take().?.failed;
+    try std.testing.expectEqual(error.FileNotFound, missing.err);
+    try std.testing.expectEqualDeep(diagnostics.Evidence{ .primary = .{ .cause = .{ .credential = .read }, .effect = .excluded }, .capture = .inapplicable }, missing.evidence);
     try std.testing.expect(worker.take() == null);
     try std.testing.expect(worker.idle());
 }
@@ -5442,7 +5479,7 @@ test "forced refresh captures retire before custody publication across Store cla
             try fixture.execution.custody.checkAttached(token, .{ .model = binding });
             try std.testing.expectEqual(@as(usize, 1), fixture.execution.custody.occupied());
             try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND auth_refresh_claimed=1 AND last_failure_code IS NULL AND resolution_code IS NULL", .{binding.operation_id}));
-            var worker: AuthWorker = .{ .io = io, .state = .{ .failed = error.SignedOut } };
+            var worker: AuthWorker = .{ .io = io, .state = .{ .failed = .{ .err = error.SignedOut } } };
             fixture.run.auth_worker = &worker;
             try std.testing.expect(advanceRefresh(&fixture.run, &fixture.reactor, .{ .slot = slot, .active = &slot.model_refreshing }));
             try std.testing.expectEqualDeep(ConnectionUsage.Fact{}, fixture.host.usage.fact(selected));

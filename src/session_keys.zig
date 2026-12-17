@@ -17,7 +17,6 @@ pub const Action = enum {
     scroll_down,
     latest,
     close,
-    back_to_list,
     detach,
     recover,
     stop,
