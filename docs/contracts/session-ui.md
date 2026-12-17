@@ -183,7 +183,10 @@ Search snippets show the original text so a match inside a link destination stay
 The whole-message copy mark copies the source. Drag copies the visible selection and Alt-drag quotes it.
 
 A peer's label is looked up per row and never copied into the Message, so a rename shows on every row.
-Received rows group with successful tool rows and other received rows with no blank line; a failed send keeps block separation.
+Received rows group with successful tool rows and other received rows with no blank line. A failed send keeps block separation.
+Opening a group shows each received Message as a collapsed sender summary. Standalone received Messages start collapsed too.
+Open the row like a tool to read the Message. Clicking the sender follows the Session link.
+When the first Message comes from a peer, the unlabelled Session title shows the sender summary with its Session ID.
 
 Alt-left-drag is Option-left-drag on macOS Ghostty.
 Rui changes no terminal preferences or mouse-modifier modes; terminals that intercept the chord cannot offer quoting, and ordinary drag still copies.

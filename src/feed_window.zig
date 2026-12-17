@@ -1663,28 +1663,40 @@ pub const Window = struct {
         return null;
     }
 
-    pub const Spot = struct { key: Key, part: ?tool_fold.Side = null };
+    pub const Spot = @import("message_reveal.zig").Reveal(Key, tool_fold.Side).Spot;
+
+    fn entrySpot(self: *const Window, key: Key) Spot {
+        return .{ .key = key, .group = self.roleOf(self.indexOf(key).?) == .first };
+    }
 
     pub fn spot(self: *const Window, from: ?Spot, step: ItemStep) ?Spot {
         const here = if (step == .newest) null else from;
-        const at = here orelse return .{ .key = self.item(null, step) orelse return null };
-        if (self.indexOf(at.key) == null) return .{ .key = self.item(null, .newest) orelse return null };
-        const part = if (at.part) |side| if (self.partLine(at.key, side) != null) side else null else null;
+        const at = here orelse return self.entrySpot(self.item(null, step) orelse return null);
+        const index = self.indexOf(at.key) orelse return self.entrySpot(self.item(null, .newest) orelse return null);
+        const role = self.roleOf(index);
+        const heading = role == .first and (at.group or !role.first.open);
+        const part = if (at.part) |side| if (!heading and self.partLine(at.key, side) != null) side else null else null;
         switch (step) {
             .newest => unreachable,
             .next => {
+                if (heading) {
+                    if (role.first.open) return .{ .key = at.key };
+                    return self.entrySpot(self.item(at.key, .next) orelse return null);
+                }
                 for (std.enums.values(tool_fold.Side)) |side| {
                     if (part != null and @backingInt(side) <= @backingInt(part.?)) continue;
                     if (self.partLine(at.key, side) != null) return .{ .key = at.key, .part = side };
                 }
-                return .{ .key = self.item(at.key, .next) orelse return null };
+                return self.entrySpot(self.item(at.key, .next) orelse return null);
             },
             .previous => {
                 if (part) |current| {
                     if (current == .output and self.partLine(at.key, .input) != null) return .{ .key = at.key, .part = .input };
                     return .{ .key = at.key };
                 }
+                if (role == .first and !heading) return .{ .key = at.key, .group = true };
                 const before = self.item(at.key, .previous) orelse return null;
+                if (self.closedGroupAround(before) != null) return .{ .key = before, .group = true };
                 for ([_]tool_fold.Side{ .output, .input }) |side| if (self.partLine(before, side) != null) return .{ .key = before, .part = side };
                 return .{ .key = before };
             },
@@ -1715,11 +1727,18 @@ pub const Window = struct {
 
     pub const Act = union(enum) { group: Key, tool: Key, message: View.Collapsed, session: [6]u8 };
 
-    pub fn itemAct(self: *const Window, key: Key) ?struct { act: Act, open: bool } {
+    const ItemAction = struct { act: Act, open: bool };
+
+    pub fn itemAct(self: *const Window, key: Key) ?ItemAction {
+        return self.spotAct(.{ .key = key, .group = true });
+    }
+
+    pub fn spotAct(self: *const Window, at: Spot) ?ItemAction {
+        const key = at.key;
         const index = self.indexOf(key) orelse return null;
         const entry = self.entries[index];
         switch (self.roleOf(index)) {
-            .first => |head| return .{ .act = .{ .group = key }, .open = head.open },
+            .first => |head| if (at.group or !head.open) return .{ .act = .{ .group = key }, .open = head.open },
             .hidden, .piece => return null,
             .plain, .member => {},
         }
@@ -2915,14 +2934,18 @@ test "feed_window consecutive tool rows stay adjacent folded or open across ever
     }
 }
 
-test "shared message Markdown shows the peer body standalone and in an expanded exchange" {
+test "shared message Markdown only shows an opened peer body standalone or within an exchange" {
     var peer: @import("protocol.zig").NamedPeer = .{ .session = .{} };
     try peer.session.set("9f8e7d");
     try peer.label.set("Sender");
     var rendered: std.Io.Writer.Allocating = .init(testing.allocator);
     defer rendered.deinit();
     var sink: QuoteTestSink = .{ .writer = &rendered.writer };
+    try sink.feed(tool_fold.heading_marker);
     try View.peerLine(&sink, peer, std.math.maxInt(u64));
+    var header: viewport.Sized(512, true) = .{};
+    try header.append(rendered.written());
+    try header.prepare();
     var answer: View.Answer(*QuoteTestSink) = undefined;
     answer.init(&sink, "", true, .{ .viewport = .unicode });
     try answer.feed("**Run** now");
@@ -2932,15 +2955,17 @@ test "shared message Markdown shows the peer body standalone and in an expanded 
     var doc: viewport.Sized(512, true) = .{};
     try doc.append(rendered.written());
     try doc.prepare();
-    const incoming: Entry = .{ .key = .{ .position = 1 }, .text = Text.fromDocument(&doc), .tight = true, .joins_group = true };
+    const incoming: Entry = .{ .key = .{ .position = 1 }, .text = Text.fromDocument(&header), .tight = true, .joins_group = true };
     const outgoing: Entry = .{ .key = .{ .position = 2 }, .text = .{ .bytes = "→ Messaged Sender\n" }, .tight = true, .joins_group = true };
     for ([_]u16{ 18, 40 }) |width| {
         var window: Window = .{};
         defer window.deinit();
         try window.append(&.{incoming});
-        for ([_]enum { alone, closed, opened }{ .alone, .closed, .opened }) |state| {
+        for ([_]enum { alone, expanded, closed, grouped, reopened, collapsed }{ .alone, .expanded, .closed, .grouped, .reopened, .collapsed }) |state| {
+            if (state == .expanded or state == .reopened) _ = try window.showTool(incoming.key, true, .{}, Text.fromDocument(&doc), .{}, &.{}, 1);
+            if (state == .closed or state == .collapsed) _ = try window.showTool(incoming.key, false, .{}, incoming.text, .{}, &.{}, 1);
             if (state == .closed) try window.append(&.{outgoing});
-            if (state == .opened) try window.toggleGroup(incoming.key);
+            if (state == .grouped) try window.toggleGroup(incoming.key);
             _ = window.heights(.{ .width = width, .method = .unicode });
             var arena = std.heap.ArenaAllocator.init(testing.allocator);
             defer arena.deinit();
@@ -2952,7 +2977,7 @@ test "shared message Markdown shows the peer body standalone and in an expanded 
                 const line = screen.row(@intCast(row), &storage);
                 if (std.mem.indexOf(u8, line, "Run now") != null) visible = true;
             }
-            try testing.expectEqual(state != .closed, visible);
+            try testing.expectEqual(state == .expanded or state == .reopened, visible);
         }
     }
 }
@@ -3503,7 +3528,16 @@ test "feed_window items: the keys step over drawn rows, a closed run is one item
     try testing.expectEqualDeep(Window.Act{ .tool = at(50) }, window.itemAct(at(50)).?.act);
     try testing.expect(!window.itemAct(at(50)).?.open);
     try testing.expectEqual(null, window.itemAct(at(40)));
+    const heading: Window.Spot = .{ .key = at(20), .group = true };
+    const first: Window.Spot = .{ .key = at(20) };
+    try testing.expectEqualDeep(heading, window.spot(.{ .key = at(10) }, .next).?);
+    try testing.expectEqualDeep(heading, window.spot(.{ .key = at(40) }, .previous).?);
+    try testing.expectEqualDeep(Window.Spot{ .key = at(40) }, window.spot(heading, .next).?);
     try window.toggleGroup(at(20));
+    try testing.expectEqualDeep(first, window.spot(heading, .next).?);
+    try testing.expectEqualDeep(heading, window.spot(first, .previous).?);
+    try testing.expectEqualDeep(Window.Act{ .tool = at(20) }, window.spotAct(first).?.act);
+    try testing.expectEqualDeep(Window.Act{ .group = at(20) }, window.spotAct(heading).?.act);
     try testing.expectEqual(@as(?u64, 30), window.item(at(20), .next).?.position);
     try testing.expect(window.itemAct(at(20)).?.open);
     try testing.expectEqualDeep(Window.Act{ .tool = at(30) }, window.itemAct(at(30)).?.act);
