@@ -1183,9 +1183,10 @@ test "a MySQL Store's written store row keeps the canonical selector and id" {
     var actual: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer actual.deinit();
     try schema.writeStoreRow(&actual.writer, &id, "/canonical/'\\é");
-    try std.testing.expect(std.mem.startsWith(u8, actual.written(), "INSERT INTO store(slot,format,store_id,store_selector,epoch,commit_seq,turn_id_mark,"));
+    try std.testing.expect(std.mem.startsWith(u8, actual.written(), "INSERT INTO store(slot,format,store_id,store_selector,epoch) SELECT 1,"));
     try std.testing.expect(std.mem.indexOf(u8, actual.written(), " SELECT 1," ++ std.fmt.comptimePrint("{d}", .{schema.schema_version}) ++
-        ",'0123456789abcdef0123456789abcdef',_utf8mb4 X'2f63616e6f6e6963616c2f275cc3a9' COLLATE utf8mb4_0900_bin,0,0,(SELECT coalesce(max(turn_id),0) FROM turn),") != null);
+        ",'0123456789abcdef0123456789abcdef',_utf8mb4 X'2f63616e6f6e6963616c2f275cc3a9' COLLATE utf8mb4_0900_bin,0;INSERT INTO store_lane(lane,commit_seq,turn_id_mark,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, actual.written(), "(SELECT 0 AS lane,0 AS commit_seq,(SELECT coalesce(max(turn_id),0) FROM turn) AS turn_id_mark,") != null);
     const first = schema.drawStoreId(std.testing.io);
     const second = schema.drawStoreId(std.testing.io);
     try std.testing.expect(validStoreId(&first));

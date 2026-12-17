@@ -1,4 +1,5 @@
 const peer = @import("domain/peer.zig");
+const store_slice = @import("../store_slice.zig");
 const std = @import("std");
 const stderr = @import("../stderr.zig");
 const command_reply = @import("../command_reply.zig");
@@ -3412,6 +3413,7 @@ const Loss = struct {
 };
 
 pub const Shard = struct {
+    slice: store_slice.Slice = .whole,
     batch: write_batch.State = .none,
     transaction: Transaction = .{},
     touched: change_ring.Touched = .{},
@@ -4175,10 +4177,11 @@ pub fn reloadIdentitiesForTesting(self: *Store) !void {
 }
 
 fn IdentityCeiling(comptime column: Identity) type {
+    @setEvalBranchQuota(400_000);
     const name = @tagName(column);
     const issued = store_schema.issued_identities[@backingInt(column)];
     return rsql.Read(.{
-        .sql = "SELECT coalesce(max(" ++ name ++ "),0) AS ceiling,(SELECT m." ++ issued.mark() ++ " FROM store m WHERE m.slot=1) AS mark FROM " ++ issued.table,
+        .sql = "SELECT coalesce(max(" ++ name ++ "),0) AS ceiling,(SELECT max(m." ++ issued.mark() ++ ") FROM store_lane m) AS mark FROM " ++ issued.table,
         .Args = struct {},
         .Row = struct { ceiling: u64, mark: ?u64 },
         .cardinality = .one,
@@ -4187,9 +4190,9 @@ fn IdentityCeiling(comptime column: Identity) type {
 
 pub const IdentityMarks = rsql.Write(.{
     .sql = blk: {
-        var sql: []const u8 = "UPDATE store SET ";
+        var sql: []const u8 = "UPDATE store_lane SET ";
         for (store_schema.issued_identities, 1..) |issued, slot| sql = sql ++ (if (slot == 1) "" else ",") ++ issued.mark() ++ std.fmt.comptimePrint("=?{d}", .{slot});
-        break :blk sql ++ " WHERE slot=1";
+        break :blk sql ++ " WHERE lane=0";
     },
     .Args = blk: {
         const names = std.meta.fieldNames(Identity);

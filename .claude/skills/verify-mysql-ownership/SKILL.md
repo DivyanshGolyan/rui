@@ -1,6 +1,6 @@
 ---
 name: verify-mysql-ownership
-description: Model-check who may write a MySQL Store and what a Host concludes after losing its connection around a COMMIT (fence, reconnect, lock reclaim, rerun, rewind and redo). Use when a change touches mysql_open.zig open/reclaim, Mysql.zig's fence, lost/settleLostCommit/recover/rewind/reconnect, mysql_commit.zig, Store.zig's recoverRerun/fence/rewindLost/closeGroup, write_batch.zig's commitsWithWrites/holds, the Store queue's drain, or the store row's epoch and commit_seq rules in docs/contracts/host.md.
+description: Model-check who may write a MySQL Store and what a Host concludes after losing its connection around a COMMIT (fence, reconnect, lock reclaim, rerun, rewind and redo). Use when a change touches mysql_open.zig open/reclaim, Mysql.zig's fence, lost/settleLostCommit/recover/rewind/reconnect, mysql_commit.zig, Store.zig's recoverRerun/fence/rewindLost/closeGroup, write_batch.zig's commitsWithWrites/holds, the Store queue's drain, or the store row's epoch and store_lane's commit_seq rules in docs/contracts/host.md.
 ---
 
 # Verify MySQL Store ownership
@@ -40,7 +40,7 @@ The model describes these, at the sync commit below:
 | Model action | Code |
 | --- | --- |
 | `HostOpens`, `HostRefused` | `src/store/engine/mysql_open.zig` `open`: `GET_LOCK(db,0)`, then one transaction raising `store.epoch` and reading `commit_seq` |
-| `HostSendsBatch`, `ServerRuns` | `src/store/engine/Mysql.zig` `writeSave` (`UPDATE store SET commit_seq=IF(epoch=? AND commit_seq=?,commit_seq+1,NULL)` and `fence_guard`, right before COMMIT) from `appendCommit` and `queueCommit`; whether an Access rides its own COMMIT is `write_batch.commitsWithWrites`, and its COMMIT shares the writes' message only when every write took a row guard (`access.zig` `guardRows`, `bindCommit`) |
+| `HostSendsBatch`, `ServerRuns` | `src/store/engine/Mysql.zig` `writeSave` (`UPDATE store_lane SET commit_seq=IF(commit_seq=? AND (SELECT epoch FROM store WHERE slot=1 FOR SHARE)=?,commit_seq+1,NULL) ... WHERE lane=?` and `fence_guard`, right before COMMIT; the model has one lane, `mysql_lanes` has several) from `appendCommit` and `queueCommit`; whether an Access rides its own COMMIT is `write_batch.commitsWithWrites`, and its COMMIT shares the writes' message only when every write took a row guard (`access.zig` `guardRows`, `bindCommit`) |
 | `ServerRefuses`, `HostGuardRefused`, `HostRolledBack` | A write's row guard (`Mysql.zig` `guardRows`, the same `DO JSON_EXTRACT(IF(ROW_COUNT()...))` as `fence_guard`) refuses with error 3141, so the server runs nothing after it, COMMIT included, and leaves the transaction open; `access.zig` `runWrite` reads it with `stepRowGuard` and answers the write's refusal, and the Access's `abandon` sends `ROLLBACK` before anything else (`Mysql.zig` control `.rollback`), since a later `START TRANSACTION` would commit the open writes |
 | `HostWritesAccess`, `HostWrote` | An Access whose COMMIT does not ride its writes (a held group, or a write that could not take a row guard, `keepCommitOut`): `access.zig` `finishWrites` sending the pass, under `SAVEPOINT rui_write` from the second Access on (`write_batch.beginDecision`) |
 | `HostHolds` | `write_batch.finish` given `Store.groupFacts` (`holds`), whose hold leaves `Store.batch` open and `write_batch.outlived` until the group's COMMIT |
