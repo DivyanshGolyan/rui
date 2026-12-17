@@ -28,10 +28,9 @@ def content_failure(result):
     return json.loads(result.stderr.splitlines()[0])
 
 
-def expect_fatal(result, status=1):
-    assert result.returncode == status and "[internal_unexpected]" in result.stderr, result
-    if status == 4:
-        assert "[reply_unconfirmed]" in result.stderr, result
+def expect_unconfirmed(result):
+    assert result.returncode == 4 and "[internal_unexpected]" in result.stderr, result
+    assert "[reply_unconfirmed]" in result.stderr, result
     assert "admitted:" not in result.stdout and "replayed:" not in result.stdout, result
     assert "no work was admitted" not in result.stdout, result
 
@@ -87,7 +86,7 @@ def producer_cases(state):
                 if mode == "raw":
                     args += ["--record", record, "--key", key]
                 result = invoke(home, *args, input="original mutation bytes" if kind == "message" else None)
-                expect_fatal(result, status=4)
+                expect_unconfirmed(result)
                 if mode != "raw":
                     key = announced(result)
                     record = home / ".config/rui/requests" / f"{key}.json"
@@ -101,7 +100,7 @@ def producer_cases(state):
                 host = fixture.start_host(store, None, "--fault", "before-commit")
                 try:
                     recovered = invoke(home, "request", "recover", key)
-                    expect_fatal(recovered, status=4)
+                    expect_unconfirmed(recovered)
                     expect_mutation_error(recovered, json.loads(original))
                     assert record.read_bytes() == original, recovered
                 finally:
@@ -109,7 +108,7 @@ def producer_cases(state):
             host = fixture.start_host(store, None, "--fault", "before-commit")
             try:
                 retried = invoke(home, "request", "recover", "--store", store, "--record", record, "--kind", kind)
-                expect_fatal(retried, status=4)
+                expect_unconfirmed(retried)
                 expect_mutation_error(retried, json.loads(original))
                 assert record.read_bytes() == original, retried
             finally:
@@ -201,7 +200,7 @@ def committed_cases(state):
         try:
             result = invoke(home, "session", "send", "--store", store, "--session", session,
                 input="original committed bytes")
-            expect_fatal(result, status=4)
+            expect_unconfirmed(result)
         finally:
             proxy.close()
         request, reply = proxy.exchanges[0]
@@ -229,18 +228,33 @@ def committed_cases(state):
             proxy = ReplyProxy(host, route)
             try:
                 result = invoke(home, *args, "--store", store)
-                expect_fatal(result)
+                assert result.returncode == 1, result
                 expected = ERROR if route == "/v1/inspect-session" else {
                     "key": key, "error": {"status": 500, "type": ERROR["type"], "code": ERROR["code"]}}
-                reported = content_failure(result) if route == "/v1/read-result" else json.loads(result.stdout)
-                assert reported == expected, result
+                line = json.dumps(expected, separators=(",", ":")) + "\n"
+                streams = ("", line) if route == "/v1/read-result" else (line, "")
+                assert (result.stdout, result.stderr) == streams, result
                 assert len(proxy.exchanges) == 1, (route, proxy.exchanges)
+            finally:
+                proxy.close()
+        for status, diagnostic in (
+                (500, ERROR),
+                (507, {"version": host_process.WIRE_VERSION, "type": "observation_error", "code": "ReportScratchExhausted"})):
+            body = json.dumps(diagnostic, separators=(",", ":"))
+            response = (f"HTTP/1.1 {status} Rejected\r\nContent-Type: application/json\r\n"
+                f"X-Rui-Wire-Version: {host_process.WIRE_VERSION}\r\nConnection: close\r\nContent-Length: {len(body)}\r\n\r\n{body}").encode()
+            proxy = ReplyProxy(host, "/v1/inspect-session", lambda reply: response)
+            try:
+                result = invoke(home, "session", "inspect", "--store", store, "--session", session,
+                    "--operation", "1", "--attempt", "1", "--failed-response", "body")
+                assert (result.returncode, result.stdout, result.stderr) == (1, "", body + "\n"), result
+                assert len(proxy.exchanges) == 1, proxy.exchanges
             finally:
                 proxy.close()
         proxy = ReplyProxy(host, "/v1/observe-command")
         try:
             result = invoke(home, "request", "inspect", key)
-            expect_fatal(result)
+            assert result.returncode == 1 and result.stderr == "", result
             assert json.loads(result.stdout) == {
                 "key": key, "error": {"status": 500, "type": ERROR["type"], "code": ERROR["code"]}}, result
             assert len(proxy.exchanges) == 1, proxy.exchanges
@@ -550,7 +564,8 @@ def permission_read_cases(state):
                         raise AssertionError("failed permission read did not exit") from error
                     raise
                 errors = errors.decode()
-                assert caller.returncode == 1 and "[internal_unexpected]" in errors, (expected, errors)
+                assert caller.returncode == 1, (expected, errors)
+                assert ("[internal_unexpected]" in errors) == (expected != "CanonicalStoreFailure"), errors
                 if expected == "CanonicalStoreFailure":
                     assert "rui: Read failed: HTTP 500; type: invocation_error; code: canonical_store_failure\n" in errors, errors
                 elif expected == "ActionReadFailed":
@@ -679,8 +694,8 @@ def store_read_cases(state):
             file.write(b"\xff")
         host = fixture.start_host(store, None)
         result = invoke(home, "request", "read-result", "--store", store, "--key", "store-read-message")
-        expect_fatal(result)
-        assert content_failure(result) == {"key": "store-read-message",
+        assert result.returncode == 1 and result.stdout == "", result
+        assert json.loads(result.stderr) == {"key": "store-read-message",
             "error": {"status": 500, "type": ERROR["type"], "code": ERROR["code"]}}, result
         fixture.wait_for(lambda: host.poll() is not None, "canonical read fault fences the Host")
         assert host.returncode == 1, host.returncode

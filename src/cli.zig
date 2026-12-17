@@ -3697,7 +3697,7 @@ fn publishAction(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
             try output.finish();
         },
         .command => |failure| {
-            try writeCommandReply(init.io, failure, .stderr);
+            try writeCommandReply(init.io, failure, .stderr, .publish);
             return error.HostInvocationFailed;
         },
     }
@@ -3716,7 +3716,7 @@ fn readAction(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
             try output.finish();
         },
         .command => |command_reply| {
-            try writeCommandReply(init.io, command_reply, .stderr);
+            try writeCommandReply(init.io, command_reply, .stderr, .read);
             return error.HostInvocationFailed;
         },
     }
@@ -3864,7 +3864,7 @@ fn inspect(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
             const store = try selectedStore(init, parsed.get("store"), &store_buffer);
             const reply = (client.Requests{ .io = io }).exportFailedResponse(store, parsed.get("session").?, selection, std.Io.File.stdout(), &response) catch |err| return readTransportFailure(io, store, err);
             if (reply == .command) {
-                try writeCommandReply(io, reply.command, .stderr);
+                try writeCommandReply(io, reply.command, .stderr, .export_response);
                 return error.HostInvocationFailed;
             }
             return;
@@ -3880,7 +3880,7 @@ fn inspect(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
         const wire_reply = client.inspectSession(io, selected_store, reference, .current, file, &response) catch |err| return readTransportFailure(io, selected_store, err);
         const reply = try protocol_reply.CurrentReply.decode(io, file, reference, wire_reply);
         if (reply == .failure) {
-            try writeCommandReply(io, wire_reply.command, .stdout);
+            try writeCommandReply(io, wire_reply.command, .stdout, .read);
             return readFailureError(reply.failure);
         }
         var output: JsonOutput = undefined;
@@ -3899,7 +3899,7 @@ fn inspect(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
             try output.finish();
         },
         .command => |command_reply| {
-            try writeCommandReply(io, command_reply, .stdout);
+            try writeCommandReply(io, command_reply, .stdout, .read);
             return error.HostInvocationFailed;
         },
     }
@@ -4010,7 +4010,7 @@ fn readActionContent(init: std.process.Init, parsed: *const cli_args.Parsed, fie
     switch (reply) {
         .answer => {},
         .command => |command_reply| {
-            try writeCommandReply(io, command_reply, .stderr);
+            try writeCommandReply(io, command_reply, .stderr, .read);
             return error.HostInvocationFailed;
         },
     }
@@ -4047,15 +4047,16 @@ const JsonOutput = struct {
     }
 };
 
-fn writeCommandReply(io: std.Io, reply: protocol_reply.CommandReply, stream: JsonOutput.Stream) !void {
+fn writeCommandReply(io: std.Io, reply: protocol_reply.CommandReply, stream: JsonOutput.Stream, operation: enum { read, export_response, publish }) !void {
     var output: JsonOutput = undefined;
     const writer = output.init(io, stream);
     writer.writeAll(reply.body) catch |err| return output.failure(err);
     writer.writeAll("\n") catch |err| return output.failure(err);
     try output.finish();
-    try protocol_reply.checkCanonicalFailure(reply);
-    if (reply.status == 503) {
+    if (operation == .publish) try protocol_reply.checkCanonicalFailure(reply);
+    if (reply.status == 503 or operation != .publish) {
         const failure = try protocol_reply.decodeReadFailure(reply, false);
+        if (operation == .export_response and failure.status == 409 and failure.diagnostic.type.eql("failed_response_unavailable")) return error.CallerFailure;
         if (readFailureStatus(failure)) |status| {
             recordExit(status);
             return error.CallerFailure;
@@ -4259,8 +4260,13 @@ fn readFailureError(failure: protocol_reply.ReadFailure) anyerror {
 }
 
 fn readFailureStatus(failure: protocol_reply.ReadFailure) ?caller_exit.Status {
+    if (failure.status == 500 and failure.err() == error.CanonicalStoreFailure) return .unclassified;
+    if (failure.diagnostic.type.eql("observation_error")) {
+        if (failure.status == 507 and failure.diagnostic.code.eql("ReportScratchExhausted")) return .unclassified;
+        if (failure.status == 500 and failure.diagnostic.code.eql("report_scratch_cleanup_failed")) return .unclassified;
+    }
     if (failure.diagnostic.code.eql("result_not_ready")) return caller_exit.forCode(.confirmed, .result_not_ready);
-    if (failure.diagnostic.type.eql("busy")) return caller_exit.forCode(.confirmed, .host_busy);
+    if (failure.status == 503 and failure.diagnostic.type.eql("busy")) return caller_exit.forCode(.confirmed, .host_busy);
     return null;
 }
 
@@ -4785,7 +4791,7 @@ fn searchSessions(init: std.process.Init, parsed: *const cli_args.Parsed) !void 
     const page = switch (try protocol_reply.SessionSearchReply.decode(init.io, file, reply)) {
         .page => |page| page,
         .failure => |failure| {
-            try writeCommandReply(init.io, reply.command, .stderr);
+            try writeCommandReply(init.io, reply.command, .stderr, .read);
             return readFailureError(failure);
         },
     };
@@ -4977,7 +4983,6 @@ fn inspectWorkTo(init: std.process.Init, requester: client.Requests, store: []co
             if (requester.read_failure != null) return requester.failRead(failure);
             try out.writeAll(reply.command.body);
             try out.writeByte('\n');
-            try protocol_reply.checkCanonicalFailure(reply.command);
             return readFailureError(failure);
         },
     }
@@ -5082,13 +5087,13 @@ fn inspectAction(init: std.process.Init, requester: client.Requests, store: ?[]c
     var buffer: client.ReplyBuffer = .{};
     const call = requester.readActionCallId(selected, reference, target, file, &buffer) catch |err| return readTransportFailure(io, selected, err);
     if (call == .command) {
-        try writeCommandReply(io, call.command, .stdout);
+        try writeCommandReply(io, call.command, .stdout, .read);
         return error.ActionReadFailed;
     }
     const call_bytes = call.answer.bytes;
     const arguments = requester.readActionArguments(selected, reference, target, file, &buffer) catch |err| return readTransportFailure(io, selected, err);
     if (arguments == .command) {
-        try writeCommandReply(io, arguments.command, .stdout);
+        try writeCommandReply(io, arguments.command, .stdout, .read);
         return error.ActionReadFailed;
     }
     var line: [96]u8 = undefined;
@@ -5620,14 +5625,16 @@ test "saved CLI rejection goldens preserve JSON and explain permission and missi
 }
 
 test "CLI read remedies distinguish busy pending and internal failures" {
-    const cases = [_]struct { kind: []const u8, code: []const u8, expected: ?caller_exit.Status }{
+    const cases = [_]struct { status: u16 = 503, kind: []const u8, code: []const u8, expected: ?caller_exit.Status }{
         .{ .kind = "busy", .code = "ordinary_capacity_exhausted", .expected = .later },
         .{ .kind = "result_unavailable", .code = "result_not_ready", .expected = .later },
         .{ .kind = "invocation_error", .code = "canonical_store_failure", .expected = null },
+        .{ .status = 500, .kind = "invocation_error", .code = "canonical_store_failure", .expected = .unclassified },
+        .{ .status = 507, .kind = "observation_error", .code = "ReportScratchExhausted", .expected = .unclassified },
         .{ .kind = "result_unavailable", .code = "result_not_found", .expected = null },
     };
     for (cases) |case| {
-        var failure: protocol_reply.ReadFailure = .{ .status = 503, .diagnostic = .{ .type = .{}, .code = .{} } };
+        var failure: protocol_reply.ReadFailure = .{ .status = case.status, .diagnostic = .{ .type = .{}, .code = .{} } };
         try failure.diagnostic.type.set(case.kind);
         try failure.diagnostic.code.set(case.code);
         try std.testing.expectEqual(case.expected, readFailureStatus(failure));
