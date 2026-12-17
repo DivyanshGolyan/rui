@@ -626,9 +626,7 @@ fn drawnDiagrams(self: *Self, diagrams: *diagram_feed.Diagrams, ctx: vxfw.DrawCo
         const column = span.column;
         if (column.width == 0) continue;
         const slot: vxfw.Size = .{ .width = column.width, .height = span.height };
-        var request = block.request(cell, slot, self.props.caps.skin() == .day, diagrams.day_ms);
-        request.indexed = self.props.caps.depth == .indexed;
-        request.sent = span.sent;
+        const request = block.request(cell, slot, .{ .caps = self.props.caps, .sent = span.sent }, diagrams.day_ms);
         demand.add(request);
         const digest = request.digest(diagrams.profile);
         const image = lookup.at(lookup.userdata, digest) orelse {
@@ -636,7 +634,7 @@ fn drawnDiagrams(self: *Self, diagrams: *diagram_feed.Diagrams, ctx: vxfw.DrawCo
             count += 1;
             continue;
         };
-        if (image.width == 0 or image.height == 0 or image.width > request.pixels.width or image.height > request.pixels.height) continue;
+        if (!request.fits(image.width, image.height)) continue;
         const paper = if (span.sent) style.of(self.props.caps, .{ .background = .user_message }) else self.look.style;
         for (top..top + span.rows) |r| {
             const cells = surface.buffer[r * self.size.width + column.x ..][0..column.width];
