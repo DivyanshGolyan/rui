@@ -1337,21 +1337,68 @@ pub const Store = struct {
         return self.noteControl(transition.apply(self, command_domain.ArchiveSession, .{ .command = command }, faults) catch .infrastructure_failure);
     }
 
-    pub fn receiveCreate(self: *Store, key: creation_domain.Key, faults: Faults) command_domain.ReceiveCreate.Result {
-        return self.queue().write(receiveCreateHeld, .{ self, key, faults });
+    const ReceiveCreate = command_domain.ReceiveCreate;
+    const CreateMode = enum { receive, abort };
+
+    pub fn receiveCreate(self: *Store, key: creation_domain.Key, faults: Faults) ReceiveCreate.Result {
+        return self.decideCreate(key, .receive, faults);
     }
 
-    fn receiveCreateHeld(self: *Store, key: creation_domain.Key, faults: Faults) command_domain.ReceiveCreate.Result {
-        return transition.apply(self, command_domain.ReceiveCreate, .{ .key = key, .mode = .receive }, faults) catch .infrastructure_failure;
+    pub fn abortCreate(self: *Store, key: creation_domain.Key, faults: Faults) ReceiveCreate.Result {
+        return self.decideCreate(key, .abort, faults);
     }
 
-    pub fn abortCreate(self: *Store, key: creation_domain.Key, faults: Faults) command_domain.ReceiveCreate.Result {
-        return self.queue().write(abortCreateHeld, .{ self, key, faults });
+    fn decideCreate(self: *Store, key: creation_domain.Key, mode: CreateMode, faults: Faults) ReceiveCreate.Result {
+        var arena: std.heap.ArenaAllocator = .init(std.heap.c_allocator);
+        defer arena.deinit();
+        const input = self.prepareCreate(key, mode, arena.allocator()) catch return .infrastructure_failure;
+        return self.writeCreate(input, faults);
     }
 
-    fn abortCreateHeld(self: *Store, key: creation_domain.Key, faults: Faults) command_domain.ReceiveCreate.Result {
-        return transition.apply(self, command_domain.ReceiveCreate, .{ .key = key, .mode = .abort }, faults) catch .infrastructure_failure;
+    fn prepareCreate(self: *Store, key: creation_domain.Key, mode: CreateMode, arena: std.mem.Allocator) !ReceiveCreate.Input {
+        return self.queue().run(prepareCreateHeld, .{ self, key, mode, arena });
     }
+
+    fn prepareCreateHeld(self: *Store, key: creation_domain.Key, mode: CreateMode, arena: std.mem.Allocator) !ReceiveCreate.Input {
+        if (self.queue().defers()) try self.settleHeld(.settle);
+        const entry = try enter(self, .none);
+        defer entry.release();
+        return entry.finish(Ordinary.none, prepareCreateOn(&entry, key, mode, arena));
+    }
+
+    fn prepareCreateOn(entry: *const Entry, key: creation_domain.Key, mode: CreateMode, arena: std.mem.Allocator) !ReceiveCreate.Input {
+        const identity = try arena.create(command_domain.CreateIdentity);
+        identity.key = key;
+        {
+            var access: EdgeReadAccess = .open(entry);
+            defer access.deinit();
+            try creation_domain.readCommand(&access, key, &identity.command);
+            try access.run();
+        }
+        {
+            var access: EdgeReadAccess = .open(entry);
+            defer access.deinit();
+            if (try identity.hasReceipt(&access)) return .{ .identity = identity, .operation = .replay };
+        }
+        if (mode == .abort) return .{ .identity = identity, .operation = .abort };
+        var access: EdgeReadAccess = .open(entry);
+        defer access.deinit();
+        const payload = try creation_domain.freeze(&access, arena, key, &identity.command);
+        return .{ .identity = identity, .operation = .{ .install = payload } };
+    }
+
+    fn writeCreate(self: *Store, input: ReceiveCreate.Input, faults: Faults) ReceiveCreate.Result {
+        return self.queue().write(receiveCreateHeld, .{ self, input, faults });
+    }
+
+    fn receiveCreateHeld(self: *Store, input: ReceiveCreate.Input, faults: Faults) ReceiveCreate.Result {
+        return transition.apply(self, ReceiveCreate, input, faults) catch .infrastructure_failure;
+    }
+
+    pub const CreateForTesting = if (@import("builtin").is_test) struct {
+        pub const prepare = prepareCreate;
+        pub const write = writeCreate;
+    } else void;
 
     pub fn receiveStop(self: *Store, mail: *const peer.Envelope, faults: Faults) peer.Receipt {
         std.debug.assert(mail.row.kind == .stop);
