@@ -290,6 +290,29 @@ pub fn configurePeerSender(
     return reply.accepted.session;
 }
 
+pub const ClaimedMail = struct {
+    const peer = @import("domain/peer.zig");
+
+    pub fn seed(storage: *Store, id: u64, outbox: u64) !void {
+        try store_testing.exec(storage, "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) " ++
+            "SELECT s.session_ref,s.created_seq,s.session_ref,s.created_seq,?2,s.session_ref,s.created_seq,a.action_id,'message' " ++
+            "FROM session s JOIN action_operation a ON a.session_ref=s.session_ref WHERE a.action_id=?1", .{ id, outbox });
+        try store_testing.exec(storage, "UPDATE action_operation SET peer_outbox_id=?2,updated_at=123456 WHERE action_id=?1", .{ id, outbox });
+    }
+
+    pub fn reply(mail: *const peer.Envelope, accepted: bool) !command_domain.AcknowledgeDelivery.Input {
+        var outcome: command_domain.AcknowledgeDelivery.Outcome = .{ .shown = .call_line };
+        const result: []const u8 = if (accepted) "saved success" else "saved refusal";
+        @memcpy(outcome.text.bytes[0..result.len], result);
+        outcome.text.len = @intCast(result.len);
+        return .{
+            .mail = mail,
+            .reply = .{ .accepted = accepted, .present = true, .reply_code = try protocol.Bounded(32).from(if (accepted) "delivered" else "session_archiving") },
+            .outcome = outcome,
+        };
+    }
+};
+
 pub fn proposeMessageAgentCalls(
     storage: *Store,
     tmp: *std.testing.TmpDir,

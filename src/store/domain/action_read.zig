@@ -7,14 +7,24 @@ const content = @import("content.zig");
 const content_parts = @import("content_parts.zig");
 const utf8 = @import("../../utf8_validation.zig");
 
+pub fn unstarted(comptime alias: []const u8) []const u8 {
+    const prefix = if (alias.len == 0) "" else alias ++ ".";
+    return prefix ++ "attempt_ordinal=0 AND " ++ prefix ++ "peer_outbox_id IS NULL";
+}
+
+pub fn inFlight(comptime alias: []const u8) []const u8 {
+    const prefix = if (alias.len == 0) "" else alias ++ ".";
+    return "(" ++ prefix ++ "attempt_ordinal<>0 OR " ++ prefix ++ "peer_outbox_id IS NOT NULL)";
+}
+
 const metadata = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT action.authorized,action.attempt_ordinal,action.acceptance_position,action.resolution_code," ++ content.Field.columns("final", "action.resolution_content_id") ++
+    .sql = "SELECT action.authorized," ++ inFlight("action") ++ " AS in_flight,action.acceptance_position,action.resolution_code," ++ content.Field.columns("final", "action.resolution_content_id") ++
         " FROM action_operation action JOIN session s ON s.session_ref=action.session_ref " ++ content.Field.join("final", "action.resolution_content_id") ++ "WHERE action.session_ref=?1 AND action.action_id=?2",
     .Args = struct { session: []const u8, action_id: u64 },
     .Row = struct {
         authorized: bool,
-        attempt_ordinal: u64,
+        in_flight: bool,
         acceptance_position: ?rsql.Positive,
         resolution_code: ?Bounded(outcome_code.max_bytes),
         final_ref: ?rsql.Positive,
@@ -93,7 +103,7 @@ pub fn actionRead(a: anytype, request: *const read.Request, out: *read.Read) !vo
     const row = selected orelse return error.ActionNotFound;
     out.session = request.session;
     out.action_id = request.action_id;
-    out.status = .{ .pending = if (row.attempt_ordinal != 0) .attempted else if (row.authorized) .queued else .waiting_approval };
+    out.status = .{ .pending = if (row.in_flight) .attempted else if (row.authorized) .queued else .waiting_approval };
     try readValues(a, request.after, &values, &out.values);
     const final = try resolution(row) orelse {
         if (request.offset != 0) return error.InvalidCursor;

@@ -1430,7 +1430,7 @@ pub const Store = struct {
         const result = transition.apply(self, command_domain.StopSession, .{
             .key = mail.key.slice(),
             .session = mail.target(),
-            .digest = mail.digest(),
+            .digest = command_domain.mailDigest(mail),
             .incoming = mail,
         }, faults) catch return .infrastructure_failure;
         return switch (result) {
@@ -2514,7 +2514,10 @@ pub const Store = struct {
     }
 
     pub fn receiveEnding(self: *Store, mail: *const peer.Envelope, captured: ?*const skills_domain.MessageCapture, faults: Faults) !peer.Receipt {
-        std.debug.assert(mail.row.kind != .stop);
+        switch (mail.row.kind) {
+            .ending, .input, .event, .owed => {},
+            .stop, .message => return error.CorruptStore,
+        }
         return self.queue().write(receiveEndingHeld, .{ self, mail, captured, faults });
     }
 
@@ -2591,21 +2594,25 @@ pub const Store = struct {
     }
 
     pub fn nextDelivery(self: *Store) !?peer.Envelope {
+        return self.nextDeliveryOnPair(null);
+    }
+
+    pub fn nextDeliveryOnPair(self: *Store, address: ?peer.Address) !?peer.Envelope {
         var mail: ?peer.Envelope = null;
-        try self.queue().run(nextDeliveryHeld, .{ self, &mail });
+        try self.queue().run(nextDeliveryHeld, .{ self, address, &mail });
         return mail;
     }
 
-    fn nextDeliveryHeld(self: *Store, out: *?peer.Envelope) !void {
+    fn nextDeliveryHeld(self: *Store, address: ?peer.Address, out: *?peer.Envelope) !void {
         const entry = try enter(self, .none);
         defer entry.release();
         const values = self.identities();
-        if (values.peer_mail.quiet()) return;
+        if (address == null and values.peer_mail.quiet()) return;
         const seen = values.peer_mail.writes;
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        try entry.finish(Ordinary.none, command_domain.nextDelivery(&access, &values.discovery, out));
-        values.peer_mail.found(seen, out.* != null);
+        try entry.finish(Ordinary.none, command_domain.nextDelivery(&access, &values.discovery, address, out));
+        if (address == null) values.peer_mail.found(seen, out.* != null);
     }
 
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {

@@ -642,6 +642,7 @@ pub fn deliverChildEndingBound(storage: *Store, turn_id: u64, captured: ?*const 
 pub fn drainPeerMail(storage: *Store) !void {
     while (try storage.nextDelivery()) |mail| switch (mail.row.kind) {
         .stop => try deliverStop(storage, &mail),
+        .message => return error.CorruptStore,
         .ending, .input, .event, .owed => {
             try std.testing.expectEqual(.applied, try storage.receiveEnding(&mail, null, .{}));
             try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));

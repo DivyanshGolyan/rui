@@ -2922,4 +2922,14 @@ pub const steps = [_]Step{
             "ALTER TABLE store DROP COLUMN commit_seq, DROP COLUMN turn_id_mark, DROP COLUMN operation_id_mark, DROP COLUMN action_id_mark, DROP COLUMN content_id_mark, DROP COLUMN created_seq_mark, DROP COLUMN command_seq_mark, DROP COLUMN admission_id_mark, DROP COLUMN tool_record_id_mark, DROP COLUMN tool_set_id_mark, DROP COLUMN inbox_id_mark, DROP COLUMN outbox_id_mark",
         },
     },
+    .{
+        .sqlite = &.{
+            "ALTER TABLE session_outbox ADD COLUMN reply_code TEXT CHECK(reply_code IS NULL OR length(CAST(reply_code AS BLOB)) BETWEEN 1 AND 32)",
+            "ALTER TABLE action_operation ADD COLUMN peer_outbox_id INTEGER CHECK(peer_outbox_id IS NULL OR peer_outbox_id>0)",
+        },
+        .mysql = &.{
+            "ALTER TABLE session_outbox ADD COLUMN reply_code VARBINARY(32)",
+            "ALTER TABLE action_operation ADD COLUMN peer_outbox_id BIGINT",
+        },
+    },
 };
