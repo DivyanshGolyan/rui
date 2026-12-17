@@ -585,11 +585,13 @@ pub const Replies = struct {
     }
 
     fn failedResponseRefused(self: *Replies, fd: *Reply, err: anyerror) void {
-        if (self.store.isFenced()) {
-            self.lifecycle.fenceDispatch("failed response identity", err);
-            return refuse(fd, 500, .invocation_error, "canonical_store_failure");
-        }
-        refuse(fd, 409, .failed_response_unavailable, @errorName(err));
+        if (!self.store.isFenced()) switch (err) {
+            error.ContentNotFound, error.FailedResponseNotFound, error.FailedResponseBodyOmitted, error.InvalidFailedResponseRecord, error.AmbiguousFailedResponse, error.ShortResponseCaptureRead => return refuse(fd, 409, .failed_response_unavailable, @errorName(err)),
+            error.FailedResponseAccessDenied => return refuse(fd, 409, .failed_response_unavailable, "AccessDenied"),
+            error.FailedResponseSymlink => return refuse(fd, 409, .failed_response_unavailable, "SymLinkLoop"),
+            else => {},
+        };
+        return Replies.refuseRead(self, fd, "failed response identity", err);
     }
 
     noinline fn replyListSessions(self: *Replies, fd: *Reply, request_value: *@FieldType(wire_request.Request, "list_sessions"), request_number: u64) !void {
@@ -1978,23 +1980,53 @@ test "SH-123 report scratch is sealed whole or discarded whole within the shared
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
     execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
+    lease.store_dir = tmp.dir;
+    const command = try store_module.testingCompleteConfiguration("export-config", "", root, "model-a");
+    const configured = try storage.configure(&command, .{});
+    const session = configured.accepted.session.slice();
+    try store_module.testingSubmitMessage(&storage, &tmp, "export-input", "export-message", session, "hello");
+    const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    var dir = try failed_responses.open(host.io, tmp.dir);
+    defer dir.close(host.io);
+    const raw = "response\x00body";
+    const source = try tmp.dir.createFile(host.io, "capture", .{ .read = true });
+    defer source.close(host.io);
+    try source.writeStreamingAll(host.io, raw);
+    _ = try failed_responses.retain(host.io, dir, .{}, .{ .file = source, .length = raw.len, .transfer = .complete }, .{ .binding = binding, .code = "provider_http_400" });
     var inspect: protocol.InspectSession = .{};
     try inspect.session.set("k7m2qx");
     const Row = struct {
         budget: u64,
+        part: ?protocol.FailedResponsePart = null,
+        missing: bool = false,
+        fence_store: bool = false,
+        refusal: ?[]const u8 = null,
         armed_unlink: bool = false,
         heap_fails: bool = false,
         status: u16,
         carries: ?[]const u8 = null,
         fenced: bool = false,
     };
+    const exhausted = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"observation_error\",\"code\":\"ReportScratchExhausted\"}";
     const rows = [_]Row{
         .{ .budget = 9000, .status = 200, .carries = "session_not_found" },
-        .{ .budget = 1, .status = 507 },
+        .{ .budget = 1, .status = 507, .refusal = exhausted },
+        .{ .budget = 1, .part = .body, .status = 507, .refusal = exhausted },
+        .{ .budget = 1, .part = .metadata, .status = 507, .refusal = exhausted },
+        .{ .budget = 1, .part = .body, .missing = true, .status = 409, .refusal = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"failed_response_unavailable\",\"code\":\"ContentNotFound\"}" },
+        .{ .budget = 9000, .part = .body, .status = 200, .carries = raw },
+        .{ .budget = 9000, .part = .metadata, .status = 200, .carries = "provider_http_400" },
         .{ .budget = 9000, .heap_fails = true, .status = 500 },
         .{ .budget = 9000, .armed_unlink = true, .status = 500, .fenced = true },
+        .{ .budget = 9000, .part = .metadata, .armed_unlink = true, .status = 500, .fenced = true, .refusal = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"observation_error\",\"code\":\"report_scratch_cleanup_failed\"}" },
+        .{ .budget = 1, .part = .body, .fence_store = true, .status = 500, .fenced = true, .refusal = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"canonical_store_failure\"}" },
     };
-    for (rows) |row| {
+    for (rows, 1..) |row, number| {
+        if (row.fence_store) {
+            const failed = try store_module.testingCompleteConfiguration("export-fence", "", root, "model-a");
+            try std.testing.expect(try storage.configure(&failed, .{ .before_commit = true }) == .infrastructure_failure);
+            try std.testing.expect(storage.isFenced());
+        }
         var retention = output_retention.Queue.initialize(host.io, root, .{ .used = &host.scratch_used, .limit = row.budget }, &.{});
         host.retention = &retention;
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
@@ -2003,18 +2035,23 @@ test "SH-123 report scratch is sealed whole or discarded whole within the shared
         host_parts.attach(&host, &lease);
         var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
         var request: wire_request.Request = .{ .inspect_session = inspect };
+        if (row.part) |part| {
+            try request.inspect_session.session.set(session);
+            request.inspect_session.failed_response = .{ .part = part, .operation = binding.operation_id, .attempt = if (row.missing) binding.attempt_ordinal + 1 else binding.attempt_ordinal };
+        }
         var retained: ?named_scratch.Owner = null;
         {
             var reply: Reply = undefined;
             reply.init(host.io, std.testing.allocator, null);
             defer reply.deinit();
             if (row.armed_unlink) host.probes.arm(.report_unlink);
-            try replies.prepare(&reply, .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 1, .accepted_at_ns = 0, .request = &request, .environment = null, .parts = null, .retained_scratch = &retained });
+            try replies.prepare(&reply, .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = number, .accepted_at_ns = 0, .request = &request, .environment = null, .parts = null, .retained_scratch = &retained });
             try std.testing.expectEqual(row.carries != null, host.scratch_used.load(.acquire) != 0);
             const wire = try server_reply.sentWire(host.io, std.testing.allocator, &reply);
             defer std.testing.allocator.free(wire);
             var status_line: [32]u8 = undefined;
             try std.testing.expect(std.mem.startsWith(u8, wire, try std.fmt.bufPrint(&status_line, "HTTP/1.1 {d} ", .{row.status})));
+            if (row.refusal) |expected| try std.testing.expectEqualStrings(expected, server_reply.bodyOf(wire));
             if (row.carries) |text| try std.testing.expect(std.mem.indexOf(u8, server_reply.bodyOf(wire), text) != null);
         }
         try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
