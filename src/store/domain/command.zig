@@ -930,7 +930,7 @@ pub const DeliverChildEnding = struct {
     pub const Input = struct { mail: *const peer.Envelope, captured: ?*const skills_domain.MessageCapture };
     pub const Result = peer.Receipt;
     pub const Ordinary = store_core.Ordinary.none;
-    pub const Guards = error{};
+    pub const Guards = error{SetCountMiss};
     pub const Declined = error{};
 
     input: Input,
@@ -943,6 +943,7 @@ pub const DeliverChildEnding = struct {
         const mail = t.input.mail;
         const at = ran orelse {
             t.receipt.read(r, mail);
+            if (mail.row.kind == .owed) return .{ .round = .facts };
             readTarget(r, mail.target(), &t.receiver);
             if (mail.message()) |payload| {
                 t.message = if (payload.answer) |answer| .{ .length = answer.length, .digest = answer.digest, .private = false } else .ofBytes(payload.text.slice(), false);
@@ -953,6 +954,12 @@ pub const DeliverChildEnding = struct {
         switch (at) {
             .facts => {
                 if (try t.receipt.verdict(mail)) |reply| return .{ .done = reply };
+                if (mail.row.kind == .owed) {
+                    try DeliveryFacts.queueReceipt(r, mail);
+                    try t.receipt.owed.apply(r, &mail.row);
+                    if (r.faults().before_commit) return error.InjectedCommitFailure;
+                    return .commit;
+                }
                 const parent = if (t.receiver) |*row| row else return .{ .done = .gone };
                 if (mail.message() != null) switch (reachTarget(mail.target(), mail.local_key.slice(), parent)) {
                     .refuse => |code| switch (code) {
@@ -970,7 +977,7 @@ pub const DeliverChildEnding = struct {
                 } else {
                     const position = try (try r.positions(parent.session)).take(1);
                     r.write(record_ending, .{ .id = try r.identity(.inbox_id), .target = mail.target(), .source = mail.row.origin_ref.slice(), .turn = turn, .position = position });
-                    peer.publish(r, mail.target(), position, turn, mail);
+                    peer.publish(r, mail.target(), turn, mail);
                 }
                 if (mail.message()) |payload| try t.admit(r, payload, parent);
             },
@@ -1963,10 +1970,11 @@ pub const StopSession = struct {
 const DeliveryFacts = struct {
     receipt: saved_command.Result = null,
     target: peer.Evidence = undefined,
+    owed: peer.Owed = .{},
 
     fn read(facts: *DeliveryFacts, a: anytype, mail: *const peer.Envelope) void {
         lookupCommand(a, mail.key.slice(), &facts.receipt);
-        peer.checkTarget(a, mail, &facts.target);
+        if (mail.row.kind == .owed) facts.owed.check(a, &mail.row, &facts.target) else peer.checkTarget(a, mail, &facts.target);
     }
 
     fn kind(mail: *const peer.Envelope) cli_value.CommandKind {
@@ -1979,9 +1987,10 @@ const DeliveryFacts = struct {
     }
 
     fn verdict(facts: *const DeliveryFacts, mail: *const peer.Envelope) !?peer.Receipt {
+        if (mail.row.kind == .owed and !facts.target.present) return .gone;
         return switch (try classify(mutation_answer.SessionStopRejection, &facts.receipt, kind(mail), mail.target(), &mail.digest())) {
             .accepted => .replayed,
-            .fresh => if (facts.target.canApply(mail)) null else .gone,
+            .fresh => if (mail.row.kind == .owed and facts.target.applied) .replayed else if (facts.target.canApply(mail)) null else .gone,
             .conflict, .rejected => .conflict,
         };
     }

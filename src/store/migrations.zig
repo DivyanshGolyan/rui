@@ -2830,6 +2830,21 @@ pub const steps = [_]Step{
     },
     .{
         .sqlite = &.{
+            "ALTER TABLE session_child ADD COLUMN since INTEGER CHECK(since IS NULL OR since>0)",
+            "ALTER TABLE session_child ADD COLUMN last_mail_id INTEGER CHECK(last_mail_id IS NULL OR last_mail_id>0)",
+            "ALTER TABLE session_outbox ADD COLUMN since INTEGER CHECK(since IS NULL OR since>0)",
+            "CREATE INDEX session_child_since ON session_child(sender_ref,sender_seq,retired,since)",
+            "CREATE INDEX session_outbox_sender ON session_outbox(sender_ref,sender_seq,outbox_id)",
+        },
+        .mysql = &.{
+            "ALTER TABLE session_child ADD COLUMN since BIGINT, ADD COLUMN last_mail_id BIGINT",
+            "ALTER TABLE session_outbox ADD COLUMN since BIGINT",
+            "CREATE INDEX session_child_since ON session_child(sender_ref,sender_seq,retired,since)",
+            "CREATE INDEX session_outbox_sender ON session_outbox(sender_ref,sender_seq,outbox_id)",
+        },
+    },
+    .{
+        .sqlite = &.{
             "CREATE TABLE failure_fact(\n session_ref TEXT NOT NULL CHECK(length(CAST(session_ref AS BLOB))=6),\n session_created_seq INTEGER NOT NULL CHECK(session_created_seq>0),\n owner_kind INTEGER NOT NULL CHECK(owner_kind BETWEEN 1 AND 2),\n owner_id INTEGER NOT NULL CHECK(owner_id>0),\n occurrence INTEGER NOT NULL CHECK(occurrence>=0),\n edge INTEGER NOT NULL CHECK(edge BETWEEN 1 AND 3),\n observed_at INTEGER NOT NULL CHECK(observed_at>=0),\n retry_due_ms INTEGER CHECK(retry_due_ms IS NULL OR retry_due_ms>=0),\n facts_v1 BLOB NOT NULL CHECK(length(facts_v1)=64),\n PRIMARY KEY(session_ref,session_created_seq,owner_kind,owner_id,occurrence,edge)\n) STRICT, WITHOUT ROWID",
             "ALTER TABLE failure_fact ADD COLUMN created_at INTEGER",
             "ALTER TABLE failure_fact ADD COLUMN updated_at INTEGER",

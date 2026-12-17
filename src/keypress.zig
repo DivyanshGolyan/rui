@@ -10,6 +10,7 @@ const Selection = keymap.Selection;
 const textScalar = keymap.textScalar;
 
 const chords = std.enums.EnumArray(Key, []const Chord).init(.{
+    .f6 = &.{.{ .code = vaxis.Key.f6 }},
     .escape = &.{ .{ .code = vaxis.Key.escape }, .{ .code = vaxis.Key.escape, .mods = .{ .alt = true } } },
     .ctrl_c = &.{.{ .code = 'c', .mods = .{ .ctrl = true } }},
     .ctrl_d = &.{.{ .code = 'd', .mods = .{ .ctrl = true } }},
