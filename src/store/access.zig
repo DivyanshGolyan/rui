@@ -464,6 +464,19 @@ fn writesLinks(comptime S: type) bool {
 
 pub const Path = enum { loop, edge };
 
+pub fn WritePass(comptime Refusal: type) type {
+    return struct {
+        shape: Shape = .plain,
+        follows: bool = false,
+
+        pub const Shape = union(enum) {
+            plain,
+            refused: Refusal,
+            writes: struct { commits: bool, carries: bool },
+        };
+    };
+}
+
 pub fn Access(comptime mode: Mode, comptime Guards: type) type {
     return AccessOn(.loop, mode, Guards);
 }
@@ -481,16 +494,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         const transacts = mode == .write or mode == .settlement;
         const max_queued = pass_plan.capacity(mode);
         const checks_calls = keeps_heads and @import("builtin").is_test;
-
-        pub const Writes = struct {
-            shape: union(enum) {
-                plain,
-                refused: Error,
-                writes: struct { commits: bool, carries: bool },
-            } = .plain,
-            follows: bool = false,
-            survey: store_core.SurveyPass = undefined,
-        };
 
         store: *Store,
         phase: enum { lazy, opened, ended } = .lazy,
@@ -909,31 +912,26 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn commitFollowed(a: *Self, follow: anytype) Error!void {
-            var writes: Writes = .{};
-            a.sendCommit(&writes, follow);
+            var writes: WritePass(Error) = .{};
+            var survey: store_core.SurveyPass = undefined;
+            a.sendCommit(&writes, &survey, follow);
             a.awaitAnswer();
-            return a.receiveCommit(&writes, follow);
+            return a.receiveCommit(&writes, &survey, follow);
         }
 
-        pub fn sendCommit(a: *Self, writes: *Writes, follow: anytype) void {
+        pub fn sendCommit(a: *Self, writes: *WritePass(Error), survey: *store_core.SurveyPass, follow: anytype) void {
             comptime std.debug.assert(transacts or mode == .single);
             if (comptime @import("builtin").is_test) a.store.testing_content_work.rounds += 1;
             if (comptime mode == .single) if (a.failure == null and a.queued != 1)
                 @panic("a single Access commits exactly one write");
-            if (!a.transactional()) {
-                writes.shape = .plain;
-                return a.sendPass();
-            }
+            if (!a.transactional()) return a.sendShaped(writes, survey, .plain, follow);
             a.ensureOpen();
             if (!a.store.engine.batches()) a.pass();
-            a.publishWrites() catch |err| {
-                writes.shape = .{ .refused = err };
-                return;
-            };
-            a.sendWrites(writes, a.bindCommit(), follow);
+            a.publishWrites() catch |err| return a.sendShaped(writes, survey, .{ .refused = err }, follow);
+            a.sendShaped(writes, survey, a.writesShape(a.bindCommit()), follow);
         }
 
-        pub fn receiveCommit(a: *Self, writes: *Writes, follow: anytype) Error!void {
+        pub fn receiveCommit(a: *Self, writes: *WritePass(Error), survey: *store_core.SurveyPass, follow: anytype) Error!void {
             switch (writes.shape) {
                 .plain => {
                     a.receivePass(null);
@@ -942,7 +940,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                     return;
                 },
                 .refused => |err| return err,
-                .writes => _ = try a.receiveWrites(writes, follow),
+                .writes => _ = try a.receiveWrites(writes, survey, follow),
             }
             store_core.commit(a.store) catch |err| {
                 a.failure = err;
@@ -1007,19 +1005,29 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             }
         }
 
-        fn sendWrites(a: *Self, writes: *Writes, commits: bool, follow: anytype) void {
+        fn writesShape(a: *const Self, commits: bool) WritePass(Error).Shape {
             const carries = transacts and write_batch.carriesSurvey(commits, a.store.engine.batches(), a.queued);
-            writes.shape = .{ .writes = .{ .commits = commits, .carries = carries } };
-            if (carries) writes.survey.prepare(a.store, a.heads_read, follow);
-            a.sendPass();
+            return .{ .writes = .{ .commits = commits, .carries = carries } };
         }
 
-        fn receiveWrites(a: *Self, writes: *Writes, follow: anytype) Error!bool {
+        fn sendShaped(a: *Self, writes: *WritePass(Error), survey: *store_core.SurveyPass, shape: WritePass(Error).Shape, follow: anytype) void {
+            writes.shape = shape;
+            switch (shape) {
+                .plain => a.sendPass(),
+                .refused => {},
+                .writes => |sent| {
+                    if (sent.carries) survey.prepare(a.store, a.heads_read, follow);
+                    a.sendPass();
+                },
+            }
+        }
+
+        fn receiveWrites(a: *Self, writes: *const WritePass(Error), survey: *store_core.SurveyPass, follow: anytype) Error!bool {
             const sent = writes.shape.writes;
             if (sent.carries) {
-                defer writes.survey.deinit();
-                a.receivePass(writes.survey.tail());
-                writes.survey.complete(a.failure != null, follow);
+                defer survey.deinit();
+                a.receivePass(survey.tail());
+                survey.complete(a.failure != null, follow);
             } else a.receivePass(null);
             a.claimed = 0;
             if (sent.commits) a.failure = pass_plan.afterSettle(Error, a.failure, a.store.engine.settleCommit());
@@ -1110,28 +1118,24 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn stepLastWrites(a: *Self, follow: anytype) Error!bool {
-            var writes: Writes = .{};
-            a.sendLastWrites(&writes, follow);
+            var writes: WritePass(Error) = .{};
+            var survey: store_core.SurveyPass = undefined;
+            a.sendLastWrites(&writes, &survey, follow);
             a.awaitAnswer();
-            return a.receiveLastWrites(&writes, follow);
+            return a.receiveLastWrites(&writes, &survey, follow);
         }
 
-        pub fn sendLastWrites(a: *Self, writes: *Writes, follow: anytype) void {
+        pub fn sendLastWrites(a: *Self, writes: *WritePass(Error), survey: *store_core.SurveyPass, follow: anytype) void {
             comptime std.debug.assert(transacts);
-            if (!a.store.engine.batches()) {
-                writes.shape = .plain;
-                return a.sendPass();
-            }
+            if (!a.store.engine.batches()) return a.sendShaped(writes, survey, .plain, follow);
             a.ensureOpen();
-            a.publishWrites() catch |err| {
-                writes.shape = .{ .refused = err };
-                return;
-            };
+            a.publishWrites() catch |err| return a.sendShaped(writes, survey, .{ .refused = err }, follow);
             writes.follows = !store_core.commitsWithWrites(a.store, .asked);
-            if (writes.follows) a.sendWrites(writes, false, follow) else a.sendWrites(writes, false, null);
+            const shape = a.writesShape(false);
+            if (writes.follows) a.sendShaped(writes, survey, shape, follow) else a.sendShaped(writes, survey, shape, null);
         }
 
-        pub fn receiveLastWrites(a: *Self, writes: *Writes, follow: anytype) Error!bool {
+        pub fn receiveLastWrites(a: *Self, writes: *WritePass(Error), survey: *store_core.SurveyPass, follow: anytype) Error!bool {
             switch (writes.shape) {
                 .plain => {
                     a.receivePass(null);
@@ -1141,10 +1145,10 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 .refused => |err| return err,
                 .writes => {
                     if (!writes.follows) {
-                        _ = try a.receiveWrites(writes, null);
+                        _ = try a.receiveWrites(writes, survey, null);
                         return false;
                     }
-                    return a.receiveWrites(writes, follow);
+                    return a.receiveWrites(writes, survey, follow);
                 },
             }
         }
