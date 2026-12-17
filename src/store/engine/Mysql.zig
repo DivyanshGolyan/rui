@@ -583,16 +583,20 @@ fn appendControls(self: *Mysql) Failure!void {
 }
 
 pub fn startPass(self: *Mysql) Failure!void {
-    self.sendPass() catch |err| {
-        if (self.state.inline_commit != .none) return err;
-        if (err == error.CommitOutcomeUnknown) return self.settleLostCommit();
-        self.state.committing = false;
-        self.state.commit_result = 0;
-        return err;
-    };
+    self.sendMessage() catch |err| return self.passFailed(err);
+    self.state.connection.awaitAnswer() catch return self.passFailed(self.lost());
+    self.readPrefix() catch |err| return self.passFailed(err);
 }
 
-fn sendPass(self: *Mysql) Failure!void {
+fn passFailed(self: *Mysql, err: Failure) Failure!void {
+    if (self.state.inline_commit != .none) return err;
+    if (err == error.CommitOutcomeUnknown) return self.settleLostCommit();
+    self.state.committing = false;
+    self.state.commit_result = 0;
+    return err;
+}
+
+fn sendMessage(self: *Mysql) Failure!void {
     try self.check();
     self.state.commit_stood = false;
     if (is_test and (self.state.testing_drop == .next_pass or ((self.state.commit_result != 0 or self.state.inline_commit != .none) and
@@ -615,6 +619,9 @@ fn sendPass(self: *Mysql) Failure!void {
         if (self.state.begin == .buffered) self.state.begin = .sent;
         self.state.joined = self.state.joined.after(.batch_sent);
     }
+}
+
+fn readPrefix(self: *Mysql) Failure!void {
     while (self.state.prefix_results != 0) {
         const fence = self.state.fence_result == 1;
         const commit = self.state.commit_result == 1;
