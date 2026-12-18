@@ -5097,15 +5097,20 @@ test "error copy matches the drawn cell, rejects stale releases and preserves dr
     }
 }
 
-test "error copy leaves the tool heading available for expansion" {
+test "error copy follows each failed step through group expansion and collapse" {
     const Sink = struct {
         doc: viewport.Sized(4096, true) = .{},
+        copies: usize = 0,
         pub fn feed(self: *@This(), bytes: []const u8) !void {
             try self.doc.append(bytes);
         }
         pub fn excluding(_: *@This(), _: u64) void {}
-        fn copy(_: *anyopaque, _: *vxfw.EventContext, _: View.ErrorCopy) !void {
-            return error.UnexpectedCopy;
+        fn copy(raw: *anyopaque, _: *vxfw.EventContext, value: View.ErrorCopy) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const action = value.explanation.row.?.subject.action;
+            try std.testing.expectEqual(2 + self.copies % 2, action.id);
+            try std.testing.expectEqual(1 + self.copies % 2, action.occurrence);
+            self.copies += 1;
         }
     };
     const protocol = @import("protocol.zig");
@@ -5119,20 +5124,37 @@ test "error copy leaves the tool heading available for expansion" {
     var sink: Sink = .{};
     const rendered = try View.renderWith(@import("client.zig").SessionReads.selected(undefined, "unused", "k7m2qx"), undefined, null, item, false, &sink, false, "", .{ .viewport = .unicode }, .closed, false, null);
     try sink.doc.prepare();
-    try std.testing.expect(!rendered.joins_group);
+    try std.testing.expect(rendered.joins_group);
+    var other = rendered.error_copy.?;
+    other.explanation.row.?.subject.action.id = 3;
+    other.explanation.row.?.subject.action.occurrence = 2;
     const window = try testWindow();
     defer std.testing.allocator.destroy(window);
     defer window.deinit();
-    try window.append(&.{.{ .key = .{ .position = 10 }, .text = resident.Text.fromDocument(&sink.doc), .error_copy = rendered.error_copy }});
+    const head: resident.Key = .{ .position = 9 };
+    try window.append(&.{
+        .{ .key = head, .text = .{ .bytes = "List files\n" }, .joins_group = true },
+        .{ .key = .{ .position = 10 }, .text = resident.Text.fromDocument(&sink.doc), .joins_group = rendered.joins_group, .error_copy = rendered.error_copy },
+        .{ .key = .{ .position = 11 }, .text = resident.Text.fromDocument(&sink.doc), .joins_group = rendered.joins_group, .error_copy = other },
+    });
     var anchor: Feed = .{};
     var view: Self = .{ .window = window, .anchor = &anchor, .handler = .{ .userdata = &sink, .on_error_copy = Sink.copy, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll } };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    try presentFrame(&view, arena.allocator(), .{ .keys = true });
-    const tool = window.spot(null, .newest).?;
+    view.present(.{ .keys = true, .caps = .{ .unicode = true, .width = .unicode } });
+    const closed = try testFrame(&view, arena.allocator(), 80, 1);
+    try std.testing.expectEqualStrings("3", testCell(closed, 0, 2));
+    try std.testing.expectEqual(0, view.drawn.errors.len);
+    const group = window.spot(null, .newest).?;
+    try std.testing.expect(group.group);
+    try std.testing.expect(window.spot(group, .next) == null);
+    try window.toggleGroup(head);
+    const first = window.spot(group, .next).?;
+    const tool = window.spot(first, .next).?;
     view.select(tool);
     _ = try testFrame(&view, arena.allocator(), 80, 8);
     try std.testing.expect(view.focusedError() == null);
+    try std.testing.expectEqual(2, view.drawn.errors.len);
     try std.testing.expect(window.itemAct(tool.key).?.act == .tool);
     view.select(window.spot(tool, .next).?);
     _ = try testFrame(&view, arena.allocator(), 80, 8);
@@ -5144,4 +5166,34 @@ test "error copy leaves the tool heading available for expansion" {
     view.select(window.spot(view.selectedSpot(), .previous).?);
     try std.testing.expectEqualDeep(tool, view.selectedSpot().?);
     try std.testing.expect(view.focusedError() == null);
+    const next_tool = window.spot(window.spot(tool, .next), .next).?;
+    view.select(window.spot(next_tool, .next).?);
+    _ = try testFrame(&view, arena.allocator(), 80, 8);
+    try std.testing.expectEqualDeep(other, view.focusedError().?);
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    for ([_]bool{ true, false }) |unicode| {
+        view.present(.{ .keys = true, .caps = .{ .unicode = unicode, .width = .unicode } });
+        for ([_]u16{ 120, 32 }) |width| {
+            const frame = try testFrame(&view, arena.allocator(), width, 18);
+            try std.testing.expectEqual(2, view.drawn.errors.len);
+            for (view.drawn.errors) |region| {
+                const rect = region.rect;
+                try std.testing.expectEqualStrings(if (unicode) "⧉" else "[", testCell(frame, @intCast(rect.row), @intCast(rect.col)));
+                try std.testing.expectEqual(@as(u16, if (unicode) 1 else 6), rect.width);
+                const at: Cell = .{ .col = rect.col, .row = rect.row };
+                try retryMouse(&view, &ctx, at, .press);
+                try retryMouse(&view, &ctx, at, .release);
+            }
+        }
+        const rect = view.drawn.errors[1].rect;
+        const at: Cell = .{ .col = rect.col, .row = rect.row };
+        try retryMouse(&view, &ctx, at, .press);
+        try window.toggleGroup(head);
+        try std.testing.expect(view.focusedError() == null);
+        _ = try testFrame(&view, arena.allocator(), 32, 18);
+        try std.testing.expectEqual(0, view.drawn.errors.len);
+        try retryMouse(&view, &ctx, at, .release);
+        try window.toggleGroup(head);
+    }
+    try std.testing.expectEqual(8, sink.copies);
 }

@@ -698,6 +698,19 @@ pub fn toolHeading(presentation: protocol.ToolPresentation, sink: anytype, colou
     return toolHeadingWith(presentation, sink, colour, false, null);
 }
 
+fn toolExplanation(failure: ?ErrorCopy) ?ErrorCopy {
+    const copy = failure orelse return null;
+    const row = copy.explanation.row orelse return copy;
+    const evidence = row.evidence orelse return copy;
+    if (!row.settled or row.claimed or row.retry_due_ms != null) return copy;
+    switch (evidence.capture) {
+        .unknown, .inapplicable, .empty, .complete => {},
+        else => return copy,
+    }
+    const plain: @TypeOf(evidence) = .{ .primary = .{ .effect = .answered }, .capture = evidence.capture };
+    return if (std.meta.eql(evidence, plain)) null else copy;
+}
+
 fn toolHeadingWith(presentation: protocol.ToolPresentation, sink: anytype, colour: bool, foldable: bool, failure: ?ErrorCopy) !void {
     const state = toolState(presentation);
     if (foldable) try sink.feed(tool_fold.heading_marker);
@@ -705,7 +718,7 @@ fn toolHeadingWith(presentation: protocol.ToolPresentation, sink: anytype, colou
     try sink.feed(" ");
     var indented: Indented(@TypeOf(sink)) = .{ .sink = sink };
     try writeLine(&indented, presentation.line, Mark.summary);
-    if (failure) |copy| {
+    if (toolExplanation(failure)) |copy| {
         var buffer: [2048]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
         try copy.explanation.write(&writer, .conversation);
@@ -1608,6 +1621,24 @@ test "SUI-125 a tool heading draws its line's words, a linked Session and the ma
     }
 }
 
+test "error copy keeps plain answered tools compact but shows causes and execution uncertainty" {
+    const Evidence = @import("diagnostic.zig").Evidence;
+    const row: @import("diagnostic_read.zig").Row = .{ .subject = .{ .action = .{ .id = 2, .occurrence = 1, .edge = .attempted } }, .observed_at = 1, .evidence = .{ .primary = .{ .effect = .answered } } };
+    var copy: ErrorCopy = .{ .session = "k7m2qx".*, .explanation = presentation_failure.describe(row, .{}) };
+    try std.testing.expect(toolExplanation(copy) == null);
+    for ([_]Evidence{
+        .{ .primary = .{ .cause = .{ .transport = .timeout } } },
+        .{ .primary = .{ .effect = .possible } },
+        .{ .primary = .{ .effect = .excluded } },
+        .{ .primary = .{ .effect = .committed } },
+        .{ .primary = .{ .effect = .answered, .status = 503 } },
+        .{ .primary = .{ .effect = .answered }, .cleanup = .interrupted },
+    }) |evidence| {
+        copy.explanation.row.?.evidence = evidence;
+        try std.testing.expect(toolExplanation(copy) != null);
+    }
+}
+
 test "SUI-125 tool headings show each outcome without exit fields" {
     const Sink = struct {
         bytes: [1024]u8 = undefined,
@@ -2243,7 +2274,7 @@ const Projection = struct {
                     else => false,
                 },
                 .error_copy = error_copy,
-                .joins_group = error_copy == null and if (activity) |a| a.joinsGroup() else false,
+                .joins_group = if (activity) |a| a.joinsGroup() else false,
             },
         };
     }
