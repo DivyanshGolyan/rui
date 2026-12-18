@@ -402,7 +402,7 @@ const Intake = struct {
                 try self.owner.upgradeLine(self, rest);
                 return false;
             }
-            self.profile_id = self.header.profile_request.authorized(self.fd);
+            self.profile_id = @import("host_identity.zig").profileAttempt(self.fd, self.header.profile_request.id);
             self.number = try nextRequestNumber(&self.owner.requests);
             switch (self.route.?) {
                 inline else => |route| self.owner.probes.traceRequest("connection_request_" ++ @tagName(route), self.number.?, null),

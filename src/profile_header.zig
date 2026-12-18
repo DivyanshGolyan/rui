@@ -14,13 +14,6 @@ pub const Request = struct {
     pub fn receive(self: *Request, value: []const u8) void {
         self.id = if (self.id != null) 0 else decimal(value) orelse 0;
     }
-
-    pub fn authorized(self: Request, fd: std.posix.fd_t) u64 {
-        const id = self.id orelse return 0;
-        if (id == 0) return 0;
-        _ = @import("host_identity.zig").peer(fd) catch return 0;
-        return id;
-    }
 };
 
 pub const Timing = struct {
@@ -59,7 +52,6 @@ test "profile headers require a unique matching attempt and bounded durations" {
     var request: Request = .{};
     request.receive("19");
     try std.testing.expectEqual(19, request.id.?);
-    try std.testing.expectEqual(0, request.authorized(-1));
     request.receive("19");
     try std.testing.expectEqual(0, request.id.?);
 }
