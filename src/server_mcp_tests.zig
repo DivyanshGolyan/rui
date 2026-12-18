@@ -385,6 +385,7 @@ fn run(case: Case) !void {
                 .down, .stop_unsent => try std.testing.expectEqual(.excluded, evidence.primary.effect),
                 .stop => try std.testing.expectEqual(.possible, evidence.primary.effect),
                 .image_exhausted => {
+                    try std.testing.expectEqual(.answered, evidence.primary.effect);
                     try std.testing.expectEqual(.capacity, evidence.primary.cause.storage);
                     try std.testing.expectEqual(.failed, evidence.capture);
                 },

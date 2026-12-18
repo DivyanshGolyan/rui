@@ -68,7 +68,15 @@ pub const Resolution = union(enum) {
     result: struct { code: store.ActionResolutionCode, evidence: ?Evidence = null, value: tool_delivery.Value, retained: *tool_result.Result, agents_md: []const store.AgentsMdCandidate = &.{} },
     fence: struct { phase: []const u8, fault: result_fault.Failure },
 
-    pub const storage_full: Resolution = .{ .text = .{ .code = .storage_failed, .text = result_fault.storage_failed_text, .evidence = .{ .primary = .{ .cause = .{ .storage = .capacity }, .effect = .possible }, .capture = .failed } } };
+    pub const storage_full: Resolution = storageFull(.possible);
+
+    pub fn storageFull(effect: @import("diagnostic.zig").Effect) Resolution {
+        return .{ .text = .{
+            .code = .storage_failed,
+            .text = result_fault.storage_failed_text,
+            .evidence = .{ .primary = .{ .cause = .{ .storage = .capacity }, .effect = effect }, .capture = .failed },
+        } };
+    }
 };
 
 pub const Delivered = enum { delivered, session_stop, lost, fenced };
