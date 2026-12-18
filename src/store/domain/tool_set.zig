@@ -202,7 +202,7 @@ pub const AppSaving = SavingRecordsOf(app_tools.max_records);
 
 pub const SaveHostToolSet = struct {
     pub const path: transition.Path = .edge;
-    pub const rounds = transition.rounds(.{ .set = .{.branch}, .texts = .{.branch}, .records = .{.branch} });
+    pub const rounds = transition.rounds(.{ .set = .{.branch}, .texts = .{.branch}, .records = .{.branch}, .members = .{.paged} });
     pub const round_budget = 1;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(_: *const SaveHostToolSet) transition.Owner {
@@ -223,6 +223,7 @@ pub const SaveHostToolSet = struct {
     input: Input,
     set: lookup_tool_set.Result = null,
     saving: SavingRecords = undefined,
+    next_member: usize = 0,
     set_id: ?u64 = null,
 
     pub fn step(t: *SaveHostToolSet, r: *transition.Round(SaveHostToolSet), ran: ?rounds.At) !transition.Next(SaveHostToolSet) {
@@ -237,12 +238,8 @@ pub const SaveHostToolSet = struct {
                 t.saving.lookup(r);
                 return .{ .round = .texts };
             }
-            const set_id = try r.identity(.tool_set_id);
-            insertHostToolSet(r, offered, t.input.digest, set_id, null);
-            r.write(write_detail, .{ .id = set_id });
-            if (t.input.point) pointHostToolSet(r, set_id);
-            t.set_id = set_id;
-            return .commit;
+            t.set_id = try r.identity(.tool_set_id);
+            return t.members(r);
         };
         switch (at) {
             .set => {
@@ -254,8 +251,22 @@ pub const SaveHostToolSet = struct {
             },
             .texts => if (try t.saving.importTexts(r)) return .{ .round = .records },
             .records => {},
+            .members => return t.members(r),
         }
         try t.saving.insert(r);
+        return .commit;
+    }
+
+    fn members(t: *SaveHostToolSet, r: *transition.Round(SaveHostToolSet)) transition.Next(SaveHostToolSet) {
+        const offered = t.input.offered;
+        const set_id = t.set_id.?;
+        const per_pass = @import("../pass_plan.zig").capacity(.write) - 4;
+        const end = @min(offered.records.len, t.next_member + per_pass);
+        insertHostToolSet(r, offered, t.input.digest, set_id, null, t.next_member, end);
+        t.next_member = end;
+        if (end < offered.records.len) return .{ .round = .members };
+        r.write(write_detail, .{ .id = set_id });
+        if (t.input.point) pointHostToolSet(r, set_id);
         return .commit;
     }
 
@@ -409,9 +420,9 @@ pub const ToolPrefixes = struct {
     }
 };
 
-pub fn insertHostToolSet(a: anytype, tool_set: *const tool_record.HostToolSet, digest: *const [32]u8, set_id: u64, detail: ?[]const u8) void {
-    a.write(insert_set, .{ .id = set_id, .digest = digest.*, .count = tool_set.records.len, .detail = detail });
-    for (tool_set.records, 0..) |*each, ordinal| {
+fn insertHostToolSet(a: anytype, tool_set: *const tool_record.HostToolSet, digest: *const [32]u8, set_id: u64, detail: ?[]const u8, start: usize, end: usize) void {
+    if (start == 0) a.write(insert_set, .{ .id = set_id, .digest = digest.*, .count = tool_set.records.len, .detail = detail });
+    for (tool_set.records[start..end], start..) |*each, ordinal| {
         const policy = storedPolicy(each);
         a.writeCount(insert_tool_set_member, .{
             .set = set_id,
@@ -448,7 +459,7 @@ pub fn insertAppToolSet(a: anytype, apps: *AppSet, detail_arena: std.mem.Allocat
     if (declared.records.len > members.len) return error.CorruptStore;
     for (declared.records, members[0..declared.records.len]) |*record, *member| member.* = .{ .owner = record.owner, .name = record.name };
     const detail = try detail_arena.create([tool_record.setDetailBytes(app_tools.max_records)]u8);
-    insertHostToolSet(a, &declared, &apps.digest, set_id, tool_record.setDetail(detail, members[0..declared.records.len]));
+    insertHostToolSet(a, &declared, &apps.digest, set_id, tool_record.setDetail(detail, members[0..declared.records.len]), 0, declared.records.len);
     return set_id;
 }
 
