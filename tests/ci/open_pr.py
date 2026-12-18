@@ -141,21 +141,32 @@ def post_review(api, repo, pr, args, last_verdict, land=land_clean):
         return 1, f"{posted} Could not ready it or arm auto-merge: {(error.stderr or str(error)).strip()}"
 
 
-def closed_numbers(body):
+ISSUE_REF = re.compile(r"(?:https?://github\.com/(?P<url_repo>[^/\s]+/[^/\s]+)/(?:issues|pull)/|(?P<repo>[\w.-]+/[\w.-]+)?#)"
+                       r"(?P<number>[0-9]+)")
+
+
+def closed_numbers(body, repo):
     text = "\n".join(visible_lines(body or ""))
-    return {int(match["ref"][1:]) for match in CLOSING.finditer(text) if match["ref"].startswith("#")}
+    numbers = set()
+    for match in CLOSING.finditer(text):
+        ref = ISSUE_REF.fullmatch(match["ref"])
+        named = ref["url_repo"] or ref["repo"] or repo
+        if named.lower() == repo.lower():
+            numbers.add(int(ref["number"]))
+    return numbers
 
 
-def red_targets(title, body, red_issues):
-    targets = closed_numbers(body) & red_issues
+def red_targets(title, body, red_issues, repo):
+    targets = closed_numbers(body, repo) & red_issues
     return targets | {"main"} if RED_TITLE.match(title or "") else targets
 
 
-def red_claim_refusal(targets, pulls, red_issues, branch, now):
+def red_claim_refusal(targets, pulls, red_issues, repo, branch, now):
     for pr in pulls:
-        if pr["head"]["ref"] == branch:
+        head = pr["head"]
+        if head["ref"] == branch and (head["repo"] or {}).get("full_name") == repo:
             continue
-        shared = targets & red_targets(pr["title"], pr["body"], red_issues)
+        shared = targets & red_targets(pr["title"], pr["body"], red_issues, repo)
         idle = now - datetime.fromisoformat(pr["updated_at"].replace("Z", "+00:00"))
         if shared and idle < RED_LEASE:
             names = ", ".join(sorted(target if target == "main" else f"#{target}" for target in shared))
@@ -168,13 +179,13 @@ def red_claim_refusal(targets, pulls, red_issues, branch, now):
 
 
 def red_claim(api, repo, branch, title, body, now):
-    if not RED_TITLE.match(title or "") and not closed_numbers(body):
+    if not RED_TITLE.match(title or "") and not closed_numbers(body, repo):
         return None
     red = {issue["number"] for issue in pages(api, f"repos/{repo}/issues?labels=main-red&state=open")
            if "pull_request" not in issue}
-    if not (targets := red_targets(title, body, red)):
+    if not (targets := red_targets(title, body, red, repo)):
         return None
-    return red_claim_refusal(targets, pages(api, f"repos/{repo}/pulls?state=open"), red, branch, now)
+    return red_claim_refusal(targets, pages(api, f"repos/{repo}/pulls?state=open"), red, repo, branch, now)
 
 
 def git(*args):

@@ -81,9 +81,10 @@ class OpenPrTest(unittest.TestCase):
         now = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
         red = {4284, 4468}
 
-        def pull(number, title, body="", minutes_idle=5, branch="other"):
-            stamp = now.replace(minute=0) if minutes_idle == 0 else now.replace(hour=11, minute=60 - minutes_idle)
-            return {"number": number, "title": title, "body": body, "head": {"ref": branch},
+        def pull(number, title, body="", minutes_idle=5, branch="other", head_repo="o/r"):
+            stamp = now.replace(hour=11, minute=60 - minutes_idle)
+            return {"number": number, "title": title, "body": body,
+                    "head": {"ref": branch, "repo": {"full_name": head_repo}},
                     "updated_at": stamp.isoformat().replace("+00:00", "Z")}
 
         cases = (
@@ -91,6 +92,11 @@ class OpenPrTest(unittest.TestCase):
             ("fix main build", "", [pull(1, "Fix Main: other words")], 1),
             ("Fix main: X", "", [pull(1, "Fix main: Y", minutes_idle=31)], None),
             ("Fix main: X", "", [pull(1, "Fix main: Y", branch="fix-x")], None),
+            ("Fix main: X", "", [pull(1, "Fix main: Y", branch="fix-x", head_repo="fork/r")], 1),
+            ("Store: cold walk", "Fixes https://github.com/O/R/issues/4284 by x", [pull(2, "Other", body="Fixes #4284 z")], 2),
+            ("Store: cold walk", "Fixes #4284 by x", [pull(2, "Other", body="closes o/r#4284 z")], 2),
+            ("Store: cold walk", "Fixes #4284 by x", [pull(2, "Other", body="Fixes other/r#4284 z")], None),
+            ("Store: cold walk", "Fixes https://github.com/other/r/issues/4284 x", [pull(2, "Other", body="Fixes #4284 z")], None),
             ("Fix main: X", "", [pull(1, "Store: unrelated", body="Fixes #4284 by y")], None),
             ("Store: cold walk", "Fixes #4284 by bounding reads", [pull(2, "Other", body="Goal: #1\nfixes #4284")], 2),
             ("Store: cold walk", "Fixes #4284 by bounding reads", [pull(2, "Other", body="Fixes #4468 z")], None),
@@ -100,7 +106,8 @@ class OpenPrTest(unittest.TestCase):
         )
         for title, body, pulls, refused_by in cases:
             with self.subTest(title=title, body=body, pulls=[pr["number"] for pr in pulls]):
-                refusal = open_pr.red_claim_refusal(open_pr.red_targets(title, body, red), pulls, red, "fix-x", now)
+                refusal = open_pr.red_claim_refusal(open_pr.red_targets(title, body, red, "o/r"), pulls, red, "o/r",
+                                                    "fix-x", now)
                 if refused_by is None:
                     self.assertIsNone(refusal)
                 else:
@@ -110,7 +117,7 @@ class OpenPrTest(unittest.TestCase):
     def test_red_claim_reads_github_only_for_a_pr_that_names_a_red(self):
         now = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
         issues = [{"number": 4284}, {"number": 5, "pull_request": {}}]
-        pulls = [{"number": 7, "title": "Other", "body": "Fixes #4284 a", "head": {"ref": "o"},
+        pulls = [{"number": 7, "title": "Other", "body": "Fixes #4284 a", "head": {"ref": "o", "repo": None},
                   "updated_at": "2026-12-18T11:55:00Z"}]
         for title, body, reads, refused in (
             ("Store: plain", "Goal: #1 x", [], False),
