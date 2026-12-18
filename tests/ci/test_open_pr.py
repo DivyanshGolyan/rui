@@ -5,6 +5,7 @@ import tempfile
 from pathlib import Path
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
+from datetime import datetime, timezone
 from unittest.mock import call, patch
 
 import open_pr
@@ -75,6 +76,57 @@ class OpenPrTest(unittest.TestCase):
                             self.assertIn("Opened ready; Codex reviews automatically", stdout.getvalue())
                             self.assertIn("Selected CI runs beside review", stdout.getvalue())
                             self.assertNotIn("Opened draft", stdout.getvalue())
+
+    def test_a_second_fix_for_an_active_red_is_refused_until_the_first_goes_quiet(self):
+        now = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+        red = {4284, 4468}
+
+        def pull(number, title, body="", minutes_idle=5, branch="other"):
+            stamp = now.replace(minute=0) if minutes_idle == 0 else now.replace(hour=11, minute=60 - minutes_idle)
+            return {"number": number, "title": title, "body": body, "head": {"ref": branch},
+                    "updated_at": stamp.isoformat().replace("+00:00", "Z")}
+
+        cases = (
+            ("Fix main: X is public again", "", [pull(1, "Fix main: X moves onto Ring")], 1),
+            ("fix main build", "", [pull(1, "Fix Main: other words")], 1),
+            ("Fix main: X", "", [pull(1, "Fix main: Y", minutes_idle=31)], None),
+            ("Fix main: X", "", [pull(1, "Fix main: Y", branch="fix-x")], None),
+            ("Fix main: X", "", [pull(1, "Store: unrelated", body="Fixes #4284 by y")], None),
+            ("Store: cold walk", "Fixes #4284 by bounding reads", [pull(2, "Other", body="Goal: #1\nfixes #4284")], 2),
+            ("Store: cold walk", "Fixes #4284 by bounding reads", [pull(2, "Other", body="Fixes #4468 z")], None),
+            ("Store: cold walk", "Fixes #9 not a red", [pull(2, "Other", body="Fixes #9 too")], None),
+            ("Store: cold walk", "<!-- Fixes #4284 -->", [pull(2, "Other", body="Fixes #4284 z")], None),
+            ("Fix main: X", "Fixes #4468 by z", [pull(3, "A", body="Fixes #4468 a"), pull(4, "Fix main: B")], 3),
+        )
+        for title, body, pulls, refused_by in cases:
+            with self.subTest(title=title, body=body, pulls=[pr["number"] for pr in pulls]):
+                refusal = open_pr.red_claim_refusal(open_pr.red_targets(title, body, red), pulls, red, "fix-x", now)
+                if refused_by is None:
+                    self.assertIsNone(refusal)
+                else:
+                    self.assertIn(f"PR #{refused_by} already fixes this red", refusal)
+                    self.assertIn("--separate-red", refusal)
+
+    def test_red_claim_reads_github_only_for_a_pr_that_names_a_red(self):
+        now = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+        issues = [{"number": 4284}, {"number": 5, "pull_request": {}}]
+        pulls = [{"number": 7, "title": "Other", "body": "Fixes #4284 a", "head": {"ref": "o"},
+                  "updated_at": "2026-12-18T11:55:00Z"}]
+        for title, body, reads, refused in (
+            ("Store: plain", "Goal: #1 x", [], False),
+            ("Store: plain", "Fixes #5 x", ["issues"], False),
+            ("Store: plain", "Fixes #4284 x", ["issues", "pulls"], True),
+        ):
+            with self.subTest(title=title, body=body):
+                seen = []
+
+                def api(method, path):
+                    seen.append("issues" if "/issues?labels=main-red&state=open&" in path else "pulls")
+                    return issues if seen[-1] == "issues" else pulls
+
+                refusal = open_pr.red_claim(api, "o/r", "fix-x", title, body, now)
+                self.assertEqual(seen, reads)
+                self.assertEqual(refusal is not None, refused)
 
     def test_open_validates_body_before_github_with_the_selected_base(self):
         cases = (
