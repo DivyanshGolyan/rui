@@ -1686,7 +1686,7 @@ pub fn recoverPairForTesting(storage: *Store, tmp: *std.testing.TmpDir, binding:
     var ids: [2]u64 = undefined;
     for (&ids, 0..) |*id, ordinal| {
         id.* = try store_testing.queryU64(storage, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1 AND call_ordinal=?2", .{ binding.operation_id, ordinal });
-        try std.testing.expect(try storage.admitActionAttempt(.{ .action_id = id.*, .runner = .bash }, 300_000, .{}) != null);
+        try std.testing.expect(try storage.admitActionAttempt(.{ .session = binding.session, .action_id = id.*, .runner = .bash }, 300_000, .{}) != null);
     }
     for (ids) |_| try std.testing.expect(try storage.recoverOneUncertainAction(ActiveOperationFilter.empty()));
     return ids;

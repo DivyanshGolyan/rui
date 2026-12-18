@@ -2438,7 +2438,7 @@ test "message observation renders Host state binding live work and persistent re
     try Expect.rendered(&rejected, head ++ "\"status\":\"rejected\",\"kind\":\"message\",\"target\":\"s\",\"code\":\"unknown_session\",\"state\":\"rejected\"}}");
 
     const content = store_module.ContentReference{ .length = 3, .digest = @splat(0) };
-    const bound = store_module.AttemptBinding{ .turn_id = 2, .operation_id = 3, .attempt_ordinal = 4 };
+    const bound = store_module.AttemptBinding{ .session = "abcdef".*, .turn_id = 2, .operation_id = 3, .attempt_ordinal = 4 };
     var observation = store_module.CommandObservation{ .status = .accepted, .kind = .{ .message = .{
         .content = .{ .value = .{ .text = content } },
         .queue = .{ .admission_id = 1, .state = .queued },
@@ -2586,7 +2586,7 @@ test "Message observation work and recovery fit their exchange-owned response bo
             .identity = .{ .length = max, .digest = @splat(0xff) },
             .owner = .{ .message = max },
         } } },
-        .queue = .{ .admission_id = max, .state = .{ .processing = .{ .turn_id = max, .operation_id = max, .attempt_ordinal = max } } },
+        .queue = .{ .admission_id = max, .state = .{ .processing = .{ .session = "abcdef".*, .turn_id = max, .operation_id = max, .attempt_ordinal = max } } },
         .admitted_at = max,
         .work = .{ .state = .{ .bash = .{ .since = max, .call = max, .description = bash_description, .running = max, .approvals = max } }, .first_action = max, .actions = .{ .stop = false, .interrupt = .{ .turn = max, .operation = max }, .decide = max, .retry_offer = max } },
     } } };

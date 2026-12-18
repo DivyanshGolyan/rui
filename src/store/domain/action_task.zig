@@ -29,9 +29,9 @@ const hand_facts = rsql.Read(.{
         rules.render(action.actionStopped("action", "operation")) ++ " AS stopped " ++
         "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
-        "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND " ++ attempted_sql ++ " AND action.resolution_code IS NULL " ++
+        "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND action.session_ref=?3 AND " ++ attempted_sql ++ " AND action.resolution_code IS NULL " ++
         "AND action.task_handed_at IS NULL",
-    .Args = struct { action_id: u64, parent_operation_id: u64 },
+    .Args = struct { action_id: u64, parent_operation_id: u64, session: []const u8 },
     .Row = struct { session: rsql.SessionHead, turn_id: rsql.Positive, background: bool, stopped: bool },
     .cardinality = .optional,
 });
@@ -51,8 +51,8 @@ pub const HandToServer = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
-    pub fn owner(_: *const HandToServer) transition.Owner {
-        return .chosen;
+    pub fn owner(t: *const HandToServer) transition.Owner {
+        return .{ .session = t.input.binding.session };
     }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { binding: action.ActionAttemptBinding, handle: Handle };
@@ -70,14 +70,13 @@ pub const HandToServer = struct {
     pub fn step(t: *HandToServer, r: *transition.Round(HandToServer), ran: ?rounds.At) !transition.Next(HandToServer) {
         const binding = t.input.binding;
         if (ran == null) {
-            r.read(hand_facts, .{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id }, &t.facts);
+            r.read(hand_facts, .{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .session = &t.input.binding.session }, &t.facts);
             t.text = action_receipt.format(binding.action_id, &t.receipt_bytes);
             t.receipt = .ofBytes(t.text, false);
             content.lookup(r, &t.receipt);
             return .{ .round = .facts };
         }
         const found = t.facts orelse return error.StaleActionAttemptBinding;
-        r.own(&found.session.ref);
         if (found.turn_id.get() != binding.turn_id) return error.StaleActionAttemptBinding;
         if (found.stopped) return error.SupersededByControl;
         const handle = t.input.handle;
@@ -99,12 +98,13 @@ pub const Open = struct {
 };
 
 const open_tasks = rsql.Read(.{
-    .sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,action.task_server AS server,action.task_id,action.task_ttl_ms AS ttl_ms," ++
+    .sql = "SELECT @bytes(action.session_ref) AS session_ref,action.action_id,action.parent_operation_id,operation.turn_id,action.task_server AS server,action.task_id,action.task_ttl_ms AS ttl_ms," ++
         "action.task_poll_interval_ms AS poll_interval_ms,action.task_handed_at AS handed_at " ++
         "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
         "WHERE action.action_id>?1 AND action.task_handed_at IS NOT NULL AND action.resolution_code IS NULL AND " ++ attempted_sql ++ " ORDER BY action.action_id",
     .Args = struct { after: u64 },
     .Row = struct {
+        session_ref: @import("../../change_ring.zig").Id,
         action_id: rsql.Positive,
         parent_operation_id: rsql.Positive,
         turn_id: rsql.Positive,
@@ -123,7 +123,7 @@ const Page = struct {
 
     pub fn visit(page: *Page, row: *const open_tasks.Row) bool {
         page.out[page.count] = .{
-            .binding = .{ .turn_id = row.turn_id.get(), .parent_operation_id = row.parent_operation_id.get(), .action_id = row.action_id.get() },
+            .binding = .{ .session = row.session_ref, .turn_id = row.turn_id.get(), .parent_operation_id = row.parent_operation_id.get(), .action_id = row.action_id.get() },
             .server = row.server,
             .task_id = row.task_id,
             .ttl_ms = row.ttl_ms,

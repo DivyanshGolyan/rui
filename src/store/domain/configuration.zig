@@ -685,7 +685,7 @@ const insert_session = rsql.Write(.{
 fn insertSession(a: anytype, head: rsql.SessionHead, creation: *const Creation, created_seq: CreatedSeq) void {
     const next = creation.settings;
     const parent = creation.parent;
-    a.own(&head.ref);
+    a.created(head, if (parent == null) .idle else .in_tree);
     a.write(insert_session, .{
         .session = head,
         .workspace = next.workspace.slice(),
@@ -712,9 +712,7 @@ fn insertSession(a: anytype, head: rsql.SessionHead, creation: *const Creation, 
         .discover_mcp = next.discover_mcp,
         .follow_defaults = next.follow_defaults,
     });
-    const state: session_state.State = if (parent == null) .idle else .in_tree;
     a.write(insert_state, .{ .session = head, .detail = if (parent == null) session_state.detail.idle_text else session_state.detail.tree_text, .offer_key = creation.offer.key, .offer_set = creation.offer.set });
-    a.created(head, state);
 }
 
 const insert_state = rsql.Write(.{

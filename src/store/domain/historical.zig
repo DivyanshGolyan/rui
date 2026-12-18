@@ -608,9 +608,7 @@ pub const RequestPage = struct {
     }
 
     pub fn bindingMatches(self: *const RequestPage, expected: AttemptBinding) bool {
-        return self.binding.turn_id == expected.turn_id and
-            self.binding.operation_id == expected.operation_id and
-            self.binding.attempt_ordinal == expected.attempt_ordinal;
+        return std.meta.eql(self.binding, expected);
     }
 
     pub fn ownsSettings(self: *RequestPage, frozen: *const HistoricalSettings) bool {
@@ -836,8 +834,8 @@ fn historicalSettings(comptime first: bool) type {
             "AND r.revision=o.settings_revision JOIN tool_set ON tool_set.tool_set_id=o.tool_set_id JOIN session_revision baseline ON baseline.session_ref=o.session_ref AND baseline.revision=1 " ++
             content_domain.Field.join("instructions", "baseline.instructions_content_id") ++ content_domain.Field.join("output_schema", "r.output_schema_content_id") ++
             content_domain.Field.join("summary_instructions", "r.compaction_instructions_content_id") ++
-            (if (first) stored_boundary_joins else "") ++ "WHERE o.operation_id=?1",
-        .Args = struct { operation: u64 },
+            (if (first) stored_boundary_joins else "") ++ "WHERE o.operation_id=?1 AND o.session_ref=?2",
+        .Args = struct { operation: u64, session: []const u8 },
         .Row = if (first) WithBoundary(SettingsRow, StoredBoundary) else SettingsRow,
         .cardinality = .each,
     });
@@ -874,7 +872,7 @@ pub const SettingsQuery = struct {
             .settings => {
                 const read = &t.scratch.settings;
                 if (read.standing == null) {
-                    model_settlement_domain.queueAttemptKind(r, view.binding, &read.standing);
+                    model_settlement_domain.queueAttemptKind(r, &view.binding, &read.standing);
                     return .{ .round = .standing };
                 }
                 try read.settle();
@@ -1021,7 +1019,7 @@ pub const SettingsRead = struct {
                 row.model = &read.out.model;
                 row.workspace = &read.out.workspace;
                 visitor.* = .{ .decoded = row, .owner = read };
-                reads_domain.readRow(a, statement, .{ .operation = read.view.binding.operation_id }, visitor);
+                reads_domain.readRow(a, statement, .{ .operation = read.view.binding.operation_id, .session = &read.view.binding.session }, visitor);
             }
 
             pub fn spillRoom(visitor: *@This()) *rsql.Spill.Room {
@@ -1265,6 +1263,7 @@ pub const RecordSeal = struct {
     pub fn step(t: *RecordSeal, r: *transition.Round(RecordSeal), ran: ?rounds.At) !transition.Next(RecordSeal) {
         std.debug.assert(ran == null);
         const binding = t.input.binding;
+        if (!std.mem.eql(u8, &binding.session, &t.input.session.ref)) return error.StaleAttemptBinding;
         r.write(sealed_session, .{ .session = t.input.session });
         r.write(record_prefix_seal, .{ .session = t.input.session, .seal = t.input.seal.encode(), .turn_id = binding.turn_id, .operation_id = binding.operation_id });
         return .commit;

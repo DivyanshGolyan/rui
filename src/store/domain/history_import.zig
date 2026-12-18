@@ -223,41 +223,57 @@ const seal_facts = rsql.Read(.{
     .cardinality = .optional,
 });
 
+pub const SealFacts = struct {
+    pub const path: transition.Path = .edge;
+    pub const Input = u64;
+    pub const Result = seal_facts.Result;
+
+    input: Input,
+    found: Result = null,
+
+    pub fn queue(t: *SealFacts, r: anytype) void {
+        r.read(seal_facts, .{ .import_id = t.input }, &t.found);
+    }
+
+    pub fn result(t: *const SealFacts) !Result {
+        return t.found;
+    }
+};
+
 const seal = rsql.Write(.{
-    .sql = "UPDATE session SET import_sealed_at=@now WHERE import_id=?1 AND session_ref=@session(?2) AND import_sealed_at IS NULL",
-    .Args = struct { import_id: u64, session: rsql.SessionHead },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+    .sql = "UPDATE session SET import_sealed_at=@now WHERE import_id=?1 AND session_ref=@session(?2) AND import_next_ordinal=?3 AND import_sealed_at IS NULL",
+    .Args = struct { import_id: u64, session: rsql.SessionHead, items: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.SelectionChanged } },
 });
 
 pub const Seal = struct {
     pub const path: transition.Path = .edge;
-    pub const rounds = transition.rounds(.{ .facts = .{.always} });
-    pub const round_budget = 2;
+    pub const rounds = transition.rounds(.{});
+    pub const round_budget = 1;
     pub const commit: transition.Commit = .transaction;
-    pub fn owner(_: *const Seal) transition.Owner {
-        return .chosen;
+    pub fn owner(t: *const Seal) transition.Owner {
+        return .{ .session = t.input.facts.session.ref };
     }
-    pub const begin: ?rounds.At = .facts;
-    pub const Input = struct { import_id: u64, items: u64 };
+    pub const begin: ?rounds.At = null;
+    pub const Input = struct { import_id: u64, items: u64, facts: seal_facts.Row };
     pub const Result = SealAnswer;
     pub const Ordinary = error{};
-    pub const Guards = Ordinary;
-    pub const Declined = error{};
+    pub const Guards = Declined;
+    pub const Declined = error{SelectionChanged};
 
     input: Input,
-    facts: seal_facts.Result = undefined,
 
     pub fn step(t: *Seal, r: *transition.Round(Seal), ran: ?rounds.At) !transition.Next(Seal) {
-        if (ran == null) {
-            r.read(seal_facts, .{ .import_id = t.input.import_id }, &t.facts);
-            return .{ .round = .facts };
-        }
-        const found = t.facts orelse return .{ .done = .import_not_found };
-        r.own(&found.session.ref);
+        std.debug.assert(ran == null);
+        const found = t.input.facts;
         if (found.sealed) return .{ .done = .sealed };
         if (found.next_ordinal != t.input.items) return .{ .done = .{ .count_mismatch = .{ .landed = found.next_ordinal } } };
-        r.write(seal, .{ .import_id = t.input.import_id, .session = found.session });
+        r.write(seal, .{ .import_id = t.input.import_id, .session = found.session, .items = t.input.items });
         return .commit;
+    }
+
+    pub fn declined(_: *const Seal, _: Declined) SealAnswer {
+        return .import_not_found;
     }
 
     pub fn committed(_: *const Seal) SealAnswer {

@@ -3,6 +3,7 @@ const std = @import("std");
 pub const action_attempt_ordinal: u64 = 1;
 
 pub const ActionAttemptBinding = struct {
+    session: @import("change_ring.zig").Id,
     turn_id: u64,
     parent_operation_id: u64,
     action_id: u64,
@@ -26,6 +27,7 @@ pub const Watch = struct {
 };
 
 pub const AttemptBinding = struct {
+    session: @import("change_ring.zig").Id,
     turn_id: u64,
     operation_id: u64,
     attempt_ordinal: u64,

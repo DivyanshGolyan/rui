@@ -140,7 +140,7 @@ test "a stale Action settlement leaves the Store byte-identical" {
     };
     const before = try Snapshot.take(&storage, tmp.dir);
     defer before.deinit();
-    const wrong_turn: ActionAttemptBinding = .{ .turn_id = open.turn_id + 1, .parent_operation_id = open.parent_operation_id, .action_id = open.action_id };
+    const wrong_turn: ActionAttemptBinding = .{ .session = open.session, .turn_id = open.turn_id + 1, .parent_operation_id = open.parent_operation_id, .action_id = open.action_id };
     for ([_]ActionAttemptBinding{ settled, wrong_turn }) |stale| {
         try std.testing.expectError(error.StaleActionAttemptBinding, storage.settleActionAttempt(stale, .failed, "A stale result is never stored.", .{}));
     }
@@ -600,7 +600,7 @@ test "Bash admission entry points agree on readiness" {
             result.* = if (entry == 0)
                 (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})) != null
             else
-                (try storage.admitActionAttempt(.{ .action_id = id, .runner = .bash }, 300_000, .{})) != null;
+                (try storage.admitActionAttempt(.{ .session = model.session, .action_id = id, .runner = .bash }, 300_000, .{})) != null;
         }
         try std.testing.expectEqual(case == .ready, results[0]);
         try std.testing.expectEqual(results[0], results[1]);

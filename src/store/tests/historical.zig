@@ -1569,7 +1569,7 @@ test "historical compound action-final provenance answers SessionDamaged for a M
                 .decoded_arguments = arguments,
             }});
             const action = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1", .{source.operation_id});
-            try std.testing.expect(storage.backgroundAction(.{ .live_action = action }, .{}) == .accepted);
+            try std.testing.expect(storage.backgroundAction(.{ .live_action = .{ .session = source.session, .action_id = action } }, .{}) == .accepted);
             const effect = (try storage.admitNextActionAttempt(.fromFree(1, true), 30_000, .{})).?.permit.binding;
             _ = try storage.settleActionAttempt(effect, .succeeded, "plain final", .{});
             try store_testing.submitTestMessageParts(&storage, &tmp, "forged-final-parts", session.slice(), &.{ .{ .bytes = "first" }, .{ .bytes = "second" } });

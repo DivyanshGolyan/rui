@@ -333,12 +333,12 @@ test "a held task keeps its address while other tasks join and leave" {
     var ids: [40][8]u8 = undefined;
     for (&ids, 0..) |*id, index| {
         const text_id = try std.fmt.bufPrint(id, "t-{d}", .{index});
-        tasks.adopt(results, .{ .binding = .{ .action_id = index + 1, .parent_operation_id = 1, .turn_id = 1 }, .task = .{ .id = text_id, .status = .working, .ttl_ms = null, .poll_interval_ms = null } });
+        tasks.adopt(results, .{ .binding = .{ .session = "abcdef".*, .action_id = index + 1, .parent_operation_id = 1, .turn_id = 1 }, .task = .{ .id = text_id, .status = .working, .ttl_ms = null, .poll_interval_ms = null } });
     }
     const first = tasks.held.items[0];
     const borrowed = first.task_id.slice();
     allocator.destroy(tasks.held.swapRemove(1));
-    for (0..20) |index| tasks.adopt(results, .{ .binding = .{ .action_id = 100 + index, .parent_operation_id = 1, .turn_id = 1 }, .task = .{ .id = "late", .status = .working, .ttl_ms = null, .poll_interval_ms = null } });
+    for (0..20) |index| tasks.adopt(results, .{ .binding = .{ .session = "abcdef".*, .action_id = 100 + index, .parent_operation_id = 1, .turn_id = 1 }, .task = .{ .id = "late", .status = .working, .ttl_ms = null, .poll_interval_ms = null } });
     try std.testing.expectEqual(first, tasks.held.items[0]);
     try std.testing.expectEqual(borrowed.ptr, first.task_id.slice().ptr);
     try std.testing.expectEqualStrings("t-0", borrowed);
@@ -362,7 +362,7 @@ test "MCP task cancellation shares custody with other work and releases all requ
     const parts: action_attempt.Parts = .{ .custody = &custody, .store = undefined, .lifecycle = undefined, .probes = undefined, .background_after_ms = null };
     var tasks: Tasks = .{ .loaded = true };
     defer tasks.shutdown(results);
-    for (0..capacity) |index| tasks.cancel(results, .{ .target = &target, .binding = .{ .action_id = index + 1, .parent_operation_id = 1, .turn_id = 1 }, .task = .{ .id = "task", .status = .working, .ttl_ms = null, .poll_interval_ms = null } });
+    for (0..capacity) |index| tasks.cancel(results, .{ .target = &target, .binding = .{ .session = "abcdef".*, .action_id = index + 1, .parent_operation_id = 1, .turn_id = 1 }, .task = .{ .id = "task", .status = .working, .ttl_ms = null, .poll_interval_ms = null } });
     try std.testing.expect(tasks.service(parts, results, .{}));
     try std.testing.expectEqual(capacity - 1, try tasks.checkCustody(&custody));
     try std.testing.expect(custody.reserve() == null);

@@ -1579,7 +1579,7 @@ test "response continuation reservation accounts for bodies below and above its 
         var used: std.atomic.Value(u64) = .init(17);
         const budget: ScratchBudget = .{ .used = &used, .limit = 217 };
         var retained: ?named_scratch.Owner = null;
-        const capture = try ResponseCapture.init(std.testing.io, path, budget, .{ .turn_id = 1, .operation_id = 1, .attempt_ordinal = 1 }, false, false, &retained, reserve);
+        const capture = try ResponseCapture.init(std.testing.io, path, budget, .{ .session = "abcdef".*, .turn_id = 1, .operation_id = 1, .attempt_ordinal = 1 }, false, false, &retained, reserve);
         var reactor: Reactor = undefined;
         reactor.io = std.testing.io;
         reactor.budget = budget;
@@ -1625,7 +1625,7 @@ test "response continuation reservation fails before launch and cancellation ret
     var used: std.atomic.Value(u64) = .init(17);
     const budget: ScratchBudget = .{ .used = &used, .limit = 144 };
     var retained: ?named_scratch.Owner = null;
-    const binding: attempt.AttemptBinding = .{ .turn_id = 1, .operation_id = 1, .attempt_ordinal = 1 };
+    const binding: attempt.AttemptBinding = .{ .session = "abcdef".*, .turn_id = 1, .operation_id = 1, .attempt_ordinal = 1 };
     try std.testing.expectError(error.ResponseScratchExhausted, ResponseCapture.init(std.testing.io, path, budget, binding, false, false, &retained, 128));
     try std.testing.expect(retained == null);
     try std.testing.expectEqual(@as(u64, 17), used.load(.acquire));
@@ -1651,7 +1651,7 @@ test "response continuation reservation rejects a mismatched semantic body lengt
     var used: std.atomic.Value(u64) = .init(17);
     const budget: ScratchBudget = .{ .used = &used, .limit = 145 };
     var retained: ?named_scratch.Owner = null;
-    const capture = try ResponseCapture.init(std.testing.io, path, budget, .{ .turn_id = 1, .operation_id = 1, .attempt_ordinal = 1 }, false, false, &retained, 128);
+    const capture = try ResponseCapture.init(std.testing.io, path, budget, .{ .session = "abcdef".*, .turn_id = 1, .operation_id = 1, .attempt_ordinal = 1 }, false, false, &retained, 128);
     var reactor: Reactor = undefined;
     reactor.io = std.testing.io;
     reactor.budget = budget;
@@ -1690,10 +1690,10 @@ test "CM-50 allowance final head stays bound to its issued attempt" {
     }
     const other_names: codec_abi.ObservedHeaders = .{ .primary_used = "example-usage" };
     b.observe = &other_names;
-    var issued: attempt.AttemptBinding = .{ .turn_id = 1, .operation_id = 11, .attempt_ordinal = 1 };
+    var issued: attempt.AttemptBinding = .{ .session = "abcdef".*, .turn_id = 1, .operation_id = 11, .attempt_ordinal = 1 };
     a.allowance_source = .{ .binding = issued, .provider = provider_route.nameOf(.codex) };
     issued.operation_id = 99;
-    b.allowance_source = .{ .binding = .{ .turn_id = 2, .operation_id = 22, .attempt_ordinal = 2 }, .provider = provider_route.nameOf(.chatgpt) };
+    b.allowance_source = .{ .binding = .{ .session = "abcdef".*, .turn_id = 2, .operation_id = 22, .attempt_ordinal = 2 }, .provider = provider_route.nameOf(.chatgpt) };
     const fields = [_]http.Field{
         .{ .name = "x-codex-primary-used-percent", .value = "25.5" },
         .{ .name = "x-codex-primary-window-minutes", .value = "300" },
@@ -1746,7 +1746,7 @@ test "CM-51 allowance numeric fields reject invalid and conflicting values witho
     transfer.credential = null;
     transfer.observe = &codecs.manifest(.@"openai-responses/2").observe;
     transfer.allowance = null;
-    transfer.allowance_source = .{ .binding = .{ .turn_id = 1, .operation_id = 1, .attempt_ordinal = 1 }, .provider = provider_route.nameOf(.codex) };
+    transfer.allowance_source = .{ .binding = .{ .session = "abcdef".*, .turn_id = 1, .operation_id = 1, .attempt_ordinal = 1 }, .provider = provider_route.nameOf(.codex) };
     const fields = [_]http.Field{
         .{ .name = "x-codex-primary-used-percent", .value = "NaN" },
         .{ .name = "x-codex-primary-used-percent", .value = "4" },
@@ -1776,7 +1776,7 @@ test "allowance field repeated with two different valid values stays invalid" {
     transfer.credential = null;
     transfer.observe = &codecs.manifest(.@"openai-responses/2").observe;
     transfer.allowance = null;
-    transfer.allowance_source = .{ .binding = .{ .turn_id = 1, .operation_id = 1, .attempt_ordinal = 1 }, .provider = provider_route.nameOf(.codex) };
+    transfer.allowance_source = .{ .binding = .{ .session = "abcdef".*, .turn_id = 1, .operation_id = 1, .attempt_ordinal = 1 }, .provider = provider_route.nameOf(.codex) };
     const fields = [_]http.Field{
         .{ .name = "x-codex-primary-used-percent", .value = "4" },
         .{ .name = "x-codex-primary-used-percent", .value = "5" },
@@ -1831,7 +1831,7 @@ test "CM-52 allowance Transfer start freezes native attempt and defaults off" {
             .codec = .@"openai-responses/1",
             .headers = .{ .count = 0 },
         };
-        var binding: attempt.AttemptBinding = .{ .turn_id = 1, .operation_id = @intCast(index + 1), .attempt_ordinal = 1 };
+        var binding: attempt.AttemptBinding = .{ .session = "abcdef".*, .turn_id = 1, .operation_id = @intCast(index + 1), .attempt_ordinal = 1 };
         var transfer: Transfer = undefined;
         var retained: ?named_scratch.Owner = null;
         const options: Transfer.StartOptions = if (case.enabled) .{ .observe_allowance = true } else .{};
@@ -1871,7 +1871,7 @@ test "CM-53 allowance callback handles extreme and sparse final heads" {
         transfer.credential = null;
         transfer.observe = &codecs.manifest(.@"openai-responses/2").observe;
         transfer.allowance = null;
-        transfer.allowance_source = .{ .binding = .{ .turn_id = 1, .operation_id = 1, .attempt_ordinal = 1 }, .provider = provider_route.nameOf(.codex) };
+        transfer.allowance_source = .{ .binding = .{ .session = "abcdef".*, .turn_id = 1, .operation_id = 1, .attempt_ordinal = 1 }, .provider = provider_route.nameOf(.codex) };
         const fields = [_]http.Field{.{ .name = "x-codex-primary-used-percent", .value = case.value }};
         try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&transfer.stream, .{ .head = .{ .kind = .final, .status = 200, .fields = &fields } }));
         try std.testing.expectEqual(case.invalid, transfer.allowance.?.primary.used == .invalid);
@@ -1884,7 +1884,7 @@ test "CM-53 allowance callback handles extreme and sparse final heads" {
     sparse.credential = null;
     sparse.observe = &codecs.manifest(.@"openai-responses/2").observe;
     sparse.allowance = null;
-    sparse.allowance_source = .{ .binding = .{ .turn_id = 1, .operation_id = 2, .attempt_ordinal = 1 }, .provider = provider_route.nameOf(.chatgpt) };
+    sparse.allowance_source = .{ .binding = .{ .session = "abcdef".*, .turn_id = 1, .operation_id = 2, .attempt_ordinal = 1 }, .provider = provider_route.nameOf(.chatgpt) };
     const reset = [_]http.Field{.{ .name = "x-codex-primary-reset-at", .value = "42" }};
     try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&sparse.stream, .{ .head = .{ .kind = .final, .status = 200, .fields = &reset } }));
     try std.testing.expect(sparse.allowance.?.primary.used == .missing);

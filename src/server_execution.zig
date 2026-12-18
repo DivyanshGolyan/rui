@@ -1453,14 +1453,14 @@ const NativeTurn = struct {
                 break;
             };
             if (!interrupt) continue;
-            const reply = self.run.shared.store.backgroundAction(.{ .live_action = watch.binding.action_id }, self.run.shared.probes.storeFaults(.action_result));
+            const reply = self.run.shared.store.backgroundAction(.{ .live_action = .{ .session = watch.binding.session, .action_id = watch.binding.action_id } }, self.run.shared.probes.storeFaults(.action_result));
             if (reply == .infrastructure_failure or reply == .conflict) {
                 self.run.shared.lifecycle.fenceDispatch("Message Action promotion", error.ActionPromotionFailed);
                 break;
             }
         }
         while (self.run.custody.nextBackgroundDue(observed)) |binding| {
-            const reply = self.run.shared.store.backgroundAction(.{ .live_action = binding.action_id }, self.run.shared.probes.storeFaults(.action_result));
+            const reply = self.run.shared.store.backgroundAction(.{ .live_action = .{ .session = binding.session, .action_id = binding.action_id } }, self.run.shared.probes.storeFaults(.action_result));
             if (reply == .infrastructure_failure or reply == .conflict) {
                 self.run.shared.lifecycle.fenceDispatch("automatic Action promotion", error.ActionPromotionFailed);
                 break;
@@ -4467,7 +4467,7 @@ test "response capture reports disabled empty complete interrupted omitted and f
     const file = try tmp.dir.createFile(io, "body", .{ .read = true });
     defer file.close(io);
     try file.writeStreamingAll(io, "fixture");
-    const failure: failed_responses.Failure = .{ .binding = .{ .turn_id = 1, .operation_id = 1, .attempt_ordinal = 1 }, .code = "provider_http_400" };
+    const failure: failed_responses.Failure = .{ .binding = .{ .session = "abcdef".*, .turn_id = 1, .operation_id = 1, .attempt_ordinal = 1 }, .code = "provider_http_400" };
     var source: failed_responses.Source = .{ .file = file, .length = 7, .transfer = .complete };
     try std.testing.expectEqual(diagnostics.Capture.disabled, retainFailedResponse(&run, source, failure));
     run.settings.failed_response_store = tmp.dir;
@@ -4674,6 +4674,7 @@ test "authentication handoff borrows the sole credential lease and releases it o
         var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .custody = &execution_state.custody, .auth_worker = &worker };
         const token = execution_state.custody.reserve().?;
         var permit = store_module.DispatchPermit{ .binding = .{
+            .session = "abcdef".*,
             .turn_id = 7,
             .operation_id = 19,
             .attempt_ordinal = 3,
@@ -5085,7 +5086,7 @@ test "credential work frees a cancelled claim once the worker is idle and routes
     var slot_entries: [1]SlotTable.Entry = undefined;
     run.slots = testSlots(&slot_entries, &.{});
     const slot = run.slots.at(0);
-    var permits: [3]store_module.DispatchPermit = @splat(.{ .binding = .{ .turn_id = 7, .operation_id = 19, .attempt_ordinal = 3 } });
+    var permits: [3]store_module.DispatchPermit = @splat(.{ .binding = .{ .session = "abcdef".*, .turn_id = 7, .operation_id = 19, .attempt_ordinal = 3 } });
     const refresh: providers.Credential.Refresh = .{ .source = .{ .path = "/credential", .wire = .codex_device, .refresh = .synthetic }, .generation = 5 };
 
     const token = execution_state.custody.reserve().?;
@@ -5302,6 +5303,7 @@ test "HTTP error capture retires before execution custody" {
         host_parts.probes.hooks = .{ .phase_trace = true };
         const token = execution_state.custody.reserve().?;
         var permit = store_module.DispatchPermit{ .binding = .{
+            .session = "abcdef".*,
             .turn_id = 3,
             .operation_id = 7,
             .attempt_ordinal = 2,
@@ -5635,6 +5637,7 @@ test "cleanup publication follows complete execution retirement" {
         boundary.observed = false;
         if (kind == 0) {
             var permit = store_module.DispatchPermit{ .binding = .{
+                .session = "abcdef".*,
                 .turn_id = 3,
                 .operation_id = 7,
                 .attempt_ordinal = 2,
@@ -5644,6 +5647,7 @@ test "cleanup publication follows complete execution retirement" {
             finishCustodyNow(&run, slot);
         } else {
             var permit = store_module.ActionDispatchPermit{ .binding = .{
+                .session = "abcdef".*,
                 .turn_id = 3,
                 .parent_operation_id = 7,
                 .action_id = 11,
@@ -5687,7 +5691,7 @@ test "cleanup publication follows complete execution retirement" {
     var scratch = bashScratch(&run);
     scratch.io = std.testing.io;
     var input: store_module.ActionExecutionInput = .{
-        .binding = .{ .action_id = 11, .parent_operation_id = 1, .turn_id = 1 },
+        .binding = .{ .session = "abcdef".*, .action_id = 11, .parent_operation_id = 1, .turn_id = 1 },
         .session = .{},
         .sender_handle = .{},
         .runner = .{ .bash = .{ .workspace = workspace, .arguments = .{ .content_id = @intCast(arguments_location.content_id), .reference = arguments_location.reference } } },
@@ -5727,6 +5731,7 @@ test "cleanup publication follows complete execution retirement" {
     defer prepared.cleanup() catch unreachable;
     const token = execution_state.custody.reserve().?;
     var permit = store_module.ActionDispatchPermit{ .binding = .{
+        .session = "abcdef".*,
         .turn_id = 3,
         .parent_operation_id = 7,
         .action_id = 11,
@@ -5983,6 +5988,7 @@ test "named scratch retry releases custody through the shutdown owner path" {
     var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .custody = &execution_state.custody };
     const token = execution_state.custody.reserve().?;
     var permit = store_module.DispatchPermit{ .binding = .{
+        .session = "abcdef".*,
         .turn_id = 1,
         .operation_id = 1,
         .attempt_ordinal = 1,
@@ -6043,6 +6049,7 @@ test "execution slots agree with custody across the complete population" {
     var custody = execution.CustodyPool.initialize(&records);
 
     var model_permit = store_module.DispatchPermit{ .binding = .{
+        .session = "abcdef".*,
         .turn_id = 1,
         .operation_id = 1,
         .attempt_ordinal = 1,
@@ -6050,6 +6057,7 @@ test "execution slots agree with custody across the complete population" {
     const model_token = custody.reserve().?;
     const model_binding = try custody.attach(model_token, &model_permit);
     var action_permit = store_module.ActionDispatchPermit{ .binding = .{
+        .session = "abcdef".*,
         .turn_id = 1,
         .parent_operation_id = 1,
         .action_id = 2,
@@ -6068,7 +6076,7 @@ test "execution slots agree with custody across the complete population" {
 
     slots[0].slot = .{ .provider = .{ .owner = .{
         .token = model_token,
-        .binding = .{ .turn_id = 9, .operation_id = 9, .attempt_ordinal = 9 },
+        .binding = .{ .session = "abcdef".*, .turn_id = 9, .operation_id = 9, .attempt_ordinal = 9 },
     } } };
     try std.testing.expectError(error.ForeignLaunchAuthority, checkSlotCustodyAgreement(&slots, &custody, null));
     slots[0].slot = .{ .provider = .{ .owner = .{ .token = model_token, .binding = model_binding } } };
@@ -6092,6 +6100,7 @@ test "execution slots agree with custody across the complete population" {
 
     const retoken = custody.reserve().?;
     var repermit = store_module.DispatchPermit{ .binding = .{
+        .session = "abcdef".*,
         .turn_id = 3,
         .operation_id = 3,
         .attempt_ordinal = 1,
@@ -6107,6 +6116,7 @@ test "execution slots agree with custody across the complete population" {
     try custody.cleanupComplete(retoken);
     const reused = custody.reserve().?;
     var reused_permit = store_module.DispatchPermit{ .binding = .{
+        .session = "abcdef".*,
         .turn_id = 2,
         .operation_id = 2,
         .attempt_ordinal = 1,
@@ -6295,6 +6305,7 @@ test "no-work admission restores only its temporary custody reservation" {
             const sibling = if (with_sibling) execution_state.custody.reserve().? else null;
             if (sibling) |token| {
                 var permit = store_module.DispatchPermit{ .binding = .{
+                    .session = "abcdef".*,
                     .turn_id = 17,
                     .operation_id = 23,
                     .attempt_ordinal = 2,
@@ -6570,6 +6581,7 @@ test "failed admission releases its reservation and fences the Store and dispatc
             const sibling = if (with_sibling) execution_state.custody.reserve().? else null;
             if (sibling) |token| {
                 var permit = store_module.DispatchPermit{ .binding = .{
+                    .session = "abcdef".*,
                     .turn_id = 17,
                     .operation_id = 23,
                     .attempt_ordinal = 2,
@@ -6676,7 +6688,7 @@ test "while a call prepares, one admission queues every ready chat without a req
     run.history_memos = .of(&memo_entries, "");
     defer run.history_memos.deinit(std.testing.io);
     const preparing = execution_state.custody.reserve().?;
-    var permit = store_module.DispatchPermit{ .binding = .{ .turn_id = 17, .operation_id = 23, .attempt_ordinal = 2 } };
+    var permit = store_module.DispatchPermit{ .binding = .{ .session = "abcdef".*, .turn_id = 17, .operation_id = 23, .attempt_ordinal = 2 } };
     const preparing_binding = try execution_state.custody.attach(preparing, &permit);
     run.slots.set(run.slots.at(preparing.index), .{ .model_preparing = .{ .token = preparing, .binding = preparing_binding } });
     try std.testing.expect(!modelEngineIdle(&run));
@@ -6748,6 +6760,7 @@ test "closed Bash delivery retains its payload with detached custody" {
     var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .custody = &execution_state.custody };
     const token = execution_state.custody.reserve().?;
     var permit = store_module.ActionDispatchPermit{ .binding = .{
+        .session = "abcdef".*,
         .turn_id = 1,
         .parent_operation_id = 1,
         .action_id = 2,
@@ -6772,6 +6785,7 @@ test "closed Bash delivery retains its payload with detached custody" {
 
     const second = execution_state.custody.reserve().?;
     var second_permit = store_module.ActionDispatchPermit{ .binding = .{
+        .session = "abcdef".*,
         .turn_id = 4,
         .parent_operation_id = 4,
         .action_id = 5,
@@ -6803,6 +6817,7 @@ test "closed Bash payloads keep their typed binding identity" {
     const now = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
 
     var first_permit = store_module.ActionDispatchPermit{ .binding = .{
+        .session = "abcdef".*,
         .turn_id = 1,
         .parent_operation_id = 1,
         .action_id = 1,
@@ -6810,6 +6825,7 @@ test "closed Bash payloads keep their typed binding identity" {
     const first_token = custody.reserve().?;
     const first_binding = try custody.attach(first_token, &first_permit);
     var second_permit = store_module.ActionDispatchPermit{ .binding = .{
+        .session = "abcdef".*,
         .turn_id = 2,
         .parent_operation_id = 2,
         .action_id = 2,
@@ -6969,6 +6985,7 @@ test "preparing slots belong to their live preparations" {
     var custody = execution.CustodyPool.initialize(&records);
     const token = custody.reserve().?;
     var permit_b = store_module.DispatchPermit{ .binding = .{
+        .session = binding_a.session,
         .turn_id = binding_a.turn_id + 100,
         .operation_id = binding_a.operation_id + 100,
         .attempt_ordinal = binding_a.attempt_ordinal,
@@ -7022,6 +7039,7 @@ test "preparing slots belong to their live preparations" {
     };
     var bash_matched = testEntries(1, .{
         .{ .bash_preparing = .{ .attempt = .{ .parts = undefined, .token = retoken, .labels = undefined, .background_after_ms = null, .binding = .{
+            .session = "abcdef".*,
             .turn_id = 1,
             .parent_operation_id = 1,
             .action_id = 7,
@@ -7085,6 +7103,7 @@ test "retained named scratch blocks its slot until the same owner reclaims" {
     var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .custody = &execution_state.custody };
     const token = execution_state.custody.reserve().?;
     var permit = store_module.DispatchPermit{ .binding = .{
+        .session = "abcdef".*,
         .turn_id = 1,
         .operation_id = 1,
         .attempt_ordinal = 1,
@@ -7218,6 +7237,7 @@ test "Host fences dispose admitted preparation without touching canonical state"
         var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .custody = &execution_state.custody };
         const token = execution_state.custody.reserve().?;
         var permit = store_module.DispatchPermit{ .binding = .{
+            .session = "abcdef".*,
             .turn_id = 1,
             .operation_id = 1,
             .attempt_ordinal = 1,
@@ -7327,6 +7347,7 @@ test "an encode failure or a damaged Session history settles unanswered and rele
             var transfer: provider.Transfer = undefined;
             var retained: ?named_scratch.Owner = null;
             try transfer.start(&self.reactor, &request, .{
+                .session = "abcdef".*,
                 .turn_id = 1,
                 .operation_id = 9999,
                 .attempt_ordinal = @intCast(expected),
@@ -7549,6 +7570,7 @@ test "Host fences dispose a sealed request before native transfer construction" 
         var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .custody = &execution_state.custody };
         const token = execution_state.custody.reserve().?;
         var permit = store_module.DispatchPermit{ .binding = .{
+            .session = "abcdef".*,
             .turn_id = 1,
             .operation_id = 1,
             .attempt_ordinal = 1,
@@ -7612,6 +7634,7 @@ test "Host fences discard prepared Bash without settling and retain failed clean
             var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .custody = &execution_state.custody };
             const token = execution_state.custody.reserve().?;
             var permit = store_module.ActionDispatchPermit{ .binding = .{
+                .session = "abcdef".*,
                 .turn_id = 1,
                 .parent_operation_id = 1,
                 .action_id = 1,
@@ -8293,11 +8316,11 @@ test "aggregate custody reconciles MCP and slots and rejects tokens shared acros
     var records: [3]execution.CustodyRecord = @splat(.{});
     var custody = execution.CustodyPool.initialize(&records);
     const model_token = custody.reserve().?;
-    var model_permit: store_module.DispatchPermit = .{ .binding = .{ .turn_id = 1, .operation_id = 2, .attempt_ordinal = 1 } };
+    var model_permit: store_module.DispatchPermit = .{ .binding = .{ .session = "abcdef".*, .turn_id = 1, .operation_id = 2, .attempt_ordinal = 1 } };
     const model_binding = try custody.attach(model_token, &model_permit);
     const slots = testEntries(1, .{.{ .provider = .{ .owner = .{ .token = model_token, .binding = model_binding } } }});
     const action_token = custody.reserve().?;
-    var action_permit: store_module.ActionDispatchPermit = .{ .binding = .{ .turn_id = 3, .parent_operation_id = 4, .action_id = 5 } };
+    var action_permit: store_module.ActionDispatchPermit = .{ .binding = .{ .session = "abcdef".*, .turn_id = 3, .parent_operation_id = 4, .action_id = 5 } };
     const action_binding = try custody.attach(action_token, &action_permit);
     var active: server_mcp.Active = .{ .attempt = .{ .parts = undefined, .token = action_token, .labels = undefined, .background_after_ms = null, .binding = action_binding } };
     var mcp: server_mcp.Calls = .{};

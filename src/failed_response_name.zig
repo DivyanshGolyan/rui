@@ -1,5 +1,5 @@
 const std = @import("std");
-const attempt = @import("attempt.zig");
+pub const Key = struct { operation_id: u64, attempt_ordinal: u64 };
 
 pub const Part = enum {
     body,
@@ -15,9 +15,9 @@ pub const Part = enum {
 pub const NameBuffer = [96]u8;
 const suffixes = [_][]const u8{ ".body", ".json", ".body.tmp", ".json.tmp" };
 
-pub const Name = struct { sequence: u64, binding: attempt.AttemptBinding, part: Part };
+pub const Name = struct { sequence: u64, binding: Key, part: Part };
 
-pub fn nameFor(buffer: *NameBuffer, sequence: u64, binding: attempt.AttemptBinding, part: Part) []const u8 {
+pub fn nameFor(buffer: *NameBuffer, sequence: u64, binding: anytype, part: Part) []const u8 {
     return std.fmt.bufPrint(buffer, "response-{d}-{d}-{d}{s}", .{
         sequence, binding.operation_id, binding.attempt_ordinal, suffixes[@backingInt(part)],
     }) catch unreachable;
@@ -34,7 +34,6 @@ pub fn parse(name: []const u8) ?Name {
     for (&values) |*value| value.* = std.fmt.parseInt(u64, fields.next() orelse return null, 10) catch return null;
     if (fields.next() != null or values[0] == 0) return null;
     const parsed: Name = .{ .sequence = values[0], .binding = .{
-        .turn_id = 0,
         .operation_id = values[1],
         .attempt_ordinal = values[2],
     }, .part = part };
@@ -44,7 +43,7 @@ pub fn parse(name: []const u8) ?Name {
 }
 
 test "a failed response's files are named by sequence and attempt, and nothing else parses" {
-    const binding: attempt.AttemptBinding = .{ .turn_id = 0, .operation_id = 22, .attempt_ordinal = 3 };
+    const binding: Key = .{ .operation_id = 22, .attempt_ordinal = 3 };
     for ([_]Part{ .body, .metadata, .body_tmp, .metadata_tmp }) |part| {
         var buffer: NameBuffer = undefined;
         const name = nameFor(&buffer, 7, binding, part);

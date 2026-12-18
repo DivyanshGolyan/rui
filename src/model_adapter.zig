@@ -2991,6 +2991,7 @@ test "preparation integrity follows live readers and rejects a foreign binding" 
     try preparation.checkIntegrity(binding);
 
     const foreign = store.AttemptBinding{
+        .session = binding.session,
         .turn_id = binding.turn_id,
         .operation_id = binding.operation_id + 1,
         .attempt_ordinal = binding.attempt_ordinal,

@@ -91,7 +91,7 @@ pub const Name = naming.Name;
 const nameFor = naming.nameFor;
 const parse = naming.parse;
 
-pub const Record = struct { sequence: u64, binding: attempt.AttemptBinding, bytes: u64 };
+pub const Record = struct { sequence: u64, binding: naming.Key, bytes: u64 };
 
 pub const Ledger = struct {
     records: []Record,
@@ -200,7 +200,7 @@ test "failed response eviction is oldest first under both bounds" {
 test "the ledger sums each record's files and takes the sequence after the highest" {
     var records: [2]Record = undefined;
     var ledger: Ledger = .{ .records = &records };
-    const a: attempt.AttemptBinding = .{ .turn_id = 0, .operation_id = 1, .attempt_ordinal = 1 };
+    const a: naming.Key = .{ .operation_id = 1, .attempt_ordinal = 1 };
     try ledger.add(.{ .sequence = 5, .binding = a, .part = .metadata }, 10);
     try ledger.add(.{ .sequence = 2, .binding = a, .part = .body }, 7);
     try ledger.add(.{ .sequence = 5, .binding = a, .part = .body }, 30);
@@ -217,7 +217,7 @@ test "the ledger sums each record's files and takes the sequence after the highe
 }
 
 test "an export picks its attempt's one metadata file" {
-    const binding: attempt.AttemptBinding = .{ .turn_id = 11, .operation_id = 22, .attempt_ordinal = 3 };
+    const binding: attempt.AttemptBinding = .{ .session = "abcdef".*, .turn_id = 11, .operation_id = 22, .attempt_ordinal = 3 };
     const Case = struct { names: []const []const u8, chosen: anyerror!u64 };
     const cases = [_]Case{
         .{ .names = &.{}, .chosen = error.FailedResponseNotFound },
@@ -243,7 +243,7 @@ test "a body is complete only when copied whole from a complete transfer" {
 }
 
 test "a record's metadata vouches for its own body only with its attempt, a capped length and a digest" {
-    const binding: attempt.AttemptBinding = .{ .turn_id = 11, .operation_id = 22, .attempt_ordinal = 3 };
+    const binding: attempt.AttemptBinding = .{ .session = "abcdef".*, .turn_id = 11, .operation_id = 22, .attempt_ordinal = 3 };
     const digest_hex = "abababababababababababababababababababababababababababababababab";
     const good = "{\"operation\":\"22\",\"attempt\":\"3\",\"turn\":\"11\",\"status\":\"complete\",\"body\":\"response-4-22-3.body\",\"retained_bytes\":\"9\",\"retained_sha256\":\"" ++ digest_hex ++ "\",\"extra\":1}";
     const Case = struct { metadata: []const u8, only: bool = false, want: Invalid!?u64 };
@@ -286,7 +286,7 @@ test "a record's metadata vouches for its own body only with its attempt, a capp
 test "metadata vouches for a body only when it was copied, and names a request id only when it is UTF-8" {
     const digest: [32]u8 = @splat(0xab);
     const hex = "abababababababababababababababababababababababababababababababab";
-    const binding: attempt.AttemptBinding = .{ .turn_id = 11, .operation_id = 22, .attempt_ordinal = 3 };
+    const binding: attempt.AttemptBinding = .{ .session = "abcdef".*, .turn_id = 11, .operation_id = 22, .attempt_ordinal = 3 };
     const head = "{\"operation\":\"22\",\"attempt\":\"3\",\"turn\":\"11\",\"code\":\"c\",";
     const Row = struct { failure: Failure = .{ .binding = binding, .code = "c" }, transfer: Transfer = .complete, length: u64 = 10, kept: u64 = 10, omission: ?anyerror = null, status: Status, want: []const u8 };
     for ([_]Row{
