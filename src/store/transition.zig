@@ -182,6 +182,11 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             return r.get().writer.positions(head);
         }
 
+        pub fn activityPosition(r: *Self, head: rsql.SessionHead) !u64 {
+            transacts("places Activity without changing obligations");
+            return r.get().writer.activityPosition(head);
+        }
+
         pub fn stopped(r: *Self, head: rsql.SessionHead) void {
             transacts("marks a stop");
             r.get().writer.stopped(head);

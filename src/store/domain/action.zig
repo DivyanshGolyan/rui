@@ -13,7 +13,6 @@ const tool_name = @import("../../tool_name.zig");
 const idempotency_key = @import("../../idempotency_key.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 const change_ring = @import("../../change_ring.zig");
-const link_probe = @import("../../link_probe.zig");
 const ready_set = @import("../../ready_set.zig");
 const session_id = @import("../../session_id.zig");
 const app_call = @import("app_call.zig");
@@ -30,7 +29,6 @@ const sqlite = @import("../sqlite.zig");
 const store_access = @import("../access.zig");
 const transition = @import("../transition.zig");
 const turn_domain = @import("turn.zig");
-const forward_domain = @import("forward.zig");
 const agents_md = @import("agents_md.zig");
 const ContentReference = content_domain.ContentReference;
 const Faults = store_core.Faults;
@@ -508,7 +506,6 @@ pub const CoreActionInput = struct {
 };
 
 pub const CoreWork = union(enum) {
-    forward: u64,
     auto_deny: struct { action_id: u64, session: Bounded(session_id.max_reference_bytes) },
     action: CoreActionInput,
     mcp: ReadyAction,
@@ -521,12 +518,10 @@ pub const CoreWork = union(enum) {
 pub const unavailable_arguments_text = "Failed, not run: this call's arguments are no longer in the Store.";
 
 pub const CoreSelection = struct {
-    links: WorkProbe = .{},
     declined: message_declined_action.Result = undefined,
     ready: next_ready_action.Result = undefined,
 
     pub fn queue(selection: *CoreSelection, a: anytype, capacity: Capacity, picks: ?*const Picks) void {
-        selection.links.queue(a);
         if (picks) |chosen| {
             if (chosen.declined) |action_id| a.read(declined_action_at, .{ .action_id = action_id }, &selection.declined) else selection.declined = null;
         } else a.read(message_declined_action, .{}, &selection.declined);
@@ -534,28 +529,45 @@ pub const CoreSelection = struct {
     }
 };
 
-pub const WorkProbe = struct {
-    forward: forward_domain.next.Result = null,
-    seen: ?u64 = null,
-
-    pub fn queue(probe: *WorkProbe, a: anytype) void {
-        probe.* = .{};
-        if (a.store.links().quiet()) return;
-        probe.seen = a.store.links().writes;
-        a.read(forward_domain.next, .{}, &probe.forward);
-    }
-
-    pub fn settle(probe: *const WorkProbe, links: *link_probe.State) void {
-        links.found(probe.seen orelse return, probe.linked());
-    }
-
-    pub fn linked(probe: *const WorkProbe) bool {
-        return probe.forward != null;
-    }
-};
-
 fn readyAction(found: *const @typeInfo(next_ready_action.Result).optional.child) ReadyAction {
     return .{ .action_id = found.action_id.get(), .runner = found.runner, .background = found.background, .server = if (found.runner == .mcp) found.server else .{} };
+}
+
+const claimed_arguments = rsql.Read(.{
+    .sql = "SELECT arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++
+        reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" }) ++
+        " FROM action_operation action JOIN session s ON s.session_ref=action.session_ref " ++
+        "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id " ++
+        "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
+        content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++ content_domain.Field.join("name", "tool_call.name_content_id") ++
+        content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++ content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++
+        "WHERE action.action_id=?1 AND action.session_ref=?2 AND s.created_seq=?3 AND action.peer_outbox_id=?4 AND action.resolution_code IS NULL",
+    .Args = struct { action: u64, sender: []const u8, birth: u64, claim: u64 },
+    .Row = struct {
+        arguments_content: ?rsql.Positive,
+        arguments_form: ?u8,
+        consistent: bool,
+        field_metadata: activity_read.FieldCertificate.Bytes,
+        length0: ?u64,
+        digest0: ?[32]u8,
+        private0: ?bool,
+        length1: ?u64,
+        digest1: ?[32]u8,
+        private1: ?bool,
+        length2: ?u64,
+        digest2: ?[32]u8,
+        private2: ?bool,
+    },
+    .cardinality = .optional,
+});
+
+pub fn claimedArguments(a: anytype, args: claimed_arguments.Args) !?content_domain.StoredContent {
+    var saved: claimed_arguments.Result = null;
+    a.read(claimed_arguments, args, &saved);
+    try a.run();
+    const found = saved orelse return null;
+    if (found.arguments_content == null) return null;
+    return try certifiedArguments(found);
 }
 
 fn certifiedArguments(found: anytype) error{CorruptStore}!content_domain.StoredContent {
@@ -570,12 +582,10 @@ pub fn nextCoreWork(a: anytype, capacity: Capacity, picks: ?*const Picks, missed
     var selection: CoreSelection = .{};
     selection.queue(a, capacity, picks);
     try a.run();
-    selection.links.settle(a.store.links());
-    if (picks) |chosen| if (!selection.links.linked()) {
+    if (picks) |chosen| {
         missed.* = chosen.missed(selection.ready, selection.declined);
         if (missed.any()) return null;
-    };
-    if (selection.links.forward) |owed| return .{ .forward = owed.inbox_id.get() };
+    }
     if (selection.declined) |found| return .{ .auto_deny = .{ .action_id = found.action_id.get(), .session = found.session } };
     const found = if (selection.ready) |*row| row else return null;
     if (found.arguments_gone) return .{ .unavailable_arguments = readyAction(found) };
@@ -933,18 +943,35 @@ pub fn readLocalExecutionInput(a: anytype, comptime runner: tool_defs.Runner, bi
     out.timeout_ms = row.timeout_ms.get();
 }
 
-pub const core_facts = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT " ++ rsql.session_head_columns ++ ",action.background_position IS NOT NULL AS background," ++
-        rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ coreCaseSql(4) ++
-        "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
-        "JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
-        "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND operation.turn_id=?3 " ++
-        "AND action.authorized=1 AND " ++ action_read.unstarted("action") ++ " AND action.resolution_code IS NULL AND " ++ coreCallSql(4),
-    .Args = CoreNames.Args(struct { action_id: u64, parent_operation_id: u64, turn_id: u64 }),
-    .Row = struct { session: rsql.SessionHead, background: bool, stopped: bool, tool: CoreTool },
-    .cardinality = .optional,
+pub const core_facts = CoreFacts(false);
+pub const sending_facts = CoreFacts(true);
+
+fn CoreFacts(comptime with_birth: bool) type {
+    return rsql.Read(.{
+        .loop_debt = true,
+        .sql = "SELECT " ++ rsql.session_head_columns ++ (if (with_birth) ",s.created_seq" else "") ++ ",action.background_position IS NOT NULL AS background," ++
+            rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ coreCaseSql(4) ++
+            "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
+            "JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
+            "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND operation.turn_id=?3 " ++
+            "AND action.authorized=1 AND " ++ action_read.unstarted("action") ++ " AND action.resolution_code IS NULL AND " ++ coreCallSql(4),
+        .Args = CoreNames.Args(struct { action_id: u64, parent_operation_id: u64, turn_id: u64 }),
+        .Row = if (with_birth) struct { session: rsql.SessionHead, created_seq: u64, background: bool, stopped: bool, tool: CoreTool } else struct { session: rsql.SessionHead, background: bool, stopped: bool, tool: CoreTool },
+        .cardinality = .optional,
+    });
+}
+
+const claim_peer_action = rsql.Write(.{
+    .sql = "UPDATE action_operation SET peer_outbox_id=?4 WHERE action_id=?1 AND parent_operation_id=?2 AND session_ref=@session(?3) " ++
+        "AND authorized=1 AND resolution_code IS NULL AND " ++ action_read.unstarted(""),
+    .Args = struct { action_id: u64, parent_operation_id: u64, session: rsql.SessionHead, outbox_id: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleActionAttemptBinding } },
 });
+
+pub fn claimPeerAction(r: anytype, binding: ActionAttemptBinding, session: rsql.SessionHead, outbox_id: u64) !void {
+    r.write(claim_peer_action, .{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .session = session, .outbox_id = outbox_id });
+    (try r.positions(session)).event(.action_attempted);
+}
 
 pub const claimed_action = rsql.Read(.{
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",action.parent_operation_id,operation.turn_id,action.background_position IS NOT NULL AS background " ++
