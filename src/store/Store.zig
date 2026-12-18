@@ -190,6 +190,13 @@ pub const Store = struct {
         return self.mail.poll(self, null, captured, faults);
     }
 
+    pub fn emptyMail(self: *Store) ?*std.EnumSet(Shard.MailIndex) {
+        std.debug.assert(self.queue().owned());
+        const lane = self.shard();
+        if (lane.slice.count != 1 or lane.batch != .none or self.isFenced() or self.redoPending()) return null;
+        return &lane.empty_mail;
+    }
+
     pub fn mailState(self: *Store) *MailState {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).pump;
     }
@@ -946,6 +953,7 @@ pub const Store = struct {
         self.shard().transaction = .{};
         const values = self.identities();
         values.peer_mail.forget();
+        self.shard().forgetEmptyMail();
         values.survey.kept = .none;
         lane.ready.distrust();
         BatchExecutor.loadIdentities(self) catch |err| {
@@ -3708,6 +3716,9 @@ const Loss = struct {
 };
 
 pub const Shard = struct {
+    const MailIndex = enum { pairs, results };
+
+    empty_mail: std.EnumSet(MailIndex) = .empty,
     slice: store_slice.Slice = .whole,
     batch: write_batch.State = .none,
     transaction: Transaction = .{},
@@ -3725,6 +3736,10 @@ pub const Shard = struct {
         announce_peer: bool = false,
         announce_control: bool = false,
     };
+
+    pub fn forgetEmptyMail(shard: *Shard) void {
+        shard.empty_mail = .empty;
+    }
 
     fn useScratch(shard: *Shard, use: ScratchUse) void {
         std.debug.assert(use == .none or shard.scratch_use == .none or shard.scratch_use == use);

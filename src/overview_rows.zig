@@ -46,6 +46,6 @@ pub fn edge(raw: *const anyopaque, side: @import("widgets/List.zig").List(view.T
 pub fn row(raw: *const anyopaque, index: usize, arena: std.mem.Allocator) std.mem.Allocator.Error!GroupedList.Row {
     const self: *const Self = @ptrCast(@alignCast(raw));
     const built = (try view.Lines.at(arena, self.state, index, self.width, self.caps, self.frame)).?;
-    const marked = if (built.target) |target| target == .open and self.state.marked(target.open) else false;
+    const marked = if (built.target) |target| target == .open and self.state.showsMarks() and self.state.marked(target.open) else false;
     return .{ .marked = marked, .segments = built.segments, .excerpt = built.excerpt, .heading = built.heading, .date = built.date, .target = built.target, .alternate_target = built.alternate, .regions = built.regions };
 }

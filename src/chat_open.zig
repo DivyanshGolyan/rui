@@ -51,7 +51,9 @@ pub const Visits = struct {
 
     pub fn retry(self: *Visits, previous: Visit) Visit {
         self.request(previous.goal);
-        return self.accept(previous.goal.chat());
+        var visit = self.accept(previous.goal.chat());
+        visit.focus = previous.focus;
+        return visit;
     }
     pub fn accept(self: *Visits, reference: [@import("session_id.zig").bytes]u8) Visit {
         const goal = self.outgoing orelse Destination{ .session = reference };
@@ -65,8 +67,9 @@ pub const Visible = enum { none, list, chat, transient_chat };
 
 pub const Handoff = struct {
     pub const Origin = union(enum) { list, prospect, chat: [@import("session_id.zig").bytes]u8 };
+    pub const List = enum { unfocused, sidebar, whole };
     origin: Origin,
-    list_visible: bool,
+    list: List,
     visit: ?Visit = null,
     resident: ?[@import("session_id.zig").bytes]u8 = null,
 
@@ -93,19 +96,19 @@ pub const Handoff = struct {
                 self.note(.selected);
             },
             .restoring => |search| if (self.visit) |*visit| {
-                visit.focus = if (search) .search else if (self.list_visible) .list else .chat;
+                visit.focus = if (search) .search else if (self.list != .unfocused) .list else .chat;
             },
             .bound => {},
             .unbound => self.resident = null,
         }
     }
 
-    pub fn start(visible: Visible, from: ?[@import("session_id.zig").bytes]u8, started_ns: u64) ?Handoff {
+    pub fn start(visible: Visible, list_focused: bool, from: ?[@import("session_id.zig").bytes]u8, started_ns: u64) ?Handoff {
         if (visible == .none) return null;
         return .{
             .started_ns = started_ns,
             .resident = from,
-            .list_visible = visible == .list,
+            .list = if (visible == .list) .whole else if (list_focused) .sidebar else .unfocused,
             .origin = if (from) |id| .{ .chat = id } else if (visible == .list) .list else .prospect,
         };
     }
@@ -114,7 +117,7 @@ pub const Handoff = struct {
         destination_on_cancel: Origin,
         visit: ?Visit,
         resident: ?[@import("session_id.zig").bytes]u8,
-        list_visible: bool,
+        list: List,
         show_rejection: bool,
     };
 
@@ -123,7 +126,7 @@ pub const Handoff = struct {
             .destination_on_cancel = self.origin,
             .visit = self.visit,
             .resident = self.resident,
-            .list_visible = self.list_visible,
+            .list = self.list,
             .show_rejection = self.rejection == .current,
         };
     }
@@ -145,7 +148,7 @@ pub const Handoff = struct {
         const self = pending.?;
         switch (input) {
             .other => return .pass,
-            .pointer => |in_list| return if (self.list_visible) .list else if (in_list) .pass else .ignore,
+            .pointer => |in_list| return if (self.list == .whole) .list else if (in_list) .pass else .ignore,
             .paste_start => {},
             .paste_end => return .pass,
             .key => |intent| if (intent) |action| switch (action) {
@@ -546,9 +549,9 @@ test "which read goes ahead when the reader is free, and what a scroll cancels" 
 test "navigation drains rejected paste across retarget, removal, covers and all pointer actions" {
     const app_input = @import("app_input.zig");
     const origins = [_]Handoff{
-        Handoff.start(.list, null, 0).?,
-        Handoff.start(.chat, null, 0).?,
-        Handoff.start(.chat, "aaaaaa".*, 0).?,
+        Handoff.start(.list, false, null, 0).?,
+        Handoff.start(.chat, false, null, 0).?,
+        Handoff.start(.chat, false, "aaaaaa".*, 0).?,
     };
     for (origins) |origin| for ([_]bool{ false, true }) |replace| {
         var state: app_input.State = .{};
@@ -558,7 +561,7 @@ test "navigation drains rejected paste across retarget, removal, covers and all 
         first = origin;
         try std.testing.expectEqual(Handoff.Effect.reject, Handoff.route(&state, &first, .paste_start));
         try std.testing.expect(state.inPaste() and first.view().show_rejection);
-        var next = Handoff.start(.chat, "bbbbbb".*, 0).?;
+        var next = Handoff.start(.chat, false, "bbbbbb".*, 0).?;
         const pending = if (replace) &next else null;
         for ([_]?*Handoff{ &first, pending }) |current| {
             for ([_]Handoff.Input{ .{ .pointer = true }, .{ .pointer = false }, .{ .key = .overview }, .{ .key = .pane }, .{ .key = .escape }, .{ .key = .exit }, .{ .key = null } }) |input| {
@@ -579,7 +582,7 @@ test "navigation replaces the visit without losing the original location or reus
     const b = "bbbbbb".*;
     const goal: Destination = .{ .match = .{ .session = b, .position = 23, .ordinal = 2 } };
     for ([_]Visible{ .chat, .list }) |origin| {
-        var pending = Handoff.start(origin, a, 0).?;
+        var pending = Handoff.start(origin, false, a, 0).?;
         visits.request(goal);
         const first = visits.accept(b);
         pending.update(.{ .select = first });
@@ -591,7 +594,7 @@ test "navigation replaces the visit without losing the original location or reus
         pending.update(.{ .select = visits.accept(a) });
         pending.update(.{ .restoring = true });
         const restored = pending.view();
-        try std.testing.expectEqual(origin == .list, restored.list_visible);
+        try std.testing.expectEqual(origin == .list, restored.list == .whole);
         try std.testing.expectEqual(a, restored.resident.?);
         try std.testing.expect(restored.visit.?.matches(a));
         try std.testing.expectEqual(.search, restored.visit.?.requestedFocus());
@@ -709,7 +712,7 @@ pub const Projection = struct {
     pub fn holdsList(self: Projection, handoff: Handoff, wide: bool) bool {
         if (self.showing() != .held) return false;
         const origin = handoff.view();
-        return origin.list_visible or (!wide and wantsSearch(origin));
+        return origin.list == .whole or (!wide and wantsSearch(origin));
     }
 
     fn wantsSearch(origin: Handoff.View) bool {
@@ -731,7 +734,7 @@ test "navigation projection interleaves retarget and rejected paste with every p
     for (std.enums.values(Landing)) |before| for (std.enums.values(Landing)) |after| for (std.enums.values(Interruption)) |interruption| {
         var input: @import("app_input.zig").State = .{};
         var visits: Visits = .{};
-        var handoff = Handoff.start(.chat, "aaaaaa".*, 0).?;
+        var handoff = Handoff.start(.chat, false, "aaaaaa".*, 0).?;
         var projection: Projection = .{};
         const first = visits.accept("bbbbbb".*);
         projection.update(&handoff, .{ .select = first });
@@ -806,7 +809,7 @@ test "navigation binds only the current resident and rejects delayed restoration
 
 test "navigation projection requires the requested live surface and permits Search before binding" {
     const ui = @import("app_input.zig");
-    var handoff = Handoff.start(.chat, "aaaaaa".*, 0).?;
+    var handoff = Handoff.start(.chat, false, "aaaaaa".*, 0).?;
     var visits: Visits = .{};
     var projection: Projection = .{};
     var input: ui.State = .{};
@@ -836,7 +839,7 @@ test "navigation projection requires the requested live surface and permits Sear
 
 test "navigation a visible recovery notice grants retry even after Search takes sidebar focus" {
     const ui = @import("app_input.zig");
-    var handoff = Handoff.start(.chat, "aaaaaa".*, 0).?;
+    var handoff = Handoff.start(.chat, false, "aaaaaa".*, 0).?;
     var visits: Visits = .{};
     var projection: Projection = .{};
     var input: ui.State = .{};
