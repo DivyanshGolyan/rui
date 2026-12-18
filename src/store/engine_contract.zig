@@ -2399,6 +2399,16 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     var storage: Store = undefined;
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
+    const MailClock = struct {
+        fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            if (clock == .real) return .{ .nanoseconds = 1_800_000_000 * std.time.ns_per_s };
+            return std.testing.io.vtable.now(userdata, clock);
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = MailClock.now;
+    storage.io.vtable = &vtable;
+    defer storage.io = std.testing.io;
     var meter: RoundMeter = .{ .storage = &storage, .checked = !case.rerun };
     var replies: store_testing.ReplyDigest = .init(std.testing.allocator);
     defer replies.deinit();

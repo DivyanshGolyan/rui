@@ -673,6 +673,7 @@ pub fn historyLoad(text: []const u8, unchecked: bool) !void {
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
     _ = connection() orelse return error.MysqlUnavailable;
+    defer restoreNamed("USE " ++ database_sql);
     try load(history_sql, text, unchecked);
 }
 
@@ -714,6 +715,7 @@ pub fn historyFrom(shape: Shape, selector: []const u8, fill: Fill) !void {
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
     _ = connection() orelse return error.MysqlUnavailable;
+    defer restoreNamed("USE " ++ database_sql);
     var template_buffer: [64]u8 = undefined;
     const template = try std.fmt.bufPrint(&template_buffer, "{s}_{d}{s}", .{ names.history_template, shape.format, if (shape.seeded) "b" else "n" });
     if (!templateBuilt(shape)) {
@@ -829,6 +831,7 @@ pub fn historyExpectUpgraded(selector: []const u8, compare_rows: bool) !void {
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
     _ = connection() orelse return error.MysqlUnavailable;
+    defer restoreNamed("USE " ++ database_sql);
     try setupNamed("DROP DATABASE IF EXISTS " ++ history_fresh_sql ++ ";CREATE DATABASE " ++ history_fresh_sql);
     try load(history_fresh_sql, schema.ddl(.mysql), false);
     try load(history_fresh_sql, store_testing.expected_mysql_rows, true);
