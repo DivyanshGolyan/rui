@@ -154,6 +154,17 @@ pub fn movesControl(comptime sql: []const u8) bool {
     return comptime rsql.writesInput(sql, &control_inputs);
 }
 
+const mail_eligibility_inputs = [_]rsql.Input{
+    .{ .table = "session", .columns = &.{ "archive_seq", "import_id", "import_sealed_at", "birth_id" } },
+    .{ .table = "command", .columns = &.{ "selected_turn_id", "action_cutoff", "session_ref" } },
+    .{ .table = "turn", .columns = &.{"outcome_position"} },
+    .{ .table = "action_operation", .columns = &.{ "acceptance_position", "peer_outbox_id", "resolved_at" } },
+};
+
+pub fn movesMailEligibility(comptime sql: []const u8) bool {
+    return comptime rsql.writesInput(sql, &mail_eligibility_inputs);
+}
+
 test "only writes to what a dispatch handoff reads, an attempted Action's or model call's stop or resolution, move its control" {
     const cases = [_]struct { sql: []const u8, moves: bool }{
         .{ .sql = "INSERT INTO command(command_key,session_ref,admission_cutoff) VALUES(?1,@session(?2),?3)", .moves = true },
@@ -171,6 +182,21 @@ test "only writes to what a dispatch handoff reads, an attempted Action's or mod
         .{ .sql = "UPDATE model_call SET auth_refresh_claimed=1 WHERE operation_id=?1", .moves = false },
     };
     inline for (cases) |case| try std.testing.expectEqual(case.moves, comptime movesControl(case.sql));
+}
+
+test "only writes to what a parked mail target's eligibility reads move mail eligibility" {
+    const cases = [_]struct { sql: []const u8, moves: bool }{
+        .{ .sql = "UPDATE session SET archive_seq=?2 WHERE session_ref=@session(?1)", .moves = true },
+        .{ .sql = "UPDATE session SET updated_at=?2,label=label WHERE session_ref=@session(?1)", .moves = false },
+        .{ .sql = "INSERT INTO command(command_key,selected_turn_id,session_ref) VALUES(?1,?2,@session(?3))", .moves = true },
+        .{ .sql = "INSERT INTO command(command_key,kind,action_id) VALUES(?1,?2,?3)", .moves = false },
+        .{ .sql = "UPDATE turn SET outcome_position=?2 WHERE turn_id=?1", .moves = true },
+        .{ .sql = "UPDATE turn SET outcome_code=?2 WHERE turn_id=?1 AND outcome_position IS NULL", .moves = false },
+        .{ .sql = "UPDATE action_operation SET resolved_at=@now WHERE action_id=?1", .moves = true },
+        .{ .sql = "UPDATE action_operation SET attempt_ordinal=?2 WHERE action_id=?1 AND resolved_at=0", .moves = false },
+        .{ .sql = "UPDATE model_call SET resolution_code=?2 WHERE operation_id=?1", .moves = false },
+    };
+    inline for (cases) |case| try std.testing.expectEqual(case.moves, comptime movesMailEligibility(case.sql));
 }
 
 const head_inputs = [_]rsql.Input{

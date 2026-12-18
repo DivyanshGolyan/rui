@@ -1,5 +1,6 @@
 const std = @import("std");
-const Id = @import("../change_ring.zig").Id;
+const change_ring = @import("../change_ring.zig");
+const Id = change_ring.Id;
 const lanes = @import("../store_slice.zig");
 const Pair = @import("session_mail.zig").Pair;
 
@@ -11,6 +12,31 @@ pub const Key = struct {
 
     pub fn of(pair: Pair) Key {
         return .{ .sender = pair.from.ref, .target = pair.to.ref };
+    }
+};
+
+pub const BlockedTargets = struct {
+    refs: [credit]Id = undefined,
+    len: u8 = 0,
+    overflow: bool = false,
+
+    pub fn add(self: *BlockedTargets, ref: Id) void {
+        for (self.refs[0..self.len]) |stored| if (std.mem.eql(u8, &stored, &ref)) return;
+        if (self.len == credit) {
+            self.overflow = true;
+            return;
+        }
+        self.refs[self.len] = ref;
+        self.len += 1;
+    }
+
+    pub fn affected(self: *const BlockedTargets, touched: *const change_ring.Touched, scoped: bool) bool {
+        if (self.len == 0) return false;
+        if (self.overflow or !scoped or touched.everything or touched.count == 0) return true;
+        for (touched.listed()) |entry| {
+            for (self.refs[0..self.len]) |stored| if (std.mem.eql(u8, &stored, &entry.session)) return true;
+        }
+        return false;
     }
 };
 
@@ -185,4 +211,41 @@ test "Session mail parks a blocked pair, rotates senders and retains notices dur
         try ready.notice(std.testing.allocator, a);
         try std.testing.expectEqual(a, ready.poll().by_lane[0].keys[0]);
     }
+}
+
+test "Blocked targets wake only for a touched parked session, and saturate without evicting" {
+    const parked = keyFor(0).target;
+    const other = keyFor(1).target;
+    var blocked: BlockedTargets = .{};
+    var touched: change_ring.Touched = .{};
+    try std.testing.expect(!blocked.affected(&touched, true));
+    blocked.add(parked);
+    blocked.add(parked);
+    try std.testing.expectEqual(1, blocked.len);
+    touched.add(.{ .session = other, .workspace = 1 });
+    try std.testing.expect(!blocked.affected(&touched, true));
+    touched = .{};
+    touched.add(.{ .session = other, .workspace = 1 });
+    touched.add(.{ .session = parked, .workspace = 1 });
+    try std.testing.expect(blocked.affected(&touched, true));
+    try std.testing.expect(blocked.affected(&touched, false));
+    touched = .{};
+    try std.testing.expect(blocked.affected(&touched, true));
+    touched = .{ .everything = true };
+    try std.testing.expect(blocked.affected(&touched, true));
+    blocked = .{};
+    try std.testing.expect(!blocked.affected(&touched, true));
+
+    var full: BlockedTargets = .{};
+    for (0..credit + 1) |i| full.add(keyFor(i).target);
+    const first = keyFor(0).target;
+    try std.testing.expect(full.overflow);
+    try std.testing.expectEqual(credit, full.len);
+    try std.testing.expectEqualSlices(u8, &first, &full.refs[0]);
+    touched = .{};
+    touched.add(.{ .session = other, .workspace = 1 });
+    try std.testing.expect(full.affected(&touched, true));
+    full = .{};
+    try std.testing.expect(!full.overflow);
+    try std.testing.expect(!full.affected(&touched, true));
 }

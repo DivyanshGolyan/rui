@@ -734,6 +734,7 @@ pub const Store = struct {
 
     fn mailCommitted(self: *Store) void {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
+        self.shard().blocked_mail = .{};
         _ = owned.mail_generation.fetchAdd(1, .release);
         if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
     }
@@ -3587,6 +3588,7 @@ pub const Shard = struct {
     batch: write_batch.State = .none,
     transaction: Transaction = .{},
     touched: change_ring.Touched = .{},
+    blocked_mail: mail_ready.BlockedTargets = .{},
     heads_read: rsql.HeadsRead = .{},
     release_bulk_memory: bool = false,
     scratch_use: ScratchUse = .none,

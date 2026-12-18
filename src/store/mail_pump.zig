@@ -78,7 +78,9 @@ fn discoverResultsHeld(self: *Store, cursor: ?Id) !tree.DiscoverHeld.Result {
 }
 
 fn drainResultHeld(self: *Store, target: protocol.Birth, captured: ?*const Capture, faults: core.Faults) !tree.Drain.Result {
-    return transition.apply(self, tree.Drain, .{ .target = target, .captured = captured }, faults);
+    const result = try transition.apply(self, tree.Drain, .{ .target = target, .captured = captured }, faults);
+    if (result == .blocked) self.shard().blocked_mail.add(target.ref);
+    return result;
 }
 
 fn heldReferenceHeld(self: *Store, target: protocol.Birth, arena: std.mem.Allocator) !?content.ContentReference {
@@ -138,7 +140,12 @@ fn receive(db: *Store, comptime Hook: type, keys: []const ready.Key, hook: *Hook
     const Job = struct {
         fn receiveMailHeld(self: *Store, input: Receive.Input, initial: Hook, inject: core.Faults) !mail.Results {
             input.hook.* = initial;
-            return transition.apply(self, Receive, input, inject);
+            const results = try transition.apply(self, Receive, input, inject);
+            for (input.keys, results[0..input.keys.len]) |key, result| switch (result) {
+                .blocked => self.shard().blocked_mail.add(key.target),
+                .empty, .delivered => {},
+            };
+            return results;
         }
     };
     var scratch: mail.Scratch = undefined;

@@ -1721,6 +1721,8 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                             a.mail_changed = true;
                         } else if (comptime @import("builtin").is_test and std.mem.eql(u8, target, "session_outbox")) {
                             a.peerChanged();
+                        } else if (comptime session_facts.movesMailEligibility(S.text)) {
+                            if (a.store.shard().blocked_mail.affected(a.store.touchedSessions(), S.session_fields.len != 0)) a.mail_changed = true;
                         }
                     }
                     const expected: pass_plan.Expect = switch (S.expect) {
