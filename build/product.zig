@@ -496,6 +496,12 @@ pub fn addSettingsReader(b: *std.Build, root: []const u8, target: std.Build.Reso
     return module;
 }
 
+pub fn addClientReader(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Module {
+    const module = addSettingsReader(b, "src/client.zig", target);
+    addHostIdentity(b, module);
+    return module;
+}
+
 pub fn configureSettingsImports(b: *std.Build, module: *std.Build.Module) void {
     module.addImport("url", addUrl(b));
     module.addImport("mysql_limits", addMysqlLimits(b));
@@ -767,7 +773,11 @@ fn configureHostLaunch(b: *std.Build, compile: *std.Build.Step.Compile) void {
         .file = b.path("src/host_launch.c"),
         .flags = native_c_flags,
     });
-    compile.root_module.addCSourceFile(.{
+    addHostIdentity(b, compile.root_module);
+}
+
+fn addHostIdentity(b: *std.Build, module: *std.Build.Module) void {
+    module.addCSourceFile(.{
         .file = b.path("src/host_identity.c"),
         .flags = native_c_flags,
     });

@@ -7,9 +7,13 @@ A draft runs only the plan job, so Codex rounds do not cancel full CI runs.
 (a fix for a red main, or a PR other open PRs wait on). Merge still requires
 current-candidate admission and the Codex evidence in CODING_STANDARDS.md.
 
-  open_pr.py open --title TITLE --body-file FILE [--base main] [--ready]
+  open_pr.py open --title TITLE --body-file FILE [--base main] [--ready] [--separate-red REASON]
   open_pr.py ready
   open_pr.py review [--pr N] --reviewer MODEL (--head SHA [--findings FILE] | --fixed)
+
+`open` refuses a second fix for the same red main while the first fix PR is active: a PR claims
+"main" when its title starts "Fix main" and claims each open main-red issue its body closes. The claim
+lapses 30 minutes after that PR's last update, so a silent claimant cannot block the fix.
 
 `review` posts the pr-reviewer agent's verdict, labelled with the model that ran it, as the
 interim-review-state:v1 comment that
@@ -19,14 +23,19 @@ its base is main, arms squash auto-merge, so it lands once admission is green.
 """
 import argparse
 import json
+import re
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
 from conflict_alert import gh, github, pages
 from pr_overlap import branch_changes, origin_repo, overlaps, report
-from pr_shape import ready_refusal as shape_ready_refusal, screens_required
+from pr_shape import CLOSING, ready_refusal as shape_ready_refusal, screens_required, visible_lines
+
+RED_LEASE = timedelta(minutes=30)
+RED_TITLE = re.compile(r"\s*fix\s+main\b", re.IGNORECASE)
 
 
 def create_args(repo, title, body, base, branch, draft):
@@ -132,6 +141,53 @@ def post_review(api, repo, pr, args, last_verdict, land=land_clean):
         return 1, f"{posted} Could not ready it or arm auto-merge: {(error.stderr or str(error)).strip()}"
 
 
+ISSUE_REF = re.compile(r"(?:https?://github\.com/(?P<url_repo>[^/\s]+/[^/\s]+)/(?:issues|pull)/|(?P<repo>[\w.-]+/[\w.-]+)?#)"
+                       r"(?P<number>[0-9]+)")
+
+
+def closed_numbers(body, repo):
+    text = "\n".join(visible_lines(body or ""))
+    numbers = set()
+    for match in CLOSING.finditer(text):
+        ref = ISSUE_REF.fullmatch(match["ref"])
+        named = ref["url_repo"] or ref["repo"] or repo
+        if named.lower() == repo.lower():
+            numbers.add(int(ref["number"]))
+    return numbers
+
+
+def red_targets(title, body, red_issues, repo):
+    targets = closed_numbers(body, repo) & red_issues
+    return targets | {"main"} if RED_TITLE.match(title or "") else targets
+
+
+def red_claim_refusal(targets, pulls, red_issues, repo, branch, now):
+    for pr in pulls:
+        head = pr["head"]
+        if head["ref"] == branch and (head["repo"] or {}).get("full_name") == repo:
+            continue
+        shared = targets & red_targets(pr["title"], pr["body"], red_issues, repo)
+        idle = now - datetime.fromisoformat(pr["updated_at"].replace("Z", "+00:00"))
+        if shared and idle < RED_LEASE:
+            names = ", ".join(sorted(target if target == "main" else f"#{target}" for target in shared))
+            left = int((RED_LEASE - idle).total_seconds() // 60) + 1
+            return (f"PR #{pr['number']} already fixes this red ({names}) and was updated "
+                    f"{int(idle.total_seconds() // 60)} min ago. Review or help that PR instead of opening a second fix; "
+                    f"its claim lapses in {left} min without an update. "
+                    "For a different red, pass --separate-red REASON.")
+    return None
+
+
+def red_claim(api, repo, branch, title, body, now):
+    if not RED_TITLE.match(title or "") and not closed_numbers(body, repo):
+        return None
+    red = {issue["number"] for issue in pages(api, f"repos/{repo}/issues?labels=main-red&state=open")
+           if "pull_request" not in issue}
+    if not (targets := red_targets(title, body, red, repo)):
+        return None
+    return red_claim_refusal(targets, pages(api, f"repos/{repo}/pulls?state=open"), red, repo, branch, now)
+
+
 def git(*args):
     result = subprocess.run(["git", *args], capture_output=True, text=True)
     return result.stdout.strip() if result.returncode == 0 else None
@@ -153,6 +209,8 @@ def main():
     opening.add_argument("--base", default="main")
     opening.add_argument("--ready", action="store_true",
                          help="open ready for review (red-main fixes and PRs others wait on only)")
+    opening.add_argument("--separate-red", metavar="REASON",
+                         help="open beside another active red-main fix because this PR fixes a different red")
     commands.add_parser("ready", help="mark this branch's draft ready to run its full selected suite")
     review = commands.add_parser("review", help="post the pr-reviewer agent's verdict on a PR (default: this branch's)")
     review.add_argument("--pr", type=int)
@@ -177,6 +235,10 @@ def main():
             needs_screens = screens_required(paths, base=f"origin/{args.base}")
             if refusal := shape_ready_refusal(paths, body, base=f"origin/{args.base}",
                                               needs=lambda *_, **__: needs_screens):
+                print(refusal, file=sys.stderr)
+                return 1
+            if not (args.separate_red or "").strip() and (
+                    refusal := red_claim(github, repo, branch, args.title, body, datetime.now(timezone.utc))):
                 print(refusal, file=sys.stderr)
                 return 1
             report(overlaps(github, repo, branch, paths, removed))

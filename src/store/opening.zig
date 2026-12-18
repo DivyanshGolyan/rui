@@ -80,8 +80,7 @@ pub fn deriveHeads(self: *Store) !void {
 }
 
 fn deriveHeadsHeld(lane: *store_core.Lane, after: []const u8, derived: *head_derivation.CheckHeads.Scratch) !?change_ring.Id {
-    const self = lane.host;
-    return transition.apply(lane, head_derivation.CheckHeads, .{ .after = after, .slice = self.shard().slice, .derived = derived }, .{});
+    return transition.apply(lane, head_derivation.CheckHeads, .{ .after = after, .derived = derived }, .{});
 }
 
 pub fn saveHostToolSet(self: *Store, offered: *const tool_record.HostToolSet) !void {
