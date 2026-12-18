@@ -862,6 +862,8 @@ test "store.mysql live store row repair rolls back with a refused ownership upda
         try root.query("SELECT " ++ comptime issued.mark() ++ "=(SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table ++ ") FROM store_lane");
         try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
     }
+    try root.query("SELECT count(*) FROM session_publication WHERE last_seq>=(SELECT coalesce(max(created_seq),0) FROM session)");
+    try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
     var reopened = try admitMetadata(name, name);
     defer reopened.close() catch unreachable;
     try std.testing.expectEqualStrings(&repaired_id, &reopened.state.store_id);
