@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -77,4 +78,32 @@ test("a failed final profile flush warns once without rejecting client close", a
 	await recorder.close();
 	assert.equal(warnings.mock.callCount(), 1);
 	assert.match(String(warnings.mock.calls[0]?.arguments[0]), /rui profile status/);
+});
+
+test("backpressure counts lost phase measurements with and without Host timing and retry", async t => {
+	const dir = mkdtempSync(join(tmpdir(), "rp-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const binary = join(dir, "rui");
+	writeFileSync(binary, '#!/bin/sh\necho 1\n/bin/cat < "$0.gate" >/dev/null\n/bin/cat > "$0.records"\n', { mode: 0o700 });
+	execFileSync("mkfifo", [`${binary}.gate`]);
+	for (const host of [false, true]) for (const retry of [false, true]) {
+		const recorder = await openRecorder(binary);
+		assert.ok(recorder);
+		const total = 16000;
+		try {
+			for (let i = 0; i < total; i++) {
+				const attempt = recorder.begin(retry ? 17n : 0n);
+				assert.ok(attempt);
+				attempt.finish(host ? [`${attempt.id},1,3,2`] : undefined);
+			}
+		} finally {
+			writeFileSync(`${binary}.gate`, "go");
+			await recorder.close();
+		}
+		const lines = readFileSync(`${binary}.records`, "utf8").trim().split("\n");
+		const loss = lines.pop();
+		assert.ok(lines.length > 0 && lines.length < total);
+		const phases = (host ? 4 : 2) + Number(retry);
+		assert.equal(loss, `0,${(total - lines.length) * phases}`);
+	}
 });
