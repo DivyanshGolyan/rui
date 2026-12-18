@@ -120,6 +120,7 @@ fn grown(result: std.Io.Writer.Error!void) error{OutOfMemory}!void {
 }
 
 pub const FindTools = struct {
+    pub const pass: transition.Pass = .wide;
     pub const rounds = transition.rounds(.{
         .facts = .{.always},
         .settings = .{.always},
