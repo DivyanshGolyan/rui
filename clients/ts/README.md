@@ -79,7 +79,7 @@ Startup probes and persistent Line traffic are outside this coverage.
 Use `rui profile status` to see disk usage and `rui profile read` to inspect recent records.
 Call `await rui.close()` to flush pending timings. `rui profile disable` stops recording across clients.
 Reconnect after clearing history or enabling again. If recording is disabled or the helper is unavailable,
-the SDK emits a warning and requests continue without profiling.
+the SDK emits a warning and requests continue without profiling. A failed final flush also warns that timings may be missing.
 
 Secret strings are a TypeScript input convenience: the pipe serializer wraps each as `{ value: "secret" }`.
 Explicit `{ value: "secret" }`, `{ file: "/private/key" }`, `{ env: "NAME" }`, and the generated owner/default forms are also accepted where the schema allows them.

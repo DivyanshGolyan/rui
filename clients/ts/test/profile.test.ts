@@ -56,3 +56,17 @@ test("profiling sends only attempt timings, treating missing or invalid Host dat
 		assert.match(line, new RegExp(`^${ids[index]},[0-9]+,17${index === 0 ? ",1,3,2" : ""}$`));
 	}
 });
+
+test("a failed final profile flush warns once without rejecting client close", async t => {
+	const dir = mkdtempSync(join(tmpdir(), "rp-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const binary = join(dir, "rui");
+	writeFileSync(binary, '#!/bin/sh\necho 1\n/bin/cat >/dev/null\nexit 1\n', { mode: 0o700 });
+	const warnings = t.mock.method(process, "emitWarning", () => {});
+	const recorder = await openRecorder(binary);
+	assert.ok(recorder);
+	recorder.begin(0n)?.finish();
+	await recorder.close();
+	assert.equal(warnings.mock.callCount(), 1);
+	assert.match(String(warnings.mock.calls[0]?.arguments[0]), /rui profile status/);
+});

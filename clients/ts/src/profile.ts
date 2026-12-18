@@ -22,7 +22,12 @@ function hostFields(id: string, headers?: string[]): string {
 }
 
 export async function openRecorder(binary: string): Promise<Recorder | undefined> {
-	const warn = () => process.emitWarning("Rui profiling unavailable or disabled. Check `rui profile status`.");
+	let warned = false;
+	const warn = () => {
+		if (warned) return;
+		warned = true;
+		process.emitWarning("Rui profiling unavailable or disabled. Timings may be missing. Check `rui profile status`.");
+	};
 	let child;
 	try {
 		child = spawn(binary, ["profile", "record"], { env: { HOME: process.env.HOME }, stdio: ["pipe", "pipe", "ignore"] });
@@ -39,10 +44,15 @@ export async function openRecorder(binary: string): Promise<Recorder | undefined
 		if (!closing) warn();
 		stdin.destroy();
 	};
-	const exited = new Promise<void>(resolve => child.once("close", () => { stop(); resolve(); }));
-	child.on("error", stop);
-	stdin.on("error", stop);
-	stdout.on("error", stop);
+	const exited = new Promise<void>(resolve => child.once("close", code => {
+		if (code !== 0) warn();
+		stop();
+		resolve();
+	}));
+	const fail = () => { warn(); stop(); };
+	child.on("error", fail);
+	stdin.on("error", fail);
+	stdout.on("error", fail);
 	stdout.on("end", stop);
 	const ready = await new Promise<boolean>(resolve => {
 		const timer = setTimeout(() => resolve(false), 2000);
