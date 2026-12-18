@@ -175,6 +175,8 @@ pub fn writeRecent(io: Io, home: []const u8, allocator: std.mem.Allocator, max_r
 
 pub fn advice(err: anyerror) []const u8 {
     return switch (err) {
+        error.ProfilingDisabled => "Run rui profile enable before connecting the SDK.",
+        error.InvalidTiming => "Use the matching Rui SDK to send the timing stream.",
         error.ProfileClearRequired => "Changing the limit requires empty history. To discard it, run rui profile disable and rui profile clear first.",
         error.InvalidProfile => "The recording is damaged. Run rui profile clear to discard its history.",
         error.ProfileBusy => "Another client is using the recording. Try again shortly.",
@@ -203,7 +205,7 @@ fn configure(io: Io, home: []const u8, action: storage.Action) !void {
         if (!std.mem.eql(u8, current, path)) return;
         if (enabled() and next.enabled and writing_generation.load(.acquire) == next.generation) return;
         stopWriter();
-        if (next.enabled) try startWriter(io, current, next.generation);
+        if (next.enabled) try startWriter(io, current, next.generation, .follow);
     }
 }
 
@@ -211,22 +213,32 @@ var terminal_path: ?[]const u8 = null;
 var worker: ?std.Thread = null;
 var stopping: Atomic(bool) = .init(false);
 
+const Recording = enum { follow, pinned };
+
 pub fn start(io: Io, home: []const u8) !void {
+    return startWithPolicy(io, home, .follow);
+}
+
+pub fn startPinned(io: Io, home: []const u8) !void {
+    return startWithPolicy(io, home, .pinned);
+}
+
+fn startWithPolicy(io: Io, home: []const u8, recording: Recording) !void {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try filePath(home, &buf);
     if (terminal_path != null) return error.AlreadyStarted;
     terminal_path = try std.heap.page_allocator.dupe(u8, path);
     errdefer stop();
     const current = try storage.status(io, path);
-    if (current.enabled) try startWriter(io, terminal_path.?, current.generation);
+    if (current.enabled) try startWriter(io, terminal_path.?, current.generation, recording);
 }
 
-fn startWriter(io: Io, path: []const u8, generation: u64) !void {
+fn startWriter(io: Io, path: []const u8, generation: u64, recording: Recording) !void {
     stopping.store(false, .release);
     since.store(now(), .release);
     writing_generation.store(generation, .release);
     io.random(std.mem.asBytes(&participant));
-    worker = try @import("signal_stack.zig").spawn(.{}, run, .{ path, generation });
+    worker = try @import("signal_stack.zig").spawn(.{}, run, .{ path, generation, recording });
     active.store(true, .release);
 }
 
@@ -244,7 +256,7 @@ pub fn stop() void {
     terminal_path = null;
 }
 
-fn run(path: []const u8, initial: u64) void {
+fn run(path: []const u8, initial: u64, recording: Recording) void {
     var threaded: Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -279,6 +291,7 @@ fn run(path: []const u8, initial: u64) void {
                 active.store(false, .release);
                 _ = take(&batch);
                 failures = 0;
+                if (recording == .pinned) return;
                 generation = state.generation;
                 writing_generation.store(generation, .release);
                 since.store(now(), .release);

@@ -851,6 +851,7 @@ fn writeDefaultsJson(io: std.Io, facts: *const defaults_report.Facts) !void {
 
 const profile_usage =
     \\Usage: rui profile status | enable [--limit-mib N] | disable | read [--last N] | clear
+    \\       rui profile record (local SDK timing stream on stdin)
     \\Record local client timings and available Host timings until disabled.
     \\Enable before starting Rui or use Settings > Profiling in an open client.
     \\The oldest records expire first. Limit: 1-4096 MiB (default 256).
@@ -887,11 +888,81 @@ fn profileCommand(io: std.Io, home: []const u8, allocator: std.mem.Allocator, re
         .enable => |limit| try profile.enable(io, home, limit),
         .disable => try profile.disable(io, home),
         .clear => try profile.clear(io, home),
+        .record => return recordProfile(io, home, writer),
         .read => |count| return profile.writeRecent(io, home, allocator, count, writer),
     }
     const status = try profile.status(io, home, allocator);
     try std.json.Stringify.value(status, .{ .escape_unicode = true }, writer);
     try writer.writeByte('\n');
+}
+
+fn recordProfile(io: std.Io, home: []const u8, writer: *std.Io.Writer) !void {
+    const profile = @import("profile.zig");
+    try profile.startPinned(io, home);
+    defer profile.stop();
+    if (!profile.enabled()) return error.ProfilingDisabled;
+    try writer.writeAll("1\n");
+    try writer.flush();
+    var input = [_]std.posix.pollfd{.{ .fd = std.Io.File.stdin().handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    var buffer: [4096]u8 = undefined;
+    var line: [125]u8 = undefined;
+    var len: usize = 0;
+    while (profile.enabled()) {
+        if (try std.posix.poll(&input, 1000) == 0) continue;
+        const n = try std.posix.read(input[0].fd, &buffer);
+        if (n == 0) {
+            if (len != 0) return error.InvalidTiming;
+            return;
+        }
+        for (buffer[0..n]) |byte| {
+            if (byte == '\n') {
+                if (!profile.enabled()) return;
+                try recordAttempt(line[0..len]);
+                len = 0;
+            } else {
+                if (len == line.len) return error.InvalidTiming;
+                line[len] = byte;
+                len += 1;
+            }
+        }
+    }
+}
+
+fn recordAttempt(line: []const u8) !void {
+    const profile = @import("profile.zig");
+    var fields: [6]u64 = undefined;
+    var count: usize = 0;
+    var parts = std.mem.splitScalar(u8, line, ',');
+    while (parts.next()) |part| {
+        if (count == fields.len or part.len == 0 or part.len > 20) return error.InvalidTiming;
+        for (part) |byte| if (!std.ascii.isDigit(byte)) return error.InvalidTiming;
+        fields[count] = std.fmt.parseInt(u64, part, 10) catch return error.InvalidTiming;
+        count += 1;
+    }
+    const attempt = fields[0];
+    if (count == 2 and attempt == 0 and fields[1] != 0) return profile.drop(fields[1]);
+    if (attempt == 0 or (count != 3 and count != 6)) return error.InvalidTiming;
+    if (count == 6 and fields[5] > fields[4]) return error.InvalidTiming;
+    if (fields[2] != 0) profile.duration(.client_retry, attempt, fields[2]);
+    profile.duration(.client_attempt, attempt, fields[1]);
+    if (count == 3) return profile.duration(.host_unavailable, attempt, 0);
+    profile.duration(.host_queue, attempt, fields[3]);
+    profile.duration(.host_handler, attempt, fields[4]);
+    profile.duration(.host_store, attempt, fields[5]);
+}
+
+test "profile record validates the entire timing tuple before recording any phases" {
+    const profile = @import("profile.zig");
+    profile.testStart();
+    defer profile.testStop();
+    for ([_][]const u8{ "", "1", "0,0", "1,2", "0,1,2", "1,1,2,3", "1,1,2,3,4", "1,1,2,3,4,5,6", "1,1,2,3,4,5", "1,2,3,4,5,text", "1,2,+3", "1,2,18446744073709551616" }) |line|
+        try std.testing.expectError(error.InvalidTiming, recordAttempt(line));
+    try recordAttempt("0,3");
+    try recordAttempt("18446744073709551615,42,0");
+    try recordAttempt("2,43,4,5,7,6");
+    try std.testing.expectEqual(2, profile.testCount(.client_attempt));
+    inline for (.{ .client_retry, .host_unavailable, .host_queue, .host_handler, .host_store }) |phase|
+        try std.testing.expectEqual(1, profile.testCount(phase));
 }
 
 test "rui profile commands report persisted state and location in a temporary home" {

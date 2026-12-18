@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { ChildProcess } from "node:child_process";
+import { ChildProcess, execFileSync, spawn } from "node:child_process";
 import { channel } from "node:diagnostics_channel";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -31,6 +31,59 @@ function connect(store: string, extra: Partial<HostSettings> = {}, options: Clie
 function newStore(): string {
 	return join(realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-"))), "store");
 }
+
+test("opted-in HTTP attempts share the local profile with Host timings", { skip }, async t => {
+	assert.ok(binary);
+	const home = realpathSync(mkdtempSync(join(tmpdir(), "rui-profile-")));
+	const previous = process.env.HOME;
+	process.env.HOME = home;
+	t.after(() => {
+		if (previous === undefined) delete process.env.HOME; else process.env.HOME = previous;
+		rmSync(home, { recursive: true, force: true });
+	});
+	const profile = (...args: string[]) => execFileSync(binary, ["profile", ...args], { encoding: "utf8" });
+	profile("enable", "--limit-mib", "1");
+	for (const enabled of [false, true]) {
+		const client = await connect(join(home, "store"), {}, { profile: enabled });
+		try {
+			await client.sessions.list();
+		} finally {
+			await client.close();
+		}
+		const records = profile("read");
+		assert.ok(!records.includes(home) && !records.includes(key));
+		if (!enabled) {
+			assert.doesNotMatch(records, /"phase"/);
+			continue;
+		}
+		const attempt = records.match(/"phase":"client_attempt","attempt":"([0-9a-f]+)"/)?.[1];
+		assert.ok(attempt);
+		for (const phase of ["host_queue", "host_handler", "host_store"]) {
+			assert.ok(records.includes(`"phase":"${phase}","attempt":"${attempt}"`));
+		}
+	}
+});
+
+test("an existing SDK recorder cannot follow a replacement recording", { skip, timeout: 15000 }, async t => {
+	assert.ok(binary);
+	const home = realpathSync(mkdtempSync(join(tmpdir(), "rui-profile-")));
+	const env = { HOME: home };
+	const profile = (...args: string[]) => execFileSync(binary, ["profile", ...args], { env, encoding: "utf8" });
+	t.after(() => rmSync(home, { recursive: true, force: true }));
+	profile("enable", "--limit-mib", "1");
+	const child = spawn(binary, ["profile", "record"], { env });
+	t.after(() => { child.kill(); });
+	const exited = once(child, "exit");
+	const [ready] = await once(child.stdout, "data");
+	assert.equal(String(ready), "1\n");
+	profile("disable");
+	profile("clear");
+	profile("enable", "--limit-mib", "1");
+	child.stdin.on("error", () => {});
+	child.stdin.write("123,42,0\n");
+	assert.deepEqual(await exited, [0, null]);
+	assert.doesNotMatch(profile("read"), /"phase"/);
+});
 
 const clientRuntimeName = /^rui-[A-Za-z0-9]{6}$/;
 
