@@ -116,17 +116,8 @@ pub fn serviceLifecycle(state: *State, context: anytype) bool {
     return made_progress;
 }
 
-pub const peer_delivery_limit = 16;
-
-fn deliverPeerWork(context: anytype) error{Fence}!bool {
-    for (0..peer_delivery_limit) |delivered| {
-        if (!try context.deliverOnePeerMessage()) return delivered != 0;
-    }
-    return true;
-}
-
 noinline fn admitWork(state: *State, context: anytype, now: std.Io.Clock.Timestamp) error{Fence}!bool {
-    var made_progress = try deliverPeerWork(context);
+    var made_progress = try context.pollMail();
     const capacity_released = state.capacity_was_full and context.freeSlots() != 0;
     const retry_poll_due = if (state.last_retry_poll) |last|
         last.durationTo(now).raw.nanoseconds >= retry_poll_interval_ns
@@ -650,11 +641,11 @@ const Recording = struct {
         return self.bash;
     }
 
-    fn deliverOnePeerMessage(self: *Recording) error{Fence}!bool {
+    fn pollMail(self: *Recording) error{Fence}!bool {
         self.record(.deliver_peer);
         if (self.deliver_peer_fence) return error.Fence;
         if (self.peer_mail == 0) return false;
-        self.peer_mail -= 1;
+        self.peer_mail -|= 16;
         return true;
     }
 
@@ -1090,7 +1081,7 @@ test "peer delivery drains up to 16 messages before recovery and admission and a
         var context = Recording{ .new_admission = .admitted, .peer_mail = queued };
         var state: State = .{};
         try std.testing.expectEqual(Outcome.continue_immediately, run(&state, &context));
-        const probes = @min(queued + 1, 16);
+        const probes = 1;
         try std.testing.expectEqual(probes, context.count(.deliver_peer));
         const last = context.indexOf(.deliver_peer, probes - 1);
         try std.testing.expect(last < context.indexOf(.recover_action, 0));

@@ -47,7 +47,10 @@ pub const Explanation = struct {
                 try self.writeFact(w, evidence.primary, if (row.subject == .model) .model else .action, detail);
                 if (evidence.renewal) |renewal| {
                     if (renewalOutcome(renewal)) |outcome| {
-                        try w.writeAll(outcome);
+                        try w.writeAll(switch (outcome) {
+                            .renewed => " The credentials were renewed.",
+                            .skipped => " No renewal request was sent.",
+                        });
                     } else {
                         try w.writeAll(" Credential renewal: ");
                         try self.writeFact(w, renewal, .renewal, detail);
@@ -128,11 +131,13 @@ pub const Explanation = struct {
 
 const Target = enum { model, renewal, action };
 
-fn renewalOutcome(fact: diagnostic.Fact) ?[]const u8 {
+pub const RenewalOutcome = enum { renewed, skipped };
+
+pub fn renewalOutcome(fact: diagnostic.Fact) ?RenewalOutcome {
     if (fact.cause != .unknown) return null;
     return switch (fact.effect) {
-        .committed => " The credentials were renewed.",
-        .excluded => " No renewal request was sent.",
+        .committed => .renewed,
+        .excluded => .skipped,
         else => null,
     };
 }

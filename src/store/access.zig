@@ -38,8 +38,7 @@ pub const Positions = struct {
     messaged: bool = false,
     bound: readiness_rule.Bound = .{},
     owed_written: ?session_state.Owed = null,
-    new_leaf: bool = false,
-    closing_turn: if (@import("builtin").is_test) ?u64 else void = if (@import("builtin").is_test) null else {},
+    closing_turn: ?u64 = null,
     context: ?struct { text: []const u8, base_position: u64, new_base: u64 } = null,
     offer: ?struct { key: u64, set: u64 } = null,
     history: history_totals.Totals = .{},
@@ -68,15 +67,9 @@ pub const Positions = struct {
             .folded => |folded| folded,
             else => return null,
         };
-        const before = self.owed_written orelse self.obligation(folded.stored) orelse return null;
-        const after = self.obligation(folded.state) orelse return null;
+        const before = self.owed_written orelse session_state.owed(folded.stored) orelse return null;
+        const after = session_state.owed(folded.state) orelse return null;
         return .{ .changed = before.since != after.since, .after = after };
-    }
-
-    fn obligation(self: *const Positions, state: session_state.State) ?session_state.Owed {
-        var own = state;
-        if (self.new_leaf) own.tree = false;
-        return session_state.owed(own);
     }
 
     pub fn messageAdmitted(self: *Positions) void {
@@ -130,7 +123,7 @@ pub const Positions = struct {
 
     pub fn closed(self: *Positions, a: anytype, turn_id: u64) !void {
         self.event(.turn_closed);
-        if (@import("builtin").is_test and a.usesSessionMail()) {
+        if (a.usesSessionMail()) {
             if (self.closing_turn != null) return error.CorruptStore;
             self.closing_turn = turn_id;
         } else try @import("domain/peer.zig").publish(a, &self.head.ref, turn_id, null);
@@ -530,7 +523,11 @@ const MailPass = struct {
     const Reconcile = session_obligation.ReconcileSet;
     stage: enum { writes, next, closing, lookup, owed } = .writes,
     pending: union {
-        row: Publication.Read.Row,
+        closing: struct {
+            keys: Publication.Read.Args.Buffer = .{},
+            row: Publication.Read.Row = undefined,
+            stop: Publication.Stop.Row = undefined,
+        },
         posts: Posts,
         edges: Reconcile.Edges,
     } = undefined,
@@ -547,8 +544,11 @@ const MailPass = struct {
                 while (self.claim < a.claimed) : (self.claim += 1) {
                     const claim = &a.claims[self.claim];
                     const turn = claim.closing_turn orelse continue;
-                    self.pending = .{ .row = undefined };
-                    a.read(Publication.Read, .{ .turn_id = turn, .sender = &claim.head.ref }, &self.pending.row);
+                    self.pending = .{ .closing = .{} };
+                    const closing = &self.pending.closing;
+                    closing.keys.add(.{ .turn = turn, .session = claim.head.ref });
+                    a.read(Publication.Read, closing.keys.args(), &closing.row);
+                    a.read(Publication.Stop, .{ .turn = turn }, &closing.stop);
                     self.stage = .closing;
                     return true;
                 }
@@ -564,7 +564,7 @@ const MailPass = struct {
                 const turn = claim.closing_turn.?;
                 claim.closing_turn = null;
                 self.claim += 1;
-                if (!try self.result.freeze(claim.head.ref, turn, &self.pending.row)) {
+                if (!try self.result.freeze(claim.head.ref, turn, &self.pending.closing.row, self.pending.closing.stop)) {
                     self.stage = .next;
                     continue;
                 }
@@ -658,7 +658,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         heads_read: ?*rsql.HeadsRead = null,
         unit: Unit = .{},
 
-        const publishes = @import("builtin").is_test and !reads_only and mode != .single;
+        const publishes = keeps_heads;
         const max_inserted = app_declaration_rows + carried_rows;
         comptime {
             std.debug.assert(@typeInfo(@FieldType(tool_set.AppSaving, "pairs")).array.len == app_tools.max_records);
@@ -1234,7 +1234,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (comptime mode == .single) return false;
             if (writes.shape != .reconcile) return false;
             a.receivePass(null);
-            if (a.failure == null and (!publishes or a.mail == null)) a.settleObligations(&writes.shape.reconcile) catch |err| {
+            if (@import("builtin").is_test and a.failure == null and a.mail == null) a.settleObligations(&writes.shape.reconcile) catch |err| {
                 a.failure = err;
             };
             a.sendNext(writes, survey, follow, ending);
@@ -1247,7 +1247,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 if (more) return a.sendPass();
                 a.markIdentities();
             }
-            if (mode != .single and a.failure == null and writes.shape.reconcile.len != 0 and writes.shape.reconcile.queue(a)) return a.sendPass();
+            if (@import("builtin").is_test and mode != .single and a.failure == null and writes.shape.reconcile.len != 0 and writes.shape.reconcile.queue(a)) return a.sendPass();
             const commits = ending == .commit and a.bindCommit();
             if (a.failure) |err| return a.sendShaped(writes, survey, .{ .refused = err }, follow);
             const shape = a.writesShape(commits);
@@ -1342,6 +1342,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.lane.shard.touched.mark(null, .{ .moved = a.readiness_moved });
             a.readiness_moved = false;
             if (mode == .single) return;
+            try a.collectObligations(walk);
             if (publishes and a.usesSessionMail()) {
                 const closing = for (a.claims[0..a.claimed]) |*claim| {
                     if (claim.closing_turn != null) break true;
@@ -1352,7 +1353,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                     return;
                 }
             }
-            try a.collectObligations(walk);
             a.markIdentities();
         }
 
@@ -1521,7 +1521,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             const heads = a.obligation_heads[0..a.obligation_count];
             a.obligation_count = 0;
             if (!a.obligation_moved) return;
-            a.obligation_moved = false;
             const crossing = a.cross(.ancestor_reconcile);
             defer _ = a.cross(crossing);
             for (heads) |ref| {
@@ -1529,12 +1528,21 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                     const owed = claim.owed().?;
                     if (owed.changed) a.write(session_obligation.set_since, .{ .session = claim.head, .since = owed.after.since });
                     claim.owed_written = owed.after;
+                    claim.closing_turn = null;
+                } else if (a.usesSessionMail()) {
+                    a.obligation_heads[a.obligation_count] = ref;
+                    a.obligation_count += 1;
                 } else walk.add(ref);
             }
+            a.obligation_moved = a.obligation_count != 0;
         }
 
         fn ownedObligation(a: *Self, ref: change_ring.Id) ?*Positions {
-            for (a.claims[0..a.claimed]) |*claim| if (std.mem.eql(u8, &claim.head.ref, &ref)) return if (claim.owed() != null) claim else null;
+            for (a.claims[0..a.claimed]) |*claim| {
+                if (!std.mem.eql(u8, &claim.head.ref, &ref)) continue;
+                if (a.usesSessionMail() and claim.closing_turn == null) return null;
+                return if (claim.owed() != null) claim else null;
+            }
             return null;
         }
 
@@ -1705,7 +1713,9 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 fn run(a: *Self, entry: *const Queued) Error!void {
                     const changed = try a.lane.engine.stepWrite(entry.statement);
                     const held = checked == .host or try a.lane.engine.stepRowGuard();
-                    if (comptime @hasDecl(S, "target") and std.mem.eql(u8, S.target, "session_outbox")) {
+                    if (comptime @hasDecl(S, "target") and (std.mem.eql(u8, S.target, "session_mail") or
+                        (@import("builtin").is_test and std.mem.eql(u8, S.target, "session_outbox"))))
+                    {
                         if (changed != 0) a.peerChanged();
                     }
                     const expected: pass_plan.Expect = switch (S.expect) {

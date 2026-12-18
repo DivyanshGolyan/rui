@@ -29,13 +29,18 @@ pub fn hasChildrenSql(comptime local: bool) []const u8 {
     return if (local) "EXISTS(SELECT 1 FROM session_child c WHERE c.sender_ref=s.session_ref AND c.sender_seq=s.birth_id AND c.retired=0)" else "EXISTS(SELECT 1 FROM session child WHERE child.parent_ref=s.session_ref)";
 }
 
+pub fn treeSql(comptime local: bool) []const u8 {
+    const held = if (local) " OR " ++ heldSql("s.session_ref", "s.birth_id") ++ " IS NOT NULL" else "";
+    return "(s.parent_ref IS NOT NULL OR " ++ hasChildrenSql(local) ++ held ++ ")";
+}
+
 fn registeredSql(comptime session: []const u8, comptime birth: []const u8) []const u8 {
     return "(SELECT c.since FROM session_child c @index(session_child_since) WHERE c.sender_ref=" ++ session ++ " AND c.sender_seq=" ++ birth ++
         " AND c.retired=0 AND c.since IS NOT NULL ORDER BY c.since LIMIT 1)";
 }
 
 fn heldSql(comptime session: []const u8, comptime birth: []const u8) []const u8 {
-    return "(SELECT min(p.since) FROM pending_child_result p WHERE p.target_ref=" ++ session ++ " AND p.target_birth=" ++ birth ++ ")";
+    return "(SELECT min(p.since) FROM pending_child_result p WHERE p.delivered IS NULL AND p.target_ref=" ++ session ++ " AND p.target_birth=" ++ birth ++ ")";
 }
 
 pub fn remainingSql(comptime session: []const u8, comptime birth: []const u8) []const u8 {
@@ -256,7 +261,6 @@ fn decide(found: anytype) ?Update {
 
 pub const ReconcileSet = struct {
     pub const Read = rsql.Read(.{
-        .loop_debt = true,
         .sql = "SELECT k.id,s.session_ref,s.workspace_key" ++ fact_columns ++
             "FROM @rows(?1) k JOIN session s ON s.session_ref=k.session",
         .Args = rsql.RowList(struct { id: u64, session: change_ring.Id }),
@@ -295,6 +299,7 @@ pub const ReconcileSet = struct {
     fn edgeFacts(comptime custody: bool) type {
         const held = if (custody) heldSql("s.session_ref", "s.birth_id") else "NULL";
         return rsql.Read(.{
+            .loop_debt = true,
             .sql = "SELECT k.id,s.session_ref,s.workspace_key,s.birth_id,s.parent_seq" ++ localColumns("session_ref=s.session_ref AND ") ++
                 registeredSql("s.session_ref", "s.birth_id") ++ " AS child," ++ held ++ " AS held " ++
                 "FROM @rows(?1) k JOIN session s ON s.session_ref=k.session",
@@ -309,7 +314,7 @@ pub const ReconcileSet = struct {
         level: LevelFor(edge_facts.Row, Read.Args.max) = .{},
         batch: Read.Args.Buffer = .{},
         changes: Changes = .{},
-        mail: union { snapshots: peer.Snapshots, posts: if (@import("builtin").is_test) @import("mail.zig").Posts else void } = undefined,
+        mail: union { snapshots: peer.Snapshots, posts: @import("mail.zig").Posts } = undefined,
     };
     pub const WalkSet = struct {
         chains: [Read.Args.max]obligation_rule.Chain = undefined,
@@ -340,7 +345,7 @@ pub const ReconcileSet = struct {
 
     pub fn queueEdges(writer: anytype, level: *Edges, keys: []const change_ring.Id) void {
         for (keys) |key| level.level.add(key);
-        if (@import("builtin").is_test and writer.usesSessionMail()) {
+        if (writer.usesSessionMail()) {
             level.mail = .{ .posts = .{} };
             queueLevel(mail_facts, writer, level);
         } else {
@@ -350,7 +355,7 @@ pub const ReconcileSet = struct {
     }
 
     pub fn settleEdges(writer: anytype, level: *Edges, comptime Write: type) !void {
-        if (@import("builtin").is_test and writer.usesSessionMail()) return settleLevel(mail_facts, writer, level, Write);
+        if (writer.usesSessionMail()) return settleLevel(mail_facts, writer, level, Write);
         try settleLevel(edge_facts, writer, level, Write);
     }
 

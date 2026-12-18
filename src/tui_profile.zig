@@ -21,6 +21,13 @@ pub fn routed(start: u64, redraw: bool) void {
     if (redraw and waiting.input == 0) waiting.input = start;
 }
 
+pub fn switched(interval: @import("chat_open.zig").Handoff.Interval, outcome: enum { published, cancelled }) void {
+    profile.end(interval.started_ns, switch (outcome) {
+        .published => if (interval.input_rejected) .switch_published_input_rejected else .switch_published,
+        .cancelled => if (interval.input_rejected) .switch_cancelled_input_rejected else .switch_cancelled,
+    }, 0);
+}
+
 pub fn skills(start: u64) void {
     if (waiting.skills == 0) waiting.skills = start;
 }

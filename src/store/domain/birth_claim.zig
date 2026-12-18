@@ -12,20 +12,20 @@ const lookup = rsql.Read(.{
     .cardinality = .optional,
 });
 const namespace = rsql.Read(.{
-    .sql = "SELECT (SELECT birth_id FROM session WHERE session_ref=?1) AS sender_birth,EXISTS(SELECT 1 FROM command WHERE command_key=?2) AS occupied",
+    .sql = "SELECT (SELECT birth_id FROM session WHERE session_ref=?1) AS sender_birth,(SELECT app_lane FROM session WHERE session_ref=?1) AS app_lane,(SELECT app_tool_set_id FROM session WHERE session_ref=(SELECT app_lane FROM session WHERE session_ref=?1)) AS app_tool_set_id,EXISTS(SELECT 1 FROM command WHERE command_key=?2) AS occupied",
     .Args = struct { session: []const u8, key: []const u8 },
-    .Row = struct { sender_birth: ?rsql.Positive, occupied: bool },
+    .Row = struct { sender_birth: ?rsql.Positive, app_lane: ?Ref, app_tool_set_id: ?rsql.Positive, occupied: bool },
     .cardinality = .one,
 });
 const pending = rsql.Read(.{
-    .sql = "SELECT EXISTS(SELECT 1 FROM session_mail WHERE target_ref=?1) AS taken",
+    .sql = "SELECT EXISTS(SELECT 1 FROM session_mail WHERE delivered IS NULL AND target_ref=?1) AS taken",
     .Args = creation.reference_taken.Args,
     .Row = struct { taken: bool },
     .cardinality = .one,
 });
 
 pub const Selection = union(enum) {
-    fresh: struct { sender: mail.Birth, candidate: Id },
+    fresh: struct { sender: mail.Birth, candidate: Id, offer: ?@import("tool_set.zig").AppOffer = null },
     join: mail.Address,
     conflict,
     aborted,
@@ -41,7 +41,7 @@ pub fn select(a: anytype, io: std.Io, sender: Id, key: []const u8, source: creat
     const from: mail.Birth = .{ .ref = sender, .id = rsql.Positive.optional(facts.sender_birth) orelse 0 };
     if (saved) |row| {
         if (!row.sender_ref.eql(&sender) or row.sender_birth.get() != from.id or row.source != source or !std.mem.eql(u8, &row.input_digest, &digest)) return .conflict;
-        const id = row.request_id orelse return .aborted;
+        const id = row.request_id orelse return if (facts.occupied) .existing_command else .aborted;
         return .{ .join = .{ .id = id.get(), .pair = .{ .from = from, .to = .{ .ref = row.target_ref.bytes, .id = row.birth_id.get() } } } };
     }
     if (facts.occupied) return .existing_command;
@@ -54,7 +54,7 @@ pub fn select(a: anytype, io: std.Io, sender: Id, key: []const u8, source: creat
         a.read(creation.reference_taken, args, &taken);
         a.read(pending, args, &stale);
         try a.run();
-        if (!taken.taken and !stale.taken) return .{ .fresh = .{ .sender = from, .candidate = ref } };
+        if (!taken.taken and !stale.taken) return .{ .fresh = .{ .sender = from, .candidate = ref, .offer = if (facts.app_lane) |lane| .{ .lane = lane.bytes, .set_id = rsql.Positive.optional(facts.app_tool_set_id) } else null } };
     }
 }
 
@@ -73,14 +73,12 @@ const reserve = rsql.Write(.{
     .Args = Fields,
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
-fn complete(comptime aborted: bool) type {
-    return rsql.Write(.{
-        .sql = (if (aborted) "UPDATE birth_reservation SET request_id=NULL" else "DELETE FROM birth_reservation") ++
-            " WHERE sender_ref=?1 AND sender_birth=?2 AND target_ref=?3 AND birth_id=?4 AND command_key=?5 AND input_digest=?6 AND source=?7 AND request_id=?8",
-        .Args = Fields,
-        .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
-    });
-}
+const complete = rsql.Write(.{
+    .sql = "UPDATE birth_reservation SET request_id=NULL" ++
+        " WHERE sender_ref=?1 AND sender_birth=?2 AND target_ref=?3 AND birth_id=?4 AND command_key=?5 AND input_digest=?6 AND source=?7 AND request_id=?8",
+    .Args = Fields,
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
 
 fn fields(req: *const creation.Request) Fields {
     return .{ .sender = &req.key.sender.ref, .sender_birth = req.key.sender.seq, .target = req.key.child(), .birth = req.key.target.seq, .key = req.command_key.slice(), .digest = req.input_digest, .source = req.source, .request = req.key.outbox_id };
@@ -90,6 +88,6 @@ pub fn claim(r: anytype, req: *const creation.Request) void {
     r.write(reserve, fields(req));
 }
 
-pub fn finish(r: anytype, req: *const creation.Request, aborted: bool) void {
-    if (aborted) r.write(complete(true), fields(req)) else r.write(complete(false), fields(req));
+pub fn finish(r: anytype, req: *const creation.Request) void {
+    r.write(complete, fields(req));
 }

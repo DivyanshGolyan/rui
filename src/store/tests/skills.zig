@@ -38,7 +38,7 @@ const skills_fixture_initial: skills_fixture_domain.Initial = .{ .ready = .{
     .instruction = "Available skills: child-catalog at /skills/child-catalog/SKILL.md",
 } };
 
-test "skills start_agent imports six distinct contents atomically and retries after reopen" {
+test "skills start_agent posts a frozen request and imports six distinct contents atomically and retries after reopen" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             for ([_]bool{ false, true }) |before_commit| {
@@ -100,7 +100,7 @@ test "skills start_agent imports six distinct contents atomically and retries af
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code IS NOT NULL", .{}));
                 try std.testing.expect(try storage.startAgentWithInitialSkills(action.binding, parent.slice(), task, true, &spec, callback, &skills_fixture_initial, null, .{}) == .started);
                 try std.testing.expectEqual(@as(usize, 1), capture.calls);
-                try std.testing.expectEqual(baseline + 6, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
+                try std.testing.expectEqual(baseline + 7, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
                 var result_buffer: [64]u8 = undefined;
                 const started = try std.fmt.bufPrint(&result_buffer, "Started {s}.", .{capture.child.slice()});
                 for ([_][]const u8{ authored, schema, skills_fixture_initial.ready.encoded, skills_fixture_initial.ready.instruction.?, task, started }) |bytes| {
@@ -933,8 +933,7 @@ test "find_tools and the skill tool can settle until the child receives its pare
             skill.action_id = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1 AND action_id<>?2", .{ find.binding.parent_operation_id, find.binding.action_id });
             var stop = try completeSessionStop("stop-calls-root-stop", root.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-            const mail = (try storage.nextDelivery()).?;
-            try std.testing.expectEqualStrings(session.slice(), mail.target());
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_mail WHERE kind='stop' AND delivered IS NULL AND target_ref=?1", .{session.slice()}));
             const open_sql = "SELECT count(*) FROM action_operation WHERE parent_operation_id=?1 AND resolution_code IS NULL";
             try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, open_sql, .{model.operation_id}));
             const revisions = try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1", .{session.slice()});
@@ -948,10 +947,10 @@ test "find_tools and the skill tool can settle until the child receives its pare
                 .before_receipt => {
                     try std.testing.expect(try storage.findTools(find.binding, arena.allocator(), &words, null, .{}));
                     try std.testing.expect(try storage.settleSkillTool(skill, arena.allocator(), &invocation, .{}));
-                    try std.testing.expectEqual(.applied, storage.receiveStop(&mail, .{}));
+                    try store_testing.drainPeerMail(&storage);
                 },
                 .after_receipt => {
-                    try std.testing.expectEqual(.applied, storage.receiveStop(&mail, .{}));
+                    try store_testing.drainPeerMail(&storage);
                     try std.testing.expectError(error.StaleActionAttemptBinding, storage.findTools(find.binding, arena.allocator(), &words, null, .{}));
                     try std.testing.expectError(error.StaleActionAttemptBinding, storage.settleSkillTool(skill, arena.allocator(), &invocation, .{}));
                 },
@@ -962,7 +961,6 @@ test "find_tools and the skill tool can settle until the child receives its pare
             try std.testing.expectEqual(revisions + loads, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1", .{session.slice()}));
             const key = try std.fmt.allocPrint(arena.allocator(), "rui.core/find_tools/{d}", .{find.binding.action_id});
             try std.testing.expectEqual(loads, try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key=?1", .{key}));
-            try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
             try std.testing.expect(!storage.isFenced());
         }
     }.run);

@@ -133,10 +133,6 @@ pub fn acquireDatabase(path: []const u8, io: std.Io) ![40]u8 {
     if (!exists) {
         for (comptime schema.objects(.mysql)) |object| try run(object.sql);
         try installFixture(name);
-        const config = (try dialect.rootConfig()).?;
-        try run(try std.fmt.bufPrint(&buffer, "GRANT DELETE ON {s}.session_mail TO '{s}'@'localhost'", .{ name, config.conformance_user }));
-        try run(try std.fmt.bufPrint(&buffer, "GRANT DELETE ON {s}.birth_reservation TO '{s}'@'localhost'", .{ name, config.conformance_user }));
-        try run(try std.fmt.bufPrint(&buffer, "GRANT DELETE ON {s}.pending_child_result TO '{s}'@'localhost'", .{ name, config.conformance_user }));
     }
     databases.appendAssumeCapacity(.{ .name = fresh_name, .path = owned_path });
     return fresh_name;
@@ -1145,7 +1141,7 @@ test "store.mysql obligation reconciliation reads stay flat in completed Turn hi
             defer storage.close() catch unreachable;
             const parent = try testing.configureTestSession(&storage, "frontier-cost-parent");
             const child = try testing.configureTestSession(&storage, "frontier-cost-child");
-            try exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
+            try testing.attach(&storage, parent.slice(), child.slice());
             if (active) {
                 try testing.submitTestMessage(&storage, &tmp, "frontier-cost-input", "frontier-cost-message", child.slice(), "work");
                 _ = (try storage.admitNextModelAttempt(.{})).?;
@@ -1164,6 +1160,7 @@ test "store.mysql obligation reconciliation reads stay flat in completed Turn hi
             }
             try rawExec(&storage, "ANALYZE TABLE turn,admission,session");
             try fixtures.refreshFrontierForTesting(&storage, child.slice());
+            try testing.drainPeerMail(&storage);
             const before = try storeHistoryReads(&storage);
             try fixtures.refreshFrontierForTesting(&storage, child.slice());
             cost.* = (try storeHistoryReads(&storage)).since(before);
@@ -1176,7 +1173,7 @@ test "store.mysql obligation reconciliation reads stay flat in completed Turn hi
             try std.testing.expectEqual(@as(u64, if (active) 2 else 0), try queryU64(&storage, "SELECT count(*) FROM session WHERE obligation_since IS NOT NULL", .{}));
             try std.testing.expect(!storage.isFenced());
         }
-        std.debug.print("MySQL obligation reconcile active={}: 10={d} Turn/{d} Session admission reads, 10000={d} Turn/{d} Session admission reads (child and ancestor)\n", .{
+        std.debug.print("MySQL obligation reconcile active={}: 10={d} Turn/{d} Session admission reads, 10000={d} Turn/{d} Session admission reads (local child)\n", .{
             active, costs[0].turns, costs[0].admissions, costs[1].turns, costs[1].admissions,
         });
         try std.testing.expect(costs[0].turns > 0);

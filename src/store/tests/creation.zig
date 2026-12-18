@@ -75,7 +75,7 @@ fn roundTrip(case: *testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: store.Store = undefined;
-    try testing.testingStore(case, &storage, &tmp, std.testing.io);
+    try testing.legacyStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const sender = try testing.configureTestSession(&storage, "sender");
     const seq = try testing.queryU64(&storage, "SELECT birth_id FROM session WHERE session_ref=?1", .{sender.slice()});
@@ -280,7 +280,7 @@ fn discoverKey(case: *testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: store.Store = undefined;
-    try testing.testingStore(case, &storage, &tmp, std.testing.io);
+    try testing.legacyStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const request = try reservation(&storage);
     const inquiry = inquire(&request);
@@ -350,7 +350,7 @@ fn redrawReserved(case: *testing.Case) !void {
     defer tmp.cleanup();
     var storage: store.Store = undefined;
     Entropy.draws = null;
-    try testing.testingStore(case, &storage, &tmp, io);
+    try testing.legacyStore(case, &storage, &tmp, io);
     defer storage.close() catch unreachable;
     var request = try reservation(&storage);
     try std.testing.expectEqualStrings("000000", &request.key.sender.ref);
@@ -378,7 +378,7 @@ fn reservedFloor(case: *testing.Case) !void {
     defer tmp.cleanup();
     var storage: store.Store = undefined;
     const reserved = blk: {
-        try testing.testingStore(case, &storage, &tmp, std.testing.io);
+        try testing.legacyStore(case, &storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
         var request = try reservationTemplate(&storage);
         const seq = try issueBirth(&storage, &request);
@@ -387,7 +387,7 @@ fn reservedFloor(case: *testing.Case) !void {
         try testing.exec(&storage, "UPDATE store_lane SET birth_id_mark=?1", .{request.key.sender.seq});
         break :blk seq;
     };
-    try testing.testingStore(case, &storage, &tmp, std.testing.io);
+    try testing.legacyStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const before = if (case.rerun) testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects else 0;
     const next = try testing.configureTestSession(&storage, "after-reopen");
@@ -451,7 +451,7 @@ pub fn measureAgentFinish(case: *testing.Case, meter: *fixtures.RoundMeter, repl
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: store.Store = undefined;
-    try testing.testingStore(case, &storage, &tmp, std.testing.io);
+    try testing.legacyStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const previous = meter.storage;
     meter.storage = &storage;
@@ -474,7 +474,7 @@ fn isolatedWriters(case: *testing.Case) !void {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: store.Store = undefined;
-        try testing.testingStore(case, &storage, &tmp, std.testing.io);
+        try testing.legacyStore(case, &storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
         var request = try reservation(&storage);
         const text = try testing.queryU64(&storage, "SELECT min(content_id) FROM content WHERE private=0 AND form=0", .{});
@@ -512,7 +512,7 @@ fn terminalDecision(case: *testing.Case) !void {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: store.Store = undefined;
-        try testing.testingStore(case, &storage, &tmp, std.testing.io);
+        try testing.legacyStore(case, &storage, &tmp, std.testing.io);
         var opened = true;
         defer if (opened) storage.close() catch unreachable;
         var request = try reservation(&storage);
@@ -527,7 +527,7 @@ fn terminalDecision(case: *testing.Case) !void {
         try std.testing.expect(storage.isFenced());
         try storage.close();
         opened = false;
-        try testing.testingStore(case, &storage, &tmp, std.testing.io);
+        try testing.legacyStore(case, &storage, &tmp, std.testing.io);
         opened = true;
         try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM command WHERE target='v948er'", .{}));
         try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref='v948er'", .{}));
@@ -577,20 +577,41 @@ fn expectOnlyChange(storage: *store.Store, since: u64, session: []const u8) !voi
     try std.testing.expect(changed.next() == null);
 }
 
+fn expectLegacyInstallation(storage: *store.Store, since: u64, request: *const creation.Request) !void {
+    const parent = request.parent() orelse return expectOnlyChange(storage, since, request.key.child());
+    const ring = storage.lockChanges();
+    defer storage.unlockChanges();
+    var changed = ring.walk(since).entries;
+    try std.testing.expectEqualStrings(&parent.ref, &changed.next().?.session);
+    try std.testing.expectEqualStrings(request.key.child(), &changed.next().?.session);
+    try std.testing.expect(changed.next() == null);
+}
+
 fn receiveOnlyChild(storage: *store.Store, request: *const creation.Request) !void {
     const parent = &request.key.sender.ref;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const session = try sessionRow(storage, arena.allocator(), "session", parent);
+    const sessions = try testing.tableRows(storage, arena.allocator(), "session");
+    const session = try findSession(sessions, parent);
     const state = try sessionRow(storage, arena.allocator(), "session_state", parent);
     const tables = [_][]const u8{ "session_child", "session_model_choice", "action_operation", "session_create", "session_create_capture" };
     var rows: [tables.len]testing.TableRows = undefined;
     for (tables, &rows) |table, *saved| saved.* = try testing.tableRows(storage, arena.allocator(), table);
     const since = storage.recordedGeneration();
     try std.testing.expectEqual(.applied, storage.receiveCreate(request.key, .{}));
-    try expectOnlyChange(storage, since, request.key.child());
+    try expectLegacyInstallation(storage, since, request);
     for (tables, &rows) |table, *saved| try std.testing.expectEqualDeep(saved.*, try testing.tableRows(storage, arena.allocator(), table));
-    try std.testing.expectEqualDeep(session, try sessionRow(storage, arena.allocator(), "session", parent));
+    const after = try sessionRow(storage, arena.allocator(), "session", parent);
+    for (sessions.names, session, after) |name, before, current| {
+        if (request.parent() != null) {
+            if (std.mem.eql(u8, name, "updated_at")) continue;
+            if (std.mem.eql(u8, name, "obligation_since") and before == null) {
+                try std.testing.expectEqual(1, try testing.queryU64(storage, "SELECT count(*) FROM session s JOIN admission m ON m.admitted_at=s.obligation_since WHERE s.session_ref=?1 AND m.session_ref='v948er'", .{parent}));
+                continue;
+            }
+        }
+        try std.testing.expectEqualDeep(before, current);
+    }
     try std.testing.expectEqualDeep(state, try sessionRow(storage, arena.allocator(), "session_state", parent));
     try std.testing.expectEqual(1, try testing.queryU64(storage, "SELECT count(*) FROM session s JOIN admission m ON m.session_ref=s.session_ref WHERE s.session_ref='v948er' AND s.obligation_since=m.admitted_at", .{}));
     try testing.exec(storage, "UPDATE session_create SET capture_count=capture_count+1 WHERE target_ref='v948er'", .{});
@@ -605,7 +626,7 @@ fn personMessage(case: *testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: store.Store = undefined;
-    try testing.testingStore(case, &storage, &tmp, std.testing.io);
+    try testing.legacyStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     var request = try reservation(&storage);
     try testing.submitTestMessageParts(&storage, &tmp, "parts", &request.key.sender.ref, &.{ .{ .bytes = "one" }, .{ .bytes = "two" } });
@@ -805,7 +826,7 @@ fn clientCreation(case: *testing.Case) !void {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: store.Store = undefined;
-        try testing.testingStore(case, &storage, &tmp, std.testing.io);
+        try testing.legacyStore(case, &storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
         const parent = try testing.configureTestSession(&storage, "parent");
         var spec = try fixtures.testingAgentSpec(&.{"bash"}, "ask");
@@ -920,7 +941,7 @@ test "creation delivery acknowledges an abort and retires only its attached birt
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: store.Store = undefined;
-            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            try testing.legacyStore(case, &storage, &tmp, std.testing.io);
             var opened = true;
             defer if (opened) storage.close() catch unreachable;
             const mail = try postConfigure(&storage);
@@ -932,7 +953,7 @@ test "creation delivery acknowledges an abort and retires only its attached birt
             try std.testing.expectError(error.InjectedCommitFailure, storage.recordReceipt(pending, .{ .before_commit = true }));
             try storage.close();
             opened = false;
-            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            try testing.legacyStore(case, &storage, &tmp, std.testing.io);
             opened = true;
             try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE answer IS NULL AND reply_code IS NULL", .{}));
             try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM session_child WHERE retired=0", .{}));
@@ -954,7 +975,7 @@ fn agentTask(case: *testing.Case) !void {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: store.Store = undefined;
-        try testing.testingStore(case, &storage, &tmp, std.testing.io);
+        try testing.legacyStore(case, &storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
         const action = try Agent.propose(&storage, &tmp, false);
         const parent = action.parent;
@@ -1097,7 +1118,7 @@ test "creation agent F matches local start_agent for attached and standalone chi
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: store.Store = undefined;
-                try testing.testingStore(case, &storage, &tmp, std.testing.io);
+                try testing.legacyStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
                 const agent = try Agent.propose(&storage, &tmp, true);
                 const parent = agent.parent.slice();
@@ -1143,7 +1164,7 @@ test "creation agent F preserves the Action claim through direct Stop, success a
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: store.Store = undefined;
-                try testing.testingStore(case, &storage, &tmp, std.testing.io);
+                try testing.legacyStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
                 const agent = try Agent.propose(&storage, &tmp, false);
                 const mail = try agent.post(&storage, attached, true);
@@ -1199,7 +1220,7 @@ test "creation agent F rejects foreign claims, bindings, edges and duplicate cau
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: store.Store = undefined;
-                try testing.testingStore(case, &storage, &tmp, std.testing.io);
+                try testing.legacyStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
                 const agent = try Agent.propose(&storage, &tmp, false);
                 var mail = try agent.post(&storage, damage != .standalone_edge, true);
@@ -1239,7 +1260,7 @@ fn damagedTarget(case: *testing.Case) !void {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: store.Store = undefined;
-        try testing.testingStore(case, &storage, &tmp, std.testing.io);
+        try testing.legacyStore(case, &storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
         var request = try reservation(&storage);
         switch (damage) {
@@ -1262,7 +1283,7 @@ test "creation delivery fences partial effects, changed request facts and unveri
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: store.Store = undefined;
-                try testing.testingStore(case, &storage, &tmp, std.testing.io);
+                try testing.legacyStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
                 const mail = try postConfigure(&storage);
                 try std.testing.expectEqual(.applied, storage.receiveCreateMail(&mail, .{}));
@@ -1346,7 +1367,7 @@ test "creation Stop after reservation or installation waits for F and selects th
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: store.Store = undefined;
-                try testing.testingStore(case, &storage, &tmp, std.testing.io);
+                try testing.legacyStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
                 const agent = try Agent.propose(&storage, &tmp, false);
                 const create = try agent.post(&storage, true, false);
@@ -1377,7 +1398,7 @@ test "creation Stop from archive or full context includes the reservation and re
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: store.Store = undefined;
-                try testing.testingStore(case, &storage, &tmp, std.testing.io);
+                try testing.legacyStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
                 _ = try issueBirth(&storage, null);
                 const create = try postConfigure(&storage);
@@ -1421,7 +1442,7 @@ pub fn measureStopOrder(case: *testing.Case, meter: *fixtures.RoundMeter, replie
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: store.Store = undefined;
-    try testing.testingStore(case, &storage, &tmp, std.testing.io);
+    try testing.legacyStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const previous = meter.storage;
     meter.storage = &storage;
@@ -1452,7 +1473,7 @@ test "creation Stop before P selects no future edge and a later Stop answers gon
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: store.Store = undefined;
-            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            try testing.legacyStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const parent = try testing.configureTestSession(&storage, "parent");
             var before = try fixtures.completeSessionStop("before", parent.slice());
@@ -1481,7 +1502,7 @@ test "creation Stop deferral skips the pair once, wraps to create and preserves 
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: store.Store = undefined;
-            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            try testing.legacyStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const root = try testing.configureTestSession(&storage, "root");
             const parent = try testing.configureTestSession(&storage, "parent");
@@ -1526,7 +1547,7 @@ test "creation publishes a delayed birth after the faster root and outside its l
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: store.Store = undefined;
-            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            try testing.legacyStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             var request = try reservationTemplate(&storage);
             const birth = try issueBirth(&storage, &request);
@@ -1548,7 +1569,7 @@ test "creation publishes a delayed birth after the faster root and outside its l
             try std.testing.expectEqual(cursor.ceiling, try published(&storage));
             const since = storage.recordedGeneration();
             try std.testing.expectEqual(.applied, storage.receiveCreate(request.key, .{}));
-            try expectOnlyChange(&storage, since, request.key.child());
+            try expectLegacyInstallation(&storage, since, &request);
             try std.testing.expectEqual(.replayed, storage.receiveCreate(request.key, .{}));
             const end = try published(&storage);
             try std.testing.expectEqual(cursor.ceiling + 1, end);
@@ -1574,7 +1595,7 @@ test "creation publication counts a range once and rejects exhaustion" {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: store.Store = undefined;
-            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            try testing.legacyStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             try testing.exec(&storage, "UPDATE session_publication SET last_seq=9223372036854775804", .{});
             try allocate(&storage, 3);
@@ -1695,7 +1716,6 @@ fn mailCreation(case: *testing.Case, source: creation.Source, scenario: enum { c
     defer storage.close() catch unreachable;
     const agent = if (source.agent()) try Agent.propose(&storage, &tmp, false) else null;
     const parent = if (agent) |a| a.parent else try Ref.from((try testing.configureTestSession(&storage, "parent")).slice());
-    try testing.convertMail(&storage);
     var spec = try fixtures.testingAgentSpec(&.{}, "ask");
     spec.parent.state = .value;
     try spec.parent.value.set(parent.slice());
@@ -1732,6 +1752,10 @@ fn mailCreation(case: *testing.Case, source: creation.Source, scenario: enum { c
     var conflict = submission;
     conflict.digest[0] ^= 1;
     try std.testing.expect(try conflict.retry(&storage) == .conflict);
+    if (source == .configure or source == .message) {
+        const competing = try fixtures.completeSessionStop(submission.key, parent.slice());
+        try std.testing.expect(storage.stopSession(&competing, .{}) == .conflict);
+    }
     try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_create", .{}));
     try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session WHERE session_ref=?1", .{child}));
     try std.testing.expectEqual(@as(u64, @intFromBool(source != .standalone_agent)), try count(&storage, "SELECT count(*) FROM session_child WHERE sender_ref=?1 AND sender_seq=?2 AND child_ref=?3 AND child_seq=?4 AND since IS NULL AND retired=0", .{ parent.slice(), posted.pair.from.id, child, posted.pair.to.id }));
@@ -1741,17 +1765,17 @@ fn mailCreation(case: *testing.Case, source: creation.Source, scenario: enum { c
     if (stopped) {
         const request = try fixtures.completeSessionStop("stop-after-P", parent.slice());
         try std.testing.expectEqual(.pending, storage.stopSession(&request, .{}).accepted.completion);
-        try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='stop' AND outbox_id>?1 AND target_birth=?2", .{ posted.id, posted.pair.to.id }));
+        try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='stop' AND outbox_id>?1 AND target_birth=?2", .{ posted.id, posted.pair.to.id }));
     }
     try std.testing.expectEqual(1, try driver.discover());
     try std.testing.expectEqual(1, try driver.deliver(&hook, true, .{}));
     try std.testing.expectEqualDeep(posted, (try submission.retry(&storage)).join);
-    try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='reply'", .{}));
+    try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='reply'", .{}));
     hook.abort = !abort;
     try std.testing.expectEqual(1, try driver.deliver(&hook, false, .{}));
     if (stopped) {
         var tree: @import("../domain/tree_mail.zig").Hook = .{};
-        try std.testing.expectEqual(@as(u64, @intFromBool(!abort)), try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='owed' AND sender_birth=?1", .{posted.pair.to.id}));
+        try std.testing.expectEqual(@as(u64, @intFromBool(!abort)), try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='owed' AND sender_birth=?1", .{posted.pair.to.id}));
         try std.testing.expectEqual(1, try driver.deliver(&tree, true, .{}));
         try std.testing.expectEqual(1, try driver.deliver(&tree, false, .{}));
         try std.testing.expectEqual(@as(u64, @intFromBool(!abort)), try count(&storage, "SELECT count(*) FROM command WHERE session_ref=?1 AND parent_caused=1 AND admission_cutoff>0", .{child}));
@@ -1766,7 +1790,7 @@ fn mailCreation(case: *testing.Case, source: creation.Source, scenario: enum { c
             try std.testing.expectEqual(1, try reverse.deliver(&tree, false, .{}));
         }
         try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_child WHERE since IS NOT NULL", .{}));
-        try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail", .{}));
+        try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
         try std.testing.expectEqual(@as(u64, @intFromBool(abort)), try count(&storage, "SELECT count(*) FROM session_child WHERE retired=1 AND child_seq=?1", .{posted.pair.to.id}));
         try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_outbox", .{}));
         return;
@@ -1784,7 +1808,7 @@ fn mailCreation(case: *testing.Case, source: creation.Source, scenario: enum { c
         try testing.exec(&storage, "UPDATE session SET birth_id=birth_id+100 WHERE session_ref=?1", .{parent.slice()});
         _ = try driver.deliver(&hook, false, .{});
         try std.testing.expect(hook.result == null);
-        try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM birth_reservation", .{}));
+        try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM birth_reservation WHERE request_id IS NOT NULL OR NOT EXISTS(SELECT 1 FROM command c WHERE c.command_key=birth_reservation.command_key)", .{}));
         try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code IS NULL AND peer_outbox_id=?1", .{posted.id}));
         return;
     }
@@ -1795,14 +1819,14 @@ fn mailCreation(case: *testing.Case, source: creation.Source, scenario: enum { c
     try std.testing.expect(hook.result == null);
     if (source == .message) try testing.restoreReadsOf(&storage, "session_revision");
     if (!abort and (source == .message or source == .attached_agent)) {
-        try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='owed'", .{}));
+        try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='owed'", .{}));
         var tree: @import("../domain/tree_mail.zig").Hook = .{};
         try std.testing.expectEqual(1, try driver.deliver(&tree, false, .{}));
         try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_child e JOIN admission m ON m.session_ref=e.child_ref WHERE e.since=m.admitted_at", .{}));
     }
-    try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail", .{}));
+    try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
     try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_received", .{}));
-    try std.testing.expectEqual(@as(u64, @intFromBool(abort)), try count(&storage, "SELECT count(*) FROM birth_reservation WHERE request_id IS NULL", .{}));
+    try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM birth_reservation WHERE request_id IS NULL", .{}));
     try std.testing.expectEqual(@as(u64, @intFromBool(!abort and source != .standalone_agent)), try count(&storage, "SELECT count(*) FROM session_child WHERE child_ref=?1 AND retired=0", .{child}));
     try std.testing.expectEqual(if (abort) birth_claim.Selection.aborted else birth_claim.Selection.existing_command, std.meta.activeTag(try submission.retry(&storage)));
     if (agent) |a| {
@@ -1835,6 +1859,7 @@ test "creation mail C rollback preserves the request and spends no publication" 
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             var opened = true;
             defer if (opened) storage.close() catch unreachable;
+            storage.testing_legacy_mail = converted;
             const parent = try Ref.from((try testing.configureTestSession(&storage, "parent")).slice());
             if (converted) try testing.convertMail(&storage);
             var spec = try fixtures.testingAgentSpec(&.{}, "ask");
@@ -1859,10 +1884,11 @@ test "creation mail C rollback preserves the request and spends no publication" 
             try std.testing.expectEqual(1, try published(&storage));
             try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
             try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM session_received", .{}));
-            try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM session_mail WHERE kind='reply'", .{}));
-            if (!converted) try testing.failReadsOf(&storage, "session_child");
+            try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='reply'", .{}));
+            const since = storage.recordedGeneration();
             try std.testing.expectEqual(1, try driver.deliver(&hook, false, .{}));
-            if (converted) try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM session_child WHERE sender_ref=?1 AND sender_seq=?2 AND child_ref=?3 AND child_seq=?4 AND retired=0 AND since IS NULL", .{ parent.slice(), posted.pair.from.id, @as([]const u8, &posted.pair.to.ref), posted.pair.to.id }));
+            try expectOnlyChange(&storage, since, &posted.pair.to.ref);
+            try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM session_child WHERE sender_ref=?1 AND sender_seq=?2 AND child_ref=?3 AND child_seq=?4 AND retired=0 AND since IS NULL", .{ parent.slice(), posted.pair.from.id, @as([]const u8, &posted.pair.to.ref), posted.pair.to.id }));
             try std.testing.expectEqual(2, try published(&storage));
             try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM session WHERE birth_id=?1 AND created_seq=2", .{posted.pair.to.id}));
         }

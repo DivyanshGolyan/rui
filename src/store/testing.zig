@@ -296,19 +296,6 @@ pub fn convertMail(db: *Store) !void {
     try store_core.activateMailForTesting(db);
 }
 
-pub fn releaseInboxSource(db: *Store) !void {
-    const step = @import("mail_upgrade.zig").release_source;
-    if (db.kind() == .mysql) {
-        for (step.mysql) |statement| try mysql_testing.rawExec(db, statement);
-        return;
-    }
-    const database = db.sqliteDatabase();
-    try sqlite.exec(database, "BEGIN EXCLUSIVE");
-    errdefer sqlite.rollback(database);
-    try @import("schema.zig").applySqliteStep(database, .{ .from = 175, .sqlite = step.sqlite, .sqlite_plain = &.{}, .mysql = step.mysql });
-    try sqlite.exec(database, "COMMIT");
-}
-
 pub fn bootstrapPlain(tmp: *std.testing.TmpDir) !void {
     var buf: [4096]u8 = undefined;
     const root = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
@@ -528,6 +515,11 @@ pub fn testingStore(case: *const Case, storage: *Store, tmp: *std.testing.TmpDir
     return testingStoreWith(case, storage, tmp, io, .{});
 }
 
+pub fn legacyStore(case: *const Case, storage: *Store, tmp: *std.testing.TmpDir, io: std.Io) !void {
+    try testingStore(case, storage, tmp, io);
+    storage.testing_legacy_mail = true;
+}
+
 pub const TestingStoreOptions = struct {
     fail_after: ?store_core.OpenOptions.Acquisition = null,
     host_tool_set: *const tool_defs.HostToolSet = &tool_defs.built_in_tool_set,
@@ -663,6 +655,17 @@ fn fixtureText(comptime text: [:0]const u8) [:0]const u8 {
     return text;
 }
 
+pub fn expectApproval(expected: protocol.ActivityItem.ApprovalRequested, actual: protocol.ActivityItem.ApprovalRequested) !void {
+    try std.testing.expectEqualStrings(expected.session.slice(), actual.session.slice());
+    inline for (.{ "operation", "action", "call_ordinal" }) |name| try std.testing.expectEqual(@field(expected, name), @field(actual, name));
+    inline for (.{ "tool", "server", "description" }) |name| {
+        const left = @field(expected, name);
+        const right = @field(actual, name);
+        try std.testing.expectEqual(left == null, right == null);
+        if (left) |text| try std.testing.expectEqualStrings(text.slice(), right.?.slice());
+    }
+}
+
 pub fn attach(storage: *Store, parent: []const u8, child: []const u8) !void {
     const parent_seq = try queryU64(storage, "SELECT birth_id FROM session WHERE session_ref=?1", .{parent});
     try exec(storage, "UPDATE session SET parent_ref=?1,parent_seq=?2 WHERE session_ref=?3", .{ parent, parent_seq, child });
@@ -674,6 +677,12 @@ pub fn deliverChildEnding(storage: *Store, turn_id: u64, faults: store_core.Faul
 }
 
 pub fn deliverChildEndingBound(storage: *Store, turn_id: u64, captured: ?*const @import("domain/skills.zig").MessageCapture, faults: store_core.Faults) !bool {
+    if (storage.usesSessionMail()) {
+        const positioned = "SELECT count(*) FROM session_inbox WHERE source_id=?1 AND kind='ending' AND position IS NOT NULL AND message_delivered=1";
+        const before = try queryU64(storage, positioned, .{turn_id});
+        try pumpMail(storage, captured, faults);
+        return before < try queryU64(storage, positioned, .{turn_id});
+    }
     const mail = try storage.nextDelivery() orelse return false;
     if ((mail.row.kind != .ending and mail.row.kind != .input) or mail.row.cause_position.get() != turn_id) return false;
     const receipt = try storage.receiveEnding(&mail, captured, faults);
@@ -701,12 +710,22 @@ fn finishMessage(storage: *Store, mail: *const peer.Envelope, captured: ?*const 
 
 pub fn sendMessage(storage: *Store, binding: action_domain.ActionAttemptBinding, target: []const u8, captured: ?*const MessageCapture) !bool {
     const sent = try storage.sendAgentMessage(binding, target, .{});
+    if (storage.usesSessionMail()) {
+        if (sent != .queued) return false;
+        try pumpMail(storage, captured, .{});
+        return 1 == try queryU64(storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='succeeded'", .{binding.action_id});
+    }
     const mail = try storage.nextDeliveryOnPair(sent.queued) orelse return error.ExpectedMessage;
     try std.testing.expectEqual(sent.queued.id, mail.row.outbox_id.get());
     return finishMessage(storage, &mail, captured);
 }
 
+fn pumpMail(storage: *Store, captured: ?*const MessageCapture, faults: store_core.Faults) !void {
+    while (try storage.pollCapturedForTesting(captured, faults)) {}
+}
+
 pub fn drainPeerMail(storage: *Store) !void {
+    if (storage.usesSessionMail()) return pumpMail(storage, null, .{});
     while (try storage.nextDelivery()) |mail| switch (mail.row.kind) {
         .stop => try deliverStop(storage, &mail),
         .create => switch (storage.receiveCreateMail(&mail, .{})) {
@@ -741,7 +760,10 @@ pub fn exec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
     if (storage.kind() == .mysql) try mysql_testing.exec(storage, sql, args) else try sqliteExec(storage.sqliteDatabase(), sql, args);
     if (comptime editsItems(sql)) try syncItemEntries(storage);
     if (comptime editsEffort(sql)) try forgetEffort(storage);
-    if (comptime !std.mem.startsWith(u8, sql, "SELECT")) try rederiveHeads(storage);
+    if (comptime !std.mem.startsWith(u8, sql, "SELECT")) {
+        storage.mailState().generation = null;
+        try rederiveHeads(storage);
+    }
 }
 
 fn editsEffort(comptime sql: []const u8) bool {

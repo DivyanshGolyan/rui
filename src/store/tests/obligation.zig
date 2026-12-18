@@ -61,6 +61,7 @@ test "obligation projection recomputes a dirty forest together in either head or
                     try refreshFrontiersForTesting(&storage, &.{ left.slice(), right.slice(), root.slice(), separate.slice() });
                 }
                 if (!case.rerun) try std.testing.expectEqual(@as(u32, 2), storage.testing_content_work.rounds - before);
+                try store_testing.drainPeerMail(&storage);
                 try std.testing.expectEqual(@as(u64, 200), try store_testing.queryU64(&storage, "SELECT obligation_since FROM session WHERE session_ref=?1", .{root.slice()}));
                 try std.testing.expectEqual(@as(u64, 300), try store_testing.queryU64(&storage, "SELECT obligation_since FROM session WHERE session_ref=?1", .{left.slice()}));
                 try std.testing.expectEqual(@as(u64, 200), try store_testing.queryU64(&storage, "SELECT obligation_since FROM session WHERE session_ref=?1", .{right.slice()}));
@@ -98,6 +99,7 @@ test "a changed obligation named after the Access has touched its fill of Sessio
 }
 
 pub fn expectOracleAgrees(storage: *Store, sessions: []const []const u8, when: []const u8) !void {
+    if (storage.usesSessionMail()) try store_testing.drainPeerMail(storage);
     var start: usize = 0;
     while (start < sessions.len) : (start += obligation_rule.max_chains) {
         try compareOracleBatch(storage, sessions[start..@min(sessions.len, start + obligation_rule.max_chains)], when);
@@ -155,6 +157,7 @@ const TreeAdmission = struct {
         try submitTestMessage(storage, tmp, "older-leaf", "older-leaf", sessions[0].slice(), "older");
         try store_testing.exec(storage, "UPDATE admission SET admitted_at=11 WHERE command_key=?1", .{"older-leaf"});
         try refreshFrontierForTesting(storage, sessions[0].slice());
+        if (storage.usesSessionMail()) try store_testing.drainPeerMail(storage);
         try std.testing.expectEqual(11, try store_testing.queryU64(storage, "SELECT obligation_since FROM session WHERE session_ref=?1", .{sessions[root].slice()}));
     }
 
@@ -199,6 +202,7 @@ const TreeAdmission = struct {
             try std.testing.expectEqualDeep(one.permit, many.permit);
         }
         try std.testing.expectEqualDeep(try store_testing.logicalDigest(&serial, case.rerun), try store_testing.logicalDigest(&storage, case.rerun));
+        try store_testing.drainPeerMail(&storage);
         try std.testing.expect((try store_testing.queryU64(&storage, "SELECT obligation_since FROM session WHERE session_ref=?1", .{sessions[root].slice()})) > 11);
         var refs: [sessions.len][]const u8 = undefined;
         for (&sessions, &refs) |*session, *ref| ref.* = session.slice();
@@ -209,7 +213,7 @@ const TreeAdmission = struct {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: Store = undefined;
-        try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+        try store_testing.legacyStore(case, &storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
         var sessions: Sessions = undefined;
         try seed(&storage, &tmp, &sessions);
@@ -283,7 +287,7 @@ test "obligation projection rejects a cyclic component even alongside a rooted c
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: Store = undefined;
-                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                try store_testing.legacyStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
                 const root = try configureTestSession(&storage, "cycle-root");
                 const left = try configureTestSession(&storage, "cycle-left");
@@ -321,10 +325,10 @@ test "Session work includes only attached descendants with unfinished work" {
                     }
                     if (descendant != .absent) {
                         const child = try configureTestSessionAsk(&storage, "tree-child");
-                        if (descendant != .standalone) try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ root.slice(), child.slice() });
+                        if (descendant != .standalone) try store_testing.attach(&storage, root.slice(), child.slice());
                         const target = if (descendant == .grandchild) grandchild: {
                             const grandchild = try configureTestSession(&storage, "tree-grandchild");
-                            try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ child.slice(), grandchild.slice() });
+                            try store_testing.attach(&storage, child.slice(), grandchild.slice());
                             break :grandchild grandchild;
                         } else child;
                         if (descendant == .finished) {
@@ -341,11 +345,12 @@ test "Session work includes only attached descendants with unfinished work" {
                             }
                         }
                     }
+                    try store_testing.drainPeerMail(&storage);
                     const busy = switch (descendant) {
-                        .working, .approval, .grandchild, .queued, .finished => true,
-                        .absent, .standalone, .excluded => false,
+                        .working, .approval, .grandchild, .queued => true,
+                        .absent, .standalone, .excluded, .finished => false,
                     };
-                    _ = try expectOneWork(&storage, &tmp, root.slice(), if (busy) "working" else if (root_finished) "finished" else "idle");
+                    _ = try expectOneWork(&storage, &tmp, root.slice(), if (descendant == .finished) "pending" else if (busy) "working" else if (root_finished) "finished" else "idle");
                     try std.testing.expect(!storage.isFenced());
                 }
             }
@@ -407,7 +412,7 @@ test "owed mail replaces one live edge in id order and forwards exactly the chan
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
-            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            try store_testing.legacyStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const root = try configureTestSession(&storage, "owed-root");
             const parent = try configureTestSession(&storage, "owed-parent");
@@ -456,7 +461,7 @@ test "owed mail replaces one live edge in id order and forwards exactly the chan
                         try std.testing.expectError(error.InjectedCommitFailure, storage.receiveEnding(&mail, null, .{ .before_commit = true }));
                         try std.testing.expect(storage.isFenced());
                         try storage.close();
-                        try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                        try store_testing.legacyStore(case, &storage, &tmp, std.testing.io);
                         try std.testing.expect(try storage.readReceipt(&mail) == null);
                         try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE sender_ref=?1", .{parent.slice()}));
                         try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT obligation_since IS NULL FROM session WHERE session_ref=?1", .{parent.slice()}));
@@ -559,6 +564,7 @@ test "seeded trees converge to the recursive obligation oracle after one-hop sna
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
+                storage.testing_legacy_mail = !session_mail;
                 var sessions: [size]TreeSession = undefined;
                 var refs: [size][]const u8 = undefined;
                 var keys: [size + 1]change_ring.Id = undefined;
@@ -579,8 +585,9 @@ test "seeded trees converge to the recursive obligation oracle after one-hop sna
                 var stop = try completeSessionStop("tree-cutoff", refs[size - 1]);
                 try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
                 try std.testing.expect(try storage.nextDelivery() == null);
-                storage.testing_mail = session_mail;
+                if (session_mail) try store_testing.drainPeerMail(&storage);
                 try store_testing.exec(&storage, "UPDATE session SET obligation_since=NULL", .{});
+                try store_testing.exec(&storage, "UPDATE session_child SET since=NULL", .{});
                 for (0..4) |wave| {
                     for (refs[3..]) |ref| {
                         const time = 10 * (1 + random.uintLessThan(u64, 5));
@@ -593,7 +600,7 @@ test "seeded trees converge to the recursive obligation oracle after one-hop sna
                     if (session_mail) {
                         const delivery = @import("mail.zig");
                         var tree: @import("../domain/tree_mail.zig").Hook = .{};
-                        if (wave == 0) try std.testing.expectEqual(size - 4, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_mail WHERE kind='owed'", .{}));
+                        if (wave == 0) try std.testing.expectEqual(size - 4, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='owed'", .{}));
                         var passes: usize = 0;
                         while (true) {
                             var driver: delivery.Driver = .{ .storage = &storage };
@@ -626,7 +633,7 @@ test "outbox IDs survive outbox deletion and keep new owed mail ahead of the edg
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
-            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            try store_testing.legacyStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const parent = try configureTestSession(&storage, "owed-parent");
             const child = try configureTestSession(&storage, "owed-child");
@@ -663,7 +670,7 @@ test "outbox IDs survive outbox deletion and keep new owed mail ahead of the edg
     }.run);
 }
 
-test "reopening after a child Session is deleted drops only its obligations" {
+test "a gone Stop retires the deleted child after reopen without losing frozen results" {
     try store_testing.forEachEngine(struct {
         const Scenario = enum { queued, open_turn, ending, sibling };
 
@@ -686,24 +693,26 @@ test "reopening after a child Session is deleted drops only its obligations" {
                     try submitTestMessage(&storage, &tmp, "child-input", "child-message", child.slice(), "work");
                     if (scenario == .open_turn) try std.testing.expect(try storage.admitNextModelAttempt(.{}) != null);
                 }
-                _ = try expectOneWork(&storage, &tmp, parent.slice(), "working");
+                try store_testing.drainPeerMail(&storage);
+                _ = try expectOneWork(&storage, &tmp, parent.slice(), if (scenario == .ending) "pending" else "working");
                 const sibling = if (scenario == .sibling) other: {
                     const live = try configureChild(&storage, parent, "keep-child");
                     try submitTestMessage(&storage, &tmp, "other-input", "other-message", live.slice(), "keep working");
                     break :other live;
                 } else null;
+                try store_testing.drainPeerMail(&storage);
                 try store_testing.handDelete(&storage, "DELETE FROM session WHERE session_ref=?1", .{child.slice()});
                 try storage.close();
                 opened = false;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 opened = true;
 
-                if (sibling) |live| {
-                    _ = try expectOneWork(&storage, &tmp, parent.slice(), "working");
-                    var stop = try completeSessionStop("other-stop", live.slice());
-                    try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-                }
-                _ = try expectOneWork(&storage, &tmp, parent.slice(), if (scenario == .ending) "finished" else "idle");
+                var stop = try completeSessionStop("check-deleted-child", parent.slice());
+                try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+                try store_testing.drainPeerMail(&storage);
+                try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT retired FROM session_child WHERE child_ref=?1", .{child.slice()}));
+                if (sibling) |live| try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT retired FROM session_child WHERE child_ref=?1", .{live.slice()}));
+                try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND obligation_since IS NOT NULL", .{parent.slice()}));
                 try std.testing.expectError(error.SessionNotFound, store_core.activityPageForTesting(&storage, .{ .session = child }));
                 try std.testing.expect(!storage.isFenced());
             }
@@ -753,10 +762,10 @@ test "descendant changes invalidate ancestor tokens without invalidating standal
                     break :standalone agent;
                 } else try configureTestSession(&storage, "invalidate-child");
                 const unrelated = try configureTestSession(&storage, "invalidate-unrelated");
-                if (shape != .standalone) try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ root.slice(), child.slice() });
+                if (shape != .standalone) try store_testing.attach(&storage, root.slice(), child.slice());
                 const target = if (shape == .grandchild) grandchild: {
                     const grandchild = try configureTestSession(&storage, "invalidate-grandchild");
-                    try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ child.slice(), grandchild.slice() });
+                    try store_testing.attach(&storage, child.slice(), grandchild.slice());
                     break :grandchild grandchild;
                 } else child;
                 var request: protocol.ActivityPage = .{};
@@ -786,13 +795,15 @@ test "descendant changes invalidate ancestor tokens without invalidating standal
                         try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
                     }
                     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE session_ref=?1", .{target.slice()}));
+                    try store_testing.drainPeerMail(&storage);
+                    const unchanged = shape == .standalone or phase == 1;
                     try storage.activityPage(&request, &page);
-                    try std.testing.expectEqual(shape == .standalone, page.not_modified);
+                    try std.testing.expectEqual(unchanged, page.not_modified);
                     const kind = if (shape == .standalone) "stopped" else if (queued) "working" else "idle";
                     if (!page.not_modified) try std.testing.expectEqualStrings(kind, @tagName(page.work.work.state));
                     token = page.token.?;
                     try storage.observeCommand("invalidate-root", observation_token, &observed);
-                    try std.testing.expectEqual(shape == .standalone, observed == .not_modified);
+                    try std.testing.expectEqual(unchanged, observed == .not_modified);
                     observation_token = if (observed == .full) observed.full.token.? else observed.not_modified;
                     const changed = try TestingListing.read(&storage, &tmp, .{ .since = listing.since });
                     try std.testing.expectEqual(protocol.ListDelta.changed, changed.delta);
@@ -800,9 +811,11 @@ test "descendant changes invalidate ancestor tokens without invalidating standal
                     var count: usize = 0;
                     expected[count] = target.slice()[0..protocol.session_id_bytes].*;
                     count += 1;
-                    expected[count] = root.slice()[0..protocol.session_id_bytes].*;
-                    count += 1;
-                    if (shape == .grandchild) {
+                    if (shape == .standalone or !unchanged) {
+                        expected[count] = root.slice()[0..protocol.session_id_bytes].*;
+                        count += 1;
+                    }
+                    if (!unchanged and shape == .grandchild) {
                         expected[count] = child.slice()[0..protocol.session_id_bytes].*;
                         count += 1;
                     }
@@ -1021,16 +1034,9 @@ fn ObligationFrontier(comptime ending: ObligationEnding) type {
                 try std.testing.expectEqual(own_turn, between.work.work.turn.?);
             }
             _ = try expectOneWork(storage, tmp, root.slice(), pending);
-            try std.testing.expect(try store_testing.deliverChildEnding(storage, model_turn, .{}));
-            try std.testing.expect(!try store_testing.deliverChildEnding(storage, model_turn, .{}));
-            if (multi_hop and !positioned) {
-                _ = try expectOneWork(storage, tmp, root.slice(), pending);
-                const relay = (try storage.nextDelivery()).?;
-                try std.testing.expectEqual(.event, relay.row.kind);
-                try std.testing.expectEqual(.applied, try storage.receiveEnding(&relay, null, .{}));
-                try std.testing.expectEqual(.replayed, try storage.receiveEnding(&relay, null, .{}));
-                try std.testing.expect(try storage.acknowledgeDelivery(&relay, .{}));
-            }
+            try store_testing.drainPeerMail(storage);
+            if (multi_hop and !positioned) try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM session_mail WHERE target_ref=?1 AND kind='event' AND delivered=1", .{root.slice()}));
+            try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM session_inbox WHERE source_id=?1 AND kind='ending' AND target_ref=?2", .{ model_turn, parent.slice() }));
             const landed = try store_core.activityPageForTesting(storage, .{ .session = root, .position = baseline_end, .kinds = .initOne(.turn_ended) });
             try std.testing.expectEqual(@as(usize, 1), landed.count);
             try std.testing.expectEqualStrings(child.slice(), landed.items[0].value.turn_ended.session.slice());
@@ -1060,7 +1066,7 @@ test "obligation frontier preserves eligible admission times when clocks step ba
             defer storage.close() catch unreachable;
             const root = try configureTestSession(&storage, "seed-root");
             const child = try configureTestSession(&storage, "seed-child");
-            try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ root.slice(), child.slice() });
+            try store_testing.attach(&storage, root.slice(), child.slice());
             try submitTestMessage(&storage, &tmp, "seed-first-file", "seed-first", child.slice(), "first");
             try submitTestMessage(&storage, &tmp, "seed-later-file", "seed-later", child.slice(), "later");
             try store_testing.exec(&storage, "UPDATE admission SET admitted_at=17 WHERE command_key='seed-first'", .{});
@@ -1080,6 +1086,7 @@ test "obligation frontier preserves eligible admission times when clocks step ba
         }
 
         fn expectSeed(storage: *Store, root: []const u8, expected: ?u64) !void {
+            try store_testing.drainPeerMail(storage);
             const entry = try store_core.enter(storage.testingLane(), .none);
             defer entry.release();
             var a: reads_domain.ReadAccess = .open(&entry);
@@ -1091,7 +1098,7 @@ test "obligation frontier preserves eligible admission times when clocks step ba
     }.run);
 }
 
-test "new attachments invalidate saved ancestors and deep trees forget ring coverage" {
+test "idle attachments invalidate direct parent Activity and all creator list rows" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -1122,10 +1129,10 @@ test "new attachments invalidate saved ancestors and deep trees forget ring cove
                 request.position = page.end;
                 request.since = before;
                 try storage.activityPage(&request, &page);
-                try std.testing.expect(!page.not_modified);
-                try std.testing.expect(page.work.work.state == .idle);
+                try std.testing.expectEqual(count > 2, page.not_modified);
+                if (!page.not_modified) try std.testing.expect(page.work.work.state == .idle);
                 var changed = try TestingListing.read(&storage, &tmp, .{ .since = listing.since });
-                if (count <= change_ring.Touched.max) {
+                {
                     std.mem.sort(change_ring.Id, chain[0..count], {}, testingIdLess);
                     var remaining = chain[0..count];
                     while (true) {
@@ -1138,8 +1145,6 @@ test "new attachments invalidate saved ancestors and deep trees forget ring cove
                         changed = try TestingListing.read(&storage, &tmp, next);
                     }
                     try std.testing.expectEqual(0, remaining.len);
-                } else {
-                    try std.testing.expectEqual(protocol.ListDelta.full, changed.delta);
                 }
                 try std.testing.expect(!storage.isFenced());
             }
@@ -1187,7 +1192,7 @@ test "creation Stop cleanup skips pending births in mixed batches through instal
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: Store = undefined;
-                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                try store_testing.legacyStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
                 const create = try @import("creation.zig").postConfigure(&storage);
                 const pending: peer.Children.Edge = .{

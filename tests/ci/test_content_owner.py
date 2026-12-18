@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCES = "src"
 OWNERS = {
     "src/store/domain/content.zig",
+    "src/store/content_sql.zig",
     "src/store/domain/content_parts.zig",
     "src/store/rsql.zig",
     "src/store/schema.zig",

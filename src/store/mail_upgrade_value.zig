@@ -1,3 +1,4 @@
+pub const confirms = "(t.outcome_code='cancelled' AND EXISTS(SELECT 1 FROM command st WHERE st.selected_turn_id=t.turn_id AND st.parent_caused=1))";
 const std = @import("std");
 
 pub fn Encoding(comptime mysql: bool) type {
@@ -47,7 +48,7 @@ pub fn Encoding(comptime mysql: bool) type {
             return optional(field, sized(field));
         }
 
-        pub const stop = blob(join(.{ "X'021600'", "q.origin_ref", id("q.origin_seq"), id("q.cause_position") }));
+        pub const stop = blob(join(.{ "X'021700'", "q.origin_ref", id("q.origin_seq"), id("q.cause_position"), "CASE WHEN broadcast.old_id IS NULL THEN X'01' ELSE X'00' END" }));
         pub const owed = "CASE WHEN q.since IS NULL THEN X'010000' ELSE " ++ blob(join(.{ "X'030800'", id("q.since") })) ++ " END";
         pub const gone = blob(join(.{ "X'040800'", id("q.old_id") }));
         const binding = join(.{ id("q.turn_id"), id("q.parent_operation_id"), id("q.cause_position") });
@@ -55,7 +56,7 @@ pub fn Encoding(comptime mysql: bool) type {
 
         fn refusal() []const u8 {
             var cases: []const u8 = "CASE q.code WHEN '' THEN X'00'";
-            for (std.meta.fieldNames(@import("domain/command.zig").MessageRefusal), 0..) |name, i| {
+            for (std.meta.fieldNames(enum { unknown_session, session_archiving, session_importing, command_key_taken, skill_file_unavailable, skill_file_too_large, skill_text_invalid }), 0..) |name, i| {
                 cases = cases ++ std.fmt.comptimePrint(" WHEN '{s}' THEN X'01{x:0>2}'", .{ name, i });
             }
             return cases ++ " END";
@@ -69,9 +70,9 @@ pub fn Encoding(comptime mysql: bool) type {
         }));
 
         pub const result = blob(join(.{
-            "X'01'",                                   "t.session_ref",                                                                   id("s.birth_id"),                                                         id("t.operation_id"),                           id("t.turn_id"),               id("t.outcome_at"),               id("m.admitted_at"),
-            sized("t.outcome_code"),                   optional("t.outcome_content_id", id("t.outcome_content_id")),                      optional("c.digest", "c.digest"),                                         optional("c.byte_length", id("c.byte_length")), text("t.outcome_report_code"), text("t.outcome_report_message"), little("t.outcome_report_code_cut", 1),
-            little("t.outcome_report_message_cut", 1), little("EXISTS(SELECT 1 FROM command st WHERE st.selected_turn_id=t.turn_id)", 1), little(@import("domain/turn.zig").TurnOutcome.confirmsParentSql("t"), 1),
+            "X'01'",                                   "t.session_ref",                                                                   id("s.birth_id"),                 id("t.operation_id"),                           id("t.turn_id"),               id("t.outcome_at"),               id("m.admitted_at"),
+            sized("t.outcome_code"),                   optional("t.outcome_content_id", id("t.outcome_content_id")),                      optional("c.digest", "c.digest"), optional("c.byte_length", id("c.byte_length")), text("t.outcome_report_code"), text("t.outcome_report_message"), little("t.outcome_report_code_cut", 1),
+            little("t.outcome_report_message_cut", 1), little("EXISTS(SELECT 1 FROM command st WHERE st.selected_turn_id=t.turn_id)", 1), little(confirms, 1),
         }));
 
         pub const approval = blob(join(.{

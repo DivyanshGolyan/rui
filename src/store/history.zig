@@ -357,8 +357,8 @@ test "schema 165 migrates only missing ending effects in sender position order" 
                 "(outbox_id=5 AND origin_ref='brhkcj' AND origin_seq=2 AND cause_position=2 AND kind='ending') OR " ++
                 "(outbox_id=6 AND origin_ref='d8mv7p' AND origin_seq=1 AND cause_position=1 AND kind='event') OR " ++
                 "(outbox_id=7 AND origin_ref='brhkcj' AND origin_seq=2 AND cause_position=3 AND kind='event'))", .{}));
-            try std.testing.expectEqual(@as(u64, 3), try count(&storage, "SELECT count(*) FROM session_inbox", .{}));
-            try std.testing.expectEqual(@as(u64, 3), try count(&storage, "SELECT count(*) FROM session_inbox WHERE (inbox_id=101 AND position=6 AND applied_at>0 AND outcome='applied' AND message_delivered=0) OR (inbox_id=105 AND kind='approval' AND applied_at>0 AND position IS NULL AND outcome='gone') OR (inbox_id=106 AND position=4 AND applied_at=123 AND message_delivered=1 AND created_at=121 AND updated_at=123)", .{}));
+            try std.testing.expectEqual(@as(u64, 2), try count(&storage, "SELECT count(*) FROM session_inbox", .{}));
+            try std.testing.expectEqual(@as(u64, 2), try count(&storage, "SELECT count(*) FROM session_inbox WHERE (inbox_id=101 AND position=6 AND applied_at>0 AND outcome='applied' AND message_delivered=0) OR (inbox_id=106 AND position=4 AND applied_at=123 AND message_delivered=1 AND created_at=121 AND updated_at=123)", .{}));
         }
     }.run);
 }
@@ -525,17 +525,15 @@ test "outbox upgrade preserves legacy mail and leaves existing Actions unclaimed
             try openAt(case, &storage, &tmp, std.testing.io, &start);
             defer storage.close() catch unreachable;
             const count = store_testing.queryU64;
-            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail", .{}));
-            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_received", .{}));
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='stop'", .{}));
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_received WHERE through_id=1", .{}));
             try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM pending_child_result", .{}));
             try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_outbox WHERE reply_code IS NULL AND " ++
                 "((outbox_id=1 AND answer=1 AND created_at=120 AND updated_at=121) OR (outbox_id=2 AND answer IS NULL AND created_at=122 AND updated_at=123))", .{}));
             try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM action_operation WHERE peer_outbox_id IS NULL AND " ++
                 "((action_id=1 AND authorized=1 AND resolution_code IS NULL) OR (action_id=2 AND resolution_code='denied'))", .{}));
-            const mail = (try storage.nextDelivery()).?;
-            try std.testing.expectEqual(2, mail.row.outbox_id.get());
-            try std.testing.expect(std.mem.startsWith(u8, mail.local_key.slice(), "rui.core/do/stop/"));
-            try std.testing.expect(std.mem.endsWith(u8, mail.local_key.slice(), "/brhkcj/2/d8mv7p/1/6"));
+            try store_testing.drainPeerMail(&storage);
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE target_ref='brhkcj' AND kind='stop' AND delivered=1", .{}));
         }
     }.run);
 }

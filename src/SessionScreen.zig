@@ -19,7 +19,7 @@ feed: feed_window.Window = .{},
 anchor: feed_window.Feed = .{},
 browsing: Document = .{},
 view: ViewKind = .feed,
-action_view: ?Source = null,
+action_view: ?FileSource = null,
 consent: ?ConsentPolicy.Pending = null,
 drawn: struct { first: Position = .{}, rows: u16 = 0 } = .{},
 height: u16 = 1,
@@ -139,7 +139,8 @@ pub fn latest(self: *Self) !void {
     try self.step(.latest, null);
 }
 
-const Source = struct { io: std.Io, file: std.Io.File };
+const FileSource = struct { io: std.Io, file: std.Io.File };
+const Source = union(enum) { file: FileSource, text: []const u8 };
 
 fn viewState(self: *const Self) screen_view.State {
     return .{ .view = self.view, .held = self.action_view != null };
@@ -149,14 +150,27 @@ fn step(self: *Self, event: ViewEvent, source: ?Source) !void {
     switch (nextView(self.viewState(), event)) {
         .view => |view| self.view = view,
         .open => |view| try self.open(source.?, view),
-        .reopen_action => try self.open(self.action_view.?, .action),
+        .reopen_action => try self.open(.{ .file = self.action_view.? }, .action),
     }
 }
 
-fn load(self: *Self, document: *Document, io: std.Io, file: std.Io.File) !bool {
-    const length = (try file.stat(io)).size;
+fn load(self: *Self, document: *Document, source: Source) !bool {
     document.clear();
     document.quotes = false;
+    const whole = switch (source) {
+        .file => |input| try appendFile(document, input.io, input.file),
+        .text => |text| blk: {
+            try document.append(text);
+            break :blk true;
+        },
+    };
+    document.setWidthMethod(self.vx.caps.unicode);
+    try document.prepare();
+    return whole;
+}
+
+fn appendFile(document: *Document, io: std.Io, file: std.Io.File) !bool {
+    const length = (try file.stat(io)).size;
     var buffer: [4096]u8 = undefined;
     var offset: u64 = 0;
     while (offset < length and document.length < Viewport.capacity) {
@@ -165,29 +179,29 @@ fn load(self: *Self, document: *Document, io: std.Io, file: std.Io.File) !bool {
         try document.append(buffer[0..wanted]);
         offset += wanted;
     }
-    document.setWidthMethod(self.vx.caps.unicode);
-    try document.prepare();
     return offset == length;
 }
 
+pub fn showDetails(self: *Self, text: []const u8) !void {
+    try self.step(.{ .show_file = .details }, .{ .text = text });
+}
+
 pub fn showFile(self: *Self, io: std.Io, file: std.Io.File, view: FileView) !void {
-    try self.step(.{ .show_file = view }, .{ .io = io, .file = file });
+    try self.step(.{ .show_file = view }, .{ .file = .{ .io = io, .file = file } });
 }
 
 fn open(self: *Self, source: Source, view: FileView) !void {
-    const io = source.io;
-    const file = source.file;
     self.view = switch (view) {
         .inspection => .inspection,
         .details => .details,
         .action => .action,
     };
     const action = view == .action;
-    const whole = try self.load(&self.browsing, io, file);
+    const whole = try self.load(&self.browsing, source);
     self.browsing.quotes = action;
     self.browsing.top = .{};
     if (action) {
-        self.action_view = .{ .io = io, .file = file };
+        self.action_view = source.file;
         if (self.consent) |*pending| pending.presentation = if (whole) .complete else .preview;
     }
 }
@@ -197,7 +211,7 @@ pub fn refreshFile(self: *Self, io: std.Io, file: std.Io.File) !void {
     const document = &self.browsing;
     const first = document.first(self.textLayout(), self.height).offset;
     const line = std.mem.count(u8, document.bytes[0..@min(first, document.length)], "\n");
-    _ = try self.load(document, io, file);
+    _ = try self.load(document, .{ .file = .{ .io = io, .file = file } });
     var offset: usize = 0;
     for (0..line) |_| offset = 1 + (std.mem.indexOfScalarPos(u8, document.bytes[0..document.length], offset, '\n') orelse break);
     document.top = .{ .offset = offset };
@@ -205,7 +219,7 @@ pub fn refreshFile(self: *Self, io: std.Io, file: std.Io.File) !void {
 
 fn prepareAction(self: *Self, io: std.Io, file: std.Io.File) !void {
     self.action_view = .{ .io = io, .file = file };
-    try self.step(.adopt_action, .{ .io = io, .file = file });
+    try self.step(.adopt_action, .{ .file = self.action_view.? });
 }
 
 pub fn releaseAction(self: *Self) void {

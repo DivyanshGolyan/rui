@@ -152,6 +152,14 @@ def path_of(output):
     return [f"{n}. {action}" for n, action in re.findall(r"^State (\d+): <(\w+)", output, re.M)]
 
 
+def known_finding_failure(name, invariant, broken):
+    if broken is None:
+        return f"{name}: known finding {invariant} now holds; move it to the holding list"
+    if broken != invariant:
+        return f"{name}: expected {invariant} to break, got {broken}"
+    return None
+
+
 def failures(trace=False, *, workers=1):
     jar = tla2tools().resolve()
     pool = ThreadPoolExecutor(max_workers=workers)
@@ -174,8 +182,9 @@ def failures(trace=False, *, workers=1):
                 found.append(f"{name}: {broken} breaks:\n  " + "\n  ".join(path_of(output)))
             for invariant, finding in findings:
                 broken, output = finding.result()
-                if broken is None:
-                    found.append(f"{name}: known finding {invariant} now holds; move it to the holding list")
+                mismatch = known_finding_failure(name, invariant, broken)
+                if mismatch:
+                    found.append(mismatch)
                 elif trace:
                     print(f"{name}: known finding {invariant}:\n  " + "\n  ".join(path_of(output)))
         for switch, config, expected, mutation in mutations:

@@ -283,7 +283,7 @@ pub const carriesSessions = rsql.schema.carriesSessions;
 
 pub const issued_identities = catalog.issued_identities;
 
-const session_column_names = [_][]const u8{ "session_ref", "sender_session_ref" };
+const session_column_names = [_][]const u8{ "session_ref", "sender_session_ref", "source_ref" };
 
 fn tableCarriesSessions(comptime table: Table) bool {
     for (table.columns) |column| if (contains(&session_column_names, column.name)) return true;
@@ -516,6 +516,7 @@ fn mysqlObjects(comptime every: []const Table, comptime all_indexes: []const Ind
             lines = lines ++ .{" PRIMARY KEY(" ++ list(table.primary_key) ++ ")"};
             for (table.uniques) |unique| lines = lines ++ .{" UNIQUE(" ++ list(unique) ++ ")"};
             // MySQL: DROP FOREIGN KEY keeps the index the key created.
+            if (form == .strict and std.mem.eql(u8, table.name, "session_inbox")) lines = lines ++ .{" KEY(source_ref)"};
             if (form == .plain) for (implicitForeignKeyIndexes(all_indexes, table)) |columns| {
                 lines = lines ++ .{" KEY(" ++ list(columns) ++ ")"};
             };
@@ -612,7 +613,7 @@ fn implicitForeignKeyIndexes(comptime all_indexes: []const Index, comptime table
     comptime {
         @setEvalBranchQuota(50_000 * (all_indexes.len + 1));
         var parts = catalogKeyParts(all_indexes, table);
-        var implicit: []const []const []const u8 = &.{};
+        var implicit: []const []const []const u8 = if (std.mem.eql(u8, table.name, "session_inbox")) &.{&.{"source_ref"}} else &.{};
         for (table.foreign_keys) |key| {
             const led = for (parts) |index_parts| {
                 if (index_parts.len >= key.columns.len and eqlList(index_parts[0..key.columns.len], key.columns)) break true;
@@ -1053,6 +1054,8 @@ pub fn applySqliteStep(database: *c.sqlite3, step: Migration) !void {
         for (step.sqlite) |statement| try sqlite.exec(database, statement);
         return;
     }
+    if (step.from == 175) try sqlite.migrationHash(database, true);
+    defer if (step.from == 175) sqlite.migrationHash(database, false) catch unreachable;
     const strict = try sqlite.pragmaInt(database, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='tool_set' AND instr(sql,'CHECK(')>0") != 0;
     if (strict) {
         for (step.sqlite) |statement| try sqlite.exec(database, inForm(statement, .strict));
@@ -1497,7 +1500,7 @@ const rebuilt_tables = [_]struct { name: []const u8, step: u32 }{
     .{ .name = "model_output_item", .step = 151 },
     .{ .name = "model_output_part", .step = 120 },
     .{ .name = "action_operation", .step = 157 },
-    .{ .name = "session_inbox", .step = 164 },
+    .{ .name = "session_inbox", .step = 175 },
     .{ .name = "store", .step = 168 },
     .{ .name = "model_fact", .step = 154 },
     .{ .name = "session_state", .step = 154 },
@@ -2099,7 +2102,7 @@ test "schema 80 creator migration retains all prior session facts and backfills 
                 if (column.after_stamps or std.mem.eql(u8, column.name, "updated_at") or std.mem.eql(u8, column.name, "creator_ref") or std.mem.eql(u8, column.name, "archive_seq") or
                     std.mem.eql(u8, column.name, "app_tool_set_id") or std.mem.eql(u8, column.name, "app_lane") or
                     std.mem.eql(u8, column.name, "pin_command_key") or std.mem.eql(u8, column.name, "compaction_default_derived") or
-                    std.mem.eql(u8, column.name, "birth_id") or std.mem.startsWith(u8, column.name, "import_")) continue;
+                    std.mem.eql(u8, column.name, "birth_id") or std.mem.eql(u8, column.name, "obligation_since") or std.mem.startsWith(u8, column.name, "import_")) continue;
                 if (names.len != 0) names = names ++ ",";
                 names = names ++ column.name;
             }

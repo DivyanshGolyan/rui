@@ -81,6 +81,7 @@ test "format 87 live Session page reads session_tab and the archiving probe read
     try sqlite.exec(raw, store_testing.baseline_sqlite_ddl);
     try sqlite.exec(raw, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
     try sqlite.exec(raw, store_testing.baseline_rows);
+    try sqlite.exec(raw, "INSERT INTO store_meta(meta_key,meta_value) VALUES('store_selector','/archive')");
     for (store_schema.migrations) |step| {
         for (step.sqlite) |statement| try sqlite.exec(raw, statement);
     }
@@ -123,6 +124,7 @@ test "format 87 archiving probe finds an open turn and an unpositioned turn with
     try sqlite.exec(raw, store_testing.baseline_sqlite_ddl);
     try sqlite.exec(raw, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
     try sqlite.exec(raw, store_testing.baseline_rows);
+    try sqlite.exec(raw, "INSERT INTO store_meta(meta_key,meta_value) VALUES('store_selector','/archive')");
     for (store_schema.migrations) |step| {
         for (step.sqlite) |statement| try sqlite.exec(raw, statement);
     }
@@ -168,6 +170,7 @@ test "the Archived window pages read session_tab in key order with no sort and n
     try sqlite.exec(raw, store_testing.baseline_sqlite_ddl);
     try sqlite.exec(raw, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
     try sqlite.exec(raw, store_testing.baseline_rows);
+    try sqlite.exec(raw, "INSERT INTO store_meta(meta_key,meta_value) VALUES('store_selector','/archive')");
     for (store_schema.migrations) |step| {
         for (step.sqlite) |statement| try sqlite.exec(raw, statement);
     }
