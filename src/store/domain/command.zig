@@ -1062,8 +1062,7 @@ pub const ReceiveAgentMessage = struct {
         const receiver = &t.receiver.?.session;
         if (reach == .restore_and_admit) archive_membership.restore(r, receiver.*);
         const text_id = try content_parts.Saving.saveBytes(r, &t.content, t.bytes, r.faults());
-        const admission_id = try admitFromSession(r, mail.row.origin_ref.slice(), receiver, key, text_id, &mailDigest(mail), null, &.{ .accepted = true }, skillTotals(t.input.captured), t.content.sized());
-        t.input.scratch.skills = .of(admission_id, receiver, boundOf(t.input.captured));
+        t.input.scratch.skills = try admitAgentMessage(r, mail.row.origin_ref.slice(), receiver, key, text_id, &mailDigest(mail), t.input.captured, t.content.sized());
     }
 
     fn refuse(t: *ReceiveAgentMessage, r: *transition.Round(ReceiveAgentMessage), code: MessageRefusal) !void {
@@ -1119,6 +1118,20 @@ const MessageAnswer = struct {
         return reply;
     }
 };
+
+fn admitAgentMessage(
+    r: anytype,
+    sender: []const u8,
+    receiver: *const rsql.SessionHead,
+    key: []const u8,
+    text_id: u64,
+    digest: *const [32]u8,
+    captured: ?*const skills_domain.MessageCapture,
+    sized: Sized,
+) !skills_domain.SavingBound {
+    const admission_id = try admitFromSession(r, sender, receiver, key, text_id, digest, null, &.{ .accepted = true }, skillTotals(captured), sized);
+    return .of(admission_id, receiver, boundOf(captured));
+}
 
 fn messageRejection(reach: message_admission.Reach, occupied: bool, captured: ?*const skills_domain.MessageCapture) ?MessageRefusal {
     switch (reach) {
@@ -1184,8 +1197,7 @@ pub const MessageDelivery = struct {
             const session = &self.parent.?.session;
             if (reach == .restore_and_admit) archive_membership.restore(r, session.*);
             const id = try content_parts.Saving.saveRetained(&self.content, self.request.content_id, r.faults());
-            const admission = try admitFromSession(r, &address.pair.from.ref, session, self.key, id, &content_string.digest(self.key), null, &.{ .accepted = true }, skillTotals(captured), self.content.sized());
-            self.skills = .of(admission, session, boundOf(captured));
+            self.skills = try admitAgentMessage(r, &address.pair.from.ref, session, self.key, id, &content_string.digest(self.key), captured, self.content.sized());
         } else try self.skills.save(r, r.faults());
         if (self.skills.lookupNext(r)) return .effects;
         return self.reply(r, batch, address.id, null, null);
