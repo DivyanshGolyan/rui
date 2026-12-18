@@ -446,6 +446,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/diagnostics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Read one failure or a page of safe diagnostic facts for a Session. */
+        post: operations["diagnostics"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/session-search": {
         parameters: {
             query?: never;
@@ -1500,6 +1517,62 @@ export interface components {
         };
         /** @description An unsigned 64-bit integer in decimal. */
         Decimal: string;
+        DiagnosticCause: {
+            /** @enum {string} */
+            kind: "unknown" | "credential" | "codec" | "transport" | "http" | "tool" | "storage" | "interrupted" | "provider";
+            detail: string | null;
+            http: components["schemas"]["Decimal"] | null;
+        };
+        DiagnosticEvidence: {
+            primary: components["schemas"]["DiagnosticFact"];
+            renewal: components["schemas"]["DiagnosticFact"] | null;
+            cleanup: components["schemas"]["DiagnosticCause"] | null;
+            /** @enum {string} */
+            capture: "unknown" | "inapplicable" | "disabled" | "empty" | "complete" | "partial" | "omitted" | "failed";
+            dropped: components["schemas"]["Decimal"];
+        };
+        DiagnosticFact: {
+            cause: components["schemas"]["DiagnosticCause"];
+            /** @enum {string} */
+            effect: "unknown" | "excluded" | "possible" | "answered" | "committed";
+            status: components["schemas"]["Decimal"] | null;
+            declaration: components["schemas"]["Decimal"] | null;
+        };
+        DiagnosticsReply: {
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            type: "diagnostics";
+            rows: {
+                observed_at: components["schemas"]["Decimal"];
+                /** @enum {string} */
+                owner: "model" | "attempted" | "unattempted" | "legacy_terminal";
+                id: components["schemas"]["Decimal"];
+                occurrence: components["schemas"]["Decimal"];
+                retry_due_ms: components["schemas"]["Decimal"] | null;
+                claimed: boolean;
+                settled: boolean;
+                evidence: components["schemas"]["DiagnosticEvidence"] | null;
+            }[];
+            next: string | null;
+        };
+        DiagnosticsRequest: {
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            kind: "diagnostics";
+            store: string;
+            session: string;
+            /** @enum {string} */
+            owner: "model" | "attempted" | "unattempted" | "legacy_terminal";
+            id: components["schemas"]["Decimal"];
+            occurrence: components["schemas"]["Decimal"];
+        } | {
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            kind: "diagnostics";
+            store: string;
+            session: string;
+            cursor: string | null;
+        };
         ErrorReply: {
             version: components["schemas"]["WireVersion"];
             /** @enum {string} */
@@ -5476,6 +5549,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ListSessionsReply"];
+                };
+            };
+            /** @description A refusal or failure. */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorReply"];
+                };
+            };
+        };
+    };
+    diagnostics: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description The Host's wire version. Any other version is refused. */
+                "X-Rui-Wire-Version": components["parameters"]["WireVersion"];
+                /** @description The Host instance (from host-info) the request is meant for; a different instance refuses it. */
+                "X-Rui-Host-Instance"?: components["parameters"]["HostInstance"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DiagnosticsRequest"];
+            };
+        };
+        responses: {
+            /** @description The reply. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DiagnosticsReply"];
                 };
             };
             /** @description A refusal or failure. */

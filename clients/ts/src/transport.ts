@@ -107,19 +107,43 @@ export function post(call: Post): Promise<Buffer> {
 			response.on("end", () => {
 				const reply = Buffer.concat(chunks);
 				if (response.statusCode === 200) return succeed(reply);
-				fail(refusal(response.statusCode, reply));
+				fail(refusal(response.statusCode, reply, call.path === "/v1/diagnostics"));
 			});
 		});
 		outgoing.end(payload);
 	});
 }
 
-export function refusal(status: number | undefined, reply: Buffer): Error {
+const diagnosticRefusals = new Set([
+	"409/activity_unavailable/DiagnosticsUnavailable",
+	"409/invocation_error/host_instance_changed",
+	"409/invocation_error/wrong_store_identity",
+	"500/invocation_error/canonical_store_failure",
+	"503/host_unavailable/dispatch_fenced",
+	"507/invocation_error/ScratchCapacityExhausted",
+	"507/observation_error/ReportScratchExhausted",
+	"500/observation_error/report_scratch_cleanup_failed",
+	"500/observation_error/SessionDamaged",
+	"503/busy/ordinary_capacity_exhausted",
+	"503/busy/control_capacity_exhausted",
+	"503/busy/discovery_capacity_exhausted",
+	"503/busy/line_capacity_exhausted",
+	"503/busy/host_stopping",
+	"503/busy/OutOfMemory",
+]);
+
+export function refusal(status: number | undefined, reply: Buffer, diagnostics = false): Error {
 	const text = reply.toString("utf8");
 	let parsed: (components["schemas"]["ErrorReply"] & { answer?: Partial<Extract<RequestAnswer, { code: string }>> }) | undefined;
 	try {
 		parsed = JSON.parse(text);
 	} catch {
+	}
+	if (diagnostics && (!parsed || typeof parsed !== "object" || !isUtf8(reply) || parsed.version !== WIRE_VERSION ||
+		"answer" in parsed || "observation" in parsed || !hasUniqueFenceFields(text) ||
+		typeof parsed.type !== "string" || typeof parsed.code !== "string" ||
+		!diagnosticRefusals.has(`${status}/${parsed.type}/${parsed.code}`))) {
+		return new RuiRequestError("invocation_error", "invalid_response");
 	}
 	if (parsed && typeof parsed.code === "string" && typeof parsed.type === "string") {
 		if (parsed.version === WIRE_VERSION) {

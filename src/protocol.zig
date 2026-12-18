@@ -26,6 +26,7 @@ const idempotency_key = @import("idempotency_key.zig");
 const message_observation = @import("message_observation.zig");
 const conversation_read = @import("conversation_read.zig");
 const session_list = @import("session_list.zig");
+const diagnostic_key = @import("diagnostic_key.zig");
 const session_search = @import("session_search.zig");
 const activity_read = @import("activity_read.zig");
 const activity_facts = @import("activity_facts.zig");
@@ -233,6 +234,7 @@ pub const Kind = enum {
     inspect_session,
     list_sessions,
     session_search,
+    diagnostics,
     activity_page,
     activity_search,
     activity_content,
@@ -848,6 +850,7 @@ fn RequestOf(comptime Custody: type) type {
         inspect_session: InspectSession,
         list_sessions: ListSessions,
         session_search: struct { store: Bounded(max_store_bytes) = .{}, request: session_search.Request = undefined },
+        diagnostics: struct { store: Bounded(max_store_bytes), request: @import("diagnostic_read.zig").Request = .{} },
         activity_page: ActivityPage,
         activity_search: ActivitySearch,
         activity_content: ReadActivityContent,
@@ -872,7 +875,7 @@ fn RequestOf(comptime Custody: type) type {
                 .action_publish => |*command| try command.text.removeTemporaryContent(io),
                 .app_call_result => |*command| try command.text.removeTemporaryContent(io),
                 .history_import_item => |*command| try command.item.removeTemporaryContent(io),
-                .history_import_begin, .history_import_seal, .app_call_claim, .host_info, .host_stop, .host_pause, .session_stop, .session_archive, .session_pin, .session_retry, .model_interruption, .permission_decision, .action_background, .action_stop, .observe_command, .read_result, .read_action, .read_action_call_id, .read_action_arguments, .inspect_session, .list_sessions, .session_search, .activity_page, .activity_search, .activity_content, .public_parts, .public_part_content, .skill_suggestions, .model_list, .mcp_manage, .tools_reload, .tools_status => {},
+                .history_import_begin, .history_import_seal, .app_call_claim, .host_info, .host_stop, .host_pause, .session_stop, .session_archive, .session_pin, .session_retry, .model_interruption, .permission_decision, .action_background, .action_stop, .observe_command, .read_result, .read_action, .read_action_call_id, .read_action_arguments, .inspect_session, .list_sessions, .session_search, .diagnostics, .activity_page, .activity_search, .activity_content, .public_parts, .public_part_content, .skill_suggestions, .model_list, .mcp_manage, .tools_reload, .tools_status => {},
             }
         }
 
@@ -1067,6 +1070,10 @@ fn ParserOf(comptime Custody: type) type {
                 .list_sessions => {
                     out.* = .{ .list_sessions = .{ .store = store } };
                     try self.parseListSessions(&out.list_sessions, &members);
+                },
+                .diagnostics => {
+                    out.* = .{ .diagnostics = .{ .store = store } };
+                    try self.parseDiagnostics(store.slice(), &out.diagnostics.request, &members);
                 },
                 .session_search => {
                     out.* = .{ .session_search = .{ .store = store } };
@@ -1938,6 +1945,35 @@ fn ParserOf(comptime Custody: type) type {
             try out.validate();
         }
 
+        fn parseDiagnostics(self: *Parser, store: []const u8, out: *@import("diagnostic_read.zig").Request, members: *Members) !void {
+            const Field = enum { session, cursor, owner, id, occurrence };
+            var seen: std.enums.EnumSet(Field) = .empty;
+            var key: diagnostic_key.Key = undefined;
+            while (try self.nextCommandField(Field, members, &seen)) |field| switch (field) {
+                .session => try self.readSmallString(&out.session),
+                .cursor => if (!try self.readNull()) {
+                    var token: diagnostic_key.Token = .{};
+                    try self.readSmallString(&token);
+                    out.selector = .{ .list = try diagnostic_key.decode(store, token.slice()) };
+                },
+                .owner => {
+                    var owner: Bounded(32) = .{};
+                    try self.readSmallString(&owner);
+                    key.owner = std.meta.stringToEnum(diagnostic_key.Owner, owner.slice()) orelse return error.InvalidCursor;
+                },
+                .id => key.id = try self.readCanonicalU64(),
+                .occurrence => key.occurrence = try self.readCanonicalU64(),
+            };
+            if (seen.contains(.cursor)) {
+                try require(Field, seen, &.{ .session, .cursor });
+                if (seen.count() != 2) return error.UnexpectedField;
+            } else {
+                try require(Field, seen, &.{ .session, .owner, .id, .occurrence });
+                out.selector = .{ .one = try key.subjectOf() };
+            }
+            try out.validate();
+        }
+
         fn parseSessionSearch(self: *Parser, out: *session_search.Request, members: *Members) !void {
             var fields: session_search.Arguments = .{};
             while (try self.nextCommandField(session_search.Arguments.Key, members, &fields.seen)) |field| switch (field) {
@@ -2632,6 +2668,13 @@ pub const read_action_request = struct {
 
 pub const read_action_arguments_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"read_action_arguments\",\"store\":", store_hole, ",\"session\":", session_hole, ",\"action\":\"", Hole.decimal, "\"}" };
 pub const read_action_call_id_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"read_action_call_id\",\"store\":", store_hole, ",\"session\":", session_hole, ",\"action\":\"", Hole.decimal, "\"}" };
+pub const diagnostics_request = struct {
+    const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"diagnostics\",\"store\":", store_hole, ",\"session\":", session_hole };
+    pub const list = head ++ .{ ",\"cursor\":", Hole{ .optional_string = diagnostic_key.cursor_bytes }, "}" };
+    pub const one = head ++ key_shape ++ .{"}"};
+    pub const max_bytes = @max(shapeBytes(list), shapeBytes(one));
+    pub const key_shape = .{ ",\"owner\":\"", Hole{ .tag = diagnostic_key.Owner }, "\",\"id\":\"", Hole.decimal, "\",\"occurrence\":\"", Hole.decimal, "\"" };
+};
 pub const session_search_request = struct {
     pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"session_search\",\"store\":", store_hole };
     pub const query = .{ ",\"query\":", Hole{ .string = session_search.max_query_bytes } };
@@ -2898,7 +2941,7 @@ pub const max_read_action_call_id_request_bytes = shapeBytes(read_action_call_id
 pub const max_activity_page_request_bytes = shapeBytes(activity_page_request.all);
 pub const max_activity_content_request_bytes = shapeBytes(activity_content_request.all);
 pub const max_session_search_request_bytes = maxShapeBytes(.{ session_search_request.all, session_search_request.head ++ session_search_request.continuation });
-pub const max_client_request_bytes = @max(max_inspect_session_request_bytes, max_session_search_request_bytes, maxShapeBytes(.{
+pub const max_client_request_bytes = @max(max_inspect_session_request_bytes, diagnostics_request.max_bytes, max_session_search_request_bytes, maxShapeBytes(.{
     observe_command_request.all,  host_info_request,                 host_stop_request,
     host_drain_request,           host_pause_request,                read_result_request,
     list_sessions_request.all,    read_action_request.all,           read_action_arguments_request,
@@ -4519,6 +4562,32 @@ test "model list refresh and observation require unambiguous selectors" {
         var source: MetadataSource = .{ .input = json };
         var parser = Tested.Parser{ .source = &source };
         if (case.failure) |err| try std.testing.expectError(err, parseForTest(&parser)) else _ = try parseForTest(&parser);
+    }
+}
+
+test "diagnostics requests separate exact subjects from page cursors" {
+    const head = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"diagnostics\",\"store\":\"s\",\"session\":\"k7m2qx\",";
+    const exact = "\"owner\":\"model\",\"id\":\"9\",\"occurrence\":\"1\"";
+    const cases = [_]struct { json: []const u8, one: bool = false, failure: ?anyerror = null }{
+        .{ .json = head ++ exact ++ "}", .one = true },
+        .{ .json = head ++ "\"cursor\":null}" },
+        .{ .json = head ++ exact ++ ",\"cursor\":null}", .failure = error.UnexpectedField },
+        .{ .json = head ++ "\"owner\":\"model\",\"id\":\"9\"}", .failure = error.MissingField },
+        .{ .json = head ++ "\"owner\":\"attempted\",\"id\":\"9\",\"occurrence\":\"0\"}", .failure = error.InvalidCursor },
+    };
+    for (cases) |case| {
+        var source: MetadataSource = .{ .input = case.json };
+        var parser = Tested.Parser{ .source = &source };
+        if (case.failure) |failure| {
+            try std.testing.expectError(failure, parseForTest(&parser));
+            continue;
+        }
+        const request = (try parseForTest(&parser)).diagnostics.request;
+        try std.testing.expectEqualStrings("k7m2qx", request.session.slice());
+        if (case.one) {
+            try std.testing.expectEqual(9, request.selector.one.model.operation);
+            try std.testing.expectEqual(1, request.selector.one.model.attempt);
+        } else try std.testing.expect(request.selector.list == null);
     }
 }
 

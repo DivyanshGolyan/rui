@@ -1,3 +1,4 @@
+import { readDiagnostics, type DiagnosticSelector, type DiagnosticPage } from "./diagnostics.ts";
 import { searchSessions, type SessionSearchRequest, type SessionSearchPage } from "./session-search.ts";
 import { randomUUID } from "node:crypto";
 
@@ -262,6 +263,11 @@ export class Session {
 	constructor(link: Link, id: string) {
 		this.#link = link;
 		this.id = id;
+	}
+
+	/** Read safe diagnostic facts for this Session without exporting raw provider responses. */
+	diagnostics(selector: DiagnosticSelector = { kind: "list" }, options?: { signal?: AbortSignal }): Promise<DiagnosticPage> {
+		return readDiagnostics(this.#link, this.id, selector, options?.signal);
 	}
 
 	/**
