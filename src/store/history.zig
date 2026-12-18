@@ -525,6 +525,8 @@ test "outbox upgrade preserves legacy mail and leaves existing Actions unclaimed
             try openAt(case, &storage, &tmp, std.testing.io, &start);
             defer storage.close() catch unreachable;
             const count = store_testing.queryU64;
+            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail", .{}));
+            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_received", .{}));
             try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_outbox WHERE reply_code IS NULL AND " ++
                 "((outbox_id=1 AND answer=1 AND created_at=120 AND updated_at=121) OR (outbox_id=2 AND answer IS NULL AND created_at=122 AND updated_at=123))", .{}));
             try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM action_operation WHERE peer_outbox_id IS NULL AND " ++
