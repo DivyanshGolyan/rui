@@ -594,6 +594,10 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.* = .{ .store = entry.store, .heads_read = headsOf(entry.store) };
         }
 
+        pub fn usesSessionMail(a: *const Self) bool {
+            return a.store.usesSessionMail();
+        }
+
         fn headsOf(store: *Store) ?*rsql.HeadsRead {
             if (comptime !keeps_heads) return null;
             const heads = store.headsRead();

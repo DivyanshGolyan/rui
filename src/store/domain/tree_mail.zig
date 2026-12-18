@@ -8,20 +8,22 @@ const key = @import("../../idempotency_key.zig");
 
 pub const Hook = struct {
     captured: ?*const @import("skills.zig").MessageCapture = null,
+    approval: *@import("mail_activity.zig").Request = undefined,
+    message: *commands.MessageDelivery = undefined,
     result: *commands.ReceiveResult = undefined,
     stop: *Selection = undefined,
     edges: *EdgeChanges = undefined,
 
     pub fn committed(_: *Hook, _: usize) void {}
 
-    pub fn cleanupGone(_: *Hook, _: protocol.Kind) bool {
-        return false;
+    pub fn cleanupGone(_: *Hook, kind: protocol.Kind) bool {
+        return kind == .message;
     }
 
     pub fn decide(_: *Hook, envelope: mail.Envelope) !mail.Effect {
         return switch (envelope.kind) {
-            .stop, .owed, .ending, .input, .event => .{ .apply = null },
-            .reply => if (envelope.value == .small and envelope.value.small == .gone) .{ .apply = null } else .blocked,
+            .approval, .message, .stop, .owed, .ending, .input, .event => .{ .apply = null },
+            .reply => if (envelope.value == .small and (envelope.value.small == .gone or (envelope.value.small == .bytes and commands.MessageDelivery.isReply(envelope.value.small.bytes)))) .{ .apply = null } else .blocked,
             else => .blocked,
         };
     }
@@ -30,6 +32,20 @@ pub const Hook = struct {
         if (!r.usesSessionMail()) return error.CorruptStore;
         if (ran == null) r.resetDeclarations();
         const first = &batch.items()[0];
+        if (first.kind == .approval) {
+            if (batch.items().len != 1) return error.TooManyLookupKeys;
+            if (first.value != .retained) return error.CorruptStore;
+            if (ran == null) self.approval = try r.declarationArena().create(@import("mail_activity.zig").Request);
+            return self.approval.stage(r, &first.address.pair.to, first.value.retained, ran);
+        }
+        if (first.kind == .message or (first.kind == .reply and first.value.small == .bytes)) {
+            if (batch.items().len != 1) return error.TooManyLookupKeys;
+            if (ran == null) {
+                self.message = try r.declarationArena().create(commands.MessageDelivery);
+                self.message.* = .{};
+            }
+            return self.message.stage(r, batch, ran, self.captured);
+        }
         if (first.kind == .ending or first.kind == .input or first.kind == .event) {
             if (batch.items().len != 1) return error.TooManyLookupKeys;
             if (ran == null) {
@@ -141,5 +157,132 @@ const EdgeChanges = struct {
         if (self.changes.count == 0) return;
         r.writeCount(replace, self.changes.args(), self.changes.count);
         try r.reconcileEdges(self.owners[0..self.changes.count]);
+    }
+};
+
+const content = @import("content.zig");
+const transition = @import("../transition.zig");
+const held_head = rsql.Read(.{
+    .sql = "SELECT p.source_ref,p.source_birth,p.turn_id,p.order_id,p.kind,p.since," ++ content.Field.columns("c", "p.payload_content_id") ++
+        " FROM pending_child_result p @index(pending_child_result_order) JOIN session s ON s.session_ref=p.target_ref AND s.birth_id=p.target_birth " ++
+        content.Field.join("c", "p.payload_content_id") ++ "WHERE p.target_ref=?1 AND p.target_birth=?2 ORDER BY p.order_id LIMIT 1",
+    .Args = struct { target: []const u8, birth: u64 },
+    .Row = struct {
+        source_ref: Ref,
+        source_birth: rsql.Positive,
+        turn_id: rsql.Positive,
+        order_id: rsql.Positive,
+        kind: protocol.Kind,
+        since: rsql.Positive,
+        c_ref: ?rsql.Positive,
+        c_length: ?u64,
+        c_digest: ?[32]u8,
+        c_private: ?bool,
+        c_form: ?u8,
+    },
+    .cardinality = .optional,
+});
+const release = rsql.Write(.{
+    .sql = "DELETE FROM pending_child_result WHERE target_ref=?1 AND target_birth=?2 AND source_ref=?3 AND source_birth=?4 AND turn_id=?5 AND order_id=?6",
+    .Args = struct { target: []const u8, birth: u64, source: []const u8, child: u64, turn: u64, id: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+pub const Drain = struct {
+    pub const path: transition.Path = .edge;
+    pub const rounds = transition.rounds(.{ .head = .{.always}, .payload = .{.raw}, .effects = .{.paged} });
+    pub const round_budget = 2;
+    pub const commit: transition.Commit = .transaction;
+    pub const begin: ?rounds.At = .head;
+    pub const Input = struct { target: protocol.Birth, captured: ?*const @import("skills.zig").MessageCapture = null };
+    pub const Result = enum { empty, blocked, admitted };
+    pub const Ordinary = error{};
+    pub const Guards = error{SetCountMiss};
+    pub const Declined = error{};
+
+    input: Input,
+    row: held_head.Result = null,
+    address: protocol.Address = undefined,
+    result: *commands.ReceiveResult = undefined,
+
+    pub fn owner(self: *const Drain) transition.Owner {
+        return transition.ownerOf(&self.input.target.ref);
+    }
+
+    pub fn step(self: *Drain, r: *transition.Round(Drain), ran: ?rounds.At) !transition.Next(Drain) {
+        const target = &self.input.target;
+        const at = ran orelse {
+            if (!r.usesSessionMail()) return error.CorruptStore;
+            r.read(held_head, .{ .target = &target.ref, .birth = target.id }, &self.row);
+            return .{ .round = .head };
+        };
+        const row = if (self.row) |*found| found else return .{ .done = .empty };
+        if (at == .head) {
+            if (row.kind != .ending and row.kind != .input) return error.CorruptStore;
+            r.resetDeclarations();
+            self.result = try r.declarationArena().create(commands.ReceiveResult);
+            self.result.* = .{ .draining = .{ .turn = row.turn_id.get(), .since = row.since.get() } };
+            self.address = .{ .id = row.order_id.get(), .pair = .{ .from = .{ .ref = row.source_ref.bytes, .id = row.source_birth.get() }, .to = target.* } };
+        }
+        const value = (try content.Field.maybe(row, "c")) orelse return error.CorruptStore;
+        if (value != .present) return error.CorruptStore;
+        const prior: ?mail.Stage = switch (at) {
+            .head => null,
+            .payload => .payload,
+            .effects => .effects,
+        };
+        switch (try self.result.stage(r, &self.address, row.kind, value.present, prior, self.input.captured)) {
+            .metadata => unreachable,
+            .payload => return .{ .round = .payload },
+            .effects => return .{ .round = .effects },
+            .blocked => return .{ .done = .blocked },
+            .done => {},
+        }
+        r.write(release, .{ .target = &target.ref, .birth = target.id, .source = row.source_ref.slice(), .child = row.source_birth.get(), .turn = row.turn_id.get(), .id = row.order_id.get() });
+        if (r.faults().before_commit) return error.InjectedCommitFailure;
+        return .commit;
+    }
+
+    pub fn committed(_: *const Drain) Result {
+        return .admitted;
+    }
+};
+
+const credit = @import("../mail_ready.zig").credit;
+const ready_targets = rsql.Read(.{
+    .sql = "SELECT DISTINCT p.target_ref,p.target_birth FROM pending_child_result p @index(pending_child_result_order) " ++
+        "JOIN session s ON s.session_ref=p.target_ref AND s.birth_id=p.target_birth " ++
+        "WHERE p.target_ref>?1 AND NOT (" ++ @import("history_import.zig").importOpenSql("s") ++ ") AND (" ++
+        @import("archive_membership.zig").stateSql("s") ++ ")<>'archiving' ORDER BY p.target_ref LIMIT 16",
+    .Args = struct { after: Ref },
+    .Row = struct { target_ref: Ref, target_birth: rsql.Positive },
+    .cardinality = .{ .at_most = credit },
+});
+
+pub const DiscoverHeld = struct {
+    pub const rounds = transition.rounds(.{ .page = .{.always} });
+    pub const round_budget = 1;
+    pub const commit: transition.Commit = .none;
+    pub const begin: ?rounds.At = null;
+    pub const Input = ?Id;
+    pub const Result = struct { targets: [credit]protocol.Birth = undefined, len: usize, after: ?Id = null };
+    pub const Ordinary = error{};
+
+    input: Input,
+    rows: ready_targets.Result = .{},
+
+    pub fn step(self: *DiscoverHeld, r: *transition.Round(DiscoverHeld), ran: ?rounds.At) !transition.Next(DiscoverHeld) {
+        if (!r.usesSessionMail()) return error.CorruptStore;
+        if (ran == null) {
+            r.read(ready_targets, .{ .after = if (self.input) |id| .{ .bytes = id, .len = id.len } else .{} }, &self.rows);
+            return .{ .round = .page };
+        }
+        var result: Result = .{ .len = self.rows.len };
+        for (self.rows.slice(), 0..) |*row, i| {
+            if (!session_id.valid(row.target_ref.slice())) return error.CorruptStore;
+            result.targets[i] = .{ .ref = row.target_ref.bytes, .id = row.target_birth.get() };
+        }
+        if (result.len == credit) result.after = result.targets[credit - 1].ref;
+        return .{ .done = result };
     }
 };

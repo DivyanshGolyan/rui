@@ -114,15 +114,19 @@ pub const BeginAnswer = union(enum) {
     refused: Refusal,
 };
 
-const session_facts = rsql.Read(.{
-    .sql = "SELECT " ++ rsql.session_head_columns ++ "," ++
-        "(EXISTS(SELECT 1 FROM admission a WHERE a.session_ref=s.session_ref) OR EXISTS(SELECT 1 FROM session child WHERE child.parent_ref=s.session_ref)) AS has_input," ++
-        "(SELECT COALESCE(MAX(import_id),0)+1 FROM session) AS next_import_id " ++
-        "FROM session s JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE s.session_ref=?1",
-    .Args = struct { session: []const u8 },
-    .Row = struct { session: rsql.SessionHead, has_input: bool, next_import_id: rsql.Positive },
-    .cardinality = .optional,
-});
+const ImportSession = struct { session: rsql.SessionHead, has_input: bool, next_import_id: rsql.Positive };
+const session_facts = SessionFacts(false);
+fn SessionFacts(comptime local: bool) type {
+    return rsql.Read(.{
+        .sql = "SELECT " ++ rsql.session_head_columns ++ "," ++
+            "(EXISTS(SELECT 1 FROM admission a WHERE a.session_ref=s.session_ref) OR " ++ @import("session_obligation.zig").hasChildrenSql(local) ++ ") AS has_input," ++
+            "(SELECT COALESCE(MAX(import_id),0)+1 FROM session) AS next_import_id " ++
+            "FROM session s JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE s.session_ref=?1",
+        .Args = struct { session: []const u8 },
+        .Row = ImportSession,
+        .cardinality = .optional,
+    });
+}
 
 const by_source = rsql.Read(.{
     .sql = "SELECT import_id,session_ref=?3 AS same_session,import_source_version=?4 AND import_transcript_version=?5 AS same_format,import_next_ordinal AS next_ordinal,import_sealed_at IS NOT NULL AS sealed " ++
@@ -182,7 +186,7 @@ pub const Begin = struct {
     pub fn step(t: *Begin, r: *transition.Round(Begin), ran: ?rounds.At) !transition.Next(Begin) {
         const input = t.input;
         if (ran == null) {
-            r.read(session_facts, .{ .session = input.session }, &t.session);
+            if (r.usesSessionMail()) r.read(SessionFacts(true), .{ .session = input.session }, &t.session) else r.read(session_facts, .{ .session = input.session }, &t.session);
             r.read(by_source, .{ .system = input.source.system, .id = input.source.id, .session = input.session, .version = input.source.version, .transcript_version = input.transcript_version }, &t.source_bound);
             r.read(by_session, .{ .session = input.session }, &t.session_bound);
             return .{ .round = .facts };

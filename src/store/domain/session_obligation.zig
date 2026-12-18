@@ -25,6 +25,23 @@ pub fn firstChildSql(comptime parent: []const u8, comptime exclusion: []const u8
         " AND obligation_since IS NOT NULL" ++ exclusion ++ " ORDER BY obligation_since,session_ref LIMIT 1)";
 }
 
+pub fn hasChildrenSql(comptime local: bool) []const u8 {
+    return if (local) "EXISTS(SELECT 1 FROM session_child c WHERE c.sender_ref=s.session_ref AND c.sender_seq=s.birth_id AND c.retired=0)" else "EXISTS(SELECT 1 FROM session child WHERE child.parent_ref=s.session_ref)";
+}
+
+fn registeredSql(comptime session: []const u8, comptime birth: []const u8) []const u8 {
+    return "(SELECT c.since FROM session_child c @index(session_child_since) WHERE c.sender_ref=" ++ session ++ " AND c.sender_seq=" ++ birth ++
+        " AND c.retired=0 AND c.since IS NOT NULL ORDER BY c.since LIMIT 1)";
+}
+
+fn heldSql(comptime session: []const u8, comptime birth: []const u8) []const u8 {
+    return "(SELECT min(p.since) FROM pending_child_result p WHERE p.target_ref=" ++ session ++ " AND p.target_birth=" ++ birth ++ ")";
+}
+
+pub fn remainingSql(comptime session: []const u8, comptime birth: []const u8) []const u8 {
+    return "coalesce(" ++ registeredSql(session, birth) ++ "," ++ heldSql(session, birth) ++ ")";
+}
+
 fn openTurnSql(comptime session: []const u8, comptime owner: []const u8) []const u8 {
     return "(SELECT admitted_at FROM admission WHERE " ++ owner ++ "admission_id=(SELECT t.first_admission_id FROM turn t @index(turn_open) WHERE t.outcome_at=0 AND t.session_ref=" ++ session ++ "))";
 }
@@ -207,12 +224,12 @@ pub fn reconcile(a: anytype, changed: []const rsql.SessionHead) !void {
 const Update = struct { since: ?u64 };
 
 fn decide(found: anytype) ?Update {
-    const local = @TypeOf(found.*) == ReconcileSet.edge_facts.Row;
+    const local = @hasField(@TypeOf(found.*), "birth_id");
     const decided = obligation_rule.since(.{
         .open_turn = rsql.Positive.optional(found.open_turn),
         .queued_input = rsql.Positive.optional(found.queued_input),
         .publication = if (local) null else rsql.Positive.optional(found.publication),
-        .owed_message = if (local) null else rsql.Positive.optional(found.owed_message),
+        .owed_message = if (local) rsql.Positive.optional(found.held) else rsql.Positive.optional(found.owed_message),
         .child = rsql.Positive.optional(found.child),
     });
     if (obligation_rule.differs(decided, rsql.Positive.optional(found.saved)))
@@ -241,26 +258,32 @@ pub const ReconcileSet = struct {
         .cardinality = .each,
     });
 
-    const edge_facts = rsql.Read(.{
-        .sql = "SELECT k.id,s.session_ref,s.workspace_key,s.birth_id,s.parent_seq" ++ localColumns("session_ref=s.session_ref AND ") ++
-            "(SELECT c.since FROM session_child c @index(session_child_since) WHERE c.sender_ref=s.session_ref AND c.sender_seq=s.birth_id " ++
-            "AND c.retired=0 AND c.since IS NOT NULL ORDER BY c.since LIMIT 1) AS child " ++
-            "FROM @rows(?1) k JOIN session s ON s.session_ref=k.session",
-        .Args = Read.Args,
-        .Row = struct {
-            id: u64,
-            session_ref: Ref,
-            workspace_key: rsql.Positive,
-            birth_id: u64,
-            parent_seq: ?u64,
-            parent_ref: ?Ref,
-            saved: ?rsql.Positive,
-            open_turn: ?rsql.Positive,
-            queued_input: ?rsql.Positive,
-            child: ?rsql.Positive,
-        },
-        .cardinality = .each,
-    });
+    const edge_facts = edgeFacts(false);
+    const mail_facts = edgeFacts(true);
+
+    fn edgeFacts(comptime custody: bool) type {
+        const held = if (custody) heldSql("s.session_ref", "s.birth_id") else "NULL";
+        return rsql.Read(.{
+            .sql = "SELECT k.id,s.session_ref,s.workspace_key,s.birth_id,s.parent_seq" ++ localColumns("session_ref=s.session_ref AND ") ++
+                registeredSql("s.session_ref", "s.birth_id") ++ " AS child," ++ held ++ " AS held " ++
+                "FROM @rows(?1) k JOIN session s ON s.session_ref=k.session",
+            .Args = Read.Args,
+            .Row = struct {
+                id: u64,
+                session_ref: Ref,
+                workspace_key: rsql.Positive,
+                birth_id: u64,
+                parent_seq: ?u64,
+                parent_ref: ?Ref,
+                saved: ?rsql.Positive,
+                open_turn: ?rsql.Positive,
+                queued_input: ?rsql.Positive,
+                child: ?rsql.Positive,
+                held: ?rsql.Positive,
+            },
+            .cardinality = .each,
+        });
+    }
 
     const SetLevel = LevelFor(Read.Row, Read.Args.max);
 
@@ -279,9 +302,14 @@ pub const ReconcileSet = struct {
 
     pub fn fromEdges(writer: anytype, keys: []const change_ring.Id, comptime Write: type) !void {
         if (keys.len == 0) return;
-        var level: LevelFor(edge_facts.Row, Read.Args.max) = .{};
+        if (writer.store.usesSessionMail()) return oneHop(mail_facts, writer, keys, Write);
+        return oneHop(edge_facts, writer, keys, Write);
+    }
+
+    fn oneHop(comptime Source: type, writer: anytype, keys: []const change_ring.Id, comptime Write: type) !void {
+        var level: LevelFor(Source.Row, Read.Args.max) = .{};
         for (keys) |key| level.add(key);
-        try reconcileLevel(edge_facts, writer, &level, Write);
+        try reconcileLevel(Source, writer, &level, Write);
     }
 
     fn reconcileLevel(comptime Source: type, writer: anytype, level: anytype, comptime Write: type) !void {
@@ -294,13 +322,13 @@ pub const ReconcileSet = struct {
         var mail: peer.Snapshots = .{};
         var posts: @import("mail.zig").Posts = .{};
         for (level.rows[0..level.count], level.places[0..level.count], 0..) |*row, *place, i| {
-            const found = if (row.*) |*each| each else if (Source == edge_facts) return error.CorruptStore else continue;
+            const found = if (row.*) |*each| each else if (Source != Read) return error.CorruptStore else continue;
             if (found.id != i) return error.CorruptStore;
             writer.store.touchedSessions().touch(place, found.workspace_key.get());
             const update = decide(found) orelse continue;
             changes.add(.{ .session = place.*, .since = update.since });
-            if (Source == edge_facts) {
-                if (writer.store.usesSessionMail()) {
+            if (Source != Read) {
+                if (Source == mail_facts) {
                     const parent = found.parent_ref orelse continue;
                     const address = try @import("mail.zig").Posts.issue(writer, .{
                         .from = .{ .ref = place.*, .id = found.birth_id },
@@ -312,7 +340,7 @@ pub const ReconcileSet = struct {
         }
         if (changes.count != 0) {
             writer.writeCount(Write, changes.args(), changes.count);
-            if (Source == edge_facts) {
+            if (Source != Read) {
                 mail.publish(writer);
                 posts.post(writer);
             }

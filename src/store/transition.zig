@@ -152,7 +152,7 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
         }
 
         pub fn usesSessionMail(r: *Self) bool {
-            return r.get().writer.store.usesSessionMail();
+            return if (commit == .none) r.get().reader.usesSessionMail() else r.get().writer.usesSessionMail();
         }
 
         pub fn peerChanged(r: *Self) void {

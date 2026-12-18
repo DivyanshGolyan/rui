@@ -839,7 +839,7 @@ pub const SendAgentMessage = struct {
         return .chosen;
     }
     pub const begin: ?rounds.At = .facts;
-    pub const Input = struct { binding: action_domain.ActionAttemptBinding, target: []const u8, birth: ?u64 };
+    pub const Input = struct { binding: action_domain.ActionAttemptBinding, target: []const u8, birth: ?u64, message: ?[]const u8 = null };
     pub const Result = SendResult;
     pub const Ordinary = store_core.Ordinary.action_attempt;
     pub const Guards = Ordinary;
@@ -855,6 +855,10 @@ pub const SendAgentMessage = struct {
     pub fn step(t: *SendAgentMessage, r: *transition.Round(SendAgentMessage), ran: ?rounds.At) !transition.Next(SendAgentMessage) {
         const binding = t.input.binding;
         const at = ran orelse {
+            if (r.usesSessionMail()) {
+                t.outcome = .ofBytes(t.input.message orelse return error.CorruptStore, false);
+                content_domain.lookup(r, &t.outcome);
+            }
             const names: action_domain.CoreNames = .of();
             r.read(action_domain.sending_facts, names.args(.{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .turn_id = binding.turn_id }), &t.facts);
             return .{ .round = .facts };
@@ -867,7 +871,21 @@ pub const SendAgentMessage = struct {
             const birth = t.input.birth orelse return t.lookupRefusal(r);
             t.address = .{ .sender = try .from(&caller.session.ref), .sender_seq = caller.birth_id, .target = try .from(t.input.target), .target_seq = birth, .id = try r.identity(.outbox_id) };
             try action_domain.claimPeerAction(r, binding, caller.session, t.address.id);
-            peer.queueMessage(r, t.address, binding.action_id);
+            if (r.usesSessionMail()) {
+                r.resetDeclarations();
+                const arena = r.declarationArena();
+                const posts = try arena.create(transport.Posts);
+                posts.* = .{};
+                const request: MessagePost = .{
+                    .binding = binding,
+                    .content_id = try content_parts.Saving.saveBytes(r, &t.outcome, t.input.message.?, r.faults()),
+                    .digest = t.outcome.digest,
+                    .length = t.outcome.length,
+                };
+                const pair: protocol.Pair = .{ .from = .{ .ref = caller.session.ref, .id = caller.birth_id }, .to = .{ .ref = t.address.target.bytes, .id = birth } };
+                try posts.append(.{ .pair = pair, .id = t.address.id }, .message, .{ .small = .{ .bytes = try codec.encode(arena, &request) } });
+                posts.post(r);
+            } else peer.queueMessage(r, t.address, binding.action_id);
         } else {
             const id = try content_parts.Saving.saveBytes(r, &t.outcome, t.text, r.faults());
             try action_domain.queueResolution(r, binding, caller.session, .failed, id, t.outcome.sized(), .call_line, caller.background);
@@ -1040,18 +1058,7 @@ pub const ReceiveAgentMessage = struct {
         const mail = t.input.mail;
         const key = mail.local_key.slice();
         const reach = reachTarget(mail.target(), key, if (t.receiver) |*row| row else null);
-        switch (reach) {
-            .refuse => |code| return t.refuse(r, switch (code) {
-                .invalid_session_reference, .unknown_session => .unknown_session,
-                .session_archiving => .session_archiving,
-                .session_importing => .session_importing,
-            }),
-            .admit, .restore_and_admit => {},
-        }
-        if (t.input.scratch.receipts.local != null) return t.refuse(r, .command_key_taken);
-        if (failedSkill(t.input.captured)) |failure| return t.refuse(r, switch (failure.code) {
-            inline else => |code| @field(MessageRefusal, @tagName(code)),
-        });
+        if (messageRejection(reach, t.input.scratch.receipts.local != null, t.input.captured)) |reason| return t.refuse(r, reason);
         const receiver = &t.receiver.?.session;
         if (reach == .restore_and_admit) archive_membership.restore(r, receiver.*);
         const text_id = try content_parts.Saving.saveBytes(r, &t.content, t.bytes, r.faults());
@@ -1069,6 +1076,153 @@ pub const ReceiveAgentMessage = struct {
 
     pub fn committed(_: *const ReceiveAgentMessage) Result {
         return .applied;
+    }
+};
+
+const codec = @import("frozen_creation.zig");
+
+const MessagePost = struct {
+    binding: action_domain.ActionAttemptBinding,
+    content_id: u64,
+    length: u64,
+    digest: [32]u8,
+
+    pub fn validate(self: MessagePost) !void {
+        if (!validBinding(self.binding) or !validId(self.content_id)) return error.CorruptStore;
+    }
+};
+
+fn validBinding(binding: action_domain.ActionAttemptBinding) bool {
+    return validId(binding.action_id) and validId(binding.parent_operation_id) and validId(binding.turn_id);
+}
+
+const MessageAnswer = struct {
+    pub const wire_tag = 2;
+    request_id: u64,
+    binding: action_domain.ActionAttemptBinding,
+    refusal: ?MessageRefusal,
+    diagnostic: ?[]const u8,
+
+    pub fn validate(self: MessageAnswer) !void {
+        if (!validId(self.request_id) or !validBinding(self.binding)) return error.CorruptStore;
+        const needs = if (self.refusal) |reason| reason.needsDiagnostic() else false;
+        if ((self.diagnostic != null) != needs) return error.CorruptStore;
+        if (self.diagnostic) |bytes| if (bytes.len > 120) return error.CorruptStore;
+    }
+
+    fn result(self: MessageAnswer) !Reply {
+        var reply: Reply = .{ .accepted = self.refusal == null, .present = self.refusal != .unknown_session, .reply_code = try .from(if (self.refusal) |code| @tagName(code) else "delivered") };
+        if (self.diagnostic) |bytes| {
+            reply.diagnostic = .{ .len = @intCast(bytes.len) };
+            @memcpy(reply.diagnostic.?.bytes[0..bytes.len], bytes);
+        }
+        return reply;
+    }
+};
+
+fn messageRejection(reach: message_admission.Reach, occupied: bool, captured: ?*const skills_domain.MessageCapture) ?MessageRefusal {
+    switch (reach) {
+        .refuse => |code| return switch (code) {
+            .invalid_session_reference, .unknown_session => .unknown_session,
+            .session_archiving => .session_archiving,
+            .session_importing => .session_importing,
+        },
+        .admit, .restore_and_admit => {},
+    }
+    if (occupied) return .command_key_taken;
+    if (failedSkill(captured)) |failure| return switch (failure.code) {
+        inline else => |code| @field(MessageRefusal, @tagName(code)),
+    };
+    return null;
+}
+
+const occupied_key = rsql.Read(.{
+    .sql = "SELECT EXISTS(SELECT 1 FROM command WHERE command_key=?1) AS occupied",
+    .Args = struct { key: []const u8 },
+    .Row = struct { occupied: bool },
+    .cardinality = .one,
+});
+
+pub const MessageDelivery = struct {
+    request: MessagePost = undefined,
+    parent: target_session.Result = null,
+    existing: occupied_key.Result = undefined,
+    key_buf: [idempotency_key.max_bytes]u8 = undefined,
+    key: []const u8 = undefined,
+    content: content_domain.Import = undefined,
+    skills: skills_domain.SavingBound = .{},
+    answer: MessageAnswer = undefined,
+    claim: action_domain.claimed_action.Result = null,
+    stopped: turn_domain.stopped_turn.Result = null,
+    text: []const u8 = undefined,
+    buffer: [160]u8 = undefined,
+
+    pub fn isReply(bytes: []const u8) bool {
+        return bytes.len > 0 and bytes[0] == MessageAnswer.wire_tag;
+    }
+
+    pub fn stage(self: *MessageDelivery, r: anytype, batch: transport.Batch, ran: ?transport.Stage, captured: ?*const skills_domain.MessageCapture) !transport.Stage {
+        const head = &batch.items()[0];
+        if (head.value != .small or head.value.small != .bytes) return error.CorruptStore;
+        const bytes = head.value.small.bytes;
+        const address = &head.address;
+        if (head.kind == .reply) return self.finish(r, address, bytes, ran);
+        const target = &address.pair.to;
+        if (ran == null) {
+            self.request = try codec.decode(r.declarationArena(), bytes, MessagePost);
+            if (head.gone) return self.reply(r, batch, address.id, .unknown_session, null);
+            self.key = try std.fmt.bufPrint(&self.key_buf, idempotency_key.reserved_prefix ++ "message_agent/{d}", .{self.request.binding.action_id});
+            r.read(occupied_key, .{ .key = self.key }, &self.existing);
+            r.read(target_session, .{ .session = &target.ref, .birth = target.id }, &self.parent);
+            self.content = .{ .length = self.request.length, .digest = self.request.digest, .private = false };
+            content_domain.lookup(r, &self.content);
+            return .metadata;
+        }
+        if (ran == .metadata) {
+            const reach = reachTarget(&target.ref, self.key, if (self.parent) |*row| row else null);
+            if (messageRejection(reach, self.existing.occupied, captured)) |failure| return self.reply(r, batch, address.id, failure, captured);
+            const session = &self.parent.?.session;
+            if (reach == .restore_and_admit) archive_membership.restore(r, session.*);
+            const id = try content_parts.Saving.saveRetained(&self.content, self.request.content_id, r.faults());
+            const admission = try admitFromSession(r, &address.pair.from.ref, session, self.key, id, &content_string.digest(self.key), null, &.{ .accepted = true }, skillTotals(captured), self.content.sized());
+            self.skills = .of(admission, session, boundOf(captured));
+        } else try self.skills.save(r, r.faults());
+        if (self.skills.lookupNext(r)) return .effects;
+        return self.reply(r, batch, address.id, null, null);
+    }
+
+    fn reply(self: *MessageDelivery, r: anytype, batch: transport.Batch, id: u64, refusal: ?MessageRefusal, captured: ?*const skills_domain.MessageCapture) !transport.Stage {
+        const value: MessageAnswer = .{ .binding = self.request.binding, .request_id = id, .refusal = refusal, .diagnostic = if (refusal != null and refusal.?.needsDiagnostic()) @import("../../excerpt.zig").bytePrefix(failedSkill(captured).?.bytes, 120) else null };
+        try batch.reply(r, 0, .{ .small = .{ .bytes = try codec.encode(r.declarationArena(), &value) } });
+        return .done;
+    }
+
+    fn finish(self: *MessageDelivery, r: anytype, address: *const protocol.Address, bytes: []const u8, ran: ?transport.Stage) !transport.Stage {
+        const issuer = &address.pair.to;
+        const target = &address.pair.from.ref;
+        if (ran == null) {
+            self.answer = try codec.decode(r.declarationArena(), bytes, MessageAnswer);
+            const binding = self.answer.binding;
+            r.read(action_domain.claimed_action, .{ .action_id = binding.action_id, .sender = &issuer.ref, .birth = issuer.id, .outbox_id = self.answer.request_id, .name_digest = content_string.digest("message_agent") }, &self.claim);
+            self.text = try messageOutcome(&self.buffer, target, &try self.answer.result());
+            self.content = .ofBytes(self.text, false);
+            content_domain.lookup(r, &self.content);
+            return .metadata;
+        }
+        const claim = self.claim orelse return error.CorruptStore;
+        const binding = self.answer.binding;
+        if (binding.turn_id != claim.turn_id.get() or binding.parent_operation_id != claim.parent_operation_id.get()) return error.CorruptStore;
+        if (ran == .metadata) {
+            r.read(turn_domain.stopped_turn, .{ .turn_id = claim.turn_id.get(), .resolving_action_id = binding.action_id }, &self.stopped);
+            return .effects;
+        }
+        try action_domain.queueLocalResolution(r, binding, claim.session, .{
+            .code = if (self.answer.refusal == null) .succeeded else .failed,
+            .content_id = try content_parts.Saving.saveBytes(r, &self.content, self.text, r.faults()),
+            .sized = self.content.sized(),
+            .shown = if (self.answer.refusal == .unknown_session) .call_line else .{ .outcome = .sent("Messaged ", target) },
+        }, claim.background, .{ .outbox_id = self.answer.request_id, .stopped = self.stopped });
+        return .done;
     }
 };
 
@@ -1248,20 +1402,29 @@ const ResultAdmission = struct {
     }
 };
 
-const relay_event = rsql.Write(.{
-    .sql = "INSERT INTO session_mail(sender_ref,sender_birth,target_ref,target_birth,outbox_id,kind,content_id) " ++
-        "SELECT session_ref,birth_id,parent_ref,parent_seq,?2,'event',?3 FROM session WHERE session_ref=?1 AND parent_ref IS NOT NULL",
-    .Args = struct { sender: []const u8, id: u64, content_id: u64 },
-    .expect = .{ .at_most = 1 },
-});
-
 const finish_input = rsql.Write(.{
     .sql = input_update ++ " AND position IS NOT NULL AND source_ref=?3",
     .Args = struct { target: []const u8, turn: u64, source: []const u8 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
+const dependency = rsql.Read(.{
+    .sql = "SELECT EXISTS(SELECT 1 FROM action_operation a @index(action_operation_open) WHERE a.session_ref=?1 AND a.resolved_at=0 AND a.peer_outbox_id IS NOT NULL) AS claimed," ++
+        "EXISTS(SELECT 1 FROM pending_child_result p WHERE p.target_ref=?1 AND p.target_birth=?2 AND p.source_ref=?3 AND p.source_birth=?4) AS earlier",
+    .Args = struct { target: []const u8, birth: u64, source: []const u8, child: u64 },
+    .Row = struct { claimed: bool, earlier: bool },
+    .cardinality = .one,
+});
+
+const retain_result = rsql.Write(.{
+    .sql = "INSERT INTO pending_child_result(target_ref,target_birth,source_ref,source_birth,turn_id,order_id,kind,payload_content_id,since) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+    .Args = struct { target: []const u8, birth: u64, source: []const u8, child: u64, turn: u64, id: u64, kind: protocol.Kind, content: u64, since: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
 pub const ReceiveResult = struct {
+    draining: ?struct { turn: u64, since: u64 } = null,
+    blocked_by: dependency.Row = .{ .claimed = false, .earlier = false },
     bytes: [2048]u8 = undefined,
     saved: FrozenResult = undefined,
     payload: peer.Ending = undefined,
@@ -1286,6 +1449,11 @@ pub const ReceiveResult = struct {
             if (kind != .event and !address.pair.from.eql(self.saved.origin)) return error.CorruptStore;
             self.payload = try endingPayload(&self.saved.facts);
             if (kind == .input and !self.payload.wakes) return error.CorruptStore;
+            if (self.draining) |held| {
+                if (!self.payload.wakes or held.turn != self.saved.turn or held.since != self.saved.since) return error.CorruptStore;
+            } else if (self.payload.wakes and kind != .event) {
+                r.read(dependency, .{ .target = &target.ref, .birth = target.id, .source = &self.saved.origin.ref, .child = self.saved.origin.id }, &self.blocked_by);
+            }
             r.read(target_session, .{ .session = &target.ref, .birth = target.id }, &self.receiver);
             if (self.payload.wakes and kind != .event) {
                 self.key = try std.fmt.bufPrint(&self.key_buf, idempotency_key.reserved_prefix ++ "result/{d}/{d}", .{ target.id, address.id });
@@ -1298,6 +1466,11 @@ pub const ReceiveResult = struct {
         } else {
             const parent = if (self.receiver) |*row| row else return error.CorruptStore;
             const wakes = self.payload.wakes and kind != .event;
+            if (wakes and (self.blocked_by.earlier or (parent.archive_state == .archiving and self.blocked_by.claimed))) {
+                r.write(retain_result, .{ .target = &target.ref, .birth = target.id, .source = &self.saved.origin.ref, .child = self.saved.origin.id, .turn = self.saved.turn, .id = address.id, .kind = kind, .content = handle.content_id, .since = self.saved.since });
+                r.obligationsChanged(parent.session);
+                return .done;
+            }
             if (wakes) switch (reachTarget(&target.ref, self.key, parent)) {
                 .refuse => |code| return switch (code) {
                     .session_archiving, .session_importing => .blocked,
@@ -1311,8 +1484,7 @@ pub const ReceiveResult = struct {
                 r.write(finish_input, .{ .target = &target.ref, .turn = self.saved.turn, .source = origin });
             } else {
                 const position = try (try r.positions(parent.session)).take(1);
-                r.write(record_ending, .{ .id = try r.identity(.inbox_id), .target = &target.ref, .source = origin, .turn = self.saved.turn, .position = position });
-                r.write(relay_event, .{ .sender = &target.ref, .id = try r.identity(.outbox_id), .content_id = handle.content_id });
+                try @import("mail_activity.zig").positionMail(r, &target.ref, position, .ending, origin, self.saved.turn, handle.content_id);
             }
             if (wakes) {
                 try self.admission.admit(r, &self.payload, parent, origin, self.key, captured);

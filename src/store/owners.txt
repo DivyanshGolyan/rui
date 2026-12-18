@@ -20,6 +20,7 @@ session_child sessions sender_ref
 session_outbox sessions sender_ref
 session_mail sessions sender_ref
 session_received sessions target_ref
+pending_child_result sessions target_ref
 birth_reservation sessions sender_ref
 session_create sessions sender_ref
 session_create_capture sessions sender_ref
