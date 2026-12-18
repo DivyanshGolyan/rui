@@ -4394,8 +4394,14 @@ def main(mode="all", correlation_case="all"):
             )
             database.executemany(
                 "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id) "
-                "VALUES(?,?,1,1,?)",
+                "VALUES(?1,?2,?1,?1,?3)",
                 [(index + 10000, session, index) for index, session in enumerate(recovery_history, 1)],
+            )
+            database.execute(
+                "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,content_id,"
+                "admission_position,admitted_at,source_kind) "
+                "SELECT turn_id,session_ref,'retry-input-'||turn_id,turn_id,1,1,1,1 "
+                "FROM turn WHERE turn_id BETWEEN 10001 AND 10100"
             )
             database.execute(
                 "UPDATE model_call SET turn_id=operation_id+10000 WHERE operation_id<=100"

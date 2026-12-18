@@ -646,6 +646,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         obligation_count: u8 = 0,
         mail: if (publishes) ?*MailPass else void = if (publishes) null else {},
         peer_mail: bool = false,
+        mail_changed: bool = false,
         obligation_moved: bool = false,
         readiness_moved: bool = false,
         rides: enum { unasked, yes, no } = .unasked,
@@ -1263,8 +1264,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 .plain => {
                     a.receivePass(null);
                     if (a.failure) |err| return err;
-                    a.phase = .ended;
-                    return;
                 },
                 .reconcile => unreachable,
                 .refused => |err| return err,
@@ -1284,6 +1283,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             }
             a.phase = .ended;
             if (a.peer_mail) store_core.announce(a.store, .peer);
+            if (a.mail_changed) store_core.announce(a.store, .mail);
         }
 
         pub fn startAbandon(a: *Self, faults: store_core.Faults) Abandon {
@@ -1713,10 +1713,15 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 fn run(a: *Self, entry: *const Queued) Error!void {
                     const changed = try a.store.engine.stepWrite(entry.statement);
                     const held = checked == .host or try a.store.engine.stepRowGuard();
-                    if (comptime @hasDecl(S, "target") and (std.mem.eql(u8, S.target, "session_mail") or
-                        (@import("builtin").is_test and std.mem.eql(u8, S.target, "session_outbox"))))
-                    {
-                        if (changed != 0) a.peerChanged();
+                    const target: []const u8 = if (comptime @hasDecl(S, "target")) S.target else "";
+                    if (changed != 0) {
+                        if (comptime target.len == 0 or std.ascii.eqlIgnoreCase(target, "session_mail") or
+                            std.ascii.eqlIgnoreCase(target, "pending_child_result"))
+                        {
+                            a.mail_changed = true;
+                        } else if (comptime @import("builtin").is_test and std.mem.eql(u8, target, "session_outbox")) {
+                            a.peerChanged();
+                        }
                     }
                     const expected: pass_plan.Expect = switch (S.expect) {
                         .exact => |guard| .{ .exact = guard.rows },

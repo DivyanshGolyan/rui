@@ -732,6 +732,12 @@ pub const Store = struct {
         if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
     }
 
+    fn mailCommitted(self: *Store) void {
+        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
+        _ = owned.mail_generation.fetchAdd(1, .release);
+        if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
+    }
+
     pub fn commitWake(self: *Store) *std.atomic.Value(?*std.Io.Event) {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         return &owned.commit_wake;
@@ -799,7 +805,7 @@ pub const Store = struct {
             .foreign_waiting = self.queue().writeWaiting(),
             .fenced = self.isFenced(),
             .bytes = self.engine.groupBytes(),
-            .announcements = transaction.admitted_len + @as(u8, @intFromBool(transaction.announce_peer)) + @as(u8, @intFromBool(transaction.announce_control)),
+            .announcements = transaction.admitted_len + @as(u8, @intFromBool(transaction.announce_peer)) + @as(u8, @intFromBool(transaction.announce_control)) + @as(u8, @intFromBool(transaction.announce_mail)),
             .alone = self.loss().runsAlone(),
         };
     }
@@ -3090,6 +3096,10 @@ pub const Store = struct {
         return @as(*OutOfLine, @fieldParentPtr("ring", self.changes)).control_generation.load(.acquire);
     }
 
+    pub fn mailGeneration(self: *const Store) u64 {
+        return @as(*OutOfLine, @fieldParentPtr("ring", self.changes)).mail_generation.load(.acquire);
+    }
+
     fn controlCommitted(self: *Store) void {
         _ = @as(*OutOfLine, @fieldParentPtr("ring", self.changes)).control_generation.fetchAdd(1, .release);
     }
@@ -3538,6 +3548,7 @@ const OutOfLine = struct {
     ids: HostValues,
     tools: HostTools,
     control_generation: std.atomic.Value(u64),
+    mail_generation: std.atomic.Value(u64),
     commit_wake: std.atomic.Value(?*std.Io.Event),
     commit_subscriber: std.atomic.Value(?*const CommitSubscriber),
     syncer: Syncer,
@@ -3588,6 +3599,7 @@ pub const Shard = struct {
         admitted_len: u8 = 0,
         announce_peer: bool = false,
         announce_control: bool = false,
+        announce_mail: bool = false,
     };
 
     fn useScratch(shard: *Shard, use: ScratchUse) void {
@@ -3616,6 +3628,7 @@ fn createRing() error{OutOfMemory}!*Guarded(change_ring.Ring) {
     owned.pump = .{};
     owned.model_timings = .{};
     owned.control_generation = .init(0);
+    owned.mail_generation = .init(0);
     owned.commit_wake = .init(null);
     owned.commit_subscriber = .init(null);
     owned.settled_generation = .init(0);
@@ -4048,6 +4061,7 @@ pub const BatchExecutor = struct {
         const values = &executor.store.shard().transaction;
         if (values.announce_control) executor.store.controlCommitted();
         if (values.announce_peer) executor.store.peerCommitted();
+        if (values.announce_mail) executor.store.mailCommitted();
         for (values.admitted[0..values.admitted_len]) |*admission| admission.tell();
     }
 };
@@ -4231,6 +4245,7 @@ fn finishBatch(context: *anyopaque, may_hold: bool) bool {
 pub const Announcement = union(enum) {
     control,
     peer,
+    mail,
     message: struct { callback: Store.MessageCommitted, admission: Store.MessageAdmission },
     creation: struct { callback: Store.CreationCommitted, session: []const u8 },
 };
@@ -4245,6 +4260,10 @@ pub fn announce(self: *Store, announcement: Announcement) void {
         },
         .peer => {
             if (delayed) values.announce_peer = true else self.peerCommitted();
+            return;
+        },
+        .mail => {
+            if (delayed) values.announce_mail = true else self.mailCommitted();
             return;
         },
         .message => |message| .{
