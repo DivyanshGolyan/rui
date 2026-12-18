@@ -71,6 +71,18 @@ await Rui.connect({
 
 `options.lockWaitMs` defaults to 120000 ms.
 
+To profile a client, run `rui profile enable`, then pass `{ profile: true }` to `Rui.connect`.
+The SDK starts a local `rui profile record` helper using the same binary as the Host.
+It records HTTP attempt times, retry delays and available Host queue, handler and Store times
+in the shared local recording. A `host_unavailable` record marks missing Host timings.
+SDK client and retry `start_ns` values use Node’s `process.hrtime.bigint()` clock, whose origin is arbitrary.
+Compare them only within one participant. Concurrent requests can finish and reach disk out of start order.
+Startup probes and persistent Line traffic are outside this coverage.
+Use `rui profile status` to see disk usage and `rui profile read` to inspect recent records.
+Call `await rui.close()` to flush pending timings. `rui profile disable` stops recording across clients.
+Reconnect after clearing history or enabling again. If recording is disabled or the helper is unavailable,
+the SDK emits a warning and requests continue without profiling. A failed final flush also warns that timings may be missing.
+
 Secret strings are a TypeScript input convenience: the pipe serializer wraps each as `{ value: "secret" }`.
 Explicit `{ value: "secret" }`, `{ file: "/private/key" }`, `{ env: "NAME" }`, and the generated owner/default forms are also accepted where the schema allows them.
 Literal values are permitted only for pipe-origin documents, never settings files.
