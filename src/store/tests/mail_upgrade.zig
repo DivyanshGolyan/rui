@@ -125,7 +125,7 @@ test "mail upgrade seeds wake debt bottom up and preserves positioned input" {
                 var db: Store = undefined;
                 const positioned_sql = "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,message_delivered,applied_at,outcome) VALUES(1000,'rhvzwc','d8mv7p','ending',1,2,0,1,'applied');UPDATE session_state SET next_position=3 WHERE session_ref='rhvzwc';";
                 const ending = tree ++ outbox ++ "('d8mv7p',1,'rhvzwc',3,50,'d8mv7p',1,1,";
-                try open(case, &db, &tmp, if (positioned) .neutral(ending ++ "'input');" ++ positioned_sql) else .neutral(ending ++ "'ending');"));
+                try open(case, &db, &tmp, if (positioned) .neutral(ending ++ "'input');" ++ positioned_sql ++ outbox ++ "('rhvzwc',3,'brhkcj',2,51,'d8mv7p',1,1,'event');") else .neutral(ending ++ "'ending');"));
                 defer db.close() catch unreachable;
                 try equal(2, try count(&db, "SELECT count(*) FROM session_child WHERE retired=0 AND since=(SELECT min(admitted_at) FROM admission)", .{}));
                 try equal(2, try count(&db, "SELECT count(*) FROM session WHERE obligation_since IS NOT NULL", .{}));
@@ -146,6 +146,7 @@ test "mail upgrade freezes pending approvals without admitting them" {
             defer tmp.cleanup();
             var db: Store = undefined;
             try open(case, &db, &tmp, .neutral("UPDATE session SET parent_ref='rhvzwc',parent_seq=3 WHERE session_ref='brhkcj';" ++
+                "UPDATE action_operation SET created_at=1793781720;" ++
                 "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id) VALUES(500,'rhvzwc','brhkcj','approval',1);" ++
                 outbox ++ "('brhkcj',2,'rhvzwc',3,50,'brhkcj',2,2,'approval');"));
             defer db.close() catch unreachable;
@@ -260,7 +261,7 @@ test "mail upgrade relays quiet confirmations and events without creating wake d
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var db: Store = undefined;
-                const quiet = tree ++ "UPDATE turn SET outcome_code='cancelled' WHERE turn_id=1;UPDATE command SET selected_turn_id=1,parent_caused=1 WHERE command_key='fixture-stop';";
+                const quiet = tree ++ "UPDATE turn SET outcome_code='cancelled',outcome_content_id=NULL WHERE turn_id=1;UPDATE command SET selected_turn_id=1,parent_caused=1 WHERE command_key='fixture-stop';";
                 const relayed = "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,message_delivered,applied_at,outcome) VALUES(1000,'rhvzwc','d8mv7p','ending',1,2,1,1,'applied');UPDATE session_state SET next_position=3 WHERE session_ref='rhvzwc';";
                 try open(case, &db, &tmp, if (forwarded) .neutral(quiet ++ relayed ++ outbox ++ "('rhvzwc',3,'brhkcj',2,50,'d8mv7p',1,1,'event');") else .neutral(quiet ++ outbox ++ "('d8mv7p',1,'rhvzwc',3,50,'d8mv7p',1,1,'ending');"));
                 defer db.close() catch unreachable;

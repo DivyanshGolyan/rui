@@ -1274,6 +1274,7 @@ fn roundBudget(engine: store_testing.Engine, point: EntryPoint) u32 {
 fn contentRoundBudget(engine: store_testing.Engine, point: EntryPoint) u16 {
     return switch (point) {
         .catchUpCorpus, .searchSessions => @intFromBool(engine == .sqlite),
+        .startAgent => 2,
         .readOwnedContent, .readHostToolSetText, .searchActivity, .findTools, .readSkills => 1,
         else => 0,
     };

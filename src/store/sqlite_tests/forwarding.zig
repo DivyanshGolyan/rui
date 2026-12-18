@@ -209,8 +209,14 @@ test "K4 ending hops rollback reopen once and never backfill frozen feeds" {
     for ([_]@TypeOf(root){ parent, root }) |session| {
         const page = try store_core.activityPageForTesting(&storage, .{ .session = session, .kinds = .initOne(.turn_ended) });
         try std.testing.expectEqual(@as(usize, 1), page.count);
-        try std.testing.expectEqualDeep(own.items[0].value.turn_ended, page.items[0].value.turn_ended);
-        try std.testing.expectEqualStrings(child.slice(), page.items[0].value.turn_ended.session.slice());
+        const original = own.items[0].value.turn_ended;
+        const relayed = page.items[0].value.turn_ended;
+        try std.testing.expectEqualStrings(child.slice(), relayed.session.slice());
+        try std.testing.expectEqualStrings(original.code.slice(), relayed.code.slice());
+        inline for (std.meta.fieldNames(@TypeOf(original))) |name| {
+            if (comptime !std.mem.eql(u8, name, "code") and !std.mem.eql(u8, name, "session"))
+                try std.testing.expectEqualDeep(@field(original, name), @field(relayed, name));
+        }
         const location = try storage.openActivityContent(&.{ .session = session, .position = page.items[0].position });
         var reader: ContentReader = undefined;
         reader.open(location);

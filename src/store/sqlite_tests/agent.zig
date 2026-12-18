@@ -277,9 +277,10 @@ test "a child receives two distinct parent stops" {
 }
 
 fn expectStoppedEnding(storage: *Store, parent: protocol.Bounded(protocol.max_session_bytes), turn_id: u64) !void {
-    try std.testing.expect(try store_testing.deliverChildEnding(storage, turn_id, .{}));
+    try store_testing.drainPeerMail(storage);
     const page = try store_core.activityPageForTesting(storage, .{ .session = parent, .kinds = .initOne(.turn_ended) });
     try std.testing.expectEqual(@as(usize, 1), page.count);
+    try std.testing.expectEqual(turn_id, page.items[0].value.turn_ended.turn);
     try std.testing.expectEqual(protocol.TurnEnding.stopped, page.items[0].value.turn_ended.ending);
 }
 
@@ -324,7 +325,6 @@ test "a child's core call selected before its parent stopped can deliver before 
     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
     try std.testing.expect(try store_testing.sendMessage(&storage, selected.binding, parent.slice(), null));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
-    try store_testing.drainPeerMail(&storage);
     try expectStoppedEnding(&storage, parent, model.turn_id);
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
     try expectNoDeliveryWork(&storage);

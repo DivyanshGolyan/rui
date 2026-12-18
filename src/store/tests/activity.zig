@@ -2434,6 +2434,8 @@ test "approval mail binds the parent decision across reopen and relay" {
             var tree: @import("../domain/tree_mail.zig").Hook = .{};
             try std.testing.expectEqual(1, try driver.discover());
             try std.testing.expectError(error.InjectedCommitFailure, driver.deliver(&tree, false, .{ .before_commit = true }));
+            try storage.close();
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox", .{}));
             try std.testing.expectEqual(2, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_mail WHERE kind='approval' AND delivered IS NULL", .{}));
             try std.testing.expectEqual(1, try driver.deliver(&tree, true, .{}));
