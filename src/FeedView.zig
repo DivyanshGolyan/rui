@@ -441,13 +441,13 @@ fn hitAt(self: *const Self, value: vaxis.Mouse) ?Hit {
     const at: Cell = .{ .row = value.row, .col = value.col };
     if (at.row < 0 or at.col < 0 or at.row >= self.drawn.height or at.col >= self.drawn.width) return null;
     if (handler.on_image != null) if (self.tileAt(at)) |opened| return .{ .tile = opened };
-    if (handler.on_retry != null) if (regionAt(self.drawn.retry_regions, at)) |region| {
-        return if (region.padding) null else .{ .retry = self.drawn.quote.presentation.retry.?.offer };
-    };
+    const retry = if (handler.on_retry != null) regionAt(self.drawn.retry_regions, at) else null;
+    if (retry) |region| if (!region.padding) return .{ .retry = self.drawn.quote.presentation.retry.?.offer };
     if (!std.meta.eql(self.drawn.quote, self.quoteFrame()) or !std.meta.eql(self.drawn.anchor, self.anchor.anchor)) return null;
     if (handler.on_error_copy != null) if (regionAt(self.drawn.errors, at)) |region| {
         return .{ .error_copy = .{ .region = region, .frame = self.drawn.quote, .anchor = self.drawn.anchor } };
     };
+    if (retry != null) return null;
     if (handler.on_external != null) if (regionAt(self.drawn.links, at)) |link| return .{ .web = link.point };
     if (self.drawn.reveal) |shown| if (shown.mark) |mark| if (mark.contains(value.col, value.row)) return .{ .copy = shown.key };
     if (handler.on_open != null and regionAt(self.drawn.peers, at) != null) return .peer;
@@ -5023,6 +5023,12 @@ test "Mermaid placement respects leading and interior message text, caps, wraps 
 test "error copy matches the drawn cell, rejects stale releases and preserves drag" {
     const Sink = struct {
         count: usize = 0,
+        retries: usize = 0,
+        fn retry(raw: *anyopaque, _: *vxfw.EventContext, offer: u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqual(91, offer);
+            self.retries += 1;
+        }
         fn copy(raw: *anyopaque, _: *vxfw.EventContext, value: View.ErrorCopy) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             try std.testing.expectEqualStrings("k7m2qx", &value.session);
@@ -5037,37 +5043,58 @@ test "error copy matches the drawn cell, rejects stale releases and preserves dr
     try window.append(&.{.{ .key = key, .ended_turn = 2, .error_copy = failure, .text = .{ .bytes = "× Retries ran out\n" } }});
     var anchor: Feed = .{};
     var sink: Sink = .{};
-    var view: Self = .{ .window = window, .anchor = &anchor, .handler = .{ .userdata = &sink, .on_error_copy = Sink.copy, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll } };
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = .{ .userdata = &sink, .on_error_copy = Sink.copy, .on_retry = Sink.retry, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll } };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    for ([_]bool{ true, false }) |unicode| for ([_]u16{ 7, 80 }) |width| {
-        view.present(.{ .caps = .{ .unicode = unicode, .width = .unicode }, .retry = .{ .turn = 2, .offer = 91 } });
-        const frame = try testFrame(&view, arena.allocator(), width, 12);
-        try std.testing.expect(view.drawn.errors.len > 0);
-        const rect = view.drawn.errors[0].rect;
-        const at: Cell = .{ .col = rect.col, .row = rect.row };
-        try std.testing.expectEqualStrings(if (unicode) "⧉" else "[", testCell(frame, @intCast(rect.row), @intCast(rect.col)));
-        try retryMouse(&view, &ctx, at, .motion);
-        try std.testing.expect(view.labelsError());
-        const before = sink.count;
-        try retryMouse(&view, &ctx, at, .press);
-        try retryMouse(&view, &ctx, at, .release);
-        try std.testing.expectEqual(before + 1, sink.count);
-        try retryMouse(&view, &ctx, at, .press);
-        try retryMouse(&view, &ctx, .{ .row = at.row, .col = at.col + 1 }, .release);
-        try retryMouse(&view, &ctx, at, .press);
-        try view.widget().handleEvent(&ctx, .focus_out);
-        try retryMouse(&view, &ctx, at, .release);
-        try retryMouse(&view, &ctx, at, .press);
-        try retryMouse(&view, &ctx, .{ .row = at.row - 1, .col = 0 }, .drag);
-        try retryMouse(&view, &ctx, at, .release);
-        try retryMouse(&view, &ctx, at, .press);
-        try window.replace(key, .{ .bytes = "× Retries ran out\n" });
-        _ = try testFrame(&view, arena.allocator(), width, 12);
-        try retryMouse(&view, &ctx, at, .release);
-        try std.testing.expectEqual(before + 1, sink.count);
-    };
+    for ([_]bool{ true, false }) |unicode| {
+        var wrapped = false;
+        for ([_]u16{ 7, 17, 18, 80 }) |width| {
+            view.present(.{ .caps = .{ .unicode = unicode, .width = .unicode }, .retry = .{ .turn = 2, .offer = 91 } });
+            const frame = try testFrame(&view, arena.allocator(), width, 12);
+            try std.testing.expect(view.drawn.errors.len > 0);
+            const rect = view.drawn.errors[0].rect;
+            const at: Cell = .{ .col = rect.col, .row = rect.row };
+            try std.testing.expectEqualStrings(if (unicode) "⧉" else "[", testCell(frame, @intCast(rect.row), @intCast(rect.col)));
+            try retryMouse(&view, &ctx, at, .motion);
+            try std.testing.expect(view.labelsError());
+            const before = sink.count;
+            const retries = sink.retries;
+            const hint = for (view.drawn.retry_regions) |region| {
+                if (!region.padding) break region.rect;
+            } else return error.MissingRetryHint;
+            const retry_at: Cell = .{ .col = hint.col, .row = hint.row };
+            if (regionAt(view.drawn.retry_regions, at)) |region| wrapped = wrapped or region.padding;
+            try retryMouse(&view, &ctx, at, .press);
+            try retryMouse(&view, &ctx, retry_at, .release);
+            try retryMouse(&view, &ctx, retry_at, .press);
+            try retryMouse(&view, &ctx, at, .release);
+            try std.testing.expectEqual(before, sink.count);
+            try std.testing.expectEqual(retries, sink.retries);
+            try retryMouse(&view, &ctx, at, .press);
+            try retryMouse(&view, &ctx, at, .release);
+            try std.testing.expectEqual(before + 1, sink.count);
+            try retryMouse(&view, &ctx, at, .press);
+            try retryMouse(&view, &ctx, .{ .row = at.row, .col = at.col + 1 }, .release);
+            try retryMouse(&view, &ctx, at, .press);
+            try view.widget().handleEvent(&ctx, .focus_out);
+            try retryMouse(&view, &ctx, at, .release);
+            try retryMouse(&view, &ctx, at, .press);
+            try retryMouse(&view, &ctx, .{ .row = at.row - 1, .col = 0 }, .drag);
+            try retryMouse(&view, &ctx, at, .release);
+            try retryMouse(&view, &ctx, at, .press);
+            try window.replace(key, .{ .bytes = "× Retries ran out\n" });
+            _ = try testFrame(&view, arena.allocator(), width, 12);
+            try retryMouse(&view, &ctx, at, .release);
+            try std.testing.expectEqual(before + 1, sink.count);
+            try std.testing.expectEqual(retries, sink.retries);
+            try retryMouse(&view, &ctx, retry_at, .press);
+            try retryMouse(&view, &ctx, retry_at, .release);
+            try std.testing.expectEqual(retries + 1, sink.retries);
+            try std.testing.expectEqual(before + 1, sink.count);
+        }
+        try std.testing.expect(wrapped);
+    }
 }
 
 test "error copy leaves the tool heading available for expansion" {
