@@ -757,29 +757,41 @@ pub fn finishSelection(a: anytype, selection: *const Selection, source_set: u64,
     return set_id;
 }
 
-const lane_app_members = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT lane.app_tool_set_id AS set_id,EXISTS(SELECT 1 FROM tool_set_member sm JOIN tool_record st ON st.tool_record_id=sm.tool_record_id WHERE sm.tool_set_id=?2 AND st.name=tool.name) AS shadowed,tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms," ++
-        "description.digest AS description,input_schema.digest AS input_schema " ++
-        "FROM session lane JOIN tool_set_member member ON member.tool_set_id=lane.app_tool_set_id JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
-        content_domain.Field.join("description", "tool.description_content_id") ++ content_domain.Field.join("input_schema", "tool.input_schema_content_id") ++
-        "WHERE lane.session_ref=?1 AND tool.owner='app' ORDER BY tool.name",
-    .Args = struct { lane: []const u8, host: u64 },
-    .Row = struct {
-        set_id: u64,
-        shadowed: bool,
-        name: Bounded(tool_record.max_name_bytes),
-        remote_name: Bounded(tool_record.max_name_bytes),
-        owner: tool_record.Owner,
-        server: Bounded(tool_record.max_server_bytes),
-        replay: Bounded(6),
-        restart_limit: u64,
-        wait_ms: u64,
-        description: ?[32]u8,
-        input_schema: ?[32]u8,
-    },
-    .cardinality = .each,
-});
+pub const AppOffer = struct {
+    lane: @import("../../change_ring.zig").Id,
+    set_id: ?u64,
+};
+
+const AppMember = struct {
+    set_id: u64,
+    shadowed: bool,
+    name: Bounded(tool_record.max_name_bytes),
+    remote_name: Bounded(tool_record.max_name_bytes),
+    owner: tool_record.Owner,
+    server: Bounded(tool_record.max_server_bytes),
+    replay: Bounded(6),
+    restart_limit: u64,
+    wait_ms: u64,
+    description: ?[32]u8,
+    input_schema: ?[32]u8,
+};
+
+fn appMembers(comptime frozen: bool) type {
+    return rsql.Read(.{
+        .loop_debt = true,
+        .sql = "SELECT member.tool_set_id AS set_id,EXISTS(SELECT 1 FROM tool_set_member sm JOIN tool_record st ON st.tool_record_id=sm.tool_record_id WHERE sm.tool_set_id=?2 AND st.name=tool.name) AS shadowed,tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms," ++
+            "description.digest AS description,input_schema.digest AS input_schema " ++
+            (if (frozen) "FROM tool_set_member member " else "FROM session lane JOIN tool_set_member member ON member.tool_set_id=lane.app_tool_set_id ") ++
+            "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
+            content_domain.Field.join("description", "tool.description_content_id") ++ content_domain.Field.join("input_schema", "tool.input_schema_content_id") ++
+            (if (frozen) "WHERE member.tool_set_id=?1 " else "WHERE lane.session_ref=?1 ") ++ "AND tool.owner='app' ORDER BY tool.name",
+        .Args = if (frozen) struct { set: u64, host: u64 } else struct { lane: []const u8, host: u64 },
+        .Row = AppMember,
+        .cardinality = .each,
+    });
+}
+
+const lane_app_members = appMembers(false);
 
 pub fn offeredAppNamesTo(view: *const tool_record.HostToolSet, parent_names: []const u8, out: *Bounded(max_app_names_bytes)) void {
     var narrowed = false;
@@ -813,6 +825,10 @@ pub const LaneApps = struct {
 
     pub fn queue(self: *LaneApps, a: anytype, lane: []const u8, host: u64) void {
         a.readEach(lane_app_members, .{ .lane = lane, .host = host }, app_tools.max_records + 1, self);
+    }
+
+    pub fn queueOffer(self: *LaneApps, a: anytype, offer: AppOffer, host: u64) void {
+        a.readEach(appMembers(true), .{ .set = offer.set_id orelse 0, .host = host }, app_tools.max_records + 1, self);
     }
 
     pub fn visit(self: *LaneApps, row: *const lane_app_members.Row) bool {

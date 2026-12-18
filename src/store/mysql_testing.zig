@@ -134,6 +134,7 @@ pub fn acquireDatabase(path: []const u8, io: std.Io) ![40]u8 {
         try installFixture(name);
         const config = (try dialect.rootConfig()).?;
         try run(try std.fmt.bufPrint(&buffer, "GRANT DELETE ON {s}.session_mail TO '{s}'@'localhost'", .{ name, config.conformance_user }));
+        try run(try std.fmt.bufPrint(&buffer, "GRANT DELETE ON {s}.birth_reservation TO '{s}'@'localhost'", .{ name, config.conformance_user }));
     }
     databases.appendAssumeCapacity(.{ .name = fresh_name, .path = owned_path });
     return fresh_name;

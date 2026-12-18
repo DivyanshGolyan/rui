@@ -491,7 +491,11 @@ pub const Children = struct {
 
     pub fn checkCreate(self: *Children, r: anytype, mail: *const Envelope) void {
         std.debug.assert(mail.row.kind == .create);
-        self.keys.add(edge(mail));
+        self.checkBirth(r, edge(mail));
+    }
+
+    pub fn checkBirth(self: *Children, r: anytype, key: Edge) void {
+        self.keys.add(key);
         r.readEach(live, self.keys.args(), self.keys.count, self);
     }
 
