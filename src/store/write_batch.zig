@@ -197,7 +197,7 @@ pub const Undo = struct {
     }
 };
 
-pub fn executeRollback(host: anytype, s: State, fault: bool) error{CanonicalRollbackFailed}!void {
+fn executeRollback(host: anytype, s: State, fault: bool) error{CanonicalRollbackFailed}!void {
     var undo = Undo.start(host, s, fault);
     while (try undo.advance(host)) host.awaitAnswer();
 }
@@ -771,7 +771,12 @@ test "SH-93 executor probe reset and finish effects" {
     try std.testing.expectEqualDeep(open_fresh, rejected.before.?);
     try std.testing.expectEqualDeep(State.lost, rejected.state);
     var restored: TestHost = .{ .state = .first, .transaction = true };
-    try executeRollback(&restored, restored.state, false);
+    var undo = Undo.start(&restored, restored.state, false);
+    try std.testing.expect(try undo.advance(&restored));
+    try std.testing.expectEqual(@as(usize, 0), restored.resets);
+    try std.testing.expect(try undo.advance(&restored));
+    try std.testing.expect(!restored.reload_called);
+    try std.testing.expect(!try undo.advance(&restored));
     try std.testing.expectEqual(@as(usize, 2), restored.probes);
     try std.testing.expectEqual(@as(usize, 1), restored.resets);
     try std.testing.expect(restored.reload_called);

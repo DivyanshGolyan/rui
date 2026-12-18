@@ -516,12 +516,13 @@ pub const Abandon = struct {
 
 pub fn WritePass(comptime Refusal: type) type {
     return struct {
-        shape: Shape = .plain,
+        shape: Shape = .{ .reconcile = .{} },
         follows: bool = false,
 
         pub const Shape = union(enum) {
             plain,
             reconcile: session_obligation.Walk,
+            standalone,
             refused: Refusal,
             writes: struct { commits: bool, carries: bool },
         };
@@ -685,11 +686,15 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 for (a.queue[0..a.queued]) |*entry| entry.borrowed.check();
             if (a.queued != 0 and a.failure == null) {
                 if (@import("builtin").is_test) a.store.testingAccessPasses().* += 1;
-                a.sent = true;
-                a.store.engine.sendPass() catch |err| {
-                    a.failure = err;
-                };
+                a.sendMessage();
             }
+        }
+
+        fn sendMessage(a: *Self) void {
+            a.sent = true;
+            a.store.engine.sendPass() catch |err| {
+                a.failure = err;
+            };
         }
 
         pub fn answered(a: *Self) bool {
@@ -705,6 +710,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (a.sent and a.failure == null) a.store.engine.receivePass() catch |err| {
                 a.failure = err;
             };
+            const sent = a.sent;
             a.sent = false;
             for (a.queue[0..a.queued]) |*entry| {
                 if (a.failure != null) break;
@@ -715,7 +721,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 a.store.engine.endStatement(entry.statement);
             }
             const tail_failed = if (tail) |reads| a.failure == null and !reads.step(reads.context) else false;
-            if (a.queued != 0) a.store.engine.finishPass() catch |err| {
+            if (sent or a.queued != 0) a.store.engine.finishPass() catch |err| {
                 if (pass_plan.surviving(failureClass(a.failure), tail_failed, failureClass(err), .none) == .finish) a.failure = err;
             };
             a.resetQueued() catch |err| {
@@ -1111,12 +1117,18 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         const Ending = enum { last, commit };
 
         fn sendWrites(a: *Self, writes: *WritePass(Error), survey: *store_core.SurveyPass, follow: anytype, comptime ending: Ending) void {
-            writes.shape = .{ .reconcile = .{} };
             a.publishWrites(&writes.shape.reconcile) catch |err| return a.sendShaped(writes, survey, .{ .refused = err }, follow);
             a.sendNext(writes, survey, follow, ending);
         }
 
         pub fn resumeWrites(a: *Self, writes: *WritePass(Error), survey: *store_core.SurveyPass, follow: anytype, comptime ending: Ending) bool {
+            if (ending == .commit and writes.shape == .writes and a.store.engine == .mysql and a.store.shard().batch == .none) {
+                _ = a.receiveWrites(writes, survey, follow) catch |err| {
+                    a.failure = err;
+                };
+                a.sendShaped(writes, survey, .standalone, follow);
+                return a.sent;
+            }
             if (comptime mode == .single) return false;
             if (writes.shape != .reconcile) return false;
             a.receivePass(null);
@@ -1149,12 +1161,20 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 },
                 .reconcile => unreachable,
                 .refused => |err| return err,
-                .writes => _ = try a.receiveWrites(writes, survey, follow),
+                .standalone => {
+                    a.receivePass(null);
+                    if (a.failure) |err| return err;
+                    var executor: store_core.BatchExecutor = .{ .store = a.store };
+                    executor.resetIdentities();
+                },
+                .writes => {
+                    _ = try a.receiveWrites(writes, survey, follow);
+                    store_core.commit(a.store) catch |err| {
+                        a.failure = err;
+                        return err;
+                    };
+                },
             }
-            store_core.commit(a.store) catch |err| {
-                a.failure = err;
-                return err;
-            };
             a.phase = .ended;
             if (a.peer_mail) store_core.announce(a.store, .peer);
         }
@@ -1230,6 +1250,13 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             switch (shape) {
                 .plain => a.sendPass(),
                 .reconcile => unreachable,
+                .standalone => if (a.failure == null) {
+                    a.store.engine.mysql.queueCommit() catch |err| {
+                        a.failure = err;
+                        return;
+                    };
+                    a.sendMessage();
+                },
                 .refused => {},
                 .writes => |sent| {
                     if (sent.carries) survey.prepare(a.store, a.heads_read, follow);
@@ -1347,7 +1374,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                     if (a.failure) |err| return err;
                     return false;
                 },
-                .reconcile => unreachable,
+                .reconcile, .standalone => unreachable,
                 .refused => |err| return err,
                 .writes => {
                     if (!writes.follows) {

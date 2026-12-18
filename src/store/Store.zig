@@ -3899,6 +3899,7 @@ pub const BatchExecutor = struct {
         if (self.engine.batches() and columns.count() != 0) {
             inline for (comptime std.enums.values(Identity)) |column| if (columns.contains(column)) {
                 const Ceiling = IdentityCeiling(column);
+                if (!try self.engine.fits(Ceiling, &Ceiling.Args{}, 0, false)) return error.StatementFailed;
                 try self.engine.bind(null, Ceiling, &Ceiling.Args{}, 0);
             };
             self.engine.noteIdentityPass();
