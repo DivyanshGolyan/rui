@@ -1086,7 +1086,9 @@ fn appCopyError(raw: *anyopaque, ctx: *vxfw.EventContext, copy: View.ErrorCopy) 
     var writer = std.Io.Writer.fixed(&buffer);
     try copy.write(&writer);
     self.app_content.copyText(ctx, writer.buffered()) catch {
-        try self.screen.showErrorDetails(writer.buffered());
+        self.dropOpenRequest();
+        try self.screen.showDetails(writer.buffered());
+        try self.app_hooks.root.focusInput(ctx);
         return appNotice(raw, ctx, "Copy unavailable. Select the error details.");
     };
     try appNotice(raw, ctx, "Copy requested");
@@ -14693,7 +14695,66 @@ test "error copy uses the drawn offline identity for Enter and Space and keeps r
     self.app_hooks.clipboard.out = &limited;
     _ = try held.draw();
     try held.deliver(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
-    try std.testing.expectEqual(Screen.ViewKind.inspection, held.screen.view);
+    try std.testing.expectEqual(Screen.ViewKind.details, held.screen.view);
     try std.testing.expectEqualStrings(lastClipboard(&ctx).?, held.screen.shownPage().text());
     try std.testing.expectEqual(2, clipboardCount(&ctx));
+}
+
+test "error copy refusal owns its details page and one Escape restores the draft" {
+    const Prior = enum { none, requests, command };
+    for (std.enums.values(Prior)) |prior| for ([_][]const u8{ "", "kept draft" }) |draft| for ([_]bool{ false, true }) |mouse| {
+        errdefer std.debug.print("prior={s} draft={s} mouse={}\n", .{ @tagName(prior), draft, mouse });
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        const self = &held.self;
+        if (draft.len != 0) {
+            try held.keys(draft);
+            try held.keys("\x1b[D");
+        }
+        const before = self.input.snapshot();
+        if (prior != .none) {
+            const file = try held.tmp.dir.createFile(std.testing.io, "prior", .{ .read = true });
+            defer file.close(std.testing.io);
+            try file.writePositionalAll(std.testing.io, "Previous page\n", 0);
+            self.saved_requests.offer(.{ .nanoseconds = 1 }, "09:00", "22222222-89ab-4cde-8012-0123456789ab");
+            self.inspection.update(.{ .chose = if (prior == .requests) .requests else .command });
+            try held.screen.showFile(std.testing.io, file, .inspection);
+            _ = try held.draw();
+            if (prior == .requests and draft.len == 0) try std.testing.expect(self.menu.shown != null);
+            try held.screen.latest();
+        }
+        const kind = self.inspection.kind();
+        const failure: View.ErrorCopy = .{ .session = "k7m2qx".*, .explanation = @import("failure_presentation.zig").legacy(.{ .legacy_code = "retry_exhausted" }) };
+        try held.screen.feed.append(&.{.{ .key = .{ .position = 7 }, .ended_turn = 8, .error_copy = failure, .text = .{ .bytes = "× Retries ran out\n" } }});
+        var ctx = held.context();
+        var tiny: [8]u8 = undefined;
+        var limited: std.Io.Writer = .{ .buffer = &tiny, .vtable = &.{ .drain = std.Io.Writer.failingDrain, .flush = std.Io.Writer.noopFlush } };
+        self.app_hooks.clipboard.out = &limited;
+        _ = try held.draw();
+        if (mouse) {
+            try std.testing.expectEqual(1, self.app_content.drawn.errors.len);
+            const at = self.app_content.drawn.errors[0].rect;
+            for ([_]vaxis.Mouse.Type{ .press, .release }) |event| try self.app_content.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(at.row), .col = @intCast(at.col), .button = .left, .mods = .{}, .type = event } });
+        } else {
+            try appFocusFeed(self, &ctx);
+            self.feedEntered();
+            _ = try held.draw();
+            try held.deliver(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+        }
+        self.app_hooks.clipboard.out = null;
+        _ = try held.draw();
+        try std.testing.expect(self.requestList() == null and self.menu.shown == null);
+        try std.testing.expectEqual(Screen.ViewKind.details, held.screen.view);
+        try std.testing.expect(self.app_hooks.root.input().draftFocused());
+        try std.testing.expectEqualDeep(kind, self.inspection.kind());
+        for ([_]vaxis.Mouse.Type{ .press, .drag, .release }) |event| try self.app_document.widget().handleEvent(&ctx, .{ .mouse = .{ .row = 0, .col = if (event == .press) 0 else 8, .button = .left, .mods = .{}, .type = event } });
+        try std.testing.expectEqual(1, clipboardCount(&ctx));
+        try std.testing.expect(std.mem.indexOf(u8, held.screen.shownPage().text(), lastClipboard(&ctx).?) != null);
+        if (draft.len == 0) try held.keys("\r");
+        try std.testing.expect(self.pending.command() == null and self.submission.core.retry == null);
+        try held.keys("\x1b");
+        try std.testing.expectEqual(Screen.ViewKind.feed, held.screen.view);
+        try std.testing.expect(self.presence == .here and held.left == null);
+        try std.testing.expectEqualDeep(before, self.input.snapshot());
+    };
 }
