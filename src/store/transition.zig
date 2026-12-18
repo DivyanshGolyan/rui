@@ -236,6 +236,11 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             return r.get().writer.pendContentRow(row);
         }
 
+        pub fn batchesContent(r: *Self) bool {
+            transacts("streams content");
+            return r.get().writer.store.engine.batches();
+        }
+
         pub fn contentSink(r: *Self, content_id: u64, length: u64) !store_access.ContentSink {
             transacts("streams content");
             return r.get().writer.contentSink(content_id, length);

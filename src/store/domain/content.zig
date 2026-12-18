@@ -340,6 +340,12 @@ pub const Import = struct {
     private: bool,
     form: parts.Form = .bytes,
     found: lookup_content.Result = null,
+    streamed: bool = false,
+
+    pub fn restart(value: *Import) void {
+        value.found = null;
+        value.streamed = false;
+    }
 
     pub fn sized(self: *const Import) history_totals.Sized {
         return .{ .bytes = self.length, .part = self.form != .bytes };
@@ -571,6 +577,7 @@ noinline fn importBorrowed(a: anytype, field: *const content_custody.ContentFiel
 
 pub fn importSealed(a: anytype, io: std.Io, field: *const content_custody.ContentField, value: *Import, faults: Faults) !u64 {
     std.debug.assert(field.state == .value);
+    if (value.streamed) return value.found.?.content_id.get();
     if (field.borrowedBytes()) |bytes| return importBorrowed(a, field, bytes, value);
     if (field.sealedRange()) |range| return importRangeSlot(a, io, range, try importSlot(a, value), faults);
     if (field.length != 0 or !std.mem.eql(u8, &content_string.digest(""), &field.digest)) return error.MissingContentCustody;
@@ -584,16 +591,11 @@ pub fn importRange(a: anytype, io: std.Io, range: content_custody.Range, value: 
 }
 
 fn importRangeSlot(a: anytype, io: std.Io, range: content_custody.Range, slot: ContentSlot, faults: Faults) !u64 {
-    const end = std.math.add(u64, range.offset, range.length) catch return error.ContentChanged;
-    if (end > range.sealed_length or try range.file.length(io) != range.sealed_length) return error.ContentChanged;
     const id: u64 = @intCast(slot.id);
-    if (slot.existing or range.length == 0) {
-        try verifyExternalContent(io, range, null, faults);
-        return id;
-    }
-    const sink = try a.contentSink(id, range.length);
-    defer sink.close();
-    try verifyExternalContent(io, range, sink, faults);
+    var copy: ContentCopy = .{};
+    defer copy.close();
+    if (!slot.existing and range.length != 0) copy.sink = try a.contentSink(id, range.length);
+    try copy.writeRange(io, range, range.length, faults);
     return id;
 }
 
@@ -620,29 +622,61 @@ pub fn HashedWindow(comptime window_bytes: usize) type {
     };
 }
 
-fn verifyExternalContent(
-    io: std.Io,
-    range: content_custody.Range,
-    destination: ?store_access.ContentSink,
-    faults: Faults,
-) !void {
-    var copy: HashedWindow(conversation_read.content_window_bytes) = .{ .hash = content_string.hasher() };
-    var offset: u64 = 0;
-    while (offset < range.length) {
-        const wanted: usize = @intCast(@min(range.length - offset, copy.window.len));
-        const count = try range.file.readPositionalAll(io, copy.window[0..wanted], range.offset + offset);
-        if (count != wanted) return error.ContentReadFailed;
-        if (faults.content_read) return error.InjectedContentReadFailure;
-        copy.hash.update(copy.window[0..count]);
-        if (destination) |sink| {
-            try sink.write(copy.window[0..count], offset);
-            if (faults.content_import) return error.InjectedContentImportFailure;
-        }
-        offset += count;
+pub const ContentCopy = struct {
+    pub const page = 8 * @import("../schema.zig").content_chunk_bytes;
+    hash: @TypeOf(content_string.hasher()) = content_string.hasher(),
+    offset: u64 = 0,
+    sink: ?store_access.ContentSink = null,
+
+    pub fn close(copy: *ContentCopy) void {
+        if (copy.sink) |sink| sink.close();
     }
-    if (try range.file.length(io) != range.sealed_length) return error.ContentChanged;
-    if (!std.mem.eql(u8, &copy.hash.finalResult(), &range.digest)) return error.ContentChanged;
-}
+
+    pub fn advance(copy: *ContentCopy, a: anytype, io: std.Io, field: *const content_custody.ContentField, value: *Import, faults: Faults) !bool {
+        if (copy.offset == 0) {
+            const slot = try importSlot(a, value);
+            if (!slot.existing) copy.sink = try a.contentSink(@intCast(slot.id), value.length);
+        }
+        const end = copy.offset + @min(page, value.length - copy.offset);
+        if (field.borrowedBytes()) |bytes| {
+            const part = bytes[@intCast(copy.offset)..@intCast(end)];
+            copy.hash.update(part);
+            if (copy.sink) |sink| try sink.write(part, copy.offset);
+            copy.offset = end;
+            if (end == value.length and !std.mem.eql(u8, &copy.hash.finalResult(), &value.digest)) return error.ContentChanged;
+        } else try copy.writeRange(io, field.sealedRange() orelse return error.MissingContentCustody, end, faults);
+        const sent = copy.sink != null;
+        if (end == value.length) {
+            copy.close();
+            copy.* = .{};
+            value.streamed = true;
+        }
+        return sent;
+    }
+
+    fn writeRange(copy: *ContentCopy, io: std.Io, range: content_custody.Range, end: u64, faults: Faults) !void {
+        if (copy.offset == 0) {
+            const last = std.math.add(u64, range.offset, range.length) catch return error.ContentChanged;
+            if (last > range.sealed_length or try range.file.length(io) != range.sealed_length) return error.ContentChanged;
+        }
+        var window: [conversation_read.content_window_bytes]u8 = undefined;
+        while (copy.offset < end) {
+            const wanted: usize = @intCast(@min(end - copy.offset, window.len));
+            const count = try range.file.readPositionalAll(io, window[0..wanted], range.offset + copy.offset);
+            if (count != wanted) return error.ContentReadFailed;
+            if (faults.content_read) return error.InjectedContentReadFailure;
+            copy.hash.update(window[0..count]);
+            if (copy.sink) |sink| {
+                try sink.write(window[0..count], copy.offset);
+                if (faults.content_import) return error.InjectedContentImportFailure;
+            }
+            copy.offset += count;
+        }
+        if (end != range.length) return;
+        if (try range.file.length(io) != range.sealed_length) return error.ContentChanged;
+        if (!std.mem.eql(u8, &copy.hash.finalResult(), &range.digest)) return error.ContentChanged;
+    }
+};
 
 const content_prefetch_bytes = 128 * 1024;
 pub const import_window_bytes = 512;

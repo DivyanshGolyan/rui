@@ -82,7 +82,7 @@ pub const Saving = struct {
 
     pub fn restart(self: *Saving) void {
         self.stage = .start;
-        self.value.found = null;
+        self.value.restart();
         self.cursor = switch (self.source) {
             .captured => |loan| loan.cursor(),
             .text => null,

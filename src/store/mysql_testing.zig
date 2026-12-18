@@ -1341,8 +1341,8 @@ test "store.mysql live content chunks keep each batch within a small max_allowed
                 insertLiveContent(r, id.*, protocol.contentDigest(b.bytes), b.bytes.len);
                 r.recordContentRow(id.*);
                 const sink = try r.contentSink(id.*, b.bytes.len);
+                defer sink.close();
                 try sink.write(b.bytes, 0);
-                sink.close();
                 if (b.split and i == 0) return .round;
             }
             return .commit;

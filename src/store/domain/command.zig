@@ -1696,6 +1696,7 @@ pub const Configure = struct {
         .saved_loaded = .{.branch},
         .loaded_source = .{.branch},
         .loaded = .{.branch},
+        .payload = .{.paged},
         .app_set = .{.branch},
         .app_texts = .{.branch},
         .app_records = .{.branch},
@@ -1734,7 +1735,9 @@ pub const Configure = struct {
     pub const Guards = error{SessionUpdateFailed};
     pub const Declined = error{};
 
+    const fields = .{ "instructions", "output_schema", "compaction_instructions", "metadata" };
     input: Input,
+    copy: ?*content_domain.ContentCopy = null,
     reads: *configuration_domain.ConfigurationReads = undefined,
     state: *ConfigureState = undefined,
     target: target_session.Result = null,
@@ -1765,6 +1768,7 @@ pub const Configure = struct {
                 inline .lane, .declaration_host, .model, .saved_tools, .saved_loaded, .loaded_source, .loaded => |tag| @field(configuration_domain.ValidationRound, @tagName(tag)),
                 else => unreachable,
             }),
+            .payload => return t.payload(r),
             .app_set => return t.apply(r, .app_set),
             .app_texts => return t.apply(r, .app_texts),
             .app_records => return t.apply(r, .app_records),
@@ -1782,6 +1786,13 @@ pub const Configure = struct {
     noinline fn start(t: *Configure, r: *transition.Round(Configure)) !transition.Next(Configure) {
         r.resetDeclarations();
         const command = t.input.command;
+        if (r.batchesContent()) inline for (fields) |name| {
+            const field = &@field(command.configuration, name);
+            if (field.state == .value and field.length > content_domain.ContentCopy.page / 4 and t.copy == null) {
+                t.copy = try t.input.allocator.create(content_domain.ContentCopy);
+                t.copy.?.* = .{};
+            }
+        };
         const scratch = r.configuring();
         scratch.command = .{ .configure = undefined };
         t.reads = &scratch.reads;
@@ -1880,8 +1891,20 @@ pub const Configure = struct {
                 inline else => |tag| @field(rounds.At, @tagName(tag)),
             } },
             .rejected => |code| t.refuse(r, code, null),
-            .ready => t.apply(r, null),
+            .ready => t.payload(r),
         };
+    }
+
+    fn payload(t: *Configure, r: *transition.Round(Configure)) !transition.Next(Configure) {
+        if (t.copy) |copy| inline for (fields) |name| {
+            const value = &@field(t.reads, name);
+            if (@field(t.reads.validated.content_actions, name) == .import_requested and value.length > content_domain.ContentCopy.page / 4) {
+                while (!value.streamed) {
+                    if (try copy.advance(r, t.input.io, @field(t.reads.configuration, name), value, r.faults())) return .{ .round = .payload };
+                }
+            }
+        };
+        return t.apply(r, null);
     }
 
     noinline fn apply(t: *Configure, r: *transition.Round(Configure), ran: ?configuration_domain.ApplyRound) !transition.Next(Configure) {
@@ -1992,6 +2015,10 @@ pub const Configure = struct {
     }
 
     pub fn deinit(t: *Configure) void {
+        if (t.copy) |copy| {
+            copy.close();
+            t.input.allocator.destroy(copy);
+        }
         const memory = if (t.memory) |*value| value else return;
         t.later.reload.deinit();
         memory.deinit();
