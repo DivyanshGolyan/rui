@@ -161,11 +161,13 @@ pub const NotRun = union(enum) {
     unavailable,
     renewing,
     sign_in: auth_machine.Reason,
+    load_failed: anyerror,
 
     pub fn text(self: NotRun, allocator: std.mem.Allocator, server: []const u8) std.mem.Allocator.Error![]const u8 {
         return switch (self) {
             .unavailable => std.fmt.allocPrint(allocator, "Failed, not run: MCP server {s} is not available (mcp_server_unavailable).", .{server}),
             .renewing => std.fmt.allocPrint(allocator, "Failed, not run: MCP server {s} is renewing its sign-in; try again shortly (mcp_sign_in_renewing).", .{server}),
+            .load_failed => |err| std.fmt.allocPrint(allocator, "Failed, not run: MCP server {s} could not load its saved sign-in ({s}) (mcp_server_unavailable).", .{ server, @errorName(err) }),
             .sign_in => |reason| std.fmt.allocPrint(allocator, "Failed, not run: MCP server {s} needs a new sign-in: {s}. The person signs in again with rui mcp sign-in {s} (mcp_sign_in_required).", .{ server, why(reason), server }),
         };
     }
@@ -182,6 +184,7 @@ pub const NotRun = union(enum) {
 test "an MCP call that is not run names its server, why, and the code for each reason" {
     const Row = struct { not_run: NotRun, text: []const u8 };
     const rows = [_]Row{
+        .{ .not_run = .{ .load_failed = error.InvalidRecord }, .text = "Failed, not run: MCP server docs could not load its saved sign-in (InvalidRecord) (mcp_server_unavailable)." },
         .{ .not_run = .unavailable, .text = "Failed, not run: MCP server docs is not available (mcp_server_unavailable)." },
         .{ .not_run = .renewing, .text = "Failed, not run: MCP server docs is renewing its sign-in; try again shortly (mcp_sign_in_renewing)." },
         .{ .not_run = .{ .sign_in = .none }, .text = "Failed, not run: MCP server docs needs a new sign-in: it refused the saved sign-in. The person signs in again with rui mcp sign-in docs (mcp_sign_in_required)." },

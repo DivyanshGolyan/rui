@@ -268,6 +268,7 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
                 break :target .{ .http = ready.server };
             },
             .hold => return settle(active, .spawn_failed, try NotRun.text(.renewing, arena, config.name())),
+            .load_failed => |err| return settle(active, .spawn_failed, try NotRun.text(.{ .load_failed = err }, arena, config.name())),
             .sign_in => |reason| return settle(active, .spawn_failed, try NotRun.text(.{ .sign_in = reason }, arena, config.name())),
         },
         .connected => |connection| .{ .stdio = connection },
@@ -526,7 +527,7 @@ test "an MCP call carries the sign-in's token, and a 401 to it leaves the next c
     var buffer: [4096]u8 = undefined;
     const sent = try runDocsCall("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", "", &signed, &buffer);
     try std.testing.expect(std.mem.indexOf(u8, sent, "authorization: Bearer access.one") != null);
-    try std.testing.expectEqual(@import("server_mcp_auth.zig").Bearer{ .refused = .refused }, signed.state.bearer(0));
+    try std.testing.expectEqual(@import("server_mcp_auth.zig").Bearer{ .refused = .refused }, try signed.state.load(scratch, 0));
 }
 
 test "MCP ordinary custody covers preparation failure init failure stop shutdown and settlement failure" {
