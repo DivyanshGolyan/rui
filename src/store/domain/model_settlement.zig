@@ -1062,7 +1062,7 @@ const resolve_success = model_attempt.Write(.{
     .effect = .resolves_as_argument,
 });
 
-const batch_items = @import("../pass_plan.zig").settlement_items;
+const batch_items = 64;
 const narrow_width = 16;
 const lookup_width = batch_items;
 const batch_identities = 4 * lookup_width + 1;

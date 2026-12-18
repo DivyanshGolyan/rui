@@ -544,7 +544,8 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         const reads_only = mode == .read or mode == .survey;
         pub const keeps_heads = !reads_only and mode != .single;
         const transacts = mode == .write or mode == .settlement;
-        const max_queued = if (path == .activity) @import("domain/reads.zig").ActivityQuery.max_statements else pass_plan.capacity(mode);
+        const max_queued = pass_plan.capacity(mode);
+        const expandable = mode == .settlement or path == .activity;
         const checks_calls = keeps_heads and @import("builtin").is_test;
 
         store: *Store,
@@ -555,6 +556,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         raw: RawRead = .idle,
         failed_sql: ?[*:0]const u8 = null,
         queue: [max_queued]Queued = undefined,
+        expanded: if (expandable) ?[]Queued else void = if (expandable) null else {},
         queued: u16 = 0,
         tail: if (mode == .survey) bool else void = if (mode == .survey) false else {},
         passes: TestCount = 0,
@@ -562,7 +564,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         claimed: u8 = 0,
         opened_calls: [if (checks_calls) rsql.HeadsRead.capacity else 0]u64 = undefined,
         opened_count: if (checks_calls) u8 else u0 = 0,
-        obligation_heads: [if (reads_only or mode == .single) 0 else rsql.HeadsRead.capacity]rsql.SessionHead = undefined,
+        obligation_heads: [if (reads_only or mode == .single) 0 else rsql.HeadsRead.capacity]change_ring.Id = undefined,
         obligation_count: u8 = 0,
         peer_mail: bool = false,
         obligation_moved: bool = false,
@@ -607,6 +609,18 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         pub fn initResumable(a: *Self, entry: *const store_core.Entry) void {
             a.* = .open(entry);
             a.resumable = entry.store.engine.batches();
+            if (mode == .settlement and a.resumable) a.expand(512);
+        }
+
+        fn expand(a: *Self, limit: u16) void {
+            const slots = std.heap.page_allocator.alloc(Queued, limit) catch return;
+            @memcpy(slots[0..a.queued], a.queue[0..a.queued]);
+            a.expanded = slots;
+        }
+
+        fn slotsOf(a: *Self) []Queued {
+            if (expandable) if (a.expanded) |slots| return slots;
+            return &a.queue;
         }
 
         fn headsOf(store: *Store) ?*rsql.HeadsRead {
@@ -683,7 +697,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             };
             bump(&a.passes);
             if (a.store.engine.batches() and a.failure == null)
-                for (a.queue[0..a.queued]) |*entry| entry.borrowed.check();
+                for (a.slotsOf()[0..a.queued]) |*entry| entry.borrowed.check();
             if (a.queued != 0 and a.failure == null) {
                 if (@import("builtin").is_test) a.store.testingAccessPasses().* += 1;
                 a.sendMessage();
@@ -712,7 +726,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             };
             const sent = a.sent;
             a.sent = false;
-            for (a.queue[0..a.queued]) |*entry| {
+            for (a.slotsOf()[0..a.queued]) |*entry| {
                 if (a.failure != null) break;
                 if (!a.store.engine.batches()) entry.borrowed.check();
                 entry.run(a, entry) catch |err| {
@@ -1198,6 +1212,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn deinit(a: *Self) void {
+            defer if (expandable) if (a.expanded) |slots| std.heap.page_allocator.free(slots);
             a.resetQueued() catch |err| {
                 a.failure = err;
             };
@@ -1281,7 +1296,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         fn stepTail(context: *anyopaque) bool {
             const a: *Self = @ptrCast(@alignCast(context));
-            for (a.queue[0..a.queued]) |*entry| {
+            for (a.slotsOf()[0..a.queued]) |*entry| {
                 if (a.failure != null) break;
                 entry.run(a, entry) catch |err| {
                     a.failure = err;
@@ -1321,12 +1336,12 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (reads_only or mode == .single) return;
             if (a.unit.crossing == .ancestor_reconcile) return;
             defer if (moved) a.movedObligations();
-            for (a.obligation_heads[0..a.obligation_count]) |known| if (std.mem.eql(u8, &known.ref, &head.ref)) return;
+            for (a.obligation_heads[0..a.obligation_count]) |known| if (std.mem.eql(u8, &known, &head.ref)) return;
             if (a.obligation_count == a.obligation_heads.len) {
                 a.failure = a.failure orelse error.StatementFailed;
                 return;
             }
-            a.obligation_heads[a.obligation_count] = head;
+            a.obligation_heads[a.obligation_count] = head.ref;
             a.obligation_count += 1;
         }
 
@@ -1391,17 +1406,17 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.obligation_moved = false;
             const crossing = a.cross(.ancestor_reconcile);
             defer _ = a.cross(crossing);
-            for (heads) |head| {
-                if (a.ownedObligation(head)) |claim| {
+            for (heads) |ref| {
+                if (a.ownedObligation(ref)) |claim| {
                     const owed = claim.owed().?;
-                    if (owed.changed) a.write(session_obligation.set_since, .{ .session = head, .since = owed.after.since });
+                    if (owed.changed) a.write(session_obligation.set_since, .{ .session = claim.head, .since = owed.after.since });
                     claim.owed_written = owed.after;
-                } else walk.add(head);
+                } else walk.add(ref);
             }
         }
 
-        fn ownedObligation(a: *Self, head: rsql.SessionHead) ?*Positions {
-            for (a.claims[0..a.claimed]) |*claim| if (std.mem.eql(u8, &claim.head.ref, &head.ref)) return if (claim.owed() != null) claim else null;
+        fn ownedObligation(a: *Self, ref: change_ring.Id) ?*Positions {
+            for (a.claims[0..a.claimed]) |*claim| if (std.mem.eql(u8, &claim.head.ref, &ref)) return if (claim.owed() != null) claim else null;
             return null;
         }
 
@@ -1415,7 +1430,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 a.failure = err;
                 return false;
             };
-            if (statement != null) for (a.queue[0..a.queued]) |entry| if (pass_plan.flushBefore(0, max_queued, entry.statement == statement, true)) {
+            if (statement != null) for (a.slotsOf()[0..a.queued]) |entry| if (pass_plan.flushBefore(0, max_queued, entry.statement == statement, true)) {
                 a.flush();
                 break;
             };
@@ -1459,9 +1474,12 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         fn reserve(a: *Self) ?*Queued {
-            if (a.failure == null and pass_plan.flushBefore(a.queued, max_queued, false, true)) a.flush();
             if (a.failure != null) return null;
-            return &a.queue[a.queued];
+            if (path == .activity and a.resumable and a.expanded == null and a.queued == max_queued) a.expand(@import("domain/reads.zig").ActivityQuery.max_statements);
+            const slots = a.slotsOf();
+            if (pass_plan.flushBefore(a.queued, @intCast(slots.len), false, true)) a.flush();
+            if (a.failure != null) return null;
+            return &slots[a.queued];
         }
 
         fn poison(destination: anytype) void {
@@ -1469,7 +1487,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         fn resetQueued(a: *Self) Failure!void {
-            for (a.queue[0..a.queued]) |entry| a.store.engine.discard(entry.statement);
+            for (a.slotsOf()[0..a.queued]) |entry| a.store.engine.discard(entry.statement);
             a.queued = 0;
             try a.store.engine.discardBatch();
         }

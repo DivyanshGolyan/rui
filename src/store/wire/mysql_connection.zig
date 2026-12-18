@@ -11,6 +11,7 @@ pub const tls = @import("tls.zig");
 pub const round_deadline_ms: u32 = 60_000;
 
 pub const batch_bytes = 4 * 1024 * 1024;
+const max_answer_bytes = 32 * 1024 * 1024;
 
 const prefix_len = 5;
 
@@ -640,6 +641,7 @@ pub const Connection = struct {
             self.in_start = 0;
         }
         if (self.in_end == self.receiveBuffer().len) {
+            if (self.in_end == max_answer_bytes) return error.ConnectionLost;
             const larger = std.heap.page_allocator.alloc(u8, self.in_end * 2) catch return error.ConnectionLost;
             @memcpy(larger[0..self.in_end], self.receiveBuffer());
             self.releaseOverflow();

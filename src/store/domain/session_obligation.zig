@@ -191,8 +191,8 @@ pub const Walk = struct {
     len: usize = 0,
     level: Level = undefined,
 
-    pub fn add(self: *Walk, head: rsql.SessionHead) void {
-        self.chains[self.len] = .start(head.ref);
+    pub fn add(self: *Walk, ref: change_ring.Id) void {
+        self.chains[self.len] = .start(ref);
         self.len += 1;
     }
 

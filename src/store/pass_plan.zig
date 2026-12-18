@@ -1,14 +1,12 @@
 const std = @import("std");
 
 pub const Mode = enum { read, survey, write, settlement, single };
-pub const settlement_items = 64;
-
 pub fn capacity(mode: Mode) u16 {
     return switch (mode) {
         .read, .single => 8,
         .survey => 24,
         .write => 12,
-        .settlement => 8 * settlement_items,
+        .settlement => 20,
     };
 }
 pub fn flushBefore(queued: u16, cap: u16, prepared_already_queued: bool, fits: bool) bool {
@@ -52,7 +50,7 @@ pub fn surviving(statement: Class, tail_failed: bool, finish: Class, reset: Clas
 test "SH-95 a pass ends when full, on a repeated statement or if the next statement cannot fit" {
     const modes = [_]struct { mode: Mode, cap: u16 }{
         .{ .mode = .read, .cap = 8 },   .{ .mode = .survey, .cap = 24 },
-        .{ .mode = .write, .cap = 12 }, .{ .mode = .settlement, .cap = 512 },
+        .{ .mode = .write, .cap = 12 }, .{ .mode = .settlement, .cap = 20 },
         .{ .mode = .single, .cap = 8 },
     };
     const expected = [2][2][2]bool{ .{ .{ true, false }, .{ true, true } }, .{ .{ true, true }, .{ true, true } } };
