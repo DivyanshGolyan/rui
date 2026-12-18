@@ -1412,9 +1412,8 @@ const CreateProof = struct {
 };
 
 pub const ReceiveCreate = struct {
-    pub const pass: transition.Pass = .wide;
     pub const path: transition.Path = .edge;
-    pub const rounds = transition.rounds(.{ .receipt = .{.always}, .publication = .{.branch} });
+    pub const rounds = transition.rounds(.{ .receipt = .{.always}, .publication = .{.branch}, .install = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = .receipt;
@@ -1432,34 +1431,37 @@ pub const ReceiveCreate = struct {
     pub const Declined = error{};
 
     input: Input,
-    proof: CreateProof = .{},
+    work: union { proof: CreateProof, install: FrozenInstall, abort: StoredAnswer } = .{ .proof = .{} },
     publication: configuration_domain.Publication = undefined,
-    answer: StoredAnswer = undefined,
 
     pub fn step(t: *ReceiveCreate, r: *transition.Round(ReceiveCreate), ran: ?rounds.At) !transition.Next(ReceiveCreate) {
         const id = t.input.identity;
         const command_key = id.command.command_key.slice();
         if (ran == null) {
             r.resetDeclarations();
-            r.read(target_command, .{ .key = command_key, .target = id.key.child() }, &t.proof.saved);
-            creation_domain.readOccupied(r, &id.key, &id.command, &t.proof.child);
+            r.read(target_command, .{ .key = command_key, .target = id.key.child() }, &t.work.proof.saved);
+            creation_domain.readOccupied(r, &id.key, &id.command, &t.work.proof.child);
             return .{ .round = .receipt };
         }
         if (ran == .receipt) {
-            if (try t.proof.receipt(id)) |result| return .{ .done = result };
+            if (try t.work.proof.receipt(id)) |result| return .{ .done = result };
         }
         switch (t.input.operation) {
             .replay => return error.CorruptStore,
             .abort => {
-                t.answer = .{ .accepted = false, .code = try .from("aborted") };
-                try queueCommand(r, command_key, id.kind(), id.key.child(), &id.command.input_digest, null, null, &t.answer, .{});
+                t.work = .{ .abort = .{ .accepted = false, .code = try .from("aborted") } };
+                try queueCommand(r, command_key, id.kind(), id.key.child(), &id.command.input_digest, null, null, &t.work.abort, .{});
             },
             .install => |*payload| {
                 if (ran == .receipt) {
                     try t.publication.allocate(r, 1);
                     return .{ .round = .publication };
                 }
-                _ = try installFrozen(r, payload, try t.publication.at(0), &t.answer);
+                if (ran == .publication) {
+                    t.work = .{ .install = try .start(r, payload.request, try t.publication.at(0)) };
+                    return .{ .round = .install };
+                }
+                if (try t.work.install.next(r, payload.request, payload.task)) return .{ .round = .install };
             },
         }
         if (r.faults().before_commit) return error.InjectedCommitFailure;
@@ -1471,50 +1473,72 @@ pub const ReceiveCreate = struct {
     }
 };
 
-pub fn installFrozen(r: anytype, payload: *const creation_domain.Frozen, sequence: configuration_domain.CreatedSeq, answer: *StoredAnswer) !?u64 {
-    const arena = r.declarationArena();
-    const request = payload.request;
-    const frozen = configuration_domain.Creation.of(request);
-    const applied = try arena.create(configuration_domain.Applied);
-    applied.* = .{
-        .head = try frozen.install(r, sequence),
-        .session = try .from(&frozen.birth.ref),
-        .revision = request.settings.revision,
-        .codec = request.settings.codec,
-        .instructions_id = if (request.supplied_instructions) @intCast(request.settings.instructions_id.?) else null,
-        .output_schema_id = if (request.settings.output_schema_id) |id| @intCast(id) else null,
-        .instructions_updated = true,
-        .beside = &request.settings,
-    };
-    (try r.positions(applied.head)).new_leaf = true;
-    const key = request.command_key.slice();
-    const digest = &request.input_digest;
-    answer.* = .{ .accepted = true, .created = true, .revision = applied.revision };
-    const task = payload.task orelse {
-        try configuration_domain.queueConfiguredCommand(r, applied, key, .configure, digest, applied.instructions_id, applied.output_schema_id, answer);
-        return null;
-    };
-    var totals: sourced_input.Skills = .{ .count = 0, .bytes = 0 };
-    for (request.captures) |capture| if (capture.kind == .skill) {
-        totals.count += 1;
-        totals.bytes += capture.bytes;
-    };
-    const admission_id = if (request.action) |action| agent: {
-        var buffer: [idempotency_key.max_bytes]u8 = undefined;
-        if (!request.command_key.eql(startAgentKey(&buffer, action.action_id)) or task.reference != .bytes or
-            !std.mem.eql(u8, digest, &startAgentDigest(&task.reference.bytes.digest))) return error.CorruptStore;
-        break :agent try admitAgentTask(r, &request.key.sender.ref, applied, key, task.content_id, digest, answer, totals, task.sized());
-    } else try admitPerson(r, &applied.head, key, task.content_id, digest, applied, answer, totals, task.sized());
-    var position: u64 = 0;
-    for (request.captures) |capture| switch (capture.kind) {
-        .skill => {
-            position += 1;
-            skills_domain.insertBound(r, applied.head, admission_id, position, capture.name_or_directory, capture.content_id);
-        },
-        .agents_md => try @import("agents_md.zig").insert(r, applied.head, capture.name_or_directory, capture.content_id, capture.bytes),
-    };
-    return admission_id;
-}
+pub const FrozenInstall = struct {
+    applied: *const configuration_domain.Applied,
+    admission: ?u64 = null,
+    answer: StoredAnswer = undefined,
+    cursor: usize = 0,
+    position: u64 = 0,
+
+    pub fn start(r: anytype, request: *const creation_domain.Request, sequence: configuration_domain.CreatedSeq) !FrozenInstall {
+        const arena = r.declarationArena();
+        const frozen = configuration_domain.Creation.of(request);
+        const applied = try arena.create(configuration_domain.Applied);
+        applied.* = .{
+            .head = try frozen.install(r, sequence),
+            .session = try .from(&frozen.birth.ref),
+            .revision = request.settings.revision,
+            .codec = request.settings.codec,
+            .instructions_id = if (request.supplied_instructions) @intCast(request.settings.instructions_id.?) else null,
+            .output_schema_id = if (request.settings.output_schema_id) |id| @intCast(id) else null,
+            .instructions_updated = true,
+            .beside = &request.settings,
+        };
+        (try r.positions(applied.head)).new_leaf = true;
+        return .{ .applied = applied };
+    }
+
+    pub fn next(self: *FrozenInstall, r: anytype, request: *const creation_domain.Request, saved: ?content_parts.Saved) !bool {
+        const admission = self.admission orelse {
+            self.admission = try self.admit(r, request, saved);
+            return self.admission != null;
+        };
+        if (self.cursor == request.captures.len) return false;
+        const end = @min(request.captures.len, self.cursor + @import("../pass_plan.zig").capacity(.write));
+        for (request.captures[self.cursor..end]) |capture| switch (capture.kind) {
+            .skill => {
+                self.position += 1;
+                skills_domain.insertBound(r, self.applied.head, admission, self.position, capture.name_or_directory, capture.content_id);
+            },
+            .agents_md => try @import("agents_md.zig").insert(r, self.applied.head, capture.name_or_directory, capture.content_id, capture.bytes),
+        };
+        self.cursor = end;
+        return true;
+    }
+
+    fn admit(self: *FrozenInstall, r: anytype, request: *const creation_domain.Request, saved: ?content_parts.Saved) !?u64 {
+        const applied = self.applied;
+        const answer = &self.answer;
+        const key = request.command_key.slice();
+        const digest = &request.input_digest;
+        answer.* = .{ .accepted = true, .created = true, .revision = applied.revision };
+        const task = saved orelse {
+            try configuration_domain.queueConfiguredCommand(r, applied, key, .configure, digest, applied.instructions_id, applied.output_schema_id, answer);
+            return null;
+        };
+        var totals: sourced_input.Skills = .{ .count = 0, .bytes = 0 };
+        for (request.captures) |capture| if (capture.kind == .skill) {
+            totals.count += 1;
+            totals.bytes += capture.bytes;
+        };
+        return if (request.action) |action| agent: {
+            var buffer: [idempotency_key.max_bytes]u8 = undefined;
+            if (!request.command_key.eql(startAgentKey(&buffer, action.action_id)) or task.reference != .bytes or
+                !std.mem.eql(u8, digest, &startAgentDigest(&task.reference.bytes.digest))) return error.CorruptStore;
+            break :agent try admitAgentTask(r, &request.key.sender.ref, applied, key, task.content_id, digest, answer, totals, task.sized());
+        } else try admitPerson(r, &applied.head, key, task.content_id, digest, applied, answer, totals, task.sized());
+    }
+};
 
 pub const StartAgent = struct {
     pub const pass: transition.Pass = .wide;
