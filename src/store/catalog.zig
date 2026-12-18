@@ -2,7 +2,6 @@ const std = @import("std");
 const session_settings = @import("../session_settings.zig");
 const session_id = @import("../session_id.zig");
 const store_path = @import("../store_path.zig");
-const validStoreId = @import("../store_id.zig").valid;
 const tool_name = @import("../tool_name.zig");
 const Bounded = @import("../bounded.zig").Bounded;
 const tool_defs = @import("../tool_record.zig");

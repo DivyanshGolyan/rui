@@ -1789,8 +1789,6 @@ pub fn recoverPairForTesting(storage: *Store, tmp: *std.testing.TmpDir, binding:
     return ids;
 }
 
-const runtime_catalog = @import("../model_catalog.zig");
-
 const skills_fixture_domain = @import("domain/skills.zig");
 
 pub fn expectWireMigrationFacts(storage: *Store, tmp: *std.testing.TmpDir) !void {

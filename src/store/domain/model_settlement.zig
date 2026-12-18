@@ -41,7 +41,6 @@ const store_schema = @import("../schema.zig");
 const rules = @import("../rules/rule.zig");
 const action_domain = @import("action.zig");
 const app_call_domain = @import("app_call.zig");
-const command_domain = @import("command.zig");
 const operation_effort = @import("operation_effort.zig");
 const configuration_domain = @import("configuration.zig");
 const content_domain = @import("content.zig");

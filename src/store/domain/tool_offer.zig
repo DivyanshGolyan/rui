@@ -138,13 +138,6 @@ pub const stale_oracle_sql = "EXISTS(SELECT 1 FROM tool_set_member rm JOIN tool_
     "EXISTS(" ++ offeredAppSql(tool_set.offeredSetSql("s")) ++ " AND o_member.tool_record_id NOT IN (" ++ expectedAppSql("s") ++ ")) OR " ++
     "EXISTS(" ++ expectedAppSql("s") ++ " AND e_member.tool_record_id NOT IN (" ++ offeredAppSql(tool_set.offeredSetSql("s")) ++ "))";
 
-const session_offer_facts = rsql.Read(.{
-    .sql = "SELECT s.tool_set_id,s.loaded_tool_set_id,coalesce(" ++ laneAppSetSql("s") ++ ",0) AS app_tool_set_id FROM session s WHERE s.session_ref=?1",
-    .Args = struct { session: []const u8 },
-    .Row = struct { tool_set_id: u64, loaded_tool_set_id: ?u64 = null, app_tool_set_id: u64 = 0 },
-    .cardinality = .one,
-});
-
 pub const Offered = struct {
     allowed: u64,
     loaded: ?u64,

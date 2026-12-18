@@ -8,7 +8,6 @@ const action_domain = @import("../domain/action.zig");
 const command_domain = @import("../domain/command.zig");
 const content_domain = @import("../domain/content.zig");
 const content_value = @import("../../content_value.zig");
-const historical_domain = @import("../domain/historical.zig");
 const store_testing = @import("../testing.zig");
 const AcceptedMessage = command_domain.AcceptedMessage;
 const ActionExecutionInput = action_domain.ActionExecutionInput;

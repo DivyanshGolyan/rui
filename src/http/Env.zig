@@ -8,8 +8,6 @@ const Origin = @import("Origin.zig");
 const Clock = @import("Clock.zig");
 const Faults = @import("testing/Faults.zig");
 const Waker = @import("os").Waker;
-const Env = @This();
-
 pub const Scratch = struct {
     pub const max_chunks = 256;
     read_buffer: [http.read_buffer_bytes]u8,

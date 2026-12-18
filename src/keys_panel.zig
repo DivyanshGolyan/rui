@@ -5,7 +5,6 @@ const vxfw = vaxis.vxfw;
 const Panel = @import("widgets/Panel.zig");
 const keymap = @import("keymap.zig");
 const tui_keys = @import("tui_keys.zig");
-const view = @import("overview_view.zig");
 const Dialog = @import("Dialog.zig");
 
 pub const fields: []const Panel.Field = blk: {

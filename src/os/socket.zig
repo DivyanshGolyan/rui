@@ -5,48 +5,6 @@ const builtin = @import("builtin");
 /// passes MSG_NOSIGNAL; Darwin turns it off per socket instead.
 pub const send_flags: c_int = if (builtin.os.tag == .linux) std.c.MSG.NOSIGNAL else 0;
 
-pub const ConnectStatus = enum { connected, refused, pending, failed };
-
-pub fn connectResult(first: ?c_int, peer: std.posix.E, reread: ?c_int) ConnectStatus {
-    const initial = first orelse return .failed;
-    if (initial != 0) return .refused;
-    return switch (peer) {
-        .SUCCESS => .connected,
-        .NOTCONN => .pending,
-        else => if (reread != null and reread.? != 0) .refused else .failed,
-    };
-}
-
-/// Darwin (#1106): a reset between the first read and getpeername can produce
-/// EINVAL, and SO_ERROR is consumed by each read.
-pub fn connectStatus(fd: std.c.fd_t) ConnectStatus {
-    var value: c_int = 0;
-    var len: std.c.socklen_t = @sizeOf(c_int);
-    if (std.c.getsockopt(fd, std.c.SOL.SOCKET, std.c.SO.ERROR, &value, &len) != 0)
-        return connectResult(null, .SUCCESS, null);
-    if (value != 0) return connectResult(value, .SUCCESS, null);
-    var peer: std.c.sockaddr.in6 = undefined;
-    var peer_len: std.c.socklen_t = @sizeOf(std.c.sockaddr.in6);
-    const result = std.posix.errno(std.c.getpeername(fd, @ptrCast(&peer), &peer_len));
-    if (result == .SUCCESS or result == .NOTCONN) return connectResult(value, result, null);
-    len = @sizeOf(c_int);
-    const reread: ?c_int = if (std.c.getsockopt(fd, std.c.SOL.SOCKET, std.c.SO.ERROR, &value, &len) == 0) value else null;
-    return connectResult(0, result, reread);
-}
-
-test "connect result classifies socket observations" {
-    const cases = .{
-        .{ @as(?c_int, null), std.posix.E.SUCCESS, @as(?c_int, null), ConnectStatus.failed },
-        .{ @as(?c_int, 111), std.posix.E.SUCCESS, @as(?c_int, null), ConnectStatus.refused },
-        .{ @as(?c_int, 0), std.posix.E.SUCCESS, @as(?c_int, null), ConnectStatus.connected },
-        .{ @as(?c_int, 0), std.posix.E.NOTCONN, @as(?c_int, null), ConnectStatus.pending },
-        .{ @as(?c_int, 0), std.posix.E.INVAL, @as(?c_int, 61), ConnectStatus.refused },
-        .{ @as(?c_int, 0), std.posix.E.INVAL, @as(?c_int, 0), ConnectStatus.failed },
-        .{ @as(?c_int, 0), std.posix.E.INVAL, @as(?c_int, null), ConnectStatus.failed },
-    };
-    inline for (cases) |case| try std.testing.expectEqual(case[3], connectResult(case[0], case[1], case[2]));
-}
-
 pub fn suppressSigpipe(fd: std.c.fd_t) bool {
     if (builtin.os.tag.isDarwin()) {
         const one: c_int = 1;

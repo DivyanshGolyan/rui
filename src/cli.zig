@@ -115,10 +115,6 @@ noinline fn reportCallerCode(code: caller_error.Code) void {
     recordExit(caller_exit.forCode(.not_sent, code));
 }
 
-fn reportCallerError(err: anyerror) void {
-    reportCallerCode(caller_error.of(err));
-}
-
 fn run(init: std.process.Init) !void {
     try signal_stack.attachMain();
     try @import("self_executable.zig").pin(init.io);
@@ -236,12 +232,6 @@ noinline fn reportEnvironmentTooLarge(environment: client.Environment) void {
     environment.describeTooLarge(&writer) catch unreachable;
     writer.writeAll(advice) catch unreachable;
     stderr.diagnostic("{s}", .{writer.buffered()});
-}
-
-fn writeArgument(writer: *std.Io.Writer, text: []const u8) !void {
-    var safe: TerminalText = .{ .mode = .line };
-    try safe.feed(writer, text);
-    try safe.finish(writer);
 }
 
 noinline fn reportParseProblem(problem: cli_args.Refusal, resource: ?[]const u8, operation: ?[]const u8, unchanged: ?[]const u8) void {
@@ -1128,8 +1118,6 @@ fn publishInstall(init: std.process.Init, args: []const []const u8) !void {
 fn homeRequired(comptime _: []const u8) error{HomeUnavailable} {
     return error.HomeUnavailable;
 }
-
-const plain_caller = "env -u RUI_ADDRESS -u RUI_STORE -u RUI_SENDER_HANDLE rui ...";
 
 fn selectedStore(init: std.process.Init, explicit: ?[]const u8, buffer: []u8) ![]const u8 {
     const home = init.environ_map.get("HOME");
@@ -2569,8 +2557,6 @@ fn preflightNewSession(io: std.Io, destination: []const u8, saved: bool) !void {
     } else platform.validateStoreDestination(io, destination) catch |err| return storeFailure(err);
 }
 
-const provider_labels = joinedProviders(", ");
-
 fn joinedProviders(comptime separator: []const u8) []const u8 {
     comptime var text: []const u8 = "";
     inline for (@typeInfo(protocol.Provider).@"enum".field_names, 0..) |name, index| text = text ++ (if (index == 0) "" else separator) ++ name;
@@ -3182,12 +3168,6 @@ test "chat info inspection takes Session facts from Current and detects changes"
     reply.current.archive_state = .archived;
     try std.testing.expect(try sessionStatus(io, &reply.current, file, &taken[1], &taken[0], listed));
     try std.testing.expectEqual(protocol.SessionArchiveState.archived, taken[1].archive_state);
-}
-
-fn writeSafeFieldTo(out: *std.Io.Writer, label: []const u8, value: []const u8) !void {
-    try out.writeAll(label);
-    try writeSafeTextTo(out, value);
-    try out.writeByte('\n');
 }
 
 fn writeSafeTextTo(out: *std.Io.Writer, value: []const u8) !void {
@@ -5350,8 +5330,6 @@ fn writeJsonFileAt(io: std.Io, file: std.Io.File, start: u64, length: u64, escap
     if (carry != 0) return error.TruncatedResult;
     try writer.flush();
 }
-
-const compaction_help = cli_args.compaction_policy ++ " Inspect settings with /status or rui session inspect.";
 
 const resource_list = blk: {
     var list: []const u8 = "";

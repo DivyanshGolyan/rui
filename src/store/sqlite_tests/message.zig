@@ -6,7 +6,6 @@ const protocol = @import("../../protocol.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const content_domain = @import("../domain/content.zig");
-const historical_domain = @import("../domain/historical.zig");
 const sqlite = @import("../sqlite.zig");
 const store_testing = @import("../testing.zig");
 const ContentReader = content_domain.ContentReader;

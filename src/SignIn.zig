@@ -1,7 +1,6 @@
 const std = @import("std");
 const glyphs = @import("widgets/glyphs.zig");
 const text_cut = @import("text_cut.zig");
-const authorize_core = @import("oauth/authorize.zig");
 const Caps = @import("terminal.zig").Caps;
 const provider_route = @import("provider_route.zig");
 const vaxis = @import("vaxis");

@@ -2678,10 +2678,6 @@ pub const State = struct {
         if (!was and now) self.unsettled -= 1;
     }
 
-    pub fn statusesClearing(self: *State) void {
-        self.recount(.unknown);
-    }
-
     pub fn statusesCleared(self: *State) void {
         self.statuses_shown = false;
         self.recount(.none);
@@ -5934,12 +5930,6 @@ pub fn testWalk(state: *State) error{OutOfMemory}!Effects {
     return last;
 }
 
-fn listNow(state: *State) !Effects {
-    var effects: Effects = .{};
-    state.listSoon(&effects);
-    return effects;
-}
-
 fn testToken(generation: u64) Token {
     return .{ .instance = @splat(0xab), .generation = generation };
 }
@@ -6057,8 +6047,6 @@ fn refresh(state: *State, delta: Delta, since: Token, rows: []const Listed) !Eff
     }
     return respond(state, delta, since, rows);
 }
-
-var test_edits: u32 = 0;
 
 fn clickRow(state: *State, reference: Reference) !Effects {
     const selected = state.cursor.selected;
@@ -6252,12 +6240,6 @@ fn frameText(state: *State, width: u16, height: u16, caps: Caps, frame: u64) ![]
     var shown: Frame = try .of(state, width, height, caps, frame);
     defer shown.deinit();
     return shown.text();
-}
-
-fn expectScreen(state: *State, width: u16, height: u16, caps: Caps, expected: []const u8) !void {
-    const actual = try screenText(state, width, height, caps);
-    defer std.testing.allocator.free(actual);
-    try std.testing.expectEqualStrings(expected, actual);
 }
 
 const mixed = [_]Listed{
@@ -7901,12 +7883,6 @@ fn stopCase2() !void {
     defer departure.deinit();
     try writeDeparture(&state, null, &departure.writer);
     try std.testing.expectEqualStrings(expected.written(), departure.written());
-}
-
-fn expectLines(text: []const u8, first: usize, expected: []const []const u8) !void {
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    for (0..first) |_| _ = lines.next();
-    for (expected) |line| try std.testing.expectEqualStrings(line, std.mem.trimEnd(u8, lines.next().?, " "));
 }
 
 const tab_row_80 = "   Chats  Archived                                             ⌕ Search   ✚ New";

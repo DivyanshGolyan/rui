@@ -87,10 +87,6 @@ pub fn loadedSql(comptime loaded: []const u8, comptime record: []const u8) []con
     return "EXISTS(SELECT 1 FROM tool_set_member lm JOIN tool_record lt ON lt.tool_record_id=lm.tool_record_id WHERE lm.tool_set_id=" ++ loaded ++ " AND lt.name=" ++ record ++ ".name)";
 }
 
-pub fn ownerNamesSql(comptime set_column: []const u8, comptime owner: tool_record.Owner) []const u8 {
-    return matchingNamesSql(set_column, " AND tool.owner='" ++ @tagName(owner) ++ "'");
-}
-
 fn matchingNamesSql(comptime set_column: []const u8, comptime filter: []const u8) []const u8 {
     return "(SELECT @list(tool.name) FROM tool_set_member member " ++
         "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=" ++ set_column ++ filter ++ " AND NOT " ++ tool_record.sql.retired("tool.owner", "tool.name") ++ ")";

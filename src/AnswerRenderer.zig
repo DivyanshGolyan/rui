@@ -7,7 +7,6 @@ const Block = @import("MarkdownBlock.zig");
 const Fence = Block.Fence;
 const citation_marker = @import("citation_marker.zig");
 const session_id = @import("session_id.zig");
-const gwidth = @import("terminal_width");
 const display_text = @import("display_text.zig");
 const Renderer = @This();
 const skill_reference = @import("skill_reference.zig");

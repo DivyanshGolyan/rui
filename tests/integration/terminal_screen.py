@@ -243,10 +243,6 @@ def names_chat(title, label):
     return title == f"{label} · rui" or title.startswith(f"{label} · rui · ")
 
 
-def chat_footer_shown(frame):
-    return composer_bounds(frame) is not None and footer_text(frame) != ""
-
-
 def overview_selected(capture, label):
     for row, cells in zip(capture.completed.splitlines(), capture.completed_cells):
         start = row.find("Chats")

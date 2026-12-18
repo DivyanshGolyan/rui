@@ -1,5 +1,3 @@
-const Wrappers = @This();
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;

@@ -18,7 +18,6 @@ const store_core = @import("../Store.zig");
 const rsql = @import("../rsql.zig");
 const store_access = @import("../access.zig");
 const page_slots = @import("../page_slots.zig");
-const command_domain = @import("command.zig");
 const archive_membership = @import("archive_membership.zig");
 const content_domain = @import("content.zig");
 const content_parts = @import("content_parts.zig");

@@ -19,8 +19,6 @@ pub const Source = struct {
     listed_left_out: u64 = 0,
 };
 
-pub const built_in_source = "Rui";
-
 pub const Drop = struct {
     source: usize,
     name: []const u8,
@@ -225,12 +223,6 @@ pub const Pending = struct {
             .unavailable => .failed,
             .listed => .listed,
         };
-    }
-
-    pub fn takeCatalog(self: *Pending) Listing.Catalog {
-        const result = self.catalog;
-        self.catalog = .init(self.scratch, result.backing);
-        return result;
     }
 
     pub fn leftOut(self: *const Pending) u64 {

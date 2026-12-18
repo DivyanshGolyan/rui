@@ -27,10 +27,7 @@ pub const MessageSkillFailure = @import("store/domain/skills.zig").MessageFailur
 pub const BoundSkill = @import("store/domain/skills.zig").BoundSkill;
 pub const AgentsMdCandidate = @import("store/domain/agents_md.zig").Candidate;
 pub const agentsMdDigest = @import("store/domain/agents_md.zig").directoryDigest;
-pub const BoundMessageFiles = @import("store/domain/skills.zig").Bound;
 pub const InitialSkills = @import("store/domain/skills.zig").Initial;
-pub const MysqlStartError = @import("store/engine/mysql_refusal.zig").StartError;
-
 pub const mysql_schema = store_schema.ddlIn(.mysql, .plain);
 pub const mysqlMigrationFrom = store_schema.mysqlMigrationFrom;
 
@@ -97,9 +94,7 @@ pub const RequestPage = historical_domain.RequestPage;
 pub const MessageReply = command_domain.MessageReply;
 pub const ModelAdmissionKind = model_admission_domain.ModelAdmissionKind;
 pub const HistoryFloorPreparation = @import("store/domain/history_floor.zig").Preparation;
-pub const HistoryFloorPrepared = @import("store/domain/history_floor.zig").Prepared;
 pub const ModelAdmissionPreparation = model_admission_domain.AdmissionPreparation;
-pub const ModelAdmissionProgress = model_admission_domain.AdmissionProgress;
 pub const DispatchWork = model_admission_domain.DispatchWork;
 pub const ModelFailure = model_settlement_domain.ModelFailure;
 pub const ModelFailureClass = model_settlement_domain.ModelFailureClass;

@@ -40,19 +40,6 @@ pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) !Arguments {
     };
 }
 
-pub fn parseSource(source: anytype) !?Arguments {
-    var bytes: [2048]u8 = undefined;
-    var length: usize = 0;
-    while (try source.peek() != null) {
-        if (length == bytes.len) return null;
-        bytes[length] = try source.take();
-        length += 1;
-    }
-    var memory: [4096]u8 = undefined;
-    var fixed: std.heap.FixedBufferAllocator = .init(&memory);
-    return parse(fixed.allocator(), bytes[0..length]) catch null;
-}
-
 test "PRW-41 account validation rejects invalid logins" {
     for ([_][]const u8{ "", "-bad", "bad-", "_bad", "bad_", "a--b", "a/b" }) |login| try std.testing.expect(!validLogin(login));
     try std.testing.expect(validLogin("octocat"));
