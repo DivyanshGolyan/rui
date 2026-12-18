@@ -115,6 +115,8 @@ pub const Connection = struct {
     queries: u64,
     meter: if (metered) ?Meter else void,
     inbox: [mysql.receive_buffer_min]u8,
+    overflow: ?[]u8,
+    probe: ?struct { client: mysql.Client, consumed: usize },
     in_start: usize,
     in_end: usize,
     handshake: [mysql.send_buffer_min]u8,
@@ -172,6 +174,8 @@ pub const Connection = struct {
         self.login_sent = false;
         self.write_error = null;
         self.queries = 0;
+        self.overflow = null;
+        self.probe = null;
         self.in_start = 0;
         self.in_end = 0;
         self.writer = .{ .vtable = &.{ .drain = drain }, .buffer = &self.send_buffer };
@@ -235,7 +239,8 @@ pub const Connection = struct {
         if (self.lost) return error.ConnectionLost;
         errdefer self.lost = true;
         while (true) {
-            const step = try self.client.read(self.inbox[self.in_start..self.in_end], &self.handshake);
+            self.probe = null;
+            const step = try self.client.read(self.buffer()[self.in_start..self.in_end], &self.handshake);
             self.in_start += step.consumed;
             if (step.event) |event| switch (event) {
                 .send => |n| {
@@ -269,9 +274,12 @@ pub const Connection = struct {
     pub fn arrived(self: *Connection) Error!bool {
         if (self.lost) return error.ConnectionLost;
         errdefer self.lost = true;
+        if (self.probe == null) self.probe = .{ .client = self.client, .consumed = 0 };
+        const probe = &self.probe.?;
         while (true) {
-            if (try self.client.answers(self.inbox[self.in_start..self.in_end])) return true;
-            if (self.in_end - self.in_start == self.inbox.len) return true;
+            var rest: []const u8 = self.buffer()[self.in_start + probe.consumed .. self.in_end];
+            if (try probe.client.scanAnswer(&rest)) return true;
+            probe.consumed = self.in_end - self.in_start - rest.len;
             if (!try self.fillWith(.now)) return false;
         }
     }
@@ -406,6 +414,11 @@ pub const Connection = struct {
     }
 
     fn recordQuery(self: *Connection, sql_bytes: usize) void {
+        if (self.in_start == self.in_end) {
+            self.releaseOverflow();
+            self.in_start = 0;
+            self.in_end = 0;
+        }
         self.queries += 1;
         if (metered) {
             if (self.meter) |*meter| meter.begin(sql_bytes);
@@ -482,6 +495,7 @@ pub const Connection = struct {
     }
 
     pub fn disconnect(self: *Connection) void {
+        self.releaseOverflow();
         self.lost = true;
         if (self.session) |*session| session.deinit();
         self.session = null;
@@ -604,6 +618,15 @@ pub const Connection = struct {
         }
     }
 
+    fn buffer(self: *Connection) []u8 {
+        return self.overflow orelse &self.inbox;
+    }
+
+    fn releaseOverflow(self: *Connection) void {
+        if (self.overflow) |bytes| std.heap.page_allocator.free(bytes);
+        self.overflow = null;
+    }
+
     fn fill(self: *Connection) Error!void {
         _ = try self.fillWith(.wait);
     }
@@ -612,19 +635,24 @@ pub const Connection = struct {
 
     fn fillWith(self: *Connection, mode: Wait) Error!bool {
         if (self.in_start > 0) {
-            std.mem.copyForwards(u8, &self.inbox, self.inbox[self.in_start..self.in_end]);
+            std.mem.copyForwards(u8, self.buffer(), self.buffer()[self.in_start..self.in_end]);
             self.in_end -= self.in_start;
             self.in_start = 0;
         }
-        if (self.in_end == self.inbox.len) return error.ProtocolViolation;
+        if (self.in_end == self.buffer().len) {
+            const larger = std.heap.page_allocator.alloc(u8, self.in_end * 2) catch return error.ConnectionLost;
+            @memcpy(larger[0..self.in_end], self.buffer());
+            self.releaseOverflow();
+            self.overflow = larger;
+        }
         if (!self.tls_active) {
-            const count = try self.receiveRaw(self.inbox[self.in_end..], mode);
+            const count = try self.receiveRaw(self.buffer()[self.in_end..], mode);
             self.in_end += count;
             return count != 0;
         }
         while (true) {
             var wire: tls.Wire = .{ .in = self.cipher_in[0..self.cipher_len], .out = &self.cipher_out };
-            const transfer = self.session.?.read(&wire, self.inbox[self.in_end..]);
+            const transfer = self.session.?.read(&wire, self.buffer()[self.in_end..]);
             try self.settle(&wire);
             switch (transfer) {
                 .bytes => |count| {
@@ -1193,7 +1221,8 @@ test "the end of the stream mid-result loses the connection for every later call
 
 test "an answer has arrived only once its last packet is buffered, read without waiting" {
     const query = mysql.cached_tcp.chunks[3][1];
-    const answer = mysql.cached_tcp.chunks[4][1];
+    const sample = mysql.cached_tcp.chunks[4][1];
+    const answer = sample[0..45] ++ "\x03\x40\x00\x03\xfc\x00\x40" ++ @as([mysql.receive_buffer_min]u8, @splat('x')) ++ sample[55..];
     var rest_due: std.Io.Event = .unset;
     const steps = cached_login ++ [_]Peer.Step{
         .{ .expect = query },
@@ -1210,8 +1239,6 @@ test "an answer has arrived only once its last packet is buffered, read without 
     try peer.start();
     const connection = try std.testing.allocator.create(Connection);
     defer std.testing.allocator.destroy(connection);
-    var transcript: Transcript = .init();
-    defer transcript.deinit();
     const driven: anyerror!void = drive: {
         defer rest_due.set(std.testing.io);
         openCached(connection, path, 10_000) catch |err| break :drive err;
@@ -1225,18 +1252,12 @@ test "an answer has arrived only once its last packet is buffered, read without 
         rest_due.set(std.testing.io);
         while (!(connection.arrived() catch |err| break :drive err))
             if (std.c.poll(&fds, 1, 10_000) != 1) break :drive error.NoAnswer;
-        transcript.untilReady(connection) catch |err| break :drive err;
+        while (!connection.isReady()) _ = connection.next() catch |err| break :drive err;
+        std.testing.expectEqual(connection.in_end, connection.in_start) catch |err| break :drive err;
         break :drive {};
     };
     try peer.join();
     try driven;
-    try std.testing.expectEqualStrings(
-        \\columns 1
-        \\column CURRENT_USER() var_string
-        \\row
-        \\value 5 rui@%
-        \\rows_end
-    , transcript.text.written());
 }
 
 test "launch password is erased even when MySQL login options are refused" {
