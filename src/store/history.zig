@@ -76,6 +76,16 @@ pub const Built = struct {
         return @intCast(try sqlite.pragmaInt(self.raw orelse return error.HistoryClosed, "PRAGMA user_version"));
     }
 
+    pub fn checkMailUpgradeGuards(self: *Built) !void {
+        const mail_upgrade = @import("mail_upgrade.zig");
+        const database = self.raw orelse return mysql_testing.checkMailUpgradeGuards();
+        try sqlite.migrationHash(database, true);
+        defer sqlite.migrationHash(database, false) catch unreachable;
+        try self.exec("BEGIN EXCLUSIVE");
+        defer sqlite.rollback(database);
+        for (mail_upgrade.conversion.sqlite) |statement| self.exec(statement) catch |err| return mail_upgrade.failure(statement, err);
+    }
+
     pub fn upgrade(self: *Built) !void {
         if (self.upgraded) return;
         switch (self.engine) {

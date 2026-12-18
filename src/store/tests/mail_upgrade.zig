@@ -6,8 +6,6 @@ const expect = std.testing.expect;
 const equal = std.testing.expectEqual;
 
 const history = @import("../history.zig");
-const upgrade = @import("../mail_upgrade.zig");
-const sqlite = @import("../sqlite.zig");
 const digest = @import("../../content_string.zig").digest;
 const outbox = "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) VALUES";
 const edge = "UPDATE session SET parent_ref='rhvzwc',parent_seq=3 WHERE session_ref='d8mv7p';";
@@ -227,15 +225,6 @@ test "mail upgrade handles tied positions, edge receipts, exact reservations and
     }.run);
 }
 
-fn checkGuards(built: *history.Built) !void {
-    const database = built.raw orelse return @import("../mysql_testing.zig").checkMailUpgradeGuards();
-    try sqlite.migrationHash(database, true);
-    defer sqlite.migrationHash(database, false) catch unreachable;
-    try built.exec("BEGIN EXCLUSIVE");
-    defer sqlite.rollback(database);
-    for (upgrade.conversion.sqlite) |statement| built.exec(statement) catch |err| return upgrade.failure(statement, err);
-}
-
 test "mail upgrade fails closed on experimental creation, holes, cycles and id exhaustion" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
@@ -256,9 +245,9 @@ test "mail upgrade fails closed on experimental creation, holes, cycles and id e
                     .cycle => error.CyclicSessionParents,
                     .exhausted => error.MailIdExhausted,
                 };
-                try std.testing.expectError(expected, checkGuards(&built));
+                try std.testing.expectError(expected, built.checkMailUpgradeGuards());
                 try equal(175, try built.storedFormat());
-                try std.testing.expectError(expected, checkGuards(&built));
+                try std.testing.expectError(expected, built.checkMailUpgradeGuards());
             }
         }
     }.run);
