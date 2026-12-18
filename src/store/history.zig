@@ -209,6 +209,11 @@ fn expectNoForeignKeyViolations(database: *c.sqlite3) !void {
 
 pub fn openAt(case: *const store_testing.Case, storage: *store_core.Store, tmp: *std.testing.TmpDir, io: std.Io, start: *const Start) !void {
     var built = try build(io, case.engine, tmp, start);
+    try upgradeAndOpen(case, storage, tmp, &built);
+}
+
+fn upgradeAndOpen(case: *const store_testing.Case, storage: *store_core.Store, tmp: *std.testing.TmpDir, built: *Built) !void {
+    const io = built.io;
     errdefer built.deinit();
     try built.upgrade();
     built.deinit();
@@ -278,15 +283,33 @@ fn copySqliteHistory(seed: *const Built, tmp: *std.testing.TmpDir, format: u32) 
     return copy;
 }
 
-test "schema 171 preserves prior sessions without inventing failure facts" {
+test "schema 172 preserves prior sessions without inventing failure facts" {
     try store_testing.forEachEngine(struct {
+        fn priorSession(engine: Engine, tmp: *std.testing.TmpDir, format: u32) !Built {
+            const seed = if (engine == .mysql) @as(u32, 166) else format;
+            var built = try build(std.testing.io, engine, tmp, &.{ .format = seed });
+            errdefer built.deinit();
+            if (format != seed) {
+                for (stepsBelow(format)[stepsBelow(seed).len..]) |step| {
+                    for (step.mysql) |statement| try mysql_dialect_check.historyLoad(statement, true);
+                }
+                var buffer: [256]u8 = undefined;
+                try built.exec(try formatWrite(&buffer, format));
+            }
+            built.format = try built.storedFormat();
+            try std.testing.expectEqual(format, built.format);
+            return built;
+        }
+
         fn run(case: *store_testing.Case) !void {
-            for ([_]u32{ 166, 167, 168, 169, 170 }) |format| {
+            for ([_]u32{ 166, 167, 168, 169, 170, 171 }) |format| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: store_core.Store = undefined;
-                try openAt(case, &storage, &tmp, std.testing.io, &.{ .format = format });
+                var built = try priorSession(case.engine, &tmp, format);
+                try upgradeAndOpen(case, &storage, &tmp, &built);
                 defer storage.close() catch unreachable;
+                try std.testing.expectEqual(schema.schema_version, try store_testing.queryU64(&storage, "SELECT format FROM store WHERE slot=1", .{}));
                 const api = @import("../diagnostic_read.zig");
                 var request: api.Request = .{};
                 try request.session.set("d8mv7p");
@@ -482,4 +505,34 @@ test "build at a format reads only the shipped steps whose from is below that fo
         for (steps) |step| try std.testing.expect(step.from < format);
         for (steps, 0..) |step, index| try std.testing.expectEqual(schema.migration_baseline + @as(u32, @intCast(index)), step.from);
     }
+}
+
+test "outbox upgrade preserves legacy mail and leaves existing Actions unclaimed" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const start: Start = comptime blk: {
+                @setEvalBranchQuota(50_000);
+                break :blk .{ .format = 167, .sql = FormatSql.neutral(
+                    "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind,answer,created_at,updated_at) VALUES" ++
+                        "('d8mv7p',1,'brhkcj',2,1,'d8mv7p',1,5,'stop',1,120,121)," ++
+                        "('d8mv7p',1,'brhkcj',2,2,'d8mv7p',1,6,'stop',NULL,122,123);" ++
+                        "UPDATE action_operation SET resolution_code='denied',resolution_content_id=5,acceptance_position=6,resolved_at=1793781721 WHERE action_id=2;",
+                ) };
+            };
+            var storage: store_core.Store = undefined;
+            try openAt(case, &storage, &tmp, std.testing.io, &start);
+            defer storage.close() catch unreachable;
+            const count = store_testing.queryU64;
+            try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_outbox WHERE reply_code IS NULL AND " ++
+                "((outbox_id=1 AND answer=1 AND created_at=120 AND updated_at=121) OR (outbox_id=2 AND answer IS NULL AND created_at=122 AND updated_at=123))", .{}));
+            try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM action_operation WHERE peer_outbox_id IS NULL AND " ++
+                "((action_id=1 AND authorized=1 AND resolution_code IS NULL) OR (action_id=2 AND resolution_code='denied'))", .{}));
+            const mail = (try storage.nextDelivery()).?;
+            try std.testing.expectEqual(2, mail.row.outbox_id.get());
+            try std.testing.expect(std.mem.startsWith(u8, mail.local_key.slice(), "rui.core/do/stop/"));
+            try std.testing.expect(std.mem.endsWith(u8, mail.local_key.slice(), "/brhkcj/2/d8mv7p/1/6"));
+        }
+    }.run);
 }

@@ -474,7 +474,7 @@ test "owed mail replaces one live edge in id order and forwards exactly the chan
                         times[step.child] = 0;
                         try std.testing.expectEqual(0, try savedTime(&storage, parent.slice()));
                         try std.testing.expectEqual(.gone, try storage.receiveEnding(&prior.?, null, .{}));
-                        try std.testing.expect(!(try storage.readReceipt(&prior.?)).?.accepted);
+                        try std.testing.expect(!(try storage.readReceipt(&prior.?)).?.reply.accepted);
                     },
                     .detach => try store_testing.exec(&storage, "DELETE FROM session_child WHERE child_ref=?1", .{child}),
                     .queue_input => {
@@ -484,7 +484,7 @@ test "owed mail replaces one live edge in id order and forwards exactly the chan
                     .delete_parent => {
                         try store_testing.handDelete(&storage, "DELETE FROM session WHERE session_ref=?1", .{parent.slice()});
                         try std.testing.expectEqual(.gone, try storage.receiveEnding(&prior.?, null, .{}));
-                        try std.testing.expect(!(try storage.readReceipt(&prior.?)).?.accepted);
+                        try std.testing.expect(!(try storage.readReceipt(&prior.?)).?.reply.accepted);
                     },
                     else => {},
                 }
@@ -505,7 +505,7 @@ test "owed mail replaces one live edge in id order and forwards exactly the chan
                         try std.testing.expect(std.mem.endsWith(u8, duplicate.key.slice(), "/5"));
                         try std.testing.expect(std.mem.endsWith(u8, duplicate.local_key.slice(), "/5"));
                         try std.testing.expectEqual(.replayed, try storage.receiveEnding(&duplicate, null, .{}));
-                        try std.testing.expect((try storage.readReceipt(&duplicate)).?.accepted);
+                        try std.testing.expect((try storage.readReceipt(&duplicate)).?.reply.accepted);
                     }
                 }
                 try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));

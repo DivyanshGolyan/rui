@@ -1,5 +1,6 @@
 const std = @import("std");
 const rsql = @import("../rsql.zig");
+const action_read = @import("action_read.zig");
 const change_ring = @import("../../change_ring.zig");
 const connection = @import("../../connection.zig");
 const connection_pause = @import("../../connection_pause.zig");
@@ -81,7 +82,7 @@ const unstarted_calls = rsql.Read(.{
         action_stops_selected ++ ",target.action_id IS NOT NULL AND target.resolution_code IS NULL AS waits " ++
         action_domain.ready_call_from_sql ++ action_stops_joins ++
         "LEFT JOIN action_stop waiting ON waiting.source_action_id=action.action_id LEFT JOIN action_operation target ON target.action_id=waiting.target_action_id " ++
-        "WHERE action.session_ref" ++ in_batch ++ " AND action.resolved_at=0 AND action.authorized=1 AND action.attempt_ordinal=0 AND " ++ action_domain.offered_name_sql,
+        "WHERE action.session_ref" ++ in_batch ++ " AND action.resolved_at=0 AND action.authorized=1 AND " ++ action_read.unstarted("action") ++ " AND " ++ action_domain.offered_name_sql,
     .Args = Named,
     .Row = CallRow,
     .cardinality = .each,
@@ -464,28 +465,28 @@ pub const Ready = struct {
         return ready.queue(reader, ready.reading.sessions[0..1], ready.through.?, null);
     }
 
-    pub fn canStartBash(ready: *const Ready, generation: u64, capacity: action_domain.Capacity) bool {
-        return ready.current(generation) and capacity.workInput().bash_open and ready.set.pickAction(openLanes(capacity)) == null;
+    pub fn canStartBash(ready: *const Ready, slice: ready_set.Slice, generation: u64, capacity: action_domain.Capacity) bool {
+        return ready.current(generation) and capacity.workInput().bash_open and ready.set.pickAction(slice, openLanes(capacity)) == null;
     }
 
-    pub fn oldestModels(ready: *const Ready, gate: connection_pause.Gate, kind: model_admission.ModelAdmissionKind, into: []ready_set.Pick) []ready_set.Pick {
-        return ready.set.oldestModels(switch (kind) {
+    pub fn oldestModels(ready: *const Ready, slice: ready_set.Slice, gate: connection_pause.Gate, kind: model_admission.ModelAdmissionKind, into: []ready_set.Pick) []ready_set.Pick {
+        return ready.set.oldestModels(slice, switch (kind) {
             .message => .message,
             .open_turn_message => .open_turn_message,
             .tool_continuation => .continuation,
         }, admitted(gate), into);
     }
 
-    pub fn oldestBash(ready: *const Ready, capacity: action_domain.Capacity, into: []ready_set.ActionPick) []ready_set.ActionPick {
-        return if (openLanes(capacity).contains(.bash)) ready.set.pickOldest(.bash, into) else into[0..0];
+    pub fn oldestBash(ready: *const Ready, slice: ready_set.Slice, capacity: action_domain.Capacity, into: []ready_set.ActionPick) []ready_set.ActionPick {
+        return if (openLanes(capacity).contains(.bash)) ready.set.pickOldest(slice, .bash, into) else into[0..0];
     }
 
-    pub fn answers(ready: *const Ready, gate: connection_pause.Gate, paused: bool, capacity: ?action_domain.Capacity) Answers {
+    pub fn answers(ready: *const Ready, slice: ready_set.Slice, gate: connection_pause.Gate, paused: bool, capacity: ?action_domain.Capacity) Answers {
         return .{
-            .call = if (capacity) |open| ready.set.pickAction(openLanes(open)) else null,
-            .declined = ready.set.pickDeclined(),
-            .message = if (ready.set.pickModel(if (paused) .open_turn_message else .message, admitted(gate))) |pick| pick.session else null,
-            .continuation = if (ready.set.pickModel(.continuation, admitted(gate))) |pick| pick.session else null,
+            .call = if (capacity) |open| ready.set.pickAction(slice, openLanes(open)) else null,
+            .declined = ready.set.pickDeclined(slice),
+            .message = if (ready.set.pickModel(slice, if (paused) .open_turn_message else .message, admitted(gate))) |pick| pick.session else null,
+            .continuation = if (ready.set.pickModel(slice, .continuation, admitted(gate))) |pick| pick.session else null,
             .retry = ready.set.retrying(),
             .retry_waiting = ready.set.retryWaiting(),
         };
@@ -666,15 +667,15 @@ pub const Oracle = if (@import("builtin").is_test) struct {
 
     fn expectMessage(oracle: *const Oracle, kept: *const ready_set.ReadySet, providers: ready_set.Providers, answered: bool) !void {
         const kind: ready_set.ModelKind = if (oracle.paused) .open_turn_message else .message;
-        try expectPick(oracle.fresh.pickModel(kind, providers), if (oracle.message) |found| .{ found.session.ref, found.first_admission.get() } else null);
-        try std.testing.expectEqual(kept.pickModel(kind, providers) != null, answered);
+        try expectPick(oracle.fresh.pickModel(.whole, kind, providers), if (oracle.message) |found| .{ found.session.ref, found.first_admission.get() } else null);
+        try std.testing.expectEqual(kept.pickModel(.whole, kind, providers) != null, answered);
     }
 
     fn expectContinuation(oracle: *const Oracle, kept: *const ready_set.ReadySet, providers: ready_set.Providers, answered: bool) !void {
-        const fresh = oracle.fresh.pickModel(.continuation, providers);
+        const fresh = oracle.fresh.pickModel(.whole, .continuation, providers);
         try std.testing.expectEqual(oracle.continuation != null, fresh != null);
         if (oracle.continuation) |found| try std.testing.expectEqualSlices(u8, &found.session.ref, &fresh.?.session);
-        try std.testing.expectEqual(kept.pickModel(.continuation, providers) != null, answered);
+        try std.testing.expectEqual(kept.pickModel(.whole, .continuation, providers) != null, answered);
     }
 
     fn expectKept(oracle: *const Oracle, kept: *const ready_set.ReadySet) !void {
@@ -687,16 +688,16 @@ pub const Oracle = if (@import("builtin").is_test) struct {
 
     fn expectCalls(oracle: *const Oracle, ready: *const Ready, gate: connection_pause.Gate, paused: bool, capacity: action_domain.Capacity, answered: model_admission.Kept) !void {
         const fresh = &oracle.fresh;
-        const picked = fresh.pickAction(openLanes(capacity));
+        const picked = fresh.pickAction(.whole, openLanes(capacity));
         try std.testing.expectEqual(oracle.calls.ready != null, picked != null);
         if (oracle.calls.ready) |found| {
             try std.testing.expectEqual(found.action_id.get(), picked.?.key);
             try std.testing.expectEqualSlices(u8, &found.session.ref, &picked.?.session);
             try std.testing.expectEqual(found.arguments_gone, picked.?.gone);
         }
-        try std.testing.expectEqual(oracle.calls.declined != null, fresh.pickDeclined() != null);
-        if (oracle.calls.declined) |found| try std.testing.expectEqual(found.action_id.get(), fresh.pickDeclined().?.key);
-        const kept = ready.answers(gate, paused, capacity).kept();
+        try std.testing.expectEqual(oracle.calls.declined != null, fresh.pickDeclined(.whole) != null);
+        if (oracle.calls.declined) |found| try std.testing.expectEqual(found.action_id.get(), fresh.pickDeclined(.whole).?.key);
+        const kept = ready.answers(.whole, gate, paused, capacity).kept();
         try std.testing.expectEqual(kept.core_call, answered.core_call);
         try std.testing.expectEqual(kept.mcp, answered.mcp);
         try std.testing.expectEqual(kept.bash, answered.bash);
@@ -717,7 +718,7 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         const providers = admitted(gate);
         try oracle.expectMessage(&ready.set, providers, work.message);
         try oracle.expectContinuation(&ready.set, providers, work.tool_continuation);
-        const kept = ready.answers(gate, oracle.paused, capacity).kept();
+        const kept = ready.answers(.whole, gate, oracle.paused, capacity).kept();
         try oracle.expectCalls(ready, gate, oracle.paused, capacity, .{
             .message = kept.message,
             .continuation = kept.continuation,
@@ -744,11 +745,11 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         print("  read retry: {}\n", .{oracle.retry != null});
         for ([_]struct { []const u8, *const ready_set.ReadySet }{ .{ "fresh", &oracle.fresh }, .{ "kept", &ready.set } }) |side| {
             for (std.enums.values(ready_set.Lane)) |lane| {
-                if (side[1].pickAction(.initOne(lane))) |pick| print("  {s} {s} lane: action {d} session {s} gone={}\n", .{ side[0], @tagName(lane), pick.key, &pick.session, pick.gone });
+                if (side[1].pickAction(.whole, .initOne(lane))) |pick| print("  {s} {s} lane: action {d} session {s} gone={}\n", .{ side[0], @tagName(lane), pick.key, &pick.session, pick.gone });
             }
-            if (side[1].pickAction(openLanes(capacity))) |pick| print("  {s} pick: action {d} session {s} lane {s}\n", .{ side[0], pick.key, &pick.session, @tagName(pick.lane) }) else print("  {s} pick: none\n", .{side[0]});
+            if (side[1].pickAction(.whole, openLanes(capacity))) |pick| print("  {s} pick: action {d} session {s} lane {s}\n", .{ side[0], pick.key, &pick.session, @tagName(pick.lane) }) else print("  {s} pick: none\n", .{side[0]});
             const kind: ready_set.ModelKind = if (oracle.paused) .open_turn_message else .message;
-            if (side[1].pickModel(kind, admitted(gate))) |pick| print("  {s} message: session {s} key {d}\n", .{ side[0], &pick.session, pick.key }) else print("  {s} message: none\n", .{side[0]});
+            if (side[1].pickModel(.whole, kind, admitted(gate))) |pick| print("  {s} message: session {s} key {d}\n", .{ side[0], &pick.session, pick.key }) else print("  {s} message: none\n", .{side[0]});
             print("  {s} sessions {d} retrying={} waiting={}\n", .{ side[0], side[1].len(), side[1].retrying(), side[1].retryWaiting() });
         }
     }

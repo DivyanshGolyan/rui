@@ -154,24 +154,33 @@ test "Store distinguishes noncanonical Session references from canonical unknown
     }.run);
 }
 
-fn insertSessionForTesting(storage: *Store, current: *const configuration_domain.CurrentConfiguration, ref: *const [protocol.session_id_bytes]u8) !void {
-    const Insert = struct {
-        pub const Guards = error{};
-        current: *const configuration_domain.CurrentConfiguration,
-        ref: *const [protocol.session_id_bytes]u8,
+const SessionInsert = struct {
+    pub const Guards = error{};
+    current: *const configuration_domain.CurrentConfiguration,
+    ref: *const [protocol.session_id_bytes]u8,
+    then: TestingAsk,
 
-        pub fn step(b: *@This(), r: anytype, ran: u32) !TestingAsk {
-            if (ran != 0) return .done;
-            const head: rsql.SessionHead = .{ .ref = b.ref.*, .workspace_key = .of(b.current.workspace_key), .next_position = .of(1) };
-            const digest = store_core.workspaceDigest(b.current.workspace.slice());
-            configuration_domain.insertSession(r, head, b.current, &digest, 1_000_000, null, null, null, null, .{});
-            return .round;
-        }
-    };
+    pub fn step(b: *@This(), r: anytype, ran: u32) !TestingAsk {
+        if (ran != 0) return b.then;
+        const head: rsql.SessionHead = .{ .ref = b.ref.*, .workspace_key = .of(b.current.workspace_key), .next_position = .of(1) };
+        const digest = store_core.workspaceDigest(b.current.workspace.slice());
+        configuration_domain.insertSession(r, head, b.current, &digest, 1_000_000, null, null, null, null, .{});
+        return .round;
+    }
+};
+
+fn insertSessionForTesting(storage: *Store, current: *const configuration_domain.CurrentConfiguration, ref: *const [protocol.session_id_bytes]u8) !void {
     const entry = try store_core.enter(storage, .none);
     defer entry.release();
-    var insert: Insert = .{ .current = current, .ref = ref };
-    return TestingScript(Insert).run(&entry, &insert);
+    var insert: SessionInsert = .{ .current = current, .ref = ref, .then = .done };
+    return TestingScript(SessionInsert).run(&entry, &insert);
+}
+
+fn writeSessionForTesting(storage: *Store, current: *const configuration_domain.CurrentConfiguration, ref: *const [protocol.session_id_bytes]u8, then: TestingAsk) !void {
+    const entry = try store_core.enter(storage, .none);
+    defer entry.release();
+    var insert: SessionInsert = .{ .current = current, .ref = ref, .then = then };
+    return entry.finish(store_core.Ordinary.none, TestingScript(SessionInsert).run(&entry, &insert));
 }
 
 test "existing Store rejects a different canonical identity" {
@@ -208,6 +217,70 @@ test "opening derives again a stored head that is neither idle nor decodable" {
                 try @import("../opening.zig").deriveHeads(&storage);
                 try std.testing.expectEqualSlices(u8, idle, (try store_testing.headForTesting(&storage, arena_state.allocator(), session.slice())).?);
             }
+        }
+    }.run);
+}
+
+test "opening derives the heads of its own slice only, past pages that hold none of them" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena_state.deinit();
+            const idle = @import("../../session_state.zig").detail.idle_text;
+            const damaged = "{\"v\":3}";
+            var sessions: [12]@TypeOf(try store_testing.configureTestSession(&storage, "slice-head-0")) = undefined;
+            for (&sessions, 0..) |*session, i| {
+                var name: [16]u8 = undefined;
+                session.* = try store_testing.configureTestSession(&storage, try std.fmt.bufPrint(&name, "slice-head-{d}", .{i}));
+                try store_testing.writeHeadForTesting(&storage, session.slice(), damaged);
+            }
+            defer storage.shard().slice = .whole;
+            for ([_]u8{ 1, 0 }) |index| {
+                storage.shard().slice = .of(index, 2);
+                try @import("../opening.zig").deriveHeads(&storage);
+                try std.testing.expect(!storage.isFenced());
+                for (&sessions) |*session| {
+                    const ref = session.slice()[0..6];
+                    const done = index == 0 or @import("../../store_slice.zig").home(ref, 2) == 1;
+                    try std.testing.expectEqualSlices(u8, if (done) idle else damaged, (try store_testing.headForTesting(&storage, arena_state.allocator(), session.slice())).?);
+                }
+            }
+        }
+    }.run);
+}
+
+test "a Store slice fences rather than write a Session homed on another slice, and saves nothing for it" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try store_testing.configureTestSession(&storage, "slice-owner");
+            const current = (try store_core.readSessionForTesting(&storage, session.slice())).?;
+            storage.shard().slice = .of(1, 2);
+            defer storage.shard().slice = .whole;
+            try writeSessionForTesting(&storage, &current, "k7m2qz", .commit);
+            try std.testing.expectError(error.SessionOutsideSlice, writeSessionForTesting(&storage, &current, "k7m2qy", .commit));
+            try std.testing.expect(storage.isFenced());
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            const rows = try store_testing.tableRows(&storage, arena.allocator(), "session");
+            const column = for (rows.names, 0..) |name, index| {
+                if (std.mem.eql(u8, name, "session_ref")) break index;
+            } else return error.TestUnexpectedResult;
+            var saved: [2]bool = @splat(false);
+            for (rows.rows) |row| for ([_][]const u8{ "k7m2qy", "k7m2qz" }, &saved) |ref, *seen| {
+                if (std.mem.eql(u8, row[column].?, ref)) seen.* = true;
+            };
+            try std.testing.expectEqual([2]bool{ false, true }, saved);
         }
     }.run);
 }

@@ -2924,6 +2924,16 @@ pub const steps = [_]Step{
     },
     .{
         .sqlite = &.{
+            "ALTER TABLE session_outbox ADD COLUMN reply_code TEXT CHECK(reply_code IS NULL OR length(CAST(reply_code AS BLOB)) BETWEEN 1 AND 32)",
+            "ALTER TABLE action_operation ADD COLUMN peer_outbox_id INTEGER CHECK(peer_outbox_id IS NULL OR peer_outbox_id>0)",
+        },
+        .mysql = &.{
+            "ALTER TABLE session_outbox ADD COLUMN reply_code VARBINARY(32)",
+            "ALTER TABLE action_operation ADD COLUMN peer_outbox_id BIGINT",
+        },
+    },
+    .{
+        .sqlite = &.{
             "CREATE TABLE failure_fact(\n session_ref TEXT NOT NULL CHECK(length(CAST(session_ref AS BLOB))=6),\n session_created_seq INTEGER NOT NULL CHECK(session_created_seq>0),\n owner_kind INTEGER NOT NULL CHECK(owner_kind BETWEEN 1 AND 2),\n owner_id INTEGER NOT NULL CHECK(owner_id>0),\n occurrence INTEGER NOT NULL CHECK(occurrence>=0),\n edge INTEGER NOT NULL CHECK(edge BETWEEN 1 AND 3),\n observed_at INTEGER NOT NULL CHECK(observed_at>=0),\n retry_due_ms INTEGER CHECK(retry_due_ms IS NULL OR retry_due_ms>=0),\n facts_v1 BLOB NOT NULL CHECK(length(facts_v1)=64),\n PRIMARY KEY(session_ref,session_created_seq,owner_kind,owner_id,occurrence,edge)\n) STRICT, WITHOUT ROWID",
             "ALTER TABLE failure_fact ADD COLUMN created_at INTEGER",
             "ALTER TABLE failure_fact ADD COLUMN updated_at INTEGER",

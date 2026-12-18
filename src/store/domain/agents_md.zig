@@ -3,6 +3,7 @@ const content_string = @import("../../content_string.zig");
 const change_ring = @import("../../change_ring.zig");
 const rsql = @import("../rsql.zig");
 const content = @import("content.zig");
+const Capture = @import("creation.zig").Capture;
 const content_parts = @import("content_parts.zig");
 const content_value = @import("../../content_value.zig");
 const store_core = @import("../Store.zig");
@@ -115,7 +116,7 @@ const insert_capture = rsql.Write(.{
 
 pub const Saving = struct {
     candidates: []const Candidate = &.{},
-    session: rsql.SessionHead = undefined,
+    session: ?rsql.SessionHead = null,
     next: u32 = 0,
     found: holds.Result = null,
     body: content.Import = undefined,
@@ -133,17 +134,38 @@ pub const Saving = struct {
         const candidate = &saving.candidates[saving.next];
         saving.body = .ofBytes(candidate.text, false);
         content.lookup(a, &saving.body);
-        a.read(holds, .{ .session = &saving.session.ref, .directory_digest = candidate.digest(), .digest = saving.body.digest, .length = saving.body.length }, &saving.found);
+        if (saving.session) |*session| {
+            a.read(holds, .{ .session = &session.ref, .directory_digest = candidate.digest(), .digest = saving.body.digest, .length = saving.body.length }, &saving.found);
+        }
         return true;
     }
 
-    pub fn save(saving: *Saving, a: anytype, faults: store_core.Faults) !void {
+    fn repeats(saving: *const Saving, candidate: *const Candidate) bool {
+        var previous = std.mem.reverseIterator(saving.candidates[0..saving.next]);
+        while (previous.next()) |prior| {
+            if (!std.mem.eql(u8, prior.directory, candidate.directory)) continue;
+            return prior.text.len == saving.body.length and std.mem.eql(u8, &content_string.digest(prior.text), &saving.body.digest);
+        }
+        return false;
+    }
+
+    pub fn importNext(saving: *Saving, a: anytype, faults: store_core.Faults) !?Capture {
         if (faults.content_import) return error.InjectedContentImportFailure;
         const candidate = &saving.candidates[saving.next];
+        const skip = if (saving.session != null) !try admits(saving.found) else saving.repeats(candidate);
         saving.next += 1;
-        if (!try admits(saving.found)) return;
-        const content_id = try content.importSequential(a, &saving.body, candidate.text);
-        try insert(a, saving.session, candidate.directory, content_id, saving.body.length);
+        if (skip) return null;
+        return .{
+            .kind = .agents_md,
+            .name_or_directory = candidate.directory,
+            .content_id = try content.importSequential(a, &saving.body, candidate.text),
+            .bytes = saving.body.length,
+        };
+    }
+
+    pub fn save(saving: *Saving, a: anytype, faults: store_core.Faults) !void {
+        const capture = try saving.importNext(a, faults) orelse return;
+        try insert(a, saving.session.?, capture.name_or_directory, capture.content_id, capture.bytes);
     }
 };
 

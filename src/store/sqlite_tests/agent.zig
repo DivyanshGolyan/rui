@@ -594,3 +594,33 @@ test "a start_agent call creates its agent where its caller works, with the task
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE CAST(c.payload AS TEXT) LIKE 'spec.tools: bash is not one of your tools.%'", .{}));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE CAST(c.payload AS TEXT) LIKE 'spec.permissionMode:%'", .{}));
 }
+
+test "outbox completion abandons the whole write if either exact guard loses" {
+    const sqlite = @import("../sqlite.zig");
+    const count = store_testing.sqlite_only.queryU64;
+    for ([_]bool{ true, false }) |miss_answer| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testingStore(&storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        const session = try tests.configurePeerSender(&storage, "claim-race");
+        const binding = try tests.proposeMessageAgentCalls(&storage, &tmp, session.slice(), &.{session.slice()});
+        try tests.ClaimedMail.seed(&storage, binding.action_id, 1);
+        const mail = (try storage.nextDelivery()).?;
+        const receipt = try tests.ClaimedMail.reply(&mail, true);
+        const position = try count(&storage, "SELECT next_position FROM session_state", .{});
+        const contents = try count(&storage, "SELECT count(*) FROM content", .{});
+        if (miss_answer) {
+            try sqlite.exec(storage.sqliteDatabase(), "CREATE TEMP TRIGGER lose_guard BEFORE UPDATE OF answer ON main.session_outbox BEGIN SELECT RAISE(IGNORE); END");
+            try std.testing.expect(try storage.recordReceipt(receipt, .{}));
+        } else {
+            try sqlite.exec(storage.sqliteDatabase(), "CREATE TEMP TRIGGER lose_guard BEFORE UPDATE OF resolution_code ON main.action_operation BEGIN SELECT RAISE(IGNORE); END");
+            try std.testing.expectError(error.CorruptStore, storage.recordReceipt(receipt, .{}));
+        }
+        try std.testing.expectEqual(position, try count(&storage, "SELECT next_position FROM session_state", .{}));
+        try std.testing.expectEqual(contents, try count(&storage, "SELECT count(*) FROM content", .{}));
+        try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_outbox WHERE answer IS NULL AND reply_code IS NULL", .{}));
+        try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM action_operation WHERE peer_outbox_id=1 AND resolution_code IS NULL", .{}));
+    }
+}

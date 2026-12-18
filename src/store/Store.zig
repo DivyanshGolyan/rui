@@ -1,4 +1,5 @@
 const peer = @import("domain/peer.zig");
+const store_slice = @import("../store_slice.zig");
 const std = @import("std");
 const stderr = @import("../stderr.zig");
 const command_reply = @import("../command_reply.zig");
@@ -1363,6 +1364,19 @@ pub const Store = struct {
         return self.writeCreate(input, faults);
     }
 
+    fn discoverCreate(self: *Store, inquiry: creation_domain.Inquiry) !command_domain.CreateDiscovery {
+        return self.queue().run(discoverCreateHeld, .{ self, inquiry });
+    }
+
+    fn discoverCreateHeld(self: *Store, inquiry: creation_domain.Inquiry) !command_domain.CreateDiscovery {
+        if (self.queue().defers()) try self.settleHeld(.settle);
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: EdgeReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finish(Ordinary.none, command_domain.CreateDiscovery.read(&access, self.io, inquiry));
+    }
+
     fn prepareCreate(self: *Store, key: creation_domain.Key, mode: CreateMode, arena: std.mem.Allocator) !ReceiveCreate.Input {
         return self.queue().run(prepareCreateHeld, .{ self, key, mode, arena });
     }
@@ -1404,6 +1418,7 @@ pub const Store = struct {
     }
 
     pub const CreateForTesting = if (@import("builtin").is_test) struct {
+        pub const discover = discoverCreate;
         pub const prepare = prepareCreate;
         pub const write = writeCreate;
     } else void;
@@ -1417,7 +1432,7 @@ pub const Store = struct {
         const result = transition.apply(self, command_domain.StopSession, .{
             .key = mail.key.slice(),
             .session = mail.target(),
-            .digest = mail.digest(),
+            .digest = command_domain.mailDigest(mail),
             .incoming = mail,
         }, faults) catch return .infrastructure_failure;
         return switch (result) {
@@ -2009,7 +2024,7 @@ pub const Store = struct {
                 break :width 1;
             } else width: {
                 const gate = connection_pause.Gate.of(store.servedSet(), store.connectionPauses());
-                const run = ready.oldestModels(gate, admission_kind, picks[0..@min(out.len, picks.len)]);
+                const run = ready.oldestModels(store.shard().slice, gate, admission_kind, picks[0..@min(out.len, picks.len)]);
                 var count: usize = 0;
                 for (run) |pick| {
                     if (work.select.skip) |owner| if (std.mem.eql(u8, &pick.session, &owner)) continue;
@@ -2089,7 +2104,7 @@ pub const Store = struct {
         const ready = &self.identities().ready;
         if (!ready.current(self.recordedGeneration())) return @min(most, 1);
         var picks: [transition.cohort_max]ready_set.ActionPick = undefined;
-        return ready.oldestBash(capacity, picks[0..@min(most, picks.len)]).len;
+        return ready.oldestBash(self.shard().slice, capacity, picks[0..@min(most, picks.len)]).len;
     }
 
     pub fn admitBash(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
@@ -2134,7 +2149,7 @@ pub const Store = struct {
         while (free_len != 0) {
             var picks: [transition.cohort_max]ready_set.ActionPick = undefined;
             const surveyed = !ready.current(store.recordedGeneration());
-            const run = if (surveyed) try oldestBash(entry, capacity, &picks) else ready.oldestBash(capacity, picks[0..free_len]);
+            const run = if (surveyed) try oldestBash(entry, capacity, &picks) else ready.oldestBash(store.shard().slice, capacity, picks[0..free_len]);
             if (run.len == 0) return;
             var inputs: [transition.cohort_max]T.Input = undefined;
             var answers: [transition.cohort_max]Group.Answer = undefined;
@@ -2514,7 +2529,10 @@ pub const Store = struct {
     }
 
     pub fn receiveEnding(self: *Store, mail: *const peer.Envelope, captured: ?*const skills_domain.MessageCapture, faults: Faults) !peer.Receipt {
-        std.debug.assert(mail.row.kind != .stop);
+        switch (mail.row.kind) {
+            .ending, .input, .event, .owed => {},
+            .stop, .message => return error.CorruptStore,
+        }
         return self.queue().write(receiveEndingHeld, .{ self, mail, captured, faults });
     }
 
@@ -2581,7 +2599,7 @@ pub const Store = struct {
     fn readyKept(self: *Store, paused: bool, capacity: action_domain.Capacity) model_admission_domain.Kept {
         const ready = &self.identities().ready;
         if (!ready.trusted()) return .unknown;
-        return ready.answers(connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), paused, capacity).kept();
+        return ready.answers(self.shard().slice, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), paused, capacity).kept();
     }
 
     fn catchUpReady(self: *Store, reader: anytype, touching: bool, committed: ?*const rsql.HeadsRead) ?readiness_domain.Ready.Queued {
@@ -2591,21 +2609,25 @@ pub const Store = struct {
     }
 
     pub fn nextDelivery(self: *Store) !?peer.Envelope {
+        return self.nextDeliveryOnPair(null);
+    }
+
+    pub fn nextDeliveryOnPair(self: *Store, address: ?peer.Address) !?peer.Envelope {
         var mail: ?peer.Envelope = null;
-        try self.queue().run(nextDeliveryHeld, .{ self, &mail });
+        try self.queue().run(nextDeliveryHeld, .{ self, address, &mail });
         return mail;
     }
 
-    fn nextDeliveryHeld(self: *Store, out: *?peer.Envelope) !void {
+    fn nextDeliveryHeld(self: *Store, address: ?peer.Address, out: *?peer.Envelope) !void {
         const entry = try enter(self, .none);
         defer entry.release();
         const values = self.identities();
-        if (values.peer_mail.quiet()) return;
+        if (address == null and values.peer_mail.quiet()) return;
         const seen = values.peer_mail.writes;
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        try entry.finish(Ordinary.none, command_domain.nextDelivery(&access, &values.discovery, out));
-        values.peer_mail.found(seen, out.* != null);
+        try entry.finish(Ordinary.none, command_domain.nextDelivery(&access, &values.discovery, address, out));
+        if (address == null) values.peer_mail.found(seen, out.* != null);
     }
 
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
@@ -2623,7 +2645,7 @@ pub const Store = struct {
         const ready = &store.identities().ready;
         var refreshed = false;
         while (true) {
-            const answers = ready.answers(connection_pause.Gate.of(store.servedSet(), store.connectionPauses()), false, capacity);
+            const answers = ready.answers(store.shard().slice, connection_pause.Gate.of(store.servedSet(), store.connectionPauses()), false, capacity);
             const picks: ?action_domain.Picks = if (ready.current(store.recordedGeneration())) .{
                 .call = if (answers.call) |pick| pick.key else null,
                 .declined = if (answers.declined) |pick| pick.key else null,
@@ -2837,7 +2859,7 @@ pub const Store = struct {
         const sessions = if (ready.current(store.recordedGeneration())) ready: {
             const admitted = readiness_domain.admitted(connection_pause.Gate.of(store.servedSet(), store.connectionPauses()));
             if (scheduled) |next| next.* = ready.set.nextRetryDue(now_ms, admitted);
-            break :ready ready.set.pickDueRetries(now_ms, admitted, active, picked[0..width]);
+            break :ready ready.set.pickDueRetries(store.shard().slice, now_ms, admitted, active, picked[0..width]);
         } else surveyed: {
             var access: ReadAccess = .open(entry);
             defer access.deinit();
@@ -3150,7 +3172,7 @@ pub const Store = struct {
 
     fn bashOffer(self: *Store, reserved: BashReservation) ?action_domain.BashOffer {
         const ready = &self.identities().ready;
-        if (!ready.canStartBash(self.recordedGeneration(), reserved.capacity)) return null;
+        if (!ready.canStartBash(self.shard().slice, self.recordedGeneration(), reserved.capacity)) return null;
         return .{ .timeout_ms = reserved.timeout_ms, .out = reserved.out, .head = reserved.head };
     }
 
@@ -3372,6 +3394,7 @@ const Loss = struct {
 };
 
 pub const Shard = struct {
+    slice: store_slice.Slice = .whole,
     batch: write_batch.State = .none,
     transaction: Transaction = .{},
     touched: change_ring.Touched = .{},
@@ -4138,10 +4161,11 @@ fn IdentityCeiling(comptime column: Identity) type {
     @setEvalBranchQuota(400_000);
     const name = @tagName(column);
     const issued = store_schema.issued_identities[@backingInt(column)];
+    const reservation = if (column == .created_seq) ",(SELECT coalesce(max(target_seq),0) FROM session_create) AS reserved" else "";
     return rsql.Read(.{
-        .sql = "SELECT coalesce(max(" ++ name ++ "),0) AS ceiling,(SELECT max(m." ++ issued.mark() ++ ") FROM store_lane m) AS mark FROM " ++ issued.table,
+        .sql = "SELECT coalesce(max(" ++ name ++ "),0) AS ceiling,(SELECT max(m." ++ issued.mark() ++ ") FROM store_lane m) AS mark" ++ reservation ++ " FROM " ++ issued.table,
         .Args = struct {},
-        .Row = struct { ceiling: u64, mark: ?u64 },
+        .Row = if (column == .created_seq) struct { ceiling: u64, mark: ?u64, reserved: u64 } else struct { ceiling: u64, mark: ?u64 },
         .cardinality = .one,
     });
 }
@@ -4176,7 +4200,8 @@ fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
         if (!(self.engine.nextRow(statement) catch false)) return error.IdentityReadFailed;
         var row: Ceiling.Row = undefined;
         try self.engine.decodeRow(Ceiling.Row, statement, &row, null);
-        self.identities().next.set(column, @max(row.mark orelse return error.IdentityReadFailed, row.ceiling) + 1);
+        const reserved = if (column == .created_seq) row.reserved else 0;
+        self.identities().next.set(column, @max(row.mark orelse return error.IdentityReadFailed, row.ceiling, reserved) + 1);
     };
     try self.engine.finishPass();
     self.shard().transaction.taken = .empty;
