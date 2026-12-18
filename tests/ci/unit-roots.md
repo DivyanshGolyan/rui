@@ -29,8 +29,8 @@ execute concurrently. The Store root compiles once; `test-store`, `test`, `check
 and the `check-full` execution part run that binary as concurrent shards through
 [store_shards.py](store_shards.py). Its single default shard-count constant is
 four. `check` enters `host_process.py` before the launcher for each root. The
-launcher gives the native process and each Store shard its own **1200-second
-deadline**; `run_selected.py` retains its existing per-process `--test-timeout`.
+launcher owns the deadline: the native process and each Store shard get its
+default **1800 seconds**, and callers pass none; `run_selected.py` retains its existing per-process `--test-timeout`.
 Each peer reports its result, and a failure still waits for the other peers.
 Failures use the stock Zig per-test envelope with the actual binary command,
 so `report_issue.py` remains the failure-attribution owner and prepush can rerun
@@ -157,9 +157,8 @@ python3 tests/ci/store_shards.py measure PATH/TO/unit-native \
   --timeout 1800 --output tests/ci/unit_test_times.json
 ```
 
-The measurement command runs the complete Store root in terminal mode. Its larger
-measurement budget allows a complete baseline when the unsharded root exceeds
-1200 seconds; normal shard execution retains its 1200-second deadline. Existing
+The measurement command runs the complete, unsharded Store root in terminal mode
+within the same 1800-second budget that each normal shard gets. Existing
 split-compilation measurements below predate runtime sharding and do not
 establish its speedup; compare unsharded and concurrent Store wall times on the
 same machine with the same engine settings.

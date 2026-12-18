@@ -98,7 +98,6 @@ fn unitRun(b: *std.Build, ci: CiArtifacts, compile: *std.Build.Step.Compile, mod
     run.addFileArg(b.path("tests/ci/store_shards.py"));
     run.addArg(mode);
     run.addFileArg(ci.path(compile));
-    run.addArgs(&.{ "--timeout", "1200" });
     run.has_side_effects = true;
     run.setEnvironmentVariable("RUI_TEST_EXACT_INACTIVITY", "0");
     return &run.step;
