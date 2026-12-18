@@ -179,12 +179,20 @@ pub fn append(io: Io, path: []const u8, generation: u64, records: []const Record
     h.evicted +|= overflow;
     const previous_losses = h.dropped +| dropped;
     h.dropped = previous_losses +| batch.len;
+    if (@import("builtin").is_test and test_fault == .reserve) return error.InputOutput;
     try h.commit(io, file);
     if (batch.len == 0) return;
+    publishBatch(io, file, &h, batch, previous_losses) catch return error.ProfileBatchDropped;
+}
+
+pub threadlocal var test_fault: enum { none, reserve, payload, finalize } = .none;
+
+fn publishBatch(io: Io, file: Io.File, h: *Header, batch: []const Record, previous_losses: u64) !void {
+    if (@import("builtin").is_test and test_fault == .payload) return error.InputOutput;
     const start = h.indexAt(h.count);
     const split = @min(h.capacity() - start, batch.len);
-    file.writePositionalAll(io, std.mem.sliceAsBytes(batch[0..split]), Header.offset(start)) catch return error.ProfileBatchDropped;
-    if (split < batch.len) file.writePositionalAll(io, std.mem.sliceAsBytes(batch[split..]), Header.offset(0)) catch return error.ProfileBatchDropped;
+    try file.writePositionalAll(io, std.mem.sliceAsBytes(batch[0..split]), Header.offset(start));
+    if (split < batch.len) try file.writePositionalAll(io, std.mem.sliceAsBytes(batch[split..]), Header.offset(0));
     for (batch) |r| switch (r.phase) {
         .host_handler => h.host |= @backingInt(Host.observed),
         .host_unavailable => h.host |= @backingInt(Host.partial),
@@ -192,6 +200,7 @@ pub fn append(io: Io, path: []const u8, generation: u64, records: []const Record
     };
     h.count += batch.len;
     h.dropped = previous_losses;
+    if (@import("builtin").is_test and test_fault == .finalize) return error.InputOutput;
     try h.commit(io, file);
 }
 

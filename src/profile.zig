@@ -334,6 +334,38 @@ fn poll(io: Io, path: []const u8, generation: *u64, batch: *Batch, recording: Re
     active.store(state.enabled and !stopping.load(.acquire), .release);
 }
 
+test "profile counts incoming gaps and failed records exactly once through recovery" {
+    const t = std.testing;
+    if (!@import("os").supported) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    try enable(t.io, home, null);
+    var name: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try filePath(home, &name);
+    const generation = (try storage.status(t.io, path)).generation;
+    var batch: Batch = .{};
+    testStart();
+    defer testStop();
+    defer storage.test_fault = .none;
+    var total: u64 = 0;
+    for ([_]@TypeOf(storage.test_fault){ .reserve, .payload, .finalize }) |fault| {
+        storage.test_fault = fault;
+        drop(2);
+        end(begin(), .paint, 0);
+        try t.expect(!flush(t.io, path, generation, &batch));
+        try t.expect(writerFailed());
+        try t.expectEqual(@as(u64, if (fault == .reserve) 3 else 0), unresolved.load(.acquire));
+        storage.test_fault = .none;
+        end(begin(), .write, 0);
+        try t.expect(!flush(t.io, path, generation, &batch));
+        total += 3;
+        try t.expectEqual(total, (try storage.status(t.io, path)).dropped);
+        try t.expect(!writerFailed());
+    }
+}
+
 test "profile persistent append failure survives a successful poll and reports final flush loss" {
     const t = std.testing;
     if (!@import("os").supported) return error.SkipZigTest;
