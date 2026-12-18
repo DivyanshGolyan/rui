@@ -87,43 +87,46 @@ pub const waiting_totals_sql = "coalesce(sum((SELECT count(*) FROM context_captu
     "count(CASE WHEN m.source_kind IS NOT NULL AND message.form<>0 THEN 1 END) AS message_parts," ++
     "coalesce(sum((SELECT sum(skill.byte_length) FROM context_capture k " ++ content_domain.Field.join("skill", "k.content_id") ++ "WHERE k.admission_id=m.admission_id AND k.session_ref=m.session_ref)),0) AS skill_bytes";
 
-pub const session_facts = rsql.Read(.{
-    .sql = "WITH " ++ stoppedSql(in_batch) ++ "," ++
-        "queued AS (SELECT m.session_ref,min(m.admission_id) AS admission_id,max(m.admission_id) AS last,min(m.admitted_at) AS earliest_at," ++ waiting_totals_sql ++
-        " FROM admission m LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++ content_domain.Field.join("message", "m.content_id") ++
-        "WHERE " ++ uncoveredInputSql(in_batch) ++ " GROUP BY m.session_ref)," ++
-        "opened AS (SELECT session_ref,count(*) AS actions,sum(CASE WHEN " ++ action_read.unstarted("") ++ " THEN 1 ELSE 0 END) AS unattempted FROM action_operation WHERE resolved_at=0 AND session_ref" ++ in_batch ++ " GROUP BY session_ref) " ++
-        "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,queued.admission_id AS queued,queued.last AS queued_last,coalesce(queued.skills,0) AS queued_skills," ++
-        "coalesce(queued.message_bytes,0) AS message_bytes,coalesce(queued.message_parts,0) AS message_parts,coalesce(queued.skill_bytes,0) AS skill_bytes," ++
-        "NOT " ++ changedSinceStoredBaseSql("s.session_ref", "coalesce(state.context_base_position,0)") ++ " AS at_base," ++
-        "CASE WHEN s.revision=1 THEN 0 ELSE (SELECT count(*) FROM session_revision r WHERE " ++ pendingInstructionsSql("s.session_ref", "s.revision") ++ ") END AS instructions," ++
-        "CASE WHEN s.revision=1 THEN 0 ELSE " ++ instructionsBytesSql(unappliedInstructionsSql("s.session_ref")) ++ " END AS instructions_bytes," ++
-        agents_md.pendingCountSql("s.session_ref") ++ " AS agents_md," ++
-        agents_md.pendingBytesSql("s.session_ref") ++ " AS agents_md_bytes," ++
-        "(SELECT queued_first.admitted_at FROM admission queued_first WHERE queued_first.admission_id=queued.admission_id) AS queued_first_at,queued.earliest_at AS queued_earliest_at," ++
-        "initial.admitted_at AS turn_admitted_at,(s.parent_ref IS NOT NULL OR EXISTS(SELECT 1 FROM session child WHERE child.parent_ref=s.session_ref)) AS tree," ++
-        "active.operation_id AS operation,active.turn_id,active.first_admission_id,active.input_cutoff,coalesce(state.turn_continues,0)=1 AS continues," ++
-        "EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=active.session_ref AND source_stop.selected_turn_id=active.turn_id) AS selected," ++
-        "initial.retry_turn_id IS NOT NULL AS retry_start," ++
-        "EXISTS(SELECT 1 FROM model_call response WHERE response.turn_id=active.turn_id AND response.session_ref=active.session_ref AND response.purpose=0) AS responded," ++
-        "current.operation_id IS NOT NULL AND current.session_ref=active.session_ref AS own,current.resolution_code,current.retry_due_at_ms,current.attempt_ordinal," ++
-        "(SELECT count(*) FROM model_output_item item " ++ proposal_items ++ ") AS proposals," ++
-        "(SELECT count(*) FROM model_output_item tool_call WHERE tool_call.operation_id=active.operation_id AND tool_call.session_ref=active.session_ref AND tool_call.call_ordinal IS NOT NULL) AS calls," ++
-        "(SELECT coalesce(sum(CASE WHEN item.rejection_code IS NULL AND " ++ rules.render(tool_fulfillment.actionPosition("action")) ++ " IS NULL THEN 1 ELSE 0 END),0) FROM model_output_item item " ++ proposal_actions ++ ") AS unanswered," ++
-        "(SELECT coalesce(sum(CASE WHEN item.call_ordinal IS NULL OR (item.rejection_code IS NULL AND action.action_id IS NULL) THEN 1 ELSE 0 END),0) FROM model_output_item item " ++ proposal_actions ++ ") AS unbound," ++
-        "coalesce(opened.actions,0) AS open_actions,coalesce(opened.unattempted,0) AS unattempted " ++
-        "FROM session s " ++
-        "LEFT JOIN session_state state ON state.session_ref=s.session_ref " ++
-        "LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_at=0 " ++
-        "LEFT JOIN admission initial ON initial.admission_id=active.first_admission_id AND initial.session_ref=active.session_ref " ++
-        "LEFT JOIN model_call current ON current.operation_id=active.operation_id " ++
-        "LEFT JOIN queued ON queued.session_ref=s.session_ref " ++
-        "LEFT JOIN opened ON opened.session_ref=s.session_ref " ++
-        "WHERE s.session_ref" ++ in_batch,
-    .Args = Named,
-    .Row = SessionRow,
-    .cardinality = .each,
-});
+pub const session_facts = SessionFacts(false);
+fn SessionFacts(comptime local: bool) type {
+    return rsql.Read(.{
+        .sql = "WITH " ++ stoppedSql(in_batch) ++ "," ++
+            "queued AS (SELECT m.session_ref,min(m.admission_id) AS admission_id,max(m.admission_id) AS last,min(m.admitted_at) AS earliest_at," ++ waiting_totals_sql ++
+            " FROM admission m LEFT JOIN stopped ON stopped.session_ref=m.session_ref " ++ content_domain.Field.join("message", "m.content_id") ++
+            "WHERE " ++ uncoveredInputSql(in_batch) ++ " GROUP BY m.session_ref)," ++
+            "opened AS (SELECT session_ref,count(*) AS actions,sum(CASE WHEN " ++ action_read.unstarted("") ++ " THEN 1 ELSE 0 END) AS unattempted FROM action_operation WHERE resolved_at=0 AND session_ref" ++ in_batch ++ " GROUP BY session_ref) " ++
+            "SELECT s.session_ref,s.provider,s.import_id IS NOT NULL AND s.import_sealed_at IS NULL AS importing,queued.admission_id AS queued,queued.last AS queued_last,coalesce(queued.skills,0) AS queued_skills," ++
+            "coalesce(queued.message_bytes,0) AS message_bytes,coalesce(queued.message_parts,0) AS message_parts,coalesce(queued.skill_bytes,0) AS skill_bytes," ++
+            "NOT " ++ changedSinceStoredBaseSql("s.session_ref", "coalesce(state.context_base_position,0)") ++ " AS at_base," ++
+            "CASE WHEN s.revision=1 THEN 0 ELSE (SELECT count(*) FROM session_revision r WHERE " ++ pendingInstructionsSql("s.session_ref", "s.revision") ++ ") END AS instructions," ++
+            "CASE WHEN s.revision=1 THEN 0 ELSE " ++ instructionsBytesSql(unappliedInstructionsSql("s.session_ref")) ++ " END AS instructions_bytes," ++
+            agents_md.pendingCountSql("s.session_ref") ++ " AS agents_md," ++
+            agents_md.pendingBytesSql("s.session_ref") ++ " AS agents_md_bytes," ++
+            "(SELECT queued_first.admitted_at FROM admission queued_first WHERE queued_first.admission_id=queued.admission_id) AS queued_first_at,queued.earliest_at AS queued_earliest_at," ++
+            "initial.admitted_at AS turn_admitted_at,(s.parent_ref IS NOT NULL OR " ++ @import("session_obligation.zig").hasChildrenSql(local) ++ ") AS tree," ++
+            "active.operation_id AS operation,active.turn_id,active.first_admission_id,active.input_cutoff,coalesce(state.turn_continues,0)=1 AS continues," ++
+            "EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=active.session_ref AND source_stop.selected_turn_id=active.turn_id) AS selected," ++
+            "initial.retry_turn_id IS NOT NULL AS retry_start," ++
+            "EXISTS(SELECT 1 FROM model_call response WHERE response.turn_id=active.turn_id AND response.session_ref=active.session_ref AND response.purpose=0) AS responded," ++
+            "current.operation_id IS NOT NULL AND current.session_ref=active.session_ref AS own,current.resolution_code,current.retry_due_at_ms,current.attempt_ordinal," ++
+            "(SELECT count(*) FROM model_output_item item " ++ proposal_items ++ ") AS proposals," ++
+            "(SELECT count(*) FROM model_output_item tool_call WHERE tool_call.operation_id=active.operation_id AND tool_call.session_ref=active.session_ref AND tool_call.call_ordinal IS NOT NULL) AS calls," ++
+            "(SELECT coalesce(sum(CASE WHEN item.rejection_code IS NULL AND " ++ rules.render(tool_fulfillment.actionPosition("action")) ++ " IS NULL THEN 1 ELSE 0 END),0) FROM model_output_item item " ++ proposal_actions ++ ") AS unanswered," ++
+            "(SELECT coalesce(sum(CASE WHEN item.call_ordinal IS NULL OR (item.rejection_code IS NULL AND action.action_id IS NULL) THEN 1 ELSE 0 END),0) FROM model_output_item item " ++ proposal_actions ++ ") AS unbound," ++
+            "coalesce(opened.actions,0) AS open_actions,coalesce(opened.unattempted,0) AS unattempted " ++
+            "FROM session s " ++
+            "LEFT JOIN session_state state ON state.session_ref=s.session_ref " ++
+            "LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_at=0 " ++
+            "LEFT JOIN admission initial ON initial.admission_id=active.first_admission_id AND initial.session_ref=active.session_ref " ++
+            "LEFT JOIN model_call current ON current.operation_id=active.operation_id " ++
+            "LEFT JOIN queued ON queued.session_ref=s.session_ref " ++
+            "LEFT JOIN opened ON opened.session_ref=s.session_ref " ++
+            "WHERE s.session_ref" ++ in_batch,
+        .Args = Named,
+        .Row = SessionRow,
+        .cardinality = .each,
+    });
+}
 
 const readiness_inputs = [_]rsql.Input{
     .{ .table = "admission" },
@@ -355,7 +358,8 @@ pub fn Derived(comptime capacity: usize) type {
         pub fn queue(derived: *Self, reader: anytype, sessions: []const change_ring.Id) void {
             derived.* = .{ .count = @intCast(sessions.len) };
             @memcpy(derived.ids[0..sessions.len], sessions);
-            reader.readEach(session_facts, named(derived.ids[0..derived.count]), capacity, derived);
+            const args = named(derived.ids[0..derived.count]);
+            if (reader.usesSessionMail()) reader.readEach(SessionFacts(true), args, capacity, derived) else reader.readEach(session_facts, args, capacity, derived);
         }
 
         pub fn visit(derived: *Self, row: *const SessionRow) bool {
@@ -368,12 +372,14 @@ pub fn Derived(comptime capacity: usize) type {
     };
 }
 
-const oracle_facts = rsql.Read(.{
-    .sql = "WITH touched_oracle AS (SELECT 1 AS marker)," ++ session_facts.text["WITH ".len..],
-    .Args = Named,
-    .Row = SessionRow,
-    .cardinality = .each,
-});
+fn OracleFacts(comptime local: bool) type {
+    return rsql.Read(.{
+        .sql = "WITH touched_oracle AS (SELECT 1 AS marker)," ++ SessionFacts(local).text["WITH ".len..],
+        .Args = Named,
+        .Row = SessionRow,
+        .cardinality = .each,
+    });
+}
 
 const stored_heads = rsql.Read(.{
     .sql = "SELECT touched_oracle.session_ref,touched_oracle.detail,touched_oracle.turn_continues,touched_oracle.queue_first FROM session_state touched_oracle WHERE touched_oracle.session_ref" ++ in_batch,
@@ -470,7 +476,7 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
 
     pub fn queue(oracle: *HeadOracle, reader: anytype, sessions: []const change_ring.Id) void {
         oracle.* = .{ .ids = sessions };
-        reader.readEach(oracle_facts, named(sessions), batch, oracle);
+        if (reader.usesSessionMail()) reader.readEach(OracleFacts(true), named(sessions), batch, oracle) else reader.readEach(OracleFacts(false), named(sessions), batch, oracle);
         reader.readEach(stored_heads, named(sessions), batch, oracle);
         reader.readEach(state_invariants, named(sessions), batch, oracle);
         reader.readEach(effort_oracle, named(sessions), batch, oracle);

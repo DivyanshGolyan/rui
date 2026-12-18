@@ -132,6 +132,7 @@ pub const Store = struct {
     instance: [16]u8 = undefined,
     testing_content_work: if (@import("builtin").is_test) TestingContentWork else void = if (@import("builtin").is_test) .{} else {},
     testing_report_uses: if (@import("builtin").is_test) u8 else void = if (@import("builtin").is_test) 0 else {},
+    testing_mail: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
     testing_head_oracle: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) true else {},
 
     pub fn servedSet(self: *Store) *provider_route.Served {
@@ -156,6 +157,10 @@ pub const Store = struct {
 
     pub fn headsRead(self: *Store) *rsql.HeadsRead {
         return &self.shard().heads_read;
+    }
+
+    pub fn usesSessionMail(self: *const Store) bool {
+        return @import("builtin").is_test and self.testing_mail;
     }
 
     pub fn testingAccessPasses(self: *const Store) *u64 {

@@ -424,8 +424,17 @@ pub fn insertRow(a: anytype, value: *const Import) !u64 {
 }
 
 pub fn singleChunk(a: anytype, value: *Import, bytes: []const u8) !u64 {
+    return checkedChunk(a, value, bytes, .tracked);
+}
+
+pub fn uniqueFrame(a: anytype, bytes: []const u8) !u64 {
+    var value: Import = .ofBytes(bytes, true);
+    return checkedChunk(a, &value, bytes, .sequential);
+}
+
+fn checkedChunk(a: anytype, value: *Import, bytes: []const u8, policy: Policy) !u64 {
     if (bytes.len > ContentCopy.chunk) return error.ContentTooLarge;
-    return writeBytes(a, value, bytes, .tracked);
+    return writeBytes(a, value, bytes, policy);
 }
 
 pub fn writeTransient(a: anytype, id: u64, bytes: []const u8) !void {

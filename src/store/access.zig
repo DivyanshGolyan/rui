@@ -39,6 +39,7 @@ pub const Positions = struct {
     bound: readiness_rule.Bound = .{},
     owed_written: ?session_state.Owed = null,
     new_leaf: bool = false,
+    closing_turn: if (@import("builtin").is_test) ?u64 else void = if (@import("builtin").is_test) null else {},
     context: ?struct { text: []const u8, base_position: u64, new_base: u64 } = null,
     offer: ?struct { key: u64, set: u64 } = null,
     history: history_totals.Totals = .{},
@@ -129,7 +130,10 @@ pub const Positions = struct {
 
     pub fn closed(self: *Positions, a: anytype, turn_id: u64) !void {
         self.event(.turn_closed);
-        try @import("domain/peer.zig").publish(a, &self.head.ref, turn_id, null);
+        if (@import("builtin").is_test and a.usesSessionMail()) {
+            if (self.closing_turn != null) return error.CorruptStore;
+            self.closing_turn = turn_id;
+        } else try @import("domain/peer.zig").publish(a, &self.head.ref, turn_id, null);
     }
 
     pub fn firstTaken(self: *const Positions) u64 {
@@ -207,11 +211,15 @@ pub const HeadChange = struct {
         });
     }
 
-    pub const ObligationStatement = rsql.Write(.{
-        .sql = "UPDATE session SET obligation_since=r.since FROM @rows(?1) r WHERE session.session_ref=r.session",
-        .Args = rsql.RowList(struct { session: change_ring.Id, since: ?u64 }),
-        .expect = .{ .counted = .{ .otherwise = error.SetCountMiss } },
-    });
+    pub const ObligationStatement = writeObligation(error.SetCountMiss);
+
+    fn writeObligation(comptime otherwise: anyerror) type {
+        return rsql.Write(.{
+            .sql = "UPDATE session SET obligation_since=r.since FROM @rows(?1) r WHERE session.session_ref=r.session",
+            .Args = rsql.RowList(struct { session: change_ring.Id, since: ?u64 }),
+            .expect = .{ .counted = .{ .otherwise = otherwise } },
+        });
+    }
 
     const Obligation = union(enum) { unchanged, changed: ObligationStatement.Args.Row, unknown };
 
@@ -515,6 +523,75 @@ pub const Abandon = struct {
     }
 };
 
+const MailPass = struct {
+    const Publication = @import("domain/command.zig").Publication;
+    const content = @import("domain/content.zig");
+    const Posts = @import("domain/mail.zig").Posts;
+    const Reconcile = session_obligation.ReconcileSet;
+    stage: enum { writes, next, closing, lookup, owed } = .writes,
+    pending: union {
+        row: Publication.Read.Row,
+        posts: Posts,
+        edges: Reconcile.Edges,
+    } = undefined,
+    result: Publication = .{},
+    claim: usize = 0,
+
+    fn advance(self: *MailPass, a: anytype) !bool {
+        while (true) switch (self.stage) {
+            .writes => {
+                self.stage = .next;
+                if (a.queued != 0) return true;
+            },
+            .next => {
+                while (self.claim < a.claimed) : (self.claim += 1) {
+                    const claim = &a.claims[self.claim];
+                    const turn = claim.closing_turn orelse continue;
+                    self.pending = .{ .row = undefined };
+                    a.read(Publication.Read, .{ .turn_id = turn, .sender = &claim.head.ref }, &self.pending.row);
+                    self.stage = .closing;
+                    return true;
+                }
+                if (a.obligation_count == 0 or !a.obligation_moved) return false;
+                self.pending = .{ .edges = .{} };
+                Reconcile.queueEdges(a, &self.pending.edges, a.obligation_heads[0..a.obligation_count]);
+                a.obligation_count = 0;
+                a.obligation_moved = false;
+                self.stage = .owed;
+                return true;
+            },
+            .closing => {
+                const claim = &a.claims[self.claim];
+                const turn = claim.closing_turn.?;
+                claim.closing_turn = null;
+                self.claim += 1;
+                if (!try self.result.freeze(claim.head.ref, turn, &self.pending.row)) {
+                    self.stage = .next;
+                    continue;
+                }
+                content.lookup(a, &self.result.held);
+                self.stage = .lookup;
+                return true;
+            },
+            .lookup => {
+                const id = content.singleChunk(a, &self.result.held, self.result.bytes) catch |err| switch (err) {
+                    error.ContentTooLarge => return error.CorruptStore,
+                    else => |other| return other,
+                };
+                self.pending = .{ .posts = .{} };
+                self.pending.posts.append(try Posts.issue(a, self.result.pair), .ending, .{ .content = id }) catch return error.CorruptStore;
+                self.pending.posts.post(a);
+                self.stage = .next;
+                return true;
+            },
+            .owed => {
+                try Reconcile.settleEdges(a, &self.pending.edges, HeadChange.writeObligation(error.CorruptStore));
+                return false;
+            },
+        };
+    }
+};
+
 pub fn WritePass(comptime Refusal: type) type {
     return struct {
         shape: Shape = .{ .reconcile = .{} },
@@ -567,6 +644,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         opened_count: if (checks_calls) u8 else u0 = 0,
         obligation_heads: [if (reads_only or mode == .single) 0 else rsql.HeadsRead.capacity]change_ring.Id = undefined,
         obligation_count: u8 = 0,
+        mail: if (publishes) ?*MailPass else void = if (publishes) null else {},
         peer_mail: bool = false,
         obligation_moved: bool = false,
         readiness_moved: bool = false,
@@ -580,6 +658,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         heads_read: ?*rsql.HeadsRead = null,
         unit: Unit = .{},
 
+        const publishes = @import("builtin").is_test and !reads_only and mode != .single;
         const max_inserted = app_declaration_rows + carried_rows;
         comptime {
             std.debug.assert(@typeInfo(@FieldType(tool_set.AppSaving, "pairs")).array.len == app_tools.max_records);
@@ -626,6 +705,10 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         fn slotsOf(a: *Self) []Queued {
             if (expandable) if (a.expanded) |slots| return slots;
             return &a.queue;
+        }
+
+        pub fn usesSessionMail(a: *const Self) bool {
+            return a.store.usesSessionMail();
         }
 
         fn headsOf(store: *Store) ?*rsql.HeadsRead {
@@ -1151,7 +1234,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (comptime mode == .single) return false;
             if (writes.shape != .reconcile) return false;
             a.receivePass(null);
-            if (a.failure == null) a.settleObligations(&writes.shape.reconcile) catch |err| {
+            if (a.failure == null and (!publishes or a.mail == null)) a.settleObligations(&writes.shape.reconcile) catch |err| {
                 a.failure = err;
             };
             a.sendNext(writes, survey, follow, ending);
@@ -1159,6 +1242,11 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         fn sendNext(a: *Self, writes: *WritePass(Error), survey: *store_core.SurveyPass, follow: anytype, comptime ending: Ending) void {
+            if (publishes and a.mail != null and a.failure == null) {
+                const more = a.mail.?.advance(a) catch |err| return a.sendShaped(writes, survey, .{ .refused = err }, follow);
+                if (more) return a.sendPass();
+                a.markIdentities();
+            }
             if (mode != .single and a.failure == null and writes.shape.reconcile.len != 0 and writes.shape.reconcile.queue(a)) return a.sendPass();
             const commits = ending == .commit and a.bindCommit();
             if (a.failure) |err| return a.sendShaped(writes, survey, .{ .refused = err }, follow);
@@ -1225,6 +1313,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn deinit(a: *Self) void {
+            defer if (publishes) if (a.mail) |mail| std.heap.page_allocator.destroy(mail);
             defer if (expandable) if (a.expanded) |slots| std.heap.page_allocator.free(slots);
             a.resetQueued() catch |err| {
                 a.failure = err;
@@ -1250,14 +1339,25 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 };
             }
             if (comptime @import("builtin").is_test) try session_facts.HeadOracle.check(a, a.store.engine.batches());
-            if (comptime mode != .single) if (a.obligation_count != 0) {
-                try a.collectObligations(walk);
-            };
             a.store.touchedSessions().mark(null, .{ .moved = a.readiness_moved });
             a.readiness_moved = false;
-            if (comptime mode != .single) {
-                if (identityMarks(a.store.shard().transaction.taken.count() != 0, a.store.identities().next, a.store.engine.batches())) |marks| a.write(store_core.IdentityMarks, marks);
+            if (mode == .single) return;
+            if (publishes and a.usesSessionMail()) {
+                const closing = for (a.claims[0..a.claimed]) |*claim| {
+                    if (claim.closing_turn != null) break true;
+                } else false;
+                if (closing or (a.obligation_count != 0 and a.obligation_moved)) {
+                    if (a.mail == null) a.mail = try std.heap.page_allocator.create(MailPass);
+                    a.mail.?.* = .{};
+                    return;
+                }
             }
+            try a.collectObligations(walk);
+            a.markIdentities();
+        }
+
+        fn markIdentities(a: *Self) void {
+            if (identityMarks(a.store.shard().transaction.taken.count() != 0, a.store.identities().next, a.store.engine.batches())) |marks| a.write(store_core.IdentityMarks, marks);
         }
 
         fn writesShape(a: *const Self, commits: bool) WritePass(Error).Shape {
@@ -1293,6 +1393,10 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 survey.complete(a.failure != null, follow);
             } else a.receivePass(null);
             a.claimed = 0;
+            if (publishes) if (a.mail) |mail| {
+                std.heap.page_allocator.destroy(mail);
+                a.mail = null;
+            };
             if (sent.commits) a.failure = pass_plan.afterSettle(Error, a.failure, a.store.engine.settleCommit());
             if (a.failure) |err| return err;
             return sent.carries;

@@ -136,7 +136,7 @@ pub const Hook = struct {
                 if (try state.work.install.next(r, &state.request, try state.savedTask())) return .effects;
                 return state.respond(r, batch, .created, state.work.install.admission);
             },
-            .done => unreachable,
+            .done, .blocked => unreachable,
         }
     }
 };

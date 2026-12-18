@@ -16,7 +16,9 @@ pub const Reply = struct {
     admission: ?u64,
 };
 
-const version = 1;
+fn tag(comptime T: type) u8 {
+    return if (@hasDecl(T, "wire_tag")) T.wire_tag else 1;
+}
 const settings_fields = .{ "workspace", "workspace_key", "provider", "codec", "model", "instructions_id", "tool_set_id", "loaded_tool_set_id", "permission_mode", "output_schema_id", "compaction_trigger", "output_reservation", "reasoning_effort", "label", "app_tool_set_id", "app_lane", "compaction_instructions_id", "metadata_id", "discover_mcp", "follow_defaults" };
 
 fn put(writer: *std.Io.Writer, value: anytype) !void {
@@ -33,7 +35,7 @@ fn put(writer: *std.Io.Writer, value: anytype) !void {
             try put(writer, value != null);
             if (value) |child| try put(writer, child);
         },
-        .array => try writer.writeAll(&value),
+        .array => |a| if (a.child == u8) try writer.writeAll(&value) else for (value) |item| try put(writer, item),
         .pointer => {
             try put(writer, std.math.cast(u32, value.len) orelse return error.ValueTooLong);
             if (T == []const u8) try writer.writeAll(value) else for (value) |item| try put(writer, item);
@@ -70,7 +72,11 @@ const Decoder = struct {
             },
             .@"enum" => std.enums.fromInt(T, try d.get(u8)) orelse error.CorruptStore,
             .optional => |opt| if (try d.get(bool)) try d.get(opt.child) else null,
-            .array => |a| (try d.take(a.len))[0..a.len].*,
+            .array => |a| if (a.child == u8) (try d.take(a.len))[0..a.len].* else blk: {
+                var result: T = undefined;
+                for (&result) |*item| item.* = try d.get(a.child);
+                break :blk result;
+            },
             .pointer => blk: {
                 const n = try d.get(u32);
                 if (T == []const u8) break :blk try d.take(n);
@@ -91,21 +97,21 @@ const Decoder = struct {
 
 pub fn encode(arena: std.mem.Allocator, value: anytype) ![]const u8 {
     var output: std.Io.Writer.Allocating = .init(arena);
-    try output.writer.writeByte(version);
+    try output.writer.writeByte(tag(@TypeOf(value.*)));
     try put(&output.writer, value.*);
     return output.written();
 }
 
 pub fn decode(arena: std.mem.Allocator, bytes: []const u8, comptime T: type) !T {
     var d: Decoder = .{ .bytes = bytes, .arena = arena };
-    if (try d.get(u8) != version) return error.CorruptStore;
+    if (try d.get(u8) != tag(T)) return error.CorruptStore;
     const value = try d.get(T);
     if (d.bytes.len != 0) return error.CorruptStore;
-    if (T == FrozenCreation) try validate(&value) else {
+    if (T == FrozenCreation) try validate(&value) else if (T == Reply) {
         if (!validId(value.request_id) or !validId(value.frozen_id) or value.admission == 0 or
             (value.outcome == .created and value.revision != 1) or
             (value.outcome == .aborted and (value.revision != null or value.admission != null))) return error.CorruptStore;
-    }
+    } else try value.validate();
     return value;
 }
 

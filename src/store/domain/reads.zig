@@ -1627,6 +1627,7 @@ const reasoning_metadata = rsql.Read(.{
 const ReasoningScan = struct {
     const Storage = struct {
         value: ?*ReasoningScan = null,
+        forwarded: if (@import("builtin").is_test) ?*ForwardedItems else void = if (@import("builtin").is_test) null else {},
 
         fn obtain(storage: *Storage) !*ReasoningScan {
             if (storage.value == null) storage.value = try std.heap.page_allocator.create(ReasoningScan);
@@ -1635,6 +1636,7 @@ const ReasoningScan = struct {
 
         fn deinit(storage: *Storage) void {
             if (storage.value) |scan| std.heap.page_allocator.destroy(scan);
+            if (@import("builtin").is_test) if (storage.forwarded) |found| std.heap.page_allocator.destroy(found);
         }
     };
 
@@ -2187,12 +2189,23 @@ const ItemRead = struct {
         }
     }
 
-    fn take(read: *ItemRead, reasoning: ?ItemAt.Reasoning) !void {
+    fn take(read: *ItemRead, saved: ?union(enum) { reasoning: ItemAt.Reasoning, forwarded: Historical }) !void {
         defer read.round += 1;
         const item = read.item;
-        if (reasoning) |fact| {
-            item.* = .{ .position = read.position, .ordinal = read.ordinal, .at = fact.resolved_at, .value = .{ .reasoning = fact.value } };
-            if (fact.value.content == .value) read.exposes(fact.id, fact.value.content.value);
+        if (saved) |source| {
+            switch (source) {
+                .reasoning => |fact| {
+                    item.* = .{ .position = read.position, .ordinal = read.ordinal, .at = fact.resolved_at, .value = .{ .reasoning = fact.value } };
+                    if (fact.value.content == .value) read.exposes(fact.id, fact.value.content.value);
+                },
+                .forwarded => |entry| {
+                    if (entry.arguments) |args| read.exposes(args.id, .{ .text = fieldReference(args.field) });
+                    if (entry.outcome) |id| {
+                        read.state.outcome.read.content_id = id;
+                        return;
+                    }
+                },
+            }
             read.done = true;
             return;
         }
@@ -2516,6 +2529,66 @@ pub const ActivityItemReads = struct {
     model_call: model_call_row.Row = undefined,
 };
 
+const forwarded_items = rsql.Read(.{
+    .sql = "SELECT k.slot,f.source_ref,f.kind,c.digest," ++ content_domain.Field.boundedBytes("f.frame_content_id", 2048, "private=1 AND form=0") ++ " AS frame " ++
+        "FROM @rows(?1) k JOIN session_inbox f @index(session_inbox_feed) ON f.target_ref=k.session AND f.position=k.position " ++
+        content_domain.Field.join("c", "f.frame_content_id") ++ "WHERE f.frame_content_id IS NOT NULL",
+    .Args = rsql.RowList(struct { slot: u64, session: [session_id.bytes]u8, position: u64 }),
+    .Row = struct { slot: u64, source_ref: SessionText, kind: @import("session_inbox.zig").Kind, digest: ?[32]u8, frame: ?rsql.Blob(2048) },
+    .cardinality = .each,
+});
+
+const Historical = struct {
+    arguments: ?struct { id: u64, field: activity_read.ProposalFieldReference } = null,
+    outcome: ?u64 = null,
+};
+
+const ForwardedItems = struct {
+    decoded: forwarded_items.Row = undefined,
+    reads: []ItemRead,
+    keys: forwarded_items.Args.Buffer = .{},
+    historical: [page_size]?Historical = @splat(null),
+    failed: bool = false,
+
+    pub fn visit(self: *ForwardedItems, row: *const forwarded_items.Row) bool {
+        self.restore(row) catch {
+            self.failed = true;
+            return false;
+        };
+        return true;
+    }
+
+    fn restore(self: *ForwardedItems, row: *const forwarded_items.Row) !void {
+        if (row.slot >= self.reads.len or self.historical[row.slot] != null) return error.CorruptStore;
+        const bytes = if (row.frame) |*frame| frame.slice() else return error.CorruptStore;
+        if (!std.mem.eql(u8, &(row.digest orelse return error.CorruptStore), &content_string.digest(bytes))) return error.CorruptStore;
+        const item = self.reads[row.slot].item;
+        const codec = @import("frozen_creation.zig");
+        var arena = std.heap.FixedBufferAllocator.init(&.{});
+        switch (row.kind) {
+            .approval => {
+                const request = try codec.decode(arena.allocator(), bytes, @import("mail_activity.zig").Approval);
+                if (item.value != .approval_requested or request.action != item.value.approval_requested.action or !std.mem.eql(u8, row.source_ref.slice(), &request.origin.ref)) return error.CorruptStore;
+                const stored: StoredCall = .{ .tool = request.tool, .label = request.label, .subject = if (request.subject) |*subject| try CallSubject.from(subject.slice()) else null };
+                item.at = request.at;
+                item.value = .{ .approval_requested = .{ .session = try .from(&request.origin.ref), .action = request.action, .operation = request.operation, .call_ordinal = request.ordinal, .description = try stored.text(), .tool = request.tool, .server = request.server } };
+                const field = activity_read.FieldCertificate.read(&request.certificate, 2);
+                self.historical[row.slot] = .{ .arguments = .{ .id = request.fields[2].?, .field = field } };
+            },
+            .ending => {
+                const result = try codec.decode(arena.allocator(), bytes, @import("command.zig").FrozenResult);
+                if (item.value != .turn_ended or result.turn != item.value.turn_ended.turn or !std.mem.eql(u8, row.source_ref.slice(), &result.origin.ref)) return error.CorruptStore;
+                const f = &result.facts;
+                const outcome = try TurnOutcome.decode(f.outcome_code.slice(), if (f.outcome_content_id) |id| @intCast(id) else null);
+                const report = try outcome.decodeReport(&.{ .code = f.outcome_report_code, .message = f.outcome_report_message, .code_cut = f.outcome_report_code_cut, .message_cut = f.outcome_report_message_cut });
+                item.at = result.at;
+                item.value = .{ .turn_ended = .{ .session = try .from(&result.origin.ref), .turn = result.turn, .operation = result.operation, .ending = outcome.ending(f.stopped), .code = try .from(f.outcome_code.slice()), .content = null, .report = report } };
+                self.historical[row.slot] = .{ .outcome = f.outcome_content_id };
+            },
+        }
+    }
+};
+
 const Items = struct {
     session: []const u8,
     end: u64,
@@ -2531,15 +2604,21 @@ const Items = struct {
         self.* = .{ .session = session, .end = end, .calls = calls, .reads = storage.items[0..at.len], .model = &storage.model_call };
         for (at, items, self.reads) |place, *item, *read| {
             read.* = .{ .position = place.position, .ordinal = place.ordinal, .field = place.field, .item = item };
-            if (place.reasoning) |fact| try read.take(fact);
+            if (place.reasoning) |fact| try read.take(.{ .reasoning = fact });
         }
     }
 
     fn advance(self: *Items, a: anytype, storage: *ReasoningScan.Storage) !bool {
-        if (self.scan) |scan| {
+        if (@import("builtin").is_test and storage.forwarded != null) {
+            const found = storage.forwarded.?;
+            storage.forwarded = null;
+            defer std.heap.page_allocator.destroy(found);
+            if (found.failed) return error.CorruptStore;
+            for (self.reads, found.historical[0..self.reads.len]) |*read, entry| if (entry) |value| try read.take(.{ .forwarded = value });
+        } else if (self.scan) |scan| {
             if (try scan.advance(a)) return true;
             if (scan.count == 0) return error.ContentNotFound;
-            try self.reads[0].take(self.exact[0].reasoning.?);
+            try self.reads[0].take(.{ .reasoning = self.exact[0].reasoning.? });
             self.scan = null;
         } else if (self.round != 0) {
             for (self.reads) |*read| if (!read.done) {
@@ -2554,6 +2633,21 @@ const Items = struct {
                 try read.take(null);
             };
             if (self.calls) |activity| try activity.take(self.round - 1);
+            if (@import("builtin").is_test and self.round == 1 and a.usesSessionMail() and session_id.valid(self.session)) {
+                for (self.reads, 0..) |*read, slot| {
+                    if (read.done or (read.kind != 6 and read.kind != 12)) continue;
+                    if (read.kind == 6) read.item.value.turn_ended.turn = read.state.outcome.read.turn;
+                    if (storage.forwarded == null) {
+                        storage.forwarded = try std.heap.page_allocator.create(ForwardedItems);
+                        storage.forwarded.?.* = .{ .reads = self.reads };
+                    }
+                    storage.forwarded.?.keys.add(.{ .slot = slot, .session = self.session[0..session_id.bytes].*, .position = read.position });
+                }
+                if (storage.forwarded) |found| {
+                    a.readEach(forwarded_items, found.keys.args(), found.keys.count, found);
+                    return true;
+                }
+            }
         }
         var busy = self.round == 0;
         for (self.reads) |*read| if (!read.done) {

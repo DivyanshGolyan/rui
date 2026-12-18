@@ -1553,3 +1553,46 @@ test "MySQL plans each archiving candidate and page through its index" {
         }
     }.run);
 }
+
+test "Session mail archive waits with ending ahead of clear then restores and admits once" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const receiver = try runningBash(&storage, &tmp, "mail-archive");
+            const parent = receiver.session.slice();
+            const child = try testing.configureTestSession(&storage, "mail-result");
+            try testing.attach(&storage, parent, child.slice());
+            storage.testing_mail = true;
+            const hop = @import("tests/mail.zig").hop;
+            var tree: @import("domain/tree_mail.zig").Hook = .{};
+            try testing.answerTestTurn(&storage, &tmp, child.slice(), "result", &.{.{ .encoded = "answer", .decoded = "answer" }});
+            try hop(&storage, child.slice(), parent, &tree, false);
+            const count = testing.queryU64;
+            const receipt = "SELECT through_id FROM session_received WHERE target_ref=?1";
+            const before = try count(&storage, receipt, .{parent});
+            const archive = try archiveCommand("archive-with-pending-ending", parent, true);
+            try std.testing.expectEqual(.pending, storage.archiveSession(&archive, .{}).accepted.completion);
+            try hop(&storage, child.slice(), parent, &tree, false);
+            try std.testing.expectEqual(before, try count(&storage, receipt, .{parent}));
+            try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_mail WHERE target_ref=?1", .{parent}));
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_child WHERE since IS NOT NULL", .{}));
+            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_inbox", .{}));
+            try hop(&storage, parent, child.slice(), &tree, false);
+            try std.testing.expectEqual(.session_stop, (try storage.settleActionAttempt(receiver.binding, .cancelled, "Bash stopped.", .{})).outcome);
+            try expectState(&storage, parent, .archived);
+            try hop(&storage, child.slice(), parent, &tree, true);
+            try hop(&storage, child.slice(), parent, &tree, false);
+            try expectState(&storage, parent, .active);
+            try hop(&storage, child.slice(), parent, &tree, false);
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{parent}));
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref=?1", .{parent}));
+            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_child WHERE since IS NOT NULL", .{}));
+            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail", .{}));
+            try @import("tests/obligation.zig").expectOracleAgrees(&storage, &.{ parent, child.slice() }, "restored");
+        }
+    }.run);
+}

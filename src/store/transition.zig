@@ -153,6 +153,10 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             r.get().writer.store.noteAppCallWaits();
         }
 
+        pub fn usesSessionMail(r: *Self) bool {
+            return if (commit == .none) r.get().reader.usesSessionMail() else r.get().writer.usesSessionMail();
+        }
+
         pub fn peerChanged(r: *Self) void {
             transacts("records a delivery receipt");
             r.get().writer.peerChanged();
@@ -1047,7 +1051,7 @@ pub fn Plan(comptime T: type) type {
                                 if (moves) {
                                     writer.openedCall(value.opened_call);
                                     reconciled = true;
-                                    switch (value.obligation()) {
+                                    switch (if (writer.store.usesSessionMail()) @as(@TypeOf(value.obligation()), .unknown) else value.obligation()) {
                                         .unchanged => {},
                                         .changed => |change| plan.obligations.add(change),
                                         .unknown => {
@@ -1126,7 +1130,7 @@ pub fn Plan(comptime T: type) type {
             follow: Follow,
             unknown: [rsql.HeadsRead.capacity]@import("../change_ring.zig").Id,
             pending: usize,
-            ancestors: if (moves) T.Reconcile.WalkSet else void,
+            ancestors: if (moves) union { walk: T.Reconcile.WalkSet, edges: if (builtin.is_test) ReconcileSet.Edges else void } else void,
             waiting: PlanWaiting(Writer.Error),
             cleanup: store_access.Abandon,
             reason: anyerror,
@@ -1237,8 +1241,17 @@ pub fn Plan(comptime T: type) type {
                         r.waiting.on(.received);
                         r.writer.receivePass(null);
                         if (r.writer.failure) |err| return err;
-                        if (waiting == .reconcile) try r.ancestors.settle(&r.writer, Head.ObligationStatement);
-                        if (!r.ancestors.queue(&r.writer)) return r.sendCommit();
+                        if (builtin.is_test and r.writer.usesSessionMail()) {
+                            if (waiting == .reconcile) {
+                                try ReconcileSet.settleEdges(&r.writer, &r.ancestors.edges, Head.ObligationStatement);
+                                return r.sendCommit();
+                            }
+                            r.ancestors = .{ .edges = .{} };
+                            ReconcileSet.queueEdges(&r.writer, &r.ancestors.edges, r.unknown[0..r.pending]);
+                        } else {
+                            if (waiting == .reconcile) try r.ancestors.walk.settle(&r.writer, Head.ObligationStatement);
+                            if (!r.ancestors.walk.queue(&r.writer)) return r.sendCommit();
+                        }
                         r.writer.sendPass();
                         r.hold(.reconcile);
                         return null;
@@ -1267,7 +1280,8 @@ pub fn Plan(comptime T: type) type {
                 if (waiting == .last) return r.sendCommit();
                 if (!try r.plan.stage(r)) return r.scatter();
                 if (moves and r.pending != 0) {
-                    r.ancestors.start(r.unknown[0..r.pending]);
+                    r.ancestors = .{ .walk = undefined };
+                    r.ancestors.walk.start(r.unknown[0..r.pending]);
                     r.writer.sendPass();
                     r.hold(.queued);
                 } else {
