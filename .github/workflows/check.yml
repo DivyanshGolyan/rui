@@ -1289,12 +1289,9 @@ jobs:
           TYPECHECK: ${{ needs.plan.outputs.typecheck_macos }}
           TYPECHECK_RESULT: ${{ needs.macos_typecheck.result }}
           COMPILE_ONLY: ${{ needs.plan.outputs.compile_only }}
+          PROMOTION_HEAD: ${{ inputs.promotion-head }}
+          EARLY_UNITS_RESULT: ${{ needs.linux_early_units.result }}
         run: bash tests/ci/require_linux_parts.sh
-      - name: Require the release-independent unit gate
-        if: ${{ inputs.promotion-head != '' && contains(fromJSON(needs.plan.outputs.targets || '[]'), 'check-full') }}
-        env:
-          RESULT: ${{ needs.linux_early_units.result }}
-        run: test "$RESULT" = success
       - name: Name each failed job and its cause
         if: ${{ failure() }}
         env:
@@ -1414,7 +1411,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B tests/ci/failure_cause.py explain
   admission:
-    needs: [plan, policy, macos, cache_execution, pr_linux, linux_build, linux_build_unit, linux_suites, macos_typecheck]
+    needs: [plan, policy, macos, cache_execution, pr_linux, linux_build, linux_build_unit, linux_early_units, linux_suites, macos_typecheck]
     if: ${{ !cancelled() && github.event_name == 'pull_request' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -1520,6 +1517,8 @@ jobs:
           TYPECHECK: ${{ needs.plan.outputs.typecheck_macos }}
           TYPECHECK_RESULT: ${{ needs.macos_typecheck.result }}
           COMPILE_ONLY: ${{ needs.plan.outputs.compile_only }}
+          PROMOTION_HEAD: ${{ inputs.promotion-head }}
+          EARLY_UNITS_RESULT: ${{ needs.linux_early_units.result }}
         run: bash tests/ci/require_linux_parts.sh
       - name: Name each failed job and its cause
         if: ${{ failure() }}

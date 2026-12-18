@@ -14,7 +14,7 @@ case "$DRAFT_RUN:${CHANGE_KIND-normal}" in
     test "$SPLIT" = false
     test "$TYPECHECK" = false
     test "$PR_JOB" = false
-    for result in "$PR_RESULT" "$BUILD_RESULT" "$UNIT_RESULT" "$NATIVE_RESULT" "$TYPECHECK_RESULT"; do
+    for result in "$PR_RESULT" "$BUILD_RESULT" "$UNIT_RESULT" "$NATIVE_RESULT" "$TYPECHECK_RESULT" "$EARLY_UNITS_RESULT"; do
       test "$result" = skipped
     done
     exit 0 ;;
@@ -27,7 +27,7 @@ case "$PR_JOB" in
     test "$PR_RESULT" = success
     test "$SPLIT" = false
     test "$TYPECHECK" = false
-    for result in "$POLICY_RESULT" "$BUILD_RESULT" "$UNIT_RESULT" "$NATIVE_RESULT" "$TYPECHECK_RESULT"; do
+    for result in "$POLICY_RESULT" "$BUILD_RESULT" "$UNIT_RESULT" "$NATIVE_RESULT" "$TYPECHECK_RESULT" "$EARLY_UNITS_RESULT"; do
       test "$result" = skipped
     done
     exit 0 ;;
@@ -51,3 +51,7 @@ if [ -n "$TARGETS" ] && [ "$TARGETS" != '[]' ]; then
 else
   test "$NATIVE_RESULT" = skipped
 fi
+case "$PROMOTION_HEAD:$TARGETS" in
+  ?*:*'"check-full"'*) test "$EARLY_UNITS_RESULT" = success ;;
+  *) test "$EARLY_UNITS_RESULT" = skipped ;;
+esac
