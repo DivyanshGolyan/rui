@@ -1548,7 +1548,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
             try self.openFooterChoice(ctx);
             const now_ms = self.nowMs();
             if (self.notice.expire(now_ms)) ctx.redraw = true;
-            if (self.app_hooks.diagrams) |diagrams| if (diagrams.day_ms != @import("diagram_feed.zig").utcDay(now_ms)) {
+            if (self.app_hooks.diagrams) |diagrams| if (diagrams.day_ms != @import("diagram_feed.zig").utcDay(now_ms) and self.app_hooks.root.sessionMain()) {
                 ctx.redraw = true;
             };
             try self.advanceViews(ctx, @intCast(@max(std.Io.Clock.awake.now(ctx.io).toMilliseconds(), 0)));
@@ -14489,6 +14489,26 @@ test "Mermaid runtime uploads rendered Markdown once, expands, releases and reco
         fn drawRoot(fixture: *HeldFrontend) !void {
             _ = try fixture.root.widget().draw(.{ .arena = fixture.arena.allocator(), .cell_arena = fixture.arena.allocator(), .min = .{}, .max = fixture.size, .cell_size = .{ .width = 10, .height = 20 } });
         }
+        fn expectTick(fixture: *HeldFrontend, redraw: bool) !void {
+            var tick = fixture.context();
+            tick.redraw = false;
+            try fixture.deliver(&tick, .tick);
+            try std.testing.expectEqual(redraw, tick.redraw);
+        }
+        fn compactSearch(fixture: *HeldFrontend) !void {
+            const size = fixture.size;
+            defer fixture.size = size;
+            fixture.size = .{ .width = 75, .height = 24 };
+            var focus = fixture.context();
+            try fixture.root.focusSearch(&focus);
+            try drawRoot(fixture);
+            try std.testing.expect(!fixture.self.app_hooks.root.sessionMain());
+            try expectTick(fixture, false);
+            try expectTick(fixture, false);
+            try fixture.root.focusChat(&focus);
+            try std.testing.expect(fixture.self.app_hooks.root.sessionMain());
+            try expectTick(fixture, true);
+        }
         fn wait(runtime: *Runtime) !void {
             if (runtime.task.thread == null) return error.MissingConversion;
             try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), runtime, Runtime.completed);
@@ -14516,6 +14536,10 @@ test "Mermaid runtime uploads rendered Markdown once, expands, releases and reco
     self.app_hooks.diagrams = &previews;
     self.app_hooks.thumbnail_at = Helper.at;
     self.app_hooks.thumbnails = fakeThumbnails;
+    try Helper.compactSearch(held);
+    try Helper.drawRoot(held);
+    try Helper.expectTick(held, false);
+    previews.day_ms -= std.time.ms_per_day;
     var output = std.Io.Writer.Allocating.init(a);
     defer output.deinit();
     var renderer: @import("AnswerRenderer.zig") = .{ .out = &output.writer, .destination = .{ .viewport = .unicode }, .diagrams = .{ .context = &previews.staging, .capture = Helper.capture } };
@@ -14527,6 +14551,7 @@ test "Mermaid runtime uploads rendered Markdown once, expands, releases and reco
     const key: feed_window.Key = .{ .position = 1 };
     try held.screen.feed.append(&.{.{ .key = key, .text = feed_window.Text.fromDocument(&document) }});
     previews.install(&held.screen.feed, key);
+    try Helper.compactSearch(held);
     attachments.entries[0] = .{ .digest = @splat(42), .image = .init(99, 4096, 2048) };
     _ = try drawPictured(held);
     try std.testing.expect(runtime.task.thread == null);
