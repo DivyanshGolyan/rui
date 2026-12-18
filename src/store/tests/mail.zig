@@ -1,0 +1,328 @@
+const std = @import("std");
+const testing = @import("../testing.zig");
+const Store = @import("../Store.zig").Store;
+const fixtures = @import("../tests.zig");
+const transition = @import("../transition.zig");
+const rsql = @import("../rsql.zig");
+const mail = @import("../domain/mail.zig");
+const protocol = @import("../session_mail.zig");
+const ready = @import("../mail_ready.zig");
+const Key = ready.Key;
+const count = testing.queryU64;
+const sender: protocol.Birth = .{ .ref = "aaaaaa".*, .id = 41 };
+const vacant: protocol.Birth = .{ .ref = "bbbbbb".*, .id = 42 };
+
+fn installed(storage: *Store) !protocol.Birth {
+    const ref = try testing.configureTestSession(storage, "target");
+    return .{ .ref = ref.slice()[0..6].*, .id = try count(storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{ref.slice()}) };
+}
+
+fn letter(pair: protocol.Pair, kind: protocol.Kind) mail.Letter {
+    return .{ .pair = pair, .kind = kind, .value = .{ .small = .{ .bytes = "a\x00\xff" } } };
+}
+
+const Send = struct {
+    pub const Guards = error{CorruptStore};
+    letters: []const mail.Letter,
+    posts: mail.Posts = .{},
+    sent: [ready.credit]protocol.Address = undefined,
+
+    pub fn step(self: *Send, writer: anytype, _: u32) !fixtures.TestingAsk {
+        for (self.letters, 0..) |item, i| self.sent[i] = try self.posts.add(writer, item);
+        self.posts.post(writer);
+        return .commit;
+    }
+};
+
+fn post(storage: *Store, letters: []const mail.Letter) ![ready.credit]protocol.Address {
+    var send: Send = .{ .letters = letters };
+    try transition.apply(storage, fixtures.TestingScript(Send), &send, .{});
+    return send.sent;
+}
+
+const Hook = struct {
+    staged: usize = 0,
+    reply: bool = false,
+    block: bool = false,
+    lose_guard: ?u64 = null,
+    secret: ?*const Private = null,
+    parts: ?u64 = null,
+
+    pub fn decide(self: *Hook, envelope: mail.Envelope) !mail.Effect {
+        if (self.block) return .blocked;
+        if (envelope.value == .retained) {
+            const found = envelope.value.retained;
+            const retained = try found.value();
+            switch (envelope.kind) {
+                .create => {
+                    const secret = self.secret.?;
+                    try std.testing.expectEqual(secret.id, retained.content_id);
+                    try std.testing.expect(found.metadata.private);
+                    try std.testing.expectEqual(secret.value.length, retained.reference.bytes.length);
+                    try std.testing.expectEqual(secret.value.digest, retained.reference.bytes.digest);
+                },
+                .input => {
+                    try std.testing.expectEqual(self.parts.?, retained.content_id);
+                    try std.testing.expect(!found.metadata.private);
+                    try std.testing.expect(retained.reference == .parts);
+                },
+                else => return error.TestUnexpectedResult,
+            }
+        }
+        if (envelope.kind == .event) try std.testing.expectEqualSlices(u8, "a\x00\xff", envelope.value.small.bytes);
+        return .{ .apply = if (self.reply and envelope.kind != .reply) .{ .small = .clear } else null };
+    }
+
+    pub fn stage(self: *Hook, writer: anytype, applied: []const mail.Envelope) !void {
+        self.staged += applied.len;
+        if (self.lose_guard) |previous| {
+            const address = &applied[0].address;
+            writer.write(rsql.Write(.{
+                .sql = "UPDATE session_received SET through_id=?1 WHERE target_ref=?2 AND target_birth=?3 AND sender_ref=?4 AND sender_birth=?5 AND through_id=?6",
+                .Args = struct { next: u64, target: []const u8, target_birth: u64, sender_ref: []const u8, sender_birth: u64, previous: u64 },
+                .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+            }), .{ .next = address.id, .target = &address.pair.to.ref, .target_birth = address.pair.to.id, .sender_ref = &address.pair.from.ref, .sender_birth = address.pair.from.id, .previous = previous });
+        }
+    }
+};
+
+fn receive(storage: *Store, hook: *Hook, keys: []const Key) !mail.Results {
+    var scratch: mail.Scratch = undefined;
+    return transition.apply(storage, mail.Receive(Hook), .{ .keys = keys, .hook = hook, .scratch = &scratch }, .{});
+}
+
+fn forget(storage: *Store, tokens: []const mail.DeliveryToken) !void {
+    try transition.apply(storage, mail.Forget, tokens, .{});
+}
+
+test "Session mail replays a lost token and forgets only the exact address before a sparse successor" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const pair: protocol.Pair = .{ .from = sender, .to = try installed(&storage) };
+            const other: protocol.Pair = .{ .from = sender, .to = vacant };
+            const sent = try post(&storage, &.{ letter(pair, .event), letter(other, .input), letter(pair, .stop) });
+            try std.testing.expect(sent[0].id < sent[1].id and sent[1].id < sent[2].id);
+            const page = try transition.apply(&storage, mail.Discover, null, .{});
+            try std.testing.expectEqual(2, page.len);
+            const keys = [_]Key{Key.of(pair)};
+            var hook: Hook = .{ .reply = true };
+            const first = (try receive(&storage, &hook, &keys))[0].delivered;
+            try std.testing.expectEqual(sent[0], first.token.address);
+            try std.testing.expect(first.replied);
+            try storage.close();
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            const again = (try receive(&storage, &hook, &keys))[0].delivered;
+            try std.testing.expectEqual(first.token, again.token);
+            try std.testing.expect(!again.replied);
+            try std.testing.expectEqual(1, hook.staged);
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='reply'", .{}));
+            var wrong: [5]mail.DeliveryToken = @splat(first.token);
+            wrong[0].address.pair.from.id += 1;
+            wrong[1].address.pair.to.id += 1;
+            wrong[2].address.pair.from.ref = vacant.ref;
+            wrong[3].address.pair.to.ref[0] ^= 1;
+            wrong[4].address.id = sent[1].id;
+            try forget(&storage, &wrong);
+            try std.testing.expectEqual(4, try count(&storage, "SELECT count(*) FROM session_mail", .{}));
+            try forget(&storage, &.{ first.token, again.token });
+            try forget(&storage, &.{first.token});
+            const next = (try receive(&storage, &hook, &keys))[0].delivered;
+            try std.testing.expectEqual(sent[2], next.token.address);
+            try std.testing.expectEqual(2, hook.staged);
+            try std.testing.expectEqual(sent[2].id, try count(&storage, "SELECT through_id FROM session_received", .{}));
+        }
+    }.run);
+}
+
+test "Session mail gone sends only the required reverse reply and reused refs keep separate receipts" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const live = try installed(&storage);
+            const old: protocol.Pair = .{ .from = sender, .to = .{ .ref = live.ref, .id = live.id + 7 } };
+            const now: protocol.Pair = .{ .from = sender, .to = live };
+            const missing: protocol.Pair = .{ .from = live, .to = vacant };
+            const sent = try post(&storage, &.{ letter(old, .message), letter(now, .event), letter(missing, .ending) });
+            var hook: Hook = .{};
+            const keys = [_]Key{ Key.of(now), Key.of(missing) };
+            const deliveries = try receive(&storage, &hook, &keys);
+            try std.testing.expectEqual(0, hook.staged);
+            try std.testing.expectEqual(sent[0], deliveries[0].delivered.token.address);
+            try std.testing.expect(deliveries[0].delivered.replied);
+            try std.testing.expect(!deliveries[1].delivered.replied);
+            _ = try receive(&storage, &hook, &keys);
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='reply' AND sender_birth=?1 AND target_birth=?2", .{ old.to.id, sender.id }));
+            try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_received", .{}));
+            try forget(&storage, &.{ deliveries[0].delivered.token, deliveries[1].delivered.token });
+            const second = try receive(&storage, &hook, &keys);
+            try std.testing.expectEqual(sent[1], second[0].delivered.token.address);
+            try std.testing.expect(second[1] == .empty);
+            try std.testing.expectEqual(1, hook.staged);
+            try std.testing.expectEqual(3, try count(&storage, "SELECT count(*) FROM session_received", .{}));
+        }
+    }.run);
+}
+
+test "Session mail guard loss rolls back the whole cohort including its reverse post" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const pair: protocol.Pair = .{ .from = sender, .to = try installed(&storage) };
+            const gone: protocol.Pair = .{ .from = sender, .to = vacant };
+            const sent = try post(&storage, &.{ letter(pair, .event), letter(pair, .event), letter(gone, .ending) });
+            const keys = [_]Key{ Key.of(pair), Key.of(gone) };
+            var hook: Hook = .{};
+            const first = try receive(&storage, &hook, keys[0..1]);
+            try forget(&storage, &.{first[0].delivered.token});
+            hook = .{ .lose_guard = sent[0].id, .reply = true };
+            try std.testing.expectError(error.SetCountMiss, receive(&storage, &hook, &keys));
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_received", .{}));
+            try std.testing.expectEqual(sent[0].id, try count(&storage, "SELECT through_id FROM session_received", .{}));
+            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='reply'", .{}));
+            hook = .{ .reply = true };
+            const retry = try receive(&storage, &hook, &keys);
+            try std.testing.expectEqual(sent[1], retry[0].delivered.token.address);
+            try std.testing.expectEqual(sent[2], retry[1].delivered.token.address);
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='reply'", .{}));
+        }
+    }.run);
+}
+
+const Driver = struct {
+    storage: *Store,
+    queue: ready.Ready = .init(1),
+    hook: Hook = .{},
+
+    fn discover(self: *Driver) !usize {
+        var cursor: ?Key = null;
+        var total: usize = 0;
+        while (true) {
+            const page = try transition.apply(self.storage, mail.Discover, cursor, .{});
+            for (page.keys[0..page.len]) |key| try self.queue.notice(std.testing.allocator, key);
+            total += page.len;
+            cursor = page.after orelse return total;
+        }
+    }
+
+    fn poll(self: *Driver) !usize {
+        const pass = self.queue.poll();
+        const keys = pass.by_lane[0].slice();
+        if (keys.len == 0) return 0;
+        errdefer for (keys) |key| self.queue.finish(key, .retry);
+        const results = try receive(self.storage, &self.hook, keys);
+        var tokens: [ready.credit]mail.DeliveryToken = undefined;
+        var len: usize = 0;
+        for (results[0..keys.len]) |result| if (result == .delivered) {
+            const done = result.delivered;
+            tokens[len] = done.token;
+            len += 1;
+            if (done.replied) try self.queue.notice(std.testing.allocator, Key.of(done.token.address.pair.reversed()));
+        };
+        try forget(self.storage, tokens[0..len]);
+        for (keys, 0..) |key, slot| self.queue.finish(key, switch (results[slot]) {
+            .blocked => .blocked,
+            .empty => .empty,
+            .delivered => .cleaned,
+        });
+        return keys.len;
+    }
+};
+
+test "Session mail cold poll spans index pages and a blocked self send resumes ahead of its own reply" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const live = try installed(&storage);
+            const self: protocol.Pair = .{ .from = live, .to = live };
+            var letters: [ready.credit]mail.Letter = undefined;
+            for (&letters, 0..) |*item, i| {
+                var target = vacant;
+                target.ref[5] = @import("../../session_id.zig").alphabet[i];
+                item.* = letter(.{ .from = sender, .to = target }, .input);
+            }
+            _ = try post(&storage, &letters);
+            _ = try post(&storage, &.{ letter(self, .event), letter(self, .event) });
+            var driver: Driver = .{ .storage = &storage, .hook = .{ .block = true } };
+            defer driver.queue.deinit(std.testing.allocator);
+            try std.testing.expectEqual(17, try driver.discover());
+            try std.testing.expectEqual(ready.credit, try driver.poll());
+            _ = try driver.poll();
+            _ = try driver.poll();
+            try std.testing.expectEqual(0, try driver.poll());
+            try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_mail", .{}));
+            try std.testing.expectEqual(16, try count(&storage, "SELECT count(*) FROM session_received", .{}));
+            driver.hook = .{ .reply = true };
+            try driver.queue.notice(std.testing.allocator, Key.of(self));
+            for (0..4) |_| try std.testing.expectEqual(1, try driver.poll());
+            try std.testing.expectEqual(4, driver.hook.staged);
+            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail", .{}));
+            try std.testing.expectEqual(17, try count(&storage, "SELECT count(*) FROM session_received", .{}));
+            try std.testing.expectEqual(1, try driver.poll());
+            try std.testing.expectEqual(0, try driver.poll());
+        }
+    }.run);
+}
+
+const content = @import("../domain/content.zig");
+const Private = struct {
+    pub const Guards = error{};
+    bytes: []const u8,
+    value: content.Import,
+    id: u64 = undefined,
+
+    pub fn step(self: *Private, r: anytype, ran: u32) !fixtures.TestingAsk {
+        if (ran == 0) {
+            content.lookup(r, &self.value);
+            return .round;
+        }
+        self.id = try content.importBytes(r, &self.value, self.bytes);
+        return .commit;
+    }
+};
+
+test "Session mail retains private bytes and multipart handles across post, receive and cleanup" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const target = try installed(&storage);
+            try testing.submitTestMessageParts(&storage, &tmp, "parts", &target.ref, &.{ .{ .bytes = "one" }, .{ .bytes = "two" } });
+            const parts = try count(&storage, "SELECT primary_content_id FROM command WHERE command_key='parts'", .{});
+            const bytes: [4096]u8 = @splat('x');
+            var secret: Private = .{ .bytes = &bytes, .value = .ofBytes(&bytes, true) };
+            try transition.apply(&storage, fixtures.TestingScript(Private), &secret, .{});
+            const create: protocol.Pair = .{ .from = sender, .to = vacant };
+            const input: protocol.Pair = .{ .from = sender, .to = target };
+            _ = try post(&storage, &.{
+                .{ .pair = create, .kind = .create, .value = .{ .content = secret.id } },
+                .{ .pair = input, .kind = .input, .value = .{ .content = parts } },
+            });
+            try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_mail WHERE inline_value IS NULL AND content_id IS NOT NULL", .{}));
+            var hook: Hook = .{ .secret = &secret, .parts = parts };
+            const result = try receive(&storage, &hook, &.{ Key.of(create), Key.of(input) });
+            try std.testing.expectEqual(2, hook.staged);
+            try forget(&storage, &.{ result[0].delivered.token, result[1].delivered.token });
+            try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM content WHERE content_id IN (?1,?2)", .{ secret.id, parts }));
+        }
+    }.run);
+}

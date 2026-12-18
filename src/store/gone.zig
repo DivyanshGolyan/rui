@@ -78,6 +78,7 @@ const expected = [_]struct { []const u8, Outcome }{
     .{ "turn(session_ref)->session", .session_not_found },
     .{ "turn(first_admission_id)->admission", .undecided },
     .{ "turn(outcome_content_id)->content", .content_unavailable },
+    .{ "session_mail(content_id)->content", .content_unavailable },
     .{ "session_create(instructions_content_id)->content", .content_unavailable },
     .{ "session_create(output_schema_content_id)->content", .content_unavailable },
     .{ "session_create(compaction_instructions_content_id)->content", .content_unavailable },
