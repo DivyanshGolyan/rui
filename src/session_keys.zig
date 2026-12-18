@@ -137,6 +137,7 @@ pub const Facts = struct {
     clear_armed: bool = false,
     host_startable: bool = false,
     shown_row: bool = false,
+    refreshing: bool = false,
     first_pending: bool = false,
     image_attached: bool = false,
     caret_at_start: bool = true,
@@ -290,6 +291,8 @@ pub fn step(state: State, facts: Facts, input: Input) Take {
         if (input.closes()) return if (facts.info_choice) .cancel_panel_choice else .close_info;
         return .panel;
     }
+    if (facts.refreshing and !input.pasted and state.focus.field == .input and state.consent == null and
+        (input.key == .enter or (input.key == .intent and input.key.intent == .next))) return .ignored;
     if (input.key == .intent and input.key.intent == .next and !input.pasted and state.focus.field == .input and (slash_menu.Tab{ .row = facts.shown_row, .typed = facts.text_typed, .asking = state.consent != null }).takes()) return .take_row;
     const tab_reverse: ?bool = if (input.key == .intent) switch (input.key.intent) {
         .next => false,
