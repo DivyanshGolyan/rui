@@ -317,6 +317,7 @@ pub const SubmitMessage = struct {
         .app_records = .{.branch},
         .creation = .{.paged},
         .catalog = .{.branch},
+        .publication = .{.branch},
         .text = .{.branch},
         .failure = .{.branch},
         .input = .{.paged},
@@ -386,6 +387,7 @@ pub const SubmitMessage = struct {
             .app_records => return t.apply(r, .app_records),
             .creation => return t.apply(r, .creation),
             .catalog => return t.apply(r, .catalog),
+            .publication => return t.apply(r, .publication),
             .text => {
                 const applied = t.applied.?;
                 t.head = applied.head;
@@ -755,9 +757,9 @@ pub const Reply = struct {
 pub const SendResult = union(enum) { stopped, failed, queued: peer.Address };
 
 const session_birth = rsql.Read(.{
-    .sql = "SELECT created_seq FROM session WHERE session_ref=?1",
+    .sql = "SELECT birth_id FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
-    .Row = struct { created_seq: u64 },
+    .Row = struct { birth_id: u64 },
     .cardinality = .optional,
 });
 
@@ -766,7 +768,7 @@ pub fn targetBirth(a: anytype, target: []const u8) !?u64 {
     var found: session_birth.Result = null;
     a.read(session_birth, .{ .session = target }, &found);
     try a.run();
-    return if (found) |row| row.created_seq else null;
+    return if (found) |row| row.birth_id else null;
 }
 
 fn unknownSession(buffer: []u8, target: []const u8) ![]const u8 {
@@ -807,7 +809,7 @@ pub const SendAgentMessage = struct {
         if (caller.stopped) return .{ .done = .stopped };
         if (at == .facts) {
             const birth = t.input.birth orelse return t.lookupRefusal(r);
-            t.address = .{ .sender = try .from(&caller.session.ref), .sender_seq = caller.created_seq, .target = try .from(t.input.target), .target_seq = birth, .id = try r.identity(.outbox_id) };
+            t.address = .{ .sender = try .from(&caller.session.ref), .sender_seq = caller.birth_id, .target = try .from(t.input.target), .target_seq = birth, .id = try r.identity(.outbox_id) };
             try action_domain.claimPeerAction(r, binding, caller.session, t.address.id);
             peer.queueMessage(r, t.address, binding.action_id);
         } else {
@@ -1019,7 +1021,7 @@ const ending_facts = rsql.Read(.{
         "EXISTS(SELECT 1 FROM command st WHERE st.selected_turn_id=t.turn_id) AS stopped," ++
         TurnOutcome.confirmsParentSql("t") ++ " AS confirmation " ++
         "FROM turn t JOIN session child ON child.session_ref=t.session_ref JOIN session_state child_state ON child_state.session_ref=child.session_ref " ++ content_domain.Field.join("c", "t.outcome_content_id") ++
-        "WHERE t.turn_id=?1 AND child.session_ref=?2 AND child.created_seq=?3 AND t.outcome_code IS NOT NULL",
+        "WHERE t.turn_id=?1 AND child.session_ref=?2 AND child.birth_id=?3 AND t.outcome_code IS NOT NULL",
     .Args = struct { turn_id: u64, origin: Bounded(session_id.bytes), birth: u64 },
     .Row = struct {
         outcome_code: Bounded(outcome_code.max_bytes),
@@ -1349,7 +1351,7 @@ const CreateProof = struct {
 
 pub const ReceiveCreate = struct {
     pub const path: transition.Path = .edge;
-    pub const rounds = transition.rounds(.{ .receipt = .{.always} });
+    pub const rounds = transition.rounds(.{ .receipt = .{.always}, .publication = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = .receipt;
@@ -1368,6 +1370,7 @@ pub const ReceiveCreate = struct {
 
     input: Input,
     proof: CreateProof = .{},
+    publication: configuration_domain.Publication = undefined,
     answer: StoredAnswer = undefined,
 
     pub fn step(t: *ReceiveCreate, r: *transition.Round(ReceiveCreate), ran: ?rounds.At) !transition.Next(ReceiveCreate) {
@@ -1379,14 +1382,22 @@ pub const ReceiveCreate = struct {
             creation_domain.readOccupied(r, &id.key, &id.command, &t.proof.child);
             return .{ .round = .receipt };
         }
-        if (try t.proof.receipt(id)) |result| return .{ .done = result };
+        if (ran == .receipt) {
+            if (try t.proof.receipt(id)) |result| return .{ .done = result };
+        }
         switch (t.input.operation) {
             .replay => return error.CorruptStore,
             .abort => {
                 t.answer = .{ .accepted = false, .code = try .from("aborted") };
                 try queueCommand(r, command_key, id.kind(), id.key.child(), &id.command.input_digest, null, null, &t.answer, .{});
             },
-            .install => |*payload| try t.install(r, payload),
+            .install => |*payload| {
+                if (ran == .receipt) {
+                    try t.publication.allocate(r, 1);
+                    return .{ .round = .publication };
+                }
+                try t.install(r, payload);
+            },
         }
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
@@ -1398,7 +1409,7 @@ pub const ReceiveCreate = struct {
         const frozen = configuration_domain.Creation.of(request);
         const applied = try arena.create(configuration_domain.Applied);
         applied.* = .{
-            .head = try frozen.install(r),
+            .head = try frozen.install(r, try t.publication.at(0)),
             .session = try .from(&frozen.birth.ref),
             .revision = request.settings.revision,
             .codec = request.settings.codec,
@@ -1456,6 +1467,7 @@ pub const StartAgent = struct {
         .app_records = .{.branch},
         .creation = .{.paged},
         .catalog = .{.branch},
+        .publication = .{.branch},
         .outcome = .{.always},
         .skill = .{.paged},
     });
@@ -1517,6 +1529,7 @@ pub const StartAgent = struct {
             .app_records => return t.apply(r, .app_records),
             .creation => return t.apply(r, .creation),
             .catalog => return t.apply(r, .catalog),
+            .publication => return t.apply(r, .publication),
             .outcome => return t.settle(r),
             .skill => return t.saveSkill(r),
         }
@@ -1706,6 +1719,7 @@ pub const Configure = struct {
         .app_records = .{.branch},
         .creation = .{.paged},
         .catalog = .{.branch},
+        .publication = .{.branch},
         .skills = .{.branch},
         .skills_window = .{.raw},
         .skills_append = .{.branch},
@@ -1775,6 +1789,7 @@ pub const Configure = struct {
             .app_records => return t.apply(r, .app_records),
             .creation => return t.apply(r, .creation),
             .catalog => return t.apply(r, .catalog),
+            .publication => return t.apply(r, .publication),
             .skills => return t.reload(r, .latest),
             .skills_window => return t.reload(r, .window),
             .skills_append => return t.reload(r, .append),
@@ -2050,7 +2065,7 @@ const stop_target = rsql.Read(.{
         "(SELECT coalesce(max(action_id),0) FROM action_operation WHERE session_ref=?1) AS action_cutoff," ++
         "(SELECT count(*) FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_read.unstarted("") ++ ") AS cancellable," ++
         "EXISTS(SELECT 1 FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_read.inFlight("") ++ ") AS in_flight," ++
-        "session.created_seq," ++ peer.Children.countSql("session.session_ref", "session.created_seq") ++ " AS child_count " ++
+        "session.birth_id," ++ peer.Children.countSql("session.session_ref", "session.birth_id") ++ " AS child_count " ++
         "FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct {
@@ -2059,7 +2074,7 @@ const stop_target = rsql.Read(.{
         action_cutoff: u64,
         cancellable: u32,
         in_flight: bool,
-        created_seq: rsql.Positive,
+        birth_id: rsql.Positive,
         child_count: u64,
     },
     .cardinality = .optional,
@@ -2334,7 +2349,7 @@ pub const StopSession = struct {
                 t.reply.accepted.interrupted_operation_id = open.operation_id.get();
             }
         }
-        try peer.propagate(r, &head.ref, found.created_seq.get(), stop_position, found.child_count, t.input.incoming);
+        try peer.propagate(r, &head.ref, found.birth_id.get(), stop_position, found.child_count, t.input.incoming);
         if (found.cancellable != 0) {
             content_domain.lookup(r, &t.cancellation);
             r.readEach(cancellable_actions, .{ .session = t.input.session, .after = 0, .cutoff = found.action_cutoff }, cancel_chunk, &t.cancellations);
@@ -3018,7 +3033,7 @@ const selected_model = rsql.Read(.{
 const target_session = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",@served(provider) AS served," ++ archive_membership.stateSql("session") ++ " AS archive_state," ++
-        history_import_domain.importingSql("session.session_ref") ++ " AS importing FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1 AND (?2 IS NULL OR session.created_seq=?2)",
+        history_import_domain.importingSql("session.session_ref") ++ " AS importing FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1 AND (?2 IS NULL OR session.birth_id=?2)",
     .Args = struct { session: []const u8, birth: ?u64 = null },
     .Row = struct { session: rsql.SessionHead, served: bool, archive_state: session_archive.State, importing: bool },
     .cardinality = .optional,

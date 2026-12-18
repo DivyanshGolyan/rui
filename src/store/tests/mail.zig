@@ -14,7 +14,7 @@ const vacant: protocol.Birth = .{ .ref = "bbbbbb".*, .id = 42 };
 
 fn installed(storage: *Store) !protocol.Birth {
     const ref = try testing.configureTestSession(storage, "target");
-    return .{ .ref = ref.slice()[0..6].*, .id = try count(storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{ref.slice()}) };
+    return .{ .ref = ref.slice()[0..6].*, .id = try count(storage, "SELECT birth_id FROM session WHERE session_ref=?1", .{ref.slice()}) };
 }
 
 fn letter(pair: protocol.Pair, kind: protocol.Kind) mail.Letter {
@@ -147,8 +147,11 @@ test "Session mail gone sends only the required reverse reply and reused refs ke
             var storage: Store = undefined;
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
+            try testing.exec(&storage, "UPDATE store_lane SET birth_id_mark=7", .{});
+            try testing.reloadIdentities(&storage);
             const live = try installed(&storage);
-            const old: protocol.Pair = .{ .from = sender, .to = .{ .ref = live.ref, .id = live.id + 7 } };
+            try std.testing.expectEqual(8, live.id);
+            const old: protocol.Pair = .{ .from = sender, .to = .{ .ref = live.ref, .id = 1 } };
             const now: protocol.Pair = .{ .from = sender, .to = live };
             const missing: protocol.Pair = .{ .from = live, .to = vacant };
             const sent = try post(&storage, &.{ letter(old, .message), letter(now, .event), letter(missing, .ending) });

@@ -1,5 +1,6 @@
 store store
 store_lane store
+session_publication store
 content interned
 content_chunk interned
 content_part interned
@@ -19,6 +20,7 @@ session_child sessions sender_ref
 session_outbox sessions sender_ref
 session_mail sessions sender_ref
 session_received sessions target_ref
+birth_reservation sessions sender_ref
 session_create sessions sender_ref
 session_create_capture sessions sender_ref
 failure_fact sessions session_ref

@@ -2464,7 +2464,7 @@ test "approval mail places Activity and relays once across rollback and reopen b
                 .sender = direct.row.target_ref,
                 .sender_seq = direct.row.target_seq,
                 .target = try .from(root.slice()),
-                .target_seq = try store_testing.queryU64(&storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{root.slice()}),
+                .target_seq = try store_testing.queryU64(&storage, "SELECT birth_id FROM session WHERE session_ref=?1", .{root.slice()}),
                 .id = try store_testing.queryU64(&storage, "SELECT outbox_id FROM session_outbox WHERE sender_ref=?1", .{parent.slice()}),
             })).?;
             try std.testing.expectEqual(.approval, relay.row.kind);

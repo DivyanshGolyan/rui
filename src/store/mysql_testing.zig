@@ -861,6 +861,8 @@ test "store.mysql live store row repair rolls back with a refused ownership upda
         try root.query("SELECT " ++ comptime issued.mark() ++ "=(SELECT coalesce(max(" ++ issued.column ++ "),0) FROM " ++ issued.table ++ ") FROM store_lane");
         try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
     }
+    try root.query("SELECT count(*) FROM session_publication WHERE last_seq>=(SELECT coalesce(max(created_seq),0) FROM session)");
+    try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
     var reopened = try admitMetadata(name, name);
     defer reopened.close() catch unreachable;
     try std.testing.expectEqualStrings(&repaired_id, &reopened.state.store_id);
@@ -2522,4 +2524,72 @@ test "store.mysql a cold history walk joins its wide columns and walks earlier c
     try std.testing.expect(costs[0] > 0 and call_reads[0] > 0);
     try std.testing.expect(costs[1] <= costs[0] + 16);
     try std.testing.expect(call_reads[1] <= call_reads[0] + 16);
+}
+
+test "store.mysql creation publication excludes a competing writer through commit" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try openLive(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    const peer = try std.testing.allocator.create(wire.Connection);
+    defer std.testing.allocator.destroy(peer);
+    try openPeer(&storage, peer);
+    defer peer.close();
+    const Hold = struct {
+        pub const Guards = error{};
+        publication: @import("domain/configuration.zig").Publication = undefined,
+        other: *wire.Connection,
+
+        pub fn step(self: *@This(), r: anytype, ran: u32) !TestingAsk {
+            if (ran == 0) {
+                try self.publication.allocate(r, 2);
+                return .round;
+            }
+            try std.testing.expectEqual(2, (try self.publication.at(1)).value);
+            try self.other.query("SELECT last_seq FROM session_publication WHERE slot=1 FOR UPDATE NOWAIT");
+            var blocked = false;
+            while (!self.other.isReady()) switch (try self.other.next()) {
+                .err => |err| {
+                    try std.testing.expectEqual(3572, err.code);
+                    blocked = true;
+                },
+                else => {},
+            };
+            try std.testing.expect(blocked);
+            return .commit;
+        }
+    };
+    try peer.query("START TRANSACTION");
+    try drain(peer, null);
+    {
+        const entry = try store_core.enter(&storage, .none);
+        defer entry.release();
+        var hold: Hold = .{ .other = peer };
+        try TestingScript(Hold).run(&entry, &hold);
+    }
+    try peer.query("SELECT last_seq FROM session_publication WHERE slot=1 FOR UPDATE NOWAIT");
+    try std.testing.expectEqual(2, try readU64(peer));
+    try peer.query("ROLLBACK");
+    try drain(peer, null);
+}
+
+test "store.mysql creation settles a lost publication commit exactly once" {
+    for ([_]Drop{ .before_commit, .after_commit }) |drop| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try openLive(&storage, &tmp);
+        defer storage.close() catch unreachable;
+        const state = storage.engine.mysql.state;
+        const before = state.testing_shape.reconnects;
+        state.testing_drop = drop;
+        const session = try testing.configureTestSession(&storage, "lost-publication");
+        try std.testing.expect(state.testing_shape.reconnects > before);
+        const replay = try testing.configureTestSession(&storage, "lost-publication");
+        try std.testing.expectEqualStrings(session.slice(), replay.slice());
+        try std.testing.expectEqual(1, try queryU64(&storage, "SELECT last_seq FROM session_publication WHERE slot=1", .{}));
+        try std.testing.expectEqual(1, try queryU64(&storage, "SELECT birth_id_mark FROM store_lane WHERE lane=0", .{}));
+        try std.testing.expectEqual(1, try queryU64(&storage, "SELECT count(*) FROM session WHERE birth_id=1 AND created_seq=1 AND workspace_key=1", .{}));
+    }
 }

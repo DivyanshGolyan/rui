@@ -538,3 +538,26 @@ test "outbox upgrade preserves legacy mail and leaves existing Actions unclaimed
         }
     }.run);
 }
+
+test "schema 174 migration backfills births and publishes above installed rows and lane marks" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for ([_]Start{
+                .{ .format = 173, .sql = FormatSql.neutral("UPDATE store_lane SET created_seq_mark=1") },
+                .{ .format = 173, .sql = FormatSql.neutral("UPDATE store_lane SET created_seq_mark=37") },
+            }, [_]u64{ 3, 37 }) |start, high| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: store_core.Store = undefined;
+                try openAt(case, &storage, &tmp, std.testing.io, &start);
+                defer storage.close() catch unreachable;
+                const count = store_testing.queryU64;
+                try std.testing.expectEqual(3, try count(&storage, "SELECT count(*) FROM session WHERE birth_id=created_seq", .{}));
+                try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM birth_reservation", .{}));
+                try std.testing.expectEqual(high, try count(&storage, "SELECT last_seq FROM session_publication WHERE slot=1", .{}));
+                const next = try store_testing.configureTestSession(&storage, "after-birth-migration");
+                try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND birth_id=?2 AND created_seq=?2 AND workspace_key=?2", .{ next.slice(), high + 1 }));
+            }
+        }
+    }.run);
+}

@@ -315,13 +315,10 @@ pub fn newReference(io: std.Io, reference: *[session_id.bytes]u8) !void {
     for (reference) |*byte| byte.* = session_id.alphabet[byte.* & 31];
 }
 
-pub fn referenceTakenSql(comptime ref: []const u8) []const u8 {
-    return "EXISTS(SELECT 1 FROM session WHERE session_ref=" ++ ref ++ ") OR " ++
-        "EXISTS(SELECT 1 FROM session_create WHERE target_ref=" ++ ref ++ ")";
-}
-
-const reference_taken = rsql.Read(.{
-    .sql = "SELECT " ++ referenceTakenSql("?1") ++ " AS taken",
+pub const reference_taken = rsql.Read(.{
+    .sql = "SELECT EXISTS(SELECT 1 FROM session WHERE session_ref=?1) OR " ++
+        "EXISTS(SELECT 1 FROM session_create WHERE target_ref=?1) OR " ++
+        "EXISTS(SELECT 1 FROM birth_reservation WHERE target_ref=?1) AS taken",
     .Args = struct { reference: Ref },
     .Row = struct { taken: bool },
     .cardinality = .one,
@@ -356,7 +353,7 @@ pub fn discover(a: anytype, io: std.Io, inquiry: Inquiry, candidate: *Id) !?Pend
 }
 
 pub const sequence_collision = rsql.Read(.{
-    .sql = "SELECT EXISTS(SELECT 1 FROM session WHERE created_seq=?1 AND session_ref<>?2) AS taken",
+    .sql = "SELECT EXISTS(SELECT 1 FROM session WHERE birth_id=?1 AND session_ref<>?2) AS taken",
     .Args = struct { seq: u64, target: []const u8 },
     .Row = struct { taken: bool },
     .cardinality = .one,
@@ -369,7 +366,7 @@ const read_occupied = rsql.Read(.{
         "EXISTS(SELECT 1 FROM conversation_entry WHERE session_ref=?1) AS taken," ++
         "EXISTS(SELECT 1 FROM session s JOIN session_state h ON h.session_ref=s.session_ref " ++
         "JOIN session_revision v ON v.session_ref=s.session_ref AND v.revision=1 " ++
-        "WHERE s.session_ref=?1 AND s.created_seq=?2 AND v.command_key=?3) AS installed," ++
+        "WHERE s.session_ref=?1 AND s.birth_id=?2 AND v.command_key=?3) AS installed," ++
         "(SELECT content_id FROM admission WHERE session_ref=?1 AND command_key=?3 AND source_kind IS NOT NULL) AS task",
     .Args = struct { target: []const u8, seq: u64, command_key: []const u8 },
     .Row = struct { taken: bool, installed: bool, task: ?u64 },
@@ -552,7 +549,7 @@ fn decode(key: Key, row: *const read_request.Row, captures: []const Capture) !Re
     if (row.capture_count != captures.len or (row.source == .configure and row.capture_count != 0) or
         (row.catalog_content_id == null) != (row.instruction_entry_content_id == null) or
         (row.choice_model == null) != (row.choice_connection == null) or (!row.source.agent() and row.choice_model != null)) return error.CorruptStore;
-    if (row.workspace.len == 0 or row.model.len == 0 or row.workspace_key == 0 or row.workspace_key > key.target.seq or row.tool_set_id == 0 or
+    if (row.workspace.len == 0 or row.model.len == 0 or row.workspace_key == 0 or row.tool_set_id == 0 or
         row.loaded_tool_set_id == 0 or row.app_tool_set_id == 0 or row.compaction_trigger == 0 or
         row.catalog_content_id == 0 or row.instruction_entry_content_id == 0) return error.CorruptStore;
     if (row.creator_ref) |*ref| if (!session_id.valid(ref.slice())) return error.CorruptStore;
