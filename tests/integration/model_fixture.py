@@ -2,7 +2,6 @@
 import email.utils
 import http.server
 import json
-import os
 import pathlib
 import re
 import subprocess

@@ -5,7 +5,6 @@ import json
 import pathlib
 import os_semantics
 import subprocess
-import sys
 import tempfile
 import threading
 import time

@@ -3,7 +3,7 @@ import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { Rui, RuiStoreFailedError, type HostSettings } from "../src/index.ts";
+import { Rui, type HostSettings } from "../src/index.ts";
 import { WIRE_VERSION } from "../src/transport.ts";
 
 export type Step =
