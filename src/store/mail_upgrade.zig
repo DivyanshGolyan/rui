@@ -94,7 +94,7 @@ fn statements(comptime mysql: bool) []const [:0]const u8 {
     };
     const cleanup = blk: {
         var sql: []const [:0]const u8 = &.{};
-        for (.{ "guard", "floor", "keys", "facts", "work", "queue", "local", "debt", "need", "send", "bytes", "values", "new", "ready" }) |name| sql = sql ++ .{drop ++ "upgrade_" ++ name};
+        for (.{ "guard", "floor", "keys", "facts", "work", "queue", "local", "debt", "need", "send", "frames", "arguments", "bytes", "values", "new", "ready" }) |name| sql = sql ++ .{drop ++ "upgrade_" ++ name};
         break :blk sql;
     };
     const all = &old ++ obligations() ++ publish(mysql) ++ cleanup;
@@ -133,37 +133,45 @@ fn obligations() []const [:0]const u8 {
 
 fn publish(comptime mysql: bool) []const [:0]const u8 {
     const E = Encoding(mysql);
-    const args = if (mysql) "CONVERT(arg.head USING utf8mb4)" else "CAST(arg.payload AS TEXT)";
+    const body = if (mysql) "CONCAT(arg.head,coalesce((SELECT GROUP_CONCAT(k.bytes ORDER BY k.chunk_index SEPARATOR '') FROM content_chunk k WHERE k.content_id=arg.content_id),X''))" else "arg.payload";
+    const args = if (mysql) "CONVERT(body USING utf8mb4)" else "CAST(body AS TEXT)";
     const destination = if (mysql) "JSON_UNQUOTE(JSON_EXTRACT(" ++ args ++ ",'$.id'))" else "json_extract(" ++ args ++ ",'$.id')";
     const message = if (mysql) "JSON_UNQUOTE(JSON_EXTRACT(" ++ args ++ ",'$.text'))" else "json_extract(" ++ args ++ ",'$.text')";
-    const assign = "a.peer_outbox_id=w.fresh";
+
     const content_match = Field.joinIdentity("c", "v.digest", "v.n", "v.private");
     const rows = [_][:0]const u8{
         reject("MailIdExhausted", "(SELECT count(*) FROM upgrade_queue)>=9223372036854775807-(SELECT mail_hi FROM upgrade_floor)"),
         temp ++ "upgrade_send AS SELECT q.*,f.mail_hi+row_number() OVER(ORDER BY phase," ++ request_order ++ ",kind,cause_position) AS fresh FROM upgrade_queue q CROSS JOIN upgrade_floor f",
-        temp ++ "upgrade_bytes(fresh BIGINT PRIMARY KEY,private INTEGER NOT NULL,body BLOB NOT NULL)",
-        "INSERT INTO upgrade_bytes SELECT q.fresh,1," ++ E.result ++ " FROM upgrade_send q JOIN turn t ON t.turn_id=q.cause_position AND t.session_ref=q.origin_ref " ++
+        temp ++ "upgrade_frames AS SELECT fresh,kind,origin_ref,origin_seq,cause_position FROM upgrade_send WHERE kind IN ('ending','input','event','approval') " ++
+            "UNION ALL SELECT -i.inbox_id,i.kind,i.source_ref,s.birth_id,i.source_id FROM session_inbox i JOIN session s ON s.session_ref=i.source_ref " ++
+            "WHERE i.position IS NOT NULL AND i.frame_content_id IS NULL AND i.kind IN ('ending','approval')",
+        temp ++ "upgrade_bytes(fresh BIGINT PRIMARY KEY,private INTEGER NOT NULL,body " ++ (if (mysql) "MEDIUMBLOB" else "BLOB") ++ " NOT NULL)",
+        "INSERT INTO upgrade_bytes SELECT q.fresh,1," ++ E.result ++ " FROM upgrade_frames q JOIN turn t ON t.turn_id=q.cause_position AND t.session_ref=q.origin_ref " ++
             "JOIN session s ON s.session_ref=t.session_ref AND s.birth_id=q.origin_seq JOIN admission m ON m.admission_id=t.first_admission_id AND m.session_ref=t.session_ref " ++
             Field.join("c", "t.outcome_content_id") ++ "WHERE q.kind IN ('ending','input','event') AND t.outcome_code IS NOT NULL AND t.outcome_at>0",
-        "INSERT INTO upgrade_bytes SELECT q.fresh,1," ++ E.approval ++ " FROM upgrade_send q JOIN action_operation a ON a.action_id=q.cause_position AND a.session_ref=q.origin_ref " ++
+        "INSERT INTO upgrade_bytes SELECT q.fresh,1," ++ E.approval ++ " FROM upgrade_frames q JOIN action_operation a ON a.action_id=q.cause_position AND a.session_ref=q.origin_ref " ++
             "JOIN session s ON s.session_ref=a.session_ref AND s.birth_id=q.origin_seq JOIN model_call op ON op.operation_id=a.parent_operation_id " ++
             "JOIN model_output_item i ON i.operation_id=op.operation_id AND i.call_ordinal=a.call_ordinal " ++ Field.joinStored("n", "i.name_content_id") ++
             "LEFT JOIN tool_record tool ON tool.tool_record_id=(SELECT min(r.tool_record_id) FROM tool_set_member tm JOIN tool_record r ON r.tool_record_id=tm.tool_record_id WHERE tm.tool_set_id=op.tool_set_id AND r.name=" ++ (if (mysql) "n.head" else "CAST(n.payload AS TEXT)") ++ ") " ++
             "WHERE q.kind='approval' AND a.approval_position IS NOT NULL AND i.field_metadata IS NOT NULL",
-        "INSERT INTO upgrade_bytes SELECT q.fresh,0," ++ E.blob(message) ++ " FROM upgrade_send q JOIN action_operation a ON a.action_id=q.cause_position " ++
+        temp ++ "upgrade_arguments AS SELECT q.fresh,q.target_ref,arg.digest,arg.byte_length," ++ body ++ " AS body FROM upgrade_send q JOIN action_operation a ON a.action_id=q.cause_position " ++
             "JOIN model_output_item i ON i.operation_id=q.parent_operation_id AND i.call_ordinal=a.call_ordinal " ++ Field.joinStored("arg", "i.arguments_content_id") ++
-            "WHERE q.kind='message' AND arg.form=0 AND length(arg." ++ E.payload ++ ")=arg.byte_length AND " ++ destination ++ "=q.target_ref",
+            "WHERE q.kind='message' AND arg.form=0",
+        reject("DamagedMessageArguments", "EXISTS(SELECT 1 FROM upgrade_arguments WHERE body IS NULL OR length(body)<>byte_length OR digest<>" ++ E.digest ++ ")"),
+        "INSERT INTO upgrade_bytes SELECT fresh,0," ++ E.blob(message) ++ " FROM upgrade_arguments WHERE " ++ destination ++ "=target_ref",
         temp ++ "upgrade_values AS SELECT fresh,private,body,length(body) AS n," ++ E.digest ++ " AS digest FROM upgrade_bytes",
+        reject("UnrepresentableMailContent", "EXISTS(SELECT 1 FROM upgrade_values WHERE (private=1 AND n>2048) OR (private=0 AND n NOT BETWEEN 1 AND 65536))"),
         temp ++ "upgrade_new AS SELECT v.digest,v.private,v.n,min(v.fresh) AS first_id FROM upgrade_values v " ++ content_match ++ " WHERE c.content_id IS NULL GROUP BY v.digest,v.private,v.n",
         reject("ContentIdExhausted", "(SELECT count(*) FROM upgrade_new)>=9223372036854775807-(SELECT content_hi FROM upgrade_floor)"),
         "INSERT INTO content(content_id,digest,byte_length,private," ++ E.payload ++ ") SELECT f.content_hi+row_number() OVER(ORDER BY n.first_id),n.digest,n.n,n.private,v.body FROM upgrade_new n JOIN upgrade_values v ON v.fresh=n.first_id CROSS JOIN upgrade_floor f",
+        "UPDATE session_inbox SET frame_content_id=(SELECT c.content_id FROM upgrade_values v " ++ content_match ++ " WHERE v.fresh=-session_inbox.inbox_id) WHERE frame_content_id IS NULL AND position IS NOT NULL",
         temp ++ "upgrade_ready AS SELECT q.*,CASE q.kind WHEN 'stop' THEN " ++ E.stop ++ " WHEN 'owed' THEN " ++ E.owed ++ " WHEN 'message' THEN " ++ E.message ++
             " WHEN 'reply' THEN CASE WHEN q.parent_operation_id IS NULL THEN " ++ E.gone ++ " ELSE " ++ E.answer ++ " END END AS frame,CASE WHEN v.private=1 THEN c.content_id END AS retained " ++
             "FROM upgrade_send q LEFT JOIN upgrade_values v ON v.fresh=q.fresh " ++ content_match,
         reject("InvalidUpgradePayload", "EXISTS(SELECT 1 FROM upgrade_ready WHERE (frame IS NULL)=(retained IS NULL) OR length(frame)>256 OR (kind='stop' AND origin_seq=0) OR (kind='reply' AND parent_operation_id IS NOT NULL AND ((code IN ('skill_text_invalid','skill_file_too_large','skill_file_unavailable'))<>(diagnostic IS NOT NULL) OR length(diagnostic)>120)))"),
         "INSERT INTO session_mail(sender_ref,sender_birth,target_ref,target_birth,outbox_id,kind,inline_value,content_id) SELECT CASE WHEN phase=1 THEN target_ref ELSE sender_ref END,CASE WHEN phase=1 THEN target_seq ELSE sender_seq END," ++
             "CASE WHEN phase=1 THEN sender_ref ELSE target_ref END,CASE WHEN phase=1 THEN sender_seq ELSE target_seq END,fresh,kind,frame,retained FROM upgrade_ready",
-        if (mysql) "UPDATE action_operation a JOIN upgrade_send w ON " ++ claim ++ " SET " ++ assign ++ " WHERE w.kind='message'" else "UPDATE action_operation AS a SET peer_outbox_id=w.fresh FROM upgrade_send w WHERE " ++ claim ++ " AND w.kind='message'",
+        if (mysql) "UPDATE action_operation a JOIN upgrade_send w ON " ++ claim ++ " SET a.peer_outbox_id=w.fresh WHERE w.kind='message'" else "UPDATE action_operation AS a SET peer_outbox_id=w.fresh FROM upgrade_send w WHERE " ++ claim ++ " AND w.kind='message'",
         "UPDATE store_lane SET birth_id_mark=(SELECT birth_hi FROM upgrade_floor)",
         "UPDATE store_lane SET outbox_id_mark=coalesce((SELECT max(outbox_id) FROM session_mail),(SELECT mail_hi FROM upgrade_floor))",
         "UPDATE store_lane SET content_id_mark=(SELECT content_hi FROM upgrade_floor)+(SELECT count(*) FROM upgrade_new)",

@@ -1794,6 +1794,7 @@ fn mailCreation(case: *testing.Case, source: creation.Source, scenario: enum { c
     const result = hook.result orelse return error.MissingAnswer;
     _ = try driver.deliver(&hook, false, .{});
     try std.testing.expect(hook.result == null);
+    if (source == .message) try testing.restoreReadsOf(&storage, "session_revision");
     if (!abort and (source == .message or source == .attached_agent)) {
         try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='owed'", .{}));
         var tree: @import("../domain/tree_mail.zig").Hook = .{};

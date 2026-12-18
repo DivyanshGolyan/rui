@@ -148,7 +148,7 @@ test "mail upgrade seeds wake debt bottom up and preserves positioned input" {
                 try equal(2, try count(&db, "SELECT count(*) FROM session WHERE obligation_since IS NOT NULL", .{}));
                 try equal(1, try count(&db, "SELECT count(*) FROM session_mail e JOIN session_mail o ON o.sender_ref=e.sender_ref AND o.outbox_id>e.outbox_id WHERE e.kind IN ('input','ending') AND o.kind='owed'", .{}));
                 try settle(&db);
-                if (positioned) try equal(1, try count(&db, "SELECT count(*) FROM session_inbox WHERE position=1 AND message_delivered=1", .{}));
+                if (positioned) try equal(1, try count(&db, "SELECT count(*) FROM session_inbox WHERE position=1 AND message_delivered=1 AND frame_content_id IS NOT NULL", .{}));
                 inline for (.{ "SELECT count(*) FROM session_inbox WHERE position IS NOT NULL", "SELECT count(*) FROM admission WHERE source_kind=2", "SELECT count(*) FROM session WHERE obligation_since IS NOT NULL" }) |sql| try equal(try count(&old, sql, .{}), try count(&db, sql, .{}));
             }
         }
@@ -190,7 +190,8 @@ test "mail upgrade recognizes a committed Stop and encodes its outstanding succe
             defer tmp.cleanup();
             var db: Store = undefined;
             try open(case, &db, &tmp, false);
-            defer db.close() catch unreachable;
+            var opened = true;
+            defer if (opened) db.close() catch unreachable;
             const parent = try testing.configureTestSession(&db, "parent");
             const child = try testing.configureTestSession(&db, "child");
             try testing.attach(&db, parent.slice(), child.slice());
@@ -207,6 +208,17 @@ test "mail upgrade recognizes a committed Stop and encodes its outstanding succe
             try convert(&db);
             try equal(applied.row.outbox_id.get(), try count(&db, "SELECT through_id FROM session_received WHERE sender_ref=?1", .{parent.slice()}));
             try equal(1, try count(&db, "SELECT count(*) FROM session_mail WHERE kind='stop' AND inline_value=?1 AND outbox_id=123456790", .{testing.Blob{ .bytes = &frame }}));
+            var hook: Tree = .{};
+            try hop(&db, parent.slice(), child.slice(), &hook, true);
+            for (0..2) |_| {
+                try db.close();
+                opened = false;
+                try testing.testingStore(case, &db, &tmp, std.testing.io);
+                opened = true;
+                try @import("../Store.zig").activateMailForTesting(&db);
+                try equal(1, try count(&db, "SELECT count(*) FROM session_mail WHERE kind='stop'", .{}));
+                try equal(2, try count(&db, "SELECT count(*) FROM command WHERE parent_caused=1 AND session_ref=?1", .{child.slice()}));
+            }
             try settle(&db);
             try equal(2, try count(&db, "SELECT count(*) FROM command WHERE parent_caused=1 AND session_ref=?1", .{child.slice()}));
         }
@@ -287,6 +299,64 @@ test "mail upgrade fails closed on experimental creation, holes, cycles and id e
                 try equal(0, try count(&db, "SELECT count(*) FROM session_received", .{}));
                 try equal(0, try count(&db, "SELECT count(*) FROM session_mail", .{}));
             }
+        }
+    }.run);
+}
+
+test "mail upgrade relays quiet confirmations and events without creating wake debt" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            for ([_]bool{ false, true }) |forwarded| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var db: Store = undefined;
+                try open(case, &db, &tmp, false);
+                defer db.close() catch unreachable;
+                const root = try testing.configureTestSession(&db, "grandparent");
+                const parent = try testing.configureTestSession(&db, "parent");
+                const child = try testing.configureTestSession(&db, "child");
+                try testing.attach(&db, root.slice(), parent.slice());
+                try testing.attach(&db, parent.slice(), child.slice());
+                try testing.submitTestMessage(&db, &tmp, "task", "task", child.slice(), "question");
+                const turn = (try db.admitNextModelAttempt(.{})).?.permit.binding.turn_id;
+                const stop = try fixtures.completeSessionStop("quiet", parent.slice());
+                try expect(db.stopSession(&stop, .{}) == .accepted);
+                try testing.deliverStop(&db, &(try db.nextDelivery()).?);
+                if (forwarded) try expect(try testing.deliverChildEnding(&db, turn, .{}));
+                try convert(&db);
+                try equal(0, try count(&db, "SELECT count(*) FROM session_child WHERE since IS NOT NULL", .{}));
+                try equal(0, try count(&db, "SELECT count(*) FROM session WHERE obligation_since IS NOT NULL", .{}));
+                const wanted: []const u8 = if (forwarded) "event" else "ending";
+                try equal(1, try count(&db, "SELECT count(*) FROM session_mail WHERE kind=?1", .{wanted}));
+                try settle(&db);
+                try equal(2, try count(&db, "SELECT count(*) FROM session_inbox WHERE source_id=?1 AND frame_content_id IS NOT NULL", .{turn}));
+                try equal(0, try count(&db, "SELECT count(*) FROM admission WHERE session_ref<>?1", .{child.slice()}));
+            }
+        }
+    }.run);
+}
+
+test "mail upgrade handles missing origins and a gone Stop without aliasing a reused ref" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var db: Store = undefined;
+            try open(case, &db, &tmp, false);
+            defer db.close() catch unreachable;
+            const parent = try testing.configureTestSession(&db, "parent");
+            const child = try testing.configureTestSession(&db, "child");
+            try testing.attach(&db, parent.slice(), child.slice());
+            try testing.exec(&db, "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) SELECT child_ref,child_seq,sender_ref,sender_seq,50,'v948er',0,37,'event' FROM session_child", .{});
+            try testing.exec(&db, "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) SELECT sender_ref,sender_seq,child_ref,child_seq+100,50,sender_ref,sender_seq,5,'stop' FROM session_child", .{});
+            try convert(&db);
+            var buf: [256]u8 = undefined;
+            const value: @import("../mail_value.zig").Inline = .{ .gone = 50 };
+            try equal(1, try count(&db, "SELECT count(*) FROM session_mail WHERE kind='reply' AND inline_value=?1", .{testing.Blob{ .bytes = try value.encode(&buf) }}));
+            try equal(2, try count(&db, "SELECT count(*) FROM session_received WHERE through_id=50", .{}));
+            try settle(&db);
+            try equal(0, try count(&db, "SELECT count(*) FROM session_inbox", .{}));
+            try equal(1, try count(&db, "SELECT count(*) FROM session_child WHERE retired=0", .{}));
         }
     }.run);
 }

@@ -1139,6 +1139,12 @@ pub fn failReadsExcept(storage: *Store, comptime table: []const u8, comptime col
     try sqlite.exec(storage.sqliteDatabase(), view);
 }
 
+pub fn restoreReadsOf(storage: *Store, comptime table: []const u8) !void {
+    const sql = "DROP VIEW " ++ table ++ ";ALTER TABLE " ++ table ++ "_unreadable RENAME TO " ++ table;
+    if (storage.engine == .mysql) return mysql_testing.rawExec(storage, sql);
+    try sqlite.exec(storage.sqliteDatabase(), sql);
+}
+
 pub fn failCommits(storage: *Store, armed: bool) void {
     const hook: ?*const fn (?*anyopaque) callconv(.c) c_int = if (armed) refuseCommit else null;
     _ = sqlite.c.sqlite3_commit_hook(storage.sqliteDatabase(), hook, null);
