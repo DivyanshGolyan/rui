@@ -269,7 +269,7 @@ test "controls wait behind an active model settlement transaction" {
     );
 }
 
-test "a stop cancels its Actions in pages of one write each, in call order at dense positions, and places the tool group once with its last page" {
+test "a stop cancels its Actions in pages of one resolution update and one evidence insert each, in call order at dense positions, and places the tool group once with its last page" {
     inline for (.{ 0, 1, 8, 9, 13, 14, 16, 17, 26, 27 }) |count| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -297,14 +297,31 @@ test "a stop cancels its Actions in pages of one write each, in call order at de
         }
         try std.testing.expectEqual(@as(u64, count), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code IS NULL AND attempt_ordinal=0", .{}));
         var stop = try completeSessionStop("many-stop", session.slice());
-        var statements: TestingStatements = .{};
+        if (count == 14) {
+            try std.testing.expect(storage.stopSession(&stop, .{ .before_commit = true }) == .infrastructure_failure);
+            try std.testing.expect(storage.isFenced());
+            try storage.close();
+            try testingStore(&storage, &tmp, std.testing.io);
+            try std.testing.expectEqual(@as(u64, count), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code IS NULL", .{}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM failure_fact", .{}));
+        }
+        var writes = [_]TestingStatements.Match{
+            .{ .prefix = "UPDATE action_operation " },
+            .{ .prefix = "INSERT INTO failure_fact" },
+        };
+        var statements: TestingStatements = .{ .matches = &writes };
         statements.begin(storage.sqliteDatabase());
         const reply = storage.stopSession(&stop, .{});
         statements.end(storage.sqliteDatabase());
         try std.testing.expect(reply.accepted.completion == .completed);
         const pages = (count + 12) / 13;
-        const expected: u64 = if (count == 0) 12 else 14 + 2 * pages;
-        try std.testing.expectEqual(expected, statements.count);
+        const resolutions = writes[0].count;
+        const evidence = writes[1].count;
+        try std.testing.expectEqual(@as(u64, pages), resolutions);
+        try std.testing.expectEqual(@as(u64, pages), evidence);
+        const stop_statements: u64 = if (count == 0) 12 else 14 + 2 * pages;
+        try std.testing.expectEqual(stop_statements + evidence, statements.count);
+        try std.testing.expectEqual(@as(u64, count), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM failure_fact f JOIN action_operation a ON a.action_id=f.owner_id AND a.session_ref=f.session_ref WHERE f.owner_kind=2 AND f.edge=2 AND f.occurrence=0 AND a.resolution_code='cancelled'", .{}));
         try std.testing.expectEqual(@as(u64, count), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='cancelled'", .{}));
         try std.testing.expectEqual(@as(u64, @min(count, 1)), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE entry_kind=7 AND session_position=(SELECT max(acceptance_position) FROM action_operation)", .{}));
         try std.testing.expectEqual(@as(u64, @min(count, 1)), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE entry_kind=7", .{}));

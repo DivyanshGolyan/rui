@@ -61,12 +61,22 @@ pub const Stop = union(enum) {
 
 pub const Start = enum { effect, channel };
 
+const Evidence = @import("diagnostic.zig").Evidence;
+
 pub const Resolution = union(enum) {
-    text: struct { code: store.ActionResolutionCode, text: []const u8 },
-    result: struct { code: store.ActionResolutionCode, value: tool_delivery.Value, retained: *tool_result.Result, agents_md: []const store.AgentsMdCandidate = &.{} },
+    text: struct { code: store.ActionResolutionCode, evidence: ?Evidence = null, text: []const u8 },
+    result: struct { code: store.ActionResolutionCode, evidence: ?Evidence = null, value: tool_delivery.Value, retained: *tool_result.Result, agents_md: []const store.AgentsMdCandidate = &.{} },
     fence: struct { phase: []const u8, fault: result_fault.Failure },
 
-    pub const storage_full: Resolution = .{ .text = .{ .code = .storage_failed, .text = result_fault.storage_failed_text } };
+    pub const storage_full: Resolution = storageFull(.possible);
+
+    pub fn storageFull(effect: @import("diagnostic.zig").Effect) Resolution {
+        return .{ .text = .{
+            .code = .storage_failed,
+            .text = result_fault.storage_failed_text,
+            .evidence = .{ .primary = .{ .cause = .{ .storage = .capacity }, .effect = effect }, .capture = .failed },
+        } };
+    }
 };
 
 pub const Delivered = enum { delivered, session_stop, lost, fenced };
@@ -244,13 +254,13 @@ pub const Held = struct {
 
 fn settleBinding(parts: Parts, labels: Labels, binding: store.ActionAttemptBinding, custody: ?execution.CustodyToken, resolution: Resolution) Delivered {
     return switch (resolution) {
-        .text => |text| deliver(parts, binding, custody, text.code, .{ .text = text.text }, &.{}, null, labels.failure),
-        .result => |result| deliver(parts, binding, custody, result.code, result.value, result.agents_md, result.retained, labels.result),
+        .text => |text| deliver(parts, binding, custody, text.code, text.evidence, .{ .text = text.text }, &.{}, null, labels.failure),
+        .result => |result| deliver(parts, binding, custody, result.code, result.evidence, result.value, result.agents_md, result.retained, labels.result),
         .fence => |fence| fenceAt(parts, fence.phase, fence.fault),
     };
 }
 
-fn deliver(parts: Parts, binding: store.ActionAttemptBinding, custody: ?execution.CustodyToken, code: store.ActionResolutionCode, value: tool_delivery.Value, agents_md: []const store.AgentsMdCandidate, retained: ?*tool_result.Result, phase: []const u8) Delivered {
+fn deliver(parts: Parts, binding: store.ActionAttemptBinding, custody: ?execution.CustodyToken, code: store.ActionResolutionCode, evidence: ?Evidence, value: tool_delivery.Value, agents_md: []const store.AgentsMdCandidate, retained: ?*tool_result.Result, phase: []const u8) Delivered {
     var kept = false;
     defer if (retained) |result_value| result_value.settleRetention(kept);
     if (custody) |token| if (!parts.custody.claimTerminalDelivery(token)) return .lost;
@@ -258,6 +268,7 @@ fn deliver(parts: Parts, binding: store.ActionAttemptBinding, custody: ?executio
     const settled = tool_delivery.deliver(parts.store, .{ .attempt = .{
         .binding = binding,
         .agents_md = agents_md,
+        .evidence = evidence,
     } }, code, value, faults) catch |err| return fenceAt(parts, phase, .{ .store = err });
     kept = settled.attempt.kept;
     return switch (settled.attempt.outcome) {

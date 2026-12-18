@@ -463,6 +463,7 @@ test "start_agent binds the first request to the selected connection or refuses 
                     const expected = scenario.requested orelse "codex";
                     if (scenario.refusal) |reason| {
                         try std.testing.expectEqual(command_domain.AgentStart.failed, result);
+                        try store_testing.expectActionEvidence(&storage, parent.slice(), action.binding.action_id, .unattempted, .{ .primary = .{ .effect = .excluded } });
                         const diagnostic = try std.fmt.allocPrint(arena, "Rui could not start the agent: connection '{s}' {s}. Nothing was started.", .{ expected, reason });
                         const content = try store_testing.queryU64(&storage, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1", .{action.binding.action_id});
                         try expectContent(&storage, try testingContentReference(&storage, content), diagnostic);
@@ -680,6 +681,13 @@ test "session message writer covers message_agent start_agent and ending with wa
                 if (source == .message_agent) {
                     const missing = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
                     try std.testing.expect(try storage.sendAgentMessage(missing.binding, "zzzzzz", .{}) == .failed);
+                    const api = @import("../../diagnostic_read.zig");
+                    var request: api.Request = .{ .selector = .{ .one = .{ .action = .{ .id = missing.binding.action_id, .occurrence = 0, .edge = .unattempted } } } };
+                    try request.session.set(sender.slice());
+                    var page: api.Page = undefined;
+                    try storage.readDiagnostics(&request, &page);
+                    try std.testing.expectEqual(1, page.count);
+                    try std.testing.expectEqual(.excluded, page.rows[0].evidence.?.primary.effect);
                     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NOT NULL AND outcome_text IS NULL AND outcome_link_at IS NULL AND outcome_link_session IS NULL AND outcome_completion IS NULL", .{missing.binding.action_id}));
                 }
             }
@@ -2241,12 +2249,38 @@ test "outbox claims hold direct and Session stop open across cancellation pages"
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM turn WHERE outcome_code IS NULL", .{}));
             try expectClaimCounts(&storage, session.slice(), 1, 0);
             try std.testing.expect(try storage.nextCoreWork(.fromFree(1, true)) == null);
+            const api = @import("../../diagnostic_read.zig");
+            var request: api.Request = .{};
+            try request.session.set(session.slice());
+            var page: api.Page = undefined;
+            try storage.readDiagnostics(&request, &page);
+            try std.testing.expectEqual(15, page.count);
+            for (page.rows[0..page.count]) |row| {
+                const action = row.subject.action;
+                try std.testing.expect(action.id != target.action_id);
+                try std.testing.expectEqual(.unattempted, action.edge);
+                try std.testing.expectEqual(0, action.occurrence);
+                try std.testing.expectEqual(.excluded, row.evidence.?.primary.effect);
+            }
             const mail = (try storage.nextDelivery()).?;
             const failed: skills_fixture_domain.MessageCapture = .{ .failed = .{ .skill = .{ .code = .skill_text_invalid, .bytes = "invalid skill" } } };
             try std.testing.expectEqual(.applied, try store_testing.applyMessage(&storage, &mail, &failed, .{}));
             try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='failed' AND peer_outbox_id=1", .{}));
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM turn WHERE outcome_code='cancelled'", .{}));
+            try storage.readDiagnostics(&request, &page);
+            try std.testing.expectEqual(16, page.count);
+            try std.testing.expect(page.next == null);
+            var answered: usize = 0;
+            for (page.rows[0..page.count]) |row| {
+                const action = row.subject.action;
+                if (action.id != target.action_id) continue;
+                answered += 1;
+                try std.testing.expectEqual(.attempted, action.edge);
+                try std.testing.expectEqual(1, action.occurrence);
+                try std.testing.expectEqual(.answered, row.evidence.?.primary.effect);
+            }
+            try std.testing.expectEqual(1, answered);
             try std.testing.expectEqual(.completed, storage.stopSession(&stop, .{}).accepted.completion);
             try expectClaimCounts(&storage, session.slice(), 0, 0);
         }

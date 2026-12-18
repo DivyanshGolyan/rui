@@ -601,14 +601,23 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
     var worst_report: @import("failure_report.zig").Report = .{};
     try worst_report.code.text.set(&@as([@import("failure_report.zig").max_part_bytes]u8, @splat(1)));
     try worst_report.message.text.set(&@as([@import("failure_report.zig").max_stored_bytes]u8, @splat(1)));
+    const diagnostics = @import("diagnostic.zig");
+    const fact: diagnostics.Fact = .{ .cause = .{ .provider = .unsupported_output }, .effect = Worst.tag(diagnostics.Effect), .status = std.math.maxInt(u16), .declaration = std.math.maxInt(u16) };
+    const widest_row: @import("diagnostic_read.zig").Row = .{
+        .subject = .{ .action = .{ .id = max, .occurrence = max, .edge = Worst.tag(@import("diagnostic_read.zig").ActionEdge) } },
+        .observed_at = max,
+        .retry_due_ms = max,
+        .settled = false,
+        .evidence = .{ .primary = fact, .renewal = fact, .cleanup = fact.cause, .capture = Worst.tag(diagnostics.Capture), .dropped = std.math.maxInt(u16) },
+    };
     const values = [_]protocol.ActivityItem.Value{
         .{ .admission = .{ .admission = max, .key = key, .turn = max, .state = Worst.tag(@FieldType(protocol.ActivityItem.Message, "state")), .content = .{ .value = reference }, .admitted_at = max, .origin = .{ .peer = peer } } },
         .{ .user = .{ .admission = max, .key = key, .turn = max, .state = Worst.tag(@FieldType(protocol.ActivityItem.Message, "state")), .content = .{ .value = reference }, .admitted_at = max, .origin = .{ .peer = peer } } },
         .{ .assistant = .{ .content = .{ .value = reference }, .final = false } },
         .{ .call = .{ .position = max, .operation = max, .turn = max, .call_ordinal = max, .action = max, .rejection = Worst.tag(protocol.ProposalRejection), .fields = @splat(field), .description = .{ .bytes = @splat(1), .len = CallText.max_description_bytes }, .tool = .{ .bytes = @splat(1), .len = CallText.max_tool_bytes }, .server = .{ .bytes = @splat(1), .len = CallText.max_server_bytes } } },
-        .{ .tool_result = .{ .content = .{ .value = reference }, .presentation = presentation, .call = 1, .input = .unavailable } },
+        .{ .tool_result = .{ .content = .{ .value = reference }, .presentation = presentation, .call = max, .input = .{ .value = reference }, .diagnostic = widest_row } },
         .{ .hosted_call = .{ .presentation = presentation, .action = hosted_worst } },
-        .{ .turn_ended = .{ .session = .{ .bytes = session.bytes[0..6].*, .len = 6 }, .turn = max, .operation = max, .ending = Worst.tag(protocol.TurnEnding), .code = code, .content = .{ .value = reference }, .report = worst_report } },
+        .{ .turn_ended = .{ .session = .{ .bytes = session.bytes[0..6].*, .len = 6 }, .turn = max, .operation = max, .ending = Worst.tag(protocol.TurnEnding), .code = code, .content = .{ .value = reference }, .report = worst_report, .timer_source = .{ .action_id = max, .ordinal = max, .settings_revision = max }, .diagnostic = widest_row } },
         .{ .stop = .{ .key = key, .turn = max, .cutoff = max, .completion = Worst.tag(protocol.SessionStopCompletion) } },
         .{ .received = .{ .admission = max, .key = key, .turn = max, .state = Worst.tag(@FieldType(protocol.ActivityItem.Message, "state")), .content = .{ .value = reference }, .admitted_at = max, .origin = .{ .peer = peer } } },
         .{ .approval_requested = .{ .session = .{ .bytes = session.bytes[0..6].*, .len = 6 }, .action = max, .operation = max, .call_ordinal = max, .description = .{ .bytes = @splat(1), .len = CallText.max_description_bytes }, .tool = .{ .bytes = @splat(1), .len = CallText.max_tool_bytes }, .server = .{ .bytes = @splat(1), .len = CallText.max_server_bytes } } },

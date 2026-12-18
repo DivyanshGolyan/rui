@@ -33,11 +33,26 @@ const field = @import("wire_field.zig");
 const Decimal = field.JsonString(20);
 const CauseTag = std.meta.Tag(diagnostic.Cause);
 
+const small_digits = std.fmt.count("{d}", .{std.math.maxInt(u16)});
+const small_id_bytes = small_digits + 2;
+
 const CauseJson = struct {
     value: diagnostic.Cause,
     pub const openapi_name = "DiagnosticCause";
     pub const json_shape = .{ "{\"kind\":\"", H{ .tag = CauseTag }, "\",\"detail\":", H{ .optional_string = 32 }, ",\"http\":", H.optional_id, "}" };
-    pub const max_json_bytes = protocol.shapeBytes(json_shape);
+    pub const max_json_bytes = blk: {
+        var largest = 0;
+        const variants = @typeInfo(diagnostic.Cause).@"union";
+        for (variants.field_names, variants.field_types) |name, Payload| {
+            const detail = switch (Payload) {
+                void, u16 => "null".len,
+                else => H.maxBytes(.{ .optional_tag = Payload }),
+            };
+            const http = if (Payload == u16) small_id_bytes else "null".len;
+            largest = @max(largest, name.len + detail + http);
+        }
+        break :blk protocol.shapeBytes(json_shape) - H.maxBytes(.{ .tag = CauseTag }) - H.maxBytes(.{ .optional_string = 32 }) - H.maxBytes(.optional_id) + largest;
+    };
 
     pub fn writeJson(self: CauseJson, out: *std.Io.Writer) !void {
         const detail: ?[]const u8 = switch (self.value) {
@@ -76,7 +91,7 @@ const FactJson = struct {
     value: diagnostic.Fact,
     pub const openapi_name = "DiagnosticFact";
     pub const json_shape = .{ "{\"cause\":", H{ .json = CauseJson }, ",\"effect\":\"", H{ .tag = diagnostic.Effect }, "\",\"status\":", H.optional_id, ",\"declaration\":", H.optional_id, "}" };
-    pub const max_json_bytes = protocol.shapeBytes(json_shape);
+    pub const max_json_bytes = protocol.shapeBytes(json_shape) - 2 * H.maxBytes(.optional_id) + 2 * small_id_bytes;
 
     pub fn writeJson(self: FactJson, out: *std.Io.Writer) !void {
         const fact = self.value;
@@ -101,7 +116,7 @@ pub const EvidenceJson = struct {
     value: diagnostic.Evidence,
     pub const openapi_name = "DiagnosticEvidence";
     pub const json_shape = .{ "{\"primary\":", H{ .json = FactJson }, ",\"renewal\":", H{ .optional_json = FactJson }, ",\"cleanup\":", H{ .optional_json = CauseJson }, ",\"capture\":\"", H{ .tag = diagnostic.Capture }, "\",\"dropped\":\"", H.decimal, "\"}" };
-    pub const max_json_bytes = protocol.shapeBytes(json_shape);
+    pub const max_json_bytes = protocol.shapeBytes(json_shape) - H.maxBytes(.decimal) + small_digits;
 
     pub fn writeJson(self: EvidenceJson, out: *std.Io.Writer) !void {
         const v = self.value;
@@ -136,8 +151,7 @@ pub fn writeRows(out: *std.Io.Writer, rows: []const read.Row, token: ?address.To
     try protocol.writeShape(out, page_head, .{});
     for (rows, 0..) |row, i| {
         if (i != 0) try out.writeByte(',');
-        const key = Key.of(row.subject);
-        try protocol.writeShape(out, row_shape, .{ row.observed_at, key.owner, key.id, key.occurrence, row.retry_due_ms, row.claimed, row.settled, if (row.evidence) |e| EvidenceJson{ .value = e } else null });
+        try (RowJson{ .value = row }).writeJson(out);
     }
     try protocol.writeShape(out, page_tail, .{if (token) |*t| t.slice() else null});
 }
@@ -152,7 +166,24 @@ fn timestamp(value: Decimal) !u64 {
     return n;
 }
 
-const WireRow = struct {
+pub const RowJson = struct {
+    value: read.Row,
+    pub const openapi_name = "DiagnosticRow";
+    pub const json_shape = row_shape;
+    pub const max_json_bytes = protocol.shapeBytes(row_shape);
+
+    pub fn optional(value: ?read.Row) ?RowJson {
+        return if (value) |row| .{ .value = row } else null;
+    }
+
+    pub fn writeJson(self: RowJson, out: *std.Io.Writer) !void {
+        const row = self.value;
+        const key = Key.of(row.subject);
+        try protocol.writeShape(out, row_shape, .{ row.observed_at, key.owner, key.id, key.occurrence, row.retry_due_ms, row.claimed, row.settled, if (row.evidence) |e| EvidenceJson{ .value = e } else null });
+    }
+};
+
+pub const WireRow = struct {
     observed_at: Decimal,
     owner: field.JsonEnum(address.Owner),
     id: Decimal,
@@ -162,7 +193,7 @@ const WireRow = struct {
     settled: bool,
     evidence: ?EvidenceJson.Wire,
 
-    fn parse(self: *const WireRow) !read.Row {
+    pub fn parse(self: *const WireRow) !read.Row {
         const key: Key = .{ .owner = self.owner.value, .id = try field.decimalId(self.id, false), .occurrence = try field.decimalId(self.occurrence, true) };
         const subject = key.subjectOf() catch return error.InvalidResponse;
         if (!self.settled and !self.claimed) return error.InvalidResponse;
@@ -280,4 +311,21 @@ test "diagnostics refuse a fourth attempt that claims another credential exchang
     var out = std.Io.Writer.fixed(&bytes);
     try writePage(&out, "store", &page);
     try std.testing.expectError(error.InvalidResponse, parsePage(out.buffered(), "store", &query));
+}
+
+test "diagnostics page fits a full set of populated evidence rows" {
+    var page: read.Page = .{ .count = read.Page.capacity };
+    const fact: diagnostic.Fact = .{ .cause = .{ .provider = .unsupported_output }, .effect = .answered, .status = 503, .declaration = std.math.maxInt(u16) };
+    for (&page.rows, 1..) |*row, operation| row.* = .{
+        .subject = .{ .model = .{ .operation = operation, .attempt = 1 } },
+        .observed_at = std.math.maxInt(i64),
+        .retry_due_ms = std.math.maxInt(i64),
+        .claimed = true,
+        .evidence = .{ .primary = fact, .renewal = fact, .cleanup = fact.cause, .capture = .inapplicable, .dropped = std.math.maxInt(u16) },
+    };
+    var bytes: [max_bytes]u8 = undefined;
+    var out = std.Io.Writer.fixed(&bytes);
+    try writePage(&out, "store", &page);
+    const decoded = try parsePage(out.buffered(), "store", &.{});
+    try std.testing.expectEqualDeep(page.rows, decoded.rows);
 }
