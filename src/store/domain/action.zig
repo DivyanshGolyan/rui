@@ -775,29 +775,7 @@ test "a Bash action launch requires bytes and preserves the certified arguments 
     }
 }
 
-pub const ArgumentsHead = struct {
-    content: ?ContentReference = null,
-    len: u16 = 0,
-    bytes: [2048]u8 = undefined,
-
-    pub fn start(head: *ArgumentsHead, content: ContentReference) void {
-        head.* = .{ .content = content };
-    }
-
-    pub fn keep(head: *ArgumentsHead, start_at: u64, bytes: []const u8) void {
-        if (start_at >= head.bytes.len) return;
-        const at: usize = @intCast(start_at);
-        const count = @min(bytes.len, head.bytes.len - at);
-        @memcpy(head.bytes[at..][0..count], bytes[0..count]);
-        head.len = @intCast(at + count);
-    }
-
-    pub fn of(head: *const ArgumentsHead, stored: content_domain.StoredContent) []const u8 {
-        const content = head.content orelse return &.{};
-        const same = content.length == stored.reference.length and std.mem.eql(u8, &content.digest, &stored.reference.digest);
-        return if (same) head.bytes[0..head.len] else &.{};
-    }
-};
+pub const ArgumentsHead = @import("output_fields.zig").ArgumentsHead;
 
 pub const BashOffer = struct {
     timeout_ms: u64,

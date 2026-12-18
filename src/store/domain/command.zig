@@ -1012,7 +1012,7 @@ fn messageOutcome(buffer: []u8, target: []const u8, reply: *const Reply) ![]cons
 
 pub const ReceiveAgentMessage = struct {
     pub const path: transition.Path = .edge;
-    pub const rounds = transition.rounds(.{ .facts = .{.always}, .skill = .{.paged} });
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .payload = .{.paged}, .skill = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(t: *const ReceiveAgentMessage) transition.Owner {
@@ -1044,9 +1044,9 @@ pub const ReceiveAgentMessage = struct {
             return .{ .round = .facts };
         };
         switch (at) {
-            .facts => {
+            .facts, .payload => {
                 if (try scratch.receipts.reply(mail) != null) return .{ .done = .replayed };
-                try t.decide(r);
+                if (!try t.decide(r)) return .{ .round = .payload };
                 r.peerChanged();
             },
             .skill => if (!try scratch.skills.save(r, r.faults())) return .{ .round = .skill },
@@ -1056,7 +1056,7 @@ pub const ReceiveAgentMessage = struct {
         return .commit;
     }
 
-    fn decide(t: *ReceiveAgentMessage, r: *transition.Round(ReceiveAgentMessage)) !void {
+    fn decide(t: *ReceiveAgentMessage, r: *transition.Round(ReceiveAgentMessage)) !bool {
         const mail = t.input.mail;
         const key = mail.local_key.slice();
         const reach = reachTarget(mail.target(), key, if (t.receiver) |*row| row else null);
@@ -1072,19 +1072,22 @@ pub const ReceiveAgentMessage = struct {
         if (failedSkill(t.input.captured)) |failure| return t.refuse(r, switch (failure.code) {
             inline else => |code| @field(MessageRefusal, @tagName(code)),
         });
+        if (r.faults().content_import) return error.InjectedContentImportFailure;
+        const text_id = try content_domain.ContentCopy.saveBytes(r, &t.content, t.bytes) orelse return false;
         const receiver = &t.receiver.?.session;
         if (reach == .restore_and_admit) archive_membership.restore(r, receiver.*);
-        const text_id = try content_parts.Saving.saveBytes(r, &t.content, t.bytes, r.faults());
         const admission_id = try admitFromSession(r, mail.row.origin_ref.slice(), receiver, key, text_id, &mailDigest(mail), null, &.{ .accepted = true }, skillTotals(t.input.captured), t.content.sized());
         t.input.scratch.skills = .of(admission_id, receiver, boundOf(t.input.captured));
+        return true;
     }
 
-    fn refuse(t: *ReceiveAgentMessage, r: *transition.Round(ReceiveAgentMessage), code: MessageRefusal) !void {
+    fn refuse(t: *ReceiveAgentMessage, r: *transition.Round(ReceiveAgentMessage), code: MessageRefusal) !bool {
         const mail = t.input.mail;
         const key = if (t.input.scratch.receipts.local != null) mail.key.slice() else mail.local_key.slice();
         const diagnostic = if (code.needsDiagnostic()) try content_parts.Saving.saveBytes(r, &t.content, t.bytes, r.faults()) else null;
         try t.refusal.code.set(@tagName(code));
         try queueCommand(r, key, .message, mail.target(), &mailDigest(mail), null, diagnostic, &t.refusal, .{});
+        return true;
     }
 
     pub fn committed(_: *const ReceiveAgentMessage) Result {
@@ -1577,7 +1580,9 @@ pub const StartAgent = struct {
         .catalog = .{.paged},
         .publication = .{.branch},
         .outcome = .{.always},
+        .task = .{.paged},
         .skill = .{.paged},
+        .result = .{.paged},
         .post = .{.paged},
     });
     pub const round_budget = 3;
@@ -1648,7 +1653,8 @@ pub const StartAgent = struct {
             .creation => return t.apply(r, .creation),
             .catalog => return t.apply(r, .catalog),
             .publication => return t.apply(r, .publication),
-            .outcome => return t.settle(r),
+            .outcome, .task => return t.settle(r),
+            .result => return t.resolve(r),
             .skill => return t.saveSkill(r),
             .post => return t.post(r),
         }
@@ -1778,7 +1784,8 @@ pub const StartAgent = struct {
 
     noinline fn settle(t: *StartAgent, r: *transition.Round(StartAgent)) !transition.Next(StartAgent) {
         if (t.input.plan) |plan| if (plan.frozen != null) {
-            plan.task_id = try content_parts.Saving.saveBytes(r, &t.message, t.input.task, r.faults());
+            if (r.faults().content_import) return error.InjectedContentImportFailure;
+            plan.task_id = try content_domain.ContentCopy.saveBytes(r, &t.message, t.input.task) orelse return .{ .round = .task };
             plan.payload = .{ .importing = try .init(r.declarationArena(), boundOf(t.input.captured)) };
             return t.saveSkills(r);
         };
@@ -1786,10 +1793,10 @@ pub const StartAgent = struct {
             if (r.faults().content_import) return error.InjectedContentImportFailure;
             return t.resolve(r);
         };
-        content_domain.foundPair(&t.rows, &t.message, &t.outcome);
+        if (t.message.found == null) content_domain.foundPair(&t.rows, &t.message, &t.outcome);
         if (r.faults().content_import) return error.InjectedContentImportFailure;
         const task = t.input.task;
-        const text_id = try content_parts.Saving.saveBytes(r, &t.message, task, r.faults());
+        const text_id = try content_domain.ContentCopy.saveBytes(r, &t.message, task) orelse return .{ .round = .task };
         const digest = startAgentDigest(&content_string.digest(task));
         t.admission_id = try admitAgentTask(r, &t.facts.?.session.ref, applied, t.key, text_id, &digest, &t.answer, skillTotals(t.input.captured), t.message.sized());
         t.later = .{ .skills = .of(t.admission_id, &applied.head, boundOf(t.input.captured)) };
@@ -1819,7 +1826,7 @@ pub const StartAgent = struct {
     }
 
     fn resolve(t: *StartAgent, r: *transition.Round(StartAgent)) !transition.Next(StartAgent) {
-        const outcome_id = try content_domain.singleChunk(r, &t.outcome, t.result);
+        const outcome_id = try content_domain.ContentCopy.saveBytes(r, &t.outcome, t.result) orelse return .{ .round = .result };
         const result: action_domain.LocalResult = if (t.applied != null) .{
             .code = .succeeded,
             .content_id = outcome_id,
@@ -3512,18 +3519,18 @@ pub const DecidePermission = struct {
         t.rejection = decisionRejection(command, t.input.target, t.action, t.input.denial_reason != null, t.external_eligible);
         t.answer = .{ .accepted = t.rejection == null };
         if (t.rejection) |code| try t.answer.code.set(@tagName(code));
-        if (t.rejection == null and command.decision == .deny) {
+        const denied_id = if (t.rejection == null and command.decision == .deny) denied: {
             if (r.faults().content_import) return error.InjectedContentImportFailure;
-            _ = try content_domain.ContentCopy.saveBytes(r, &t.content, t.input.denial_reason orelse denial_text) orelse return .{ .round = .payload };
-        }
+            break :denied try content_domain.ContentCopy.saveBytes(r, &t.content, t.input.denial_reason orelse denial_text) orelse return .{ .round = .payload };
+        } else null;
         try queueCommand(r, command.key.slice(), .permission_decision, session, &t.digest, null, null, &t.answer, .{ .action_id = command.action_id, .decision = command.decision });
-        if (t.rejection == null) try t.applyDecision(r);
+        if (t.rejection == null) try t.applyDecision(r, denied_id);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         t.trace = r.faults().control_trace;
         return .commit;
     }
 
-    fn applyDecision(t: *DecidePermission, r: *transition.Round(DecidePermission)) !void {
+    fn applyDecision(t: *DecidePermission, r: *transition.Round(DecidePermission), denied_id: ?u64) !void {
         const command = t.input.command;
         const found = &t.action.?;
         const head = found.session;
@@ -3534,7 +3541,7 @@ pub const DecidePermission = struct {
             },
             .deny => {
                 const positions = try r.positions(head);
-                const content_id = t.content.found.?.content_id.get();
+                const content_id = denied_id.?;
                 const position = try positions.take(1);
                 if (!found.background) positions.added(.{ .result = t.content.sized() });
                 r.write(deny_action, .{ .action_id = command.action_id, .content_id = content_id, .position = position, .session = head });

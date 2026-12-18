@@ -364,6 +364,7 @@ const carried_rows = 2 + 2 + 2;
 pub const InsertedContent = struct { digest: [32]u8, length: u64, private: bool, content_id: u64 };
 
 pub const ContentSink = engine.ContentSink;
+pub const wide_capacity = 512;
 pub const ContentRow = engine.ContentRow;
 
 pub const poison_byte = 0xAA;
@@ -613,7 +614,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         pub fn reserveWidePass(a: *Self) void {
             comptime std.debug.assert(mode == .settlement);
-            if (a.resumable) a.expand(512);
+            if (a.resumable) a.expand(wide_capacity);
         }
 
         fn expand(a: *Self, limit: u16) void {

@@ -1169,3 +1169,49 @@ test "skills creation and both reloads page fresh catalogs across MySQL queue an
         }
     }
 }
+
+test "variable core, skill and find_tools outcomes page across MySQL queue and packet boundaries" {
+    const chunk: usize = @import("../schema.zig").content_chunk_bytes;
+    const queue = @import("../pass_plan.zig").capacity(.write) * chunk;
+    const packet = @import("../wire/mysql_connection.zig").batch_bytes / 2;
+    for ([_]usize{ queue - 1, queue + 1, packet - 4096, packet + 1 }) |length| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try @import("../mysql_testing.zig").openLive(&storage, &tmp);
+        defer storage.close() catch unreachable;
+        var path: [protocol.max_workspace_bytes]u8 = undefined;
+        var create = try completeConfiguration("wide-tools", "", try canonicalCwd(std.testing.io, &path), "model-a");
+        create.configuration.tools = try .of(&.{ "find_tools", "skill", "start_agent" });
+        const session = (try storage.configure(&create, .{})).accepted.session;
+        try submitTestMessage(&storage, &tmp, "input", "key", session.slice(), "use tools");
+        const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        const calls = [_]TestingCall{
+            .{ .item_id = "find", .name = "find_tools", .encoded_call_id = "find", .decoded_call_id = "find", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+            .{ .item_id = "skill", .name = "skill", .encoded_call_id = "skill", .decoded_call_id = "skill", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+            .{ .item_id = "core", .name = "skill", .encoded_call_id = "core", .decoded_call_id = "core", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+            .{ .item_id = "start", .name = "start_agent", .encoded_call_id = "start", .decoded_call_id = "start", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+        };
+        try settleCallsForTesting(&storage, &tmp, model, "calls", &calls);
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const text = try arena.allocator().alloc(u8, length);
+        for (0..4) |index| {
+            const input = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+            @memset(text, @intCast('a' + index));
+            switch (index) {
+                0 => {
+                    const words: @import("../../find_tools_words.zig").FindTools = .{ .count = 0, .report = text };
+                    try std.testing.expect(try storage.findTools(input.binding, arena.allocator(), &words, null, .{}));
+                },
+                1 => try std.testing.expect(try storage.settleSkillTool(input.binding, arena.allocator(), &.{ .invocation = text }, .{})),
+                2 => try std.testing.expect(try storage.succeedCoreCall(input.binding, text, .{})),
+                else => {
+                    var spec = try testingAgentSpec(&.{}, "ask");
+                    try std.testing.expect(try storage.startAgent(input.binding, session.slice(), text, true, &spec, null, .{}) == .started);
+                },
+            }
+            try @import("content.zig").expectStoredBytes(&storage, text);
+        }
+    }
+}

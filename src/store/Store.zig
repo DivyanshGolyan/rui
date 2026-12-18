@@ -3322,6 +3322,7 @@ pub const Store = struct {
             .batch = self.settlementBatch(),
             .imported = if (imported) |*item| item else null,
         } };
+        defer settlement.deinit();
         return entry.finishTransaction(Ordinary.model_success, faults, transition.run(&entry, Settle, &settlement, faults));
     }
 

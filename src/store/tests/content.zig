@@ -261,7 +261,7 @@ test "content readers hold no decode window" {
 const ImportRange = struct {
     const transition = @import("../transition.zig");
     const custody = @import("../../content_custody.zig");
-    pub const rounds = transition.rounds(.{ .lookup = .{.always} });
+    pub const rounds = transition.rounds(.{ .lookup = .{.always}, .copy = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = .lookup;
@@ -281,7 +281,7 @@ const ImportRange = struct {
             content_domain.lookup(r, &self.value);
             return .{ .round = .lookup };
         }
-        self.id = try content_domain.importRange(r, std.testing.io, self.input.range, &self.value, self.input.faults);
+        self.id = try content_domain.ContentCopy.savePart(r, std.testing.io, self.input.range, &self.value, self.input.faults) orelse return .{ .round = .copy };
         return .commit;
     }
 
@@ -418,7 +418,7 @@ const ImportSequence = struct {
 
     pub fn step(self: *ImportSequence, r: *transition.Round(ImportSequence), ran: ?rounds.At) !transition.Next(ImportSequence) {
         if (ran != null) {
-            _ = try content_domain.importRange(r, std.testing.io, self.part.range, &self.value, .{});
+            _ = try content_domain.ContentCopy.savePart(r, std.testing.io, self.part.range, &self.value, .{}) orelse return .{ .round = .lookup };
             self.imported += 1;
         } else self.cursor = self.input.cursor();
         self.part = (try self.cursor.?.next()) orelse return .commit;
@@ -646,7 +646,7 @@ fn expectPagedPayload(kind: Payload) !void {
     }
 }
 
-fn expectStoredBytes(storage: *Store, text: []const u8) !void {
+pub fn expectStoredBytes(storage: *Store, text: []const u8) !void {
     const length = text.len;
     var reader: ContentReader = undefined;
     reader.open(try storage.openContent(.{ .length = length, .digest = protocol.contentDigest(text) }));

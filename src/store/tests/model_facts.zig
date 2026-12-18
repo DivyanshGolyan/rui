@@ -318,7 +318,7 @@ test "saved model facts replace generations and hide removed ids" {
 }
 
 test "model facts publish once across the queue boundary and update a repeated ID" {
-    const width = @import("../pass_plan.zig").capacity(.write);
+    const width = comptime @import("../pass_plan.zig").capacity(.write);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;

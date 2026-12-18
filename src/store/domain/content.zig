@@ -428,6 +428,14 @@ pub fn singleChunk(a: anytype, value: *Import, bytes: []const u8) !u64 {
     return writeBytes(a, value, bytes, .tracked);
 }
 
+pub fn writeTransient(a: anytype, id: u64, bytes: []const u8) !void {
+    if (bytes.len == 0) return;
+    if (bytes.len > ContentCopy.chunk) return error.ContentTooLarge;
+    const sink = try a.contentSink(id, bytes.len);
+    defer sink.close();
+    try sink.write(bytes, 0);
+}
+
 fn writeBytes(a: anytype, value: *Import, bytes: []const u8, policy: Policy) !u64 {
     std.debug.assert(bytes.len == value.length);
     const slot = try acquireSlot(a, value, policy);
@@ -578,13 +586,14 @@ noinline fn importBorrowed(a: anytype, field: *const content_custody.ContentFiel
 pub fn importSealed(a: anytype, io: std.Io, field: *const content_custody.ContentField, value: *Import, faults: Faults) !u64 {
     std.debug.assert(field.state == .value);
     if (value.streamed) return value.found.?.content_id.get();
+    if (a.batchesContent() and value.length > ContentCopy.chunk) return error.ContentTooLarge;
     if (field.borrowedBytes()) |bytes| return importBorrowed(a, field, bytes, value);
     if (field.sealedRange()) |range| return importRangeSlot(a, io, range, try importSlot(a, value), faults);
     if (field.length != 0 or !std.mem.eql(u8, &content_string.digest(""), &field.digest)) return error.MissingContentCustody;
     return @intCast((try importSlot(a, value)).id);
 }
 
-pub fn importRange(a: anytype, io: std.Io, range: content_custody.Range, value: *Import, faults: Faults) !u64 {
+fn importRange(a: anytype, io: std.Io, range: content_custody.Range, value: *Import, faults: Faults) !u64 {
     std.debug.assert(!value.private and value.length == range.length and std.mem.eql(u8, &value.digest, &range.digest));
     const slot = try acquireSlot(a, value, .sequential);
     return importRangeSlot(a, io, range, slot, faults);
@@ -675,6 +684,37 @@ pub const ContentCopy = struct {
 
     fn needsPages(a: anytype, value: *const Import) bool {
         return !value.streamed and value.length > chunk and a.batchesContent();
+    }
+
+    pub fn begin(copy: *ContentCopy, a: anytype, id: u64, value: *const Import) !void {
+        if (value.form == .parts) copy.hash = parts.Digest.init().hash;
+        copy.sink = try a.contentSink(id, value.length);
+    }
+
+    pub fn position(copy: *const ContentCopy) u64 {
+        return copy.offset;
+    }
+
+    pub fn generate(copy: *ContentCopy, a: anytype, id: u64, value: *const Import, source: anytype) !bool {
+        errdefer copy.close();
+        var window: [import_window_bytes]u8 = undefined;
+        while (copy.offset < value.length) {
+            const n: usize = @intCast(@min(chunk, value.length - copy.offset));
+            if (copy.sink != null and a.batchesContent() and !try a.chunkFits(id, copy.offset / chunk, n)) return true;
+            const end = copy.offset + n;
+            while (copy.offset < end) {
+                const wanted: usize = @intCast(@min(window.len, end - copy.offset));
+                const count = try source.read(window[0..wanted]);
+                if (count == 0) return error.ContentChanged;
+                copy.hash.update(window[0..count]);
+                if (copy.sink) |sink| try sink.write(window[0..count], copy.offset);
+                copy.offset += count;
+            }
+        }
+        if (try source.read(window[0..1]) != 0 or !std.mem.eql(u8, &copy.hash.finalResult(), &value.digest)) return error.ContentChanged;
+        copy.close();
+        copy.* = .{};
+        return false;
     }
 
     fn advance(a: anytype, value: *Import, input: Input, policy: Policy) !bool {

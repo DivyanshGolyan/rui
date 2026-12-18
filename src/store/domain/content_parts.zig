@@ -116,29 +116,44 @@ pub const Saving = struct {
         self.part = .{ .digest = range.digest, .length = range.length, .private = false };
     }
 
-    noinline fn writeManifest(self: *Saving, a: anytype) !void {
-        const sink = try a.contentSink(self.content_id, self.value.length);
-        defer sink.close();
-        try self.writeManifestTo(sink);
-    }
+    const ManifestSource = struct {
+        cursor: capture.Cursor,
+        skip: u64,
+        encoder: parts.Manifest.Encoder = .{},
+        entry: [parts.Manifest.max_entry_bytes]u8 = undefined,
+        length: usize = 0,
+        trailer: bool = false,
 
-    noinline fn writeManifestTo(self: *Saving, sink: anytype) !void {
-        const loan = self.source.captured;
-        var cursor = loan.cursor();
-        var encoder: parts.Manifest.Encoder = .{};
-        var entry: [parts.Manifest.max_entry_bytes]u8 = undefined;
-        var offset: u64 = 0;
-        while (try cursor.next()) |selected| {
-            const identity: parts.Identity = .{ .length = selected.range.length, .digest = selected.range.digest, .kind = selected.kind };
-            const bytes = try encoder.append(&identity, &entry);
-            try sink.write(bytes, offset);
-            offset += bytes.len;
+        pub fn read(source: *ManifestSource, dest: []u8) !usize {
+            while (source.skip >= source.length) {
+                if (source.trailer) return 0;
+                source.skip -= source.length;
+                if (try source.cursor.next()) |selected| {
+                    const identity: parts.Identity = .{ .length = selected.range.length, .digest = selected.range.digest, .kind = selected.kind };
+                    source.length = (try source.encoder.append(&identity, &source.entry)).len;
+                } else {
+                    std.mem.writeInt(u64, source.entry[0..parts.Manifest.trailer_bytes], source.encoder.digest.count, .big);
+                    source.length = parts.Manifest.trailer_bytes;
+                    source.trailer = true;
+                }
+            }
+            const start: usize = @intCast(source.skip);
+            const n = @min(dest.len, source.length - start);
+            @memcpy(dest[0..n], source.entry[start..][0..n]);
+            source.skip += n;
+            return n;
         }
-        var trailer: [parts.Manifest.trailer_bytes]u8 = undefined;
-        std.mem.writeInt(u64, &trailer, encoder.digest.count, .big);
-        try sink.write(&trailer, offset);
-        const actual = try encoder.finish();
-        if (actual != .parts or actual.parts.length != self.value.length or !std.mem.eql(u8, &actual.parts.digest, &self.value.digest)) return error.ContentChanged;
+    };
+
+    noinline fn writeManifest(self: *Saving, a: anytype) !bool {
+        var local: content.ContentCopy = .{};
+        const copy = if (a.batchesContent() and self.value.length > @import("../schema.zig").content_chunk_bytes) try a.contentCopy() else &local;
+        if (self.content_id == 0) {
+            self.content_id = try content.insertRow(a, &self.value);
+            try copy.begin(a, self.content_id, &self.value);
+        }
+        var source: ManifestSource = .{ .cursor = self.source.captured.cursor(), .skip = copy.position() };
+        return copy.generate(a, self.content_id, &self.value, &source);
     }
 
     pub fn step(self: *Saving, a: anytype, io: std.Io, faults: core.Faults) !Step {
@@ -177,8 +192,7 @@ pub const Saving = struct {
                     self.stage = .done;
                     return .{ .saved = .{ .content_id = self.content_id, .reference = self.reference } };
                 }
-                self.content_id = try content.insertRow(a, &self.value);
-                try self.writeManifest(a);
+                if (try self.writeManifest(a)) return .round;
                 self.stage = .part;
                 return self.savePart(a, io, faults);
             },
