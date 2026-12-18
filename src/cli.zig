@@ -133,6 +133,7 @@ fn run(init: std.process.Init) !void {
         .host_check_connection => return @import("host_start.zig").runDraftConnectionCheck(init),
         .root_help => return std.Io.File.stdout().writeStreamingAll(init.io, usage_text),
         .version => return std.Io.File.stdout().writeStreamingAll(init.io, @import("build_identity.zig").versionLine()),
+        .profile => |request| return runProfile(init, request),
         .upgrade => |request| return runUpgrade(init, request),
         .publish_install => |tail| return publishInstall(init, tail),
         .installation => |kind| switch (kind) {
@@ -846,6 +847,174 @@ fn writeDefaultsJson(io: std.Io, facts: *const defaults_report.Facts) !void {
     const writer = output.init(io, .stdout);
     try defaults_report.writeJson(writer, facts);
     try output.finish();
+}
+
+const profile_usage =
+    \\Usage: rui profile status | enable [--limit-mib N] | disable | read [--last N] | clear
+    \\       rui profile record (local SDK timing stream on stdin)
+    \\Record local client timings and available Host timings until disabled.
+    \\Enable before starting Rui or use Settings > Profiling in an open client.
+    \\The oldest records expire first. Limit: 1-4096 MiB (default 256).
+    \\Read the last 1-100000 records (default 100). Clear deletes recording history.
+    \\
+;
+
+noinline fn runProfile(init: std.process.Init, request: cli_invocation.Profile) !void {
+    failure_held.resource = "profile";
+    failure_held.operation = @tagName(request);
+    switch (request) {
+        .help => return std.Io.File.stdout().writeStreamingAll(init.io, profile_usage),
+        .invalid => {
+            stderr.diagnosticBytes(profile_usage);
+            return error.InvalidInvocation;
+        },
+        else => {},
+    }
+    const home = init.environ_map.get("HOME") orelse return error.HomeUnavailable;
+    var buffer: [4096]u8 = undefined;
+    var output = std.Io.File.stdout().writerStreaming(init.io, &buffer);
+    profileCommand(init.io, home, init.arena.allocator(), request, &output.interface) catch |err| {
+        if (err == error.InvalidInvocation or err == error.Reported) return err;
+        stderr.diagnostic("rui: profile {s} failed. {s}\n", .{ @tagName(request), @import("profile.zig").advice(err) });
+        return error.Reported;
+    };
+    try output.interface.flush();
+}
+
+fn profileCommand(io: std.Io, home: []const u8, allocator: std.mem.Allocator, request: cli_invocation.Profile, writer: *std.Io.Writer) !void {
+    const profile = @import("profile.zig");
+    switch (request) {
+        .help, .invalid => unreachable,
+        .status => {},
+        .enable => |limit| try profile.enable(io, home, limit),
+        .disable => try profile.disable(io, home),
+        .clear => try profile.clear(io, home),
+        .record => {
+            switch (try recordProfile(io, home, writer)) {
+                .finished => return,
+                .disabled => stderr.diagnosticBytes("rui: run rui profile enable before connecting the SDK.\n"),
+                .malformed => stderr.diagnosticBytes("rui: invalid timing stream. Use the matching Rui SDK.\n"),
+            }
+            return error.InvalidInvocation;
+        },
+        .read => |count| return profile.writeRecent(io, home, allocator, count, writer),
+    }
+    const status = try profile.status(io, home, allocator);
+    try std.json.Stringify.value(status, .{ .escape_unicode = true }, writer);
+    try writer.writeByte('\n');
+}
+
+const RecordingResult = enum { finished, disabled, malformed };
+
+fn recordProfile(io: std.Io, home: []const u8, writer: *std.Io.Writer) !RecordingResult {
+    const profile = @import("profile.zig");
+    try profile.startPinned(io, home);
+    const result = readProfileStream(writer);
+    if (!profile.stopChecked()) return error.Reported;
+    return result;
+}
+
+fn readProfileStream(writer: *std.Io.Writer) !RecordingResult {
+    const profile = @import("profile.zig");
+    if (!profile.enabled()) return .disabled;
+    try writer.writeAll("1\n");
+    try writer.flush();
+    var input = [_]std.posix.pollfd{.{ .fd = std.Io.File.stdin().handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    var buffer: [4096]u8 = undefined;
+    var line: [7 * 20 + 6]u8 = undefined;
+    var len: usize = 0;
+    while (profile.enabled() and !profile.writerFailed()) {
+        if (try std.posix.poll(&input, 1000) == 0) continue;
+        const n = try std.posix.read(input[0].fd, &buffer);
+        if (n == 0) return if (len == 0) .finished else .malformed;
+        for (buffer[0..n]) |byte| {
+            if (byte == '\n') {
+                if (!profile.enabled()) return .finished;
+                if (!ingestTiming(line[0..len])) return .malformed;
+                len = 0;
+            } else {
+                if (len == line.len) return .malformed;
+                line[len] = byte;
+                len += 1;
+            }
+        }
+    }
+    return .finished;
+}
+
+fn ingestTiming(line: []const u8) bool {
+    const profile = @import("profile.zig");
+    var fields: [7]u64 = undefined;
+    var count: usize = 0;
+    var parts = std.mem.splitScalar(u8, line, ',');
+    while (parts.next()) |part| {
+        if (count == fields.len or part.len == 0 or part.len > 20) return false;
+        for (part) |byte| if (!std.ascii.isDigit(byte)) return false;
+        fields[count] = std.fmt.parseInt(u64, part, 10) catch return false;
+        count += 1;
+    }
+    const attempt = fields[0];
+    if (count == 2 and attempt == 0 and fields[1] != 0) {
+        profile.drop(fields[1]);
+        return true;
+    }
+    if (attempt == 0 or (count != 4 and count != 7)) return false;
+    const started = fields[1];
+    const duration = fields[2];
+    const retry = fields[3];
+    if (started == 0 or retry > started or duration > std.math.maxInt(u64) - started) return false;
+    if (count == 7 and fields[6] > fields[5]) return false;
+    if (retry != 0) profile.span(retry, .client_retry, attempt, started - retry);
+    profile.recordAttempt(started, duration, attempt, if (count == 7) .{
+        .queue_ns = fields[4],
+        .handler_ns = fields[5],
+        .store_ns = fields[6],
+    } else null);
+    return true;
+}
+
+test "profile record validates the entire timing tuple before recording any phases" {
+    const profile = @import("profile.zig");
+    profile.testStart();
+    defer profile.testStop();
+    for ([_][]const u8{
+        "",                "1",             "0,0",              "1,2",      "0,1,2,0",                    "1,0,1,0",                    "1,2,3", "1,1,2,3", "1,1,2,0,4", "1,1,2,0,4,5",
+        "1,1,2,0,4,5,6,7", "1,1,2,0,4,5,6", "1,2,3,0,4,5,text", "1,2,+3,0", "1,2,18446744073709551616,0", "1,2,18446744073709551615,0",
+    }) |line| try std.testing.expect(!ingestTiming(line));
+    try std.testing.expect(ingestTiming("0,3"));
+    const start = profile.begin();
+    var example: [146]u8 = undefined;
+    try std.testing.expect(ingestTiming(try std.fmt.bufPrint(&example, "18446744073709551615,{d},42,0", .{start})));
+    try std.testing.expect(ingestTiming(try std.fmt.bufPrint(&example, "2,{d},43,{d},5,7,6", .{ start + 50, start })));
+    try std.testing.expectEqual(2, profile.testCount(.client_attempt));
+    inline for (.{ .client_retry, .host_unavailable, .host_queue, .host_handler, .host_store }) |phase|
+        try std.testing.expectEqual(1, profile.testCount(phase));
+}
+
+test "rui profile commands report persisted state and location in a temporary home" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = buffer[0..try tmp.dir.realPath(std.testing.io, &buffer)];
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const Case = struct { request: cli_invocation.Profile, enabled: bool };
+    for ([_]Case{
+        .{ .request = .status, .enabled = false },
+        .{ .request = .{ .enable = 1048576 }, .enabled = true },
+        .{ .request = .status, .enabled = true },
+        .{ .request = .disable, .enabled = false },
+        .{ .request = .clear, .enabled = false },
+    }) |case| {
+        var output: std.Io.Writer.Allocating = .init(allocator);
+        try profileCommand(std.testing.io, home, allocator, case.request, &output.writer);
+        const Report = struct { enabled: bool, path: []const u8, limit_bytes: u64 };
+        const report = try std.json.parseFromSliceLeaky(Report, allocator, output.written(), .{ .ignore_unknown_fields = true });
+        try std.testing.expectEqual(case.enabled, report.enabled);
+        try std.testing.expect(std.mem.startsWith(u8, report.path, home));
+        if (case.enabled) try std.testing.expectEqual(1048576, report.limit_bytes);
+    }
 }
 
 const upgrade_usage = "Usage: rui upgrade [--check] [--store PATH]\nInstall the latest published stable release in the managed user installation.\nRestart every running same-user Host with a supported launch; affects ALL Sessions across their Stores.\n--store selects the client context, not the restart scope.\n--check only observes, without installation, Host startup, restart or Store migration.\n";
@@ -2766,8 +2935,7 @@ fn configureCaptured(init: std.process.Init, requester: client.Requests, parsed:
 
     var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const target = try captureTarget(init, parsed, &directory_buffer);
-    var sender = requester;
-    sender.drop_reply = parsed.get("test-drop-reply");
+    const sender = requester.withTestDropReply(parsed.get("test-drop-reply"));
     var captured = try takeCapture(step, client.captureConfigure(io, input, target));
     const saved = captured.identity().*;
     const replay = captured.replay;
@@ -5202,6 +5370,7 @@ const usage_text =
 ++ "    Resources: " ++ resource_list ++ ".\n" ++
     \\  rui RESOURCE COMMAND --help
     \\    Installed operation help owns exact options. Help needs no Host or credentials.
+    \\  rui profile status | enable [--limit-mib N] | disable | read [--last N] | clear
     \\  rui upgrade [--check] [--store PATH]
     \\    Check/install published stable; restart every eligible running same-user Host.
     \\  rui --version

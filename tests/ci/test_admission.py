@@ -306,7 +306,7 @@ class AdmissionTest(unittest.TestCase):
         env = dict(DRAFT_RUN='false', CHANGE_KIND='documentation', PLAN_RESULT='success', POLICY_RESULT='skipped',
                    TARGETS='[]', COMPILE_TARGETS='[]', SPLIT='false', BUILD_RESULT='skipped',
                    UNIT_RESULT='skipped', NATIVE_RESULT='skipped', PR_JOB='false', PR_RESULT='skipped',
-                   TYPECHECK='false', TYPECHECK_RESULT='skipped', COMPILE_ONLY='false')
+                   TYPECHECK='false', TYPECHECK_RESULT='skipped', COMPILE_ONLY='false', EARLY_UNITS_RESULT='skipped')
 
         def run(values):
             return subprocess.run(['bash', '-euc', script], env=values,
@@ -330,7 +330,8 @@ class AdmissionTest(unittest.TestCase):
         env = dict(DRAFT_RUN='false', PLAN_RESULT='success', POLICY_RESULT='success', TARGETS='[]', COMPILE_TARGETS='[]', SPLIT='false',
                    BUILD_RESULT='skipped', UNIT_RESULT='skipped',
                    NATIVE_RESULT='skipped', TYPECHECK='false', TYPECHECK_RESULT='skipped',
-                   PR_JOB='false', PR_RESULT='skipped', COMPILE_ONLY='false')
+                   PR_JOB='false', PR_RESULT='skipped', COMPILE_ONLY='false',
+                   PROMOTION_HEAD='', EARLY_UNITS_RESULT='skipped')
         self.assertEqual(subprocess.run(['bash', '-euc', script], env=env).returncode, 0)
         for kind in ('', 'docs', 'unknown'):
             with self.subTest(kind=kind):
@@ -517,7 +518,7 @@ class AdmissionTest(unittest.TestCase):
         text = job(CHECK.read_text(), 'admission')
         self.assertIn("if: ${{ !cancelled() && github.event_name == 'pull_request' }}", text)
         required = ('plan', 'policy', 'macos', 'cache_execution', 'pr_linux', 'linux_build',
-                    'linux_build_unit', 'linux_suites', 'macos_typecheck')
+                    'linux_build_unit', 'linux_early_units', 'linux_suites', 'macos_typecheck')
         needs = re.search(r'(?m)^    needs: \[(.*?)\]$', text)[1].split(', ')
         self.assertCountEqual(needs, required)
         for name in required:
@@ -915,7 +916,8 @@ def plan(selection, *, event_name, draft, promotion, change_kind, compile_only, 
                 self.assertEqual(result.returncode, 0, result.stderr)
 
     @staticmethod
-    def aggregate(workflow, name, script, output, results, draft=False):
+    def aggregate(workflow, name, script, output, results, draft=False, promotion_head=''):
+        results = {'linux_early_units': 'skipped', **results}
         env = {}
         body = job(workflow, name)
         if name == 'admission':
@@ -929,6 +931,8 @@ def plan(selection, *, event_name, draft, promotion, change_kind, compile_only, 
                 env[key] = str(draft).lower()
             elif expression == 'github.token':
                 continue
+            elif expression == 'inputs.promotion-head':
+                env[key] = promotion_head
             else:
                 env[key] = results[expression.split('.')[1]]
         assert env

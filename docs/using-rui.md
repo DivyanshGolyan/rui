@@ -45,6 +45,27 @@ Select **Settings › Version** to check for and install a stable release.
 Upgrade installs the latest published stable release and uses the same restart-all owner as `rui host restart --all` for every eligible running same-user Host.
 Restart may interrupt Sessions across all eligible same-user Hosts, even when you set `--store`. With no running Hosts, Rui only installs the release.
 
+## Record slowdowns
+
+Open **Settings › Profiling** and choose **On** to start in this terminal. Or run `rui profile enable` before starting the terminal client. Profiling is off by default. The choice persists across launches under the same home directory until you turn it off. Reopen Settings to refresh the usage and Host status.
+
+Rui records timings locally in `~/.rui-profile/profile.bin`. It requests Host timings only for the participating client’s own requests. The recording excludes chat content, keystrokes, paths, credentials and real identifiers. Rui uploads nothing. Automatic hang reports work independently.
+
+```sh
+rui profile status
+rui profile read --last 200
+```
+
+Read while recording. `status` reports the location, bytes used, limit, record count, oldest and newest timestamps in Unix milliseconds, and gaps. `enabled` is the saved preference. A separate CLI process cannot verify a running terminal’s writer, so `local_writer` is `unknown` there. Check Settings in the affected terminal. A recording failure shows as incomplete and Rui warns if losses cannot be saved at shutdown. The on-disk counts exclude unflushed measurements and losses until the writer recovers. `evicted` counts records replaced as the file filled. `dropped` counts missed measurements. `read` prints a JSON status line followed by up to the requested number of timing records (default 100, maximum 100000). Durations are in nanoseconds.
+
+`host` reports coverage since enabling or clearing. `pending` means no results yet, `partial` means only client timings have arrived, `observed` means Host timings arrived for all measured attempts, and `mixed` means some attempts lack Host timings. Line connections record client dial and retry activity only. HTTP requests can return Host timings when the Host verifies the same local user. Missing, unmatched or unsupported replies produce `host_unavailable`.
+
+Group HTTP records by `participant` and `attempt`. These random numbers carry no Session or Store identity. `host_queue` measures the wait from parsed ingress to handler preparation. `host_handler` includes `host_store`, which measures synchronous Store queue calls, including waiting and batching. A long client wait alone cannot identify the cause. Use `start_ns` only within a participant. Host durations have no client start timestamp.
+
+`task_wait` runs through worker completion, `task_receipt` measures the delay to join and `task_apply` covers applying a result. `input_to_write` starts at the first coalesced input that requests a redraw and ends at the first successful output write after drawing. `skills_to_write` starts at the skills request. The terminal may display those bytes later. The last in-memory batch can be lost on abrupt exit.
+
+The default limit is 256 MiB across participants. Oldest records go first. To choose another limit on empty history, run `rui profile enable --limit-mib 512` (1 to 4096 MiB). To keep existing history, choose **Off** or run `rui profile disable`. To erase history, disable recording and then run `rui profile clear`.
+
 ## Chat info
 
 Click a conversation’s Session footer line to open the info panel above the input.

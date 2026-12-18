@@ -1,3 +1,4 @@
+const timing = @import("profile.zig");
 const std = @import("std");
 const stall = @import("tui_stall.zig");
 const client = @import("client.zig");
@@ -18,6 +19,8 @@ on_complete: ?struct {
 cancellation: client.Cancellation = .{},
 mutex: std.Io.Mutex = .init,
 result: struct {
+    started: u64 = 0,
+    finished: u64 = 0,
     outcome: ?anyerror!void = null,
     failure_origin: client.FailureOrigin = .local,
 } = .{},
@@ -29,7 +32,7 @@ pub fn start(self: *Self, io: std.Io, context: *anyopaque, run: Run) !void {
     self.context = context;
     self.run = run;
     self.cancellation = .{};
-    self.result = .{};
+    self.result = .{ .started = timing.begin() };
     self.read_failure = null;
     self.thread = try signal_stack.spawn(.{}, execute, .{self});
     _ = running.fetchAdd(1, .monotonic);
@@ -38,6 +41,7 @@ pub fn start(self: *Self, io: std.Io, context: *anyopaque, run: Run) !void {
 fn execute(self: *Self) void {
     const result = self.run(self.context, self);
     self.mutex.lockUncancelable(self.io);
+    self.result.finished = timing.begin();
     self.result.outcome = result;
     self.mutex.unlock(self.io);
     if (self.on_complete) |done| done.notify(done.context, self.io);
@@ -62,24 +66,29 @@ pub fn cancel(self: *Self) void {
 }
 
 pub fn join(self: *Self) !void {
-    const thread = self.thread orelse return;
-    const prior = stall.mark(.host);
-    defer _ = stall.mark(prior);
-    thread.join();
-    self.thread = null;
-    _ = running.fetchSub(1, .monotonic);
+    if (self.thread == null) return;
+    self.wait();
     try self.result.outcome.?;
 }
 
 pub const Joined = struct { outcome: anyerror!void, read_failure: ?protocol_reply.ReadFailure };
 
-pub fn joinRead(self: *Self) Joined {
+fn wait(self: *Self) void {
     std.debug.assert(self.thread != null);
     const prior = stall.mark(.host);
     defer _ = stall.mark(prior);
     self.thread.?.join();
     self.thread = null;
     _ = running.fetchSub(1, .monotonic);
+    if (self.result.started != 0 and self.result.finished != 0) {
+        const received = timing.begin();
+        timing.span(self.result.started, .task_wait, 0, self.result.finished -| self.result.started);
+        timing.span(self.result.finished, .task_receipt, 0, received -| self.result.finished);
+    }
+}
+
+pub fn joinRead(self: *Self) Joined {
+    self.wait();
     const failure = self.read_failure;
     self.read_failure = null;
     return .{ .outcome = self.result.outcome.?, .read_failure = failure };
@@ -174,4 +183,23 @@ test "ClientTask read context binds the joined result and resets origin for each
     try task.start(std.testing.io, &context, Worker.done);
     try task.join();
     try std.testing.expectEqual(client.FailureOrigin.local, task.result.failure_origin);
+}
+
+test "TUI profile splits ClientTask worker and receipt once per join including cancellation" {
+    timing.testStart();
+    defer timing.testStop();
+    const Worker = struct {
+        fn run(_: *anyopaque, _: *Self) !void {
+            return error.Cancelled;
+        }
+    };
+    var context: u8 = 0;
+    var task: Self = .{};
+    try task.start(std.testing.io, &context, Worker.run);
+    try std.testing.expectError(error.Cancelled, task.join());
+    try task.join();
+    try task.start(std.testing.io, &context, Worker.run);
+    try std.testing.expectError(error.Cancelled, task.joinRead().outcome);
+    try std.testing.expectEqual(2, timing.testCount(.task_wait));
+    try std.testing.expectEqual(2, timing.testCount(.task_receipt));
 }

@@ -107,6 +107,8 @@ test {
     _ = @import("TerminalApp.zig");
     _ = @import("tui_stall.zig");
     _ = @import("stall_log.zig");
+    _ = @import("profile.zig");
+    _ = @import("profile_storage.zig");
     _ = @import("Installation.zig");
     _ = @import("release_candidate.zig");
     _ = @import("upgrade_process.zig");

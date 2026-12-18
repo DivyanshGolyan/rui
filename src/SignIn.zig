@@ -238,7 +238,7 @@ fn runAttempt(self: *Self) !Published {
             .anthropic => |key| {
                 const existing = try host_start.inspectSavedConnections(init_, store, &failure);
                 const name = @import("connection_name.zig").Name.fromLabel("Anthropic", &existing, host_start.SavedConnections.admitsNew) orelse return error.NoConnectionName;
-                const model = self.discover(init_, store, name, key, &self.task.requests().cancellation.?.stopped) catch {
+                const model = self.discover(init_, store, name, key, self.task.requests().stopSignal().?) catch {
                     return if (cancelled()) error.LoginInterrupted else error.AnthropicListingFailed;
                 };
                 if (!publish()) return error.LoginInterrupted;
@@ -447,7 +447,10 @@ fn freezeForm(self: *Self) !bool {
     const endpoint_edit = form.endpointEdit();
     const endpoint: ?[]const u8 = switch (endpoint_edit) {
         .unchanged => |value| value,
-        .base => |base| @import("endpoint_value.zig").endpointUnder(self.initAllocator(), base, "/responses", .refused) catch null,
+        .base => |base| @import("endpoint_value.zig").endpointUnder(self.initAllocator(), base, "/responses", .refused) catch |err| switch (err) {
+            error.InvalidBaseUrl => null,
+            else => return err,
+        },
     };
     defer if (endpoint_edit == .base) if (endpoint) |value| self.initAllocator().free(value);
     const key = form.submittedKey();
@@ -1880,6 +1883,33 @@ test "Sign-in scoped retry keeps admitted model Store and pair instead of old se
     try std.testing.expectEqualStrings(connection.key_file.slice(), page.run.savedConnection().?.key_file.slice());
     try std.testing.expect(try page.freeze(.existing, .{ .reuse = .codex }));
     try std.testing.expectEqual(core.Provider.codex, page.run.frozen.?.setup.account);
+}
+
+test "Sign-in URL validation distinguishes invalid input from allocation failure" {
+    var rig: BrowserRig = undefined;
+    try rig.open();
+    defer rig.close();
+    try rig.send("\x1b[B\r");
+    const form = rig.page.form.?.value;
+    _ = form.key.set("synthetic-key", 13);
+    _ = form.model.set("test-model", 10);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    for ([_]bool{ true, false }) |fail| {
+        rig.page.init.?.gpa = if (fail) failing.allocator() else std.testing.allocator;
+        defer rig.page.init.?.gpa = std.testing.allocator;
+        const invalid = "https://custom.invalid/v1?query";
+        _ = form.base.set(invalid, invalid.len);
+        try std.testing.expect(!try rig.page.freeze(.key, .connect));
+        try std.testing.expectEqualStrings("Use an HTTPS base URL without credentials, query or fragment.", rig.page.issue.?);
+        rig.page.issue = null;
+        const valid = "https://custom.invalid/v1";
+        _ = form.base.set(valid, valid.len);
+        if (fail) {
+            try std.testing.expectError(error.OutOfMemory, rig.page.freeze(.key, .connect));
+            try std.testing.expect(rig.page.run.frozen == null);
+        } else try std.testing.expect(try rig.page.freeze(.key, .connect));
+        try std.testing.expect(rig.page.issue == null);
+    }
 }
 
 test "Connect on the API form stops at the field the sign-in core names, with its words" {

@@ -78,7 +78,8 @@ const Waiter = struct {
     }
 
     fn over(self: *const Waiter) bool {
-        return self.requests.cancellation.?.stopped.load(.acquire) or nowNs(self.io) >= self.until;
+        self.requests.check() catch return true;
+        return nowNs(self.io) >= self.until;
     }
 
     fn observe(self: *Waiter, instance: ?*const protocol.InstanceId) !Observed {

@@ -1,6 +1,33 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+pub const Measurement = struct {
+    threadlocal var active: ?*Measurement = null;
+    ns: u64 = 0,
+
+    pub fn start(self: *Measurement) void {
+        std.debug.assert(active == null);
+        active = self;
+    }
+
+    pub fn stop(self: *Measurement) void {
+        std.debug.assert(active == self);
+        active = null;
+    }
+
+    fn now(io: std.Io) u64 {
+        return @intCast(std.Io.Clock.awake.now(io).nanoseconds);
+    }
+
+    fn begin(io: std.Io) ?u64 {
+        return if (active != null) now(io) else null;
+    }
+
+    fn end(io: std.Io, began: ?u64) void {
+        if (began) |at| active.?.ns +|= now(io) -| at;
+    }
+};
+
 pub const Queue = struct {
     io: std.Io,
     mutex: std.Io.Mutex = .init,
@@ -53,6 +80,8 @@ pub const Queue = struct {
     }
 
     pub noinline fn runFollowed(self: *Queue, comptime body: anytype, args: anytype, follow: ?*anyopaque) ReadAnswer(body) {
+        const began = Measurement.begin(self.io);
+        defer Measurement.end(self.io, began);
         var job: Job = .{ .run = null, .own = true };
         std.debug.assert(self.take(&job));
         defer self.release();
@@ -61,6 +90,8 @@ pub const Queue = struct {
     }
 
     pub noinline fn write(self: *Queue, comptime body: anytype, args: anytype) Answer(body) {
+        const began = Measurement.begin(self.io);
+        defer Measurement.end(self.io, began);
         var request: Write(body, @TypeOf(args)) = .{ .args = args, .job = .{ .run = Write(body, @TypeOf(args)).run, .own = false, .defers = self.defers() } };
         if (self.take(&request.job)) {
             const committed = self.drain(&request.job);
@@ -70,6 +101,8 @@ pub const Queue = struct {
     }
 
     pub noinline fn callHeld(self: *Queue, comptime body: anytype, args: anytype) Answer(body) {
+        const began = Measurement.begin(self.io);
+        defer Measurement.end(self.io, began);
         var job: Job = .{ .run = null, .own = true };
         std.debug.assert(self.take(&job));
         const answer = @call(.auto, body, args);
