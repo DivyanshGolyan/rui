@@ -1,9 +1,6 @@
 const std = @import("std");
 const Id = @import("../change_ring.zig").Id;
 
-// A Session's identity. `id` is issued once, when the Session is reserved or a root is created,
-// and never reused, so mail to an earlier Session under the same ref can't reach a later one.
-// List order (created_seq) is a separate number taken at installation.
 pub const Birth = struct {
     ref: Id,
     id: u64,
@@ -22,7 +19,6 @@ pub const Pair = struct {
     }
 };
 
-// `id` rises within a directed pair of refs and is otherwise sparse: a receiver never expects `through + 1`.
 pub const Address = struct { pair: Pair, id: u64 };
 
 pub const Kind = enum { create, stop, ending, input, event, owed, message, approval, reply };
@@ -32,17 +28,10 @@ pub const Target = union(enum) {
     installed: u64,
 };
 
-// The receiver's whole transport decision for the head of one directed pair. The head is the least
-// pending id between two refs, and `through` is the receipt kept for the head's two births.
 pub const Verdict = union(enum) {
-    // Consumed before: no effects. The sender may forget the mail.
     replay,
-    // The kind's own decision runs against the target, then the receipt moves to the head.
     apply,
-    // The addressed birth is not here. The receipt moves with no effects except, when
-    // `reply` is set, a gone reply to the sender.
     gone: struct { reply: bool },
-    // Rows contradict each other: fence instead of skipping.
     damaged,
 };
 
@@ -52,7 +41,6 @@ pub fn decide(head: Address, kind: Kind, through: u64, target: Target) Verdict {
     return switch (target) {
         .vacant => if (kind == .create) .apply else .{ .gone = .{ .reply = repliesWhenGone(kind) } },
         .installed => |installed| if (kind == .create)
-            // An installed create target that has not consumed its create mail was installed some other way.
             .damaged
         else if (installed == head.pair.to.id)
             .apply
@@ -63,7 +51,6 @@ pub fn decide(head: Address, kind: Kind, through: u64, target: Target) Verdict {
 
 fn repliesWhenGone(kind: Kind) bool {
     return switch (kind) {
-        // A parent retires its edge, and a caller resolves its claimed Action.
         .stop, .message => true,
         .create => unreachable,
         .ending, .input, .event, .owed, .approval, .reply => false,
@@ -104,8 +91,6 @@ test "the receipt replays consumed mail, and a missing or replaced birth is gone
     try std.testing.expect(!pair.reversed().to.eql(child));
 }
 
-// Mail between two Sessions under delivery that loses cleanup tokens and redelivers: entering
-// only at the head, each id applies once and in order, whatever the gaps between ids.
 test "head-only delivery applies every sparse id once and in order through lost tokens" {
     const pair: Pair = .{ .from = birth("sender", 1), .to = birth("target", 2) };
     var seed: u64 = 0x9e3779b97f4a7c15;
@@ -135,7 +120,6 @@ test "head-only delivery applies every sparse id once and in order through lost 
                 .replay => {},
                 .gone, .damaged => return error.TestUnexpectedResult,
             }
-            // The token reaches the sender only some of the time; until it does the head stays pending.
             if ((seed >> 61) != 0) first += 1;
         }
         try std.testing.expectEqualSlices(u64, pending[0..count], applied[0..applied_count]);

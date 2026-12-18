@@ -13,7 +13,7 @@ const width = ready.credit;
 const insert = rsql.Write(.{
     .sql = "INSERT INTO session_mail(sender_ref,sender_birth,target_ref,target_birth,outbox_id,kind,inline_value,content_id) " ++
         "SELECT r.session,r.sender_birth,r.target_ref,r.target_birth,r.id,r.kind,@bytes(r.frame),r.content_id FROM @rows(?1) r " ++
-        "LEFT JOIN content c ON c.content_id=r.content_id WHERE r.content_id IS NULL OR c.content_id IS NOT NULL",
+        content.Field.join("c", "r.content_id") ++ "WHERE r.content_id IS NULL OR c.content_id IS NOT NULL",
     .Args = rsql.RowList(struct {
         session: Id,
         sender_birth: u64,

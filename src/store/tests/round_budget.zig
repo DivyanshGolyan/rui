@@ -144,6 +144,7 @@ test "every function that enters the Store has a round budget" {
         @embedFile("../round_order.zig"),
         @embedFile("../row_value.zig"),
         @embedFile("../schema_catalog.zig"),
+        @embedFile("../session_mail.zig"),
         @embedFile("../sqlite_cell.zig"),
         @embedFile("../write_batch.zig"),
         @embedFile("../unit.zig"),
