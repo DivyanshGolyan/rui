@@ -268,15 +268,15 @@ pub const DiscoverHeld = struct {
     pub const Result = struct { targets: [credit]protocol.Birth = undefined, len: usize, after: ?Id = null };
     pub const Ordinary = error{};
 
-    input: Input,
+    input: Input = null,
     rows: ready_targets.Result = .{},
 
-    pub fn step(self: *DiscoverHeld, r: *transition.Round(DiscoverHeld), ran: ?rounds.At) !transition.Next(DiscoverHeld) {
+    pub fn queue(self: *DiscoverHeld, r: anytype, input: Input) !void {
         if (!r.usesSessionMail()) return error.CorruptStore;
-        if (ran == null) {
-            r.read(ready_targets, .{ .after = if (self.input) |id| .{ .bytes = id, .len = id.len } else .{} }, &self.rows);
-            return .{ .round = .page };
-        }
+        r.read(ready_targets, .{ .after = if (input) |id| .{ .bytes = id, .len = id.len } else .{} }, &self.rows);
+    }
+
+    pub fn finish(self: *const DiscoverHeld) !Result {
         var result: Result = .{ .len = 0 };
         for (self.rows.slice()) |*row| {
             if (!session_id.valid(row.target_ref.slice())) return error.CorruptStore;
@@ -286,6 +286,14 @@ pub const DiscoverHeld = struct {
             result.len += 1;
         }
         if (self.rows.len == credit) result.after = result.targets[result.len - 1].ref;
-        return .{ .done = result };
+        return result;
+    }
+
+    pub fn step(self: *DiscoverHeld, r: *transition.Round(DiscoverHeld), ran: ?rounds.At) !transition.Next(DiscoverHeld) {
+        if (ran == null) {
+            try self.queue(r, self.input);
+            return .{ .round = .page };
+        }
+        return .{ .done = try self.finish() };
     }
 };

@@ -28,19 +28,23 @@ fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Fault
     const self = db.mailState();
     self.mutex.lockUncancelable(db.io);
     defer self.mutex.unlock(db.io);
+    const start = self.cursor == null and self.held == null;
+    const generation = db.mailGeneration();
+    const discover = !start or self.generation != generation;
+    if (db.isFenced()) return error.StoreFenced;
+    if (!discover and !self.pairs.hasQueued() and !db.redoPending()) return false;
     if (db.commitGeneration() != db.settledGeneration()) try db.settle();
     var remaining: usize = ready.credit;
     var more = false;
-    const generation = db.settledGeneration();
-    if (self.cursor != null or self.held != null or self.generation != generation) {
-        const start = self.cursor == null and self.held == null;
-        if (start or self.cursor != null) {
-            const page = try db.queue().run(discoverMailHeld, .{ db, self.cursor });
+    if (discover) {
+        const pages = try db.queue().run(discoverPagesHeld, .{ db, self.cursor, self.held });
+        var next_cursor: ?ready.Key = null;
+        var next_held: ?Id = null;
+        if (pages.pairs) |page| {
             for (page.keys[0..page.len]) |key| try self.pairs.notice(alloc, key);
-            self.cursor = page.after;
+            next_cursor = page.after;
         }
-        if (start or self.held != null) {
-            const page = try db.queue().run(discoverResultsHeld, .{ db, self.held });
+        if (pages.results) |page| {
             const count = @min(page.len, ready.credit / 2);
             remaining -= count;
             for (page.targets[0..count]) |target| {
@@ -52,10 +56,11 @@ fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Fault
                 if (result == .admitted) more = true;
             }
             if (more) try db.settle();
-            self.held = if (count < page.len) page.targets[count - 1].ref else page.after;
+            next_held = if (count < page.len) page.targets[count - 1].ref else page.after;
         }
+        self.cursor = next_cursor;
+        self.held = next_held;
         if (start) self.generation = generation;
-        if (self.cursor != null or self.held != null or generation != self.generation) more = true;
     }
     const pass = self.pairs.takeUpTo(remaining);
     const keys = pass.lane(0);
@@ -66,20 +71,45 @@ fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Fault
         for (keys, work.outcomes[0..keys.len]) |key, outcome| self.pairs.finish(key, outcome);
         more = true;
     }
-    return more;
+    return more or self.cursor != null or self.held != null or self.generation != db.mailGeneration();
 }
 
-fn discoverMailHeld(self: *Store, cursor: ?ready.Key) !mail.Discover.Result {
-    return transition.apply(self, mail.Discover, cursor, .{});
-}
+pub const DiscoverPages = struct {
+    pub const rounds = transition.rounds(.{ .page = .{.always} });
+    pub const round_budget = 1;
+    pub const commit: transition.Commit = .none;
+    pub const begin: ?rounds.At = null;
+    pub const Ordinary = error{};
+    pub const Input = struct { cursor: ?ready.Key, held: ?Id };
+    pub const Result = struct { pairs: ?mail.Discover.Result, results: ?tree.DiscoverHeld.Result };
 
-fn discoverResultsHeld(self: *Store, cursor: ?Id) !tree.DiscoverHeld.Result {
-    return transition.apply(self, tree.DiscoverHeld, cursor, .{});
+    input: Input,
+    pairs: mail.Discover = .{},
+    results: tree.DiscoverHeld = .{},
+
+    pub fn step(self: *DiscoverPages, r: *transition.Round(DiscoverPages), ran: ?rounds.At) !transition.Next(DiscoverPages) {
+        const first = self.input.cursor == null and self.input.held == null;
+        const read_pairs = first or self.input.cursor != null;
+        const read_results = first or self.input.held != null;
+        if (ran == null) {
+            if (read_pairs) self.pairs.queue(r, self.input.cursor);
+            if (read_results) try self.results.queue(r, self.input.held);
+            return .{ .round = .page };
+        }
+        return .{ .done = .{
+            .pairs = if (read_pairs) try self.pairs.finish() else null,
+            .results = if (read_results) try self.results.finish() else null,
+        } };
+    }
+};
+
+fn discoverPagesHeld(self: *Store, cursor: ?ready.Key, held: ?Id) !DiscoverPages.Result {
+    return transition.apply(self, DiscoverPages, .{ .cursor = cursor, .held = held }, .{});
 }
 
 fn drainResultHeld(self: *Store, target: protocol.Birth, captured: ?*const Capture, faults: core.Faults) !tree.Drain.Result {
     const result = try transition.apply(self, tree.Drain, .{ .target = target, .captured = captured }, faults);
-    if (result == .blocked) self.shard().blocked_mail.add(target.ref);
+    if (result == .blocked) self.shard().blockMail(target.ref);
     return result;
 }
 
@@ -142,7 +172,7 @@ fn receive(db: *Store, comptime Hook: type, keys: []const ready.Key, hook: *Hook
             input.hook.* = initial;
             const results = try transition.apply(self, Receive, input, inject);
             for (input.keys, results[0..input.keys.len]) |key, result| switch (result) {
-                .blocked => self.shard().blocked_mail.add(key.target),
+                .blocked => self.shard().blockMail(key.target),
                 .empty, .delivered => {},
             };
             return results;
@@ -352,11 +382,8 @@ pub fn measureForTesting(db: *Store, meter: anytype, pair: protocol.Pair, hook: 
     _ = try db.queue().run(Submission.selectBirthHeld, .{ db, Submission{ .parent = pair.to.ref, .source = .configure, .key = "new", .digest = @splat(0) } });
     try meter.stop(.selectBirth);
     meter.start();
-    _ = try db.queue().run(discoverMailHeld, .{ db, null });
-    try meter.stop(.discoverMail);
-    meter.start();
-    _ = try db.queue().run(discoverResultsHeld, .{ db, null });
-    try meter.stop(.discoverResults);
+    _ = try db.queue().run(discoverPagesHeld, .{ db, null, null });
+    try meter.stop(.discoverPages);
     meter.start();
     _ = try db.queue().run(heldReferenceHeld, .{ db, pair.to, arena.allocator() });
     try meter.stop(.heldReference);

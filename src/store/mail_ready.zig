@@ -127,6 +127,11 @@ pub const Ready = struct {
         return false;
     }
 
+    pub fn hasQueued(self: *const Ready) bool {
+        for (self.queues[0..self.count]) |queue| if (queue.first != null) return true;
+        return false;
+    }
+
     pub fn poll(self: *Ready) Pass {
         return self.takeUpTo(credit);
     }

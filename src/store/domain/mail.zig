@@ -92,18 +92,17 @@ pub const Discover = struct {
     pub const Result = struct { keys: [width]ready.Key = undefined, len: usize = 0, after: ?ready.Key = null };
     pub const Ordinary = error{};
 
-    input: Input,
+    input: Input = null,
     rows: pairs.Result = .{},
 
-    pub fn step(self: *Discover, r: *transition.Round(Discover), ran: ?rounds.At) !transition.Next(Discover) {
-        if (ran == null) {
-            const cursor = self.input;
-            r.read(pairs, .{
-                .target = if (cursor) |key| refOf(key.target) else .{},
-                .sender = if (cursor) |key| refOf(key.sender) else .{},
-            }, &self.rows);
-            return .{ .round = .page };
-        }
+    pub fn queue(self: *Discover, r: anytype, cursor: Input) void {
+        r.read(pairs, .{
+            .target = if (cursor) |key| refOf(key.target) else .{},
+            .sender = if (cursor) |key| refOf(key.sender) else .{},
+        }, &self.rows);
+    }
+
+    pub fn finish(self: *const Discover) !Result {
         var result: Result = .{};
         for (self.rows.slice()) |*row| {
             if (!session_id.valid(row.target_ref.slice()) or !session_id.valid(row.sender_ref.slice())) return error.CorruptStore;
@@ -113,7 +112,15 @@ pub const Discover = struct {
             result.len += 1;
         }
         if (self.rows.len == width) result.after = result.keys[result.len - 1];
-        return .{ .done = result };
+        return result;
+    }
+
+    pub fn step(self: *Discover, r: *transition.Round(Discover), ran: ?rounds.At) !transition.Next(Discover) {
+        if (ran == null) {
+            self.queue(r, self.input);
+            return .{ .round = .page };
+        }
+        return .{ .done = try self.finish() };
     }
 };
 

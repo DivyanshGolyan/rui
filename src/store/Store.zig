@@ -734,7 +734,7 @@ pub const Store = struct {
 
     fn mailCommitted(self: *Store) void {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        self.shard().blocked_mail = .{};
+        self.shard().clearBlockedMail();
         _ = owned.mail_generation.fetchAdd(1, .release);
         if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
     }
@@ -956,6 +956,7 @@ pub const Store = struct {
         self.syncer().giveUpAsked();
         const generation = self.commit_generation.fetchAdd(1, .release) + 1;
         self.recordCommit(generation, &.{ .everything = true });
+        self.mailCommitted();
     }
 
     fn landGroupTickets(self: *Store) void {
@@ -3608,6 +3609,18 @@ pub const Shard = struct {
         std.debug.assert(use == .none or shard.scratch_use == .none or shard.scratch_use == use);
         shard.scratch_use = use;
     }
+
+    pub fn blockMail(shard: *Shard, ref: change_ring.Id) void {
+        shard.blocked_mail.add(ref);
+    }
+
+    pub fn clearBlockedMail(shard: *Shard) void {
+        shard.blocked_mail = .{};
+    }
+
+    pub fn blockedMailAffected(shard: *const Shard, touched: *const change_ring.Touched, scoped: bool) bool {
+        return shard.blocked_mail.affected(touched, scoped);
+    }
 };
 
 const ScratchUse = enum(u8) { none, configuration, settlement, action, report };
@@ -4509,6 +4522,7 @@ pub fn takeIdentity(self: *Store, comptime column: Identity) error{ IdentityExha
 pub fn activateMailForTesting(self: *Store) !void {
     try reloadIdentitiesForTesting(self);
     self.testing_legacy_mail = false;
+    self.mailState().generation = null;
 }
 
 pub fn reloadIdentitiesForTesting(self: *Store) !void {

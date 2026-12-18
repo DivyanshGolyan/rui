@@ -1367,8 +1367,7 @@ pub const EntryPoint = enum {
     readAgentsMd,
     readAgentsMdLatest,
     settleSkillTool,
-    discoverMail,
-    discoverResults,
+    discoverPages,
     drainResult,
     heldReference,
     mailPreflight,
@@ -1501,8 +1500,7 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .readAgentsMd = 1,
     .readAgentsMdLatest = 1,
     .settleSkillTool = 3,
-    .discoverMail = 1,
-    .discoverResults = 1,
+    .discoverPages = 1,
     .drainResult = 1,
     .heldReference = 1,
     .mailPreflight = 1,
@@ -1644,6 +1642,7 @@ pub const pass_budgets: std.EnumArray(EntryPoint, ?u16) = .initDefault(@as(?u16,
     .readSessionList = 2,
     .readArchivedWindow = 1,
     .readChangedSessionList = 2,
+    .discoverPages = 1,
 });
 
 pub fn keepsPassBudget(point: EntryPoint, shape: RoundMeter.QueryShape) bool {
