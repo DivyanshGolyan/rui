@@ -1607,7 +1607,7 @@ while True:
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
         states = {state["name"]: state for state in scenario["states"]}
         for name, words in (("stopped", "▪ Stopped"),
-                            ("chat-failed", "× The model's reply didn't come through · ctrl+r retries")):
+                            ("chat-failed", "× The model's reply didn't come through ⧉ · ctrl+r retries")):
             with self.subTest(state=name):
                 self.assertEqual(states[name]["steps"], [{"wait": words}])
                 self.assertEqual(states[name]["expect"], [words])
