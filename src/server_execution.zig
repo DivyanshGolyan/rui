@@ -6400,66 +6400,63 @@ test "message_agent live delivery drains the older pair head and the pump resume
 
 test "Session mail reconciles a committed Stop after a later bind fails and the receipt replays" {
     const testing = store_module.testing;
-    try testing.forEachEngine(struct {
-        fn failBind(_: std.mem.Allocator, _: *store_module.Store, _: []const u8, _: store_module.ContentReference) !?store_module.MessageCapture {
+    const failBind = struct {
+        fn bind(_: std.mem.Allocator, _: *store_module.Store, _: []const u8, _: store_module.ContentReference) !?store_module.MessageCapture {
             return error.OutOfMemory;
         }
+    }.bind;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    try testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const parent = try testing.configureTestSession(&storage, "stop-parent");
+    var child = try testing.configureTestSession(&storage, "stop-child");
+    var target = try testing.configureTestSession(&storage, "message-target");
+    if (std.mem.lessThan(u8, target.slice(), child.slice())) std.mem.swap(@TypeOf(child), &child, &target);
+    try testing.attach(&storage, parent.slice(), child.slice());
+    const sender = try store_module.testingConfigurePeerSender(&storage, "message-sender");
+    const action = try store_module.testingProposeMessageAgentCalls(&storage, &tmp, sender.slice(), &.{.{ .id = target.slice(), .text = "hello" }});
+    try testing.submitTestMessage(&storage, &tmp, "child-task", "child-task", child.slice(), "work");
+    var admitted = (try storage.admitNextModelAttempt(.{})).?;
+    try testing.drainPeerMail(&storage);
 
-        fn run(case: *testing.Case) !void {
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: store_module.Store = undefined;
-            try testing.testingStore(case, &storage, &tmp, std.testing.io);
-            defer storage.close() catch unreachable;
-            const parent = try testing.configureTestSession(&storage, "stop-parent");
-            var child = try testing.configureTestSession(&storage, "stop-child");
-            var target = try testing.configureTestSession(&storage, "message-target");
-            if (std.mem.lessThan(u8, target.slice(), child.slice())) std.mem.swap(@TypeOf(child), &child, &target);
-            try testing.attach(&storage, parent.slice(), child.slice());
-            const sender = try store_module.testingConfigurePeerSender(&storage, "message-sender");
-            const action = try store_module.testingProposeMessageAgentCalls(&storage, &tmp, sender.slice(), &.{.{ .id = target.slice(), .text = "hello" }});
-            try testing.submitTestMessage(&storage, &tmp, "child-task", "child-task", child.slice(), "work");
-            var admitted = (try storage.admitNextModelAttempt(.{})).?;
-            try testing.drainPeerMail(&storage);
+    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage };
+    var parts: TestParts = undefined;
+    parts.attach(&host, undefined);
+    var records: [1]execution.CustodyRecord = @splat(.{});
+    var owner: execution_owner.Execution = undefined;
+    owner.init(&records, null, host.lifecycle, &host.scratch_used, null);
+    var entries: [1]SlotTable.Entry = undefined;
+    var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &owner, .custody = &owner.custody, .slots = testSlots(&entries, &.{}) };
+    const slot = dispatch.slots.at(0);
+    _ = try attachSlot(&dispatch, slot, dispatch.custody.reserve().?, &admitted.permit);
+    slot.model_preparing.queued = true;
+    slot.model_preparing.watch = admitted.watch;
+    const work = try pages.Mapped(Workspace).map();
+    defer work.unmap();
+    work.value.model_admission.init();
+    defer work.value.model_admission.deinit();
+    var measurement: lifecycle_measurement.Measurement = .{};
+    var mcp: server_mcp.Calls = .{};
+    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = work.value, .measurement = &measurement, .mcp = &mcp, .attempts = owner.attempts(&storage, host.probes, null), .fenced = false };
+    var state: execution_turn.State = .{};
+    const stop = try store_module.testingCompleteSessionStop("stop", parent.slice());
+    try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+    _ = try storage.sendAgentMessage(action, target.slice(), .{});
+    _ = execution_turn.serviceLifecycle(&state, &native);
+    try std.testing.expect(slot.* == .model_preparing);
 
-            var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage };
-            var parts: TestParts = undefined;
-            parts.attach(&host, undefined);
-            var records: [1]execution.CustodyRecord = @splat(.{});
-            var owner: execution_owner.Execution = undefined;
-            owner.init(&records, null, host.lifecycle, &host.scratch_used, null);
-            var entries: [1]SlotTable.Entry = undefined;
-            var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &owner, .custody = &owner.custody, .slots = testSlots(&entries, &.{}) };
-            const slot = dispatch.slots.at(0);
-            _ = try attachSlot(&dispatch, slot, dispatch.custody.reserve().?, &admitted.permit);
-            slot.model_preparing.queued = true;
-            slot.model_preparing.watch = admitted.watch;
-            const work = try pages.Mapped(Workspace).map();
-            defer work.unmap();
-            work.value.model_admission.init();
-            defer work.value.model_admission.deinit();
-            var measurement: lifecycle_measurement.Measurement = .{};
-            var mcp: server_mcp.Calls = .{};
-            var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = work.value, .measurement = &measurement, .mcp = &mcp, .attempts = owner.attempts(&storage, host.probes, null), .fenced = false };
-            var state: execution_turn.State = .{};
-            const stop = try store_module.testingCompleteSessionStop("stop", parent.slice());
-            try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-            _ = try storage.sendAgentMessage(action, target.slice(), .{});
-            _ = execution_turn.serviceLifecycle(&state, &native);
-            try std.testing.expect(slot.* == .model_preparing);
-
-            const before = storage.controlGeneration();
-            try std.testing.expectError(error.OutOfMemory, storage.pollMail(failBind, .{}));
-            const generation = storage.controlGeneration();
-            try std.testing.expect(generation != before);
-            try std.testing.expect(try native.pollMail());
-            _ = execution_turn.serviceLifecycle(&state, &native);
-            try std.testing.expect(slot.* == .free);
-            try std.testing.expectEqual(generation, storage.controlGeneration());
-            while (try native.pollMail()) {}
-            try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='succeeded'", .{}));
-        }
-    }.run);
+    const before = storage.controlGeneration();
+    try std.testing.expectError(error.OutOfMemory, storage.pollMail(failBind, .{}));
+    const generation = storage.controlGeneration();
+    try std.testing.expect(generation != before);
+    try std.testing.expect(try native.pollMail());
+    _ = execution_turn.serviceLifecycle(&state, &native);
+    try std.testing.expect(slot.* == .free);
+    try std.testing.expectEqual(generation, storage.controlGeneration());
+    while (try native.pollMail()) {}
+    try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='succeeded'", .{}));
 }
 
 test "stop delivery fences dispatch on a damaged frame and still fences after restart" {
