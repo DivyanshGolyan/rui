@@ -16,6 +16,7 @@ test("profiling sends only attempt timings, treating missing or invalid Host dat
 	writeFileSync(binary, '#!/bin/sh\n[ "$*" = "profile record" ] || exit 1\necho 1\n/bin/cat > "$0.records"\n', { mode: 0o700 });
 	const socketPath = join(dir, "s");
 	const ids: string[] = [];
+	const windows: [bigint, bigint][] = [];
 	const server = createServer((request, response) => {
 		const id = request.headers["x-rui-profile"];
 		if (request.url === "/off") assert.equal(id, undefined);
@@ -24,6 +25,7 @@ test("profiling sends only attempt timings, treating missing or invalid Host dat
 			ids.push(id);
 			const valid = `${id},1,3,2`;
 			switch (request.url) {
+				case "/oversize":
 				case "/valid": response.setHeader("X-Rui-Profile", valid); break;
 				case "/inconsistent": response.setHeader("X-Rui-Profile", `${id},1,2,3`); break;
 				case "/wrong": response.setHeader("X-Rui-Profile", "0,1,3,2"); break;
@@ -41,19 +43,25 @@ test("profiling sends only attempt timings, treating missing or invalid Host dat
 	const recorder = await openRecorder(binary);
 	assert.ok(recorder);
 	try {
-		for (const path of ["/off", "/valid", "/inconsistent", "/wrong", "/duplicate", "/overflow", "/invalid", "/missing", "/lost"]) {
-			const reply = post({ socketPath, path, body: "private body", attempt: path === "/off" ? undefined : recorder.begin(17n) });
-			if (path === "/lost") await assert.rejects(reply);
+		for (const path of ["/off", "/valid", "/oversize", "/inconsistent", "/wrong", "/duplicate", "/overflow", "/invalid", "/missing", "/lost"]) {
+			const before = process.hrtime.bigint();
+			const attempt = path === "/off" ? undefined : recorder.begin(17n);
+			if (attempt) windows.push([before, process.hrtime.bigint()]);
+			const reply = post({ socketPath, path, body: "private body", limits: path === "/oversize" ? { max: 1 } : {}, attempt });
+			if (path === "/lost" || path === "/oversize") await assert.rejects(reply);
 			else assert.equal(String(await reply), "private reply");
 		}
 	} finally {
 		await recorder.close();
 	}
 	const lines = readFileSync(`${binary}.records`, "utf8").trim().split("\n");
-	assert.equal(lines.length, 8);
-	assert.equal(new Set(ids).size, 8);
+	assert.equal(lines.length, 9);
+	assert.equal(new Set(ids).size, 9);
 	for (const [index, line] of lines.entries()) {
-		assert.match(line, new RegExp(`^${ids[index]},[0-9]+,17${index === 0 ? ",1,3,2" : ""}$`));
+		const [before, after] = windows[index]!;
+		const started = BigInt(line.split(",")[1]!);
+		assert.ok(before <= started && started <= after);
+		assert.match(line, new RegExp(`^${ids[index]},[1-9][0-9]*,[0-9]+,17${index < 2 ? ",1,3,2" : ""}$`));
 	}
 });
 

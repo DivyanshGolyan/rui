@@ -64,6 +64,20 @@ test("opted-in HTTP attempts share the local profile with Host timings", { skip 
 	}
 });
 
+test("the SDK helper preserves overlapping client starts even when later attempts arrive first", { skip }, t => {
+	assert.ok(binary);
+	const home = realpathSync(mkdtempSync(join(tmpdir(), "rui-profile-")));
+	t.after(() => rmSync(home, { recursive: true, force: true }));
+	const env = { HOME: home };
+	const profile = (operation: string, input = "") => execFileSync(binary, ["profile", operation], { env, input, encoding: "utf8" });
+	profile("enable");
+	profile("record", "2,200,30,150\n1,100,250,0\n");
+	const records = profile("read");
+	assert.match(records, /"phase":"client_attempt","attempt":"1","start_ns":100,"duration_ns":250/);
+	assert.match(records, /"phase":"client_attempt","attempt":"2","start_ns":200,"duration_ns":30/);
+	assert.match(records, /"phase":"client_retry","attempt":"2","start_ns":150,"duration_ns":50/);
+});
+
 test("an existing SDK recorder cannot follow a replacement recording", { skip, timeout: 15000 }, async t => {
 	assert.ok(binary);
 	const home = realpathSync(mkdtempSync(join(tmpdir(), "rui-profile-")));
@@ -80,7 +94,7 @@ test("an existing SDK recorder cannot follow a replacement recording", { skip, t
 	profile("clear");
 	profile("enable", "--limit-mib", "1");
 	child.stdin.on("error", () => {});
-	child.stdin.write("123,42,0\n");
+	child.stdin.write("123,20,42,0\n");
 	assert.deepEqual(await exited, [0, null]);
 	assert.doesNotMatch(profile("read"), /"phase"/);
 });
