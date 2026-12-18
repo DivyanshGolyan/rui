@@ -1053,8 +1053,11 @@ pub const ActivityQuery = struct {
             .items => {
                 const round = s.items.round;
                 const more = try s.items.advance(r, &t.scan);
-                if (round == 2) t.details = try Details.queue(r, session, s.items.reads);
-                if (more or (round == 2 and t.details != null)) return .{ .round = .items };
+                if (round == 2) {
+                    t.details = try t.queueDetails(r);
+                    if (t.details != null) return .{ .round = .items };
+                }
+                if (more) return .{ .round = .items };
                 if (t.details) |details| attachDetails(page.items[0..page.count], details.endings.slice(), details.results.slice());
                 try t.finish();
                 return .{ .done = {} };
@@ -1145,6 +1148,31 @@ pub const ActivityQuery = struct {
         try s.items.start(t.item_reads, session, page.end, s.at[0..page.count], page.items[0..page.count], &s.calls);
         _ = try s.items.advance(r, &t.scan);
         return .{ .round = .items };
+    }
+
+    fn queueDetails(t: *ActivityQuery, r: *Round) !?*Details {
+        const session = t.request.session.slice();
+        if (!session_id.valid(session)) return null;
+        var models: ending_details.Args.Buffer = .{};
+        var actions: action_details.Args.Buffer = .{};
+        const id = session[0..session_id.bytes].*;
+        for (t.scratch.items.reads, 0..) |*read, slot| switch (read.kind) {
+            6 => {
+                const ending = &read.item.value.turn_ended;
+                if (ending.ending.sign() == .failed and std.mem.eql(u8, ending.session.slice(), session))
+                    models.add(.{ .slot = slot, .session = id, .operation_id = ending.operation });
+            },
+            5 => if (read.state.content.read.content.owner) |owner| {
+                if (owner == .action) actions.add(.{ .slot = slot, .session = id, .action_id = owner.action });
+            },
+            else => {},
+        };
+        if (models.count == 0 and actions.count == 0) return null;
+        const details = try std.heap.page_allocator.create(Details);
+        details.* = .{ .models = models, .actions = actions };
+        if (models.count != 0) r.readEach(ending_details, details.models.args(), models.count, &details.endings);
+        if (actions.count != 0) r.readEach(action_details, details.actions.args(), actions.count, &details.results);
+        return details;
     }
 
     fn finish(t: *ActivityQuery) !void {
@@ -2459,30 +2487,6 @@ const Details = struct {
     actions: action_details.Args.Buffer,
     endings: Collected(ending_details.Row, page_size) = .{},
     results: Collected(action_details.Row, page_size) = .{},
-
-    fn queue(r: *transition.Round(ActivityQuery), session: []const u8, reads: []const ItemRead) !?*Details {
-        if (!session_id.valid(session)) return null;
-        var models: ending_details.Args.Buffer = .{};
-        var actions: action_details.Args.Buffer = .{};
-        const id = session[0..session_id.bytes].*;
-        for (reads, 0..) |*read, slot| switch (read.kind) {
-            6 => {
-                const ending = &read.item.value.turn_ended;
-                if (ending.ending.sign() == .failed and std.mem.eql(u8, ending.session.slice(), session))
-                    models.add(.{ .slot = slot, .session = id, .operation_id = ending.operation });
-            },
-            5 => if (read.state.content.read.content.owner) |owner| {
-                if (owner == .action) actions.add(.{ .slot = slot, .session = id, .action_id = owner.action });
-            },
-            else => {},
-        };
-        if (models.count == 0 and actions.count == 0) return null;
-        const details = try std.heap.page_allocator.create(Details);
-        details.* = .{ .models = models, .actions = actions };
-        if (models.count != 0) r.readEach(ending_details, details.models.args(), models.count, &details.endings);
-        if (actions.count != 0) r.readEach(action_details, details.actions.args(), actions.count, &details.results);
-        return details;
-    }
 };
 
 fn attachDetails(items: []activity_facts.Item, endings: []const ending_details.Row, results: []const action_details.Row) void {
