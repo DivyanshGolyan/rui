@@ -28,15 +28,7 @@ const testingHostToolRecords = shared_fixtures.testingHostToolRecords;
 const testingSessionReport = shared_fixtures.testingSessionReport;
 const testingSessionReportWithProfile = shared_fixtures.testingSessionReportWithProfile;
 
-fn expectActionEvidence(storage: *Store, session: []const u8, id: u64, edge: @import("../../diagnostic_read.zig").ActionEdge, expected: ?@import("../../diagnostic.zig").Evidence) !void {
-    const api = @import("../../diagnostic_read.zig");
-    var request: api.Request = .{ .selector = .{ .one = .{ .action = .{ .id = id, .occurrence = @intFromBool(edge == .attempted), .edge = edge } } } };
-    try request.session.set(session);
-    var page: api.Page = undefined;
-    try storage.readDiagnostics(&request, &page);
-    try std.testing.expectEqual(@as(u8, @intFromBool(expected != null)), page.count);
-    if (expected) |evidence| try std.testing.expectEqualDeep(evidence, page.rows[0].evidence.?);
-}
+const expectActionEvidence = store_testing.expectActionEvidence;
 
 test "allow once survives mode changes and reopen without granting another Attempt" {
     try store_testing.forEachEngine(struct {

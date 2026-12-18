@@ -812,13 +812,7 @@ pub const SendAgentMessage = struct {
             peer.queueMessage(r, t.address, binding.action_id);
         } else {
             const id = try content_parts.Saving.saveBytes(r, &t.outcome, t.text, r.faults());
-            try action_domain.queueLocalResolution(r, binding, caller.session, .{
-                .code = .failed,
-                .failure_effect = .excluded,
-                .content_id = id,
-                .sized = t.outcome.sized(),
-                .shown = .call_line,
-            }, caller.background, null);
+            try action_domain.queueLocalResolution(r, binding, caller.session, .refused(id, t.outcome.sized()), caller.background, null);
         }
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
@@ -1665,7 +1659,13 @@ pub const StartAgent = struct {
 
     fn resolve(t: *StartAgent, r: *transition.Round(StartAgent)) !transition.Next(StartAgent) {
         const outcome_id = try content_domain.importBytes(r, &t.outcome, t.result);
-        try action_domain.queueResolution(r, t.input.binding, t.facts.?.session, if (t.applied != null) .succeeded else .failed, outcome_id, t.outcome.sized(), t.shown(), t.facts.?.background);
+        const result: action_domain.LocalResult = if (t.applied != null) .{
+            .code = .succeeded,
+            .content_id = outcome_id,
+            .sized = t.outcome.sized(),
+            .shown = t.shown(),
+        } else .refused(outcome_id, t.outcome.sized());
+        try action_domain.queueLocalResolution(r, t.input.binding, t.facts.?.session, result, t.facts.?.background, null);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
     }
