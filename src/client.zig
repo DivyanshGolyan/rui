@@ -4424,11 +4424,12 @@ test "profile Host probes bind one attempt before delayed connection, refusal or
     const Connector = struct {
         fn delayed(requests: Requests, _: std.Io.net.UnixAddress, _: i128) !std.posix.fd_t {
             try t.expect(requests.attempt.?.start != 0);
-            try requests.io.sleep(.fromMilliseconds(2), .awake);
+            try t.expectEqual(0, recorder.testCount(.client_attempt));
             const sockets = try socketPair();
             errdefer closeTestDescriptor(sockets[0]);
             errdefer closeTestDescriptor(sockets[1]);
             try writeAll(sockets[1], empty_test_response);
+            try t.expect(requests.attempt.?.start <= recorder.begin());
             peer_fd = sockets[1];
             return sockets[0];
         }
