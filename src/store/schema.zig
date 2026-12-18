@@ -2432,9 +2432,14 @@ fn objectsAsCreated(comptime dialect: rsql.Dialect, comptime form: Form) []const
                 columns = columns ++ .{column};
             };
             table.columns = columns;
+            var created_keys: []const ForeignKey = &.{};
+            for (table.foreign_keys) |key| if (overCreatedColumns(table.*, key.columns)) {
+                created_keys = created_keys ++ .{key};
+            };
+            table.foreign_keys = created_keys;
         }
         var kept: []const Index = &.{};
-        for (indexes) |index| if (overCreatedColumns(&created, index)) {
+        for (indexes) |index| if (overCreatedColumns(created[tablePosition(&created, index.table)], index.columns)) {
             kept = kept ++ .{index};
         };
         if (dialect == .mysql) return switch (mysqlObjects(&created, kept, form)) {
@@ -2447,10 +2452,9 @@ fn objectsAsCreated(comptime dialect: rsql.Dialect, comptime form: Form) []const
     }
 }
 
-fn overCreatedColumns(comptime created: []const Table, comptime index: Index) bool {
+fn overCreatedColumns(comptime table: Table, comptime columns: []const []const u8) bool {
     comptime {
-        const table = created[tablePosition(created, index.table)];
-        for (index.columns) |column| {
+        for (columns) |column| {
             const name = indexColumn(column).name;
             for (table.columns) |held| {
                 if (std.mem.eql(u8, held.name, name)) break;
