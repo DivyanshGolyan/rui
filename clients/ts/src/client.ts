@@ -14,6 +14,7 @@ import { readPage } from "./feed.ts";
 import { importHistory, type ImportedHistory, type ImportHistoryOptions } from "./history-import.ts";
 import { Line, LineProtocolError, type LineFrame, type LineHandler } from "./line.ts";
 import { serveAppTools, type AppTool, type AppToolServer, type ServeOptions } from "./app-tools.ts";
+import { openRecorder, type Recorder } from "./profile.ts";
 import { resolveBinary } from "./binary.ts";
 import { TRANSPORT_ENVIRONMENT } from "./host-environment.ts";
 import { RuiRequestError, RuiStartError, RuiStoreFailedError, RuiUnavailableError } from "./errors.ts";
@@ -27,6 +28,8 @@ export type { HostSettings } from "./settings.ts";
 
 /** Options belonging to the client, not the Host settings document. */
 export interface ClientOptions {
+	/** Record HTTP attempts when local recording is enabled with `rui profile enable`. */
+	profile?: boolean;
 	/** How long connect retries another Host's Store lock. Default 120 000 ms. */
 	lockWaitMs?: number;
 	/** Default: the installed platform package's executable; `connect` refuses when there is none. */
@@ -97,6 +100,7 @@ class AttemptFailed extends Error {
 
 export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 	readonly #launch: Launch;
+	readonly #profile: Recorder | undefined;
 	readonly #runtimeDir: string;
 	#host: Host | undefined;
 	#child: ChildProcess | undefined;
@@ -131,9 +135,10 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		}, lane, tools, options),
 	};
 
-	private constructor(launch: Launch, runtimeDir: string, host: Host) {
+	private constructor(launch: Launch, runtimeDir: string, host: Host, profile: Recorder | undefined) {
 		super();
 		this.#launch = launch;
+		this.#profile = profile;
 		this.#runtimeDir = runtimeDir;
 		this.#adopt(host);
 	}
@@ -142,12 +147,14 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 	static async connect(settings: HostSettings, options: ClientOptions = {}): Promise<Rui> {
 		const runtimeDir = await mkdtemp(join(tmpdir(), "rui-"));
 		let launch: Launch | undefined;
+		let profile: Recorder | undefined;
 		try {
 			launch = launchFor(settings, runtimeDir, options);
+			if (options.profile === true) profile = await openRecorder(launch.binary);
 			const deadline = Date.now() + (options.lockWaitMs ?? DEFAULT_LOCK_WAIT_MS);
 			for (;;) {
 				try {
-					return new Rui(launch, runtimeDir, await start(launch, () => {}));
+					return new Rui(launch, runtimeDir, await start(launch, () => {}), profile);
 				} catch (failure) {
 					const error = failure instanceof AttemptFailed ? failure.error : (failure as Error);
 					const remaining = deadline - Date.now();
@@ -156,6 +163,7 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 				}
 			}
 		} catch (error) {
+			await profile?.close();
 			if (launch) disposeLaunch(launch);
 			await rm(runtimeDir, { recursive: true, force: true });
 			throw error;
@@ -222,6 +230,7 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 				this.emit("exit", { ...exit, restarting: false });
 			}
 		} finally {
+			await this.#profile?.close();
 			disposeLaunch(this.#launch);
 			await rm(this.#runtimeDir, { recursive: true, force: true });
 		}
@@ -260,12 +269,14 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 
 	async #runExchange(path: string, build: (store: string) => string, retry: boolean, environment: Buffer | undefined, limits: ReplyLimits | undefined, signal: AbortSignal): Promise<Buffer> {
 		let body: string | undefined;
+		let retryStart = 0n;
 		for (let canRetry = retry; ; canRetry = false) {
 			const host = await this.#ready(signal);
 			signal.throwIfAborted();
 			body ??= build(host.info.store);
 			try {
 				return await post({
+					attempt: this.#profile?.begin(retryStart),
 					socketPath: this.#launch.socketPath,
 					path,
 					body,
@@ -275,6 +286,7 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 					...(limits ? { limits } : {}),
 				});
 			} catch (error) {
+				if (this.#profile) retryStart = process.hrtime.bigint();
 				await this.#retryAfter(host, error, !canRetry, signal);
 			}
 		}
@@ -471,6 +483,7 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 			this.#fail(new RuiUnavailableError(`the Rui Host could not restart: ${error.message}`, { cause: error }));
 			if (retryable) return this.#scheduleRestart();
 			this.#dead = new RuiUnavailableError(`the Rui Host cannot restart: ${error.message}`, { cause: error });
+			await this.#profile?.close();
 			disposeLaunch(this.#launch);
 		}
 	}

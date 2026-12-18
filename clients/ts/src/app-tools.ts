@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
+import { addAbortListener } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 
-import type { Line, LineFrame, LineHandler } from "./line.ts";
+import type { Line, LineHandler } from "./line.ts";
 import { Session, type AppToolSpec, type Link } from "./sessions.ts";
 import { WIRE_VERSION } from "./transport.ts";
 import type { components } from "./wire.ts";
@@ -41,7 +43,7 @@ export interface ServeOptions {
 	signal?: AbortSignal;
 }
 
-/** A running `serve`. `done` settles once it stops. */
+/** A running `serve`. `done` waits for submitted answers and rejects if delivery fails. */
 export interface AppToolServer {
 	readonly done: Promise<void>;
 	close(): void;
@@ -50,9 +52,15 @@ export interface AppToolServer {
 const REOPEN_MS = 250;
 const MAX_RETRY_MS = 8_000;
 
-type LineEpoch = { readonly token: string };
+async function pause(ms: number, signal: AbortSignal): Promise<void> {
+	try {
+		await delay(ms, undefined, { signal, ref: false });
+	} catch (error) {
+		if (!signal.aborted) throw error;
+	}
+}
 
-function singleFlight(pass: () => Promise<void>): { kick(): void; idle(): Promise<void> } {
+function singleFlight(pass: () => Promise<void>, fail: (error: unknown) => void): { kick(): void; idle(): Promise<void> } {
 	let running: Promise<void> | undefined;
 	let again = false;
 	const kick = () => {
@@ -61,7 +69,7 @@ function singleFlight(pass: () => Promise<void>): { kick(): void; idle(): Promis
 			return;
 		}
 		running = pass()
-			.catch(() => {})
+			.catch(fail)
 			.finally(() => {
 				running = undefined;
 				if (again) {
@@ -82,153 +90,155 @@ export function serveAppTools(link: ServeLink, lane: string, tools: readonly App
 	if (tools.length === 0) throw new TypeError("serve: no app tools to serve");
 	const served = tools.map((tool) => recordDigest(tool));
 	const stop = new AbortController();
-	const stopped = new Promise<void>((resolve) => stop.signal.addEventListener("abort", () => resolve(), { once: true }));
-	const held = new Map<string, { session: string; action: string; controller: AbortController }>();
-	let line: Line | undefined;
-	let open: LineEpoch | undefined;
+	const stopping = options.signal ? AbortSignal.any([stop.signal, options.signal]) : stop.signal;
+	const failures: unknown[] = [];
+	const deliveries = new Map<string, Promise<void>>();
 	let claims = 0;
 
-	const lineClosed = () => {
-		line = undefined;
-		open = undefined;
-		endHeld();
+	const fail = (error: unknown) => {
+		failures.push(error);
+		stop.abort(error);
 	};
 
-	const adoptLine = (opened: Line): boolean => {
-		line = opened;
-		if (!opened.isOpen) {
-			lineClosed();
-			return false;
-		}
-		opened.watchAll();
-		return true;
-	};
-
-	const endHeld = () => {
-		for (const call of held.values()) call.controller.abort(new Error("the app's line closed"));
-		held.clear();
-	};
-
-	const answer = async (call: Schemas["ClaimedAppCall"]) => {
-		const tool = byName.get(call.name);
-		const controller = new AbortController();
-		held.set(call.handle, { session: call.session, action: call.action, controller });
-		const signal = AbortSignal.any([controller.signal, stop.signal]);
-		let outcome: "succeeded" | "failed" = "succeeded";
-		let text: string;
-		try {
-			if (!tool) throw new Error(`no app tool named ${call.name} is served here`);
-			const argumentsText = (await link.exchange("/v1/read-action-arguments", (store) => JSON.stringify({
-				version: WIRE_VERSION, kind: "read_action_arguments", store, session: call.session, action: call.action,
-			} satisfies Schemas["ReadActionArgumentsRequest"]))).toString("utf8");
-			const result = await tool.run(JSON.parse(argumentsText), {
-				session: call.session,
-				action: call.action,
-				signal,
-				publish: async (key, value) => {
-					await link.exchange("/v1/action-publish", (store) => JSON.stringify({
-						version: WIRE_VERSION, kind: "action_publish", store, handle: call.handle, key, value,
-					} satisfies Schemas["ActionPublishRequest"]));
-				},
-			});
-			text = typeof result === "string" ? result : result.text;
-			if (typeof result !== "string" && result.failed) outcome = "failed";
-			if (text.length === 0) throw new Error(`app tool ${call.name} answered with empty text`);
-		} catch (error) {
-			outcome = "failed";
-			text = error instanceof Error ? error.message || error.name : String(error);
-		}
-		if (signal.aborted || !held.delete(call.handle)) return;
-		await link.exchange("/v1/app-call-result", (store) => JSON.stringify({
-			version: WIRE_VERSION, kind: "app_call_result", store, handle: call.handle, outcome, value: text,
+	const submit = async (handle: string, outcome: "succeeded" | "failed", value: string) => {
+		const response = await link.exchange("/v1/app-call-result", (store) => JSON.stringify({
+			version: WIRE_VERSION, kind: "app_call_result", store, handle, outcome, value,
 		} satisfies Schemas["AppCallResultRequest"]));
+		const reply: unknown = JSON.parse(response.toString("utf8"));
+		if (!reply || typeof reply !== "object" || !("settled" in reply) || typeof reply.settled !== "boolean") {
+			throw new Error("invalid app call result reply");
+		}
 	};
 
-	const claimAll = async () => {
-		let pendingClaim: string | undefined;
-		for (let delay = REOPEN_MS; open !== undefined && !stop.signal.aborted;) {
-			const under = open;
-			const claimNumber = (pendingClaim ??= String(++claims));
-			let reply: Schemas["AppCallClaimReply"];
+	const serveLine = async () => {
+		const departed = new AbortController();
+		const signal = AbortSignal.any([stopping, departed.signal]);
+		const runningCalls = new Map<string, { session: string; action: string; controller: AbortController }>();
+		let token: string | undefined;
+		let line: Line | undefined;
+
+		let changedDuringClaim = false;
+		const statusLink: Link = {
+			exchange: (path, build, environment, limits) => link.exchange(path, build, environment, limits, signal),
+		};
+		const abortIfResolved = async (handle: string) => {
+			const call = runningCalls.get(handle);
+			if (!call) return;
+			const status = await new Session(statusLink, call.session).readAction(call.action).catch(() => undefined);
+			if (status?.state === "resolved" && runningCalls.delete(handle)) call.controller.abort(new Error("the call ended"));
+		};
+		const abortResolvedHeld = async (session: string | undefined) => {
+			changedDuringClaim = true;
+			for (const [handle, call] of runningCalls) {
+				if (session === undefined || call.session === session) await abortIfResolved(handle);
+			}
+		};
+
+		const answer = async (call: Schemas["ClaimedAppCall"]) => {
+			const tool = byName.get(call.name);
+			const controller = new AbortController();
+			runningCalls.set(call.handle, { session: call.session, action: call.action, controller });
+			const running = AbortSignal.any([controller.signal, signal]);
+			if (changedDuringClaim) await abortIfResolved(call.handle);
+			if (running.aborted) return;
+			let outcome: "succeeded" | "failed" = "succeeded";
+			let text: string;
 			try {
-				reply = JSON.parse((await link.exchange("/v1/app-call-claim", (store) => JSON.stringify({
-					version: WIRE_VERSION, kind: "app_call_claim", store, lane, line: under.token, claim: claimNumber, served,
-				} satisfies Schemas["AppCallClaimRequest"]))).toString("utf8")) as Schemas["AppCallClaimReply"];
-			} catch {
-				if (open !== under) return;
-				await Promise.race([new Promise((resolve) => setTimeout(resolve, delay).unref()), stopped]);
-				delay = Math.min(delay * 2, MAX_RETRY_MS);
-				continue;
+				if (!tool) throw new Error(`no app tool named ${call.name} is served here`);
+				const argumentsText = (await link.exchange("/v1/read-action-arguments", (store) => JSON.stringify({
+					version: WIRE_VERSION, kind: "read_action_arguments", store, session: call.session, action: call.action,
+				} satisfies Schemas["ReadActionArgumentsRequest"]), undefined, undefined, running)).toString("utf8");
+				if (running.aborted) return;
+				const result = await tool.run(JSON.parse(argumentsText), {
+					session: call.session,
+					action: call.action,
+					signal: running,
+					publish: async (key, value) => {
+						await link.exchange("/v1/action-publish", (store) => JSON.stringify({
+							version: WIRE_VERSION, kind: "action_publish", store, handle: call.handle, key, value,
+						} satisfies Schemas["ActionPublishRequest"]), undefined, undefined, running);
+					},
+				});
+				text = typeof result === "string" ? result : result.text;
+				if (typeof result !== "string" && result.failed) outcome = "failed";
+				if (text.length === 0) throw new Error(`app tool ${call.name} answered with empty text`);
+			} catch (error) {
+				outcome = "failed";
+				text = error instanceof Error ? error.message || error.name : String(error);
 			}
-			pendingClaim = undefined;
-			delay = REOPEN_MS;
-			if (reply.call === null || open !== under) return;
-			void answer(reply.call).catch(() => {});
-		}
-	};
+			if (running.aborted) return;
+			const delivery = submit(call.handle, outcome, text).catch(fail).finally(() => deliveries.delete(call.handle));
+			deliveries.set(call.handle, delivery);
+			runningCalls.delete(call.handle);
+		};
 
-	const claimer = singleFlight(claimAll);
-
-	const abortResolvedHeld = async (session: string | undefined) => {
-		for (const [handle, call] of held) {
-			if (session !== undefined && call.session !== session) continue;
-			const status = await new Session(link, call.session).readAction(call.action).catch(() => undefined);
-			if (status?.state === "resolved" && held.delete(handle)) call.controller.abort(new Error("the call ended"));
-		}
-	};
-
-	const handler: LineHandler = {
-		frame(frame: LineFrame) {
-			switch (frame.type) {
-				case "hello":
-					open = { token: String(frame.line) };
-					claimer.kick();
-					return;
-				case "changed":
-					void abortResolvedHeld(frame.session);
-					claimer.kick();
-					return;
-				case "resync":
-					void abortResolvedHeld(undefined);
-					claimer.kick();
-					return;
-				default:
-					return;
+		const claimAll = async () => {
+			let pendingClaim: string | undefined;
+			for (let wait = REOPEN_MS; token !== undefined && !signal.aborted;) {
+				if (pendingClaim === undefined) changedDuringClaim = false;
+				const claim = (pendingClaim ??= String(++claims));
+				const under = token;
+				let reply: Schemas["AppCallClaimReply"];
+				try {
+					reply = JSON.parse((await link.exchange("/v1/app-call-claim", (store) => JSON.stringify({
+						version: WIRE_VERSION, kind: "app_call_claim", store, lane, line: under, claim, served,
+					} satisfies Schemas["AppCallClaimRequest"]), undefined, undefined, signal)).toString("utf8"));
+				} catch {
+					if (signal.aborted) return;
+					await pause(wait, signal);
+					wait = Math.min(wait * 2, MAX_RETRY_MS);
+					continue;
+				}
+				pendingClaim = undefined;
+				wait = REOPEN_MS;
+				if (reply.call === null || signal.aborted || token !== under) return;
+				void answer(reply.call).catch(fail);
 			}
-		},
-		closed(closedLine) {
-			if (line !== closedLine) return;
-			lineClosed();
-		},
+		};
+
+		const claimer = singleFlight(claimAll, fail);
+		try {
+			line = await link.openLine({
+				frame(frame) {
+					if (signal.aborted) return;
+					switch (frame.type) {
+						case "hello": token = String(frame.line); break;
+						case "changed": void abortResolvedHeld(frame.session); break;
+						case "resync": void abortResolvedHeld(undefined); break;
+						default: return;
+					}
+					if (line) claimer.kick();
+				},
+				closed() {
+					departed.abort(new Error("the app's line closed"));
+				},
+			}, stopping);
+		} catch {
+			departed.abort();
+			return;
+		}
+		try {
+			if (!line.isOpen || signal.aborted) return;
+			line.watchAll();
+			if (token !== undefined) claimer.kick();
+			await new Promise<void>((resolve) => addAbortListener(signal, () => resolve()));
+		} finally {
+			departed.abort();
+			line.close();
+			runningCalls.clear();
+			await claimer.idle();
+		}
 	};
 
 	const done = (async () => {
-		while (!stop.signal.aborted) {
-			try {
-				const opened = await link.openLine(handler, stop.signal);
-				if (adoptLine(opened)) {
-					await new Promise<void>((resolve) => {
-						const poll = setInterval(() => {
-							if (line !== opened || !opened.isOpen || stop.signal.aborted) {
-								clearInterval(poll);
-								resolve();
-							}
-						}, REOPEN_MS);
-					});
-				}
-				if (stop.signal.aborted) opened.close();
-				if (line === opened) lineClosed();
-			} catch {
-				if (stop.signal.aborted) break;
-			}
-			await Promise.race([new Promise((resolve) => setTimeout(resolve, REOPEN_MS).unref()), stopped]);
+		while (!stopping.aborted) {
+			await serveLine().catch(fail);
+			if (!stopping.aborted) await pause(REOPEN_MS, stopping);
 		}
-		line?.close();
-		endHeld();
-		await claimer.idle();
+		await Promise.all(deliveries.values());
+		if (failures.length === 1) throw failures[0];
+		if (failures.length > 1) throw new AggregateError(failures, "app tool delivery failed");
 	})();
-
-	options.signal?.addEventListener("abort", () => stop.abort(options.signal?.reason), { once: true });
 	return { done, close: () => stop.abort() };
 }
 
