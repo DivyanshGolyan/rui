@@ -1337,6 +1337,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (a.unit.crossing == .ancestor_reconcile) return;
             defer if (moved) a.movedObligations();
             for (a.obligation_heads[0..a.obligation_count]) |known| if (std.mem.eql(u8, &known, &head.ref)) return;
+            if (a.obligation_count == a.obligation_heads.len and !a.obligation_moved) a.obligation_count = 0;
             if (a.obligation_count == a.obligation_heads.len) {
                 a.failure = a.failure orelse error.StatementFailed;
                 return;

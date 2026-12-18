@@ -349,6 +349,10 @@ pub const Store = struct {
         return std.meta.activeTag(self.engine);
     }
 
+    pub fn storedSelector(self: *const Store) *const Bounded(store_path.max_bytes) {
+        return &self.selector;
+    }
+
     pub fn storeId(self: *const Store) []const u8 {
         return self.selector.slice();
     }
@@ -2052,7 +2056,7 @@ pub const Store = struct {
     fn admitModelsHeld(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
         const entry = try enter(self, .none);
         defer entry.release();
-        var starting: ?model_admission_domain.AdmitModel.Starting = if (start) |chosen| if (self.engine.batches()) .{ .start = chosen, .selector = &self.selector } else null else null;
+        var starting: ?model_admission_domain.AdmitModel.Starting = if (start) |chosen| if (self.engine.batches()) .{ .start = chosen, .selector = self.storedSelector() } else null else null;
         const outcome = admitPicked(&entry, admission_kind, faults, if (starting) |*value| value else null, preparation, out, work);
         return entry.finish(error{FloorPreparationRequired}, outcome) catch |err| {
             if (err != error.FloorPreparationRequired) return err;
@@ -3911,7 +3915,8 @@ pub const BatchExecutor = struct {
     }
 
     fn receiveIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
-        if (self.engine.batches() and columns.count() != 0) try self.engine.receivePass();
+        if (columns.count() == 0) return;
+        if (self.engine.batches()) try self.engine.receivePass();
         errdefer self.engine.finishPass() catch {};
         inline for (comptime std.enums.values(Identity)) |column| if (columns.contains(column)) {
             const Ceiling = IdentityCeiling(column);

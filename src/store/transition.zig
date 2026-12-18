@@ -648,6 +648,9 @@ pub fn Run(comptime T: type) type {
         }
 
         fn finish(r: *Self, result: Error!T.Result) Progress(Error!T.Result) {
+            if (comptime @hasDecl(T, "failed")) if (result) |_| {} else |_| {
+                if (T.commit == .none or r.decline == null) T.failed(r.t);
+            };
             if (T.commit != .none and r.core.writer.phase != .ended) {
                 r.outcome = result;
                 r.cleanup = r.core.writer.startAbandon(r.core.faults);
@@ -671,7 +674,6 @@ pub fn Run(comptime T: type) type {
 
         fn complete(r: *Self, result: Error!T.Result) Progress(Error!T.Result) {
             if (comptime store_core.metrics_enabled) r.storeOf().noteTransition(comptime metrics.transitionName(T), r.trips);
-            if (comptime @hasDecl(T, "failed")) if (result) |_| {} else |_| T.failed(r.t);
             return .{ .done = result };
         }
 

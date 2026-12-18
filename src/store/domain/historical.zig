@@ -775,7 +775,7 @@ fn readHistoricalSettingsHeld(self: *Store, view: *RequestPage, out: *Historical
     const entry = try store_core.enter(self, .none);
     defer entry.release();
     var scratch: SettingsQuery.Scratch = undefined;
-    var query: SettingsQuery = .{ .view = view, .out = out, .selector = &self.selector, .scratch = &scratch };
+    var query: SettingsQuery = .{ .view = view, .out = out, .selector = self.storedSelector(), .scratch = &scratch };
     return entry.finishSessionRead(Ordinary.attempt_binding, transition.run(&entry, SettingsQuery, &query, .{}));
 }
 

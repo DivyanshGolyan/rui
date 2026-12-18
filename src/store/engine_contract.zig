@@ -942,8 +942,8 @@ const TestingDatingState = struct {
 fn TestingPassWidth(comptime width: transition.Pass) type {
     return struct {
         const Self = @This();
-        pub const rounds = transition.rounds(.{ .write = .{.always} });
-        pub const round_budget = 2;
+        pub const rounds = transition.rounds(.{ .write = .{.paged} });
+        pub const round_budget = 1;
         pub const commit: transition.Commit = .transaction;
         pub const pass = width;
         pub const begin: ?rounds.At = .write;
@@ -955,13 +955,17 @@ fn TestingPassWidth(comptime width: transition.Pass) type {
         const text = "abcdefghijklmnopqrst";
 
         input: Input,
+        offset: usize = 0,
 
-        pub fn step(_: *Self, r: *transition.Round(Self), ran: ?rounds.At) !transition.Next(Self) {
-            if (ran != null) return .{ .done = {} };
-            for (0..text.len) |index| {
+        pub fn step(t: *Self, r: *transition.Round(Self), _: ?rounds.At) !transition.Next(Self) {
+            if (t.offset == text.len) return .{ .done = {} };
+            const capacity = @import("pass_plan.zig").capacity(if (width == .wide) .settlement else .write);
+            const end = @min(t.offset + capacity, text.len);
+            for (t.offset..end) |index| {
                 var value: content_domain.Import = .ofBytes(text[index..][0..1], false);
                 _ = try content_domain.importSequential(r, &value, text[index..][0..1]);
             }
+            t.offset = end;
             return .{ .round = .write };
         }
 
@@ -1800,7 +1804,7 @@ fn sh106_a_transition_with_a_wide_pass_steps(case: *store_testing.Case) !void {
         const rounds = storage.testing_content_work.rounds;
         try transition.apply(&storage, TestingPassWidth(width), .{}, .{});
         taken.* = RoundMeter.QueryShape.snapshot(&storage).since(before).access_passes;
-        if (!case.rerun) try std.testing.expectEqual(rounds + 1, storage.testing_content_work.rounds);
+        if (!case.rerun) try std.testing.expectEqual(rounds + (if (width == .wide) 1 else 2), storage.testing_content_work.rounds);
     }
     try std.testing.expect(!storage.isFenced());
     if (case.engine != .mysql or case.rerun) return;
@@ -1866,7 +1870,7 @@ fn sh106_a_transition_s_rounds_before_begin_read(case: *store_testing.Case) !voi
     try std.testing.expect(!storage.engine.inTransaction());
 }
 
-fn sh106_a_success_settlement_sends_its_rows_twenty(case: *store_testing.Case) !void {
+fn sh106_a_success_settlement_sends_its_rows_in_declared_rounds(case: *store_testing.Case) !void {
     if (case.engine != .mysql or case.rerun) return;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1881,7 +1885,7 @@ fn sh106_a_success_settlement_sends_its_rows_twenty(case: *store_testing.Case) !
     try settleMessagesForTesting(&storage, &tmp, binding, 16, false, null);
     const shape = RoundMeter.QueryShape.snapshot(&storage).since(before);
     try std.testing.expectEqual(@as(u16, 2), storage.testing_content_work.rounds - rounds);
-    try std.testing.expectEqual(@as(u64, 5), shape.access_passes);
+    try std.testing.expectEqual(@as(u64, 2), shape.access_passes);
     try std.testing.expectEqual(shape.expected(), shape.queries);
     try std.testing.expect(!storage.isFenced());
 }
@@ -1903,12 +1907,13 @@ fn sh107_buffered_payload_boundaries_and_streamed_payloads_preserve(case: *store
         bytes: []const u8,
         ids: [2]u64 = undefined,
 
-        pub fn step(b: *@This(), r: anytype, _: u32) !TestingAsk {
+        pub fn step(b: *@This(), r: anytype, ran: u32) !TestingAsk {
             const length = b.bytes.len;
-            for (&b.ids, 0..) |*id, method| {
+            for (b.ids[ran..], ran..) |*id, method| {
                 id.* = try content_domain.insertRow(r, &.{ .digest = protocol.contentDigest("adapter parity fixture"), .length = length, .private = method == 1 });
                 if (method == 0) {
                     r.writeContent(id.*, b.bytes);
+                    return .round;
                 } else {
                     const sink = try r.contentSink(id.*, length);
                     defer sink.close();
@@ -4095,7 +4100,7 @@ test "SH-106 a pass steps what was queued in rounds of its mode's size, and fill
             try sh106_a_transition_s_paged_round_runs_again(case);
             try sh106_a_transition_s_follow_reads_ride_its(case);
             try sh106_a_transition_s_rounds_before_begin_read(case);
-            try sh106_a_success_settlement_sends_its_rows_twenty(case);
+            try sh106_a_success_settlement_sends_its_rows_in_declared_rounds(case);
         }
     }.run);
 }
