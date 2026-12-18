@@ -650,9 +650,17 @@ pub const ContentCopy = struct {
     }
 
     pub fn saveBytes(a: anytype, value: *Import, bytes: []const u8) !?u64 {
+        return save(a, value, bytes, .tracked);
+    }
+
+    pub fn saveSequential(a: anytype, value: *Import, bytes: []const u8) !?u64 {
+        return save(a, value, bytes, .sequential);
+    }
+
+    fn save(a: anytype, value: *Import, bytes: []const u8, policy: Policy) !?u64 {
         if (try deferChunk(a, value)) return null;
-        if (needsPages(a, value) and try advance(a, value, .{ .bytes = bytes }, .tracked)) return null;
-        return try importBytes(a, value, bytes);
+        if (needsPages(a, value) and try advance(a, value, .{ .bytes = bytes }, policy)) return null;
+        return if (policy == .tracked) try importBytes(a, value, bytes) else try importSequential(a, value, bytes);
     }
 
     pub fn savePart(a: anytype, io: std.Io, range: content_custody.Range, value: *Import, faults: Faults) !?u64 {

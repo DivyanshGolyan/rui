@@ -360,10 +360,10 @@ pub const SubmitMessage = struct {
         .app_texts = .{.paged},
         .app_records = .{.branch},
         .creation = .{.paged},
-        .catalog = .{.branch},
+        .catalog = .{.paged},
         .publication = .{.branch},
         .text = .{.branch},
-        .failure = .{.branch},
+        .failure = .{.paged},
         .input = .{.paged},
         .skill = .{.paged},
     });
@@ -448,11 +448,12 @@ pub const SubmitMessage = struct {
     }
 
     noinline fn rejectDiagnosed(t: *SubmitMessage, r: *transition.Round(SubmitMessage)) !transition.Next(SubmitMessage) {
-        return t.reject(r, try t.later.failure.import(r, r.faults()));
+        return t.reject(r, try t.later.failure.import(r, r.faults()) orelse return .{ .round = .failure });
     }
 
     noinline fn saveSkill(t: *SubmitMessage, r: *transition.Round(SubmitMessage)) !transition.Next(SubmitMessage) {
-        if (t.input.plan) |plan| try plan.importing.save(r, r.faults()) else try t.later.skills.save(r, r.faults());
+        const saved = if (t.input.plan) |plan| try plan.importing.save(r, r.faults()) else try t.later.skills.save(r, r.faults());
+        if (!saved) return .{ .round = .skill };
         return t.saveSkills(r);
     }
 
@@ -1032,7 +1033,7 @@ pub const ReceiveAgentMessage = struct {
                 try t.decide(r);
                 r.peerChanged();
             },
-            .skill => try scratch.skills.save(r, r.faults()),
+            .skill => if (!try scratch.skills.save(r, r.faults())) return .{ .round = .skill },
         }
         if (scratch.skills.lookupNext(r)) return .{ .round = .skill };
         if (r.faults().before_commit) return error.InjectedCommitFailure;
@@ -1227,7 +1228,7 @@ pub const DeliverChildEnding = struct {
                 }
                 if (mail.wakingEnding()) |payload| try t.admit(r, payload, parent);
             },
-            .skill => try t.skills.save(r, r.faults()),
+            .skill => if (!try t.skills.save(r, r.faults())) return .{ .round = .skill },
         }
         if (t.skills.lookupNext(r)) return .{ .round = .skill };
         if (r.faults().before_commit) return error.InjectedCommitFailure;
@@ -1557,7 +1558,7 @@ pub const StartAgent = struct {
         .app_texts = .{.paged},
         .app_records = .{.branch},
         .creation = .{.paged},
-        .catalog = .{.branch},
+        .catalog = .{.paged},
         .publication = .{.branch},
         .outcome = .{.always},
         .skill = .{.paged},
@@ -1771,7 +1772,8 @@ pub const StartAgent = struct {
     }
 
     noinline fn saveSkill(t: *StartAgent, r: *transition.Round(StartAgent)) !transition.Next(StartAgent) {
-        if (t.input.plan) |plan| try plan.importing.save(r, r.faults()) else try t.later.skills.save(r, r.faults());
+        const saved = if (t.input.plan) |plan| try plan.importing.save(r, r.faults()) else try t.later.skills.save(r, r.faults());
+        if (!saved) return .{ .round = .skill };
         return t.saveSkills(r);
     }
 
@@ -1843,14 +1845,14 @@ pub const Configure = struct {
         .app_texts = .{.paged},
         .app_records = .{.branch},
         .creation = .{.paged},
-        .catalog = .{.branch},
+        .catalog = .{.paged},
         .publication = .{.branch},
         .skills = .{.branch},
         .skills_window = .{.raw},
-        .skills_append = .{.branch},
+        .skills_append = .{.paged},
         .capture = .{.paged},
-        .outcome = .{.branch},
-        .failure = .{.branch},
+        .outcome = .{.paged},
+        .failure = .{.paged},
         .receipt = .{.branch},
     });
     pub const round_budget = 2;
@@ -2103,7 +2105,7 @@ pub const Configure = struct {
         const command = t.input.command;
         const reads = t.reads;
         const result = t.reloaded.?;
-        const outcome_id = try content_domain.importBytes(r, &t.outcome, result.bytes);
+        const outcome_id = try content_domain.ContentCopy.saveBytes(r, &t.outcome, result.bytes) orelse return .{ .round = .outcome };
         const status = result.reload_status orelse return error.CorruptStore;
         t.state.answer = .{ .accepted = true, .revision = reads.next.revision };
         try t.state.answer.code.set(command_replay.skillsCode(status));
@@ -2121,7 +2123,7 @@ pub const Configure = struct {
     }
 
     noinline fn rejectDiagnosed(t: *Configure, r: *transition.Round(Configure)) !transition.Next(Configure) {
-        return t.reject(r, try t.later.failure.import(r, r.faults()));
+        return t.reject(r, try t.later.failure.import(r, r.faults()) orelse return .{ .round = .failure });
     }
 
     fn reject(t: *Configure, r: *transition.Round(Configure), outcome_id: ?u64) !transition.Next(Configure) {
@@ -2160,7 +2162,7 @@ pub const Configure = struct {
 };
 
 pub const ResolveCoreCall = struct {
-    pub const rounds = transition.rounds(.{ .facts = .{.always} });
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .payload = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(_: *const ResolveCoreCall) transition.Owner {
@@ -2190,7 +2192,7 @@ pub const ResolveCoreCall = struct {
         r.own(&found.session.ref);
         if (found.stopped) return .{ .done = false };
         if (r.faults().content_import) return error.InjectedContentImportFailure;
-        const outcome_id = try content_domain.importBytes(r, &t.outcome, t.input.result);
+        const outcome_id = try content_domain.ContentCopy.saveBytes(r, &t.outcome, t.input.result) orelse return .{ .round = .payload };
         try action_domain.queueResolution(r, binding, found.session, t.input.code, outcome_id, t.outcome.sized(), .call_line, found.background);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
@@ -3422,7 +3424,7 @@ fn decisionRejection(
 
 pub const DecidePermission = struct {
     pub const path: transition.Path = .edge;
-    pub const rounds = transition.rounds(.{ .facts = .{.always} });
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .payload = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(_: *const DecidePermission) transition.Owner {
@@ -3478,6 +3480,10 @@ pub const DecidePermission = struct {
         t.rejection = decisionRejection(command, t.input.target, t.action, t.input.denial_reason != null, t.external_eligible);
         t.answer = .{ .accepted = t.rejection == null };
         if (t.rejection) |code| try t.answer.code.set(@tagName(code));
+        if (t.rejection == null and command.decision == .deny) {
+            if (r.faults().content_import) return error.InjectedContentImportFailure;
+            _ = try content_domain.ContentCopy.saveBytes(r, &t.content, t.input.denial_reason orelse denial_text) orelse return .{ .round = .payload };
+        }
         try queueCommand(r, command.key.slice(), .permission_decision, session, &t.digest, null, null, &t.answer, .{ .action_id = command.action_id, .decision = command.decision });
         if (t.rejection == null) try t.applyDecision(r);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
@@ -3495,9 +3501,8 @@ pub const DecidePermission = struct {
                 app_call_domain.allowed(r, command.action_id, head);
             },
             .deny => {
-                if (r.faults().content_import) return error.InjectedContentImportFailure;
                 const positions = try r.positions(head);
-                const content_id = try content_domain.importBytes(r, &t.content, t.input.denial_reason orelse denial_text);
+                const content_id = t.content.found.?.content_id.get();
                 const position = try positions.take(1);
                 if (!found.background) positions.added(.{ .result = t.content.sized() });
                 r.write(deny_action, .{ .action_id = command.action_id, .content_id = content_id, .position = position, .session = head });

@@ -1102,3 +1102,70 @@ test "compaction instructions survive the revision a find_tools load makes" {
         }
     }.run);
 }
+
+fn sizedCatalog(allocator: std.mem.Allocator, length: usize, marker: u8) !@import("../../skills.zig").Catalog {
+    const skills = @import("../../skills.zig");
+    const entries = try allocator.alloc(skills.Entry, 768);
+    const path = try allocator.alloc(u8, std.fs.max_path_bytes);
+    @memset(path, marker);
+    path[0] = '/';
+    for (entries, 0..) |*entry, i| entry.* = .{
+        .name = try std.fmt.allocPrint(allocator, "skill-{d:0>4}", .{i}),
+        .description = "Catalog boundary",
+        .path = path[0..2],
+    };
+    const catalog: skills.Catalog = .{ .entries = entries };
+    const extra = length - (try skills.encodeCatalog(allocator, catalog)).len;
+    for (entries, 0..) |*entry, i| entry.path = path[0 .. 2 + extra / entries.len + @as(usize, @intFromBool(i < extra % entries.len))];
+    return catalog;
+}
+
+test "skills creation and both reloads page fresh catalogs across MySQL queue and packet boundaries" {
+    const skills = @import("../../skills.zig");
+    const chunk: usize = @import("../schema.zig").content_chunk_bytes;
+    const queue = @import("../pass_plan.zig").capacity(.write) * chunk;
+    const packet = @import("../wire/mysql_connection.zig").batch_bytes / 2;
+    for ([_]usize{ queue - 1, queue + 1, packet - 4096, packet + 1 }) |length| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try @import("../mysql_testing.zig").openLive(&storage, &tmp);
+        defer storage.close() catch unreachable;
+        var session: @FieldType(wire_request.ConfigureCommand, "session") = undefined;
+        for ([_]u8{ 'a', 'b', 'c' }) |marker| {
+            errdefer std.debug.print("catalog {c}, {d} bytes\n", .{ marker, length });
+            var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer memory.deinit();
+            const allocator = memory.allocator();
+            const catalog = try sizedCatalog(allocator, length, marker);
+            const candidate: skills_fixture_domain.Capture = .{ .reload = .{ .catalog = catalog } };
+            const encoded = try skills.encodeCatalog(allocator, catalog);
+            try std.testing.expectEqual(length, encoded.len);
+            switch (marker) {
+                'a' => {
+                    var path: [protocol.max_workspace_bytes]u8 = undefined;
+                    var create = try completeConfiguration("large-catalog-create", "", try canonicalCwd(std.testing.io, &path), "model-a");
+                    create.configuration.tools = try .of(&.{"skill"});
+                    const initial: skills_fixture_domain.Initial = .{ .ready = .{ .encoded = encoded, .instruction = try skills.initialInstruction(allocator, catalog) } };
+                    session = (try storage.configureWithInitialSkills(&create, null, &initial, .{})).accepted.session;
+                },
+                'b' => {
+                    var reload: wire_request.ConfigureCommand = .{ .session = session, .reload_skills = true };
+                    try reload.key.set("large-catalog-reload");
+                    const reply = try storage.configureWithCapturedSkills(&reload, null, null, &candidate, allocator, .{});
+                    try std.testing.expectEqual(protocol.SkillsReloadStatus.reloaded, reply.accepted.skills.?);
+                },
+                else => {
+                    try submitTestMessage(&storage, &tmp, "input", "message", session.slice(), "reload skills");
+                    const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                    const calls = [_]TestingCall{.{ .item_id = "reload-item", .name = "skill", .encoded_call_id = "reload-call", .decoded_call_id = "reload-call", .encoded_arguments = "{\\\"operation\\\":\\\"reload\\\"}", .decoded_arguments = "{\"operation\":\"reload\"}" }};
+                    try settleCallsForTesting(&storage, &tmp, model, "calls", &calls);
+                    const input = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+                    try std.testing.expect(try storage.settleSkillTool(input.binding, allocator, &candidate, .{}));
+                },
+            }
+            const actual = try storage.readSkills(allocator, session.slice());
+            try std.testing.expectEqualStrings(encoded, try skills.encodeCatalog(allocator, actual.catalog));
+        }
+    }
+}

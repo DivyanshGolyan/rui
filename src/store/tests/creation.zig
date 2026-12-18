@@ -666,7 +666,7 @@ const Reserve = struct {
                 try Saving.saveSealed(r, preparing.storage.io, &self.text, field, r.faults()) orelse return .round
             else
                 try Saving.saveBytes(r, &self.text, task, r.faults());
-        } else try self.importing.save(r, r.faults());
+        } else if (!try self.importing.save(r, r.faults())) return .round;
         if (self.importing.lookupNext(r)) return .round;
         const parent = &preparing.reads.inherited;
         const request = try preparing.frozen.?.reservation(r.declarationArena(), .{

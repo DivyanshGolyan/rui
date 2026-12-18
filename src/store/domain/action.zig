@@ -1330,7 +1330,7 @@ pub const SettleAttempt = struct {
                 if (try t.saveResult(r, found) == .round) return .{ .round = .parts };
             },
             .content, .parts => if (try t.saveResult(r, found) == .round) return .{ .round = .parts },
-            .capture => try t.input.captures.save(r, r.faults()),
+            .capture => if (!try t.input.captures.save(r, r.faults())) return .{ .round = .capture },
         }
         if (t.input.captures.lookupNext(r)) return .{ .round = .capture };
         if (r.faults().before_commit) return error.InjectedCommitFailure;

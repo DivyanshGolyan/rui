@@ -1734,7 +1734,8 @@ fn drawReference(a: anytype, io: std.Io, reads: *ConfigurationReads) !Applying {
 
 fn finishCreation(a: anytype, request: *const Request, faults: Faults, reads: *ConfigurationReads) !Applying {
     const creation = &reads.step.applying.creation;
-    creation.* = try freeze(a, request, faults, reads);
+    const catalog = if (reads.step.applying.catalog) |*saving| try saving.save(a, faults) orelse return .{ .round = .catalog } else null;
+    creation.* = try freeze(a, request, catalog, reads);
     if (request.reserved_ref != null) return .{ .frozen = creation };
     try reads.publication.allocate(a, 1);
     if (!reads.inherits_parent) a.read(workspace_key, .{ .digest = creation.workspace_digest, .workspace = creation.settings.workspace.slice() }, &reads.step.applying.workspace);
@@ -1754,7 +1755,7 @@ fn publishCreation(a: anytype, reads: *ConfigurationReads) !Applying {
     return .{ .accepted = &reads.applied };
 }
 
-fn freeze(a: anytype, request: *const Request, faults: Faults, reads: *ConfigurationReads) !Creation {
+fn freeze(a: anytype, request: *const Request, catalog: ?skills_domain.Entry, reads: *ConfigurationReads) !Creation {
     const lane_apps = if (reads.inherits_parent) reads.inherited.lane_apps else reads.next.app_tool_set_id != null;
     const mode: u64 = if (reads.next.follow_defaults != true) 0 else if (reads.inherits_parent) 2 else 1;
     const attached = reads.creator != null and request.parent_creation != .standalone_agent;
@@ -1769,7 +1770,7 @@ fn freeze(a: anytype, request: *const Request, faults: Faults, reads: *Configura
         .offer = tool_offer.created(reads.next.tool_set_id, reads.next.loaded_tool_set_id, request.tools.set_id, lane_apps, mode),
         .compaction_choice = reads.compaction_choice_after,
         .supplied_instructions = reads.configuration.instructions.state == .value,
-        .catalog = if (reads.step.applying.catalog) |*saving| try saving.save(a, faults) else null,
+        .catalog = catalog,
     };
 }
 
