@@ -894,7 +894,9 @@ test "child ending Message includes bounded provider report done answer and quie
                 } else if (ending == .quiet) {
                     var stop = try completeSessionStop("report-parent-stop", parent.slice());
                     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-                    try std.testing.expect((try storage.pollCapturedForTesting(null, .{})).stopped);
+                    const before = storage.controlGeneration();
+                    try std.testing.expect(try storage.pollCapturedForTesting(null, .{}));
+                    try std.testing.expect(storage.controlGeneration() != before);
                 } else {
                     try storage.settleModelAttemptFailure(model, .{ .correlated = .{ .code = switch (ending) {
                         .failed => "malformed_provider_output",

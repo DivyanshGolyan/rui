@@ -357,6 +357,12 @@ pub fn Receive(comptime Hook: type) type {
             }
         }
 
+        pub fn announced(self: *const Self) ?@import("../Store.zig").Announcement {
+            const work = self.input.scratch;
+            for (work.effects[0..work.count]) |*effect| if (effect.kind == .stop) return .control;
+            return null;
+        }
+
         pub fn committed(self: *const Self) Result {
             self.input.hook.committed(self.input.scratch.count);
             return self.results;

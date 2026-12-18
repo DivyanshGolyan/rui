@@ -15,7 +15,6 @@ const Capture = @import("domain/skills.zig").MessageCapture;
 const Reader = @import("domain/reads.zig").EdgeReadAccess;
 const Id = @import("../change_ring.zig").Id;
 const alloc = std.heap.c_allocator;
-const Progress = core.MailProgress;
 const Binder = Store.Binder;
 
 pub const driver: @FieldType(Store, "mail") = .{
@@ -25,13 +24,13 @@ pub const driver: @FieldType(Store, "mail") = .{
     .poll = poll,
 };
 
-fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Faults) !Progress {
+fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Faults) !bool {
     const self = db.mailState();
     self.mutex.lockUncancelable(db.io);
     defer self.mutex.unlock(db.io);
     if (db.commitGeneration() != db.settledGeneration()) try db.settle();
     var remaining: usize = ready.credit;
-    var progress: Progress = .{};
+    var more = false;
     const generation = db.settledGeneration();
     if (self.cursor != null or self.held != null or self.generation != generation) {
         const start = self.cursor == null and self.held == null;
@@ -50,13 +49,13 @@ fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Fault
                 const reference = if (bind != null) try db.queue().run(heldReferenceHeld, .{ db, target, arena.allocator() }) else null;
                 const captured = if (reference) |ref| try bind.?(arena.allocator(), db, &target.ref, ref) else null;
                 const result = try db.queue().write(drainResultHeld, .{ db, target, if (captured) |*value| value else prepared, faults });
-                if (result == .admitted) progress.more = true;
+                if (result == .admitted) more = true;
             }
-            if (progress.more) try db.settle();
+            if (more) try db.settle();
             self.held = if (count < page.len) page.targets[count - 1].ref else page.after;
         }
         if (start) self.generation = generation;
-        if (self.cursor != null or self.held != null or generation != self.generation) progress.more = true;
+        if (self.cursor != null or self.held != null or generation != self.generation) more = true;
     }
     const pass = self.pairs.takeUpTo(remaining);
     const keys = pass.lane(0);
@@ -65,10 +64,9 @@ fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Fault
         var work: Work = .{ .captured = prepared };
         try work.deliver(db, keys, bind, faults);
         for (keys, work.outcomes[0..keys.len]) |key, outcome| self.pairs.finish(key, outcome);
-        progress.more = true;
-        progress.stopped = work.stopped;
+        more = true;
     }
-    return progress;
+    return more;
 }
 
 fn discoverMailHeld(self: *Store, cursor: ?ready.Key) !mail.Discover.Result {
@@ -158,7 +156,6 @@ const Work = struct {
     outcomes: [ready.credit]ready.Outcome = @splat(.empty),
     tokens: [ready.credit]mail.DeliveryToken = undefined,
     count: usize = 0,
-    stopped: bool = false,
     create: creation.Hook = .{},
 
     fn record(self: *Work, slot: usize, result: mail.Settlement) void {
@@ -195,7 +192,6 @@ const Work = struct {
                 const captured = if (bind != null and refs[i] != null) try bind.?(arena.allocator(), db, &key.target, refs[i].?) else null;
                 var hook: tree.Hook = .{ .captured = if (captured) |*value| value else self.captured };
                 self.record(i, (try receive(db, tree.Hook, one, &hook, faults))[0]);
-                if (head.kind == .stop and head.fresh and self.outcomes[i] == .cleaned) self.stopped = true;
             }
         }
         if (edges.len != 0) {

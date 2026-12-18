@@ -485,8 +485,10 @@ test "Session mail overlapping Stops cover wide and deep live edges and retire o
             try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_mail a JOIN session_mail b ON a.inline_value=b.inline_value AND b.target_birth=100 WHERE a.sender_ref=?1", .{relay.slice()}));
             for (0..2) |_| try hop(&storage, relay.slice(), leaf.slice(), &tree, false);
             try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM command WHERE session_ref=?1 AND parent_caused=1", .{leaf.slice()}));
+            const before_gone = storage.controlGeneration();
             try hop(&storage, root.slice(), leaf.slice(), &tree, true);
             try hop(&storage, root.slice(), leaf.slice(), &tree, false);
+            try std.testing.expectEqual(before_gone, storage.controlGeneration());
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='reply'", .{}));
             try hop(&storage, leaf.slice(), root.slice(), &tree, true);
             try hop(&storage, leaf.slice(), root.slice(), &tree, false);

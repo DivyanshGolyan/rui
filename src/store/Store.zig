@@ -131,15 +131,13 @@ pub const MailState = struct {
     generation: ?u64 = null,
 };
 
-pub const MailProgress = struct { more: bool = false, stopped: bool = false };
-
 pub const Store = struct {
     pub const Binder = *const fn (std.mem.Allocator, *Store, []const u8, ContentReference) anyerror!?skills_domain.MessageCapture;
     mail: struct {
         configure: *const fn (*Store, command_domain.Configure.Input, Faults) anyerror!void,
         submit_message: *const fn (*Store, command_domain.SubmitMessage.Input, Faults) anyerror!void,
         start_agent: *const fn (*Store, command_domain.StartAgent.Input, Faults) anyerror!?AgentStart,
-        poll: *const fn (*Store, ?Binder, ?*const skills_domain.MessageCapture, Faults) anyerror!MailProgress,
+        poll: *const fn (*Store, ?Binder, ?*const skills_domain.MessageCapture, Faults) anyerror!bool,
     },
 
     io: std.Io,
@@ -178,7 +176,7 @@ pub const Store = struct {
         return &self.shard().heads_read;
     }
 
-    pub fn pollCapturedForTesting(self: *Store, captured: ?*const skills_domain.MessageCapture, faults: Faults) !MailProgress {
+    pub fn pollCapturedForTesting(self: *Store, captured: ?*const skills_domain.MessageCapture, faults: Faults) !bool {
         return self.mail.poll(self, null, captured, faults);
     }
 
@@ -186,7 +184,7 @@ pub const Store = struct {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).pump;
     }
 
-    pub fn pollMail(self: *Store, bind: ?Binder, faults: Faults) !MailProgress {
+    pub fn pollMail(self: *Store, bind: ?Binder, faults: Faults) !bool {
         return self.mail.poll(self, bind, null, faults);
     }
 
@@ -794,13 +792,14 @@ pub const Store = struct {
     }
 
     fn groupFacts(self: *Store) write_batch.Group {
+        const transaction = &self.shard().transaction;
         return .{
             .batches = self.engine.batches(),
             .observed = self.queue().drainObserved(),
             .foreign_waiting = self.queue().writeWaiting(),
             .fenced = self.isFenced(),
             .bytes = self.engine.groupBytes(),
-            .announcements = self.shard().transaction.admitted_len + @as(u8, @intFromBool(self.shard().transaction.announce_peer)),
+            .announcements = transaction.admitted_len + @as(u8, @intFromBool(transaction.announce_peer)) + @as(u8, @intFromBool(transaction.announce_control)),
             .alone = self.loss().runsAlone(),
         };
     }
@@ -2909,7 +2908,7 @@ pub const Store = struct {
             .model => |outcome| outcome == .selected or outcome == .pending,
             .command => |reply| reply == .accepted,
         };
-        if (selected) _ = @as(*OutOfLine, @fieldParentPtr("ring", self.changes)).control_generation.fetchAdd(1, .release);
+        if (selected) self.controlCommitted();
         return result;
     }
 
@@ -3091,8 +3090,12 @@ pub const Store = struct {
         return @as(*OutOfLine, @fieldParentPtr("ring", self.changes)).control_generation.load(.acquire);
     }
 
+    fn controlCommitted(self: *Store) void {
+        _ = @as(*OutOfLine, @fieldParentPtr("ring", self.changes)).control_generation.fetchAdd(1, .release);
+    }
+
     fn noteControl(self: *Store, reply: anytype) @TypeOf(reply) {
-        if (reply == .accepted) _ = @as(*OutOfLine, @fieldParentPtr("ring", self.changes)).control_generation.fetchAdd(1, .release);
+        if (reply == .accepted) self.controlCommitted();
         return reply;
     }
 
@@ -3584,6 +3587,7 @@ pub const Shard = struct {
         admitted: [Queue.drain_limit + 1]Admitted = undefined,
         admitted_len: u8 = 0,
         announce_peer: bool = false,
+        announce_control: bool = false,
     };
 
     fn useScratch(shard: *Shard, use: ScratchUse) void {
@@ -4042,6 +4046,7 @@ pub const BatchExecutor = struct {
 
     pub fn announce(executor: *BatchExecutor) void {
         const values = &executor.store.shard().transaction;
+        if (values.announce_control) executor.store.controlCommitted();
         if (values.announce_peer) executor.store.peerCommitted();
         for (values.admitted[0..values.admitted_len]) |*admission| admission.tell();
     }
@@ -4224,6 +4229,7 @@ fn finishBatch(context: *anyopaque, may_hold: bool) bool {
 }
 
 pub const Announcement = union(enum) {
+    control,
     peer,
     message: struct { callback: Store.MessageCommitted, admission: Store.MessageAdmission },
     creation: struct { callback: Store.CreationCommitted, session: []const u8 },
@@ -4233,6 +4239,10 @@ pub fn announce(self: *Store, announcement: Announcement) void {
     const values = &self.shard().transaction;
     const delayed = write_batch.defersAnnouncement(self.shard().batch);
     const event: Admitted = switch (announcement) {
+        .control => {
+            if (delayed) values.announce_control = true else self.controlCommitted();
+            return;
+        },
         .peer => {
             if (delayed) values.announce_peer = true else self.peerCommitted();
             return;

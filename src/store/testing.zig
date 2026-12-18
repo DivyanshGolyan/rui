@@ -719,7 +719,7 @@ pub fn sendMessage(storage: *Store, binding: action_domain.ActionAttemptBinding,
 }
 
 fn pumpMail(storage: *Store, captured: ?*const MessageCapture, faults: store_core.Faults) !void {
-    while ((try storage.pollCapturedForTesting(captured, faults)).more) {}
+    while (try storage.pollCapturedForTesting(captured, faults)) {}
 }
 
 pub fn drainPeerMail(storage: *Store) !void {
