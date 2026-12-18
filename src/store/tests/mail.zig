@@ -561,6 +561,7 @@ test "Session mail claimed Message reply completes archive while the child endin
             try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_child WHERE since IS NOT NULL", .{}));
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM action_operation WHERE peer_outbox_id=?1 AND resolution_code IS NULL", .{claim}));
             try std.testing.expectEqual(.archiving, (try storage.inspectSessionForTesting(parent.slice())).archive_state);
+            try testing.exec(&storage, "UPDATE session_child SET retired=1 WHERE child_ref=?1", .{child.slice()});
             try hop(&storage, child.slice(), parent.slice(), &tree, false);
             try std.testing.expectEqual(.archived, (try storage.inspectSessionForTesting(parent.slice())).archive_state);
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session s JOIN pending_child_result p ON s.session_ref=p.target_ref AND s.obligation_since=p.since", .{}));

@@ -1342,6 +1342,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.store.touchedSessions().mark(null, .{ .moved = a.readiness_moved });
             a.readiness_moved = false;
             if (mode == .single) return;
+            try a.collectObligations(walk);
             if (publishes and a.usesSessionMail()) {
                 const closing = for (a.claims[0..a.claimed]) |*claim| {
                     if (claim.closing_turn != null) break true;
@@ -1351,7 +1352,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                     a.mail.?.* = .{};
                     return;
                 }
-            } else try a.collectObligations(walk);
+            }
             a.markIdentities();
         }
 
@@ -1520,7 +1521,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             const heads = a.obligation_heads[0..a.obligation_count];
             a.obligation_count = 0;
             if (!a.obligation_moved) return;
-            a.obligation_moved = false;
             const crossing = a.cross(.ancestor_reconcile);
             defer _ = a.cross(crossing);
             for (heads) |ref| {
@@ -1528,8 +1528,13 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                     const owed = claim.owed().?;
                     if (owed.changed) a.write(session_obligation.set_since, .{ .session = claim.head, .since = owed.after.since });
                     claim.owed_written = owed.after;
+                    claim.closing_turn = null;
+                } else if (a.usesSessionMail()) {
+                    a.obligation_heads[a.obligation_count] = ref;
+                    a.obligation_count += 1;
                 } else walk.add(ref);
             }
+            a.obligation_moved = a.obligation_count != 0;
         }
 
         fn ownedObligation(a: *Self, ref: change_ring.Id) ?*Positions {

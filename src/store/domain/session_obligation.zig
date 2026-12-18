@@ -29,6 +29,11 @@ pub fn hasChildrenSql(comptime local: bool) []const u8 {
     return if (local) "EXISTS(SELECT 1 FROM session_child c WHERE c.sender_ref=s.session_ref AND c.sender_seq=s.birth_id AND c.retired=0)" else "EXISTS(SELECT 1 FROM session child WHERE child.parent_ref=s.session_ref)";
 }
 
+pub fn treeSql(comptime local: bool) []const u8 {
+    const held = if (local) " OR " ++ heldSql("s.session_ref", "s.birth_id") ++ " IS NOT NULL" else "";
+    return "(s.parent_ref IS NOT NULL OR " ++ hasChildrenSql(local) ++ held ++ ")";
+}
+
 fn registeredSql(comptime session: []const u8, comptime birth: []const u8) []const u8 {
     return "(SELECT c.since FROM session_child c @index(session_child_since) WHERE c.sender_ref=" ++ session ++ " AND c.sender_seq=" ++ birth ++
         " AND c.retired=0 AND c.since IS NOT NULL ORDER BY c.since LIMIT 1)";

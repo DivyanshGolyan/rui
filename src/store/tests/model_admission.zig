@@ -1613,12 +1613,20 @@ test "an admission joining an open MySQL group still carries the request's setti
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             if (case.rerun or case.engine != .mysql) return;
+            for ([_]bool{ false, true }) |attached| try admit(case, attached);
+        }
+
+        fn admit(case: *store_testing.Case, attached: bool) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const session = try configureTestSession(&storage, "grouped");
+            if (attached) {
+                const parent = try configureTestSession(&storage, "grouped-parent");
+                try store_testing.attach(&storage, parent.slice(), session.slice());
+            }
             try submitTestMessage(&storage, &tmp, "one", "one", session.slice(), "one");
             var view: TestingPage = undefined;
             var settings: HistoricalSettings = undefined;
