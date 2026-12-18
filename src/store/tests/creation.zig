@@ -1695,6 +1695,7 @@ fn mailCreation(case: *testing.Case, source: creation.Source, scenario: enum { c
     defer storage.close() catch unreachable;
     const agent = if (source.agent()) try Agent.propose(&storage, &tmp, false) else null;
     const parent = if (agent) |a| a.parent else try Ref.from((try testing.configureTestSession(&storage, "parent")).slice());
+    try testing.convertMail(&storage);
     var spec = try fixtures.testingAgentSpec(&.{}, "ask");
     spec.parent.state = .value;
     try spec.parent.value.set(parent.slice());
@@ -1793,6 +1794,12 @@ fn mailCreation(case: *testing.Case, source: creation.Source, scenario: enum { c
     const result = hook.result orelse return error.MissingAnswer;
     _ = try driver.deliver(&hook, false, .{});
     try std.testing.expect(hook.result == null);
+    if (!abort and (source == .message or source == .attached_agent)) {
+        try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='owed'", .{}));
+        var tree: @import("../domain/tree_mail.zig").Hook = .{};
+        try std.testing.expectEqual(1, try driver.deliver(&tree, false, .{}));
+        try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_child e JOIN admission m ON m.session_ref=e.child_ref WHERE e.since=m.admitted_at", .{}));
+    }
     try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail", .{}));
     try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_received", .{}));
     try std.testing.expectEqual(@as(u64, @intFromBool(abort)), try count(&storage, "SELECT count(*) FROM birth_reservation WHERE request_id IS NULL", .{}));
@@ -1824,6 +1831,7 @@ test "creation mail C rollback preserves the request and spends no publication" 
             var opened = true;
             defer if (opened) storage.close() catch unreachable;
             const parent = try Ref.from((try testing.configureTestSession(&storage, "parent")).slice());
+            try testing.convertMail(&storage);
             var spec = try fixtures.testingAgentSpec(&.{}, "ask");
             spec.parent.state = .value;
             try spec.parent.value.set(parent.slice());

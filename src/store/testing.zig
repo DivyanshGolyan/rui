@@ -276,6 +276,47 @@ pub fn testingStoreToolSet(storage: *Store, tmp: *std.testing.TmpDir, io: std.Io
     return opening.openTarget(storage, io, .{ .sqlite = database }, root, .{ .host_tool_set = host_tool_set });
 }
 
+pub fn convertMail(db: *Store) !void {
+    if (db.engine == .mysql) {
+        try mysql_testing.convertMail(db);
+    } else {
+        const upgrade = @import("mail_upgrade.zig");
+        const database = db.sqliteDatabase();
+        try sqlite.migrationHash(database, true);
+        defer sqlite.migrationHash(database, false) catch unreachable;
+        try sqlite.exec(database, "BEGIN EXCLUSIVE");
+        errdefer sqlite.rollback(database);
+        for (upgrade.conversion.sqlite) |statement| sqlite.exec(database, statement) catch |err| {
+            std.debug.print("{s} in {s}\n", .{ sqlite.c.sqlite3_errmsg(database), statement });
+            return upgrade.failure(statement, err);
+        };
+        try sqlite.exec(database, "COMMIT");
+    }
+    try store_core.activateMailForTesting(db);
+}
+
+pub fn releaseInboxSource(db: *Store) !void {
+    const step = @import("mail_upgrade.zig").release_source;
+    if (db.engine == .mysql) {
+        for (step.mysql) |statement| try mysql_testing.rawExec(db, statement);
+        return;
+    }
+    const database = db.sqliteDatabase();
+    try sqlite.exec(database, "BEGIN EXCLUSIVE");
+    errdefer sqlite.rollback(database);
+    try @import("schema.zig").applySqliteStep(database, .{ .from = 175, .sqlite = step.sqlite, .sqlite_plain = &.{}, .mysql = step.mysql });
+    try sqlite.exec(database, "COMMIT");
+}
+
+pub fn bootstrapPlain(tmp: *std.testing.TmpDir) !void {
+    var buf: [4096]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
+    var path: [4100]u8 = undefined;
+    const file = try @import("sqlite_tests.zig").openRaw(try std.fmt.bufPrint(&path, "{s}/store.sqlite3", .{root}));
+    defer _ = sqlite.c.sqlite3_close(file);
+    try @import("schema.zig").bootstrapIn(file, root, .plain);
+}
+
 pub fn testingSqliteStore(storage: *Store, tmp: *std.testing.TmpDir, io: std.Io) !void {
     return openSqlite(storage, tmp, io, .{});
 }

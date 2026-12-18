@@ -315,6 +315,24 @@ pub fn storeRawExec(storage: *Store, sql: []const u8) !void {
     try drain(source, null);
 }
 
+pub fn convertMail(storage: *Store) !void {
+    const upgrade = @import("mail_upgrade.zig");
+    const sql = upgrade.conversion.mysql;
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    try use(storage);
+    try run("START TRANSACTION");
+    errdefer {
+        run("ROLLBACK") catch unreachable;
+        for (sql) |statement| if (std.mem.startsWith(u8, statement, "DROP TEMPORARY TABLE")) run(statement) catch unreachable;
+    }
+    for (sql) |statement| run(statement) catch |err| {
+        std.debug.print("upgrade statement failed {s}\n", .{statement});
+        return upgrade.failure(statement, err);
+    };
+    try run("COMMIT");
+}
+
 pub fn rawExec(storage: *Store, sql: []const u8) !void {
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);

@@ -4302,6 +4302,11 @@ pub fn takeIdentity(self: *Store, comptime column: Identity) error{ IdentityExha
     return value;
 }
 
+pub fn activateMailForTesting(self: *Store) !void {
+    try reloadIdentitiesForTesting(self);
+    self.testing_mail = true;
+}
+
 pub fn reloadIdentitiesForTesting(self: *Store) !void {
     try loadIdentities(self, .full);
 }

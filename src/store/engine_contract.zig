@@ -4345,6 +4345,31 @@ test "SH-109 every Session whose rows changed is named as touched, and only a ch
     }.run);
 }
 
+test "SH-110 mail upgrade rehearses a plain Turn on the converted Store" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            try store_testing.convertMail(&storage);
+            var meter: RoundMeter = .{ .storage = &storage, .checked = !case.rerun };
+            var replies: store_testing.ReplyDigest = .init(std.testing.allocator);
+            defer replies.deinit();
+            try plainTurn(&storage, &tmp, &meter, &replies);
+            if (case.rerun) return;
+            for (std.enums.values(EntryPoint)) |point| {
+                const measured = meter.measured.get(point) orelse continue;
+                errdefer std.debug.print("converted {s}\n", .{@tagName(point)});
+                try std.testing.expectEqual(roundBudget(case.engine, point), measured.rounds);
+                try std.testing.expectEqual(contentRoundBudget(case.engine, point), measured.content_rounds);
+                if (case.engine == .mysql) try std.testing.expectEqual(measured.shape.expected(), measured.shape.queries);
+            }
+        }
+    }.run);
+}
+
 test "SH-110 each Store entry point takes its round budget on its common path on every engine" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
