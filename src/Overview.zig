@@ -750,7 +750,7 @@ fn bindVisit(self: *Self, ctx: *vxfw.EventContext, frontend: *SessionFrontend, v
     switch (visit.requestedFocus()) {
         .chat => if (self.root.switching == null) {
             try self.root.focusInput(ctx);
-            self.state.publishedChat(visit.destination());
+            view.publishChat(&self.state, visit.destination());
         },
         .search => try self.root.focusSearch(ctx),
         .list => _ = try self.root.focusList(ctx),
@@ -1058,7 +1058,7 @@ fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
 
 fn frameDrawn(raw: *anyopaque, published: ?@import("chat_open.zig").Visit) void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (published) |visit| if (visit.requestedFocus() == .chat) self.state.publishedChat(visit.destination());
+    if (published) |visit| if (visit.requestedFocus() == .chat) view.publishChat(&self.state, visit.destination());
     self.frames.frameDrawn();
 }
 
@@ -1793,7 +1793,7 @@ fn drawBottom(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
         children[count] = footer.widget();
         count += 1;
     }
-    if (self.state.hasMarks()) {
+    if (self.state.showsMarks()) {
         const width = @import("widgets/RowInset.zig").contentWidth(ctx.max.width.?);
         const line = try view.selectionControls(ctx.arena, &self.state, width, self.caps);
         const rows = try ctx.arena.create([]const GroupedList.Row);
@@ -1825,8 +1825,6 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     const normal = @import("widget_style.zig").of(self.caps, .{});
     self.app_screen.style = normal;
     const list_focused = self.listOrigin();
-    self.state.publishing_chat = if (self.root.switching) |pending| pending.projection.showing() == .publish and !self.root.input.listFocused() else false;
-    defer self.state.publishing_chat = false;
     const scene: view.Scene = .of(.{
         .whole = part == .whole,
         .first_run_sign_in = self.signInIsFirstRun(),
@@ -1853,6 +1851,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
         .host_line = host != null,
         .pending_footer = self.holdingList(),
         .held_origin = self.root.heldOrigin(),
+        .publishing_chat = if (self.root.switching) |pending| pending.projection.showing() == .publish and !self.root.input.listFocused() else false,
     } });
     const awake_ms = self.animationMs();
     const frame = awake_ms / view.spin_interval_ms;
@@ -1878,7 +1877,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
         .caps = self.caps,
         .edge = card,
     });
-    self.app_screen.input = if (part == .whole or self.state.hasMarks()) self.bottomWidget() else self.settingsWidget();
+    self.app_screen.input = if (part == .whole or self.state.showsMarks()) self.bottomWidget() else self.settingsWidget();
     self.app_header.caps = self.caps;
     self.app_new_session.present(self.caps, card, scene.search_lit, !scene.chat_in_front);
     const header = try ctx.arena.create(vxfw.BoundedColumn);

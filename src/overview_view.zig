@@ -1323,6 +1323,7 @@ pub const Laid = struct {
     size: Size,
     pending_footer: bool = false,
     held_origin: ?Origin = null,
+    publishing_chat: bool = false,
     sidebar: ?[4]u64 = null,
     list_focused: bool = false,
     card: bool = false,
@@ -2031,7 +2032,6 @@ pub fn takeRestoredTop(state: *State) ?u32 {
 }
 
 pub const State = struct {
-    publishing_chat: bool = false,
     multi: *Multi = undefined,
 
     home: []const u8,
@@ -2087,6 +2087,7 @@ pub const State = struct {
     card: bool = false,
     pending_footer: bool = false,
     held_origin: ?Origin = null,
+    publishing_chat: bool = false,
     sidebar: ?[4]u64 = null,
     list_focused: bool = false,
     startup: Startup = .{},
@@ -2130,13 +2131,12 @@ pub const State = struct {
         return std.meta.eql(self.conversing, @as(?Reference, ref));
     }
 
-    pub fn publishedChat(self: *State, ref: Reference) void {
-        self.multi.clear();
-        selectCursor(self, .{ .row = ref });
+    pub fn showsMarks(self: *const State) bool {
+        return !self.publishing_chat and self.hasMarks();
     }
 
     pub fn marked(self: *const State, ref: Reference) bool {
-        return !self.publishing_chat and self.multi.marked.contains(ref);
+        return self.multi.marked.contains(ref);
     }
 
     fn selectionMember(self: *const State, ref: Reference) ?Multi.Member {
@@ -2153,7 +2153,7 @@ pub const State = struct {
     }
 
     pub fn hasMarks(self: *const State) bool {
-        return !self.publishing_chat and self.multi.marked.count() != 0 and self.markable();
+        return self.multi.marked.count() != 0 and self.markable();
     }
 
     pub fn allPinned(self: *const State) bool {
@@ -3105,6 +3105,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
             state.host_line = frame.host_line;
             state.pending_footer = frame.pending_footer;
             state.held_origin = frame.held_origin;
+            state.publishing_chat = frame.publishing_chat;
             state.list_focused = frame.list_focused;
             if ((state.sidebar == null) != (frame.sidebar == null)) state.multi.retryable = false;
             if (!std.meta.eql(state.sidebar, frame.sidebar)) {
@@ -4363,6 +4364,11 @@ fn cursorFacts(state: *const State) Shown {
     };
 }
 
+pub fn publishChat(state: *State, ref: Reference) void {
+    state.multi.clear();
+    selectCursor(state, .{ .row = ref });
+}
+
 fn selectCursor(state: *State, event: Cursor.Transition) void {
     const before = state.cursor.selected;
     state.cursor.apply(event, cursorFacts(state));
@@ -4831,7 +4837,7 @@ pub fn layout(state: *const State) Layout {
     if (height == 0 or state.size.width == 0) return .{};
     const settings = if (state.card) height - 1 else @import("draft_layout.zig").fixedBottom(height, 0, .overview).rule orelse height;
     const top: u16 = @intCast(@min(topRows(state), settings));
-    const footer_rows: u16 = @as(u16, @intFromBool(footerShown(state))) + @as(u16, @intFromBool(state.hasMarks()));
+    const footer_rows: u16 = @as(u16, @intFromBool(footerShown(state))) + @as(u16, @intFromBool(state.showsMarks()));
     const input = @max(top, settings -| (statusRows(state) + footer_rows));
     const host = @max(top, input -| @intFromBool(state.host_line));
     return .{ .top = top, .list = .{ .start = top, .end = host }, .settings = .{ .start = settings, .end = height }, .host = .{ .start = host, .end = input }, .input = input };
@@ -14786,7 +14792,11 @@ test "multi-select toggles independent rows, adjusts a range and clears on Escap
     const effects = try clickRow(&state, three);
     try std.testing.expect(state.hasMarks());
     try std.testing.expectEqual(three, effects.slice()[0].open);
-    state.publishedChat(three);
+    _ = try step(&state, .{ .layout = .{ .size = state.size, .publishing_chat = true } });
+    try std.testing.expect(state.hasMarks() and !state.showsMarks());
+    _ = try step(&state, .{ .layout = .{ .size = state.size } });
+    try std.testing.expect(state.showsMarks());
+    publishChat(&state, three);
     try std.testing.expect(!state.hasMarks());
 }
 

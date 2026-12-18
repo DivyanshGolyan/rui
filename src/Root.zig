@@ -430,8 +430,7 @@ fn takeSwitch(self: *Self) ?chat_open.Handoff.Interval {
 
 pub fn beginSwitch(self: *Self, gpa: std.mem.Allocator, vx: *vaxis.Vaxis, from: ?[@import("session_id.zig").bytes]u8) !void {
     if (self.switching != null or !self.input.onMain()) return;
-    var handoff = chat_open.Handoff.start(self.committed, from, timing.begin()) orelse return;
-    if (self.committed != .list and self.input.listFocused()) handoff.list = .sidebar;
+    const handoff = chat_open.Handoff.start(self.committed, self.input.listFocused(), from, timing.begin()) orelse return;
     self.focus_frame = .{};
     self.pointer_regions = @splat(null);
     self.clipboard_target = null;
@@ -2325,7 +2324,7 @@ test "navigation waits for a matching successful draw and temporarily routes onl
         .session_readiness = .immediate,
         .session_focus = .{ .context = &chat, .changed = Pane.changed, .candidates = Pane.candidates, .permission_selector = Pane.selector },
         .committed = .list,
-        .switching = .{ .handoff = chat_open.Handoff.start(.list, null, 0).?, .arena = .init(std.testing.allocator) },
+        .switching = .{ .handoff = chat_open.Handoff.start(.list, false, null, 0).?, .arena = .init(std.testing.allocator) },
     };
     defer root.endSwitch();
     var visits: chat_open.Visits = .{};
@@ -2400,7 +2399,7 @@ test "navigation waits for a matching successful draw and temporarily routes onl
     var search: @import("overview_search.zig").Search = .{};
     _ = search.step(.{ .open = true });
     root.search = &search;
-    root.switching = .{ .handoff = chat_open.Handoff.start(.chat, "aaaaaa".*, 0).?, .arena = .init(std.testing.allocator) };
+    root.switching = .{ .handoff = chat_open.Handoff.start(.chat, false, "aaaaaa".*, 0).?, .arena = .init(std.testing.allocator) };
     const restored = visits.accept("aaaaaa".*);
     root.visit(.{ .select = restored });
     root.visit(.{ .restoring = true });

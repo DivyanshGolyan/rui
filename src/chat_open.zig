@@ -103,12 +103,12 @@ pub const Handoff = struct {
         }
     }
 
-    pub fn start(visible: Visible, from: ?[@import("session_id.zig").bytes]u8, started_ns: u64) ?Handoff {
+    pub fn start(visible: Visible, list_focused: bool, from: ?[@import("session_id.zig").bytes]u8, started_ns: u64) ?Handoff {
         if (visible == .none) return null;
         return .{
             .started_ns = started_ns,
             .resident = from,
-            .list = if (visible == .list) .whole else .unfocused,
+            .list = if (visible == .list) .whole else if (list_focused) .sidebar else .unfocused,
             .origin = if (from) |id| .{ .chat = id } else if (visible == .list) .list else .prospect,
         };
     }
@@ -549,9 +549,9 @@ test "which read goes ahead when the reader is free, and what a scroll cancels" 
 test "navigation drains rejected paste across retarget, removal, covers and all pointer actions" {
     const app_input = @import("app_input.zig");
     const origins = [_]Handoff{
-        Handoff.start(.list, null, 0).?,
-        Handoff.start(.chat, null, 0).?,
-        Handoff.start(.chat, "aaaaaa".*, 0).?,
+        Handoff.start(.list, false, null, 0).?,
+        Handoff.start(.chat, false, null, 0).?,
+        Handoff.start(.chat, false, "aaaaaa".*, 0).?,
     };
     for (origins) |origin| for ([_]bool{ false, true }) |replace| {
         var state: app_input.State = .{};
@@ -561,7 +561,7 @@ test "navigation drains rejected paste across retarget, removal, covers and all 
         first = origin;
         try std.testing.expectEqual(Handoff.Effect.reject, Handoff.route(&state, &first, .paste_start));
         try std.testing.expect(state.inPaste() and first.view().show_rejection);
-        var next = Handoff.start(.chat, "bbbbbb".*, 0).?;
+        var next = Handoff.start(.chat, false, "bbbbbb".*, 0).?;
         const pending = if (replace) &next else null;
         for ([_]?*Handoff{ &first, pending }) |current| {
             for ([_]Handoff.Input{ .{ .pointer = true }, .{ .pointer = false }, .{ .key = .overview }, .{ .key = .pane }, .{ .key = .escape }, .{ .key = .exit }, .{ .key = null } }) |input| {
@@ -582,7 +582,7 @@ test "navigation replaces the visit without losing the original location or reus
     const b = "bbbbbb".*;
     const goal: Destination = .{ .match = .{ .session = b, .position = 23, .ordinal = 2 } };
     for ([_]Visible{ .chat, .list }) |origin| {
-        var pending = Handoff.start(origin, a, 0).?;
+        var pending = Handoff.start(origin, false, a, 0).?;
         visits.request(goal);
         const first = visits.accept(b);
         pending.update(.{ .select = first });
@@ -734,7 +734,7 @@ test "navigation projection interleaves retarget and rejected paste with every p
     for (std.enums.values(Landing)) |before| for (std.enums.values(Landing)) |after| for (std.enums.values(Interruption)) |interruption| {
         var input: @import("app_input.zig").State = .{};
         var visits: Visits = .{};
-        var handoff = Handoff.start(.chat, "aaaaaa".*, 0).?;
+        var handoff = Handoff.start(.chat, false, "aaaaaa".*, 0).?;
         var projection: Projection = .{};
         const first = visits.accept("bbbbbb".*);
         projection.update(&handoff, .{ .select = first });
@@ -809,7 +809,7 @@ test "navigation binds only the current resident and rejects delayed restoration
 
 test "navigation projection requires the requested live surface and permits Search before binding" {
     const ui = @import("app_input.zig");
-    var handoff = Handoff.start(.chat, "aaaaaa".*, 0).?;
+    var handoff = Handoff.start(.chat, false, "aaaaaa".*, 0).?;
     var visits: Visits = .{};
     var projection: Projection = .{};
     var input: ui.State = .{};
@@ -839,7 +839,7 @@ test "navigation projection requires the requested live surface and permits Sear
 
 test "navigation a visible recovery notice grants retry even after Search takes sidebar focus" {
     const ui = @import("app_input.zig");
-    var handoff = Handoff.start(.chat, "aaaaaa".*, 0).?;
+    var handoff = Handoff.start(.chat, false, "aaaaaa".*, 0).?;
     var visits: Visits = .{};
     var projection: Projection = .{};
     var input: ui.State = .{};
