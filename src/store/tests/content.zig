@@ -604,12 +604,12 @@ fn expectPagedPayload(kind: Payload) !void {
     for ([_]usize{ packet, queue - 1, queue + 1, packet - 4096, packet + 1, 2 * chunk - 1024, 2 * chunk + 1024, chunk / 2 }) |length| {
         if (length == chunk / 2 and kind != .record) continue;
         if (kind == .captured and length != packet and length != queue + 1) continue;
-        errdefer std.debug.print("{s} failed with {d} bytes\n", .{ @tagName(kind), length });
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: Store = undefined;
         try @import("../mysql_testing.zig").openLive(&storage, &tmp);
         defer storage.close() catch unreachable;
+        errdefer std.debug.print("{s} failed with {d} bytes\n", .{ @tagName(kind), length });
         const text = bytes[0..length];
         const connection = &storage.engine.mysql.state.connection;
         if (length <= 2 * chunk + 1024) connection.batch_limit = 4 * chunk + 1024;
