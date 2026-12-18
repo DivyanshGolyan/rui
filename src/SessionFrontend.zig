@@ -3146,7 +3146,7 @@ test "a Session lists the skills it saved for the caret's /word, and Tab or Ente
     try std.testing.expectEqualStrings("/review this change", try held.self.input.message(held.self.submission.core.intent.?.message));
 }
 
-test "slash preview keeps its height and exposes no picks while a capped page cannot answer" {
+test "slash preview keeps its rows and exposes no picks while a capped page cannot answer" {
     const Entry = skill_suggestions.Entry;
     const first = [_]Entry{
         .{ .name = "arc-first", .description = "First capture" },
@@ -3173,23 +3173,27 @@ test "slash preview keeps its height and exposes no picks while a capped page ca
         const before = try held.draw();
         const origin = FeedView.originIn(before, self.app_input.widget(), 0, 0).?;
         const stale = self.menu.drawnPick().?;
+        const row: i16 = @intCast(self.app_palette.hover.targets[0].row);
         stage = "edited draft";
         _ = self.input.append("c");
         const read = self.skills.next("arc", false).?;
         try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) == null);
         try std.testing.expect(self.menu.accepting(self.menuSource(), .{ .pick = stale }) == null);
+        try expectPreviewInert(held, row);
         stage = "waiting frame";
         const waiting = try held.draw();
         try std.testing.expectEqual(origin, FeedView.originIn(waiting, self.app_input.widget(), 0, 0).?);
         const text = try held.rendered(waiting);
         errdefer std.debug.print("waiting frame:\n{s}\n", .{text});
         try std.testing.expect(std.mem.indexOf(u8, text, "use /arc") != null);
-        try std.testing.expect(std.mem.indexOf(u8, text, if (unicode) "Loading skills…" else "Loading skills.") != null);
-        try std.testing.expect(std.mem.indexOf(u8, text, "First capture") == null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "Loading skills") == null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "/arc-first") != null);
         try std.testing.expect(self.menu.drawnPick() == null);
+        try expectPreviewInert(held, row);
         stage = "settled reply";
         try std.testing.expect(self.skills.end(read, .{ .answered = .{ .entries = &answer, .total = answer.len } }, "arc") != .none);
         try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) == null);
+        try expectPreviewInert(held, row);
         stage = "settled frame";
         const settled = try held.shown();
         errdefer std.debug.print("settled frame:\n{s}\n", .{settled});
@@ -3198,6 +3202,18 @@ test "slash preview keeps its height and exposes no picks while a capped page ca
         try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) != null);
         try std.testing.expect(self.menu.accepting(self.menuSource(), .{ .pick = stale }) == null);
     };
+}
+
+fn expectPreviewInert(held: *HeldFrontend, row: i16) !void {
+    const self = &held.self;
+    var events = held.context();
+    try self.app_palette.widget().handleEvent(&events, .{ .mouse = .{ .col = 2, .row = row, .button = .left, .type = .press, .mods = .{} } });
+    try std.testing.expectEqualStrings("use /arc", self.input.composition().bytes);
+    for ([_][]const u8{ "\t", "\r" }) |key| {
+        try held.keys(key);
+        try std.testing.expectEqualStrings("use /arc", self.input.composition().bytes);
+        try std.testing.expect(self.submission.core.intent == null);
+    }
 }
 
 test "Enter and Esc read every draft as the grammar does, with and without a drawn list" {
