@@ -303,7 +303,7 @@ fn Core(comptime R: type, comptime commit: Commit, comptime Guards: type, compti
             .transaction => store_access.AccessOn(path, if (pass == .wide) .settlement else .write, Guards),
             .single => store_access.AccessOn(path, .single, Guards),
         },
-        edges: if (path == .edge and commit == .transaction) ?ReconcileSet.Edges else void,
+        edges: if (commit == .transaction and store_core.Ordinary.contains(Guards, error.SetCountMiss)) ?ReconcileSet.Edges else void,
         faults: Faults,
         last: ?R.At = null,
         raw: ?struct { content_id: u64, offset: u64, destination: []u8 } = null,
@@ -1094,7 +1094,7 @@ pub fn Plan(comptime T: type) type {
             ancestors: if (moves) T.Reconcile.WalkSet else void,
             waiting: PlanWaiting(Writer.Error),
             cleanup: store_access.Abandon,
-            reason: Error,
+            reason: anyerror,
             retryable: bool,
             survey: store_core.SurveyPass,
             delay: Delay,
@@ -1281,7 +1281,7 @@ pub fn Plan(comptime T: type) type {
                     r.hold(.abandon);
                     return null;
                 }
-                const err = r.reason;
+                const err: Error = @errorCast(r.reason);
                 const selected = r.selected;
                 r.endAttempt();
                 if (!r.retryable) return err;

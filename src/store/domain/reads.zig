@@ -1011,7 +1011,8 @@ pub const ActivityQuery = struct {
         items: Items = undefined,
     };
 
-    store: *Store,
+    io: std.Io,
+    item_reads: *ActivityItemReads,
     request: *const activity_read.ActivityPage,
     page: *activity_facts.Page,
     scratch: *Scratch,
@@ -1049,7 +1050,7 @@ pub const ActivityQuery = struct {
         }
         try s.work.advance();
         if (s.work.queue(r)) return .{ .round = .work };
-        page.work.work = try s.work.work(s.session.created_at.get(), std.math.cast(u64, try store_core.readUnixMilliseconds(t.store.io)) orelse return error.IntegerOutOfRange);
+        page.work.work = try s.work.work(s.session.created_at.get(), std.math.cast(u64, try store_core.readUnixMilliseconds(t.io)) orelse return error.IntegerOutOfRange);
         for (s.rows.slice(), s.at[0..s.rows.len]) |row, *item| item.* = .{ .position = row.position.get(), .ordinal = row.ordinal };
         s.merged = .{ .items = s.at[0 .. @as(usize, request.limit) + 1], .count = s.rows.len, .forward = s.window.direction == .forward };
         const start = s.window.start;
@@ -1095,7 +1096,7 @@ pub const ActivityQuery = struct {
         };
         _ = s.work.queue(r);
         if (request.ordinal) |ordinal| {
-            try s.items.start(t.store, session, t.page.end, &.{.{ .position = request.position, .ordinal = ordinal }}, t.page.items[0..1], null);
+            try s.items.start(t.item_reads, session, t.page.end, &.{.{ .position = request.position, .ordinal = ordinal }}, t.page.items[0..1], null);
             _ = try t.cursor(r);
         }
         return .{ .round = .rows };
@@ -1127,7 +1128,7 @@ pub const ActivityQuery = struct {
             r.readEach(call_activity, s.calls.args, std.math.maxInt(u64), &s.calls);
             r.readEach(queued, .{ .session = session, .position = tail.aggregates_at }, std.math.maxInt(u64), &s.waiting);
         }
-        try s.items.start(t.store, session, page.end, s.at[0..page.count], page.items[0..page.count], &s.calls);
+        try s.items.start(t.item_reads, session, page.end, s.at[0..page.count], page.items[0..page.count], &s.calls);
         _ = try s.items.advance(r);
         return .{ .round = .items };
     }
@@ -1141,7 +1142,6 @@ pub const ActivityQuery = struct {
             aggregates.queued = s.waiting.queued;
             if (s.waiting.queued.count != 0) aggregates.queued.newest_content = try content_parts.publicAvailable(try s.waiting.newest, .{ .message = s.waiting.queued.newest_admission });
         } else page.aggregates = null;
-        page.work.read_version = .{ .instance = t.store.instance, .generation = t.store.commitGeneration() };
         page.work.revision = s.session.revision.get();
         page.work.creator = s.session.creator_ref;
     }
@@ -1977,54 +1977,54 @@ const StopRead = struct {
     }
 };
 
-pub const ItemRead = struct {
-    pub noinline fn visitCorpus(a: *ReadAccess, session: []const u8, position: u64, kind: @import("../../session_search.zig").Kind, visitor: anytype) !void {
-        const mapped = try pages.Mapped(CorpusScratch).map();
-        defer mapped.unmap();
-        const scratch = mapped.value;
-        var projection: ItemProjection = undefined;
-        try readItem(a, session, std.math.maxInt(i64), .{ .position = position, .ordinal = 0 }, &scratch.item, &projection);
-        switch (scratch.item.value) {
-            .admission, .assistant => {
-                if (kind != if (scratch.item.value == .admission) @as(@TypeOf(kind), .user) else .assistant) return error.CorruptStore;
-                const found = projection.content orelse return error.CorruptStore;
-                switch (found.value) {
-                    .text => |reference| try content_domain.ContentReader.visitCorpus(a, visitor, .text, null, .{ .store = a.store, .content_id = found.id, .reference = reference }),
-                    .parts => |value| {
-                        scratch.cursor.init(.{ .content_id = @intCast(found.id), .reference = .{ .parts = value.identity } });
-                        while (try scratch.cursor.next(a)) |part| {
-                            if (part.kind == .text) try content_domain.ContentReader.visitCorpus(a, visitor, .text, part.ordinal, .{ .store = a.store, .content_id = @intCast(part.content_id), .reference = part.reference });
-                        }
-                    },
-                }
-            },
-            .call => |*call| {
-                if (kind != .call) return error.CorruptStore;
-                if (projection.linked_description) {
-                    const name = call.tool orelse return error.CorruptStore;
-                    const description = call.description orelse return error.CorruptStore;
-                    return visitor.linkedCall(name.slice(), description.slice());
-                }
-                if (call.fields[@backingInt(tool_proposal.Field.name)]) |name| {
-                    const reference = fieldReference(name);
-                    const id = try content_domain.contentIdOf(a, reference, false);
-                    try content_domain.ContentReader.visitCorpus(a, visitor, .name, null, .{ .store = a.store, .content_id = id, .reference = reference });
-                }
-                if (call.description) |*description| try visitor.inlineText(.description, description.slice());
-            },
-            .hosted_call => |*call| {
-                if (kind != .call) return error.CorruptStore;
-                if (call.presentation.line) |*line| {
-                    if (line.description()) |description| {
-                        try visitor.inlineText(.name, "web_search");
-                        try visitor.inlineText(.description, description.slice());
+pub noinline fn visitCorpus(a: *ReadAccess, session: []const u8, position: u64, kind: @import("../../session_search.zig").Kind, visitor: anytype) !void {
+    const mapped = try pages.Mapped(CorpusScratch).map();
+    defer mapped.unmap();
+    const scratch = mapped.value;
+    var projection: ItemProjection = undefined;
+    try readItem(a, session, std.math.maxInt(i64), .{ .position = position, .ordinal = 0 }, &scratch.item, &projection);
+    switch (scratch.item.value) {
+        .admission, .assistant => {
+            if (kind != if (scratch.item.value == .admission) @as(@TypeOf(kind), .user) else .assistant) return error.CorruptStore;
+            const found = projection.content orelse return error.CorruptStore;
+            switch (found.value) {
+                .text => |reference| try content_domain.ContentReader.visitCorpus(a, visitor, .text, null, .{ .store = a.store, .content_id = found.id, .reference = reference }),
+                .parts => |value| {
+                    scratch.cursor.init(.{ .content_id = @intCast(found.id), .reference = .{ .parts = value.identity } });
+                    while (try scratch.cursor.next(a)) |part| {
+                        if (part.kind == .text) try content_domain.ContentReader.visitCorpus(a, visitor, .text, part.ordinal, .{ .store = a.store, .content_id = @intCast(part.content_id), .reference = part.reference });
                     }
+                },
+            }
+        },
+        .call => |*call| {
+            if (kind != .call) return error.CorruptStore;
+            if (projection.linked_description) {
+                const name = call.tool orelse return error.CorruptStore;
+                const description = call.description orelse return error.CorruptStore;
+                return visitor.linkedCall(name.slice(), description.slice());
+            }
+            if (call.fields[@backingInt(tool_proposal.Field.name)]) |name| {
+                const reference = fieldReference(name);
+                const id = try content_domain.contentIdOf(a, reference, false);
+                try content_domain.ContentReader.visitCorpus(a, visitor, .name, null, .{ .store = a.store, .content_id = id, .reference = reference });
+            }
+            if (call.description) |*description| try visitor.inlineText(.description, description.slice());
+        },
+        .hosted_call => |*call| {
+            if (kind != .call) return error.CorruptStore;
+            if (call.presentation.line) |*line| {
+                if (line.description()) |description| {
+                    try visitor.inlineText(.name, "web_search");
+                    try visitor.inlineText(.description, description.slice());
                 }
-            },
-            else => return error.CorruptStore,
-        }
+            }
+        },
+        else => return error.CorruptStore,
     }
+}
 
+const ItemRead = struct {
     position: u64,
     ordinal: u64,
     item: *activity_facts.Item,
@@ -2378,7 +2378,7 @@ pub const ItemRead = struct {
 const Located = struct { id: i64, value: content_value.Value };
 const ItemProjection = struct { content: ?Located, linked_description: bool };
 
-const ActivityItemReads = struct {
+pub const ActivityItemReads = struct {
     items: [activity_read.ActivityPage.items]ItemRead = undefined,
     model_call: model_call_row.Row = undefined,
 };
@@ -2394,8 +2394,7 @@ const Items = struct {
     exact: [1]ItemAt = undefined,
     scan: ?ReasoningScan = null,
 
-    fn start(self: *Items, store: *Store, session: []const u8, end: u64, at: []const ItemAt, items: []activity_facts.Item, calls: ?*CallRows) !void {
-        const storage = store.reportScratch(ActivityItemReads);
+    fn start(self: *Items, storage: *ActivityItemReads, session: []const u8, end: u64, at: []const ItemAt, items: []activity_facts.Item, calls: ?*CallRows) !void {
         self.* = .{ .session = session, .end = end, .calls = calls, .reads = storage.items[0..at.len], .model = &storage.model_call };
         for (at, items, self.reads) |place, *item, *read| {
             read.* = .{ .position = place.position, .ordinal = place.ordinal, .field = place.field, .item = item };
@@ -2440,7 +2439,7 @@ const Items = struct {
 
 noinline fn readItem(a: anytype, session: []const u8, end: u64, at: ItemAt, item: *activity_facts.Item, projection: ?*ItemProjection) !void {
     var read: Items = undefined;
-    try read.start(a.store, session, end, &.{at}, item[0..1], null);
+    try read.start(a.store.reportScratch(ActivityItemReads), session, end, &.{at}, item[0..1], null);
     while (try read.advance(a)) try runRows(a);
     if (projection) |first| first.* = read.reads[0].projected();
 }

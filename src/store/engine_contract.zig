@@ -3966,7 +3966,7 @@ test "loop reads suspend before delivering historical settings, entries, activit
             try std.testing.expect(transition.Delay.stop() >= 9);
             try std.testing.expect(page.count != 0);
             storage.identities().ready.distrust();
-            transition.Delay.watch(transition.Run(action_domain.PickWork(.core)));
+            transition.Delay.watch(transition.Run(store_core.PickWork(.core)));
             try std.testing.expect(try storage.nextCoreWork(.fromFree(1, true)) == null);
             try std.testing.expect(transition.Delay.stop() >= 3);
         }

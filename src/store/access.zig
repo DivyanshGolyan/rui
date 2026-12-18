@@ -495,21 +495,22 @@ const RawRead = union(enum) {
 };
 
 pub const Abandon = struct {
-    rollback: ?store_core.Rollback = null,
+    executor: store_core.BatchExecutor,
+    rollback: ?write_batch.Undo = null,
     discarded: Failure!void = {},
 
     pub fn advance(self: *Abandon) Failure!bool {
-        if (self.rollback) |*rollback| if (try rollback.advance()) return true;
+        if (self.rollback) |*rollback| if (try rollback.advance(&self.executor)) return true;
         try self.discarded;
         return false;
     }
 
     pub fn answered(self: *Abandon) bool {
-        return self.rollback.?.answered();
+        return self.executor.answered();
     }
 
     pub fn awaitAnswer(self: *Abandon) void {
-        self.rollback.?.awaitAnswer();
+        self.executor.awaitAnswer();
     }
 };
 
@@ -565,7 +566,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         peer_mail: bool = false,
         obligation_moved: bool = false,
         readiness_moved: bool = false,
-        reconciling: bool = false,
         rides: enum { unasked, yes, no } = .unasked,
         taken: [if (reads_only or mode == .single) 0 else max_taken]u64 = @splat(0),
         taken_rows: [if (reads_only or mode == .single) 0 else max_taken]bool = @splat(false),
@@ -663,13 +663,9 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 a.failure = a.failure orelse error.StatementFailed;
                 return;
             }
-            a.passWith(null);
-        }
-
-        fn passWith(a: *Self, tail: ?Tail) void {
             a.sendPass();
             a.awaitAnswer();
-            a.receivePass(tail);
+            a.receivePass(null);
         }
 
         pub fn awaitAnswer(a: *Self) void {
@@ -1165,15 +1161,13 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         pub fn startAbandon(a: *Self, faults: store_core.Faults) Abandon {
             comptime std.debug.assert(transacts or mode == .single);
-            if (a.phase == .ended) return .{};
+            var cleanup: Abandon = .{ .executor = .{ .store = a.store } };
+            if (a.phase == .ended) return cleanup;
             const opened = a.phase == .opened;
-            var cleanup: Abandon = .{ .discarded = a.resetQueued() };
+            cleanup.discarded = a.resetQueued();
             a.claimed = 0;
             a.phase = .ended;
-            if (a.transactional() and opened) {
-                cleanup.rollback = @as(store_core.Rollback, undefined);
-                cleanup.rollback.?.start(a.store, faults);
-            }
+            if (a.transactional() and opened) cleanup.rollback = cleanup.executor.startRollback(faults);
             return cleanup;
         }
 
@@ -1299,14 +1293,14 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         fn movedObligations(a: *Self) void {
-            if (!a.reconciling) a.obligation_moved = true;
+            if (a.unit.crossing != .ancestor_reconcile) a.obligation_moved = true;
         }
 
         fn touch(a: *Self, head: rsql.SessionHead, moved: bool) void {
             const touched = a.store.touchedSessions();
             touched.touch(&head.ref, head.workspace_key.get());
             if (reads_only or mode == .single) return;
-            if (a.reconciling) return;
+            if (a.unit.crossing == .ancestor_reconcile) return;
             defer if (moved) a.movedObligations();
             for (a.obligation_heads[0..a.obligation_count]) |known| if (std.mem.eql(u8, &known.ref, &head.ref)) return;
             if (a.obligation_count == a.obligation_heads.len) {
@@ -1376,8 +1370,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         fn settleObligations(a: *Self, walk: *session_obligation.Walk) Error!void {
-            a.reconciling = true;
-            defer a.reconciling = false;
             const crossing = a.cross(.ancestor_reconcile);
             defer _ = a.cross(crossing);
             try walk.settle(a);
@@ -1390,8 +1382,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.obligation_count = 0;
             if (!a.obligation_moved) return;
             a.obligation_moved = false;
-            a.reconciling = true;
-            defer a.reconciling = false;
             const crossing = a.cross(.ancestor_reconcile);
             defer _ = a.cross(crossing);
             for (heads) |head| {
