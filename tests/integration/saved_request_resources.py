@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import pathlib
+import pty
 import re
 from terminal_process import close_pty, open_pty, spawn
 import subprocess

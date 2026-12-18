@@ -164,6 +164,7 @@ def flag_start_failures(root):
     bad_key.write_text("not a key \x01\n")
     bad_key.chmod(0o600)
     endpoint = "http://127.0.0.1:9/responses"
+    credential = {"RUI_CODEX_CREDENTIAL_FILE": str(root / "c.json"), "RUI_CHATGPT_CREDENTIAL_FILE": str(root / "c.json")}
     absent = {"RUI_OPENAI_KEY_FILE": str(root / "absent")}
     openai = ["--set", 'providers={"openai":{}}']
     fixture_openai = ["--set", f"providers.openai.endpoint={endpoint}"]

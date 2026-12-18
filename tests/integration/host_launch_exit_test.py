@@ -6,6 +6,7 @@ import host_process
 import io
 import json
 import os
+import pty
 from terminal_process import close_pty, open_pty, spawn
 import select
 import shutil

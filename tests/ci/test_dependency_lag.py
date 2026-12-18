@@ -7,6 +7,7 @@ from pathlib import Path
 from dependency_lag import (
     MARKER,
     Pin,
+    Source,
     body,
     newest,
     numbers,

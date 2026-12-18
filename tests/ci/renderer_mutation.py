@@ -20,6 +20,7 @@ import shutil
 import signal
 import shlex
 import subprocess
+import sys
 import tempfile
 import time
 

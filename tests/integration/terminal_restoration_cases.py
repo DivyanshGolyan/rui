@@ -2,7 +2,9 @@ import fcntl
 import json
 import os
 import pathlib
-from terminal_process import close_pty, open_pty, spawn
+import pty
+from terminal_process import close_pty, answers_to, open_pty, spawn
+import resource
 import select
 import shutil
 import signal
@@ -22,7 +24,7 @@ import human_cli_fixture as human
 from host_process import HostStartError, READY_TRANSPORT, canonical_fixture_root, cleanup_failure, dispose_all, preserve_failure_metadata, retain_failure_state, start_ready_process, stop_process
 import os_semantics
 from product_defaults import DEFAULTS
-from terminal_restoration_fixture import assert_file_flags, stop_receipt_case
+from terminal_restoration_fixture import assert_file_flags, preserve_renderer_comparison, stop_receipt_case
 from terminal_screen import composer_text
 
 
@@ -2089,6 +2091,7 @@ def main(selected=None):
     state = canonical_fixture_root(tempfile.mkdtemp(prefix="rui-terminal-restoration."))
     home = state / "home"
     home.mkdir()
+    store = state / "store"
     host = None
     completed = False
     try:

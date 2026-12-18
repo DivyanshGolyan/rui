@@ -1,6 +1,7 @@
 import errno
 import json
 import os
+import pty
 from terminal_process import close_pty, COLUMNS, ROWS, open_pty, spawn
 from terminal_screen import BOX_TOP_RIGHT, ScreenCapture, shown
 import re

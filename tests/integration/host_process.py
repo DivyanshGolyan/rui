@@ -50,6 +50,7 @@ if __name__ == "__main__":
 import atexit
 import contextlib
 from contextlib import contextmanager
+import hashlib
 import http.client
 import http.server
 import ctypes

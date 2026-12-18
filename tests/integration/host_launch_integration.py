@@ -8,6 +8,7 @@ import fcntl
 import hashlib
 import os
 import pathlib
+import pty
 from terminal_process import close_pty, COLUMNS, ROWS, answers_to, open_pty, spawn, terminal_process
 from terminal_screen import ScreenCapture
 import re

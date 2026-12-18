@@ -2059,15 +2059,19 @@ def main(mode="all", correlation_case="all"):
             queued_continuation_session,
             "make queued calls",
         )
-        wait_for(
-            lambda: command(
-                "session", "inspect",
-                "--store", continuation_store,
-                "--session", queued_continuation_session,
+        queued_report = wait_for(
+            lambda: (lambda value: value if len(value["actions"]["unresolved"]) == 1 else None)(
+                command(
+                    "session", "inspect",
+                    "--store",
+                    continuation_store,
+                    "--session",
+                    queued_continuation_session,
+                )
             ),
             "queued-input continuation Action",
-            ready=lambda report: len(report["actions"]["unresolved"]) == 1,
         )
+        queued_action = queued_report["actions"]["unresolved"][0]
         stop_host(continuation_host)
         processes.remove(continuation_host)
         continuation_host = start_host(

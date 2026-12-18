@@ -2,8 +2,7 @@ from pathlib import Path
 import re
 import unittest
 
-from infra_cause import INFRA_ACTIONS, INFRA_STEPS
-from failure_cause import (AGGREGATES, PINNED, PROMOTE_AGGREGATES, cause, causes,
+from failure_cause import (AGGREGATES, INFRA_ACTIONS, INFRA_STEPS, PINNED, PROMOTE_AGGREGATES, cause, causes,
                            retry_refusal)
 
 ROOT = Path(__file__).resolve().parents[2]

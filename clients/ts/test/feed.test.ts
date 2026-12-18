@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { RuiRequestError } from "../src/errors.ts";
-import { listActivity, type FeedEntry } from "../src/feed.ts";
+import { RuiRequestError, RuiUnavailableError } from "../src/errors.ts";
+import { decodeCursor, listActivity, type FeedEntry } from "../src/feed.ts";
 import { Session, type Link } from "../src/sessions.ts";
 import { scriptedLink } from "./scripted-line.ts";
+import { WIRE_VERSION } from "../src/transport.ts";
 import { ENDING_SIGN } from "../src/turn-endings.ts";
 import type { components } from "../src/wire.ts";
 

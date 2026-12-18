@@ -8,6 +8,7 @@ import { test } from "node:test";
 
 import { Rui, RuiRequestError } from "../src/index.ts";
 import { Session, Sessions, type AppToolSpec, type Link } from "../src/sessions.ts";
+import { WIRE_VERSION } from "../src/transport.ts";
 
 const binary = process.env.RUI_BINARY;
 

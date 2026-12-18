@@ -2,7 +2,7 @@ import pathlib
 import subprocess
 import sys
 
-from host_process import is_peer_disconnect
+from host_process import is_peer_disconnect, store_endpoint
 
 
 RUI, ACTOR = map(lambda value: pathlib.Path(value).resolve(), sys.argv[1:3])
