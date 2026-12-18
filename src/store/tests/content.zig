@@ -591,3 +591,65 @@ test "reading a manifest under bytes form fences" {
         }
     }.run);
 }
+
+const Payload = enum { message, action, record };
+
+fn expectPagedPayload(kind: Payload) !void {
+    const chunk: usize = @import("../schema.zig").content_chunk_bytes;
+    const queue = @import("../pass_plan.zig").capacity(.write) * chunk;
+    const packet = 2 * 1024 * 1024;
+    const bytes = try std.testing.allocator.alloc(u8, packet + 1);
+    defer std.testing.allocator.free(bytes);
+    for (bytes, 0..) |*b, i| b.* = @intCast('a' + i % 26);
+    for ([_]usize{ packet, queue - 1, queue + 1, packet - 4096, packet + 1, chunk - 1, chunk + 1 }) |length| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try @import("../mysql_testing.zig").openLive(&storage, &tmp);
+        defer storage.close() catch unreachable;
+        const text = bytes[0..length];
+        const connection = &storage.engine.mysql.state.connection;
+        if (length <= chunk + 1) connection.batch_limit = 2 * chunk + 2048;
+        switch (kind) {
+            .message => {
+                const session = try configureTestSession(&storage, "paged");
+                try submitTestMessage(&storage, &tmp, "source", "message", session.slice(), text);
+            },
+            .action => {
+                const session = try shared_fixtures.configureTestSessionWithMode(&storage, "paged", "bypass");
+                _ = try shared_fixtures.proposeBash(&storage, &tmp, session.slice(), "{\"description\":\"Result\",\"cmd\":\"true\"}");
+                const binding = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 30_000, .{})).?.permit.binding;
+                try std.testing.expect((try storage.settleActionAttempt(binding, .succeeded, text, .{})).outcome == .effect);
+            },
+            .record => {
+                const tools = @import("../../tool_record.zig");
+                const record: tools.Record = .{ .owner = .imported, .name = "saved", .description = text, .input_schema = "{}" };
+                const offered: tools.HostToolSet = .{ .records = &.{record}, .digests = &.{tools.recordDigest(&record)} };
+                _ = try @import("../opening.zig").saveImportedToolSet(&storage, &offered);
+            },
+        }
+        var reader: ContentReader = undefined;
+        reader.open(try storage.openContent(.{ .length = length, .digest = protocol.contentDigest(text) }));
+        defer reader.close();
+        var window: [ContentReader.content_window_bytes]u8 = undefined;
+        var offset: usize = 0;
+        while (offset < length) {
+            const n = try reader.read(offset, &window);
+            try std.testing.expect(n > 0);
+            try std.testing.expectEqualSlices(u8, text[offset..][0..n], window[0..n]);
+            offset += n;
+        }
+    }
+}
+
+test "messages page at MySQL queue and packet boundaries" {
+    try expectPagedPayload(.message);
+}
+
+test "settled Action results page at MySQL queue and packet boundaries" {
+    try expectPagedPayload(.action);
+}
+
+test "imported tool records page at MySQL queue and packet boundaries" {
+    try expectPagedPayload(.record);
+}
