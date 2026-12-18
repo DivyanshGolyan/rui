@@ -175,8 +175,6 @@ pub fn writeRecent(io: Io, home: []const u8, allocator: std.mem.Allocator, max_r
 
 pub fn advice(err: anyerror) []const u8 {
     return switch (err) {
-        error.ProfilingDisabled => "Run rui profile enable before connecting the SDK.",
-        error.InvalidTiming => "Use the matching Rui SDK to send the timing stream.",
         error.ProfileClearRequired => "Changing the limit requires empty history. To discard it, run rui profile disable and rui profile clear first.",
         error.InvalidProfile => "The recording is damaged. Run rui profile clear to discard its history.",
         error.ProfileBusy => "Another client is using the recording. Try again shortly.",
