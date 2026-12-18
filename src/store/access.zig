@@ -1538,7 +1538,11 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         fn ownedObligation(a: *Self, ref: change_ring.Id) ?*Positions {
-            for (a.claims[0..a.claimed]) |*claim| if (std.mem.eql(u8, &claim.head.ref, &ref)) return if (claim.owed() != null) claim else null;
+            for (a.claims[0..a.claimed]) |*claim| {
+                if (!std.mem.eql(u8, &claim.head.ref, &ref)) continue;
+                if (a.usesSessionMail() and claim.closing_turn == null) return null;
+                return if (claim.owed() != null) claim else null;
+            }
             return null;
         }
 
