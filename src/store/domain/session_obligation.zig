@@ -186,7 +186,8 @@ fn scalarArgs(level: *const Level) Args {
 }
 
 pub const Walk = struct {
-    chains: [obligation_rule.max_chains]obligation_rule.Chain = undefined,
+    chains: [rsql.HeadsRead.capacity]obligation_rule.Chain = undefined,
+    first: usize = 0,
     len: usize = 0,
     level: Level = undefined,
 
@@ -195,11 +196,18 @@ pub const Walk = struct {
         self.len += 1;
     }
 
+    fn active(self: *Walk) []obligation_rule.Chain {
+        return self.chains[self.first..@min(self.len, self.first + obligation_rule.max_chains)];
+    }
+
     pub fn queue(self: *Walk, a: anytype) bool {
-        self.level = .gather(self.chains[0..self.len]);
-        if (self.level.count == 0) return false;
-        a.readEach(facts, scalarArgs(&self.level), self.level.count, &self.level);
-        return true;
+        while (self.first < self.len) : (self.first += obligation_rule.max_chains) {
+            self.level = .gather(self.active());
+            if (self.level.count == 0) continue;
+            a.readEach(facts, scalarArgs(&self.level), self.level.count, &self.level);
+            return true;
+        }
+        return false;
     }
 
     pub fn settle(self: *Walk, a: anytype) !void {
@@ -209,7 +217,7 @@ pub const Walk = struct {
             const update = decide(found) orelse continue;
             a.write(set_since, .{ .session = found.session, .since = update.since });
         }
-        try self.level.advance(self.chains[0..self.len]);
+        try self.level.advance(self.active());
     }
 };
 

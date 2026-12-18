@@ -562,7 +562,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         claimed: u8 = 0,
         opened_calls: [if (checks_calls) rsql.HeadsRead.capacity else 0]u64 = undefined,
         opened_count: if (checks_calls) u8 else u0 = 0,
-        obligation_heads: [if (reads_only or mode == .single) 0 else max_claims]rsql.SessionHead = undefined,
+        obligation_heads: [if (reads_only or mode == .single) 0 else rsql.HeadsRead.capacity]rsql.SessionHead = undefined,
         obligation_count: u8 = 0,
         peer_mail: bool = false,
         obligation_moved: bool = false,
@@ -904,14 +904,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         fn queueWrite(a: *Self, comptime S: type, args: anytype, target: @FieldType(Queued, "target"), comptime rows: Rows) void {
             comptime std.debug.assert(S.kind == .write and !reads_only and S.session_fields.len <= max_sessions);
-            if (!reads_only and mode != .single and
-                a.obligation_count + S.session_fields.len > a.obligation_heads.len)
-            {
-                a.reconcileObligations() catch |err| {
-                    a.failure = err;
-                    return;
-                };
-            }
             const moves = comptime session_obligation.moves(S.sql);
             if (comptime moves and S.session_fields.len == 0) a.movedObligations();
             if (comptime session_facts.movesReadiness(S.sql) and S.session_fields.len == 0) a.readiness_moved = true;
@@ -1331,10 +1323,8 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             defer if (moved) a.movedObligations();
             for (a.obligation_heads[0..a.obligation_count]) |known| if (std.mem.eql(u8, &known.ref, &head.ref)) return;
             if (a.obligation_count == a.obligation_heads.len) {
-                a.reconcileObligations() catch |err| {
-                    a.failure = err;
-                    return;
-                };
+                a.failure = a.failure orelse error.StatementFailed;
+                return;
             }
             a.obligation_heads[a.obligation_count] = head;
             a.obligation_count += 1;
@@ -1383,16 +1373,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                     }
                     return a.receiveWrites(writes, survey, follow);
                 },
-            }
-        }
-
-        fn reconcileObligations(a: *Self) Error!void {
-            if (a.resumable) return error.StatementFailed;
-            var walk: session_obligation.Walk = .{};
-            try a.collectObligations(&walk);
-            while (walk.queue(a)) {
-                try a.stepQueued();
-                try a.settleObligations(&walk);
             }
         }
 
