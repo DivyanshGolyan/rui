@@ -743,3 +743,139 @@ test "a long history of Action values does not increase one-row Activity page wo
     try std.testing.expectEqual(costs[0][0], costs[1][0]);
     try std.testing.expectEqual(costs[0][1], costs[1][1]);
 }
+
+test "Activity failure details bind each terminal attempt and omit malformed or stale facts" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const session = try configureTestSession(&storage, "failure-page");
+    const evidence: @import("../../diagnostic.zig").Evidence = .{ .primary = .{ .cause = .{ .credential = .read }, .effect = .excluded } };
+    const payload = evidence.encode();
+    for ([_][]const u8{ "first", "second", "third" }, 0..) |name, index| {
+        try submitTestMessage(&storage, &tmp, name, name, session.slice(), "timer");
+        const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        try storage.settleModelAttemptFailure(model, .{ .uncorrelated = "provider_failure" }, .ordinary, .{});
+        try store_testing.sqliteExec(storage.sqliteDatabase(), "DELETE FROM failure_fact WHERE owner_kind=1 AND owner_id=?1", .{model.operation_id});
+        try store_testing.sqliteExec(storage.sqliteDatabase(), "INSERT INTO failure_fact(session_ref,session_created_seq,owner_kind,owner_id,occurrence,edge,observed_at,facts_v1) SELECT session_ref,created_seq+?1,1,?2,1,2,42,?3 FROM session", .{ @intFromBool(index == 2), model.operation_id, store_testing.Blob{ .bytes = if (index == 1) &@as([64]u8, @splat(0)) else &payload } });
+    }
+    const page = try store_core.activityPageForTesting(&storage, .{ .session = session, .kinds = .initOne(.turn_ended) });
+    try std.testing.expectEqual(3, page.count);
+    for (page.items[0..page.count], 0..) |*item, index| {
+        const ending = &item.value.turn_ended;
+        try std.testing.expect(!ending.timer_update and ending.chatgpt);
+        try std.testing.expectEqualStrings("provider_failure", ending.code.slice());
+        if (index == 0) {
+            const detail = ending.diagnostic.?;
+            try std.testing.expectEqual(ending.operation, detail.subject.model.operation);
+            try std.testing.expectEqualDeep(evidence, detail.evidence.?);
+        } else try std.testing.expect(ending.diagnostic == null);
+    }
+}
+
+test "Activity failure details prove a sole timer publication and exclude mixed input" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var workspace: [protocol.max_workspace_bytes]u8 = undefined;
+    var config = try store_testing.completeConfiguration("timer-page", "", try store_testing.canonicalCwd(std.testing.io, &workspace), "model-a");
+    config.configuration.tools = try .of(&.{"timer"});
+    const session = (try storage.configure(&config, .{})).accepted.session;
+    try submitTestMessage(&storage, &tmp, "timer-start", "timer-start", session.slice(), "Start");
+    const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    const arguments = "{\"interval_minutes\":1,\"message\":\"Reminder\"}";
+    const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
+    defer std.testing.allocator.free(encoded);
+    try settleCallsForTesting(&storage, &tmp, first, "timer-calls", &.{.{ .item_id = "timer-item", .name = "timer", .encoded_call_id = "timer-call", .decoded_call_id = "timer-call", .encoded_arguments = encoded[1 .. encoded.len - 1], .decoded_arguments = arguments }});
+    const ready = (try storage.nextAction(.timer, .{ .free_credit = .one, .mcp_open = true })).?;
+    var command: @import("../../command_input.zig").ActionBackgroundCommand = .{ .action_id = ready.action_id, .session = session };
+    try command.key.set("background");
+    try std.testing.expect(storage.backgroundAction(.{ .command = &command }, .{}) == .accepted);
+    const background = (try storage.nextAction(.timer, .{ .free_credit = .one, .mcp_open = true })).?;
+    const binding = (try storage.admitActionAttempt(background, 1234, .{})).?.permit.binding;
+    var input: @import("../domain/action.zig").ActionExecutionInput = undefined;
+    try storage.readActionExecutionInput(.timer, binding, &input);
+    const current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try store_testing.settleItemsForTesting(&storage, &tmp, current, &.{"{\"type\":\"message\",\"id\":\"answer-item\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done.\"}]}"}, "Done.");
+    for ([_][]const u8{ "tick-3", "tick-9", "tick-12" }, 0..) |key, index| {
+        const handle = input.sender_handle.slice();
+        try std.testing.expect(!(try storage.publishActionValue(handle, key, "Reminder")).accepted.replayed);
+        try std.testing.expect((try storage.publishActionValue(handle, key, "Reminder")).accepted.replayed);
+        if (index == 2) try submitTestMessage(&storage, &tmp, "mixed", "mixed", session.slice(), "Reminder");
+        const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        try storage.settleModelAttemptFailure(model, .{ .uncorrelated = "provider_failure" }, .ordinary, .{});
+    }
+    const request: protocol.ActivityPage = .{ .session = session, .kinds = .initOne(.turn_ended), .direction = .backward };
+    const page = try store_core.activityPageForTesting(&storage, request);
+    try std.testing.expectEqual(4, page.count);
+    try std.testing.expect(!page.items[0].value.turn_ended.timer_update and page.items[0].value.turn_ended.timer_source == null);
+    for (page.items[1..3], [_]u64{ 2, 1 }) |*item, ordinal| {
+        const ending = &item.value.turn_ended;
+        try std.testing.expect(ending.timer_update);
+        const source = ending.timer_source.?;
+        try std.testing.expectEqual(ready.action_id, source.action_id);
+        try std.testing.expectEqual(ordinal, source.ordinal);
+        try std.testing.expectEqual(1, source.settings_revision);
+    }
+    try std.testing.expect(!page.items[3].value.turn_ended.timer_update);
+    try sqlite.exec(storage.sqliteDatabase(), "DELETE FROM action_value WHERE ordinal=1");
+    const missing = try store_core.activityPageForTesting(&storage, request);
+    try std.testing.expect(!missing.items[2].value.turn_ended.timer_update and missing.items[2].value.turn_ended.timer_source == null);
+}
+
+test "Activity failure details select only the resolved action occurrence" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const session = try configureTestSession(&storage, "action-page");
+    const id = try tests.proposeBash(&storage, &tmp, session.slice(), "{\"description\":\"Held tool\",\"cmd\":\"true\"}");
+    const ready = (try storage.nextAction(.bash, .{ .free_credit = .one, .mcp_open = true })).?;
+    try storage.resolveAction(ready, .spawn_failed, "no launch", .{});
+    const evidence: @import("../../diagnostic.zig").Evidence = .{ .primary = .{ .cause = .{ .tool = .spawn }, .effect = .excluded } };
+    const payload = evidence.encode();
+    try store_testing.sqliteExec(storage.sqliteDatabase(), "INSERT OR REPLACE INTO failure_fact(session_ref,session_created_seq,owner_kind,owner_id,occurrence,edge,observed_at,facts_v1) SELECT session_ref,created_seq,2,?1,0,2,42,?2 FROM session", .{ id, store_testing.Blob{ .bytes = &payload } });
+    const request: protocol.ActivityPage = .{ .session = session, .kinds = .initOne(.tool_result) };
+    const page = try store_core.activityPageForTesting(&storage, request);
+    try std.testing.expectEqual(1, page.count);
+    const detail = page.items[0].value.tool_result.diagnostic.?;
+    try std.testing.expectEqual(id, detail.subject.action.id);
+    try std.testing.expectEqual(.unattempted, detail.subject.action.edge);
+    try std.testing.expectEqualDeep(evidence, detail.evidence.?);
+    const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    const model_evidence: @import("../../diagnostic.zig").Evidence = .{ .primary = .{ .cause = .{ .credential = .read }, .effect = .excluded } };
+    try storage.settleModelAttemptFailure(continuation, .{ .unanswered = .{ .code = "provider_failure", .report = .empty, .evidence = model_evidence } }, .ordinary, .{});
+    const mixed = try store_core.activityPageForTesting(&storage, .{ .session = session, .kinds = .initMany(&.{ .turn_ended, .tool_result }) });
+    try std.testing.expectEqual(2, mixed.count);
+    try std.testing.expectEqualDeep(detail, mixed.items[0].value.tool_result.diagnostic.?);
+    const model = mixed.items[1].value.turn_ended.diagnostic.?;
+    try std.testing.expectEqual(continuation.operation_id, model.subject.model.operation);
+    try std.testing.expectEqualDeep(model_evidence, model.evidence.?);
+
+    try sqlite.exec(storage.sqliteDatabase(), "UPDATE failure_fact SET occurrence=1,edge=1 WHERE owner_kind=2");
+    const stale = try store_core.activityPageForTesting(&storage, request);
+    try std.testing.expect(stale.items[0].value.tool_result.diagnostic == null);
+}
+
+test "Activity failure details bind refused peer mail to the claimed attempt" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const session = try tests.configurePeerSender(&storage, "claimed-peer-page");
+    const binding = try tests.proposeMessageAgent(&storage, &tmp, session.slice(), session.slice(), "hello");
+    try tests.ClaimedMail.seed(&storage, binding, 1);
+    const mail = (try storage.nextDelivery()).?;
+    try std.testing.expect(try storage.recordReceipt(try tests.ClaimedMail.reply(&mail, false), .{}));
+    const page = try store_core.activityPageForTesting(&storage, .{ .session = session, .kinds = .initOne(.tool_result) });
+    try std.testing.expectEqual(1, page.count);
+    const detail = page.items[0].value.tool_result.diagnostic orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(binding.action_id, detail.subject.action.id);
+    try std.testing.expectEqual(1, detail.subject.action.occurrence);
+    try std.testing.expectEqual(.attempted, detail.subject.action.edge);
+}

@@ -6,7 +6,18 @@ const change_ring = @import("change_ring.zig");
 const skill_reference = @import("skill_reference.zig");
 const wire_version = @import("wire_version.zig").wire_version;
 
+const Diagnostic = @import("diagnostic_wire.zig").RowJson;
 const H = protocol.Hole;
+const TimerSourceJson = struct {
+    value: activity_facts.TimerSource,
+    pub const openapi_name = "TimerSource";
+    pub const json_shape = .{ "{\"action_id\":\"", H.decimal, "\",\"ordinal\":\"", H.decimal, "\",\"settings_revision\":\"", H.decimal, "\"}" };
+    pub const max_json_bytes = protocol.shapeBytes(json_shape);
+
+    pub fn writeJson(self: TimerSourceJson, out: *std.Io.Writer) !void {
+        try writeShape(out, json_shape, .{ self.value.action_id, self.value.ordinal, self.value.settings_revision });
+    }
+};
 const writeShape = protocol.writeShape;
 const shapeBytes = protocol.shapeBytes;
 const jsonListBytes = protocol.jsonListBytes;
@@ -41,9 +52,9 @@ pub const ItemJson = struct {
         pub const received = message;
         pub const assistant = .{ "{\"content\":", H{ .json = protocol.AvailableContentJson }, ",\"final\":", H.boolean, "}" };
         pub const call = .{ "{\"operation\":\"", H.decimal, "\",\"turn\":\"", H.decimal, "\",\"call_ordinal\":\"", H.decimal, "\",\"action\":", H.optional_id, ",\"rejection\":", H{ .optional_tag = protocol.ProposalRejection }, ",\"fields\":[", H{ .json = protocol.AvailableContentJson }, ",", H{ .json = protocol.AvailableContentJson }, ",", H{ .json = protocol.AvailableContentJson }, "]" } ++ call_details ++ .{"}"};
-        pub const tool_result = .{ "{\"content\":", H{ .json = protocol.AvailableContentJson }, ",\"presentation\":", H{ .json = ToolPresentationJson }, ",\"call\":\"", H.decimal, "\",\"input\":", H{ .json = protocol.AvailableContentJson }, "}" };
+        pub const tool_result = .{ "{\"content\":", H{ .json = protocol.AvailableContentJson }, ",\"presentation\":", H{ .json = ToolPresentationJson }, ",\"call\":\"", H.decimal, "\",\"input\":", H{ .json = protocol.AvailableContentJson }, ",\"diagnostic\":", H{ .optional_json = Diagnostic }, "}" };
         pub const hosted_call = .{ "{\"presentation\":", H{ .json = ToolPresentationJson }, ",\"action\":", H{ .json = protocol.HostedActionJson }, "}" };
-        pub const turn_ended = .{ "{\"session\":", H{ .string = protocol.session_id_bytes }, ",\"turn\":\"", H.decimal, "\",\"operation\":\"", H.decimal, "\",\"ending\":\"", H{ .tag = protocol.TurnEnding }, "\",\"code\":", H{ .string = protocol.max_code_bytes }, ",\"content\":", H{ .optional_json = protocol.AvailableContentJson }, ",\"report\":", H{ .optional_json = protocol.FailureReportJson }, "}" };
+        pub const turn_ended = .{ "{\"session\":", H{ .string = protocol.session_id_bytes }, ",\"turn\":\"", H.decimal, "\",\"operation\":\"", H.decimal, "\",\"ending\":\"", H{ .tag = protocol.TurnEnding }, "\",\"code\":", H{ .string = protocol.max_code_bytes }, ",\"content\":", H{ .optional_json = protocol.AvailableContentJson }, ",\"report\":", H{ .optional_json = protocol.FailureReportJson }, ",\"timer_source\":", H{ .optional_json = TimerSourceJson }, ",\"chatgpt\":", H.boolean, ",\"diagnostic\":", H{ .optional_json = Diagnostic }, "}" };
         pub const stop = .{ "{\"key\":", H{ .string = protocol.max_key_bytes }, ",\"turn\":", H.optional_id, ",\"cutoff\":\"", H.decimal, "\",\"completion\":\"", H{ .tag = protocol.SessionStopCompletion }, "\"}" };
         pub const approval_requested = .{ "{\"session\":", H{ .string = protocol.session_id_bytes }, ",\"action\":\"", H.decimal, "\",\"operation\":\"", H.decimal, "\",\"call_ordinal\":\"", H.decimal, "\"" } ++ call_details ++ .{"}"};
         pub const session_changed = .{ "{\"revision\":\"", H.decimal, "\",\"field\":\"", H{ .tag = protocol.SessionField }, "\",\"report\":", H{ .optional_json = protocol.FailureReportJson }, ",\"provider\":", H{ .optional_string = @import("connection.zig").max_name_bytes }, "}" };
@@ -86,7 +97,7 @@ pub const ItemJson = struct {
             .compacted => |compacted| try writeShape(out, value_shapes.compacted, .{ compacted.operation, compacted.dropped, if (compacted.summary) |summary| protocol.AvailableContentJson{ .value = summary } else null }),
             .model_call => |call| try writeShape(out, value_shapes.model_call, .{ call.operation, call.model.slice(), if (call.served_model) |model| model.slice() else null, call.input_tokens, call.output_tokens, call.cached_tokens, call.latency_ms, call.first_event_ms, call.status.slice(), call.attempts, if (call.tools) |tools| protocol.ToolSetJson{ .value = tools } else null }),
             .assistant => |assistant| try writeShape(out, value_shapes.assistant, .{ protocol.AvailableContentJson{ .value = assistant.content }, assistant.final }),
-            .tool_result => |result| try writeShape(out, value_shapes.tool_result, .{ protocol.AvailableContentJson{ .value = result.content }, ToolPresentationJson{ .value = result.presentation }, result.call, protocol.AvailableContentJson{ .value = result.input } }),
+            .tool_result => |result| try writeShape(out, value_shapes.tool_result, .{ protocol.AvailableContentJson{ .value = result.content }, ToolPresentationJson{ .value = result.presentation }, result.call, protocol.AvailableContentJson{ .value = result.input }, Diagnostic.optional(result.diagnostic) }),
             .hosted_call => |hosted| try writeShape(out, value_shapes.hosted_call, .{ ToolPresentationJson{ .value = hosted.presentation }, protocol.HostedActionJson{ .value = hosted.action } }),
             .call => |call| {
                 comptime std.debug.assert(call.fields.len == 3);
@@ -94,7 +105,7 @@ pub const ItemJson = struct {
                 for (call.fields, &fields) |field, *content| content.* = .{ .value = if (field) |found| .{ .value = .{ .text = .{ .length = found.length, .digest = found.digest } } } else .unavailable };
                 try writeShape(out, value_shapes.call, .{ call.operation, call.turn, call.call_ordinal, call.action, call.rejection, fields[0], fields[1], fields[2], optionalText(&call.description), optionalText(&call.tool), optionalText(&call.server) });
             },
-            .turn_ended => |ended| try writeShape(out, value_shapes.turn_ended, .{ ended.session.slice(), ended.turn, ended.operation, ended.ending, ended.code.slice(), if (ended.content) |content| protocol.AvailableContentJson{ .value = content } else null, protocol.FailureReportJson.optional(ended.report) }),
+            .turn_ended => |ended| try writeShape(out, value_shapes.turn_ended, .{ ended.session.slice(), ended.turn, ended.operation, ended.ending, ended.code.slice(), if (ended.content) |content| protocol.AvailableContentJson{ .value = content } else null, protocol.FailureReportJson.optional(ended.report), if (ended.timer_source) |source| TimerSourceJson{ .value = source } else null, ended.chatgpt, Diagnostic.optional(ended.diagnostic) }),
             .stop => |stop| try writeShape(out, value_shapes.stop, .{ stop.key.slice(), stop.turn, stop.cutoff, stop.completion }),
         }
         try writeShape(out, tail, .{});

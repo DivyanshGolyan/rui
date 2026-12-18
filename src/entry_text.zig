@@ -9,6 +9,11 @@ const outcome_code = @import("outcome_code.zig");
 const tool_presentation = @import("tool_presentation.zig");
 
 const skipped = .{
+    .{ "TurnEnded", "diagnostic" },
+    .{ "TurnEnded", "timer_update" },
+    .{ "TurnEnded", "timer_source" },
+    .{ "TurnEnded", "chatgpt" },
+    .{ "ToolResult", "diagnostic" },
     .{ "Message", "origin" },
     .{ "ProposalMetadata", "description" },
     .{ "ApprovalRequested", "description" },
@@ -199,6 +204,28 @@ test "INS-14 entry text prints every fact of every Activity row" {
                 return error.TestUnexpectedResult;
             }
         }
+    }
+}
+
+test "Activity failure details never enter transcript text" {
+    inline for (.{ "turn_ended", "tool_result" }) |kind| {
+        var payload = filled(@FieldType(facts.Item.Value, kind));
+        payload.diagnostic.?.observed_at = 999999999;
+        var attached: [4096]u8 = undefined;
+        var actual = std.Io.Writer.fixed(&attached);
+        try writePayload(&actual, payload);
+        payload.diagnostic = null;
+        if (@TypeOf(payload) == facts.Item.TurnEnded) {
+            payload.timer_update = false;
+            payload.timer_source = null;
+            payload.chatgpt = false;
+        }
+        var bare: [4096]u8 = undefined;
+        var expected = std.Io.Writer.fixed(&bare);
+        try writePayload(&expected, payload);
+        try std.testing.expectEqualStrings(expected.buffered(), actual.buffered());
+        for ([_][]const u8{ "diagnostic=", "timer_update=", "timer_source=", "chatgpt=", "999999999" }) |field|
+            try std.testing.expect(std.mem.indexOf(u8, actual.buffered(), field) == null);
     }
 }
 

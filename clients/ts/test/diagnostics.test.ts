@@ -39,6 +39,26 @@ test("diagnostics reject a wrong subject, contradictory delivery and arbitrary c
 	]) await assert.rejects(sessionFor({ ...page, rows: [invalid] }).diagnostics(selector), RuiRequestError);
 });
 
+test("Activity keeps only safe local terminal evidence for the matching operation", async () => {
+	const timer = { action_id: "9", ordinal: "1", settings_revision: "2" };
+	const ending = { operation, session: "k7m2qx", ending: "failed", chatgpt: true, timer_source: timer, diagnostic: row };
+	async function read(value: unknown) {
+		const items = [{ value, at: "1", position: "1", ordinal: "0" }];
+		const work = { actions: { stop: false, interrupt: null, decide: null } };
+		const session = new Session({ exchange: async () => Buffer.from(JSON.stringify({ delta: "full", items, work, more: false })) }, "k7m2qx");
+		for await (const entry of session.listActivity()) return entry;
+		throw new Error("Missing entry");
+	}
+	const entry = await read({ turn_ended: { ...ending, timer_source: { ...timer, extra: "sentinel" }, diagnostic: { ...row, raw: "sentinel" } } });
+	assert.equal(entry.kind, "turn_ended");
+	assert.deepEqual(entry.diagnostic, row);
+	assert.deepEqual(entry.timerSource, timer);
+	for (const patch of [{ session: "d8mv7p" }, { operation: "3" }, { ending: "done" }, { timer_source: { ...timer, ordinal: "0" } }, { diagnostic: { ...row, settled: false } }]) {
+		await assert.rejects(read({ turn_ended: { ...ending, ...patch } }), RuiRequestError);
+	}
+	await assert.rejects(read({ tool_result: { diagnostic: row } }), RuiRequestError);
+});
+
 test("diagnostic lists are Session scoped and forward cancellation", async () => {
 	const signal = new AbortController().signal;
 	const session = new Session({ exchange: async (path, build, _env, _limits, forwarded) => {
