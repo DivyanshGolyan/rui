@@ -339,13 +339,35 @@ pub noinline fn run(entry: *const store_core.Entry, comptime T: type, t: *T, fau
     var resumable: Run(T) = undefined;
     resumable.start(entry, t, faults);
     defer resumable.deinit();
+    return drive(Run(T).Error!T.Result, &resumable);
+}
+
+pub fn drive(comptime Outcome: type, resumable: anytype) Outcome {
     while (true) switch (resumable.advance()) {
         .pending => if (!resumable.answered()) resumable.awaitAnswer(),
         .done => |result| return result,
     };
 }
 
-var testing_holds = std.atomic.Value(u32).init(0);
+pub const Delay = if (builtin.is_test) struct {
+    remaining: u8 = 0,
+    var turns = std.atomic.Value(u32).init(0);
+
+    pub fn hold(d: *Delay) void {
+        d.remaining = @intCast(turns.fetchAdd(1, .monotonic) % 4);
+    }
+
+    pub fn pending(d: *Delay) bool {
+        if (d.remaining == 0) return false;
+        d.remaining -= 1;
+        return true;
+    }
+} else struct {
+    pub inline fn hold(_: *Delay) void {}
+    pub inline fn pending(_: *Delay) bool {
+        return false;
+    }
+};
 
 pub fn Progress(comptime Result: type) type {
     return union(enum) { pending, done: Result };
@@ -402,7 +424,7 @@ pub fn Run(comptime T: type) type {
         waiting: Waiting,
         survey: if (T.commit != .none) store_core.SurveyPass else void,
         trips: if (store_core.metrics_enabled) u64 else void,
-        testing_holds: if (builtin.is_test) u8 else void,
+        delay: Delay,
 
         pub fn start(r: *Self, entry: *const store_core.Entry, t: *T, faults: Faults) void {
             r.* = .{
@@ -412,7 +434,7 @@ pub fn Run(comptime T: type) type {
                 .waiting = .none,
                 .survey = undefined,
                 .trips = if (comptime store_core.metrics_enabled) entry.store.metricTrips() else {},
-                .testing_holds = if (builtin.is_test) 0 else {},
+                .delay = .{},
             };
             r.core.faults = faults;
             r.core.last = null;
@@ -440,10 +462,7 @@ pub fn Run(comptime T: type) type {
         pub fn advance(r: *Self) Progress(Error!T.Result) {
             while (true) {
                 if (r.waiting != .none) {
-                    if (builtin.is_test) if (r.testing_holds != 0) {
-                        r.testing_holds -= 1;
-                        return .pending;
-                    };
+                    if (r.delay.pending()) return .pending;
                     if (!r.answered()) return .pending;
                     if (r.receive()) |ended| return .{ .done = r.finish(ended) };
                 }
@@ -493,10 +512,6 @@ pub fn Run(comptime T: type) type {
             return !r.inside(at);
         }
 
-        fn hold(r: *Self) void {
-            if (builtin.is_test) r.testing_holds = @intCast(testing_holds.fetchAdd(1, .monotonic) % 4);
-        }
-
         fn send(r: *Self, at: T.rounds.At) void {
             const core = &r.core;
             if (builtin.is_test and !T.rounds.follows(core.last, at)) std.debug.panic(
@@ -524,7 +539,7 @@ pub fn Run(comptime T: type) type {
                 core.writer.sendRound();
                 r.waiting.on(.{ .round = at });
             } else unreachable;
-            r.hold();
+            r.delay.hold();
         }
 
         fn sendCommit(r: *Self) void {
@@ -533,7 +548,7 @@ pub fn Run(comptime T: type) type {
             std.debug.assert(r.core.raw == null);
             r.waiting.on(.commit);
             r.core.writer.sendCommit(&r.waiting.commit, &r.survey, r.follow());
-            r.hold();
+            r.delay.hold();
         }
 
         fn follow(r: *Self) if (@hasDecl(T, "follow")) @TypeOf(T.follow(r.t)) else ?*store_access.Unfollowed {
@@ -986,10 +1001,7 @@ pub fn Plan(comptime T: type) type {
             var resumable: Resumable = undefined;
             resumable.start(entry, inputs, answers, options);
             defer resumable.deinit();
-            while (true) switch (resumable.advance()) {
-                .pending => if (!resumable.answered()) resumable.awaitAnswer(),
-                .done => |result| return result,
-            };
+            return drive(Resumable.Error!Selection, &resumable);
         }
 
         pub const Resumable = struct {
@@ -1015,7 +1027,7 @@ pub fn Plan(comptime T: type) type {
             pending: usize,
             waiting: PlanWaiting(Writer.Error),
             survey: store_core.SurveyPass,
-            testing_holds: if (builtin.is_test) u8 else void,
+            delay: Delay,
 
             pub fn start(r: *Resumable, entry: *const store_core.Entry, inputs: []const T.Input, answers: []Answer, options: Options) void {
                 r.entry = entry;
@@ -1028,7 +1040,7 @@ pub fn Plan(comptime T: type) type {
                 r.reading = false;
                 r.pending = 0;
                 r.waiting = .none;
-                r.testing_holds = if (builtin.is_test) 0 else {};
+                r.delay = .{};
             }
 
             pub fn deinit(r: *Resumable) void {
@@ -1038,10 +1050,7 @@ pub fn Plan(comptime T: type) type {
             pub fn advance(r: *Resumable) Progress(Error!Selection) {
                 if (r.waiting == .none and !r.opened) if (r.begin()) |formed| return .{ .done = formed };
                 while (true) {
-                    if (builtin.is_test) if (r.testing_holds != 0) {
-                        r.testing_holds -= 1;
-                        return .pending;
-                    };
+                    if (r.delay.pending()) return .pending;
                     if (!r.answered()) return .pending;
                     const step = r.receive() catch |err| {
                         if (r.failed(err)) |ended| return .{ .done = ended };
@@ -1070,7 +1079,7 @@ pub fn Plan(comptime T: type) type {
 
             fn hold(r: *Resumable, event: PlanWaiting(Writer.Error).Event) void {
                 r.waiting.on(event);
-                if (builtin.is_test) r.testing_holds = @intCast(testing_holds.fetchAdd(1, .monotonic) % 4);
+                r.delay.hold();
             }
 
             fn begin(r: *Resumable) ?(Error!Selection) {

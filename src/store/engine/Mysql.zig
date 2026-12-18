@@ -881,6 +881,10 @@ pub fn control(self: *Mysql, comptime which: engine.Control) Failure!void {
         else => {},
     }
     if (which == .commit) {
+        if (self.state.long_query or self.state.connection.batchLen() != 0) {
+            try self.startPass();
+            try self.finishPass();
+        }
         try self.queueCommit();
         try self.startPass();
         return self.finishPass();
@@ -918,10 +922,7 @@ pub fn queueCommit(self: *Mysql) Failure!void {
     }
     try self.check();
     std.debug.assert(self.state.begin != .none and self.state.commit_result == 0);
-    if (self.state.long_query or self.state.connection.batchLen() != 0) {
-        try self.startPass();
-        try self.finishPass();
-    }
+    if (self.state.long_query or self.state.connection.batchLen() != 0) return error.StatementFailed;
     try self.appendControls();
     writeSave(self.state) catch return error.BindFailed;
     self.state.fence_result = self.state.prefix_results + 1;

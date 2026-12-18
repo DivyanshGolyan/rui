@@ -3825,17 +3825,9 @@ const BatchExecutor = struct {
     pub fn finishCommit(executor: *BatchExecutor) !void {
         const store = executor.store;
         if (store.engine != .mysql) return store.engine.control(.commit);
-        try store.engine.mysql.queueCommit();
-        var closing: GroupCommit = .{ .engine = &store.engine };
-        var survey: SurveyPass = undefined;
-        survey.prepare(store, null, executor.follow);
-        defer survey.deinit();
-        closing.sendPass();
-        closing.awaitAnswer();
-        closing.receivePass(survey.tail());
-        survey.complete(closing.failure != null, executor.follow);
-        if (closing.failure) |err| return err;
-        if (store.identities().survey.kept == .fresh) store.identities().survey.kept = .ready;
+        var closing: GroupCommit = undefined;
+        try closing.start(store, executor.follow);
+        return transition.drive(@import("engine.zig").Failure!void, &closing);
     }
 
     pub fn finishFailure(executor: *BatchExecutor, err: anyerror) void {
@@ -3853,41 +3845,57 @@ const BatchExecutor = struct {
     }
 };
 
-const GroupCommit = struct {
-    engine: *Engine,
-    failure: ?anyerror = null,
+pub const GroupCommit = struct {
+    store: *Store,
+    follow: ?*Store.PreflightRead,
+    survey: SurveyPass = undefined,
+    failure: ?@import("engine.zig").Failure = null,
+    delay: transition.Delay = .{},
 
-    pub fn sendPass(closing: *GroupCommit) void {
-        closing.engine.sendPass() catch |err| {
+    pub fn start(closing: *GroupCommit, store: *Store, follow: ?*Store.PreflightRead) !void {
+        closing.* = .{ .store = store, .follow = follow };
+        try store.engine.mysql.queueCommit();
+        closing.survey.prepare(store, null, follow);
+        store.engine.sendPass() catch |err| {
             closing.failure = err;
         };
+        closing.delay.hold();
+    }
+
+    pub fn advance(closing: *GroupCommit) transition.Progress(@import("engine.zig").Failure!void) {
+        if (closing.delay.pending() or !closing.answered()) return .pending;
+        return .{ .done = closing.receive() };
     }
 
     pub fn answered(closing: *GroupCommit) bool {
         if (closing.failure != null) return true;
-        return closing.engine.answered() catch |err| {
+        return closing.store.engine.answered() catch |err| {
             closing.failure = err;
             return true;
         };
     }
 
     pub fn awaitAnswer(closing: *GroupCommit) void {
-        if (closing.failure == null) closing.engine.awaitAnswer() catch |err| {
+        if (closing.failure == null) closing.store.engine.awaitAnswer() catch |err| {
             closing.failure = err;
         };
     }
 
-    pub fn receivePass(closing: *GroupCommit, tail: ?store_access.Tail) void {
-        const engine = closing.engine;
-        if (closing.failure == null) engine.receivePass() catch |err| {
+    fn receive(closing: *GroupCommit) @import("engine.zig").Failure!void {
+        defer closing.survey.deinit();
+        const store = closing.store;
+        if (closing.failure == null) store.engine.receivePass() catch |err| {
             closing.failure = err;
         };
-        if (closing.failure == null) if (tail) |reads| {
+        if (closing.failure == null) if (closing.survey.tail()) |reads| {
             _ = reads.step(reads.context);
         };
-        engine.finishPass() catch |err| {
+        store.engine.finishPass() catch |err| {
             if (closing.failure == null) closing.failure = err;
         };
+        closing.survey.complete(closing.failure != null, closing.follow);
+        if (closing.failure) |err| return err;
+        if (store.identities().survey.kept == .fresh) store.identities().survey.kept = .ready;
     }
 };
 
