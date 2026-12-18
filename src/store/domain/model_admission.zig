@@ -2347,13 +2347,11 @@ pub const Kept = struct {
 };
 
 pub const DispatchSurvey = struct {
-    actions: action_domain.WorkProbe = .{},
     whole: ?WholeCheck = null,
 
     pub const named = .{.{ blocked_operation, error.CallReadFailed }};
 
     pub fn queue(survey: *DispatchSurvey, reader: anytype, whole: bool) void {
-        survey.actions.queue(reader);
         if (!whole) return;
         survey.whole = .{};
         survey.whole.?.queue(reader);
@@ -2364,14 +2362,13 @@ pub const DispatchSurvey = struct {
     }
 
     pub fn conclude(survey: *const DispatchSurvey, reader: anytype, kept: Kept) !DispatchWork {
-        survey.actions.settle(reader.store.links());
         if (survey.whole) |*check| try check.settle(reader);
-        return survey.work(kept);
+        return work(kept);
     }
 
-    pub fn work(survey: *const DispatchSurvey, kept: Kept) DispatchWork {
+    pub fn work(kept: Kept) DispatchWork {
         return .{
-            .core = survey.actions.linked() or kept.core_call,
+            .core = kept.core_call,
             .mcp = kept.mcp,
             .bash = kept.bash,
             .message = kept.message,
@@ -2453,13 +2450,14 @@ pub fn surveyDueRetries(a: anytype, active: ActiveOperationFilter, now_ms: u64, 
 }
 
 pub const AdmitRetry = struct {
+    const facts_writer = @import("diagnostic.zig");
     pub const Read = rsql.Read(.{
-        .sql = "SELECT k.id,o.turn_id,o.attempt_ordinal,o.retry_due_at_ms," ++
+        .sql = "SELECT k.id,o.turn_id,o.attempt_ordinal,o.retry_due_at_ms,s.created_seq," ++
             "o.resolved_at=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("o")) ++ " AS open," ++ rsql.session_head_columns ++
             " FROM @rows(?1) k JOIN model_call o ON o.operation_id=k.id AND o.session_ref=k.session " ++
             "JOIN session s ON s.session_ref=k.session JOIN session_state s_state ON s_state.session_ref=s.session_ref",
         .Args = rsql.RowList(struct { id: u64, session: change_ring.Id }),
-        .Row = struct { id: u64, turn_id: rsql.Positive, attempt_ordinal: rsql.Positive, retry_due_at_ms: ?u64, open: bool, head: rsql.SessionHead },
+        .Row = struct { id: u64, turn_id: rsql.Positive, attempt_ordinal: rsql.Positive, retry_due_at_ms: ?u64, created_seq: rsql.Positive, open: bool, head: rsql.SessionHead },
         .cardinality = .each,
     });
     const Started = struct { id: u64, session: change_ring.Id, turn_id: u64, attempt_ordinal: u64, replacement: u64, now_ms: u64 };
@@ -2471,6 +2469,7 @@ pub const AdmitRetry = struct {
             .Args = rsql.RowList(Started),
             .expect = .{ .counted = .{ .otherwise = error.SetCountMiss } },
         }),
+        facts_writer.displaced,
         store_access.HeadChange.Statement,
     };
     pub const Input = struct { id: u64, session: change_ring.Id, now_ms: u64 };
@@ -2478,7 +2477,7 @@ pub const AdmitRetry = struct {
     pub const Failure = error{ CorruptStore, SessionPositionExhausted };
     pub const Effect = void;
     pub const Result = AttemptAdmission;
-    pub const Values = struct { started: Started, change: ?store_access.HeadChange, admission: AttemptAdmission };
+    pub const Values = struct { started: Started, displaced: ?facts_writer.displaced.Args.Row, change: ?store_access.HeadChange, admission: AttemptAdmission };
 
     pub fn decide(row: *const Read.Row, input: Input, found: ?rsql.HeadsRead.Found) transition.Plan(@This()).Decision {
         const due = row.retry_due_at_ms orelse return .declined;
@@ -2490,13 +2489,20 @@ pub const AdmitRetry = struct {
         const turn = row.turn_id.get();
         return .{ .proceed = .{
             .started = .{ .id = operation, .session = input.session, .turn_id = turn, .attempt_ordinal = ordinal, .replacement = ordinal + 1, .now_ms = input.now_ms },
+            .displaced = if (due == 0) .{
+                .session = input.session,
+                .created_seq = row.created_seq.get(),
+                .operation_id = operation,
+                .attempt_ordinal = ordinal,
+                .payload = facts_writer.interrupted.encode(),
+            } else null,
             .change = store_access.HeadChange.of(&positions) catch |err| return .{ .failed = err },
             .admission = .{ .session = input.session, .permit = .{ .binding = .{ .turn_id = turn, .operation_id = operation, .attempt_ordinal = ordinal + 1 } } },
         } };
     }
 
     pub fn rows(values: *const Values, _: Identities) transition.Plan(@This()).Writes {
-        return .{ values.started, values.change };
+        return .{ values.started, values.displaced, values.change };
     }
 
     pub fn result(values: Values) Result {

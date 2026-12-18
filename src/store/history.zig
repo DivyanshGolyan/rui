@@ -209,6 +209,11 @@ fn expectNoForeignKeyViolations(database: *c.sqlite3) !void {
 
 pub fn openAt(case: *const store_testing.Case, storage: *store_core.Store, tmp: *std.testing.TmpDir, io: std.Io, start: *const Start) !void {
     var built = try build(io, case.engine, tmp, start);
+    try upgradeAndOpen(case, storage, tmp, &built);
+}
+
+fn upgradeAndOpen(case: *const store_testing.Case, storage: *store_core.Store, tmp: *std.testing.TmpDir, built: *Built) !void {
+    const io = built.io;
     errdefer built.deinit();
     try built.upgrade();
     built.deinit();
@@ -278,6 +283,47 @@ fn copySqliteHistory(seed: *const Built, tmp: *std.testing.TmpDir, format: u32) 
     return copy;
 }
 
+test "schema 172 preserves prior sessions without inventing failure facts" {
+    try store_testing.forEachEngine(struct {
+        fn priorSession(engine: Engine, tmp: *std.testing.TmpDir, format: u32) !Built {
+            const seed = if (engine == .mysql) @as(u32, 166) else format;
+            var built = try build(std.testing.io, engine, tmp, &.{ .format = seed });
+            errdefer built.deinit();
+            if (format != seed) {
+                for (stepsBelow(format)[stepsBelow(seed).len..]) |step| {
+                    for (step.mysql) |statement| try mysql_dialect_check.historyLoad(statement, true);
+                }
+                var buffer: [256]u8 = undefined;
+                try built.exec(try formatWrite(&buffer, format));
+            }
+            built.format = try built.storedFormat();
+            try std.testing.expectEqual(format, built.format);
+            return built;
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            for ([_]u32{ 166, 167, 168, 169, 170, 171 }) |format| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: store_core.Store = undefined;
+                var built = try priorSession(case.engine, &tmp, format);
+                try upgradeAndOpen(case, &storage, &tmp, &built);
+                defer storage.close() catch unreachable;
+                try std.testing.expectEqual(schema.schema_version, try store_testing.queryU64(&storage, "SELECT format FROM store WHERE slot=1", .{}));
+                const api = @import("../diagnostic_read.zig");
+                var request: api.Request = .{};
+                try request.session.set("d8mv7p");
+                var page: api.Page = undefined;
+                try storage.readDiagnostics(&request, &page);
+                try std.testing.expectEqual(0, page.count);
+                try std.testing.expect(page.next == null);
+                try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM failure_fact", .{}));
+                try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref='d8mv7p' AND created_seq=1", .{}));
+            }
+        }
+    }.run);
+}
+
 test "schema 165 migrates only missing ending effects in sender position order" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -312,7 +358,7 @@ test "schema 165 migrates only missing ending effects in sender position order" 
                 "(outbox_id=6 AND origin_ref='d8mv7p' AND origin_seq=1 AND cause_position=1 AND kind='event') OR " ++
                 "(outbox_id=7 AND origin_ref='brhkcj' AND origin_seq=2 AND cause_position=3 AND kind='event'))", .{}));
             try std.testing.expectEqual(@as(u64, 3), try count(&storage, "SELECT count(*) FROM session_inbox", .{}));
-            try std.testing.expectEqual(@as(u64, 3), try count(&storage, "SELECT count(*) FROM session_inbox WHERE (inbox_id=101 AND position=6 AND applied_at>0 AND outcome='applied' AND message_delivered=0) OR (inbox_id=105 AND kind='approval' AND applied_at=0) OR (inbox_id=106 AND position=4 AND applied_at=123 AND message_delivered=1 AND created_at=121 AND updated_at=123)", .{}));
+            try std.testing.expectEqual(@as(u64, 3), try count(&storage, "SELECT count(*) FROM session_inbox WHERE (inbox_id=101 AND position=6 AND applied_at>0 AND outcome='applied' AND message_delivered=0) OR (inbox_id=105 AND kind='approval' AND applied_at>0 AND position IS NULL AND outcome='gone') OR (inbox_id=106 AND position=4 AND applied_at=123 AND message_delivered=1 AND created_at=121 AND updated_at=123)", .{}));
         }
     }.run);
 }

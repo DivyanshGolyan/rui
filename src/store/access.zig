@@ -470,10 +470,6 @@ fn identityMarks(took: bool, issued: anytype, fence_saves_marks: bool) ?store_co
     return marks;
 }
 
-fn writesLinks(comptime S: type) bool {
-    return @hasDecl(S, "target") and std.mem.eql(u8, S.target, "session_inbox");
-}
-
 pub const Path = enum { loop, edge };
 
 const RawRead = union(enum) {
@@ -719,6 +715,15 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         pub fn positions(a: *Self, head: rsql.SessionHead) error{TooManyPositionClaims}!*Positions {
             comptime std.debug.assert(!reads_only and mode != .single);
             a.touch(head, false);
+            return a.claimPositions(head);
+        }
+
+        pub fn activityPosition(a: *Self, head: rsql.SessionHead) !u64 {
+            a.store.touchedSessions().touch(&head.ref, head.workspace_key.get());
+            return (try a.claimPositions(head)).take(1);
+        }
+
+        fn claimPositions(a: *Self, head: rsql.SessionHead) error{TooManyPositionClaims}!*Positions {
             for (a.claims[0..a.claimed]) |*claim| if (std.mem.eql(u8, &claim.head.ref, &head.ref)) return claim;
             if (a.claimed == a.claims.len) return error.TooManyPositionClaims;
             a.claims[a.claimed] = .of(head, a.heads_read.?.find(&head.ref));
@@ -1337,7 +1342,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         fn queueStatement(a: *Self, comptime S: type, args: anytype, runner: Runner, target: @FieldType(Queued, "target")) bool {
             if (comptime path == .loop and !@import("builtin").is_test) if (comptime rsql.loopError(S)) |message| @compileError(message);
-            if (comptime writesLinks(S)) a.store.links().wrote();
             if (comptime S.kind == .write) a.checkOwners(S, args);
             a.ensureOpen();
             if (a.failure != null) return false;

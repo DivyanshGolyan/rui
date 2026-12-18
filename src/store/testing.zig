@@ -668,6 +668,13 @@ pub fn drainPeerMail(storage: *Store) !void {
         .stop => try deliverStop(storage, &mail),
         .create => try storage.deliverCreate(&mail, .{}),
         .message => _ = try finishMessage(storage, &mail, null),
+        .approval => {
+            switch (try storage.receiveApproval(&mail, .{})) {
+                .applied, .replayed, .gone => {},
+                else => return error.ExpectedReceipt,
+            }
+            try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
+        },
         .ending, .input, .event, .owed => {
             try std.testing.expectEqual(.applied, try storage.receiveEnding(&mail, null, .{}));
             try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
@@ -686,7 +693,6 @@ pub fn deliverStop(storage: *Store, mail: *const @import("domain/peer.zig").Enve
 pub fn exec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
     _ = fixtureText(sql);
     if (storage.engine == .mysql) try mysql_testing.exec(storage, sql, args) else try sqliteExec(storage.sqliteDatabase(), sql, args);
-    if (comptime !std.mem.startsWith(u8, sql, "SELECT")) storage.links().forget();
     if (comptime editsItems(sql)) try syncItemEntries(storage);
     if (comptime editsEffort(sql)) try forgetEffort(storage);
     if (comptime !std.mem.startsWith(u8, sql, "SELECT")) try rederiveHeads(storage);
@@ -957,7 +963,6 @@ pub fn withoutForeignKeys(storage: *Store, comptime sql: [:0]const u8, args: any
 }
 
 pub fn handDelete(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
-    storage.links().forget();
     if (storage.engine == .mysql) return mysql_testing.execWithoutForeignKeys(storage, sql, args);
     return sqlite_only.withoutForeignKeys(storage, sql, args);
 }
@@ -990,7 +995,6 @@ pub const sqlite_only = struct {
     }
 
     pub fn exec(storage: *Store, sql: [:0]const u8, args: anytype) !void {
-        storage.links().forget();
         try sqliteExec(storage.sqliteDatabase(), sql, args);
         if (std.mem.indexOf(u8, sql, "SET parent_ref") != null) try rederiveHeads(storage);
     }
@@ -1644,9 +1648,9 @@ fn appendLength(arena: std.mem.Allocator, out: *std.ArrayList(u8), length: usize
 }
 
 const clock_columns = [_][]const u8{
-    "admitted_at",      "applied_at", "attempt_at",   "background_at", "changed_at",  "created_at",      "decided_at",         "delivered_at",
-    "fetched_at",       "outcome_at", "published_at", "recorded_at",   "resolved_at", "retry_due_at_ms", "retry_scheduled_at", "stopped_at",
-    "obligation_since",
+    "admitted_at",      "applied_at",  "attempt_at",   "background_at", "changed_at",  "created_at",      "decided_at",         "delivered_at",
+    "fetched_at",       "outcome_at",  "published_at", "recorded_at",   "resolved_at", "retry_due_at_ms", "retry_scheduled_at", "stopped_at",
+    "obligation_since", "observed_at", "retry_due_ms",
 };
 
 fn masked(table: []const u8, name: []const u8, mask_link_id: bool) bool {
