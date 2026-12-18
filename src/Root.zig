@@ -173,6 +173,10 @@ pub const Link = struct {
         return &self.root().input;
     }
 
+    pub fn coverSize(self: Link) vxfw.Size {
+        return self.root().size;
+    }
+
     pub fn openMcp(self: Link, ctx: *vxfw.EventContext) !void {
         try self.root().openSettings(ctx);
         self.root().settings_page.openMcp();

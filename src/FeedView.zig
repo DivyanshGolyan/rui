@@ -67,6 +67,8 @@ hover: Hover = .{},
 error_hover: ?struct { rect: Hover.Rect, revision: u64 } = null,
 size: vxfw.Size = .{},
 cell_size: vxfw.Size = .{},
+diagram_space: [diagram_feed.capacity]resident.DiagramSpace = undefined,
+spaces: usize = 0,
 selection_revision: u64 = 0,
 clipboard: *const @import("Clipboard.zig") = &.{},
 handler: ?Handler = null,
@@ -196,7 +198,7 @@ pub fn retireFrame(self: *Self) void {
 }
 
 pub fn presentation(self: *const Self) resident.Presentation {
-    return .{ .cell = self.cell_size, .thumbnails = self.props.thumbnails, .retry = self.props.retry, .message_note = self.props.message_note, .unicode = self.props.caps.unicode };
+    return .{ .space = self.diagram_space[0..self.spaces], .cell = self.cell_size, .thumbnails = self.props.thumbnails, .retry = self.props.retry, .message_note = self.props.message_note, .unicode = self.props.caps.unicode };
 }
 
 fn layout(self: *const Self) viewport.Layout {
@@ -501,7 +503,7 @@ fn bandOnScreen(band: []const ?viewport.Position, offset: usize, top: u16, heigh
     return true;
 }
 
-fn drawnTiles(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface) std.mem.Allocator.Error!void {
+fn drawnTiles(self: *Self, measured: []const Diagram, ctx: vxfw.DrawContext, surface: *vxfw.Surface) std.mem.Allocator.Error!void {
     self.beginTileLayout();
     if (self.size.width == 0 or self.size.height == 0) {
         if (self.props.diagrams) |diagrams| if (diagrams.frame == null) diagrams.reconcile(&.{});
@@ -554,7 +556,7 @@ fn drawnTiles(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface) std.me
             self.writeText(surface, r + strip.top(1), column, end, more);
         }
     }
-    if (self.props.diagrams) |diagrams| try self.drawnDiagrams(diagrams, ctx, surface, rows, &tiles);
+    if (self.props.diagrams) |diagrams| try self.drawnDiagrams(diagrams, measured, ctx, surface, rows, &tiles);
     if (tiles.items.len == 0) return;
     const merged = try ctx.arena.alloc(vxfw.SubSurface, surface.children.len + tiles.items.len);
     @memcpy(merged[0..surface.children.len], surface.children);
@@ -581,50 +583,72 @@ fn appendTile(self: *Self, ctx: vxfw.DrawContext, tiles: *std.ArrayList(vxfw.Sub
     try tiles.append(ctx.arena, .{ .origin = .{ .row = @intCast(row), .col = slot_column }, .surface = tile, .z_index = 1 });
 }
 
-fn diagramRows(self: *const Self, base: usize, index: usize, lines: []const u32, block: *const diagram_feed.Block, at: viewport.Position, visible: u16) ?struct { height: u16, skipped: u16, trim: usize, rows: u16, column: viewport.Span, sent: bool } {
-    const text = self.window.document.text()[base + block.start .. base + block.end];
-    const end = block.source.first + std.mem.count(u8, text, "\n");
-    if (end > lines.len) return null;
-    const before = std.mem.count(u8, text[0 .. at.offset - (base + block.start)], "\n");
-    var hidden: usize = at.row;
-    var total: usize = 0;
-    for (lines[block.source.first..end], 0..) |used, line| {
-        total += used;
-        if (line < before) hidden += used;
+const Diagram = struct {
+    first_line: usize,
+    index: usize,
+    start: usize,
+    end: usize,
+    head: viewport.ContentBand,
+    bottom: u16,
+    request: diagram_feed.Request,
+    digest: [32]u8,
+    preview: ?struct { image: vaxis.Image, size: vxfw.Size } = null,
+};
+
+fn measureDiagrams(self: *Self, storage: *[diagram_feed.capacity]Diagram) []const Diagram {
+    self.spaces = 0;
+    const diagrams = self.props.diagrams orelse return &.{};
+    const lookup = self.props.thumbnails orelse return &.{};
+    const cell = self.cell_size;
+    if (!self.props.caps.placesImages() or cell.width == 0 or cell.height == 0) return &.{};
+    const source = self.presentation();
+    const layout_now = self.layout();
+    if (self.window.document.width_method != layout_now.method) self.window.document.adoptWidthMethod(layout_now.method);
+    var count: usize = 0;
+    for (diagrams.retainedBlocks()) |*block| {
+        const entry = self.window.retained(block.source.key) orelse continue;
+        if (entry.inserted != block.inserted or entry.length < block.end) continue;
+        const start = entry.offset + block.start;
+        const end = entry.offset + block.end;
+        const last = self.window.document.previousLine(end) orelse continue;
+        const head = self.window.contentBand(entry.index, start, layout_now, source) orelse continue;
+        const tail = if (last == start) head else self.window.contentBand(entry.index, last, layout_now, source) orelse continue;
+        if (!std.meta.eql(head.box.text, tail.box.text) or head.sent != tail.sent or head.box.text.width == 0) continue;
+        const request = block.request(cell, head.box.text.width, .{ .caps = self.props.caps, .sent = head.sent }, diagrams.day_ms);
+        const diagram = &storage[count];
+        diagram.* = .{ .first_line = block.source.first, .index = entry.index, .start = start, .end = end, .head = head, .bottom = tail.bottom, .request = request, .digest = request.digest(diagrams.profile) };
+        const live = lookup.at(lookup.userdata, diagram.digest);
+        if (live) |image| if (!request.fits(image.width, image.height)) continue;
+        if (block.dimensions(diagram.digest, live)) |pixels| {
+            const size: vxfw.Size = .{
+                .width = @intCast(std.math.divCeil(u32, pixels.width, cell.width) catch unreachable),
+                .height = @intCast(std.math.divCeil(u32, pixels.height, cell.height) catch unreachable),
+            };
+            if (live) |image| diagram.preview = .{ .image = image, .size = size };
+            const height = @as(usize, size.height) + head.top + tail.bottom;
+            if (self.window.diagramSpace(entry.index, start, last, height, layout_now, source)) |space| {
+                self.diagram_space[self.spaces] = space;
+                self.spaces += 1;
+            }
+        }
+        count += 1;
     }
-    if (end == lines.len) total -|= self.window.gapAfter(index);
-    if (total < hidden + visible) return null;
-    const offset = base + block.start;
-    const last = self.window.document.previousLine(base + block.end) orelse return null;
-    const head = self.window.contentBand(index, offset, self.layout(), self.presentation()) orelse return null;
-    const tail = if (last == offset) head else self.window.contentBand(index, last, self.layout(), self.presentation()) orelse return null;
-    if (!std.meta.eql(head.box.text, tail.box.text) or head.sent != tail.sent) return null;
-    const from = @max(hidden, head.top);
-    const to = @min(hidden + visible, total -| tail.bottom);
-    if (to <= from) return null;
-    const body = total - head.top - tail.bottom;
-    const height = @min(body, self.size.height);
-    return .{ .height = @intCast(height), .skipped = @intCast((from - head.top) -| (body - height)), .trim = from - hidden, .rows = @intCast(to - from), .column = head.box.text, .sent = head.sent };
+    return storage[0..count];
 }
 
-fn drawnDiagrams(self: *Self, diagrams: *diagram_feed.Diagrams, ctx: vxfw.DrawContext, surface: *vxfw.Surface, rows: []const ?viewport.Position, tiles: *std.ArrayList(vxfw.SubSurface)) !void {
+fn drawnDiagrams(self: *Self, diagrams: *diagram_feed.Diagrams, measured: []const Diagram, ctx: vxfw.DrawContext, surface: *vxfw.Surface, rows: []const ?viewport.Position, tiles: *std.ArrayList(vxfw.SubSurface)) !void {
     var requests: [diagram_feed.capacity]diagram_feed.Request = undefined;
     var count: usize = 0;
     defer if (diagrams.frame == null) diagrams.reconcile(requests[0..count]);
     const demand = diagrams.beginFrame(null);
-    const lookup = self.props.thumbnails orelse return;
     const cell = self.cell_size;
-    if (!self.props.caps.placesImages() or cell.width == 0 or cell.height == 0) return;
     const entries = self.window.heightsWith(self.layout(), self.presentation());
-    for (diagrams.retainedBlocks()) |*block| {
+    for (measured) |diagram| {
         if (self.tile_images.len == max_tile_images) break;
-        const entry = self.window.retained(block.source.key) orelse continue;
-        const index = entry.index;
-        if (entry.inserted != block.inserted or entry.length < block.end) continue;
         var first: ?usize = null;
         var height: u16 = 0;
         for (rows, 0..) |slot, r| {
-            if (slot) |at| if (at.offset >= entry.offset + block.start and at.offset < entry.offset + block.end) {
+            if (slot) |at| if (at.offset >= diagram.start and at.offset < diagram.end) {
                 if (first == null) first = r;
                 height += 1;
                 continue;
@@ -632,28 +656,48 @@ fn drawnDiagrams(self: *Self, diagrams: *diagram_feed.Diagrams, ctx: vxfw.DrawCo
             if (first != null) break;
         }
         const first_row = first orelse continue;
-        const span = self.diagramRows(entry.offset, index, entries[index].lines, block, rows[first_row].?, height) orelse continue;
-        const top = first_row + span.trim;
-        const column = span.column;
-        if (column.width == 0) continue;
-        const slot: vxfw.Size = .{ .width = column.width, .height = span.height };
-        const request = block.request(cell, slot, .{ .caps = self.props.caps, .sent = span.sent }, diagrams.day_ms);
+        const at = rows[first_row].?;
+        const lines = entries[diagram.index].lines;
+        const text = self.window.document.text()[diagram.start..diagram.end];
+        const begin = diagram.first_line;
+        const end = begin + std.mem.count(u8, text, "\n");
+        if (end > lines.len) continue;
+        const before = std.mem.count(u8, text[0 .. at.offset - diagram.start], "\n");
+        var hidden: usize = at.row;
+        var total: usize = 0;
+        for (lines[begin..end], 0..) |used, line| {
+            total += used;
+            if (line < before) hidden += used;
+        }
+        if (end == lines.len) total -|= self.window.gapAfter(diagram.index);
+        const head = diagram.head;
+        const from = @max(hidden, head.top);
+        const to = @min(hidden + height, total -| diagram.bottom);
+        if (to <= from) continue;
+        const request = diagram.request;
         demand.add(request);
-        const digest = request.digest(diagrams.profile);
-        const image = lookup.at(lookup.userdata, digest) orelse {
+        const ready = diagram.preview orelse {
             requests[count] = request;
             count += 1;
             continue;
         };
-        if (!request.fits(image.width, image.height)) continue;
-        const paper = if (span.sent) style.of(self.props.caps, .{ .background = .user_message }) else self.look.style;
-        for (top..top + span.rows) |r| {
+        const digest = diagram.digest;
+        const column = head.box.text;
+        const top = first_row + from - hidden;
+        const paper = if (head.sent) style.of(self.props.caps, .{ .background = .user_message }) else self.look.style;
+        for (top..top + (to - from)) |r| {
             const cells = surface.buffer[r * self.size.width + column.x ..][0..column.width];
             @memset(cells, .{ .style = paper });
         }
-        const clip = @import("tile_layout.zig").visiblePreview(image, cell, slot, span.skipped, span.rows) orelse continue;
+        const image = ready.image;
+        const slot = ready.size;
+        const inset = head.top + ((total - diagram.bottom - head.top) -| slot.height) / 2;
+        const start = @max(from, inset);
+        const stop = @min(to, inset + slot.height);
+        if (start >= stop) continue;
+        const clip = @import("tile_layout.zig").visiblePreview(image, cell, slot, @intCast(start - inset), @intCast(stop - start)) orelse continue;
         const preview = clip.preview;
-        const row = top + clip.row;
+        const row = first_row + start - hidden + clip.row;
         const col = column.x + (column.width - preview.size.width) / 2;
         self.keepTileImage(.{ .diagram = true, .digest = digest, .media = .{ .format = .png, .width = image.width, .height = image.height } }, .{ .row = @intCast(row), .col = col, .size = preview.size, .at = 0, .count = 1 });
         try self.appendTile(ctx, tiles, row, col, preview.size, .{ .img_id = image.id, .options = preview.options }, paper);
@@ -1013,6 +1057,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const tail = if (self.props.tail) |child| try child.draw(ctx.withConstraints(.{}, ctx.max)) else null;
     const tail_height: u16 = if (tail) |child| child.size.height else 0;
     const gap = self.window.placeTail(tail_height);
+    var storage: [diagram_feed.capacity]Diagram = undefined;
+    const measured = self.measureDiagrams(&storage);
     const entries = self.laidEntries();
     const visible = self.anchor.visible(entries, self.size.height, self.window.edges());
     var screen: vaxis.Screen = undefined;
@@ -1054,7 +1100,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             }
         }
     }
-    try self.drawnTiles(ctx, &surface);
+    try self.drawnTiles(measured, ctx, &surface);
     try self.drawnLinks(ctx.arena, surface);
     try self.drawnRetry(ctx.arena, surface);
     try self.drawHover(ctx, surface, pin_caret);
@@ -4844,7 +4890,7 @@ pub fn testMermaid(comptime pele: ?type) !void {
     try std.testing.expectEqual(0, fallback.children.len);
     const request = probe.pending orelse return error.MissingDemand;
     try std.testing.expectEqualStrings(source, request.source);
-    try std.testing.expectEqual(40, request.pixels.height);
+    try std.testing.expectEqual(2560, request.pixels.height);
     if (pele) |library| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -4866,6 +4912,17 @@ pub fn testMermaid(comptime pele: ?type) !void {
     try std.testing.expect(diagrams.settle(diagrams.running.?, .ready));
     probe.pending = null;
     probe.ready = request.digest(diagrams.profile);
+    if (pele != null) {
+        const rows = std.math.divCeil(u32, probe.image.height, cell.height) catch unreachable;
+        const rendered = try testFrameCell(&view, arena.allocator(), 80, @intCast(@max(2, rows) + 2), cell);
+        try std.testing.expectEqual(1, rendered.children.len);
+        const preview = rendered.children[0];
+        try std.testing.expectEqual(rows, preview.surface.size.height);
+        try std.testing.expectEqual(77, preview.surface.buffer[0].image.?.img_id);
+        try std.testing.expect(preview.surface.buffer[0].image.?.options.clip_region == null);
+        try std.testing.expectEqual(try std.math.divCeil(u16, probe.image.width, cell.width), preview.surface.size.width);
+        probe.image = .init(77, 120, 40);
+    }
     const frame = try testFrameCell(&view, arena.allocator(), 80, 4, cell);
     try std.testing.expectEqual(1, frame.children.len);
     const tile = frame.children[0];
@@ -4921,6 +4978,46 @@ pub fn testMermaid(comptime pele: ?type) !void {
     try std.testing.expect(view.tileAt(.{ .row = 0, .col = upper_tile.origin.col }) == null);
     try std.testing.expectEqual(probe.ready.?, view.tileAt(.{ .row = 1, .col = upper_tile.origin.col }).?.digest);
     try std.testing.expect(probe.pending == null);
+    {
+        probe.ready = null;
+        anchor.anchor = .{ .at = .{ .key = key, .line = 3 } };
+        const waiting = try testFrameCell(&view, arena.allocator(), 80, 1, cell);
+        try std.testing.expectEqualStrings("a", testCell(waiting, 0, 0));
+        probe.ready = request.digest(diagrams.profile);
+        probe.image = .init(78, 120, 360);
+        const anchored = try testFrameCell(&view, arena.allocator(), 80, 1, cell);
+        try std.testing.expectEqualStrings("a", testCell(anchored, 0, 0));
+        try std.testing.expectEqual(0, anchored.children.len);
+        anchor.anchor = pinned;
+        const tall = try testFrameCell(&view, arena.allocator(), 80, 4, cell);
+        const selected = window.selection(null, .point(0), null, .point(window.document.length)).?;
+        const copy = try window.extractSelection(arena.allocator(), selected, view.layout(), view.presentation(), .clipboard);
+        try std.testing.expect(std.mem.indexOf(u8, copy.text.bytes, source) != null);
+        try std.testing.expectEqualDeep(pinned, anchor.anchor);
+        try std.testing.expectEqualStrings("b", testCell(tall, 0, 0));
+        try std.testing.expectEqual(1, tall.children[0].origin.row);
+        try std.testing.expectEqual(12, tall.children[0].surface.size.width);
+        try std.testing.expectEqual(3, tall.children[0].surface.size.height);
+        try std.testing.expectEqual(0, tall.children[0].surface.buffer[0].image.?.options.clip_region.?.y.?);
+        anchor.follow();
+        const tail = try testFrameCell(&view, arena.allocator(), 80, 4, cell);
+        try std.testing.expectEqualStrings("a", testCell(tail, 3, 0));
+        try std.testing.expectEqual(300, tail.children[0].surface.buffer[0].image.?.options.clip_region.?.y.?);
+        view.scroll(-7);
+        const middle = try testFrameCell(&view, arena.allocator(), 80, 4, cell);
+        const slice = middle.children[0];
+        try std.testing.expectEqual(4, slice.surface.size.height);
+        try std.testing.expectEqual(160, slice.surface.buffer[0].image.?.options.clip_region.?.y.?);
+        try std.testing.expectEqual(80, slice.surface.buffer[0].image.?.options.clip_region.?.height.?);
+        try std.testing.expectEqual(probe.ready.?, view.tileAt(.{ .row = 3, .col = slice.origin.col }).?.digest);
+        try std.testing.expect(view.tileAt(.{ .row = 3, .col = slice.origin.col - 1 }) == null);
+        try std.testing.expect(probe.pending == null);
+        probe.image = .init(79, 20, 20);
+        anchor.follow();
+        const small = try testFrameCell(&view, arena.allocator(), 80, 4, cell);
+        try std.testing.expectEqual(2, small.children[0].surface.size.width);
+        try std.testing.expectEqual(1, small.children[0].surface.size.height);
+    }
     anchor.follow();
     const narrow = try testFrameCell(&view, arena.allocator(), viewport.feedColumn(20, 0).width, 4, cell);
     try std.testing.expectEqual(0, narrow.children.len);
@@ -4930,7 +5027,7 @@ pub fn testMermaid(comptime pele: ?type) !void {
     try std.testing.expect(!diagrams.settle(diagrams.running.?, .retry));
     _ = try testFrameCell(&view, arena.allocator(), 10, 3, cell);
     const wrapped = probe.pending.?;
-    try std.testing.expectEqual(60, wrapped.pixels.height);
+    try std.testing.expectEqual(request.pixels.height, wrapped.pixels.height);
     const ticket = diagrams.running.?;
     const demand = diagrams.beginFrame(0);
     for (0..2) |_| {
@@ -4995,9 +5092,9 @@ test "Mermaid placement respects leading and interior message text, caps, wraps 
         if (width == 40) try t.expectEqual(2, height) else try t.expect(height > 2);
         const request = demand.requests()[0];
         try t.expectEqual(band.width * cell.width, request.pixels.width);
-        try t.expectEqual(height * cell.height, request.pixels.height);
+        try t.expectEqual(cell.height, request.inline_cell_height.?);
         try t.expect(diagrams.settle(diagrams.running.?, .ready));
-        probe.image = .init(77, request.pixels.width, request.pixels.height);
+        probe.image = .init(77, request.pixels.width, height * cell.height);
         const frame = try testFrameCell(&view, alloc, width, 10, cell);
         try t.expectEqual(1, frame.children.len);
         const tile = frame.children[0];

@@ -23,7 +23,7 @@ job: Job = undefined,
 current: ?*Diagrams = null,
 live: [feed.capacity + 1]Live = undefined,
 count: usize = 0,
-expanded: ?struct { inline_key: Key, key: Key } = null,
+expanded: ?struct { view: feed.Viewing, key: Key } = null,
 
 const Source = struct {
     request: Request,
@@ -184,7 +184,7 @@ fn convert(raw: *anyopaque, task: *ClientTask) !void {
     if (png.len < 24 or png.len > 256 * 1024 or !std.mem.eql(u8, png[0..8], "\x89PNG\r\n\x1a\n") or !std.mem.eql(u8, png[12..16], "IHDR")) return error.InvalidImage;
     const width = std.mem.readInt(u32, png[16..20], .big);
     const height = std.mem.readInt(u32, png[20..24], .big);
-    if (!request.fits(width, height)) return error.InvalidImage;
+    if (!request.fits(width, height) or @as(u64, width) * height > pele.raster.Options.max_pixels) return error.InvalidImage;
     job.width = @intCast(width);
     job.height = @intCast(height);
     const encoder = std.base64.standard.Encoder;
@@ -224,6 +224,10 @@ fn charge(width: u16, height: u16) u64 {
     return 4 * @as(u64, width) * height;
 }
 
+fn reservation(request: Request) u64 {
+    return @min(charge(request.pixels.width, request.pixels.height), 4 * pele.raster.Options.max_pixels);
+}
+
 fn used(self: *const Self) u64 {
     var bytes = self.attachments.liveBytes();
     for (self.live[0..self.count]) |entry| bytes += charge(entry.image.width, entry.image.height);
@@ -251,18 +255,18 @@ pub fn lookup(self: *const Self, key: Key) ?vaxis.Image {
 fn viewer(raw: *anyopaque, key: Key) ?vaxis.Image {
     const self = runtime(raw);
     const expanded = self.expanded orelse return null;
-    if (!std.mem.eql(u8, &expanded.inline_key, &key)) return null;
+    if (!std.mem.eql(u8, &expanded.view.key, &key)) return null;
     return self.lookup(expanded.key);
 }
 
-fn frame(raw: *anyopaque, d: *Diagrams, visible: []const Request, viewing: ?Key, caps: Caps) bool {
+fn frame(raw: *anyopaque, d: *Diagrams, visible: []const Request, viewing: ?feed.Viewing, caps: Caps) bool {
     const self = runtime(raw);
     if (self.current != d) return false;
     var redraw = false;
     self.expanded = null;
-    if (caps.placesImages()) if (viewing) |key| if (self.find(key)) |entry| {
-        const request = entry.source.request.expanded(caps, d.day_ms);
-        self.expanded = .{ .inline_key = key, .key = request.digest(profile) };
+    if (caps.placesImages()) if (viewing) |view| if (self.find(view.key)) |entry| {
+        const request = entry.source.request.expanded(caps, d.day_ms, view.pixels);
+        self.expanded = .{ .view = view, .key = request.digest(profile) };
     };
     var keys: [feed.capacity]Key = undefined;
     for (visible, 0..) |request, index| keys[index] = request.digest(profile);
@@ -270,7 +274,7 @@ fn frame(raw: *anyopaque, d: *Diagrams, visible: []const Request, viewing: ?Key,
     while (i != 0) {
         i -= 1;
         const key = self.live[i].key;
-        const held = if (self.expanded) |pair| std.mem.eql(u8, &pair.inline_key, &key) or std.mem.eql(u8, &pair.key, &key) else false;
+        const held = if (self.expanded) |pair| std.mem.eql(u8, &pair.view.key, &key) or std.mem.eql(u8, &pair.key, &key) else false;
         const present = for (keys[0..visible.len]) |candidate| {
             if (std.mem.eql(u8, &candidate, &key)) break true;
         } else false;
@@ -281,15 +285,16 @@ fn frame(raw: *anyopaque, d: *Diagrams, visible: []const Request, viewing: ?Key,
     var missing: [feed.capacity + 1]Request = undefined;
     var n: usize = 0;
     const available = terminal_limit -| self.used();
-    if (self.expanded) |pair| if (self.find(pair.inline_key)) |entry| {
-        if (self.find(pair.key) == null and available >= charge(1600, 800)) {
-            missing[n] = entry.source.request.expanded(caps, d.day_ms);
+    if (self.expanded) |pair| if (self.find(pair.view.key)) |entry| {
+        const request = entry.source.request.expanded(caps, d.day_ms, pair.view.pixels);
+        if (self.find(pair.key) == null and available >= reservation(request)) {
+            missing[n] = request;
             n += 1;
         }
     };
     const priority = n;
     for (visible, keys[0..visible.len]) |request, key| {
-        if (self.find(key) != null or available < charge(request.pixels.width, request.pixels.height)) continue;
+        if (self.find(key) != null or available < reservation(request)) continue;
         missing[n] = request;
         n += 1;
     }
@@ -424,7 +429,7 @@ test "Mermaid conversion follows identical visible content through row replaceme
         }
 
         fn renderRequest(block: *const feed.Block) Request {
-            return block.request(.{ .width = 10, .height = 20 }, .{ .width = 80, .height = 5 }, .{}, 0);
+            return block.request(.{ .width = 10, .height = 20 }, 80, .{}, 0);
         }
     };
     const attachments: @import("composer_thumbnails.zig") = .{};

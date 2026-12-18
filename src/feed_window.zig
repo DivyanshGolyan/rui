@@ -156,6 +156,7 @@ pub const Images = struct {
 
 pub const row_capacity = 32 * 1024;
 pub const entry_capacity = 512;
+pub const diagram_capacity = 32;
 pub const byte_capacity = 65 * 1024;
 pub const Tools = struct {
     const Self = @This();
@@ -244,7 +245,14 @@ pub const Said = struct {
 };
 pub const message_note_capacity = 64 + 4 * @import("outcome_code.zig").max_bytes;
 pub const MessageNote = struct { key: [36]u8, say: Say };
+pub const DiagramSpace = struct {
+    revision: u64,
+    last: usize,
+    rows: u16,
+};
+
 pub const Presentation = struct {
+    space: []const DiagramSpace = &.{},
     cell: Size = .{},
     thumbnails: ?Thumbnails = null,
     retry: ?RetryOffer = null,
@@ -738,6 +746,8 @@ pub const Window = struct {
         retry_turn: ?u64,
         note: ?Note,
         cell: Size,
+        space: [diagram_capacity]DiagramSpace = undefined,
+        spaces: usize = 0,
         pictured: std.StaticBitSet(entry_capacity) = .empty,
         available: [entry_capacity]u8 = undefined,
 
@@ -782,6 +792,8 @@ pub const Window = struct {
         if (previous.note) |*note| {
             if (!note.matches(presentation.message_note orelse return false)) return false;
         } else if (presentation.message_note != null) return false;
+        if (previous.spaces != presentation.space.len) return false;
+        for (previous.space[0..previous.spaces], presentation.space) |old, new| if (!std.meta.eql(old, new)) return false;
         var it = previous.pictured.iterator(.{});
         while (it.next()) |i| {
             if (!std.meta.eql(previous.cell, presentation.cell) or previous.available[i] != Measurement.previews(&self.entries[i].images, presentation)) return false;
@@ -803,7 +815,9 @@ pub const Window = struct {
             .retry_turn = Measurement.retryTurn(presentation),
             .note = if (presentation.message_note) |note| Measurement.Note.copy(note) else null,
             .cell = presentation.cell,
+            .spaces = presentation.space.len,
         };
+        @memcpy(self.measured.?.space[0..presentation.space.len], presentation.space);
         var used: usize = 0;
         for (self.entries[0..self.count], 0..) |entry, i| {
             if (entry.images.count != 0) {
@@ -897,8 +911,25 @@ pub const Window = struct {
     }
 
     fn tileRows(self: *const Window, entry: Stored, offset: usize, width: u16, presentation: Presentation) u16 {
+        for (presentation.space) |space| {
+            if (self.revision == space.revision and offset == space.last) return space.rows;
+        }
         const band = self.document.tileBand(offset, width) orelse return 0;
         return entry.images.arrange(band.text.width, presentation).rows();
+    }
+
+    pub fn diagramSpace(self: *const Window, index: usize, start: usize, last: usize, height: usize, layout: viewport.Layout, presentation: Presentation) ?DiagramSpace {
+        const entry = self.entries[index];
+        const fold = self.foldFor(index, layout, presentation);
+        if (last >= fold.shown_end) return null;
+        var remaining = height;
+        var offset = start;
+        while (offset <= last) : (offset = self.document.lineEnd(offset) + 1) {
+            const used = self.lineRows(entry, &fold, layout, offset, presentation);
+            if (used >= remaining) return null;
+            remaining -= used;
+        }
+        return .{ .revision = self.revision, .last = last, .rows = @intCast(remaining) };
     }
 
     pub fn contentBand(self: *const Window, index: usize, offset: usize, layout: viewport.Layout, presentation: Presentation) ?viewport.ContentBand {

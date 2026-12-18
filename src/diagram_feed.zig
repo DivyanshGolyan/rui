@@ -86,9 +86,23 @@ test "Mermaid series keep paper-colored labels legible in both themes" {
     }
 }
 
+pub const Viewing = struct {
+    key: Digest,
+    pixels: Size,
+
+    pub fn init(key: Digest, cell: Size, screen: Size) ?Viewing {
+        if (cell.width == 0 or cell.height == 0 or screen.width == 0 or screen.height == 0) return null;
+        return .{ .key = key, .pixels = .{
+            .width = @min(4096, cell.width *| screen.width),
+            .height = @min(4096, cell.height *| screen.height),
+        } };
+    }
+};
+
 pub const Request = struct {
     source: []const u8,
     pixels: Size,
+    inline_cell_height: ?u16 = null,
     light: bool = false,
     indexed: bool = false,
     sent: bool = false,
@@ -113,9 +127,10 @@ pub const Request = struct {
         return request;
     }
 
-    pub fn expanded(self: Request, caps: Caps, day_ms: i64) Request {
+    pub fn expanded(self: Request, caps: Caps, day_ms: i64, pixels: Size) Request {
         var request = self.presented(caps);
-        request.pixels = .{ .width = 1600, .height = 800 };
+        request.pixels = pixels;
+        request.inline_cell_height = null;
         if (request.gantt_day_ms != null) request.gantt_day_ms = day_ms;
         return request;
     }
@@ -136,6 +151,7 @@ pub const Request = struct {
             .cancel_context = if (control.stop) |stop| stop.context else null,
             .max_width = self.pixels.width,
             .max_height = self.pixels.height,
+            .max_scale = if (self.inline_cell_height) |height| @as(f64, @floatFromInt(height)) / 20 else null,
             .now_ms = self.gantt_day_ms,
             .monospace = true,
             .colors = .{
@@ -163,9 +179,10 @@ pub const Request = struct {
             hash.update(&length);
             hash.update(field);
         }
-        var dimensions: [4]u8 = undefined;
+        var dimensions: [6]u8 = undefined;
         std.mem.writeInt(u16, dimensions[0..2], self.pixels.width, .little);
         std.mem.writeInt(u16, dimensions[2..4], self.pixels.height, .little);
+        std.mem.writeInt(u16, dimensions[4..6], self.inline_cell_height orelse 0, .little);
         hash.update(&dimensions);
         hash.update(&.{ @intFromBool(self.light), @intFromBool(self.indexed), @intFromBool(self.sent) });
         if (self.gantt_day_ms) |ms| {
@@ -182,19 +199,27 @@ pub const Block = struct {
     inserted: u64,
     start: usize,
     end: usize,
+    measured: ?struct { digest: Digest, pixels: Size } = null,
 
-    pub fn request(self: *const Block, cell: Size, slot: Size, presentation: struct { caps: Caps = .{}, sent: bool = false }, day_ms: i64) Request {
+    pub fn dimensions(self: *Block, digest: Digest, image: ?@import("vaxis").Image) ?Size {
+        if (image) |ready| self.measured = .{ .digest = digest, .pixels = .{ .width = ready.width, .height = ready.height } };
+        const known = self.measured orelse return null;
+        return if (std.mem.eql(u8, &digest, &known.digest)) known.pixels else null;
+    }
+
+    pub fn request(self: *const Block, cell: Size, columns: u16, presentation: struct { caps: Caps = .{}, sent: bool = false }, day_ms: i64) Request {
         const captured: Request = .{
             .source = self.source.body(),
             .sent = presentation.sent,
-            .pixels = .{ .width = @min(800, cell.width *| slot.width), .height = @min(400, cell.height *| slot.height) },
+            .pixels = .{ .width = @min(2560, cell.width *| columns), .height = 2560 },
+            .inline_cell_height = cell.height,
             .gantt_day_ms = if (isGantt(self.source.body())) day_ms else null,
         };
         return captured.presented(presentation.caps);
     }
 };
 
-pub const capacity = 32;
+pub const capacity = feed.diagram_capacity;
 
 const Visible = struct {
     items: [capacity]Request = undefined,
@@ -213,7 +238,7 @@ const Visible = struct {
 pub const Diagrams = struct {
     staging: Batch = .{},
     viewer: ?*const fn (*anyopaque, Digest) ?@import("vaxis").Image = null,
-    frame: ?*const fn (*anyopaque, *Diagrams, []const Request, ?Digest, Caps) bool = null,
+    frame: ?*const fn (*anyopaque, *Diagrams, []const Request, ?Viewing, Caps) bool = null,
     visible: Visible = .{},
     day_ms: i64 = 0,
     blocks: [capacity]Block = undefined,
@@ -244,11 +269,11 @@ pub const Diagrams = struct {
         return &self.visible;
     }
 
-    pub fn retainedBlocks(self: *const Diagrams) []const Block {
+    pub fn retainedBlocks(self: *Diagrams) []Block {
         return self.blocks[0..self.count];
     }
 
-    pub fn finishFrame(self: *Diagrams, viewing: ?Digest, caps: Caps, covered: bool) bool {
+    pub fn finishFrame(self: *Diagrams, viewing: ?Viewing, caps: Caps, covered: bool) bool {
         const submit = self.frame orelse return false;
         const visible: []const Request = if (caps.placesImages() and !covered) self.visible.requests() else &.{};
         return submit(self.context, self, visible, viewing, caps);
@@ -342,6 +367,9 @@ test "Mermaid render cache keys separate exact source, palette, profiles and pix
     changed = request;
     changed.light = true;
     try std.testing.expect(!std.mem.eql(u8, &digest, &changed.digest(profile)));
+    changed = request;
+    changed.inline_cell_height = 20;
+    try std.testing.expect(!std.mem.eql(u8, &digest, &changed.digest(profile)));
     inline for (.{ "width", "height" }) |field| {
         changed = request;
         @field(changed.pixels, field) -= 1;
@@ -392,7 +420,6 @@ test "Mermaid Gantt clock is fixed within a UTC day and only Gantt cache keys ch
     const profile: Profile = .{ .renderer = "test", .backend = "test", .options = "", .fonts = "", .metrics = "" };
     const day = std.time.ms_per_day;
     const cell: Size = .{ .width = 10, .height = 20 };
-    const slot: Size = .{ .width = 80, .height = 20 };
     for ([_]struct { source: []const u8, gantt: bool }{
         .{ .source = "gantt\nBuild: 1d\n", .gantt = true },
         .{ .source = "\n---\ntitle: Plan\n---\n%% comment\r\n GaNtT \r\n", .gantt = true },
@@ -403,9 +430,9 @@ test "Mermaid Gantt clock is fixed within a UTC day and only Gantt cache keys ch
         var batch: Batch = .{};
         batch.add(.{ .position = 1 }, 0, case.source);
         const block: Block = .{ .source = batch.items[0], .inserted = 1, .start = 0, .end = case.source.len };
-        const morning = block.request(cell, slot, .{}, utcDay(day + 1));
-        const evening = block.request(cell, slot, .{}, utcDay(2 * day - 1));
-        const tomorrow = block.request(cell, slot, .{}, utcDay(2 * day));
+        const morning = block.request(cell, 80, .{}, utcDay(day + 1));
+        const evening = block.request(cell, 80, .{}, utcDay(2 * day - 1));
+        const tomorrow = block.request(cell, 80, .{}, utcDay(2 * day));
         try std.testing.expectEqual(@as(?i64, if (case.gantt) day else null), morning.gantt_day_ms);
         try std.testing.expectEqual(morning.digest(profile), evening.digest(profile));
         try std.testing.expectEqual(case.gantt, !std.mem.eql(u8, &morning.digest(profile), &tomorrow.digest(profile)));
@@ -427,17 +454,16 @@ test "Mermaid Gantt renders with the frontend clock and misses yesterday's cache
     defer file.close(t.io);
     var cache = @import("render_scratch.zig").Cache.init(t.io, file, 1024 * 1024);
     const cell: Size = .{ .width = 10, .height = 20 };
-    const slot: Size = .{ .width = 80, .height = 20 };
     const day = std.time.ms_per_day;
-    const first = block.request(cell, slot, .{}, utcDay(day));
+    const first = block.request(cell, 80, .{}, utcDay(day));
     const png = try first.png(pele, profile, t.allocator, t.allocator, .{ .cache = &cache });
     defer t.allocator.free(png);
     var empty = std.heap.FixedBufferAllocator.init(&.{});
-    const same = block.request(cell, slot, .{}, utcDay(day + 100));
+    const same = block.request(cell, 80, .{}, utcDay(day + 100));
     const hit = try same.png(pele, profile, empty.allocator(), t.allocator, .{ .cache = &cache });
     defer t.allocator.free(hit);
     try t.expectEqualSlices(u8, png, hit);
-    const next = block.request(cell, slot, .{}, utcDay(day * 2));
+    const next = block.request(cell, 80, .{}, utcDay(day * 2));
     const changed = try next.png(pele, profile, t.allocator, t.allocator, .{ .cache = &cache });
     defer t.allocator.free(changed);
     try t.expect(!std.mem.eql(u8, png, changed));
@@ -495,4 +521,41 @@ test "Mermaid retention replaces a streaming row without evicting a neighbor and
     _ = diagrams.beginRead();
     diagrams.install(window, live);
     try t.expectEqual(0, diagrams.retainedBlocks().len);
+}
+
+test "Mermaid pixels follow feed width, terminal type size and the open viewer on resize" {
+    const pele = @import("pele");
+    if (!@hasDecl(pele, "renderPng")) return error.SkipZigTest;
+    const t = std.testing;
+    const render = struct {
+        fn size(request: Request) !Size {
+            const profile: Profile = .{ .renderer = "test", .backend = "test", .options = "", .fonts = "", .metrics = "" };
+            const png = try request.png(pele, profile, t.allocator, t.allocator, .{});
+            defer t.allocator.free(png);
+            const width = std.mem.readInt(u32, png[16..20], .big);
+            const height = std.mem.readInt(u32, png[20..24], .big);
+            try t.expect(request.fits(width, height));
+            try t.expect(@as(u64, width) * height <= pele.raster.Options.max_pixels);
+            return .{ .width = @intCast(width), .height = @intCast(height) };
+        }
+    }.size;
+    const source = "flowchart LR\nA[Select new chat] --> B[Old row flashes for 33 ms] --> C[New chat opens]\n";
+    var batch: Batch = .{};
+    batch.add(.{ .position = 1 }, 0, source);
+    const block: Block = .{ .source = batch.items[0], .inserted = 1, .start = 0, .end = source.len };
+    const cell: Size = .{ .width = 22, .height = 48 };
+    const request = block.request(cell, 90, .{}, 0);
+    const wide = try render(request);
+    const narrow = try render(block.request(cell, 40, .{}, 0));
+    try t.expect(wide.width > 800 and wide.width > narrow.width and wide.height > narrow.height);
+    const smaller = try render(block.request(.{ .width = 11, .height = 24 }, 180, .{}, 0));
+    try t.expect(smaller.width < wide.width);
+    const view = Viewing.init(@splat(1), cell, .{ .width = 220, .height = 100 }).?;
+    try t.expectEqual(Size{ .width = 4096, .height = 4096 }, view.pixels);
+    const full = try render(request.expanded(.{}, 0, view.pixels));
+    try t.expect(full.width > wide.width);
+    const resized = Viewing.init(view.key, cell, .{ .width = 60, .height = 24 }).?;
+    const fit = try render(request.expanded(.{}, 0, resized.pixels));
+    try t.expect(fit.width <= 60 * cell.width and fit.width < full.width);
+    try t.expect(Viewing.init(view.key, .{}, view.pixels) == null);
 }
