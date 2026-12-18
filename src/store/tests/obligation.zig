@@ -97,7 +97,7 @@ test "a changed obligation named after the Access has touched its fill of Sessio
     }.run);
 }
 
-fn expectOracleAgrees(storage: *Store, sessions: []const []const u8, when: []const u8) !void {
+pub fn expectOracleAgrees(storage: *Store, sessions: []const []const u8, when: []const u8) !void {
     var start: usize = 0;
     while (start < sessions.len) : (start += obligation_rule.max_chains) {
         try compareOracleBatch(storage, sessions[start..@min(sessions.len, start + obligation_rule.max_chains)], when);

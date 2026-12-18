@@ -151,6 +151,10 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             r.get().writer.store.noteAppCallWaits();
         }
 
+        pub fn usesSessionMail(r: *Self) bool {
+            return r.get().writer.store.usesSessionMail();
+        }
+
         pub fn peerChanged(r: *Self) void {
             transacts("records a delivery receipt");
             r.get().writer.peerChanged();
@@ -924,7 +928,7 @@ pub fn Plan(comptime T: type) type {
                                 if (moves) {
                                     writer.openedCall(value.opened_call);
                                     reconciled = true;
-                                    switch (value.obligation()) {
+                                    switch (if (writer.store.usesSessionMail()) @as(@TypeOf(value.obligation()), .unknown) else value.obligation()) {
                                         .unchanged => {},
                                         .changed => |change| plan.obligations.add(change),
                                         .unknown => {
@@ -958,6 +962,7 @@ pub fn Plan(comptime T: type) type {
 
         fn reconcile(r: *Resumable) !void {
             if (!moves) return;
+            if (r.writer.store.usesSessionMail()) return T.Reconcile.fromEdges(&r.writer, r.unknown[0..r.pending], Head.ObligationStatement);
             const crossing = r.writer.cross(.ancestor_reconcile);
             defer _ = r.writer.cross(crossing);
             try T.Reconcile.run(&r.writer, r.unknown[0..r.pending], Head.ObligationStatement);

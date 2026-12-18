@@ -101,11 +101,11 @@ pub fn decode(arena: std.mem.Allocator, bytes: []const u8, comptime T: type) !T 
     if (try d.get(u8) != version) return error.CorruptStore;
     const value = try d.get(T);
     if (d.bytes.len != 0) return error.CorruptStore;
-    if (T == FrozenCreation) try validate(&value) else {
+    if (T == FrozenCreation) try validate(&value) else if (T == Reply) {
         if (!validId(value.request_id) or !validId(value.frozen_id) or value.admission == 0 or
             (value.outcome == .created and value.revision != 1) or
             (value.outcome == .aborted and (value.revision != null or value.admission != null))) return error.CorruptStore;
-    }
+    } else try value.validate();
     return value;
 }
 

@@ -25,6 +25,15 @@ pub fn queueMessage(r: anytype, address: Address, action: u64) void {
     r.write(insert_action_mail, .{ .sender = address.sender, .sender_seq = address.sender_seq, .target = address.target, .target_seq = address.target_seq, .id = address.id, .action = action, .kind = .message });
 }
 
+const StopCause = @import("../mail_value.zig").StopCause;
+
+const fan_out = rsql.Write(.{
+    .sql = "INSERT INTO session_mail(sender_ref,sender_birth,target_ref,target_birth,outbox_id,kind,inline_value) " ++
+        "SELECT sender_ref,sender_seq,child_ref,child_seq,?3-1+row_number() OVER (ORDER BY child_ref,child_seq),'stop',?4" ++ active_children ++ "?1 AND c.sender_seq=?2",
+    .Args = struct { sender: []const u8, birth: u64, first: u64, frame: StopCause.Frame },
+    .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
+});
+
 const send = rsql.Write(.{
     .sql = "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) " ++
         "SELECT sender_ref,sender_seq,child_ref,child_seq,?6-1+row_number() OVER (ORDER BY child_ref,child_seq),?3,?4,?5,'stop'" ++ active_children ++ "?1 AND c.sender_seq=?2",
@@ -32,8 +41,13 @@ const send = rsql.Write(.{
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
 });
 
-pub fn propagate(a: anytype, sender: *const [session_id.bytes]u8, seq: u64, position: u64, count: u64, incoming: ?*const Envelope) !void {
+pub fn propagate(a: anytype, sender: *const [session_id.bytes]u8, seq: u64, position: u64, count: u64, incoming: ?*const Envelope, relay: ?StopCause) !void {
     if (count == 0) return;
+    if (a.usesSessionMail()) {
+        const cause = relay orelse StopCause{ .origin = .{ .ref = sender.*, .id = seq }, .position = position };
+        a.writeCount(fan_out, .{ .sender = sender, .birth = seq, .first = try takeIds(a, count), .frame = try cause.encode() }, count);
+        return;
+    }
     a.writeCount(send, .{
         .sender = sender,
         .sender_seq = seq,
@@ -405,7 +419,7 @@ const ending_evidence = rsql.Read(.{
     .cardinality = .one,
 });
 
-const edge_key = "session_child.sender_ref=r.session AND session_child.sender_seq=r.parent_seq " ++
+pub const edge_key = "session_child.sender_ref=r.session AND session_child.sender_seq=r.parent_seq " ++
     "AND session_child.child_ref=r.child AND session_child.child_seq=r.child_seq AND session_child.retired=0";
 
 const owed_evidence = rsql.Read(.{

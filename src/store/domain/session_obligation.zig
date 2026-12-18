@@ -292,17 +292,30 @@ pub const ReconcileSet = struct {
 
         var changes: Write.Args.Buffer = .{};
         var mail: peer.Snapshots = .{};
+        var posts: @import("mail.zig").Posts = .{};
         for (level.rows[0..level.count], level.places[0..level.count], 0..) |*row, *place, i| {
             const found = if (row.*) |*each| each else if (Source == edge_facts) return error.CorruptStore else continue;
             if (found.id != i) return error.CorruptStore;
             writer.store.touchedSessions().touch(place, found.workspace_key.get());
             const update = decide(found) orelse continue;
             changes.add(.{ .session = place.*, .since = update.since });
-            if (Source == edge_facts) try mail.add(writer, found, update.since);
+            if (Source == edge_facts) {
+                if (writer.store.usesSessionMail()) {
+                    const parent = found.parent_ref orelse continue;
+                    const address = try @import("mail.zig").Posts.issue(writer, .{
+                        .from = .{ .ref = place.*, .id = found.birth_id },
+                        .to = .{ .ref = parent.bytes, .id = found.parent_seq orelse return error.CorruptStore },
+                    });
+                    posts.append(address, .owed, .{ .small = if (update.since) |time| .{ .number = time } else .clear }) catch return error.CorruptStore;
+                } else try mail.add(writer, found, update.since);
+            }
         }
         if (changes.count != 0) {
             writer.writeCount(Write, changes.args(), changes.count);
-            if (Source == edge_facts) mail.publish(writer);
+            if (Source == edge_facts) {
+                mail.publish(writer);
+                posts.post(writer);
+            }
             try writer.stepQueued();
         }
     }

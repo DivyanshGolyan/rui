@@ -132,7 +132,7 @@ pub const Hook = struct {
                 const admission = try commands.installFrozen(r, &.{ .request = &state.request, .task = try state.savedTask() }, try state.publication.at(0), &state.answer);
                 return state.respond(r, batch, .created, admission);
             },
-            .done => unreachable,
+            .done, .blocked => unreachable,
         }
     }
 };

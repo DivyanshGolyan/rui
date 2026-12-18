@@ -1663,8 +1663,18 @@ test "creation mail F fences a changed claim and cleans up a replaced caller wit
     }.run);
 }
 
-fn mailCreation(case: *testing.Case, source: creation.Source, scenario: enum { create, abort, wrong_claim, gone }) !void {
-    const abort = scenario == .abort;
+test "creation mail Stop follows P and a lost C token before F, including abort and gone" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            try mailCreation(case, .attached_agent, .stop);
+            try mailCreation(case, .attached_agent, .abort_stop);
+        }
+    }.run);
+}
+
+fn mailCreation(case: *testing.Case, source: creation.Source, scenario: enum { create, abort, wrong_claim, gone, stop, abort_stop }) !void {
+    const abort = scenario == .abort or scenario == .abort_stop;
+    const stopped = scenario == .stop or scenario == .abort_stop;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: store.Store = undefined;
@@ -1714,12 +1724,40 @@ fn mailCreation(case: *testing.Case, source: creation.Source, scenario: enum { c
     var driver: Driver = .{ .storage = &storage };
     defer driver.queue.deinit(std.testing.allocator);
     var hook: creation_mail.Hook = .{ .projection = &receipt, .abort = abort };
+    if (stopped) {
+        storage.testing_mail = true;
+        const request = try fixtures.completeSessionStop("stop-after-P", parent.slice());
+        try std.testing.expectEqual(.pending, storage.stopSession(&request, .{}).accepted.completion);
+        try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='stop' AND outbox_id>?1 AND target_birth=?2", .{ posted.id, posted.pair.to.id }));
+    }
     try std.testing.expectEqual(1, try driver.discover());
     try std.testing.expectEqual(1, try driver.deliver(&hook, true, .{}));
     try std.testing.expectEqualDeep(posted, (try submission.retry(&storage)).join);
     try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='reply'", .{}));
     hook.abort = !abort;
     try std.testing.expectEqual(1, try driver.deliver(&hook, false, .{}));
+    if (stopped) {
+        var tree: @import("../domain/tree_mail.zig").Hook = .{};
+        try std.testing.expectEqual(@as(u64, @intFromBool(!abort)), try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='owed' AND sender_birth=?1", .{posted.pair.to.id}));
+        try std.testing.expectEqual(1, try driver.deliver(&tree, true, .{}));
+        try std.testing.expectEqual(1, try driver.deliver(&tree, false, .{}));
+        try std.testing.expectEqual(@as(u64, @intFromBool(!abort)), try count(&storage, "SELECT count(*) FROM command WHERE session_ref=?1 AND parent_caused=1 AND admission_cutoff>0", .{child}));
+        try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code IS NULL AND peer_outbox_id=?1", .{posted.id}));
+        var reverse: Driver = .{ .storage = &storage };
+        defer reverse.queue.deinit(std.testing.allocator);
+        try std.testing.expectEqual(1, try reverse.discover());
+        try std.testing.expectEqual(1, try reverse.deliver(&hook, false, .{}));
+        try std.testing.expectEqual(1, try reverse.deliver(&tree, false, .{}));
+        if (!abort) {
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_child e JOIN admission m ON m.session_ref=e.child_ref WHERE e.since=m.admitted_at", .{}));
+            try std.testing.expectEqual(1, try reverse.deliver(&tree, false, .{}));
+        }
+        try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_child WHERE since IS NOT NULL", .{}));
+        try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail", .{}));
+        try std.testing.expectEqual(@as(u64, @intFromBool(abort)), try count(&storage, "SELECT count(*) FROM session_child WHERE retired=1 AND child_seq=?1", .{posted.pair.to.id}));
+        try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_outbox", .{}));
+        return;
+    }
     try std.testing.expectEqual(1, try driver.discover());
     try std.testing.expectEqual(@as(u64, @intFromBool(!abort)), try count(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND birth_id=?2 AND created_seq=2", .{ child, posted.pair.to.id }));
     try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_received WHERE through_id=?1", .{posted.id}));

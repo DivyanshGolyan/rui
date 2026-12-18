@@ -355,3 +355,106 @@ test "Session mail retains private bytes and multipart handles across post, rece
         }
     }.run);
 }
+
+const Tree = @import("../domain/tree_mail.zig").Hook;
+
+pub fn hop(storage: *Store, from: []const u8, to: []const u8, tree: *Tree, lose: bool) !void {
+    var driver: Driver = .{ .storage = storage };
+    defer driver.queue.deinit(std.testing.allocator);
+    try driver.queue.notice(std.testing.allocator, .{ .sender = from[0..6].*, .target = to[0..6].* });
+    try std.testing.expectEqual(1, try driver.deliver(tree, lose, .{}));
+}
+
+test "Session mail ending before clear, direct wake and quiet parent Stop across three levels" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            for ([_]enum { answer, quiet, direct }{ .answer, .quiet, .direct }) |scenario| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const root = try testing.configureTestSession(&storage, "root");
+                const parent = try testing.configureTestSession(&storage, "parent");
+                const child = try testing.configureTestSession(&storage, "child");
+                try testing.attach(&storage, root.slice(), parent.slice());
+                try testing.attach(&storage, parent.slice(), child.slice());
+                storage.testing_mail = true;
+                const capture: @import("../domain/skills.zig").MessageCapture = .{ .bound = .{ .skills = &.{.{ .name = "example", .bytes = "bound at admission" }} } };
+                var tree: Tree = .{ .captured = &capture };
+                try testing.submitTestMessage(&storage, &tmp, "child-task", "child-task", child.slice(), "answer");
+                const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                const sessions = [_][]const u8{ root.slice(), parent.slice(), child.slice() };
+                const compare = @import("obligation.zig").expectOracleAgrees;
+                try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session WHERE obligation_since IS NOT NULL", .{}));
+                try hop(&storage, child.slice(), parent.slice(), &tree, false);
+                try hop(&storage, parent.slice(), root.slice(), &tree, false);
+                try compare(&storage, &sessions, "initial busy");
+                if (scenario == .answer) {
+                    try testing.settleItemsForTesting(&storage, &tmp, model, &.{"{\"type\":\"message\",\"id\":\"answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"saved answer\"}]}"}, "saved answer");
+                } else {
+                    const stop = try fixtures.completeSessionStop("stop", if (scenario == .quiet) root.slice() else child.slice());
+                    try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+                    if (scenario == .quiet) {
+                        try hop(&storage, root.slice(), parent.slice(), &tree, false);
+                        try hop(&storage, parent.slice(), child.slice(), &tree, false);
+                    }
+                }
+                try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail e JOIN session_mail o ON e.sender_ref=o.sender_ref AND o.outbox_id>e.outbox_id WHERE e.kind='ending' AND o.kind='owed'", .{}));
+                try hop(&storage, child.slice(), parent.slice(), &tree, true);
+                try hop(&storage, child.slice(), parent.slice(), &tree, false);
+                try hop(&storage, child.slice(), parent.slice(), &tree, false);
+                for (0..3) |_| {
+                    if (try count(&storage, "SELECT count(*) FROM session_mail WHERE target_ref=?1", .{root.slice()}) == 0) break;
+                    try hop(&storage, parent.slice(), root.slice(), &tree, false);
+                }
+                const wakes: u64 = @intFromBool(scenario != .quiet);
+                try std.testing.expectEqual(wakes, try count(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
+                try std.testing.expectEqual(wakes, try count(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='skill'", .{parent.slice()}));
+                try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{root.slice()}));
+                try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_inbox WHERE source_ref=?1 AND source_id=?2 AND position IS NOT NULL", .{ child.slice(), model.turn_id }));
+                try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_outbox", .{}));
+                try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail", .{}));
+                try compare(&storage, &sessions, "after clear");
+            }
+        }
+    }.run);
+}
+
+test "Session mail overlapping Stops cover wide and deep live edges and retire only the gone birth" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const root = try testing.configureTestSession(&storage, "stop-root");
+            const relay = try testing.configureTestSession(&storage, "relay");
+            const leaf = try testing.configureTestSession(&storage, "leaf");
+            try testing.attach(&storage, root.slice(), relay.slice());
+            try testing.attach(&storage, relay.slice(), leaf.slice());
+            const root_birth = try count(&storage, "SELECT birth_id FROM session WHERE session_ref=?1", .{root.slice()});
+            for (0..18) |i| try testing.exec(&storage, "INSERT INTO session_child(sender_ref,sender_seq,child_ref,child_seq,retired) VALUES(?1,?2,?3,?4,?5)", .{ root.slice(), root_birth, leaf.slice(), @as(u64, 100 + i), @as(u64, @intFromBool(i == 17)) });
+            storage.testing_mail = true;
+            var tree: Tree = .{};
+            for ([_][]const u8{ "first", "second" }) |key| {
+                const stop = try fixtures.completeSessionStop(key, root.slice());
+                try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+                try std.testing.expect(storage.stopSession(&stop, .{}).accepted.replayed);
+            }
+            try std.testing.expectEqual(36, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='stop'", .{}));
+            for (0..2) |_| try hop(&storage, root.slice(), relay.slice(), &tree, false);
+            try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_mail a JOIN session_mail b ON a.inline_value=b.inline_value AND b.target_birth=100 WHERE a.sender_ref=?1", .{relay.slice()}));
+            for (0..2) |_| try hop(&storage, relay.slice(), leaf.slice(), &tree, false);
+            try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM command WHERE session_ref=?1 AND parent_caused=1", .{leaf.slice()}));
+            try hop(&storage, root.slice(), leaf.slice(), &tree, true);
+            try hop(&storage, root.slice(), leaf.slice(), &tree, false);
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='reply'", .{}));
+            try hop(&storage, leaf.slice(), root.slice(), &tree, true);
+            try hop(&storage, leaf.slice(), root.slice(), &tree, false);
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_child WHERE retired=1 AND child_seq=100 AND since IS NULL", .{}));
+            try std.testing.expectEqual(17, try count(&storage, "SELECT count(*) FROM session_child WHERE retired=0 AND child_ref=?1", .{leaf.slice()}));
+        }
+    }.run);
+}
