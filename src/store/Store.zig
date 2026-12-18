@@ -2738,34 +2738,14 @@ pub const Store = struct {
     fn nextCoreWorkHeld(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
         const entry = try enter(self, .none);
         defer entry.release();
-        return entry.finish(Ordinary.none, readPicked(&entry, capacity, CoreWork, action_domain.nextCoreWork, .{}));
+        return entry.finish(Ordinary.none, readPicked(&entry, capacity, .core));
     }
 
-    fn readPicked(entry: *const Entry, capacity: action_domain.Capacity, comptime T: type, comptime read: anytype, extra: anytype) !?T {
-        const store = entry.store;
-        const ready = &store.identities().ready;
-        var refreshed = false;
-        while (true) {
-            const answers = ready.answers(store.shard().slice, connection_pause.Gate.of(store.servedSet(), store.connectionPauses()), false, capacity);
-            const picks: ?action_domain.Picks = if (ready.current(store.recordedGeneration())) .{
-                .call = if (answers.call) |pick| pick.key else null,
-                .declined = if (answers.declined) |pick| pick.key else null,
-            } else null;
-            var missed: action_domain.Picks.Miss = .{};
-            const found = found: {
-                var access: ReadAccess = .open(entry);
-                defer access.deinit();
-                break :found try @call(.auto, read, .{&access} ++ extra ++ .{ capacity, if (picks) |*chosen| chosen else null, &missed });
-            };
-            if (!missed.any()) return found;
-            if (refreshed) {
-                ready.distrust();
-                continue;
-            }
-            if (missed.declined) try refreshStale(entry, answers.declined.?.session);
-            if (missed.call) try refreshStale(entry, answers.call.?.session);
-            refreshed = true;
-        }
+    fn readPicked(entry: *const Entry, capacity: action_domain.Capacity, comptime runner: tool_record.Runner) !action_domain.PickWork(runner).Result {
+        const Query = action_domain.PickWork(runner);
+        var scratch: Query.Scratch = .{};
+        var query: Query = .{ .store = entry.store, .capacity = capacity, .scratch = &scratch };
+        return transition.run(entry, Query, &query, .{});
     }
 
     pub fn sendAgentMessage(self: *Store, binding: ActionAttemptBinding, target: []const u8, faults: Faults) !command_domain.SendResult {
@@ -2904,7 +2884,7 @@ pub const Store = struct {
         const entry = try enter(self, .none);
         defer entry.release();
         return entry.finish(Ordinary.none, switch (runner) {
-            inline .bash, .mcp, .read_image, .github_pr_watch, .timer => |action_runner| readPicked(&entry, capacity, ReadyAction, action_domain.nextAction, .{action_runner}),
+            inline .bash, .mcp, .read_image, .github_pr_watch, .timer => |action_runner| readPicked(&entry, capacity, action_runner),
             .core, .provider, .app, .imported => unreachable,
         });
     }

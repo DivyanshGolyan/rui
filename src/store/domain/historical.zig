@@ -774,9 +774,9 @@ fn readHistoricalSettings(self: *Store, view: *RequestPage, out: *HistoricalSett
 fn readHistoricalSettingsHeld(self: *Store, view: *RequestPage, out: *HistoricalSettings) !void {
     const entry = try store_core.enter(self, .none);
     defer entry.release();
-    var access: ReadAccess = .open(&entry);
-    defer access.deinit();
-    return entry.finishSessionRead(Ordinary.attempt_binding, settingsOf(&access, view, out));
+    var scratch: SettingsQuery.Scratch = undefined;
+    var query: SettingsQuery = .{ .view = view, .out = out, .selector = &self.selector, .scratch = &scratch };
+    return entry.finishSessionRead(Ordinary.attempt_binding, transition.run(&entry, SettingsQuery, &query, .{}));
 }
 
 const SettingsRow = struct {
@@ -846,23 +846,56 @@ fn historicalSettings(comptime first: bool) type {
 const historical_settings = historicalSettings(true);
 const settings_only = historicalSettings(false);
 
-fn settingsOf(a: *ReadAccess, view: *RequestPage, out: *HistoricalSettings) !void {
-    if (view.output_frontier != null and view.compound_inputs == null) return walkBoundary(a, view);
-    var read: SettingsRead = .init(view, out, &a.store.selector);
-    read.queue(a);
-    try store_access.runAs(a, error.OperationReadFailed);
-    if (read.standing == null) {
-        _ = try model_settlement_domain.attemptKind(a, view.binding);
-        return error.CorruptStore;
-    }
-    try read.settle();
-    if (view.compound_inputs == null) return walkBoundary(a, view);
-}
+pub const SettingsQuery = struct {
+    pub const rounds = transition.rounds(.{
+        .settings = .{ .branch, error.OperationReadFailed },
+        .standing = .{ .branch, error.OperationReadFailed },
+        .boundary = .{ .branch, error.CorruptStore },
+    });
+    pub const round_budget = 0;
+    pub const commit: transition.Commit = .none;
+    pub const begin: ?rounds.At = null;
+    pub const Result = void;
+    pub const Scratch = union { settings: SettingsRead, boundary: reads_domain.First(output_boundary.Row) };
 
-fn walkBoundary(a: *ReadAccess, view: *RequestPage) !void {
-    view.outputs_validated = false;
-    if (!try checkOutputsStep(a, view)) return error.CorruptStore;
-}
+    view: *RequestPage,
+    out: *HistoricalSettings,
+    selector: *const Bounded(store_path.max_bytes),
+    scratch: *Scratch,
+
+    pub fn step(t: *SettingsQuery, r: *transition.Round(SettingsQuery), ran: ?rounds.At) !transition.Next(SettingsQuery) {
+        const view = t.view;
+        switch (ran orelse {
+            if (view.output_frontier != null and view.compound_inputs == null) return t.boundary(r);
+            t.scratch.* = .{ .settings = .init(view, t.out, t.selector) };
+            t.scratch.settings.queue(r);
+            return .{ .round = .settings };
+        }) {
+            .settings => {
+                const read = &t.scratch.settings;
+                if (read.standing == null) {
+                    model_settlement_domain.queueAttemptKind(r, view.binding, &read.standing);
+                    return .{ .round = .standing };
+                }
+                try read.settle();
+                if (view.compound_inputs == null) return t.boundary(r);
+            },
+            .standing => {
+                _ = try model_settlement_domain.attemptKindOf(t.scratch.settings.standing, view.binding);
+                return error.CorruptStore;
+            },
+            .boundary => if (!try settleBoundary(view, &t.scratch.boundary)) return error.CorruptStore,
+        }
+        return .{ .done = {} };
+    }
+
+    fn boundary(t: *SettingsQuery, r: *transition.Round(SettingsQuery)) transition.Next(SettingsQuery) {
+        t.view.outputs_validated = false;
+        t.scratch.* = .{ .boundary = .{} };
+        r.readEach(output_boundary, .{ .operation = t.view.binding.operation_id }, 1, &t.scratch.boundary);
+        return .{ .round = .boundary };
+    }
+};
 
 pub const RequestStart = struct {
     view: *RequestPage,
@@ -1152,9 +1185,9 @@ fn readHistoricalEntry(self: *Store, view: *RequestPage, after_position: u64) !R
 fn readHistoricalEntryHeld(self: *Store, view: *RequestPage, after_position: u64) !RequestPage.EntryProgress {
     const entry = try store_core.enter(self, .none);
     defer entry.release();
-    var access: ReadAccess = .open(&entry);
-    defer access.deinit();
-    return .{ .ready = try entry.finishSessionRead(Ordinary.historical_entry, entryAfter(&access, view, after_position)) };
+    var batch: BatchRead = undefined;
+    var query: EntryQuery = .{ .view = view, .after = after_position, .batch = &batch };
+    return .{ .ready = try entry.finishSessionRead(Ordinary.historical_entry, transition.run(&entry, EntryQuery, &query, .{})) };
 }
 
 fn validateHistoricalOutputsStep(self: *Store, view: *RequestPage) !bool {
@@ -1421,49 +1454,100 @@ fn checkOutputsStep(a: *ReadAccess, view: *RequestPage) !bool {
     var first: reads_domain.First(output_boundary.Row) = .{};
     a.readEach(output_boundary, .{ .operation = view.binding.operation_id }, 1, &first);
     try store_access.runAs(a, error.CorruptStore);
+    return settleBoundary(view, &first);
+}
+
+fn settleBoundary(view: *RequestPage, first: *const reads_domain.First(output_boundary.Row)) !bool {
     const row = &(first.row orelse return error.CorruptStore);
     const request = replay_wire.bindingOf(replay_wire.wireOf(row.current_provider, row.current_codec), row.current_model.slice());
     try keepOutputBoundary(view, row, request, .read);
     return view.outputs_validated;
 }
 
-fn entryAfter(a: *ReadAccess, view: *RequestPage, after_position: u64) !?*const HistoricalEntry {
-    std.debug.assert(view.outputs_validated and view.active_tool_group_source_id == null);
-    if (view.read_ahead) {
-        if (view.scan_after == after_position) view.read_ahead = false else dropReadAhead(view);
-    } else if (after_position < view.scan_after) view.entries_end = 0;
-    view.scan_after = after_position;
-    const ordinary = try nextOrdinaryHistoricalEntry(a, view, after_position) orelse return null;
-    if (ordinary.tool_group_source) |source| {
-        view.active_tool_group_source_id = source;
-        view.active_tool_group_count = 0;
-        view.active_tool_group_item = null;
-        view.page.?.startGroup(ordinary.position);
-        return ordinary;
+pub const EntryQuery = struct {
+    pub const rounds = transition.rounds(.{
+        .entries = .{ .branch, error.HistoricalEntryReadFailed, BatchRead.corrupt },
+        .resolution = .{.branch},
+    });
+    pub const round_budget = 0;
+    pub const commit: transition.Commit = .none;
+    pub const begin: ?rounds.At = null;
+    pub const Result = ?*const HistoricalEntry;
+
+    view: *RequestPage,
+    after: u64,
+    batch: ?*BatchRead,
+    entry: *const HistoricalEntry = undefined,
+    metadata: action_read_domain.metadata.Result = undefined,
+
+    pub fn failed(t: *EntryQuery) void {
+        if (t.batch) |batch| batch.discard(t.view);
     }
-    if (ordinary.source_action) |source| {
-        if (source.ordinal() == null) {
-            const saved = try action_read_domain.readResolution(a, &source.session, source.id) orelse return ordinary;
-            const final = try saved.value() orelse {
-                const reference = if (ordinary.content) |*value| value else return error.CorruptStore;
-                if (ordinary.input != null or reference.stand_in == null) return error.CorruptStore;
-                return ordinary;
-            };
-            if (ordinary.input) |input| {
-                if (!std.meta.eql(input.value, final)) return error.CorruptStore;
-            } else {
-                const reference = if (ordinary.content) |*value| value else return error.CorruptStore;
-                const text = switch (final.reference) {
-                    .bytes => |text| text,
-                    .parts => return error.CorruptStore,
-                };
-                if (reference.content_id != final.content_id or reference.length != text.length or
-                    !std.mem.eql(u8, &reference.digest, &text.digest)) return error.CorruptStore;
+
+    pub fn step(t: *EntryQuery, r: *transition.Round(EntryQuery), ran: ?rounds.At) !transition.Next(EntryQuery) {
+        const view = t.view;
+        const after_position = t.after;
+        const ordinary = switch (ran) {
+            null => found: {
+                std.debug.assert(view.outputs_validated and view.active_tool_group_source_id == null);
+                if (view.read_ahead) {
+                    if (view.scan_after == after_position) view.read_ahead = false else dropReadAhead(view);
+                } else if (after_position < view.scan_after) view.entries_end = 0;
+                view.scan_after = after_position;
+                if (needsBatch(view, after_position)) {
+                    t.batch.?.queue(r, view, keysOf(view), view.aheadWalk(), after_position, .seek);
+                    return .{ .round = .entries };
+                }
+                t.batch = null;
+                break :found bufferedEntry(view, after_position);
+            },
+            .entries => found: {
+                const batch = t.batch.?;
+                t.batch = null;
+                try batch.finish(view, after_position);
+                break :found if (view.entries_end == 0) null else &view.entries[0];
+            },
+            .resolution => return .{ .done = try t.resolved() },
+        } orelse return .{ .done = null };
+        if (ordinary.tool_group_source) |source| {
+            view.active_tool_group_source_id = source;
+            view.active_tool_group_count = 0;
+            view.active_tool_group_item = null;
+            view.page.?.startGroup(ordinary.position);
+            return .{ .done = ordinary };
+        }
+        if (ordinary.source_action) |*source| {
+            if (source.ordinal() == null) {
+                t.entry = ordinary;
+                r.read(action_read_domain.metadata, .{ .session = &source.session, .action_id = source.id }, &t.metadata);
+                return .{ .round = .resolution };
             }
         }
+        return .{ .done = ordinary };
     }
-    return ordinary;
-}
+
+    fn resolved(t: *const EntryQuery) !Result {
+        const ordinary = t.entry;
+        const saved = try action_read_domain.savedResolution(t.metadata) orelse return ordinary;
+        const final = try saved.value() orelse {
+            const reference = if (ordinary.content) |*value| value else return error.CorruptStore;
+            if (ordinary.input != null or reference.stand_in == null) return error.CorruptStore;
+            return ordinary;
+        };
+        if (ordinary.input) |input| {
+            if (!std.meta.eql(input.value, final)) return error.CorruptStore;
+        } else {
+            const reference = if (ordinary.content) |*value| value else return error.CorruptStore;
+            const text = switch (final.reference) {
+                .bytes => |text| text,
+                .parts => return error.CorruptStore,
+            };
+            if (reference.content_id != final.content_id or reference.length != text.length or
+                !std.mem.eql(u8, &reference.digest, &text.digest)) return error.CorruptStore;
+        }
+        return ordinary;
+    }
+};
 
 const item_fields = [_][]const u8{ "bag", "name", "call_id", "arguments", "part_text", "part_bag" };
 const item_field_references = .{ "e.item_extras_content_id", "e.call_name_content_id", "e.call_id_content_id", "e.call_arguments_content_id", packed_parts.leadingReferenceSql("e.item_parts", .text_content_id), packed_parts.leadingReferenceSql("e.item_parts", .extras_content_id) };
@@ -1810,18 +1894,6 @@ const BatchRead = struct {
         if (read.ahead) page.tools_complete = page.tools_end < tool_batch;
     }
 };
-
-fn nextOrdinaryHistoricalEntry(a: *ReadAccess, view: *RequestPage, after_position: u64) !?*const HistoricalEntry {
-    if (!needsBatch(view, after_position)) return bufferedEntry(view, after_position);
-    var read: BatchRead = undefined;
-    read.queue(a, view, keysOf(view), view.aheadWalk(), after_position, .seek);
-    store_access.runNamed(a, BatchRead.corrupt, error.HistoricalEntryReadFailed) catch |err| {
-        read.discard(view);
-        return err;
-    };
-    try read.finish(view, after_position);
-    return if (view.entries_end == 0) null else &view.entries[0];
-}
 
 const page_inline_bytes = 16 * 1024;
 

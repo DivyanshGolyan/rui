@@ -578,14 +578,93 @@ fn certifiedArguments(found: anytype) error{CorruptStore}!content_domain.StoredC
     return .{ .content_id = content.get(), .reference = .{ .length = arguments.length, .digest = arguments.digest } };
 }
 
-pub fn nextCoreWork(a: anytype, capacity: Capacity, picks: ?*const Picks, missed: *Picks.Miss) !?CoreWork {
-    var selection: CoreSelection = .{};
-    selection.queue(a, capacity, picks);
-    try a.run();
-    if (picks) |chosen| {
-        missed.* = chosen.missed(selection.ready, selection.declined);
-        if (missed.any()) return null;
-    }
+pub fn PickWork(comptime runner: tool_defs.Runner) type {
+    const Ready = @import("readiness.zig").Ready;
+    const Gate = @import("../../connection_pause.zig").Gate;
+    return struct {
+        const Self = @This();
+        pub const rounds = transition.rounds(.{
+            .pick = .{.always},
+            .refresh = .{ .paged, error.TurnReadFailed },
+            .retry = .{.branch},
+            .fallback = .{.branch},
+        });
+        pub const round_budget = 1;
+        pub const commit: transition.Commit = .none;
+        pub const begin: ?rounds.At = null;
+        pub const Result = if (runner == .core) ?CoreWork else ?ReadyAction;
+        pub const Scratch = struct {
+            selection: CoreSelection = .{},
+            answers: Ready.Answers = undefined,
+            refresh: ?Ready.Queued = null,
+        };
+
+        store: *store_core.Store,
+        capacity: Capacity,
+        scratch: *Scratch,
+        picks: ?Picks = null,
+        missed: Picks.Miss = .{},
+
+        pub fn failed(t: *Self) void {
+            if (t.scratch.refresh != null) t.store.identities().ready.distrust();
+        }
+
+        pub fn step(t: *Self, r: *transition.Round(Self), ran: ?rounds.At) !transition.Next(Self) {
+            const ready = &t.store.identities().ready;
+            const scratch = t.scratch;
+            const selection = &scratch.selection;
+            switch (ran) {
+                null => return t.pick(r, .pick),
+                .refresh => {
+                    try ready.settle(scratch.refresh, t.store.servedSet());
+                    scratch.refresh = null;
+                },
+                .pick, .retry, .fallback => {
+                    if (t.picks) |chosen| t.missed = chosen.missed(selection.ready, selection.declined);
+                    if (!t.missed.any()) {
+                        if (runner == .core) return .{ .done = try coreWork(selection) };
+                        const found = if (selection.ready) |*row| row else return .{ .done = null };
+                        return .{ .done = if (found.runner == runner and !found.arguments_gone) readyAction(found) else null };
+                    }
+                    if (ran == .retry) {
+                        ready.distrust();
+                        return t.pick(r, .fallback);
+                    }
+                },
+            }
+            const session = if (t.missed.declined) session: {
+                t.missed.declined = false;
+                break :session scratch.answers.declined.?.session;
+            } else if (t.missed.call) session: {
+                t.missed.call = false;
+                break :session scratch.answers.call.?.session;
+            } else return t.pick(r, .retry);
+            scratch.refresh = ready.queueStale(r, session);
+            return .{ .round = .refresh };
+        }
+
+        fn pick(t: *Self, r: *transition.Round(Self), at: rounds.At) transition.Next(Self) {
+            const store = t.store;
+            const ready = &store.identities().ready;
+            const answers = ready.answers(store.shard().slice, Gate.of(store.servedSet(), store.connectionPauses()), false, t.capacity);
+            t.scratch.answers = answers;
+            t.missed = .{};
+            t.picks = if (ready.current(store.recordedGeneration())) .{
+                .call = if (answers.call) |pick_key| pick_key.key else null,
+                .declined = if (runner == .core and answers.declined != null) answers.declined.?.key else null,
+            } else null;
+            const chosen = if (t.picks) |*keys| keys else null;
+            const selection = &t.scratch.selection;
+            if (runner == .core) selection.queue(r, t.capacity, chosen) else {
+                selection.declined = null;
+                queueReadyCall(r, t.capacity, chosen, &selection.ready);
+            }
+            return .{ .round = at };
+        }
+    };
+}
+
+fn coreWork(selection: *const CoreSelection) !?CoreWork {
     if (selection.declined) |found| return .{ .auto_deny = .{ .action_id = found.action_id.get(), .session = found.session } };
     const found = if (selection.ready) |*row| row else return null;
     if (found.arguments_gone) return .{ .unavailable_arguments = readyAction(found) };
@@ -1511,20 +1590,6 @@ pub const ReadyAction = struct {
     background: bool = false,
     server: Bounded(tool_defs.max_server_bytes) = .{},
 };
-
-pub fn nextAction(a: anytype, comptime runner: tool_defs.Runner, capacity: Capacity, picks: ?*const Picks, missed: *Picks.Miss) !?ReadyAction {
-    if (runner == .core or runner == .provider or runner == .app or runner == .imported) @compileError("only Action runners can select Actions");
-    var next: next_ready_action.Result = undefined;
-    queueReadyCall(a, capacity, picks, &next);
-    try a.run();
-    if (picks) |chosen| if (chosen.call != null and next == null) {
-        missed.* = .{ .call = true };
-        return null;
-    };
-    const found = if (next) |*row| row else return null;
-    if (found.runner != runner or found.arguments_gone) return null;
-    return readyAction(found);
-}
 
 fn queueReadyFacts(a: anytype, selected: ReadyAction, facts: *?ReadyFacts) void {
     switch (selected.runner) {
