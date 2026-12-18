@@ -170,6 +170,17 @@ fn load(self: *Self, document: *Document, io: std.Io, file: std.Io.File) !bool {
     return offset == length;
 }
 
+pub fn showErrorDetails(self: *Self, text: []const u8) !void {
+    const document = &self.browsing;
+    document.clear();
+    document.quotes = false;
+    try document.append(text);
+    document.setWidthMethod(self.vx.caps.unicode);
+    try document.prepare();
+    document.top = .{};
+    self.view = .inspection;
+}
+
 pub fn showFile(self: *Self, io: std.Io, file: std.Io.File, view: FileView) !void {
     try self.step(.{ .show_file = view }, .{ .io = io, .file = file });
 }

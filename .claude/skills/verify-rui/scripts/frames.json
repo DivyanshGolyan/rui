@@ -5720,7 +5720,7 @@
       "needs": ["start"],
       "steps": [
         {
-          "wait": "\u00d7 The model's reply didn't come through \u00b7 ctrl+r retries"
+          "wait": "\u00d7 The model's reply didn't come through \u29c9 \u00b7 ctrl+r retries"
         }
       ],
       "expect_viewport": {
@@ -5729,7 +5729,7 @@
             "ctrl+r retries"
           ],
           "expect_regex": [
-            "\u00d7 The model's reply didn't come through \u00b7 *\\n +ctrl\\+r retries *$"
+            "\u00d7 The model's reply didn't come through \u29c9 \u00b7 *\\n +ctrl\\+r retries *$"
           ]
         }
       },

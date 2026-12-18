@@ -61,6 +61,7 @@ pub const Entry = struct {
     tight: bool = false,
     messages: []const MessageTarget = &.{},
     ended_turn: ?u64 = null,
+    error_copy: ?View.ErrorCopy = null,
     message_key: ?[36]u8 = null,
     has_source: bool = false,
     at: u64 = 0,
@@ -278,19 +279,32 @@ fn carriesNote(entry: Window.Stored, message_key: [36]u8) bool {
     return entry.key.piece + 1 >= entry.pieces and std.mem.eql(u8, &key, &message_key);
 }
 
-const retry_suffixes = std.enums.EnumArray(glyphs.Script, []const u8).init(.{
-    .unicode = glyphs.get(.unicode).separator ++ keymap.retry_hint,
-    .ascii = glyphs.get(.ascii).separator ++ keymap.retry_hint,
+const EndingSuffix = struct {
+    text: []const u8,
+    copy_end: usize,
+    hint_start: usize,
+
+    fn init(comptime script: glyphs.Script, comptime copy: []const u8) EndingSuffix {
+        const sep = glyphs.get(script).separator;
+        return .{ .text = copy ++ sep ++ keymap.retry_hint, .copy_end = copy.len, .hint_start = copy.len + sep.len };
+    }
+};
+
+const ending_suffixes = std.enums.EnumArray(glyphs.Script, EndingSuffix).init(.{
+    .unicode = .init(.unicode, " ⧉"),
+    .ascii = .init(.ascii, " [Copy]"),
 });
 
-pub fn retryCell(cell: vaxis.Cell) ?enum { separator, hint } {
+pub fn endingCell(cell: vaxis.Cell) ?enum { separator, hint, copy } {
     const at = @intFromPtr(cell.char.grapheme.ptr);
     if (cell.char.grapheme.len == 0) return null;
     for (std.enums.values(glyphs.Script)) |script| {
-        const suffix = retry_suffixes.get(script);
-        const start = @intFromPtr(suffix.ptr);
-        if (at < start or at >= start + suffix.len) continue;
-        return if (at - start < glyphs.get(script).separator.len) .separator else .hint;
+        const suffix = ending_suffixes.get(script);
+        const start = @intFromPtr(suffix.text.ptr);
+        if (at < start or at >= start + suffix.text.len) continue;
+        if (at == start) return .separator;
+        if (at - start < suffix.copy_end) return .copy;
+        return if (at - start < suffix.hint_start) .separator else .hint;
     }
     return null;
 }
@@ -376,6 +390,7 @@ pub const Window = struct {
     revision: u64 = 0,
     images_checked: ?u64 = null,
     tools: Tools = .{},
+    errors: std.AutoHashMapUnmanaged(Key, View.ErrorCopy) = .empty,
     at_start: bool = false,
     at_end: bool = false,
     low: ?Key = null,
@@ -398,6 +413,7 @@ pub const Window = struct {
     }
 
     pub fn deinit(self: *Window) void {
+        self.errors.deinit(self.tools.allocator);
         self.tools.deinit();
     }
 
@@ -592,7 +608,7 @@ pub const Window = struct {
 
     fn replaceAt(self: *Window, index: usize, remove: usize, key: Key, new_text: Text, images: Images, messages: []const MessageTarget, pieces: u32) Error!void {
         const old = self.entries[index];
-        try self.splice(index, remove, &.{.{ .key = key, .text = new_text, .tight = old.tight, .ended_turn = old.ended_turn, .message_key = old.message_key, .has_source = old.has_source, .at = old.at, .joins_group = old.joins_group, .images = images, .messages = messages, .pieces = pieces }});
+        try self.splice(index, remove, &.{.{ .key = key, .text = new_text, .tight = old.tight, .ended_turn = old.ended_turn, .error_copy = self.errors.get(old.key), .message_key = old.message_key, .has_source = old.has_source, .at = old.at, .joins_group = old.joins_group, .images = images, .messages = messages, .pieces = pieces }});
     }
 
     fn firstOfItem(self: *const Window, key: Key) ?usize {
@@ -661,6 +677,8 @@ pub const Window = struct {
         const end = self.count - drop_back;
         const start_byte = if (drop_front < self.count) self.entries[drop_front].offset else self.document.length;
         const end_byte = if (end < self.count) self.entries[end].offset else self.document.length;
+        self.forgetErrors(self.entries[0..drop_front]);
+        self.forgetErrors(self.entries[end..self.count]);
         self.document.retain(start_byte, end_byte);
         std.mem.copyForwards(Stored, &self.entries, self.entries[drop_front..end]);
         self.count = end - drop_front;
@@ -922,6 +940,11 @@ pub const Window = struct {
 
     pub const MessageSpan = struct { start: usize, end: usize, target: View.Collapsed };
 
+    pub fn errorAt(self: *const Window, point: Point) ?View.ErrorCopy {
+        if (point.offset != 0) return null;
+        return self.errors.get(point.key);
+    }
+
     pub fn messageAt(self: *const Window, point: Point) ?View.Collapsed {
         return (self.messageSpan(point) orelse return null).target;
     }
@@ -958,8 +981,11 @@ pub const Window = struct {
     }
 
     fn endingSuffix(self: *const Window, entry: Stored, offset: usize, presentation: Presentation) []const u8 {
-        const retry = presentation.retry orelse return "";
-        return if (entry.ended_turn == retry.turn and self.document.lineEnd(offset) + 1 == entry.shownEnd()) retry_suffixes.get(.of(presentation.unicode)) else "";
+        const copy = offset == entry.offset and self.errors.contains(entry.key);
+        const retry = if (presentation.retry) |offer| entry.ended_turn == offer.turn and self.document.lineEnd(offset) + 1 == entry.shownEnd() else false;
+        if (!copy and !retry) return "";
+        const suffix = ending_suffixes.get(.of(presentation.unicode));
+        return suffix.text[if (copy) 0 else suffix.copy_end..if (retry) suffix.text.len else suffix.copy_end];
     }
 
     pub fn positionAt(self: *const Window, visible: Feed.Visible, row: u32, layout: viewport.Layout) ?viewport.Position {
@@ -1665,6 +1691,11 @@ pub const Window = struct {
 
     pub const Spot = @import("message_reveal.zig").Reveal(Key, tool_fold.Side).Spot;
 
+    pub fn separateCopy(self: *const Window, key: Key) bool {
+        const entry = self.entries[self.indexOf(key) orelse return false];
+        return entry.ended_turn == null and self.errors.contains(key);
+    }
+
     fn entrySpot(self: *const Window, key: Key) Spot {
         return .{ .key = key, .group = self.roleOf(self.indexOf(key).?) == .first };
     }
@@ -1683,6 +1714,7 @@ pub const Window = struct {
                     if (role.first.open) return .{ .key = at.key };
                     return self.entrySpot(self.item(at.key, .next) orelse return null);
                 }
+                if (part == null and !at.copy and self.separateCopy(at.key)) return .{ .key = at.key, .copy = true };
                 for (std.enums.values(tool_fold.Side)) |side| {
                     if (part != null and @backingInt(side) <= @backingInt(part.?)) continue;
                     if (self.partLine(at.key, side) != null) return .{ .key = at.key, .part = side };
@@ -1690,15 +1722,16 @@ pub const Window = struct {
                 return self.entrySpot(self.item(at.key, .next) orelse return null);
             },
             .previous => {
+                if (at.copy) return .{ .key = at.key };
                 if (part) |current| {
                     if (current == .output and self.partLine(at.key, .input) != null) return .{ .key = at.key, .part = .input };
-                    return .{ .key = at.key };
+                    return .{ .key = at.key, .copy = self.separateCopy(at.key) };
                 }
                 if (role == .first and !heading) return .{ .key = at.key, .group = true };
                 const before = self.item(at.key, .previous) orelse return null;
                 if (self.closedGroupAround(before) != null) return .{ .key = before, .group = true };
                 for ([_]tool_fold.Side{ .output, .input }) |side| if (self.partLine(before, side) != null) return .{ .key = before, .part = side };
-                return .{ .key = before };
+                return .{ .key = before, .copy = self.separateCopy(before) };
             },
         }
     }
@@ -1818,15 +1851,21 @@ pub const Window = struct {
         }
     };
 
+    fn forgetErrors(self: *Window, removed: []const Stored) void {
+        for (removed) |entry| _ = self.errors.remove(entry.key);
+    }
+
     fn splice(self: *Window, first: usize, remove: usize, incoming: []const Entry) Error!void {
         const count = self.count - remove + incoming.len;
         if (count > entry_capacity) return error.WindowFull;
         const old_start = if (first < self.count) self.entries[first].offset else self.document.length;
         const old_end = if (first + remove < self.count) self.entries[first + remove].offset else self.document.length;
         var added: usize = 0;
+        var new_errors: u32 = 0;
         for (incoming, 0..) |entry, i| {
             if (i != 0) std.debug.assert(incoming[i - 1].key.order(entry.key) == .lt);
             added += plan(entry.text).length;
+            if (entry.key.piece == 0 and entry.error_copy != null and !self.errors.contains(entry.key)) new_errors += 1;
         }
         if (incoming.len != 0) {
             if (first != 0) std.debug.assert(self.entries[first - 1].key.order(incoming[0].key) == .lt);
@@ -1846,6 +1885,8 @@ pub const Window = struct {
             }
         }
         if (targets_needed > self.targets.len) return error.WindowFull;
+        if (new_errors != 0) self.errors.ensureUnusedCapacity(self.tools.allocator, new_errors) catch return error.WindowFull;
+        self.forgetErrors(self.entries[first..][0..remove]);
         if (remove > incoming.len or length < self.document.length or targets_needed < self.target_count) self.spaceReleased();
         var kept_targets: usize = 0;
         for (self.targets[0..self.target_count]) |target| {
@@ -1866,6 +1907,7 @@ pub const Window = struct {
         var offset = old_start;
         for (incoming, 0..) |entry, i| {
             const p = plan(entry.text);
+            if (entry.key.piece == 0) if (entry.error_copy) |copy| self.errors.putAssumeCapacity(entry.key, copy);
             self.entries[first + i] = .{ .key = entry.key, .inserted = self.revision, .offset = offset, .length = p.length, .tight = entry.tight, .ended_turn = entry.ended_turn, .message_key = entry.message_key, .has_source = entry.has_source, .at = entry.at, .joins_group = entry.joins_group, .images = entry.images, .pieces = entry.pieces, .head = if (p.head == entry.text.bytes.len) @intCast(lastLines(entry.text.bytes, entry.head_lines)) else 0 };
             for (entry.messages) |target| {
                 if (target.offset >= p.head) continue;
@@ -3816,4 +3858,41 @@ test "feed_window pins bound text before and after their exposed body in source 
             }
         }
     };
+}
+
+test "error copy snapshots follow splice, replacement and trim atomically" {
+    const window = try testing.allocator.create(Window);
+    defer testing.allocator.destroy(window);
+    window.initEmpty();
+    defer window.deinit();
+    const failure: View.ErrorCopy = .{ .session = "k7m2qx".*, .explanation = @import("failure_presentation.zig").legacy(.{ .legacy_code = "retry_exhausted" }) };
+    var middle = testEntry(20, "middle");
+    middle.error_copy = failure;
+    try window.append(&.{testEntry(30, "last")});
+    const revision = window.revision;
+    window.tools.allocator = testing.failing_allocator;
+    try testing.expectError(error.WindowFull, window.prepend(&.{middle}));
+    window.tools.allocator = testing.allocator;
+    try testing.expectEqual(revision, window.revision);
+    try testing.expectEqualStrings("last\n", window.document.text());
+    try testing.expectEqual(0, window.errors.count());
+    try window.prepend(&.{middle});
+    var first = testEntry(10, "first");
+    first.error_copy = failure;
+    try window.prepend(&.{first});
+    try window.replace(middle.key, .{ .bytes = "edited" });
+    try testing.expectEqualDeep(failure, window.errors.get(middle.key).?);
+    try testing.expectEqual(2, window.errors.count());
+    try testing.expectEqualDeep(failure, window.errorAt(.{ .key = middle.key, .offset = 0 }).?);
+    try testing.expect(window.errorAt(.{ .key = middle.key, .offset = 1 }) == null);
+    const snapshot = window.errors.get(first.key).?;
+    window.trim(1, 1);
+    try testing.expect(!window.errors.contains(first.key));
+    try testing.expectEqualDeep(failure, snapshot);
+    try testing.expectEqualDeep(failure, window.errors.get(middle.key).?);
+    try window.splice(0, 1, &.{testEntry(20, "replacement")});
+    try testing.expectEqual(0, window.errors.count());
+    try window.append(&.{.{ .key = .{ .position = 40 }, .text = .{ .bytes = "last" }, .error_copy = failure }});
+    window.trim(0, 1);
+    try testing.expectEqual(0, window.errors.count());
 }

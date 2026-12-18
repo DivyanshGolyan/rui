@@ -667,6 +667,7 @@ fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, captures: *View.
         .diagrams = job.env.diagrams,
     };
     const rendered = try View.renderWith(reads, job.env.files.parts, job.sessionProvider(), item.*, holds_queue, &capture, job.request.colour, job.env.home, .{ .viewport = job.request.width_method }, fold, job.request.tiles, captures);
+    row.error_copy = rendered.error_copy;
     row.tight = rendered.tight;
     row.joins_group = rendered.joins_group;
     row.message_key = messageKeyOf(item);
