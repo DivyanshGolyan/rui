@@ -505,8 +505,8 @@ pub fn Run(comptime T: type) type {
                     if (@FieldType(State, "edges") != void and r.waiting == .edges) {
                         r.waiting.on(.received);
                         r.core.writer.receivePass(null);
-                        if (r.core.writer.failure) |err| return r.finish(err);
-                        ReconcileSet.settleEdges(&r.core.writer, &r.core.edges.?, store_access.HeadChange.ObligationStatement) catch |err| return r.finish(err);
+                        if (r.core.writer.failure) |err| return r.finish(r.committed(err));
+                        ReconcileSet.settleEdges(&r.core.writer, &r.core.edges.?, store_access.HeadChange.ObligationStatement) catch |err| return r.finish(r.committed(err));
                         r.sendCommit();
                         continue;
                     }
@@ -632,7 +632,7 @@ pub fn Run(comptime T: type) type {
             }
         }
 
-        fn committed(r: *Self, committing: anytype) Error!T.Result {
+        fn committed(r: *Self, committing: Error!void) Error!T.Result {
             const t = r.t;
             committing catch |err| {
                 const declined: ?T.Declined = if (comptime @typeInfo(T.Declined).error_set.error_names.?.len != 0)
