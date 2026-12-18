@@ -48,6 +48,12 @@ const Hook = struct {
     secret: ?*const Private = null,
     parts: ?u64 = null,
 
+    pub fn committed(_: *Hook, _: usize) void {}
+
+    pub fn cleanupGone(_: *Hook, _: protocol.Kind) bool {
+        return false;
+    }
+
     pub fn decide(self: *Hook, envelope: mail.Envelope) !mail.Effect {
         if (self.block) return .blocked;
         if (envelope.value == .retained) {
@@ -73,7 +79,8 @@ const Hook = struct {
         return .{ .apply = if (self.reply and envelope.kind != .reply) .{ .small = .clear } else null };
     }
 
-    pub fn stage(self: *Hook, writer: anytype, applied: []const mail.Envelope) !void {
+    pub fn stage(self: *Hook, writer: anytype, batch: mail.Batch, _: ?mail.Stage) !mail.Stage {
+        const applied = batch.items();
         self.staged += applied.len;
         if (self.lose_guard) |previous| {
             const address = &applied[0].address;
@@ -83,6 +90,7 @@ const Hook = struct {
                 .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
             }), .{ .next = address.id, .target = &address.pair.to.ref, .target_birth = address.pair.to.id, .sender_ref = &address.pair.from.ref, .sender_birth = address.pair.from.id, .previous = previous });
         }
+        return .done;
     }
 };
 
@@ -204,12 +212,12 @@ test "Session mail guard loss rolls back the whole cohort including its reverse 
     }.run);
 }
 
-const Driver = struct {
+pub const Driver = struct {
     storage: *Store,
     queue: ready.Ready = .init(1),
     hook: Hook = .{},
 
-    fn discover(self: *Driver) !usize {
+    pub fn discover(self: *Driver) !usize {
         var cursor: ?Key = null;
         var total: usize = 0;
         while (true) {
@@ -221,11 +229,29 @@ const Driver = struct {
     }
 
     fn poll(self: *Driver) !usize {
+        return self.deliver(&self.hook, false, .{});
+    }
+
+    pub fn deliver(self: *Driver, hook: anytype, lose: bool, faults: @import("../Store.zig").Faults) !usize {
         const pass = self.queue.poll();
         const keys = pass.by_lane[0].slice();
         if (keys.len == 0) return 0;
         errdefer for (keys) |key| self.queue.finish(key, .retry);
-        const results = try receive(self.storage, &self.hook, keys);
+        const Receive = mail.Receive(@TypeOf(hook.*));
+        const Job = struct {
+            fn commit(db: *Store, input: Receive.Input, initial: @TypeOf(hook.*), injected: @import("../Store.zig").Faults) !mail.Results {
+                input.hook.* = initial;
+                return transition.apply(db, Receive, input, injected);
+            }
+        };
+        var scratch: mail.Scratch = undefined;
+        var tentative = hook.*;
+        const results = try self.storage.queue().write(Job.commit, .{ self.storage, Receive.Input{ .keys = keys, .hook = &tentative, .scratch = &scratch }, hook.*, faults });
+        hook.* = tentative;
+        if (lose) {
+            for (keys) |key| self.queue.finish(key, .retry);
+            return keys.len;
+        }
         var tokens: [ready.credit]mail.DeliveryToken = undefined;
         var len: usize = 0;
         for (results[0..keys.len]) |result| if (result == .delivered) {

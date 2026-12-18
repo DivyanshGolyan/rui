@@ -918,7 +918,7 @@ pub fn TestingConfiguring(comptime Check: type) type {
             while (true) switch (b.at) {
                 .prepare => {
                     b.reads = &r.configuring().reads;
-                    try configuration_domain.prepareConfiguration(r, b.session, b.configuration, b.reads, b.storage.hostTools());
+                    try configuration_domain.prepareConfiguration(r, b.session, b.configuration, b.reads, b.storage.hostTools(), false);
                     b.at = .{ .validate = null };
                     return .round;
                 },
