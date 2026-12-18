@@ -269,17 +269,6 @@ test "controls wait behind an active model settlement transaction" {
     );
 }
 
-fn stopWrites(database: *c.sqlite3, prefix: []const u8) u64 {
-    var runs: u64 = 0;
-    var statement = c.sqlite3_next_stmt(database, null);
-    while (statement) |each| : (statement = c.sqlite3_next_stmt(database, each)) {
-        if (std.mem.startsWith(u8, std.mem.span(c.sqlite3_sql(each)), prefix)) {
-            runs += @intCast(c.sqlite3_stmt_status(each, c.SQLITE_STMTSTATUS_RUN, 0));
-        }
-    }
-    return runs;
-}
-
 test "a stop cancels its Actions in pages of one resolution update and one evidence insert each, in call order at dense positions, and places the tool group once with its last page" {
     inline for (.{ 0, 1, 8, 9, 13, 14, 16, 17, 26, 27 }) |count| {
         var tmp = std.testing.tmpDir(.{});
@@ -316,15 +305,18 @@ test "a stop cancels its Actions in pages of one resolution update and one evide
             try std.testing.expectEqual(@as(u64, count), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code IS NULL", .{}));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM failure_fact", .{}));
         }
-        var statements: TestingStatements = .{};
-        _ = shared_fixtures.statementWorkSince(storage.sqliteDatabase());
+        var writes = [_]TestingStatements.Match{
+            .{ .prefix = "UPDATE action_operation " },
+            .{ .prefix = "INSERT INTO failure_fact" },
+        };
+        var statements: TestingStatements = .{ .matches = &writes };
         statements.begin(storage.sqliteDatabase());
         const reply = storage.stopSession(&stop, .{});
         statements.end(storage.sqliteDatabase());
         try std.testing.expect(reply.accepted.completion == .completed);
         const pages = (count + 12) / 13;
-        const resolutions = stopWrites(storage.sqliteDatabase(), "UPDATE action_operation ");
-        const evidence = stopWrites(storage.sqliteDatabase(), "INSERT INTO failure_fact");
+        const resolutions = writes[0].count;
+        const evidence = writes[1].count;
         try std.testing.expectEqual(@as(u64, pages), resolutions);
         try std.testing.expectEqual(@as(u64, pages), evidence);
         const stop_statements: u64 = if (count == 0) 12 else 14 + 2 * pages;
