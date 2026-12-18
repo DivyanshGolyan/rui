@@ -102,7 +102,7 @@ TODAY = "2026-11-17"
 class PinParsingTest(unittest.TestCase):
     def test_real_manifest_pins_and_sources(self):
         real = {pin.name: pin for pin in pins(MANIFEST.read_text())}
-        self.assertEqual(set(real), {"yaml", "translate_c", "sqlite", "nghttp2", "openssl", "vaxis"})
+        self.assertEqual(set(real), {"yaml", "translate_c", "sqlite", "nghttp2", "openssl", "vaxis", "pele"})
         sources = {name: tracked(pin) for name, pin in real.items()}
         self.assertEqual((sources["yaml"].kind, sources["yaml"].repo), ("tags", "yaml/libyaml"))
         self.assertIsNotNone(numbers(sources["yaml"].current))
@@ -118,6 +118,7 @@ class PinParsingTest(unittest.TestCase):
             self.assertIn(sources[name].current, real[name].url)
         self.assertIsNone(sources["translate_c"])
         self.assertIsNone(sources["vaxis"])
+        self.assertIsNone(sources["pele"])
 
     def test_only_dependency_entries_are_pins(self):
         self.assertEqual([pin.name for pin in pins(SMALL)], ["nghttp2", "openssl", "vaxis"])
