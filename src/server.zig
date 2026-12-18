@@ -3235,7 +3235,7 @@ test "Host settings fields decide fenced MySQL shutdown once at the return bound
         for ([_]bool{ false, true }) |mysql| {
             for ([_]bool{ false, true }) |early| {
                 for ([_]bool{ false, true }) |late| {
-                    var storage: store_module.Store = .{ .io = io, .engine = undefined, .selector = .{}, .changes = undefined };
+                    var storage: store_module.Store = .{ .mail = undefined, .io = io, .engine = undefined, .selector = .{}, .changes = undefined };
                     storage.engine = if (mysql) .{ .mysql = undefined } else .{ .sqlite = undefined };
                     storage.fenced.store(early, .release);
                     Probe.storage = &storage;

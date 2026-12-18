@@ -1291,10 +1291,11 @@ test "SL-3: Session list dates meaningful work transitions" {
             }
             try store_testing.exec(&store, "UPDATE session SET created_at=100 WHERE session_ref=?1", .{root.slice()});
             const child = try configureTestSession(&store, "sl3-owed-child");
-            try store_testing.exec(&store, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ root.slice(), child.slice() });
+            try store_testing.attach(&store, root.slice(), child.slice());
             try submitTestMessage(&store, &tmp, "sl3-owed-input", "sl3-owed-key", child.slice(), "work");
             try store_testing.exec(&store, "UPDATE admission SET admitted_at=300 WHERE command_key='sl3-owed-key'", .{});
             try shared_fixtures.refreshFrontierForTesting(&store, child.slice());
+            try store_testing.drainPeerMail(&store);
             try expectClock(&store, &tmp, root.slice(), 300);
         }
 
@@ -1741,9 +1742,10 @@ test "SL-6: a Session's one-statement work is its staged work, for every stage o
                     try submitTestMessage(storage, tmp, "sl6-parent-file", "sl6-parent-message", parent.slice(), "propose");
                     _ = (try storage.admitNextModelAttempt(.{})).?;
                     const child = try configureTestSessionAsk(storage, "sl6-child");
-                    try store_testing.exec(storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
+                    try store_testing.attach(storage, parent.slice(), child.slice());
                     try submitTestMessage(storage, tmp, "sl6-child-file", "sl6-child-message", child.slice(), "work");
                     _ = (try storage.admitNextModelAttempt(.{})).?;
+                    try store_testing.drainPeerMail(storage);
                     try stopForTesting(storage, parent.slice(), "sl6-parent-stop");
                     return parent;
                 },
@@ -1974,9 +1976,10 @@ test "SL-8: a creator subtree's rollup is its descendants' own rows, for every w
         fn stoppingWithChild(storage: *Store, tmp: *std.testing.TmpDir) !protocol.Bounded(protocol.max_session_bytes) {
             const parent = try live(storage, tmp, "sl8-parent");
             const child = try configureTestSessionAsk(storage, "sl8-attached");
-            try store_testing.exec(storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
+            try store_testing.attach(storage, parent.slice(), child.slice());
             try submitTestMessage(storage, tmp, "sl8-attached-file", "sl8-attached-message", child.slice(), "work");
             _ = (try storage.admitNextModelAttempt(.{})).?;
+            try store_testing.drainPeerMail(storage);
             var stop = try completeSessionStop("sl8-parent-stop", parent.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             return parent;

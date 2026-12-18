@@ -33,8 +33,31 @@ pub fn end(started: u64, phase: Phase, attempt: u64) void {
     enqueue(phase, attempt, started, now() -| started);
 }
 
-pub fn duration(phase: Phase, attempt: u64, ns: u64) void {
-    if (enabled()) enqueue(phase, attempt, now(), ns);
+pub fn recordAttempt(started: u64, elapsed: u64, id: u64, host: ?@import("profile_header.zig").Timing) void {
+    span(started, .client_attempt, id, elapsed);
+    const timing = host orelse return span(started, .host_unavailable, id, 0);
+    span(started, .host_queue, id, timing.queue_ns);
+    span(started, .host_handler, id, timing.handler_ns);
+    span(started, .host_store, id, timing.store_ns);
+}
+
+test "profile attempt keeps supplied client spans and emits either Host measurements or a gap" {
+    testStart();
+    defer testStop();
+    const started = begin();
+    recordAttempt(started + 50, 40, 12, .{ .queue_ns = 10, .handler_ns = 20, .store_ns = 15 });
+    recordAttempt(started, 100, 13, null);
+    var batch: Batch = .{};
+    try std.testing.expectEqual(0, take(&batch));
+    try std.testing.expectEqual(6, batch.len);
+    const phases = [_]Phase{ .client_attempt, .host_queue, .host_handler, .host_store, .client_attempt, .host_unavailable };
+    const durations = [_]u64{ 40, 10, 20, 15, 100, 0 };
+    for (batch.records[0..batch.len], phases, durations, 0..) |record, phase, ns, index| {
+        try std.testing.expectEqual(phase, record.phase);
+        try std.testing.expectEqual(ns, record.duration_ns);
+        try std.testing.expectEqual(@as(u64, if (index < 4) 12 else 13), record.attempt);
+        try std.testing.expectEqual(if (index == 0) started + 50 else if (index == 4) started else 0, record.start_ns);
+    }
 }
 
 fn enqueue(phase: Phase, attempt: u64, started: u64, ns: u64) void {
@@ -84,6 +107,15 @@ pub fn testStop() void {
     pending.len = 0;
 }
 
+pub fn testRecord(phase: Phase) ?Record {
+    while (busy.swap(true, .acquire)) std.atomic.spinLoopHint();
+    defer busy.store(false, .release);
+    for (pending.records[0..pending.len]) |record| {
+        if (record.phase == phase) return record;
+    }
+    return null;
+}
+
 pub fn testCount(phase: Phase) usize {
     while (busy.swap(true, .acquire)) std.atomic.spinLoopHint();
     defer busy.store(false, .release);
@@ -101,7 +133,7 @@ test "profile bounded producer reports lost measurements and ignores disabled sp
     defer testStop();
     end(0, .paint, 0);
     end(begin(), .input_route, 0);
-    for (0..capacity) |_| duration(.host_queue, 17, 500);
+    for (0..capacity) |_| span(begin(), .host_queue, 17, 500);
     try testing.expectEqual(0, testCount(.paint));
     try testing.expectEqual(1, testCount(.input_route));
     var batch: Batch = .{};
@@ -208,7 +240,7 @@ fn configure(io: Io, home: []const u8, action: storage.Action) !void {
         if (!std.mem.eql(u8, current, path)) return;
         if (enabled() and next.enabled and writing_generation.load(.acquire) == next.generation) return;
         if (!stopWriter()) reportFailure();
-        if (next.enabled) try startWriter(io, current, next.generation);
+        if (next.enabled) try startWriter(io, current, next.generation, .follow);
     }
 }
 
@@ -216,24 +248,34 @@ var terminal_path: ?[]const u8 = null;
 var worker: ?std.Thread = null;
 var stopping: Atomic(bool) = .init(false);
 
+const Recording = enum { follow, pinned };
+
 pub fn start(io: Io, home: []const u8) !void {
+    return startWithPolicy(io, home, .follow);
+}
+
+pub fn startPinned(io: Io, home: []const u8) !void {
+    return startWithPolicy(io, home, .pinned);
+}
+
+fn startWithPolicy(io: Io, home: []const u8, recording: Recording) !void {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try filePath(home, &buf);
     if (terminal_path != null) return error.AlreadyStarted;
     terminal_path = try std.heap.page_allocator.dupe(u8, path);
     errdefer stop();
     const current = try storage.status(io, path);
-    if (current.enabled) try startWriter(io, terminal_path.?, current.generation);
+    if (current.enabled) try startWriter(io, terminal_path.?, current.generation, recording);
 }
 
-fn startWriter(io: Io, path: []const u8, generation: u64) !void {
+fn startWriter(io: Io, path: []const u8, generation: u64, recording: Recording) !void {
     stopping.store(false, .release);
     unresolved.store(0, .release);
     degraded.store(false, .release);
-    since.store(now(), .release);
+    since.store(if (recording == .pinned) 0 else now(), .release);
     writing_generation.store(generation, .release);
     io.random(std.mem.asBytes(&participant));
-    worker = try @import("signal_stack.zig").spawn(.{}, run, .{ path, generation });
+    worker = try @import("signal_stack.zig").spawn(.{}, run, .{ path, generation, recording });
     active.store(true, .release);
 }
 
@@ -273,7 +315,7 @@ pub fn stopChecked() bool {
     return ok;
 }
 
-fn run(path: []const u8, initial: u64) void {
+fn run(path: []const u8, initial: u64, recording: Recording) void {
     var threaded: Io.Threaded = .init_single_threaded;
     defer threaded.deinit();
     const io = threaded.io();
@@ -288,7 +330,7 @@ fn run(path: []const u8, initial: u64) void {
         if (final) return;
         if (changed or ticks >= 10) {
             ticks = 0;
-            poll(io, path, &generation, &batch);
+            poll(io, path, &generation, &batch, recording);
         }
     }
 }
@@ -306,7 +348,7 @@ fn flush(io: Io, path: []const u8, generation: u64, batch: *Batch) bool {
     return false;
 }
 
-fn poll(io: Io, path: []const u8, generation: *u64, batch: *Batch) void {
+fn poll(io: Io, path: []const u8, generation: *u64, batch: *Batch, recording: Recording) void {
     const state = storage.status(io, path) catch {
         active.store(false, .release);
         failed(unresolved.load(.acquire));
@@ -316,6 +358,7 @@ fn poll(io: Io, path: []const u8, generation: *u64, batch: *Batch) void {
         active.store(false, .release);
         _ = take(batch);
         unresolved.store(0, .release);
+        if (recording == .pinned) return;
         generation.* = state.generation;
         writing_generation.store(state.generation, .release);
         since.store(now(), .release);
@@ -380,7 +423,7 @@ test "profile persistent append failure survives a successful poll and reports f
     for (1..3) |n| {
         end(begin(), .paint, 0);
         try t.expect(!flush(t.io, path, generation, &batch));
-        poll(t.io, path, &generation, &batch);
+        poll(t.io, path, &generation, &batch, .follow);
         try t.expect(writerFailed());
         try t.expectEqual(n, unresolved.load(.acquire));
     }
@@ -390,7 +433,7 @@ test "profile persistent append failure survives a successful poll and reports f
     try t.expect(!writerFailed());
     try t.expectEqual(2, (try storage.status(t.io, path)).dropped);
     try lock.lock(t.io, .exclusive);
-    poll(t.io, path, &generation, &batch);
+    poll(t.io, path, &generation, &batch, .follow);
     try t.expect(!enabled() and writerFailed());
     lock.unlock(t.io);
     try start(t.io, home);
@@ -419,7 +462,7 @@ test "profile live enable, flush on shutdown, private snapshot and restart" {
         span(prior, .host_handler, 10, 500);
         try t.expectEqual(0, testCount(.task_wait));
         try t.expectEqual(0, testCount(.host_handler));
-        duration(.host_handler, 21, 500);
+        span(begin(), .host_handler, 21, 500);
         end(begin(), .client_attempt, 21);
     }
     try start(t.io, home);

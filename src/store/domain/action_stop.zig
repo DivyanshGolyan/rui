@@ -111,7 +111,8 @@ pub const Stop = struct {
             switch (t.input.source) {
                 .model => |*m| r.read(action.core_facts, action.CoreNames.of().call(&m.binding), &t.source),
                 .command => |c| {
-                    command.lookupCommand(r, c.key.slice(), &t.saved);
+                    r.resetDeclarations();
+                    try command.lookupMutation(r, c.key.slice(), &t.saved);
                     if (session_id.valid(c.session.slice())) r.read(receiver, .{ .session = c.session.slice() }, &t.receiver);
                 },
             }

@@ -42,6 +42,7 @@ waker: Waker,
 tls_context: ?tls.Context,
 proxy_route: ?Origin.Route,
 env: Env,
+fail_poll: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
 
 pub const size = @sizeOf(Engine);
 pub const alignment = @alignOf(Engine);
@@ -327,7 +328,12 @@ pub fn cancel(self: *Engine, record: *Record) void {
             self.timers.remove(record);
         },
         .open => {
-            self.connectionOf(record).detach(record);
+            const connection = self.connectionOf(record);
+            connection.detach(record);
+            if (connection_state.upkeep(connection.state, connection.inFlight()) == .close) {
+                connection.close(.abrupt);
+                self.trimTable();
+            }
             self.timers.remove(record);
         },
         .finished => {
@@ -417,6 +423,7 @@ pub fn drive(self: *Engine, receiver: Receiver) http.DriveError!void {
 fn pollReadiness(self: *Engine) http.DriveError!void {
     const count = self.fillPollfds();
     if (count == 0) return;
+    if (@import("builtin").is_test and self.fail_poll) return error.PollFailed;
     while (true) {
         const result = std.c.poll(self.pollfds.usable()[1..].ptr, @intCast(count), 0);
         if (result >= 0) break;

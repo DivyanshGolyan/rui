@@ -833,20 +833,18 @@ fn PlanWaiting(comptime Refusal: type) type {
         none,
         read,
         abandon,
-        queued,
         reconcile,
         last: store_access.WritePass(Refusal),
         commit: store_access.WritePass(Refusal),
 
         const Self = @This();
-        const Event = enum { read, queued, reconcile, last, commit, abandon, received };
+        const Event = enum { read, reconcile, last, commit, abandon, received };
 
         fn on(waiting: *Self, event: Event) void {
             std.debug.assert((waiting.* == .none) == (event != .received));
             waiting.* = switch (event) {
                 .read => .read,
                 .abandon => .abandon,
-                .queued => .queued,
                 .reconcile => .reconcile,
                 .last => .{ .last = .{} },
                 .commit => .{ .commit = .{} },
@@ -1056,7 +1054,7 @@ pub fn Plan(comptime T: type) type {
                                 if (moves) {
                                     writer.openedCall(value.opened_call);
                                     reconciled = true;
-                                    switch (if (writer.store.usesSessionMail()) @as(@TypeOf(value.obligation()), .unknown) else value.obligation()) {
+                                    switch (value.obligation()) {
                                         .unchanged => {},
                                         .changed => |change| plan.obligations.add(change),
                                         .unknown => {
@@ -1135,7 +1133,7 @@ pub fn Plan(comptime T: type) type {
             follow: Follow,
             unknown: [rsql.HeadsRead.capacity]@import("../change_ring.zig").Id,
             pending: usize,
-            ancestors: if (moves) union { walk: T.Reconcile.WalkSet, edges: if (builtin.is_test) ReconcileSet.Edges else void } else void,
+            ancestors: if (moves) union { walk: if (builtin.is_test) T.Reconcile.WalkSet else void, edges: ReconcileSet.Edges } else void,
             waiting: PlanWaiting(Writer.Error),
             cleanup: store_access.Abandon,
             reason: anyerror,
@@ -1184,7 +1182,7 @@ pub fn Plan(comptime T: type) type {
                     .none => true,
                     .abandon => r.cleanup.answered(),
                     .read => r.reader.answered(),
-                    .queued, .reconcile, .last, .commit => r.writer.answered(),
+                    .reconcile, .last, .commit => r.writer.answered(),
                 };
             }
 
@@ -1193,7 +1191,7 @@ pub fn Plan(comptime T: type) type {
                     .none => {},
                     .abandon => r.cleanup.awaitAnswer(),
                     .read => r.reader.awaitAnswer(),
-                    .queued, .reconcile, .last, .commit => r.writer.awaitAnswer(),
+                    .reconcile, .last, .commit => r.writer.awaitAnswer(),
                 }
             }
 
@@ -1241,24 +1239,16 @@ pub fn Plan(comptime T: type) type {
                         defer r.closeReader();
                         try r.plan.checkRead(r);
                     },
-                    .queued, .reconcile => if (moves) {
+                    .reconcile => if (moves) {
                         r.waiting.on(.received);
                         r.writer.receivePass(null);
                         if (r.writer.failure) |err| return err;
-                        if (builtin.is_test and r.writer.usesSessionMail()) {
-                            if (waiting == .reconcile) {
-                                try ReconcileSet.settleEdges(&r.writer, &r.ancestors.edges, Head.ObligationStatement);
-                                return r.sendCommit();
-                            }
-                            r.ancestors = .{ .edges = .{} };
-                            ReconcileSet.queueEdges(&r.writer, &r.ancestors.edges, r.unknown[0..r.pending]);
-                        } else {
-                            if (waiting == .reconcile) try r.ancestors.walk.settle(&r.writer, Head.ObligationStatement);
-                            if (!r.ancestors.walk.queue(&r.writer)) return r.sendCommit();
+                        if (!builtin.is_test or r.writer.usesSessionMail()) {
+                            try ReconcileSet.settleEdges(&r.writer, &r.ancestors.edges, Head.ObligationStatement);
+                            return r.sendCommit();
                         }
-                        r.writer.sendPass();
-                        r.hold(.reconcile);
-                        return null;
+                        try r.ancestors.walk.settle(&r.writer, Head.ObligationStatement);
+                        return r.sendWalk();
                     } else unreachable,
                     .last => {
                         if (r.writer.resumeWrites(&r.waiting.last, &r.survey, r.follow.read, .last)) {
@@ -1281,17 +1271,29 @@ pub fn Plan(comptime T: type) type {
                         return r.scatter();
                     },
                 }
-                if (waiting == .last) return r.sendCommit();
-                if (!try r.plan.stage(r)) return r.scatter();
-                if (moves and r.pending != 0) {
-                    r.ancestors = .{ .walk = undefined };
-                    r.ancestors.walk.start(r.unknown[0..r.pending]);
+                if (waiting == .last) {
+                    if (!moves or r.pending == 0) return r.sendCommit();
+                    if (builtin.is_test and !r.writer.usesSessionMail()) {
+                        r.ancestors = .{ .walk = undefined };
+                        r.ancestors.walk.start(r.unknown[0..r.pending]);
+                        return r.sendWalk();
+                    }
+                    r.ancestors = .{ .edges = .{} };
+                    ReconcileSet.queueEdges(&r.writer, &r.ancestors.edges, r.unknown[0..r.pending]);
                     r.writer.sendPass();
-                    r.hold(.queued);
-                } else {
-                    r.hold(.last);
-                    r.writer.sendLastWrites(&r.waiting.last, &r.survey, r.follow.read);
+                    r.hold(.reconcile);
+                    return null;
                 }
+                if (!try r.plan.stage(r)) return r.scatter();
+                r.hold(.last);
+                r.writer.sendLastWrites(&r.waiting.last, &r.survey, r.follow.read);
+                return null;
+            }
+
+            fn sendWalk(r: *Resumable) ?(Error!Selection) {
+                if (!r.ancestors.walk.queue(&r.writer)) return r.sendCommit();
+                r.writer.sendPass();
+                r.hold(.reconcile);
                 return null;
             }
 

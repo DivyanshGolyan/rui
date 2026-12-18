@@ -33,7 +33,6 @@ const inbox_gone = blk: {
 test "inbox_gone references are exactly the session inbox columns" {
     const want = [_][]const u8{
         "session_inbox(target_ref)->session",
-        "session_inbox(source_ref)->session",
     };
     try std.testing.expectEqual(want.len, inbox_gone.len);
     for (want) |name| {

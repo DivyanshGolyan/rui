@@ -90,8 +90,9 @@ const Selection = struct {
         self.* = .{ .cause = try mail_value.StopCause.decode(item.value.small) };
         const target = &item.address.pair.to;
         const effect = try std.fmt.bufPrint(&self.buffer, key.reserved_prefix ++ "stop/{d}/{d}", .{ target.id, item.address.id });
-        self.command = .{ .input = .{ .scratch = &self.cancellations, .session = &target.ref, .key = effect, .digest = undefined } };
-        std.crypto.hash.sha2.Sha256.hash(effect, &self.command.input.digest, .{});
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(effect, &digest, .{});
+        self.command = .{ .input = .{ .scratch = &self.cancellations, .session = &target.ref, .key = effect, .digest = digest } };
     }
 
     fn step(self: *Selection, r: anytype) !mail.Stage {
@@ -163,10 +164,10 @@ const EdgeChanges = struct {
 
 const content = @import("content.zig");
 const transition = @import("../transition.zig");
-const held_head = rsql.Read(.{
+pub const held_head = rsql.Read(.{
     .sql = "SELECT p.source_ref,p.source_birth,p.turn_id,p.order_id,p.kind,p.since," ++ content.Field.columns("c", "p.frame_content_id") ++
         " FROM pending_child_result p @index(pending_child_result_order) JOIN session s ON s.session_ref=p.target_ref AND s.birth_id=p.target_birth " ++
-        content.Field.join("c", "p.frame_content_id") ++ "WHERE p.target_ref=?1 AND p.target_birth=?2 ORDER BY p.order_id LIMIT 1",
+        content.Field.join("c", "p.frame_content_id") ++ "WHERE p.delivered IS NULL AND p.target_ref=?1 AND p.target_birth=?2 ORDER BY p.order_id LIMIT 1",
     .Args = struct { target: []const u8, birth: u64 },
     .Row = struct {
         source_ref: Ref,
@@ -184,7 +185,7 @@ const held_head = rsql.Read(.{
     .cardinality = .optional,
 });
 const release = rsql.Write(.{
-    .sql = "DELETE FROM pending_child_result WHERE target_ref=?1 AND target_birth=?2 AND source_ref=?3 AND source_birth=?4 AND turn_id=?5 AND order_id=?6",
+    .sql = "UPDATE pending_child_result SET delivered=1 WHERE delivered IS NULL AND target_ref=?1 AND target_birth=?2 AND source_ref=?3 AND source_birth=?4 AND turn_id=?5 AND order_id=?6",
     .Args = struct { target: []const u8, birth: u64, source: []const u8, child: u64, turn: u64, id: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
@@ -251,10 +252,8 @@ pub const Drain = struct {
 
 const credit = @import("../mail_ready.zig").credit;
 const ready_targets = rsql.Read(.{
-    .sql = "SELECT DISTINCT p.target_ref,p.target_birth FROM pending_child_result p @index(pending_child_result_order) " ++
-        "JOIN session s ON s.session_ref=p.target_ref AND s.birth_id=p.target_birth " ++
-        "WHERE p.target_ref>?1 AND NOT (" ++ @import("history_import.zig").importOpenSql("s") ++ ") AND (" ++
-        @import("archive_membership.zig").stateSql("s") ++ ")<>'archiving' ORDER BY p.target_ref LIMIT 16",
+    .sql = "SELECT target_ref,target_birth FROM pending_child_result @index(pending_child_result_order) " ++
+        "WHERE delivered IS NULL AND target_ref>?1 ORDER BY target_ref,target_birth,order_id LIMIT 16",
     .Args = struct { after: Ref },
     .Row = struct { target_ref: Ref, target_birth: rsql.Positive },
     .cardinality = .{ .at_most = credit },
@@ -278,12 +277,15 @@ pub const DiscoverHeld = struct {
             r.read(ready_targets, .{ .after = if (self.input) |id| .{ .bytes = id, .len = id.len } else .{} }, &self.rows);
             return .{ .round = .page };
         }
-        var result: Result = .{ .len = self.rows.len };
-        for (self.rows.slice(), 0..) |*row, i| {
+        var result: Result = .{ .len = 0 };
+        for (self.rows.slice()) |*row| {
             if (!session_id.valid(row.target_ref.slice())) return error.CorruptStore;
-            result.targets[i] = .{ .ref = row.target_ref.bytes, .id = row.target_birth.get() };
+            const target: protocol.Birth = .{ .ref = row.target_ref.bytes, .id = row.target_birth.get() };
+            if (result.len > 0 and result.targets[result.len - 1].eql(target)) continue;
+            result.targets[result.len] = target;
+            result.len += 1;
         }
-        if (result.len == credit) result.after = result.targets[credit - 1].ref;
+        if (self.rows.len == credit) result.after = result.targets[result.len - 1].ref;
         return .{ .done = result };
     }
 };

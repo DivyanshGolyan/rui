@@ -497,7 +497,7 @@ pub const SubmitMessage = struct {
         if (t.input.plan) |plan| {
             try plan.prepare(&command.configuration.?);
             message.saved = null;
-        } else lookupCommand(r, command.key.slice(), &message.saved);
+        } else try lookupMutation(r, command.key.slice(), &message.saved);
         if (command.configuration) |*configuration| {
             try configuration_domain.prepareConfiguration(r, "", configuration, t.creation, t.input.tools, t.input.plan != null);
         } else {
@@ -1120,7 +1120,7 @@ const MessageAction = struct {
     }
 };
 
-const MessagePost = struct {
+pub const MessagePost = struct {
     binding: MessageAction,
     content_id: u64,
     length: u64,
@@ -1287,7 +1287,8 @@ const OutcomeFacts = struct {
     confirmation: bool,
 };
 
-const ending_columns = "t.outcome_code,t.outcome_content_id,c.digest,c.byte_length," ++ turn_domain.report_columns ++ "," ++
+const outcome_columns = "t.outcome_code,t.outcome_content_id,c.digest,c.byte_length," ++ turn_domain.report_columns;
+const ending_columns = outcome_columns ++ "," ++
     "EXISTS(SELECT 1 FROM command st WHERE st.selected_turn_id=t.turn_id) AS stopped," ++
     TurnOutcome.confirmsParentSql("t") ++ " AS confirmation ";
 
@@ -1301,10 +1302,10 @@ const ending_facts = rsql.Read(.{
 });
 
 const closing = rsql.Read(.{
-    .sql = "SELECT s.birth_id,s.parent_ref,s.parent_seq,t.operation_id,t.outcome_at,m.admitted_at," ++ ending_columns ++
-        "FROM turn t JOIN session s ON s.session_ref=t.session_ref JOIN admission m ON m.session_ref=t.session_ref AND m.admission_id=t.first_admission_id " ++ content_domain.Field.join("c", "t.outcome_content_id") ++
-        "WHERE t.turn_id=?1 AND t.session_ref=?2 AND t.outcome_code IS NOT NULL",
-    .Args = struct { turn_id: u64, sender: []const u8 },
+    .sql = "SELECT s.birth_id,s.parent_ref,s.parent_seq,t.operation_id,t.outcome_at,m.admitted_at," ++ outcome_columns ++
+        " FROM @rows(?1) k JOIN turn t ON t.turn_id=k.turn AND t.session_ref=k.session JOIN session s ON s.session_ref=k.session JOIN admission m ON m.session_ref=t.session_ref AND m.admission_id=t.first_admission_id " ++ content_domain.Field.join("c", "t.outcome_content_id") ++
+        "WHERE t.outcome_code IS NOT NULL",
+    .Args = rsql.RowListOf(struct { turn: u64, session: [session_id.bytes]u8 }, 1),
     .Row = struct {
         birth_id: rsql.Positive,
         parent_ref: ?Bounded(session_id.bytes),
@@ -1320,8 +1321,6 @@ const closing = rsql.Read(.{
         outcome_report_message: ?Bounded(failure_report.max_stored_bytes),
         outcome_report_code_cut: bool,
         outcome_report_message_cut: bool,
-        stopped: bool,
-        confirmation: bool,
     },
     .cardinality = .one,
 });
@@ -1347,15 +1346,25 @@ pub const FrozenResult = struct {
 
 pub const Publication = struct {
     pub const Read = closing;
+    pub const Stop = rsql.Read(.{
+        .sql = "SELECT max(parent_caused) AS parent FROM command @index(command_stop_turn) WHERE selected_turn_id=?1",
+        .Args = struct { turn: u64 },
+        .Row = struct { parent: ?bool },
+        .cardinality = .one,
+    });
     pair: protocol.Pair = undefined,
     buf: [2048]u8 = undefined,
     bytes: []const u8 = undefined,
     held: content_domain.Import = undefined,
 
-    pub fn freeze(self: *Publication, sender: [session_id.bytes]u8, turn: u64, row: *const Read.Row) !bool {
+    pub fn freeze(self: *Publication, sender: [session_id.bytes]u8, turn: u64, row: *const Read.Row, stop: Publication.Stop.Row) !bool {
         const parent = row.parent_ref orelse return false;
         var value: FrozenResult = .{ .origin = .{ .ref = sender, .id = row.birth_id.get() }, .turn = turn, .operation = row.operation_id.get(), .at = row.outcome_at.get(), .since = row.admitted_at.get(), .facts = undefined };
-        inline for (comptime std.meta.fieldNames(OutcomeFacts)) |name| @field(value.facts, name) = @field(row, name);
+        inline for (comptime std.meta.fieldNames(OutcomeFacts)) |name| {
+            if (@hasField(Read.Row, name)) @field(value.facts, name) = @field(row, name);
+        }
+        value.facts.stopped = stop.parent != null;
+        value.facts.confirmation = (stop.parent orelse false) and (try TurnOutcome.decode(row.outcome_code.slice(), if (row.outcome_content_id) |id| @intCast(id) else null)) == .cancelled;
         try value.validate();
         var arena: std.heap.FixedBufferAllocator = .init(&self.buf);
         self.bytes = @import("frozen_creation.zig").encode(arena.allocator(), &value) catch return error.CorruptStore;
@@ -1413,7 +1422,7 @@ pub fn loadPayload(a: anytype, mail: *peer.Envelope) !void {
     if (found.get()) mail.ending = try endingPayload(&row);
 }
 
-fn endingPayload(row: *const ending_facts.Row) !peer.Ending {
+pub fn endingPayload(row: *const ending_facts.Row) !peer.Ending {
     const outcome = try TurnOutcome.decode(row.outcome_code.slice(), if (row.outcome_content_id) |id| @intCast(id) else null);
     const information = message_admission.Information.fromCommand(row.confirmation);
     var payload: peer.Ending = .{ .wakes = information.wakes() };
@@ -1460,7 +1469,7 @@ const finish_input = rsql.Write(.{
 
 const dependency = rsql.Read(.{
     .sql = "SELECT EXISTS(SELECT 1 FROM action_operation a @index(action_operation_open) WHERE a.session_ref=?1 AND a.resolved_at=0 AND a.peer_outbox_id IS NOT NULL) AS claimed," ++
-        "EXISTS(SELECT 1 FROM pending_child_result p WHERE p.target_ref=?1 AND p.target_birth=?2 AND p.source_ref=?3 AND p.source_birth=?4) AS earlier",
+        "EXISTS(SELECT 1 FROM pending_child_result p WHERE p.delivered IS NULL AND p.target_ref=?1 AND p.target_birth=?2 AND p.source_ref=?3 AND p.source_birth=?4) AS earlier",
     .Args = struct { target: []const u8, birth: u64, source: []const u8, child: u64 },
     .Row = struct { claimed: bool, earlier: bool },
     .cardinality = .one,
@@ -1498,7 +1507,6 @@ pub const ReceiveResult = struct {
             self.saved = try @import("frozen_creation.zig").decode(r.declarationArena(), bytes, FrozenResult);
             if (kind != .event and !address.pair.from.eql(self.saved.origin)) return error.CorruptStore;
             self.payload = try endingPayload(&self.saved.facts);
-            if (kind == .input and !self.payload.wakes) return error.CorruptStore;
             if (self.draining) |held| {
                 if (!self.payload.wakes or held.turn != self.saved.turn or held.since != self.saved.since) return error.CorruptStore;
             } else if (self.payload.wakes and kind != .event) {
@@ -1516,6 +1524,12 @@ pub const ReceiveResult = struct {
         } else {
             const parent = if (self.receiver) |*row| row else return error.CorruptStore;
             const wakes = self.payload.wakes and kind != .event;
+            if (wakes and self.payload.answer != null and self.admission.message.found == null) {
+                self.payload = .{ .wakes = true };
+                try self.payload.text.set(unavailable_answer_text);
+                self.admission.prepare(r, &self.payload);
+                return .effects;
+            }
             if (wakes and (self.blocked_by.earlier or (parent.archive_state == .archiving and self.blocked_by.claimed))) {
                 r.write(retain_result, .{ .target = &target.ref, .birth = target.id, .source = &self.saved.origin.ref, .child = self.saved.origin.id, .turn = self.saved.turn, .id = address.id, .kind = kind, .content = handle.content_id, .since = self.saved.since });
                 r.obligationsChanged(parent.session);
@@ -1864,7 +1878,6 @@ pub const FrozenInstall = struct {
             .instructions_updated = true,
             .beside = &request.settings,
         };
-        if (!r.usesSessionMail()) (try r.positions(applied.head)).new_leaf = true;
         return .{ .applied = applied };
     }
 
@@ -1946,7 +1959,7 @@ pub const StartAgent = struct {
         io: std.Io,
         served: *const provider_route.Served,
         tools: *const store_core.HostTools,
-        binding: *const action_domain.ActionAttemptBinding,
+        binding: action_domain.ActionAttemptBinding,
         caller: []const u8,
         task: []const u8,
         attached: bool,
@@ -1984,7 +1997,7 @@ pub const StartAgent = struct {
     fn post(t: *StartAgent, r: *transition.Round(StartAgent)) !transition.Next(StartAgent) {
         const plan = t.input.plan.?;
         if (!try plan.post(r)) return .{ .round = .post };
-        try action_domain.claimPeerAction(r, t.input.binding.*, t.facts.?.session, plan.posted.?.id);
+        try action_domain.claimPeerAction(r, t.input.binding, t.facts.?.session, plan.posted.?.id);
         return .commit;
     }
 
@@ -2012,7 +2025,7 @@ pub const StartAgent = struct {
 
     noinline fn start(t: *StartAgent, r: *transition.Round(StartAgent)) !transition.Next(StartAgent) {
         r.resetDeclarations();
-        const binding = t.input.binding;
+        const binding = &t.input.binding;
         const configuration = t.input.configuration;
         t.key = startAgentKey(&t.key_buffer, binding.action_id);
         const names: action_domain.CoreNames = .of();
@@ -2183,7 +2196,7 @@ pub const StartAgent = struct {
             .sized = t.outcome.sized(),
             .shown = t.shown(),
         } else .refused(outcome_id, t.outcome.sized());
-        try action_domain.queueLocalResolution(r, t.input.binding.*, t.facts.?.session, result, t.facts.?.background, null);
+        try action_domain.queueLocalResolution(r, t.input.binding, t.facts.?.session, result, t.facts.?.background, null);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
     }
@@ -2328,7 +2341,7 @@ pub const Configure = struct {
         if (t.input.plan) |plan| {
             try plan.prepare(&command.configuration);
             t.state.saved = null;
-        } else lookupCommand(r, command.key.slice(), &t.state.saved);
+        } else try lookupMutation(r, command.key.slice(), &t.state.saved);
         try configuration_domain.prepareConfiguration(r, command.session.slice(), &command.configuration, t.reads, t.input.tools, t.input.plan != null);
         if (command.session.len != 0) {
             readTarget(r, command.session.slice(), &t.target);
@@ -2800,7 +2813,12 @@ pub const StopSession = struct {
     pub fn select(t: *StopSession, r: anytype, ran: ?rounds.At, relay: ?@import("../mail_value.zig").StopCause) !transition.Next(StopSession) {
         const at = ran orelse {
             const session = t.input.session;
-            lookupCommand(r, t.input.key, &t.saved);
+            if (relay != null or t.input.incoming != null) {
+                lookupCommand(r, t.input.key, &t.saved);
+            } else {
+                r.resetDeclarations();
+                try lookupMutation(r, t.input.key, &t.saved);
+            }
             if (t.input.incoming) |mail| t.recipient.read(r, mail);
             if (session_id.valid(session)) {
                 r.read(stop_target, .{ .session = session }, &t.target);
@@ -3342,7 +3360,8 @@ pub const ArchiveSession = struct {
             const session = t.command.session.slice();
             if (ran == null) {
                 t.digest = t.command.semanticDigest();
-                lookupCommand(r, key, &t.saved);
+                r.resetDeclarations();
+                try lookupMutation(r, key, &t.saved);
                 readTarget(r, session, &t.target);
                 return .{ .round = .facts };
             }
@@ -3522,7 +3541,8 @@ pub fn SaveSessionControl(comptime kind: cli_value.CommandKind) type {
             const session = request.session.slice();
             const at = ran orelse {
                 t.digest = request.semanticDigest();
-                lookupCommand(r, key, &t.saved);
+                r.resetDeclarations();
+                try lookupMutation(r, key, &t.saved);
                 return .{ .round = .saved };
             };
             if (at == .saved) {
@@ -3689,7 +3709,8 @@ pub const InterruptModel = struct {
         const session = command.session.slice();
         const at = ran orelse {
             t.digest = command.semanticDigest();
-            lookupCommand(r, command.key.slice(), &t.saved);
+            r.resetDeclarations();
+            try lookupMutation(r, command.key.slice(), &t.saved);
             if (validId(command.turn_id) and validId(command.operation_id)) {
                 readTarget(r, session, &t.target);
                 if (session_id.valid(session)) {
@@ -3853,7 +3874,8 @@ pub const DecidePermission = struct {
         const session = command.session.slice();
         if (ran == null) {
             t.digest = command.semanticDigest();
-            lookupCommand(r, command.key.slice(), &t.saved);
+            r.resetDeclarations();
+            try lookupMutation(r, command.key.slice(), &t.saved);
             if (t.input.target) |*target| if (target.action_session) |*ref| {
                 r.read(decision_action, .{ .action_id = command.action_id, .session = ref.slice() }, &t.action);
                 if (t.input.denial_reason == null) r.read(external_decision_eligible, .{ .action_id = command.action_id, .session = ref.slice() }, &t.external_eligible);
@@ -3940,7 +3962,7 @@ fn Replay(comptime Rejection: type) type {
     };
 }
 
-const command_by_key = "SELECT kind,target,input_digest,accepted,code,revision,created,primary_content_id,missing_settings FROM command WHERE command_key=?1";
+const command_by_key = "SELECT kind,target,input_digest,accepted,code,revision,created,primary_content_id,missing_settings,0 AS claimed_key FROM command WHERE command_key=?1";
 const target_command = rsql.Read(.{
     .sql = command_by_key ++ " AND target=?2",
     .Args = struct { key: []const u8, target: []const u8 },
@@ -3961,9 +3983,28 @@ pub const saved_command = rsql.Read(.{
         created: bool,
         primary_content_id: ?rsql.Positive,
         missing_settings: ?u8,
+        claimed_key: bool,
     },
     .cardinality = .optional,
 });
+
+const mutation_key = rsql.Read(.{
+    .sql = "SELECT coalesce(c.kind,0) AS kind,coalesce(c.target,b.target_ref) AS target,coalesce(c.input_digest,b.input_digest) AS input_digest," ++
+        "coalesce(c.accepted,0) AS accepted,coalesce(c.code,'') AS code,coalesce(c.revision,0) AS revision,coalesce(c.created,0) AS created," ++
+        "c.primary_content_id,c.missing_settings,c.command_key IS NULL AS claimed_key FROM @rows(?1) k " ++
+        "LEFT JOIN command c ON c.command_key=k.command_key LEFT JOIN birth_reservation b ON b.command_key=k.command_key " ++
+        "WHERE c.command_key IS NOT NULL OR b.command_key IS NOT NULL",
+    .Args = rsql.RowListOf(struct { command_key: rsql.RowText(idempotency_key.max_bytes) }, 1),
+    .Row = saved_command.Row,
+    .cardinality = .optional,
+});
+
+pub noinline fn lookupMutation(r: anytype, key: []const u8, destination: *saved_command.Result) !void {
+    const keys = try r.declarationArena().create(mutation_key.Args.Buffer);
+    keys.* = .{};
+    keys.add(.{ .command_key = .{ .bytes = key } });
+    r.read(mutation_key, keys.args(), destination);
+}
 
 fn savedMissing(saved: *const saved_command.Result) error{CorruptStore}!?required_settings.Missing {
     const row = if (saved.*) |*row| row else return error.CorruptStore;
@@ -3979,6 +4020,7 @@ pub noinline fn lookupCommand(a: anytype, key: []const u8, destination: *saved_c
 
 fn savedAnswer(saved: *const saved_command.Result) error{CorruptStore}!?ExistingCommand {
     const row = if (saved.*) |*row| row else return null;
+    if (row.claimed_key) return null;
     return .{
         .kind = command_replay.kindOf(row.kind) orelse return error.CorruptStore,
         .target = row.target,
@@ -3998,6 +4040,7 @@ pub fn classify(
     target: []const u8,
     digest: *const [32]u8,
 ) error{CorruptStore}!Replay(Rejection) {
+    if (saved.*) |*row| if (row.claimed_key) return .conflict;
     const existing = try savedAnswer(saved);
     const facts: ?command_replay.Saved = if (existing) |*row| .{
         .kind = row.kind,

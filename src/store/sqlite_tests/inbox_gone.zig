@@ -63,6 +63,7 @@ test "an approval forward with a gone endpoint is closed as gone once and later 
         defer tmp.cleanup();
         var storage: Store = undefined;
         try testingStore(&storage, &tmp, std.testing.io);
+        storage.testing_legacy_mail = true;
         defer storage.close() catch unreachable;
         const absent = try forwardPair(&storage, &tmp, .approval, "inbox-gone-a");
         const present = try forwardPair(&storage, &tmp, .approval, "inbox-gone-b");
@@ -97,6 +98,7 @@ test "child ending relay needs no payload after the origin disappears" {
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
+    storage.testing_legacy_mail = true;
     defer storage.close() catch unreachable;
     const pair = try forwardPair(&storage, &tmp, .ending, "relay-gone");
     const root = try configureTestSession(&storage, "relay-root");
@@ -122,6 +124,7 @@ test "a child ending with a gone endpoint answers gone once and later endings ru
         defer tmp.cleanup();
         var storage: Store = undefined;
         try testingStore(&storage, &tmp, std.testing.io);
+        storage.testing_legacy_mail = true;
         defer storage.close() catch unreachable;
         const pair = try forwardPair(&storage, &tmp, .ending, "inbox-gone-ending");
         const later = LinkPair{
@@ -161,6 +164,7 @@ test "a pending stop of a gone child is closed as gone and later core work runs"
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
+    storage.testing_legacy_mail = true;
     defer storage.close() catch unreachable;
     const parent = try configureTestSession(&storage, "inbox-gone-skip-parent");
     const first = try configureTestSession(&storage, "inbox-gone-skip-first");
@@ -189,6 +193,7 @@ test "a pending stop whose cause is gone still stops the child" {
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
+    storage.testing_legacy_mail = true;
     defer storage.close() catch unreachable;
     const parent = try configureTestSession(&storage, "inbox-gone-cause-parent");
     const child = try configureTestSession(&storage, "inbox-gone-cause-child");
@@ -209,6 +214,7 @@ test "a Turn ending under a gone parent publishes mail that answers gone" {
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
+    storage.testing_legacy_mail = true;
     defer storage.close() catch unreachable;
     const parent = try configureTestSession(&storage, "inbox-gone-turn-parent");
     const child = try configureTestSession(&storage, "inbox-gone-turn-child");
@@ -238,6 +244,7 @@ test "a pending forward from a gone child no longer holds its target's obligatio
         defer tmp.cleanup();
         var storage: Store = undefined;
         try testingStore(&storage, &tmp, std.testing.io);
+        storage.testing_legacy_mail = true;
         defer storage.close() catch unreachable;
         const pair = try forwardPair(&storage, &tmp, kind, "inbox-gone-owed");
         try tests.refreshFrontierForTesting(&storage, pair.parent.slice());
@@ -256,6 +263,7 @@ test "a delivered forward from a gone child stays in its target's feed" {
         defer tmp.cleanup();
         var storage: Store = undefined;
         try testingStore(&storage, &tmp, std.testing.io);
+        storage.testing_legacy_mail = true;
         defer storage.close() catch unreachable;
         const pair = try forwardPair(&storage, &tmp, kind, "inbox-gone-feed");
         if (kind == .ending) {
@@ -280,6 +288,7 @@ test "approval mail rechecks both births and the original Action after pick, inc
         defer tmp.cleanup();
         var storage: Store = undefined;
         try testingStore(&storage, &tmp, std.testing.io);
+        storage.testing_legacy_mail = true;
         defer storage.close() catch unreachable;
         const pair = try forwardPair(&storage, &tmp, .approval, "approval-birth");
         const root = try configureTestSession(&storage, "approval-birth-root");
@@ -302,11 +311,12 @@ test "approval mail rechecks both births and the original Action after pick, inc
     }
 }
 
-test "opening places legacy approvals once and sends only remaining hops by mail" {
+test "the Host places converted approvals once and sends only remaining hops by mail" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
+    storage.testing_legacy_mail = true;
     defer storage.close() catch unreachable;
     const pair = try forwardPair(&storage, &tmp, .approval, "approval-legacy");
     const root = try configureTestSession(&storage, "approval-legacy-root");
@@ -318,12 +328,14 @@ test "opening places legacy approvals once and sends only remaining hops by mail
     var decision: protocol.PermissionDecisionCommand = .{ .session = pair.parent, .action_id = action };
     try decision.key.set("approval-unpositioned");
     try std.testing.expectEqual(.target_mismatch, storage.decidePermission(&decision, .{}).rejected.code);
-    for (0..2) |_| {
+    try store_testing.convertMail(&storage);
+    for (0..2) |index| {
         try storage.close();
         try testingStore(&storage, &tmp, std.testing.io);
-        try std.testing.expectEqual(1, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE source_id=?1 AND position IS NOT NULL AND outcome='applied'", .{action}));
-        try std.testing.expectEqual(1, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE source_id=9999 AND position IS NULL AND outcome='gone'", .{}));
-        try std.testing.expectEqual(1, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE kind='approval' AND sender_ref=?1 AND target_ref=?2 AND origin_ref=?3", .{ pair.parent.slice(), root.slice(), pair.child.slice() }));
+        try std.testing.expectEqual(index, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE target_ref=?1 AND source_id=?2 AND position IS NOT NULL AND outcome='applied'", .{ pair.parent.slice(), action }));
+        try store_testing.drainPeerMail(&storage);
+        try std.testing.expectEqual(0, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE source_id=9999", .{}));
+        try std.testing.expectEqual(1, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_mail WHERE kind='approval' AND sender_ref=?1 AND target_ref=?2 AND delivered=1", .{ pair.parent.slice(), root.slice() }));
     }
     try std.testing.expect(storage.decidePermission(&decision, .{}).rejected.replayed);
     try decision.key.set("approval-positioned");
@@ -342,6 +354,7 @@ test "queued approvals precede the quiet ending and do not keep the parent owing
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
+    storage.testing_legacy_mail = true;
     defer storage.close() catch unreachable;
     const pair = try forwardPair(&storage, &tmp, .approval, "approval-quiet");
     const first = (try storage.nextDelivery()).?;

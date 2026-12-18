@@ -29,7 +29,7 @@ const ApprovalTrace = struct {
         const trace: *ApprovalTrace = @ptrCast(@alignCast(context.?));
         const sql = std.mem.span(@as([*:0]const u8, @ptrCast(text.?)));
         const inside = c.sqlite3_get_autocommit(trace.database) == 0;
-        if (std.mem.indexOf(u8, sql, "session_inbox") != null and std.mem.indexOf(u8, sql, "f.position IS NOT NULL") != null) {
+        if (std.mem.indexOf(u8, sql, "session_inbox") != null and (std.mem.indexOf(u8, sql, "f.position IS NOT NULL") != null or std.mem.indexOf(u8, sql, "f.position=k.position") != null)) {
             trace.positioned_reads += 1;
             if (inside) trace.transactional_reads += 1;
         }
@@ -70,7 +70,7 @@ test "K4 ancestor approvals preserve origin and require delivered authority" {
         const page = try store_core.activityPageForTesting(&storage, .{ .session = session, .kinds = .initOne(.approval_requested) });
         try std.testing.expectEqual(own.count, page.count);
         for (page.items[0..page.count], own.items[0..own.count]) |actual, expected| {
-            try std.testing.expectEqualDeep(expected.value.approval_requested, actual.value.approval_requested);
+            try store_testing.expectApproval(expected.value.approval_requested, actual.value.approval_requested);
             try std.testing.expectEqualStrings(child.slice(), actual.value.approval_requested.session.slice());
         }
     }
@@ -91,7 +91,7 @@ test "K4 ancestor approvals preserve origin and require delivered authority" {
         try std.testing.expectEqual(1, trace.receipts);
         try std.testing.expectEqual(1, trace.authorizations);
         const history = try store_core.activityPageForTesting(&storage, .{ .session = root, .kinds = .initOne(.approval_requested) });
-        try std.testing.expectEqualDeep(own.items[0].value.approval_requested, history.items[0].value.approval_requested);
+        try store_testing.expectApproval(own.items[0].value.approval_requested, history.items[0].value.approval_requested);
         try std.testing.expect(trace.positioned_reads > 1);
         try std.testing.expectEqual(0, trace.transactional_reads);
         try std.testing.expectEqual(storage.commitGeneration(), storage.settledGeneration());
@@ -147,7 +147,7 @@ test "K4 ancestor denial positions results in child and continues child turn" {
         const page = try store_core.activityPageForTesting(&storage, .{ .session = session, .kinds = .initOne(.approval_requested) });
         try std.testing.expectEqual(own.count, page.count);
         for (page.items[0..page.count], own.items[0..own.count]) |actual, expected| {
-            try std.testing.expectEqualDeep(expected.value.approval_requested, actual.value.approval_requested);
+            try store_testing.expectApproval(expected.value.approval_requested, actual.value.approval_requested);
             try std.testing.expectEqualStrings(child.slice(), actual.value.approval_requested.session.slice());
         }
     }
@@ -183,6 +183,7 @@ test "K4 ending hops rollback reopen once and never backfill frozen feeds" {
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
+    storage.testing_legacy_mail = true;
     defer storage.close() catch unreachable;
     const root = try configureTestSession(&storage, "k4-ending-root");
     const parent = try configureTestSession(&storage, "k4-ending-parent");
@@ -205,6 +206,7 @@ test "K4 ending hops rollback reopen once and never backfill frozen feeds" {
     try std.testing.expectError(error.InjectedCommitFailure, storage.receiveEnding(&second, null, .{ .before_commit = true }));
     try storage.close();
     try testingStore(&storage, &tmp, std.testing.io);
+    storage.testing_legacy_mail = true;
     const retry_mail = (try storage.nextDelivery()).?;
     try std.testing.expectEqualStrings(second.key.slice(), retry_mail.key.slice());
     try std.testing.expectEqual(.applied, try storage.receiveEnding(&retry_mail, null, .{}));

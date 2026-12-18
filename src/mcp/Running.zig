@@ -291,16 +291,7 @@ test "EXR-118 a call dropped while active is released: the peer sees it close an
     {
         try running.start(gpa, testInput(transport, script.port), 0);
         defer running.deinit();
-        const Sent = struct {
-            running: *Running,
-            script: *Script,
-            fn check(self: *@This()) !bool {
-                try std.testing.expectEqual(null, self.running.poll(1));
-                return self.script.request_received.load(.acquire);
-            }
-        };
-        var sent: Sent = .{ .running = running, .script = &script };
-        try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &sent, Sent.check);
+        try waitForSend(running, &script);
     }
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &script.connection_closed, test_poll.isSet);
     try std.testing.expect(!running.holdsRequest());
@@ -469,6 +460,74 @@ test "Running records request preparation failures for the service path" {
     try std.testing.expectEqual(result_text.Code.spawn_failed, result_text.classify(ended));
 }
 
+fn waitForSend(running: *Running, script: *Script) !void {
+    const Sent = struct {
+        running: *Running,
+        script: *Script,
+        fn check(self: *@This()) !bool {
+            try std.testing.expectEqual(null, self.running.poll(1));
+            return self.script.requests.load(.acquire) != 0;
+        }
+    };
+    var sent: Sent = .{ .running = running, .script = script };
+    try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &sent, Sent.check);
+}
+
+const PollCase = enum { unsent, sent, stop, sibling };
+
+fn pollFailure(case: PollCase) !void {
+    const gpa = std.testing.allocator;
+    const transport = try testTransport();
+    defer freeTransport(transport);
+    const engine = @import("http").test_access.engineOf(&transport.client);
+    var other: Script = .{ .reply = "", .gate_request = 1 };
+    try other.start();
+    defer other.stop();
+    var sibling: Running = undefined;
+    try sibling.start(gpa, testInput(transport, other.port), 0);
+    defer sibling.deinit();
+    try waitForSend(&sibling, &other);
+    var peer: Script = .{ .reply = "", .hold_reply = true };
+    try peer.start();
+    defer peer.stop();
+    var running: Running = undefined;
+    try running.start(gpa, testInput(transport, peer.port), 0);
+    defer running.deinit();
+    if (case != .unsent) try waitForSend(&running, &peer);
+    if (case == .sibling) {
+        const Collect = struct {
+            running: *Running,
+            sibling: *Running,
+            fn check(self: *@This()) !bool {
+                try std.testing.expectEqual(null, self.running.poll(1));
+                return self.sibling.channel.http.current.exchange.collected;
+            }
+        };
+        var collect: Collect = .{ .running = &running, .sibling = &sibling };
+        try std.testing.expect(other.releaseGated(Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[]}}")));
+        try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &collect, Collect.check);
+    }
+    engine.fail_poll = true;
+    if (case == .sibling) {
+        try std.testing.expectEqual(result_text.Code.succeeded, result_text.classify(sibling.poll(1).?.ended));
+    }
+    if (case == .stop) {
+        try std.testing.expect(running.step(1, .stop).ended.stopped);
+    } else {
+        const expected: result_text.Ending = if (case == .unsent) .{ .not_sent = error.PollFailed } else .{ .lost = error.PollFailed };
+        const answer = running.poll(1) orelse return error.MissingPollFailure;
+        try std.testing.expectEqualDeep(expected, answer.ended);
+    }
+    try std.testing.expect(!running.holdsRequest());
+    try std.testing.expectEqual(null, running.poll(running.deadlineMs()));
+    if (case != .sibling) try std.testing.expect(sibling.step(1, .stop).ended.stopped);
+    if (case != .unsent) try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &peer.connection_closed, test_poll.isSet);
+}
+
+test "Running poll failure preserves delivery, cancellation and collected sibling replies" {
+    for (std.enums.values(PollCase)) |case| try pollFailure(case);
+}
+
 test "Running deadline cancels a sent call and the holding peer observes close" {
     const gpa = std.testing.allocator;
     const transport = try testTransport();
@@ -480,16 +539,7 @@ test "Running deadline cancels a sent call and the holding peer observes close" 
     defer script.stop();
     try running.start(gpa, testInput(transport, script.port), 0);
     defer running.deinit();
-    const Sent = struct {
-        running: *Running,
-        script: *Script,
-        fn check(self: *@This()) !bool {
-            try std.testing.expectEqual(null, self.running.poll(1));
-            return self.script.request_received.load(.acquire);
-        }
-    };
-    var sent: Sent = .{ .running = running, .script = &script };
-    try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &sent, Sent.check);
+    try waitForSend(running, &script);
     try std.testing.expectEqual(result_text.Code.indeterminate, result_text.classify(running.poll(running.deadlineMs()).?.ended));
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &script.connection_closed, test_poll.isSet);
     try std.testing.expectEqual(@as(usize, window_bytes), running.answer.len);

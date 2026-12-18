@@ -472,12 +472,15 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
     var offset: u64 = 0;
     var stopped: ?Key = null;
     var captures: View.Captures = .{ .allocator = job.env.init.gpa, .page = &page.facts, .filtered = !page.kinds.contains(.skill) };
+    var failures: @import("timer_failures.zig").Page = .{};
     for (0..page.facts.count) |index| {
         const item = page.facts.items[feed_scan.readingIndex(page.facts.direction, page.facts.count, index)];
         const key: Key = .{ .position = item.position, .ordinal = item.ordinal };
         if (job.result.low == null) job.result.low = key;
         job.result.high = key;
+        const previous_failure = failures.observe(&item);
         var row = try scanItem(job, task, reads, &captures, holds_queue, &item, offset, toggled) orelse continue;
+        if (row.error_copy) |*copy| copy.previous_failure = previous_failure;
         if (FeedScan.restarts(plan, row.pieces)) {
             const room = job.env.pieces.?;
             row = try room.cache.copy(task.io, room.file, row.pieces - 1, job.env.files.inspection, row.offset);
@@ -667,6 +670,7 @@ fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, captures: *View.
         .diagrams = job.env.diagrams,
     };
     const rendered = try View.renderWith(reads, job.env.files.parts, job.sessionProvider(), item.*, holds_queue, &capture, job.request.colour, job.env.home, .{ .viewport = job.request.width_method }, fold, job.request.tiles, captures);
+    row.error_copy = rendered.error_copy;
     row.tight = rendered.tight;
     row.joins_group = rendered.joins_group;
     row.message_key = messageKeyOf(item);
@@ -4284,4 +4288,35 @@ test "captured commands skip filtered gaps without a possible reference" {
     try host.read(&job);
     try std.testing.expectEqual(1, host.pages);
     try std.testing.expectEqual(1, std.mem.count(u8, host.shown, TerminalText.link_open ++ "file:///tmp/file" ++ TerminalText.link_end));
+}
+
+test "timer failures in a backward Activity scan retain consecutive links and split on hidden success" {
+    var tail: [4]FakeHost.Tail = undefined;
+    for (&tail, 1..) |*row, turn| {
+        row.* = .{ .value = .{ .turn_ended = if (turn == 3) .{
+            .session = try .from("k7m2qx"),
+            .turn = turn,
+            .operation = turn,
+            .ending = .done,
+            .code = try .from("completed"),
+            .content = .{ .value = .{ .text = FakeHost.content() } },
+        } else .{
+            .session = try .from("k7m2qx"),
+            .turn = turn,
+            .operation = turn,
+            .ending = .failed,
+            .code = try .from("provider_failure"),
+            .content = null,
+            .timer_update = true,
+            .timer_source = .{ .action_id = 9, .ordinal = if (turn == 4) 3 else turn, .settings_revision = 1 },
+            .diagnostic = .{ .subject = .{ .model = .{ .operation = turn, .attempt = 1 } }, .observed_at = 42, .evidence = .{ .primary = .{ .cause = .{ .credential = .read }, .effect = .excluded } } },
+        } } };
+    }
+    var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len };
+    var job: Job = .{ .env = .{ .session = "k7m2qx" }, .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = tail.len } } };
+    try host.read(&job);
+    try std.testing.expectEqual(3, job.result.row_count);
+    for (job.result.rows[0..3], [_]?u64{ null, 1, null }) |row, expected| {
+        try std.testing.expectEqual(expected, row.error_copy.?.previous_failure);
+    }
 }

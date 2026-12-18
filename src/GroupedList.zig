@@ -43,10 +43,7 @@ pub const Rows = struct {
     }
 };
 
-pub const Press = struct {
-    userdata: *anyopaque,
-    pressed: *const fn (*anyopaque, *vxfw.EventContext, Target) anyerror!void,
-};
+pub const Press = List.Press;
 pub const Pointer = List.Pointer;
 pub const Held = List.Held;
 
@@ -71,6 +68,7 @@ belowFn: ?*const fn (u32, std.mem.Allocator) std.mem.Allocator.Error!List.Line =
 list: *vxfw.ListView = undefined,
 shown: List.Range = .{},
 shown_at: []const List.Span = &.{},
+shown_markable: bool = false,
 anchor: ?struct { target: Target, index: u32, row: i17 } = null,
 anchor_after_scroll: ?i16 = null,
 pointer_row: ?i16 = null,
@@ -143,12 +141,6 @@ pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
 }
 
-fn reportPress(raw: *anyopaque, ctx: *vxfw.EventContext, target: Target) anyerror!void {
-    const self: *Self = @ptrCast(@alignCast(raw));
-    const press = self.props.on_press orelse return;
-    return press.pressed(press.userdata, ctx, target);
-}
-
 fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     switch (input) {
@@ -166,9 +158,10 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 if (mouse.row >= span.row and mouse.row < span.row + span.height) {
                     if (span.target) |target| {
                         self.anchor = .{ .target = target, .index = self.shown.first + @as(u32, @intCast(offset)), .row = span.row };
-                        if (self.props.markable and target == .open and mouse.type == .press and mouse.button == .left and !mouse.mods.alt and (mouse.mods.ctrl or mouse.mods.shift)) {
+                        if (self.shown_markable and target == .open and mouse.type == .press and mouse.button == .left and !mouse.mods.alt and (mouse.mods.ctrl or mouse.mods.shift)) {
+                            const press = self.inner.on_press orelse return;
                             ctx.consume_event = true;
-                            return reportPress(self, ctx, .{ .mark = .{ .reference = target.open, .range = mouse.mods.shift } });
+                            return press.pressed(press.userdata, ctx, .{ .mark = .{ .reference = target.open, .range = mouse.mods.shift } });
                         }
                     }
                     break;
@@ -229,7 +222,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     self.inner.indicator_style = widget_style.of(self.props.caps, .{ .colour = .quiet });
     self.inner.selected = self.props.selected;
     self.inner.kept = self.props.kept;
-    self.inner.on_press = if (self.props.on_press != null) .{ .userdata = self, .pressed = reportPress } else null;
+    self.inner.on_press = self.props.on_press;
     self.inner.on_pointer = self.props.on_pointer;
     self.inner.base_style = widget_style.of(self.props.caps, .{});
     const marked = widget_style.marked(self.props.caps, false);
@@ -265,6 +258,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     surface.widget = self.widget();
     self.shown = self.inner.shown;
     self.shown_at = self.inner.shown_at;
+    self.shown_markable = self.props.markable;
     if (self.shown.first < self.shown.end) if (self.props.restore_state) |state| overview_view.rememberTop(state, self.shown.first);
     if (self.anchor_after_scroll) |pointer_row| {
         self.anchor_after_scroll = null;
@@ -856,6 +850,51 @@ test "SUI-106 GroupedList shows release flash with selection" {
     try flashStyleCase();
 }
 
+test "GroupedList presses use the drawn handler, target and markability until redraw" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 12, .height = 4 }, .cell_size = .{} };
+    const first: []const Row = &.{
+        .{ .segments = &.{.{ .text = "first", .style = .{} }}, .target = .{ .open = numbered(1) } },
+        .{ .segments = &.{.{ .text = "second", .style = .{} }}, .target = .{ .open = numbered(3) } },
+    };
+    const next: []const Row = &.{.{ .segments = &.{.{ .text = "next", .style = .{} }}, .target = .{ .open = numbered(2) } }};
+    const FramePress = struct { handler: ?usize, markable: bool };
+    const policies = [_]FramePress{
+        .{ .handler = 0, .markable = false },
+        .{ .handler = 0, .markable = true },
+        .{ .handler = 1, .markable = false },
+        .{ .handler = 1, .markable = true },
+        .{ .handler = null, .markable = false },
+        .{ .handler = null, .markable = true },
+    };
+    for (policies) |before| for (policies) |after| {
+        var list: Self = .{};
+        var handlers = [_]Pressed{ .{}, .{} };
+        list.present(.{ .rows = .of(&first), .markable = before.markable, .on_press = if (before.handler) |h| handlers[h].press() else null });
+        _ = try list.widget().draw(ctx);
+        list.present(.{ .rows = .of(&next), .markable = after.markable, .on_press = if (after.handler) |h| handlers[h].press() else null });
+        for ([_]FramePress{ before, after }, 0..) |visible, index| {
+            if (index == 1) try std.testing.expectEqual(@as(usize, 1), (try list.widget().draw(ctx)).children.len);
+            for ([_]bool{ false, true }) |ctrl| for ([_]bool{ false, true }) |shift| {
+                var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+                var input = leftPress(1, 0);
+                input.mouse.mods.ctrl = ctrl;
+                input.mouse.mods.shift = shift;
+                try list.widget().handleEvent(&events, input);
+                try std.testing.expectEqual(visible.handler != null, events.consume_event);
+                const reference = numbered(index + 1);
+                const expected: Target = if (visible.markable and (ctrl or shift)) .{ .mark = .{ .reference = reference, .range = shift } } else .{ .open = reference };
+                for (&handlers, 0..) |*handler, i| {
+                    try std.testing.expectEqual(@as(usize, @intFromBool(visible.handler == i)), handler.count);
+                    if (handler.count != 0) try std.testing.expectEqualDeep(expected, handler.targets[0]);
+                    handler.count = 0;
+                }
+            };
+        }
+    };
+}
+
 test "SUI-194 a grouped list uses the inputs it was last given and drops a selection past its rows" {
     const Fixture = struct {
         rows: []const Row,
@@ -901,41 +940,6 @@ test "SUI-194 a grouped list uses the inputs it was last given and drops a selec
     const cell = unstyled.children[1].surface.readCell(0, 0);
     try std.testing.expectEqual(vaxis.Color.default, cell.style.bg);
     try std.testing.expect(cell.style.reverse);
-
-    const other_rows = [_]Row{
-        .{ .segments = &.{.{ .text = "other", .style = .{} }}, .target = .{ .open = "e5f6a7".* } },
-    };
-    const Recorder = struct {
-        count: usize = 0,
-        last: ?Target = null,
-        fn press(raw: *anyopaque, _: *vxfw.EventContext, target: Target) anyerror!void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.count += 1;
-            self.last = target;
-        }
-    };
-    var first: Recorder = .{};
-    var second: Recorder = .{};
-    var press_events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    const press_at_top: vaxis.Mouse = .{ .col = 1, .row = 0, .button = .left, .type = .press, .mods = .{} };
-    const other: []const Row = &other_rows;
-    list.present(.{ .rows = .of(&rows), .caps = .{ .depth = .direct }, .on_press = .{ .userdata = &first, .pressed = Recorder.press } });
-    _ = try list.widget().draw(ctx);
-    try list.widget().handleEvent(&press_events, .{ .mouse = press_at_top });
-    try std.testing.expectEqual(@as(usize, 1), first.count);
-    try std.testing.expectEqualDeep(plain_rows[0].target.?, first.last.?);
-    list.present(.{ .rows = .of(&other), .caps = .{ .depth = .direct }, .on_press = .{ .userdata = &second, .pressed = Recorder.press } });
-    const replaced = try list.widget().draw(ctx);
-    try std.testing.expectEqual(@as(usize, 1), replaced.children.len);
-    try list.widget().handleEvent(&press_events, .{ .mouse = press_at_top });
-    try std.testing.expectEqual(@as(usize, 1), first.count);
-    try std.testing.expectEqual(@as(usize, 1), second.count);
-    try std.testing.expectEqualDeep(other_rows[0].target.?, second.last.?);
-    list.present(.{ .rows = .of(&other), .caps = .{ .depth = .direct } });
-    _ = try list.widget().draw(ctx);
-    try list.widget().handleEvent(&press_events, .{ .mouse = press_at_top });
-    try std.testing.expectEqual(@as(usize, 1), first.count);
-    try std.testing.expectEqual(@as(usize, 1), second.count);
 
     const hovered: Target = .{ .open = "a1b2c3".* };
     const before = [_]Row{

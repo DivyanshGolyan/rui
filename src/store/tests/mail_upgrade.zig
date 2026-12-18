@@ -11,6 +11,7 @@ const convert = testing.convertMail;
 fn open(case: *testing.Case, db: *Store, tmp: *std.testing.TmpDir, plain: bool) !void {
     if (plain) try testing.bootstrapPlain(tmp);
     try testing.testingStore(case, db, tmp, std.testing.io);
+    db.testing_legacy_mail = true;
 }
 
 test "mail upgrade accepts empty format 175 and preserves all lane floors" {
@@ -27,7 +28,7 @@ test "mail upgrade accepts empty format 175 and preserves all lane floors" {
                 try convert(&db);
                 try equal(4321, try count(&db, "SELECT min(outbox_id_mark) FROM store_lane", .{}));
                 try equal(7654, try count(&db, "SELECT last_seq FROM session_publication", .{}));
-                try equal(0, try count(&db, "SELECT count(*) FROM session_mail", .{}));
+                try equal(0, try count(&db, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
             }
         }
     }.run);
@@ -74,6 +75,7 @@ fn messageTrace(case: *testing.Case, plain: bool, cut: MessageCut) !void {
     defer other.cleanup();
     var legacy: Store = undefined;
     try testing.StoreFork.openCurrent(case, &db, &tmp, &legacy, &other);
+    legacy.testing_legacy_mail = true;
     defer legacy.close() catch unreachable;
     try testing.drainPeerMail(&legacy);
     try convert(&db);
@@ -85,7 +87,7 @@ fn messageTrace(case: *testing.Case, plain: bool, cut: MessageCut) !void {
         try equal(sent.id, claim_id);
         try equal(sent.id, try count(&db, "SELECT through_id FROM session_received WHERE sender_ref=?1 AND target_ref=?2", .{ one.slice(), two.slice() }));
     }
-    try equal(@as(u64, @intFromBool(cut != .pending and cut != .finished)), try count(&db, "SELECT count(*) FROM session_mail WHERE kind='reply'", .{}));
+    try equal(@as(u64, @intFromBool(cut != .pending and cut != .finished)), try count(&db, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='reply'", .{}));
     try settle(&db);
     inline for (.{
         "SELECT count(*) FROM admission WHERE source_kind=2",
@@ -140,6 +142,7 @@ test "mail upgrade seeds wake debt bottom up and preserves positioned input" {
                 defer tmp2.cleanup();
                 var old: Store = undefined;
                 try testing.StoreFork.openCurrent(case, &db, &tmp, &old, &tmp2);
+                old.testing_legacy_mail = true;
                 defer old.close() catch unreachable;
                 try testing.drainPeerMail(&old);
                 try testing.handDelete(&db, "DELETE FROM session_child WHERE child_ref=?1", .{child.slice()});
@@ -172,9 +175,8 @@ test "mail upgrade freezes pending approvals without admitting them" {
             try testing.exec(&db, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id) SELECT 500,target_ref,origin_ref,'approval',cause_position FROM session_outbox WHERE kind='approval' ORDER BY outbox_id LIMIT 1", .{});
             try testing.handDelete(&db, "DELETE FROM session_outbox WHERE cause_position=(SELECT source_id FROM session_inbox WHERE inbox_id=500)", .{});
             try convert(&db);
-            try equal(2, try count(&db, "SELECT count(*) FROM session_mail WHERE kind='approval'", .{}));
+            try equal(2, try count(&db, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='approval'", .{}));
             try settle(&db);
-            try testing.releaseInboxSource(&db);
             try equal(2, try count(&db, "SELECT count(*) FROM session_inbox WHERE kind='approval' AND position IS NOT NULL AND frame_content_id IS NOT NULL", .{}));
             try equal(0, try count(&db, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
             try testing.exec(&db, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,applied_at,outcome,frame_content_id) SELECT 900,target_ref,'v948er',kind,9999,900,applied_at,outcome,frame_content_id FROM session_inbox WHERE kind='approval' ORDER BY inbox_id LIMIT 1", .{});
@@ -207,7 +209,7 @@ test "mail upgrade recognizes a committed Stop and encodes its outstanding succe
             const frame = try cause.encode();
             try convert(&db);
             try equal(applied.row.outbox_id.get(), try count(&db, "SELECT through_id FROM session_received WHERE sender_ref=?1", .{parent.slice()}));
-            try equal(1, try count(&db, "SELECT count(*) FROM session_mail WHERE kind='stop' AND inline_value=?1 AND outbox_id=123456790", .{testing.Blob{ .bytes = &frame }}));
+            try equal(1, try count(&db, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='stop' AND inline_value=?1 AND outbox_id=123456790", .{testing.Blob{ .bytes = &frame }}));
             var hook: Tree = .{};
             try hop(&db, parent.slice(), child.slice(), &hook, true);
             for (0..2) |_| {
@@ -216,7 +218,7 @@ test "mail upgrade recognizes a committed Stop and encodes its outstanding succe
                 try testing.testingStore(case, &db, &tmp, std.testing.io);
                 opened = true;
                 try @import("../Store.zig").activateMailForTesting(&db);
-                try equal(1, try count(&db, "SELECT count(*) FROM session_mail WHERE kind='stop'", .{}));
+                try equal(1, try count(&db, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='stop'", .{}));
                 try equal(2, try count(&db, "SELECT count(*) FROM command WHERE parent_caused=1 AND session_ref=?1", .{child.slice()}));
             }
             try settle(&db);
@@ -255,8 +257,8 @@ test "mail upgrade handles tied positions, edge receipts, exact reservations and
             try equal(1, try count(&db, "SELECT through_id FROM session_received WHERE sender_ref=?1", .{b.slice()}));
             var buf: [256]u8 = undefined;
             const value: @import("../mail_value.zig").Inline = .{ .number = when };
-            try equal(2, try count(&db, "SELECT count(*) FROM session_mail WHERE inline_value=?1 AND outbox_id>701", .{testing.Blob{ .bytes = try value.encode(&buf) }}));
-            try equal(5, try count(&db, "SELECT count(*) FROM session_mail", .{}));
+            try equal(2, try count(&db, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND inline_value=?1 AND outbox_id>701", .{testing.Blob{ .bytes = try value.encode(&buf) }}));
+            try equal(5, try count(&db, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
             try settle(&db);
             try equal(0, try count(&db, "SELECT count(*) FROM session_child WHERE since IS NOT NULL", .{}));
         }
@@ -297,7 +299,7 @@ test "mail upgrade fails closed on experimental creation, holes, cycles and id e
                 try std.testing.expectError(expected, convert(&db));
                 try equal(rows, try count(&db, "SELECT count(*) FROM session_outbox", .{}));
                 try equal(0, try count(&db, "SELECT count(*) FROM session_received", .{}));
-                try equal(0, try count(&db, "SELECT count(*) FROM session_mail", .{}));
+                try equal(0, try count(&db, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
             }
         }
     }.run);
@@ -327,7 +329,7 @@ test "mail upgrade relays quiet confirmations and events without creating wake d
                 try equal(0, try count(&db, "SELECT count(*) FROM session_child WHERE since IS NOT NULL", .{}));
                 try equal(0, try count(&db, "SELECT count(*) FROM session WHERE obligation_since IS NOT NULL", .{}));
                 const wanted: []const u8 = if (forwarded) "event" else "ending";
-                try equal(1, try count(&db, "SELECT count(*) FROM session_mail WHERE kind=?1", .{wanted}));
+                try equal(1, try count(&db, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind=?1", .{wanted}));
                 try settle(&db);
                 try equal(2, try count(&db, "SELECT count(*) FROM session_inbox WHERE source_id=?1 AND frame_content_id IS NOT NULL", .{turn}));
                 try equal(0, try count(&db, "SELECT count(*) FROM admission WHERE session_ref<>?1", .{child.slice()}));
@@ -352,7 +354,7 @@ test "mail upgrade handles missing origins and a gone Stop without aliasing a re
             try convert(&db);
             var buf: [256]u8 = undefined;
             const value: @import("../mail_value.zig").Inline = .{ .gone = 50 };
-            try equal(1, try count(&db, "SELECT count(*) FROM session_mail WHERE kind='reply' AND inline_value=?1", .{testing.Blob{ .bytes = try value.encode(&buf) }}));
+            try equal(1, try count(&db, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='reply' AND inline_value=?1", .{testing.Blob{ .bytes = try value.encode(&buf) }}));
             try equal(2, try count(&db, "SELECT count(*) FROM session_received WHERE through_id=50", .{}));
             try settle(&db);
             try equal(0, try count(&db, "SELECT count(*) FROM session_inbox", .{}));

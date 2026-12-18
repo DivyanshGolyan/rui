@@ -19,6 +19,7 @@ pub const RenderedRow = struct {
     collapsed_targets: [16]View.Collapsed = undefined,
     collapsed_count: usize = 0,
     ended_turn: ?u64 = null,
+    error_copy: ?View.ErrorCopy = null,
     message_key: ?[36]u8 = null,
     has_source: bool = false,
     excluded_key: ?[36]u8 = null,

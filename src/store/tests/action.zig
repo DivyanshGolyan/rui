@@ -1701,6 +1701,7 @@ test "a background Action alone leaves its Session and attached parent settled, 
 
             _ = try NativePromotion.promoted(&storage, &tmp, child.slice());
             const binding = (try storage.admitNextActionAttempt(.{ .free_credit = .multiple, .mcp_open = true }, 30_000, .{})).?.permit.binding;
+            try store_testing.drainPeerMail(&storage);
             try expectWork(&storage, &tmp, child.slice(), "bash", true);
             try expectWork(&storage, &tmp, root.slice(), "working", true);
             const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -1714,6 +1715,7 @@ test "a background Action alone leaves its Session and attached parent settled, 
             try expectWork(&storage, &tmp, root.slice(), "finished", false);
 
             _ = try storage.settleActionAttempt(binding, .succeeded, "Final evidence", .{});
+            try store_testing.drainPeerMail(&storage);
             try expectWork(&storage, &tmp, child.slice(), "pending", true);
             try expectWork(&storage, &tmp, root.slice(), "working", true);
         }
@@ -1752,15 +1754,9 @@ test "native promotion Session stop reaches old background Actions through attac
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             try std.testing.expect((try storage.actionSupersededByStop(bindings[0])) != null);
             try std.testing.expect((try storage.actionSupersededByStop(bindings[3])) == null);
-            var stopped = [_]bool{ false, false, false, false };
-            for (1..3) |_| {
-                const work = (try storage.nextDelivery()) orelse return error.MissingDescendantStop;
-                const depth: usize = for (1..3) |depth| {
-                    if (std.mem.eql(u8, sessions[depth].slice(), work.target())) break depth;
-                } else return error.UnexpectedStopTarget;
-                try std.testing.expect(!stopped[depth]);
-                stopped[depth] = true;
-                try store_testing.deliverStop(&storage, &work);
+            try store_testing.drainPeerMail(&storage);
+            for (1..3) |depth| {
+                try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_mail WHERE kind='stop' AND delivered=1 AND target_ref=?1", .{sessions[depth].slice()}));
                 try std.testing.expect((try storage.actionSupersededByStop(bindings[depth])) != null);
                 try std.testing.expect((try storage.actionSupersededByStop(bindings[3])) == null);
             }
@@ -1859,13 +1855,8 @@ test "native promotion reports stopped Actions until settlement while suppressin
                         try NativePromotion.expectReported(&storage, &tmp, session.slice(), action, owed or attempted, owed and !attempted);
                         try std.testing.expect((try storage.nextAction(.bash, .fromFree(2, true))) == null);
                         if (owed) {
-                            const selected = while (try storage.nextDelivery()) |mail| {
-                                if (mail.row.kind == .stop) break mail;
-                                try std.testing.expectEqual(.applied, try storage.receiveEnding(&mail, null, .{}));
-                                try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
-                            } else return error.TestExpectedStop;
-                            try std.testing.expectEqualStrings(session.slice(), selected.target());
-                            try store_testing.deliverStop(&storage, &selected);
+                            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_mail WHERE kind='stop' AND delivered IS NULL AND target_ref=?1", .{session.slice()}));
+                            try store_testing.drainPeerMail(&storage);
                         }
                         try NativePromotion.expectReported(&storage, &tmp, session.slice(), action, attempted, false);
                         if (terminal and attempted) {
@@ -2256,10 +2247,9 @@ test "background stop receipt suppresses final admission across settlement recov
                 const binding = if (ending != .deny) (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding else null;
                 var stop = try completeSessionStop("stop-parent", parent.slice());
                 try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE target_ref=?1 AND answer IS NULL", .{child.slice()}));
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_mail WHERE target_ref=?1 AND kind='stop' AND delivered IS NULL", .{child.slice()}));
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE session_ref=?1", .{child.slice()}));
-                const mail = (try storage.nextDelivery()).?;
-                try store_testing.deliverStop(&storage, &mail);
+                try store_testing.drainPeerMail(&storage);
                 switch (ending) {
                     .settle => {
                         try std.testing.expectEqual(ActionSettlement.Outcome.session_stop, (try storage.settleActionAttempt(binding.?, .succeeded, "Final after parent stop", .{})).outcome);
@@ -2373,7 +2363,7 @@ test "background stop receipt excludes person peer and previously admitted final
                         .person => try submitTestMessage(&storage, &tmp, "late-person", "late-person-key", child.slice(), "Pending person input"),
                         .peer => {
                             try std.testing.expect(try store_testing.sendMessage(&storage, peer_send.?, child.slice(), null));
-                            const continuation = (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
+                            const continuation = (try storage.admitModelAttempt(if (idle) .open_turn_message else .tool_continuation, .{})).?.permit.binding;
                             try NativePromotion.finishModel(&storage, &tmp, continuation);
                         },
                         .action_final => _ = (try storage.settleActionAttempt(binding, .succeeded, "Final before stop", .{})).outcome,
@@ -2383,8 +2373,7 @@ test "background stop receipt excludes person peer and previously admitted final
                     try store_testing.drainPeerMail(&storage);
                     var stop = try completeSessionStop("stop-parent", parent.slice());
                     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-                    const mail = (try storage.nextDelivery()).?;
-                    try store_testing.deliverStop(&storage, &mail);
+                    try store_testing.drainPeerMail(&storage);
                     const operations = try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{});
                     try std.testing.expect((try storage.admitModelAttempt(.message, .{})) == null);
                     try std.testing.expect((try storage.admitModelAttempt(.open_turn_message, .{})) == null);
@@ -2422,8 +2411,7 @@ test "native promotion after stop receipt refuses a foreground call and preserve
                 if (promoted) try std.testing.expect(storage.backgroundAction(.{ .command = &before }, .{}) == .accepted);
                 var stop = try completeSessionStop("stop-parent", parent.slice());
                 try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-                const mail = (try storage.nextDelivery()).?;
-                try store_testing.deliverStop(&storage, &mail);
+                try store_testing.drainPeerMail(&storage);
                 var after = try NativePromotion.command(child.slice(), "promote-after-stop", action);
                 const reply = storage.backgroundAction(.{ .command = &after }, .{});
                 if (promoted) {
