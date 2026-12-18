@@ -1,3 +1,5 @@
+const Evidence = @import("../../diagnostic.zig").Evidence;
+const facts_writer = @import("diagnostic.zig");
 const peer = @import("peer.zig");
 const session_id = @import("../../session_id.zig");
 const compaction_writer = @import("compaction_writer.zig");
@@ -50,7 +52,6 @@ const StoredContext = model_admission_domain.StoredContext;
 const replay_wire = @import("replay_wire.zig");
 const store_access = @import("../access.zig");
 const transition = @import("../transition.zig");
-const forward_domain = @import("forward.zig");
 const turn_domain = @import("turn.zig");
 const history_import = @import("history_import.zig");
 const failure_class = @import("../../failure_class.zig");
@@ -79,12 +80,14 @@ pub const ModelFailure = union(enum) {
     pub const Unanswered = struct {
         code: []const u8,
         report: failure_report.Report,
+        evidence: Evidence = .{},
     };
 
     pub const Correlated = struct {
         code: []const u8,
         request_id: Bounded(256),
         report: failure_report.Report,
+        evidence: Evidence = .{},
     };
 
     pub const Rejected = struct {
@@ -92,7 +95,24 @@ pub const ModelFailure = union(enum) {
         diagnostic: []const u8,
         request_id: Bounded(256),
         report: failure_report.Report,
+        evidence: Evidence = .{},
     };
+
+    pub fn withEvidence(self: ModelFailure, observation: Evidence) ModelFailure {
+        var result = self;
+        switch (result) {
+            .uncorrelated => |value| return .{ .unanswered = .{ .code = value, .report = .empty, .evidence = observation } },
+            inline else => |*payload| payload.evidence = observation,
+        }
+        return result;
+    }
+
+    pub fn evidence(self: *const ModelFailure) Evidence {
+        return switch (self.*) {
+            .uncorrelated => .{},
+            inline else => |*payload| payload.evidence,
+        };
+    }
 
     pub fn code(self: *const ModelFailure) []const u8 {
         return switch (self.*) {
@@ -316,7 +336,7 @@ pub const ClaimAuthRefresh = struct {
         return .chosen;
     }
     pub const begin: ?rounds.At = .facts;
-    pub const Input = struct { binding: AttemptBinding };
+    pub const Input = struct { binding: AttemptBinding, evidence: Evidence };
     pub const Result = bool;
     pub const Ordinary = store_core.Ordinary.attempt_binding;
     pub const Guards = store_core.Ordinary.attempt_binding || Declined;
@@ -335,6 +355,7 @@ pub const ClaimAuthRefresh = struct {
         r.own(&row.session.ref);
         if (row.retry_waiting or row.refresh_claimed or retry_policy.isFinal(binding.attempt_ordinal)) return .{ .done = false };
         r.write(claim_auth_refresh, .{ .operation_id = binding.operation_id, .attempt_ordinal = binding.attempt_ordinal, .session = row.session });
+        facts_writer.queueModel(r, row.session, row.created_seq.get(), binding, .claim, t.input.evidence, null);
         return .commit;
     }
 
@@ -509,6 +530,8 @@ pub const SettleFailure = struct {
         const row = try currentAttempt(&t.facts, binding);
         const session = row.session;
         r.own(&session.ref);
+        if (row.retry_waiting) return error.StaleAttemptBinding;
+        var retry_due_ms: ?u64 = null;
         switch (try t.settling().settle(code, .{
             .attempt_ordinal = binding.attempt_ordinal,
             .compact = compact,
@@ -516,13 +539,16 @@ pub const SettleFailure = struct {
             .refresh_claimed = row.refresh_claimed,
             .random = t.retry_random,
         })) {
-            .retries => |due| try schedule_retry.queue(r, .{
-                .operation_id = binding.operation_id,
-                .due_at_ms = try due.at(try store_core.readUnixMilliseconds(t.input.io)),
-                .code = code,
-                .attempt_ordinal = binding.attempt_ordinal,
-                .session = session,
-            }),
+            .retries => |due| {
+                retry_due_ms = try due.at(try store_core.readUnixMilliseconds(t.input.io));
+                try schedule_retry.queue(r, .{
+                    .operation_id = binding.operation_id,
+                    .due_at_ms = retry_due_ms.?,
+                    .code = code,
+                    .attempt_ordinal = binding.attempt_ordinal,
+                    .session = session,
+                });
+            },
             .resolves => |resolved| {
                 if (t.content.diagnostic != null and faults.content_import) return error.InjectedContentImportFailure;
                 const diagnostic_id = try t.content.importDiagnostic(r, failure);
@@ -546,6 +572,7 @@ pub const SettleFailure = struct {
                 }
             },
         }
+        facts_writer.queueModel(r, session, row.created_seq.get(), binding, .settle, failure.evidence(), retry_due_ms);
         if (t.refused_revision) |revision| try queueEffortRefusal(r, session, revision, binding.operation_id, failure.report());
         if (faults.before_commit) return error.InjectedCommitFailure;
         return .commit;
@@ -570,12 +597,12 @@ fn optionalText(text: []const u8) ?[]const u8 {
 
 const exhausted_attempts = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT o.turn_id,o.operation_id," ++ rsql.session_head_columns ++ "," ++
+    .sql = "SELECT o.turn_id,o.operation_id,s.created_seq," ++ rsql.session_head_columns ++ "," ++
         open_call_sql ++ " AS turn_open " ++
         "FROM model_call o @index(model_call_retry) JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "WHERE o." ++ rules.render(store_schema.retryExhausted("")) ++ " ORDER BY o.operation_id",
     .Args = struct {},
-    .Row = struct { turn_id: rsql.Positive, operation_id: rsql.Positive, session: rsql.SessionHead, turn_open: bool },
+    .Row = struct { turn_id: rsql.Positive, operation_id: rsql.Positive, created_seq: rsql.Positive, session: rsql.SessionHead, turn_open: bool },
     .cardinality = .each,
 });
 
@@ -626,6 +653,11 @@ pub const RecoverExhausted = struct {
         r.own(&chosen.session.ref);
         if (!chosen.turn_open) return error.SelectionChanged;
         try resolve_exhausted.queue(r, .{ .operation_id = chosen.operation_id.get(), .session = chosen.session });
+        facts_writer.queueModel(r, chosen.session, chosen.created_seq.get(), .{
+            .turn_id = chosen.turn_id.get(),
+            .operation_id = chosen.operation_id.get(),
+            .attempt_ordinal = retry_policy.maximum_attempts,
+        }, .settle, facts_writer.interrupted, null);
         try turn_domain.queueCloseOr(r, try r.positions(chosen.session), chosen.turn_id.get(), .retry_exhausted, &failure_report.Report.empty, error.SelectionChanged);
         return .commit;
     }
@@ -2044,7 +2076,7 @@ const Settlement = struct {
         });
         s.positions.actionBound(s.binding.operation_id, action_id, runner, action.authorized, s.started);
         if (action.app) app_call_domain.record(a, action_id, s.session, s.binding.operation_id, call.facts.tool.?.name, action.authorized);
-        if (!action.authorized) try forward_domain.queue(a, &s.session.ref, &s.session.ref, action_id);
+        if (!action.authorized) try peer.publishApproval(a, &s.session.ref, action_id, &s.session.ref, null);
     }
 };
 

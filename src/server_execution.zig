@@ -2525,7 +2525,6 @@ noinline fn runNextCoreAction(run: *Run, capacity: DispatchCapacity, attempts: a
         .read_image => |call| if (images) |calls| calls.admit(attempts, toolResults(run), call) else .retry_later,
         .github_pr_watch => |call| if (watches) |calls| calls.admit(attempts, toolResults(run), call) else .retry_later,
         .timer => |call| if (timers) |calls| calls.admit(attempts, run.shared.allocator, run.shared.io, call) else .retry_later,
-        .forward => |id| runSessionForward(run, id),
         .auto_deny => |decision| runMessageDecline(run, decision.action_id, decision.session.slice()),
         .unavailable_arguments => |call| runUnavailableArguments(run, call),
         .action => |*input| switch (input.tool) {
@@ -2564,14 +2563,6 @@ noinline fn runMessageDecline(run: *Run, action_id: u64, session: []const u8) ex
     }
 }
 
-noinline fn runSessionForward(run: *Run, inbox_id: u64) execution_turn.Admission {
-    _ = run.shared.store.deliverSessionForward(inbox_id, run.shared.probes.storeFaults(.action_result)) catch |err| {
-        run.shared.lifecycle.fenceDispatch("session forward", err);
-        return .retry_later;
-    };
-    return .admitted;
-}
-
 noinline fn deliverPeerMessage(run: *Run, mail: *const store_module.Delivery) !bool {
     const store = run.shared.store;
     const faults = run.shared.probes.storeFaults(.action_result);
@@ -2579,6 +2570,7 @@ noinline fn deliverPeerMessage(run: *Run, mail: *const store_module.Delivery) !b
     defer arena.deinit();
     const receipt = switch (mail.row.kind) {
         .stop => store.receiveStop(mail, faults),
+        .approval => try store.receiveApproval(mail, faults),
         .create => store.receiveCreateMail(mail, faults),
         .message => blk: {
             if (try store.readReceipt(mail)) |saved| return store.recordReceipt(saved, faults);

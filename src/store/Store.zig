@@ -93,6 +93,8 @@ const MessageReply = command_domain.MessageReply;
 const ModelAdmissionKind = model_admission_domain.ModelAdmissionKind;
 const DispatchWork = model_admission_domain.DispatchWork;
 const ModelFailure = model_settlement_domain.ModelFailure;
+const Evidence = @import("../diagnostic.zig").Evidence;
+const diagnostic_read = @import("../diagnostic_read.zig");
 const ModelFailureClass = model_settlement_domain.ModelFailureClass;
 const ModelInterruptionReply = command_domain.ModelInterruptionReply;
 const ModelOperationKind = historical_domain.ModelOperationKind;
@@ -141,10 +143,6 @@ pub const Store = struct {
 
     pub fn modelTimingSource(self: *Store) *@import("../model_timing.zig").Source {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).model_timings;
-    }
-
-    pub fn links(self: *Store) *link_probe.State {
-        return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).links;
     }
 
     pub fn shard(self: *const Store) *Shard {
@@ -892,7 +890,6 @@ pub const Store = struct {
             stderr.print("rui: a write failed inside a pass's group; the group was rolled back and its chats are redone from the Store one by one\n", .{})
         else
             stderr.print("rui: Store connection lost; reconnected, and the unsaved work is redone from the Store\n", .{});
-        self.links().forget();
         self.shard().batch = .none;
         self.shard().transaction = .{};
         const values = self.identities();
@@ -1503,6 +1500,10 @@ pub const Store = struct {
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
+        if (mail.row.kind == .approval) {
+            const reply = try entry.finish(Ordinary.none, forward_domain.readReceipt(&access, mail)) orelse return null;
+            return .{ .mail = mail, .reply = reply };
+        }
         return entry.finish(Ordinary.none, Ack.readReceipt(&access, mail, projection));
     }
 
@@ -1665,6 +1666,19 @@ pub const Store = struct {
         not_modified: change_ring.SessionToken,
         read,
     };
+
+    pub fn readDiagnostics(self: *Store, request: *const diagnostic_read.Request, out: *diagnostic_read.Page) !void {
+        try request.validate();
+        return self.queue().run(readDiagnosticsHeld, .{ self, request, out });
+    }
+
+    fn readDiagnosticsHeld(self: *Store, request: *const diagnostic_read.Request, out: *diagnostic_read.Page) !void {
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: EdgeReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finishSessionRead(Ordinary.page, @import("domain/diagnostic_read.zig").read(&access, request, out));
+    }
 
     pub fn activityPage(self: *Store, request: *const activity_read.ActivityPage, out: *activity_facts.Page) !void {
         try request.validate();
@@ -2567,7 +2581,7 @@ pub const Store = struct {
     pub fn receiveEnding(self: *Store, mail: *const peer.Envelope, captured: ?*const skills_domain.MessageCapture, faults: Faults) !peer.Receipt {
         switch (mail.row.kind) {
             .ending, .input, .event, .owed => {},
-            .stop, .message, .create => return error.CorruptStore,
+            .stop, .message, .create, .approval => return error.CorruptStore,
         }
         return self.queue().write(receiveEndingHeld, .{ self, mail, captured, faults });
     }
@@ -2578,12 +2592,32 @@ pub const Store = struct {
         return receipt;
     }
 
-    pub fn deliverSessionForward(self: *Store, inbox_id: u64, faults: Faults) !bool {
-        return self.queue().write(deliverSessionForwardHeld, .{ self, inbox_id, faults });
+    pub fn approvalOrigin(self: *Store, session: []const u8, action: u64) !?u64 {
+        return self.queue().run(approvalOriginHeld, .{ self, session, action });
     }
 
-    fn deliverSessionForwardHeld(self: *Store, inbox_id: u64, faults: Faults) !bool {
-        return transition.apply(self, forward_domain.Deliver, .{ .inbox_id = inbox_id }, faults);
+    fn approvalOriginHeld(self: *Store, session: []const u8, action: u64) !?u64 {
+        if (self.queue().defers()) try self.settle();
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: EdgeReadAccess = .open(&entry);
+        defer access.deinit();
+        var found: forward_domain.origin.Result = null;
+        access.read(forward_domain.origin, .{ .session = session, .action = action }, &found);
+        try entry.finish(Ordinary.none, access.run());
+        return if (found) |row| row.created_seq else null;
+    }
+
+    pub fn receiveApproval(self: *Store, mail: *const peer.Envelope, faults: Faults) !peer.Receipt {
+        if (mail.row.kind != .approval) return error.CorruptStore;
+        const birth = try self.approvalOrigin(mail.row.origin_ref.slice(), mail.row.cause_position.get());
+        const receipt = try self.queue().write(receiveApprovalHeld, .{ self, mail, birth, faults });
+        if (self.queue().defers()) try self.settle();
+        return receipt;
+    }
+
+    fn receiveApprovalHeld(self: *Store, mail: *const peer.Envelope, birth: ?u64, faults: Faults) !peer.Receipt {
+        return transition.apply(self, forward_domain.Receive, .{ .mail = mail, .origin_birth = birth }, faults);
     }
 
     pub fn dispatchWork(self: *Store, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
@@ -3102,11 +3136,16 @@ pub const Store = struct {
     }
 
     pub fn claimModelAuthRefresh(self: *Store, binding: AttemptBinding) !bool {
-        return self.queue().write(claimModelAuthRefreshHeld, .{ self, binding });
+        return self.claimModelAuthRefreshObserved(binding, .{ .primary = .{ .cause = .{ .http = 401 }, .effect = .answered } });
     }
 
-    fn claimModelAuthRefreshHeld(self: *Store, binding: AttemptBinding) !bool {
-        return transition.apply(self, model_settlement_domain.ClaimAuthRefresh, .{ .binding = binding }, .{});
+    pub fn claimModelAuthRefreshObserved(self: *Store, binding: AttemptBinding, evidence: Evidence) !bool {
+        if (!@import("domain/diagnostic.zig").validClaim(evidence)) return false;
+        return self.queue().write(claimModelAuthRefreshHeld, .{ self, binding, evidence });
+    }
+
+    fn claimModelAuthRefreshHeld(self: *Store, binding: AttemptBinding, evidence: Evidence) !bool {
+        return transition.apply(self, model_settlement_domain.ClaimAuthRefresh, .{ .binding = binding, .evidence = evidence }, .{});
     }
 
     pub fn settleModelAttemptFailure(
@@ -3450,7 +3489,6 @@ const OutOfLine = struct {
     settled_generation: std.atomic.Value(u64),
     loss: Loss,
     testing_access_passes: if (@import("builtin").is_test) u64 else void,
-    links: link_probe.State,
     served: provider_route.Served,
     pauses: connection_pause.Pauses,
     gate: connection_pause.Gate,
@@ -3527,7 +3565,6 @@ fn createRing() error{OutOfMemory}!*Guarded(change_ring.Ring) {
     owned.loss = .{};
     owned.served = .{};
     owned.shard = .{};
-    owned.links = .{};
     if (@import("builtin").is_test) owned.testing_access_passes = 0;
     owned.ring.mutex = .init;
     const ring: *change_ring.Ring = &owned.ring.under_lock;
@@ -3877,7 +3914,6 @@ pub const SurveyPass = struct {
     carried: enum { none, dropped, carried },
     surveyed: bool,
     reads: store_access.Access(.survey, error{}),
-    survey: model_admission_domain.DispatchSurvey,
     queued: ?readiness_domain.Ready.Queued,
     oracle_fits_tail: bool,
     oracle: readiness_domain.Oracle,
@@ -3890,7 +3926,6 @@ pub const SurveyPass = struct {
             .carried = .none,
             .surveyed = surveyed,
             .reads = .{ .store = store, .tail = true },
-            .survey = .{},
             .queued = null,
             .oracle_fits_tail = false,
             .oracle = .{},
@@ -3900,7 +3935,6 @@ pub const SurveyPass = struct {
         kept.kept = .none;
         store.engine.markTail();
         if (follow) |after| after.queue(&pass.reads);
-        if (surveyed) pass.survey.queue(&pass.reads, false);
         const ready = &store.identities().ready;
         pass.queued = if (surveyed and ready.trusted()) store.catchUpReady(&pass.reads, true, committed) else null;
         pass.oracle_fits_tail = @import("builtin").is_test and surveyed and ready.trusted() and !store.engine.batches();
@@ -3931,7 +3965,6 @@ pub const SurveyPass = struct {
         }
         if (follow) |after| after.followed();
         if (!pass.surveyed) return;
-        pass.survey.actions.settle(self.links());
         if (@import("builtin").is_test) if (pass.oracle_fits_tail)
             pass.oracle.expectConsistent(ready) catch |err| std.debug.panic("the idle statements disagree with the ready set's facts: {s}", .{@errorName(err)});
         if (ready.trusted()) ready.settle(pass.queued, self.servedSet()) catch |err| {
@@ -3947,7 +3980,7 @@ pub const SurveyPass = struct {
                 };
         }
         if (!ready.trusted()) return;
-        const found = pass.survey.work(answered);
+        const found = model_admission_domain.DispatchSurvey.work(answered);
         kept.core = found.core;
         kept.mcp = found.mcp;
         kept.bash = found.bash;

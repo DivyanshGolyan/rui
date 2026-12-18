@@ -13,7 +13,6 @@ const tool_name = @import("../../tool_name.zig");
 const idempotency_key = @import("../../idempotency_key.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 const change_ring = @import("../../change_ring.zig");
-const link_probe = @import("../../link_probe.zig");
 const ready_set = @import("../../ready_set.zig");
 const session_id = @import("../../session_id.zig");
 const app_call = @import("app_call.zig");
@@ -30,7 +29,6 @@ const sqlite = @import("../sqlite.zig");
 const store_access = @import("../access.zig");
 const transition = @import("../transition.zig");
 const turn_domain = @import("turn.zig");
-const forward_domain = @import("forward.zig");
 const agents_md = @import("agents_md.zig");
 const ContentReference = content_domain.ContentReference;
 const Faults = store_core.Faults;
@@ -508,7 +506,6 @@ pub const CoreActionInput = struct {
 };
 
 pub const CoreWork = union(enum) {
-    forward: u64,
     auto_deny: struct { action_id: u64, session: Bounded(session_id.max_reference_bytes) },
     action: CoreActionInput,
     mcp: ReadyAction,
@@ -521,36 +518,14 @@ pub const CoreWork = union(enum) {
 pub const unavailable_arguments_text = "Failed, not run: this call's arguments are no longer in the Store.";
 
 pub const CoreSelection = struct {
-    links: WorkProbe = .{},
     declined: message_declined_action.Result = undefined,
     ready: next_ready_action.Result = undefined,
 
     pub fn queue(selection: *CoreSelection, a: anytype, capacity: Capacity, picks: ?*const Picks) void {
-        selection.links.queue(a);
         if (picks) |chosen| {
             if (chosen.declined) |action_id| a.read(declined_action_at, .{ .action_id = action_id }, &selection.declined) else selection.declined = null;
         } else a.read(message_declined_action, .{}, &selection.declined);
         queueReadyCall(a, capacity, picks, &selection.ready);
-    }
-};
-
-pub const WorkProbe = struct {
-    forward: forward_domain.next.Result = null,
-    seen: ?u64 = null,
-
-    pub fn queue(probe: *WorkProbe, a: anytype) void {
-        probe.* = .{};
-        if (a.store.links().quiet()) return;
-        probe.seen = a.store.links().writes;
-        a.read(forward_domain.next, .{}, &probe.forward);
-    }
-
-    pub fn settle(probe: *const WorkProbe, links: *link_probe.State) void {
-        links.found(probe.seen orelse return, probe.linked());
-    }
-
-    pub fn linked(probe: *const WorkProbe) bool {
-        return probe.forward != null;
     }
 };
 
@@ -607,12 +582,10 @@ pub fn nextCoreWork(a: anytype, capacity: Capacity, picks: ?*const Picks, missed
     var selection: CoreSelection = .{};
     selection.queue(a, capacity, picks);
     try a.run();
-    selection.links.settle(a.store.links());
-    if (picks) |chosen| if (!selection.links.linked()) {
+    if (picks) |chosen| {
         missed.* = chosen.missed(selection.ready, selection.declined);
         if (missed.any()) return null;
-    };
-    if (selection.links.forward) |owed| return .{ .forward = owed.inbox_id.get() };
+    }
     if (selection.declined) |found| return .{ .auto_deny = .{ .action_id = found.action_id.get(), .session = found.session } };
     const found = if (selection.ready) |*row| row else return null;
     if (found.arguments_gone) return .{ .unavailable_arguments = readyAction(found) };

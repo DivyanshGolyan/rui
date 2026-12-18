@@ -47,6 +47,12 @@ pub const checkSaved = saved_configuration.checkSaved;
 const Faults = store_core.Faults;
 const StoredAnswer = command_domain.StoredAnswer;
 
+const attach_child = rsql.Write(.{
+    .sql = "INSERT INTO session_child(sender_ref,sender_seq,child_ref,child_seq) SELECT session_ref,created_seq,?2,?3 FROM session WHERE session_ref=?1",
+    .Args = struct { parent: []const u8, child: []const u8, created_seq: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
 pub const AcceptedConfiguration = command_reply.AcceptedConfiguration;
 
 pub const RejectedConfiguration = command_reply.RejectedConfiguration;
