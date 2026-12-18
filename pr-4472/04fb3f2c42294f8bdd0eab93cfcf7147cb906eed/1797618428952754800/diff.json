@@ -1,0 +1,189 @@
+{
+  "changed": [],
+  "new": [
+    {
+      "name": "chat",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat",
+        "size": "140x40",
+        "files": {
+          "png": "chat@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "04fb3f2c42294f8bdd0eab93cfcf7147cb906eed",
+        "note": "10-conversation: active chat folds its three finished steps into one closed group row and has no sidebar composer",
+        "cells_sha256": "e215549cc5eb57e005b1e0b7285cc7205b9f593db358f247aaaea9e9f00b661e"
+      }
+    },
+    {
+      "name": "chat",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat",
+        "size": "46x30",
+        "files": {
+          "png": "chat@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "04fb3f2c42294f8bdd0eab93cfcf7147cb906eed",
+        "note": "10-conversation: active chat folds its three finished steps into one closed group row and has no sidebar composer",
+        "cells_sha256": "5219e9f9115d392c11cc08c48733ef40488a634511ea2fc01cf91b0c75a12a5d"
+      }
+    },
+    {
+      "name": "tool-open",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "tool-open",
+        "size": "46x30",
+        "files": {
+          "png": "tool-open@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "04fb3f2c42294f8bdd0eab93cfcf7147cb906eed",
+        "note": "10a-tool-open: the group header is clicked open, then the lowest tool is clicked open; output is indented on its band, other rows folded; no extra mark; literal stored envelope in quiet colour",
+        "cells_sha256": "548d238ef05a661eba3c564831cd69627838529eb81f614c6039e1b4f3b9dd63"
+      }
+    },
+    {
+      "name": "tool-open",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "tool-open",
+        "size": "140x40",
+        "files": {
+          "png": "tool-open@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "04fb3f2c42294f8bdd0eab93cfcf7147cb906eed",
+        "note": "10a-tool-open: the group header is clicked open, then the lowest tool is clicked open; output is indented on its band, other rows folded; no extra mark; literal stored envelope in quiet colour",
+        "cells_sha256": "2456333bb2462b16726d31ed4d605d47821ce84c780b811dd24c8d4aaa17a67d"
+      }
+    },
+    {
+      "name": "feed-keys-selected",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "feed-keys-selected",
+        "size": "140x40",
+        "files": {
+          "png": "feed-keys-selected@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "04fb3f2c42294f8bdd0eab93cfcf7147cb906eed",
+        "note": "Shift+Tab then Up: the keys sit on the long sent message; its summary row is lit and its time and copy mark show.",
+        "cells_sha256": "a2e19af6f9f8503077d4d3243bec2744cc8e75af3faf5b506bfdc486b19828cb"
+      }
+    },
+    {
+      "name": "feed-keys-tool",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "feed-keys-tool",
+        "size": "140x40",
+        "files": {
+          "png": "feed-keys-tool@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "04fb3f2c42294f8bdd0eab93cfcf7147cb906eed",
+        "note": "Shift+Tab then Up: the keys sit on a tool row, whose heading is lit; Enter opens its output in place.",
+        "cells_sha256": "f4e732ed19c8cd7a9ebc120189c524da9c3cd842e39157720b21841c505b8d97"
+      }
+    },
+    {
+      "name": "tool-open-nocolor",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "tool-open-nocolor",
+        "size": "46x30",
+        "files": {
+          "png": "tool-open-nocolor@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "04fb3f2c42294f8bdd0eab93cfcf7147cb906eed",
+        "note": "10d-tool-open-nocolor: after the header click, the same open tool is indented without selection or output backgrounds; no extra mark; literal stored envelope in quiet colour",
+        "cells_sha256": "9d44a4e440d1a4ffbf301c1a91fa645ffe25e3b6382c02e70c749aed7374467e"
+      }
+    },
+    {
+      "name": "tool-open-nocolor",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "tool-open-nocolor",
+        "size": "140x40",
+        "files": {
+          "png": "tool-open-nocolor@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "04fb3f2c42294f8bdd0eab93cfcf7147cb906eed",
+        "note": "10d-tool-open-nocolor: after the header click, the same open tool is indented without selection or output backgrounds; no extra mark; literal stored envelope in quiet colour",
+        "cells_sha256": "37e6261f11a18c8238ac1a997351e6c3f823d5dba6fea98509062b1a0f221ac2"
+      }
+    },
+    {
+      "name": "chat-failed",
+      "size": "140x40",
+      "before": null,
+      "after": {
+        "name": "chat-failed",
+        "size": "140x40",
+        "files": {
+          "png": "chat-failed@140x40.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "04fb3f2c42294f8bdd0eab93cfcf7147cb906eed",
+        "note": "16-conversation-failed: malformed output shows the typed response, copy mark and retry offer",
+        "cells_sha256": "c1c77f2bf0782846b0434ab71d2e6d05eb43d51e17d0177373af1330a263c70f"
+      }
+    },
+    {
+      "name": "chat-failed",
+      "size": "46x30",
+      "before": null,
+      "after": {
+        "name": "chat-failed",
+        "size": "46x30",
+        "files": {
+          "png": "chat-failed@46x30.png"
+        },
+        "status": "ok",
+        "ok": true,
+        "reason": null,
+        "sha": "04fb3f2c42294f8bdd0eab93cfcf7147cb906eed",
+        "note": "16-conversation-failed: malformed output shows the typed response, copy mark and retry offer",
+        "cells_sha256": "fde6a9107302b936c5af43e754271caba7417d4a37dd33d7bae2f6a7f34838b1"
+      }
+    }
+  ],
+  "removed": [],
+  "same_count": 0,
+  "same": [],
+  "failed": []
+}
