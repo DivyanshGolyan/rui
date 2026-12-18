@@ -1566,7 +1566,7 @@ test "Session mail archive waits with ending ahead of clear then restores and ad
             const parent = receiver.session.slice();
             const child = try testing.configureTestSession(&storage, "mail-result");
             try testing.attach(&storage, parent, child.slice());
-            storage.testing_mail = true;
+            try testing.convertMail(&storage);
             const hop = @import("tests/mail.zig").hop;
             var tree: @import("domain/tree_mail.zig").Hook = .{};
             try testing.answerTestTurn(&storage, &tmp, child.slice(), "result", &.{.{ .encoded = "answer", .decoded = "answer" }});

@@ -3387,13 +3387,14 @@ fn compactedTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, 
     try std.testing.expectEqual(@as(u16, 0), rounds.taken().rounds);
 }
 
-fn sh2_store_mysql_live_a_connection_lost_around() !void {
+fn sh2_store_mysql_live_a_connection_lost_around(converted: bool) !void {
     for ([_]Drop{ .before_commit, .after_commit }) |drop| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: mt.Store = undefined;
         try mt.openLive(&storage, &tmp);
         defer storage.close() catch {};
+        if (converted) try store_testing.convertMail(&storage);
         const state = storage.engine.mysql.state;
         const old_connection = state.connection_id;
         const got = try mt.commitLosing(&storage, drop);
@@ -3421,13 +3422,14 @@ fn sh2_store_mysql_live_a_connection_lost_around() !void {
     }
 }
 
-fn sh2_store_mysql_live_a_reconnect_onto_a() !void {
+fn sh2_store_mysql_live_a_reconnect_onto_a(converted: bool) !void {
     if (!try mt.available()) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: mt.Store = undefined;
     try mt.openLive(&storage, &tmp);
     defer storage.close() catch {};
+    if (converted) try store_testing.convertMail(&storage);
     const old = old: {
         mt.mutex.lockUncancelable(std.testing.io);
         defer mt.mutex.unlock(std.testing.io);
@@ -3447,12 +3449,13 @@ fn sh2_store_mysql_live_a_reconnect_onto_a() !void {
     try std.testing.expectEqual(@as(u64, 0), storage.engine.mysql.state.testing_shape.reconnects);
 }
 
-fn sh2_store_mysql_live_a_reconnect_never_ends() !void {
+fn sh2_store_mysql_live_a_reconnect_never_ends(converted: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: mt.Store = undefined;
     try mt.openLive(&storage, &tmp);
     defer storage.close() catch {};
+    if (converted) try store_testing.convertMail(&storage);
     var other_tmp = std.testing.tmpDir(.{});
     defer other_tmp.cleanup();
     var other: mt.Store = undefined;
@@ -3471,12 +3474,13 @@ fn sh2_store_mysql_live_a_reconnect_never_ends() !void {
     }
 }
 
-fn sh2_store_mysql_live_a_commit_and_the() !void {
+fn sh2_store_mysql_live_a_commit_and_the(converted: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: mt.Store = undefined;
     try mt.openLive(&storage, &tmp);
     defer storage.close() catch unreachable;
+    if (converted) try store_testing.convertMail(&storage);
     const mysql = &storage.engine.mysql;
     const state = mysql.state;
     try mysql.control(.begin);
@@ -3495,12 +3499,13 @@ fn sh2_store_mysql_live_a_commit_and_the() !void {
     try std.testing.expect(!storage.isFenced());
 }
 
-fn sh2_store_mysql_live_a_connection_lost_after() !void {
+fn sh2_store_mysql_live_a_connection_lost_after(converted: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: mt.Store = undefined;
     try mt.openLive(&storage, &tmp);
     defer storage.close() catch {};
+    if (converted) try store_testing.convertMail(&storage);
     const mysql = &storage.engine.mysql;
     const state = mysql.state;
     state.armed = true;
@@ -3520,7 +3525,7 @@ fn sh2_store_mysql_live_a_connection_lost_after() !void {
     try std.testing.expectEqual(seq + 1, try mt.queryU64(&storage, "SELECT commit_seq FROM store_lane WHERE lane=0", .{}));
 }
 
-fn sh2_store_mysql_live_a_commit_lost_with() !void {
+fn sh2_store_mysql_live_a_commit_lost_with(converted: bool) !void {
     const Case = struct { drop: Drop, armed: bool };
     for ([_]Case{
         .{ .drop = .before_commit, .armed = false },
@@ -3533,6 +3538,7 @@ fn sh2_store_mysql_live_a_commit_lost_with() !void {
         var storage: mt.Store = undefined;
         try mt.openLive(&storage, &tmp);
         defer storage.close() catch {};
+        if (converted) try store_testing.convertMail(&storage);
         const mysql = &storage.engine.mysql;
         const state = mysql.state;
         const id: u64 = 9000420 + index;
@@ -3571,13 +3577,14 @@ fn sh2_store_mysql_live_a_commit_lost_with() !void {
     }
 }
 
-fn sh2_store_mysql_live_a_write_whose_connection() !void {
+fn sh2_store_mysql_live_a_write_whose_connection(converted: bool) !void {
     for ([_]Drop{ .next_pass, .before_commit }) |drop| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: mt.Store = undefined;
         try mt.openLive(&storage, &tmp);
         defer storage.close() catch {};
+        if (converted) try store_testing.convertMail(&storage);
         const state = storage.engine.mysql.state;
         const id: u64 = 9000100;
         state.testing_drop = drop;
@@ -3590,12 +3597,13 @@ fn sh2_store_mysql_live_a_write_whose_connection() !void {
     }
 }
 
-fn sh2_store_mysql_live_a_batch_that_loses() !void {
+fn sh2_store_mysql_live_a_batch_that_loses(converted: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: mt.Store = undefined;
     try mt.openLive(&storage, &tmp);
     defer storage.close() catch {};
+    if (converted) try store_testing.convertMail(&storage);
     const state = storage.engine.mysql.state;
     const Writer = struct {
         result: anyerror!void = {},
@@ -3620,12 +3628,13 @@ fn sh2_store_mysql_live_a_batch_that_loses() !void {
     try std.testing.expectEqual(@as(u64, 2), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id IN (9000300,9000301)", .{}));
 }
 
-fn sh2_store_mysql_live_a_write_that_loses() !void {
+fn sh2_store_mysql_live_a_write_that_loses(converted: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: mt.Store = undefined;
     try mt.openLive(&storage, &tmp);
     defer storage.close() catch {};
+    if (converted) try store_testing.convertMail(&storage);
     const state = storage.engine.mysql.state;
     state.testing_drop_armed = true;
     const Twice = struct {
@@ -3646,13 +3655,14 @@ fn sh2_store_mysql_live_a_write_that_loses() !void {
     try std.testing.expectEqual(@as(u64, 1), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{@as(u64, 9000200)}));
 }
 
-fn sh2_store_mysql_live_a_survey_lost_after() !void {
+fn sh2_store_mysql_live_a_survey_lost_after(converted: bool) !void {
     for ([_]bool{ false, true }, 0..) |grouped, index| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: mt.Store = undefined;
         try mt.openLive(&storage, &tmp);
         defer storage.close() catch {};
+        if (converted) try store_testing.convertMail(&storage);
         const state = storage.engine.mysql.state;
         const id: u64 = 9000700 + index;
         _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
@@ -3695,13 +3705,14 @@ fn sh27_store_mysql_live_commit_sequence_backup_fence() !void {
     try mt.liveBackupFence("commit_seq");
 }
 
-fn sh115_a_transition_s_commit_failure_saves_nothing(case: *store_testing.Case) !void {
+fn sh115_a_transition_s_commit_failure_saves_nothing(case: *store_testing.Case, converted: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const session = try configureTestSession(&storage, "transition-refused-commit");
+    if (converted) try store_testing.convertMail(&storage);
     const before: TestingDatingState = try .of(&storage);
     store_testing.failCommits(&storage, true);
     const result = transition.apply(&storage, TestingDating, .{ .session = session.slice(), .revision = 1, .finish = .commit }, .{});
@@ -3813,7 +3824,8 @@ fn sh116_a_read_answers_the_rows_its_cardinality_names(case: *store_testing.Case
 
 test "SH-115 a transition saves nothing it queued when its commit fails" {
     var case: store_testing.Case = .{ .engine = .sqlite };
-    try sh115_a_transition_s_commit_failure_saves_nothing(&case);
+    try sh115_a_transition_s_commit_failure_saves_nothing(&case, false);
+    try sh115_a_transition_s_commit_failure_saves_nothing(&case, true);
 }
 
 test "SH-116 a read answers the rows its cardinality names and nothing else" {
@@ -4345,6 +4357,34 @@ test "SH-109 every Session whose rows changed is named as touched, and only a ch
     }.run);
 }
 
+test "SH-110 mail upgrade rehearses plain, compound and compacted Turns on the converted Store" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            try store_testing.convertMail(&storage);
+            var meter: RoundMeter = .{ .storage = &storage, .checked = !case.rerun };
+            var replies: store_testing.ReplyDigest = .init(std.testing.allocator);
+            defer replies.deinit();
+            try plainTurn(&storage, &tmp, &meter, &replies);
+            try compoundTurn(&storage, &tmp, &meter, &replies);
+            try compactedTurn(&storage, &tmp, &meter, &replies);
+            if (case.rerun) return;
+            for (std.enums.values(EntryPoint)) |point| {
+                const measured = meter.measured.get(point) orelse continue;
+                errdefer std.debug.print("converted {s}\n", .{@tagName(point)});
+                try std.testing.expectEqual(roundBudget(case.engine, point), measured.rounds);
+                try std.testing.expectEqual(contentRoundBudget(case.engine, point), measured.content_rounds);
+                try std.testing.expect(shared_fixtures.keepsPassBudget(point, measured.shape));
+                if (case.engine == .mysql) try std.testing.expectEqual(measured.shape.expected(), measured.shape.queries);
+            }
+        }
+    }.run);
+}
+
 test "SH-110 each Store entry point takes its round budget on its common path on every engine" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -4357,16 +4397,19 @@ test "SH-2 a COMMIT whose answer was lost is saved once or not at all, and the c
     if (!try mt.available()) return error.SkipZigTest;
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            if (case.engine == .mysql and !case.rerun) try sh2_store_mysql_live_a_connection_lost_around();
-            if (case.engine == .mysql and !case.rerun) try sh2_store_mysql_live_a_reconnect_onto_a();
-            if (case.engine == .mysql and !case.rerun) try sh2_store_mysql_live_a_reconnect_never_ends();
-            if (case.engine == .mysql and !case.rerun) try sh2_store_mysql_live_a_commit_and_the();
-            if (case.engine == .mysql and !case.rerun) try sh2_store_mysql_live_a_connection_lost_after();
-            if (case.engine == .mysql and !case.rerun) try sh2_store_mysql_live_a_commit_lost_with();
-            if (case.engine == .mysql and !case.rerun) try sh2_store_mysql_live_a_write_whose_connection();
-            if (case.engine == .mysql and !case.rerun) try sh2_store_mysql_live_a_batch_that_loses();
-            if (case.engine == .mysql and !case.rerun) try sh2_store_mysql_live_a_write_that_loses();
-            if (case.engine == .mysql and !case.rerun) try sh2_store_mysql_live_a_survey_lost_after();
+            if (case.engine != .mysql or case.rerun) return;
+            for ([_]bool{ false, true }) |converted| {
+                try sh2_store_mysql_live_a_connection_lost_around(converted);
+                try sh2_store_mysql_live_a_reconnect_onto_a(converted);
+                try sh2_store_mysql_live_a_reconnect_never_ends(converted);
+                try sh2_store_mysql_live_a_commit_and_the(converted);
+                try sh2_store_mysql_live_a_connection_lost_after(converted);
+                try sh2_store_mysql_live_a_commit_lost_with(converted);
+                try sh2_store_mysql_live_a_write_whose_connection(converted);
+                try sh2_store_mysql_live_a_batch_that_loses(converted);
+                try sh2_store_mysql_live_a_write_that_loses(converted);
+                try sh2_store_mysql_live_a_survey_lost_after(converted);
+            }
         }
     }.run);
 }

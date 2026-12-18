@@ -112,6 +112,7 @@ test "Session mail replays a lost token and forgets only the exact address befor
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const pair: protocol.Pair = .{ .from = sender, .to = try installed(&storage) };
+            try testing.convertMail(&storage);
             const other: protocol.Pair = .{ .from = sender, .to = vacant };
             const sent = try post(&storage, &.{ letter(pair, .event), letter(other, .input), letter(pair, .stop) });
             try std.testing.expect(sent[0].id < sent[1].id and sent[1].id < sent[2].id);
@@ -124,6 +125,7 @@ test "Session mail replays a lost token and forgets only the exact address befor
             try std.testing.expect(first.replied);
             try storage.close();
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            try @import("../Store.zig").activateMailForTesting(&storage);
             const again = (try receive(&storage, &hook, &keys))[0].delivered;
             try std.testing.expectEqual(first.token, again.token);
             try std.testing.expect(!again.replied);
@@ -192,6 +194,7 @@ test "Session mail guard loss rolls back the whole cohort including its reverse 
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const pair: protocol.Pair = .{ .from = sender, .to = try installed(&storage) };
+            try testing.convertMail(&storage);
             const gone: protocol.Pair = .{ .from = sender, .to = vacant };
             const sent = try post(&storage, &.{ letter(pair, .event), letter(pair, .event), letter(gone, .ending) });
             const keys = [_]Key{ Key.of(pair), Key.of(gone) };
@@ -379,7 +382,7 @@ test "Session mail ending before clear, direct wake and quiet parent Stop across
                 const child = try testing.configureTestSession(&storage, "child");
                 try testing.attach(&storage, root.slice(), parent.slice());
                 try testing.attach(&storage, parent.slice(), child.slice());
-                storage.testing_mail = true;
+                try testing.convertMail(&storage);
                 const capture: @import("../domain/skills.zig").MessageCapture = .{ .bound = .{ .skills = &.{.{ .name = "example", .bytes = "bound at admission" }} } };
                 var tree: Tree = .{ .captured = &capture };
                 try testing.submitTestMessage(&storage, &tmp, "child-task", "child-task", child.slice(), "answer");
@@ -440,7 +443,7 @@ test "Session mail input completes a positioned ending without repeating Activit
             const parent = try testing.configureTestSession(&storage, "input-parent");
             const child = try testing.configureTestSession(&storage, "input-child");
             try testing.attach(&storage, parent.slice(), child.slice());
-            storage.testing_mail = true;
+            try testing.convertMail(&storage);
             var tree: Tree = .{};
             try testing.answerTestTurn(&storage, &tmp, child.slice(), "input-task", &.{.{ .encoded = "answer", .decoded = "answer" }});
             try hop(&storage, child.slice(), parent.slice(), &tree, false);
@@ -469,13 +472,13 @@ test "Session mail overlapping Stops cover wide and deep live edges and retire o
             const leaf = try testing.configureTestSession(&storage, "leaf");
             try testing.attach(&storage, root.slice(), relay.slice());
             try testing.attach(&storage, relay.slice(), leaf.slice());
+            try testing.convertMail(&storage);
             const root_birth = try count(&storage, "SELECT birth_id FROM session WHERE session_ref=?1", .{root.slice()});
             for (0..18) |i| {
                 var name: [6]u8 = undefined;
                 const id = if (i < 2) leaf.slice() else try std.fmt.bufPrint(&name, "9{d:0>5}", .{i});
                 try testing.exec(&storage, "INSERT INTO session_child(sender_ref,sender_seq,child_ref,child_seq,retired) VALUES(?1,?2,?3,?4,?5)", .{ root.slice(), root_birth, id, @as(u64, 100 + i), @as(u64, @intFromBool(i == 17)) });
             }
-            storage.testing_mail = true;
             var tree: Tree = .{};
             for ([_][]const u8{ "first", "second" }) |key| {
                 const stop = try fixtures.completeSessionStop(key, root.slice());
@@ -536,7 +539,7 @@ test "Session mail claimed Message reply completes archive while the child endin
             const parent = try fixtures.configurePeerSender(&storage, "claim");
             const child = try testing.configureTestSession(&storage, "answer");
             try testing.attach(&storage, parent.slice(), child.slice());
-            storage.testing_mail = true;
+            try testing.convertMail(&storage);
             var tree: Tree = .{};
             try testing.answerTestTurn(&storage, &tmp, child.slice(), "answer-task", &.{.{ .encoded = "answer", .decoded = "answer" }});
             try hop(&storage, child.slice(), parent.slice(), &tree, false);
@@ -572,7 +575,7 @@ test "Session mail claimed Message reply completes archive while the child endin
             opened = false;
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             opened = true;
-            storage.testing_mail = true;
+            try @import("../Store.zig").activateMailForTesting(&storage);
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM pending_child_result", .{}));
             const page = try transition.apply(&storage, DiscoverHeld, null, .{});
             try std.testing.expectEqual(1, page.len);
@@ -598,7 +601,7 @@ test "Session mail Message to self or crossed uses ordinary replies and settles 
                 defer storage.close() catch unreachable;
                 const one = try fixtures.configurePeerSender(&storage, "one");
                 const two = if (crossed) try fixtures.configurePeerSender(&storage, "two") else one;
-                storage.testing_mail = true;
+                try testing.convertMail(&storage);
                 var tree: Tree = .{};
                 _ = try fixtures.proposeMessageAgent(&storage, &tmp, one.slice(), two.slice(), "first");
                 _ = try sendNext(&storage);
@@ -631,7 +634,7 @@ test "Session mail Message answers occupied keys, failed skill and wrong birth w
                 defer storage.close() catch unreachable;
                 const one = try fixtures.configurePeerSender(&storage, "source");
                 const two = try testing.configureTestSession(&storage, "destination");
-                storage.testing_mail = true;
+                try testing.convertMail(&storage);
                 const binding = try fixtures.proposeMessageAgent(&storage, &tmp, one.slice(), two.slice(), "hello");
                 const claim = try sendNext(&storage);
                 const digest = @import("../../content_string.zig").digest;
@@ -676,7 +679,7 @@ test "Session mail approval survives origin replacement and positions history wi
             const child = try fixtures.configureTestSessionAsk(&storage, "approval-child");
             try testing.attach(&storage, root.slice(), parent.slice());
             try testing.attach(&storage, parent.slice(), child.slice());
-            storage.testing_mail = true;
+            try testing.convertMail(&storage);
             var tree: Tree = .{};
             try testing.submitTestMessage(&storage, &tmp, "approval-input", "approval-input", child.slice(), "request");
             const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;

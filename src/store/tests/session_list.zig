@@ -1015,6 +1015,11 @@ test "SH-110 a changed page of eight changed Sessions takes its pass budget on e
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
+            try pageBudget(case, false);
+            try pageBudget(case, true);
+        }
+
+        fn pageBudget(case: *store_testing.Case, converted: bool) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -1028,6 +1033,7 @@ test "SH-110 a changed page of eight changed Sessions takes its pass budget on e
                 var command = try completeConfiguration(try std.fmt.bufPrint(&key, "changed-passes-{d}", .{index}), "", workspace, "model");
                 try std.testing.expect(try storage.configure(&command, .{}) == .accepted);
             }
+            if (converted) try store_testing.convertMail(&storage);
             var meter: RoundMeter = .{ .storage = &storage };
             meter.start();
             const page = try TestingListing.read(&storage, &tmp, .{ .since = since });
