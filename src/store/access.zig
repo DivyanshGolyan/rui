@@ -556,7 +556,6 @@ const MailPass = struct {
                 self.pending = .{ .edges = .{} };
                 Reconcile.queueEdges(a, &self.pending.edges, a.obligation_heads[0..a.obligation_count]);
                 a.obligation_count = 0;
-                a.obligation_moved = false;
                 self.stage = .owed;
                 return true;
             },
@@ -586,6 +585,7 @@ const MailPass = struct {
             },
             .owed => {
                 try Reconcile.settleEdges(a, &self.pending.edges, HeadChange.writeObligation(error.CorruptStore));
+                a.obligation_moved = false;
                 return false;
             },
         };

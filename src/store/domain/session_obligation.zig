@@ -350,8 +350,6 @@ pub const ReconcileSet = struct {
     }
 
     pub fn settleEdges(writer: anytype, level: *Edges, comptime Write: type) !void {
-        const crossing = writer.cross(.ancestor_reconcile);
-        defer _ = writer.cross(crossing);
         if (@import("builtin").is_test and writer.usesSessionMail()) return settleLevel(mail_facts, writer, level, Write);
         try settleLevel(edge_facts, writer, level, Write);
     }
@@ -377,11 +375,11 @@ pub const ReconcileSet = struct {
             if (Source == edge_facts) try state.mail.snapshots.add(writer, found, update.since);
             if (Source == mail_facts) {
                 const parent = found.parent_ref orelse continue;
-                _ = state.mail.posts.add(writer, .{
-                    .pair = .{ .from = .{ .ref = place.*, .id = found.birth_id }, .to = .{ .ref = parent.bytes, .id = found.parent_seq orelse return error.CorruptStore } },
-                    .kind = .owed,
-                    .value = .{ .small = if (update.since) |time| .{ .number = time } else .clear },
-                }) catch return error.CorruptStore;
+                const address = try @import("mail.zig").Posts.issue(writer, .{
+                    .from = .{ .ref = place.*, .id = found.birth_id },
+                    .to = .{ .ref = parent.bytes, .id = found.parent_seq orelse return error.CorruptStore },
+                });
+                state.mail.posts.append(address, .owed, .{ .small = if (update.since) |time| .{ .number = time } else .clear }) catch return error.CorruptStore;
             }
         }
         if (changes.count != 0) {
