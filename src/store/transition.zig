@@ -173,7 +173,7 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
 
         pub fn readRaw(r: *Self, content_id: u64, offset: u64, destination: []u8) error{}!void {
             const core = r.get();
-            if (core.raw != null) @panic("a raw round reads one window");
+            if (core.raw.destination != null) @panic("a raw round reads one window");
             core.raw = .{ .content_id = content_id, .offset = offset, .destination = destination };
         }
 
@@ -330,7 +330,7 @@ fn Core(comptime R: type, comptime commit: Commit, comptime Guards: type, compti
         faults: Faults,
         last: ?R.At = null,
         copy: if (pages) ?*ContentCopy else void,
-        raw: if (reads_raw) ?struct { content_id: u64, offset: u64, destination: []u8 } else void,
+        raw: if (reads_raw) struct { content_id: u64 = undefined, offset: u64 = undefined, destination: ?[]u8 = null } else void,
 
         fn opened(core: *const Self) bool {
             return round_order.opened(begin, if (core.last) |last| @backingInt(last) else null);
@@ -493,7 +493,7 @@ pub fn Run(comptime T: type) type {
             };
             r.core.faults = faults;
             r.core.last = null;
-            if (State.reads_raw) r.core.raw = null;
+            if (State.reads_raw) r.core.raw = .{};
             if (State.pages) r.core.copy = null;
             if (@FieldType(State, "edges") != void) r.core.edges = null;
             if (has_reader) {
@@ -601,15 +601,16 @@ pub fn Run(comptime T: type) type {
             const in = r.inside(at);
             std.debug.assert(in == core.opened());
             if (State.reads_raw and T.rounds.kind(at) == .raw) {
-                const window = core.raw orelse @panic("a raw round reads the window Round.readRaw asked for");
-                core.raw = null;
+                const window = core.raw;
+                const destination = window.destination orelse @panic("a raw round reads the window Round.readRaw asked for");
+                core.raw = .{};
                 if (has_reader and !in) {
-                    r.reader.sendRaw(window.content_id, window.offset, window.destination.len);
+                    r.reader.sendRaw(window.content_id, window.offset, destination.len);
                 } else if (T.commit != .none) {
-                    core.writer.sendRaw(window.content_id, window.offset, window.destination.len);
+                    core.writer.sendRaw(window.content_id, window.offset, destination.len);
                 } else unreachable;
-                r.waiting.on(.{ .raw = .{ .at = at, .content_id = window.content_id, .offset = window.offset, .destination = window.destination } });
-            } else if (State.reads_raw and core.raw != null) {
+                r.waiting.on(.{ .raw = .{ .at = at, .content_id = window.content_id, .offset = window.offset, .destination = destination } });
+            } else if (State.reads_raw and core.raw.destination != null) {
                 @panic("a window Round.readRaw asked for is read only by a .raw round");
             } else if (has_reader and !in) {
                 if (T.commit != .none) std.debug.assert(core.writer.queued == 0);
@@ -625,7 +626,7 @@ pub fn Run(comptime T: type) type {
         fn sendCommit(r: *Self) void {
             if (T.commit == .none) unreachable;
             if (has_reader) std.debug.assert(r.reader.queued == 0);
-            if (State.reads_raw) std.debug.assert(r.core.raw == null);
+            if (State.reads_raw) std.debug.assert(r.core.raw.destination == null);
             r.waiting.on(.commit);
             r.core.writer.sendCommit(&r.waiting.commit, &r.survey, r.follow());
             r.delay.hold();
