@@ -274,6 +274,7 @@ noinline fn clientCommand(init: std.process.Init, command: cli_args.Command, par
         .session_inspect => try inspect(init, parsed),
         .session_list => try sessions(init, parsed),
         .session_search => try searchSessions(init, parsed),
+        .diagnostics_show, .diagnostics_list => try readDiagnostics(init, command, parsed),
         .session_stop => try stopSession(init, parsed),
         .session_archive => try archiveSession(init, parsed, true),
         .session_unarchive => try archiveSession(init, parsed, false),
@@ -4778,6 +4779,59 @@ test "session search human text escapes terminal controls" {
     var out = std.Io.Writer.fixed(&storage);
     try writeSearchText(&out, "name\x1b[31m\nnext");
     try std.testing.expectEqualStrings("name\\x1b[31m\\nnext", out.buffered());
+}
+
+fn readDiagnostics(init: std.process.Init, command: cli_args.Command, parsed: *const cli_args.Parsed) !void {
+    const wire = @import("diagnostic_wire.zig");
+    var selected_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const store = try selectedStore(init, parsed.get("store"), &selected_buffer);
+    const paths = try client.resolveClientPaths(init.io, store);
+    const identity = paths.store_identity.slice();
+    const query = try @import("session_read_arguments.zig").diagnostics(command, parsed, identity);
+    const reply = (client.Requests{ .io = init.io }).diagnosticsAt(&paths, &query) catch |err| return readTransportFailureAt(init.io, &paths, err);
+    const page = switch (reply) {
+        .page => |page| page,
+        .failure => |failure| {
+            if (failure.status == 409 and failure.diagnostic.type.eql("activity_unavailable") and failure.diagnostic.code.eql("DiagnosticsUnavailable")) {
+                stderr.diagnosticBytes("rui: Diagnostics unavailable. Check the Store and Session, then list diagnostics again.\n");
+                recordExit(.refused);
+                return error.CallerFailure;
+            }
+            if (failure.status == 503 and failure.diagnostic.type.eql("busy")) return error.HostBusy;
+            if (failure.diagnostic.code.eql("SessionDamaged")) {
+                stderr.diagnosticBytes("rui: This Session is damaged. Rui couldn't read its diagnostics.\n");
+                recordExit(.unclassified);
+            } else if (failure.instanceChanged()) {
+                stderr.diagnosticBytes("rui: The Host changed while reading diagnostics. Run the command again.\n");
+                recordExit(.later);
+            } else {
+                stderr.diagnosticBytes(if (failure.fenced() or failure.err() == error.CanonicalStoreFailure)
+                    "rui: Rui couldn't read diagnostics from the Store. Check the Host status for this Store.\n"
+                else
+                    "rui: The Host couldn't provide diagnostics for this Session.\n");
+                recordExit(.unclassified);
+            }
+            return error.CallerFailure;
+        },
+    };
+    if (parsed.has("json")) {
+        var output: JsonOutput = undefined;
+        const writer = output.init(init.io, .stdout);
+        wire.writeRows(writer, page.rows[0..page.count], page.next) catch |err| return output.failure(err);
+        writer.writeByte('\n') catch |err| return output.failure(err);
+        try output.finish();
+        return;
+    }
+    var buffer: [protocol.content_window_bytes]u8 = undefined;
+    var output = std.Io.File.stdout().writerStreaming(init.io, &buffer);
+    const writer = &output.interface;
+    if (page.count == 0 and page.next == null) try writer.writeAll("No matching diagnostic was recorded.\n");
+    for (page.rows[0..page.count]) |row| {
+        try @import("failure_presentation.zig").describe(row, .{}).write(writer, .cli);
+        try writer.writeByte('\n');
+    }
+    if (page.next) |cursor| try writer.print("Continue with --cursor {s}\n", .{cursor.slice()});
+    try writer.flush();
 }
 
 fn searchSessions(init: std.process.Init, parsed: *const cli_args.Parsed) !void {

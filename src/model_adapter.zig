@@ -1,3 +1,4 @@
+const diagnostics = @import("diagnostic.zig");
 const std = @import("std");
 const transport_policy = @import("transport_policy.zig");
 const model_capability = @import("model_capability.zig");
@@ -485,6 +486,27 @@ test "provider interpretation retries clean close but not incomplete framing or 
     try expectStreamFailure("data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"reasoning_deadline_exceeded\"}}}\n\n", .permanent, "provider_reasoning_deadline_exceeded");
     try expectStreamFailure("data: {\"type\":\"error\",\"code\":123}\n\n", .permanent, "malformed_provider_output");
     try expectStreamFailure("data: {\"type\":\"error\",\"code\":\"slow_down\",\"code\":\"future\"}\n\n", .permanent, "malformed_provider_output");
+}
+
+pub fn preparationEvidence(err: anyerror, preparation: ?*const Preparation) diagnostics.Evidence {
+    var fact: diagnostics.Fact = .{ .effect = .excluded };
+    fact.cause = switch (err) {
+        error.ModelImageUnsupported, error.UnsupportedOutputSchemaRoute => .{ .codec = .unsupported_feature },
+        error.RequestScratchExhausted => .{ .storage = .capacity },
+        error.RequestSealFailed, error.InjectedRequestWriteFailure, error.InjectedRequestSealFailure => .{ .storage = .unavailable },
+        error.CodecDeclined => if (preparation) |p| decline: {
+            const next: u64 = switch (p.item.item) {
+                .tool => p.page.next_tool,
+                .declared_tool => if (p.state.declaration) |d| d.next_ordinal else 0,
+                .web_search => break :decline .{ .codec = .web_search },
+                else => 0,
+            };
+            if (next > 0) fact.declaration = std.math.cast(u16, next - 1);
+            break :decline .{ .codec = .unsupported_item };
+        } else .{ .codec = .unknown },
+        else => .unknown,
+    };
+    return .{ .primary = fact, .capture = .inapplicable };
 }
 
 pub fn preparationFailureCode(err: anyerror) []const u8 {
@@ -5504,6 +5526,24 @@ test "CM-46 a full rebuild replaces a prefix seal its span no longer begins with
     try std.testing.expectEqual(@as(usize, @intCast(length)), hit.copied);
 }
 
+test "codec evidence names only a verified web search or frozen tool ordinal" {
+    var preparation: Preparation = undefined;
+    const unknown = preparationEvidence(error.CodecDeclined, null);
+    try std.testing.expectEqualDeep(diagnostics.Fact{ .cause = .{ .codec = .unknown }, .effect = .excluded }, unknown.primary);
+    preparation.item = .{ .item = .web_search, .handles = 0 };
+    const web = preparationEvidence(error.CodecDeclined, &preparation);
+    try std.testing.expectEqualDeep(diagnostics.Fact{ .cause = .{ .codec = .web_search }, .effect = .excluded }, web.primary);
+    preparation.item.item = .tool;
+    preparation.page.next_tool = 3;
+    const tool = preparationEvidence(error.CodecDeclined, &preparation);
+    try std.testing.expectEqualDeep(diagnostics.Fact{ .cause = .{ .codec = .unsupported_item }, .effect = .excluded, .declaration = 2 }, tool.primary);
+    preparation.item.item = .declared_tool;
+    preparation.state.declaration = .{ .tool_set_id = 1, .position = 5, .next_ordinal = 7 };
+    try std.testing.expectEqual(@as(?u16, 6), preparationEvidence(error.CodecDeclined, &preparation).primary.declaration);
+    preparation.state.declaration.?.next_ordinal = std.math.maxInt(u64);
+    try std.testing.expectEqual(null, preparationEvidence(error.CodecDeclined, &preparation).primary.declaration);
+}
+
 test "a codec that declines fails provider_codec_failed before any request exists and leaves no scratch" {
     var setup: PreparationTestSetup = undefined;
     try setup.init();
@@ -5520,6 +5560,8 @@ test "a codec that declines fails provider_codec_failed before any request exist
         try preparation.init(std.testing.io, setup.root, .{ .used = &used, .limit = 1024 * 1024 }, protocol.servedBuiltIns(.endpoint), null, .{ .codec_declines = kind }, &retained);
         defer if (preparation.state.active) preparation.cancel();
         try std.testing.expectError(error.CodecDeclined, drainLivePreparation(&preparation, &setup.storage, 16, 2, 1 << 16));
+        const observation = preparationEvidence(error.CodecDeclined, &preparation);
+        try std.testing.expectEqualDeep(diagnostics.Fact{ .cause = .{ .codec = .unsupported_item }, .effect = .excluded }, observation.primary);
         preparation.cancel();
         try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
         try std.testing.expect(retained == null);
