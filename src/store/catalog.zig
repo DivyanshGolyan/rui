@@ -779,11 +779,11 @@ const written_tables = blk: {
                 .{ .name = "turn_id", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "order_id", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "kind", .type = .{ .tag = &.{ "ending", "input" } } },
-                .{ .name = "payload_content_id", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "frame_content_id", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "since", .type = .int, .range = .{ .min = 1 } },
             },
             .primary_key = &.{ "target_ref", "target_birth", "source_ref", "source_birth", "turn_id" },
-            .foreign_keys = &.{references("payload_content_id", "content", content_reference)},
+            .foreign_keys = &.{references("frame_content_id", "content", content_reference)},
             .owned_through = &.{references("target_ref", "session", session_reference)},
             .owner = "target_ref",
             .without_rowid = true,
@@ -923,7 +923,7 @@ const written_tables = blk: {
                 .{ .name = "cause_position", .type = .int, .nullable = true, .range = .{ .min = 1 } },
                 .{ .name = "applied_at", .type = .int, .default = "0", .range = .{ .min = 0 } },
                 .{ .name = "outcome", .text_role = .exact, .type = .{ .text = .{ .min = 4, .max = 7 } }, .nullable = true, .check = r.of("outcome IN ('applied','gone')", .{}) },
-                .{ .name = "payload_content_id", .type = .int, .nullable = true, .range = .{ .min = 1 }, .after_stamps = true },
+                .{ .name = "frame_content_id", .type = .int, .nullable = true, .range = .{ .min = 1 }, .after_stamps = true },
             },
             .primary_key = &.{"inbox_id"},
             .checks = &.{
@@ -936,7 +936,7 @@ const written_tables = blk: {
             .foreign_keys = &.{
                 references("target_ref", "session", session_reference),
                 references("source_ref", "session", session_reference),
-                references("payload_content_id", "content", content_reference),
+                references("frame_content_id", "content", content_reference),
             },
         },
         .{

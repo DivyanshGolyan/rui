@@ -55,7 +55,7 @@ fn publishParent(r: anytype, sender: [session_id.bytes]u8, kind: protocol.Kind, 
 }
 
 const position_mail = rsql.Write(.{
-    .sql = "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,message_delivered,applied_at,outcome,payload_content_id) VALUES(?1,?2,?3,?4,?5,?6,?7,@now,'applied',?8)",
+    .sql = "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,message_delivered,applied_at,outcome,frame_content_id) VALUES(?1,?2,?3,?4,?5,?6,?7,@now,'applied',?8)",
     .Args = struct { id: u64, target: []const u8, source: []const u8, kind: session_inbox.Kind, subject: u64, position: u64, delivered: ?bool, content: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });

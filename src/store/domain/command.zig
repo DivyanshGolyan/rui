@@ -1431,7 +1431,7 @@ const dependency = rsql.Read(.{
 });
 
 const retain_result = rsql.Write(.{
-    .sql = "INSERT INTO pending_child_result(target_ref,target_birth,source_ref,source_birth,turn_id,order_id,kind,payload_content_id,since) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+    .sql = "INSERT INTO pending_child_result(target_ref,target_birth,source_ref,source_birth,turn_id,order_id,kind,frame_content_id,since) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
     .Args = struct { target: []const u8, birth: u64, source: []const u8, child: u64, turn: u64, id: u64, kind: protocol.Kind, content: u64, since: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });

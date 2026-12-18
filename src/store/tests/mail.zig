@@ -691,7 +691,7 @@ test "Session mail approval survives origin replacement and positions history wi
                 try hop(&storage, parent.slice(), root.slice(), &tree, false);
             }
             try std.testing.expectEqual(4, try count(&storage, "SELECT count(*) FROM session_inbox WHERE kind='approval' AND source_ref=?1 AND position IS NOT NULL", .{child.slice()}));
-            try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_inbox a JOIN session_inbox b ON a.payload_content_id=b.payload_content_id AND a.source_id=b.source_id WHERE a.target_ref=?1 AND b.target_ref=?2", .{ parent.slice(), root.slice() }));
+            try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_inbox a JOIN session_inbox b ON a.frame_content_id=b.frame_content_id AND a.source_id=b.source_id WHERE a.target_ref=?1 AND b.target_ref=?2", .{ parent.slice(), root.slice() }));
             try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM admission WHERE session_ref<>?1", .{child.slice()}));
             try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail", .{}));
             try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM action_operation WHERE authorized=1", .{}));

@@ -2325,9 +2325,9 @@ const ActivityItemReads = struct {
 };
 
 const forwarded_items = rsql.Read(.{
-    .sql = "SELECT k.slot,f.source_ref,f.kind,c.digest," ++ content_domain.Field.boundedBytes("f.payload_content_id", 2048, "private=1 AND form=0") ++ " AS frame " ++
+    .sql = "SELECT k.slot,f.source_ref,f.kind,c.digest," ++ content_domain.Field.boundedBytes("f.frame_content_id", 2048, "private=1 AND form=0") ++ " AS frame " ++
         "FROM @rows(?1) k JOIN session_inbox f @index(session_inbox_feed) ON f.target_ref=k.session AND f.position=k.position " ++
-        content_domain.Field.join("c", "f.payload_content_id") ++ "WHERE f.payload_content_id IS NOT NULL",
+        content_domain.Field.join("c", "f.frame_content_id") ++ "WHERE f.frame_content_id IS NOT NULL",
     .Args = rsql.RowList(struct { slot: u64, session: [session_id.bytes]u8, position: u64 }),
     .Row = struct { slot: u64, source_ref: SessionText, kind: @import("session_inbox.zig").Kind, digest: ?[32]u8, frame: ?rsql.Blob(2048) },
     .cardinality = .each,
