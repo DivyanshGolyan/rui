@@ -2823,7 +2823,7 @@ pub const Store = struct {
 
     fn startAgentHeld(self: *Store, binding: ActionAttemptBinding, caller: []const u8, task: []const u8, attached: bool, configuration: *content_custody.Configuration, committed: ?MessageCommitted, initial_skills: ?*const skills_domain.Initial, captured: ?*const skills_domain.MessageCapture, choice: ?ModelConnectionChoice, faults: Faults) !AgentStart {
         var result_buffer: [tool_record.HostToolSet.max_refusal_message_bytes]u8 = undefined;
-        return transition.apply(self, command_domain.StartAgent, .{
+        return (try transition.apply(self, command_domain.StartAgent, .{
             .io = self.io,
             .served = self.servedSet(),
             .tools = self.hostTools(),
@@ -2837,7 +2837,7 @@ pub const Store = struct {
             .captured = captured,
             .choice = choice,
             .result_buffer = &result_buffer,
-        }, faults);
+        }, faults)).?;
     }
 
     pub fn findTools(self: *Store, binding: ActionAttemptBinding, arena: std.mem.Allocator, words: *const @import("../find_tools_words.zig").FindTools, refusal: ?[]const u8, faults: Faults) !bool {

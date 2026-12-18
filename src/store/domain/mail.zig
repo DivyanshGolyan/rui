@@ -37,28 +37,37 @@ pub const Posts = struct {
     rows: insert.Args.Buffer = .{},
 
     pub fn add(self: *Posts, writer: anytype, letter: Letter) !mail.Address {
+        const address = try issue(writer, letter.pair);
+        try self.append(address, letter.kind, letter.value);
+        return address;
+    }
+
+    pub fn issue(writer: anytype, pair: mail.Pair) !mail.Address {
+        return .{ .pair = pair, .id = try writer.identity(.outbox_id) };
+    }
+
+    pub fn append(self: *Posts, address: mail.Address, kind: mail.Kind, value: payload.Value) !void {
         if (self.rows.count >= width) return error.TooManyLookupKeys;
-        const pair = letter.pair;
+        const pair = address.pair;
         if (!session_id.valid(&pair.from.ref) or !session_id.valid(&pair.to.ref) or
             !payload.validId(pair.from.id) or !payload.validId(pair.to.id)) return error.CorruptStore;
-        try letter.value.validate(letter.kind);
+        try value.validate(kind);
         var buffer: [payload.limit]u8 = undefined;
-        const frame = switch (letter.value) {
+        const frame = switch (value) {
             .small => |small| try small.encode(&buffer),
             .content => null,
         };
-        const id = try writer.identity(.outbox_id);
+        const id = address.id;
         self.rows.add(.{
             .session = pair.from.ref,
             .sender_birth = pair.from.id,
             .target_ref = refOf(pair.to.ref),
             .target_birth = pair.to.id,
             .id = id,
-            .kind = letter.kind,
+            .kind = kind,
             .frame = if (frame) |bytes| .{ .bytes = bytes } else null,
-            .content_id = if (letter.value == .content) letter.value.content else null,
+            .content_id = if (value == .content) value.content else null,
         });
-        return .{ .pair = pair, .id = id };
     }
 
     pub fn post(self: *Posts, writer: anytype) void {
@@ -154,6 +163,7 @@ const advance = rsql.Write(.{
 pub const Envelope = struct {
     address: mail.Address,
     kind: mail.Kind,
+    gone: bool = false,
     value: union(enum) { small: payload.Inline, retained: content.Field.Present },
 
     fn read(row: *const heads.Row, key: ready.Key) !Envelope {
@@ -183,7 +193,11 @@ pub const DeliveryToken = struct { address: mail.Address };
 pub const Settlement = union(enum) { empty, blocked, delivered: struct { token: DeliveryToken, replied: bool } };
 pub const Results = [width]Settlement;
 
+pub const Stage = enum { metadata, payload, effects, done };
+
 pub const Scratch = struct {
+    count: usize = 0,
+    slots: [width]usize = undefined,
     keys: heads.Args.Buffer = .{},
     rows: heads.Result = .{},
     inserts: start.Args.Buffer = .{},
@@ -196,16 +210,33 @@ comptime {
     std.debug.assert(@sizeOf(Scratch) <= 28336);
 }
 
+pub const Batch = struct {
+    work: *Scratch,
+    results: *Results,
+
+    pub fn items(batch: Batch) []const Envelope {
+        return batch.work.effects[0..batch.work.count];
+    }
+
+    pub fn reply(batch: Batch, writer: anytype, index: usize, value: payload.Value) !void {
+        const delivered = &batch.results[batch.work.slots[index]].delivered;
+        if (delivered.replied) return error.CorruptStore;
+        _ = try batch.work.replies.add(writer, .{ .pair = delivered.token.address.pair.reversed(), .kind = .reply, .value = value });
+        delivered.replied = true;
+    }
+};
+
 pub fn Receive(comptime Hook: type) type {
     return struct {
         const Self = @This();
-        pub const rounds = transition.rounds(.{ .select = .{.always} });
+        pub const path: transition.Path = .edge;
+        pub const rounds = transition.rounds(.{ .select = .{.always}, .metadata = .{.branch}, .payload = .{.raw}, .effects = .{.paged} });
         pub const round_budget = 2;
         pub const commit: transition.Commit = .transaction;
         pub const begin: ?rounds.At = .select;
         pub const Input = struct { keys: []const ready.Key, hook: *Hook, scratch: *Scratch };
         pub const Ordinary = error{SetCountMiss};
-        pub const Guards = error{ SetCountMiss, CorruptStore };
+        pub const Guards = error{ SetCountMiss, CorruptStore, SessionUpdateFailed, StaleActionAttemptBinding };
         pub const Declined = error{};
         pub const Result = Results;
 
@@ -232,10 +263,34 @@ pub fn Receive(comptime Hook: type) type {
                 r.read(heads, work.keys.args(), &work.rows);
                 return .{ .round = .select };
             }
-            var count: usize = 0;
+            if (ran == .select) try self.select(r);
+            if (work.count != 0) {
+                const batch: Batch = .{ .work = work, .results = &self.results };
+                switch (try self.input.hook.stage(r, batch, switch (ran.?) {
+                    .select => null,
+                    .metadata => .metadata,
+                    .payload => .payload,
+                    .effects => .effects,
+                })) {
+                    .done => {},
+                    .metadata => return .{ .round = .metadata },
+                    .payload => return .{ .round = .payload },
+                    .effects => return .{ .round = .effects },
+                }
+            }
+            work.replies.post(r);
+            if (work.inserts.count != 0) r.writeCount(start, work.inserts.args(), work.inserts.count);
+            if (work.advances.count != 0) r.writeCount(advance, work.advances.args(), work.advances.count);
+            if (r.faults().before_commit) return error.InjectedCommitFailure;
+            return .commit;
+        }
+
+        fn select(self: *Self, r: *transition.Round(Self)) !void {
+            const work = self.input.scratch;
+            const keys = self.input.keys;
             for (work.rows.slice()) |*row| {
                 if (row.slot >= keys.len or self.results[row.slot] != .empty) return error.CorruptStore;
-                const envelope = try Envelope.read(row, keys[row.slot]);
+                var envelope = try Envelope.read(row, keys[row.slot]);
                 const address = envelope.address;
                 const through = rsql.Positive.optional(row.through_id) orelse 0;
                 const target: mail.Target = if (row.installed) |birth| .{ .installed = birth.get() } else .vacant;
@@ -244,19 +299,21 @@ pub fn Receive(comptime Hook: type) type {
                 switch (verdict) {
                     .damaged => return error.CorruptStore,
                     .replay => {},
-                    .gone => |gone| if (gone.reply) {
-                        reply = .{ .small = .{ .gone = address.id } };
-                    },
-                    .apply => switch (try self.input.hook.decide(envelope)) {
-                        .blocked => {
-                            self.results[row.slot] = .blocked;
-                            continue;
-                        },
-                        .apply => |response| {
-                            reply = response;
-                            work.effects[count] = envelope;
-                            count += 1;
-                        },
+                    .gone, .apply => {
+                        envelope.gone = verdict == .gone;
+                        if (envelope.gone and verdict.gone.reply) reply = .{ .small = .{ .gone = address.id } };
+                        if (!envelope.gone or self.input.hook.cleanupGone(envelope.kind)) switch (try self.input.hook.decide(envelope)) {
+                            .blocked => {
+                                self.results[row.slot] = .blocked;
+                                continue;
+                            },
+                            .apply => |response| {
+                                reply = response;
+                                work.slots[work.count] = row.slot;
+                                work.effects[work.count] = envelope;
+                                work.count += 1;
+                            },
+                        };
                     },
                 }
                 if (verdict != .replay) {
@@ -266,14 +323,10 @@ pub fn Receive(comptime Hook: type) type {
                 if (reply) |value| _ = try work.replies.add(r, .{ .pair = address.pair.reversed(), .kind = .reply, .value = value });
                 self.results[row.slot] = .{ .delivered = .{ .token = .{ .address = address }, .replied = reply != null } };
             }
-            if (count != 0) try self.input.hook.stage(r, work.effects[0..count]);
-            work.replies.post(r);
-            if (work.inserts.count != 0) r.writeCount(start, work.inserts.args(), work.inserts.count);
-            if (work.advances.count != 0) r.writeCount(advance, work.advances.args(), work.advances.count);
-            return .commit;
         }
 
         pub fn committed(self: *const Self) Result {
+            self.input.hook.committed(self.input.scratch.count);
             return self.results;
         }
     };
