@@ -439,6 +439,7 @@ pub fn freshStoreWithExpectedRows(path: []const u8, root: []const u8) !void {
         try sqlite.exec(raw, "PRAGMA foreign_keys=OFF");
         try sqlite.exec(raw, "UPDATE store SET host_tool_set_id=NULL; DELETE FROM tool_set_member; DELETE FROM tool_set; DELETE FROM tool_record; DELETE FROM content");
         try sqlite.exec(raw, store_testing.expected_rows);
+        try sqlite.exec(raw, "UPDATE session_publication SET last_seq=(SELECT max(created_seq) FROM session)");
         try sqlite.exec(raw, comptime marksAtRows());
         const violations = try sqlite.prepare(raw, "PRAGMA foreign_key_check");
         defer _ = c.sqlite3_finalize(violations);

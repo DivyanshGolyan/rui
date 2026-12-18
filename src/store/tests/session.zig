@@ -4,7 +4,6 @@ const protocol = @import("../../protocol.zig");
 const wire_request = @import("../../wire_request.zig");
 const store_core = @import("../Store.zig");
 const store_access = @import("../access.zig");
-const rsql = @import("../rsql.zig");
 const Store = store_core.Store;
 const configuration_domain = @import("../domain/configuration.zig");
 const store_testing = @import("../testing.zig");
@@ -159,12 +158,28 @@ const SessionInsert = struct {
     current: *const configuration_domain.CurrentConfiguration,
     ref: *const [protocol.session_id_bytes]u8,
     then: TestingAsk,
+    publication: configuration_domain.Publication = undefined,
 
     pub fn step(b: *@This(), r: anytype, ran: u32) !TestingAsk {
-        if (ran != 0) return b.then;
-        const head: rsql.SessionHead = .{ .ref = b.ref.*, .workspace_key = .of(b.current.workspace_key), .next_position = .of(1) };
-        const digest = store_core.workspaceDigest(b.current.workspace.slice());
-        configuration_domain.insertSession(r, head, b.current, &digest, 1_000_000, null, null, null, null, .{});
+        if (ran == 0) {
+            try b.publication.allocate(r, 1);
+            return .round;
+        }
+        if (ran != 1) return b.then;
+        const creation: configuration_domain.Creation = .{
+            .birth = .{ .ref = b.ref.*, .seq = try r.identity(.birth_id) },
+            .workspace_key = b.current.workspace_key,
+            .workspace_digest = store_core.workspaceDigest(b.current.workspace.slice()),
+            .settings = b.current,
+            .parent = null,
+            .creator = null,
+            .lane = null,
+            .offer = .{},
+            .compaction_choice = null,
+            .catalog = null,
+            .supplied_instructions = false,
+        };
+        _ = try creation.install(r, try b.publication.at(0));
         return .round;
     }
 };

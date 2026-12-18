@@ -107,7 +107,7 @@ pub const Discover = struct {
 
 const heads = rsql.Read(.{
     .sql = "SELECT k.slot,m.sender_birth,m.target_birth,m.outbox_id,m.kind,m.inline_value," ++ content.Field.columns("c", "m.content_id") ++
-        ",w.through_id,s.created_seq AS installed FROM @rows(?1) k JOIN session_mail m ON m.sender_ref=k.sender AND m.target_ref=k.session " ++
+        ",w.through_id,s.birth_id AS installed FROM @rows(?1) k JOIN session_mail m ON m.sender_ref=k.sender AND m.target_ref=k.session " ++
         "AND m.outbox_id=(SELECT p.outbox_id FROM session_mail p WHERE p.sender_ref=k.sender AND p.target_ref=k.session ORDER BY p.outbox_id LIMIT 1) " ++
         "LEFT JOIN session_received w ON w.target_ref=m.target_ref AND w.target_birth=m.target_birth AND w.sender_ref=m.sender_ref AND w.sender_birth=m.sender_birth " ++
         "LEFT JOIN session s ON s.session_ref=m.target_ref " ++ content.Field.join("c", "m.content_id"),

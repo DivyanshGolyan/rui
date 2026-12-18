@@ -659,7 +659,7 @@ test "message_agent refuses a replaced target and replays the refusal after its 
     const binding = try tests.proposeMessageAgent(&storage, &tmp, caller.slice(), target.slice(), "old target");
     const sent = try storage.sendAgentMessage(binding, target.slice(), .{});
     const mail = (try storage.nextDeliveryOnPair(sent.queued)).?;
-    const change_birth = "UPDATE session SET created_seq=?1 WHERE session_ref=?2";
+    const change_birth = "UPDATE session SET birth_id=?1 WHERE session_ref=?2";
     try store_testing.sqlite_only.exec(&storage, change_birth, .{ sent.queued.target_seq + 100, target.slice() });
     try std.testing.expectEqual(.applied, try store_testing.applyMessage(&storage, &mail, null, .{}));
     try store_testing.sqlite_only.exec(&storage, change_birth, .{ sent.queued.target_seq, target.slice() });

@@ -552,7 +552,7 @@ const claimed_arguments = rsql.Read(.{
         "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
         content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++ content_domain.Field.join("name", "tool_call.name_content_id") ++
         content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++ content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++
-        "WHERE action.action_id=?1 AND action.session_ref=?2 AND s.created_seq=?3 AND action.peer_outbox_id=?4 AND action.resolution_code IS NULL",
+        "WHERE action.action_id=?1 AND action.session_ref=?2 AND s.birth_id=?3 AND action.peer_outbox_id=?4 AND action.resolution_code IS NULL",
     .Args = struct { action: u64, sender: []const u8, birth: u64, claim: u64 },
     .Row = struct {
         arguments_content: ?rsql.Positive,
@@ -953,14 +953,14 @@ pub const sending_facts = CoreFacts(true);
 fn CoreFacts(comptime with_birth: bool) type {
     return rsql.Read(.{
         .loop_debt = true,
-        .sql = "SELECT " ++ rsql.session_head_columns ++ (if (with_birth) ",s.created_seq" else "") ++ ",action.background_position IS NOT NULL AS background," ++
+        .sql = "SELECT " ++ rsql.session_head_columns ++ (if (with_birth) ",s.birth_id" else "") ++ ",action.background_position IS NOT NULL AS background," ++
             rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ coreCaseSql(4) ++
             "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
             "JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
             "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND operation.turn_id=?3 " ++
             "AND action.authorized=1 AND " ++ action_read.unstarted("action") ++ " AND action.resolution_code IS NULL AND " ++ coreCallSql(4),
         .Args = CoreNames.Args(struct { action_id: u64, parent_operation_id: u64, turn_id: u64 }),
-        .Row = if (with_birth) struct { session: rsql.SessionHead, created_seq: u64, background: bool, stopped: bool, tool: CoreTool } else struct { session: rsql.SessionHead, background: bool, stopped: bool, tool: CoreTool },
+        .Row = if (with_birth) struct { session: rsql.SessionHead, birth_id: u64, background: bool, stopped: bool, tool: CoreTool } else struct { session: rsql.SessionHead, background: bool, stopped: bool, tool: CoreTool },
         .cardinality = .optional,
     });
 }
@@ -981,7 +981,7 @@ pub const claimed_action = rsql.Read(.{
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",action.parent_operation_id,operation.turn_id,action.background_position IS NOT NULL AS background " ++
         "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
-        "WHERE action.action_id=?1 AND action.session_ref=?2 AND s.created_seq=?3 AND action.peer_outbox_id=?4 " ++
+        "WHERE action.action_id=?1 AND action.session_ref=?2 AND s.birth_id=?3 AND action.peer_outbox_id=?4 " ++
         "AND action.resolution_code IS NULL AND action.authorized=1 AND action.attempt_ordinal=0 AND " ++ callNameSql("=?5"),
     .Args = struct { action_id: u64, sender: []const u8, birth: u64, outbox_id: u64, name_digest: [32]u8 },
     .Row = struct { session: rsql.SessionHead, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, background: bool },
