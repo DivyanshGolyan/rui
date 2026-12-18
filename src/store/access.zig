@@ -555,7 +555,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         raw: RawRead = .idle,
         failed_sql: ?[*:0]const u8 = null,
         queue: [max_queued]Queued = undefined,
-        queued: u8 = 0,
+        queued: u16 = 0,
         tail: if (mode == .survey) bool else void = if (mode == .survey) false else {},
         passes: TestCount = 0,
         claims: [if (reads_only or mode == .single) 0 else max_claims]Positions = undefined,
