@@ -1,3 +1,4 @@
+const output_fields = @import("output_fields.zig");
 const Evidence = @import("../../diagnostic.zig").Evidence;
 const facts_writer = @import("diagnostic.zig");
 const peer = @import("peer.zig");
@@ -64,7 +65,6 @@ const Ordinary = store_core.Ordinary;
 const SessionFacts = configuration_domain.SessionFacts;
 const SupersedingControl = action_domain.SupersedingControl;
 const TurnOutcome = turn_domain.TurnOutcome;
-const import_window_bytes = content_domain.import_window_bytes;
 const context_changed = model_admission_domain.context_changed;
 
 pub const ModelTimings = @import("../../model_timing.zig").Values;
@@ -243,7 +243,7 @@ const attempt_facts = rsql.Read(.{
         "coalesce(o.retry_due_at_ms,0)<>0 AS retry_waiting,o.auth_refresh_claimed AS refresh_claimed," ++
         rsql.session_head_columns ++ "," ++
         "CASE WHEN ?2 THEN " ++ open_call_sql ++ " ELSE 0 END AS turn_open," ++
-        "s.created_seq,CASE WHEN ?3 THEN " ++ peer.Children.countSql("s.session_ref", "s.created_seq") ++ " ELSE 0 END AS child_count," ++
+        "s.created_seq,s.birth_id,CASE WHEN ?3 THEN " ++ peer.Children.countSql("s.session_ref", "s.birth_id") ++ " ELSE 0 END AS child_count," ++
         "CASE WHEN ?4 AND " ++ operation_effort.refusalEligibleSql("o") ++ " THEN o.effort_source_revision END AS refusable_revision " ++
         "FROM model_call o JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1",
     .Args = struct { operation_id: u64, closes: bool, context_full: bool = false, refusal: bool = false },
@@ -259,6 +259,7 @@ const attempt_facts = rsql.Read(.{
         session: rsql.SessionHead,
         turn_open: bool,
         created_seq: rsql.Positive,
+        birth_id: rsql.Positive,
         child_count: u64,
         refusable_revision: ?rsql.Positive,
     },
@@ -435,7 +436,7 @@ const FailureContent = struct {
 
     fn importDiagnostic(content: *FailureContent, a: anytype, failure: *const ModelFailure) !?u64 {
         const value = if (content.diagnostic) |*value| value else return null;
-        return try content_domain.importBytes(a, value, failure.diagnostic().?);
+        return try content_domain.singleChunk(a, value, failure.diagnostic().?);
     }
 };
 
@@ -567,7 +568,7 @@ pub const SettleFailure = struct {
                         const outcome = closedOutcome(close);
                         const positions = try r.positions(session);
                         try turn_domain.queueCloseOr(r, positions, binding.turn_id, outcome, failure.report(), error.StaleAttemptBinding);
-                        if (close.fillsContext()) try peer.propagate(r, &row.session.ref, row.created_seq.get(), positions.head.next_position.get() + positions.taken - 1, row.child_count, null);
+                        if (close.fillsContext()) try peer.propagate(r, &row.session.ref, row.birth_id.get(), positions.head.next_position.get() + positions.taken - 1, row.child_count, null, null);
                     },
                 }
             },
@@ -775,7 +776,7 @@ fn SettleFacts(comptime offered: bool) type {
         .loop_debt = true,
         .sql = "SELECT " ++ standing_columns ++ ",o.purpose AS compaction,o.admission_position," ++
             "coalesce(o.retry_due_at_ms,0)<>0 AS retry_waiting,o.auth_refresh_claimed AS refresh_claimed," ++
-            rsql.session_head_columns ++ "," ++
+            rsql.session_head_columns ++ ",s.birth_id," ++
             open_call_sql ++ " AS turn_open," ++
             "r.revision AS frozen_revision,coalesce(offered.detail,'{}') AS tool_detail," ++
             history_import.importOpenSql("s") ++ " AS importing," ++
@@ -810,6 +811,7 @@ const SettleFactsRow = struct {
     retry_waiting: bool = undefined,
     refresh_claimed: bool = undefined,
     session: rsql.SessionHead = undefined,
+    birth_id: rsql.Positive = undefined,
     turn_open: bool = undefined,
     frozen_revision: ?rsql.Positive = null,
     tool_detail: *Bounded(max_offered_detail_bytes),
@@ -1268,6 +1270,21 @@ pub const Batch = struct {
         return null;
     }
 
+    pub fn separateWrites(batch: *const Batch, bytes: u64) bool {
+        const item_writes = 2 * @as(usize, batch.digest_count);
+        const call_writes = 4 * @as(usize, batch.call_count);
+        const overhead = batch_items + @import("../pass_plan.zig").capacity(.settlement);
+        return bytes > @import("../schema.zig").content_chunk_bytes or
+            batch.identity_count + item_writes + call_writes + overhead > store_access.wide_capacity;
+    }
+
+    pub fn reserveContent(batch: *Batch, a: anytype, imported: content_domain.Import) !ContentRow {
+        const identity = batch.find(&imported) orelse return error.OutputSourceChanged;
+        const fresh = identity.content_id == 0;
+        if (fresh) identity.content_id = try content_domain.insertRow(a, &imported);
+        return .{ .id = identity.content_id, .fresh = fresh, .form = identity.form };
+    }
+
     fn add(batch: *Batch, value: content_domain.Import) bool {
         if (batch.find(&value) != null) return true;
         if (batch.identity_count == batch_identities) return false;
@@ -1340,20 +1357,6 @@ pub const Batch = struct {
     }
 };
 
-fn recordImport(record: *const OutputMetadataRecord) ?content_domain.Import {
-    const length: u64, const private = switch (record.tag) {
-        .part => switch (record.part_kind) {
-            .summary_text, .reasoning_text => .{ record.decoded_length, false },
-            .opaque_block, .output_text, .refusal => return null,
-        },
-        .extras => .{ record.decoded_length, true },
-        .text => .{ record.decoded_length, false },
-        .name, .call_id, .arguments, .target, .pattern => .{ record.decoded_length, false },
-        .item, .action, .member, .usage => return null,
-    };
-    return .{ .digest = record.content_digest, .length = length, .private = private };
-}
-
 noinline fn collectItems(batch: *Batch, output: *const ValidatedOutput, io: std.Io, start: u64, resuming: bool, offered: ?*const tool_record.Offered, cut: *?u64) void {
     const empty_answer = if (output.answer_length == 0) output.answer_item_ordinal else null;
     var units: ItemUnits = .start(batch, start, resuming, empty_answer, if (offered) |tools| .{ .output = output, .io = io, .offered = tools } else null);
@@ -1383,6 +1386,7 @@ const ItemUnits = struct {
     unit_history: bool,
     unfit: bool,
     boundary: ?PartBoundary,
+    parts: usize = 0,
     cut: ?u64,
     call: CallShape,
 
@@ -1432,20 +1436,27 @@ const ItemUnits = struct {
             if (!units.unfit) units.takeCall(&fields);
             return null;
         }
-        const value = recordImport(record) orelse return null;
+        const value = output_fields.recordImport(record) orelse return null;
         if (units.unfit) return null;
         if (!batch.add(value)) {
             units.markUnfit();
             return null;
         }
-        if (record.tag == .extras and record.scope == .part) units.boundary = .{ .offset = after, .identities = batch.identity_count };
+        if (record.tag == .extras and record.scope == .part) {
+            units.parts += 1;
+            if (units.parts > packed_parts.capacity * batch_items) {
+                units.markUnfit();
+                return null;
+            }
+            units.boundary = .{ .offset = after, .identities = batch.identity_count };
+        }
         return null;
     }
 
     fn takeCall(units: *ItemUnits, fields: *const CallShape.Fields) void {
         const batch = units.batch;
         const name, const call_id, const arguments = fields.*;
-        for (fields) |*field| if (!batch.add(recordImport(field).?)) return units.markUnfit();
+        for (fields) |*field| if (!batch.add(output_fields.recordImport(field).?)) return units.markUnfit();
         defer {
             batch.call_ids.digests[batch.call_count] = call_id.content_digest;
             batch.call_count += 1;
@@ -1573,11 +1584,16 @@ pub const SettleSuccess = struct {
         return t.finish(r);
     }
 
+    pub fn deinit(t: *SettleSuccess) void {
+        t.oversized.fields.deinit();
+    }
+
     pub fn committed(t: *const SettleSuccess) Result {
         return if (t.settlement.started) t.settlement.bash.?.admission() else null;
     }
 
     noinline fn queueFacts(t: *SettleSuccess, r: *transition.Round(SettleSuccess)) !transition.Next(SettleSuccess) {
+        if (r.usesSessionMail()) r.resetDeclarations();
         const batch = t.input.batch;
         const operation_id = t.input.binding.operation_id;
         t.input.scratch.* = .{ .workspace = .{} };
@@ -1628,6 +1644,7 @@ pub const SettleSuccess = struct {
             .output = output,
             .faults = t.input.faults,
             .session = row.session,
+            .birth_id = row.birth_id.get(),
             .positions = positions,
             .first_item_position = first_item_position,
             .purpose = purpose,
@@ -1709,6 +1726,7 @@ fn settledContext(row: *const SettleFactsRow, output_fact: turn_policy.OutputFac
 }
 
 const Oversized = struct {
+    fields: output_fields.Pending = .{},
     cut: ?u64 = null,
     paused: ?Paused = null,
 
@@ -1737,6 +1755,7 @@ const Settlement = struct {
     output: *const ValidatedOutput,
     faults: Faults,
     session: rsql.SessionHead,
+    birth_id: u64,
     positions: *store_access.Positions,
     first_item_position: u64,
     purpose: ModelOperationKind,
@@ -1753,6 +1772,14 @@ const Settlement = struct {
 
     fn advance(s: *Settlement, a: anytype, batch: *Batch, oversized: *Oversized) !bool {
         while (true) {
+            if (try oversized.fields.save(a, batch, .{
+                .records = .{ .io = s.io, .file = s.output.metadata, .offset = batch.start, .length = oversized.cut orelse batch.end },
+                .source = s.output.source,
+                .length = s.output.source_length,
+                .faults = s.faults,
+                .head = if (s.bash) |bash| bash.head else null,
+                .item = if (oversized.paused) |paused| paused.region_start else batch.start,
+            })) return true;
             try s.writeItems(a, batch, oversized);
             if (oversized.paused) |paused| {
                 collectItems(batch, s.output, s.io, paused.progress.offset, true, &s.tools, &oversized.cut);
@@ -1770,18 +1797,6 @@ const Settlement = struct {
     fn itemsDone(s: *Settlement) !void {
         if (s.imported_items != s.output.item_count or s.imported_calls != s.output.call_count) return error.CorruptOutputMetadata;
         if (s.purpose == .assistant_response and s.output.answer_length != 0 and s.answer_id == null) return error.CorruptOutputMetadata;
-    }
-
-    fn content(a: anytype, batch: *Batch, imported: content_domain.Import) !ContentRow {
-        const identity = batch.find(&imported) orelse return error.OutputSourceChanged;
-        const fresh = identity.content_id == 0;
-        if (fresh) identity.content_id = try content_domain.insertRow(a, &imported);
-        return .{ .id = identity.content_id, .fresh = fresh, .form = identity.form };
-    }
-
-    fn sinkFor(a: anytype, row: ContentRow, length: u64) !?store_access.ContentSink {
-        if (!row.fresh or length == 0) return null;
-        return try a.contentSink(row.id, length);
     }
 
     noinline fn writeItems(s: *Settlement, a: anytype, batch: *Batch, oversized: *Oversized) !void {
@@ -1812,7 +1827,7 @@ const Settlement = struct {
             }
             s.pages.* = .{};
             var progress: ItemProgress = .{ .offset = region_start };
-            const neutral = try s.importItem(a, batch, record, region_start, reader.offset, &progress, oversized.cut) orelse {
+            const neutral = try s.importItem(a, batch, record, reader.offset, &progress, oversized.cut) orelse {
                 oversized.paused = .{ .item_at = record_start, .region_start = region_start, .progress = progress };
                 return;
             };
@@ -1829,7 +1844,7 @@ const Settlement = struct {
         var reader = try OutputMetadataReader.init(s.io, s.output.metadata);
         reader.offset = paused.item_at;
         const record = try reader.next() orelse return error.CorruptOutputMetadata;
-        const neutral = try s.importItem(a, batch, record, paused.region_start, reader.offset, &paused.progress, oversized.cut) orelse return;
+        const neutral = try s.importItem(a, batch, record, reader.offset, &paused.progress, oversized.cut) orelse return;
         oversized.paused = null;
         try s.recordItem(a, batch, record, record.id_digest, neutral, 0);
     }
@@ -1874,7 +1889,7 @@ const Settlement = struct {
             .rejection_code = if (call) |row| row.settled.rejection() else null,
             .rejection_content_id = if (call) |row| row.rejection_content_id else null,
             .acceptance_position = if (call) |row| row.acceptance_position else null,
-            .action_kind = if (call) |row| (if (row.settled.accepted() != null) @as(u64, 1) else null) else null,
+            .action_kind = if (call) |*row| row.actionKind() else null,
             .label = if (call) |row| row.label else null,
             .subject = if (call) |row| row.subject else null,
             .field_metadata = if (call) |row| row.field_metadata else null,
@@ -1887,7 +1902,7 @@ const Settlement = struct {
         s.imported_items += 1;
         if (publication.entry) {
             if (try s.output.answerAt(record.ordinal, neutral.text_length, &neutral.text_digest)) |answer| s.answer_id = switch (answer) {
-                .empty => (try content(a, batch, content_domain.empty_content)).id,
+                .empty => (try batch.reserveContent(a, content_domain.empty_content)).id,
                 .text => neutral.text.?,
             };
             s.entries += 1;
@@ -1920,7 +1935,7 @@ const Settlement = struct {
         }
     }
 
-    fn importItem(s: *Settlement, a: anytype, batch: *Batch, item: OutputMetadataRecord, metadata_start: u64, metadata_end: u64, progress: *ItemProgress, cut: ?u64) !?ImportedNeutral {
+    fn importItem(s: *Settlement, a: anytype, batch: *Batch, item: OutputMetadataRecord, metadata_end: u64, progress: *ItemProgress, cut: ?u64) !?ImportedNeutral {
         var metadata = try OutputMetadataReader.init(s.io, s.output.metadata);
         metadata.offset = progress.offset;
         metadata.length = metadata_end;
@@ -1940,14 +1955,9 @@ const Settlement = struct {
                 if (call != null or fields[2].ordinal != item.ordinal) return error.CorruptOutputMetadata;
                 call = fields;
             }
-            const import = try shape.accept(record, metadata.offset);
-            const id = switch (import) {
-                .none => continue,
-                .part_text, .target, .pattern => (try s.importDecoded(a, batch, record)).id,
-                .part_bag => try s.importBag(a, batch, record, shape.part.?.start, metadata.offset),
-                .item_bag => try s.importBag(a, batch, record, metadata_start, metadata.offset),
-                .message_text => try s.importMessageText(a, batch, record, metadata_start, metadata.offset),
-            };
+            const import = try shape.accept(record);
+            if (import == .none) continue;
+            const id = (try savedField(batch, record)).id;
             switch (import) {
                 .target => try s.pages.append(a, s.binding.operation_id, item.ordinal, .{
                     .ordinal = shape.target_count - 1,
@@ -1977,41 +1987,18 @@ const Settlement = struct {
         return neutral;
     }
 
-    fn importMessageText(s: *Settlement, a: anytype, batch: *Batch, text: OutputMetadataRecord, start: u64, end: u64) !u64 {
-        const row = try content(a, batch, recordImport(&text).?);
-        const sink = try sinkFor(a, row, text.decoded_length) orelse return row.id;
-        defer sink.close();
-        try streamMessageText(s.io, s.output, text, start, end, sink, s.faults);
-        return row.id;
-    }
-
-    fn importBag(s: *Settlement, a: anytype, batch: *Batch, trailer: OutputMetadataRecord, start: u64, end: u64) !u64 {
-        const row = try content(a, batch, recordImport(&trailer).?);
-        const sink = try sinkFor(a, row, trailer.decoded_length);
-        defer if (sink) |value| value.close();
-        try streamBag(s.io, s.output, trailer, start, end, sink, s.faults);
-        return row.id;
-    }
-
-    fn importDecoded(s: *Settlement, a: anytype, batch: *Batch, part: OutputMetadataRecord) !ContentRow {
-        return s.importKept(a, batch, part, null);
-    }
-
-    fn importKept(s: *Settlement, a: anytype, batch: *Batch, part: OutputMetadataRecord, head: ?*action_domain.ArgumentsHead) !ContentRow {
-        const row = try content(a, batch, recordImport(&part).?);
-        const sink = try sinkFor(a, row, part.decoded_length);
-        defer if (sink) |value| value.close();
-        if (sink == null and head == null) return row;
-        if (head) |kept| kept.start(.{ .length = part.decoded_length, .digest = part.content_digest });
-        try streamDecoded(s.io, s.output, part, sink, head, s.faults);
-        return row;
+    fn savedField(batch: *Batch, record: OutputMetadataRecord) !ContentRow {
+        const value = output_fields.recordImport(&record) orelse return error.CorruptOutputMetadata;
+        const row = batch.find(&value) orelse return error.OutputSourceChanged;
+        if (row.content_id == 0) return error.CorruptOutputMetadata;
+        return .{ .id = row.content_id, .fresh = false, .form = row.form };
     }
 
     fn settleCall(s: *Settlement, a: anytype, batch: *Batch, index: u8, fields: *const CallShape.Fields) !CallRow {
         const name, const call_id, const record = fields.*;
-        const name_content_id = (try s.importDecoded(a, batch, name)).id;
-        const call_id_content_id = (try s.importDecoded(a, batch, call_id)).id;
-        const arguments = try s.importKept(a, batch, record, if (s.bash) |offer| offer.head else null);
+        const name_content_id = (try savedField(batch, name)).id;
+        const call_id_content_id = (try savedField(batch, call_id)).id;
+        const arguments = try savedField(batch, record);
         s.positions.added(.{ .item = name.decoded_length + call_id.decoded_length + record.decoded_length });
         if (Batch.duplicate(&batch.call_duplicates, index)) return error.InvalidProviderEnvelope;
         const call_facts = try inspectOutputCall(s.io, s.output.source, name, record, &s.tools);
@@ -2022,11 +2009,8 @@ const Settlement = struct {
             if (s.faults.output_import) return error.InjectedContentImportFailure;
             s.positions.added(.{ .rejection = text.len });
             const value: content_domain.Import = .ofBytes(text, false);
-            const row = try content(a, batch, value);
-            if (try sinkFor(a, row, value.length)) |sink| {
-                defer sink.close();
-                try sink.write(text, 0);
-            }
+            const row = try batch.reserveContent(a, value);
+            if (row.fresh) try content_domain.writeTransient(a, row.id, text);
             break :id row.id;
         } else null;
         var field_metadata: FieldCertificate.Bytes = undefined;
@@ -2076,7 +2060,25 @@ const Settlement = struct {
         });
         s.positions.actionBound(s.binding.operation_id, action_id, runner, action.authorized, s.started);
         if (action.app) app_call_domain.record(a, action_id, s.session, s.binding.operation_id, call.facts.tool.?.name, action.authorized);
-        if (!action.authorized) try peer.publishApproval(a, &s.session.ref, action_id, &s.session.ref, null);
+        if (!action.authorized) {
+            if (@import("builtin").is_test and a.usesSessionMail()) {
+                const approval: @import("mail_activity.zig").Approval = .{
+                    .origin = .{ .ref = s.session.ref, .id = s.birth_id },
+                    .action = action_id,
+                    .operation = s.binding.operation_id,
+                    .ordinal = s.imported_calls,
+                    .position = action.approval_position.?,
+                    .at = try a.second(),
+                    .tool = try .from(call.facts.tool.?.name),
+                    .server = try @import("mail_activity.zig").Approval.serverName(call.facts.tool.?.server),
+                    .label = call.label,
+                    .subject = call.subject,
+                    .fields = call.content_ids,
+                    .certificate = call.field_metadata,
+                };
+                try approval.publish(a);
+            } else try peer.publishApproval(a, &s.session.ref, action_id, &s.session.ref, null);
+        }
     }
 };
 
@@ -2090,6 +2092,10 @@ const CallRow = struct {
     label: ?tool_record.Description,
     subject: ?tool_record.Description,
     field_metadata: FieldCertificate.Bytes,
+
+    fn actionKind(row: *const CallRow) ?u64 {
+        return if (row.settled.accepted() != null) 1 else null;
+    }
 };
 
 const BatchOrder = struct {
@@ -2145,7 +2151,6 @@ const ItemShape = struct {
     const Part = struct {
         ordinal: u64,
         record: OutputMetadataRecord,
-        start: u64,
         text: ?u64 = null,
         extras: u64 = 0,
 
@@ -2163,12 +2168,12 @@ const ItemShape = struct {
         return self.part == null and self.bag == null and self.text == null and self.action == null;
     }
 
-    fn accept(self: *ItemShape, record: OutputMetadataRecord, offset: u64) error{ CorruptOutputMetadata, Overflow }!Import {
+    fn accept(self: *ItemShape, record: OutputMetadataRecord) error{ CorruptOutputMetadata, Overflow }!Import {
         if (record.ordinal != self.item.ordinal or record.kind != self.item.kind) return error.CorruptOutputMetadata;
         switch (record.tag) {
             .part => {
                 if (self.part != null or self.bag != null) return error.CorruptOutputMetadata;
-                self.part = .{ .ordinal = self.part_count, .record = record, .start = offset };
+                self.part = .{ .ordinal = self.part_count, .record = record };
                 switch (record.part_kind) {
                     .opaque_block => return .none,
                     .output_text, .refusal => {
@@ -2384,9 +2389,9 @@ test "a written item is the next one its batch collected, in ordinal order" {
 test "a web search takes at most the hosted target cap" {
     var shape: ItemShape = .{ .item = .{ .tag = .item, .kind = .web_search_call, .start = 0, .length = 0 }, .text_length = 0, .part_count = 0 };
     const target: OutputMetadataRecord = .{ .tag = .target, .kind = .web_search_call, .start = 0, .length = 0 };
-    try std.testing.expectEqual(ItemShape.Import.none, try shape.accept(.{ .tag = .action, .kind = .web_search_call, .start = 0, .length = 0 }, 0));
-    for (0..codec_abi.max_hosted_targets) |_| try std.testing.expectEqual(ItemShape.Import.target, try shape.accept(target, 0));
-    try std.testing.expectError(error.CorruptOutputMetadata, shape.accept(target, 0));
+    try std.testing.expectEqual(ItemShape.Import.none, try shape.accept(.{ .tag = .action, .kind = .web_search_call, .start = 0, .length = 0 }));
+    for (0..codec_abi.max_hosted_targets) |_| try std.testing.expectEqual(ItemShape.Import.target, try shape.accept(target));
+    try std.testing.expectError(error.CorruptOutputMetadata, shape.accept(target));
 }
 
 test "an output item's records arrive in its shape: parts close with their bags, then the item bag, then a message's text" {
@@ -2491,11 +2496,11 @@ test "an output item's records arrive in its shape: parts close with their bags,
         var refused = false;
         for (case.steps, 0..) |step, id| {
             const want = step.import orelse {
-                try std.testing.expectError(error.CorruptOutputMetadata, shape.accept(step.record, id));
+                try std.testing.expectError(error.CorruptOutputMetadata, shape.accept(step.record));
                 refused = true;
                 break;
             };
-            const import = try shape.accept(step.record, id);
+            const import = try shape.accept(step.record);
             try std.testing.expectEqual(want, import);
             if (import != .none) {
                 const closed = shape.took(import, id + 100);
@@ -2520,86 +2525,6 @@ fn excerpt(io: std.Io, source: std.Io.File, record: OutputMetadataRecord, buffer
     var length: usize = 0;
     while (length < buffer.len) : (length += 1) buffer[length] = try reader.next() orelse break;
     return buffer[0..length];
-}
-
-fn writeChecked(sink: ?store_access.ContentSink, hash: *std.crypto.hash.sha2.Sha256, bytes: []const u8, written: *u64, length: u64) !void {
-    if (bytes.len > length - written.*) return error.OutputSourceChanged;
-    hash.update(bytes);
-    if (sink) |value| try value.write(bytes, written.*);
-    written.* += bytes.len;
-}
-
-noinline fn streamBag(io: std.Io, output: *const ValidatedOutput, trailer: OutputMetadataRecord, start: u64, end: u64, sink: ?store_access.ContentSink, faults: Faults) !void {
-    var members = try OutputMetadataReader.init(io, output.metadata);
-    members.offset = start;
-    members.length = end;
-    var copy: content_domain.HashedWindow(import_window_bytes) = .{ .hash = content_string.hasher() };
-    var written: u64 = 0;
-    var first = true;
-    while (try members.next()) |member| {
-        if (!member.memberOf(&trailer)) continue;
-        if (!first) try writeChecked(sink, &copy.hash, ",", &written, trailer.decoded_length);
-        first = false;
-        const member_end = try member.end();
-        if (member_end > output.source_length) return error.CorruptOutputMetadata;
-        var offset = member.start;
-        while (offset < member_end) {
-            const wanted: usize = @intCast(@min(member_end - offset, copy.window.len));
-            const count = try output.source.readPositionalAll(io, copy.window[0..wanted], offset);
-            if (count != wanted or faults.output_read) return error.OutputSourceReadFailed;
-            try writeChecked(sink, &copy.hash, copy.window[0..count], &written, trailer.decoded_length);
-            if (faults.output_import) return error.InjectedOutputImportFailure;
-            offset += count;
-        }
-    }
-    if (!trailer.holds(written, &copy.hash.finalResult())) return error.OutputSourceChanged;
-}
-
-noinline fn streamMessageText(io: std.Io, output: *const ValidatedOutput, text: OutputMetadataRecord, start: u64, end: u64, sink: store_access.ContentSink, faults: Faults) !void {
-    var parts = try OutputMetadataReader.init(io, output.metadata);
-    parts.offset = start;
-    parts.length = end;
-    var decoded: content_domain.HashedWindow(import_window_bytes) = .{ .hash = content_string.hasher() };
-    var written: u64 = 0;
-    while (try parts.next()) |part| {
-        if (part.tag != .part or (part.part_kind != .output_text and part.part_kind != .refusal)) continue;
-        try writeDecoded(io, output, .{ .sink = sink }, &decoded, part, &written, text.decoded_length);
-        if (faults.output_import) return error.InjectedOutputImportFailure;
-    }
-    if (!text.holds(written, &decoded.hash.finalResult())) return error.OutputSourceChanged;
-}
-
-noinline fn streamDecoded(io: std.Io, output: *const ValidatedOutput, part: OutputMetadataRecord, sink: ?store_access.ContentSink, head: ?*action_domain.ArgumentsHead, faults: Faults) !void {
-    var decoded: content_domain.HashedWindow(import_window_bytes) = .{ .hash = content_string.hasher() };
-    var written: u64 = 0;
-    try writeDecoded(io, output, .{ .sink = sink, .head = head }, &decoded, part, &written, part.decoded_length);
-    if (faults.output_import) return error.InjectedOutputImportFailure;
-    if (!part.holds(written, &decoded.hash.finalResult())) return error.OutputSourceChanged;
-}
-
-const DecodedTarget = struct {
-    sink: ?store_access.ContentSink,
-    head: ?*action_domain.ArgumentsHead = null,
-
-    fn write(target: DecodedTarget, hash: *std.crypto.hash.sha2.Sha256, bytes: []const u8, written: *u64, length: u64) !void {
-        if (target.head) |head| head.keep(written.*, bytes);
-        try writeChecked(target.sink, hash, bytes, written, length);
-    }
-};
-
-fn writeDecoded(io: std.Io, output: *const ValidatedOutput, target: DecodedTarget, decoded: *content_domain.HashedWindow(import_window_bytes), part: OutputMetadataRecord, written: *u64, length: u64) !void {
-    if (try part.end() > output.source_length) return error.CorruptOutputMetadata;
-    var count: usize = 0;
-    var text: output_format.EncodedStringWindow(import_window_bytes) = .{ .io = io, .file = output.source, .position = part.start, .end = try part.end() };
-    while (try text.next()) |byte| {
-        decoded.window[count] = byte;
-        count += 1;
-        if (count == decoded.window.len) {
-            try target.write(&decoded.hash, &decoded.window, written, length);
-            count = 0;
-        }
-    }
-    try target.write(&decoded.hash, decoded.window[0..count], written, length);
 }
 
 noinline fn callLabel(facts: *const tool_defs.CallFacts, io: std.Io, file: std.Io.File, arguments: OutputMetadataRecord) !?tool_record.Description {

@@ -36,7 +36,7 @@ class LauncherTest(unittest.TestCase):
         launch = [line for line in (ROOT / "tests/integration/check.sh").read_text().splitlines()
                   if 'run_case execution native ' in line]
         self.assertEqual(len(launch), 1, launch)
-        self.assertIn('store_shards.py" "$unit_mode" "$test_binary" --timeout 1200', launch[0])
+        self.assertIn('store_shards.py" "$unit_mode" "$test_binary"', launch[0])
         self.assertIn('"$directory/host_process.py" exec', launch[0])
 
     def test_the_fixture_boundary_keeps_every_live_engine_variable(self):

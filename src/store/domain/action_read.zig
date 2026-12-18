@@ -17,7 +17,7 @@ pub fn inFlight(comptime alias: []const u8) []const u8 {
     return "(" ++ prefix ++ "attempt_ordinal<>0 OR " ++ prefix ++ "peer_outbox_id IS NOT NULL)";
 }
 
-const metadata = rsql.Read(.{
+pub const metadata = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT action.authorized," ++ inFlight("action") ++ " AS in_flight,action.acceptance_position,action.resolution_code," ++ content.Field.columns("final", "action.resolution_content_id") ++
         " FROM action_operation action JOIN session s ON s.session_ref=action.session_ref " ++ content.Field.join("final", "action.resolution_content_id") ++ "WHERE action.session_ref=?1 AND action.action_id=?2",
@@ -160,8 +160,8 @@ fn readMetadata(a: anytype, session: []const u8, action_id: u64) !metadata.Resul
     return selected;
 }
 
-pub fn readResolution(a: anytype, session: []const u8, action_id: u64) !?SavedResolution {
-    const row = try readMetadata(a, session, action_id) orelse return null;
+pub fn savedResolution(selected: metadata.Result) !?SavedResolution {
+    const row = selected orelse return null;
     return try resolution(row) orelse error.CorruptStore;
 }
 

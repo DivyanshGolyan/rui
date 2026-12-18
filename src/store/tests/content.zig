@@ -261,7 +261,7 @@ test "content readers hold no decode window" {
 const ImportRange = struct {
     const transition = @import("../transition.zig");
     const custody = @import("../../content_custody.zig");
-    pub const rounds = transition.rounds(.{ .lookup = .{.always} });
+    pub const rounds = transition.rounds(.{ .lookup = .{.always}, .copy = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = .lookup;
@@ -281,7 +281,7 @@ const ImportRange = struct {
             content_domain.lookup(r, &self.value);
             return .{ .round = .lookup };
         }
-        self.id = try content_domain.importRange(r, std.testing.io, self.input.range, &self.value, self.input.faults);
+        self.id = try content_domain.ContentCopy.savePart(r, std.testing.io, self.input.range, &self.value, self.input.faults) orelse return .{ .round = .copy };
         return .commit;
     }
 
@@ -418,7 +418,7 @@ const ImportSequence = struct {
 
     pub fn step(self: *ImportSequence, r: *transition.Round(ImportSequence), ran: ?rounds.At) !transition.Next(ImportSequence) {
         if (ran != null) {
-            _ = try content_domain.importRange(r, std.testing.io, self.part.range, &self.value, .{});
+            _ = try content_domain.ContentCopy.savePart(r, std.testing.io, self.part.range, &self.value, .{}) orelse return .{ .round = .lookup };
             self.imported += 1;
         } else self.cursor = self.input.cursor();
         self.part = (try self.cursor.?.next()) orelse return .commit;
@@ -590,4 +590,86 @@ test "reading a manifest under bytes form fences" {
             try checkCompoundCorruption(case, true);
         }
     }.run);
+}
+
+const Payload = enum { message, captured, action, record };
+
+fn expectPagedPayload(kind: Payload) !void {
+    const chunk: usize = @import("../schema.zig").content_chunk_bytes;
+    const queue = @import("../pass_plan.zig").capacity(.write) * chunk;
+    const packet = @import("../wire/mysql_connection.zig").batch_bytes / 2;
+    const bytes = try std.testing.allocator.alloc(u8, packet + 1);
+    defer std.testing.allocator.free(bytes);
+    for (bytes, 0..) |*b, i| b.* = @intCast('a' + i % 26);
+    for ([_]usize{ packet, queue - 1, queue + 1, packet - 4096, packet + 1, 2 * chunk - 1024, 2 * chunk + 1024, chunk / 2 }) |length| {
+        if (length == chunk / 2 and kind != .record) continue;
+        if (kind == .captured and length != packet and length != queue + 1) continue;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try @import("../mysql_testing.zig").openLive(&storage, &tmp);
+        defer storage.close() catch unreachable;
+        errdefer std.debug.print("{s} failed with {d} bytes\n", .{ @tagName(kind), length });
+        const text = bytes[0..length];
+        const connection = &storage.engine.mysql.state.connection;
+        if (length <= 2 * chunk + 1024) connection.batch_limit = 4 * chunk + 1024;
+        if (length == chunk / 2) connection.batch_limit = 2 * chunk;
+        switch (kind) {
+            .message => {
+                const session = try configureTestSession(&storage, "paged");
+                try submitTestMessage(&storage, &tmp, "source", "message", session.slice(), text);
+            },
+            .captured => {
+                const session = try configureTestSession(&storage, "paged");
+                const inputs = [_]store_testing.MessagePart{ .{ .bytes = text }, .{ .bytes = "tail" } };
+                try store_testing.submitTestMessageParts(&storage, &tmp, "message", session.slice(), inputs[0..if (length == packet) @as(usize, 1) else 2]);
+            },
+            .action => {
+                const session = try shared_fixtures.configureTestSessionWithMode(&storage, "paged", "bypass");
+                _ = try shared_fixtures.proposeBash(&storage, &tmp, session.slice(), "{\"description\":\"Result\",\"cmd\":\"true\"}");
+                const binding = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 30_000, .{})).?.permit.binding;
+                try std.testing.expect((try storage.settleActionAttempt(binding, .succeeded, text, .{})).outcome == .effect);
+            },
+            .record => {
+                const tools = @import("../../tool_record.zig");
+                const schema = try std.testing.allocator.alloc(u8, length);
+                defer std.testing.allocator.free(schema);
+                @memset(schema, ' ');
+                @memcpy(schema[0..2], "{}");
+                const record: tools.Record = .{ .owner = .imported, .name = "saved", .description = text, .input_schema = schema };
+                const offered: tools.HostToolSet = .{ .records = &.{record}, .digests = &.{tools.recordDigest(&record)} };
+                _ = try @import("../opening.zig").saveImportedToolSet(&storage, &offered);
+                try expectStoredBytes(&storage, schema);
+            },
+        }
+        try expectStoredBytes(&storage, text);
+    }
+}
+
+pub fn expectStoredBytes(storage: *Store, text: []const u8) !void {
+    const length = text.len;
+    var reader: ContentReader = undefined;
+    reader.open(try storage.openContent(.{ .length = length, .digest = protocol.contentDigest(text) }));
+    defer reader.close();
+    var window: [ContentReader.content_window_bytes]u8 = undefined;
+    var offset: usize = 0;
+    while (offset < length) {
+        const n = try reader.read(offset, &window);
+        try std.testing.expect(n > 0);
+        try std.testing.expectEqualSlices(u8, text[offset..][0..n], window[0..n]);
+        offset += n;
+    }
+}
+
+test "messages page at MySQL queue and packet boundaries" {
+    try expectPagedPayload(.message);
+    try expectPagedPayload(.captured);
+}
+
+test "settled Action results page at MySQL queue and packet boundaries" {
+    try expectPagedPayload(.action);
+}
+
+test "imported tool records page at MySQL queue and packet boundaries" {
+    try expectPagedPayload(.record);
 }

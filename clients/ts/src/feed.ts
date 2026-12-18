@@ -5,6 +5,7 @@ import type { InterruptTarget, Link, ServedWork } from "./sessions.ts";
 import { ContentIsPartsError, RuiRequestError, RuiUnavailableError } from "./errors.ts";
 import { listParts, readPartBytes, type ContentValue, type Part } from "./parts.ts";
 import { WIRE_VERSION } from "./transport.ts";
+import { checkActivityDiagnostics } from "./diagnostics.ts";
 import { ENDING_SIGN } from "./turn-endings.ts";
 import type { components } from "./wire.ts";
 
@@ -204,7 +205,11 @@ export interface PageRequest {
 
 export async function readPage(link: Link, session: string, request: PageRequest, signal?: AbortSignal): Promise<Schemas["ActivityPageReply"]> {
 	const reply = await link.exchange("/v1/activity-page", (store) => activityBody(store, session, request), undefined, undefined, signal);
-	return JSON.parse(reply.toString("utf8")) as Schemas["ActivityPageReply"];
+	const page = JSON.parse(reply.toString("utf8")) as Schemas["ActivityPageReply"];
+	if (page.delta === "full") {
+		for (const item of page.items) checkActivityDiagnostics(item.value, session);
+	}
+	return page;
 }
 
 function kindsOf(kinds: readonly FeedKind[] | undefined): readonly FeedKind[] {

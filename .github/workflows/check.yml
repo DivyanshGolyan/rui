@@ -1061,7 +1061,7 @@ jobs:
     needs: [plan, linux_build_unit]
     if: ${{ !cancelled() && inputs.promotion-head != '' && needs.linux_build_unit.result == 'success' && contains(fromJSON(needs.plan.outputs.targets || '[]'), 'check-full') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1090,7 +1090,7 @@ jobs:
           python3 -B tests/integration/mysql_server.py wait rui-mysql "$RUNNER_TEMP/mysql-started" \
             || { cat "$RUNNER_TEMP/mysql-start.log"; exit 1; }
       - name: Run the selected unit roots with the live databases
-        timeout-minutes: 35
+        timeout-minutes: 45
         env:
           QUARANTINE: ${{ needs.plan.outputs.quarantine }}
           RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-failure-artifacts

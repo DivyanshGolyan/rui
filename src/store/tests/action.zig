@@ -28,6 +28,8 @@ const testingHostToolRecords = shared_fixtures.testingHostToolRecords;
 const testingSessionReport = shared_fixtures.testingSessionReport;
 const testingSessionReportWithProfile = shared_fixtures.testingSessionReportWithProfile;
 
+const expectActionEvidence = store_testing.expectActionEvidence;
+
 test "allow once survives mode changes and reopen without granting another Attempt" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -405,6 +407,7 @@ test "a stop cancels an unattempted core tool" {
             var read: @import("../../action_read.zig").Read = undefined;
             try storage.readAction(&.{ .session = session, .action_id = action.binding.action_id }, &read);
             try std.testing.expectEqualStrings("cancelled", read.status.resolved.resolution.code.slice());
+            try expectActionEvidence(&storage, session.slice(), action.binding.action_id, .unattempted, .{ .primary = .{ .cause = .interrupted, .effect = .excluded } });
         }
     }.run);
 }
@@ -461,6 +464,7 @@ test "Bash proposals retain exact order permission provenance denial and stop te
             try std.testing.expect(accepted == .accepted and !accepted.accepted.replayed);
             try std.testing.expectEqual(@as(usize, 1), (try store_core.activityPageForTesting(&storage, .{ .session = session, .kinds = rows })).count);
             try std.testing.expect(storage.decidePermission(&deny, .{}).accepted.replayed);
+            try expectActionEvidence(&storage, session.slice(), first_action_id, .unattempted, .{ .primary = .{ .cause = .{ .tool = .denied }, .effect = .excluded } });
             deny.action_id += 1;
             try std.testing.expect(storage.decidePermission(&deny, .{}) == .conflict);
 
@@ -930,7 +934,9 @@ test "PRW-60 a settled watch call is selected only as a watch and reads its raw 
                     .stopped => {
                         var stop = try completeSessionStop("watch-stop", session.slice());
                         try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-                        try std.testing.expectEqual(ActionSettlement.Outcome.session_stop, (try storage.settleActionAttempt(binding, .succeeded, "Watch finished.", .{})).outcome);
+                        const late: Store.AttemptResult = .{ .value = .{ .text = "Watch finished." }, .evidence = .{ .primary = .{ .cause = .{ .tool = .capture }, .effect = .possible }, .capture = .failed } };
+                        try std.testing.expectEqual(ActionSettlement.Outcome.session_stop, (try storage.settleActionAttemptResult(binding, .storage_failed, late, .{})).outcome);
+                        try expectActionEvidence(&storage, session.slice(), binding.action_id, .attempted, .{ .primary = .{ .cause = .interrupted, .effect = .possible } });
                     },
                 }
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE a.action_id=?1 AND a.resolution_code=?2 AND c.digest=?3", .{ selected.action_id, code, store_testing.Blob{ .bytes = &protocol.contentDigest(text) } }));
@@ -1974,15 +1980,17 @@ test "background final input and Resolution roll back together then recover once
             const effect = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
             const current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try NativePromotion.finishModel(&storage, &tmp, current);
-            try std.testing.expectError(error.InjectedCommitFailure, storage.settleActionAttempt(effect, .succeeded, "Rolled back", .{ .before_commit = true }));
+            try std.testing.expectError(error.InjectedCommitFailure, storage.settleActionAttempt(effect, .storage_failed, "Rolled back", .{ .before_commit = true }));
             try storage.close();
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE source_action_id=?1", .{action}));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NOT NULL", .{action}));
+            try expectActionEvidence(&storage, session.slice(), action, .attempted, null);
             try std.testing.expect(try storage.recoverOneUncertainAction(.empty()));
             for (0..2) |_| {
                 try storage.close();
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                try expectActionEvidence(&storage, session.slice(), action, .attempted, .{ .primary = .{ .cause = .interrupted, .effect = .possible } });
                 try std.testing.expect(!try storage.recoverOneUncertainAction(.empty()));
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE source_action_id=?1", .{action}));
             }
@@ -2112,6 +2120,49 @@ test "automatic background promotion shares receipts replay stop and the origina
                     try std.testing.expect((try storage.admitNextModelAttempt(.{})) != null);
                 }
             }
+        }
+    }.run);
+}
+
+test "forwarded denial and supersession keep evidence on the Action Session" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const parent = try store_testing.configureTestSession(&storage, "approval-parent");
+            const child = try configureTestSessionAsk(&storage, "approval-child");
+            try store_testing.attach(&storage, parent.slice(), child.slice());
+            try submitTestMessage(&storage, &tmp, "approval-input", "approval-input", child.slice(), "run");
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try settleTwoActionsForTesting(&storage, &tmp, binding, "approval-calls");
+            try store_testing.drainPeerMail(&storage);
+
+            const first = try store_testing.queryU64(&storage, "SELECT min(action_id) FROM action_operation WHERE session_ref=?1", .{child.slice()});
+            var deny: protocol.PermissionDecisionCommand = .{ .session = parent, .action_id = first };
+            try deny.key.set("parent-denial");
+            try std.testing.expect(storage.decidePermission(&deny, .{}) == .accepted);
+            try std.testing.expect(storage.decidePermission(&deny, .{}).accepted.replayed);
+
+            try submitTestMessage(&storage, &tmp, "approval-next", "approval-next", child.slice(), "new instructions");
+            const pending = (try storage.nextCoreWork(.fromFree(2, true))).?.auto_deny;
+            try std.testing.expectEqualStrings(child.slice(), pending.session.slice());
+            try std.testing.expect(pending.action_id != first);
+            var supersede: protocol.PermissionDecisionCommand = .{ .session = pending.session, .action_id = pending.action_id };
+            try supersede.key.set("message-supersession");
+            try std.testing.expect(storage.declineForMessage(&supersede, .{}) == .accepted);
+            try std.testing.expect(storage.declineForMessage(&supersede, .{}).accepted.replayed);
+
+            try expectActionEvidence(&storage, child.slice(), first, .unattempted, .{ .primary = .{ .cause = .{ .tool = .denied }, .effect = .excluded } });
+            try expectActionEvidence(&storage, child.slice(), pending.action_id, .unattempted, .{ .primary = .{ .cause = .{ .tool = .superseded }, .effect = .excluded } });
+            const api = @import("../../diagnostic_read.zig");
+            var request: api.Request = .{};
+            try request.session.set(parent.slice());
+            var page: api.Page = undefined;
+            try storage.readDiagnostics(&request, &page);
+            try std.testing.expectEqual(0, page.count);
         }
     }.run);
 }
@@ -2380,6 +2431,7 @@ test "interrupt regression: a new Message declines pending approvals through the
                 try std.testing.expectEqualStrings(session.slice(), decision.session.slice());
                 try std.testing.expect(storage.declineForMessage(&decision, .{}) == .accepted);
                 try std.testing.expect(storage.declineForMessage(&decision, .{}).accepted.replayed);
+                try expectActionEvidence(&storage, session.slice(), decision.action_id, .unattempted, .{ .primary = .{ .cause = .{ .tool = .superseded }, .effect = .excluded } });
                 const content_id = try store_testing.queryU64(&storage, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1 AND resolution_code='denied'", .{decision.action_id});
                 try expectContent(&storage, try testingContentReference(&storage, content_id), "declined: a new message arrived; ask again if still needed");
             }

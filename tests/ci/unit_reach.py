@@ -140,10 +140,13 @@ def install(prefix, root, *extra):
     return Path(prefix) / "bin"
 
 
-def run_root(binaries, target, environ, root):
+def root_command(binaries, target, root):
     binary, mode = ROOTS[target]
-    command = [sys.executable, "-B", str(Path(root) / "tests/ci/store_shards.py"), mode, str(binaries / binary),
-               "--timeout", "1200"]
+    return [sys.executable, "-B", str(Path(root) / "tests/ci/store_shards.py"), mode, str(binaries / binary)]
+
+
+def run_root(binaries, target, environ, root):
+    command = root_command(binaries, target, root)
     return subprocess.run(command, cwd=root, env=dict(environ, RUI_TEST_EXACT_INACTIVITY="0")).returncode
 
 

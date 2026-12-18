@@ -145,7 +145,7 @@ test("TS-17 a failed Turn ending carries its report as the wire gave it and no o
 	const endings = Object.keys(ENDING_SIGN) as (keyof typeof ENDING_SIGN)[];
 	const rows = endings.map((ending, index) => ({
 		position: String(index + 1), ordinal: "0", at: "1",
-		value: { turn_ended: { session: "s", turn: "1", operation: "1", ending, code: ending, content: ending === "done" ? content : null, report: ENDING_SIGN[ending] === "failed" ? report : null } },
+		value: { turn_ended: { timer_source: null, chatgpt: false, diagnostic: null, session: "s", turn: "1", operation: "1", ending, code: ending, content: ending === "done" ? content : null, report: ENDING_SIGN[ending] === "failed" ? report : null } },
 	}));
 	const link: Link = { exchange: async (path) => path === "/v1/activity-content" ? Buffer.from("unread") : Buffer.from(JSON.stringify({ work: { actions: { stop: false, interrupt: null, decide: null } }, delta: "full", since: null, items: rows, more: false, end: String(rows.length) })) };
 	const entries: FeedEntry[] = [];
@@ -167,7 +167,7 @@ test("feed camelCases only row keys, preserving nested wire values and content r
 	const content = { type: "text", bytes: "2", sha256: "hash" } as const;
 	const hostedAction = { kind: "search", targets: [content, { type: "text", bytes: "3", sha256: "other" }], targets_total: "2", pattern: null } as const;
 	const rows = [
-		{ position: "1", ordinal: "0", at: "1", value: { tool_result: { content, presentation } } },
+		{ position: "1", ordinal: "0", at: "1", value: { tool_result: { diagnostic: null, content, presentation } } },
 		{ position: "2", ordinal: "0", at: "1", value: { hosted_call: { presentation, action: hostedAction } } },
 		{ position: "3", ordinal: "0", at: "1", value: { approval_requested: { session: "ch1ld1", action: "8", operation: "9", call_ordinal: "10" } } },
 	];
@@ -327,8 +327,8 @@ test("a Message, a Turn answer, a tool result, instructions, a skill or AGENTS.m
 	const values = [
 		{ user: { content: unavailable } },
 		{ assistant: { content: unavailable, final: true } },
-		{ turn_ended: { session: "s", turn: "1", operation: "1", ending: "done", code: "completed", content: unavailable, report: null } },
-		{ tool_result: { content: unavailable, presentation: { line: { before: "tool", peer: null, after: null }, code: "succeeded", sign: "finished", publication_position: "1" } } },
+		{ turn_ended: { timer_source: null, chatgpt: false, diagnostic: null, session: "s", turn: "1", operation: "1", ending: "done", code: "completed", content: unavailable, report: null } },
+		{ tool_result: { diagnostic: null, content: unavailable, presentation: { line: { before: "tool", peer: null, after: null }, code: "succeeded", sign: "finished", publication_position: "1" } } },
 		{ instruction: { turn: "1", revision: "2", content: unavailable } },
 		{ skill: { admission: "1", turn: "1", ordinal: "1", name: "s", content: unavailable } },
 		{ agents_md: { turn: "1", content: unavailable } },
@@ -373,7 +373,7 @@ test("TS-7 feed parts entries", async () => {
 	const kinds = ["user", "tool_result"];
 	const rows = [
 		{ position: "1", ordinal: "0", at: "1", value: { user: { content: text } } },
-		...owners.map((owner, i) => ({ position: String(i + 2), ordinal: "0", at: "1", value: { [kinds[i]!]: { content: { type: "parts", bytes: "99", sha256: "manifest", owner } } } })),
+		...owners.map((owner, i) => ({ position: String(i + 2), ordinal: "0", at: "1", value: { [kinds[i]!]: { ...(kinds[i] === "tool_result" ? { diagnostic: null } : {}), content: { type: "parts", bytes: "99", sha256: "manifest", owner } } } })),
 	];
 	let failParts = false;
 	let onPart: (() => void) | undefined;

@@ -533,12 +533,8 @@ const PageRounds = struct { rounds: u32, count: usize };
 
 fn pageRounds(storage: *Store, activity: *const protocol.ActivityPage) !PageRounds {
     var activity_page: protocol.ActivityFacts = undefined;
-    const entry = try store_core.enter(storage, .none);
-    defer entry.release();
-    var a: reads_domain.EdgeReadAccess = .open(&entry);
-    defer a.deinit();
     const before = storage.testing_content_work.rounds;
-    try reads_domain.activityPage(&a, activity, &activity_page);
+    try storage.activityPage(activity, &activity_page);
     return .{ .rounds = storage.testing_content_work.rounds - before, .count = activity_page.count };
 }
 
@@ -2464,7 +2460,7 @@ test "approval mail places Activity and relays once across rollback and reopen b
                 .sender = direct.row.target_ref,
                 .sender_seq = direct.row.target_seq,
                 .target = try .from(root.slice()),
-                .target_seq = try store_testing.queryU64(&storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{root.slice()}),
+                .target_seq = try store_testing.queryU64(&storage, "SELECT birth_id FROM session WHERE session_ref=?1", .{root.slice()}),
                 .id = try store_testing.queryU64(&storage, "SELECT outbox_id FROM session_outbox WHERE sender_ref=?1", .{parent.slice()}),
             })).?;
             try std.testing.expectEqual(.approval, relay.row.kind);

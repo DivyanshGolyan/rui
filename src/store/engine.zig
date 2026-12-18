@@ -117,10 +117,10 @@ pub const Engine = union(Kind) {
         };
     }
 
-    pub inline fn fits(e: *Engine, comptime S: type, args: *const S.Args, now: i64) Failure!bool {
+    pub inline fn fits(e: *Engine, comptime S: type, args: *const S.Args, now: i64, may_stream: bool) Failure!bool {
         return switch (e.*) {
             .sqlite => true,
-            .mysql => |*s| s.fits(S, args, now),
+            .mysql => |*s| s.fits(S, args, now, may_stream),
         };
     }
 

@@ -8,7 +8,7 @@ export interface Attempt {
 }
 
 export interface Recorder {
-	begin(retryNs: bigint): Attempt | undefined;
+	begin(retryStart: bigint): Attempt | undefined;
 	close(): Promise<void>;
 }
 
@@ -81,7 +81,7 @@ export async function openRecorder(binary: string): Promise<Recorder | undefined
 	}
 	stdin.on("drain", flushLoss);
 	return {
-		begin(retryNs) {
+		begin(retryStart) {
 			if (stopped || closing || !stdin.writable) return;
 			let id: string;
 			try {
@@ -94,7 +94,7 @@ export async function openRecorder(binary: string): Promise<Recorder | undefined
 			return { id, finish(headers) {
 				if (stopped || closing || !stdin.writable) return;
 				if (stdin.writableNeedDrain) { dropped++; return; }
-				stdin.write(`${id},${process.hrtime.bigint() - start},${retryNs}${hostFields(id, headers)}\n`);
+				stdin.write(`${id},${start},${process.hrtime.bigint() - start},${retryStart}${hostFields(id, headers)}\n`);
 			} };
 		},
 		async close() {

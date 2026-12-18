@@ -276,7 +276,7 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 			body ??= build(host.info.store);
 			try {
 				return await post({
-					attempt: this.#profile?.begin(retryStart ? process.hrtime.bigint() - retryStart : 0n),
+					attempt: this.#profile?.begin(retryStart),
 					socketPath: this.#launch.socketPath,
 					path,
 					body,

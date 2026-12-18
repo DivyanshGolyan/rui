@@ -273,7 +273,8 @@ pub fn writeStoreRow(w: *std.Io.Writer, id: *const [2 * store_id_bytes]u8, selec
     try w.writeAll(id);
     try w.writeAll("',_utf8mb4 X'");
     try @import("mysql_literal.zig").writeHex(w, selector);
-    try w.writeAll("' COLLATE utf8mb4_0900_bin,0;" ++ upsert_lane_zero);
+    try w.writeAll("' COLLATE utf8mb4_0900_bin,0;" ++ upsert_lane_zero ++ "INSERT INTO session_publication(slot,last_seq) SELECT * FROM (SELECT 1 AS slot,coalesce(max(created_seq),0) AS last_seq FROM session) AS fresh " ++
+        "ON DUPLICATE KEY UPDATE last_seq=GREATEST(session_publication.last_seq,fresh.last_seq);");
 }
 
 pub const content_chunk_bytes = catalog.content_chunk_bytes;
@@ -837,7 +838,8 @@ const store_lane_row_sql: [:0]const u8 = blk: {
     break :blk "INSERT INTO store_lane(" ++ lane_columns ++ ") VALUES(0,0" ++ marks ++ ")";
 };
 pub const store_id_bytes = 16;
-const bootstrap_sql = [_][:0]const u8{ ddl(.sqlite), identity_sql, version_sql, store_row_sql, store_lane_row_sql };
+const publication_row_sql = "INSERT INTO session_publication(slot,last_seq) VALUES(1,0)";
+const bootstrap_sql = [_][:0]const u8{ ddl(.sqlite), identity_sql, version_sql, store_row_sql, store_lane_row_sql, publication_row_sql };
 
 fn createTable(comptime table: Table, comptime form: Form) []const u8 {
     if (!table.engines.on(.sqlite)) @compileError("schema: " ++ table.name ++ " is not on SQLite");
@@ -999,6 +1001,7 @@ pub fn bootstrapIn(database: *c.sqlite3, selector: []const u8, comptime form: Fo
     try sqlite.bindText(statement, 1, selector);
     try sqlite.expectDone(statement);
     try sqlite.exec(database, store_lane_row_sql);
+    try sqlite.exec(database, publication_row_sql);
     try sqlite.exec(database, "COMMIT");
 }
 
@@ -1487,7 +1490,7 @@ const rebuilt_tables = [_]struct { name: []const u8, step: u32 }{
     .{ .name = "context_capture", .step = 118 },
     .{ .name = "action_value", .step = 118 },
     .{ .name = "turn", .step = 141 },
-    .{ .name = "session", .step = 154 },
+    .{ .name = "session", .step = 173 },
     .{ .name = "session_revision", .step = 154 },
     .{ .name = "conversation_entry", .step = 151 },
     .{ .name = "model_call", .step = 154 },
@@ -2096,7 +2099,7 @@ test "schema 80 creator migration retains all prior session facts and backfills 
                 if (column.after_stamps or std.mem.eql(u8, column.name, "updated_at") or std.mem.eql(u8, column.name, "creator_ref") or std.mem.eql(u8, column.name, "archive_seq") or
                     std.mem.eql(u8, column.name, "app_tool_set_id") or std.mem.eql(u8, column.name, "app_lane") or
                     std.mem.eql(u8, column.name, "pin_command_key") or std.mem.eql(u8, column.name, "compaction_default_derived") or
-                    std.mem.startsWith(u8, column.name, "import_")) continue;
+                    std.mem.eql(u8, column.name, "birth_id") or std.mem.startsWith(u8, column.name, "import_")) continue;
                 if (names.len != 0) names = names ++ ",";
                 names = names ++ column.name;
             }
@@ -2310,7 +2313,8 @@ fn withoutDroppedColumns(allocator: std.mem.Allocator, statement: []const u8, en
     while (lines.next()) |line| {
         if (!droppedAfter(later, engine, table, line)) {
             if (!first) try kept.append(allocator, '\n');
-            if (modifiedAfter(later, engine, table, line)) |definition| {
+            if (try modifiedAfter(allocator, later, engine, table, line)) |definition| {
+                defer allocator.free(definition);
                 try kept.append(allocator, ' ');
                 try kept.appendSlice(allocator, definition);
                 if (std.mem.endsWith(u8, line, ",")) try kept.append(allocator, ',');
@@ -2324,7 +2328,7 @@ fn withoutDroppedColumns(allocator: std.mem.Allocator, statement: []const u8, en
     return kept.toOwnedSlice(allocator);
 }
 
-fn modifiedAfter(later: []const Migration, engine: Engine, table: []const u8, line: []const u8) ?[]const u8 {
+fn modifiedAfter(allocator: std.mem.Allocator, later: []const Migration, engine: Engine, table: []const u8, line: []const u8) !?[]u8 {
     if (line.len == 0 or line[0] != ' ') return null;
     const column = std.mem.sliceTo(std.mem.trimStart(u8, line, " "), ' ');
     if (column.len == 0) return null;
@@ -2339,12 +2343,20 @@ fn modifiedAfter(later: []const Migration, engine: Engine, table: []const u8, li
         var clauses = std.mem.splitSequence(u8, statement[prefix.len + table.len ..], ",");
         while (clauses.next()) |clause| {
             const trimmed = std.mem.trim(u8, clause, " ");
+            const rename = "RENAME COLUMN ";
+            if (std.mem.startsWith(u8, trimmed, rename)) {
+                var names = std.mem.splitSequence(u8, trimmed[rename.len..], " TO ");
+                if (std.mem.eql(u8, names.first(), column)) {
+                    const original = definition orelse std.mem.trim(u8, line, " ,");
+                    return try std.mem.replaceOwned(u8, allocator, original, column, names.next() orelse return error.InvalidRename);
+                }
+            }
             if (!std.mem.startsWith(u8, trimmed, "MODIFY ")) continue;
             const modified = trimmed["MODIFY ".len..];
             if (std.mem.eql(u8, std.mem.sliceTo(modified, ' '), column)) definition = modified;
         }
     };
-    return definition;
+    return if (definition) |modified| try allocator.dupe(u8, modified) else null;
 }
 
 const mysql_table_suffix = ") ENGINE=InnoDB ";
@@ -2420,9 +2432,14 @@ fn objectsAsCreated(comptime dialect: rsql.Dialect, comptime form: Form) []const
                 columns = columns ++ .{column};
             };
             table.columns = columns;
+            var created_keys: []const ForeignKey = &.{};
+            for (table.foreign_keys) |key| if (overCreatedColumns(table.*, key.columns)) {
+                created_keys = created_keys ++ .{key};
+            };
+            table.foreign_keys = created_keys;
         }
         var kept: []const Index = &.{};
-        for (indexes) |index| if (overCreatedColumns(&created, index)) {
+        for (indexes) |index| if (overCreatedColumns(created[tablePosition(&created, index.table)], index.columns)) {
             kept = kept ++ .{index};
         };
         if (dialect == .mysql) return switch (mysqlObjects(&created, kept, form)) {
@@ -2435,10 +2452,9 @@ fn objectsAsCreated(comptime dialect: rsql.Dialect, comptime form: Form) []const
     }
 }
 
-fn overCreatedColumns(comptime created: []const Table, comptime index: Index) bool {
+fn overCreatedColumns(comptime table: Table, comptime columns: []const []const u8) bool {
     comptime {
-        const table = created[tablePosition(created, index.table)];
-        for (index.columns) |column| {
+        for (columns) |column| {
             const name = indexColumn(column).name;
             for (table.columns) |held| {
                 if (std.mem.eql(u8, held.name, name)) break;
@@ -2475,7 +2491,7 @@ pub const unfold_lane_for_testing = blk: {
     var added: []const u8 = "";
     var it = std.mem.splitScalar(u8, columns, ',');
     while (it.next()) |column| added = added ++ "ALTER TABLE store ADD COLUMN " ++ column ++ " INTEGER NOT NULL DEFAULT 0;";
-    break :blk added ++ "UPDATE store SET (" ++ columns ++ ")=(SELECT " ++ columns ++ " FROM store_lane WHERE lane=0);DROP TABLE store_lane;";
+    break :blk added ++ "UPDATE store SET (" ++ columns ++ ")=(SELECT " ++ columns ++ " FROM store_lane WHERE lane=0);DROP TABLE store_lane;ALTER TABLE store RENAME COLUMN birth_id_mark TO created_seq_mark;";
 };
 
 pub const unfold_store_row_for_testing = blk: {
@@ -2483,7 +2499,7 @@ pub const unfold_store_row_for_testing = blk: {
     var mark_columns: []const u8 = "";
     var mark_values: []const u8 = "";
     for (issued_identities) |issued| {
-        const column = if (std.mem.eql(u8, issued.column, "inbox_id")) "forward_id" else issued.column;
+        const column = if (std.mem.eql(u8, issued.column, "inbox_id")) "forward_id" else if (std.mem.eql(u8, issued.column, "birth_id")) "created_seq" else issued.column;
         marks = marks ++ ",\n " ++ column ++ " INTEGER NOT NULL";
         mark_columns = mark_columns ++ "," ++ column;
         mark_values = mark_values ++ "," ++ column ++ "_mark";
@@ -2597,6 +2613,9 @@ pub const unfold_model_call_for_testing: []const u8 =
     "ALTER TABLE conversation_entry ADD COLUMN source_catalog_position INTEGER;" ++
     "UPDATE conversation_entry SET source_catalog_position=session_position WHERE catalog_content_id IS NOT NULL;";
 
+const drop_later_tables_for_testing = "DROP TABLE pending_child_result;DROP TABLE session_publication;DROP TABLE birth_reservation;DROP TABLE session_mail;DROP TABLE session_received;DROP TABLE session_child;DROP TABLE session_outbox;" ++
+    "DROP TABLE session_create_capture;DROP TABLE session_create;DROP TABLE failure_fact;DROP TABLE session_metadata;DROP TABLE identity_mark;";
+
 test "schema 107 migration preserves the SQLite Store's CHECK form" {
     inline for (.{ Form.strict, Form.plain }) |form| {
         var tmp = std.testing.tmpDir(.{});
@@ -2610,7 +2629,7 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(path, &raw));
         const database = raw.?;
         try bootstrapIn(database, root, form);
-        try sqlite.exec(database, drop_import_ordinal_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_model_choice;DROP TABLE session_state;ALTER TABLE session ADD COLUMN next_position INTEGER NOT NULL DEFAULT 1;ALTER TABLE session ADD COLUMN prefix_seal BLOB;ALTER TABLE tool_set DROP COLUMN detail;ALTER TABLE model_call DROP COLUMN starting_effort;ALTER TABLE turn ADD COLUMN continuation_operation_id INTEGER;" ++ unfold_lane_for_testing ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ "DROP TABLE session_child;DROP TABLE session_outbox;DROP TABLE session_create_capture;DROP TABLE session_create;DROP TABLE failure_fact;DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE app_call;DROP TABLE history_import_turn;" ++ unfold_output_items_for_testing ++ "DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        try sqlite.exec(database, drop_import_ordinal_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_model_choice;DROP TABLE session_state;ALTER TABLE session ADD COLUMN next_position INTEGER NOT NULL DEFAULT 1;ALTER TABLE session ADD COLUMN prefix_seal BLOB;ALTER TABLE tool_set DROP COLUMN detail;ALTER TABLE model_call DROP COLUMN starting_effort;ALTER TABLE turn ADD COLUMN continuation_operation_id INTEGER;" ++ unfold_lane_for_testing ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ drop_later_tables_for_testing ++ "DROP TABLE app_call;DROP TABLE history_import_turn;" ++ unfold_output_items_for_testing ++ "DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2634,7 +2653,7 @@ test "the imported owner step keeps every tool record and lets a strict SQLite S
         try sqlite.exec(database, "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(1,zeroblob(32),0,0,x'');" ++
             "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(7,'deploy','','app','','safe',2,60000,1,1);" ++
             drop_import_ordinal_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_model_choice;DROP TABLE session_state;ALTER TABLE session ADD COLUMN next_position INTEGER NOT NULL DEFAULT 1;ALTER TABLE session ADD COLUMN prefix_seal BLOB;ALTER TABLE tool_set DROP COLUMN detail;ALTER TABLE model_call DROP COLUMN starting_effort;ALTER TABLE turn ADD COLUMN continuation_operation_id INTEGER;" ++ unfold_lane_for_testing ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ unfold_output_items_for_testing ++
-            "CREATE INDEX model_output_reasoning_history ON model_output_item(session_ref,session_position) WHERE item_kind=1;DROP TABLE session_child;DROP TABLE session_outbox;DROP TABLE session_create_capture;DROP TABLE session_create;DROP TABLE failure_fact;DROP TABLE session_metadata;DROP TABLE identity_mark;DROP TABLE history_import_turn;" ++
+            "CREATE INDEX model_output_reasoning_history ON model_output_item(session_ref,session_position) WHERE item_kind=1;" ++ drop_later_tables_for_testing ++ "DROP TABLE history_import_turn;" ++
             "PRAGMA user_version=112;UPDATE store_meta SET meta_value='112' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);

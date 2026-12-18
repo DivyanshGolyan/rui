@@ -25,6 +25,23 @@ pub fn firstChildSql(comptime parent: []const u8, comptime exclusion: []const u8
         " AND obligation_since IS NOT NULL" ++ exclusion ++ " ORDER BY obligation_since,session_ref LIMIT 1)";
 }
 
+pub fn hasChildrenSql(comptime local: bool) []const u8 {
+    return if (local) "EXISTS(SELECT 1 FROM session_child c WHERE c.sender_ref=s.session_ref AND c.sender_seq=s.birth_id AND c.retired=0)" else "EXISTS(SELECT 1 FROM session child WHERE child.parent_ref=s.session_ref)";
+}
+
+fn registeredSql(comptime session: []const u8, comptime birth: []const u8) []const u8 {
+    return "(SELECT c.since FROM session_child c @index(session_child_since) WHERE c.sender_ref=" ++ session ++ " AND c.sender_seq=" ++ birth ++
+        " AND c.retired=0 AND c.since IS NOT NULL ORDER BY c.since LIMIT 1)";
+}
+
+fn heldSql(comptime session: []const u8, comptime birth: []const u8) []const u8 {
+    return "(SELECT min(p.since) FROM pending_child_result p WHERE p.target_ref=" ++ session ++ " AND p.target_birth=" ++ birth ++ ")";
+}
+
+pub fn remainingSql(comptime session: []const u8, comptime birth: []const u8) []const u8 {
+    return "coalesce(" ++ registeredSql(session, birth) ++ "," ++ heldSql(session, birth) ++ ")";
+}
+
 fn openTurnSql(comptime session: []const u8, comptime owner: []const u8) []const u8 {
     return "(SELECT admitted_at FROM admission WHERE " ++ owner ++ "admission_id=(SELECT t.first_admission_id FROM turn t @index(turn_open) WHERE t.outcome_at=0 AND t.session_ref=" ++ session ++ "))";
 }
@@ -47,7 +64,7 @@ fn publicationSql(comptime session: []const u8) []const u8 {
 fn owedMessageSql(comptime session: []const u8) []const u8 {
     return "(SELECT min(m.admitted_at) FROM session_outbox f @index(session_outbox_target) " ++
         "JOIN turn t ON t.turn_id=f.cause_position AND t.session_ref=f.origin_ref JOIN admission m ON m.admission_id=t.first_admission_id " ++
-        "JOIN session child ON child.session_ref=f.origin_ref AND child.created_seq=f.origin_seq " ++
+        "JOIN session child ON child.session_ref=f.origin_ref AND child.birth_id=f.origin_seq " ++
         "JOIN session_state h ON h.session_ref=child.session_ref " ++
         "WHERE f.target_ref=" ++ session ++ " AND f.answer IS NULL AND f.kind IN ('ending','input') AND t.outcome_code IS NOT NULL " ++
         "AND NOT " ++ @import("turn.zig").TurnOutcome.confirmsParentSql("t") ++ " " ++
@@ -185,34 +202,51 @@ fn scalarArgs(level: *const Level) Args {
     return out;
 }
 
-pub fn reconcile(a: anytype, changed: []const rsql.SessionHead) !void {
-    std.debug.assert(changed.len > 0 and changed.len <= obligation_rule.max_chains);
-    var chains: [obligation_rule.max_chains]obligation_rule.Chain = undefined;
-    for (chains[0..changed.len], changed) |*chain, *head| chain.* = .start(head.ref);
-    while (true) {
-        var level = Level.gather(chains[0..changed.len]);
-        if (level.count == 0) return;
-        a.readEach(facts, scalarArgs(&level), level.count, &level);
-        try a.stepQueued();
-        for (level.rows[0..level.count]) |*row| {
+pub const Walk = struct {
+    chains: [rsql.HeadsRead.capacity]obligation_rule.Chain = undefined,
+    first: usize = 0,
+    len: usize = 0,
+    level: Level = undefined,
+
+    pub fn add(self: *Walk, ref: change_ring.Id) void {
+        self.chains[self.len] = .start(ref);
+        self.len += 1;
+    }
+
+    fn active(self: *Walk) []obligation_rule.Chain {
+        return self.chains[self.first..@min(self.len, self.first + obligation_rule.max_chains)];
+    }
+
+    pub fn queue(self: *Walk, a: anytype) bool {
+        while (self.first < self.len) : (self.first += obligation_rule.max_chains) {
+            self.level = .gather(self.active());
+            if (self.level.count == 0) continue;
+            a.readEach(facts, scalarArgs(&self.level), self.level.count, &self.level);
+            return true;
+        }
+        return false;
+    }
+
+    pub fn settle(self: *Walk, a: anytype) !void {
+        for (self.level.rows[0..self.level.count]) |*row| {
             const found = if (row.*) |*each| each else continue;
             a.obligationTouch(found.session);
             const update = decide(found) orelse continue;
             a.write(set_since, .{ .session = found.session, .since = update.since });
         }
-        try level.advance(chains[0..changed.len]);
+        try self.level.advance(self.active());
     }
-}
+};
 
 const Update = struct { since: ?u64 };
 
 fn decide(found: anytype) ?Update {
-    const local = @TypeOf(found.*) == ReconcileSet.edge_facts.Row;
+    const local = @hasField(@TypeOf(found.*), "birth_id");
     const decided = obligation_rule.since(.{
         .open_turn = rsql.Positive.optional(found.open_turn),
         .queued_input = rsql.Positive.optional(found.queued_input),
         .publication = if (local) null else rsql.Positive.optional(found.publication),
-        .owed_message = if (local) null else rsql.Positive.optional(found.owed_message),
+        .owed_message = if (local) rsql.Positive.optional(found.held) else rsql.Positive.optional(found.owed_message),
         .child = rsql.Positive.optional(found.child),
     });
     if (obligation_rule.differs(decided, rsql.Positive.optional(found.saved)))
@@ -241,69 +275,117 @@ pub const ReconcileSet = struct {
         .cardinality = .each,
     });
 
-    const edge_facts = rsql.Read(.{
-        .sql = "SELECT k.id,s.session_ref,s.workspace_key,s.created_seq,s.parent_seq" ++ localColumns("session_ref=s.session_ref AND ") ++
-            "(SELECT c.since FROM session_child c @index(session_child_since) WHERE c.sender_ref=s.session_ref AND c.sender_seq=s.created_seq " ++
-            "AND c.retired=0 AND c.since IS NOT NULL ORDER BY c.since LIMIT 1) AS child " ++
-            "FROM @rows(?1) k JOIN session s ON s.session_ref=k.session",
-        .Args = Read.Args,
-        .Row = struct {
-            id: u64,
-            session_ref: Ref,
-            workspace_key: rsql.Positive,
-            created_seq: u64,
-            parent_seq: ?u64,
-            parent_ref: ?Ref,
-            saved: ?rsql.Positive,
-            open_turn: ?rsql.Positive,
-            queued_input: ?rsql.Positive,
-            child: ?rsql.Positive,
-        },
-        .cardinality = .each,
-    });
+    const edge_facts = edgeFacts(false);
+    const mail_facts = edgeFacts(true);
 
-    const SetLevel = LevelFor(Read.Row, Read.Args.max);
+    const EdgeRow = struct {
+        id: u64,
+        session_ref: Ref,
+        workspace_key: rsql.Positive,
+        birth_id: u64,
+        parent_seq: ?u64,
+        parent_ref: ?Ref,
+        saved: ?rsql.Positive,
+        open_turn: ?rsql.Positive,
+        queued_input: ?rsql.Positive,
+        child: ?rsql.Positive,
+        held: ?rsql.Positive,
+    };
 
-    pub fn run(writer: anytype, keys: []const change_ring.Id, comptime Write: type) !void {
-        if (keys.len == 0) return;
-        var storage: [Read.Args.max]obligation_rule.Chain = undefined;
-        const chains = storage[0..keys.len];
-        for (chains, keys) |*chain, key| chain.* = .start(key);
-        while (true) {
-            var level = SetLevel.gather(chains);
-            if (level.count == 0) return;
-            try reconcileLevel(Read, writer, &level, Write);
-            try level.advance(chains);
+    fn edgeFacts(comptime custody: bool) type {
+        const held = if (custody) heldSql("s.session_ref", "s.birth_id") else "NULL";
+        return rsql.Read(.{
+            .sql = "SELECT k.id,s.session_ref,s.workspace_key,s.birth_id,s.parent_seq" ++ localColumns("session_ref=s.session_ref AND ") ++
+                registeredSql("s.session_ref", "s.birth_id") ++ " AS child," ++ held ++ " AS held " ++
+                "FROM @rows(?1) k JOIN session s ON s.session_ref=k.session",
+            .Args = Read.Args,
+            .Row = EdgeRow,
+            .cardinality = .each,
+        });
+    }
+
+    const Changes = @import("../access.zig").HeadChange.ObligationStatement.Args.Buffer;
+    pub const Edges = struct {
+        level: LevelFor(edge_facts.Row, Read.Args.max) = .{},
+        batch: Read.Args.Buffer = .{},
+        changes: Changes = .{},
+        mail: union { snapshots: peer.Snapshots, posts: if (@import("builtin").is_test) @import("mail.zig").Posts else void } = undefined,
+    };
+    pub const WalkSet = struct {
+        chains: [Read.Args.max]obligation_rule.Chain = undefined,
+        len: usize,
+        level: LevelFor(Read.Row, Read.Args.max) = undefined,
+        batch: Read.Args.Buffer = .{},
+        changes: Changes = .{},
+
+        pub fn start(self: *WalkSet, keys: []const change_ring.Id) void {
+            self.len = keys.len;
+            for (self.chains[0..self.len], keys) |*chain, key| chain.* = .start(key);
+        }
+
+        pub fn queue(self: *WalkSet, writer: anytype) bool {
+            self.level = .gather(self.chains[0..self.len]);
+            if (self.level.count == 0) return false;
+            queueLevel(Read, writer, self);
+            return true;
+        }
+
+        pub fn settle(self: *WalkSet, writer: anytype, comptime Write: type) !void {
+            const crossing = writer.cross(.ancestor_reconcile);
+            defer _ = writer.cross(crossing);
+            try settleLevel(Read, writer, self, Write);
+            try self.level.advance(self.chains[0..self.len]);
+        }
+    };
+
+    pub fn queueEdges(writer: anytype, level: *Edges, keys: []const change_ring.Id) void {
+        for (keys) |key| level.level.add(key);
+        if (@import("builtin").is_test and writer.usesSessionMail()) {
+            level.mail = .{ .posts = .{} };
+            queueLevel(mail_facts, writer, level);
+        } else {
+            level.mail = .{ .snapshots = .{} };
+            queueLevel(edge_facts, writer, level);
         }
     }
 
-    pub fn fromEdges(writer: anytype, keys: []const change_ring.Id, comptime Write: type) !void {
-        if (keys.len == 0) return;
-        var level: LevelFor(edge_facts.Row, Read.Args.max) = .{};
-        for (keys) |key| level.add(key);
-        try reconcileLevel(edge_facts, writer, &level, Write);
+    pub fn settleEdges(writer: anytype, level: *Edges, comptime Write: type) !void {
+        if (@import("builtin").is_test and writer.usesSessionMail()) return settleLevel(mail_facts, writer, level, Write);
+        try settleLevel(edge_facts, writer, level, Write);
     }
 
-    fn reconcileLevel(comptime Source: type, writer: anytype, level: anytype, comptime Write: type) !void {
-        var batch: Read.Args.Buffer = .{};
+    fn queueLevel(comptime Source: type, writer: anytype, state: anytype) void {
+        const level = &state.level;
+        const batch = &state.batch;
+        batch.* = .{};
         for (level.places[0..level.count], 0..) |place, i| batch.add(.{ .id = i, .session = place });
         writer.readEach(Source, batch.args(), batch.count, level);
-        try writer.stepQueued();
+    }
 
-        var changes: Write.Args.Buffer = .{};
-        var mail: peer.Snapshots = .{};
+    fn settleLevel(comptime Source: type, writer: anytype, state: anytype, comptime Write: type) !void {
+        const level = &state.level;
+        const changes = &state.changes;
+        changes.* = .{};
         for (level.rows[0..level.count], level.places[0..level.count], 0..) |*row, *place, i| {
-            const found = if (row.*) |*each| each else if (Source == edge_facts) return error.CorruptStore else continue;
+            const found = if (row.*) |*each| each else if (Source != Read) return error.CorruptStore else continue;
             if (found.id != i) return error.CorruptStore;
             writer.store.touchedSessions().touch(place, found.workspace_key.get());
             const update = decide(found) orelse continue;
             changes.add(.{ .session = place.*, .since = update.since });
-            if (Source == edge_facts) try mail.add(writer, found, update.since);
+            if (Source == edge_facts) try state.mail.snapshots.add(writer, found, update.since);
+            if (Source == mail_facts) {
+                const parent = found.parent_ref orelse continue;
+                const address = try @import("mail.zig").Posts.issue(writer, .{
+                    .from = .{ .ref = place.*, .id = found.birth_id },
+                    .to = .{ .ref = parent.bytes, .id = found.parent_seq orelse return error.CorruptStore },
+                });
+                state.mail.posts.append(address, .owed, .{ .small = if (update.since) |time| .{ .number = time } else .clear }) catch return error.CorruptStore;
+            }
         }
         if (changes.count != 0) {
             writer.writeCount(Write, changes.args(), changes.count);
-            if (Source == edge_facts) mail.publish(writer);
-            try writer.stepQueued();
+            if (Source == edge_facts) state.mail.snapshots.publish(writer);
+            if (Source == mail_facts) state.mail.posts.post(writer);
         }
     }
 };
@@ -317,8 +399,8 @@ fn refOf(value: ?Ref) ?obligation_rule.Ref {
 
 pub const Oracle = if (@import("builtin").is_test) struct {
     const projection_sql = "WITH RECURSIVE obligation_walk(root_ref,session_ref,birth) AS (" ++
-        "SELECT session_ref,session_ref,created_seq FROM session WHERE session_ref" ++ in_level ++ " UNION " ++
-        "SELECT w.root_ref,c.session_ref,c.created_seq FROM obligation_walk w JOIN session c ON c.parent_ref=w.session_ref AND c.parent_seq=w.birth)," ++
+        "SELECT session_ref,session_ref,birth_id FROM session WHERE session_ref" ++ in_level ++ " UNION " ++
+        "SELECT w.root_ref,c.session_ref,c.birth_id FROM obligation_walk w JOIN session c ON c.parent_ref=w.session_ref AND c.parent_seq=w.birth)," ++
         "seeds(session_ref,since) AS (" ++
         "SELECT t.session_ref,m.admitted_at FROM turn t JOIN admission m ON m.admission_id=t.first_admission_id WHERE t.outcome_at=0 UNION ALL " ++
         "SELECT m.session_ref,m.admitted_at FROM admission m WHERE m.turn_id IS NULL AND NOT EXISTS(" ++
@@ -327,7 +409,7 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         "JOIN action_operation a ON a.action_id=f.source_id JOIN model_call op ON op.operation_id=a.parent_operation_id " ++
         "JOIN turn t ON t.turn_id=op.turn_id JOIN admission m ON m.admission_id=t.first_admission_id " ++
         "WHERE f.position IS NULL AND f.applied_at=0 AND f.kind='approval' UNION ALL " ++
-        "SELECT f.target_ref,m.admitted_at FROM session_outbox f JOIN session origin ON origin.session_ref=f.origin_ref AND origin.created_seq=f.origin_seq " ++
+        "SELECT f.target_ref,m.admitted_at FROM session_outbox f JOIN session origin ON origin.session_ref=f.origin_ref AND origin.birth_id=f.origin_seq " ++
         "JOIN session_state h ON h.session_ref=origin.session_ref JOIN turn t ON t.turn_id=f.cause_position AND t.session_ref=f.origin_ref " ++
         "JOIN admission m ON m.admission_id=t.first_admission_id WHERE f.kind IN ('ending','input') AND f.answer IS NULL AND t.outcome_code IS NOT NULL " ++
         "AND NOT (t.outcome_code='cancelled' AND EXISTS(SELECT 1 FROM command st WHERE st.selected_turn_id=t.turn_id AND st.parent_caused=1)) " ++

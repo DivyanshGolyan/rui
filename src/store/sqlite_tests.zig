@@ -301,7 +301,10 @@ pub fn attemptBashForTesting(storage: *Store, tmp: *std.testing.TmpDir, session:
 }
 
 pub const TestingStatements = struct {
+    pub const Match = struct { prefix: []const u8, count: u64 = 0 };
+
     count: u64 = 0,
+    matches: []Match = &.{},
 
     pub fn begin(self: *TestingStatements, database: *c.sqlite3) void {
         _ = c.sqlite3_trace_v2(database, c.SQLITE_TRACE_STMT, traced, self);
@@ -314,7 +317,11 @@ pub const TestingStatements = struct {
     pub fn traced(_: c_uint, context: ?*anyopaque, _: ?*anyopaque, text: ?*anyopaque) callconv(.c) c_int {
         const self: *TestingStatements = @ptrCast(@alignCast(context.?));
         const sql = std.mem.span(@as([*:0]const u8, @ptrCast(text.?)));
-        if (!std.mem.startsWith(u8, sql, "--") and std.mem.indexOf(u8, sql, "touched_oracle") == null) self.count += 1;
+        if (std.mem.startsWith(u8, sql, "--") or std.mem.indexOf(u8, sql, "touched_oracle") != null) return 0;
+        self.count += 1;
+        for (self.matches) |*match| {
+            if (std.mem.startsWith(u8, sql, match.prefix)) match.count += 1;
+        }
         return 0;
     }
 };
@@ -432,6 +439,7 @@ pub fn freshStoreWithExpectedRows(path: []const u8, root: []const u8) !void {
         try sqlite.exec(raw, "PRAGMA foreign_keys=OFF");
         try sqlite.exec(raw, "UPDATE store SET host_tool_set_id=NULL; DELETE FROM tool_set_member; DELETE FROM tool_set; DELETE FROM tool_record; DELETE FROM content");
         try sqlite.exec(raw, store_testing.expected_rows);
+        try sqlite.exec(raw, "UPDATE session_publication SET last_seq=(SELECT max(created_seq) FROM session)");
         try sqlite.exec(raw, comptime marksAtRows());
         const violations = try sqlite.prepare(raw, "PRAGMA foreign_key_check");
         defer _ = c.sqlite3_finalize(violations);

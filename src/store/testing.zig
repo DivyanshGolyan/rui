@@ -276,6 +276,47 @@ pub fn testingStoreToolSet(storage: *Store, tmp: *std.testing.TmpDir, io: std.Io
     return opening.openTarget(storage, io, .{ .sqlite = database }, root, .{ .host_tool_set = host_tool_set });
 }
 
+pub fn convertMail(db: *Store) !void {
+    if (db.engine == .mysql) {
+        try mysql_testing.convertMail(db);
+    } else {
+        const upgrade = @import("mail_upgrade.zig");
+        const database = db.sqliteDatabase();
+        try sqlite.migrationHash(database, true);
+        defer sqlite.migrationHash(database, false) catch unreachable;
+        try sqlite.exec(database, "BEGIN EXCLUSIVE");
+        errdefer sqlite.rollback(database);
+        for (upgrade.conversion.sqlite) |statement| sqlite.exec(database, statement) catch |err| {
+            std.debug.print("{s} in {s}\n", .{ sqlite.c.sqlite3_errmsg(database), statement });
+            return upgrade.failure(statement, err);
+        };
+        try sqlite.exec(database, "COMMIT");
+    }
+    try store_core.activateMailForTesting(db);
+}
+
+pub fn releaseInboxSource(db: *Store) !void {
+    const step = @import("mail_upgrade.zig").release_source;
+    if (db.engine == .mysql) {
+        for (step.mysql) |statement| try mysql_testing.rawExec(db, statement);
+        return;
+    }
+    const database = db.sqliteDatabase();
+    try sqlite.exec(database, "BEGIN EXCLUSIVE");
+    errdefer sqlite.rollback(database);
+    try @import("schema.zig").applySqliteStep(database, .{ .from = 175, .sqlite = step.sqlite, .sqlite_plain = &.{}, .mysql = step.mysql });
+    try sqlite.exec(database, "COMMIT");
+}
+
+pub fn bootstrapPlain(tmp: *std.testing.TmpDir) !void {
+    var buf: [4096]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
+    var path: [4100]u8 = undefined;
+    const file = try @import("sqlite_tests.zig").openRaw(try std.fmt.bufPrint(&path, "{s}/store.sqlite3", .{root}));
+    defer _ = sqlite.c.sqlite3_close(file);
+    try @import("schema.zig").bootstrapIn(file, root, .plain);
+}
+
 pub fn testingSqliteStore(storage: *Store, tmp: *std.testing.TmpDir, io: std.Io) !void {
     return openSqlite(storage, tmp, io, .{});
 }
@@ -621,9 +662,9 @@ fn fixtureText(comptime text: [:0]const u8) [:0]const u8 {
 }
 
 pub fn attach(storage: *Store, parent: []const u8, child: []const u8) !void {
-    const parent_seq = try queryU64(storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{parent});
+    const parent_seq = try queryU64(storage, "SELECT birth_id FROM session WHERE session_ref=?1", .{parent});
     try exec(storage, "UPDATE session SET parent_ref=?1,parent_seq=?2 WHERE session_ref=?3", .{ parent, parent_seq, child });
-    try exec(storage, "INSERT INTO session_child(sender_ref,sender_seq,child_ref,child_seq) SELECT p.session_ref,p.created_seq,c.session_ref,c.created_seq FROM session p JOIN session c ON c.parent_ref=p.session_ref WHERE p.session_ref=?1 AND c.session_ref=?2", .{ parent, child });
+    try exec(storage, "INSERT INTO session_child(sender_ref,sender_seq,child_ref,child_seq) SELECT p.session_ref,p.birth_id,c.session_ref,c.birth_id FROM session p JOIN session c ON c.parent_ref=p.session_ref WHERE p.session_ref=?1 AND c.session_ref=?2", .{ parent, child });
 }
 
 pub fn deliverChildEnding(storage: *Store, turn_id: u64, faults: store_core.Faults) !bool {
@@ -903,6 +944,16 @@ pub fn setRevisionProviderForTesting(storage: *Store, session: []const u8, revis
     try exec(storage, "UPDATE session_revision SET provider=?3 WHERE session_ref=?1 AND revision=?2", .{ session, revision, provider });
 }
 
+pub fn expectActionEvidence(storage: *Store, session: []const u8, id: u64, edge: @import("../diagnostic_read.zig").ActionEdge, expected: ?@import("../diagnostic.zig").Evidence) !void {
+    const api = @import("../diagnostic_read.zig");
+    var request: api.Request = .{ .selector = .{ .one = .{ .action = .{ .id = id, .occurrence = @intFromBool(edge == .attempted), .edge = edge } } } };
+    try request.session.set(session);
+    var page: api.Page = undefined;
+    try storage.readDiagnostics(&request, &page);
+    try std.testing.expectEqual(@as(u8, @intFromBool(expected != null)), page.count);
+    if (expected) |evidence| try std.testing.expectEqualDeep(evidence, page.rows[0].evidence.?);
+}
+
 pub fn queryU64(storage: *Store, comptime sql: [:0]const u8, args: anytype) !u64 {
     _ = fixtureText(sql);
     if (storage.engine == .mysql) return mysql_testing.queryU64(storage, sql, args);
@@ -1086,6 +1137,12 @@ pub fn failReadsExcept(storage: *Store, comptime table: []const u8, comptime col
     if (storage.engine == .mysql) return mysql_testing.rawExec(storage, "RENAME TABLE " ++ table ++ " TO " ++ hidden ++ ";" ++ view);
     try sqlite.exec(storage.sqliteDatabase(), "ALTER TABLE " ++ table ++ " RENAME TO " ++ hidden);
     try sqlite.exec(storage.sqliteDatabase(), view);
+}
+
+pub fn restoreReadsOf(storage: *Store, comptime table: []const u8) !void {
+    const sql = "DROP VIEW " ++ table ++ ";ALTER TABLE " ++ table ++ "_unreadable RENAME TO " ++ table;
+    if (storage.engine == .mysql) return mysql_testing.rawExec(storage, sql);
+    try sqlite.exec(storage.sqliteDatabase(), sql);
 }
 
 pub fn failCommits(storage: *Store, armed: bool) void {

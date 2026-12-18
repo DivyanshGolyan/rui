@@ -278,6 +278,14 @@ class LegEnvironmentTest(unittest.TestCase):
             unit_reach.leg_environment("mysql", {"RUI_TEST_MYSQL_SOCKET": "/s"})
 
 
+class RunRootTest(unittest.TestCase):
+    def test_each_root_leaves_the_deadline_to_store_shards(self):
+        for target, (binary, mode) in unit_reach.ROOTS.items():
+            with self.subTest(target):
+                command = unit_reach.root_command(Path("/bin"), target, Path("/repo"))
+                self.assertEqual(command[2:], ["/repo/tests/ci/store_shards.py", mode, f"/bin/{binary}"])
+
+
 @unittest.skipUnless(shutil.which("zig") and shutil.which("addr2line") and os.environ.get("RUI_TEST_ZIG_REACH_PROBE") == "1",
                      "set RUI_TEST_ZIG_REACH_PROBE=1 to compile and record a reach build")
 class CompiledReachTest(unittest.TestCase):

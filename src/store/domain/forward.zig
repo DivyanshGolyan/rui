@@ -9,10 +9,10 @@ const transition = @import("../transition.zig");
 const Ref = Bounded(session_id.bytes);
 
 pub const origin = rsql.Read(.{
-    .sql = "SELECT s.created_seq FROM session s JOIN action_operation a ON a.session_ref=s.session_ref " ++
+    .sql = "SELECT s.birth_id FROM session s JOIN action_operation a ON a.session_ref=s.session_ref " ++
         "WHERE s.session_ref=?1 AND a.action_id=?2 AND a.approval_position IS NOT NULL",
     .Args = struct { session: []const u8, action: u64 },
-    .Row = struct { created_seq: u64 },
+    .Row = struct { birth_id: u64 },
     .cardinality = .optional,
 });
 
@@ -20,7 +20,7 @@ const target = rsql.Read(.{
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",f.source_ref AS source,f.position FROM session s " ++
         "JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "LEFT JOIN session_inbox f @index(session_inbox_source) ON f.target_ref=s.session_ref AND f.kind='approval' AND f.source_id=?3 " ++
-        "WHERE s.session_ref=?1 AND s.created_seq=?2",
+        "WHERE s.session_ref=?1 AND s.birth_id=?2",
     .Args = struct { session: Ref, birth: u64, action: u64 },
     .Row = struct { session: rsql.SessionHead, source: ?Ref, position: ?rsql.Positive },
     .cardinality = .optional,

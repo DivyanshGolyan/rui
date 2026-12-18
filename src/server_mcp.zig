@@ -224,7 +224,8 @@ fn runningTask(answer: result_text.Ended) ?@import("mcp/reply.zig").Task {
 }
 
 fn settle(active: *Active, code: store.ActionResolutionCode, text: []const u8) void {
-    _ = active.attempt.settle(.{ .text = .{ .code = code, .text = text } });
+    const evidence: ?@import("diagnostic.zig").Evidence = if (code == .spawn_failed) .{ .primary = .{ .cause = .{ .tool = .prepare }, .effect = .excluded } } else null;
+    _ = active.attempt.settle(.{ .text = .{ .code = code, .text = text, .evidence = evidence } });
 }
 
 fn preparationFailed(active: *Active, err: anyerror) void {
@@ -311,7 +312,11 @@ fn readContent(canonical: *store.Store, allocator: std.mem.Allocator, reference:
 
 fn settleStop(active: *Active, sent: bool) void {
     const text = @import("mcp_action_text.zig");
-    settle(active, if (sent) .indeterminate else .cancelled, if (sent) text.stop_unknown else text.stop_not_sent);
+    _ = active.attempt.settle(.{ .text = .{
+        .code = if (sent) .indeterminate else .cancelled,
+        .text = if (sent) text.stop_unknown else text.stop_not_sent,
+        .evidence = .{ .primary = .{ .cause = .interrupted, .effect = if (sent) .possible else .excluded } },
+    } });
 }
 
 const TestParts = if (@import("builtin").is_test) @import("server_host_testing.zig").TestParts else void;

@@ -97,7 +97,7 @@ test "a changed obligation named after the Access has touched its fill of Sessio
     }.run);
 }
 
-fn expectOracleAgrees(storage: *Store, sessions: []const []const u8, when: []const u8) !void {
+pub fn expectOracleAgrees(storage: *Store, sessions: []const []const u8, when: []const u8) !void {
     var start: usize = 0;
     while (start < sessions.len) : (start += obligation_rule.max_chains) {
         try compareOracleBatch(storage, sessions[start..@min(sessions.len, start + obligation_rule.max_chains)], when);
@@ -445,7 +445,7 @@ test "owed mail replaces one live edge in id order and forwards exactly the chan
                 errdefer std.debug.print("owed step {any}\n", .{step});
                 const child = children[step.child].slice();
                 try store_testing.exec(&storage, "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind,since) " ++
-                    "SELECT session_ref,created_seq,parent_ref,parent_seq,?2,session_ref,created_seq,99,'owed',nullif(?3,0) FROM session WHERE session_ref=?1", .{ child, step.id, step.since orelse 0 });
+                    "SELECT session_ref,birth_id,parent_ref,parent_seq,?2,session_ref,birth_id,99,'owed',nullif(?3,0) FROM session WHERE session_ref=?1", .{ child, step.id, step.since orelse 0 });
                 store_core.announce(&storage, .peer);
                 const mail = (try storage.nextDelivery()).?;
                 try std.testing.expectEqual(.owed, mail.row.kind);
@@ -541,11 +541,15 @@ fn configureChild(storage: *Store, parent: TreeSession, key: []const u8) !TreeSe
     return (try storage.configure(&command, .{})).accepted.session;
 }
 
-test "seeded trees converge to the recursive obligation oracle after one-hop snapshots drain" {
+test "seeded trees converge to the recursive obligation oracle after one-hop snapshots drain on each mail transport" {
     try store_testing.forEachEngine(struct {
         const size = 11;
 
         fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ false, true }) |session_mail| try exercise(case, session_mail);
+        }
+
+        fn exercise(case: *store_testing.Case, session_mail: bool) !void {
             for ([_]u64{ 0x2e, 0xc10c }) |seed| {
                 errdefer std.debug.print("tree seed {d}\n", .{seed});
                 var prng = std.Random.DefaultPrng.init(seed);
@@ -575,6 +579,7 @@ test "seeded trees converge to the recursive obligation oracle after one-hop sna
                 var stop = try completeSessionStop("tree-cutoff", refs[size - 1]);
                 try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
                 try std.testing.expect(try storage.nextDelivery() == null);
+                storage.testing_mail = session_mail;
                 try store_testing.exec(&storage, "UPDATE session SET obligation_since=NULL", .{});
                 for (0..4) |wave| {
                     for (refs[3..]) |ref| {
@@ -585,12 +590,28 @@ test "seeded trees converge to the recursive obligation oracle after one-hop sna
                     const before = try savedTime(&storage, refs[0]);
                     try LocalChanges.run(&storage, .{ .keys = &keys });
                     try std.testing.expectEqual(before, try savedTime(&storage, refs[0]));
-                    if (wave == 0) try std.testing.expectEqual(size - 4, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE answer IS NULL", .{}));
-                    var delivered: usize = 0;
-                    while (try storage.nextDelivery()) |mail| {
-                        delivered += 1;
-                        try std.testing.expect(delivered <= size * size);
-                        try deliverSnapshot(&storage, &mail);
+                    if (session_mail) {
+                        const delivery = @import("mail.zig");
+                        var tree: @import("../domain/tree_mail.zig").Hook = .{};
+                        if (wave == 0) try std.testing.expectEqual(size - 4, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_mail WHERE kind='owed'", .{}));
+                        var passes: usize = 0;
+                        while (true) {
+                            var driver: delivery.Driver = .{ .storage = &storage };
+                            defer driver.queue.deinit(std.testing.allocator);
+                            if (try driver.discover() == 0) break;
+                            try std.testing.expect(try driver.deliver(&tree, passes == 0, .{}) > 0);
+                            passes += 1;
+                            try std.testing.expect(passes <= size * size);
+                        }
+                        try std.testing.expect(try storage.nextDelivery() == null);
+                    } else {
+                        if (wave == 0) try std.testing.expectEqual(size - 4, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE answer IS NULL", .{}));
+                        var delivered: usize = 0;
+                        while (try storage.nextDelivery()) |mail| {
+                            delivered += 1;
+                            try std.testing.expect(delivered <= size * size);
+                            try deliverSnapshot(&storage, &mail);
+                        }
                     }
                     try expectOracleAgrees(&storage, &refs, "after draining the seeded tree");
                 }
@@ -1179,7 +1200,7 @@ test "creation Stop cleanup skips pending births in mixed batches through instal
                 try store_testing.attach(&storage, &pending.session, prior.slice());
                 var other = pending;
                 other.child = try .from(prior.slice());
-                other.child_seq = try store_testing.queryU64(&storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{prior.slice()});
+                other.child_seq = try store_testing.queryU64(&storage, "SELECT birth_id FROM session WHERE session_ref=?1", .{prior.slice()});
                 try store_testing.exec(&storage, "UPDATE session_child SET last_mail_id=41 WHERE child_ref=?1", .{prior.slice()});
                 try LocalChanges.run(&storage, .{ .retire = &.{ pending, other, pending, other } });
                 try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_child WHERE child_ref=?1 AND retired=1 AND since IS NULL AND last_mail_id=41", .{prior.slice()}));

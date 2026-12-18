@@ -921,7 +921,7 @@ fn readProfileStream(writer: *std.Io.Writer) !RecordingResult {
     try writer.flush();
     var input = [_]std.posix.pollfd{.{ .fd = std.Io.File.stdin().handle, .events = std.posix.POLL.IN, .revents = 0 }};
     var buffer: [4096]u8 = undefined;
-    var line: [125]u8 = undefined;
+    var line: [7 * 20 + 6]u8 = undefined;
     var len: usize = 0;
     while (profile.enabled() and !profile.writerFailed()) {
         if (try std.posix.poll(&input, 1000) == 0) continue;
@@ -944,7 +944,7 @@ fn readProfileStream(writer: *std.Io.Writer) !RecordingResult {
 
 fn recordAttempt(line: []const u8) bool {
     const profile = @import("profile.zig");
-    var fields: [6]u64 = undefined;
+    var fields: [7]u64 = undefined;
     var count: usize = 0;
     var parts = std.mem.splitScalar(u8, line, ',');
     while (parts.next()) |part| {
@@ -958,16 +958,20 @@ fn recordAttempt(line: []const u8) bool {
         profile.drop(fields[1]);
         return true;
     }
-    if (attempt == 0 or (count != 3 and count != 6)) return false;
-    if (count == 6 and fields[5] > fields[4]) return false;
-    if (fields[2] != 0) profile.duration(.client_retry, attempt, fields[2]);
-    profile.duration(.client_attempt, attempt, fields[1]);
-    if (count == 3) {
+    if (attempt == 0 or (count != 4 and count != 7)) return false;
+    const started = fields[1];
+    const duration = fields[2];
+    const retry = fields[3];
+    if (started == 0 or retry > started or duration > std.math.maxInt(u64) - started) return false;
+    if (count == 7 and fields[6] > fields[5]) return false;
+    if (retry != 0) profile.span(retry, .client_retry, attempt, started - retry);
+    profile.span(started, .client_attempt, attempt, duration);
+    if (count == 4) {
         profile.duration(.host_unavailable, attempt, 0);
     } else {
-        profile.duration(.host_queue, attempt, fields[3]);
-        profile.duration(.host_handler, attempt, fields[4]);
-        profile.duration(.host_store, attempt, fields[5]);
+        profile.duration(.host_queue, attempt, fields[4]);
+        profile.duration(.host_handler, attempt, fields[5]);
+        profile.duration(.host_store, attempt, fields[6]);
     }
     return true;
 }
@@ -976,11 +980,15 @@ test "profile record validates the entire timing tuple before recording any phas
     const profile = @import("profile.zig");
     profile.testStart();
     defer profile.testStop();
-    for ([_][]const u8{ "", "1", "0,0", "1,2", "0,1,2", "1,1,2,3", "1,1,2,3,4", "1,1,2,3,4,5,6", "1,1,2,3,4,5", "1,2,3,4,5,text", "1,2,+3", "1,2,18446744073709551616" }) |line|
-        try std.testing.expect(!recordAttempt(line));
+    for ([_][]const u8{
+        "",                "1",             "0,0",              "1,2",      "0,1,2,0",                    "1,0,1,0",                    "1,2,3", "1,1,2,3", "1,1,2,0,4", "1,1,2,0,4,5",
+        "1,1,2,0,4,5,6,7", "1,1,2,0,4,5,6", "1,2,3,0,4,5,text", "1,2,+3,0", "1,2,18446744073709551616,0", "1,2,18446744073709551615,0",
+    }) |line| try std.testing.expect(!recordAttempt(line));
     try std.testing.expect(recordAttempt("0,3"));
-    try std.testing.expect(recordAttempt("18446744073709551615,42,0"));
-    try std.testing.expect(recordAttempt("2,43,4,5,7,6"));
+    const start = profile.begin();
+    var example: [146]u8 = undefined;
+    try std.testing.expect(recordAttempt(try std.fmt.bufPrint(&example, "18446744073709551615,{d},42,0", .{start})));
+    try std.testing.expect(recordAttempt(try std.fmt.bufPrint(&example, "2,{d},43,{d},5,7,6", .{ start + 50, start })));
     try std.testing.expectEqual(2, profile.testCount(.client_attempt));
     inline for (.{ .client_retry, .host_unavailable, .host_queue, .host_handler, .host_store }) |phase|
         try std.testing.expectEqual(1, profile.testCount(phase));

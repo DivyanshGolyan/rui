@@ -659,7 +659,7 @@ test "message_agent refuses a replaced target and replays the refusal after its 
     const binding = try tests.proposeMessageAgent(&storage, &tmp, caller.slice(), target.slice(), "old target");
     const sent = try storage.sendAgentMessage(binding, target.slice(), .{});
     const mail = (try storage.nextDeliveryOnPair(sent.queued)).?;
-    const change_birth = "UPDATE session SET created_seq=?1 WHERE session_ref=?2";
+    const change_birth = "UPDATE session SET birth_id=?1 WHERE session_ref=?2";
     try store_testing.sqlite_only.exec(&storage, change_birth, .{ sent.queued.target_seq + 100, target.slice() });
     try std.testing.expectEqual(.applied, try store_testing.applyMessage(&storage, &mail, null, .{}));
     try store_testing.sqlite_only.exec(&storage, change_birth, .{ sent.queued.target_seq, target.slice() });
@@ -668,6 +668,13 @@ test "message_agent refuses a replaced target and replays the refusal after its 
     const count = store_testing.sqlite_only.queryU64;
     try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{target.slice()}));
     try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_outbox WHERE answer=0 AND reply_code='unknown_session'", .{}));
+    const api = @import("../../diagnostic_read.zig");
+    var request: api.Request = .{ .selector = .{ .one = .{ .action = .{ .id = binding.action_id, .occurrence = 1, .edge = .attempted } } } };
+    try request.session.set(caller.slice());
+    var page: api.Page = undefined;
+    try storage.readDiagnostics(&request, &page);
+    try std.testing.expectEqual(1, page.count);
+    try std.testing.expectEqual(.answered, page.rows[0].evidence.?.primary.effect);
     try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='failed' AND outcome_text IS NULL", .{}));
 }
 

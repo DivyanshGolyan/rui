@@ -525,6 +525,9 @@ test "outbox upgrade preserves legacy mail and leaves existing Actions unclaimed
             try openAt(case, &storage, &tmp, std.testing.io, &start);
             defer storage.close() catch unreachable;
             const count = store_testing.queryU64;
+            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail", .{}));
+            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_received", .{}));
+            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM pending_child_result", .{}));
             try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_outbox WHERE reply_code IS NULL AND " ++
                 "((outbox_id=1 AND answer=1 AND created_at=120 AND updated_at=121) OR (outbox_id=2 AND answer IS NULL AND created_at=122 AND updated_at=123))", .{}));
             try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM action_operation WHERE peer_outbox_id IS NULL AND " ++
@@ -533,6 +536,29 @@ test "outbox upgrade preserves legacy mail and leaves existing Actions unclaimed
             try std.testing.expectEqual(2, mail.row.outbox_id.get());
             try std.testing.expect(std.mem.startsWith(u8, mail.local_key.slice(), "rui.core/do/stop/"));
             try std.testing.expect(std.mem.endsWith(u8, mail.local_key.slice(), "/brhkcj/2/d8mv7p/1/6"));
+        }
+    }.run);
+}
+
+test "schema 174 migration backfills births and publishes above installed rows and lane marks" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for ([_]Start{
+                .{ .format = 173, .sql = FormatSql.neutral("UPDATE store_lane SET created_seq_mark=1") },
+                .{ .format = 173, .sql = FormatSql.neutral("UPDATE store_lane SET created_seq_mark=37") },
+            }, [_]u64{ 3, 37 }) |start, high| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: store_core.Store = undefined;
+                try openAt(case, &storage, &tmp, std.testing.io, &start);
+                defer storage.close() catch unreachable;
+                const count = store_testing.queryU64;
+                try std.testing.expectEqual(3, try count(&storage, "SELECT count(*) FROM session WHERE birth_id=created_seq", .{}));
+                try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM birth_reservation", .{}));
+                try std.testing.expectEqual(high, try count(&storage, "SELECT last_seq FROM session_publication WHERE slot=1", .{}));
+                const next = try store_testing.configureTestSession(&storage, "after-birth-migration");
+                try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND birth_id=?2 AND created_seq=?2 AND workspace_key=?2", .{ next.slice(), high + 1 }));
+            }
         }
     }.run);
 }

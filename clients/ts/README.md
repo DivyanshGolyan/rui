@@ -75,6 +75,8 @@ To profile a client, run `rui profile enable`, then pass `{ profile: true }` to 
 The SDK starts a local `rui profile record` helper using the same binary as the Host.
 It records HTTP attempt times, retry delays and available Host queue, handler and Store times
 in the shared local recording. A `host_unavailable` record marks missing Host timings.
+SDK client and retry `start_ns` values use Node’s `process.hrtime.bigint()` clock, whose origin is arbitrary.
+Compare them only within one participant. Concurrent requests can finish and reach disk out of start order.
 Startup probes and persistent Line traffic are outside this coverage.
 Use `rui profile status` to see disk usage and `rui profile read` to inspect recent records.
 Call `await rui.close()` to flush pending timings. `rui profile disable` stops recording across clients.

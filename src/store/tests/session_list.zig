@@ -912,9 +912,9 @@ test "creating a Session takes the same work however many Sessions exist, in rou
             _ = try configureTestSession(&storage, "creation-rounds-few");
             const few_rounds = few.taken();
             try store_testing.withoutForeignKeys(&storage, "INSERT INTO session(session_ref,workspace,provider,model,instructions_content_id,tool_set_id,permission_mode," ++
-                "output_schema_content_id,revision,created_at,created_seq,workspace_digest,workspace_key) " ++
+                "output_schema_content_id,revision,created_at,created_seq,birth_id,workspace_digest,workspace_key) " ++
                 "WITH RECURSIVE sequence(value) AS (SELECT 1 UNION ALL SELECT value+1 FROM sequence WHERE value<2000) " ++
-                "SELECT 100000+value,'/','codex','model-a',1,1,0,NULL,1,1,value+1000000,zeroblob(32),value+1000000 FROM sequence", .{});
+                "SELECT 100000+value,'/','codex','model-a',1,1,0,NULL,1,1,value+1000000,value+1000000,zeroblob(32),value+1000000 FROM sequence", .{});
             const many = TwinRounds.start(&storage);
             _ = try configureTestSession(&storage, "creation-rounds-many");
             try std.testing.expectEqual(few_rounds, many.taken());
@@ -1015,6 +1015,11 @@ test "SH-110 a changed page of eight changed Sessions takes its pass budget on e
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
+            try pageBudget(case, false);
+            try pageBudget(case, true);
+        }
+
+        fn pageBudget(case: *store_testing.Case, converted: bool) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
@@ -1028,6 +1033,7 @@ test "SH-110 a changed page of eight changed Sessions takes its pass budget on e
                 var command = try completeConfiguration(try std.fmt.bufPrint(&key, "changed-passes-{d}", .{index}), "", workspace, "model");
                 try std.testing.expect(try storage.configure(&command, .{}) == .accepted);
             }
+            if (converted) try store_testing.convertMail(&storage);
             var meter: RoundMeter = .{ .storage = &storage };
             meter.start();
             const page = try TestingListing.read(&storage, &tmp, .{ .since = since });

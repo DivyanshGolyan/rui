@@ -85,6 +85,7 @@ export function post(call: Post): Promise<Buffer> {
 		outgoing.on("error", (error) => fail(new ConnectionError(error.message, { cause: error })));
 		outgoing.on("response", (response) => {
 			incoming = response;
+			if (call.attempt) timings = response.headersDistinct["x-rui-profile"];
 			outgoing.setTimeout(idle);
 			const chunks: Buffer[] = [];
 			let length = 0;
@@ -94,7 +95,6 @@ export function post(call: Post): Promise<Buffer> {
 					chunks.push(chunk);
 					length += chunk.length;
 					if (length >= prefix) {
-						if (call.attempt) timings = response.headersDistinct["x-rui-profile"];
 						response.destroy();
 						succeed(Buffer.concat(chunks).subarray(0, prefix));
 					}
@@ -110,7 +110,6 @@ export function post(call: Post): Promise<Buffer> {
 			});
 			response.on("error", (error) => fail(new ConnectionError(error.message, { cause: error })));
 			response.on("end", () => {
-				if (call.attempt) timings = response.headersDistinct["x-rui-profile"];
 				const reply = Buffer.concat(chunks);
 				if (response.statusCode === 200) return succeed(reply);
 				fail(refusal(response.statusCode, reply, call.path === "/v1/diagnostics"));

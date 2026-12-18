@@ -249,7 +249,7 @@ fn startWriter(io: Io, path: []const u8, generation: u64, recording: Recording) 
     stopping.store(false, .release);
     unresolved.store(0, .release);
     degraded.store(false, .release);
-    since.store(now(), .release);
+    since.store(if (recording == .pinned) 0 else now(), .release);
     writing_generation.store(generation, .release);
     io.random(std.mem.asBytes(&participant));
     worker = try @import("signal_stack.zig").spawn(.{}, run, .{ path, generation, recording });
