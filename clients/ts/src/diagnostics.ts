@@ -1,6 +1,7 @@
 import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import { RuiRequestError } from "./errors.ts";
+import { ENDING_SIGN } from "./turn-endings.ts";
 import { SESSION_ID } from "./follow.ts";
 import type { Link } from "./sessions.ts";
 import { WIRE_VERSION } from "./transport.ts";
@@ -89,6 +90,32 @@ function row(value: unknown): Row {
 		(claimed && (subject.owner !== "model" || subject.occurrence === "4")) || (retry_due_ms !== null &&
 		(!number(retry_due_ms) || !settled || subject.owner !== "model" || subject.occurrence === "4"))) invalid();
 	return { ...subject, observed_at, retry_due_ms, claimed, settled, evidence: evidence(value.evidence) };
+}
+
+export function checkActivityDiagnostics(value: Schemas["ActivityItem"]["value"], session: string): void {
+	if ("tool_result" in value) {
+		const result = value.tool_result;
+		if (result.diagnostic === null) return;
+		const observed = row(result.diagnostic);
+		if (observed.owner === "model") invalid();
+		result.diagnostic = observed;
+	} else if ("turn_ended" in value) {
+		const ended = value.turn_ended;
+		if (typeof ended.chatgpt !== "boolean") invalid();
+		if (!ended.chatgpt && ended.timer_source === null && ended.diagnostic === null) return;
+		if (ended.session !== session || ENDING_SIGN[ended.ending] !== "failed") invalid();
+		if (ended.timer_source !== null) {
+			if (!object(ended.timer_source)) invalid();
+			const { action_id, ordinal, settings_revision } = ended.timer_source;
+			if (!number(action_id, 1n) || !number(ordinal, 1n) || !number(settings_revision, 1n)) invalid();
+			ended.timer_source = { action_id, ordinal, settings_revision };
+		}
+		if (ended.diagnostic !== null) {
+			const observed = row(ended.diagnostic);
+			if (observed.owner !== "model" || observed.id !== ended.operation || !observed.settled || observed.retry_due_ms !== null) invalid();
+			ended.diagnostic = observed;
+		}
+	}
 }
 
 function continuation(token: string, store: string, session: string) {

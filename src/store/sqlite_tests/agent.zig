@@ -668,6 +668,13 @@ test "message_agent refuses a replaced target and replays the refusal after its 
     const count = store_testing.sqlite_only.queryU64;
     try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{target.slice()}));
     try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_outbox WHERE answer=0 AND reply_code='unknown_session'", .{}));
+    const api = @import("../../diagnostic_read.zig");
+    var request: api.Request = .{ .selector = .{ .one = .{ .action = .{ .id = binding.action_id, .occurrence = 1, .edge = .attempted } } } };
+    try request.session.set(caller.slice());
+    var page: api.Page = undefined;
+    try storage.readDiagnostics(&request, &page);
+    try std.testing.expectEqual(1, page.count);
+    try std.testing.expectEqual(.answered, page.rows[0].evidence.?.primary.effect);
     try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='failed' AND outcome_text IS NULL", .{}));
 }
 

@@ -438,7 +438,13 @@ pub const FindTools = struct {
     }
 
     fn resolve(t: *FindTools, r: *transition.Round(FindTools), outcome_id: u64) !transition.Next(FindTools) {
-        try action.queueResolution(r, t.input.binding, t.facts.?.session, if (t.input.refusal == null) .succeeded else .failed, outcome_id, t.outcome.sized(), .call_line, t.facts.?.background);
+        const result: action.LocalResult = if (t.input.refusal == null) .{
+            .code = .succeeded,
+            .content_id = outcome_id,
+            .sized = t.outcome.sized(),
+            .shown = .call_line,
+        } else .refused(outcome_id, t.outcome.sized());
+        try action.queueLocalResolution(r, t.input.binding, t.facts.?.session, result, t.facts.?.background, null);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
     }
