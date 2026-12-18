@@ -1863,7 +1863,6 @@ pub const Configure = struct {
     target: target_session.Result = null,
     import_next: history_import_domain.Step.Next = .{ .fits = false },
     applied: ?*const configuration_domain.Applied = null,
-    replay: creation_receipt_read.Row = undefined,
     receipt_found: store_access.Found = .missing,
     rejection: ?configuration_admission.Rejection = null,
     reloaded: ?skills_domain.Result = null,
@@ -1871,6 +1870,7 @@ pub const Configure = struct {
     memory: ?std.heap.ArenaAllocator = null,
     parent_text: [256]u8 = undefined,
     later: union {
+        replay: creation_receipt_read.Row,
         saved: tool_set.SavedSelection,
         failure: skills_domain.ImportingFailure,
         reload: skills_domain.Reloading,
@@ -1941,8 +1941,9 @@ pub const Configure = struct {
             .conflict => return t.done(.conflict),
             .accepted => |existing| {
                 if (existing.created and t.input.receipt != null) {
-                    prepareReceipt(&t.replay, t.input.receipt.?);
-                    r.readInto(creation_receipt_read, .{ .session = t.state.saved.?.target.slice(), .key = command.key.slice() }, &t.replay, &t.receipt_found);
+                    t.later = .{ .replay = undefined };
+                    prepareReceipt(&t.later.replay, t.input.receipt.?);
+                    r.readInto(creation_receipt_read, .{ .session = t.state.saved.?.target.slice(), .key = command.key.slice() }, &t.later.replay, &t.receipt_found);
                     return .{ .round = .receipt };
                 }
                 if (command_replay.owesChoice(existing.created, command.reload_skills)) {
@@ -1978,7 +1979,7 @@ pub const Configure = struct {
             .accepted => |value| value,
             else => unreachable,
         };
-        if (existing.created and t.input.receipt != null) try replayedReceipt(&t.replay, t.input.receipt orelse return error.CorruptStore);
+        if (existing.created and t.input.receipt != null) try replayedReceipt(&t.later.replay, t.input.receipt orelse return error.CorruptStore);
         return t.done(.{ .accepted = .{
             .replayed = true,
             .revision = existing.revision,
