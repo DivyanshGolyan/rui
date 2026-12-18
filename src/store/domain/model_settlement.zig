@@ -436,7 +436,7 @@ const FailureContent = struct {
 
     fn importDiagnostic(content: *FailureContent, a: anytype, failure: *const ModelFailure) !?u64 {
         const value = if (content.diagnostic) |*value| value else return null;
-        return try content_domain.importBytes(a, value, failure.diagnostic().?);
+        return try content_domain.singleChunk(a, value, failure.diagnostic().?);
     }
 };
 

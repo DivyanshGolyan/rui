@@ -423,16 +423,14 @@ pub fn insertRow(a: anytype, value: *const Import) !u64 {
     return id;
 }
 
-pub fn importBytes(a: anytype, value: *Import, bytes: []const u8) !u64 {
-    std.debug.assert(bytes.len == value.length);
-    const slot = try importSlot(a, value);
-    if (!slot.existing) a.writeContent(@intCast(slot.id), bytes);
-    return @intCast(slot.id);
+pub fn singleChunk(a: anytype, value: *Import, bytes: []const u8) !u64 {
+    if (bytes.len > ContentCopy.chunk) return error.ContentTooLarge;
+    return writeBytes(a, value, bytes, .tracked);
 }
 
-pub fn importSequential(a: anytype, value: *Import, bytes: []const u8) !u64 {
+fn writeBytes(a: anytype, value: *Import, bytes: []const u8, policy: Policy) !u64 {
     std.debug.assert(bytes.len == value.length);
-    const slot = try acquireSlot(a, value, .sequential);
+    const slot = try acquireSlot(a, value, policy);
     if (!slot.existing) a.writeContent(@intCast(slot.id), bytes);
     return @intCast(slot.id);
 }
@@ -474,7 +472,7 @@ pub fn Interning(comptime capacity: usize) type {
         }
 
         pub fn save(self: *Self, a: anytype) !void {
-            for (self.imports[0..self.len], self.bytes[0..self.len], self.ids[0..self.len]) |*value, bytes, *id| id.* = try importBytes(a, value, bytes);
+            for (self.imports[0..self.len], self.bytes[0..self.len], self.ids[0..self.len]) |*value, bytes, *id| id.* = try singleChunk(a, value, bytes);
         }
     };
 }
@@ -574,7 +572,7 @@ pub fn sealedIdentity(field: *const content_custody.ContentField) Import {
 
 noinline fn importBorrowed(a: anytype, field: *const content_custody.ContentField, bytes: []const u8, value: *Import) !u64 {
     if (!std.mem.eql(u8, &content_string.digest(bytes), &field.digest)) return error.ContentChanged;
-    return importBytes(a, value, bytes);
+    return writeBytes(a, value, bytes, .tracked);
 }
 
 pub fn importSealed(a: anytype, io: std.Io, field: *const content_custody.ContentField, value: *Import, faults: Faults) !u64 {
@@ -660,7 +658,7 @@ pub const ContentCopy = struct {
     fn save(a: anytype, value: *Import, bytes: []const u8, policy: Policy) !?u64 {
         if (try deferChunk(a, value)) return null;
         if (needsPages(a, value) and try advance(a, value, .{ .bytes = bytes }, policy)) return null;
-        return if (policy == .tracked) try importBytes(a, value, bytes) else try importSequential(a, value, bytes);
+        return try writeBytes(a, value, bytes, policy);
     }
 
     pub fn savePart(a: anytype, io: std.Io, range: content_custody.Range, value: *Import, faults: Faults) !?u64 {

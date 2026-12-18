@@ -294,7 +294,10 @@ pub const CreatePlan = struct {
     offer: ?tool_set.AppOffer = null,
     frozen: ?*const configuration_domain.Creation = null,
     task_id: ?u64 = null,
-    importing: skills_domain.ImportingBound = undefined,
+    payload: union {
+        importing: skills_domain.ImportingBound,
+        posting: struct { value: content_domain.Import, bytes: []const u8 },
+    } = undefined,
     posted: ?protocol.Address = null,
 
     fn prepare(plan: *CreatePlan, configuration: *const content_custody.Configuration) !void {
@@ -315,19 +318,24 @@ pub const CreatePlan = struct {
             .input_digest = digest,
             .task_content_id = plan.task_id,
             .action = action,
-            .captures = if (source == .configure) &.{} else plan.importing.captures.items,
+            .captures = if (source == .configure) &.{} else plan.payload.importing.captures.items,
         });
         const bytes = try @import("frozen_creation.zig").encode(arena, request);
-        var value: content_domain.Import = .ofBytes(bytes, true);
-        const id = try content_domain.importBytes(r, &value, bytes);
+        plan.payload = .{ .posting = .{ .bytes = bytes, .value = .ofBytes(bytes, true) } };
         birth_claim.claim(r, request);
         try reads.registerBirth(r, request.key.sender, &request.key.target, request.parent() != null);
-        const posts = try arena.create(transport.Posts);
-        posts.* = .{};
-        try posts.append(address, .create, .{ .content = id });
-        posts.post(r);
         plan.posted = address;
+    }
+
+    fn post(plan: *CreatePlan, r: anytype) !bool {
+        const posting = &plan.payload.posting;
+        const id = try content_domain.ContentCopy.saveBytes(r, &posting.value, posting.bytes) orelse return false;
+        const posts = try r.declarationArena().create(transport.Posts);
+        posts.* = .{};
+        try posts.append(plan.posted.?, .create, .{ .content = id });
+        posts.post(r);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
+        return true;
     }
 };
 
@@ -366,6 +374,7 @@ pub const SubmitMessage = struct {
         .failure = .{.paged},
         .input = .{.paged},
         .skill = .{.paged},
+        .post = .{.paged},
     });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
@@ -420,6 +429,12 @@ pub const SubmitMessage = struct {
     pending: enum { accepted, rejected } = .accepted,
     refusal_diagnostic: u64 = 0,
 
+    fn post(t: *SubmitMessage, r: *transition.Round(SubmitMessage)) !transition.Next(SubmitMessage) {
+        const plan = t.input.plan.?;
+        if (!try plan.post(r)) return .{ .round = .post };
+        return .commit;
+    }
+
     pub fn step(t: *SubmitMessage, r: *transition.Round(SubmitMessage), ran: ?rounds.At) !transition.Next(SubmitMessage) {
         const at = ran orelse return t.start(r);
         switch (at) {
@@ -444,6 +459,7 @@ pub const SubmitMessage = struct {
             .failure => return t.rejectDiagnosed(r),
             .input => return t.continueInput(r),
             .skill => return t.saveSkill(r),
+            .post => return t.post(r),
         }
     }
 
@@ -452,7 +468,7 @@ pub const SubmitMessage = struct {
     }
 
     noinline fn saveSkill(t: *SubmitMessage, r: *transition.Round(SubmitMessage)) !transition.Next(SubmitMessage) {
-        const saved = if (t.input.plan) |plan| try plan.importing.save(r, r.faults()) else try t.later.skills.save(r, r.faults());
+        const saved = if (t.input.plan) |plan| try plan.payload.importing.save(r, r.faults()) else try t.later.skills.save(r, r.faults());
         if (!saved) return .{ .round = .skill };
         return t.saveSkills(r);
     }
@@ -715,7 +731,7 @@ pub const SubmitMessage = struct {
         const message = t.reads();
         if (t.input.plan) |plan| {
             plan.task_id = text_id;
-            plan.importing = try .init(r.declarationArena(), boundOf(t.input.captured));
+            plan.payload = .{ .importing = try .init(r.declarationArena(), boundOf(t.input.captured)) };
             return t.saveSkills(r);
         }
         const configured: ?*const configuration_domain.Applied = if (command.configuration != null) t.applied.? else null;
@@ -729,9 +745,9 @@ pub const SubmitMessage = struct {
 
     fn saveSkills(t: *SubmitMessage, r: *transition.Round(SubmitMessage)) !transition.Next(SubmitMessage) {
         if (t.input.plan) |plan| {
-            if (plan.importing.lookupNext(r)) return .{ .round = .skill };
+            if (plan.payload.importing.lookupNext(r)) return .{ .round = .skill };
             try plan.publish(r, t.creation, t.input.command.key.slice(), t.reads().digest, .message, null);
-            return .commit;
+            return t.post(r);
         }
         if (t.later.skills.lookupNext(r)) return .{ .round = .skill };
         if (r.faults().before_commit) return error.InjectedCommitFailure;
@@ -1562,6 +1578,7 @@ pub const StartAgent = struct {
         .publication = .{.branch},
         .outcome = .{.always},
         .skill = .{.paged},
+        .post = .{.paged},
     });
     pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
@@ -1609,6 +1626,13 @@ pub const StartAgent = struct {
     } = undefined,
     admission_id: u64 = 0,
 
+    fn post(t: *StartAgent, r: *transition.Round(StartAgent)) !transition.Next(StartAgent) {
+        const plan = t.input.plan.?;
+        if (!try plan.post(r)) return .{ .round = .post };
+        try action_domain.claimPeerAction(r, t.input.binding, t.facts.?.session, plan.posted.?.id);
+        return .commit;
+    }
+
     pub fn step(t: *StartAgent, r: *transition.Round(StartAgent), ran: ?rounds.At) !transition.Next(StartAgent) {
         const at = ran orelse return t.start(r);
         switch (at) {
@@ -1626,6 +1650,7 @@ pub const StartAgent = struct {
             .publication => return t.apply(r, .publication),
             .outcome => return t.settle(r),
             .skill => return t.saveSkill(r),
+            .post => return t.post(r),
         }
     }
 
@@ -1754,7 +1779,7 @@ pub const StartAgent = struct {
     noinline fn settle(t: *StartAgent, r: *transition.Round(StartAgent)) !transition.Next(StartAgent) {
         if (t.input.plan) |plan| if (plan.frozen != null) {
             plan.task_id = try content_parts.Saving.saveBytes(r, &t.message, t.input.task, r.faults());
-            plan.importing = try .init(r.declarationArena(), boundOf(t.input.captured));
+            plan.payload = .{ .importing = try .init(r.declarationArena(), boundOf(t.input.captured)) };
             return t.saveSkills(r);
         };
         const applied = t.applied orelse {
@@ -1772,14 +1797,14 @@ pub const StartAgent = struct {
     }
 
     noinline fn saveSkill(t: *StartAgent, r: *transition.Round(StartAgent)) !transition.Next(StartAgent) {
-        const saved = if (t.input.plan) |plan| try plan.importing.save(r, r.faults()) else try t.later.skills.save(r, r.faults());
+        const saved = if (t.input.plan) |plan| try plan.payload.importing.save(r, r.faults()) else try t.later.skills.save(r, r.faults());
         if (!saved) return .{ .round = .skill };
         return t.saveSkills(r);
     }
 
     fn saveSkills(t: *StartAgent, r: *transition.Round(StartAgent)) !transition.Next(StartAgent) {
         if (t.input.plan) |plan| {
-            if (plan.importing.lookupNext(r)) return .{ .round = .skill };
+            if (plan.payload.importing.lookupNext(r)) return .{ .round = .skill };
             const binding = t.input.binding;
             try plan.publish(r, t.creation, t.key, startAgentDigest(&t.message.digest), if (t.input.attached) .attached_agent else .standalone_agent, .{
                 .action_id = binding.action_id,
@@ -1787,15 +1812,14 @@ pub const StartAgent = struct {
                 .turn_id = binding.turn_id,
                 .choice = if (t.input.choice) |choice| .{ .model = try .from(choice.model), .connection = connection.Name.parse(choice.connection) orelse return error.CorruptStore } else null,
             });
-            try action_domain.claimPeerAction(r, binding, t.facts.?.session, plan.posted.?.id);
-            return .commit;
+            return t.post(r);
         }
         if (t.later.skills.lookupNext(r)) return .{ .round = .skill };
         return t.resolve(r);
     }
 
     fn resolve(t: *StartAgent, r: *transition.Round(StartAgent)) !transition.Next(StartAgent) {
-        const outcome_id = try content_domain.importBytes(r, &t.outcome, t.result);
+        const outcome_id = try content_domain.singleChunk(r, &t.outcome, t.result);
         const result: action_domain.LocalResult = if (t.applied != null) .{
             .code = .succeeded,
             .content_id = outcome_id,
@@ -1853,6 +1877,7 @@ pub const Configure = struct {
         .capture = .{.paged},
         .outcome = .{.paged},
         .failure = .{.paged},
+        .post = .{.paged},
         .receipt = .{.branch},
     });
     pub const round_budget = 2;
@@ -1901,6 +1926,12 @@ pub const Configure = struct {
         reload: skills_domain.Reloading,
     } = undefined,
 
+    fn post(t: *Configure, r: *transition.Round(Configure)) !transition.Next(Configure) {
+        const plan = t.input.plan.?;
+        if (!try plan.post(r)) return .{ .round = .post };
+        return .commit;
+    }
+
     pub fn step(t: *Configure, r: *transition.Round(Configure), ran: ?rounds.At) !transition.Next(Configure) {
         const at = ran orelse return t.start(r);
         switch (at) {
@@ -1925,6 +1956,7 @@ pub const Configure = struct {
             .skills_append => return t.reload(r, .append),
             .capture => return t.reload(r, .capture),
             .outcome => return t.settleReload(r),
+            .post => return t.post(r),
             .failure => return t.rejectDiagnosed(r),
         }
     }
@@ -2050,7 +2082,7 @@ pub const Configure = struct {
                 const plan = t.input.plan.?;
                 plan.frozen = value;
                 try plan.publish(r, t.reads, t.input.command.key.slice(), t.state.digest, .configure, null);
-                return .commit;
+                return t.post(r);
             },
         };
         t.applied = applied;
@@ -2429,7 +2461,7 @@ pub const StopSession = struct {
             },
             .cancel => {
                 if (r.faults().content_import) return error.InjectedContentImportFailure;
-                _ = try content_domain.importBytes(r, &t.cancellation, unattempted_stop_text);
+                _ = try content_domain.singleChunk(r, &t.cancellation, unattempted_stop_text);
                 return t.cancelPage(r);
             },
             .page => return t.cancelPage(r),
@@ -2836,7 +2868,7 @@ pub const AcknowledgeDelivery = struct {
             if (t.create.choice) |choice| choice.apply(r, claim.session, t.create.previous);
         }
         if (r.faults().content_import) return error.InjectedContentImportFailure;
-        const id = try content_domain.importBytes(r, &t.result, t.text);
+        const id = try content_domain.singleChunk(r, &t.result, t.text);
         try action_domain.queueLocalResolution(r, .{
             .action_id = row.cause_position.get(),
             .parent_operation_id = claim.parent_operation_id.get(),

@@ -35,7 +35,7 @@ fn importCommittedForTesting(storage: *Store, bytes: []const u8) !void {
                 content_domain.lookup(r, &b.value);
                 return .round;
             }
-            _ = try content_domain.importBytes(r, &b.value, b.bytes);
+            _ = try content_domain.ContentCopy.saveBytes(r, &b.value, b.bytes) orelse return .round;
             return .commit;
         }
     };

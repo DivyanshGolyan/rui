@@ -1643,7 +1643,7 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
             applied.instructions_id = try content_domain.importSealed(a, io, configuration.instructions, &reads.instructions, faults);
             next.instructions_id = @intCast(applied.instructions_id.?);
         },
-        .default_empty => next.instructions_id = @intCast(try content_domain.importBytes(a, &reads.empty, "")),
+        .default_empty => next.instructions_id = @intCast(try content_domain.singleChunk(a, &reads.empty, "")),
         .clear => next.instructions_id = null,
     }
     applied.output_schema_id = null;

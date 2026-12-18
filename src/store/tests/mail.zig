@@ -321,7 +321,7 @@ const Private = struct {
             content.lookup(r, &self.value);
             return .round;
         }
-        self.id = try content.importBytes(r, &self.value, self.bytes);
+        self.id = try content.ContentCopy.saveBytes(r, &self.value, self.bytes) orelse return .round;
         return .commit;
     }
 };

@@ -94,7 +94,7 @@ pub const Saving = struct {
 
     pub fn saveBytes(a: anytype, value: *content.Import, bytes: []const u8, faults: core.Faults) !u64 {
         if (faults.content_import) return error.InjectedContentImportFailure;
-        return content.importBytes(a, value, bytes);
+        return content.singleChunk(a, value, bytes);
     }
 
     pub fn saveSealed(a: anytype, io: std.Io, value: *content.Import, field: *const custody.ContentField, faults: core.Faults) !?u64 {

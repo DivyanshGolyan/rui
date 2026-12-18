@@ -963,7 +963,7 @@ fn TestingPassWidth(comptime width: transition.Pass) type {
             const end = @min(t.offset + capacity, text.len);
             for (t.offset..end) |index| {
                 var value: content_domain.Import = .ofBytes(text[index..][0..1], false);
-                _ = try content_domain.importSequential(r, &value, text[index..][0..1]);
+                _ = try content_domain.ContentCopy.saveSequential(r, &value, text[index..][0..1]) orelse unreachable;
             }
             t.offset = end;
             return .{ .round = .write };
@@ -4153,7 +4153,7 @@ fn sh200_a_transaction_counts_the_bytes_it_sent(case: *store_testing.Case) !void
         pub fn step(b: *@This(), r: anytype, ran: u32) !TestingAsk {
             b.sent[ran] = b.storage.engine.groupBytes();
             if (ran == b.payloads.len) return .commit;
-            _ = try content_domain.importBytes(r, &b.values[ran], b.payloads[ran]);
+            _ = try content_domain.singleChunk(r, &b.values[ran], b.payloads[ran]);
             return .round;
         }
     };

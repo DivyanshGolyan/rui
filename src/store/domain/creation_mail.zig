@@ -242,7 +242,7 @@ const State = struct {
             if (self.choice) |choice| choice.apply(r, claim.session, self.previous);
             try actions.queueLocalResolution(r, .{ .action_id = action.action_id, .parent_operation_id = action.parent_operation_id, .turn_id = action.turn_id }, claim.session, .{
                 .code = if (success) .succeeded else .failed,
-                .content_id = try content.importBytes(r, &self.outcome, self.text),
+                .content_id = try content.singleChunk(r, &self.outcome, self.text),
                 .sized = self.outcome.sized(),
                 .shown = if (success) .{ .outcome = .sent("Started ", key.child()) } else .call_line,
             }, claim.background, .{ .outbox_id = key.outbox_id, .stopped = self.stopped });

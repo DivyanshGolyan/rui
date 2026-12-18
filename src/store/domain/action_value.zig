@@ -90,7 +90,7 @@ pub const Publish = struct {
         r.own(&found.session.ref);
         if (found.background and t.facts.pending >= max_pending) return .{ .done = .{ .refused = .backlog_full } };
         const ordinal = t.facts.last_ordinal + 1;
-        const content_id = try content.importBytes(r, &t.imported, t.input.bytes);
+        const content_id = try content.singleChunk(r, &t.imported, t.input.bytes);
         var admission_id: ?u64 = null;
         if (found.background) {
             const command_key = std.fmt.bufPrint(&t.key_buffer, "rui.core/action-value/{d}/{d}", .{ found.action_id.get(), ordinal }) catch unreachable;

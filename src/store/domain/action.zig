@@ -1555,7 +1555,7 @@ pub const RecoverUncertain = struct {
                     .host => indeterminateText(found.runner),
                     .closed => app_call.cut_off_text,
                 };
-                const content_id = try content_domain.importBytes(r, &t.content, text);
+                const content_id = try content_domain.singleChunk(r, &t.content, text);
                 try endHeld(r, &t.final_input, action_id, found, t.completion, content_id, t.content.sized(), if (t.cut == .restart_limit) .failed else .indeterminate);
                 return .commit;
             },
@@ -1599,7 +1599,7 @@ fn queueReadyFacts(a: anytype, selected: ReadyAction, facts: *?ReadyFacts) void 
 
 fn resolveUnattempted(r: anytype, found: *const ReadyFacts, code: ActionResolutionCode, text: []const u8, content: *content_domain.Import, final_input: *sourced_input.Final) !void {
     if (r.faults().content_import) return error.InjectedContentImportFailure;
-    const content_id = try content_domain.importBytes(r, content, text);
+    const content_id = try content_domain.singleChunk(r, content, text);
     const result: LocalResult = if (code == .failed) .refused(content_id, content.sized()) else .{
         .code = code,
         .content_id = content_id,
