@@ -846,7 +846,7 @@ const base_operation_backfill = "UPDATE session_state SET context_base_operation
 
 fn rederiveHeads(storage: *Store) !void {
     if (storage.queue().owned() or storage.isFenced()) return;
-    const edits = &storage.identities().hand_edits;
+    const edits = &storage.testingLane().hand_edits;
     const seen = edits.seen;
     defer edits.seen = seen;
     edits.left(storage.engine.totalChanges());

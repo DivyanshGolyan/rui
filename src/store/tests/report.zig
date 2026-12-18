@@ -863,7 +863,7 @@ fn reportRoundsForTesting(case: *store_testing.Case, shape: TestingWorkShape) !u
     var capture: report_domain.SessionReportCapture = .{ .io = std.testing.io, .writer = null, .budget = .{ .used = &used, .limit = 1024 * 1024 } };
     try capture.create(root[0..length], 1, false);
     defer capture.deinit();
-    const entry = try store_core.enter(&storage, .none);
+    const entry = try store_core.enter(storage.testingLane(), .none);
     defer entry.release();
     var a: reads_domain.EdgeReadAccess = .open(&entry);
     defer a.deinit();

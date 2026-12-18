@@ -24,7 +24,7 @@ const testingContent = tests.testingContent;
 const testingStore = store_testing.testingSqliteStore;
 const busyStatements = shared_fixtures.busyStatements;
 
-fn importCommittedForTesting(storage: *Store, bytes: []const u8) !void {
+fn importCommittedForTesting(lane: *store_core.Lane, bytes: []const u8) !void {
     const Import = struct {
         pub const Guards = error{};
         bytes: []const u8,
@@ -39,7 +39,7 @@ fn importCommittedForTesting(storage: *Store, bytes: []const u8) !void {
             return .commit;
         }
     };
-    const entry = try store_core.enter(storage, .none);
+    const entry = try store_core.enter(lane, .none);
     defer entry.release();
     var import: Import = .{ .bytes = bytes, .value = .ofBytes(bytes, false) };
     return TestingScript(Import).run(&entry, &import);
@@ -60,8 +60,8 @@ test "interleaved large content readers bound repeated SQLite page reads" {
         a.* = @intCast(index % 251);
         b.* = @intCast((index * 17 + 37) % 253);
     }
-    try importCommittedForTesting(&storage, first);
-    try importCommittedForTesting(&storage, second);
+    try importCommittedForTesting(storage.testingLane(), first);
+    try importCommittedForTesting(storage.testingLane(), second);
     var readers: [2]ContentReader = undefined;
     readers[0].openStream(try storage.openContent(.{ .length = length, .digest = protocol.contentDigest(first) }));
     readers[1].openStream(try storage.openContent(.{ .length = length, .digest = protocol.contentDigest(second) }));
@@ -134,7 +134,7 @@ test "retained readers allow checkpoints between committed windows" {
             const request = try testingPublicProjection(&storage, &tmp, &.{.{ .encoded = text, .decoded = text }});
             break :blk try storage.openActivityContent(&request);
         } else blk: {
-            try importCommittedForTesting(&storage, text);
+            try importCommittedForTesting(storage.testingLane(), text);
             break :blk try storage.openContent(.{ .length = text.len, .digest = protocol.contentDigest(text) });
         };
         var reader: ContentReader = undefined;
@@ -190,7 +190,7 @@ test "real SQLite full during import publishes no canonical prefix" {
     try std.testing.expectError(
         error.CanonicalStorageFull,
         configure: {
-            const entry = try store_core.enter(&storage, .none);
+            const entry = try store_core.enter(storage.testingLane(), .none);
             defer entry.release();
             var reply: configuration_domain.ConfigureReply = undefined;
             var configuring: command_domain.Configure = .{ .input = .{
@@ -232,7 +232,7 @@ test "a corrupt final content window fences a writer already waiting on the Stor
     try testingStore(&storage, &tmp, io);
     defer storage.close() catch unreachable;
     const bytes = "expected";
-    try importCommittedForTesting(&storage, bytes);
+    try importCommittedForTesting(storage.testingLane(), bytes);
     var reader: ContentReader = undefined;
     reader.open(try storage.openContent(.{ .length = bytes.len, .digest = protocol.contentDigest(bytes) }));
     defer reader.close();
@@ -249,7 +249,7 @@ test "a corrupt final content window fences a writer already waiting on the Stor
 
         fn write(self: *@This()) void {
             self.go.waitUncancelable(std.testing.io);
-            self.storage.queue().write(importCommittedForTesting, .{ self.storage, "writer-behind-corrupt-content" }) catch |err| {
+            self.storage.queue().write(importCommittedForTesting, self.storage.testingLane(), .{"writer-behind-corrupt-content"}) catch |err| {
                 self.failure = err;
             };
         }
@@ -305,7 +305,7 @@ test "content prefetch follows read intent and strict logical or encoded extent 
         .{ .length = 512, .intent = .{ .stream = threshold + 1 }, .copied = 495 },
     }, 0..) |test_case, index| {
         const bytes = source[0..test_case.length];
-        if (index < 3) try importCommittedForTesting(&storage, bytes);
+        if (index < 3) try importCommittedForTesting(storage.testingLane(), bytes);
         const location = try storage.openContent(.{ .length = bytes.len, .digest = protocol.contentDigest(bytes) });
         const start = 17;
         var read: ContentReader = .{ .store = location.store, .window = .of(location.content_id, location.reference, test_case.intent) };
@@ -328,7 +328,7 @@ test "empty canonical content receives its digest verdict without source reads" 
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    try importCommittedForTesting(&storage, "");
+    try importCommittedForTesting(storage.testingLane(), "");
     const good = protocol.contentDigest("");
     const bad = protocol.contentDigest("different bytes");
     const before = storage.testing_content_work.blob.load(.monotonic);

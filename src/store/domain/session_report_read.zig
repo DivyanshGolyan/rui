@@ -382,7 +382,7 @@ const CurrentScratch = struct { facts: CurrentFacts, tools: ToolNames };
 noinline fn readCurrent(a: *EdgeReadAccess, session_ref: []const u8, profile: cli_value.ReportProfile, current: *const CurrentConfiguration, watched: anytype, pressure: *Pressure) !void {
     const compacts = configuration_domain.compacts(current);
     const policy = model_capability.compactionPolicy(current.model.slice(), compacts, current.compaction_trigger, current.output_reservation);
-    const scratch = a.store.reportScratch(CurrentScratch);
+    const scratch = a.lane.reportScratch(CurrentScratch);
     const facts = &scratch.facts;
     facts.* = .{
         .counts = .{ .session = session_ref },
@@ -393,7 +393,7 @@ noinline fn readCurrent(a: *EdgeReadAccess, session_ref: []const u8, profile: cl
     try queueCurrent(a, session_ref, current, facts);
     try runCurrentReads(a, session_ref, facts, pressure);
     const counted = try facts.counts.judge();
-    const now_ms = std.math.cast(u64, try store_core.readUnixMilliseconds(a.store.io)) orelse return error.IntegerOutOfRange;
+    const now_ms = std.math.cast(u64, try store_core.readUnixMilliseconds(a.lane.host.io)) orelse return error.IntegerOutOfRange;
     const values = try currentValues(session_ref, current, policy, facts, counted, now_ms);
     try watched.call("current", .{ profile, &values });
     const all = std.math.maxInt(u64);

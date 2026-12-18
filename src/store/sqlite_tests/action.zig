@@ -183,7 +183,7 @@ test "a stale Action settlement leaves the Store byte-identical" {
     defer guarded.deinit();
     const unclaimed = try store_testing.sqlite_only.queryU64(&storage, "SELECT next_position FROM session_state", .{});
     {
-        const entry = try store_core.enter(&storage, .none);
+        const entry = try store_core.enter(storage.testingLane(), .none);
         defer entry.release();
         var saving = try @import("../domain/content_parts.zig").Saving.init(.{ .text = .{ .slice = "A result the guard refuses." } });
         var captures: @import("../domain/agents_md.zig").Saving = .{};
@@ -379,7 +379,7 @@ test "direct Bash admission rolls back with model settlement and retries once" {
     const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     const capacity = action_domain.Capacity.fromFree(1, false);
     _ = try storage.dispatchWork(false, capacity);
-    try std.testing.expect(storage.identities().ready.trusted());
+    try std.testing.expect(storage.testingLane().ready.trusted());
     var input: ActionExecutionInput = undefined;
     try std.testing.expectError(error.InjectedOutputCommitFailure, tests.settleLaunchCall(&storage, &tmp, binding, capacity, .{ .output_commit = true }, &input, false));
     try std.testing.expect(storage.isFenced());
@@ -408,7 +408,7 @@ test "direct Bash settlement can launch before stop receipt" {
     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
     const capacity = action_domain.Capacity.fromFree(1, false);
     _ = try storage.dispatchWork(false, capacity);
-    try std.testing.expect(storage.identities().ready.trusted());
+    try std.testing.expect(storage.testingLane().ready.trusted());
     var input: ActionExecutionInput = undefined;
     try std.testing.expect(try tests.settleLaunchCall(&storage, &tmp, binding, capacity, .{}, &input, false) != null);
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE attempt_ordinal=1 AND sender_handle IS NOT NULL", .{}));
@@ -430,7 +430,7 @@ test "direct Bash settlement leaves an earlier ready Bash first" {
     try submitTestMessage(&storage, &tmp, "second-input", "second-message", second.slice(), "run");
     const later = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try std.testing.expect((try storage.dispatchWork(false, capacity)).bash);
-    try std.testing.expect(storage.identities().ready.trusted());
+    try std.testing.expect(storage.testingLane().ready.trusted());
     try std.testing.expect(try tests.settleLaunchCall(&storage, &tmp, later, capacity, .{}, &input, false) == null);
     for ([_][]const u8{ first.slice(), second.slice() }) |session| {
         _ = (try storage.admitNextBash(capacity, 1234, .{}, &input)).?;

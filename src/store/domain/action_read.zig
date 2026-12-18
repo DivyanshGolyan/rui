@@ -80,7 +80,7 @@ fn readValues(a: anytype, after: u64, rows: *const ValueRows, page: *read.Values
         }
         if (field == .present) {
             var reader: content.ContentReader = undefined;
-            reader.open(.{ .store = a.store, .content_id = @intCast(field.present.content_id), .reference = available.value.text });
+            reader.open(.{ .store = a.lane.host, .content_id = @intCast(field.present.content_id), .reference = available.value.text });
             defer reader.close();
             const bytes = page.bytes[page.length..][0..len];
             if (try reader.readWithAccess(a, 0, bytes) != len or !std.unicode.utf8ValidateSlice(bytes)) return error.CorruptStore;
@@ -127,7 +127,7 @@ pub fn actionRead(a: anytype, request: *const read.Request, out: *read.Read) !vo
         .window = .{ .offset = request.offset, .next = request.offset, .more = false, .text = .{ .len = 0 } },
     } };
     var reader: content.ContentReader = undefined;
-    reader.open(.{ .store = a.store, .content_id = @intCast(final.content.present.content_id), .reference = reference });
+    reader.open(.{ .store = a.lane.host, .content_id = @intCast(final.content.present.content_id), .reference = reference });
     defer reader.close();
     const window = &out.status.resolved.window;
     const count = try reader.readWithAccess(a, request.offset, &window.text.bytes);

@@ -1440,7 +1440,7 @@ pub noinline fn readRun(a: *EdgeReadAccess, comptime Ls: anytype, session_ref: [
         break :blk result;
     };
     var headers: Headers(Watcher) = .{ .watched = watched, .lists = &tags };
-    const lists = a.store.reportScratch(RunState(Ls, Watcher));
+    const lists = a.lane.reportScratch(RunState(Ls, Watcher));
     inline for (0..Ls.len) |i| lists[i] = .{
         .after = .{ .session = session_ref },
         .status = .{ .previous = if (i == 0) null else &lists.*[i - 1].status },
@@ -1725,7 +1725,7 @@ fn RevisionChunk(comptime Watcher: type) type {
 
 noinline fn readRevisions(a: *EdgeReadAccess, session_ref: []const u8, watched: anytype) !void {
     var after: full_revisions.Args = .{ .session = session_ref };
-    const chunk = a.store.reportScratch(RevisionChunk(@TypeOf(watched)));
+    const chunk = a.lane.reportScratch(RevisionChunk(@TypeOf(watched)));
     while (true) {
         chunk.* = .{ .a = a, .watched = watched, .after = after };
         a.readEach(full_revisions, after, full_revisions.limit, chunk);

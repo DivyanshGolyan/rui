@@ -1123,7 +1123,7 @@ const NativePromotion = struct {
     fn uncoveredBytes(storage: *Store, session: []const u8, covered: u64) !u64 {
         const admission = @import("../domain/model_admission.zig");
         const Query = admission.compaction_failures[3][0];
-        const entry = try store_core.enter(storage, .none);
+        const entry = try store_core.enter(storage.testingLane(), .none);
         defer entry.release();
         var access: @import("../domain/reads.zig").ReadAccess = .open(&entry);
         defer access.deinit();
@@ -1395,7 +1395,7 @@ test "Bash cohort keeps the ready set through consecutive full groups" {
             }
             const capacity: action_domain.Capacity = .fromFree(width, true);
             _ = try storage.dispatchWork(false, capacity);
-            const ready = &storage.identities().ready;
+            const ready = &storage.testingLane().ready;
             const rebuilds = ready.rebuilds;
             var inputs: [width]action_domain.ActionExecutionInput = undefined;
             var outs: [width]*action_domain.ActionExecutionInput = undefined;
@@ -1437,7 +1437,7 @@ test "Bash demand answers each ready Bash call up to the asked width, none when 
             }
             try std.testing.expectEqual(@as(usize, 2), storage.bashDemand(capacity, 2));
             try std.testing.expectEqual(@as(usize, 0), storage.bashDemand(capacity, 0));
-            storage.identities().ready.distrust();
+            storage.testingLane().ready.distrust();
             try std.testing.expectEqual(@as(usize, 1), storage.bashDemand(capacity, width));
         }
     }.run);
@@ -3386,12 +3386,12 @@ test "direct and deferred Bash admissions preserve the same input and never rela
                 try submitTestMessage(&storage, &tmp, "input", "message", session.slice(), "run");
                 const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 _ = try storage.dispatchWork(false, available);
-                if (!case.rerun) try std.testing.expect(storage.identities().ready.trusted());
+                if (!case.rerun) try std.testing.expect(storage.testingLane().ready.trusted());
                 var capacity = available;
                 switch (path) {
                     .no_credit => capacity.free_credit = .none,
                     .bash_closed => capacity.bash_open = false,
-                    .untrusted => storage.identities().ready.distrust(),
+                    .untrusted => storage.testingLane().ready.distrust(),
                     .direct, .approval, .pair => {},
                 }
                 var input: action_domain.ActionExecutionInput = undefined;
@@ -3451,11 +3451,11 @@ test "a Bash admission plan's writes joining an open MySQL group carry the ready
             var input: action_domain.ActionExecutionInput = undefined;
             try std.testing.expect(try shared_fixtures.settleLaunchCall(&storage, &tmp, model, action_domain.Capacity.fromFree(0, false), .{}, &input, false) == null);
             _ = try storage.dispatchWork(false, available);
-            try std.testing.expect(storage.identities().ready.current(storage.recordedGeneration()));
+            try std.testing.expect(storage.testingLane().ready.current(storage.recordedGeneration()));
             const deferral = storage.queue().deferOnThisThread();
             defer deferral.end();
             _ = (try storage.admitNextBash(available, 1234, .{}, &input)).?;
-            try std.testing.expect(storage.identities().ready.current(storage.recordedGeneration()));
+            try std.testing.expect(storage.testingLane().ready.current(storage.recordedGeneration()));
             try storage.closeGroup();
         }
     }.run);

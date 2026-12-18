@@ -169,7 +169,7 @@ pub fn testingBytesContent(tmp: *std.testing.TmpDir, name: []const u8, bytes: []
 }
 
 pub fn testingContentReference(storage: *Store, content_id: u64) !ContentReference {
-    const entry = try store_core.enter(storage, .none);
+    const entry = try store_core.enter(storage.testingLane(), .none);
     defer entry.release();
     var a: reads_domain.ReadAccess = .open(&entry);
     defer a.deinit();
@@ -313,7 +313,7 @@ pub const ClaimedMail = struct {
         try store_testing.exec(storage, "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) " ++
             "SELECT s.session_ref,s.birth_id,s.session_ref,s.birth_id,?2,s.session_ref,s.birth_id,a.action_id,'message' " ++
             "FROM session s JOIN action_operation a ON a.session_ref=s.session_ref WHERE a.action_id=?1", .{ binding.action_id, outbox });
-        const entry = try store_core.enter(storage, .none);
+        const entry = try store_core.enter(storage.testingLane(), .none);
         defer entry.release();
         var claim: ClaimedMail = .{ .binding = binding, .outbox = outbox };
         try TestingScript(ClaimedMail).run(&entry, &claim);
@@ -1060,7 +1060,7 @@ pub fn refreshFrontiersForTesting(storage: *Store, sessions: []const []const u8)
             return .commit;
         }
     };
-    const entry = try store_core.enter(storage, .none);
+    const entry = try store_core.enter(storage.testingLane(), .none);
     defer entry.release();
     var refresh: Refresh = .{ .refs = sessions };
     return entry.finishTransaction(store_core.Ordinary.none, .{}, TestingScript(Refresh).run(&entry, &refresh));
@@ -1310,7 +1310,7 @@ pub fn testingFullHistory(storage: *Store, tmp: *std.testing.TmpDir, session: []
     try capture.create(root[0..length], 1, false);
     defer capture.deinit();
     {
-        const entry = try store_core.enter(storage, .none);
+        const entry = try store_core.enter(storage.testingLane(), .none);
         defer entry.release();
         var a: reads_domain.EdgeReadAccess = .open(&entry);
         defer a.deinit();
@@ -1846,7 +1846,7 @@ fn readOneWork(a: *reads_domain.ReadAccess, out: *report_domain.WorkRead) !void 
 }
 
 pub fn compareWorkForTesting(storage: *Store, session: []const u8) !CompareWork {
-    const entry = try store_core.enter(storage, .none);
+    const entry = try store_core.enter(storage.testingLane(), .none);
     defer entry.release();
     var a: reads_domain.ReadAccess = .open(&entry);
     defer a.deinit();

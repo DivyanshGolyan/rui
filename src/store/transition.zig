@@ -146,11 +146,11 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
         pub fn registerCorpusPublication(r: *Self, session: []const u8, position: u64, search_kind: @import("../session_search.zig").Kind) !void {
             transacts("registers search publications");
             const writer = &r.get().writer;
-            if (writer.transactionOpen()) try writer.store.registerCorpusPublication(session, position, search_kind);
+            if (writer.transactionOpen()) try writer.lane.host.registerCorpusPublication(session, position, search_kind);
         }
 
         pub fn noteAppCallWaits(r: *Self) void {
-            r.get().writer.store.noteAppCallWaits();
+            r.get().writer.lane.host.noteAppCallWaits();
         }
 
         pub fn usesSessionMail(r: *Self) bool {
@@ -243,7 +243,7 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
 
         pub fn batchesContent(r: *Self) bool {
             transacts("streams content");
-            return r.get().writer.store.engine.batches();
+            return r.get().writer.lane.host.engine.batches();
         }
 
         pub fn contentCopy(r: *Self) !*ContentCopy {
@@ -268,17 +268,17 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
 
         pub fn declarationArena(r: *Self) std.mem.Allocator {
             transacts("reads the declaration arena");
-            return r.get().writer.store.declarationArena();
+            return r.get().writer.lane.declarationArena();
         }
 
         pub fn resetDeclarations(r: *Self) void {
             transacts("resets the declaration arena");
-            r.get().writer.store.resetDeclarations();
+            r.get().writer.lane.resetDeclarations();
         }
 
         pub fn configuring(r: *Self) @typeInfo(@TypeOf(Store.configuring)).@"fn".return_type.? {
             transacts("leases the configuring scratch");
-            return r.get().writer.store.configuring();
+            return r.get().writer.lane.host.configuring();
         }
 
         pub fn attemptTimings(r: *Self, operation: u64) @import("../model_timing.zig").Values {
@@ -492,7 +492,7 @@ pub fn Run(comptime T: type) type {
                 .reader = undefined,
                 .waiting = .none,
                 .survey = undefined,
-                .trips = if (comptime store_core.metrics_enabled) entry.store.metricTrips() else {},
+                .trips = if (comptime store_core.metrics_enabled) entry.lane.host.metricTrips() else {},
                 .delay = .{},
             };
             r.core.faults = faults;
@@ -680,7 +680,7 @@ pub fn Run(comptime T: type) type {
                     else => unreachable,
                 }
             };
-            if (comptime @hasDecl(T, "announced")) if (T.announced(t)) |announcement| store_core.announce(r.core.writer.store, announcement);
+            if (comptime @hasDecl(T, "announced")) if (T.announced(t)) |announcement| store_core.announce(r.core.writer.lane.host, announcement);
             return T.committed(t);
         }
 
@@ -715,7 +715,7 @@ pub fn Run(comptime T: type) type {
         }
 
         fn storeOf(r: *Self) *Store {
-            return if (T.commit != .none) r.core.writer.store else r.reader.store;
+            return if (T.commit != .none) r.core.writer.lane.host else r.reader.lane.host;
         }
     };
 }
@@ -731,8 +731,8 @@ fn declinedBy(comptime T: type, err: anyerror) ?T.Declined {
     return null;
 }
 
-pub fn apply(self: *Store, comptime T: type, input: T.Input, faults: Faults) !T.Result {
-    const entry = try store_core.enter(self, .fromControl(faults.control_trace));
+pub fn apply(lane: *store_core.Lane, comptime T: type, input: T.Input, faults: Faults) !T.Result {
+    const entry = try store_core.enter(lane, .fromControl(faults.control_trace));
     defer entry.release();
     var t: T = .{ .input = input };
     defer if (comptime @hasDecl(T, "deinit")) t.deinit();
@@ -1036,7 +1036,7 @@ pub fn Plan(comptime T: type) type {
                         inline for (comptime std.meta.fieldNames(T.Identities)) |name| {
                             @field(issued, name) = if (@FieldType(T.Identities, name) == ?u64 and !T.needsIdentity(&values, name)) null else try writer.identity(@field(store_core.Identity, name));
                         }
-                        entry.store.touchedSessions().touch(&row.head.ref, row.head.workspace_key.get());
+                        entry.lane.host.touchedSessions().touch(&row.head.ref, row.head.workspace_key.get());
                         const batch = if (@hasDecl(T, "collect")) try T.collect(&values, issued, head) else .{
                             .rows = T.rows(&values, issued),
                             .counts = @as([T.writes.len]u64, @splat(1)),
@@ -1051,7 +1051,7 @@ pub fn Plan(comptime T: type) type {
                                 if (moves) {
                                     writer.openedCall(value.opened_call);
                                     reconciled = true;
-                                    switch (if (writer.store.usesSessionMail()) @as(@TypeOf(value.obligation()), .unknown) else value.obligation()) {
+                                    switch (if (writer.lane.host.usesSessionMail()) @as(@TypeOf(value.obligation()), .unknown) else value.obligation()) {
                                         .unchanged => {},
                                         .changed => |change| plan.obligations.add(change),
                                         .unknown => {
@@ -1213,15 +1213,15 @@ pub fn Plan(comptime T: type) type {
                 const allocator = if (builtin.is_test) options.allocator else std.heap.page_allocator;
                 r.extra = if (r.selected.len > 1) allocator.alignedAlloc(u8, .fromByteUnits(alignment), groupBytes(r.selected.len)) catch null else null;
                 if (r.extra == null) r.selected.len = 1;
-                r.trips = if (comptime store_core.metrics_enabled) entry.store.metricTrips() else {};
-                r.plan = entry.store.reportScratch(Self);
+                r.trips = if (comptime store_core.metrics_enabled) entry.lane.host.metricTrips() else {};
+                r.plan = entry.lane.reportScratch(Self);
                 r.plan.prepare(r.selected.len, r.extra orelse &r.plan.single);
                 for (r.selected.slice(), 0..) |index, i| r.plan.inputs[i] = r.inputs[index];
                 r.writer.initResumable(entry);
                 r.writer.ownCohort(.{ .context = r.plan, .holds = Self.holds });
                 r.opened = true;
                 r.follow = .{};
-                for (r.plan.inputs) |*input| if (!entry.store.shard().slice.contains(&input.session)) return r.failed(error.SessionOutsideSlice);
+                for (r.plan.inputs) |*input| if (!entry.lane.host.shard().slice.contains(&input.session)) return r.failed(error.SessionOutsideSlice);
                 r.plan.queueRead(r);
                 if (r.reading) r.hold(.read);
                 return null;
@@ -1353,7 +1353,7 @@ pub fn Plan(comptime T: type) type {
                 if (r.opened) {
                     r.opened = false;
                     r.writer.deinit();
-                    if (comptime store_core.metrics_enabled) r.entry.store.noteCohort(comptime metrics.transitionName(T), r.selected.len, r.trips);
+                    if (comptime store_core.metrics_enabled) r.entry.lane.host.noteCohort(comptime metrics.transitionName(T), r.selected.len, r.trips);
                 }
                 if (r.extra) |space| {
                     const allocator = if (builtin.is_test) r.options.allocator else std.heap.page_allocator;
@@ -1365,8 +1365,8 @@ pub fn Plan(comptime T: type) type {
     };
 }
 
-pub fn applyGroup(self: *Store, comptime T: type, ready: []const T.Input, answers: []Plan(T).Answer, options: Plan(T).Options) !Selection {
-    const entry = try store_core.enter(self, .fromControl(options.faults.control_trace));
+pub fn applyGroup(lane: *store_core.Lane, comptime T: type, ready: []const T.Input, answers: []Plan(T).Answer, options: Plan(T).Options) !Selection {
+    const entry = try store_core.enter(lane, .fromControl(options.faults.control_trace));
     defer entry.release();
     return entry.finish(error{}, Plan(T).run(&entry, ready, answers, options));
 }

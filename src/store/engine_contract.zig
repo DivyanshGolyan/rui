@@ -270,7 +270,7 @@ fn planInterning(case: *store_testing.Case) !void {
     }
     const contents = try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{});
     var seed_answer: [1]transition.Plan(T).Answer = undefined;
-    _ = try transition.applyGroup(&storage, T, &.{.{ .id = 14, .session = sessions[3], .bodies = &.{"interned before the set"} }}, &seed_answer, .{});
+    _ = try transition.applyGroup(storage.testingLane(), T, &.{.{ .id = 14, .session = sessions[3], .bodies = &.{"interned before the set"} }}, &seed_answer, .{});
     const existing = seed_answer[0].verdict.committed[0];
     try std.testing.expectEqual(contents + 1, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
     const fresh = "interned once for the whole set";
@@ -281,7 +281,7 @@ fn planInterning(case: *store_testing.Case) !void {
         .{ .id = 15, .session = sessions[2], .bodies = &.{"interned before the set"} },
     };
     var answers: [inputs.len]transition.Plan(T).Answer = undefined;
-    try std.testing.expectEqual(inputs.len, (try transition.applyGroup(&storage, T, &inputs, &answers, .{})).len);
+    try std.testing.expectEqual(inputs.len, (try transition.applyGroup(storage.testingLane(), T, &inputs, &answers, .{})).len);
     const shared = answers[0].verdict.committed[0];
     try std.testing.expectEqual(existing, answers[0].verdict.committed[1]);
     try std.testing.expectEqual(shared, answers[1].verdict.committed[0]);
@@ -316,7 +316,7 @@ fn planDatingAnswers(case: *store_testing.Case) !void {
     const first = try store_testing.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{ref});
     const before = storage.identities().next.get(.content_id);
     const contents = try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{});
-    try std.testing.expectEqual(inputs.len, (try transition.applyGroup(&storage, T, &inputs, &answers, .{})).len);
+    try std.testing.expectEqual(inputs.len, (try transition.applyGroup(storage.testingLane(), T, &inputs, &answers, .{})).len);
     try std.testing.expectEqual(first, answers[0].verdict.committed);
     try std.testing.expectEqual(before, answers[0].effect.?.content_id);
     try std.testing.expect(answers[1].verdict == .declined and answers[1].effect == null);
@@ -352,7 +352,7 @@ fn planLostRead(case: *store_testing.Case) !void {
     const positions = try store_testing.queryU64(&storage, "SELECT sum(next_position) FROM session_state", .{});
     var answers: [inputs.len]transition.Plan(T).Answer = @splat(.{ .verdict = .gone });
     storage.engine.mysql.state.testing_drop = .next_pass;
-    try std.testing.expectError(error.StoreConnectionLost, transition.applyGroup(&storage, T, &inputs, &answers, .{}));
+    try std.testing.expectError(error.StoreConnectionLost, transition.applyGroup(storage.testingLane(), T, &inputs, &answers, .{}));
     for (answers) |answer| try std.testing.expect(answer.verdict == .gone and answer.effect == null);
     try storage.close();
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
@@ -473,7 +473,7 @@ fn PlanTrial(comptime T: type, comptime Fixture: type) type {
             const storage = trial.storage;
             const before = storage.testing_report_uses;
             const attempts = trial.attempts;
-            const selected = try execute(storage, T, trial.ready, answers, .{
+            const selected = try execute(storage.testingLane(), T, trial.ready, answers, .{
                 .testing = .{ .context = trial, .afterRead = afterRead },
             });
             try std.testing.expectEqual(trial.attempts - attempts, storage.testing_report_uses -% before);
@@ -611,11 +611,11 @@ const PlanSnapshot = struct {
 
 const testing_plans = .{.{ TestingCohortDating, DatingFixture, transition.applyGroup }};
 
-fn omitFirstDate(storage: *Store, comptime T: type, ready: []const T.Input, answers: []transition.Plan(T).Answer, options: transition.Plan(T).Options) !transition.Selection {
+fn omitFirstDate(lane: *store_core.Lane, comptime T: type, ready: []const T.Input, answers: []transition.Plan(T).Answer, options: transition.Plan(T).Options) !transition.Selection {
     var inputs: [plan_width]T.Input = undefined;
     @memcpy(inputs[0..ready.len], ready);
     inputs[0].date = false;
-    return transition.applyGroup(storage, T, inputs[0..ready.len], answers, options);
+    return transition.applyGroup(lane, T, inputs[0..ready.len], answers, options);
 }
 
 fn planOracle(case: *store_testing.Case) !void {
@@ -705,7 +705,7 @@ fn planTrips(case: *store_testing.Case) !void {
     defer seed.close();
     const storage = &seed.storage;
     const before = RoundMeter.QueryShape.snapshot(storage);
-    _ = try transition.apply(storage, TestingDating, .{ .session = &seed.sessions[0], .revision = 1, .finish = .commit }, .{});
+    _ = try transition.apply(storage.testingLane(), TestingDating, .{ .session = &seed.sessions[0], .revision = 1, .finish = .commit }, .{});
     const scalar = RoundMeter.QueryShape.snapshot(storage).since(before);
     var inputs: [transition.cohort_max]T.Input = undefined;
     for (&inputs, seed.sessions[0..inputs.len]) |*input, session| input.* = .{ .session = session };
@@ -713,7 +713,7 @@ fn planTrips(case: *store_testing.Case) !void {
     for ([_]usize{ 1, 16 }) |width| {
         const generation = storage.commitGeneration();
         const start = RoundMeter.QueryShape.snapshot(storage);
-        try std.testing.expectEqual(width, (try transition.applyGroup(storage, T, inputs[0..width], &answers, .{})).len);
+        try std.testing.expectEqual(width, (try transition.applyGroup(storage.testingLane(), T, inputs[0..width], &answers, .{})).len);
         const group = RoundMeter.QueryShape.snapshot(storage).since(start);
         for (answers[0..width]) |answer| try std.testing.expect(answer.verdict == .committed);
         try std.testing.expectEqual(generation + 1, storage.commitGeneration());
@@ -735,7 +735,7 @@ fn planDeferred(case: *store_testing.Case) !void {
     const b: T.Input = .{ .session = seed.sessions[1] };
     const inputs = [_]T.Input{ a, a, b };
     var answers: [3]transition.Plan(T).Answer = @splat(.{ .verdict = .gone });
-    const selected = try transition.applyGroup(&seed.storage, T, &inputs, &answers, .{});
+    const selected = try transition.applyGroup(seed.storage.testingLane(), T, &inputs, &answers, .{});
     try std.testing.expectEqualSlices(usize, &.{ 0, 2 }, selected.slice());
     try std.testing.expectEqual(a.session, answers[0].effect.?.session);
     try std.testing.expect(answers[1].verdict == .gone and answers[1].effect == null);
@@ -750,8 +750,8 @@ const PlanFailure = struct {
     widths: [2]usize = @splat(0),
     attempts: usize = 0,
 
-    fn apply(fault: *PlanFailure, inputs: []const TestingCohortDating.Input, answers: []transition.Plan(TestingCohortDating).Answer) !transition.Selection {
-        return transition.applyGroup(fault.storage, TestingCohortDating, inputs, answers, .{ .testing = .{ .context = fault, .afterRead = afterRead } });
+    fn apply(lane: *store_core.Lane, fault: *PlanFailure, inputs: []const TestingCohortDating.Input, answers: []transition.Plan(TestingCohortDating).Answer) !transition.Selection {
+        return transition.applyGroup(lane, TestingCohortDating, inputs, answers, .{ .testing = .{ .context = fault, .afterRead = afterRead } });
     }
 
     fn afterRead(context: *anyopaque, inputs: []const TestingCohortDating.Input) !void {
@@ -788,7 +788,7 @@ fn planRetries(case: *store_testing.Case) !void {
         var answers: [3]transition.Plan(T).Answer = undefined;
         var fault: PlanFailure = .{ .storage = storage, .kind = kind, .faults = faults };
         const before_scratch = storage.testing_report_uses;
-        const selected = try fault.apply(&inputs, &answers);
+        const selected = try PlanFailure.apply(storage.testingLane(), &fault, &answers);
         try std.testing.expectEqual(fault.attempts, storage.testing_report_uses -% before_scratch);
         try std.testing.expectEqualSlices(usize, &.{ 3, 1 }, fault.widths[0..fault.attempts]);
         try std.testing.expectEqualSlices(usize, &.{0}, selected.slice());
@@ -798,7 +798,7 @@ fn planRetries(case: *store_testing.Case) !void {
             try std.testing.expectEqual(expected, answers[0].verdict.failed);
             try std.testing.expect(answers[0].effect == null);
         }
-        try std.testing.expectEqual(2, (try transition.applyGroup(storage, T, inputs[1..], answers[1..], .{})).len);
+        try std.testing.expectEqual(2, (try transition.applyGroup(storage.testingLane(), T, inputs[1..], answers[1..], .{})).len);
         for (answers[failed..], 0..) |answer, i| try std.testing.expectEqual(before + inserted + i, answer.effect.?.content_id);
         try std.testing.expectEqual(contents + inserted + inputs.len - failed, try store_testing.queryU64(storage, "SELECT count(*) FROM content", .{}));
         try std.testing.expect(!storage.isFenced() and !storage.redoPending());
@@ -822,7 +822,7 @@ fn planHeldRollback(case: *store_testing.Case) !void {
     try configureInPass(storage, workspace, 0);
     const ticket = try storage.durableTicket();
     try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketState(ticket));
-    try std.testing.expectError(error.CanonicalRollbackFailed, storage.queue().write(PlanFailure.apply, .{ &fault, &inputs, &answers }));
+    try std.testing.expectError(error.CanonicalRollbackFailed, storage.queue().write(PlanFailure.apply, storage.testingLane(), .{ &fault, &inputs, &answers }));
     try std.testing.expectEqualSlices(usize, &.{2}, fault.widths[0..fault.attempts]);
     for (answers) |answer| try std.testing.expect(answer.verdict == .gone and answer.effect == null);
     try std.testing.expect(storage.redoPending() and !storage.isFenced());
@@ -832,7 +832,7 @@ fn planHeldRollback(case: *store_testing.Case) !void {
     try configureInPass(storage, workspace, 0);
     for (0..inputs.len) |i| {
         var replay: PlanFailure = .{ .storage = storage, .kind = .count, .faults = 0 };
-        const selected = try storage.queue().write(PlanFailure.apply, .{ &replay, inputs[i..], answers[i..] });
+        const selected = try storage.queue().write(PlanFailure.apply, storage.testingLane(), .{ &replay, inputs[i..], answers[i..] });
         try std.testing.expectEqualSlices(usize, if (case.rerun) &.{ 1, 1 } else &.{1}, replay.widths[0..replay.attempts]);
         try std.testing.expectEqual(1, selected.len);
         try std.testing.expect(answers[i].verdict == .committed);
@@ -844,7 +844,7 @@ fn planHeldRollback(case: *store_testing.Case) !void {
         const next = try store_testing.queryU64(storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{session});
         try std.testing.expectEqual(answer.verdict.committed + T.positions, next);
     }
-    try std.testing.expectEqual(2, (try transition.applyGroup(storage, T, &inputs, &answers, .{})).len);
+    try std.testing.expectEqual(2, (try transition.applyGroup(storage.testingLane(), T, &inputs, &answers, .{})).len);
 }
 
 fn planHeldWritesCarryTheSurvey(case: *store_testing.Case) !void {
@@ -866,7 +866,7 @@ fn planHeldWritesCarryTheSurvey(case: *store_testing.Case) !void {
     _ = try storage.dispatchWork(false, capacity);
     const before = queries.*;
     var plain: PlanFailure = .{ .storage = storage, .kind = .count, .faults = 0 };
-    try std.testing.expectEqual(2, (try storage.queue().write(PlanFailure.apply, .{ &plain, &inputs, &answers })).len);
+    try std.testing.expectEqual(2, (try storage.queue().write(PlanFailure.apply, storage.testingLane(), .{ &plain, &inputs, &answers })).len);
     try std.testing.expect(storage.engine.inTransaction());
     const sent = queries.* - before;
     const kept = try storage.dispatchWork(false, capacity);
@@ -1163,8 +1163,8 @@ const TestingFollow = struct {
         return t.after.seen;
     }
 
-    fn held(storage: *Store, session: []const u8, follows: bool) !Result {
-        return transition.apply(storage, TestingFollow, .{ .session = session, .follow = follows }, .{});
+    fn held(lane: *store_core.Lane, session: []const u8, follows: bool) !Result {
+        return transition.apply(lane, TestingFollow, .{ .session = session, .follow = follows }, .{});
     }
 };
 
@@ -1257,7 +1257,7 @@ fn countedDatingForTesting(storage: *Store, session: []const u8, at: u64, revisi
             return .commit;
         }
     };
-    const entry = try store_core.enter(storage, .none);
+    const entry = try store_core.enter(storage.testingLane(), .none);
     defer entry.release();
     var counted: Counted = .{ .session = session, .at = at, .revision = revision, .rows = rows };
     return entry.finishTransaction(error{TestingGuard}, .{}, TestingScript(Counted).run(&entry, &counted));
@@ -1288,7 +1288,7 @@ fn sh103_a_transition_s_commit_lands_its_writes(case: *store_testing.Case) !void
     const session = try configureTestSession(&storage, "transition-commit");
     const before: TestingDatingState = try .of(&storage);
     const rounds = storage.testing_content_work.rounds;
-    const result = try transition.apply(&storage, TestingDating, .{ .session = session.slice(), .revision = 1, .finish = .commit }, .{});
+    const result = try transition.apply(storage.testingLane(), TestingDating, .{ .session = session.slice(), .revision = 1, .finish = .commit }, .{});
     try std.testing.expectEqual(TestingDating.Result{ .committed = before.next_position }, result);
     if (!case.rerun) try std.testing.expectEqual(rounds + 2, storage.testing_content_work.rounds);
     const after: TestingDatingState = try .of(&storage);
@@ -1305,7 +1305,7 @@ fn sh103_a_transition_that_ends_done_leaves_nothing(case: *store_testing.Case) !
     defer storage.close() catch unreachable;
     const session = try configureTestSession(&storage, "transition-done");
     const before: TestingDatingState = try .of(&storage);
-    const result = try transition.apply(&storage, TestingDating, .{ .session = session.slice(), .revision = 1, .finish = .done }, .{});
+    const result = try transition.apply(storage.testingLane(), TestingDating, .{ .session = session.slice(), .revision = 1, .finish = .done }, .{});
     try std.testing.expectEqual(TestingDating.Result.done, result);
     try std.testing.expectEqual(before, try TestingDatingState.of(&storage));
     try std.testing.expect(!storage.isFenced());
@@ -1319,7 +1319,7 @@ fn sh103_a_transition_s_declined_guard_answers_declined(case: *store_testing.Cas
     defer storage.close() catch unreachable;
     const session = try configureTestSession(&storage, "transition-declined");
     const before: TestingDatingState = try .of(&storage);
-    const result = try transition.apply(&storage, TestingDating, .{ .session = session.slice(), .revision = 99, .finish = .commit }, .{});
+    const result = try transition.apply(storage.testingLane(), TestingDating, .{ .session = session.slice(), .revision = 99, .finish = .commit }, .{});
     try std.testing.expectEqual(TestingDating.Result.declined, result);
     try std.testing.expectEqual(before, try TestingDatingState.of(&storage));
     try std.testing.expect(!storage.isFenced());
@@ -1334,14 +1334,14 @@ fn sh103_a_transition_s_failure_hook_runs_when(case: *store_testing.Case) !void 
     const session = try configureTestSession(&storage, "transition-failing");
     const before: TestingDatingState = try .of(&storage);
     var failed = false;
-    try std.testing.expectError(error.TestingGuard, transition.apply(&storage, TestingFailing, .{ .session = session.slice(), .revision = 99, .fail_step = false, .failed = &failed }, .{}));
+    try std.testing.expectError(error.TestingGuard, transition.apply(storage.testingLane(), TestingFailing, .{ .session = session.slice(), .revision = 99, .fail_step = false, .failed = &failed }, .{}));
     try std.testing.expect(failed);
     failed = false;
-    try std.testing.expectError(error.TestingStep, transition.apply(&storage, TestingFailing, .{ .session = session.slice(), .revision = 1, .fail_step = true, .failed = &failed }, .{}));
+    try std.testing.expectError(error.TestingStep, transition.apply(storage.testingLane(), TestingFailing, .{ .session = session.slice(), .revision = 1, .fail_step = true, .failed = &failed }, .{}));
     try std.testing.expect(failed);
     try std.testing.expectEqual(before, try TestingDatingState.of(&storage));
     failed = false;
-    try transition.apply(&storage, TestingFailing, .{ .session = session.slice(), .revision = 1, .fail_step = false, .failed = &failed }, .{});
+    try transition.apply(storage.testingLane(), TestingFailing, .{ .session = session.slice(), .revision = 1, .fail_step = false, .failed = &failed }, .{});
     try std.testing.expect(!failed);
     try std.testing.expect(!storage.isFenced());
 }
@@ -1354,7 +1354,7 @@ fn sh103_a_transition_s_guard_that_it_does(case: *store_testing.Case) !void {
     defer storage.close() catch unreachable;
     const session = try configureTestSession(&storage, "transition-guard");
     const before: TestingDatingState = try .of(&storage);
-    try std.testing.expectError(error.TestingGuard, transition.apply(&storage, TestingBegin, .{ .storage = &storage, .session = session.slice(), .revision = 99 }, .{}));
+    try std.testing.expectError(error.TestingGuard, transition.apply(storage.testingLane(), TestingBegin, .{ .storage = &storage, .session = session.slice(), .revision = 99 }, .{}));
     try std.testing.expectEqual(before, try TestingDatingState.of(&storage));
     try std.testing.expect(!storage.engine.inTransaction());
     try std.testing.expect(!storage.isFenced());
@@ -1641,7 +1641,7 @@ fn sh105_a_queued_read_s_destination_holds_poison(case: *store_testing.Case) !vo
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const session = try configureTestSession(&storage, "poison");
-    const entry = try store_core.enter(&storage, .none);
+    const entry = try store_core.enter(storage.testingLane(), .none);
     defer entry.release();
     var a: store_access.Access(.read, error{}) = .open(&entry);
     defer a.deinit();
@@ -1674,7 +1674,7 @@ fn sh105_a_queued_readinto_s_found_is_pending(case: *store_testing.Case) !void {
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const session = try configureTestSession(&storage, "found-pending");
-    const entry = try store_core.enter(&storage, .none);
+    const entry = try store_core.enter(storage.testingLane(), .none);
     defer entry.release();
     var a: store_access.Access(.read, error{}) = .open(&entry);
     defer a.deinit();
@@ -1733,9 +1733,9 @@ fn sh105_a_transition_s_round_names_the_failed(case: *store_testing.Case) !void 
         try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
         const session = try configureTestSession(&storage, "transition-named");
-        try transition.apply(&storage, TestingNamedRound, .{ .session = session.slice() }, .{});
+        try transition.apply(storage.testingLane(), TestingNamedRound, .{ .session = session.slice() }, .{});
         try store_testing.failReadsOf(&storage, failing[0]);
-        try std.testing.expectError(failing[1], transition.apply(&storage, TestingNamedRound, .{ .session = session.slice() }, .{}));
+        try std.testing.expectError(failing[1], transition.apply(storage.testingLane(), TestingNamedRound, .{ .session = session.slice() }, .{}));
         try std.testing.expect(!storage.isFenced());
     }
 }
@@ -1780,7 +1780,7 @@ fn sh105_store_mysql_live_first_access_guard_survives() !void {
         }
     };
     {
-        const entry = try store_core.enter(&storage, .none);
+        const entry = try store_core.enter(storage.testingLane(), .none);
         defer entry.release();
         var guarded: Guarded = .{ .storage = &storage, .duplicate = duplicate };
         try std.testing.expectError(error.LiveGuard, TestingScript(Guarded).run(&entry, &guarded));
@@ -1802,7 +1802,7 @@ fn sh106_a_transition_with_a_wide_pass_steps(case: *store_testing.Case) !void {
     inline for (.{ transition.Pass.wide, transition.Pass.ordinary }, &passes) |width, *taken| {
         const before = RoundMeter.QueryShape.snapshot(&storage);
         const rounds = storage.testing_content_work.rounds;
-        try transition.apply(&storage, TestingPassWidth(width), .{}, .{});
+        try transition.apply(storage.testingLane(), TestingPassWidth(width), .{}, .{});
         taken.* = RoundMeter.QueryShape.snapshot(&storage).since(before).access_passes;
         if (!case.rerun) try std.testing.expectEqual(rounds + (if (width == .wide) 1 else 2), storage.testing_content_work.rounds);
     }
@@ -1820,9 +1820,9 @@ fn sh106_a_step_sees_its_transaction_open_once(case: *store_testing.Case) !void 
     const session = try configureTestSession(&storage, "transition-open");
     const taken = try store_testing.queryU64(&storage, "SELECT min(content_id) FROM content", .{});
     const input: TestingTransactionOpen(.inside).Input = .{ .session = session.slice(), .taken = taken };
-    try std.testing.expectEqual([3]bool{ false, true, true }, try transition.apply(&storage, TestingTransactionOpen(.inside), input, .{}));
-    try std.testing.expectEqual([3]bool{ false, false, false }, try transition.apply(&storage, TestingTransactionOpen(.outside), input, .{}));
-    try std.testing.expectEqual([3]bool{ false, false, false }, try transition.apply(&storage, TestingTransactionOpen(.failed), input, .{}));
+    try std.testing.expectEqual([3]bool{ false, true, true }, try transition.apply(storage.testingLane(), TestingTransactionOpen(.inside), input, .{}));
+    try std.testing.expectEqual([3]bool{ false, false, false }, try transition.apply(storage.testingLane(), TestingTransactionOpen(.outside), input, .{}));
+    try std.testing.expectEqual([3]bool{ false, false, false }, try transition.apply(storage.testingLane(), TestingTransactionOpen(.failed), input, .{}));
     try std.testing.expect(!storage.isFenced());
 }
 
@@ -1835,7 +1835,7 @@ fn sh106_a_transition_s_paged_round_runs_again(case: *store_testing.Case) !void 
     for ([_][]const u8{ "pages-a", "pages-b", "pages-c" }) |key| _ = try configureTestSession(&storage, key);
     const sessions = try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{});
     const rounds = storage.testing_content_work.rounds;
-    try std.testing.expectEqual(sessions, try transition.apply(&storage, TestingSessionPages, .{}, .{}));
+    try std.testing.expectEqual(sessions, try transition.apply(storage.testingLane(), TestingSessionPages, .{}, .{}));
     try std.testing.expectEqual(rounds + sessions + 1, storage.testing_content_work.rounds);
 }
 
@@ -1848,7 +1848,7 @@ fn sh106_a_transition_s_follow_reads_ride_its(case: *store_testing.Case) !void {
     const session = try configureTestSession(&storage, "transition-follow");
     for ([_]bool{ false, true }) |follows| {
         const rounds = storage.testing_content_work.rounds;
-        const seen = try storage.queue().write(TestingFollow.held, .{ &storage, session.slice(), follows });
+        const seen = try storage.queue().write(TestingFollow.held, storage.testingLane(), .{ session.slice(), follows });
         if (case.rerun) continue;
         try std.testing.expectEqual(rounds + 2, storage.testing_content_work.rounds);
         if (follows and case.engine == .mysql) {
@@ -1865,7 +1865,7 @@ fn sh106_a_transition_s_rounds_before_begin_read(case: *store_testing.Case) !voi
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const session = try configureTestSession(&storage, "transition-begin");
-    const open = try transition.apply(&storage, TestingBegin, .{ .storage = &storage, .session = session.slice(), .revision = 1 }, .{});
+    const open = try transition.apply(storage.testingLane(), TestingBegin, .{ .storage = &storage, .session = session.slice(), .revision = 1 }, .{});
     try std.testing.expectEqual([2]bool{ false, true }, open);
     try std.testing.expect(!storage.engine.inTransaction());
 }
@@ -1930,7 +1930,7 @@ fn sh107_buffered_payload_boundaries_and_streamed_payloads_preserve(case: *store
     };
     for ([_]usize{ 0, 1, chunk - 1, chunk, chunk + 1, 3 * chunk + 17, source.len }) |length| {
         const bytes = source[0..length];
-        const entry = try store_core.enter(&storage, .none);
+        const entry = try store_core.enter(storage.testingLane(), .none);
         defer entry.release();
         var import: Import = .{ .bytes = bytes };
         try TestingScript(Import).run(&entry, &import);
@@ -1996,7 +1996,7 @@ fn sh107_a_content_sink_opens_only_on_a(case: *store_testing.Case) !void {
             return .round;
         }
     };
-    const entry = try store_core.enter(&storage, .none);
+    const entry = try store_core.enter(storage.testingLane(), .none);
     defer entry.release();
     var sinks: Sinks = .{ .storage = &storage, .existing = existing };
     try TestingScript(Sinks).run(&entry, &sinks);
@@ -2153,16 +2153,16 @@ fn sh108_every_round_of_a_write_access_dates(case: *store_testing.Case) !void {
             }
         }
     };
-    const entry = try store_core.enter(&storage, .none);
+    const entry = try store_core.enter(storage.testingLane(), .none);
     defer entry.release();
     var dating: Dating = .{ .storage = &storage, .io = io, .sessions = .{ first.slice(), second.slice() } };
     try TestingScript(Dating).run(&entry, &dating);
     const dated = dating.dated;
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(DISTINCT updated_at) FROM session", .{}));
     try std.testing.expectEqual(@as(u64, @intCast(dated)), try store_testing.queryU64(&storage, "SELECT max(updated_at) FROM session", .{}));
-    try store_core.begin(&storage);
+    try store_core.begin(storage.testingLane());
     try std.testing.expect(try store_core.transactionSecond(&storage) > dated);
-    try store_core.rollbackAfterError(&storage, .{});
+    try store_core.rollbackAfterError(storage.testingLane(), .{});
 }
 
 fn sh3_canonical_step_faults_fence_rather_than_reading(case: *store_testing.Case) !void {
@@ -2275,7 +2275,7 @@ fn sh109_more_touches_than_fit(case: *store_testing.Case) !void {
         }
     };
     {
-        const entry = try store_core.enter(&storage, .none);
+        const entry = try store_core.enter(storage.testingLane(), .none);
         defer entry.release();
         var overflow: Overflow = .{ .all = &sessions };
         try entry.finishTransaction(error{TestingGuard}, .{}, TestingScript(Overflow).run(&entry, &overflow));
@@ -2297,7 +2297,7 @@ fn sh109_the_touch_oracle_names_a_session_whose(case: *store_testing.Case) !void
     const session = configured.accepted.session.slice();
     const generation = storage.commit_generation.load(.acquire);
     {
-        const entry = try store_core.enter(&storage, .none);
+        const entry = try store_core.enter(storage.testingLane(), .none);
         defer entry.release();
         try std.testing.expect(store_core.untouchedForTesting(&storage) == null);
         try store_testing.exec(&storage, "UPDATE session SET label='forgot' WHERE session_ref=?1", .{session});
@@ -2357,7 +2357,7 @@ fn sh109_store_mysql_touch_oracle_observes_and_clears() !void {
     try mt.openLive(&storage, &tmp);
     defer storage.close() catch unreachable;
     const session = try testing.configureTestSession(&storage, "oracle-uncommitted");
-    const entry = try store_core.enter(&storage, .none);
+    const entry = try store_core.enter(storage.testingLane(), .none);
     defer entry.release();
     const Head = @import("tests.zig").TestingRound.head;
     var head: Head.Row = undefined;
@@ -2369,8 +2369,8 @@ fn sh109_store_mysql_touch_oracle_observes_and_clears() !void {
     try std.testing.expect(!try mysql.nextRow());
     mysql.endStatement();
     try mysql.finishPass();
-    try store_core.begin(&storage);
-    defer if (storage.engine.inTransaction()) store_core.rollbackAfterError(&storage, .{}) catch @panic("oracle fixture rollback failed");
+    try store_core.begin(storage.testingLane());
+    defer if (storage.engine.inTransaction()) store_core.rollbackAfterError(storage.testingLane(), .{}) catch @panic("oracle fixture rollback failed");
     const forgotten_touch = rsql.Write(.{
         .sql = "UPDATE session SET label='oracle uncommitted' WHERE session_ref=@session(?1)",
         .Args = struct { session: rsql.SessionHead },
@@ -2384,7 +2384,7 @@ fn sh109_store_mysql_touch_oracle_observes_and_clears() !void {
     storage.engine.mysql.clearTouchOracleForTesting();
     try std.testing.expect(storage.engine.inTransaction());
     try std.testing.expect(store_core.untouchedForTesting(&storage) == null);
-    try store_core.rollbackAfterError(&storage, .{});
+    try store_core.rollbackAfterError(storage.testingLane(), .{});
     try std.testing.expectEqual(@as(u64, 0), try mt.queryU64(&storage, "SELECT count(*) FROM session WHERE label='oracle uncommitted'", .{}));
 }
 
@@ -3309,7 +3309,7 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     meter.start();
     try std.testing.expect(try replies.keep(storage.tryAdmitNextModelRetry(ActiveOperationFilter.empty(), .{}, null)) == null);
     try meter.stop(.admitRetries);
-    storage.identities().ready.distrust();
+    storage.testingLane().ready.distrust();
     storage.identities().survey.kept = .none;
     meter.start();
     _ = try replies.keep(storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
@@ -3596,11 +3596,11 @@ fn sh2_store_mysql_live_a_write_whose_connection(converted: bool) !void {
         const state = storage.engine.mysql.state;
         const id: u64 = 9000100;
         state.testing_drop = drop;
-        try storage.queue().write(mt.insertHeld, .{ &storage, id });
+        try storage.queue().write(mt.insertHeld, storage.testingLane(), .{id});
         try std.testing.expectEqual(@as(u64, 1), state.testing_shape.reconnects);
         try std.testing.expect(!storage.isFenced());
         try std.testing.expectEqual(@as(u64, 1), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{id}));
-        try storage.queue().write(mt.insertHeld, .{ &storage, id + 1 });
+        try storage.queue().write(mt.insertHeld, storage.testingLane(), .{id + 1});
         try std.testing.expectEqual(@as(u64, 1), state.testing_shape.reconnects);
     }
 }
@@ -3615,12 +3615,11 @@ fn sh2_store_mysql_live_a_batch_that_loses(converted: bool) !void {
     const state = storage.engine.mysql.state;
     const Writer = struct {
         result: anyerror!void = {},
-        fn hold() error{}!void {}
         fn write(self: *@This(), s: *mt.Store, id: u64) void {
-            self.result = s.queue().write(mt.insertHeld, .{ s, id });
+            self.result = s.queue().write(mt.insertHeld, s.testingLane(), .{id});
         }
     };
-    try storage.queue().callHeld(Writer.hold, .{});
+    storage.queue().borrow();
     var writers: [2]Writer = .{ .{}, .{} };
     var threads: [2]std.Thread = undefined;
     for (&threads, &writers, 0..) |*thread, *writer, index| {
@@ -3646,12 +3645,13 @@ fn sh2_store_mysql_live_a_write_that_loses(converted: bool) !void {
     const state = storage.engine.mysql.state;
     state.testing_drop_armed = true;
     const Twice = struct {
-        fn held(s: *mt.Store, id: u64) !void {
+        fn held(lane: *store_core.Lane, id: u64) !void {
+            const s = lane.host;
             if (!s.engine.mysql.state.armed) s.engine.mysql.state.testing_drop = .next_pass;
-            return mt.insertHeld(s, id);
+            return mt.insertHeld(lane, id);
         }
     };
-    if (storage.queue().write(Twice.held, .{ &storage, 9000200 })) |_| return error.TestUnexpectedResult else |_| {}
+    if (storage.queue().write(Twice.held, storage.testingLane(), .{9000200})) |_| return error.TestUnexpectedResult else |_| {}
     try std.testing.expect(!storage.isFenced());
     try std.testing.expect(storage.redoPending());
     try std.testing.expectEqual(@as(u64, 1), state.testing_shape.reconnects);
@@ -3659,7 +3659,7 @@ fn sh2_store_mysql_live_a_write_that_loses(converted: bool) !void {
     try std.testing.expectEqual(@as(u64, 2), state.testing_shape.reconnects);
     state.testing_drop_armed = false;
     try std.testing.expectEqual(@as(u64, 0), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{@as(u64, 9000200)}));
-    try storage.queue().write(mt.insertHeld, .{ &storage, 9000200 });
+    try storage.queue().write(mt.insertHeld, storage.testingLane(), .{9000200});
     try std.testing.expectEqual(@as(u64, 1), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{@as(u64, 9000200)}));
 }
 
@@ -3677,13 +3677,13 @@ fn sh2_store_mysql_live_a_survey_lost_after(converted: bool) !void {
         if (grouped) {
             const deferral = storage.queue().deferOnThisThread();
             defer deferral.end();
-            try storage.queue().write(mt.insertHeld, .{ &storage, id });
+            try storage.queue().write(mt.insertHeld, storage.testingLane(), .{id});
             try std.testing.expect(storage.engine.mysql.inTransaction());
             state.testing_drop = .after_commit_answer;
             try std.testing.expectError(error.StoreFenced, storage.closePass(.idle));
         } else {
             state.testing_drop = .after_commit_answer;
-            if (storage.queue().write(mt.insertHeld, .{ &storage, id })) |_| return error.TestUnexpectedResult else |_| {}
+            if (storage.queue().write(mt.insertHeld, storage.testingLane(), .{id})) |_| return error.TestUnexpectedResult else |_| {}
         }
         try std.testing.expect(storage.isFenced());
         try std.testing.expect(!storage.redoPending());
@@ -3723,7 +3723,7 @@ fn sh115_a_transition_s_commit_failure_saves_nothing(case: *store_testing.Case, 
     if (converted) try store_testing.convertMail(&storage);
     const before: TestingDatingState = try .of(&storage);
     store_testing.failCommits(&storage, true);
-    const result = transition.apply(&storage, TestingDating, .{ .session = session.slice(), .revision = 1, .finish = .commit }, .{});
+    const result = transition.apply(storage.testingLane(), TestingDating, .{ .session = session.slice(), .revision = 1, .finish = .commit }, .{});
     store_testing.failCommits(&storage, false);
     try std.testing.expectError(error.SqliteExecFailed, result);
     try std.testing.expectEqual(before, try TestingDatingState.of(&storage));
@@ -3762,7 +3762,7 @@ const cardinality_each = rsql.Read(.{
 });
 
 fn runCardinalityRead(storage: *Store, comptime S: type, destination: *S.Result) !void {
-    const entry = try store_core.enter(storage, .none);
+    const entry = try store_core.enter(storage.testingLane(), .none);
     defer entry.release();
     var a: store_access.Access(.read, error{}) = .open(&entry);
     defer a.deinit();
@@ -3796,7 +3796,7 @@ fn sh116_a_read_answers_the_rows_its_cardinality_names(case: *store_testing.Case
     try runCardinalityRead(&storage, cardinality_at_most, &at_most);
     try std.testing.expectEqual(@as(usize, 0), at_most.len);
     {
-        const entry = try store_core.enter(&storage, .none);
+        const entry = try store_core.enter(storage.testingLane(), .none);
         defer entry.release();
         var a: store_access.Access(.read, error{}) = .open(&entry);
         defer a.deinit();
@@ -3819,7 +3819,7 @@ fn sh116_a_read_answers_the_rows_its_cardinality_names(case: *store_testing.Case
     try std.testing.expectEqual(@as(usize, 2), at_most.len);
     visitor = .{};
     {
-        const entry = try store_core.enter(&storage, .none);
+        const entry = try store_core.enter(storage.testingLane(), .none);
         defer entry.release();
         var a: store_access.Access(.read, error{}) = .open(&entry);
         defer a.deinit();
@@ -3866,11 +3866,11 @@ fn sh206_a_key_list_read_answers_each_listed_key_that_has_a_row(case: *store_tes
     const second = try configureTestSession(&storage, "keyed-second");
     var json: [128]u8 = undefined;
     const keys = try std.fmt.bufPrint(&json, "[[7,\"{s}\"],[5,\"nosuch\"],[3,\"{s}\"]]", .{ second.slice(), first.slice() });
-    const both = try transition.apply(&storage, TestingKeyed, .{ .keys = keys }, .{});
+    const both = try transition.apply(storage.testingLane(), TestingKeyed, .{ .keys = keys }, .{});
     try std.testing.expectEqual(@as(u16, 2), both.len);
     try std.testing.expectEqual(@as(u64, 3), both.items[0].id);
     try std.testing.expectEqual(@as(u64, 7), both.items[1].id);
-    try std.testing.expectEqual((try transition.apply(&storage, TestingKeyed, .{ .keys = "[]" }, .{})).len, 0);
+    try std.testing.expectEqual((try transition.apply(storage.testingLane(), TestingKeyed, .{ .keys = "[]" }, .{})).len, 0);
 }
 
 test "SH-206 a key-list read answers each listed key that has a row, in one statement, on every engine" {
@@ -3934,7 +3934,7 @@ test "SH-205 plan allocates only the selected width before reading and falls bac
                     .width = if (fail) 1 else n,
                 };
                 var answers: [inputs.len]Group.Answer = @splat(.{ .verdict = .gone });
-                const selected = try transition.applyGroup(&seed.storage, T, inputs[0..requested], &answers, .{
+                const selected = try transition.applyGroup(seed.storage.testingLane(), T, inputs[0..requested], &answers, .{
                     .allocator = probe.memory.allocator(),
                     .testing = .{ .context = &probe, .afterRead = Probe.afterRead },
                 });
@@ -3950,6 +3950,71 @@ test "SH-205 plan allocates only the selected width before reading and falls bac
             }
         }
     }.run);
+}
+
+test "survey tails keep their handed heads and declarations when the second lane finishes and resets first" {
+    const Tail = struct {
+        tmp: std.testing.TmpDir,
+        storage: Store,
+        entry: store_core.Entry,
+        pass: store_core.SurveyPass,
+        declaration: []u8,
+        id: change_ring.Id,
+
+        fn prepare(self: *@This(), key: []const u8, message: bool) !void {
+            self.tmp = std.testing.tmpDir(.{});
+            errdefer self.tmp.cleanup();
+            const storage = &self.storage;
+            try store_testing.testingSqliteStore(storage, &self.tmp, std.testing.io);
+            errdefer storage.close() catch unreachable;
+            const session = try configureTestSession(storage, key);
+            self.id = session.slice()[0..change_ring.id_bytes].*;
+            if (message) try submitTestMessage(storage, &self.tmp, "body", "message", &self.id, "hello");
+            _ = try storage.dispatchWork(false, .fromFree(1, true));
+            var heads: [1]?@import("../session_state.zig").State = undefined;
+            try store_core.deriveHeadsForTesting(storage, &.{self.id}, &heads);
+            self.entry = try store_core.enter(storage.testingLane(), .none);
+            errdefer self.entry.release();
+            const lane = self.entry.lane;
+            lane.resetDeclarations();
+            self.declaration = try lane.declarationArena().dupe(u8, key);
+            var committed: rsql.HeadsRead = .{};
+            committed.record(&self.id, .{ .state = heads[0].?, .provider = @import("../provider_route.zig").nameOf(.codex), .importing = false, .handed = .{} });
+            storage.touchedSessions().add(.{ .session = self.id, .workspace = 1, .moved = true });
+            lane.ready.set.clear();
+            self.pass.prepare(lane, &committed, @as(?*store_access.Unfollowed, null));
+        }
+
+        fn finish(self: *@This(), message: bool) !void {
+            try std.testing.expect(self.pass.queued == .sessions);
+            try std.testing.expect(self.pass.queued.sessions.reading == &self.entry.lane.reading);
+            const tail = self.pass.tail().?;
+            try std.testing.expect(tail.step(tail.context));
+            self.pass.complete(false, @as(?*store_access.Unfollowed, null));
+            const pick = self.entry.lane.ready.set.pickModel(.whole, .message, .full);
+            try std.testing.expectEqual(message, pick != null);
+            if (pick) |found| try std.testing.expectEqual(self.id, found.session);
+        }
+
+        fn deinit(self: *@This()) void {
+            self.pass.deinit();
+            self.entry.release();
+            self.storage.close() catch unreachable;
+            self.tmp.cleanup();
+        }
+    };
+    var first: Tail = undefined;
+    try first.prepare("first", true);
+    defer first.deinit();
+    var second: Tail = undefined;
+    try second.prepare("second", false);
+    defer second.deinit();
+    try second.finish(false);
+    try std.testing.expectEqualStrings("second", second.declaration);
+    second.entry.lane.resetDeclarations();
+    _ = try second.entry.lane.declarationArena().dupe(u8, "reused");
+    try first.finish(true);
+    try std.testing.expectEqualStrings("first", first.declaration);
 }
 
 test "loop reads suspend before delivering historical settings, entries, activity and core work" {
@@ -3982,7 +4047,7 @@ test "loop reads suspend before delivering historical settings, entries, activit
             try storage.activityPage(&activity, &page);
             try std.testing.expect(transition.Delay.stop() >= 9);
             try std.testing.expect(page.count != 0);
-            storage.identities().ready.distrust();
+            storage.testingLane().ready.distrust();
             transition.Delay.watch(transition.Run(store_core.PickWork(.core)));
             try std.testing.expect(try storage.nextCoreWork(.fromFree(1, true)) == null);
             try std.testing.expect(transition.Delay.stop() >= 3);
@@ -4026,7 +4091,7 @@ test "a write batch that cannot fit retries alone without sending a partial pass
             var inputs: [3]T.Input = undefined;
             for (&inputs, seed.sessions[0..3]) |*input, session| input.* = .{ .session = session };
             var answers: [3]transition.Plan(T).Answer = @splat(.{ .verdict = .gone });
-            const selected = try transition.applyGroup(&seed.storage, T, &inputs, &answers, .{
+            const selected = try transition.applyGroup(seed.storage.testingLane(), T, &inputs, &answers, .{
                 .testing = .{ .context = &probe, .afterRead = Probe.afterRead },
             });
             try std.testing.expectEqualSlices(usize, &.{ 3, 1 }, probe.widths[0..probe.count]);
@@ -4175,7 +4240,7 @@ fn sh200_a_transaction_counts_the_bytes_it_sent(case: *store_testing.Case) !void
         .values = .{ .ofBytes(&payloads[0], false), .ofBytes(&payloads[1], false) },
     };
     {
-        const entry = try store_core.enter(&storage, .none);
+        const entry = try store_core.enter(storage.testingLane(), .none);
         defer entry.release();
         try TestingScript(Importing).run(&entry, &importing);
     }
@@ -4215,17 +4280,18 @@ fn expectGroupCommit(state: *Mysql.State, cause: ?write_batch.CommitCause) !void
     if (cause != .observed_write) try std.testing.expectEqual(0, counters.inline_commits);
 }
 
-fn finishWithWaitingWriter(storage: *Store) !void {
+fn finishWithWaitingWriter(lane: *store_core.Lane) !void {
+    const storage = lane.host;
     const queue = storage.queue();
     try std.testing.expect(queue.head == null and queue.tail == null);
-    var writer: @import("queue.zig").Queue.Job = .{ .own = false, .run = null };
+    var writer: @import("queue.zig").Queue.Job = .{ .context = lane, .own = false, .run = null };
     queue.head = &writer;
     queue.tail = &writer;
     defer {
         queue.head = null;
         queue.tail = null;
     }
-    try std.testing.expect(queue.batch.finish(queue.batch.context, true));
+    try std.testing.expect(queue.batch.finish(lane, true));
 }
 
 fn sh201_a_pass_of_accesses_shares_one_transaction(case: *store_testing.Case) !void {
@@ -4284,7 +4350,7 @@ fn sh201_a_pass_of_accesses_shares_one_transaction(case: *store_testing.Case) !v
                     break :blk .settle;
                 },
                 .waiting_writer => blk: {
-                    try storage.queue().run(finishWithWaitingWriter, .{&storage});
+                    try storage.queue().run(finishWithWaitingWriter, storage.testingLane(), .{});
                     break :blk .waiting_writer;
                 },
             };
@@ -4411,7 +4477,7 @@ fn sh204_a_held_write_carries_the_survey() !void {
     const asked = try storage.dispatchWork(false, capacity);
     for (1..4) |n| {
         const before = queries.*;
-        try storage.queue().write(mt.insertHeld, .{ &storage, 9001200 + n });
+        try storage.queue().write(mt.insertHeld, storage.testingLane(), .{9001200 + n});
         try std.testing.expect(storage.engine.inTransaction());
         const sent = queries.* - before;
         const found = try storage.dispatchWork(false, capacity);
@@ -4573,7 +4639,7 @@ test "a Store never issues an identity again after a database team deletes each 
         };
 
         fn issue(storage: *Store, refuse: bool) !Issued {
-            const entry = try store_core.enter(storage, .none);
+            const entry = try store_core.enter(storage.testingLane(), .none);
             defer entry.release();
             var body: Issue = .{ .refuse = refuse };
             try entry.finishTransaction(error{Refused}, .{}, TestingScript(Issue).run(&entry, &body));

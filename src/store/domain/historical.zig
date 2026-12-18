@@ -709,11 +709,11 @@ const declared_tools = rsql.Read(.{
 });
 
 fn readTools(self: *Store, view: *RequestPage, walk: Page.ToolWalk, ordinal: u64) !void {
-    return self.queue().run(readToolsHeld, .{ self, view, walk, ordinal });
+    return self.queue().run(readToolsHeld, self.bind(), .{ view, walk, ordinal });
 }
 
-fn readToolsHeld(self: *Store, view: *RequestPage, walk: Page.ToolWalk, ordinal: u64) !void {
-    const entry = try store_core.enter(self, .none);
+fn readToolsHeld(lane: *store_core.Lane, view: *RequestPage, walk: Page.ToolWalk, ordinal: u64) !void {
+    const entry = try store_core.enter(lane, .none);
     defer entry.release();
     var access: ReadAccess = .open(&entry);
     defer access.deinit();
@@ -741,11 +741,11 @@ const historical_provider_tool = rsql.Read(.{
 });
 
 fn readProviderTool(self: *Store, view: *RequestPage, out: *HistoricalTool) !void {
-    return self.queue().run(readProviderToolHeld, .{ self, view, out });
+    return self.queue().run(readProviderToolHeld, self.bind(), .{ view, out });
 }
 
-fn readProviderToolHeld(self: *Store, view: *RequestPage, out: *HistoricalTool) !void {
-    const entry = try store_core.enter(self, .none);
+fn readProviderToolHeld(lane: *store_core.Lane, view: *RequestPage, out: *HistoricalTool) !void {
+    const entry = try store_core.enter(lane, .none);
     defer entry.release();
     var access: ReadAccess = .open(&entry);
     defer access.deinit();
@@ -768,11 +768,12 @@ pub fn requestBinding(settings: *const HistoricalSettings) replay_binding.Bindin
 }
 
 fn readHistoricalSettings(self: *Store, view: *RequestPage, out: *HistoricalSettings) !void {
-    return self.queue().run(readHistoricalSettingsHeld, .{ self, view, out });
+    return self.queue().run(readHistoricalSettingsHeld, self.bind(), .{ view, out });
 }
 
-fn readHistoricalSettingsHeld(self: *Store, view: *RequestPage, out: *HistoricalSettings) !void {
-    const entry = try store_core.enter(self, .none);
+fn readHistoricalSettingsHeld(lane: *store_core.Lane, view: *RequestPage, out: *HistoricalSettings) !void {
+    const self = lane.host;
+    const entry = try store_core.enter(lane, .none);
     defer entry.release();
     var scratch: SettingsQuery.Scratch = undefined;
     var query: SettingsQuery = .{ .view = view, .out = out, .selector = self.storedSelector(), .scratch = &scratch };
@@ -1179,11 +1180,11 @@ noinline fn answerQuestion(self: *Store, page: *RequestPage, question: RequestPa
 }
 
 fn readHistoricalEntry(self: *Store, view: *RequestPage, after_position: u64) !RequestPage.EntryProgress {
-    return self.queue().run(readHistoricalEntryHeld, .{ self, view, after_position });
+    return self.queue().run(readHistoricalEntryHeld, self.bind(), .{ view, after_position });
 }
 
-fn readHistoricalEntryHeld(self: *Store, view: *RequestPage, after_position: u64) !RequestPage.EntryProgress {
-    const entry = try store_core.enter(self, .none);
+fn readHistoricalEntryHeld(lane: *store_core.Lane, view: *RequestPage, after_position: u64) !RequestPage.EntryProgress {
+    const entry = try store_core.enter(lane, .none);
     defer entry.release();
     var batch: BatchRead = undefined;
     var query: EntryQuery = .{ .view = view, .after = after_position, .batch = &batch };
@@ -1191,11 +1192,11 @@ fn readHistoricalEntryHeld(self: *Store, view: *RequestPage, after_position: u64
 }
 
 fn validateHistoricalOutputsStep(self: *Store, view: *RequestPage) !bool {
-    return self.queue().run(validateHistoricalOutputsStepHeld, .{ self, view });
+    return self.queue().run(validateHistoricalOutputsStepHeld, self.bind(), .{view});
 }
 
-fn validateHistoricalOutputsStepHeld(self: *Store, view: *RequestPage) !bool {
-    const entry = try store_core.enter(self, .none);
+fn validateHistoricalOutputsStepHeld(lane: *store_core.Lane, view: *RequestPage) !bool {
+    const entry = try store_core.enter(lane, .none);
     defer entry.release();
     var access: ReadAccess = .open(&entry);
     defer access.deinit();
@@ -1203,11 +1204,11 @@ fn validateHistoricalOutputsStepHeld(self: *Store, view: *RequestPage) !bool {
 }
 
 fn readPrefixSeal(self: *Store, binding: AttemptBinding) !?PrefixSeal {
-    return self.queue().run(readPrefixSealHeld, .{ self, binding });
+    return self.queue().run(readPrefixSealHeld, self.bind(), .{binding});
 }
 
-fn readPrefixSealHeld(self: *Store, binding: AttemptBinding) !?PrefixSeal {
-    const entry = try store_core.enter(self, .none);
+fn readPrefixSealHeld(lane: *store_core.Lane, binding: AttemptBinding) !?PrefixSeal {
+    const entry = try store_core.enter(lane, .none);
     defer entry.release();
     var access: ReadAccess = .open(&entry);
     defer access.deinit();
@@ -2461,11 +2462,11 @@ pub fn messagePartFrom(a: *ReadAccess, view: *RequestPage) !RequestPage.MessageP
 }
 
 fn readHistoricalParts(self: *Store, view: *RequestPage) !void {
-    return self.queue().run(readHistoricalPartsHeld, .{ self, view });
+    return self.queue().run(readHistoricalPartsHeld, self.bind(), .{view});
 }
 
-fn readHistoricalPartsHeld(self: *Store, view: *RequestPage) !void {
-    const entry = try store_core.enter(self, .none);
+fn readHistoricalPartsHeld(lane: *store_core.Lane, view: *RequestPage) !void {
+    const entry = try store_core.enter(lane, .none);
     defer entry.release();
     var access: ReadAccess = .open(&entry);
     defer access.deinit();
@@ -2579,14 +2580,14 @@ fn readHistoricalToolResult(
     self: *Store,
     view: *RequestPage,
 ) !?HistoricalToolResult {
-    return self.queue().run(readHistoricalToolResultHeld, .{ self, view });
+    return self.queue().run(readHistoricalToolResultHeld, self.bind(), .{view});
 }
 
 fn readHistoricalToolResultHeld(
-    self: *Store,
+    lane: *store_core.Lane,
     view: *RequestPage,
 ) !?HistoricalToolResult {
-    const entry = try store_core.enter(self, .none);
+    const entry = try store_core.enter(lane, .none);
     defer entry.release();
     var access: ReadAccess = .open(&entry);
     defer access.deinit();

@@ -78,7 +78,7 @@ pub fn openPart(a: anytype, session: []const u8, owner: content_value.Owner, ord
     };
     if (part.metadata.private or try input_parts.Form.decode(part.metadata.form) != .bytes) return error.CorruptStore;
     if (start > part.metadata.byte_length) return error.RangeOutOfBounds;
-    return .{ .store = a.store, .content_id = @intCast(part.content_id), .reference = .{ .length = part.metadata.byte_length, .digest = part.metadata.digest } };
+    return .{ .store = a.lane.host, .content_id = @intCast(part.content_id), .reference = .{ .length = part.metadata.byte_length, .digest = part.metadata.digest } };
 }
 
 fn resolve(a: anytype, session: []const u8, owner: content_value.Owner) !content.Value {

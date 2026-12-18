@@ -26,7 +26,7 @@ fn save(storage: *store.Store, request: *const creation.Request) !void {
             return .commit;
         }
     };
-    const entry = try store.enter(storage, .none);
+    const entry = try store.enter(storage.testingLane(), .none);
     defer entry.release();
     var insert: Insert = .{ .request = request };
     try fixtures.TestingScript(Insert).run(&entry, &insert);
@@ -48,7 +48,7 @@ fn issueBirth(storage: *store.Store, request: ?*creation.Request) !u64 {
             return .commit;
         }
     };
-    const entry = try store.enter(storage, .none);
+    const entry = try store.enter(storage.testingLane(), .none);
     defer entry.release();
     var issue: Issue = .{ .request = request };
     try fixtures.TestingScript(Issue).run(&entry, &issue);
@@ -56,7 +56,7 @@ fn issueBirth(storage: *store.Store, request: ?*creation.Request) !u64 {
 }
 
 fn load(storage: *store.Store, arena: std.mem.Allocator, key: creation.Key) !creation.Request {
-    const entry = try store.enter(storage, .none);
+    const entry = try store.enter(storage.testingLane(), .none);
     defer entry.release();
     var reader: access.Access(.read, error{}) = .open(&entry);
     defer reader.deinit();
@@ -710,7 +710,7 @@ const Reserve = struct {
         self.publish = true;
         const storage = self.configuring.storage;
         {
-            const entry = try store.enter(storage, .none);
+            const entry = try store.enter(storage.testingLane(), .none);
             defer entry.release();
             try fixtures.TestingScript(Reserve).run(&entry, self);
         }
@@ -730,7 +730,7 @@ const Reserve = struct {
         var rows: [tables.len]testing.TableRows = undefined;
         for (tables, &rows) |table, *before| before.* = try testing.tableRows(storage, arena.allocator(), table);
         {
-            const entry = try store.enter(storage, .none);
+            const entry = try store.enter(storage.testingLane(), .none);
             defer entry.release();
             try fixtures.TestingScript(Reserve).run(&entry, self);
         }
@@ -1047,7 +1047,7 @@ const Agent = struct {
                 return .commit;
             }
         };
-        const entry = try store.enter(storage, .none);
+        const entry = try store.enter(storage.testingLane(), .none);
         defer entry.release();
         var body: Background = .{ .agent = self };
         try fixtures.TestingScript(Background).run(&entry, &body);
@@ -1598,7 +1598,7 @@ test "creation publication counts a range once and rejects exhaustion" {
                     return .commit;
                 }
             };
-            const entry = try store.enter(storage, .none);
+            const entry = try store.enter(storage.testingLane(), .none);
             defer entry.release();
             var batch: Batch = .{ .count = count };
             try fixtures.TestingScript(Batch).run(&entry, &batch);
@@ -1625,7 +1625,7 @@ const Submission = struct {
     }
 
     fn retry(input: Submission, storage: *store.Store) !birth_claim.Selection {
-        const entry = try store.enter(storage, .none);
+        const entry = try store.enter(storage.testingLane(), .none);
         defer entry.release();
         return input.select(&entry, storage.io);
     }
@@ -1635,10 +1635,10 @@ const Submission = struct {
         const Job = struct {
             plan: ?commands.CreatePlan = null,
 
-            fn commit(job: *@This(), db: *store.Store, submission: Submission, original: T.Input) !Address {
-                const entry = try store.enter(db, .none);
+            fn commit(lane: *store.Lane, job: *@This(), submission: Submission, original: T.Input) !Address {
+                const entry = try store.enter(lane, .none);
                 defer entry.release();
-                if (job.plan == null) job.plan = .{ .selected = (try submission.select(&entry, db.io)).fresh };
+                if (job.plan == null) job.plan = .{ .selected = (try submission.select(&entry, lane.host.io)).fresh };
                 var t: T = .{ .input = original };
                 defer if (@hasDecl(T, "deinit")) t.deinit();
                 t.input.plan = &job.plan.?;
@@ -1647,7 +1647,7 @@ const Submission = struct {
             }
         };
         var job: Job = .{};
-        return storage.queue().write(Job.commit, .{ &job, storage, input, value });
+        return storage.queue().write(Job.commit, storage.testingLane(), .{ &job, input, value });
     }
 };
 
