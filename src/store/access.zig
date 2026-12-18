@@ -1377,7 +1377,10 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 std.heap.page_allocator.destroy(mail);
                 a.mail = null;
             };
-            if (sent.commits) a.failure = pass_plan.afterSettle(Error, a.failure, a.store.engine.settleCommit());
+            if (sent.commits) {
+                if (a.failure) |err| if (err == error.CommitOutcomeUnknown) a.store.shard().forgetEmptyMail();
+                a.failure = pass_plan.afterSettle(Error, a.failure, a.store.engine.settleCommit());
+            }
             if (a.failure) |err| return err;
             return sent.carries;
         }
@@ -1675,8 +1678,11 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 fn run(a: *Self, entry: *const Queued) Error!void {
                     const changed = try a.store.engine.stepWrite(entry.statement);
                     const held = checked == .host or try a.store.engine.stepRowGuard();
-                    if (comptime @hasDecl(S, "target") and std.mem.eql(u8, S.target, "session_mail")) {
-                        if (changed != 0) a.peerChanged();
+                    if (comptime @hasDecl(S, "target") and (std.mem.eql(u8, S.target, "session_mail") or std.mem.eql(u8, S.target, "pending_child_result"))) {
+                        if (changed != 0) {
+                            a.store.shard().forgetEmptyMail();
+                            a.peerChanged();
+                        }
                     }
                     const expected: pass_plan.Expect = switch (S.expect) {
                         .exact => |guard| .{ .exact = guard.rows },

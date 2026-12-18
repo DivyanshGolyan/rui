@@ -122,19 +122,19 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const window = surface.window(ctx.withWidthMethod(self.caps.width), &screen);
     const body = window.child(.{ .x_off = @intCast(placed.content.col), .y_off = @intCast(placed.content.row), .width = placed.content.width, .height = placed.content.height });
     const bounds = RowInset.bounds(placed.content.width);
-    const shown = switch (frame) {
-        .ranked => |shown| shown,
-        .waiting => {
+    const list, const highlight = switch (frame) {
+        .ranked => |shown| .{ @as(*const commands.List, &shown.list), shown.highlight },
+        .waiting => |pending| if (pending.preview) |preview| .{ &preview.list, preview.highlight } else {
             const text = glyphs.text(self.caps.unicode, "Loading skills…");
             _ = body.child(.{ .x_off = @intCast(bounds.start), .width = bounds.width(), .height = 1 }).printSegment(.{ .text = text, .style = self.quiet }, .{ .wrap = .none });
             return surface;
         },
     };
-    const list = &shown.list;
+    const interactive = frame == .ranked and self.on_select != null;
     const count = commands.named(list.count, placed.content.height);
-    const first = list.firstShown(shown.highlight, placed.content.height);
+    const first = list.firstShown(highlight, placed.content.height);
     self.first = first;
-    const targets = try ctx.arena.alloc(Hover.Rect, if (self.on_select != null) count else 0);
+    const targets = try ctx.arena.alloc(Hover.Rect, if (interactive) count else 0);
     for (targets, 0..) |*rect, index| rect.* = placed.row(index);
     self.hover.targets = targets;
     const description_column = descriptionColumn(list, bounds.width(), self.caps.width);
@@ -142,7 +142,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const selected_matched = widget_style.of(self.caps, .{ .bold = true, .background = .selection });
     for (list.shown()[first..][0..count], first..) |entry, index| {
         const rect = placed.row(index - first);
-        const look = lit.row(.{ .live = .{ .cursor = if (index == shown.highlight) .enter else .none, .hovered = self.on_select != null and self.hover.contains(rect) } });
+        const look = lit.row(.{ .live = .{ .cursor = if (index == highlight) .enter else .none, .hovered = interactive and self.hover.contains(rect) } });
         const ink = self.rowInk(look, .{ .style = selected_style, .matched = selected_matched });
         const start = @as(usize, @intCast(rect.row)) * width + @as(usize, @intCast(rect.col));
         if (look == .cursor or look == .hover) @memset(surface.buffer[start..][0..rect.width], .{ .style = ink.style });

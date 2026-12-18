@@ -388,6 +388,7 @@ fn serviceSkills(self: *Self) !bool {
 }
 
 fn dropSkills(self: *Self) ?anyerror {
+    self.menu.reset(self.init.gpa);
     self.skill_task.cancel();
     const ended = self.skill_task.join();
     if (self.skill_job.page) |*page| page.deinit(self.init.gpa);
@@ -609,8 +610,8 @@ fn modalFocus(raw: *anyopaque) bool {
 
 fn acceptsTab(raw: *anyopaque) bool {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const pick = self.menu.drawnPick() orelse return false;
-    const row = self.acceptingRow(self.menuSource(), .{ .pick = pick }) != null;
+    const source = self.menuSource();
+    const row = self.menu.refreshing(source) or if (self.menu.drawnPick()) |pick| self.acceptingRow(source, .{ .pick = pick }) != null else false;
     return (slash_menu.Tab{ .row = row, .typed = self.input.textTyped(), .asking = self.app_consent.asking() }).takes();
 }
 
@@ -1296,7 +1297,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
     const previous = self.app_consent.focus();
     const consent: ?*ActionConsent = if (self.app_consent.asking()) &self.app_consent else null;
     const tiles_shown = self.app_input.composer.tilesDrawn();
-    const facts = self.keyFacts(quote_held, clear_armed, row.accepted != null, tiles_shown);
+    const facts = self.keyFacts(quote_held, clear_armed, &row, tiles_shown);
     const take = session_keys.step(.{ .footer = &self.footer, .focus = self.app_hooks.root.input(), .consent = consent }, facts, input);
     switch (take) {
         .tile_enter => {
@@ -1424,13 +1425,15 @@ fn menuRow(self: *Self, input: session_keys.Input) MenuRow {
         .enter
     else
         null;
-    const source: slash_menu.Source = if (how != null) self.menuSource() else .none;
+    const source = self.menuSource();
     const accepted = if (how) |intent| self.acceptingRow(source, intent) else null;
     return .{ .source = source, .accepted = accepted };
 }
 
-fn keyFacts(self: *Self, quote_held: bool, clear_armed: bool, shown_row: bool, tiles_shown: usize) session_keys.Facts {
+fn keyFacts(self: *Self, quote_held: bool, clear_armed: bool, row: *const MenuRow, tiles_shown: usize) session_keys.Facts {
+    const refreshing = self.menu.refreshing(row.source);
     return .{
+        .refreshing = refreshing,
         .quote_held = quote_held,
         .tools_open = self.tools.shown(),
         .info_open = self.panel.shown(),
@@ -1444,10 +1447,10 @@ fn keyFacts(self: *Self, quote_held: bool, clear_armed: bool, shown_row: bool, t
         .browsing = self.input.browsing(),
         .settled = self.settledView(),
         .clear_armed = clear_armed,
-        .menu_open = self.menu.drawnPick() != null,
+        .menu_open = self.menu.drawnPick() != null or refreshing,
         .pasting = self.input.isPasting(),
         .host_startable = if (self.app_hooks.host) |host| host.startable(host.context) else false,
-        .shown_row = shown_row,
+        .shown_row = row.accepted != null,
         .first_pending = self.firstPending(),
         .image_attached = self.input.images().len != 0,
         .caret_at_start = self.input.composition().cursor == 0,
@@ -1633,7 +1636,7 @@ fn drawScreen(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.S
         _ = self.updateDrawnThumbnails();
     }
     if (self.app_hooks.diagrams) |diagrams| {
-        const viewer = if (self.history_viewing) |opened| opened.digest else null;
+        const viewer = if (self.history_viewing) |opened| @import("diagram_feed.zig").Viewing.init(opened.digest, ctx.cell_size, self.app_hooks.root.coverSize()) else null;
         if (diagrams.finishFrame(viewer, self.viewCaps(), self.keptViewing() != null)) surface = try self.app_screen.widget().draw(ctx);
     }
     return surface;
@@ -1780,6 +1783,7 @@ fn afterInput(self: *Self, ctx: *vxfw.EventContext) !void {
 }
 
 pub fn deinit(self: *Self) void {
+    self.menu.reset(self.init.gpa);
     self.input.deinit();
 }
 
@@ -1835,7 +1839,8 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
     } else null;
     self.app_document.present(.{ .caps = caps, .document = screen.shownPage(), .colour = self.screen.colour });
     self.app_body.shown = if (screen.view != .feed) self.app_document.widget() else self.app_content.widget();
-    const menu_frame = self.menu.frame(if (!self.app_consent.asking()) self.menuSource() else .none);
+    const menu_source: slash_menu.Source = if (!self.app_consent.asking()) self.menuSource() else .none;
+    const menu_frame = self.menu.frame(menu_source);
     const list_visible = self.app_hooks.root.listVisible();
     const keyboard = self.app_hooks.root.input().draftFocused() and !self.panel.covers(self.app_info.standaloneOpen());
     const temporary = self.app_consent.asking() and self.app_hooks.root.temporaryPermission();
@@ -1946,6 +1951,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
             surface = try self.drawScreen(ctx);
         };
     }
+    try self.menu.remember(self.init.gpa, menu_source);
     if (screen.view == .feed) self.app_content.findOnScreen(surface);
     const size = if (self.app_consent.asking()) self.app_preview.size else if (screen.view == .feed) self.app_content.size else self.app_document.size;
     screen.measured(size, if (screen.view == .feed) null else if (self.app_consent.asking()) self.app_preview.first else self.app_document.first);
@@ -2362,7 +2368,7 @@ fn firstPending(self: *const Self) bool {
 fn startInput(self: *Self) void {
     self.footer = .{};
     self.input.init();
-    self.menu = .{};
+    self.menu.reset(self.init.gpa);
 }
 
 pub const Back = union(enum) {
@@ -3168,7 +3174,7 @@ test "a Session lists the skills it saved for the caret's /word, and Tab or Ente
     try std.testing.expectEqualStrings("/review this change", try held.self.input.message(held.self.submission.core.intent.?.message));
 }
 
-test "slash preview keeps its height and exposes no picks while a capped page cannot answer" {
+test "slash preview keeps its rows and exposes no picks while a capped page cannot answer" {
     const Entry = skill_suggestions.Entry;
     const first = [_]Entry{
         .{ .name = "arc-first", .description = "First capture" },
@@ -3195,23 +3201,27 @@ test "slash preview keeps its height and exposes no picks while a capped page ca
         const before = try held.draw();
         const origin = FeedView.originIn(before, self.app_input.widget(), 0, 0).?;
         const stale = self.menu.drawnPick().?;
+        const row: i16 = @intCast(self.app_palette.hover.targets[0].row);
         stage = "edited draft";
         _ = self.input.append("c");
         const read = self.skills.next("arc", false).?;
         try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) == null);
         try std.testing.expect(self.menu.accepting(self.menuSource(), .{ .pick = stale }) == null);
+        try expectPreviewInert(held, row);
         stage = "waiting frame";
         const waiting = try held.draw();
         try std.testing.expectEqual(origin, FeedView.originIn(waiting, self.app_input.widget(), 0, 0).?);
         const text = try held.rendered(waiting);
         errdefer std.debug.print("waiting frame:\n{s}\n", .{text});
         try std.testing.expect(std.mem.indexOf(u8, text, "use /arc") != null);
-        try std.testing.expect(std.mem.indexOf(u8, text, if (unicode) "Loading skills…" else "Loading skills.") != null);
-        try std.testing.expect(std.mem.indexOf(u8, text, "First capture") == null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "Loading skills") == null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "/arc-first") != null);
         try std.testing.expect(self.menu.drawnPick() == null);
+        try expectPreviewInert(held, row);
         stage = "settled reply";
         try std.testing.expect(self.skills.end(read, .{ .answered = .{ .entries = &answer, .total = answer.len } }, "arc") != .none);
         try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) == null);
+        try expectPreviewInert(held, row);
         stage = "settled frame";
         const settled = try held.shown();
         errdefer std.debug.print("settled frame:\n{s}\n", .{settled});
@@ -3220,6 +3230,61 @@ test "slash preview keeps its height and exposes no picks while a capped page ca
         try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) != null);
         try std.testing.expect(self.menu.accepting(self.menuSource(), .{ .pick = stale }) == null);
     };
+}
+
+fn expectPreviewInert(held: *HeldFrontend, row: i16) !void {
+    const self = &held.self;
+    var events = held.context();
+    try self.app_palette.widget().handleEvent(&events, .{ .mouse = .{ .col = 2, .row = row, .button = .left, .type = .press, .mods = .{} } });
+    try std.testing.expectEqualStrings("use /arc", self.input.composition().bytes);
+    for ([_][]const u8{ "\t", "\r" }) |key| {
+        try held.keys(key);
+        try std.testing.expectEqualStrings("use /arc", self.input.composition().bytes);
+        try std.testing.expect(self.submission.core.intent == null);
+    }
+}
+
+test "slash preview survives held and superseded reads until cancellation, failure or empty results" {
+    const entries = [_]skill_suggestions.Entry{.{ .name = "stage", .description = "First capture" }};
+    const outcome = enum { cancelled, failed, empty, closed };
+    for (std.enums.values(outcome)) |result| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        const self = &held.self;
+        defer _ = self.skills.reset();
+        _ = self.input.append("use /");
+        try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "Loading skills") != null);
+        const initial = self.skills.next("", false).?;
+        const page: skill_suggestions.Page = .{ .entries = &entries, .total = 25 };
+        _ = self.skills.end(initial, .{ .answered = page }, "");
+        try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "/stage") != null);
+        _ = self.input.append("s");
+        try std.testing.expect(self.skills.next("s", true) == null);
+        try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "/stage") != null);
+        const older = self.skills.next("s", false).?;
+        for ([_][]const u8{ "t", "a", "\x7f" }) |edit| {
+            try held.keys(edit);
+            const frame = try held.shown();
+            try std.testing.expect(std.mem.indexOf(u8, frame, "/stage") != null);
+            try std.testing.expect(std.mem.indexOf(u8, frame, "Loading skills") == null);
+            try std.testing.expect(self.menu.drawnPick() == null);
+        }
+        try std.testing.expectEqualStrings("use /st", self.input.composition().bytes);
+        try std.testing.expect(self.skills.end(older, .{ .answered = page }, "st") == .free);
+        try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "/stage") != null);
+        const current = self.skills.next("st", false).?;
+        if (result == .closed) try held.keys("\x1b");
+        _ = self.skills.end(current, switch (result) {
+            .cancelled, .failed => .{ .failed = .{ .cancelled = result == .cancelled } },
+            .empty => .{ .answered = .{} },
+            .closed => .{ .answered = page },
+        }, "st");
+        const settled = try held.shown();
+        try std.testing.expect(std.mem.indexOf(u8, settled, "/stage") == null);
+        try std.testing.expect(std.mem.indexOf(u8, settled, "Loading skills") == null);
+        try std.testing.expect(self.menu.drawnPick() == null);
+        try std.testing.expect(self.submission.core.intent == null);
+    }
 }
 
 test "Enter and Esc read every draft as the grammar does, with and without a drawn list" {
@@ -3716,7 +3781,7 @@ fn recover(self: *Self, key: ?[]const u8) !void {
         .retry_offered = offer != null,
     })) {
         .nothing => {},
-        .needs_decision => self.notice.update(.{ .post = session_notice.decision(self.waitingAction().?) }),
+        .needs_decision => self.notice.update(.{ .post = session_notice.decision(self.screen.waitingAction(self.commandActive())) }),
         .recover => _ = try self.submission.send(.{ .recover = key }),
         .refresh => self.refreshAcceptedMessage(),
         .retry => try self.retrySession(offer.?),
@@ -4047,7 +4112,7 @@ fn scroll(self: *Self, down: bool, rows: usize) !void {
         self.app_content.scroll(if (down) amount else -amount);
         self.reading.fills = self.reading.fills.scrolled(self.feedState(), down);
         self.unseen.update(.{ .viewed = .{ .following = screen.anchor.following() } });
-    } else for (0..rows) |_| screen.browse(down, false);
+    } else for (0..rows) |_| screen.browse(down);
 }
 
 fn showRecalled(self: *Self) !void {
@@ -4248,12 +4313,6 @@ fn observeFeed(self: *Self) void {
 
 fn observeFeedAt(self: *Self, now_ns: @FieldType(FeedPolicy.State, "now_ns")) void {
     self.reading.fills = self.reading.fills.observe(self.feedStateAt(now_ns));
-}
-
-fn waitingAction(self: *const Self) ?session_notice.Action {
-    const screen = self.screen;
-    const pending = screen.consent orelse return null;
-    return .{ .preview = pending.previewed(), .visible = screen.actionVisible(), .reason = screen.liveApproval(self.commandActive()) == .reason };
 }
 
 fn heldOriginal(self: *const Self) ?session_notice.Held {
@@ -6752,6 +6811,26 @@ fn stepKeys(held: *HeldFrontend, bytes: []const u8) !void {
     try held.keys(bytes);
     var ctx = held.context();
     try held.deliver(&ctx, .tick);
+}
+
+test "recovery explains whether the waiting Action can be approved and where to return" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    for ([_]bool{ false, true }) |preview| {
+        for ([_]bool{ false, true }) |visible| {
+            self.screen.view = if (visible) .action else .feed;
+            self.screen.consent = .{ .action = 7, .presentation = if (preview) .preview else .complete, .row = .draft };
+            try self.recover(null);
+            try say_text.expect(if (preview)
+                "! Action exceeds in-app preview. Approval disabled."
+            else if (visible)
+                "! Action needs a decision; esc returns to the choice."
+            else
+                "! Action needs a decision; esc returns to it.", self.notice.pending().?);
+            try std.testing.expect(self.submission.facts().view == null);
+        }
+    }
 }
 
 test "Ctrl-R while an Action waits recovers nothing and keeps the draft" {
@@ -14537,7 +14616,7 @@ test "late image support preserves a mixed Mermaid answer and defers replacement
     previews.beginRead().add(key, 1, code);
     previews.install(window, key);
     const cell: vxfw.Size = .{ .width = 10, .height = 20 };
-    const before = previews.retainedBlocks()[0].request(cell, held.size.size(), .{}, 0).digest(previews.profile);
+    const before = previews.retainedBlocks()[0].request(cell, held.size.size().width, .{}, 0).digest(previews.profile);
     held.screen.anchor.apply(.{ .pin = .{ .key = key } });
     const anchor = held.screen.anchor.anchor;
     const refresh = self.imageRefresh().?;
@@ -14566,7 +14645,7 @@ test "late image support preserves a mixed Mermaid answer and defers replacement
     const block = &previews.retainedBlocks()[0];
     try std.testing.expectEqual(window.entries[0].inserted, block.inserted);
     try std.testing.expectEqual(0, block.start);
-    const after = block.request(cell, held.size.size(), .{}, 0);
+    const after = block.request(cell, held.size.size().width, .{}, 0);
     try std.testing.expectEqual(before, after.digest(previews.profile));
     _ = previews.beginRead();
     try self.showImages(refresh);
@@ -14654,6 +14733,11 @@ test "Mermaid runtime uploads rendered Markdown once, expands, releases and reco
             try fixture.root.focusChat(&focus);
             try std.testing.expect(fixture.self.app_hooks.root.sessionMain());
             try expectTick(fixture, true);
+        }
+        fn placement(surface: vxfw.Surface) ?vaxis.Image.Placement {
+            for (surface.buffer) |cell| if (cell.image) |image| return image.*;
+            for (surface.children) |child| if (placement(child.surface)) |image| return image;
+            return null;
         }
         fn wait(runtime: *Runtime) !void {
             if (runtime.task.thread == null) return error.MissingConversion;
@@ -14763,8 +14847,22 @@ test "Mermaid runtime uploads rendered Markdown once, expands, releases and reco
     try Helper.drawRoot(held);
     try std.testing.expect(self.image_view.props.image.?.id != themed.id);
     try std.testing.expect(self.image_view.props.image.?.width > fallback.width);
+    const original_size = held.size;
+    held.size = .{ .width = 140, .height = 40 };
+    try Helper.drawRoot(held);
+    try std.testing.expectEqual(fallback, self.image_view.props.image.?);
+    try Helper.wait(&runtime);
+    const before_resize = bytes.written().len;
+    held.size = .{ .width = 120, .height = 40 };
+    try Helper.drawRoot(held);
+    try std.testing.expectEqual(before_resize, bytes.written().len);
+    try std.testing.expectEqual(fallback, self.image_view.props.image.?);
+    try Helper.wait(&runtime);
+    try Helper.drawRoot(held);
+    try std.testing.expectEqual(1200, self.image_view.props.image.?.width);
+    held.size = original_size;
     try held.keys("\x1b");
-    _ = try drawPictured(held);
+    try Helper.drawRoot(held);
     try std.testing.expectEqual(fallback, runtime.lookup(digest).?);
     runtime.detach();
     runtime.attach(&previews);
@@ -14777,6 +14875,33 @@ test "Mermaid runtime uploads rendered Markdown once, expands, releases and reco
     _ = try drawPictured(held);
     try std.testing.expectEqual(before, bytes.written().len);
     try std.testing.expectEqual(0, runtime.count);
+
+    const tall = "flowchart TD\nA --> B\nB --> C\nC --> D\nD --> E\nE --> F\nF --> G\nG --> H\n";
+    const second: feed_window.Key = .{ .position = 2 };
+    try held.screen.feed.append(&.{.{ .key = second, .text = .{ .bytes = tall } }});
+    previews.beginRead().add(second, 0, tall);
+    previews.install(&held.screen.feed, second);
+    _ = try drawPictured(held);
+    try Helper.wait(&runtime);
+    const shown = Helper.placement(try drawPictured(held)) orelse return error.MissingTallPreview;
+    const image = runtime.lookup(self.app_content.tileImages()[0].digest).?;
+    try std.testing.expect(image.height > self.app_content.size.height * 20);
+    try held.screen.feed.append(&.{.{ .key = .{ .position = 3 }, .text = .{ .bytes = @as([48]u8, @splat(10)) ++ "after\n" } }});
+    for (0..2) |_| {
+        try std.testing.expect(Helper.placement(try drawPictured(held)) == null);
+        try std.testing.expectEqual(0, runtime.count);
+    }
+    for (0..50) |_| {
+        self.app_content.scroll(-1);
+        _ = try drawPictured(held);
+        if (runtime.task.thread != null) break;
+    }
+    try Helper.wait(&runtime);
+    const restored = Helper.placement(try drawPictured(held)) orelse return error.MissingRestoredPreview;
+    try std.testing.expect(restored.img_id != shown.img_id);
+    const crop = restored.options.clip_region orelse return error.MissingBottomCrop;
+    try std.testing.expectEqual(image.height, (crop.y orelse 0) + crop.height.?);
+    try std.testing.expect(crop.height.? <= 20);
 }
 
 test "error copy uses the drawn offline identity for Enter and Space and keeps refused details selectable" {
