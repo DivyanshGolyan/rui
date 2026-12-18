@@ -2154,7 +2154,7 @@ test "call and forwarded approval rows expose saved identity description and ori
                     try store_testing.drainPeerMail(&storage);
                     const forwarded = try store_core.activityPageForTesting(&storage, .{ .session = parent, .kinds = .initOne(.approval_requested) });
                     try std.testing.expectEqual(@as(usize, 1), forwarded.count);
-                    try std.testing.expectEqualDeep(approval, forwarded.items[0].value.approval_requested);
+                    try store_testing.expectApproval(approval, forwarded.items[0].value.approval_requested);
                     try expectActivityArguments(&storage, parent, forwarded.items[0], arguments);
                 }
                 try std.testing.expect(!storage.isFenced());
@@ -2422,7 +2422,7 @@ test "approval mail places Activity and relays once across rollback and reopen b
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
-            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            try store_testing.legacyStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const root = try configureTestSession(&storage, "approval-root");
             const parent = try configureTestSession(&storage, "approval-parent");
@@ -2443,7 +2443,7 @@ test "approval mail places Activity and relays once across rollback and reopen b
             try std.testing.expectEqual(2, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE kind='approval' AND answer IS NULL", .{}));
             try std.testing.expectError(error.InjectedCommitFailure, storage.receiveApproval(&direct, .{ .before_commit = true }));
             try storage.close();
-            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            try store_testing.legacyStore(case, &storage, &tmp, std.testing.io);
             try std.testing.expect(try storage.readReceipt(&direct) == null);
             try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE sender_ref=?1", .{parent.slice()}));
             try std.testing.expectEqual(.applied, try storage.receiveApproval(&direct, .{}));
@@ -2455,7 +2455,7 @@ test "approval mail places Activity and relays once across rollback and reopen b
             try deny.key.set("approval-before-ack");
             try std.testing.expect(storage.decidePermission(&deny, .{}) == .accepted);
             try storage.close();
-            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            try store_testing.legacyStore(case, &storage, &tmp, std.testing.io);
             try std.testing.expect(storage.decidePermission(&deny, .{}).accepted.replayed);
             const retry = (try storage.nextDeliveryOnPair(direct.address())).?;
             try std.testing.expectEqual(.replayed, try storage.receiveApproval(&retry, .{}));

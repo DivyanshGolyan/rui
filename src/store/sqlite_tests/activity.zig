@@ -866,6 +866,7 @@ test "Activity failure details bind refused peer mail to the claimed attempt" {
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
+    storage.testing_legacy_mail = true;
     defer storage.close() catch unreachable;
     const session = try tests.configurePeerSender(&storage, "claimed-peer-page");
     const binding = try tests.proposeMessageAgent(&storage, &tmp, session.slice(), session.slice(), "hello");

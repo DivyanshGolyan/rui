@@ -76,8 +76,8 @@ pub const Posts = struct {
 };
 
 const pairs = rsql.Read(.{
-    .sql = "SELECT DISTINCT target_ref,sender_ref FROM session_mail @index(session_mail_target) " ++
-        "WHERE target_ref>=?1 AND (target_ref>?1 OR sender_ref>?2) ORDER BY target_ref,sender_ref LIMIT 16",
+    .sql = "SELECT target_ref,sender_ref FROM session_mail @index(session_mail_target) " ++
+        "WHERE delivered IS NULL AND target_ref>=?1 AND (target_ref>?1 OR sender_ref>?2) ORDER BY target_ref,sender_ref,outbox_id LIMIT 16",
     .Args = struct { target: Ref, sender: Ref },
     .Row = struct { target_ref: Ref, sender_ref: Ref },
     .cardinality = .{ .at_most = width },
@@ -104,12 +104,15 @@ pub const Discover = struct {
             }, &self.rows);
             return .{ .round = .page };
         }
-        var result: Result = .{ .len = self.rows.len };
-        for (self.rows.slice(), 0..) |*row, i| {
+        var result: Result = .{};
+        for (self.rows.slice()) |*row| {
             if (!session_id.valid(row.target_ref.slice()) or !session_id.valid(row.sender_ref.slice())) return error.CorruptStore;
-            result.keys[i] = .{ .sender = row.sender_ref.bytes, .target = row.target_ref.bytes };
+            const key: ready.Key = .{ .sender = row.sender_ref.bytes, .target = row.target_ref.bytes };
+            if (result.len > 0 and std.meta.eql(result.keys[result.len - 1], key)) continue;
+            result.keys[result.len] = key;
+            result.len += 1;
         }
-        if (result.len == width) result.after = result.keys[width - 1];
+        if (self.rows.len == width) result.after = result.keys[result.len - 1];
         return .{ .done = result };
     }
 };
@@ -117,7 +120,7 @@ pub const Discover = struct {
 const heads = rsql.Read(.{
     .sql = "SELECT k.slot,m.sender_birth,m.target_birth,m.outbox_id,m.kind,m.inline_value," ++ content.Field.columns("c", "m.content_id") ++
         ",w.through_id,s.birth_id AS installed FROM @rows(?1) k JOIN session_mail m ON m.sender_ref=k.sender AND m.target_ref=k.session " ++
-        "AND m.outbox_id=(SELECT p.outbox_id FROM session_mail p WHERE p.sender_ref=k.sender AND p.target_ref=k.session ORDER BY p.outbox_id LIMIT 1) " ++
+        "AND m.outbox_id=(SELECT p.outbox_id FROM session_mail p @index(session_mail_target) WHERE p.delivered IS NULL AND p.sender_ref=k.sender AND p.target_ref=k.session ORDER BY p.outbox_id LIMIT 1) " ++
         "LEFT JOIN session_received w ON w.target_ref=m.target_ref AND w.target_birth=m.target_birth AND w.sender_ref=m.sender_ref AND w.sender_birth=m.sender_birth " ++
         "LEFT JOIN session s ON s.session_ref=m.target_ref " ++ content.Field.join("c", "m.content_id"),
     .Args = rsql.RowList(struct { slot: u64, sender: Ref, session: Id }),
@@ -187,6 +190,31 @@ pub const Envelope = struct {
         };
     }
 };
+
+pub const Preview = struct {
+    kind: mail.Kind,
+    fresh: bool,
+    value: @FieldType(Envelope, "value"),
+};
+
+fn verdictFor(row: *const heads.Row, envelope: Envelope) mail.Verdict {
+    const target: mail.Target = if (row.installed) |birth| .{ .installed = birth.get() } else .vacant;
+    return mail.decide(envelope.address, envelope.kind, rsql.Positive.optional(row.through_id) orelse 0, target);
+}
+
+pub fn preview(a: anytype, keys: []const ready.Key, work: *Scratch, out: []?Preview) !void {
+    work.* = .{};
+    for (keys, 0..) |key, slot| work.keys.add(.{ .slot = slot, .sender = refOf(key.sender), .session = key.target });
+    a.read(heads, work.keys.args(), &work.rows);
+    try a.run();
+    for (work.rows.slice()) |*row| {
+        if (row.slot >= keys.len or out[row.slot] != null) return error.CorruptStore;
+        const envelope = try Envelope.read(row, keys[row.slot]);
+        const verdict = verdictFor(row, envelope);
+        if (verdict == .damaged) return error.CorruptStore;
+        out[row.slot] = .{ .kind = envelope.kind, .fresh = verdict == .apply, .value = envelope.value };
+    }
+}
 
 pub const Effect = union(enum) { blocked, apply: ?payload.Value };
 pub const DeliveryToken = struct { address: mail.Address };
@@ -298,8 +326,7 @@ pub fn Receive(comptime Hook: type) type {
                 var envelope = try Envelope.read(row, keys[row.slot]);
                 const address = envelope.address;
                 const through = rsql.Positive.optional(row.through_id) orelse 0;
-                const target: mail.Target = if (row.installed) |birth| .{ .installed = birth.get() } else .vacant;
-                const verdict = mail.decide(address, row.kind, through, target);
+                const verdict = verdictFor(row, envelope);
                 var reply: ?payload.Value = null;
                 switch (verdict) {
                     .damaged => return error.CorruptStore,
@@ -337,30 +364,11 @@ pub fn Receive(comptime Hook: type) type {
     };
 }
 
-const erase_width = 8;
-const erase = blk: {
-    @setEvalBranchQuota(200_000);
-    const columns = .{ "sender_ref", "sender_birth", "target_ref", "target_birth", "outbox_id" };
-    const types = .{ Ref, u64, Ref, u64, u64 };
-    var fields: [erase_width * columns.len][]const u8 = undefined;
-    var parameters: [fields.len]type = undefined;
-    var sql: []const u8 = "DELETE FROM session_mail WHERE ";
-    for (0..erase_width) |slot| {
-        sql = sql ++ (if (slot == 0) "(" else " OR (");
-        for (columns, types, 0..) |name, T, i| {
-            const index = slot * columns.len + i;
-            fields[index] = std.fmt.comptimePrint("{s}_{d}", .{ name, slot });
-            parameters[index] = T;
-            sql = sql ++ (if (i == 0) "" else " AND ") ++ std.fmt.comptimePrint("{s}=?{d}", .{ name, index + 1 });
-        }
-        sql = sql ++ ")";
-    }
-    break :blk rsql.Write(.{
-        .sql = sql,
-        .Args = @Struct(.auto, null, &fields, &parameters, &@splat(.{})),
-        .expect = .{ .at_most = erase_width },
-    });
-};
+const mark_delivered = rsql.Write(.{
+    .sql = "UPDATE session_mail SET delivered=1 FROM @rows(?1) r WHERE session_mail.outbox_id=r.id AND session_mail.sender_ref=r.session AND session_mail.sender_birth=r.birth AND session_mail.target_ref=r.target AND session_mail.target_birth=r.target_birth AND session_mail.delivered IS NULL",
+    .Args = rsql.RowList(struct { session: Id, birth: u64, target: Ref, target_birth: u64, id: u64 }),
+    .expect = .{ .at_most = width },
+});
 
 pub const Forget = struct {
     pub const rounds = transition.rounds(.{});
@@ -382,21 +390,15 @@ pub const Forget = struct {
     pub fn step(self: *Forget, r: *transition.Round(Forget), _: ?rounds.At) !transition.Next(Forget) {
         if (self.input.len == 0) return .{ .done = {} };
         if (self.input.len > width) return error.CorruptStore;
-        for (self.input) |*token| r.own(&token.address.pair.from.ref);
-        var batches = std.mem.window(DeliveryToken, self.input, erase_width, erase_width);
-        while (batches.next()) |tokens| {
-            var args: erase.Args = undefined;
-            inline for (0..erase_width) |slot| {
-                const address = &tokens[@min(slot, tokens.len - 1)].address;
-                const suffix = std.fmt.comptimePrint("_{d}", .{slot});
-                @field(args, "sender_ref" ++ suffix) = refOf(address.pair.from.ref);
-                @field(args, "sender_birth" ++ suffix) = address.pair.from.id;
-                @field(args, "target_ref" ++ suffix) = refOf(address.pair.to.ref);
-                @field(args, "target_birth" ++ suffix) = address.pair.to.id;
-                @field(args, "outbox_id" ++ suffix) = address.id;
-            }
-            r.write(erase, args);
+        r.resetDeclarations();
+        const rows = try r.declarationArena().create(mark_delivered.Args.Buffer);
+        rows.* = .{};
+        for (self.input) |*token| {
+            const address = &token.address;
+            r.own(&address.pair.from.ref);
+            rows.add(.{ .session = address.pair.from.ref, .birth = address.pair.from.id, .target = refOf(address.pair.to.ref), .target_birth = address.pair.to.id, .id = address.id });
         }
+        r.write(mark_delivered, rows.args());
         return .commit;
     }
 

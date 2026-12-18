@@ -38,8 +38,7 @@ pub const Positions = struct {
     messaged: bool = false,
     bound: readiness_rule.Bound = .{},
     owed_written: ?session_state.Owed = null,
-    new_leaf: bool = false,
-    closing_turn: if (@import("builtin").is_test) ?u64 else void = if (@import("builtin").is_test) null else {},
+    closing_turn: ?u64 = null,
     context: ?struct { text: []const u8, base_position: u64, new_base: u64 } = null,
     offer: ?struct { key: u64, set: u64 } = null,
     history: history_totals.Totals = .{},
@@ -68,15 +67,9 @@ pub const Positions = struct {
             .folded => |folded| folded,
             else => return null,
         };
-        const before = self.owed_written orelse self.obligation(folded.stored) orelse return null;
-        const after = self.obligation(folded.state) orelse return null;
+        const before = self.owed_written orelse session_state.owed(folded.stored) orelse return null;
+        const after = session_state.owed(folded.state) orelse return null;
         return .{ .changed = before.since != after.since, .after = after };
-    }
-
-    fn obligation(self: *const Positions, state: session_state.State) ?session_state.Owed {
-        var own = state;
-        if (self.new_leaf) own.tree = false;
-        return session_state.owed(own);
     }
 
     pub fn messageAdmitted(self: *Positions) void {
@@ -130,7 +123,7 @@ pub const Positions = struct {
 
     pub fn closed(self: *Positions, a: anytype, turn_id: u64) !void {
         self.event(.turn_closed);
-        if (@import("builtin").is_test and a.usesSessionMail()) {
+        if (a.usesSessionMail()) {
             if (self.closing_turn != null) return error.CorruptStore;
             self.closing_turn = turn_id;
         } else try @import("domain/peer.zig").publish(a, &self.head.ref, turn_id, null);
@@ -1149,10 +1142,14 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             const content = @import("domain/content.zig");
             const Posts = @import("domain/mail.zig").Posts;
             var row: Publication.Read.Row = undefined;
-            a.read(Publication.Read, .{ .turn_id = turn, .sender = sender }, &row);
+            var stop: Publication.Stop.Row = undefined;
+            var keys: Publication.Read.Args.Buffer = .{};
+            keys.add(.{ .turn = turn, .session = sender.* });
+            a.read(Publication.Read, keys.args(), &row);
+            a.read(Publication.Stop, .{ .turn = turn }, &stop);
             try a.stepQueued();
             var result: Publication = .{};
-            if (!try result.freeze(sender.*, turn, &row)) return;
+            if (!try result.freeze(sender.*, turn, &row, stop)) return;
             content.lookup(a, &result.held);
             try a.stepQueued();
             const id = try content.importBytes(a, &result.held, result.bytes);
@@ -1179,7 +1176,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                     .keep, .unknown => {},
                 };
             }
-            if (comptime @import("builtin").is_test and mode != .single) {
+            if (comptime mode != .single) {
                 for (a.claims[0..a.claimed]) |*claim| if (claim.closing_turn) |turn| {
                     try a.publishResult(&claim.head.ref, turn);
                     claim.closing_turn = null;
@@ -1355,7 +1352,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.obligation_moved = false;
             a.reconciling = true;
             defer a.reconciling = false;
-            if (@import("builtin").is_test and a.store.usesSessionMail()) {
+            if (!@import("builtin").is_test or a.store.usesSessionMail()) {
                 var keys: [max_claims]Id = undefined;
                 for (heads[0..count], 0..) |head, i| keys[i] = head.ref;
                 return session_obligation.ReconcileSet.fromEdges(a, keys[0..count], HeadChange.writeObligation(error.CorruptStore));
@@ -1545,7 +1542,9 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 fn run(a: *Self, entry: *const Queued) Error!void {
                     const changed = try a.store.engine.stepWrite(entry.statement);
                     const held = checked == .host or try a.store.engine.stepRowGuard();
-                    if (comptime @hasDecl(S, "target") and std.mem.eql(u8, S.target, "session_outbox")) {
+                    if (comptime @hasDecl(S, "target") and (std.mem.eql(u8, S.target, "session_mail") or
+                        (@import("builtin").is_test and std.mem.eql(u8, S.target, "session_outbox"))))
+                    {
                         if (changed != 0) a.peerChanged();
                     }
                     const expected: pass_plan.Expect = switch (S.expect) {

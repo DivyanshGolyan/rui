@@ -840,7 +840,7 @@ fn checkWorkFields(comptime Row: type) void {
     }
 }
 
-pub const work_rows_failures = .{.{ work_rows, error.TurnReadFailed }};
+pub const work_rows_failures = .{.{ local_work_rows, error.TurnReadFailed }};
 
 pub const report_failures = .{
     .{ person_message, error.SessionReadFailed },
@@ -848,7 +848,7 @@ pub const report_failures = .{
 } ++ work_failures;
 
 pub const work_failures = .{
-    .{ work_latest, error.TurnReadFailed },
+    .{ WorkLatest(LatestArgs, "?1", true), error.TurnReadFailed },
     .{ work_actions, error.ActionReadFailed },
     .{ work_approval, error.ActionReadFailed },
     .{ command_domain.stop_cutoff, error.SessionStopReadFailed },
@@ -857,7 +857,7 @@ pub const work_failures = .{
 };
 
 pub const pending_failures = .{
-    .{ pending_latest, error.TurnReadFailed },
+    .{ WorkLatest(PendingArgs, pending_session_sql, true), error.TurnReadFailed },
     .{ pending_actions, error.ActionReadFailed },
 };
 

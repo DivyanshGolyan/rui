@@ -17,11 +17,10 @@ pub fn open(self: *Store, io: std.Io, database_path: []const u8, selector: []con
 }
 
 pub fn openTarget(self: *Store, io: std.Io, target: Target, selector: []const u8, options: OpenOptions) !void {
-    try self.openEngine(io, target, selector, options);
+    try self.openEngine(io, target, selector, options, @import("mail_pump.zig").driver);
     errdefer self.close() catch {};
     self.queue().opened();
     try deriveHeads(self);
-    while (try nextLegacyApproval(self)) |row| try finishLegacyApproval(self, row);
     if (options.host_tool_set) |offered| try saveHostToolSet(self, offered) else {
         self.adoptHostTools(.{ .set_id = 0, .verified_builtins = true });
     }

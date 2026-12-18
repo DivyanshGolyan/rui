@@ -2325,10 +2325,10 @@ const ActivityItemReads = struct {
 };
 
 const forwarded_items = rsql.Read(.{
-    .sql = "SELECT k.slot,f.source_ref,f.kind,c.digest," ++ content_domain.Field.boundedBytes("f.frame_content_id", 2048, "private=1 AND form=0") ++ " AS frame " ++
-        "FROM @rows(?1) k JOIN session_inbox f @index(session_inbox_feed) ON f.target_ref=k.session AND f.position=k.position " ++
+    .sql = "SELECT k.slot,f.source_ref,f.kind,c.digest,CASE WHEN c.private=1 AND c.form=0 AND c.byte_length<=2048 THEN " ++ content_domain.Field.bytes("c") ++ " END AS frame " ++
+        "FROM @rows(?1) k JOIN session_inbox f @index(session_inbox_source) ON f.target_ref=k.session AND f.kind=k.kind AND f.source_id=k.subject AND f.position=k.position " ++
         content_domain.Field.join("c", "f.frame_content_id") ++ "WHERE f.frame_content_id IS NOT NULL",
-    .Args = rsql.RowList(struct { slot: u64, session: [session_id.bytes]u8, position: u64 }),
+    .Args = rsql.RowList(struct { slot: u64, session: [session_id.bytes]u8, position: u64, kind: @import("session_inbox.zig").Kind, subject: u64 }),
     .Row = struct { slot: u64, source_ref: SessionText, kind: @import("session_inbox.zig").Kind, digest: ?[32]u8, frame: ?rsql.Blob(2048) },
     .cardinality = .each,
 });
@@ -2437,12 +2437,12 @@ noinline fn readItems(comptime max: usize, a: anytype, session: []const u8, end:
             } else try read.take(null);
         };
         if (calls) |activity| try activity.take(round);
-        if (@import("builtin").is_test and round == 0 and a.usesSessionMail() and session_id.valid(session)) {
+        if (round == 0 and a.usesSessionMail() and session_id.valid(session)) {
             var keys: forwarded_items.Args.Buffer = .{};
             for (reads[0..at.len], 0..) |*read, slot| {
                 if (read.done or (read.kind != 6 and read.kind != 12)) continue;
                 if (read.kind == 6) read.item.value.turn_ended.turn = read.state.outcome.read.turn;
-                keys.add(.{ .slot = slot, .session = session[0..session_id.bytes].*, .position = read.position });
+                keys.add(.{ .slot = slot, .session = session[0..session_id.bytes].*, .position = read.position, .kind = if (read.kind == 6) .ending else .approval, .subject = if (read.kind == 6) read.state.outcome.read.turn else read.item.value.approval_requested.action });
             }
             if (keys.count != 0) {
                 var found: ForwardedItems = .{ .items = items };

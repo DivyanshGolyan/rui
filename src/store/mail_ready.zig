@@ -31,6 +31,10 @@ pub const Cohort = struct {
 pub const Pass = struct {
     by_lane: [lanes.max_count]Cohort = @splat(.{}),
     count: usize = 0,
+
+    pub fn lane(self: *const Pass, index: usize) []const Key {
+        return self.by_lane[index].slice();
+    }
 };
 
 const Queue = struct { first: ?Key = null, last: ?Key = null };
@@ -98,9 +102,14 @@ pub const Ready = struct {
     }
 
     pub fn poll(self: *Ready) Pass {
+        return self.takeUpTo(credit);
+    }
+
+    pub fn takeUpTo(self: *Ready, limit: usize) Pass {
+        std.debug.assert(limit <= credit);
         var pass: Pass = .{};
         var idle: u8 = 0;
-        while (pass.count < credit and idle < self.count) {
+        while (pass.count < limit and idle < self.count) {
             const lane = self.start;
             self.start = (lane + 1) % self.count;
             idle += 1;

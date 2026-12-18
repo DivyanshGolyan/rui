@@ -16,15 +16,37 @@ pub const Approval = struct {
     ordinal: u64,
     position: u64,
     at: u64,
-    tool: @import("../../activity_read.zig").CallText.Tool,
-    server: ?@import("../../activity_read.zig").CallText.Server,
+    tool: CallText.Tool,
+    server: ?CallText.Server,
     label: ?Description,
     subject: ?Description,
     fields: [3]?u64,
     certificate: @import("../../activity_read.zig").FieldCertificate.Bytes,
 
-    pub fn serverName(bytes: []const u8) !?@import("../../activity_read.zig").CallText.Server {
-        return if (bytes.len == 0) null else try @import("../../activity_read.zig").CallText.Server.from(bytes);
+    const CallText = @import("../../activity_read.zig").CallText;
+    pub const Servers = rsql.Read(.{
+        .sql = "SELECT tool.name,tool.server FROM @rows(?1) k JOIN model_call op ON op.operation_id=k.operation " ++
+            "JOIN tool_set_member member ON member.tool_set_id=op.tool_set_id AND member.ordinal=k.ordinal " ++
+            "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE tool.owner='mcp'",
+        .Args = rsql.RowListOf(struct { operation: u64, ordinal: u64 }, @import("../../tool_name.zig").max_tools),
+        .Row = struct { name: CallText.Tool, server: CallText.Server },
+        .cardinality = .{ .at_most = @import("../../tool_name.zig").max_tools },
+    });
+
+    pub fn readServers(r: anytype, operation: u64) !*Servers.Result {
+        const keys = try r.declarationArena().create(Servers.Args.Buffer);
+        keys.* = .{};
+        for (0..Servers.Args.max) |ordinal| keys.add(.{ .operation = operation, .ordinal = ordinal });
+        const servers = try r.declarationArena().create(Servers.Result);
+        servers.* = .{};
+        r.read(Servers, keys.args(), servers);
+        return servers;
+    }
+
+    pub fn serverName(servers: ?*const Servers.Result, tool: []const u8) !?CallText.Server {
+        const saved = servers orelse return error.CorruptStore;
+        for (saved.slice()) |*row| if (row.name.eql(tool)) return row.server;
+        return null;
     }
 
     pub fn validate(self: *const Approval) !void {
@@ -45,13 +67,16 @@ pub const Approval = struct {
 
 const upward = rsql.Write(.{
     .sql = "INSERT INTO session_mail(sender_ref,sender_birth,target_ref,target_birth,outbox_id,kind,content_id) " ++
-        "SELECT session_ref,birth_id,parent_ref,parent_seq,?2,?3,?4 FROM session WHERE session_ref=?1 AND parent_ref IS NOT NULL",
-    .Args = struct { sender: Ref, id: u64, kind: protocol.Kind, content_id: u64 },
+        "SELECT r.session,s.birth_id,s.parent_ref,s.parent_seq,r.id,r.kind,r.content_id FROM @rows(?1) r JOIN session s ON s.session_ref=r.session WHERE s.parent_ref IS NOT NULL LIMIT 1",
+    .Args = rsql.RowListOf(struct { session: [session_id.bytes]u8, id: u64, kind: protocol.Kind, content_id: u64 }, 1),
     .expect = .{ .at_most = 1 },
 });
 
 fn publishParent(r: anytype, sender: [session_id.bytes]u8, kind: protocol.Kind, id: u64) !void {
-    r.write(upward, .{ .sender = .{ .bytes = sender, .len = session_id.bytes }, .id = try r.identity(.outbox_id), .kind = kind, .content_id = id });
+    const rows = try r.declarationArena().create(upward.Args.Buffer);
+    rows.* = .{};
+    rows.add(.{ .session = sender, .id = try r.identity(.outbox_id), .kind = kind, .content_id = id });
+    r.write(upward, rows.args());
 }
 
 const position_mail = rsql.Write(.{

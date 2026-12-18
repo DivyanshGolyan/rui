@@ -962,7 +962,7 @@ pub fn Plan(comptime T: type) type {
 
         fn reconcile(r: *Resumable) !void {
             if (!moves) return;
-            if (@import("builtin").is_test and r.writer.store.usesSessionMail()) return T.Reconcile.fromEdges(&r.writer, r.unknown[0..r.pending], Head.ObligationStatement);
+            if (!@import("builtin").is_test or r.writer.store.usesSessionMail()) return T.Reconcile.fromEdges(&r.writer, r.unknown[0..r.pending], Head.ObligationStatement);
             const crossing = r.writer.cross(.ancestor_reconcile);
             defer _ = r.writer.cross(crossing);
             try T.Reconcile.run(&r.writer, r.unknown[0..r.pending], Head.ObligationStatement);

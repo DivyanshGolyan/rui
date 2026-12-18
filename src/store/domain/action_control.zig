@@ -119,7 +119,8 @@ pub const Control = struct {
         };
         const request = t.requestValue();
         const at = ran orelse {
-            command_domain.lookupCommand(r, request.key.slice(), &t.saved);
+            r.resetDeclarations();
+            try command_domain.lookupMutation(r, request.key.slice(), &t.saved);
             if (session_id.valid(request.session.slice())) r.read(target, .{ .session = request.session.slice() }, &t.receiver);
             if (validId(request.action_id)) {
                 r.read(facts, action_domain.CoreNames.of().args(.{ .action_id = request.action_id }), &t.action);

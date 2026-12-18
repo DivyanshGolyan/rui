@@ -35,7 +35,7 @@ fn registeredSql(comptime session: []const u8, comptime birth: []const u8) []con
 }
 
 fn heldSql(comptime session: []const u8, comptime birth: []const u8) []const u8 {
-    return "(SELECT min(p.since) FROM pending_child_result p WHERE p.target_ref=" ++ session ++ " AND p.target_birth=" ++ birth ++ ")";
+    return "(SELECT min(p.since) FROM pending_child_result p WHERE p.delivered IS NULL AND p.target_ref=" ++ session ++ " AND p.target_birth=" ++ birth ++ ")";
 }
 
 pub fn remainingSql(comptime session: []const u8, comptime birth: []const u8) []const u8 {
@@ -239,7 +239,6 @@ fn decide(found: anytype) ?Update {
 
 pub const ReconcileSet = struct {
     pub const Read = rsql.Read(.{
-        .loop_debt = true,
         .sql = "SELECT k.id,s.session_ref,s.workspace_key" ++ fact_columns ++
             "FROM @rows(?1) k JOIN session s ON s.session_ref=k.session",
         .Args = rsql.RowList(struct { id: u64, session: change_ring.Id }),
@@ -264,6 +263,7 @@ pub const ReconcileSet = struct {
     fn edgeFacts(comptime custody: bool) type {
         const held = if (custody) heldSql("s.session_ref", "s.birth_id") else "NULL";
         return rsql.Read(.{
+            .loop_debt = true,
             .sql = "SELECT k.id,s.session_ref,s.workspace_key,s.birth_id,s.parent_seq" ++ localColumns("session_ref=s.session_ref AND ") ++
                 registeredSql("s.session_ref", "s.birth_id") ++ " AS child," ++ held ++ " AS held " ++
                 "FROM @rows(?1) k JOIN session s ON s.session_ref=k.session",

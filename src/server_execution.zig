@@ -1550,13 +1550,14 @@ const NativeTurn = struct {
         return runsBash(&self.run.slots) or self.mcp.any() or self.run.mcp_tools.first != null or (if (self.images) |images| images.any() else false) or (if (self.watches) |watches| watches.any() else false);
     }
 
-    pub noinline fn deliverOnePeerMessage(self: *NativeTurn) error{Fence}!bool {
+    pub noinline fn pollMail(self: *NativeTurn) error{Fence}!bool {
         const store = self.run.shared.store;
-        const mail = (store.nextDelivery() catch |err| return self.deliveryFailure(err)) orelse return false;
-        return deliverPeerMessage(self.run, &mail) catch |err| switch (err) {
-            error.OutOfMemory => false,
-            else => self.deliveryFailure(err),
+        const progress = store.pollMail(bindMail, self.run.shared.probes.storeFaults(.action_result)) catch |err| switch (err) {
+            error.OutOfMemory => return false,
+            else => return self.deliveryFailure(err),
         };
+        if (progress.stopped) self.run.shared.lifecycle.noteControlsChanged();
+        return progress.more;
     }
 
     fn deliveryFailure(self: *NativeTurn, err: anyerror) error{Fence} {
@@ -2568,37 +2569,8 @@ noinline fn runMessageDecline(run: *Run, action_id: u64, session: []const u8) ex
     }
 }
 
-noinline fn deliverPeerMessage(run: *Run, mail: *const store_module.Delivery) !bool {
-    const store = run.shared.store;
-    const faults = run.shared.probes.storeFaults(.action_result);
-    var arena: std.heap.ArenaAllocator = .init(run.shared.allocator);
-    defer arena.deinit();
-    const receipt = switch (mail.row.kind) {
-        .stop => store.receiveStop(mail, faults),
-        .approval => try store.receiveApproval(mail, faults),
-        .create => store.receiveCreateMail(mail, faults),
-        .message => blk: {
-            if (try store.readReceipt(mail)) |saved| return store.recordReceipt(saved, faults);
-            const text = try store.readPeerMessage(arena.allocator(), mail);
-            const captured = try session_skills.bindTo(arena.allocator(), run.shared.io, store, mail.target(), .{ .bytes = text });
-            break :blk try store.receiveAgentMessage(mail, text, if (captured) |*value| value else null, faults);
-        },
-        .ending, .input, .event, .owed => blk: {
-            const answer = if (mail.ending) |*ending| ending.answer else null;
-            const captured = if (answer) |reference|
-                try session_skills.bindTo(arena.allocator(), run.shared.io, store, mail.target(), .{ .stored = .{ .store = store, .reference = reference } })
-            else
-                null;
-            break :blk try store.receiveEnding(mail, if (captured) |*value| value else null, faults);
-        },
-    };
-    switch (receipt) {
-        .applied => if (mail.row.kind == .stop) run.shared.lifecycle.noteControlsChanged(),
-        .replayed, .gone => {},
-        .deferred => return false,
-        .conflict, .infrastructure_failure => return error.CanonicalStoreFailure,
-    }
-    return store.acknowledgeDelivery(mail, faults);
+fn bindMail(arena: std.mem.Allocator, store: *store_module.Store, target: []const u8, reference: store_module.ContentReference) !?store_module.MessageCapture {
+    return session_skills.bindTo(arena, store.io, store, target, .{ .stored = .{ .store = store, .reference = reference } });
 }
 
 noinline fn runMessageAgent(run: *Run, input: *const store_module.CoreActionInput) execution_turn.Admission {
@@ -2609,24 +2581,14 @@ noinline fn runMessageAgent(run: *Run, input: *const store_module.CoreActionInpu
         if (err != error.OutOfMemory) run.shared.lifecycle.fenceDispatch("core tool input", err);
         return .retry_later;
     };
-    const sent = store.sendAgentMessage(input.binding, message.id.slice(), run.shared.probes.storeFaults(.action_result)) catch |err| switch (err) {
+    _ = store.postAgentMessage(input.binding, message.id.slice(), message.text, run.shared.probes.storeFaults(.action_result)) catch |err| switch (err) {
         error.StaleActionAttemptBinding => return .admitted,
         else => {
             run.shared.lifecycle.fenceDispatch("core tool command", err);
             return .retry_later;
         },
     };
-    if (sent == .queued) deliverThrough(run, sent.queued) catch |err| {
-        if (err != error.OutOfMemory) run.shared.lifecycle.fenceDispatch("Session delivery", err);
-    };
     return .admitted;
-}
-
-fn deliverThrough(run: *Run, address: @FieldType(store_module.SendResult, "queued")) !void {
-    for (0..execution_turn.peer_delivery_limit) |_| {
-        const mail = try run.shared.store.nextDeliveryOnPair(address) orelse return;
-        if (!try deliverPeerMessage(run, &mail) or mail.row.outbox_id.get() == address.id) return;
-    }
 }
 
 noinline fn runFindTools(run: *Run, input: *const store_module.CoreActionInput) execution_turn.Admission {
@@ -6417,37 +6379,41 @@ test "message_agent live delivery drains the older pair head and the pump resume
     _ = try storage.sendAgentMessage(first, target.slice(), .{});
     const second = (try storage.nextCoreWork(.fromFree(1, true))).?.action;
     try std.testing.expectEqual(.admitted, runMessageAgent(&dispatch, &second));
-    try std.testing.expect(try storage.nextDelivery() == null);
+    while (try native.pollMail()) {}
     const count = testing.queryU64;
-    try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_outbox WHERE answer=1", .{}));
+    try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='message' AND delivered=1", .{}));
     try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM context_capture WHERE name='demo' AND session_ref=?1", .{target.slice()}));
 
     _ = try storage.sendAgentMessage((try storage.nextCoreWork(.fromFree(1, true))).?.action.binding, target.slice(), .{});
     try storage.close();
     try testing.testingSqliteStore(&storage, &tmp, io);
-    try std.testing.expect(try native.deliverOnePeerMessage());
+    try std.testing.expect(try native.pollMail());
     try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM context_capture WHERE name='demo' AND session_ref=?1", .{target.slice()}));
     _ = try storage.sendAgentMessage((try storage.nextCoreWork(.fromFree(1, true))).?.action.binding, target.slice(), .{});
-    const mail = (try storage.nextDelivery()).?;
-    try std.testing.expectEqual(.applied, try testing.applyMessage(&storage, &mail, null, .{}));
+    try std.testing.expect(try native.pollMail());
+    try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='reply' AND delivered IS NULL", .{}));
     try storage.close();
     try testing.testingSqliteStore(&storage, &tmp, io);
-    try testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{mail.arguments.?.content_id});
-    try std.testing.expect(try native.deliverOnePeerMessage());
-    try std.testing.expect(!try native.deliverOnePeerMessage());
+    while (try native.pollMail()) {}
     try std.testing.expectEqual(4, try count(&storage, "SELECT count(*) FROM admission WHERE sender_session_ref=?1", .{caller.slice()}));
     try std.testing.expectEqual(4, try count(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='succeeded'", .{}));
     try std.testing.expect(host.lifecycle.launchAllowed());
 }
 
-test "stop delivery fences dispatch on a conflicting receipt and still fences after restart" {
+test "stop delivery fences dispatch on a damaged frame and still fences after restart" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: store_module.Store = undefined;
     const case: store_module.testing.Case = .{ .engine = .sqlite };
     try store_module.testing.testingStore(&case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    _ = try store_module.testingConflictingStop(&storage);
+    const testing = store_module.testing;
+    const parent = try testing.configureTestSession(&storage, "stop-parent");
+    const child = try testing.configureTestSession(&storage, "stop-child");
+    try testing.attach(&storage, parent.slice(), child.slice());
+    const stop = try store_module.testingCompleteSessionStop("stop-conflict", parent.slice());
+    try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+    try testing.exec(&storage, "UPDATE session_mail SET inline_value=X'020000' WHERE kind='stop'", .{});
     try expectDeliveryFence(&storage);
     try storage.close();
     try store_module.testing.testingStore(&case, &storage, &tmp, std.testing.io);
@@ -6460,7 +6426,7 @@ fn expectDeliveryFence(storage: *store_module.Store) !void {
     parts.attach(&host, undefined);
     var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .custody = undefined };
     var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .mcp = undefined, .attempts = undefined, .fenced = false };
-    try std.testing.expectError(error.Fence, native.deliverOnePeerMessage());
+    try std.testing.expectError(error.Fence, native.pollMail());
     try std.testing.expect(native.fenced);
     try std.testing.expect(!host.lifecycle.launchAllowed());
 }

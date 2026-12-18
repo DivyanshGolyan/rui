@@ -61,9 +61,11 @@ pub const Hook = struct {
     abort: bool = false,
     projection: ?*command_reply.CreationConfiguration = null,
     result: ?commands.CreationResult = null,
+    admission: ?u64 = null,
     state: *State = undefined,
 
     pub fn committed(self: *Hook, count: usize) void {
+        self.admission = if (count == 0) null else self.state.installed;
         self.result = if (count == 0) null else self.state.result;
         const result = self.result orelse return;
         if (result == .configure or result == .message) {
@@ -108,7 +110,7 @@ pub const Hook = struct {
                 if (try state.more(r)) return .payload;
                 try state.decode(r, envelope.address);
                 if (envelope.gone) {
-                    birth_claim.finish(r, &state.request, state.reply.?.outcome == .aborted);
+                    birth_claim.finish(r, &state.request);
                     return .done;
                 }
                 if (state.reply != null) return state.prepareFinish(r, self.projection);
@@ -138,6 +140,7 @@ pub const Hook = struct {
 };
 
 const State = struct {
+    installed: ?u64 = null,
     id: u64 = undefined,
     metadata: content.content_metadata.Row = undefined,
     bytes: []u8 = undefined,
@@ -196,8 +199,9 @@ const State = struct {
         return .{ .content_id = id, .reference = task.reference };
     }
 
-    fn respond(self: *const State, r: anytype, batch: mail.Batch, outcome: @FieldType(codec.Reply, "outcome"), admission: ?u64) !mail.Stage {
+    fn respond(self: *State, r: anytype, batch: mail.Batch, outcome: @FieldType(codec.Reply, "outcome"), admission: ?u64) !mail.Stage {
         const value: codec.Reply = .{ .request_id = self.request.key.outbox_id, .frozen_id = self.id, .outcome = outcome, .revision = if (outcome == .created) 1 else null, .admission = admission };
+        self.installed = admission;
         try batch.reply(r, 0, .{ .small = .{ .bytes = try codec.encode(r.declarationArena(), &value) } });
         return .done;
     }
@@ -230,7 +234,7 @@ const State = struct {
         const key = &req.key;
         const reply = self.reply.?;
         const success = reply.outcome == .created;
-        birth_claim.finish(r, req, !success);
+        birth_claim.finish(r, req);
         if (self.edge.matches.count != @intFromBool(req.parent() != null)) return error.CorruptStore;
         if (!success) try self.edge.apply(r);
         if (req.action) |action| {

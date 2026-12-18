@@ -7,7 +7,6 @@ const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const reads_domain = @import("../domain/reads.zig");
 const report_domain = @import("../domain/report.zig");
-const rsql = @import("../rsql.zig");
 const sqlite = @import("../sqlite.zig");
 const store_testing = @import("../testing.zig");
 const c = sqlite.c;
@@ -20,7 +19,7 @@ const settleTwoActionsForTesting = tests.settleTwoActionsForTesting;
 const testingStore = store_testing.testingSqliteStore;
 const statementWorkSince = shared_fixtures.statementWorkSince;
 
-const reconcile_read = "SELECT " ++ rsql.session_head_columns ++ ",s.parent_ref";
+const reconcile_read = "SELECT k.id,s.session_ref,s.workspace_key,s.birth_id,s.parent_seq";
 
 const DescendantHistory = enum { settled, queued, active };
 
@@ -33,7 +32,7 @@ fn expectDescendantHistoryCost(kind: DescendantHistory) !void {
         try testingStore(&storage, &tmp, std.testing.io);
         const root = try configureTestSession(&storage, "descendant-cost-root");
         const child = try configureTestSession(&storage, "descendant-cost-child");
-        try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ root.slice(), child.slice() });
+        try store_testing.attach(&storage, root.slice(), child.slice());
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
         const seed = try std.testing.allocator.printSentinel(
             "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<{0}) " ++
@@ -58,6 +57,7 @@ fn expectDescendantHistoryCost(kind: DescendantHistory) !void {
             expected_since = if (kind == .active) 17 else 9;
             if (kind == .active) try std.testing.expect(try storage.admitNextModelAttempt(.{}) != null);
             try tests.refreshFrontierForTesting(&storage, child.slice());
+            try store_testing.drainPeerMail(&storage);
         }
         for (0..2) |pass| {
             _ = statementWorkSince(storage.sqliteDatabase());
@@ -270,7 +270,7 @@ fn reconcileReadRuns(database: *c.sqlite3) i64 {
     return runs;
 }
 
-test "a lone Session's obligation follows its own input through a Turn with no obligation read, and a tree's still reads" {
+test "local obligation reconciliation follows inputs and sends changed minima one hop" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -287,18 +287,19 @@ test "a lone Session's obligation follows its own input through a Turn with no o
     try std.testing.expectEqual(try store_testing.queryU64(&storage, admitted, .{}), try store_testing.queryU64(&storage, saved, .{lone.slice()}));
     try store_testing.settleItemsForTesting(&storage, &tmp, binding, &.{"{\"type\":\"message\",\"id\":\"lone-answer\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done.\"}]}"}, "Done.");
     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, saved, .{lone.slice()}));
-    try std.testing.expectEqual(@as(i64, 0), reconcileReadRuns(database));
+    try std.testing.expect(reconcileReadRuns(database) > 0);
 
     const child = try configureTestSession(&storage, "tree-obligation-child");
-    try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ lone.slice(), child.slice() });
+    try store_testing.attach(&storage, lone.slice(), child.slice());
     _ = statementWorkSince(database);
     try submitTestMessage(&storage, &tmp, "tree-file", "tree-message", child.slice(), "work");
     try std.testing.expect(reconcileReadRuns(database) > 0);
+    try store_testing.drainPeerMail(&storage);
     const child_admitted = try store_testing.queryU64(&storage, "SELECT admitted_at FROM admission WHERE command_key='tree-message'", .{});
     try std.testing.expectEqual(child_admitted, try store_testing.queryU64(&storage, saved, .{lone.slice()}));
 }
 
-test "a parent whose child's row a database team deleted stops owing that child's work once the Store reopens, whether its last Turn failed or finished" {
+test "a parent drops the deleted child's debt when Stop answers gone after reopen" {
     for ([_]bool{ true, false }) |failed_turn| {
         errdefer std.debug.print("failed turn {}\n", .{failed_turn});
         var tmp = std.testing.tmpDir(.{});
@@ -316,8 +317,9 @@ test "a parent whose child's row a database team deleted stops owing that child'
             try store_testing.settleItemsForTesting(&storage, &tmp, turn, &.{"{\"type\":\"message\",\"id\":\"parent-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}"}, "done");
         }
         const child = try configureTestSession(&storage, "gone-child");
-        try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
+        try store_testing.attach(&storage, parent.slice(), child.slice());
         try submitTestMessage(&storage, &tmp, "gone-child-file", "gone-child-message", child.slice(), "work");
+        try store_testing.drainPeerMail(&storage);
         const owed = "SELECT count(*) FROM session WHERE session_ref=?1 AND obligation_since IS NOT NULL";
         try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, owed, .{parent.slice()}));
         var retry: protocol.SessionRetryCommand = .{ .retry_offer = turn.turn_id };
@@ -329,8 +331,12 @@ test "a parent whose child's row a database team deleted stops owing that child'
         opened = false;
         try testingStore(&storage, &tmp, std.testing.io);
         opened = true;
+        var stop = try tests.completeSessionStop("gone-child-probe", parent.slice());
+        try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+        try store_testing.drainPeerMail(&storage);
         try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, owed, .{parent.slice()}));
         try retry.key.set("gone-child-retry");
-        try std.testing.expectEqual(failed_turn, storage.retrySession(&retry, .{}) == .accepted);
+        try std.testing.expect(storage.retrySession(&retry, .{}) != .accepted);
+        try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_child WHERE sender_ref=?1 AND retired=1", .{parent.slice()}));
     }
 }

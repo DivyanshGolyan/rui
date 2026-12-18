@@ -319,7 +319,7 @@ test "a stop cancels its Actions in pages of one resolution update and one evide
         const evidence = writes[1].count;
         try std.testing.expectEqual(@as(u64, pages), resolutions);
         try std.testing.expectEqual(@as(u64, pages), evidence);
-        const stop_statements: u64 = if (count == 0) 12 else 14 + 2 * pages;
+        const stop_statements: u64 = if (count == 0) 14 else 16 + 2 * pages;
         try std.testing.expectEqual(stop_statements + evidence, statements.count);
         try std.testing.expectEqual(@as(u64, count), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM failure_fact f JOIN action_operation a ON a.action_id=f.owner_id AND a.session_ref=f.session_ref WHERE f.owner_kind=2 AND f.edge=2 AND f.occurrence=0 AND a.resolution_code='cancelled'", .{}));
         try std.testing.expectEqual(@as(u64, count), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='cancelled'", .{}));

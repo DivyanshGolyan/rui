@@ -1,8 +1,4 @@
-pub const Step = struct {
-    sqlite_strict_only: bool = false,
-    sqlite: []const [:0]const u8,
-    mysql: []const [:0]const u8,
-};
+pub const Step = @import("migration_step.zig").Step;
 
 pub const baseline: u32 = 51;
 
@@ -3042,4 +3038,5 @@ pub const steps = [_]Step{
             "ALTER TABLE session_inbox ADD COLUMN frame_content_id BIGINT, ADD KEY(frame_content_id)",
         },
     },
+    @import("mail_upgrade.zig").switch_step,
 };

@@ -1,7 +1,7 @@
-const Field = @import("domain/content.zig").Field;
-const Step = @import("migrations.zig").Step;
+const Field = @import("content_sql.zig");
+const Step = @import("migration_step.zig").Step;
 const Encoding = @import("mail_upgrade_value.zig").Encoding;
-const confirms = @import("domain/turn.zig").TurnOutcome.confirmsParentSql("t");
+const confirms = @import("mail_upgrade_value.zig").confirms;
 
 pub const conversion: Step = .{ .sqlite = statements(false), .mysql = statements(true) };
 
@@ -167,7 +167,9 @@ fn publish(comptime mysql: bool) []const [:0]const u8 {
         "UPDATE session_inbox SET frame_content_id=(SELECT c.content_id FROM upgrade_values v " ++ content_match ++ " WHERE v.fresh=-session_inbox.inbox_id) WHERE frame_content_id IS NULL AND position IS NOT NULL",
         temp ++ "upgrade_ready AS SELECT q.*,CASE q.kind WHEN 'stop' THEN " ++ E.stop ++ " WHEN 'owed' THEN " ++ E.owed ++ " WHEN 'message' THEN " ++ E.message ++
             " WHEN 'reply' THEN CASE WHEN q.parent_operation_id IS NULL THEN " ++ E.gone ++ " ELSE " ++ E.answer ++ " END END AS frame,CASE WHEN v.private=1 THEN c.content_id END AS retained " ++
-            "FROM upgrade_send q LEFT JOIN upgrade_values v ON v.fresh=q.fresh " ++ content_match,
+            "FROM upgrade_send q LEFT JOIN upgrade_values v ON v.fresh=q.fresh " ++ content_match ++
+            " LEFT JOIN (SELECT sender_ref,sender_seq,old_id FROM upgrade_work WHERE kind='stop' AND sender_ref=origin_ref AND sender_seq=origin_seq AND old_id=cause_position " ++
+            "GROUP BY sender_ref,sender_seq,old_id HAVING count(*)>1) broadcast ON q.kind='stop' AND broadcast.sender_ref=q.sender_ref AND broadcast.sender_seq=q.sender_seq AND broadcast.old_id=q.old_id",
         reject("InvalidUpgradePayload", "EXISTS(SELECT 1 FROM upgrade_ready WHERE (frame IS NULL)=(retained IS NULL) OR length(frame)>256 OR (kind='stop' AND origin_seq=0) OR (kind='reply' AND parent_operation_id IS NOT NULL AND ((code IN ('skill_text_invalid','skill_file_too_large','skill_file_unavailable'))<>(diagnostic IS NOT NULL) OR length(diagnostic)>120)))"),
         "INSERT INTO session_mail(sender_ref,sender_birth,target_ref,target_birth,outbox_id,kind,inline_value,content_id) SELECT CASE WHEN phase=1 THEN target_ref ELSE sender_ref END,CASE WHEN phase=1 THEN target_seq ELSE sender_seq END," ++
             "CASE WHEN phase=1 THEN sender_ref ELSE target_ref END,CASE WHEN phase=1 THEN sender_seq ELSE target_seq END,fresh,kind,frame,retained FROM upgrade_ready",
@@ -204,3 +206,20 @@ pub const release_source: Step = .{
         "DEALLOCATE PREPARE rui_inbox",
     },
 };
+
+pub const switch_step: Step = .{
+    .sqlite = conversion.sqlite ++ release_source.sqlite ++ pendingIndexes(false),
+    .mysql = release_source.mysql ++ pendingIndexes(true) ++ &[_][:0]const u8{"START TRANSACTION"} ++ conversion.mysql ++ &[_][:0]const u8{"COMMIT"},
+};
+
+fn pendingIndexes(comptime mysql: bool) []const [:0]const u8 {
+    const flag = if (mysql) "TINYINT" else "INTEGER CHECK(delivered IS NULL OR delivered IN (0,1))";
+    return &.{
+        "ALTER TABLE session_mail ADD COLUMN delivered " ++ flag,
+        "ALTER TABLE pending_child_result ADD COLUMN delivered " ++ flag,
+        "DROP INDEX session_mail_target" ++ (if (mysql) " ON session_mail" else ""),
+        "DROP INDEX pending_child_result_order" ++ (if (mysql) " ON pending_child_result" else ""),
+        "CREATE INDEX session_mail_target ON session_mail(delivered,target_ref,sender_ref,outbox_id)",
+        "CREATE INDEX pending_child_result_order ON pending_child_result(delivered,target_ref,target_birth,order_id)",
+    };
+}

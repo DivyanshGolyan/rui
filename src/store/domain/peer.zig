@@ -45,6 +45,7 @@ pub fn propagate(a: anytype, sender: *const [session_id.bytes]u8, seq: u64, posi
     if (count == 0) return;
     if (a.usesSessionMail()) {
         const cause = relay orelse StopCause{ .origin = .{ .ref = sender.*, .id = seq }, .position = position };
+        if (!cause.fan_out) return;
         a.writeCount(fan_out, .{ .sender = sender, .birth = seq, .first = try takeIds(a, count), .frame = try cause.encode() }, count);
         return;
     }

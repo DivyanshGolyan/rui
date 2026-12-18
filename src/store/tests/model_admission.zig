@@ -372,7 +372,7 @@ test "production turn preserves skipped continuation preference through actual S
                 pub fn modelPreparationOpen(self: *@This()) bool {
                     return self.preparation_open;
                 }
-                pub fn deliverOnePeerMessage(_: *@This()) error{Fence}!bool {
+                pub fn pollMail(_: *@This()) error{Fence}!bool {
                     return false;
                 }
                 pub fn recoverUncertainAction(_: *@This()) error{Fence}!bool {
@@ -720,9 +720,9 @@ test "the dispatch work read answers as each admission owner does, in every stat
             var stop = try completeSessionStop("parity-stop", caller.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             try WorkParity.core(&storage);
-            try std.testing.expect((try storage.nextDelivery()) != null);
+            try std.testing.expect((try store_testing.queryU64(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='stop'", .{})) > 0);
             try store_testing.drainPeerMail(&storage);
-            try std.testing.expect((try storage.nextDelivery()) == null);
+            try std.testing.expect((try store_testing.queryU64(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='stop'", .{})) == 0);
             try WorkParity.core(&storage);
         }
     }.run);
@@ -788,7 +788,7 @@ test "a child model handoff is superseded at stop receipt" {
             const binding = admitted.permit.binding;
             var stop = try completeSessionStop("handoff-parent-stop", parent.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-            try std.testing.expect((try storage.nextDelivery()) != null);
+            try std.testing.expect((try store_testing.queryU64(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='stop'", .{})) > 0);
             const Launch = struct {
                 fn run(calls: *usize) !void {
                     calls.* += 1;
@@ -911,10 +911,10 @@ test "two stops fan out one edge at a time across deep and wide idle families" {
                 try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
                 try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             }
-            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox", .{}));
+            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_mail WHERE kind='stop'", .{}));
             try store_testing.drainPeerMail(&storage);
             for (nodes) |node| {
-                try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE target_ref=?1 AND answer=1", .{node.slice()}));
+                try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_mail WHERE target_ref=?1 AND kind='stop' AND delivered=1", .{node.slice()}));
                 try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE session_ref=?1 AND parent_caused=1", .{node.slice()}));
             }
         }
@@ -1182,7 +1182,7 @@ test "the plain reads and the readiness rule answer what the readiness statement
             try submitTestMessage(&storage, &tmp, "idle-child-message", "idle-child-message", idle_child.slice(), "owed");
             var stop_parent = try completeSessionStop("parent-stop", parent.slice());
             try std.testing.expect(storage.stopSession(&stop_parent, .{}) == .accepted);
-            for ([_]Session{ child, idle_child }) |owed| try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE target_ref=?1 AND answer IS NULL", .{owed.slice()}));
+            for ([_]Session{ child, idle_child }) |owed| try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_mail WHERE target_ref=?1 AND kind='stop' AND delivered IS NULL", .{owed.slice()}));
             try store_testing.drainPeerMail(&storage);
 
             const sessions = [_]change_ring.Id{
@@ -1460,7 +1460,7 @@ test "the plain reads and the admission rule select what the scoped selection st
             try store_testing.attach(&storage, parent.slice(), child.slice());
             try submitTestMessage(&storage, &tmp, "child-message", "child-message", child.slice(), "owed");
             try stop(&storage, parent, "parent-stop");
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE target_ref=?1 AND answer IS NULL", .{child.slice()}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_mail WHERE target_ref=?1 AND kind='stop' AND delivered IS NULL", .{child.slice()}));
             try store_testing.drainPeerMail(&storage);
 
             const importing = try configureTestSession(&storage, "importing");
