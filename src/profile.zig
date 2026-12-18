@@ -33,8 +33,31 @@ pub fn end(started: u64, phase: Phase, attempt: u64) void {
     enqueue(phase, attempt, started, now() -| started);
 }
 
-pub fn duration(phase: Phase, attempt: u64, ns: u64) void {
-    if (enabled()) enqueue(phase, attempt, now(), ns);
+pub fn recordAttempt(started: u64, elapsed: u64, id: u64, host: ?@import("profile_header.zig").Timing) void {
+    span(started, .client_attempt, id, elapsed);
+    const timing = host orelse return span(started, .host_unavailable, id, 0);
+    span(started, .host_queue, id, timing.queue_ns);
+    span(started, .host_handler, id, timing.handler_ns);
+    span(started, .host_store, id, timing.store_ns);
+}
+
+test "profile attempt keeps supplied client spans and emits either Host measurements or a gap" {
+    testStart();
+    defer testStop();
+    const started = begin();
+    recordAttempt(started + 50, 40, 12, .{ .queue_ns = 10, .handler_ns = 20, .store_ns = 15 });
+    recordAttempt(started, 100, 13, null);
+    var batch: Batch = .{};
+    try std.testing.expectEqual(0, take(&batch));
+    try std.testing.expectEqual(6, batch.len);
+    const phases = [_]Phase{ .client_attempt, .host_queue, .host_handler, .host_store, .client_attempt, .host_unavailable };
+    const durations = [_]u64{ 40, 10, 20, 15, 100, 0 };
+    for (batch.records[0..batch.len], phases, durations, 0..) |record, phase, ns, index| {
+        try std.testing.expectEqual(phase, record.phase);
+        try std.testing.expectEqual(ns, record.duration_ns);
+        try std.testing.expectEqual(@as(u64, if (index < 4) 12 else 13), record.attempt);
+        try std.testing.expectEqual(if (index == 0) started + 50 else if (index == 4) started else 0, record.start_ns);
+    }
 }
 
 fn enqueue(phase: Phase, attempt: u64, started: u64, ns: u64) void {
@@ -110,7 +133,7 @@ test "profile bounded producer reports lost measurements and ignores disabled sp
     defer testStop();
     end(0, .paint, 0);
     end(begin(), .input_route, 0);
-    for (0..capacity) |_| duration(.host_queue, 17, 500);
+    for (0..capacity) |_| span(begin(), .host_queue, 17, 500);
     try testing.expectEqual(0, testCount(.paint));
     try testing.expectEqual(1, testCount(.input_route));
     var batch: Batch = .{};
@@ -439,7 +462,7 @@ test "profile live enable, flush on shutdown, private snapshot and restart" {
         span(prior, .host_handler, 10, 500);
         try t.expectEqual(0, testCount(.task_wait));
         try t.expectEqual(0, testCount(.host_handler));
-        duration(.host_handler, 21, 500);
+        span(begin(), .host_handler, 21, 500);
         end(begin(), .client_attempt, 21);
     }
     try start(t.io, home);

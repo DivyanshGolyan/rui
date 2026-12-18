@@ -95,11 +95,7 @@ pub const Attempt = struct {
 
     pub fn finish(self: Attempt) void {
         if (self.id == 0) return;
-        recorder.end(self.start, .client_attempt, self.id);
-        const timing = self.timing orelse return recorder.span(self.start, .host_unavailable, self.id, 0);
-        recorder.span(self.start, .host_queue, self.id, timing.queue_ns);
-        recorder.span(self.start, .host_handler, self.id, timing.handler_ns);
-        recorder.span(self.start, .host_store, self.id, timing.store_ns);
+        recorder.recordAttempt(self.start, recorder.begin() -| self.start, self.id, self.timing);
     }
 };
 

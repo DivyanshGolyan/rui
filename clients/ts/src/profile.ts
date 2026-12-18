@@ -93,8 +93,13 @@ export async function openRecorder(binary: string): Promise<Recorder | undefined
 			const start = process.hrtime.bigint();
 			return { id, finish(headers) {
 				if (stopped || closing || !stdin.writable) return;
-				if (stdin.writableNeedDrain) { dropped++; return; }
-				stdin.write(`${id},${start},${process.hrtime.bigint() - start},${retryStart}${hostFields(id, headers)}\n`);
+				const duration = process.hrtime.bigint() - start;
+				const host = hostFields(id, headers);
+				if (stdin.writableNeedDrain) {
+					dropped += (host ? 4 : 2) + Number(retryStart !== 0n);
+					return;
+				}
+				stdin.write(`${id},${start},${duration},${retryStart}${host}\n`);
 			} };
 		},
 		async close() {

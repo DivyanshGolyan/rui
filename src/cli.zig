@@ -930,7 +930,7 @@ fn readProfileStream(writer: *std.Io.Writer) !RecordingResult {
         for (buffer[0..n]) |byte| {
             if (byte == '\n') {
                 if (!profile.enabled()) return .finished;
-                if (!recordAttempt(line[0..len])) return .malformed;
+                if (!ingestTiming(line[0..len])) return .malformed;
                 len = 0;
             } else {
                 if (len == line.len) return .malformed;
@@ -942,7 +942,7 @@ fn readProfileStream(writer: *std.Io.Writer) !RecordingResult {
     return .finished;
 }
 
-fn recordAttempt(line: []const u8) bool {
+fn ingestTiming(line: []const u8) bool {
     const profile = @import("profile.zig");
     var fields: [7]u64 = undefined;
     var count: usize = 0;
@@ -965,14 +965,11 @@ fn recordAttempt(line: []const u8) bool {
     if (started == 0 or retry > started or duration > std.math.maxInt(u64) - started) return false;
     if (count == 7 and fields[6] > fields[5]) return false;
     if (retry != 0) profile.span(retry, .client_retry, attempt, started - retry);
-    profile.span(started, .client_attempt, attempt, duration);
-    if (count == 4) {
-        profile.duration(.host_unavailable, attempt, 0);
-    } else {
-        profile.duration(.host_queue, attempt, fields[4]);
-        profile.duration(.host_handler, attempt, fields[5]);
-        profile.duration(.host_store, attempt, fields[6]);
-    }
+    profile.recordAttempt(started, duration, attempt, if (count == 7) .{
+        .queue_ns = fields[4],
+        .handler_ns = fields[5],
+        .store_ns = fields[6],
+    } else null);
     return true;
 }
 
@@ -983,12 +980,12 @@ test "profile record validates the entire timing tuple before recording any phas
     for ([_][]const u8{
         "",                "1",             "0,0",              "1,2",      "0,1,2,0",                    "1,0,1,0",                    "1,2,3", "1,1,2,3", "1,1,2,0,4", "1,1,2,0,4,5",
         "1,1,2,0,4,5,6,7", "1,1,2,0,4,5,6", "1,2,3,0,4,5,text", "1,2,+3,0", "1,2,18446744073709551616,0", "1,2,18446744073709551615,0",
-    }) |line| try std.testing.expect(!recordAttempt(line));
-    try std.testing.expect(recordAttempt("0,3"));
+    }) |line| try std.testing.expect(!ingestTiming(line));
+    try std.testing.expect(ingestTiming("0,3"));
     const start = profile.begin();
     var example: [146]u8 = undefined;
-    try std.testing.expect(recordAttempt(try std.fmt.bufPrint(&example, "18446744073709551615,{d},42,0", .{start})));
-    try std.testing.expect(recordAttempt(try std.fmt.bufPrint(&example, "2,{d},43,{d},5,7,6", .{ start + 50, start })));
+    try std.testing.expect(ingestTiming(try std.fmt.bufPrint(&example, "18446744073709551615,{d},42,0", .{start})));
+    try std.testing.expect(ingestTiming(try std.fmt.bufPrint(&example, "2,{d},43,{d},5,7,6", .{ start + 50, start })));
     try std.testing.expectEqual(2, profile.testCount(.client_attempt));
     inline for (.{ .client_retry, .host_unavailable, .host_queue, .host_handler, .host_store }) |phase|
         try std.testing.expectEqual(1, profile.testCount(phase));
