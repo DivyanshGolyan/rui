@@ -120,7 +120,6 @@ pub const Connection = struct {
     probe: ?struct { client: mysql.Client, consumed: usize },
     in_start: usize,
     in_end: usize,
-    handshake: [mysql.send_buffer_min]u8,
     send_buffer: [prefix_len + batch_bytes]u8,
     writer: std.Io.Writer,
     commit_mark: usize = 0,
@@ -168,7 +167,7 @@ pub const Connection = struct {
     }
 
     fn login(self: *Connection, options: Options, refusal: *std.Io.Writer) OpenError!void {
-        defer std.crypto.secureZero(u8, &self.handshake);
+        defer std.crypto.secureZero(u8, self.send_buffer[0..mysql.send_buffer_min]);
         self.fd = -1;
         self.deadline_ms = options.deadline_ms;
         self.lost = false;
@@ -241,11 +240,11 @@ pub const Connection = struct {
         errdefer self.lost = true;
         while (true) {
             self.probe = null;
-            const step = try self.client.read(self.receiveBuffer()[self.in_start..self.in_end], &self.handshake);
+            const step = try self.client.read(self.receiveBuffer()[self.in_start..self.in_end], self.send_buffer[0..mysql.send_buffer_min]);
             self.in_start += step.consumed;
             if (step.event) |event| switch (event) {
                 .send => |n| {
-                    try self.transmit(self.handshake[0..n]);
+                    try self.transmit(self.send_buffer[0..n]);
                     self.login_sent = true;
                 },
                 .start_tls => |n| try self.startTls(n),
@@ -684,7 +683,7 @@ pub const Connection = struct {
 
     fn startTls(self: *Connection, request_len: usize) Error!void {
         if (self.in_start != self.in_end) return error.ProtocolViolation;
-        try self.sendRaw(self.handshake[0..request_len]);
+        try self.sendRaw(self.send_buffer[0..request_len]);
         const session = &self.session.?;
         while (true) {
             var wire: tls.Wire = .{ .in = self.cipher_in[0..self.cipher_len], .out = &self.cipher_out };
@@ -1275,7 +1274,7 @@ test "launch password is erased even when MySQL login options are refused" {
         .database = "db",
     }, &refusal.writer));
     for (password) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
-    for (connection.handshake) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
+    for (connection.send_buffer[0..mysql.send_buffer_min]) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
 }
 
 test "a COMMIT tail is copied after a sent, lost or dropped batch" {

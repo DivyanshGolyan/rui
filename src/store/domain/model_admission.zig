@@ -2179,7 +2179,7 @@ pub const AdmitModel = struct {
             if (answer.verdict != .committed or !starting.start.open(answer.verdict.committed.permit.binding)) return null;
             starting.start.resumeFor(&member.session);
         }
-        starting.request = .init(starting.start.view, starting.start.settings, starting.selector.slice());
+        starting.request = .init(starting.start.view, starting.start.settings, starting.selector);
         return &starting.request;
     }
 

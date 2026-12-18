@@ -775,7 +775,7 @@ fn readHistoricalSettingsHeld(self: *Store, view: *RequestPage, out: *Historical
     const entry = try store_core.enter(self, .none);
     defer entry.release();
     var scratch: SettingsQuery.Scratch = undefined;
-    var query: SettingsQuery = .{ .view = view, .out = out, .selector = self.storeId(), .scratch = &scratch };
+    var query: SettingsQuery = .{ .view = view, .out = out, .selector = &self.selector, .scratch = &scratch };
     return entry.finishSessionRead(Ordinary.attempt_binding, transition.run(&entry, SettingsQuery, &query, .{}));
 }
 
@@ -860,7 +860,7 @@ pub const SettingsQuery = struct {
 
     view: *RequestPage,
     out: *HistoricalSettings,
-    selector: []const u8,
+    selector: *const Bounded(store_path.max_bytes),
     scratch: *Scratch,
 
     pub fn step(t: *SettingsQuery, r: *transition.Round(SettingsQuery), ran: ?rounds.At) !transition.Next(SettingsQuery) {
@@ -968,7 +968,7 @@ const ReadAhead = struct {
 pub const SettingsRead = struct {
     view: *RequestPage,
     out: *HistoricalSettings,
-    selector: []const u8,
+    selector: *const Bounded(store_path.max_bytes),
     standing: model_settlement_domain.attempt_standing.Result = null,
     initial: SettingsVisitor(historical_settings) = undefined,
     repeat: SettingsVisitor(settings_only) = undefined,
@@ -976,7 +976,7 @@ pub const SettingsRead = struct {
     stored: StoredBoundary = undefined,
     ahead: ?ReadAhead = null,
 
-    pub fn init(view: *RequestPage, out: *HistoricalSettings, selector: []const u8) SettingsRead {
+    pub fn init(view: *RequestPage, out: *HistoricalSettings, selector: *const Bounded(store_path.max_bytes)) SettingsRead {
         const first = view.output_frontier == null;
         const from = if (first) view.resumes_from else null;
         view.resumes_from = null;
@@ -1074,14 +1074,14 @@ pub const SettingsRead = struct {
             .present => |found| try viewContent(view, found.content_id, &found.metadata, false),
             .unavailable => HistoricalContent.unavailable(view, ""),
         } else null;
-        out.store.set(read.selector) catch return error.CorruptStore;
+        out.store = read.selector.*;
         out.parent = row.parent_ref;
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         hash.update("rui/session-affinity/v1");
         var length: [8]u8 = undefined;
         std.mem.writeInt(u64, &length, read.selector.len, .big);
         hash.update(&length);
-        hash.update(read.selector);
+        hash.update(read.selector.slice());
         std.mem.writeInt(u64, &length, out.session.len, .big);
         hash.update(&length);
         hash.update(out.session.slice());
