@@ -111,7 +111,7 @@ fn writePresentation(out: *std.Io.Writer, presentation: tool_presentation.ToolPr
     if (presentation.publication_position) |position| try out.print(" publication_position={d}", .{position});
 }
 
-fn writeInstant(out: *std.Io.Writer, seconds: u64) std.Io.Writer.Error!void {
+pub fn writeInstant(out: *std.Io.Writer, seconds: u64) std.Io.Writer.Error!void {
     const days: i64 = @intCast(seconds / 86_400);
     const second_of_day = seconds % 86_400;
     const shifted = days + 719_468;
