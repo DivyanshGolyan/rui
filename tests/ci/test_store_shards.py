@@ -406,7 +406,7 @@ class LauncherTest(unittest.TestCase):
                             log = "store failed: exit=1 elapsed=0.2s\n" + log + "native passed: exit=0 elapsed=0.1s\n"
                             command = "sh tests/integration/check.sh safe debug parallel native store"
                         else:
-                            command = f"python3 -B tests/ci/store_shards.py run '{self.binary}' --timeout 1200"
+                            command = f"python3 -B tests/ci/store_shards.py run '{self.binary}'"
                         log += f"error: process exited with code 1\nfailed command: {command}\n"
                         # GitHub: hosted logs prefix every line with a timestamp.
                         log = "\n".join("2026-11-16T20:00:00Z " + line for line in log.splitlines()) + "\n"

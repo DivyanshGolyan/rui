@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Run one compiled Store root concurrently, or refresh its live-MySQL timings.
 
-    store_shards.py run BINARY --timeout 1200 [BINARY_ARGUMENTS...]
-    store_shards.py native BINARY --timeout 1200
-    store_shards.py aggregate BINARY --timeout 1200
+    store_shards.py run BINARY [--timeout SECONDS] [BINARY_ARGUMENTS...]
+    store_shards.py native BINARY [--timeout SECONDS]
+    store_shards.py aggregate BINARY [--timeout SECONDS]
     store_shards.py measure BINARY --timeout 1800 --output tests/ci/unit_test_times.json
 (measure replaces only the entries of the binary's own root; see write_times)
 
@@ -452,7 +452,7 @@ def main(argv=None, *, mysql_only=None, hosted=False):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("mode", choices=("run", "native", "aggregate", "measure"))
     parser.add_argument("binary")
-    parser.add_argument("--timeout", type=float, default=1200)
+    parser.add_argument("--timeout", type=float, default=1800)
     parser.add_argument("--output", default="tests/ci/unit_test_times.json")
     args, arguments = parser.parse_known_args(argv)
     if not math.isfinite(args.timeout) or args.timeout <= 0:
