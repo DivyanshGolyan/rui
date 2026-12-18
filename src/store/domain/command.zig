@@ -1479,7 +1479,7 @@ pub const ReceiveCreate = struct {
                 }
                 if (ran == .publication) {
                     t.work = .{ .install = try .start(r, payload.request, try t.publication.at(0)) };
-                    return .{ .round = .install };
+                    if (payload.task != null) return .{ .round = .install };
                 }
                 if (try t.work.install.next(r, payload.request, payload.task)) return .{ .round = .install };
             },
