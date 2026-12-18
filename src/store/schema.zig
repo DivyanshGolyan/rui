@@ -1489,7 +1489,7 @@ const rebuilt_tables = [_]struct { name: []const u8, step: u32 }{
     .{ .name = "context_capture", .step = 118 },
     .{ .name = "action_value", .step = 118 },
     .{ .name = "turn", .step = 141 },
-    .{ .name = "session", .step = 154 },
+    .{ .name = "session", .step = 173 },
     .{ .name = "session_revision", .step = 154 },
     .{ .name = "conversation_entry", .step = 151 },
     .{ .name = "model_call", .step = 154 },
@@ -2312,7 +2312,8 @@ fn withoutDroppedColumns(allocator: std.mem.Allocator, statement: []const u8, en
     while (lines.next()) |line| {
         if (!droppedAfter(later, engine, table, line)) {
             if (!first) try kept.append(allocator, '\n');
-            if (modifiedAfter(later, engine, table, line)) |definition| {
+            if (try modifiedAfter(allocator, later, engine, table, line)) |definition| {
+                defer allocator.free(definition);
                 try kept.append(allocator, ' ');
                 try kept.appendSlice(allocator, definition);
                 if (std.mem.endsWith(u8, line, ",")) try kept.append(allocator, ',');
@@ -2326,7 +2327,7 @@ fn withoutDroppedColumns(allocator: std.mem.Allocator, statement: []const u8, en
     return kept.toOwnedSlice(allocator);
 }
 
-fn modifiedAfter(later: []const Migration, engine: Engine, table: []const u8, line: []const u8) ?[]const u8 {
+fn modifiedAfter(allocator: std.mem.Allocator, later: []const Migration, engine: Engine, table: []const u8, line: []const u8) !?[]u8 {
     if (line.len == 0 or line[0] != ' ') return null;
     const column = std.mem.sliceTo(std.mem.trimStart(u8, line, " "), ' ');
     if (column.len == 0) return null;
@@ -2341,12 +2342,20 @@ fn modifiedAfter(later: []const Migration, engine: Engine, table: []const u8, li
         var clauses = std.mem.splitSequence(u8, statement[prefix.len + table.len ..], ",");
         while (clauses.next()) |clause| {
             const trimmed = std.mem.trim(u8, clause, " ");
+            const rename = "RENAME COLUMN ";
+            if (std.mem.startsWith(u8, trimmed, rename)) {
+                var names = std.mem.splitSequence(u8, trimmed[rename.len..], " TO ");
+                if (std.mem.eql(u8, names.first(), column)) {
+                    const original = definition orelse std.mem.trim(u8, line, " ,");
+                    return try std.mem.replaceOwned(u8, allocator, original, column, names.next() orelse return error.InvalidRename);
+                }
+            }
             if (!std.mem.startsWith(u8, trimmed, "MODIFY ")) continue;
             const modified = trimmed["MODIFY ".len..];
             if (std.mem.eql(u8, std.mem.sliceTo(modified, ' '), column)) definition = modified;
         }
     };
-    return definition;
+    return if (definition) |modified| try allocator.dupe(u8, modified) else null;
 }
 
 const mysql_table_suffix = ") ENGINE=InnoDB ";
