@@ -10,7 +10,7 @@ const CHILD = "ch1ld1";
 function ending(position: string, session: string, turn: string): ReturnType<typeof activityPage>["items"][number] {
 	return {
 		position, ordinal: "0", at: position,
-		value: { turn_ended: { session, turn, operation: turn, ending: "done", code: "done", content: null, report: null } },
+		value: { turn_ended: { timer_source: null, chatgpt: false, diagnostic: null, session, turn, operation: turn, ending: "done", code: "done", content: null, report: null } },
 	};
 }
 

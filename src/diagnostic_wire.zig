@@ -136,8 +136,7 @@ pub fn writeRows(out: *std.Io.Writer, rows: []const read.Row, token: ?address.To
     try protocol.writeShape(out, page_head, .{});
     for (rows, 0..) |row, i| {
         if (i != 0) try out.writeByte(',');
-        const key = Key.of(row.subject);
-        try protocol.writeShape(out, row_shape, .{ row.observed_at, key.owner, key.id, key.occurrence, row.retry_due_ms, row.claimed, row.settled, if (row.evidence) |e| EvidenceJson{ .value = e } else null });
+        try (RowJson{ .value = row }).writeJson(out);
     }
     try protocol.writeShape(out, page_tail, .{if (token) |*t| t.slice() else null});
 }
@@ -152,7 +151,24 @@ fn timestamp(value: Decimal) !u64 {
     return n;
 }
 
-const WireRow = struct {
+pub const RowJson = struct {
+    value: read.Row,
+    pub const openapi_name = "DiagnosticRow";
+    pub const json_shape = row_shape;
+    pub const max_json_bytes = protocol.shapeBytes(row_shape);
+
+    pub fn optional(value: ?read.Row) ?RowJson {
+        return if (value) |row| .{ .value = row } else null;
+    }
+
+    pub fn writeJson(self: RowJson, out: *std.Io.Writer) !void {
+        const row = self.value;
+        const key = Key.of(row.subject);
+        try protocol.writeShape(out, row_shape, .{ row.observed_at, key.owner, key.id, key.occurrence, row.retry_due_ms, row.claimed, row.settled, if (row.evidence) |e| EvidenceJson{ .value = e } else null });
+    }
+};
+
+pub const WireRow = struct {
     observed_at: Decimal,
     owner: field.JsonEnum(address.Owner),
     id: Decimal,
@@ -162,7 +178,7 @@ const WireRow = struct {
     settled: bool,
     evidence: ?EvidenceJson.Wire,
 
-    fn parse(self: *const WireRow) !read.Row {
+    pub fn parse(self: *const WireRow) !read.Row {
         const key: Key = .{ .owner = self.owner.value, .id = try field.decimalId(self.id, false), .occurrence = try field.decimalId(self.occurrence, true) };
         const subject = key.subjectOf() catch return error.InvalidResponse;
         if (!self.settled and !self.claimed) return error.InvalidResponse;

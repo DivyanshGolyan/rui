@@ -156,6 +156,8 @@ pub const read_failures = .{
     .{ call_outcomes, error.CallReadFailed },
     .{ operation_outcome, error.CallReadFailed },
     .{ queued, error.ActivityReadFailed },
+    .{ ending_details, error.ActivityReadFailed },
+    .{ action_details, error.ActivityReadFailed },
 } ++ report_domain.work_failures;
 
 fn runRows(a: anytype) !void {
@@ -1936,6 +1938,7 @@ pub const ItemRead = struct {
                         if (read.kind == 3) a.read(answer_entry, .{ .session = session, .position = read.position, .end = end }, &content.answer);
                         if (read.kind == 5) {
                             item.value = .{ .tool_result = undefined };
+                            item.value.tool_result.diagnostic = null;
                             content.presentation = .init(content.read.content.tool_operation.?, read.ordinal - 1, read.position, &item.value.tool_result.presentation);
                             content.presentation.queue(a);
                         }
@@ -2235,6 +2238,76 @@ pub const ItemRead = struct {
 const Located = struct { id: i64, value: content_value.Value };
 const ItemProjection = struct { content: ?Located, linked_description: bool };
 
+const diagnostic = @import("diagnostic.zig");
+const diagnostic_read = @import("../../diagnostic_read.zig");
+const Payload = rsql.Blob(@import("../../diagnostic.zig").Evidence.encoded_len);
+const page_size = activity_read.ActivityPage.items;
+const SessionId = @import("../../change_ring.zig").Id;
+
+const timer_source = "LEFT JOIN action_value v ON v.admission_id=t.first_admission_id AND r.revision IS NOT NULL " ++
+    "AND EXISTS(SELECT 1 FROM admission m " ++
+    "JOIN action_operation action ON action.action_id=v.action_id AND action.session_ref=m.session_ref " ++
+    "JOIN model_call operation ON operation.operation_id=action.parent_operation_id AND operation.session_ref=m.session_ref " ++
+    "WHERE m.admission_id=v.admission_id AND m.content_id=v.content_id AND m.admission_id=o.input_cutoff AND m.turn_id=t.turn_id AND m.session_ref=t.session_ref " ++
+    "AND m.source_kind=4 AND m.retry_turn_id IS NULL AND m.source_action_id IS NULL AND action.background_position IS NOT NULL " ++
+    "AND o.purpose=0 AND o.import_ordinal IS NULL AND operation.import_ordinal IS NULL " ++
+    "AND NOT EXISTS(SELECT 1 FROM admission other @index(admission_session_order) WHERE other.session_ref=m.session_ref " ++
+    "AND other.turn_id=m.turn_id AND other.admission_id<=o.input_cutoff AND other.admission_id<>m.admission_id) " ++
+    "AND EXISTS(" ++ action_domain.offeredCallSelectSql("action", "operation", "1") ++ " AND tool_call.session_ref=m.session_ref AND " ++
+    tool_record.sql.runnerTest("tool.owner", "tool.name", .timer) ++ ")) ";
+
+const ending_details = rsql.Read(.{
+    .sql = "SELECT k.slot,o.attempt_ordinal,CASE WHEN r.provider IN ('codex','chatgpt') THEN r.provider END AS provider,v.action_id,v.ordinal,o.settings_revision,f.observed_at," ++
+        "CASE WHEN @octets(f.facts_v1)=64 THEN f.facts_v1 END AS payload,c.edge IS NOT NULL AS paired," ++
+        "CASE WHEN @octets(c.facts_v1)=64 THEN c.facts_v1 END AS claim " ++
+        "FROM @rows(?1) k JOIN model_call o ON o.operation_id=k.operation_id AND o.session_ref=k.session " ++
+        "JOIN turn t ON t.turn_id=o.turn_id AND t.session_ref=o.session_ref AND t.operation_id=o.operation_id " ++
+        "JOIN session s ON s.session_ref=o.session_ref LEFT JOIN session_revision r ON r.session_ref=s.session_ref AND r.revision=o.settings_revision " ++ timer_source ++
+        "LEFT JOIN failure_fact f ON f.session_ref=s.session_ref AND f.session_created_seq=s.created_seq AND f.owner_kind=1 " ++
+        "AND f.owner_id=o.operation_id AND f.occurrence=o.attempt_ordinal AND f.edge=2 AND f.retry_due_ms IS NULL " ++
+        "LEFT JOIN failure_fact c ON c.session_ref=f.session_ref AND c.session_created_seq=f.session_created_seq " ++
+        "AND c.owner_kind=f.owner_kind AND c.owner_id=f.owner_id AND c.occurrence=f.occurrence AND c.edge=1",
+    .Args = rsql.RowListOf(struct { slot: u64, session: SessionId, operation_id: u64 }, page_size),
+    .Row = struct { slot: u64, attempt_ordinal: u64, provider: ?connection.Name, action_id: ?u64, ordinal: ?u64, settings_revision: u64, observed_at: ?u64, payload: ?Payload, paired: bool, claim: ?Payload },
+    .cardinality = .each,
+});
+
+const action_details = rsql.Read(.{
+    .sql = "SELECT k.slot,f.owner_id,f.occurrence,f.edge,f.observed_at,CASE WHEN @octets(f.facts_v1)=64 THEN f.facts_v1 END AS payload " ++
+        "FROM @rows(?1) k JOIN action_operation action ON action.action_id=k.action_id AND action.session_ref=k.session " ++
+        "JOIN session s ON s.session_ref=action.session_ref JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
+        "AND operation.session_ref=action.session_ref " ++ action_domain.frozen_join ++
+        "JOIN failure_fact f ON f.session_ref=s.session_ref AND f.session_created_seq=s.created_seq AND f.owner_kind=2 AND f.owner_id=action.action_id " ++
+        "AND f.occurrence=" ++ action_domain.occurrenceSql() ++
+        " AND f.edge=" ++ action_domain.edgeSql() ++ " " ++
+        "WHERE action.acceptance_position IS NOT NULL AND action.background_position IS NULL AND action.resolution_code<>'succeeded'",
+    .Args = rsql.RowListOf(struct { slot: u64, session: SessionId, action_id: u64 }, page_size),
+    .Row = struct { slot: u64, owner_id: u64, occurrence: u64, edge: u8, observed_at: u64, payload: ?Payload },
+    .cardinality = .each,
+});
+
+fn attachDetails(items: []activity_facts.Item, endings: []const ending_details.Row, results: []const action_details.Row) void {
+    for (endings) |*row| {
+        const ending = &items[row.slot].value.turn_ended;
+        if (row.action_id) |action_id| if (row.ordinal) |ordinal| {
+            ending.timer_source = .{ .action_id = action_id, .ordinal = ordinal, .settings_revision = row.settings_revision };
+        };
+        ending.timer_update = ending.timer_source != null;
+        ending.chatgpt = if (row.provider) |provider| connection.reservedName(provider.slice()) else false;
+        const subject: diagnostic_read.Subject = .{ .model = .{ .operation = ending.operation, .attempt = row.attempt_ordinal } };
+        if (!subject.valid()) continue;
+        const observed_at = row.observed_at orelse continue;
+        const evidence = diagnostic.settledEvidence(row.payload, row.paired, row.claim) orelse continue;
+        ending.diagnostic = .{ .subject = subject, .observed_at = observed_at, .claimed = row.paired, .evidence = evidence };
+    }
+    for (results) |*row| {
+        const subject: diagnostic_read.Subject = .{ .action = .{ .id = row.owner_id, .occurrence = row.occurrence, .edge = std.enums.fromInt(diagnostic_read.ActionEdge, row.edge) orelse continue } };
+        if (!subject.valid()) continue;
+        const evidence = diagnostic.settledEvidence(row.payload, false, null) orelse continue;
+        items[row.slot].value.tool_result.diagnostic = .{ .subject = subject, .observed_at = row.observed_at, .evidence = evidence };
+    }
+}
+
 const ActivityItemReads = struct {
     items: [activity_read.ActivityPage.items]ItemRead = undefined,
     model_call: model_call_row.Row = undefined,
@@ -2248,6 +2321,10 @@ noinline fn readItems(comptime max: usize, a: anytype, session: []const u8, end:
         read.* = .{ .position = place.position, .ordinal = place.ordinal, .field = place.field, .item = item };
         if (place.reasoning) |fact| try read.take(fact);
     }
+    var models: ending_details.Args.Buffer = .{};
+    var actions: action_details.Args.Buffer = .{};
+    var endings: Collected(ending_details.Row, page_size) = .{};
+    var results: Collected(action_details.Row, page_size) = .{};
     var round: u8 = 0;
     while (true) : (round += 1) {
         var busy = round == 0;
@@ -2260,6 +2337,23 @@ noinline fn readItems(comptime max: usize, a: anytype, session: []const u8, end:
         if (calls) |activity| if (activity.queue(a, round)) {
             busy = true;
         };
+        if (max == page_size and calls != null and round == 2 and session_id.valid(session)) {
+            const id = session[0..session_id.bytes].*;
+            for (reads[0..at.len], 0..) |*read, slot| switch (read.kind) {
+                6 => {
+                    const ending = &items[slot].value.turn_ended;
+                    if (ending.ending.sign() == .failed and std.mem.eql(u8, ending.session.slice(), session))
+                        models.add(.{ .slot = slot, .session = id, .operation_id = ending.operation });
+                },
+                5 => if (read.state.content.read.content.owner) |owner| {
+                    if (owner == .action) actions.add(.{ .slot = slot, .session = id, .action_id = owner.action });
+                },
+                else => {},
+            };
+            if (models.count != 0) a.readEach(ending_details, models.args(), models.count, &endings);
+            if (actions.count != 0) a.readEach(action_details, actions.args(), actions.count, &results);
+            busy = busy or models.count != 0 or actions.count != 0;
+        }
         if (!busy) break;
         try runRows(a);
         for (reads[0..at.len]) |*read| if (!read.done) {
@@ -2274,6 +2368,7 @@ noinline fn readItems(comptime max: usize, a: anytype, session: []const u8, end:
         };
         if (calls) |activity| try activity.take(round);
     }
+    if (max == page_size) attachDetails(items, endings.slice(), results.slice());
     if (projection) |first| first.* = reads[0].projected();
 }
 

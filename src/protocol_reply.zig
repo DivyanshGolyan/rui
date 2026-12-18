@@ -69,7 +69,7 @@ pub const ActivityPage = struct {
         const Fact = protocol.ActivityItem;
         const Message = struct { admission: JsonString(20), key: JsonString(protocol.max_key_bytes), turn: ?JsonString(20), state: JsonEnum(@FieldType(Fact.Message, "state")), admitted_at: JsonString(20), origin: JsonOrigin, content: JsonAvailableContent };
         const Call = struct { operation: JsonString(20), turn: JsonString(20), call_ordinal: JsonString(20), action: ?JsonString(20), rejection: ?JsonEnum(protocol.ProposalRejection), fields: [3]JsonAvailableContent, description: ?JsonString(protocol.max_tool_description_bytes), tool: ?JsonString(protocol.max_tool_name_bytes), server: ?JsonString(protocol.max_tool_name_bytes) };
-        const TurnEnded = struct { session: JsonString(protocol.session_id_bytes), turn: JsonString(20), operation: JsonString(20), ending: JsonEnum(protocol.TurnEnding), code: JsonString(protocol.max_code_bytes), content: ?JsonAvailableContent, report: ?JsonFailureReport };
+        const TurnEnded = struct { session: JsonString(protocol.session_id_bytes), turn: JsonString(20), operation: JsonString(20), ending: JsonEnum(protocol.TurnEnding), code: JsonString(protocol.max_code_bytes), content: ?JsonAvailableContent, report: ?JsonFailureReport, timer_source: ?struct { action_id: JsonString(20), ordinal: JsonString(20), settings_revision: JsonString(20) }, chatgpt: bool, diagnostic: ?@import("diagnostic_wire.zig").WireRow };
         const ApprovalRequested = struct { session: JsonString(protocol.session_id_bytes), action: JsonString(20), operation: JsonString(20), call_ordinal: JsonString(20), description: ?JsonString(protocol.max_tool_description_bytes), tool: ?JsonString(protocol.max_tool_name_bytes), server: ?JsonString(protocol.max_tool_name_bytes) };
         const SessionChanged = struct { revision: JsonString(20), field: protocol.SessionField, report: ?JsonFailureReport = null, provider: ?JsonString(@import("connection.zig").max_name_bytes) = null };
         const Compacted = struct { operation: JsonString(20), dropped: JsonString(20), summary: ?JsonAvailableContent };
@@ -80,7 +80,7 @@ pub const ActivityPage = struct {
         const Reasoning = struct { operation: JsonString(20), part: JsonEnum(Fact.ReasoningPart), content: JsonAvailableContent };
         const ModelCall = struct { operation: JsonString(20), model: JsonString(protocol.max_model_bytes), served_model: ?JsonString(protocol.max_model_bytes), input_tokens: ?JsonString(20), output_tokens: ?JsonString(20), cached_tokens: ?JsonString(20), latency_ms: ?JsonString(20), first_event_ms: ?JsonString(20), status: JsonString(protocol.max_code_bytes), attempts: JsonString(20), tools: ?struct { sha256: JsonString(64), count: JsonString(20) } };
         const Stop = struct { key: JsonString(protocol.max_key_bytes), turn: ?JsonString(20), cutoff: JsonString(20), completion: JsonEnum(@FieldType(Fact.Stop, "completion")) };
-        const Item = struct { position: JsonString(20), ordinal: JsonString(20), at: JsonString(20), value: union(enum) { admission: Message, user: Message, assistant: struct { content: JsonAvailableContent, final: bool }, call: Call, tool_result: struct { content: JsonAvailableContent, presentation: JsonToolPresentation, call: JsonString(20), input: JsonAvailableContent }, hosted_call: struct { presentation: JsonToolPresentation, action: HostedAction }, turn_ended: TurnEnded, stop: Stop, received: Message, approval_requested: ApprovalRequested, session_changed: SessionChanged, compacted: Compacted, model_call: ModelCall, instruction: Instruction, skill: Skill, agents_md: AgentsMd, reasoning: Reasoning } };
+        const Item = struct { position: JsonString(20), ordinal: JsonString(20), at: JsonString(20), value: union(enum) { admission: Message, user: Message, assistant: struct { content: JsonAvailableContent, final: bool }, call: Call, tool_result: struct { content: JsonAvailableContent, presentation: JsonToolPresentation, call: JsonString(20), input: JsonAvailableContent, diagnostic: ?@import("diagnostic_wire.zig").WireRow }, hosted_call: struct { presentation: JsonToolPresentation, action: HostedAction }, turn_ended: TurnEnded, stop: Stop, received: Message, approval_requested: ApprovalRequested, session_changed: SessionChanged, compacted: Compacted, model_call: ModelCall, instruction: Instruction, skill: Skill, agents_md: AgentsMd, reasoning: Reasoning } };
         const Items = JsonArray(Item, 16);
         const CallEntry = struct { operation: JsonString(20), ordinal: JsonString(20), presentation: JsonToolPresentation };
         const Calls = JsonArray(CallEntry, protocol.CallActivity.max_entries);
@@ -184,7 +184,9 @@ pub const ActivityPage = struct {
                 },
                 .tool_result => |result| {
                     if (result.presentation.value.publication_position != fact.position) return error.InvalidActivityPage;
-                    fact.value = .{ .tool_result = .{ .content = result.content.value, .presentation = result.presentation.value, .call = try id(result.call, false), .input = result.input.value } };
+                    const observed = if (result.diagnostic) |*row| row.parse() catch return error.InvalidActivityPage else null;
+                    if (observed) |row| if (row.subject != .action) return error.InvalidActivityPage;
+                    fact.value = .{ .tool_result = .{ .diagnostic = observed, .content = result.content.value, .presentation = result.presentation.value, .call = try id(result.call, false), .input = result.input.value } };
                 },
                 .hosted_call => |call| {
                     if (call.presentation.value.publication_position != fact.position or call.presentation.value.line == null) return error.InvalidActivityPage;
@@ -217,7 +219,16 @@ pub const ActivityPage = struct {
                         (done != (ended.content != null)) or ((done or cancelled) and ended.report != null) or
                         (if (ended.content) |content| !content.isText() else false)) return error.InvalidActivityPage;
                     const report = try reportOf(ended.report);
-                    fact.value = .{ .turn_ended = .{ .session = ended.session.value, .turn = try id(ended.turn, false), .operation = try id(ended.operation, false), .ending = ending, .code = ended.code.value, .content = if (ended.content) |content| content.value else null, .report = report } };
+                    const operation = try id(ended.operation, false);
+                    const observed = if (ended.diagnostic) |*row| row.parse() catch return error.InvalidActivityPage else null;
+                    if (observed) |row| if (done or cancelled or row.subject != .model or row.subject.model.operation != operation or !row.settled or row.retry_due_ms != null) return error.InvalidActivityPage;
+                    if ((done or cancelled) and (ended.timer_source != null or ended.chatgpt)) return error.InvalidActivityPage;
+                    const source: ?activity_facts.TimerSource = if (ended.timer_source) |timer| .{
+                        .action_id = try id(timer.action_id, false),
+                        .ordinal = try id(timer.ordinal, false),
+                        .settings_revision = try id(timer.settings_revision, false),
+                    } else null;
+                    fact.value = .{ .turn_ended = .{ .timer_update = source != null, .timer_source = source, .chatgpt = ended.chatgpt, .diagnostic = observed, .session = ended.session.value, .turn = try id(ended.turn, false), .operation = operation, .ending = ending, .code = ended.code.value, .content = if (ended.content) |content| content.value else null, .report = report } };
                 },
                 .stop => |stop| {
                     fact.value = .{ .stop = .{ .key = stop.key.value, .turn = if (stop.turn) |turn| try id(turn, false) else null, .cutoff = try id(stop.cutoff, true), .completion = stop.completion.value } };
@@ -5753,4 +5764,33 @@ test "session search page preserves exact Activity addresses and rejects invalid
     const bad = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_search\",\"status\":\"building\",\"hits\":[],\"next\":\"cursor\",\"catching_up\":false}";
     try file.writePositionalAll(io, bad, 0);
     try std.testing.expectError(error.InvalidSessionSearch, SessionSearchReply.decode(io, file, .{ .report = .{ .bytes = bad.len } }));
+}
+
+test "Activity diagnostics retain timer provenance and refuse a different model operation" {
+    var facts: protocol.ActivityFacts = .{ .end = 1, .aggregates = .{ .as_of = 1 }, .count = 1, .work = .{ .work = .{ .state = .{ .idle = .{ .since = 1 } } }, .revision = 1 } };
+    try facts.work.workspace.set("/w");
+    facts.items[0] = .{ .position = 1, .at = 1, .value = .{ .turn_ended = .{
+        .session = try .from("k7m2qx"),
+        .turn = 1,
+        .operation = 7,
+        .ending = .failed,
+        .code = try .from("provider_failure"),
+        .content = null,
+        .chatgpt = true,
+        .timer_update = true,
+        .timer_source = .{ .action_id = 9, .ordinal = 3, .settings_revision = 1 },
+        .diagnostic = .{ .subject = .{ .model = .{ .operation = 7, .attempt = 1 } }, .observed_at = 42, .evidence = .{ .primary = .{ .cause = .{ .credential = .read }, .effect = .excluded } } },
+    } } };
+    var buffer: [activity_reply.max_page_bytes]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try activity_reply.writePage(&writer, &facts);
+    const parsed = try ActivityPage.parse(writer.buffered(), .{});
+    const ended = &parsed.facts.items[0].value.turn_ended;
+    try std.testing.expect(ended.timer_update and ended.chatgpt);
+    try std.testing.expectEqualDeep(facts.items[0].value.turn_ended.timer_source, ended.timer_source);
+    try std.testing.expectEqualDeep(facts.items[0].value.turn_ended.diagnostic, ended.diagnostic);
+    facts.items[0].value.turn_ended.operation += 1;
+    writer = std.Io.Writer.fixed(&buffer);
+    try activity_reply.writePage(&writer, &facts);
+    try std.testing.expectError(error.InvalidActivityPage, ActivityPage.parse(writer.buffered(), .{}));
 }
