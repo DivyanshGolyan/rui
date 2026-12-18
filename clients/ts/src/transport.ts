@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { request, type IncomingMessage } from "node:http";
 
+import type { Attempt } from "./profile.ts";
 import { RuiRequestError, type RequestAnswer } from "./errors.ts";
 import type { components } from "./wire.ts";
 
@@ -23,6 +24,7 @@ const MAX_REPLY_BYTES = 64 * 1024 * 1024;
 const TRANSFER_IDLE_MS = 60_000;
 
 export interface Post {
+	attempt?: Attempt | undefined;
 	socketPath: string;
 	path: string;
 	body: string;
@@ -63,7 +65,9 @@ export function post(call: Post): Promise<Buffer> {
 	};
 	if (call.instance !== undefined) headers["X-Rui-Host-Instance"] = call.instance;
 	if (call.environment !== undefined) headers["X-Rui-Environment-Bytes"] = String(call.environment.length);
-	return new Promise((resolve, reject) => {
+	if (call.attempt) headers["X-Rui-Profile"] = call.attempt.id;
+	let timings: string[] | undefined;
+	const result = new Promise<Buffer>((resolve, reject) => {
 		const outgoing = request({ socketPath: call.socketPath, path: call.path, method: "POST", headers, agent: false });
 		let incoming: IncomingMessage | undefined;
 		const cleanup = () => call.signal?.removeEventListener("abort", abort);
@@ -81,6 +85,7 @@ export function post(call: Post): Promise<Buffer> {
 		outgoing.on("error", (error) => fail(new ConnectionError(error.message, { cause: error })));
 		outgoing.on("response", (response) => {
 			incoming = response;
+			if (call.attempt) timings = response.headersDistinct["x-rui-profile"];
 			outgoing.setTimeout(idle);
 			const chunks: Buffer[] = [];
 			let length = 0;
@@ -112,6 +117,7 @@ export function post(call: Post): Promise<Buffer> {
 		});
 		outgoing.end(payload);
 	});
+	return call.attempt ? result.finally(() => call.attempt?.finish(timings)) : result;
 }
 
 const diagnosticRefusals = new Set([

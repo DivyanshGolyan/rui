@@ -178,12 +178,14 @@ pub const Profile = union(enum) {
     disable,
     clear,
     read: usize,
+    record,
 };
 
 fn profile(args: []const []const u8) Profile {
     const eql = std.mem.eql;
     if (args.len == 1) {
         if (eql(u8, args[0], "--help") or eql(u8, args[0], "-h")) return .help;
+        if (eql(u8, args[0], "record")) return .record;
         if (eql(u8, args[0], "status")) return .status;
         if (eql(u8, args[0], "enable")) return .{ .enable = null };
         if (eql(u8, args[0], "disable")) return .disable;
@@ -207,6 +209,8 @@ test "rui profile accepts only complete local operations with bounded sizes" {
         .{ .args = &.{"-h"}, .want = .help },
         .{ .args = &.{"--help"}, .want = .help },
         .{ .args = &.{"status"}, .want = .status },
+        .{ .args = &.{"record"}, .want = .record },
+        .{ .args = &.{ "record", "1" }, .want = .invalid },
         .{ .args = &.{"disable"}, .want = .disable },
         .{ .args = &.{"clear"}, .want = .clear },
         .{ .args = &.{"enable"}, .want = .{ .enable = null } },
