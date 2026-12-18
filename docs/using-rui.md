@@ -64,6 +64,14 @@ Group HTTP records by `participant` and `attempt`. These random numbers carry no
 
 `task_wait` runs through worker completion, `task_receipt` measures the delay to join and `task_apply` covers applying a result. `input_to_write` starts at the first coalesced input that requests a redraw and ends at the first successful output write after drawing. `skills_to_write` starts at the skills request. The terminal may display those bytes later. The last in-memory batch can be lost on abrupt exit.
 
+When switching chats, the first write may show “Input ignored while opening chat.” Look for these timings within the same participant:
+
+- `departure_settle` measures the old chat finishing outstanding work before returning control to the app.
+- `switch_published` runs from the start of a pending switch until Rui commits a frame for the selected destination. `switch_cancelled` means Rui dropped the pending switch without committing that frame. Changing destinations while waiting keeps the same timer.
+- The suffix `_input_rejected` on either switch phase means Rui rejected input at least once during that interval. It does not tell you which input or whether the notice reached the screen.
+
+Compare `start_ns` and `duration_ns` to see which intervals overlap. A switch can start after the old chat settles. Neither timing measures the entire delay from a keypress to seeing the new chat.
+
 The default limit is 256 MiB across participants. Oldest records go first. To choose another limit on empty history, run `rui profile enable --limit-mib 512` (1 to 4096 MiB). To keep existing history, choose **Off** or run `rui profile disable`. To erase history, disable recording and then run `rui profile clear`.
 
 ## Chat info

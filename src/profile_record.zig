@@ -16,6 +16,11 @@ pub const Phase = enum(u64) {
     line_dial,
     line_retry,
     host_store,
+    departure_settle,
+    switch_published,
+    switch_published_input_rejected,
+    switch_cancelled,
+    switch_cancelled_input_rejected,
 };
 
 pub const Record = extern struct {
