@@ -132,6 +132,8 @@ pub fn acquireDatabase(path: []const u8, io: std.Io) ![40]u8 {
     if (!exists) {
         for (comptime schema.objects(.mysql)) |object| try run(object.sql);
         try installFixture(name);
+        const config = (try dialect.rootConfig()).?;
+        try run(try std.fmt.bufPrint(&buffer, "GRANT DELETE ON {s}.session_mail TO '{s}'@'localhost'", .{ name, config.conformance_user }));
     }
     databases.appendAssumeCapacity(.{ .name = fresh_name, .path = owned_path });
     return fresh_name;

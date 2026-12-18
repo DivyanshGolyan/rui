@@ -1,3 +1,4 @@
+const Diagnostic = @import("diagnostic_read.zig").Row;
 const std = @import("std");
 const session_list = @import("session_list.zig");
 const Bounded = @import("bounded.zig").Bounded;
@@ -24,6 +25,8 @@ const SourceKind = @import("source_kind.zig").SourceKind;
 const ToolPresentation = tool_presentation.ToolPresentation;
 
 pub const NamedPeer = tool_presentation.NamedPeer;
+
+pub const TimerSource = struct { action_id: u64, ordinal: u64, settings_revision: u64 };
 
 pub const Item = struct {
     position: u64,
@@ -166,7 +169,7 @@ pub const Item = struct {
         }
     };
     pub const Assistant = struct { content: content_value.Available, final: bool = false };
-    pub const TurnEnded = struct { session: Bounded(session_id.bytes), turn: u64, operation: u64, ending: turn_ending.TurnEnding, code: Bounded(outcome_code.max_bytes), content: ?content_value.Available, report: failure_report.Report = .empty };
+    pub const TurnEnded = struct { session: Bounded(session_id.bytes), turn: u64, operation: u64, ending: turn_ending.TurnEnding, code: Bounded(outcome_code.max_bytes), content: ?content_value.Available, report: failure_report.Report = .empty, timer_update: bool = false, timer_source: ?TimerSource = null, chatgpt: bool = false, diagnostic: ?Diagnostic = null };
     pub const Stop = struct {
         key: Bounded(idempotency_key.max_bytes),
         turn: ?u64,
@@ -194,7 +197,7 @@ pub const Item = struct {
         server: ?activity_read.CallText.Server = null,
     };
     pub const SessionChanged = struct { revision: u64, field: session_settings.SessionField, report: failure_report.Report = .empty, provider: ?connection.Name = null };
-    pub const ToolResult = struct { content: content_value.Available, presentation: ToolPresentation, call: u64, input: content_value.Available };
+    pub const ToolResult = struct { content: content_value.Available, presentation: ToolPresentation, call: u64, input: content_value.Available, diagnostic: ?Diagnostic = null };
     pub const Instruction = struct { turn: ?u64, revision: ?u64, content: content_value.Available };
     pub const AgentsMd = struct { turn: u64, content: content_value.Available };
     pub const Skill = struct { admission: u64, turn: u64, ordinal: u64, name: Bounded(skill_reference.max_name_bytes), content: content_value.Available };

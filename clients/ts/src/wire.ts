@@ -858,6 +858,7 @@ export interface components {
                     presentation: components["schemas"]["ToolPresentation"];
                     call: components["schemas"]["Decimal"];
                     input: components["schemas"]["AvailableContent"];
+                    diagnostic: components["schemas"]["DiagnosticRow"] | null;
                 };
             };
         } | {
@@ -884,6 +885,9 @@ export interface components {
                     code: string;
                     content: components["schemas"]["AvailableContent"] | null;
                     report: components["schemas"]["FailureReport"] | null;
+                    timer_source: components["schemas"]["TimerSource"] | null;
+                    chatgpt: boolean;
+                    diagnostic: components["schemas"]["DiagnosticRow"] | null;
                 };
             };
         } | {
@@ -1537,6 +1541,17 @@ export interface components {
             effect: "unknown" | "excluded" | "possible" | "answered" | "committed";
             status: components["schemas"]["Decimal"] | null;
             declaration: components["schemas"]["Decimal"] | null;
+        };
+        DiagnosticRow: {
+            observed_at: components["schemas"]["Decimal"];
+            /** @enum {string} */
+            owner: "model" | "attempted" | "unattempted" | "legacy_terminal";
+            id: components["schemas"]["Decimal"];
+            occurrence: components["schemas"]["Decimal"];
+            retry_due_ms: components["schemas"]["Decimal"] | null;
+            claimed: boolean;
+            settled: boolean;
+            evidence: components["schemas"]["DiagnosticEvidence"] | null;
         };
         DiagnosticsReply: {
             version: components["schemas"]["WireVersion"];
@@ -3978,6 +3993,11 @@ export interface components {
                 code: "settings_invalid" | "invalid_preset" | "store_locked" | "store_schema_missing" | "store_schema_behind" | "mysql_version" | "mariadb" | "read_only_replica" | "durability_innodb_flush_log_at_trx_commit" | "durability_sync_binlog" | "binlog_statement" | "mysql_unreachable" | "mysql_login" | "store_fenced" | "runtime_dir_unusable" | "proxy_unusable";
                 message: string;
             };
+        };
+        TimerSource: {
+            action_id: components["schemas"]["Decimal"];
+            ordinal: components["schemas"]["Decimal"];
+            settings_revision: components["schemas"]["Decimal"];
         };
         ToolLine: {
             before: string | null;

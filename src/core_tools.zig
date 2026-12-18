@@ -122,6 +122,7 @@ pub const ReadTranscript = struct {
     before: ?TranscriptAddress = null,
     limit: u8 = protocol.ActivityPage.items,
     full: ?TranscriptAddress = null,
+    diagnostic: ?TranscriptAddress = null,
     query: ?protocol.Bounded(256) = null,
     offset: u64 = 0,
 
@@ -173,8 +174,14 @@ pub fn checkReadTranscript(arena: std.mem.Allocator, bytes: []const u8, out: *Re
         .object => |object| object,
         else => return refused("the arguments are not one JSON object"),
     };
-    if (unknownField(top, &.{ "id", "kinds", "before", "limit", "full", "offset", "query" })) |name| return refusedField(arena, name, "is not a read_transcript field");
+    if (unknownField(top, &.{ "id", "kinds", "before", "limit", "full", "offset", "query", "diagnostic" })) |name| return refusedField(arena, name, "is not a read_transcript field");
     out.* = .{};
+    if (top.get("diagnostic")) |value| {
+        if (top.count() != 1) return refused("diagnostic must be used alone in your own Session");
+        if (value != .string) return refused("diagnostic must be an entry address P.O");
+        out.diagnostic = transcriptAddress(value.string, true) orelse return refused("diagnostic must be an entry address P.O");
+        return .accepted;
+    }
     if (top.get("id")) |value| {
         var id: protocol.Bounded(protocol.session_id_bytes) = .{};
         if (value != .string) return refused("id must be a Session ID");
@@ -784,6 +791,21 @@ test "core_tools start_agent bounds nested output schema before serialization" {
     const start = try allocator.create(StartAgent);
     const result = try checkStartAgent(allocator, json.written(), start);
     try std.testing.expectEqualStrings("the arguments exceed the maximum JSON nesting depth", result.rejected);
+}
+
+test "read_transcript diagnostic addresses are explicit and scoped to the caller" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var read: ReadTranscript = .{};
+    try std.testing.expect(try checkReadTranscript(arena.allocator(), "{\"diagnostic\":\"42.1\"}", &read) == .accepted);
+    try std.testing.expectEqualDeep(TranscriptAddress{ .position = 42, .ordinal = 1 }, read.diagnostic.?);
+    for ([_][]const u8{
+        "{\"diagnostic\":\"42\"}",
+        "{\"diagnostic\":\"42.0\",\"id\":\"k7m2qx\"}",
+        "{\"diagnostic\":\"42.0\",\"full\":\"42.0\"}",
+        "{\"diagnostic\":\"42.0\",\"query\":\"token\"}",
+        "{\"diagnostic\":\"42.0\",\"offset\":0}",
+    }) |bytes| try std.testing.expect(try checkReadTranscript(arena.allocator(), bytes, &read) == .rejected);
 }
 
 test "read_transcript arguments defaults filters addresses and every refusal" {

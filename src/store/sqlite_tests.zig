@@ -301,7 +301,10 @@ pub fn attemptBashForTesting(storage: *Store, tmp: *std.testing.TmpDir, session:
 }
 
 pub const TestingStatements = struct {
+    pub const Match = struct { prefix: []const u8, count: u64 = 0 };
+
     count: u64 = 0,
+    matches: []Match = &.{},
 
     pub fn begin(self: *TestingStatements, database: *c.sqlite3) void {
         _ = c.sqlite3_trace_v2(database, c.SQLITE_TRACE_STMT, traced, self);
@@ -314,7 +317,11 @@ pub const TestingStatements = struct {
     pub fn traced(_: c_uint, context: ?*anyopaque, _: ?*anyopaque, text: ?*anyopaque) callconv(.c) c_int {
         const self: *TestingStatements = @ptrCast(@alignCast(context.?));
         const sql = std.mem.span(@as([*:0]const u8, @ptrCast(text.?)));
-        if (!std.mem.startsWith(u8, sql, "--") and std.mem.indexOf(u8, sql, "touched_oracle") == null) self.count += 1;
+        if (std.mem.startsWith(u8, sql, "--") or std.mem.indexOf(u8, sql, "touched_oracle") != null) return 0;
+        self.count += 1;
+        for (self.matches) |*match| {
+            if (std.mem.startsWith(u8, sql, match.prefix)) match.count += 1;
+        }
         return 0;
     }
 };

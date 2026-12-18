@@ -1152,6 +1152,19 @@ test "creation agent F preserves the Action claim through direct Stop, success a
                 try expectOnlyChange(&storage, since, agent.parent.slice());
                 try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
                 try agent.expectResult(&storage, if (abort) null else mail.target(), mail.address().id);
+                const api = @import("../../diagnostic_read.zig");
+                var request: api.Request = .{};
+                try request.session.set(agent.parent.slice());
+                var page: api.Page = undefined;
+                try storage.readDiagnostics(&request, &page);
+                try std.testing.expectEqual(@as(u8, @intFromBool(abort)), page.count);
+                if (abort) {
+                    const action = page.rows[0].subject.action;
+                    try std.testing.expectEqual(agent.binding.action_id, action.id);
+                    try std.testing.expectEqual(.attempted, action.edge);
+                    try std.testing.expectEqual(1, action.occurrence);
+                    try std.testing.expectEqual(.answered, page.rows[0].evidence.?.primary.effect);
+                }
                 if (!attached) {
                     try std.testing.expectEqual(.completed, storage.stopSession(&stop, .{}).accepted.completion);
                     try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE turn_id=?1 AND outcome_code='cancelled'", .{agent.binding.turn_id}));
