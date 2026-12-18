@@ -8071,7 +8071,11 @@ test "a find_tools reload with invalid words is refused and asks no server" {
     var execution_state: execution_owner.Execution = undefined;
     execution_state.init(&.{}, &owner, &host_parts.lifecycle, &host.scratch_used, null);
     var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .custody = &execution_state.custody };
+    const revisions = "SELECT count(*) FROM session_revision WHERE session_ref=?1";
+    const before = try testing.queryU64(&storage, revisions, .{session.slice()});
     try std.testing.expectEqual(execution_turn.Admission.admitted, runFindTools(&run, &input));
+    try std.testing.expectEqual(before, try testing.queryU64(&storage, revisions, .{session.slice()}));
+    try testing.expectActionEvidence(&storage, session.slice(), input.binding.action_id, .unattempted, .{ .primary = .{ .effect = .excluded } });
     var text: [256]u8 = undefined;
     try std.testing.expectEqualStrings("Rui could not find tools: words must be a string. Nothing was loaded.", try reloadText(&storage, session, input.binding.action_id, &text));
     try std.testing.expectEqual(@as(u64, 1), owner.rows[0].ask_generation.load(.acquire));

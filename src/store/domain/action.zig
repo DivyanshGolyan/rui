@@ -1101,6 +1101,10 @@ pub const LocalResult = struct {
     content_id: u64,
     sized: history_totals.Sized,
     shown: Shown,
+
+    pub fn refused(content_id: u64, sized: history_totals.Sized) LocalResult {
+        return .{ .code = .failed, .failure_effect = .excluded, .content_id = content_id, .sized = sized, .shown = .call_line };
+    }
 };
 
 pub const Claim = struct {
@@ -1606,7 +1610,13 @@ fn queueReadyFacts(a: anytype, selected: ReadyAction, facts: *?ReadyFacts) void 
 fn resolveUnattempted(r: anytype, found: *const ReadyFacts, code: ActionResolutionCode, text: []const u8, content: *content_domain.Import, final_input: *sourced_input.Final) !void {
     if (r.faults().content_import) return error.InjectedContentImportFailure;
     const content_id = try content_domain.importBytes(r, content, text);
-    try queueResolution(r, .{ .action_id = found.action_id.get(), .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() }, found.session, code, content_id, content.sized(), .call_line, found.background);
+    const result: LocalResult = if (code == .failed) .refused(content_id, content.sized()) else .{
+        .code = code,
+        .content_id = content_id,
+        .sized = content.sized(),
+        .shown = .call_line,
+    };
+    try queueLocalResolution(r, .{ .action_id = found.action_id.get(), .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() }, found.session, result, found.background, null);
     try final_input.admit(r, &found.session, found.action_id.get(), content_id, content.sized(), .{ .background = found.background, .stopped = false });
     if (r.faults().before_commit) return error.InjectedCommitFailure;
 }

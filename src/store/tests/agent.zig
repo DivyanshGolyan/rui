@@ -463,6 +463,7 @@ test "start_agent binds the first request to the selected connection or refuses 
                     const expected = scenario.requested orelse "codex";
                     if (scenario.refusal) |reason| {
                         try std.testing.expectEqual(command_domain.AgentStart.failed, result);
+                        try store_testing.expectActionEvidence(&storage, parent.slice(), action.binding.action_id, .unattempted, .{ .primary = .{ .effect = .excluded } });
                         const diagnostic = try std.fmt.allocPrint(arena, "Rui could not start the agent: connection '{s}' {s}. Nothing was started.", .{ expected, reason });
                         const content = try store_testing.queryU64(&storage, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1", .{action.binding.action_id});
                         try expectContent(&storage, try testingContentReference(&storage, content), diagnostic);

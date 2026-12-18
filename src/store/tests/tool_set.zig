@@ -2101,6 +2101,17 @@ test "SH-170 an app call waits as a row until its wait limit, then resolves once
             try std.testing.expect((try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})) == null);
             try std.testing.expect(try storage.expireAppCall(due, .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='failed'", .{call.action_id}));
+            const api = @import("../../diagnostic_read.zig");
+            var request: api.Request = .{};
+            try request.session.set(call.root);
+            var page: api.Page = undefined;
+            try storage.readDiagnostics(&request, &page);
+            try std.testing.expectEqual(1, page.count);
+            const row = page.rows[0];
+            try std.testing.expectEqual(call.action_id, row.subject.action.id);
+            try std.testing.expectEqual(.unattempted, row.subject.action.edge);
+            try std.testing.expectEqual(0, row.subject.action.occurrence);
+            try std.testing.expectEqual(.excluded, row.evidence.?.primary.effect);
             try resolutionText(&storage, call.action_id, app_wait_text);
             try std.testing.expectEqual(@as(?u64, null), try waitUntil(&storage, call.action_id));
             try std.testing.expectEqual(@as(?u64, null), try storage.nextAppCallDue());
@@ -2896,6 +2907,8 @@ test "SH-197 after a real Store reopen clears every claim, recovery still offers
                 const subject = page.rows[index].subject.action;
                 try std.testing.expectEqual(safe.action_id, subject.id);
                 try std.testing.expectEqual(1, subject.occurrence);
+                const effect = page.rows[index].evidence.?.primary.effect;
+                if (edge == .attempted) try std.testing.expectEqual(.possible, effect) else try std.testing.expectEqual(.excluded, effect);
                 try std.testing.expectEqual(edge, subject.edge);
             }
         }
