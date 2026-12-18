@@ -36,7 +36,9 @@ const testingSessionReportWithProfile = shared_fixtures.testingSessionReportWith
 
 test "response-stage model failures require their provenance" {
     inline for (.{ ModelFailure.Correlated, ModelFailure.Rejected }) |Stage| {
-        inline for (@typeInfo(Stage).@"struct".field_attrs) |attrs| {
+        const fields = @typeInfo(Stage).@"struct";
+        inline for (fields.field_names, fields.field_attrs) |name, attrs| {
+            if (comptime std.mem.eql(u8, name, "evidence")) continue;
             try std.testing.expect(attrs.default_value_ptr == null);
         }
     }
@@ -804,6 +806,7 @@ test "model rejection diagnostic is atomic Attempt-bound provenance not Turn out
                 const request_id = if (fault == .import) "" else "request-\"quoted\"\\path";
                 var failure: ModelFailure = .{ .rejected = .{ .code = "unsupported_provider_output", .diagnostic = detail, .request_id = .{}, .report = .ofMessage("provider words") } };
                 try failure.rejected.request_id.set(request_id);
+                failure = failure.withEvidence(.{ .primary = .{ .cause = .{ .provider = .unsupported_output }, .effect = .answered }, .capture = .partial });
                 var binding: AttemptBinding = undefined;
                 var session: protocol.Bounded(protocol.max_session_bytes) = undefined;
                 var original_content: u64 = 0;
@@ -830,6 +833,7 @@ test "model rejection diagnostic is atomic Attempt-bound provenance not Turn out
                     var storage: Store = undefined;
                     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                     defer storage.close() catch unreachable;
+                    try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM failure_fact", .{}));
                     try std.testing.expectEqual(original_content, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
                     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE resolution_code IS NOT NULL OR resolution_content_id IS NOT NULL OR request_id IS NOT NULL", .{}));
                     try storage.settleModelAttemptFailure(binding, failure, .ordinary, .{});
@@ -838,6 +842,17 @@ test "model rejection diagnostic is atomic Attempt-bound provenance not Turn out
                     var storage: Store = undefined;
                     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                     defer storage.close() catch unreachable;
+                    const api = @import("../../diagnostic_read.zig");
+                    var request: api.Request = .{};
+                    try request.session.set(session.slice());
+                    var page: api.Page = undefined;
+                    try storage.readDiagnostics(&request, &page);
+                    try std.testing.expectEqual(1, page.count);
+                    const row = page.rows[0];
+                    try std.testing.expect(row.settled and !row.claimed and row.retry_due_ms == null);
+                    try std.testing.expectEqualDeep(failure.evidence(), row.evidence.?);
+                    try std.testing.expectEqual(binding.operation_id, row.subject.model.operation);
+                    try std.testing.expectEqual(binding.attempt_ordinal, row.subject.model.attempt);
                     const bytes = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 64 * 1024, .full);
                     defer std.testing.allocator.free(bytes);
                     var report = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});

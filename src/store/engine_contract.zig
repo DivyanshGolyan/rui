@@ -2660,6 +2660,16 @@ fn plainTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repl
     meter.start();
     _ = try replies.keep(storage.claimModelAuthRefresh(binding));
     try meter.stop(.claimModelAuthRefresh);
+    const diagnostics = @import("../diagnostic_read.zig");
+    var diagnostic_request: diagnostics.Request = .{};
+    try diagnostic_request.session.set(session.slice());
+    var page: diagnostics.Page = undefined;
+    meter.start();
+    try storage.readDiagnostics(&diagnostic_request, &page);
+    try meter.stop(.readDiagnostics);
+    try std.testing.expectEqual(1, page.count);
+    try std.testing.expect(page.rows[0].claimed and !page.rows[0].settled);
+    _ = replies.keep(page.rows[0].subject.model.operation);
     const item = "{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}";
     meter.start();
     try settleItemsForTesting(storage, tmp, binding, &.{item}, "hi");

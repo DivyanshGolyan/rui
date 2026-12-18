@@ -2932,4 +2932,19 @@ pub const steps = [_]Step{
             "ALTER TABLE action_operation ADD COLUMN peer_outbox_id BIGINT",
         },
     },
+    .{
+        .sqlite = &.{
+            "CREATE TABLE failure_fact(\n session_ref TEXT NOT NULL CHECK(length(CAST(session_ref AS BLOB))=6),\n session_created_seq INTEGER NOT NULL CHECK(session_created_seq>0),\n owner_kind INTEGER NOT NULL CHECK(owner_kind BETWEEN 1 AND 2),\n owner_id INTEGER NOT NULL CHECK(owner_id>0),\n occurrence INTEGER NOT NULL CHECK(occurrence>=0),\n edge INTEGER NOT NULL CHECK(edge BETWEEN 1 AND 3),\n observed_at INTEGER NOT NULL CHECK(observed_at>=0),\n retry_due_ms INTEGER CHECK(retry_due_ms IS NULL OR retry_due_ms>=0),\n facts_v1 BLOB NOT NULL CHECK(length(facts_v1)=64),\n PRIMARY KEY(session_ref,session_created_seq,owner_kind,owner_id,occurrence,edge)\n) STRICT, WITHOUT ROWID",
+            "ALTER TABLE failure_fact ADD COLUMN created_at INTEGER",
+            "ALTER TABLE failure_fact ADD COLUMN updated_at INTEGER",
+            "CREATE INDEX failure_fact_created_at ON failure_fact(created_at)",
+            "CREATE INDEX failure_fact_updated_at ON failure_fact(updated_at)",
+        },
+        .mysql = &.{
+            "CREATE TABLE failure_fact(\n session_ref VARBINARY(6) NOT NULL,\n session_created_seq BIGINT NOT NULL,\n owner_kind BIGINT NOT NULL,\n owner_id BIGINT NOT NULL,\n occurrence BIGINT NOT NULL,\n edge BIGINT NOT NULL,\n observed_at BIGINT NOT NULL,\n retry_due_ms BIGINT,\n facts_v1 BLOB NOT NULL,\n PRIMARY KEY(session_ref,session_created_seq,owner_kind,owner_id,occurrence,edge)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+            "ALTER TABLE failure_fact ADD COLUMN created_at BIGINT, ADD COLUMN updated_at BIGINT",
+            "CREATE INDEX failure_fact_created_at ON failure_fact(created_at)",
+            "CREATE INDEX failure_fact_updated_at ON failure_fact(updated_at)",
+        },
+    },
 };
