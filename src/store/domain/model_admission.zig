@@ -2245,6 +2245,7 @@ pub const AdmitModel = struct {
     };
 
     const InsertOffer = struct {
+        pub const pass: transition.Pass = .wide;
         pub const rounds = transition.rounds(.{});
         pub const begin: ?rounds.At = null;
         pub const round_budget = 1;

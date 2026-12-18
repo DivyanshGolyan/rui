@@ -117,6 +117,11 @@ pub const OutputMetadataReader = struct {
         return .{ .io = io, .file = file, .length = length };
     }
 
+    pub fn since(self: OutputMetadataReader, start: u64) !OutputMetadataReader {
+        if (start > self.offset) return error.CorruptOutputMetadata;
+        return .{ .io = self.io, .file = self.file, .offset = start, .length = self.offset };
+    }
+
     pub fn next(self: *OutputMetadataReader) !?OutputMetadataRecord {
         if (self.offset == self.length) return null;
         if (self.length - self.offset < output_metadata_record_bytes) return error.CorruptOutputMetadata;

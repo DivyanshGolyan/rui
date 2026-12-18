@@ -372,6 +372,7 @@ const carried_rows = 2 + 2 + 2;
 pub const InsertedContent = struct { digest: [32]u8, length: u64, private: bool, content_id: u64 };
 
 pub const ContentSink = engine.ContentSink;
+pub const wide_capacity = 512;
 pub const ContentRow = engine.ContentRow;
 
 pub const poison_byte = 0xAA;
@@ -478,7 +479,7 @@ fn identityMarks(took: bool, issued: anytype, fence_saves_marks: bool) ?store_co
     return marks;
 }
 
-pub const Path = enum { loop, edge };
+pub const Path = enum { loop, edge, activity };
 
 const RawRead = union(enum) {
     idle,
@@ -502,13 +503,104 @@ const RawRead = union(enum) {
     }
 };
 
+pub const Abandon = struct {
+    executor: store_core.BatchExecutor,
+    rollback: ?write_batch.Undo = null,
+    discarded: Failure!void = {},
+
+    pub fn advance(self: *Abandon) Failure!bool {
+        if (self.rollback) |*rollback| if (try rollback.advance(&self.executor)) return true;
+        try self.discarded;
+        return false;
+    }
+
+    pub fn answered(self: *Abandon) bool {
+        return self.executor.answered();
+    }
+
+    pub fn awaitAnswer(self: *Abandon) void {
+        self.executor.awaitAnswer();
+    }
+};
+
+const MailPass = struct {
+    const Publication = @import("domain/command.zig").Publication;
+    const content = @import("domain/content.zig");
+    const Posts = @import("domain/mail.zig").Posts;
+    const Reconcile = session_obligation.ReconcileSet;
+    stage: enum { writes, next, closing, lookup, owed } = .writes,
+    pending: union {
+        row: Publication.Read.Row,
+        posts: Posts,
+        edges: Reconcile.Edges,
+    } = undefined,
+    result: Publication = .{},
+    claim: usize = 0,
+
+    fn advance(self: *MailPass, a: anytype) !bool {
+        while (true) switch (self.stage) {
+            .writes => {
+                self.stage = .next;
+                if (a.queued != 0) return true;
+            },
+            .next => {
+                while (self.claim < a.claimed) : (self.claim += 1) {
+                    const claim = &a.claims[self.claim];
+                    const turn = claim.closing_turn orelse continue;
+                    self.pending = .{ .row = undefined };
+                    a.read(Publication.Read, .{ .turn_id = turn, .sender = &claim.head.ref }, &self.pending.row);
+                    self.stage = .closing;
+                    return true;
+                }
+                if (a.obligation_count == 0 or !a.obligation_moved) return false;
+                self.pending = .{ .edges = .{} };
+                Reconcile.queueEdges(a, &self.pending.edges, a.obligation_heads[0..a.obligation_count]);
+                a.obligation_count = 0;
+                self.stage = .owed;
+                return true;
+            },
+            .closing => {
+                const claim = &a.claims[self.claim];
+                const turn = claim.closing_turn.?;
+                claim.closing_turn = null;
+                self.claim += 1;
+                if (!try self.result.freeze(claim.head.ref, turn, &self.pending.row)) {
+                    self.stage = .next;
+                    continue;
+                }
+                content.lookup(a, &self.result.held);
+                self.stage = .lookup;
+                return true;
+            },
+            .lookup => {
+                const id = content.singleChunk(a, &self.result.held, self.result.bytes) catch |err| switch (err) {
+                    error.ContentTooLarge => return error.CorruptStore,
+                    else => |other| return other,
+                };
+                self.pending = .{ .posts = .{} };
+                self.pending.posts.append(try Posts.issue(a, self.result.pair), .ending, .{ .content = id }) catch return error.CorruptStore;
+                self.pending.posts.post(a);
+                self.stage = .next;
+                return true;
+            },
+            .owed => {
+                try Reconcile.settleEdges(a, &self.pending.edges, HeadChange.writeObligation(error.CorruptStore));
+                a.obligation_moved = false;
+                return false;
+            },
+        };
+    }
+};
+
 pub fn WritePass(comptime Refusal: type) type {
     return struct {
-        shape: Shape = .plain,
+        shape: Shape = .{ .reconcile = .{} },
         follows: bool = false,
 
         pub const Shape = union(enum) {
             plain,
+            reconcile: session_obligation.Walk,
+            standalone,
             refused: Refusal,
             writes: struct { commits: bool, carries: bool },
         };
@@ -531,28 +623,31 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         pub const keeps_heads = !reads_only and mode != .single;
         const transacts = mode == .write or mode == .settlement;
         const max_queued = pass_plan.capacity(mode);
+        const expandable = mode == .settlement or path == .activity;
         const checks_calls = keeps_heads and @import("builtin").is_test;
 
         store: *Store,
         phase: enum { lazy, opened, ended } = .lazy,
         failure: ?Error = null,
         sent: bool = false,
+        resumable: bool = false,
         raw: RawRead = .idle,
         failed_sql: ?[*:0]const u8 = null,
         queue: [max_queued]Queued = undefined,
-        queued: u8 = 0,
+        expanded: if (expandable) ?[]Queued else void = if (expandable) null else {},
+        queued: u16 = 0,
         tail: if (mode == .survey) bool else void = if (mode == .survey) false else {},
         passes: TestCount = 0,
         claims: [if (reads_only or mode == .single) 0 else max_claims]Positions = undefined,
         claimed: u8 = 0,
         opened_calls: [if (checks_calls) rsql.HeadsRead.capacity else 0]u64 = undefined,
         opened_count: if (checks_calls) u8 else u0 = 0,
-        obligation_heads: [if (reads_only or mode == .single) 0 else max_claims]rsql.SessionHead = undefined,
+        obligation_heads: [if (reads_only or mode == .single) 0 else rsql.HeadsRead.capacity]change_ring.Id = undefined,
         obligation_count: u8 = 0,
+        mail: if (publishes) ?*MailPass else void = if (publishes) null else {},
         peer_mail: bool = false,
         obligation_moved: bool = false,
         readiness_moved: bool = false,
-        reconciling: bool = false,
         rides: enum { unasked, yes, no } = .unasked,
         taken: [if (reads_only or mode == .single) 0 else max_taken]u64 = @splat(0),
         taken_rows: [if (reads_only or mode == .single) 0 else max_taken]bool = @splat(false),
@@ -563,6 +658,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         heads_read: ?*rsql.HeadsRead = null,
         unit: Unit = .{},
 
+        const publishes = @import("builtin").is_test and !reads_only and mode != .single;
         const max_inserted = app_declaration_rows + carried_rows;
         comptime {
             std.debug.assert(@typeInfo(@FieldType(tool_set.AppSaving, "pairs")).array.len == app_tools.max_records);
@@ -590,8 +686,25 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             return .{ .store = entry.store, .heads_read = headsOf(entry.store) };
         }
 
-        pub fn init(a: *Self, entry: *const store_core.Entry) void {
-            a.* = .{ .store = entry.store, .heads_read = headsOf(entry.store) };
+        pub fn initResumable(a: *Self, entry: *const store_core.Entry) void {
+            a.* = .open(entry);
+            a.resumable = entry.store.engine.batches();
+        }
+
+        pub fn reserveWidePass(a: *Self) void {
+            comptime std.debug.assert(mode == .settlement);
+            if (a.resumable) a.expand(wide_capacity);
+        }
+
+        fn expand(a: *Self, limit: u16) void {
+            const slots = std.heap.page_allocator.alloc(Queued, limit) catch return;
+            @memcpy(slots[0..a.queued], a.queue[0..a.queued]);
+            a.expanded = slots;
+        }
+
+        fn slotsOf(a: *Self) []Queued {
+            if (expandable) if (a.expanded) |slots| return slots;
+            return &a.queue;
         }
 
         pub fn usesSessionMail(a: *const Self) bool {
@@ -648,14 +761,14 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (a.failure) |err| return err;
         }
 
-        fn pass(a: *Self) void {
-            a.passWith(null);
-        }
-
-        fn passWith(a: *Self, tail: ?Tail) void {
+        fn flush(a: *Self) void {
+            if (a.resumable) {
+                a.failure = a.failure orelse error.StatementFailed;
+                return;
+            }
             a.sendPass();
             a.awaitAnswer();
-            a.receivePass(tail);
+            a.receivePass(null);
         }
 
         pub fn awaitAnswer(a: *Self) void {
@@ -672,14 +785,18 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             };
             bump(&a.passes);
             if (a.store.engine.batches() and a.failure == null)
-                for (a.queue[0..a.queued]) |*entry| entry.borrowed.check();
+                for (a.slotsOf()[0..a.queued]) |*entry| entry.borrowed.check();
             if (a.queued != 0 and a.failure == null) {
                 if (@import("builtin").is_test) a.store.testingAccessPasses().* += 1;
-                a.sent = true;
-                a.store.engine.sendPass() catch |err| {
-                    a.failure = err;
-                };
+                a.sendMessage();
             }
+        }
+
+        fn sendMessage(a: *Self) void {
+            a.sent = true;
+            a.store.engine.sendPass() catch |err| {
+                a.failure = err;
+            };
         }
 
         pub fn answered(a: *Self) bool {
@@ -695,8 +812,9 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (a.sent and a.failure == null) a.store.engine.receivePass() catch |err| {
                 a.failure = err;
             };
+            const sent = a.sent;
             a.sent = false;
-            for (a.queue[0..a.queued]) |*entry| {
+            for (a.slotsOf()[0..a.queued]) |*entry| {
                 if (a.failure != null) break;
                 if (!a.store.engine.batches()) entry.borrowed.check();
                 entry.run(a, entry) catch |err| {
@@ -705,7 +823,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 a.store.engine.endStatement(entry.statement);
             }
             const tail_failed = if (tail) |reads| a.failure == null and !reads.step(reads.context) else false;
-            if (a.queued != 0) a.store.engine.finishPass() catch |err| {
+            if (sent or a.queued != 0) a.store.engine.finishPass() catch |err| {
                 if (pass_plan.surviving(failureClass(a.failure), tail_failed, failureClass(err), .none) == .finish) a.failure = err;
             };
             a.resetQueued() catch |err| {
@@ -888,14 +1006,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         fn queueWrite(a: *Self, comptime S: type, args: anytype, target: @FieldType(Queued, "target"), comptime rows: Rows) void {
             comptime std.debug.assert(S.kind == .write and !reads_only and S.session_fields.len <= max_sessions);
-            if (!reads_only and mode != .single and
-                a.obligation_count + S.session_fields.len > a.obligation_heads.len)
-            {
-                a.reconcileObligations() catch |err| {
-                    a.failure = err;
-                    return;
-                };
-            }
             const moves = comptime session_obligation.moves(S.sql);
             if (comptime moves and S.session_fields.len == 0) a.movedObligations();
             if (comptime session_facts.movesReadiness(S.sql) and S.session_fields.len == 0) a.readiness_moved = true;
@@ -1042,10 +1152,18 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             const index = std.mem.findScalar(u64, &a.taken, content_id) orelse return error.ContentNotInserted;
             if (!a.taken_rows[index]) return error.ContentWriteFailed;
             if (!a.store.engine.batches()) {
-                a.pass();
+                a.flush();
                 if (a.failure) |err| return err;
             }
             return a.store.engine.openSink(content_id, length, .{ .context = a, .chunk = queueChunk });
+        }
+
+        pub fn chunkFits(a: *Self, id: u64, index: u64, n: usize) !bool {
+            if (a.failure) |err| return err;
+            if (a.queued == a.slotsOf().len) return false;
+            if (a.store.engine.chunkFits(id, index, n, try store_core.transactionSecond(a.store))) return true;
+            if (a.queued == 0) return error.ContentWriteFailed;
+            return false;
         }
 
         fn queueChunk(context: *anyopaque, id: u64, index: u64, n: usize) error{ContentWriteFailed}!*std.Io.Writer {
@@ -1058,7 +1176,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 return error.ContentWriteFailed;
             };
             if (!e.chunkFits(id, index, n, now)) {
-                a.pass();
+                a.flush();
                 if (a.failure == null and !e.chunkFits(id, index, n, now)) return error.ContentWriteFailed;
             }
             const slot = a.reserve() orelse return error.ContentWriteFailed;
@@ -1083,6 +1201,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             var survey: store_core.SurveyPass = undefined;
             a.sendCommit(&writes, &survey, follow);
             a.awaitAnswer();
+            while (a.resumeWrites(&writes, &survey, follow, .commit)) a.awaitAnswer();
             return a.receiveCommit(&writes, &survey, follow);
         }
 
@@ -1093,9 +1212,50 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 @panic("a single Access commits exactly one write");
             if (!a.transactional()) return a.sendShaped(writes, survey, .plain, follow);
             a.ensureOpen();
-            if (!a.store.engine.batches()) a.pass();
-            a.publishWrites() catch |err| return a.sendShaped(writes, survey, .{ .refused = err }, follow);
-            a.sendShaped(writes, survey, a.writesShape(a.bindCommit()), follow);
+            if (!a.store.engine.batches()) a.flush();
+            a.sendWrites(writes, survey, follow, .commit);
+        }
+
+        const Ending = enum { last, commit };
+
+        fn sendWrites(a: *Self, writes: *WritePass(Error), survey: *store_core.SurveyPass, follow: anytype, comptime ending: Ending) void {
+            a.publishWrites(&writes.shape.reconcile) catch |err| return a.sendShaped(writes, survey, .{ .refused = err }, follow);
+            a.sendNext(writes, survey, follow, ending);
+        }
+
+        pub fn resumeWrites(a: *Self, writes: *WritePass(Error), survey: *store_core.SurveyPass, follow: anytype, comptime ending: Ending) bool {
+            if (ending == .commit and writes.shape == .writes and a.store.engine == .mysql and a.store.shard().batch == .none) {
+                _ = a.receiveWrites(writes, survey, follow) catch |err| {
+                    a.failure = err;
+                };
+                a.sendShaped(writes, survey, .standalone, follow);
+                return a.sent;
+            }
+            if (comptime mode == .single) return false;
+            if (writes.shape != .reconcile) return false;
+            a.receivePass(null);
+            if (a.failure == null and (!publishes or a.mail == null)) a.settleObligations(&writes.shape.reconcile) catch |err| {
+                a.failure = err;
+            };
+            a.sendNext(writes, survey, follow, ending);
+            return true;
+        }
+
+        fn sendNext(a: *Self, writes: *WritePass(Error), survey: *store_core.SurveyPass, follow: anytype, comptime ending: Ending) void {
+            if (publishes and a.mail != null and a.failure == null) {
+                const more = a.mail.?.advance(a) catch |err| return a.sendShaped(writes, survey, .{ .refused = err }, follow);
+                if (more) return a.sendPass();
+                a.markIdentities();
+            }
+            if (mode != .single and a.failure == null and writes.shape.reconcile.len != 0 and writes.shape.reconcile.queue(a)) return a.sendPass();
+            const commits = ending == .commit and a.bindCommit();
+            if (a.failure) |err| return a.sendShaped(writes, survey, .{ .refused = err }, follow);
+            const shape = a.writesShape(commits);
+            if (ending == .last) {
+                writes.follows = !store_core.commitsWithWrites(a.store, .asked);
+                if (!writes.follows) return a.sendShaped(writes, survey, shape, null);
+            }
+            a.sendShaped(writes, survey, shape, follow);
         }
 
         pub fn receiveCommit(a: *Self, writes: *WritePass(Error), survey: *store_core.SurveyPass, follow: anytype) Error!void {
@@ -1106,26 +1266,41 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                     a.phase = .ended;
                     return;
                 },
+                .reconcile => unreachable,
                 .refused => |err| return err,
-                .writes => _ = try a.receiveWrites(writes, survey, follow),
+                .standalone => {
+                    a.receivePass(null);
+                    if (a.failure) |err| return err;
+                    var executor: store_core.BatchExecutor = .{ .store = a.store };
+                    executor.resetIdentities();
+                },
+                .writes => {
+                    _ = try a.receiveWrites(writes, survey, follow);
+                    store_core.commit(a.store) catch |err| {
+                        a.failure = err;
+                        return err;
+                    };
+                },
             }
-            store_core.commit(a.store) catch |err| {
-                a.failure = err;
-                return err;
-            };
             a.phase = .ended;
             if (a.peer_mail) store_core.announce(a.store, .peer);
         }
 
-        pub fn abandon(a: *Self, faults: store_core.Faults) Error!void {
+        pub fn startAbandon(a: *Self, faults: store_core.Faults) Abandon {
             comptime std.debug.assert(transacts or mode == .single);
-            if (a.phase == .ended) return;
+            var cleanup: Abandon = .{ .executor = .{ .store = a.store } };
+            if (a.phase == .ended) return cleanup;
             const opened = a.phase == .opened;
-            const discarded = a.resetQueued();
+            cleanup.discarded = a.resetQueued();
             a.claimed = 0;
             a.phase = .ended;
-            if (a.transactional() and opened) try store_core.rollbackAfterError(a.store, faults);
-            try discarded;
+            if (a.transactional() and opened) cleanup.rollback = cleanup.executor.startRollback(faults);
+            return cleanup;
+        }
+
+        pub fn abandon(a: *Self, faults: store_core.Faults) Error!void {
+            var cleanup = a.startAbandon(faults);
+            while (try cleanup.advance()) cleanup.awaitAnswer();
         }
 
         pub fn end(a: *Self, faults: store_core.Faults, result: anytype) @TypeOf(result) {
@@ -1138,31 +1313,15 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn deinit(a: *Self) void {
+            defer if (publishes) if (a.mail) |mail| std.heap.page_allocator.destroy(mail);
+            defer if (expandable) if (a.expanded) |slots| std.heap.page_allocator.free(slots);
             a.resetQueued() catch |err| {
                 a.failure = err;
             };
             if (a.transactional() and a.phase == .opened) @panic("a write Access neither committed nor abandoned its transaction");
         }
 
-        noinline fn publishResult(a: *Self, sender: *const Id, turn: u64) Error!void {
-            const Publication = @import("domain/command.zig").Publication;
-            const content = @import("domain/content.zig");
-            const Posts = @import("domain/mail.zig").Posts;
-            var row: Publication.Read.Row = undefined;
-            a.read(Publication.Read, .{ .turn_id = turn, .sender = sender }, &row);
-            try a.stepQueued();
-            var result: Publication = .{};
-            if (!try result.freeze(sender.*, turn, &row)) return;
-            content.lookup(a, &result.held);
-            try a.stepQueued();
-            const id = try content.importBytes(a, &result.held, result.bytes);
-            var posts: Posts = .{};
-            posts.append(try Posts.issue(a, result.pair), .ending, .{ .content = id }) catch return error.CorruptStore;
-            posts.post(a);
-            try a.stepQueued();
-        }
-
-        fn publishWrites(a: *Self) Error!void {
+        fn publishWrites(a: *Self, walk: *session_obligation.Walk) Error!void {
             for (a.pending_rows) |row| if (row != null) {
                 a.failure = a.failure orelse error.ContentWriteFailed;
             };
@@ -1179,21 +1338,26 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                     .keep, .unknown => {},
                 };
             }
-            if (comptime @import("builtin").is_test and mode != .single) {
-                for (a.claims[0..a.claimed]) |*claim| if (claim.closing_turn) |turn| {
-                    try a.publishResult(&claim.head.ref, turn);
-                    claim.closing_turn = null;
-                };
-            }
             if (comptime @import("builtin").is_test) try session_facts.HeadOracle.check(a, a.store.engine.batches());
-            if (comptime mode != .single) if (a.obligation_count != 0) {
-                try a.reconcileObligations();
-            };
             a.store.touchedSessions().mark(null, .{ .moved = a.readiness_moved });
             a.readiness_moved = false;
-            if (comptime mode != .single) {
-                if (identityMarks(a.store.shard().transaction.taken.count() != 0, a.store.identities().next, a.store.engine.batches())) |marks| a.write(store_core.IdentityMarks, marks);
+            if (mode == .single) return;
+            if (publishes and a.usesSessionMail()) {
+                const closing = for (a.claims[0..a.claimed]) |*claim| {
+                    if (claim.closing_turn != null) break true;
+                } else false;
+                if (closing or (a.obligation_count != 0 and a.obligation_moved)) {
+                    if (a.mail == null) a.mail = try std.heap.page_allocator.create(MailPass);
+                    a.mail.?.* = .{};
+                    return;
+                }
             }
+            try a.collectObligations(walk);
+            a.markIdentities();
+        }
+
+        fn markIdentities(a: *Self) void {
+            if (identityMarks(a.store.shard().transaction.taken.count() != 0, a.store.identities().next, a.store.engine.batches())) |marks| a.write(store_core.IdentityMarks, marks);
         }
 
         fn writesShape(a: *const Self, commits: bool) WritePass(Error).Shape {
@@ -1205,6 +1369,14 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             writes.shape = shape;
             switch (shape) {
                 .plain => a.sendPass(),
+                .reconcile => unreachable,
+                .standalone => if (a.failure == null) {
+                    a.store.engine.mysql.queueCommit() catch |err| {
+                        a.failure = err;
+                        return;
+                    };
+                    a.sendMessage();
+                },
                 .refused => {},
                 .writes => |sent| {
                     if (sent.carries) survey.prepare(a.store, a.heads_read, follow);
@@ -1221,6 +1393,10 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 survey.complete(a.failure != null, follow);
             } else a.receivePass(null);
             a.claimed = 0;
+            if (publishes) if (a.mail) |mail| {
+                std.heap.page_allocator.destroy(mail);
+                a.mail = null;
+            };
             if (sent.commits) a.failure = pass_plan.afterSettle(Error, a.failure, a.store.engine.settleCommit());
             if (a.failure) |err| return err;
             return sent.carries;
@@ -1237,7 +1413,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         fn stepTail(context: *anyopaque) bool {
             const a: *Self = @ptrCast(@alignCast(context));
-            for (a.queue[0..a.queued]) |*entry| {
+            for (a.slotsOf()[0..a.queued]) |*entry| {
                 if (a.failure != null) break;
                 entry.run(a, entry) catch |err| {
                     a.failure = err;
@@ -1249,7 +1425,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         fn bindCommit(a: *Self) bool {
             if (a.failure != null or !store_core.commitsWithWrites(a.store, .committing)) return false;
-            if (a.store.engine.commitKeptOut() or !a.store.engine.commitFits()) a.pass();
+            if (a.store.engine.commitKeptOut() or !a.store.engine.commitFits()) a.flush();
             const slot = a.reserve() orelse return false;
             if (!a.store.engine.appendCommit()) return false;
             slot.* = .{ .statement = null, .run = runCommit, .target = .{ .none = {} } };
@@ -1268,23 +1444,22 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         fn movedObligations(a: *Self) void {
-            if (!a.reconciling) a.obligation_moved = true;
+            if (a.unit.crossing != .ancestor_reconcile) a.obligation_moved = true;
         }
 
         fn touch(a: *Self, head: rsql.SessionHead, moved: bool) void {
             const touched = a.store.touchedSessions();
             touched.touch(&head.ref, head.workspace_key.get());
             if (reads_only or mode == .single) return;
-            if (a.reconciling) return;
+            if (a.unit.crossing == .ancestor_reconcile) return;
             defer if (moved) a.movedObligations();
-            for (a.obligation_heads[0..a.obligation_count]) |known| if (std.mem.eql(u8, &known.ref, &head.ref)) return;
+            for (a.obligation_heads[0..a.obligation_count]) |known| if (std.mem.eql(u8, &known, &head.ref)) return;
+            if (a.obligation_count == a.obligation_heads.len and !a.obligation_moved) a.obligation_count = 0;
             if (a.obligation_count == a.obligation_heads.len) {
-                a.reconcileObligations() catch |err| {
-                    a.failure = err;
-                    return;
-                };
+                a.failure = a.failure orelse error.StatementFailed;
+                return;
             }
-            a.obligation_heads[a.obligation_count] = head;
+            a.obligation_heads[a.obligation_count] = head.ref;
             a.obligation_count += 1;
         }
 
@@ -1304,26 +1479,15 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         pub fn stepQueued(a: *Self) Error!void {
             comptime std.debug.assert(!reads_only and mode != .single);
-            a.pass();
+            a.flush();
             if (a.failure) |err| return err;
-        }
-
-        pub fn stepLastWrites(a: *Self, follow: anytype) Error!bool {
-            var writes: WritePass(Error) = .{};
-            var survey: store_core.SurveyPass = undefined;
-            a.sendLastWrites(&writes, &survey, follow);
-            a.awaitAnswer();
-            return a.receiveLastWrites(&writes, &survey, follow);
         }
 
         pub fn sendLastWrites(a: *Self, writes: *WritePass(Error), survey: *store_core.SurveyPass, follow: anytype) void {
             comptime std.debug.assert(transacts);
             if (!a.store.engine.batches()) return a.sendShaped(writes, survey, .plain, follow);
             a.ensureOpen();
-            a.publishWrites() catch |err| return a.sendShaped(writes, survey, .{ .refused = err }, follow);
-            writes.follows = !store_core.commitsWithWrites(a.store, .asked);
-            const shape = a.writesShape(false);
-            if (writes.follows) a.sendShaped(writes, survey, shape, follow) else a.sendShaped(writes, survey, shape, null);
+            a.sendWrites(writes, survey, follow, .last);
         }
 
         pub fn receiveLastWrites(a: *Self, writes: *WritePass(Error), survey: *store_core.SurveyPass, follow: anytype) Error!bool {
@@ -1333,6 +1497,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                     if (a.failure) |err| return err;
                     return false;
                 },
+                .reconcile, .standalone => unreachable,
                 .refused => |err| return err,
                 .writes => {
                     if (!writes.follows) {
@@ -1344,40 +1509,32 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             }
         }
 
-        noinline fn reconcileObligations(a: *Self) Error!void {
+        fn settleObligations(a: *Self, walk: *session_obligation.Walk) Error!void {
+            const crossing = a.cross(.ancestor_reconcile);
+            defer _ = a.cross(crossing);
+            try walk.settle(a);
+        }
+
+        noinline fn collectObligations(a: *Self, walk: *session_obligation.Walk) Error!void {
             if (a.failure) |err| return err;
             if (a.obligation_count == 0) return;
-            var heads: [max_claims]rsql.SessionHead = undefined;
-            const count = a.obligation_count;
-            @memcpy(heads[0..count], a.obligation_heads[0..count]);
+            const heads = a.obligation_heads[0..a.obligation_count];
             a.obligation_count = 0;
             if (!a.obligation_moved) return;
             a.obligation_moved = false;
-            a.reconciling = true;
-            defer a.reconciling = false;
-            if (@import("builtin").is_test and a.store.usesSessionMail()) {
-                var keys: [max_claims]Id = undefined;
-                for (heads[0..count], 0..) |head, i| keys[i] = head.ref;
-                return session_obligation.ReconcileSet.fromEdges(a, keys[0..count], HeadChange.writeObligation(error.CorruptStore));
-            }
             const crossing = a.cross(.ancestor_reconcile);
             defer _ = a.cross(crossing);
-            var unknown: usize = 0;
-            for (heads[0..count]) |head| {
-                if (a.ownedObligation(head)) |claim| {
+            for (heads) |ref| {
+                if (a.ownedObligation(ref)) |claim| {
                     const owed = claim.owed().?;
-                    if (owed.changed) a.write(session_obligation.set_since, .{ .session = head, .since = owed.after.since });
+                    if (owed.changed) a.write(session_obligation.set_since, .{ .session = claim.head, .since = owed.after.since });
                     claim.owed_written = owed.after;
-                } else {
-                    heads[unknown] = head;
-                    unknown += 1;
-                }
+                } else walk.add(ref);
             }
-            if (unknown != 0) try session_obligation.reconcile(a, heads[0..unknown]);
         }
 
-        fn ownedObligation(a: *Self, head: rsql.SessionHead) ?*Positions {
-            for (a.claims[0..a.claimed]) |*claim| if (std.mem.eql(u8, &claim.head.ref, &head.ref)) return if (claim.owed() != null) claim else null;
+        fn ownedObligation(a: *Self, ref: change_ring.Id) ?*Positions {
+            for (a.claims[0..a.claimed]) |*claim| if (std.mem.eql(u8, &claim.head.ref, &ref)) return if (claim.owed() != null) claim else null;
             return null;
         }
 
@@ -1391,8 +1548,8 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 a.failure = err;
                 return false;
             };
-            if (statement != null) for (a.queue[0..a.queued]) |entry| if (pass_plan.flushBefore(0, max_queued, entry.statement == statement, true)) {
-                a.pass();
+            if (statement != null) for (a.slotsOf()[0..a.queued]) |entry| if (pass_plan.flushBefore(0, max_queued, entry.statement == statement, true)) {
+                a.flush();
                 break;
             };
             const now = if (S.uses_now) store_core.transactionSecond(a.store) catch |err| {
@@ -1403,11 +1560,11 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 .sqlite => .sqlite,
                 .mysql => |*mysql| mysql.loopPlanner(now),
             }, args);
-            const fits = if (one) true else a.store.engine.fits(S, args, now) catch |err| {
+            const fits = if (one) true else a.store.engine.fits(S, args, now, !a.resumable) catch |err| {
                 a.failure = err;
                 return false;
             };
-            if (pass_plan.flushBefore(0, max_queued, false, fits)) a.pass();
+            if (pass_plan.flushBefore(0, max_queued, false, fits)) a.flush();
             const slot = a.reserve() orelse return false;
             slot.* = .{ .statement = statement, .run = runner, .target = target };
             a.store.engine.bind(statement, S, args, now) catch |err| {
@@ -1435,9 +1592,12 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         fn reserve(a: *Self) ?*Queued {
-            if (a.failure == null and pass_plan.flushBefore(a.queued, max_queued, false, true)) a.pass();
             if (a.failure != null) return null;
-            return &a.queue[a.queued];
+            if (path == .activity and a.resumable and a.expanded == null and a.queued == max_queued) a.expand(@import("domain/reads.zig").ActivityQuery.max_statements);
+            const slots = a.slotsOf();
+            if (pass_plan.flushBefore(a.queued, @intCast(slots.len), false, true)) a.flush();
+            if (a.failure != null) return null;
+            return &slots[a.queued];
         }
 
         fn poison(destination: anytype) void {
@@ -1445,7 +1605,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         fn resetQueued(a: *Self) Failure!void {
-            for (a.queue[0..a.queued]) |entry| a.store.engine.discard(entry.statement);
+            for (a.slotsOf()[0..a.queued]) |entry| a.store.engine.discard(entry.statement);
             a.queued = 0;
             try a.store.engine.discardBatch();
         }

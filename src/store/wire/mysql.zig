@@ -254,7 +254,12 @@ pub const Client = struct {
     pub fn answers(self: Client, in: []const u8) Error!bool {
         var copy = self;
         var rest = in;
+        return copy.scanAnswer(&rest);
+    }
+
+    pub fn scanAnswer(copy: *Client, remaining: *[]const u8) Error!bool {
         while (true) {
+            const rest = remaining.*;
             const step = switch (copy.state) {
                 .ready => return true,
                 .result => try copy.readResult(rest),
@@ -264,7 +269,7 @@ pub const Client = struct {
                 .greeting, .tls, .auth, .closed => unreachable,
             };
             if (step.event == null and step.consumed == 0) return false;
-            rest = rest[step.consumed..];
+            remaining.* = rest[step.consumed..];
         }
     }
 

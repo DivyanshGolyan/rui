@@ -9,6 +9,8 @@ const mail_stage = @import("mail.zig").Stage;
 const Description = @import("../../tool_record.zig").Description;
 const validId = @import("../mail_value.zig").validId;
 
+const approval_bytes = 1024;
+
 pub const Approval = struct {
     origin: protocol.Birth,
     action: u64,
@@ -37,8 +39,8 @@ pub const Approval = struct {
     pub fn publish(self: *const Approval, r: anytype) !void {
         try self.validate();
         const bytes = try codec.encode(r.declarationArena(), self);
-        var held: content.Import = .ofBytes(bytes, true);
-        const id = try content.importSequential(r, &held, bytes);
+        if (bytes.len > approval_bytes) return error.CorruptStore;
+        const id = try content.uniqueFrame(r, bytes);
         try publishParent(r, self.origin.ref, .approval, id);
     }
 };
@@ -73,7 +75,7 @@ const local_head = rsql.Read(.{
 });
 
 pub const Request = struct {
-    bytes: [1024]u8 = undefined,
+    bytes: [approval_bytes]u8 = undefined,
     saved: Approval = undefined,
     row: local_head.Row = undefined,
 

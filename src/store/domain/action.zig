@@ -527,6 +527,17 @@ pub const CoreSelection = struct {
         } else a.read(message_declined_action, .{}, &selection.declined);
         queueReadyCall(a, capacity, picks, &selection.ready);
     }
+
+    pub fn queueRunner(selection: *CoreSelection, a: anytype, capacity: Capacity, picks: ?*const Picks) void {
+        selection.declined = null;
+        queueReadyCall(a, capacity, picks, &selection.ready);
+    }
+
+    pub fn selected(selection: *const CoreSelection, comptime runner: tool_defs.Runner) !(if (runner == .core) ?CoreWork else ?ReadyAction) {
+        if (runner == .core) return coreWork(selection);
+        const found = if (selection.ready) |*row| row else return null;
+        return if (found.runner == runner and !found.arguments_gone) readyAction(found) else null;
+    }
 };
 
 fn readyAction(found: *const @typeInfo(next_ready_action.Result).optional.child) ReadyAction {
@@ -578,14 +589,7 @@ fn certifiedArguments(found: anytype) error{CorruptStore}!content_domain.StoredC
     return .{ .content_id = content.get(), .reference = .{ .length = arguments.length, .digest = arguments.digest } };
 }
 
-pub fn nextCoreWork(a: anytype, capacity: Capacity, picks: ?*const Picks, missed: *Picks.Miss) !?CoreWork {
-    var selection: CoreSelection = .{};
-    selection.queue(a, capacity, picks);
-    try a.run();
-    if (picks) |chosen| {
-        missed.* = chosen.missed(selection.ready, selection.declined);
-        if (missed.any()) return null;
-    }
+fn coreWork(selection: *const CoreSelection) !?CoreWork {
     if (selection.declined) |found| return .{ .auto_deny = .{ .action_id = found.action_id.get(), .session = found.session } };
     const found = if (selection.ready) |*row| row else return null;
     if (found.arguments_gone) return .{ .unavailable_arguments = readyAction(found) };
@@ -771,29 +775,7 @@ test "a Bash action launch requires bytes and preserves the certified arguments 
     }
 }
 
-pub const ArgumentsHead = struct {
-    content: ?ContentReference = null,
-    len: u16 = 0,
-    bytes: [2048]u8 = undefined,
-
-    pub fn start(head: *ArgumentsHead, content: ContentReference) void {
-        head.* = .{ .content = content };
-    }
-
-    pub fn keep(head: *ArgumentsHead, start_at: u64, bytes: []const u8) void {
-        if (start_at >= head.bytes.len) return;
-        const at: usize = @intCast(start_at);
-        const count = @min(bytes.len, head.bytes.len - at);
-        @memcpy(head.bytes[at..][0..count], bytes[0..count]);
-        head.len = @intCast(at + count);
-    }
-
-    pub fn of(head: *const ArgumentsHead, stored: content_domain.StoredContent) []const u8 {
-        const content = head.content orelse return &.{};
-        const same = content.length == stored.reference.length and std.mem.eql(u8, &content.digest, &stored.reference.digest);
-        return if (same) head.bytes[0..head.len] else &.{};
-    }
-};
+pub const ArgumentsHead = @import("output_fields.zig").ArgumentsHead;
 
 pub const BashOffer = struct {
     timeout_ms: u64,
@@ -1326,7 +1308,7 @@ pub const SettleAttempt = struct {
                 if (try t.saveResult(r, found) == .round) return .{ .round = .parts };
             },
             .content, .parts => if (try t.saveResult(r, found) == .round) return .{ .round = .parts },
-            .capture => try t.input.captures.save(r, r.faults()),
+            .capture => if (!try t.input.captures.save(r, r.faults())) return .{ .round = .capture },
         }
         if (t.input.captures.lookupNext(r)) return .{ .round = .capture };
         if (r.faults().before_commit) return error.InjectedCommitFailure;
@@ -1551,7 +1533,7 @@ pub const RecoverUncertain = struct {
                     .host => indeterminateText(found.runner),
                     .closed => app_call.cut_off_text,
                 };
-                const content_id = try content_domain.importBytes(r, &t.content, text);
+                const content_id = try content_domain.singleChunk(r, &t.content, text);
                 try endHeld(r, &t.final_input, action_id, found, t.completion, content_id, t.content.sized(), if (t.cut == .restart_limit) .failed else .indeterminate);
                 return .commit;
             },
@@ -1586,20 +1568,6 @@ pub const ReadyAction = struct {
     server: Bounded(tool_defs.max_server_bytes) = .{},
 };
 
-pub fn nextAction(a: anytype, comptime runner: tool_defs.Runner, capacity: Capacity, picks: ?*const Picks, missed: *Picks.Miss) !?ReadyAction {
-    if (runner == .core or runner == .provider or runner == .app or runner == .imported) @compileError("only Action runners can select Actions");
-    var next: next_ready_action.Result = undefined;
-    queueReadyCall(a, capacity, picks, &next);
-    try a.run();
-    if (picks) |chosen| if (chosen.call != null and next == null) {
-        missed.* = .{ .call = true };
-        return null;
-    };
-    const found = if (next) |*row| row else return null;
-    if (found.runner != runner or found.arguments_gone) return null;
-    return readyAction(found);
-}
-
 fn queueReadyFacts(a: anytype, selected: ReadyAction, facts: *?ReadyFacts) void {
     switch (selected.runner) {
         inline .core, .bash, .mcp, .read_image, .github_pr_watch, .timer => |runner| a.read(readyFacts(runner), .{ .action_id = selected.action_id }, facts),
@@ -1609,7 +1577,7 @@ fn queueReadyFacts(a: anytype, selected: ReadyAction, facts: *?ReadyFacts) void 
 
 fn resolveUnattempted(r: anytype, found: *const ReadyFacts, code: ActionResolutionCode, text: []const u8, content: *content_domain.Import, final_input: *sourced_input.Final) !void {
     if (r.faults().content_import) return error.InjectedContentImportFailure;
-    const content_id = try content_domain.importBytes(r, content, text);
+    const content_id = try content_domain.singleChunk(r, content, text);
     const result: LocalResult = if (code == .failed) .refused(content_id, content.sized()) else .{
         .code = code,
         .content_id = content_id,

@@ -117,7 +117,7 @@ pub const Hook = struct {
                     return state.respond(r, batch, .aborted, null);
                 }
                 try state.publication.allocate(r, 1);
-                _ = try state.handles.next(r, &state.request);
+                _ = try state.work.handles.next(r, &state.request);
                 state.selection.read(r, &state.request.settings, &state.receipt);
                 state.readTask(r);
                 return .effects;
@@ -127,10 +127,14 @@ pub const Hook = struct {
                     state.result = try state.finish(r, self.projection);
                     return .done;
                 }
-                if (try state.handles.next(r, &state.request)) return .effects;
-                try state.selection.finish(&state.request.settings, &state.receipt);
-                const admission = try commands.installFrozen(r, &.{ .request = &state.request, .task = try state.savedTask() }, try state.publication.at(0), &state.answer);
-                return state.respond(r, batch, .created, admission);
+                if (state.work == .handles) {
+                    if (try state.work.handles.next(r, &state.request)) return .effects;
+                    try state.selection.finish(&state.request.settings, &state.receipt);
+                    state.work = .{ .install = try .start(r, &state.request, try state.publication.at(0)) };
+                    return .effects;
+                }
+                if (try state.work.install.next(r, &state.request, try state.savedTask())) return .effects;
+                return state.respond(r, batch, .created, state.work.install.admission);
             },
             .done, .blocked => unreachable,
         }
@@ -145,12 +149,11 @@ const State = struct {
     request: codec.FrozenCreation = undefined,
     result: ?commands.CreationResult = null,
     reply: ?codec.Reply = null,
-    handles: Handles = .{},
+    work: union(enum) { handles: Handles, install: commands.FrozenInstall } = .{ .handles = .{} },
     task: content.content_metadata.Row = undefined,
     selection: configuration.FrozenSelection = .{},
     receipt: command_reply.CreationConfiguration = undefined,
     publication: configuration.Publication = undefined,
-    answer: commands.StoredAnswer = undefined,
     edge: Children = .{},
     claim: actions.claimed_action.Result = null,
     stopped: turn.stopped_turn.Result = null,
@@ -239,7 +242,7 @@ const State = struct {
             if (self.choice) |choice| choice.apply(r, claim.session, self.previous);
             try actions.queueLocalResolution(r, .{ .action_id = action.action_id, .parent_operation_id = action.parent_operation_id, .turn_id = action.turn_id }, claim.session, .{
                 .code = if (success) .succeeded else .failed,
-                .content_id = try content.importBytes(r, &self.outcome, self.text),
+                .content_id = try content.singleChunk(r, &self.outcome, self.text),
                 .sized = self.outcome.sized(),
                 .shown = if (success) .{ .outcome = .sent("Started ", key.child()) } else .call_line,
             }, claim.background, .{ .outbox_id = key.outbox_id, .stopped = self.stopped });

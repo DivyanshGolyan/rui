@@ -533,12 +533,8 @@ const PageRounds = struct { rounds: u32, count: usize };
 
 fn pageRounds(storage: *Store, activity: *const protocol.ActivityPage) !PageRounds {
     var activity_page: protocol.ActivityFacts = undefined;
-    const entry = try store_core.enter(storage, .none);
-    defer entry.release();
-    var a: reads_domain.EdgeReadAccess = .open(&entry);
-    defer a.deinit();
     const before = storage.testing_content_work.rounds;
-    try reads_domain.activityPage(&a, activity, &activity_page);
+    try storage.activityPage(activity, &activity_page);
     return .{ .rounds = storage.testing_content_work.rounds - before, .count = activity_page.count };
 }
 
