@@ -447,6 +447,7 @@ pub const Event = union(enum) {
     leave,
 
     open: Reference,
+    follow: Reference,
 
     host: ?Host,
     host_seen: HostSeen,
@@ -512,7 +513,11 @@ const Fold = struct { reference: Reference, folded: bool };
 
 pub const Unconfirmed = struct { reference: Reference, recovery: submission.Recovery };
 
-pub const Pointer = struct { over: ?Click, phase: enum { held, released, free } };
+pub const Pointer = struct {
+    over: ?Click,
+    phase: enum { held, released, free },
+    opening: enum { select, defer_selection, retarget } = .select,
+};
 
 pub const Carry = struct {
     pressed: ?Press = null,
@@ -1318,6 +1323,7 @@ pub const Laid = struct {
     size: Size,
     pending_footer: bool = false,
     held_origin: ?Origin = null,
+    publishing_chat: bool = false,
     sidebar: ?[4]u64 = null,
     list_focused: bool = false,
     card: bool = false,
@@ -2081,6 +2087,7 @@ pub const State = struct {
     card: bool = false,
     pending_footer: bool = false,
     held_origin: ?Origin = null,
+    publishing_chat: bool = false,
     sidebar: ?[4]u64 = null,
     list_focused: bool = false,
     startup: Startup = .{},
@@ -2119,6 +2126,14 @@ pub const State = struct {
     key_until_ms: u64 = 0,
     carry: Carry = .{},
     releasing: bool = false,
+
+    fn conversingWith(self: *const State, ref: Reference) bool {
+        return std.meta.eql(self.conversing, @as(?Reference, ref));
+    }
+
+    pub fn showsMarks(self: *const State) bool {
+        return !self.publishing_chat and self.hasMarks();
+    }
 
     pub fn marked(self: *const State, ref: Reference) bool {
         return self.multi.marked.contains(ref);
@@ -2884,7 +2899,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
         else => state.presentation_revision +%= 1,
     }
     switch (event) {
-        .input, .clicked, .open, .leave => state.started(.attended),
+        .input, .clicked, .open, .follow, .leave => state.started(.attended),
         else => {},
     }
 
@@ -3090,6 +3105,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
             state.host_line = frame.host_line;
             state.pending_footer = frame.pending_footer;
             state.held_origin = frame.held_origin;
+            state.publishing_chat = frame.publishing_chat;
             state.list_focused = frame.list_focused;
             if ((state.sidebar == null) != (frame.sidebar == null)) state.multi.retryable = false;
             if (!std.meta.eql(state.sidebar, frame.sidebar)) {
@@ -3156,8 +3172,8 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
             try arrange(state);
             selectCursor(state, .{ .conversation = .{ .was_at = selected_at } });
         },
-        .open => |ref| {
-            selectCursor(state, .{ .row = ref });
+        .open, .follow => |ref| {
+            if (event == .open) selectCursor(state, .{ .row = ref });
             effects.add(.{ .open = ref });
         },
         .host => |facts| {
@@ -3223,7 +3239,6 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
     for (effects.slice()) |effect| switch (effect) {
         .focus_chat, .compose, .compose_kept, .new_session, .open_search => state.multi.clear(),
         .open => |reference| {
-            state.multi.clear();
             if (state.entryOf(reference)) |entry| state.want(entry, attention.Status.opened(entry.status), false);
             state.askModels(&effects, .ask);
         },
@@ -4349,6 +4364,11 @@ fn cursorFacts(state: *const State) Shown {
     };
 }
 
+pub fn publishChat(state: *State, ref: Reference) void {
+    state.multi.clear();
+    selectCursor(state, .{ .row = ref });
+}
+
 fn selectCursor(state: *State, event: Cursor.Transition) void {
     const before = state.cursor.selected;
     state.cursor.apply(event, cursorFacts(state));
@@ -4455,10 +4475,13 @@ fn workLine(words: *[work_line.max_words_bytes]u8, state: *const State, row: *co
     return if (state.stopOverlays(row.reference)) work_line.stopping else work_line.of(words, (&row.state), null, state.now_ms);
 }
 
-fn clickOpen(state: *State, reference: Reference, effects: *Effects) error{OutOfMemory}!void {
+fn clickOpen(state: *State, reference: Reference, opening: @FieldType(Pointer, "opening"), effects: *Effects) error{OutOfMemory}!void {
     _ = position(state, reference) orelse return;
-    selectCursor(state, .{ .row = reference });
-    try enterSelected(state, effects);
+    if (opening == .select or (opening == .defer_selection and state.conversingWith(reference))) {
+        selectCursor(state, .{ .row = reference });
+        return enterSelected(state, effects);
+    }
+    if (admitHostRequest(state)) effects.add(.{ .open = reference });
 }
 
 fn select(state: *State, action: Action) void {
@@ -4578,10 +4601,10 @@ fn activateList(state: *State, intent: ListIntent, effects: *Effects) error{OutO
     }
     if (state.cursor.selected == .sessions) return selectView(state, .active, effects);
     if (state.cursor.selected == .archived) return selectView(state, .archived, effects);
-    if (state.cursor.selected == .session) if (state.conversing) |open| if (std.mem.eql(u8, &state.cursor.selected.session, &open)) {
+    if (state.cursor.selected == .session and state.conversingWith(state.cursor.selected.session)) {
         effects.add(.focus_chat);
         return;
-    };
+    }
     if (!admitHostRequest(state)) return;
     if (state.cursor.selected == .new_session and state.conversing != null) {
         effects.add(.new_session);
@@ -4674,7 +4697,7 @@ fn carryPointer(gpa: Allocator, state: *State, pointer: Pointer, effects: *Effec
     endCarry(state);
     if (activate) {
         switch (pressed) {
-            .open => |reference| try clickOpen(state, reference, effects),
+            .open => |reference| try clickOpen(state, reference, pointer.opening, effects),
             .fold => |request| {
                 const index = lookup(state.by_reference.items, request.reference) orelse return;
                 if (state.nodes.items[index].line != null) try foldRow(gpa, state, request);
@@ -4814,7 +4837,7 @@ pub fn layout(state: *const State) Layout {
     if (height == 0 or state.size.width == 0) return .{};
     const settings = if (state.card) height - 1 else @import("draft_layout.zig").fixedBottom(height, 0, .overview).rule orelse height;
     const top: u16 = @intCast(@min(topRows(state), settings));
-    const footer_rows: u16 = @as(u16, @intFromBool(footerShown(state))) + @as(u16, @intFromBool(state.hasMarks()));
+    const footer_rows: u16 = @as(u16, @intFromBool(footerShown(state))) + @as(u16, @intFromBool(state.showsMarks()));
     const input = @max(top, settings -| (statusRows(state) + footer_rows));
     const host = @max(top, input -| @intFromBool(state.host_line));
     return .{ .top = top, .list = .{ .start = top, .end = host }, .settings = .{ .start = settings, .end = height }, .host = .{ .start = host, .end = input }, .input = input };
@@ -5781,7 +5804,7 @@ pub fn footerRight(state: *const State) []const u8 {
 
 pub fn footerNotice(state: *const State) ?state_marks.Say {
     if (state.notice) |*notice| return notice.said();
-    if (state.opening.visible()) return .quiet(@import("session_notice.zig").opening_not_ready.words);
+    if (state.opening.visible() and state.held_origin == null) return .quiet(@import("session_notice.zig").opening_not_ready.words);
     return null;
 }
 
@@ -14749,7 +14772,7 @@ test "sidebar holds date boundaries with the cursor and leaves pins above them" 
     try std.testing.expectEqual(@as(usize, 4), Lines.count(&state));
 }
 
-test "multi-select toggles independent rows, adjusts a range and clears on Escape and open" {
+test "multi-select toggles independent rows, adjusts a range and clears on Escape and publication" {
     var state = try opened(&mixed);
     defer testRelease(&state);
     const one = state.ordered_refs.items[0];
@@ -14767,8 +14790,14 @@ test "multi-select toggles independent rows, adjusts a range and clears on Escap
     try std.testing.expect(!state.hasMarks());
     _ = try press(&state, .toggle_row);
     const effects = try clickRow(&state, three);
-    try std.testing.expect(!state.hasMarks());
+    try std.testing.expect(state.hasMarks());
     try std.testing.expectEqual(three, effects.slice()[0].open);
+    _ = try step(&state, .{ .layout = .{ .size = state.size, .publishing_chat = true } });
+    try std.testing.expect(state.hasMarks() and !state.showsMarks());
+    _ = try step(&state, .{ .layout = .{ .size = state.size } });
+    try std.testing.expect(state.showsMarks());
+    publishChat(&state, three);
+    try std.testing.expect(!state.hasMarks());
 }
 
 test "multi-select mixed pin skips pinned rows and a rejected request keeps only its target" {
