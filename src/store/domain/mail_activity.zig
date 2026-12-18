@@ -82,13 +82,13 @@ fn publishParent(r: anytype, sender: [session_id.bytes]u8, kind: protocol.Kind, 
 }
 
 const position_mail = rsql.Write(.{
-    .sql = "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,message_delivered,applied_at,outcome,frame_content_id) VALUES(?1,?2,?3,?4,?5,?6,?7,@now,'applied',?8)",
-    .Args = struct { id: u64, target: []const u8, source: []const u8, kind: session_inbox.Kind, subject: u64, position: u64, delivered: ?bool, content: u64 },
+    .sql = "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,frame_content_id) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+    .Args = struct { id: u64, target: []const u8, source: []const u8, kind: session_inbox.Kind, subject: u64, position: u64, content: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
 pub fn positionMail(r: anytype, receiver: *const [session_id.bytes]u8, at: u64, kind: session_inbox.Kind, source: []const u8, subject: u64, id: u64) !void {
-    r.write(position_mail, .{ .id = try r.identity(.inbox_id), .target = receiver, .source = source, .kind = kind, .subject = subject, .position = at, .delivered = if (kind == .ending) true else null, .content = id });
+    r.write(position_mail, .{ .id = try r.identity(.inbox_id), .target = receiver, .source = source, .kind = kind, .subject = subject, .position = at, .content = id });
     try publishParent(r, receiver.*, if (kind == .approval) .approval else .event, id);
 }
 

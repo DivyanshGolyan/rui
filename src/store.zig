@@ -54,7 +54,6 @@ pub const SendResult = command_domain.SendResult;
 pub const AgentStart = command_domain.AgentStart;
 pub const CoreActionInput = action_domain.CoreActionInput;
 pub const CoreWork = action_domain.CoreWork;
-pub const Delivery = @import("store/domain/peer.zig").Envelope;
 pub const ActionDispatchPermit = action_domain.ActionDispatchPermit;
 pub const ActionResolutionCode = action_domain.ActionResolutionCode;
 pub const app_call_handle_bytes = @import("store/domain/app_call.zig").handle_bytes;

@@ -263,7 +263,7 @@ fn activitySources(comptime range: ActivityRange, comptime kinds: []const u8, co
             " UNION ALL SELECT session_position,0,14,operation_id FROM model_output_item @index(model_output_kind_history) " ++
             "WHERE session_ref=?1 AND item_kind=4 AND " ++ on(14) ++ " AND " ++ range("session_position", "0") ++
             " UNION ALL SELECT position,0,CASE kind WHEN 'approval' THEN 12 ELSE 6 END,source_id FROM session_inbox @index(session_inbox_feed) " ++
-            "WHERE target_ref=?1 AND position IS NOT NULL AND (kind='approval' AND " ++ on(12) ++ " OR kind='ending' AND " ++ on(6) ++ ") AND " ++ range("position", "0") ++
+            "WHERE target_ref=?1 AND (kind='approval' AND " ++ on(12) ++ " OR kind='ending' AND " ++ on(6) ++ ") AND " ++ range("position", "0") ++
             " UNION ALL SELECT admission_position,0,15,operation_id FROM model_call @index(model_call_admission) " ++
             "WHERE session_ref=?1 AND resolution_code IS NOT NULL AND " ++ on(15) ++ " AND " ++ range("admission_position", "0") ++ order,
     };
@@ -1518,7 +1518,7 @@ const approval_request = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT action.session_ref,action.parent_operation_id AS operation,action.call_ordinal,op.resolved_at,c.session_position FROM action_operation action " ++
         "JOIN model_output_item c ON c.operation_id=action.parent_operation_id AND c.call_ordinal=action.call_ordinal " ++
-        "JOIN model_call op ON op.operation_id=action.parent_operation_id AND op.session_ref=action.session_ref WHERE action.action_id=?1 AND action.approval_position IS NOT NULL AND (action.session_ref=?2 OR EXISTS(SELECT 1 FROM session_inbox f WHERE f.target_ref=?2 AND f.kind='approval' AND f.source_id=action.action_id AND f.source_ref=action.session_ref AND f.position IS NOT NULL))",
+        "JOIN model_call op ON op.operation_id=action.parent_operation_id AND op.session_ref=action.session_ref WHERE action.action_id=?1 AND action.approval_position IS NOT NULL AND (action.session_ref=?2 OR EXISTS(SELECT 1 FROM session_inbox f WHERE f.target_ref=?2 AND f.kind='approval' AND f.source_id=action.action_id AND f.source_ref=action.session_ref))",
     .Args = struct { action: u64, session: []const u8 },
     .Row = struct { session_ref: SessionText, operation: rsql.Positive, call_ordinal: u64, resolved_at: rsql.Positive, session_position: rsql.Positive },
     .cardinality = .optional,
@@ -2632,7 +2632,7 @@ const Items = struct {
                 try read.take(null);
             };
             if (self.calls) |activity| try activity.take(self.round - 1);
-            if (self.round == 1 and a.usesSessionMail() and session_id.valid(self.session)) {
+            if (self.round == 1 and session_id.valid(self.session)) {
                 for (self.reads, 0..) |*read, slot| {
                     if (read.done or (read.kind != 6 and read.kind != 12)) continue;
                     if (read.kind == 6) read.item.value.turn_ended.turn = read.state.outcome.read.turn;

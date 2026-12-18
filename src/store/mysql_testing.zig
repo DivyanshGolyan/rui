@@ -311,19 +311,20 @@ pub fn storeRawExec(storage: *Store, sql: []const u8) !void {
     try drain(source, null);
 }
 
-pub fn convertMail(storage: *Store) !void {
+pub fn checkMailUpgradeGuards() !void {
     const upgrade = @import("mail_upgrade.zig");
     const sql = upgrade.conversion.mysql;
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
-    try use(storage);
+    _ = try connection();
+    var buffer: [96]u8 = undefined;
+    try run(try std.fmt.bufPrint(&buffer, "USE {s}", .{dialect.historyDatabase()}));
     try run("START TRANSACTION");
     errdefer {
         run("ROLLBACK") catch unreachable;
         for (sql) |statement| if (std.mem.startsWith(u8, statement, "DROP TEMPORARY TABLE")) run(statement) catch unreachable;
     }
     for (sql) |statement| run(statement) catch |err| {
-        std.debug.print("upgrade statement failed {s}\n", .{statement});
         return upgrade.failure(statement, err);
     };
     try run("COMMIT");
@@ -605,7 +606,7 @@ test "a refused current-schema fixture copy rolls back its earlier rows and rest
 }
 
 test "store.mysql row corruption keeps the schema reusable and restores foreign keys after refusal" {
-    const insert_pin = "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,cause_position) VALUES(1,?1,'zzzzzz','stop',1)";
+    const insert_pin = "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position) VALUES(1,?1,'zzzzzz','ending',1,1)";
     const database_name = scope: {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();

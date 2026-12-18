@@ -87,8 +87,8 @@ pub const waiting_totals_sql = "coalesce(sum((SELECT count(*) FROM context_captu
     "count(CASE WHEN m.source_kind IS NOT NULL AND message.form<>0 THEN 1 END) AS message_parts," ++
     "coalesce(sum((SELECT sum(skill.byte_length) FROM context_capture k " ++ content_domain.Field.join("skill", "k.content_id") ++ "WHERE k.admission_id=m.admission_id AND k.session_ref=m.session_ref)),0) AS skill_bytes";
 
-pub const session_facts = SessionFacts(false);
-fn SessionFacts(comptime local: bool) type {
+pub const session_facts = SessionFacts();
+fn SessionFacts() type {
     return rsql.Read(.{
         .sql = "WITH " ++ stoppedSql(in_batch) ++ "," ++
             "queued AS (SELECT m.session_ref,min(m.admission_id) AS admission_id,max(m.admission_id) AS last,min(m.admitted_at) AS earliest_at," ++ waiting_totals_sql ++
@@ -103,7 +103,7 @@ fn SessionFacts(comptime local: bool) type {
             agents_md.pendingCountSql("s.session_ref") ++ " AS agents_md," ++
             agents_md.pendingBytesSql("s.session_ref") ++ " AS agents_md_bytes," ++
             "(SELECT queued_first.admitted_at FROM admission queued_first WHERE queued_first.admission_id=queued.admission_id) AS queued_first_at,queued.earliest_at AS queued_earliest_at," ++
-            "initial.admitted_at AS turn_admitted_at," ++ @import("session_obligation.zig").treeSql(local) ++ " AS tree," ++
+            "initial.admitted_at AS turn_admitted_at," ++ @import("session_obligation.zig").treeSql() ++ " AS tree," ++
             "active.operation_id AS operation,active.turn_id,active.first_admission_id,active.input_cutoff,coalesce(state.turn_continues,0)=1 AS continues," ++
             "EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=active.session_ref AND source_stop.selected_turn_id=active.turn_id) AS selected," ++
             "initial.retry_turn_id IS NOT NULL AS retry_start," ++
@@ -200,7 +200,7 @@ test "only writes to what a Session's readiness reads move it" {
         .{ .sql = "UPDATE action_operation SET attempt_ordinal=1 WHERE action_id=?1", .moves = true },
         .{ .sql = "UPDATE action_operation SET peer_outbox_id=?2 WHERE action_id=?1", .moves = true },
         .{ .sql = "INSERT INTO action_stop(source_action_id,target_action_id) VALUES(?1,?2)", .moves = true },
-        .{ .sql = "UPDATE session_inbox SET applied_at=1 WHERE target_ref=?1 AND applied_at=0", .moves = false },
+        .{ .sql = "UPDATE session_inbox SET position=1 WHERE target_ref=?1 AND position=2", .moves = false },
         .{ .sql = "UPDATE session SET provider=?2 WHERE session_ref=@session(?1)", .moves = true },
         .{ .sql = "UPDATE session SET updated_at=?2,label=label WHERE session_ref=@session(?1)", .moves = false },
         .{ .sql = "UPDATE turn SET outcome_code=?2 WHERE turn_id=?1", .moves = true },
@@ -359,7 +359,7 @@ pub fn Derived(comptime capacity: usize) type {
             derived.* = .{ .count = @intCast(sessions.len) };
             @memcpy(derived.ids[0..sessions.len], sessions);
             const args = named(derived.ids[0..derived.count]);
-            if (reader.usesSessionMail()) reader.readEach(SessionFacts(true), args, capacity, derived) else reader.readEach(session_facts, args, capacity, derived);
+            reader.readEach(session_facts, args, capacity, derived);
         }
 
         pub fn visit(derived: *Self, row: *const SessionRow) bool {
@@ -372,9 +372,9 @@ pub fn Derived(comptime capacity: usize) type {
     };
 }
 
-fn OracleFacts(comptime local: bool) type {
+fn OracleFacts() type {
     return rsql.Read(.{
-        .sql = "WITH touched_oracle AS (SELECT 1 AS marker)," ++ SessionFacts(local).text["WITH ".len..],
+        .sql = "WITH touched_oracle AS (SELECT 1 AS marker)," ++ SessionFacts().text["WITH ".len..],
         .Args = Named,
         .Row = SessionRow,
         .cardinality = .each,
@@ -476,7 +476,7 @@ pub const HeadOracle = if (@import("builtin").is_test) struct {
 
     pub fn queue(oracle: *HeadOracle, reader: anytype, sessions: []const change_ring.Id) void {
         oracle.* = .{ .ids = sessions };
-        if (reader.usesSessionMail()) reader.readEach(OracleFacts(true), named(sessions), batch, oracle) else reader.readEach(OracleFacts(false), named(sessions), batch, oracle);
+        reader.readEach(OracleFacts(), named(sessions), batch, oracle);
         reader.readEach(stored_heads, named(sessions), batch, oracle);
         reader.readEach(state_invariants, named(sessions), batch, oracle);
         reader.readEach(effort_oracle, named(sessions), batch, oracle);

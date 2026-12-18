@@ -195,18 +195,6 @@ pub fn completeSessionStop(key: []const u8, session_ref: []const u8) !protocol.S
     return command;
 }
 
-pub fn conflictingStop(storage: *Store) !@import("domain/peer.zig").Envelope {
-    const parent = try configureTestSession(storage, "stop-parent");
-    const child = try configureTestSession(storage, "stop-child");
-    try store_testing.attach(storage, parent.slice(), child.slice());
-    var stop = try completeSessionStop("stop-conflict", parent.slice());
-    try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-    const mail = (try storage.nextDelivery()).?;
-    try std.testing.expect(storage.receiveStop(&mail, .{}) == .applied);
-    try store_testing.exec(storage, "UPDATE command SET input_digest=X'0000000000000000000000000000000000000000000000000000000000000000' WHERE command_key=?1", .{mail.key.slice()});
-    return mail;
-}
-
 pub fn completeModelInterruption(
     key: []const u8,
     session_ref: []const u8,
@@ -289,43 +277,6 @@ pub fn configurePeerSender(
     try std.testing.expect(reply == .accepted);
     return reply.accepted.session;
 }
-
-pub const ClaimedMail = struct {
-    const peer = @import("domain/peer.zig");
-
-    pub const Guards = error{StaleActionAttemptBinding};
-    binding: ActionAttemptBinding,
-    outbox: u64,
-    facts: action_domain.core_facts.Result = null,
-
-    pub fn step(self: *ClaimedMail, r: anytype, ran: u32) !TestingAsk {
-        const binding = self.binding;
-        if (ran == 0) {
-            const names: action_domain.CoreNames = .of();
-            r.read(action_domain.core_facts, names.args(.{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .turn_id = binding.turn_id }), &self.facts);
-            return .round;
-        }
-        try action_domain.claimPeerAction(r, binding, self.facts.?.session, self.outbox);
-        return .commit;
-    }
-
-    pub fn seed(storage: *Store, binding: ActionAttemptBinding, outbox: u64) !void {
-        try store_testing.exec(storage, "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) " ++
-            "SELECT s.session_ref,s.birth_id,s.session_ref,s.birth_id,?2,s.session_ref,s.birth_id,a.action_id,'message' " ++
-            "FROM session s JOIN action_operation a ON a.session_ref=s.session_ref WHERE a.action_id=?1", .{ binding.action_id, outbox });
-        const entry = try store_core.enter(storage.testingLane(), .none);
-        defer entry.release();
-        var claim: ClaimedMail = .{ .binding = binding, .outbox = outbox };
-        try TestingScript(ClaimedMail).run(&entry, &claim);
-    }
-
-    pub fn reply(mail: *const peer.Envelope, accepted: bool) !command_domain.AcknowledgeDelivery.Input {
-        return .{
-            .mail = mail,
-            .reply = .{ .accepted = accepted, .present = true, .reply_code = try protocol.Bounded(32).from(if (accepted) "delivered" else "session_archiving") },
-        };
-    }
-};
 
 pub const TestMessage = struct { id: []const u8, text: []const u8 };
 
@@ -1414,16 +1365,10 @@ pub const EntryPoint = enum {
     readMcpExecutionInput,
     revokeActionSender,
     nextCoreWork,
-    nextDelivery,
     nextAction,
     resolveAction,
     targetBirth,
     sendAgentMessage,
-    nextDeliveryOnPair,
-    receiveAgentMessage,
-    readMessageReceipt,
-    completeMessage,
-    receiveEnding,
     handActionToServer,
     readServerTasks,
     beginHistoryImport,
@@ -1440,26 +1385,8 @@ pub const EntryPoint = enum {
     expireAppCall,
     heldAppCall,
     nextAppCallDue,
-    nextLegacyApproval,
-    finishLegacyApproval,
-    approvalOrigin,
-    receiveApproval,
     startAgent,
     findTools,
-    discoverCreate,
-    prepareCreate,
-    prepareAbortCreate,
-    receiveCreate,
-    abortCreate,
-    stopBlocked,
-    receiveStop,
-    readReceipt,
-    recordReceipt,
-    recordGoneStop,
-    readCreateReceipt,
-    recordCreateReceipt,
-    recordAgentCreation,
-    verifyCreate,
     resolveCoreCall,
     actionSupersededByStop,
     withActionDispatchHandoff,
@@ -1522,7 +1449,7 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .observeCommand = 3,
     .commandResult = 1,
     .inspectSession = 3,
-    .activityPage = 8,
+    .activityPage = 9,
     .readDiagnostics = 2,
     .catchUpCorpus = 3,
     .searchSessions = 3,
@@ -1548,16 +1475,10 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .readMcpExecutionInput = 3,
     .revokeActionSender = 2,
     .nextCoreWork = 1,
-    .nextDelivery = 1,
     .nextAction = 1,
     .resolveAction = 2,
     .targetBirth = 1,
     .sendAgentMessage = 3,
-    .nextDeliveryOnPair = 2,
-    .receiveAgentMessage = 2,
-    .readMessageReceipt = 1,
-    .completeMessage = 3,
-    .receiveEnding = 2,
     .handActionToServer = 2,
     .readServerTasks = 1,
     .beginHistoryImport = 2,
@@ -1574,26 +1495,8 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .expireAppCall = 3,
     .heldAppCall = 1,
     .nextAppCallDue = 1,
-    .nextLegacyApproval = 1,
-    .finishLegacyApproval = 3,
-    .approvalOrigin = 1,
-    .receiveApproval = 3,
-    .startAgent = 6,
+    .startAgent = 19,
     .findTools = 5,
-    .discoverCreate = 1,
-    .prepareCreate = 4,
-    .prepareAbortCreate = 2,
-    .receiveCreate = 3,
-    .abortCreate = 2,
-    .stopBlocked = 1,
-    .receiveStop = 3,
-    .readReceipt = 2,
-    .recordReceipt = 1,
-    .recordGoneStop = 2,
-    .readCreateReceipt = 2,
-    .recordCreateReceipt = 2,
-    .recordAgentCreation = 3,
-    .verifyCreate = 2,
     .resolveCoreCall = 2,
     .actionSupersededByStop = 1,
     .withActionDispatchHandoff = 1,

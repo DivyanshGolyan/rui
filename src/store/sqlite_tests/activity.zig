@@ -870,13 +870,11 @@ test "Activity failure details bind refused peer mail to the claimed attempt" {
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
-    storage.testing_legacy_mail = true;
     defer storage.close() catch unreachable;
     const session = try tests.configurePeerSender(&storage, "claimed-peer-page");
     const binding = try tests.proposeMessageAgent(&storage, &tmp, session.slice(), session.slice(), "hello");
-    try tests.ClaimedMail.seed(&storage, binding, 1);
-    const mail = (try storage.nextDelivery()).?;
-    try std.testing.expect(try storage.recordReceipt(try tests.ClaimedMail.reply(&mail, false), .{}));
+    const failed: @import("../domain/skills.zig").MessageCapture = .{ .failed = .{ .skill = .{ .code = .skill_text_invalid, .bytes = "invalid" } } };
+    try std.testing.expect(!try store_testing.sendMessage(&storage, binding, session.slice(), &failed));
     const page = try store_core.activityPageForTesting(&storage, .{ .session = session, .kinds = .initOne(.tool_result) });
     try std.testing.expectEqual(1, page.count);
     const detail = page.items[0].value.tool_result.diagnostic orelse return error.TestUnexpectedResult;

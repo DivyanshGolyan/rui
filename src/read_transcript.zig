@@ -669,7 +669,7 @@ test "read_transcript opens public calls and no-content rows and identifies nonz
     try settleCallsForTesting(&database, &tmp, source_model, "transcript-source-calls", &source_calls);
     const work = (try database.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
     try std.testing.expect(try database.sendAgentMessage(work.binding, "zzzzzz", .{}) == .failed);
-    try std.testing.expect(try database.nextDelivery() == null);
+    try std.testing.expectEqual(0, try storage.testing.sqlite_only.queryU64(&database, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
     const sender_action = (try database.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?.permit.binding;
     var stop = try completeSessionStop("transcript-source-stop", source.slice());
     try std.testing.expect(database.stopSession(&stop, .{}) == .accepted);

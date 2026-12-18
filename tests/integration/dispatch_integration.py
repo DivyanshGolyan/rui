@@ -4356,6 +4356,8 @@ def main(mode="all", correlation_case="all"):
         processes.remove(recovery_host)
         recovery_host = start_host(recovery_store, None)
         processes.append(recovery_host)
+        for session in recovery_history:
+            message(state, recovery_store, f"recovery-input-{session}", session, "recovery history")
         recovery_new_session = configure(
             state,
             recovery_store,
@@ -4392,13 +4394,19 @@ def main(mode="all", correlation_case="all"):
                 "UPDATE model_call SET retry_due_at_ms=1 WHERE operation_id=?",
                 (due_operation,),
             )
-            database.executemany(
+            turns = database.execute(
                 "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id) "
-                "VALUES(?,?,1,1,?)",
-                [(index + 10000, session, index) for index, session in enumerate(recovery_history, 1)],
+                "SELECT c.operation_id+10000,c.session_ref,a.admission_id,a.admission_id,c.operation_id "
+                "FROM model_call c JOIN admission a ON a.session_ref=c.session_ref WHERE c.operation_id<=100"
+            )
+            assert turns.rowcount == len(recovery_history), turns.rowcount
+            database.execute(
+                "UPDATE admission SET turn_id=t.turn_id FROM turn t "
+                "WHERE admission.admission_id=t.first_admission_id AND t.operation_id<=100"
             )
             database.execute(
-                "UPDATE model_call SET turn_id=operation_id+10000 WHERE operation_id<=100"
+                "UPDATE model_call SET turn_id=t.turn_id,input_cutoff=t.input_cutoff FROM turn t "
+                "WHERE model_call.operation_id=t.operation_id AND t.operation_id<=100"
             )
             database.commit()
         finally:
