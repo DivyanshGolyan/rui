@@ -1420,7 +1420,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 .sqlite => .sqlite,
                 .mysql => |*mysql| mysql.loopPlanner(now),
             }, args);
-            const fits = if (one) true else a.store.engine.fits(S, args, now) catch |err| {
+            const fits = if (one) true else a.store.engine.fits(S, args, now, !a.resumable) catch |err| {
                 a.failure = err;
                 return false;
             };

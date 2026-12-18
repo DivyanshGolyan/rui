@@ -3789,7 +3789,7 @@ pub fn PickWork(comptime runner: tool_record.Runner) type {
 
         store: *Store,
         capacity: action_domain.Capacity,
-        scratch: *Scratch,
+        scratch: *Self.Scratch,
         picks: ?action_domain.Picks = null,
         missed: action_domain.Picks.Miss = .{},
 

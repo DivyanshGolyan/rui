@@ -1211,39 +1211,30 @@ test "store.mysql live abandoning an Access drains an already-sent large content
         const bytes = try std.testing.allocator.alloc(u8, 32 * 1024);
         defer std.testing.allocator.free(bytes);
         @memset(bytes, 'x');
-        const Chunks = struct {
-            pub const Guards = error{LiveGuard};
-            storage: *Store,
-            bytes: []const u8,
-            duplicate: bool,
-
-            pub fn step(b: *@This(), r: anytype, ran: u32) !TestingAsk {
-                switch (ran) {
-                    0 => return .round,
-                    1 => {
-                        b.pend(r);
-                        r.writeContent(9000030, b.bytes);
-                        if (b.duplicate) return .round;
-                    },
-                    else => {
-                        b.pend(r);
-                        r.writeContent(9000030, b.bytes);
-                    },
-                }
-                try std.testing.expect(b.storage.engine.mysql.state.long_query);
-                try std.testing.expect(!b.storage.engine.mysql.state.connection.isReady());
-                return .done;
-            }
-
-            fn pend(b: *const @This(), r: anytype) void {
-                std.debug.assert(r.pendContentRow(&.{ .content_id = 9000030, .digest = protocol.contentDigest(b.bytes), .length = b.bytes.len, .private = false, .form = 0 }));
-            }
-        };
         {
             const entry = try store_core.enter(&storage, .none);
             defer entry.release();
-            var chunks: Chunks = .{ .storage = &storage, .bytes = bytes, .duplicate = duplicate };
-            try TestingScript(Chunks).run(&entry, &chunks);
+            var access: @import("access.zig").Access(.write, error{}) = .open(&entry);
+            const row = @import("access.zig").ContentRow{ .content_id = 9000030, .digest = protocol.contentDigest(bytes), .length = bytes.len, .private = false, .form = 0 };
+            access.initResumable(&entry);
+            const before = wire_connection.queries;
+            try std.testing.expect(access.pendContentRow(&row));
+            access.writeContent(9000030, bytes);
+            try std.testing.expectError(error.StatementFailed, access.commit());
+            try access.abandon(.{});
+            try std.testing.expectEqual(before, wire_connection.queries);
+
+            access = .open(&entry);
+            if (duplicate) {
+                try std.testing.expect(access.pendContentRow(&row));
+                access.writeContent(9000030, bytes);
+                try access.run();
+            }
+            try std.testing.expect(access.pendContentRow(&row));
+            access.writeContent(9000030, bytes);
+            try std.testing.expect(storage.engine.mysql.state.long_query);
+            try std.testing.expect(!wire_connection.isReady());
+            try access.abandon(.{});
         }
         try std.testing.expect(!storage.engine.inTransaction());
         try std.testing.expect(storage.engine.mysql.state.connection.isReady());
@@ -1588,7 +1579,7 @@ test "store.mysql live a write whose row check fails saves nothing, since its ro
     try std.testing.expectEqual(@as(u64, 0), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000401", .{}));
 }
 
-test "store.mysql live a lone write whose COMMIT no longer fits after its guarded writes sends the COMMIT alone and saves" {
+test "store.mysql live a lone write whose COMMIT cannot fit refuses without sending a prefix" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -1597,11 +1588,11 @@ test "store.mysql live a lone write whose COMMIT no longer fits after its guarde
     const queries = &storage.engine.mysql.state.connection.queries;
     try storage.queue().write(insertTouching, .{ &storage, 9000405, 9000405 });
     const before = queries.*;
-    try storage.queue().write(insertTouchingWithRoom, .{ &storage, 9000406, 9000405, Mysql.fence_bytes });
-    try std.testing.expectEqual(before + 2, queries.*);
+    try std.testing.expectError(error.StatementFailed, storage.queue().write(insertTouchingWithRoom, .{ &storage, 9000406, 9000405, Mysql.fence_bytes }));
+    try std.testing.expectEqual(before, queries.*);
     try std.testing.expect(!storage.isFenced());
     try std.testing.expect(!storage.engine.mysql.inTransaction());
-    try std.testing.expectEqual(@as(u64, 1), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000406", .{}));
+    try std.testing.expectEqual(@as(u64, 0), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000406", .{}));
 }
 
 test "store.mysql live a lone write saved with every answer lost still counts as a change" {
@@ -1697,7 +1688,7 @@ fn insertTouchingWithRoom(storage: *Store, id: u64, other: u64, room: usize) !vo
     const entry = try store_core.enter(storage, .none);
     defer entry.release();
     var insert: LiveInsert = .{ .storage = storage, .id = id, .touch = other, .room = room };
-    return insert.run(&entry, store_core.Ordinary.none);
+    return insert.run(&entry, error{StatementFailed});
 }
 
 fn insertWithSurvey(storage: *Store, id: u64, room: ?usize) !void {
@@ -2184,7 +2175,10 @@ test "store.mysql live buffered payloads keep streamed query budgets under queue
         id: u64 = 0,
         before: u64 = 0,
 
-        pub fn step(v: *@This(), r: anytype, _: u32) !TestingAsk {
+        fn write(v: *@This(), entry: *const store_core.Entry) !void {
+            var access: @import("access.zig").Access(.write, Guards) = .open(entry);
+            const r = &access;
+            errdefer r.abandon(.{}) catch unreachable;
             v.id = try r.identity(.content_id);
             v.before = v.storage.engine.mysql.state.connection.queries;
             insertLiveContent(r, v.id, v.digest, v.value.len);
@@ -2197,7 +2191,7 @@ test "store.mysql live buffered payloads keep streamed query budgets under queue
                 try sink.write(v.value, 0);
             }
             if (v.noop) r.write(live_noop, .{});
-            return .commit;
+            try r.commit();
         }
     };
     for ([_]usize{ 0, 1, chunk - 1, chunk, chunk + 1, 3 * chunk + 17, bytes.len }) |length| {
@@ -2208,7 +2202,7 @@ test "store.mysql live buffered payloads keep streamed query budgets under queue
             var key: [64]u8 = undefined;
             const digest = protocol.contentDigest(try std.fmt.bufPrint(&key, "budget-{d}-{any}", .{ length, buffered }));
             var value: Value = .{ .storage = &storage, .value = bytes[0..length], .digest = digest, .buffered = buffered, .noop = true };
-            try TestingScript(Value).run(&entry, &value);
+            try value.write(&entry);
             const id = value.id;
             const queries: u64 = if (length > 12 * chunk) 3 else 2;
             try std.testing.expectEqual(value.before + queries, storage.engine.mysql.state.connection.queries);
@@ -2224,7 +2218,7 @@ test "store.mysql live buffered payloads keep streamed query budgets under queue
         const entry = try store_core.enter(&storage, .none);
         defer entry.release();
         var value: Value = .{ .storage = &storage, .value = bytes[0 .. 2 * chunk], .digest = protocol.contentDigest(if (buffered) "packet-buffered" else "packet-streamed"), .buffered = buffered, .noop = false };
-        try TestingScript(Value).run(&entry, &value);
+        try value.write(&entry);
         try std.testing.expectEqual(value.before + 3, connection_state.queries);
     }
 }

@@ -420,18 +420,18 @@ pub fn noteIdentityPass(self: *Mysql) void {
     if (is_test) self.state.testing_shape.identity_passes += 1;
 }
 
-pub fn fits(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failure!bool {
+pub fn fits(self: *Mysql, comptime S: type, args: *const S.Args, now: i64, may_stream: bool) Failure!bool {
     try self.check();
     const bound: literal.Bound = .{ .now = now, .served = self.state.served, .pauses = self.state.pauses };
     const n = try literal.length(S.mysql, S.Args, args, bound);
     if (self.state.long_query) return false;
-    const room = self.state.connection.batchRoom();
+    const room = self.state.connection.batchRoom() -| if (self.state.begin == .pending) begin_sql.len else 0;
     if (comptime prepared.eligible(S)) {
         const s = self.state;
         const preparing = prepared.For(S).preparing(s.generation, &s.prepares_building);
         if (!(preparing and cannotPrepare(s)) and try prepared.length(S, args, bound, &s.connection, preparing) <= room) return true;
     }
-    return self.state.connection.batchLen() == 0 or n + 1 <= room;
+    return (may_stream and self.state.connection.batchLen() == 0) or n + 1 <= room;
 }
 
 pub const Lane = mysql_open.Lane;
@@ -570,10 +570,12 @@ fn bindText(self: *Mysql, comptime S: type, args: *const S.Args, bound: literal.
     }
 }
 
+const begin_sql = "START TRANSACTION;";
+
 fn appendControls(self: *Mysql) Failure!void {
     const s = self.state;
     if (s.begin == .pending) {
-        s.connection.batch().writeAll("START TRANSACTION;") catch return error.BindFailed;
+        s.connection.batch().writeAll(begin_sql) catch return error.BindFailed;
         s.prefix_results += 1;
         s.begin = .buffered;
     }
