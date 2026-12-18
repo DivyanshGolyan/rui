@@ -610,7 +610,6 @@ fn modalFocus(raw: *anyopaque) bool {
 
 fn acceptsTab(raw: *anyopaque) bool {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (self.menu.preview == null and self.menu.drawnPick() == null) return false;
     const source = self.menuSource();
     const row = self.menu.refreshing(source) or if (self.menu.drawnPick()) |pick| self.acceptingRow(source, .{ .pick = pick }) != null else false;
     return (slash_menu.Tab{ .row = row, .typed = self.input.textTyped(), .asking = self.app_consent.asking() }).takes();
@@ -1283,8 +1282,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
     const previous = self.app_consent.focus();
     const consent: ?*ActionConsent = if (self.app_consent.asking()) &self.app_consent else null;
     const tiles_shown = self.app_input.composer.tilesDrawn();
-    var facts = self.keyFacts(quote_held, clear_armed, row.accepted != null, tiles_shown);
-    facts.refreshing = self.menu.refreshing(row.source);
+    const facts = self.keyFacts(quote_held, clear_armed, &row, tiles_shown);
     const take = session_keys.step(.{ .footer = &self.footer, .focus = self.app_hooks.root.input(), .consent = consent }, facts, input);
     switch (take) {
         .tile_enter => {
@@ -1408,13 +1406,15 @@ fn menuRow(self: *Self, input: session_keys.Input) MenuRow {
         .enter
     else
         null;
-    const source: slash_menu.Source = if (how != null or tab) self.menuSource() else .none;
+    const source = self.menuSource();
     const accepted = if (how) |intent| self.acceptingRow(source, intent) else null;
     return .{ .source = source, .accepted = accepted };
 }
 
-fn keyFacts(self: *Self, quote_held: bool, clear_armed: bool, shown_row: bool, tiles_shown: usize) session_keys.Facts {
+fn keyFacts(self: *Self, quote_held: bool, clear_armed: bool, row: *const MenuRow, tiles_shown: usize) session_keys.Facts {
+    const refreshing = self.menu.refreshing(row.source);
     return .{
+        .refreshing = refreshing,
         .quote_held = quote_held,
         .tools_open = self.tools.shown(),
         .info_open = self.panel.shown(),
@@ -1428,10 +1428,10 @@ fn keyFacts(self: *Self, quote_held: bool, clear_armed: bool, shown_row: bool, t
         .browsing = self.input.browsing(),
         .settled = self.settledView(),
         .clear_armed = clear_armed,
-        .menu_open = self.menu.drawnPick() != null or (self.menu.preview != null and self.menu.refreshing(self.menuSource())),
+        .menu_open = self.menu.drawnPick() != null or refreshing,
         .pasting = self.input.isPasting(),
         .host_startable = if (self.app_hooks.host) |host| host.startable(host.context) else false,
-        .shown_row = shown_row,
+        .shown_row = row.accepted != null,
         .first_pending = self.firstPending(),
         .image_attached = self.input.images().len != 0,
         .caret_at_start = self.input.composition().cursor == 0,

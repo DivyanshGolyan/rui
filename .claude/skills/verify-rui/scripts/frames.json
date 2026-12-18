@@ -6825,7 +6825,7 @@
       ],
       "expect": [
         "/copy",
-        "code \u00b7 file",
+        "copy the last answer",
         "/effort"
       ],
       "absent_sidebar_regex": [

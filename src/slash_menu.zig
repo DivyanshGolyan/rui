@@ -50,12 +50,39 @@ const Word = struct {
     }
 };
 
-pub const RowSnapshot = struct {
+const RowSnapshot = struct {
     list: commands.List,
     highlight: usize,
     word: Word,
     read: ?u64,
     rows: u16,
+
+    fn readOf(reads: *const skills.Reads) ?u64 {
+        return if (reads.held) |held| held.read else null;
+    }
+
+    fn capture(gpa: std.mem.Allocator, text: *std.ArrayList(u8), word: Word, reads: *const skills.Reads, shown: *const commands.Shown, height: u16) !RowSnapshot {
+        var bytes: usize = 0;
+        for (shown.list.shown()) |entry| bytes += entry.shown.len + entry.description.len;
+        text.clearRetainingCapacity();
+        try text.ensureTotalCapacity(gpa, bytes);
+        var list: commands.List = .{ .typed = "", .count = shown.list.count, .column = shown.list.column };
+        for (shown.list.shown(), 0..) |entry, index| {
+            list.entries[index] = .{
+                .word = "",
+                .shown = copy(text, entry.shown),
+                .description = copy(text, entry.description),
+                .matches = entry.matches,
+            };
+        }
+        return .{ .list = list, .word = word, .read = readOf(reads), .rows = height, .highlight = shown.highlight };
+    }
+
+    fn copy(text: *std.ArrayList(u8), value: []const u8) []const u8 {
+        const start = text.items.len;
+        text.appendSliceAssumeCapacity(value);
+        return text.items[start..];
+    }
 };
 
 pub const Waiting = struct { revision: u64, rows: u16, preview: ?*const RowSnapshot = null };
@@ -85,29 +112,7 @@ pub const Menu = struct {
         if (!std.meta.eql(pick, shown.pick(shown.highlight))) return;
         self.preview = null;
         const word = Word.of(source) orelse return;
-        var bytes: usize = 0;
-        for (shown.list.shown()) |entry| bytes += entry.shown.len + entry.description.len;
-        self.text.clearRetainingCapacity();
-        try self.text.ensureTotalCapacity(gpa, bytes);
-        self.preview = .{
-            .word = word,
-            .read = if (source.draft.skills.held) |held| held.read else null,
-            .rows = self.painted.?.rows,
-            .highlight = shown.highlight,
-            .list = .{ .typed = "", .count = shown.list.count, .column = shown.list.column },
-        };
-        for (shown.list.shown(), 0..) |entry, index| {
-            const start = self.text.items.len;
-            self.text.appendSliceAssumeCapacity(entry.shown);
-            const middle = self.text.items.len;
-            self.text.appendSliceAssumeCapacity(entry.description);
-            self.preview.?.list.entries[index] = .{
-                .word = "",
-                .shown = self.text.items[start..middle],
-                .description = self.text.items[middle..],
-                .matches = entry.matches,
-            };
-        }
+        self.preview = try RowSnapshot.capture(gpa, &self.text, word, source.draft.skills, shown, self.painted.?.rows);
     }
 
     fn sameWord(self: *const Menu, source: Source) bool {
@@ -119,7 +124,7 @@ pub const Menu = struct {
         if (!self.sameWord(source)) return false;
         const pick = self.drawnPick() orelse return true;
         const draft = source.draft;
-        const read = if (draft.skills.held) |held| held.read else null;
+        const read = RowSnapshot.readOf(draft.skills);
         if (self.preview.?.read != read or waiting(source)) return true;
         const failed = draft.skills.failed orelse return false;
         const word = skills.skillWordAt(draft.bytes, draft.caret) orelse return false;
