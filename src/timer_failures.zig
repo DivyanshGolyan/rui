@@ -1,6 +1,7 @@
 const std = @import("std");
 const activity = @import("activity_facts.zig");
 const diagnostic = @import("diagnostic.zig");
+const presentation = @import("failure_presentation.zig");
 const Item = activity.Item;
 
 pub const Page = struct {
@@ -39,7 +40,7 @@ const Failure = struct {
         const evidence = row.evidence orelse return null;
         if (evidence.dropped != 0 or !known(evidence.primary)) return null;
         if (evidence.renewal) |renewal| {
-            if (!known(renewal)) return null;
+            if (presentation.renewalOutcome(renewal) == null and !known(renewal)) return null;
         } else if (row.claimed) return null;
         if (evidence.cleanup) |cause| if (!knownCause(cause)) return null;
         return .{ .position = position, .turn = ended.turn, .source = source, .session = ended.session.bytes, .ending = ended.ending, .evidence = evidence, .chatgpt = ended.chatgpt };
@@ -146,5 +147,41 @@ test "timer failures track renewal certainty and restart after a recovery" {
             else => null,
         };
         try std.testing.expectEqual(previous, page.observe(&item));
+    }
+}
+
+test "timer failures distinguish definite renewals from unknown outcomes" {
+    const Case = struct { first: ?diagnostic.Effect, second: ?diagnostic.Effect, linked: bool };
+    for ([_]Case{
+        .{ .first = .committed, .second = .committed, .linked = true },
+        .{ .first = .excluded, .second = .excluded, .linked = true },
+        .{ .first = .committed, .second = .excluded, .linked = false },
+        .{ .first = .unknown, .second = .unknown, .linked = false },
+        .{ .first = .possible, .second = .possible, .linked = false },
+        .{ .first = .answered, .second = .answered, .linked = false },
+        .{ .first = null, .second = null, .linked = false },
+    }) |case| {
+        var page: Page = .{};
+        for ([_]?diagnostic.Effect{ case.first, case.second }, 1..) |effect, n| {
+            var item = failure(n);
+            const row = &item.value.turn_ended.diagnostic.?;
+            row.claimed = true;
+            if (effect) |value| row.evidence.?.renewal = .{ .effect = value };
+            const expected: ?u64 = if (n == 2 and case.linked) failure(1).position else null;
+            try std.testing.expectEqual(expected, page.observe(&item));
+        }
+    }
+}
+
+test "timer failures keep unknown primary and cleanup causes separate after renewal" {
+    for ([_]bool{ true, false }) |primary| {
+        var page: Page = .{};
+        for (1..3) |n| {
+            var item = failure(n);
+            const evidence = &item.value.turn_ended.diagnostic.?.evidence.?;
+            evidence.renewal = .{ .effect = .committed };
+            if (primary) evidence.primary = .{ .effect = .excluded } else evidence.cleanup = .unknown;
+            try std.testing.expectEqual(null, page.observe(&item));
+        }
     }
 }
