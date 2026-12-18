@@ -1,3 +1,4 @@
+const transition = @import("../transition.zig");
 const connection = @import("../../connection.zig");
 const std = @import("std");
 const agents_md_domain = @import("agents_md.zig");
@@ -976,87 +977,176 @@ const page_session = rsql.Read(.{
     .cardinality = .optional,
 });
 
-pub noinline fn activityPage(a: *EdgeReadAccess, request: *const activity_read.ActivityPage, page: *activity_facts.Page) !void {
-    page.* = .{ .end = 0, .direction = request.direction, .work = .{ .workspace = .{ .len = 0 } } };
-    const session_ref = request.session.slice();
-    var session: page_session.Row = undefined;
-    session.workspace = &page.work.workspace;
-    var found: store_access.Found = undefined;
-    var guard: activity_sequence_guard.Result = undefined;
-    var work: report_domain.WorkRead = .{ .session = session_ref };
-    a.readInto(page_session, .{ .session = session_ref }, &session, &found);
-    a.read(activity_sequence_guard, .{ .session = session_ref }, &guard);
-    _ = work.queue(a);
-    try store_access.runNamed(a, .{.{ page_session, error.SessionReadFailed }} ++ report_domain.work_failures, error.CorruptStore);
-    if (!found.get()) return error.SessionNotFound;
-    try work.advance();
-    if (session.compaction_trigger == @as(?u64, 0)) return error.CorruptStore;
-    const window = try activity_window.Window.of(request, session.next_position.get());
-    const end = window.end;
-    if (guard != null) return error.CorruptStore;
-    page.end = end;
-    const kinds = activityKinds(request.kinds);
-    const limit: usize = request.limit;
-    var rows: Collected(ActivityPageRow, page.items.len + 1) = .{};
-    const start = window.start;
-    const lower = if (window.direction == .backward and request.kinds.eql(.full)) start.position -| (2 * page.items.len) else 0;
-    if (!request.kinds.eql(.initOne(.reasoning))) switch (window.direction) {
-        .forward => a.readEach(activity_forward, .{ .session = session_ref, .end = end, .position = start.position, .ordinal = start.ordinal, .kinds = kinds }, limit + 1, &rows),
-        .backward => a.readEach(activity_backward, .{ .session = session_ref, .position = start.position, .ordinal = start.ordinal, .kinds = kinds, .lower = lower }, limit + 1, &rows),
+pub const ActivityQuery = struct {
+    pub const path: transition.Path = .activity;
+    pub const max_statements = 2 * activity_read.ActivityPage.items + CallRows.max_operations + activity_facts.CallActivity.max_entries;
+    pub const rounds = transition.rounds(.{
+        .session = .{ .always, error.CorruptStore, .{.{ page_session, error.SessionReadFailed }} ++ report_domain.work_failures },
+        .rows = .{ .paged, error.CorruptStore, read_failures },
+        .earlier = .{ .branch, error.CorruptStore, read_failures },
+        .work = .{ .paged, error.CorruptStore, report_domain.report_failures },
+        .reasoning = .{ .paged, error.CorruptStore, read_failures },
+        .items = .{ .paged, error.CorruptStore, read_failures },
+    });
+    pub const round_budget = 1;
+    pub const commit: transition.Commit = .none;
+    pub const begin: ?rounds.At = null;
+    pub const Result = void;
+    const Round = transition.Round(ActivityQuery);
+    const Next = transition.Next(ActivityQuery);
+    const capacity = activity_read.ActivityPage.items + 1;
+    pub const Scratch = struct {
+        session: page_session.Row = undefined,
+        found: store_access.Found = undefined,
+        guard: activity_sequence_guard.Result = undefined,
+        work: report_domain.WorkRead,
+        window: activity_window.Window = undefined,
+        lower: u64 = 0,
+        rows: Collected(ActivityPageRow, capacity) = .{},
+        at: [capacity]ItemAt = undefined,
+        merged: ReasoningScan = undefined,
+        missing: missing_assistant_entry.Result = null,
+        calls: CallRows = undefined,
+        waiting: QueuedMessages = .{},
+        items: Items = undefined,
     };
-    _ = work.queue(a);
-    if (request.ordinal) |ordinal| {
-        readItems(1, a, session_ref, end, &.{.{ .position = request.position, .ordinal = ordinal }}, page.items[0..1], null, null) catch |err| switch (err) {
-            error.ContentNotFound => return error.InvalidCursor,
-            else => return err,
-        };
-    } else try runRows(a);
-    if (lower > 1 and rows.len <= limit) {
-        rows.len = 0;
-        a.readEach(activity_backward, .{ .session = session_ref, .position = start.position, .ordinal = start.ordinal, .kinds = kinds, .lower = 0 }, limit + 1, &rows);
-        try runRows(a);
-    }
-    try work.advance();
-    try report_domain.readWorks(a, (&work)[0..1]);
-    page.work.work = try work.work(session.created_at.get(), std.math.cast(u64, try store_core.readUnixMilliseconds(a.store.io)) orelse return error.IntegerOutOfRange);
-    var at: [page.items.len + 1]ItemAt = undefined;
-    for (rows.slice(), at[0..rows.len]) |row, *item| item.* = .{ .position = row.position.get(), .ordinal = row.ordinal };
-    var merged: ReasoningScan = .{ .items = at[0 .. limit + 1], .count = rows.len, .forward = window.direction == .forward };
-    if (session.has_reasoning and request.kinds.contains(.reasoning)) {
-        if (merged.forward) {
-            try merged.scan(a, session_ref, .{ .position = start.position, .ordinal = start.ordinal + 1 }, .{ .position = end, .ordinal = std.math.maxInt(i64) });
-        } else if (start.position != 0) {
-            const upper: ReasoningScan.Cursor = if (start.ordinal == 0)
-                .{ .position = start.position - 1, .ordinal = std.math.maxInt(i64) }
-            else
-                .{ .position = start.position, .ordinal = start.ordinal - 1 };
-            try merged.scan(a, session_ref, .{ .position = 1, .ordinal = 0 }, upper);
+
+    store: *Store,
+    request: *const activity_read.ActivityPage,
+    page: *activity_facts.Page,
+    scratch: *Scratch,
+
+    pub fn step(t: *ActivityQuery, r: *Round, ran: ?rounds.At) !Next {
+        const s = t.scratch;
+        const request = t.request;
+        const page = t.page;
+        const session = request.session.slice();
+        switch (ran) {
+            null => {
+                page.* = .{ .end = 0, .direction = request.direction, .work = .{ .workspace = .{ .len = 0 } } };
+                s.* = .{ .work = .{ .session = session } };
+                s.session.workspace = &page.work.workspace;
+                r.readInto(page_session, .{ .session = session }, &s.session, &s.found);
+                r.read(activity_sequence_guard, .{ .session = session }, &s.guard);
+                _ = s.work.queue(r);
+                return .{ .round = .session };
+            },
+            .session => return t.queueRows(r),
+            .rows => {
+                if (request.ordinal != null and try t.cursor(r)) return .{ .round = .rows };
+                if (s.lower > 1 and s.rows.len <= request.limit) {
+                    s.rows.len = 0;
+                    t.backward(r, 0);
+                    return .{ .round = .earlier };
+                }
+            },
+            .earlier, .work => {},
+            .reasoning => return t.merge(r),
+            .items => {
+                if (try s.items.advance(r)) return .{ .round = .items };
+                try t.finish();
+                return .{ .done = {} };
+            },
         }
+        try s.work.advance();
+        if (s.work.queue(r)) return .{ .round = .work };
+        page.work.work = try s.work.work(s.session.created_at.get(), std.math.cast(u64, try store_core.readUnixMilliseconds(t.store.io)) orelse return error.IntegerOutOfRange);
+        for (s.rows.slice(), s.at[0..s.rows.len]) |row, *item| item.* = .{ .position = row.position.get(), .ordinal = row.ordinal };
+        s.merged = .{ .items = s.at[0 .. @as(usize, request.limit) + 1], .count = s.rows.len, .forward = s.window.direction == .forward };
+        const start = s.window.start;
+        if (s.session.has_reasoning and request.kinds.contains(.reasoning)) {
+            if (s.merged.forward) {
+                s.merged.start(session, .{ .position = start.position, .ordinal = start.ordinal + 1 }, .{ .position = page.end, .ordinal = std.math.maxInt(i64) });
+            } else if (start.position != 0) {
+                const upper: ReasoningScan.Cursor = if (start.ordinal == 0)
+                    .{ .position = start.position - 1, .ordinal = std.math.maxInt(i64) }
+                else
+                    .{ .position = start.position, .ordinal = start.ordinal - 1 };
+                s.merged.start(session, .{ .position = 1, .ordinal = 0 }, upper);
+            } else return t.queueItems(r);
+            return t.merge(r);
+        }
+        return t.queueItems(r);
     }
-    page.count = @min(merged.count, limit);
-    page.more = merged.count > limit;
-    const tail = window.tail(if (page.more) .{ .position = at[page.count - 1].position, .ordinal = at[page.count - 1].ordinal } else null);
-    const call_position = tail.aggregates_at;
-    var missing: missing_assistant_entry.Result = null;
-    page.aggregates = .{ .as_of = call_position };
-    const aggregates = &page.aggregates.?;
-    var calls: CallRows = .{ .activity = &aggregates.call_activity, .args = .{ .session = session_ref, .position = call_position, .ordinal = tail.aggregates_ordinal } };
-    var waiting: QueuedMessages = .{};
-    if (tail.assistants) |range| a.read(missing_assistant_entry, .{ .session = session_ref, .lower = range.lower, .upper = range.upper }, &missing);
-    if (request.kinds.eql(.full)) {
-        a.readEach(call_activity, calls.args, std.math.maxInt(u64), &calls);
-        a.readEach(queued, .{ .session = session_ref, .position = call_position }, std.math.maxInt(u64), &waiting);
+
+    fn cursor(t: *ActivityQuery, r: *Round) !bool {
+        return t.scratch.items.advance(r) catch |err| switch (err) {
+            error.ContentNotFound => error.InvalidCursor,
+            else => err,
+        };
     }
-    try readItems(page.items.len, a, session_ref, end, at[0..page.count], page.items[0..page.count], &calls, null);
-    if (missing != null) return error.CorruptStore;
-    if (request.kinds.eql(.full)) {
-        aggregates.queued = waiting.queued;
-        if (waiting.queued.count != 0) aggregates.queued.newest_content = try content_parts.publicAvailable(try waiting.newest, .{ .message = waiting.queued.newest_admission });
-    } else page.aggregates = null;
-    page.work.read_version = .{ .instance = a.store.instance, .generation = a.store.commitGeneration() };
-    page.work.revision = session.revision.get();
-    page.work.creator = session.creator_ref;
-}
+
+    fn queueRows(t: *ActivityQuery, r: *Round) !Next {
+        const s = t.scratch;
+        const request = t.request;
+        const session = request.session.slice();
+        if (!s.found.get()) return error.SessionNotFound;
+        try s.work.advance();
+        if (s.session.compaction_trigger == @as(?u64, 0)) return error.CorruptStore;
+        s.window = try .of(request, s.session.next_position.get());
+        if (s.guard != null) return error.CorruptStore;
+        t.page.end = s.window.end;
+        const start = s.window.start;
+        if (!request.kinds.eql(.initOne(.reasoning))) switch (s.window.direction) {
+            .forward => r.readEach(activity_forward, .{ .session = session, .end = t.page.end, .position = start.position, .ordinal = start.ordinal, .kinds = activityKinds(request.kinds) }, request.limit + 1, &s.rows),
+            .backward => {
+                if (request.kinds.eql(.full)) s.lower = start.position -| (2 * t.page.items.len);
+                t.backward(r, s.lower);
+            },
+        };
+        _ = s.work.queue(r);
+        if (request.ordinal) |ordinal| {
+            try s.items.start(t.store, session, t.page.end, &.{.{ .position = request.position, .ordinal = ordinal }}, t.page.items[0..1], null);
+            _ = try t.cursor(r);
+        }
+        return .{ .round = .rows };
+    }
+
+    fn backward(t: *ActivityQuery, r: *Round, lower: u64) void {
+        const start = t.scratch.window.start;
+        const request = t.request;
+        r.readEach(activity_backward, .{ .session = request.session.slice(), .position = start.position, .ordinal = start.ordinal, .kinds = activityKinds(request.kinds), .lower = lower }, request.limit + 1, &t.scratch.rows);
+    }
+
+    fn merge(t: *ActivityQuery, r: *Round) !Next {
+        if (try t.scratch.merged.advance(r)) return .{ .round = .reasoning };
+        return t.queueItems(r);
+    }
+
+    fn queueItems(t: *ActivityQuery, r: *Round) !Next {
+        const s = t.scratch;
+        const page = t.page;
+        const request = t.request;
+        const session = request.session.slice();
+        page.count = @min(s.merged.count, request.limit);
+        page.more = s.merged.count > request.limit;
+        const tail = s.window.tail(if (page.more) .{ .position = s.at[page.count - 1].position, .ordinal = s.at[page.count - 1].ordinal } else null);
+        page.aggregates = .{ .as_of = tail.aggregates_at };
+        s.calls = .{ .activity = &page.aggregates.?.call_activity, .args = .{ .session = session, .position = tail.aggregates_at, .ordinal = tail.aggregates_ordinal } };
+        if (tail.assistants) |range| r.read(missing_assistant_entry, .{ .session = session, .lower = range.lower, .upper = range.upper }, &s.missing);
+        if (request.kinds.eql(.full)) {
+            r.readEach(call_activity, s.calls.args, std.math.maxInt(u64), &s.calls);
+            r.readEach(queued, .{ .session = session, .position = tail.aggregates_at }, std.math.maxInt(u64), &s.waiting);
+        }
+        try s.items.start(t.store, session, page.end, s.at[0..page.count], page.items[0..page.count], &s.calls);
+        _ = try s.items.advance(r);
+        return .{ .round = .items };
+    }
+
+    fn finish(t: *ActivityQuery) !void {
+        const s = t.scratch;
+        const page = t.page;
+        if (s.missing != null) return error.CorruptStore;
+        if (t.request.kinds.eql(.full)) {
+            const aggregates = &page.aggregates.?;
+            aggregates.queued = s.waiting.queued;
+            if (s.waiting.queued.count != 0) aggregates.queued.newest_content = try content_parts.publicAvailable(try s.waiting.newest, .{ .message = s.waiting.queued.newest_admission });
+        } else page.aggregates = null;
+        page.work.read_version = .{ .instance = t.store.instance, .generation = t.store.commitGeneration() };
+        page.work.revision = s.session.revision.get();
+        page.work.creator = s.session.creator_ref;
+    }
+};
 
 pub const activity_search_budget = 8 * 1024 * 1024;
 
@@ -1090,7 +1180,7 @@ pub fn searchActivity(a: *EdgeReadAccess, request: *const activity_read.Activity
     const end = session.next_position.get() - 1;
     if ((request.before_position orelse 0) > end) return error.InvalidCursor;
     if (request.before_ordinal) |ordinal| {
-        readItems(1, a, session_ref, end, &.{.{ .position = request.before_position.?, .ordinal = ordinal }}, (&scratch.item)[0..1], null, null) catch |err| switch (err) {
+        readItem(a, session_ref, end, .{ .position = request.before_position.?, .ordinal = ordinal }, &scratch.item, null) catch |err| switch (err) {
             error.ContentNotFound => return error.InvalidCursor,
             else => return err,
         };
@@ -1109,7 +1199,7 @@ pub fn searchActivity(a: *EdgeReadAccess, request: *const activity_read.Activity
         for (rows.slice()[0..count], 0..) |row, index| {
             const at: ItemAt = .{ .position = row.position.get(), .ordinal = row.ordinal };
             var projection: ItemProjection = undefined;
-            try readItems(1, a, session_ref, end, &.{at}, (&scratch.item)[0..1], null, &projection);
+            try readItem(a, session_ref, end, at, &scratch.item, &projection);
             scratch.hit_count = 0;
             scratch.matcher.init(request.query.slice());
             switch (scratch.item.body()) {
@@ -1499,75 +1589,130 @@ const ReasoningScan = struct {
     forward: bool,
     next: usize = 0,
 
-    const Cursor = activity_facts.Search.Cursor;
+    lower: Cursor = undefined,
+    upper: Cursor = undefined,
+    entries: Collected(ReasoningEntry, reasoning_batch) = .{},
+    pages: Collected(PartPage, reasoning_batch) = .{},
+    metadata: Collected(reasoning_metadata.Row, packed_parts.capacity) = .{},
+    at: usize = 0,
+    page: usize = 0,
+    min: u64 = undefined,
+    max: u64 = undefined,
+    range: EntryRange = undefined,
+    parts_range: PartRange = undefined,
+    buffer: [packed_parts.capacity]packed_parts.Part = undefined,
+    parts_len: usize = 0,
+    phase: enum { entries, entry, inline_first, pages, page, inline_last, next } = .entries,
 
-    noinline fn scan(self: *ReasoningScan, a: anytype, session: []const u8, lower: Cursor, upper: Cursor) !void {
-        var lo = lower.position;
-        var hi = upper.position;
+    const Cursor = activity_facts.Search.Cursor;
+    fn start(self: *ReasoningScan, session: []const u8, lower: Cursor, upper: Cursor) void {
+        self.lower = lower;
+        self.upper = upper;
+        self.range = .{ .session = session, .lower = lower.position, .upper = upper.position };
         if (self.count == self.items.len) {
             const boundary = self.items[self.count - 1].position;
-            if (self.forward) hi = @min(hi, boundary) else lo = @max(lo, boundary);
+            if (self.forward) self.range.upper = @min(self.range.upper, boundary) else self.range.lower = @max(self.range.lower, boundary);
         }
-        while (lo <= hi) {
-            var batch: Collected(ReasoningEntry, reasoning_batch) = .{};
-            const range: EntryRange = .{ .session = session, .lower = lo, .upper = hi };
-            if (self.forward) a.readEach(reasoning_forward, range, reasoning_batch, &batch) else a.readEach(reasoning_backward, range, reasoning_batch, &batch);
-            try runRows(a);
-            for (batch.slice()) |*entry| {
+    }
+
+    fn advance(self: *ReasoningScan, a: anytype) !bool {
+        if (self.parts_len != 0) {
+            try self.merge(&self.entries.items[self.at]);
+            self.parts_len = 0;
+        }
+        while (self.next < self.items.len) switch (self.phase) {
+            .entries => {
+                if (self.range.lower > self.range.upper) return false;
+                self.entries.len = 0;
+                self.at = 0;
+                if (self.forward) a.readEach(reasoning_forward, self.range, reasoning_batch, &self.entries) else a.readEach(reasoning_backward, self.range, reasoning_batch, &self.entries);
+                self.phase = .entry;
+                return true;
+            },
+            .entry => {
+                if (self.at == self.entries.len) {
+                    if (self.entries.len < reasoning_batch) return false;
+                    self.phase = .entries;
+                    continue;
+                }
+                const entry = &self.entries.items[self.at];
                 const position = entry.session_position.get();
                 while (self.next < self.count) : (self.next += 1) {
                     const other = self.items[self.next].position;
                     if (if (self.forward) other > position else other < position) break;
                 }
-                if (self.next == self.items.len) return;
-                const min = if (position == lower.position) lower.ordinal else 0;
-                const max = if (position == upper.position) upper.ordinal else std.math.maxInt(i64);
-                if (min <= max) try self.readEntry(a, entry, min, max);
-                if (self.next == self.items.len) return;
-                if (self.forward) lo = position + 1 else hi = position - 1;
-            }
-            if (batch.len < batch.items.len) break;
-        }
-    }
-
-    noinline fn readEntry(self: *ReasoningScan, a: anytype, entry: *const ReasoningEntry, min: u64, max: u64) !void {
-        const inline_page = if (min < packed_parts.capacity and entry.item_parts != null) entry.item_parts.?.slice() else null;
-        if (self.forward) if (inline_page) |bytes| try self.appendPage(a, entry, 0, bytes, min, max);
-        if (entry.last_page) |last_page| {
-            var lo = @max(if (entry.item_parts == null) @as(u64, 0) else packed_parts.capacity, packed_parts.pageIndex(min) * packed_parts.capacity);
-            var hi = @min(max, last_page);
-            while (lo <= hi and self.next < self.items.len) {
-                var batch: Collected(PartPage, reasoning_batch) = .{};
-                const range: PartRange = .{ .operation = entry.operation_id.get(), .item = entry.item_ordinal, .lower = lo, .upper = hi };
-                if (self.forward) a.readEach(parts_forward, range, reasoning_batch, &batch) else a.readEach(parts_backward, range, reasoning_batch, &batch);
-                try runRows(a);
-                for (batch.slice()) |*page| {
-                    const start = page.first_ordinal;
-                    if (start % packed_parts.capacity != 0) return error.CorruptStore;
-                    try self.appendPage(a, entry, start, page.item_parts.slice(), min, max);
-                    if (self.next == self.items.len) return;
-                    if (self.forward) lo = start + 1 else if (start == 0) return else hi = start - 1;
+                self.min = if (position == self.lower.position) self.lower.ordinal else 0;
+                self.max = if (position == self.upper.position) self.upper.ordinal else std.math.maxInt(i64);
+                self.parts_range = .{
+                    .operation = entry.operation_id.get(),
+                    .item = entry.item_ordinal,
+                    .lower = @max(if (entry.item_parts == null) @as(u64, 0) else packed_parts.capacity, packed_parts.pageIndex(self.min) * packed_parts.capacity),
+                    .upper = @min(self.max, entry.last_page orelse 0),
+                };
+                self.phase = if (self.min > self.max) .next else if (self.forward) .inline_first else .pages;
+            },
+            .inline_first, .inline_last => {
+                self.phase = if (self.forward) .pages else .next;
+                if (self.min < packed_parts.capacity) if (self.entries.items[self.at].item_parts) |*bytes| {
+                    if (try self.queueMetadata(a, 0, bytes.slice())) return true;
+                };
+            },
+            .pages => {
+                if (self.entries.items[self.at].last_page == null or self.parts_range.lower > self.parts_range.upper) {
+                    self.phase = if (self.forward) .next else .inline_last;
+                    continue;
                 }
-                if (batch.len < batch.items.len) break;
-            }
-        }
-        if (!self.forward) if (inline_page) |bytes| try self.appendPage(a, entry, 0, bytes, min, max);
+                self.pages.len = 0;
+                self.page = 0;
+                if (self.forward) a.readEach(parts_forward, self.parts_range, reasoning_batch, &self.pages) else a.readEach(parts_backward, self.parts_range, reasoning_batch, &self.pages);
+                self.phase = .page;
+                return true;
+            },
+            .page => {
+                if (self.page == self.pages.len) {
+                    self.phase = if (self.pages.len == reasoning_batch) .pages else if (self.forward) .next else .inline_last;
+                    continue;
+                }
+                const page = &self.pages.items[self.page];
+                const first = page.first_ordinal;
+                if (first % packed_parts.capacity != 0) return error.CorruptStore;
+                self.page += 1;
+                if (self.forward) self.parts_range.lower = first + 1 else if (first == 0) {
+                    self.phase = .next;
+                } else self.parts_range.upper = first - 1;
+                if (try self.queueMetadata(a, first, page.item_parts.slice())) return true;
+            },
+            .next => {
+                const position = self.entries.items[self.at].session_position.get();
+                if (self.forward) self.range.lower = position + 1 else self.range.upper = position - 1;
+                self.at += 1;
+                self.phase = .entry;
+            },
+        };
+        return false;
     }
 
-    fn appendPage(self: *ReasoningScan, a: anytype, entry: *const ReasoningEntry, start: u64, bytes: []const u8, min: u64, max: u64) !void {
-        var buffer: [packed_parts.capacity]packed_parts.Part = undefined;
-        const parts = try packed_parts.decode(packed_parts.pageIndex(start), bytes, &buffer);
+    fn queueMetadata(self: *ReasoningScan, a: anytype, first: u64, bytes: []const u8) !bool {
+        const parts = try packed_parts.decode(packed_parts.pageIndex(first), bytes, &self.buffer);
         var args: reasoning_metadata.Args = undefined;
         var any = false;
         inline for (@typeInfo(reasoning_metadata.Args).@"struct".field_names, 0..) |name, i| {
-            const id = if (i < parts.len and parts[i].ordinal >= min and parts[i].ordinal <= max) parts[i].text_content_id else null;
+            const id = if (i < parts.len and parts[i].ordinal >= self.min and parts[i].ordinal <= self.max) parts[i].text_content_id else null;
             @field(args, name) = id orelse 0;
             any = any or id != null;
         }
-        if (!any) return;
-        var metadata: Collected(reasoning_metadata.Row, packed_parts.capacity) = .{};
-        a.readEach(reasoning_metadata, args, packed_parts.capacity, &metadata);
-        try runRows(a);
+        if (!any) return false;
+        self.parts_len = parts.len;
+        self.metadata.len = 0;
+        a.readEach(reasoning_metadata, args, packed_parts.capacity, &self.metadata);
+        return true;
+    }
+
+    fn merge(self: *ReasoningScan, entry: *const ReasoningEntry) !void {
+        const parts = self.buffer[0..self.parts_len];
+        const metadata = &self.metadata;
+        const min = self.min;
+        const max = self.max;
         for (0..parts.len) |i| {
             const part = parts[if (self.forward) i else parts.len - i - 1];
             if (part.ordinal < min or part.ordinal > max) continue;
@@ -1839,7 +1984,7 @@ pub const ItemRead = struct {
         defer mapped.unmap();
         const scratch = mapped.value;
         var projection: ItemProjection = undefined;
-        try readItems(1, a, session, std.math.maxInt(i64), &.{.{ .position = position, .ordinal = 0 }}, (&scratch.item)[0..1], null, &projection);
+        try readItem(a, session, std.math.maxInt(i64), .{ .position = position, .ordinal = 0 }, &scratch.item, &projection);
         switch (scratch.item.value) {
             .admission, .assistant => {
                 if (kind != if (scratch.item.value == .admission) @as(@TypeOf(kind), .user) else .assistant) return error.CorruptStore;
@@ -1981,7 +2126,6 @@ pub const ItemRead = struct {
             },
             15 => {
                 const call = &read.state.model_call;
-                call.decoded = &a.store.reportScratch(ActivityItemReads).model_call;
                 readRow(a, model_call_row, .{ .operation = call.operation, .session = session }, call);
             },
             else => unreachable,
@@ -2240,41 +2384,66 @@ const ActivityItemReads = struct {
     model_call: model_call_row.Row = undefined,
 };
 
-noinline fn readItems(comptime max: usize, a: anytype, session: []const u8, end: u64, at: []const ItemAt, items: []activity_facts.Item, calls: ?*CallRows, projection: ?*ItemProjection) !void {
-    std.debug.assert(at.len <= max and max <= activity_read.ActivityPage.items);
-    var hosted_row: hosted_call.Row = undefined;
-    const reads = &a.store.reportScratch(ActivityItemReads).items;
-    for (at, items, reads[0..at.len]) |place, *item, *read| {
-        read.* = .{ .position = place.position, .ordinal = place.ordinal, .field = place.field, .item = item };
-        if (place.reasoning) |fact| try read.take(fact);
+const Items = struct {
+    session: []const u8,
+    end: u64,
+    calls: ?*CallRows,
+    reads: []ItemRead,
+    model: *model_call_row.Row,
+    hosted: hosted_call.Row = undefined,
+    round: u8 = 0,
+    exact: [1]ItemAt = undefined,
+    scan: ?ReasoningScan = null,
+
+    fn start(self: *Items, store: *Store, session: []const u8, end: u64, at: []const ItemAt, items: []activity_facts.Item, calls: ?*CallRows) !void {
+        const storage = store.reportScratch(ActivityItemReads);
+        self.* = .{ .session = session, .end = end, .calls = calls, .reads = storage.items[0..at.len], .model = &storage.model_call };
+        for (at, items, self.reads) |place, *item, *read| {
+            read.* = .{ .position = place.position, .ordinal = place.ordinal, .field = place.field, .item = item };
+            if (place.reasoning) |fact| try read.take(fact);
+        }
     }
-    var round: u8 = 0;
-    while (true) : (round += 1) {
-        var busy = round == 0;
-        for (reads[0..at.len]) |*read| if (!read.done) {
-            if (read.kind == 7) read.state.stop.end = end;
-            if (read.kind == 10) read.state.hosted.decoded = &hosted_row;
-            read.queue(a, session, end);
+
+    fn advance(self: *Items, a: anytype) !bool {
+        if (self.scan) |*scan| {
+            if (try scan.advance(a)) return true;
+            if (scan.count == 0) return error.ContentNotFound;
+            try self.reads[0].take(self.exact[0].reasoning.?);
+            self.scan = null;
+        } else if (self.round != 0) {
+            for (self.reads) |*read| if (!read.done) {
+                if (self.calls == null and self.round == 1 and read.state.first.row == null and read.state.first.missing == null and read.position <= self.end) {
+                    std.debug.assert(self.reads.len == 1);
+                    self.scan = .{ .items = &self.exact, .count = 0, .forward = true };
+                    const cursor: ReasoningScan.Cursor = .{ .position = read.position, .ordinal = read.ordinal };
+                    self.scan.?.start(self.session, cursor, cursor);
+                    return self.scan.?.advance(a);
+                }
+                try read.take(null);
+            };
+            if (self.calls) |activity| try activity.take(self.round - 1);
+        }
+        var busy = self.round == 0;
+        for (self.reads) |*read| if (!read.done) {
+            if (read.kind == 7) read.state.stop.end = self.end;
+            if (read.kind == 10) read.state.hosted.decoded = &self.hosted;
+            if (read.kind == 15) read.state.model_call.decoded = self.model;
+            read.queue(a, self.session, self.end);
             busy = true;
         };
-        if (calls) |activity| if (activity.queue(a, round)) {
+        if (self.calls) |activity| if (activity.queue(a, self.round)) {
             busy = true;
         };
-        if (!busy) break;
-        try runRows(a);
-        for (reads[0..at.len]) |*read| if (!read.done) {
-            if (max == 1 and round == 0 and read.state.first.row == null and read.state.first.missing == null and read.position <= end) {
-                var result: [1]ItemAt = undefined;
-                var exact: ReasoningScan = .{ .items = &result, .count = 0, .forward = true };
-                const cursor: ReasoningScan.Cursor = .{ .position = read.position, .ordinal = read.ordinal };
-                try exact.scan(a, session, cursor, cursor);
-                if (exact.count == 0) return error.ContentNotFound;
-                try read.take(result[0].reasoning.?);
-            } else try read.take(null);
-        };
-        if (calls) |activity| try activity.take(round);
+        self.round += 1;
+        return busy;
     }
-    if (projection) |first| first.* = reads[0].projected();
+};
+
+noinline fn readItem(a: anytype, session: []const u8, end: u64, at: ItemAt, item: *activity_facts.Item, projection: ?*ItemProjection) !void {
+    var read: Items = undefined;
+    try read.start(a.store, session, end, &.{at}, item[0..1], null);
+    while (try read.advance(a)) try runRows(a);
+    if (projection) |first| first.* = read.reads[0].projected();
 }
 
 pub const ActivityBody = union(enum) {
@@ -2289,7 +2458,7 @@ pub fn openActivityBody(a: *EdgeReadAccess, request: *const activity_read.ReadAc
     if (guard != null) return error.CorruptStore;
     var item: activity_facts.Item = undefined;
     var projection: ItemProjection = undefined;
-    try readItems(1, a, request.session.slice(), std.math.maxInt(i64), &.{.{ .position = request.position, .ordinal = request.ordinal, .field = request.field }}, (&item)[0..1], null, &projection);
+    try readItem(a, request.session.slice(), std.math.maxInt(i64), .{ .position = request.position, .ordinal = request.ordinal, .field = request.field }, &item, &projection);
     if (request.field != 0 and item.value != .hosted_call) return error.ContentNotFound;
     if (item.value == .model_call) return .{ .tool_set = item.value.model_call.tools orelse return error.ContentNotFound };
     const content = projection.content orelse return error.ContentNotFound;

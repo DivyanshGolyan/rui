@@ -1717,9 +1717,10 @@ pub const Store = struct {
         defer entry.release();
         const generation = self.commitGeneration();
         if (self.unchangedSessionHeld(activitySince(request), generation)) |token| return .{ .not_modified = token };
-        var access: EdgeReadAccess = .open(&entry);
-        defer access.deinit();
-        try entry.finishSessionRead(Ordinary.page, reads_domain.activityPage(&access, request, out));
+        const Query = reads_domain.ActivityQuery;
+        var storage: Query.Scratch = undefined;
+        var query: Query = .{ .store = self, .request = request, .page = out, .scratch = &storage };
+        try entry.finishSessionRead(Ordinary.page, transition.run(&entry, Query, &query, .{}));
         if (request.direction == .forward and request.end == null and !out.more and
             out.work.work.state != .retrying and out.work.work.state != .pending) out.token = .{
             .instance = self.instance,
@@ -2743,8 +2744,8 @@ pub const Store = struct {
 
     fn readPicked(entry: *const Entry, capacity: action_domain.Capacity, comptime runner: tool_record.Runner) !action_domain.PickWork(runner).Result {
         const Query = action_domain.PickWork(runner);
-        var scratch: Query.Scratch = .{};
-        var query: Query = .{ .store = entry.store, .capacity = capacity, .scratch = &scratch };
+        var storage: Query.Scratch = .{};
+        var query: Query = .{ .store = entry.store, .capacity = capacity, .scratch = &storage };
         return transition.run(entry, Query, &query, .{});
     }
 

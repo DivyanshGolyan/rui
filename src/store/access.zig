@@ -470,7 +470,7 @@ fn identityMarks(took: bool, issued: anytype, fence_saves_marks: bool) ?store_co
     return marks;
 }
 
-pub const Path = enum { loop, edge };
+pub const Path = enum { loop, edge, activity };
 
 const RawRead = union(enum) {
     idle,
@@ -522,7 +522,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         const reads_only = mode == .read or mode == .survey;
         pub const keeps_heads = !reads_only and mode != .single;
         const transacts = mode == .write or mode == .settlement;
-        const max_queued = pass_plan.capacity(mode);
+        const max_queued = if (path == .activity) @import("domain/reads.zig").ActivityQuery.max_statements else pass_plan.capacity(mode);
         const checks_calls = keeps_heads and @import("builtin").is_test;
 
         store: *Store,

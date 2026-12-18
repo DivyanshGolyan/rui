@@ -240,7 +240,7 @@ pub const Connection = struct {
         errdefer self.lost = true;
         while (true) {
             self.probe = null;
-            const step = try self.client.read(self.buffer()[self.in_start..self.in_end], &self.handshake);
+            const step = try self.client.read(self.receiveBuffer()[self.in_start..self.in_end], &self.handshake);
             self.in_start += step.consumed;
             if (step.event) |event| switch (event) {
                 .send => |n| {
@@ -277,7 +277,7 @@ pub const Connection = struct {
         if (self.probe == null) self.probe = .{ .client = self.client, .consumed = 0 };
         const probe = &self.probe.?;
         while (true) {
-            var rest: []const u8 = self.buffer()[self.in_start + probe.consumed .. self.in_end];
+            var rest: []const u8 = self.receiveBuffer()[self.in_start + probe.consumed .. self.in_end];
             if (try probe.client.scanAnswer(&rest)) return true;
             probe.consumed = self.in_end - self.in_start - rest.len;
             if (!try self.fillWith(.now)) return false;
@@ -618,7 +618,7 @@ pub const Connection = struct {
         }
     }
 
-    fn buffer(self: *Connection) []u8 {
+    fn receiveBuffer(self: *Connection) []u8 {
         return self.overflow orelse &self.inbox;
     }
 
@@ -635,24 +635,24 @@ pub const Connection = struct {
 
     fn fillWith(self: *Connection, mode: Wait) Error!bool {
         if (self.in_start > 0) {
-            std.mem.copyForwards(u8, self.buffer(), self.buffer()[self.in_start..self.in_end]);
+            std.mem.copyForwards(u8, self.receiveBuffer(), self.receiveBuffer()[self.in_start..self.in_end]);
             self.in_end -= self.in_start;
             self.in_start = 0;
         }
-        if (self.in_end == self.buffer().len) {
+        if (self.in_end == self.receiveBuffer().len) {
             const larger = std.heap.page_allocator.alloc(u8, self.in_end * 2) catch return error.ConnectionLost;
-            @memcpy(larger[0..self.in_end], self.buffer());
+            @memcpy(larger[0..self.in_end], self.receiveBuffer());
             self.releaseOverflow();
             self.overflow = larger;
         }
         if (!self.tls_active) {
-            const count = try self.receiveRaw(self.buffer()[self.in_end..], mode);
+            const count = try self.receiveRaw(self.receiveBuffer()[self.in_end..], mode);
             self.in_end += count;
             return count != 0;
         }
         while (true) {
             var wire: tls.Wire = .{ .in = self.cipher_in[0..self.cipher_len], .out = &self.cipher_out };
-            const transfer = self.session.?.read(&wire, self.buffer()[self.in_end..]);
+            const transfer = self.session.?.read(&wire, self.receiveBuffer()[self.in_end..]);
             try self.settle(&wire);
             switch (transfer) {
                 .bytes => |count| {
