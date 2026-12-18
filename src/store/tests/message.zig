@@ -885,7 +885,6 @@ test "INS-12 every public reader projects parts with their owner" {
             "command.primary_content_id",
             "admission.content_id",
             "session_mail.content_id",
-            "session_create.task_content_id",
             "conversation_entry.content_id",
             "action_operation.resolution_content_id",
             "action_operation.background_content_id",

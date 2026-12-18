@@ -128,16 +128,6 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             if (commit != .none) r.get().writer.own(ref);
         }
 
-        pub fn grant(r: *Self, crossing: store_access.Crossing, ref: *const store_access.Id) void {
-            writes("crosses into no Session: " ++ @typeName(store_access.Crossing));
-            r.get().writer.grant(crossing, ref);
-        }
-
-        pub fn cross(r: *Self, crossing: ?store_access.Crossing) ?store_access.Crossing {
-            writes("crosses into no Session: " ++ @typeName(store_access.Crossing));
-            return r.get().writer.cross(crossing);
-        }
-
         pub fn write(r: *Self, comptime S: type, args: S.Args) void {
             writes("queues no write: " ++ S.sql);
             r.get().writer.write(S, args);
@@ -151,15 +141,6 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
 
         pub fn noteAppCallWaits(r: *Self) void {
             r.get().writer.store.noteAppCallWaits();
-        }
-
-        pub fn usesSessionMail(r: *Self) bool {
-            return if (commit == .none) r.get().reader.usesSessionMail() else r.get().writer.usesSessionMail();
-        }
-
-        pub fn peerChanged(r: *Self) void {
-            transacts("records a delivery receipt");
-            r.get().writer.peerChanged();
         }
 
         pub fn obligationsChanged(r: *Self, head: rsql.SessionHead) void {
@@ -904,7 +885,6 @@ pub fn Plan(comptime T: type) type {
         answers: []Answer,
         keys: T.Read.Args.Slice,
         lists: Lists,
-        obligations: if (moves) Head.ObligationStatement.Args.Slice else void,
         single: [groupBytes(1)]u8 align(alignment),
 
         const alignment = @max(@alignOf(T.Input), @alignOf(?T.Read.Row), @alignOf(Answer));
@@ -934,7 +914,6 @@ pub fn Plan(comptime T: type) type {
             plan.answers = arena.alloc(Answer, width) catch unreachable;
             plan.keys = .init(arena.alloc(u8, T.Read.Args.bufferBytes(width)) catch unreachable);
             inline for (T.writes, 0..) |S, i| plan.lists[i] = .init(arena.alloc(u8, S.Args.bufferBytes(width)) catch unreachable);
-            if (moves) plan.obligations = .init(arena.alloc(u8, Head.ObligationStatement.Args.bufferBytes(width)) catch unreachable);
             std.debug.assert(fixed.end_index == space.len);
             @memset(plan.found, null);
         }
@@ -1049,14 +1028,8 @@ pub fn Plan(comptime T: type) type {
                                 if (moves) {
                                     writer.openedCall(value.opened_call);
                                     reconciled = true;
-                                    switch (if (writer.store.usesSessionMail()) @as(@TypeOf(value.obligation()), .unknown) else value.obligation()) {
-                                        .unchanged => {},
-                                        .changed => |change| plan.obligations.add(change),
-                                        .unknown => {
-                                            r.unknown[r.pending] = row.head.ref;
-                                            r.pending += 1;
-                                        },
-                                    }
+                                    r.unknown[r.pending] = row.head.ref;
+                                    r.pending += 1;
                                 }
                             }
                         };
@@ -1070,10 +1043,6 @@ pub fn Plan(comptime T: type) type {
                 if (list.count != 0) {
                     if (comptime Head.isStatement(S)) writer.writeHeads(list) else writer.writeStaged(S, list.args(), counts[w]);
                 }
-            }
-            if (moves) {
-                const list = &plan.obligations;
-                if (list.count != 0) writer.writeCount(Head.ObligationStatement, list.args(), list.count);
             }
             if (writer.phase == .lazy) return false;
             if (options.before_commit) |fault| return fault;
@@ -1128,7 +1097,7 @@ pub fn Plan(comptime T: type) type {
             follow: Follow,
             unknown: [rsql.HeadsRead.capacity]@import("../change_ring.zig").Id,
             pending: usize,
-            ancestors: if (moves) union { walk: if (builtin.is_test) T.Reconcile.WalkSet else void, edges: ReconcileSet.Edges } else void,
+            edges: if (moves) ReconcileSet.Edges else void,
             waiting: PlanWaiting(Writer.Error),
             cleanup: store_access.Abandon,
             reason: anyerror,
@@ -1239,12 +1208,8 @@ pub fn Plan(comptime T: type) type {
                         r.waiting.on(.received);
                         r.writer.receivePass(null);
                         if (r.writer.failure) |err| return err;
-                        if (!builtin.is_test or r.writer.usesSessionMail()) {
-                            try ReconcileSet.settleEdges(&r.writer, &r.ancestors.edges, Head.ObligationStatement);
-                            return r.sendCommit();
-                        }
-                        try r.ancestors.walk.settle(&r.writer, Head.ObligationStatement);
-                        return r.sendWalk();
+                        try ReconcileSet.settleEdges(&r.writer, &r.edges, Head.ObligationStatement);
+                        return r.sendCommit();
                     } else unreachable,
                     .last => {
                         if (r.writer.resumeWrites(&r.waiting.last, &r.survey, r.follow.read, .last)) {
@@ -1269,13 +1234,8 @@ pub fn Plan(comptime T: type) type {
                 }
                 if (waiting == .last) {
                     if (!moves or r.pending == 0) return r.sendCommit();
-                    if (builtin.is_test and !r.writer.usesSessionMail()) {
-                        r.ancestors = .{ .walk = undefined };
-                        r.ancestors.walk.start(r.unknown[0..r.pending]);
-                        return r.sendWalk();
-                    }
-                    r.ancestors = .{ .edges = .{} };
-                    ReconcileSet.queueEdges(&r.writer, &r.ancestors.edges, r.unknown[0..r.pending]);
+                    r.edges = .{};
+                    ReconcileSet.queueEdges(&r.writer, &r.edges, r.unknown[0..r.pending]);
                     r.writer.sendPass();
                     r.hold(.reconcile);
                     return null;
@@ -1283,13 +1243,6 @@ pub fn Plan(comptime T: type) type {
                 if (!try r.plan.stage(r)) return r.scatter();
                 r.hold(.last);
                 r.writer.sendLastWrites(&r.waiting.last, &r.survey, r.follow.read);
-                return null;
-            }
-
-            fn sendWalk(r: *Resumable) ?(Error!Selection) {
-                if (!r.ancestors.walk.queue(&r.writer)) return r.sendCommit();
-                r.writer.sendPass();
-                r.hold(.reconcile);
                 return null;
             }
 

@@ -2632,7 +2632,7 @@ const Items = struct {
                 try read.take(null);
             };
             if (self.calls) |activity| try activity.take(self.round - 1);
-            if (self.round == 1 and a.usesSessionMail() and session_id.valid(self.session)) {
+            if (self.round == 1 and session_id.valid(self.session)) {
                 for (self.reads, 0..) |*read, slot| {
                     if (read.done or (read.kind != 6 and read.kind != 12)) continue;
                     if (read.kind == 6) read.item.value.turn_ended.turn = read.state.outcome.read.turn;

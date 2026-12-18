@@ -124,13 +124,9 @@ fn validate(request: *const FrozenCreation) !void {
         (request.source == .configure and request.captures.len != 0)) return error.CorruptStore;
     if (s.app_lane) |*ref| if (!session_id.valid(ref.slice())) return error.CorruptStore;
     if (s.label) |label| if (label.len == 0) return error.CorruptStore;
-    try creation.checkBinding(.{
-        .source = request.source,
-        .task_content_id = request.task_content_id,
-        .action_id = if (request.action) |a| a.action_id else null,
-        .turn_id = if (request.action) |a| a.turn_id else null,
-        .parent_operation_id = if (request.action) |a| a.parent_operation_id else null,
-    });
+    if ((request.source == .configure) != (request.task_content_id == null) or request.task_content_id == 0 or
+        request.source.agent() != (request.action != null)) return error.CorruptStore;
+    if (request.action) |a| if (a.action_id == 0 or a.turn_id == 0 or a.parent_operation_id == 0) return error.CorruptStore;
     if (request.action) |a| if (a.choice) |choice| if (choice.model.len == 0) return error.CorruptStore;
     for (request.captures) |capture| {
         const name = capture.name_or_directory;

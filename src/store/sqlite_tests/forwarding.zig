@@ -183,7 +183,6 @@ test "K4 ending hops rollback reopen once and never backfill frozen feeds" {
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
-    storage.testing_legacy_mail = true;
     defer storage.close() catch unreachable;
     const root = try configureTestSession(&storage, "k4-ending-root");
     const parent = try configureTestSession(&storage, "k4-ending-parent");
@@ -198,21 +197,10 @@ test "K4 ending hops rollback reopen once and never backfill frozen feeds" {
     try std.testing.expectEqual(@as(usize, 1), own.count);
     const frozen = try store_core.activityPageForTesting(&storage, .{ .session = root, .kinds = .initOne(.turn_ended) });
     try std.testing.expectEqual(@as(usize, 0), frozen.count);
-    try std.testing.expect(try store_testing.deliverChildEnding(&storage, model.turn_id, .{}));
-    const second = (try storage.nextDelivery()).?;
-    try std.testing.expectEqual(.event, second.row.kind);
-    try std.testing.expectEqualStrings(root.slice(), second.target());
-    try std.testing.expectEqual(model.turn_id, second.row.cause_position.get());
-    try std.testing.expectError(error.InjectedCommitFailure, storage.receiveEnding(&second, null, .{ .before_commit = true }));
+    try std.testing.expectError(error.InjectedCommitFailure, storage.pollCapturedForTesting(null, .{ .before_commit = true }));
     try storage.close();
     try testingStore(&storage, &tmp, std.testing.io);
-    storage.testing_legacy_mail = true;
-    const retry_mail = (try storage.nextDelivery()).?;
-    try std.testing.expectEqualStrings(second.key.slice(), retry_mail.key.slice());
-    try std.testing.expectEqual(.applied, try storage.receiveEnding(&retry_mail, null, .{}));
-    try std.testing.expectEqual(.replayed, try storage.receiveEnding(&retry_mail, null, .{}));
-    try std.testing.expect(try storage.acknowledgeDelivery(&retry_mail, .{}));
-    try std.testing.expect(try storage.nextDelivery() == null);
+    try store_testing.drainPeerMail(&storage);
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
     try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{root.slice()}));
     try std.testing.expect(try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) == null);
@@ -272,8 +260,8 @@ test "K4 forwarded approval hydration steps exclude prior forward history" {
                 "INSERT INTO action_operation(action_id,parent_operation_id,call_ordinal,session_ref,tool_kind,permission_revision,authorized,approval_position) " ++
                 "SELECT value+1000000,value+1000000,0,session_ref,tool_kind,permission_revision,0,?3+3*(value-1)+2 FROM action_operation CROSS JOIN sequence WHERE parent_operation_id=?2 AND call_ordinal=0", .{ history, model.operation_id, child_start });
             try store_testing.sqlite_only.exec(&storage, sequence ++
-                "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,applied_at,outcome) SELECT value,?2,?3,'approval',value+1000000,?4+value-1,1,'applied' FROM sequence", .{ history, parent.slice(), child.slice(), start });
-            try store_testing.sqlite_only.exec(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,applied_at,outcome) SELECT ?1+call_ordinal+1,?2,session_ref,'approval',action_id,?3+?1+call_ordinal,1,'applied' FROM action_operation WHERE parent_operation_id=?4", .{ history, parent.slice(), start, model.operation_id });
+                "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position) SELECT value,?2,?3,'approval',value+1000000,?4+value-1 FROM sequence", .{ history, parent.slice(), child.slice(), start });
+            try store_testing.sqlite_only.exec(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position) SELECT ?1+call_ordinal+1,?2,session_ref,'approval',action_id,?3+?1+call_ordinal FROM action_operation WHERE parent_operation_id=?4", .{ history, parent.slice(), start, model.operation_id });
             try store_testing.sqlite_only.exec(&storage, "UPDATE session_state SET next_position=next_position+?1+2 WHERE session_ref=?2", .{ history, parent.slice() });
             try store_testing.sqlite_only.exec(&storage, "UPDATE session_state SET next_position=next_position+3*?1 WHERE session_ref=?2", .{ history, child.slice() });
             var verify: protocol.ActivityPage = .{ .session = parent, .kinds = .initOne(.approval_requested) };
@@ -326,7 +314,7 @@ test "K4 malformed delivered approval forwards damage their Session on page curs
         const action = try store_testing.sqlite_only.queryU64(&storage, "SELECT min(action_id) FROM action_operation WHERE session_ref=?1", .{child.slice()});
         try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND authorized=1 AND approval_position IS NULL", .{action}));
         const position = try store_testing.sqlite_only.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{parent.slice()});
-        try store_testing.sqlite_only.exec(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,applied_at,outcome) VALUES(1,?1,?2,'approval',?3,?4,1,'applied')", .{ parent.slice(), child.slice(), action, position });
+        try store_testing.sqlite_only.exec(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position) VALUES(1,?1,?2,'approval',?3,?4)", .{ parent.slice(), child.slice(), action, position });
         try store_testing.sqlite_only.exec(&storage, "UPDATE session_state SET next_position=next_position+1 WHERE session_ref=?1", .{parent.slice()});
         const result: anyerror!void = switch (route) {
             0 => if (store_core.activityPageForTesting(&storage, .{ .session = parent, .kinds = .initOne(.approval_requested) })) |_| {} else |err| err,

@@ -515,8 +515,6 @@ fn mysqlObjects(comptime every: []const Table, comptime all_indexes: []const Ind
             for (keys_of) |key| if (mysqlKeyError(all, all_indexes, table, key)) |message| return .{ .refused = message };
             lines = lines ++ .{" PRIMARY KEY(" ++ list(table.primary_key) ++ ")"};
             for (table.uniques) |unique| lines = lines ++ .{" UNIQUE(" ++ list(unique) ++ ")"};
-            // MySQL: DROP FOREIGN KEY keeps the index the key created.
-            if (form == .strict and std.mem.eql(u8, table.name, "session_inbox")) lines = lines ++ .{" KEY(source_ref)"};
             if (form == .plain) for (implicitForeignKeyIndexes(all_indexes, table)) |columns| {
                 lines = lines ++ .{" KEY(" ++ list(columns) ++ ")"};
             };
@@ -613,7 +611,7 @@ fn implicitForeignKeyIndexes(comptime all_indexes: []const Index, comptime table
     comptime {
         @setEvalBranchQuota(50_000 * (all_indexes.len + 1));
         var parts = catalogKeyParts(all_indexes, table);
-        var implicit: []const []const []const u8 = if (std.mem.eql(u8, table.name, "session_inbox")) &.{&.{"source_ref"}} else &.{};
+        var implicit: []const []const []const u8 = &.{};
         for (table.foreign_keys) |key| {
             const led = for (parts) |index_parts| {
                 if (index_parts.len >= key.columns.len and eqlList(index_parts[0..key.columns.len], key.columns)) break true;
@@ -1500,7 +1498,8 @@ const rebuilt_tables = [_]struct { name: []const u8, step: u32 }{
     .{ .name = "model_output_item", .step = 151 },
     .{ .name = "model_output_part", .step = 120 },
     .{ .name = "action_operation", .step = 157 },
-    .{ .name = "session_inbox", .step = 175 },
+    .{ .name = "session_inbox", .step = 176 },
+    .{ .name = "session_child", .step = 176 },
     .{ .name = "store", .step = 168 },
     .{ .name = "model_fact", .step = 154 },
     .{ .name = "session_state", .step = 154 },
@@ -1523,7 +1522,8 @@ fn retiredByFold(statement: []const u8) bool {
         "session_admission",   "message_admission",               "message_skill",              "agents_md_capture",
         "session_pin(",        "session_compaction_choice",       "history_import",             "session_change(",
         "session_metadata",    "session_compaction_instructions", "model_operation",            "model_tool_call",
-        "hosted_target",       "session_skill_catalog",           "session_change_report",
+        "hosted_target",       "session_skill_catalog",           "session_change_report",      "session_outbox",
+        "session_create(",     "session_create_capture",
     };
     for (retired) |name| if (std.mem.indexOf(u8, statement, name) != null) return true;
     return false;
@@ -1818,9 +1818,9 @@ test "schema 57 preserves Commands and stop references while adding nullable arc
     }
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT parent_caused FROM command WHERE command_key='fixture-stop'"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_inbox WHERE kind='ending'"));
-    try std.testing.expectEqual(@as(u32, 2), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_outbox WHERE target_ref='rhvzwc' AND answer IS NULL AND ((cause_position=1 AND kind='ending') OR (cause_position=2 AND kind='event'))"));
+    try std.testing.expectEqual(@as(u32, 2), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_mail WHERE target_ref='rhvzwc' AND delivered IS NULL AND kind IN ('ending','event')"));
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM sqlite_schema WHERE name='session_inbox_source' AND sql='CREATE UNIQUE INDEX session_inbox_source ON session_inbox(target_ref,kind,source_id)'"));
-    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM sqlite_schema WHERE name='session_inbox_open' AND sql='CREATE INDEX session_inbox_open ON session_inbox(applied_at,kind,target_ref,inbox_id)'"));
+    try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM sqlite_schema WHERE name IN ('session_inbox_open','session_create','session_create_capture','session_outbox')"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM session WHERE archive_seq IS NOT NULL"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM command WHERE archived IS NOT NULL"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM pragma_foreign_key_check"));
@@ -1833,7 +1833,7 @@ test "schema 57 preserves Commands and stop references while adding nullable arc
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT archived FROM command WHERE command_key='archive-request'"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT archived FROM command WHERE command_key='restore-request'"));
     try openExisting(std.testing.io, database, root, null, null);
-    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_outbox WHERE cause_position=1 AND kind='ending' AND answer IS NULL"));
+    try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session_mail WHERE kind='ending' AND delivered IS NULL"));
 }
 
 test "schema 61 migration preserves saved call rows and accepts 200 UTF-8 bytes" {
@@ -2282,7 +2282,11 @@ test "a step from format 106 on creates each catalog table exactly as a fresh St
             if (object.kind == .table and createsTable(statement, object.name) and !recreatedAfter(steps[index + 1 ..], .mysql, object.name)) {
                 const kept = try withoutDroppedColumns(std.testing.allocator, statement, .mysql, object.name, steps[index + 1 ..]);
                 defer std.testing.allocator.free(kept);
-                try std.testing.expectEqualStrings(object.sql, kept);
+                const canonical = if (std.mem.indexOf(u8, statement, "\n created_at BIGINT,") != null and std.mem.indexOf(u8, statement, "\n updated_at BIGINT,") != null) full: {
+                    for (comptime objectsIn(.mysql, .plain)) |full| if (std.mem.eql(u8, full.name, object.name)) break :full full.sql;
+                    return error.MissingTable;
+                } else object.sql;
+                try std.testing.expectEqualStrings(canonical, kept);
             }
         };
         for (step.sqlite) |statement| for (plain_sqlite, strict_sqlite) |plain, strict| {
@@ -2572,9 +2576,8 @@ pub const unfold_session_for_testing: []const u8 = blk: {
 
 pub const unfold_link_for_testing: []const u8 =
     "ALTER TABLE store RENAME COLUMN inbox_id_mark TO link_id_mark;" ++
-    "CREATE TABLE session_link AS SELECT inbox_id AS link_id,CASE WHEN kind='stop' THEN source_ref ELSE target_ref END AS target_ref,CASE WHEN kind='stop' THEN target_ref ELSE source_ref END AS child_ref," ++
-    "CASE kind WHEN 'approval' THEN 1 WHEN 'ending' THEN 2 ELSE 3 END AS kind,source_id,position,0 AS ordinal,CASE WHEN position IS NULL THEN NULL ELSE 1 END AS delivered_at,message_delivered,0 AS suppress_message,cause_position," ++
-    "CASE WHEN kind='stop' THEN applied_at<>0 END AS settled FROM session_inbox;" ++
+    "CREATE TABLE session_link AS SELECT inbox_id AS link_id,target_ref,source_ref AS child_ref," ++
+    "CASE kind WHEN 'approval' THEN 1 ELSE 2 END AS kind,source_id,position,0 AS ordinal,1 AS delivered_at,1 AS message_delivered,0 AS suppress_message,NULL AS cause_position,NULL AS settled FROM session_inbox;" ++
     "DROP TABLE session_inbox;" ++
     "ALTER TABLE store RENAME COLUMN link_id_mark TO forward_id_mark;" ++
     "CREATE TABLE session_forward(forward_id INTEGER PRIMARY KEY NOT NULL, target_ref TEXT NOT NULL, child_ref TEXT NOT NULL, kind INTEGER NOT NULL, source_id INTEGER NOT NULL, position INTEGER, ordinal INTEGER NOT NULL, delivered_at INTEGER, message_delivered INTEGER, suppress_message INTEGER NOT NULL DEFAULT 0, UNIQUE(target_ref,kind,source_id)) STRICT;" ++
@@ -2616,8 +2619,8 @@ pub const unfold_model_call_for_testing: []const u8 =
     "ALTER TABLE conversation_entry ADD COLUMN source_catalog_position INTEGER;" ++
     "UPDATE conversation_entry SET source_catalog_position=session_position WHERE catalog_content_id IS NOT NULL;";
 
-const drop_later_tables_for_testing = "DROP TABLE pending_child_result;DROP TABLE session_publication;DROP TABLE birth_reservation;DROP TABLE session_mail;DROP TABLE session_received;DROP TABLE session_child;DROP TABLE session_outbox;" ++
-    "DROP TABLE session_create_capture;DROP TABLE session_create;DROP TABLE failure_fact;DROP TABLE session_metadata;DROP TABLE identity_mark;";
+const drop_later_tables_for_testing = "DROP TABLE pending_child_result;DROP TABLE session_publication;DROP TABLE birth_reservation;DROP TABLE session_mail;DROP TABLE session_received;DROP TABLE session_child;" ++
+    "DROP TABLE failure_fact;DROP TABLE session_metadata;DROP TABLE identity_mark;";
 
 test "schema 107 migration preserves the SQLite Store's CHECK form" {
     inline for (.{ Form.strict, Form.plain }) |form| {

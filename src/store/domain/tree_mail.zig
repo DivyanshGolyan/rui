@@ -1,7 +1,7 @@
 const std = @import("std");
 const mail = @import("mail.zig");
 const protocol = @import("../session_mail.zig");
-const peer = @import("peer.zig");
+const child_domain = @import("session_child.zig");
 const commands = @import("command.zig");
 const Stop = commands.StopSession;
 const key = @import("../../idempotency_key.zig");
@@ -29,7 +29,6 @@ pub const Hook = struct {
     }
 
     pub fn stage(self: *Hook, r: anytype, batch: mail.Batch, ran: ?mail.Stage) !mail.Stage {
-        if (!r.usesSessionMail()) return error.CorruptStore;
         if (ran == null) r.resetDeclarations();
         const first = &batch.items()[0];
         if (first.kind == .approval) {
@@ -116,14 +115,14 @@ const rsql = @import("../rsql.zig");
 const EdgeChanges = struct {
     const Item = struct { session: Id, parent_seq: u64, child: Ref, child_seq: u64, retire: u64, since: ?u64 };
     const matching = rsql.Read(.{
-        .sql = "SELECT r.session AS owner,r.parent_seq,r.child,r.child_seq,r.retire,r.since FROM @rows(?1) r JOIN session_child ON " ++ peer.edge_key ++
+        .sql = "SELECT r.session AS owner,r.parent_seq,r.child,r.child_seq,r.retire,r.since FROM @rows(?1) r JOIN session_child ON " ++ child_domain.edge_key ++
             " WHERE r.retire=1 OR coalesce(session_child.since,0)<>coalesce(r.since,0)",
         .Args = rsql.RowList(Item),
         .Row = struct { owner: Ref, parent_seq: u64, child: Ref, child_seq: u64, retire: u64, since: ?u64 },
         .cardinality = .each,
     });
     const replace = rsql.Write(.{
-        .sql = "UPDATE session_child SET retired=r.retire,since=r.since FROM @rows(?1) r WHERE " ++ peer.edge_key,
+        .sql = "UPDATE session_child SET retired=r.retire,since=r.since FROM @rows(?1) r WHERE " ++ child_domain.edge_key,
         .Args = matching.Args,
         .expect = .{ .counted = .{ .otherwise = error.SetCountMiss } },
     });
@@ -214,7 +213,6 @@ pub const Drain = struct {
     pub fn step(self: *Drain, r: *transition.Round(Drain), ran: ?rounds.At) !transition.Next(Drain) {
         const target = &self.input.target;
         const at = ran orelse {
-            if (!r.usesSessionMail()) return error.CorruptStore;
             r.read(held_head, .{ .target = &target.ref, .birth = target.id }, &self.row);
             return .{ .round = .head };
         };
@@ -272,7 +270,6 @@ pub const DiscoverHeld = struct {
     rows: ready_targets.Result = .{},
 
     pub fn step(self: *DiscoverHeld, r: *transition.Round(DiscoverHeld), ran: ?rounds.At) !transition.Next(DiscoverHeld) {
-        if (!r.usesSessionMail()) return error.CorruptStore;
         if (ran == null) {
             r.read(ready_targets, .{ .after = if (self.input) |id| .{ .bytes = id, .len = id.len } else .{} }, &self.rows);
             return .{ .round = .page };
