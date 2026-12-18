@@ -259,6 +259,16 @@ pub const Presentation = struct {
 const NoteLine = struct {
     document: viewport.Sized(message_note_capacity, true) = .{},
     fn init(self: *NoteLine, window: *const Window, entry: Window.Stored, offset: usize, presentation: Presentation) bool {
+        if (window.errors.get(entry.key)) |copy| {
+            if (copy.failed_updates > 1 and window.document.lineEnd(offset) + 1 == entry.shownEnd()) {
+                self.document = .{ .width_method = window.document.width_method };
+                var buffer: [message_note_capacity]u8 = undefined;
+                const text = std.fmt.bufPrint(&buffer, "\x1b[90m  " ++ View.ErrorCopy.count_text ++ "\x1b[0m\n", .{copy.failed_updates}) catch unreachable;
+                self.document.append(text) catch unreachable;
+                self.document.prepare() catch unreachable;
+                return true;
+            }
+        }
         const note = presentation.message_note orelse return false;
         if (!carriesNote(entry, note.key) or window.document.lineEnd(offset) + 1 != entry.shownEnd()) return false;
         self.document = .{ .width_method = window.document.width_method };
@@ -690,6 +700,7 @@ pub const Window = struct {
         self.document.retain(start_byte, end_byte);
         std.mem.copyForwards(Stored, &self.entries, self.entries[drop_front..end]);
         self.count = end - drop_front;
+        self.groupTimerFailures();
         for (self.entries[0..self.count]) |*entry| entry.offset -= start_byte;
         if (drop_front != 0) {
             self.at_start = false;
@@ -1929,7 +1940,27 @@ pub const Window = struct {
         }
         self.document.splice(old_start, old_end, added, Fill{ .incoming = incoming }, Fill.write);
         self.count = count;
+        self.groupTimerFailures();
         self.revision +%= 1;
+    }
+
+    fn groupTimerFailures(self: *Window) void {
+        if (self.errors.count() == 0) return;
+        var last: ?struct { position: u64, copy: *View.ErrorCopy } = null;
+        for (self.entries[0..self.count]) |*entry| {
+            if (entry.ended_turn == null) continue;
+            const copy = self.errors.getPtr(entry.key) orelse {
+                last = null;
+                continue;
+            };
+            copy.failed_updates = 1;
+            const previous = last;
+            last = .{ .position = entry.key.position, .copy = copy };
+            const prior = previous orelse continue;
+            if (copy.previous_failure != prior.position or !std.mem.eql(u8, &copy.session, &prior.copy.session)) continue;
+            copy.failed_updates += prior.copy.failed_updates;
+            prior.copy.failed_updates = 1;
+        }
     }
 };
 
@@ -3906,4 +3937,55 @@ test "error copy snapshots follow splice, replacement and trim atomically" {
     try window.append(&.{.{ .key = .{ .position = 40 }, .text = .{ .bytes = "last" }, .error_copy = failure }});
     window.trim(0, 1);
     try testing.expectEqual(0, window.errors.count());
+}
+
+test "timer failures keep individual copy targets and count only resident links on the latest row" {
+    var window: Window = .{};
+    defer window.deinit();
+    var entries: [3]Entry = undefined;
+    for (&entries, 1..) |*entry, n| {
+        entry.* = testEntry(n * 7, "Timer update failed\n");
+        entry.ended_turn = n;
+        entry.error_copy = .{
+            .session = "k7m2qx".*,
+            .previous_failure = if (n == 1) null else (n - 1) * 7,
+            .explanation = @import("failure_presentation.zig").describe(.{
+                .subject = .{ .model = .{ .operation = n, .attempt = 1 } },
+                .observed_at = 1,
+                .evidence = .{ .primary = .{ .cause = .{ .http = 401 }, .effect = .answered } },
+            }, .{ .timer_update = true }),
+        };
+    }
+    try window.append(entries[1..]);
+    try testing.expectEqual(2, window.errors.get(window.entries[1].key).?.failed_updates);
+    try window.prepend(entries[0..1]);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var screen: TestScreen = .{};
+    _ = window.heights(.{ .width = 80, .method = .unicode });
+    try window.drawWith(.{ .first = 0 }, screen.window(80, 8), false, .{}, .{}, .{}, arena.allocator());
+    var storage: [1024]u8 = undefined;
+    var copies: usize = 0;
+    var counts: usize = 0;
+    for (0..8) |i| {
+        const line = screen.row(@intCast(i), &storage);
+        if (std.mem.indexOf(u8, line, "⧉") != null) copies += 1;
+        if (std.mem.indexOf(u8, line, "3 failed timer updates in this part of the conversation") != null) counts += 1;
+    }
+    try testing.expectEqual(3, copies);
+    try testing.expectEqual(1, counts);
+    for (window.entries[0..3], 1..) |entry, n| {
+        var writer = std.Io.Writer.fixed(&storage);
+        try window.errors.get(entry.key).?.write(&writer);
+        try testing.expectEqual(n == 3, std.mem.indexOf(u8, writer.buffered(), "3 failed timer updates") != null);
+        var key: [32]u8 = undefined;
+        try testing.expect(std.mem.indexOf(u8, writer.buffered(), try std.fmt.bufPrint(&key, "--operation {d} ", .{n})) != null);
+    }
+    window.trim(0, 1);
+    try testing.expectEqual(2, window.errors.get(window.entries[1].key).?.failed_updates);
+    window.trim(1, 0);
+    try testing.expectEqual(1, window.errors.get(window.entries[0].key).?.failed_updates);
+    window.trim(1, 0);
+    try window.append(&.{ entries[0], entries[2] });
+    try testing.expectEqual(1, window.errors.get(window.entries[1].key).?.failed_updates);
 }

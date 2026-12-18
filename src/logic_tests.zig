@@ -461,6 +461,7 @@ const cores = .{
     .{ "theme.zig", @import("theme.zig") },
     .{ "ticket_ledger.zig", @import("ticket_ledger.zig") },
     .{ "timer_arguments.zig", @import("timer_arguments.zig") },
+    .{ "timer_failures.zig", @import("timer_failures.zig") },
     .{ "timer_interval.zig", @import("timer_interval.zig") },
     .{ "tool_digests_generated.zig", @import("tool_digests_generated.zig") },
     .{ "tool_fold.zig", @import("tool_fold.zig") },
