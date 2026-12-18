@@ -445,7 +445,7 @@ test "owed mail replaces one live edge in id order and forwards exactly the chan
                 errdefer std.debug.print("owed step {any}\n", .{step});
                 const child = children[step.child].slice();
                 try store_testing.exec(&storage, "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind,since) " ++
-                    "SELECT session_ref,created_seq,parent_ref,parent_seq,?2,session_ref,created_seq,99,'owed',nullif(?3,0) FROM session WHERE session_ref=?1", .{ child, step.id, step.since orelse 0 });
+                    "SELECT session_ref,birth_id,parent_ref,parent_seq,?2,session_ref,birth_id,99,'owed',nullif(?3,0) FROM session WHERE session_ref=?1", .{ child, step.id, step.since orelse 0 });
                 store_core.announce(&storage, .peer);
                 const mail = (try storage.nextDelivery()).?;
                 try std.testing.expectEqual(.owed, mail.row.kind);
@@ -1179,7 +1179,7 @@ test "creation Stop cleanup skips pending births in mixed batches through instal
                 try store_testing.attach(&storage, &pending.session, prior.slice());
                 var other = pending;
                 other.child = try .from(prior.slice());
-                other.child_seq = try store_testing.queryU64(&storage, "SELECT created_seq FROM session WHERE session_ref=?1", .{prior.slice()});
+                other.child_seq = try store_testing.queryU64(&storage, "SELECT birth_id FROM session WHERE session_ref=?1", .{prior.slice()});
                 try store_testing.exec(&storage, "UPDATE session_child SET last_mail_id=41 WHERE child_ref=?1", .{prior.slice()});
                 try LocalChanges.run(&storage, .{ .retire = &.{ pending, other, pending, other } });
                 try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_child WHERE child_ref=?1 AND retired=1 AND since IS NULL AND last_mail_id=41", .{prior.slice()}));

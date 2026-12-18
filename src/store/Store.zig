@@ -2626,7 +2626,7 @@ pub const Store = struct {
         var found: forward_domain.origin.Result = null;
         access.read(forward_domain.origin, .{ .session = session, .action = action }, &found);
         try entry.finish(Ordinary.none, access.run());
-        return if (found) |row| row.created_seq else null;
+        return if (found) |row| row.birth_id else null;
     }
 
     pub fn receiveApproval(self: *Store, mail: *const peer.Envelope, faults: Faults) !peer.Receipt {
@@ -4176,7 +4176,7 @@ pub fn activityPageForTesting(self: *Store, request: activity_read.ActivityPage)
     return page;
 }
 
-pub const Identity = enum { turn_id, operation_id, action_id, content_id, created_seq, command_seq, admission_id, tool_record_id, tool_set_id, inbox_id, outbox_id };
+pub const Identity = enum { turn_id, operation_id, action_id, content_id, birth_id, command_seq, admission_id, tool_record_id, tool_set_id, inbox_id, outbox_id };
 comptime {
     const values = std.enums.values(Identity);
     if (values.len != store_schema.issued_identities.len) @compileError("Identity and the store row's marks differ: a new identity is a Store format step");
@@ -4300,11 +4300,11 @@ fn IdentityCeiling(comptime column: Identity) type {
     @setEvalBranchQuota(400_000);
     const name = @tagName(column);
     const issued = store_schema.issued_identities[@backingInt(column)];
-    const reservation = if (column == .created_seq) ",(SELECT coalesce(max(target_seq),0) FROM session_create) AS reserved" else "";
+    const reservation = if (column == .birth_id) ",(SELECT coalesce(max(target_seq),0) FROM session_create) AS pending,(SELECT coalesce(max(birth_id),0) FROM birth_reservation) AS reserved" else "";
     return rsql.Read(.{
         .sql = "SELECT coalesce(max(" ++ name ++ "),0) AS ceiling,(SELECT max(m." ++ issued.mark() ++ ") FROM store_lane m) AS mark" ++ reservation ++ " FROM " ++ issued.table,
         .Args = struct {},
-        .Row = if (column == .created_seq) struct { ceiling: u64, mark: ?u64, reserved: u64 } else struct { ceiling: u64, mark: ?u64 },
+        .Row = if (column == .birth_id) struct { ceiling: u64, mark: ?u64, pending: u64, reserved: u64 } else struct { ceiling: u64, mark: ?u64 },
         .cardinality = .one,
     });
 }
@@ -4339,7 +4339,7 @@ fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
         if (!(self.engine.nextRow(statement) catch false)) return error.IdentityReadFailed;
         var row: Ceiling.Row = undefined;
         try self.engine.decodeRow(Ceiling.Row, statement, &row, null);
-        const reserved = if (column == .created_seq) row.reserved else 0;
+        const reserved = if (column == .birth_id) @max(row.pending, row.reserved) else 0;
         self.identities().next.set(column, @max(row.mark orelse return error.IdentityReadFailed, row.ceiling, reserved) + 1);
     };
     try self.engine.finishPass();

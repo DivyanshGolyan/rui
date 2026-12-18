@@ -7,8 +7,8 @@ const Id = @import("../../change_ring.zig").Id;
 const Ref = Bounded(session_id.bytes);
 
 const attach = rsql.Write(.{
-    .sql = "INSERT INTO session_child(sender_ref,sender_seq,child_ref,child_seq) SELECT session_ref,created_seq,?2,?3 FROM session WHERE session_ref=?1",
-    .Args = struct { parent: []const u8, child: []const u8, created_seq: u64 },
+    .sql = "INSERT INTO session_child(sender_ref,sender_seq,child_ref,child_seq) SELECT session_ref,birth_id,?2,?3 FROM session WHERE session_ref=?1",
+    .Args = struct { parent: []const u8, child: []const u8, birth_id: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -66,7 +66,7 @@ pub const Snapshots = struct {
         const parent = owner.parent_ref orelse return;
         batch.rows.add(.{
             .session = owner.session_ref.bytes,
-            .birth = owner.created_seq,
+            .birth = owner.birth_id,
             .parent = parent,
             .parent_seq = owner.parent_seq orelse 0,
             .id = try writer.identity(.outbox_id),
@@ -82,7 +82,7 @@ pub const Snapshots = struct {
 const publish_parent = rsql.Write(.{
     .loop_debt = true,
     .sql = "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) " ++
-        "SELECT s.session_ref,s.created_seq,s.parent_ref,coalesce(s.parent_seq,0),?6,?2,coalesce(?3,s.created_seq),?4,?5 " ++
+        "SELECT s.session_ref,s.birth_id,s.parent_ref,coalesce(s.parent_seq,0),?6,?2,coalesce(?3,s.birth_id),?4,?5 " ++
         "FROM session s WHERE s.session_ref=?1 AND s.parent_ref IS NOT NULL",
     .Args = struct { sender: []const u8, origin: []const u8, origin_seq: ?u64, cause: u64, kind: Kind, id: u64 },
     .expect = .{ .at_most = 1 },
@@ -388,7 +388,7 @@ const Evidence = struct {
     applied: bool,
 };
 
-const live_target = "EXISTS(SELECT 1 FROM session s JOIN session_state h ON h.session_ref=s.session_ref WHERE s.session_ref=?1 AND s.created_seq=?2)";
+const live_target = "EXISTS(SELECT 1 FROM session s JOIN session_state h ON h.session_ref=s.session_ref WHERE s.session_ref=?1 AND s.birth_id=?2)";
 const local_effect = "EXISTS(SELECT 1 FROM command WHERE command_key=?3)";
 const stop_evidence = rsql.Read(.{
     .sql = "SELECT " ++ live_target ++ " AS present," ++ local_effect ++ " AS applied",
@@ -411,7 +411,7 @@ const edge_key = "session_child.sender_ref=r.session AND session_child.sender_se
 const owed_evidence = rsql.Read(.{
     .sql = "SELECT h.session_ref IS NOT NULL AND session_child.child_ref IS NOT NULL AS present," ++
         "coalesce(session_child.last_mail_id,0)>=r.id AS applied FROM @rows(?1) r " ++
-        "LEFT JOIN session s ON s.session_ref=r.session AND s.created_seq=r.parent_seq " ++
+        "LEFT JOIN session s ON s.session_ref=r.session AND s.birth_id=r.parent_seq " ++
         "LEFT JOIN session_state h ON h.session_ref=s.session_ref LEFT JOIN session_child ON " ++ edge_key,
     .Args = rsql.RowListOf(struct { session: Id, parent_seq: u64, child: Ref, child_seq: u64, id: u64, since: ?u64 }, 1),
     .Row = Evidence,
@@ -447,8 +447,8 @@ const Owed = struct {
 };
 
 pub const Children = struct {
-    pub fn register(a: anytype, parent: *const [session_id.bytes]u8, child: *const [session_id.bytes]u8, created_seq: u64) void {
-        a.write(attach, .{ .parent = parent, .child = child, .created_seq = created_seq });
+    pub fn register(a: anytype, parent: *const [session_id.bytes]u8, child: *const [session_id.bytes]u8, birth_id: u64) void {
+        a.write(attach, .{ .parent = parent, .child = child, .birth_id = birth_id });
     }
 
     pub fn countSql(comptime parent: []const u8, comptime birth: []const u8) []const u8 {
@@ -457,7 +457,7 @@ pub const Children = struct {
 
     pub const Edge = struct { session: Id, parent_seq: u64, child: Ref, child_seq: u64 };
     const live_sql = "SELECT DISTINCT s.session_ref,r.parent_seq,r.child,r.child_seq FROM @rows(?1) r " ++
-        "JOIN session s ON s.session_ref=r.session AND s.created_seq=r.parent_seq " ++
+        "JOIN session s ON s.session_ref=r.session AND s.birth_id=r.parent_seq " ++
         "JOIN session_state h ON h.session_ref=s.session_ref JOIN session_child ON " ++ edge_key;
     const live = rsql.Read(.{
         .sql = live_sql,
@@ -532,7 +532,7 @@ fn checkTarget(r: anytype, mail: *const Envelope, found: *Evidence) void {
 }
 
 pub const pending_completion = rsql.Read(.{
-    .sql = "SELECT kind,origin_ref,origin_seq,cause_position,EXISTS(SELECT 1 FROM session WHERE session_ref=?1 AND created_seq=?2) AS live " ++
+    .sql = "SELECT kind,origin_ref,origin_seq,cause_position,EXISTS(SELECT 1 FROM session WHERE session_ref=?1 AND birth_id=?2) AS live " ++
         "FROM session_outbox WHERE " ++ address_sql ++ " AND answer IS NULL",
     .Args = Address,
     .Row = struct { kind: Kind, origin_ref: Ref, origin_seq: u64, cause_position: rsql.Positive, live: bool },
@@ -542,7 +542,7 @@ pub const pending_completion = rsql.Read(.{
 pub const answered_create = rsql.Read(.{
     .sql = "SELECT answer,reply_code,cause_position FROM session_outbox WHERE " ++ address_sql ++
         " AND kind='create' AND origin_ref=?1 AND origin_seq=?2 AND answer IS NOT NULL " ++
-        "AND EXISTS(SELECT 1 FROM session s JOIN session_state h ON h.session_ref=s.session_ref WHERE s.session_ref=?1 AND s.created_seq=?2)",
+        "AND EXISTS(SELECT 1 FROM session s JOIN session_state h ON h.session_ref=s.session_ref WHERE s.session_ref=?1 AND s.birth_id=?2)",
     .Args = Address,
     .Row = struct { answer: bool, reply_code: ?Bounded(32), cause_position: rsql.Positive },
     .cardinality = .optional,

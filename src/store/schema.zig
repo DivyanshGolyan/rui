@@ -273,7 +273,7 @@ pub fn writeStoreRow(w: *std.Io.Writer, id: *const [2 * store_id_bytes]u8, selec
     try w.writeAll(id);
     try w.writeAll("',_utf8mb4 X'");
     try @import("mysql_literal.zig").writeHex(w, selector);
-    try w.writeAll("' COLLATE utf8mb4_0900_bin,0;" ++ upsert_lane_zero);
+    try w.writeAll("' COLLATE utf8mb4_0900_bin,0;" ++ upsert_lane_zero ++ "INSERT INTO session_publication(slot,last_seq) SELECT 1,coalesce(max(created_seq),0) FROM session;");
 }
 
 pub const content_chunk_bytes = catalog.content_chunk_bytes;
@@ -837,7 +837,8 @@ const store_lane_row_sql: [:0]const u8 = blk: {
     break :blk "INSERT INTO store_lane(" ++ lane_columns ++ ") VALUES(0,0" ++ marks ++ ")";
 };
 pub const store_id_bytes = 16;
-const bootstrap_sql = [_][:0]const u8{ ddl(.sqlite), identity_sql, version_sql, store_row_sql, store_lane_row_sql };
+const publication_row_sql = "INSERT INTO session_publication(slot,last_seq) VALUES(1,0)";
+const bootstrap_sql = [_][:0]const u8{ ddl(.sqlite), identity_sql, version_sql, store_row_sql, store_lane_row_sql, publication_row_sql };
 
 fn createTable(comptime table: Table, comptime form: Form) []const u8 {
     if (!table.engines.on(.sqlite)) @compileError("schema: " ++ table.name ++ " is not on SQLite");
@@ -999,6 +1000,7 @@ pub fn bootstrapIn(database: *c.sqlite3, selector: []const u8, comptime form: Fo
     try sqlite.bindText(statement, 1, selector);
     try sqlite.expectDone(statement);
     try sqlite.exec(database, store_lane_row_sql);
+    try sqlite.exec(database, publication_row_sql);
     try sqlite.exec(database, "COMMIT");
 }
 
@@ -2475,7 +2477,7 @@ pub const unfold_lane_for_testing = blk: {
     var added: []const u8 = "";
     var it = std.mem.splitScalar(u8, columns, ',');
     while (it.next()) |column| added = added ++ "ALTER TABLE store ADD COLUMN " ++ column ++ " INTEGER NOT NULL DEFAULT 0;";
-    break :blk added ++ "UPDATE store SET (" ++ columns ++ ")=(SELECT " ++ columns ++ " FROM store_lane WHERE lane=0);DROP TABLE store_lane;";
+    break :blk added ++ "UPDATE store SET (" ++ columns ++ ")=(SELECT " ++ columns ++ " FROM store_lane WHERE lane=0);DROP TABLE store_lane;ALTER TABLE store RENAME COLUMN birth_id_mark TO created_seq_mark;";
 };
 
 pub const unfold_store_row_for_testing = blk: {
@@ -2483,7 +2485,7 @@ pub const unfold_store_row_for_testing = blk: {
     var mark_columns: []const u8 = "";
     var mark_values: []const u8 = "";
     for (issued_identities) |issued| {
-        const column = if (std.mem.eql(u8, issued.column, "inbox_id")) "forward_id" else issued.column;
+        const column = if (std.mem.eql(u8, issued.column, "inbox_id")) "forward_id" else if (std.mem.eql(u8, issued.column, "birth_id")) "created_seq" else issued.column;
         marks = marks ++ ",\n " ++ column ++ " INTEGER NOT NULL";
         mark_columns = mark_columns ++ "," ++ column;
         mark_values = mark_values ++ "," ++ column ++ "_mark";
@@ -2597,7 +2599,7 @@ pub const unfold_model_call_for_testing: []const u8 =
     "ALTER TABLE conversation_entry ADD COLUMN source_catalog_position INTEGER;" ++
     "UPDATE conversation_entry SET source_catalog_position=session_position WHERE catalog_content_id IS NOT NULL;";
 
-const drop_later_tables_for_testing = "DROP TABLE session_mail;DROP TABLE session_received;DROP TABLE session_child;DROP TABLE session_outbox;" ++
+const drop_later_tables_for_testing = "DROP TABLE session_publication;DROP TABLE birth_reservation;DROP TABLE session_mail;DROP TABLE session_received;DROP TABLE session_child;DROP TABLE session_outbox;" ++
     "DROP TABLE session_create_capture;DROP TABLE session_create;DROP TABLE failure_fact;DROP TABLE session_metadata;DROP TABLE identity_mark;";
 
 test "schema 107 migration preserves the SQLite Store's CHECK form" {

@@ -137,12 +137,7 @@ const workspace_list_page = rsql.Read(.{
     .cardinality = .each,
 });
 
-const workspace_key = rsql.Read(.{
-    .sql = "SELECT workspace_key FROM session WHERE workspace_digest=?1 AND workspace=?2 LIMIT 1",
-    .Args = struct { digest: [32]u8, workspace: []const u8 },
-    .Row = struct { workspace_key: rsql.Positive },
-    .cardinality = .optional,
-});
+const workspace_key = configuration_domain.workspace_key;
 
 const LiveCandidates = struct {
     refs: [list_limit]change_ring.Id = undefined,
@@ -176,7 +171,6 @@ fn mergeLive(live: *const LivePages, page: *ListPage) !void {
     if (live.action.failure) |err| return err;
     const lists = [_]*const LiveCandidates{ &live.active, &live.turn, &live.action };
     var cursor = [_]usize{ 0, 0, 0 };
-    page.* = .{};
     while (true) {
         var chosen: ?usize = null;
         for (lists, 0..) |list, index| {
@@ -186,7 +180,7 @@ fn mergeLive(live: *const LivePages, page: *ListPage) !void {
         const index = chosen orelse break;
         const seq = lists[index].seqs[cursor[index]];
         if (!(page.count > 0 and seq == page.last)) {
-            const slot = page.nextSlot() orelse break;
+            const slot = page.nextSlot(seq) orelse break;
             slot.* = lists[index].refs[cursor[index]];
             page.last = seq;
             page.count += 1;
@@ -203,15 +197,18 @@ const ListPage = struct {
     last: u64 = 0,
     more: bool = false,
     failure: ?error{CorruptStore} = null,
+    maximum: reads_domain.First(list_ceiling.Row) = .{},
 
-    fn nextSlot(page: *ListPage) ?*change_ring.Id {
+    fn nextSlot(page: *ListPage, seq: u64) ?*change_ring.Id {
+        const maximum = page.maximum.row orelse return null;
+        if (seq > maximum.ceiling) return null;
         if (page.count < page.refs.len) return &page.refs[page.count];
         page.more = true;
         return null;
     }
 
     pub fn visit(page: *ListPage, row: *const Row) bool {
-        const slot = page.nextSlot() orelse return false;
+        const slot = page.nextSlot(row.created_seq.get()) orelse return false;
         const ref = row.session_ref.slice();
         if (ref.len != change_ring.id_bytes) {
             page.failure = error.CorruptStore;
@@ -223,6 +220,24 @@ const ListPage = struct {
         return true;
     }
 };
+
+test "the first list page ignores later publications before deciding whether there is another page" {
+    const width = session_list.session_list_page_size;
+    var page: ListPage = .{ .maximum = .{ .row = .{ .ceiling = width } } };
+    var merged = page;
+    var live: LivePages = .{};
+    for (1..width + 2) |seq| {
+        const row: ListPage.Row = .{ .created_seq = .of(seq), .session_ref = try .from("d8mv7p") };
+        try std.testing.expectEqual(seq <= width, page.visit(&row));
+        try std.testing.expect(live.active.visit(&row));
+    }
+    try mergeLive(&live, &merged);
+    for ([_]*const ListPage{ &page, &merged }) |result| {
+        try std.testing.expectEqual(width, result.count);
+        try std.testing.expectEqual(width, result.last);
+        try std.testing.expect(!result.more);
+    }
+}
 
 const retry_crossings = rsql.Read(.{
     .loop_debt = true,
@@ -453,13 +468,12 @@ pub fn readSessionList(a: anytype, request: *const session_list.ListSessions, sc
 }
 
 fn readAllSessions(a: anytype, request: *const session_list.ListSessions, generation: u64, scratch: *Scratch, visitor: anytype) !void {
-    var maximum: reads_domain.First(list_ceiling.Row) = .{};
-    if (request.after == 0) a.readEach(list_ceiling, .{}, 1, &maximum);
     const bound: u64 = if (request.after == 0) std.math.maxInt(i64) else request.ceiling;
     const page = &scratch.page;
     const live = &scratch.live;
     page.* = .{};
     live.* = .{};
+    if (request.after == 0) a.readEach(list_ceiling, .{}, 1, &page.maximum) else page.maximum.row = .{ .ceiling = bound };
     const live_tab = request.workspace == null and request.archive == .active;
     if (request.workspace) |*workspace|
         a.readEach(workspace_list_page, .{ .after = request.after, .ceiling = bound, .digest = store_core.workspaceDigest(workspace.slice()), .workspace = workspace.slice(), .archive = request.archive }, list_limit, page)
@@ -471,7 +485,7 @@ fn readAllSessions(a: anytype, request: *const session_list.ListSessions, genera
     try store_access.runAs(a, error.SessionReadFailed);
     if (live_tab) try mergeLive(live, page);
     if (page.failure) |err| return err;
-    const ceiling = if (request.after == 0) (maximum.row orelse return error.SessionReadFailed).ceiling else request.ceiling;
+    const ceiling = (page.maximum.row orelse return error.SessionReadFailed).ceiling;
     try readRows(a, request, scratch, page.refs[0..page.count], visitor);
     var token: [change_ring.Token.max_bytes]u8 = undefined;
     const since = (change_ring.Token{ .instance = a.store.instance, .generation = generation }).format(&token);

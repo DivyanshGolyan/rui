@@ -291,7 +291,7 @@ test "approval mail rechecks both births and the original Action after pick, inc
         }
         try std.testing.expectEqualStrings(root.slice(), relay.target());
         switch (missing) {
-            .target_birth, .origin_birth => try store_testing.sqlite_only.exec(&storage, "UPDATE session SET created_seq=created_seq+100 WHERE session_ref=?1", .{if (missing == .target_birth) root.slice() else pair.child.slice()}),
+            .target_birth, .origin_birth => try store_testing.sqlite_only.exec(&storage, "UPDATE session SET birth_id=birth_id+100 WHERE session_ref=?1", .{if (missing == .target_birth) root.slice() else pair.child.slice()}),
             .action => try store_testing.sqlite_only.exec(&storage, "DELETE FROM action_operation WHERE action_id=?1", .{relay.row.cause_position.get()}),
             .origin => try deleteSessionRow(&storage, pair.child.slice()),
         }
