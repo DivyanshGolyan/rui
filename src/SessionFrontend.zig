@@ -2372,7 +2372,10 @@ pub const Back = union(enum) {
 
 pub fn back(self: *Self, room: bool) Back {
     std.debug.assert(self.presence == .leaving and self.presence.leaving.staysInApp());
-    const plan = departure.exit(self.settle({}), .detached, .{});
+    const settling = timing.begin();
+    const settled = self.settle({});
+    timing.end(settling, .departure_settle, 0);
+    const plan = departure.exit(settled, .detached, .{});
     if (plan.failure) |err| return .{ .ended = err };
     if (self.reading.diagnostic.owing() != null) return .{ .ended = .detached };
     if (self.submission.facts().view) |held| {
@@ -3381,6 +3384,41 @@ test "a skills read's canonical failure survives leaving the Session" {
         .ended => |ending| if (ending) |_| error.TestUnexpectedResult else |err| err,
     };
     try std.testing.expectEqual(@as(?anyerror, error.CanonicalStoreFailure), failure);
+}
+
+test "TUI profile departure settlement includes the held old reader and excludes a delayed new reader" {
+    const Worker = struct {
+        fn waitForCancellation(raw: *anyopaque, task: *Task) !void {
+            const gate: *Task = @ptrCast(@alignCast(raw));
+            try test_poll.waitUntil(task.io, test_poll.after(task.io, .fromSeconds(10)), &gate.cancellation.stopped, test_poll.isSet);
+            return error.Cancelled;
+        }
+    };
+    const old = try HeldFrontend.create();
+    defer old.destroy();
+    const next = try HeldFrontend.create();
+    defer next.destroy();
+    timing.testStart();
+    defer timing.testStop();
+    old.self.presence = .{ .leaving = .returned };
+    try old.self.reader.start(std.testing.io, &old.self.skill_task, Worker.waitForCancellation);
+    try std.testing.expect(!old.self.reader.completed());
+    try std.testing.expect(old.self.back(true) == .overview);
+    const recorded = timing.testRecord(.departure_settle) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(0, recorded.attempt);
+    try std.testing.expect(recorded.start_ns >= old.self.reader.result.started);
+    try std.testing.expect(recorded.start_ns <= old.self.reader.result.finished);
+    const ended = recorded.start_ns + recorded.duration_ns;
+    try std.testing.expect(ended >= old.self.reader.result.finished);
+
+    const reader = &next.self.reader;
+    try reader.start(std.testing.io, reader, Worker.waitForCancellation);
+    try std.testing.expect(!reader.completed());
+    try std.testing.expect(ended <= reader.result.started);
+    reader.cancel();
+    try std.testing.expectError(error.Cancelled, reader.join());
+    try std.testing.expectEqual(2, timing.testCount(.task_wait));
+    try std.testing.expectEqual(1, timing.testCount(.departure_settle));
 }
 
 test "Esc goes back to the overview only when the joined reader leaves nothing to show" {

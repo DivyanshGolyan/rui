@@ -107,6 +107,15 @@ pub fn testStop() void {
     pending.len = 0;
 }
 
+pub fn testRecord(phase: Phase) ?Record {
+    while (busy.swap(true, .acquire)) std.atomic.spinLoopHint();
+    defer busy.store(false, .release);
+    for (pending.records[0..pending.len]) |record| {
+        if (record.phase == phase) return record;
+    }
+    return null;
+}
+
 pub fn testCount(phase: Phase) usize {
     while (busy.swap(true, .acquire)) std.atomic.spinLoopHint();
     defer busy.store(false, .release);

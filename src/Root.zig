@@ -416,13 +416,21 @@ pub fn focusSearch(self: *Self, ctx: *vxfw.EventContext) !void {
 }
 
 pub fn endSwitch(self: *Self) void {
-    if (self.switching) |*pending| pending.arena.deinit();
+    const interval = self.takeSwitch() orelse return;
+    frames.switched(interval, .cancelled);
+}
+
+fn takeSwitch(self: *Self) ?chat_open.Handoff.Interval {
+    const pending = if (self.switching) |*active| active else return null;
+    const interval = pending.handoff.interval();
+    pending.arena.deinit();
     self.switching = null;
+    return interval;
 }
 
 pub fn beginSwitch(self: *Self, gpa: std.mem.Allocator, vx: *vaxis.Vaxis, from: ?[@import("session_id.zig").bytes]u8) !void {
     if (self.switching != null or !self.input.onMain()) return;
-    const handoff = chat_open.Handoff.start(self.committed, from) orelse return;
+    const handoff = chat_open.Handoff.start(self.committed, from, timing.begin()) orelse return;
     self.focus_frame = .{};
     self.pointer_regions = @splat(null);
     self.clipboard_target = null;
@@ -958,10 +966,11 @@ fn switchSurface(self: *Self, layout: Layout, surface: vxfw.Surface) chat_open.P
     return if (layout.pane == .session and focus_place.find(surface, self.session.?) != null) .chat else .none;
 }
 
-fn commitSwitch(self: *Self, layout: Layout, surface: vxfw.Surface) void {
-    const pending = if (self.switching) |*active| active else return;
+fn commitSwitch(self: *Self, layout: Layout, surface: vxfw.Surface) ?chat_open.Handoff.Interval {
+    const pending = if (self.switching) |*active| active else return null;
     const shown = self.switchSurface(layout, surface);
-    if (pending.projection.drawn(pending.handoff, self.input, self.landing(), shown)) self.endSwitch();
+    if (!pending.projection.drawn(pending.handoff, self.input, self.landing(), shown)) return null;
+    return self.takeSwitch();
 }
 
 fn recordFrame(self: *Self, frame: chat_open.Visible) void {
@@ -995,10 +1004,14 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     _ = stall.mark(.render);
     const painting = timing.begin();
     defer frames.drew(painting);
-    return drawRoot(raw, ctx);
+    const drawn = try drawRoot(raw, ctx);
+    if (drawn.published) |interval| frames.switched(interval, .published);
+    return drawn.surface;
 }
 
-fn drawRoot(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+const Drawn = struct { surface: vxfw.Surface, published: ?chat_open.Handoff.Interval = null };
+
+fn drawRoot(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!Drawn {
     const self: *Self = @ptrCast(@alignCast(raw));
     const size = ctx.max.size();
     self.size = size;
@@ -1021,7 +1034,7 @@ fn drawRoot(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
         self.settings_page.retireFrame();
         const blank = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
         self.recordFrame(.none);
-        return blank;
+        return .{ .surface = blank };
     };
     const signing = self.input.signInOpen();
     const covering = !self.input.onMain();
@@ -1057,7 +1070,7 @@ fn drawRoot(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
         self.settings_page.retireFrame();
     }
     session_shown = !switching and !covering and chat_cover == null and layout.pane == .session and size.width != 0 and size.height != 0;
-    if (!covering and chat_cover == null and size.width != 0 and size.height != 0) self.commitSwitch(layout, child);
+    const published = if (!covering and chat_cover == null and size.width != 0 and size.height != 0) self.commitSwitch(layout, child) else null;
     if (publishing) if (self.switching) |*pending| {
         pending.projection.revoke();
         self.input = before;
@@ -1070,7 +1083,10 @@ fn drawRoot(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
     self.recordFrame(if (session_shown and self.switching == null) self.visibleSession() else if (!covering and layout.pane == .overview and size.width != 0 and size.height != 0) .list else .none);
     if (self.frame_drawn) |hook| hook.drawn(hook.context);
     const caret = if (!covering and self.input.listCaret()) caretIn(children[0].surface, .{ .row = 0, .col = 0 }) else null;
-    return .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = children, .cursor = caret };
+    return .{
+        .surface = .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = children, .cursor = caret },
+        .published = published,
+    };
 }
 
 fn caretIn(surface: vxfw.Surface, origin: vxfw.RelativePoint) ?vxfw.CursorState {
@@ -2206,6 +2222,56 @@ test "navigation capture releases partial snapshots and retains only inert glyph
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Probe.exercise, .{});
 }
 
+test "TUI profile switch ends once at publication or cancellation and remembers rejected input across retargets" {
+    const Case = struct { publish: bool, reject: bool, phase: timing.Phase };
+    for ([_]Case{
+        .{ .publish = true, .reject = false, .phase = .switch_published },
+        .{ .publish = true, .reject = true, .phase = .switch_published_input_rejected },
+        .{ .publish = false, .reject = false, .phase = .switch_cancelled },
+        .{ .publish = false, .reject = true, .phase = .switch_cancelled_input_rejected },
+    }) |case| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const ctx: vxfw.DrawContext = .{ .arena = alloc, .cell_arena = alloc, .min = .{}, .max = .{ .width = 75, .height = 26 }, .cell_size = .{} };
+        var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = alloc, .cmds = .empty };
+        const list: vxfw.Text = .{ .text = "List" };
+        const chat: vxfw.Text = .{ .text = "Chat" };
+        var root: Self = .{ .overview = list.widget(), .list = list.widget(), .session = chat.widget(), .committed = .list };
+        var vx: vaxis.Vaxis = undefined;
+        var visits: chat_open.Visits = .{};
+        timing.testStart();
+        defer timing.testStop();
+        frames.reset();
+        defer frames.reset();
+        try root.beginSwitch(alloc, &vx, null);
+        defer root.endSwitch();
+        root.visit(.{ .select = visits.accept("aaaaaa".*) });
+        if (case.reject) {
+            try root.widget().captureEvent(&events, .{ .key_press = .{ .codepoint = 'x' } });
+            try std.testing.expect(try root.switchNotice(alloc) != null);
+        }
+        const retarget = timing.begin();
+        const target = visits.accept("bbbbbb".*);
+        root.visit(.{ .select = target });
+        try std.testing.expect(try root.switchNotice(alloc) == null);
+        _ = try root.widget().draw(ctx);
+        root.visit(.{ .bound = visits.bind(target, "bbbbbb").? });
+        try std.testing.expectEqual(0, timing.testCount(case.phase));
+        const ready = timing.begin();
+        if (case.publish) {
+            _ = try root.widget().draw(ctx);
+            try std.testing.expect(root.switching == null and root.committed == .chat);
+        } else root.endSwitch();
+        root.endSwitch();
+        const record = timing.testRecord(case.phase) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(0, record.attempt);
+        try std.testing.expect(record.start_ns <= retarget);
+        try std.testing.expect(record.start_ns + record.duration_ns >= ready);
+        try std.testing.expectEqual(1, timing.testCount(.switch_published) + timing.testCount(.switch_published_input_rejected) + timing.testCount(.switch_cancelled) + timing.testCount(.switch_cancelled_input_rejected));
+    }
+}
+
 test "navigation waits for a matching successful draw and temporarily routes only permission decisions" {
     const Pane = struct {
         result: chat_open.Landing = .ready,
@@ -2255,7 +2321,7 @@ test "navigation waits for a matching successful draw and temporarily routes onl
         .session_readiness = .immediate,
         .session_focus = .{ .context = &chat, .changed = Pane.changed, .candidates = Pane.candidates, .permission_selector = Pane.selector },
         .committed = .list,
-        .switching = .{ .handoff = chat_open.Handoff.start(.list, null).?, .arena = .init(std.testing.allocator) },
+        .switching = .{ .handoff = chat_open.Handoff.start(.list, null, 0).?, .arena = .init(std.testing.allocator) },
     };
     defer root.endSwitch();
     var visits: chat_open.Visits = .{};
@@ -2330,7 +2396,7 @@ test "navigation waits for a matching successful draw and temporarily routes onl
     var search: @import("overview_search.zig").Search = .{};
     _ = search.step(.{ .open = true });
     root.search = &search;
-    root.switching = .{ .handoff = chat_open.Handoff.start(.chat, "aaaaaa".*).?, .arena = .init(std.testing.allocator) };
+    root.switching = .{ .handoff = chat_open.Handoff.start(.chat, "aaaaaa".*, 0).?, .arena = .init(std.testing.allocator) };
     const restored = visits.accept("aaaaaa".*);
     root.visit(.{ .select = restored });
     root.visit(.{ .restoring = true });
