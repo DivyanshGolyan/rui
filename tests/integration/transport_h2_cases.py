@@ -12,7 +12,7 @@ import time
 
 
 import model_fixture as dispatch
-from host_process import HostDiagnostics, PauseGate, READY_TRANSPORT, ReleaseGate, TestHTTPServer, TRANSPORT_EXCHANGE_LIMIT, _failure_destination, preserve_failure_metadata, wait_for_execution_release as wait_for_drain
+from host_process import HostDiagnostics, PauseGate, READY_TRANSPORT, TestHTTPServer, TRANSPORT_EXCHANGE_LIMIT, _failure_destination, preserve_failure_metadata, wait_for_execution_release as wait_for_drain
 import os_semantics
 from h2_fixture import Endpoint, closed_host_request, codex_wait_configuration
 
@@ -556,7 +556,7 @@ def flow_while_execution_held(root, endpoint):
         "--test-phase-trace", call_ceiling=2, pause=gate,
     )
     try:
-        diagnostics = HostDiagnostics(host)
+        HostDiagnostics(host)
         sessions = {}
         for name in ("quick", "flow"):
             sessions[name] = dispatch.configure(root, store, f"flow-{name}-config", None, "gpt-6-sol")

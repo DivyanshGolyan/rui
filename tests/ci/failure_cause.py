@@ -19,7 +19,7 @@ import argparse
 import json
 import os
 
-from infra_cause import INFRA_ACTIONS, INFRA_STEPS, cause, needs_log
+from infra_cause import cause, needs_log
 from report_issue import annotations, gh, job_log
 
 AGGREGATES = frozenset({"linux", "macos", "admission"})

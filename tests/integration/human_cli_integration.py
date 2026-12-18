@@ -5,7 +5,6 @@ import json
 import fcntl
 import os
 import pathlib
-import pty
 import re
 import select
 import shlex
@@ -25,7 +24,7 @@ import unicodedata
 
 import host_process
 from host_process import assert_caller_error, canonical_fixture_root, dispose_all, preserve_failure_metadata, retain_failure_state, screen_fixture_root, stop_process
-from product_defaults import CATALOG, DEFAULTS, compaction_trigger, start_effort
+from product_defaults import CATALOG, DEFAULTS, compaction_trigger
 
 
 TIMED_ROW = re.compile(r"^(.*?) +(\d\d:\d\d)$")
@@ -37,25 +36,6 @@ def untimed(row):
 
 
 LIVE_LINE = re.compile(r"^(?:[◝◌●] .+ · (?:\d|retry )|Stopping…)", re.M)
-REASON = "enter denies the call and sends this"
-REASON_NOT_READY = "! Not ready; nothing denied · " + REASON
-
-
-def reason_shown(shown):
-    return REASON in shown
-
-
-def send_reason(master, ready, description):
-    shown = action_ready(ready, master, shows=reason_shown)
-    os.write(master, b"\r")
-    return shown + read_terminal(master, f"▪ {description} · denied")
-
-
-def time_limit(milliseconds):
-    for unit, size in (("min", 60000), ("s", 1000)):
-        if milliseconds % size == 0:
-            return f"{milliseconds // size} {unit}"
-    return f"{milliseconds} ms"
 
 
 from terminal_process import close_pty, answers_to, open_pty, spawn, terminal_process
@@ -65,7 +45,7 @@ import codex_fixture
 import os_semantics
 from terminal_screen import (BOX_TEXT_INSET, NEW_ICON, composer_bounds, composer_box, composer_drawing, composer_ready,
                              composer_text, footer_text, overview_selected)
-from human_cli_fixture import chat_info_close, chat_info_geometry, info_click, model_choice_frame, model_choice_shown, chat_info_frame, chat_info_open, panel_frame, ALLOW, CAPTURE_NOTICE, CHOICE, _captures, action_ready, admit, await_screen, chat_content_row, command_frame, conversation_text, current_screen, draining, drop_spent_readiness, faded_text, keyed_frame, next_frame, overview_frame, overview_title, pick_deny, read_terminal, return_to_live, run, shown, terminal_capture, terminal_exit, terminal_gate, terminal_step
+from human_cli_fixture import chat_info_close, chat_info_geometry, info_click, model_choice_frame, model_choice_shown, chat_info_frame, chat_info_open, panel_frame, CAPTURE_NOTICE, CHOICE, _captures, admit, await_screen, command_frame, conversation_text, current_screen, draining, faded_text, keyed_frame, next_frame, overview_frame, overview_title, read_terminal, run, shown, terminal_capture, terminal_exit, terminal_gate, terminal_step
 
 
 def terminal_safe_json(text):
@@ -319,21 +299,6 @@ def read_pipe_output(stream, *, count=None, timeout=10):
         assert len(output) < limit, ("pipe record exceeds 16 KiB", bytes(output))
 
 
-def forget_terminal(master):
-    _captures.pop(master, None)
-
-
-def discard_terminal(master):
-    discarded = 0
-    while select.select([master], [], [], 0)[0]:
-        chunk = os.read(master, 65536)
-        if not chunk:
-            break
-        discarded += len(chunk)
-        assert discarded < 1024 * 1024, "unbounded output from a reaped writer"
-    forget_terminal(master)
-
-
 def info_frame(master, session, timeout=15):
     assert session
     return chat_info_frame(master, timeout)
@@ -365,10 +330,6 @@ def overview_store(notice):
     line = notice.split("Overview: rui --store ", 1)[1].splitlines()[0]
     assert line.startswith("$'") and line.endswith("'") and "\\" not in line, line
     return line[2:-1]
-
-
-def permanent_tool_count(screen, heading):
-    return len(re.findall(r"(?m)^" + re.escape(heading) + r"$", "\n".join(chat_content_row(row) for row in screen.split("\n"))))
 
 
 def pipe_wait_oracles():
@@ -508,57 +469,12 @@ def terminal_frame(lines, cursor=None):
     return f"\x1b[?2026h\x1b[H\x1b[2J{body}\x1b[{row};{column}H\x1b[?2026l".encode()
 
 
-def shown_bash_command(master):
-    capture = terminal_capture(master)
-    width = capture.screen.columns
-    rows = [line.rstrip() for line in capture.screen.display]
-    start = next(index for index, line in enumerate(rows) if line.startswith("  $ "))
-    command = rows[start][4:]
-    previous = rows[start]
-    for line in rows[start + 1:]:
-        if line.startswith("  │ "):
-            command += "\n" + line[4:]
-        elif line.startswith("  ┆ "):
-            command += ("" if len(previous) >= width else " ") + line[4:]
-        else:
-            break
-        previous = line
-    return command
-
-
 def drawn_cluster(text):
     return re.sub("([\u0300-\u036f]{64})[\u0300-\u036f]+", r"\1", text)
 
 
 USER_COLOUR = {12}
 ATTENTION_COLOUR = {3}
-
-
-def scroll_until(master, key, marker, *, presses=40):
-    seen = []
-    for _ in range(presses):
-        if marker in conversation_text(current_screen(master)):
-            return "\n".join(seen)
-        os.write(master, key)
-        while (frame := next_frame(master, 1)) is not None:
-            seen.append(frame)
-    assert marker in conversation_text(current_screen(master)), ("scroll did not reach marker", key, marker, current_screen(master))
-    return "\n".join(seen)
-
-
-def raw_export(master, screen):
-    columns = terminal_capture(master).screen.columns - 1
-    lines = [chat_content_row(line) for line in screen.split("\n")]
-    start = next(index for index, line in enumerate(lines) if line.lstrip(" ").startswith("Raw export: "))
-    command = lines[start].lstrip(" ").removeprefix("Raw export: ")
-    previous = lines[start]
-    for line in lines[start + 1:]:
-        if re.search(r"--ordinal [0-9]+$", command):
-            break
-        command += ("" if len(previous) == columns else " ") + line
-        previous = line
-    assert re.search(r"--ordinal [0-9]+$", command), screen
-    return command
 
 
 def drawn_style(master, text, offset=0):
@@ -575,19 +491,6 @@ def raw_output(master, until, timeout=15):
         chunk = os.read(master, 65536)
         assert chunk, ("terminal closed", raw[-512:])
         capture.feed(chunk)
-        raw += chunk
-    return raw
-
-
-def quiet_output(master, seconds):
-    raw = b""
-    deadline = time.monotonic() + seconds
-    while (remaining := deadline - time.monotonic()) > 0:
-        if not select.select([master], [], [], remaining)[0]:
-            break
-        chunk = os.read(master, 65536)
-        if not chunk:
-            break
         raw += chunk
     return raw
 
@@ -1065,9 +968,8 @@ int fsync(int fd) {
 
 
 def renderer_cases():
-    from contextlib import contextmanager, ExitStack
+    from contextlib import contextmanager
     from terminal_screen import ScreenCapture
-    import canonical_fixture as canonical
     import resource
 
     control, seen = ScreenCapture(), []
