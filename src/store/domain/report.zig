@@ -687,7 +687,6 @@ const work_session_ref = "work_session.session_ref";
 const work_live_operation = "(CASE WHEN work_turn.outcome_code IS NULL THEN work_turn.operation_id END)";
 const work_cutoff = "coalesce(" ++ rules.render(command_domain.newestStopCutoff(rules.of(work_session_ref, .{}))) ++ ",0)";
 
-pub const work_columns = workColumns();
 pub fn workColumns() []const u8 {
     return latestColumnsSql("work_turn", "work_operation", work_session_ref) ++ "," ++
         "(" ++ firstApprovalSql(work_session_ref) ++ ") AS first_action," ++
