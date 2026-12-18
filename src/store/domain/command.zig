@@ -1686,6 +1686,7 @@ pub const StartAgent = struct {
 
 pub const Configure = struct {
     pub const path: transition.Path = .edge;
+    pub const pass: transition.Pass = .wide;
     pub const rounds = transition.rounds(.{
         .facts = .{.always},
         .lane = .{.branch},
