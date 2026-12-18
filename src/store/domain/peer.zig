@@ -213,12 +213,25 @@ const at_address = rsql.Read(.{
     .Row = pending.Row,
     .cardinality = .optional,
 });
+const preceding = "AND target_ref=?1 AND sender_ref=?2 AND outbox_id<?3 ";
 const older_on_pair = rsql.Read(.{
-    .sql = pending_pairs ++ "AND target_ref=?1 AND sender_ref=?2 AND outbox_id<?3 ORDER BY outbox_id LIMIT 1",
+    .sql = pending_pairs ++ preceding ++ "ORDER BY outbox_id LIMIT 1",
     .Args = struct { target: Ref, sender: Ref, before: u64 },
     .Row = pending.Row,
     .cardinality = .optional,
 });
+
+const earlier_create = rsql.Read(.{
+    .sql = "SELECT EXISTS(SELECT 1 FROM session_outbox @index(session_outbox_target) WHERE answer IS NULL " ++ preceding ++ "AND kind='create') AS blocked",
+    .Args = older_on_pair.Args,
+    .Row = struct { blocked: bool },
+    .cardinality = .one,
+});
+
+fn checkStopOrder(r: anytype, mail: *const Envelope, result: *earlier_create.Row) void {
+    const row = &mail.row;
+    r.read(earlier_create, .{ .target = row.target_ref, .sender = row.sender_ref, .before = row.outbox_id.get() }, result);
+}
 
 pub const Receipt = enum { applied, replayed, deferred, gone, conflict, infrastructure_failure };
 
@@ -295,6 +308,14 @@ pub const Discovery = struct {
 
     pub fn skipPairOnce(self: *Discovery, mail: *const Envelope) void {
         self.deferred = .{ .target = mail.row.target_ref, .sender = mail.row.sender_ref };
+    }
+
+    pub fn deferStop(self: *Discovery, a: anytype, mail: *const Envelope) !bool {
+        var order: earlier_create.Row = undefined;
+        checkStopOrder(a, mail, &order);
+        try a.run();
+        if (order.blocked) self.skipPairOnce(mail);
+        return order.blocked;
     }
 
     pub fn nextOnPair(self: *Discovery, a: anytype, address: Address) !?Envelope {
@@ -435,12 +456,21 @@ pub const Children = struct {
     }
 
     pub const Edge = struct { session: Id, parent_seq: u64, child: Ref, child_seq: u64 };
+    const live_sql = "SELECT DISTINCT s.session_ref,r.parent_seq,r.child,r.child_seq FROM @rows(?1) r " ++
+        "JOIN session s ON s.session_ref=r.session AND s.created_seq=r.parent_seq " ++
+        "JOIN session_state h ON h.session_ref=s.session_ref JOIN session_child ON " ++ edge_key;
     const live = rsql.Read(.{
-        .sql = "SELECT DISTINCT s.session_ref,r.parent_seq,r.child,r.child_seq FROM @rows(?1) r " ++
-            "JOIN session s ON s.session_ref=r.session AND s.created_seq=r.parent_seq " ++
-            "JOIN session_state h ON h.session_ref=s.session_ref JOIN session_child ON " ++ edge_key,
+        .sql = live_sql,
         .Args = rsql.RowList(Edge),
         .Row = struct { session_ref: Ref, parent_seq: u64, child: Ref, child_seq: u64 },
+        .cardinality = .each,
+    });
+    const eligible = rsql.Read(.{
+        .sql = live_sql ++ " WHERE NOT EXISTS(SELECT 1 FROM session_outbox o @index(session_outbox_target) " ++
+            "WHERE o.target_ref=r.child AND o.sender_ref=r.session AND o.target_seq=r.child_seq " ++
+            "AND o.sender_seq=r.parent_seq AND o.kind='create' AND o.answer IS NULL)",
+        .Args = live.Args,
+        .Row = live.Row,
         .cardinality = .each,
     });
     const clear = rsql.Write(.{
@@ -449,13 +479,34 @@ pub const Children = struct {
         .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
     });
 
+    order: earlier_create.Row = undefined,
     keys: live.Args.Buffer = .{},
     matches: live.Args.Buffer = .{},
     owners: [live.Args.max]Id = undefined,
 
     pub fn check(self: *Children, r: anytype, edges: []const Edge) void {
-        for (edges) |edge| self.keys.add(edge);
+        for (edges) |key| self.keys.add(key);
+        r.readEach(eligible, self.keys.args(), self.keys.count, self);
+    }
+
+    pub fn checkCreate(self: *Children, r: anytype, mail: *const Envelope) void {
+        std.debug.assert(mail.row.kind == .create);
+        self.keys.add(edge(mail));
         r.readEach(live, self.keys.args(), self.keys.count, self);
+    }
+
+    pub fn checkStop(r: anytype, mail: *const Envelope, present: bool) !*Children {
+        r.resetDeclarations();
+        const children = try r.declarationArena().create(Children);
+        children.* = .{};
+        checkStopOrder(r, mail, &children.order);
+        if (!present) children.check(r, &.{edge(mail)});
+        return children;
+    }
+
+    fn edge(mail: *const Envelope) Edge {
+        const row = &mail.row;
+        return .{ .session = row.sender_ref.bytes, .parent_seq = row.sender_seq, .child = row.target_ref, .child_seq = row.target_seq };
     }
 
     pub fn visit(self: *Children, row: *const live.Row) bool {
@@ -509,12 +560,6 @@ const answer = rsql.Write(.{
     .expect = .{ .at_most = 1 },
 });
 
-const retire = rsql.Write(.{
-    .sql = "UPDATE session_child SET retired=1 WHERE sender_ref=?1 AND sender_seq=?2 AND child_ref=?3 AND child_seq=?4 AND retired=0",
-    .Args = struct { sender: Ref, sender_seq: u64, child: Ref, child_seq: u64 },
-    .expect = .{ .at_most = 1 },
-});
-
 pub fn record(r: anytype, mail: *const Envelope, accepted: bool, present: bool, code: ?[]const u8) !void {
     const row = &mail.row;
     if (row.kind == .message or row.kind == .create) {
@@ -525,11 +570,6 @@ pub fn record(r: anytype, mail: *const Envelope, accepted: bool, present: bool, 
         return r.write(answer_request, .{ .sender = row.sender_ref, .sender_seq = row.sender_seq, .target = row.target_ref, .target_seq = row.target_seq, .id = row.outbox_id.get(), .accepted = accepted, .code = text });
     }
     r.write(answer, .{ .sender = row.sender_ref, .sender_seq = row.sender_seq, .target = row.target_ref, .target_seq = row.target_seq, .id = row.outbox_id.get(), .accepted = accepted });
-    if (!present and row.kind == .stop) retireChild(r, row);
-}
-
-fn retireChild(r: anytype, row: *const pending.Row) void {
-    r.write(retire, .{ .sender = row.sender_ref, .sender_seq = row.sender_seq, .child = row.target_ref, .child_seq = row.target_seq });
 }
 
 test "outbox keys fit every kind and preserve existing command identities" {

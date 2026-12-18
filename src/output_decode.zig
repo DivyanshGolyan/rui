@@ -565,14 +565,24 @@ fn appendFragments(event_data: *EventData, limit: u64, source: []const u8, norma
     }
 }
 
+const Failure = struct { code: []const u8, cause: @import("diagnostic.zig").Cause };
+
 pub fn failureCode(err: anyerror) []const u8 {
+    return classifyFailure(err).code;
+}
+
+pub fn failureCause(err: anyerror) @import("diagnostic.zig").Cause {
+    return classifyFailure(err).cause;
+}
+
+fn classifyFailure(err: anyerror) Failure {
     return switch (err) {
-        error.ContextOverflow => "provider_context_overflow",
-        error.ReasoningDeadlineExceeded => failure_class.reasoning_deadline_exceeded,
-        error.TemporaryProviderFailure => "provider_temporary_error",
-        error.ProviderConnectionClosed => "provider_transport_failure",
-        error.EventDataScratchExhausted => "response_data_exhausted",
-        error.EventDataWriteFailed, error.EventDataMoveFailed, error.EventDataSealFailed, error.EventDataMapFailed => "response_data_failed",
+        error.ContextOverflow => .{ .code = "provider_context_overflow", .cause = .{ .provider = .unknown } },
+        error.ReasoningDeadlineExceeded => .{ .code = failure_class.reasoning_deadline_exceeded, .cause = .{ .provider = .unknown } },
+        error.TemporaryProviderFailure => .{ .code = "provider_temporary_error", .cause = .{ .provider = .unavailable } },
+        error.ProviderConnectionClosed => .{ .code = "provider_transport_failure", .cause = .{ .transport = .connection } },
+        error.EventDataScratchExhausted => .{ .code = "response_data_exhausted", .cause = .{ .storage = .capacity } },
+        error.EventDataWriteFailed, error.EventDataMoveFailed, error.EventDataSealFailed, error.EventDataMapFailed => .{ .code = "response_data_failed", .cause = .{ .storage = .unavailable } },
         error.UnsupportedProviderOutput,
         error.UnsupportedItemStatus,
         error.UnsupportedAsyncCall,
@@ -588,11 +598,11 @@ pub fn failureCode(err: anyerror) []const u8 {
         error.UnsupportedContentBlock,
         error.UnsupportedResponseStatus,
         error.UnsupportedEventType,
-        => "unsupported_provider_output",
-        error.ContinuationUnavailable => "continuation_unavailable",
-        error.MetadataScratchExhausted => "response_metadata_exhausted",
-        error.InjectedMetadataFailure => "response_metadata_failed",
-        else => "malformed_provider_output",
+        => .{ .code = "unsupported_provider_output", .cause = .{ .provider = .unsupported_output } },
+        error.ContinuationUnavailable => .{ .code = "continuation_unavailable", .cause = .{ .provider = .unknown } },
+        error.MetadataScratchExhausted => .{ .code = "response_metadata_exhausted", .cause = .{ .storage = .capacity } },
+        error.InjectedMetadataFailure => .{ .code = "response_metadata_failed", .cause = .{ .storage = .unavailable } },
+        else => .{ .code = "malformed_provider_output", .cause = .{ .provider = .malformed_output } },
     };
 }
 
