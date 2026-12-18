@@ -67,6 +67,11 @@ pub fn signIn(file_path: []const u8, scratch: *Scratch, fresh: *Record) !Publica
 
 const io = std.Io.Threaded.global_single_threaded.io();
 
+pub fn writeMalformedForTesting(file_path: []const u8) !void {
+    if (!@import("builtin").is_test) @compileError("test-only MCP record fixture");
+    try credentials.publishPrivate(file_path, "version=1\n");
+}
+
 fn testRecord(access_token: []const u8) !Record {
     return auth_record.testing(access_token, "refresh-one", 0, "https://auth.example.test/token");
 }

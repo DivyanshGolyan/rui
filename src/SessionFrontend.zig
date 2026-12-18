@@ -439,7 +439,7 @@ pub fn begin(self: *Self, init: std.process.Init, store: []const u8, session: []
     self.* = .{ .init = init, .home = init.environ_map.get("HOME") orelse "", .store = store, .session = session, .directory = directory, .files = files, .command = command, .requests = requests, .status = status, .screen = screen, .interrupted = interrupted, .lender = lender };
     self.startInput();
     self.submission = .{ .io = init.io, .store = store, .directory = directory, .image_directory = lender.image_directory, .input = &self.input, .environment = .{ .map = init.environ_map }, .core = .{ .destination = if (session.len == 0) .prospective else .{ .existing = session }, .retain_message = true } };
-    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .clipboard = &self.app_hooks.clipboard, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_copy = appCopyMessage, .on_notice = appNotice, .on_scroll = appDragScroll, .on_action = appAction, .on_focus = appFocusFeed, .on_retry = appRetry, .on_image = appImage, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
+    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .clipboard = &self.app_hooks.clipboard, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_copy = appCopyMessage, .on_error_copy = appCopyError, .on_notice = appNotice, .on_scroll = appDragScroll, .on_action = appAction, .on_focus = appFocusFeed, .on_retry = appRetry, .on_image = appImage, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
     self.app_input = .{ .composer = .{ .editor = self.input.editor() } };
     self.app_document = .{ .clipboard = &self.app_hooks.clipboard, .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
     self.app_body = .{ .shown = self.app_content.widget() };
@@ -1087,6 +1087,20 @@ fn appCapture(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void
     try self.app_content.screenMouse(ctx, mouse);
 }
 
+fn appCopyError(raw: *anyopaque, ctx: *vxfw.EventContext, copy: View.ErrorCopy) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    var buffer: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try copy.write(&writer);
+    self.app_content.copyText(ctx, writer.buffered()) catch {
+        self.dropOpenRequest();
+        try self.screen.showDetails(writer.buffered());
+        try self.app_hooks.root.focusInput(ctx);
+        return appNotice(raw, ctx, "Copy unavailable. Select the error details.");
+    };
+    try appNotice(raw, ctx, "Copy requested");
+}
+
 fn appCopyMessage(raw: *anyopaque, ctx: *vxfw.EventContext, message: feed_window.MessageCopy) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.hostHeld() or self.upgradeHeld() or self.inspectionQueued() or self.inspection.running()) return appNotice(raw, ctx, "Copy unavailable.");
@@ -1275,6 +1289,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
     const quote_held = self.app_content.cancelQuote();
     if (quote_held) ctx.redraw = true;
     var input = keypress.sessionInput(event, clipboard_image.command_key);
+    input.copy_space = input.copy_space and self.app_content.focusedError() != null;
     input.pasted = delivery.pasted;
     input.finishes_paste = event == .paste_end and self.input.isPasting();
     const row = self.menuRow(input);
@@ -1306,6 +1321,10 @@ fn applyKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, delivery: @
         .tile_enter, .tile => unreachable,
         .feed => |key| switch (self.feedKey(key)) {
             .stay => {},
+            .error_copy => |copy| {
+                ctx.consumeAndRedraw();
+                return appCopyError(self, ctx, copy);
+            },
             .peer => |peer| try self.follow(ctx, peer),
             .overview => try self.app_hooks.root.enterOverview(ctx),
             .compose => try self.app_hooks.root.focusInput(ctx),
@@ -1900,7 +1919,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
         .details = original_presentation.details,
         .repair_details = original_presentation.repair_details,
         .facts = .{ .current = self.footerFacts(), .archive = self.line.archive() },
-        .notice = self.notice.current(now_ms) orelse queued_note orelse said.notice orelse if (unavailable) reader_policy.unavailable(.fill, .other).say else null,
+        .notice = self.notice.current(now_ms) orelse queued_note orelse said.notice orelse if (screen.view == .feed and self.app_content.labelsError()) Say.quiet("Copy error details") else if (unavailable) reader_policy.unavailable(.fill, .other).say else null,
         .info_footer = if (self.panel.shown()) self.app_info.footerWidget() else null,
 
         .open = self.edgeShown(),
@@ -4097,7 +4116,7 @@ fn landOn(self: *Self, landed: ?feed_window.Key, near: bool) void {
     }
 }
 
-const FeedResult = union(enum) { stay, overview, compose, peer: [session_id.bytes]u8 };
+const FeedResult = union(enum) { stay, overview, compose, error_copy: View.ErrorCopy, peer: [session_id.bytes]u8 };
 
 fn feedKey(self: *Self, key: session_keys.FeedKey) FeedResult {
     const window = &self.screen.feed;
@@ -4114,6 +4133,8 @@ fn feedKey(self: *Self, key: session_keys.FeedKey) FeedResult {
                 else => .stay,
             };
             const at = current orelse return unbound;
+            if (key == .toggle) if (self.app_content.focusedError()) |copy| return .{ .error_copy = copy };
+            if (at.copy) return unbound;
             if (at.part) |side| if (window.partLine(at.key, side) != null) {
                 const open = window.expansions().shown(at.key).parts.of(side);
                 if ((key == .open and open) or (key == .close and !open)) return .stay;
@@ -4681,7 +4702,7 @@ fn pinIfGone(self: *Self, key: feed_window.Key) void {
 }
 
 fn stagedEntry(row: *const reads.RenderedRow, document: *viewport.Document, targets: *[16]feed_window.MessageTarget) feed_window.Entry {
-    return .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .messages = rowTargets(row, document, targets), .message_key = row.message_key, .has_source = row.has_source, .ended_turn = row.ended_turn, .at = row.at, .joins_group = row.joins_group, .images = row.residentImages(), .pieces = row.pieces, .head_lines = row.head_lines };
+    return .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .messages = rowTargets(row, document, targets), .message_key = row.message_key, .has_source = row.has_source, .ended_turn = row.ended_turn, .error_copy = row.error_copy, .at = row.at, .joins_group = row.joins_group, .images = row.residentImages(), .pieces = row.pieces, .head_lines = row.head_lines };
 }
 
 fn rowTargets(row: *const reads.RenderedRow, document: *const viewport.Document, targets: *[16]feed_window.MessageTarget) []const feed_window.MessageTarget {
@@ -14756,4 +14777,109 @@ test "Mermaid runtime uploads rendered Markdown once, expands, releases and reco
     _ = try drawPictured(held);
     try std.testing.expectEqual(before, bytes.written().len);
     try std.testing.expectEqual(0, runtime.count);
+}
+
+test "error copy uses the drawn offline identity for Enter and Space and keeps refused details selectable" {
+    const Offline = struct {
+        fn lost(_: *anyopaque) void {
+            unreachable;
+        }
+        fn start(_: *anyopaque, _: *vxfw.EventContext) !bool {
+            return error.UnexpectedHostStart;
+        }
+        fn notice(_: *anyopaque) ?vxfw.Widget {
+            return null;
+        }
+    };
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    var ctx = held.context();
+    _ = self.input.append("draft");
+    self.app_hooks.host = .{ .context = held, .held = TestHost.always, .lost = Offline.lost, .startable = TestHost.never, .start = Offline.start, .notice = Offline.notice };
+    const explanation = @import("failure_presentation.zig").describe(.{ .subject = .{ .model = .{ .operation = 9, .attempt = 1 } }, .observed_at = 86400, .evidence = null }, .{ .legacy_code = "provider_authentication_backend_failed" });
+    const key: feed_window.Key = .{ .position = 7 };
+    try held.screen.feed.append(&.{.{ .key = key, .ended_turn = 8, .error_copy = .{ .session = "k7m2qx".*, .explanation = explanation }, .text = .{ .bytes = "× Rui couldn't get credentials for the provider\n" } }});
+    _ = try held.draw();
+    try appFocusFeed(self, &ctx);
+    self.feedEntered();
+    for ([_]u21{ vaxis.Key.enter, ' ' }, 1..) |keycode, count| {
+        _ = try held.draw();
+        try std.testing.expect(self.app_content.focusedError() != null);
+        try std.testing.expect(self.feedKey(.close) == .overview);
+        try std.testing.expect(self.feedKey(.open) == .compose);
+        try held.deliver(&ctx, .{ .key_press = .{ .codepoint = keycode } });
+        try std.testing.expectEqual(count, clipboardCount(&ctx));
+        try std.testing.expect(std.mem.endsWith(u8, lastClipboard(&ctx).?, "rui diagnostics show --session k7m2qx --operation 9 --attempt 1"));
+        try say_text.expect("Copy requested", self.notice.current(self.nowMs()).?);
+        try std.testing.expectEqualStrings("draft", self.input.composition().bytes);
+        try std.testing.expectEqual(key, self.app_content.selectedSpot().?.key);
+    }
+    var tiny: [8]u8 = undefined;
+    var limited: std.Io.Writer = .{ .buffer = &tiny, .vtable = &.{ .drain = std.Io.Writer.failingDrain, .flush = std.Io.Writer.noopFlush } };
+    self.app_hooks.clipboard.out = &limited;
+    _ = try held.draw();
+    try held.deliver(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+    try std.testing.expectEqual(Screen.ViewKind.details, held.screen.view);
+    try std.testing.expectEqualStrings(lastClipboard(&ctx).?, held.screen.shownPage().text());
+    try std.testing.expectEqual(2, clipboardCount(&ctx));
+}
+
+test "error copy refusal owns its details page and one Escape restores the draft" {
+    const Prior = enum { none, requests, command };
+    for (std.enums.values(Prior)) |prior| for ([_][]const u8{ "", "kept draft" }) |draft| for ([_]bool{ false, true }) |mouse| {
+        errdefer std.debug.print("prior={s} draft={s} mouse={}\n", .{ @tagName(prior), draft, mouse });
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        const self = &held.self;
+        if (draft.len != 0) {
+            try held.keys(draft);
+            try held.keys("\x1b[D");
+        }
+        const before = self.input.snapshot();
+        if (prior != .none) {
+            const file = try held.tmp.dir.createFile(std.testing.io, "prior", .{ .read = true });
+            defer file.close(std.testing.io);
+            try file.writePositionalAll(std.testing.io, "Previous page\n", 0);
+            self.saved_requests.offer(.{ .nanoseconds = 1 }, "09:00", "22222222-89ab-4cde-8012-0123456789ab");
+            self.inspection.update(.{ .chose = if (prior == .requests) .requests else .command });
+            try held.screen.showFile(std.testing.io, file, .inspection);
+            _ = try held.draw();
+            if (prior == .requests and draft.len == 0) try std.testing.expect(self.menu.shown != null);
+            try held.screen.latest();
+        }
+        const kind = self.inspection.kind();
+        const failure: View.ErrorCopy = .{ .session = "k7m2qx".*, .explanation = @import("failure_presentation.zig").legacy(.{ .legacy_code = "retry_exhausted" }) };
+        try held.screen.feed.append(&.{.{ .key = .{ .position = 7 }, .ended_turn = 8, .error_copy = failure, .text = .{ .bytes = "× Retries ran out\n" } }});
+        var ctx = held.context();
+        var tiny: [8]u8 = undefined;
+        var limited: std.Io.Writer = .{ .buffer = &tiny, .vtable = &.{ .drain = std.Io.Writer.failingDrain, .flush = std.Io.Writer.noopFlush } };
+        self.app_hooks.clipboard.out = &limited;
+        _ = try held.draw();
+        if (mouse) {
+            try std.testing.expectEqual(1, self.app_content.drawn.errors.len);
+            const at = self.app_content.drawn.errors[0].rect;
+            for ([_]vaxis.Mouse.Type{ .press, .release }) |event| try self.app_content.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(at.row), .col = @intCast(at.col), .button = .left, .mods = .{}, .type = event } });
+        } else {
+            try appFocusFeed(self, &ctx);
+            self.feedEntered();
+            _ = try held.draw();
+            try held.deliver(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+        }
+        self.app_hooks.clipboard.out = null;
+        _ = try held.draw();
+        try std.testing.expect(self.requestList() == null and self.menu.shown == null);
+        try std.testing.expectEqual(Screen.ViewKind.details, held.screen.view);
+        try std.testing.expect(self.app_hooks.root.input().draftFocused());
+        try std.testing.expectEqualDeep(kind, self.inspection.kind());
+        for ([_]vaxis.Mouse.Type{ .press, .drag, .release }) |event| try self.app_document.widget().handleEvent(&ctx, .{ .mouse = .{ .row = 0, .col = if (event == .press) 0 else 8, .button = .left, .mods = .{}, .type = event } });
+        try std.testing.expectEqual(1, clipboardCount(&ctx));
+        try std.testing.expect(std.mem.indexOf(u8, held.screen.shownPage().text(), lastClipboard(&ctx).?) != null);
+        if (draft.len == 0) try held.keys("\r");
+        try std.testing.expect(self.pending.command() == null and self.submission.core.retry == null);
+        try held.keys("\x1b");
+        try std.testing.expectEqual(Screen.ViewKind.feed, held.screen.view);
+        try std.testing.expect(self.presence == .here and held.left == null);
+        try std.testing.expectEqualDeep(before, self.input.snapshot());
+    };
 }

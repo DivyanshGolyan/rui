@@ -402,6 +402,28 @@ class CauseTest(unittest.TestCase):
         self.assertEqual(report_issue.failure_causes(logged('all good'), self.cases), [])
 
 
+def result_gates(text):
+    steps = re.findall(r'(?ms)^      - name: ([^\n]*)\n(.*?)(?=^      - |^  \S|\Z)', text)
+    for name, body in steps:
+        env = re.findall(r'(?m)^          [A-Z_]+: (.*)$', body)
+        if env and all(re.fullmatch(r'\$\{\{ needs\.[a-z_]+\.result \}\}', value) for value in env):
+            yield name
+
+
+class GateStepNameTest(unittest.TestCase):
+    def test_a_step_that_only_reads_job_results_is_named_as_a_gate(self):
+        self.assertEqual(list(result_gates(
+            "  linux:\n    steps:\n      - name: Require the release-independent unit gate\n        env:\n"
+            "          RESULT: ${{ needs.linux_early_units.result }}\n        run: test \"$RESULT\" = success\n"
+            "      - name: Run tests\n        env:\n          TARGETS: ${{ needs.plan.outputs.targets }}\n")),
+            ['Require the release-independent unit gate'])
+        workflows = Path(__file__).resolve().parents[2] / '.github/workflows'
+        for path in sorted(workflows.glob('*.yml')):
+            for name in result_gates(path.read_text()):
+                with self.subTest(workflow=path.name, step=name):
+                    self.assertTrue(name.startswith(report_issue.AGGREGATE_STEPS), name)
+
+
 class FakeGitHub:
 
     def __init__(self, jobs=(), logs=None, issues=(), timeline=(), compare='ahead', annotations=()):

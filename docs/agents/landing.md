@@ -80,6 +80,8 @@ A red whose failing file or fixture is outside the PR's diff is first reproduced
 `main` is red while an open `main-red` issue says so. PR CI runs as usual while it is red: a PR that a red target fails reads that issue rather than fixing it.
 PRs run a fast tier, so a break can reach `main`; [scheduled promotion](../verification/release.md#scheduled-promotion) finds it and files one `main-red` issue per cause.
 The thread that authored the named commit's PR owns the fix and starts it promptly: a fix-forward PR with `Fixes #N`, or a pure revert of that one PR, which merges on green `admission` without another Codex review.
+The owner writes `Owner: <thread title>` on the issue when it starts, so no other thread assumes the red is unowned.
+`open_pr.py open` refuses a second fix for a red another open PR claims (a `Fix main` title, or `Fixes #N` for an open `main-red` issue) until that PR has gone 30 minutes without an update; review or help the first fix instead, or pass `--separate-red REASON` for a different red.
 If that thread has ended, or the issue is bot-filed, the coordinating agent hands it to the thread that owns the failing fixture.
 A verdict that the red did not reproduce at HEAD, or already failed at the batch's base, names no commit; triage it as below.
 A red counts as fixed only when a commit between the red and a later green changed its failing fixture or owner.
