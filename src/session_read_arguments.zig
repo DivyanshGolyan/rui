@@ -21,6 +21,30 @@ pub fn inspection(parsed: *const cli_args.Parsed) InspectionError!Inspection {
     return .{ .report = std.meta.stringToEnum(protocol.ReportProfile, profile) orelse return error.UnknownReportProfile };
 }
 
+pub fn diagnostics(command: cli_args.Command, parsed: *const cli_args.Parsed, store_identity: []const u8) !@import("diagnostic_wire.zig").Query {
+    const read = @import("diagnostic_read.zig");
+    var query: @import("diagnostic_wire.zig").Query = .{};
+    try query.session.set(parsed.get("session").?);
+    if (command == .diagnostics_list) {
+        if (parsed.get("cursor")) |text| {
+            query.selector = .{ .list = @import("diagnostic_key.zig").Token.from(text) catch return error.InvalidArguments };
+        }
+    } else if (try parsed.number(u64, "operation")) |operation| {
+        if (parsed.has("edge") or parsed.has("occurrence")) return error.InvalidArguments;
+        query.selector = .{ .one = .{ .model = .{ .operation = operation, .attempt = (try parsed.number(u64, "attempt")) orelse return error.InvalidArguments } } };
+    } else {
+        if (parsed.has("attempt")) return error.InvalidArguments;
+        const edge = parsed.get("edge") orelse return error.InvalidArguments;
+        query.selector = .{ .one = .{ .action = .{
+            .id = (try parsed.number(u64, "action")) orelse return error.InvalidArguments,
+            .occurrence = (try parsed.number(u64, "occurrence")) orelse return error.InvalidArguments,
+            .edge = std.meta.stringToEnum(read.ActionEdge, edge) orelse return error.InvalidArguments,
+        } } };
+    }
+    _ = query.validate(store_identity) catch return error.InvalidArguments;
+    return query;
+}
+
 pub fn search(parsed: *const cli_args.Parsed) error{ InvalidArguments, Overflow, InvalidCharacter }!session_search.Request {
     var arguments: session_search.Arguments = .{};
     if (parsed.get("cursor")) |cursor| {
@@ -99,4 +123,35 @@ test "a search starts from a query that fits with its kind and limit, or continu
         const got = search(&parsed);
         if (row.want) |want| try std.testing.expectEqualDeep(want, try got) else |err| try std.testing.expectError(err, got);
     }
+}
+
+test "diagnostics show requires a complete, unambiguous model or Action identity" {
+    const Row = struct { args: []const []const u8, valid: bool = false };
+    for ([_]Row{
+        .{ .args = &.{ "--operation", "7", "--attempt", "4" }, .valid = true },
+        .{ .args = &.{ "--action", "5", "--occurrence", "0", "--edge", "unattempted" }, .valid = true },
+        .{ .args = &.{ "--action", "5", "--occurrence", "0", "--edge", "attempted" } },
+        .{ .args = &.{ "--operation", "7", "--attempt", "5" } },
+        .{ .args = &.{ "--operation", "7", "--attempt", "1", "--edge", "attempted" } },
+        .{ .args = &.{ "--operation", "7" } },
+        .{ .args = &.{ "--action", "5", "--occurrence", "1" } },
+    }) |row| {
+        var storage: [4096]u8 = undefined;
+        var args: [10][]const u8 = undefined;
+        args[0..2].* = .{ "--session", "k7m2qx" };
+        @memcpy(args[2..][0..row.args.len], row.args);
+        const parsed = try parse(.diagnostics_show, args[0 .. row.args.len + 2], &storage);
+        const result = diagnostics(.diagnostics_show, &parsed, "store");
+        if (row.valid) try std.testing.expect((try result).selector == .one) else try std.testing.expectError(error.InvalidArguments, result);
+    }
+}
+
+test "diagnostics list rejects a continuation from a different Session or Store" {
+    const token = @import("diagnostic_key.zig").encode("store", .{ .session = "k7m2qx".*, .created_seq = 1, .after = .{ .model = .{ .operation = 7, .attempt = 1 } } });
+    var storage: [4096]u8 = undefined;
+    const parsed = try parse(.diagnostics_list, &.{ "--session", "k7m2qx", "--cursor", token.slice() }, &storage);
+    try std.testing.expect((try diagnostics(.diagnostics_list, &parsed, "store")).selector.list != null);
+    try std.testing.expectError(error.InvalidArguments, diagnostics(.diagnostics_list, &parsed, "other"));
+    const other = try parse(.diagnostics_list, &.{ "--session", "v948er", "--cursor", token.slice() }, &storage);
+    try std.testing.expectError(error.InvalidArguments, diagnostics(.diagnostics_list, &other, "store"));
 }
