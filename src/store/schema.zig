@@ -273,7 +273,8 @@ pub fn writeStoreRow(w: *std.Io.Writer, id: *const [2 * store_id_bytes]u8, selec
     try w.writeAll(id);
     try w.writeAll("',_utf8mb4 X'");
     try @import("mysql_literal.zig").writeHex(w, selector);
-    try w.writeAll("' COLLATE utf8mb4_0900_bin,0;" ++ upsert_lane_zero ++ "INSERT INTO session_publication(slot,last_seq) SELECT 1,coalesce(max(created_seq),0) FROM session;");
+    try w.writeAll("' COLLATE utf8mb4_0900_bin,0;" ++ upsert_lane_zero ++ "INSERT INTO session_publication(slot,last_seq) SELECT * FROM (SELECT 1 AS slot,coalesce(max(created_seq),0) AS last_seq FROM session) AS fresh " ++
+        "ON DUPLICATE KEY UPDATE last_seq=GREATEST(session_publication.last_seq,fresh.last_seq);");
 }
 
 pub const content_chunk_bytes = catalog.content_chunk_bytes;
