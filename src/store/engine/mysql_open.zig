@@ -90,7 +90,7 @@ pub fn open(conn: *wire.Connection, io: std.Io, options: Options, selector: []co
     try batch.writeAll("UPDATE store SET epoch=epoch+1 WHERE slot=1;UPDATE action_operation SET sender_handle=NULL WHERE sender_handle IS NOT NULL;" ++ lane_owner_sql ++ "0 WHERE s.slot=1;COMMIT");
     try conn.sendBatch();
     try expectOk(conn);
-    if (!found_row) for (0..2) |_| try expectOk(conn);
+    if (!found_row) for (0..3) |_| try expectOk(conn);
     const updated = try expectOkCount(conn);
     if (updated != 1) return error.OwnershipLost;
     try expectOk(conn);

@@ -456,7 +456,11 @@ pub const Replies = struct {
             .succeeded => .succeeded,
             .failed => .failed,
         };
-        _ = self.store.settleActionAttemptResult(call.binding, code, .{ .value = .{ .text = bytes }, .claimant = handle }, self.probes.storeFaults(.command)) catch |err| switch (err) {
+        _ = self.store.settleActionAttemptResult(call.binding, code, .{
+            .value = .{ .text = bytes },
+            .claimant = handle,
+            .evidence = .{ .primary = .{ .effect = .answered } },
+        }, self.probes.storeFaults(.command)) catch |err| switch (err) {
             error.StaleActionAttemptBinding => return replyJson(fd, 200, comptime protocol.shapeBytes(protocol.app_call_result_reply), renderAppCallResult, .{false}),
             else => return Replies.refuseRead(self, fd, "app call result", err),
         };
@@ -2071,6 +2075,12 @@ test "SH-123 report scratch is sealed whole or discarded whole within the shared
 }
 
 test "an app claims a call only on its open line, a retried claim answers the same call, and only the holding handle settles it" {
+    try exerciseAppReply(.success);
+    try exerciseAppReply(.failure);
+    try exerciseAppReply(.reoffered_failure);
+}
+
+fn exerciseAppReply(scenario: enum { success, failure, reoffered_failure }) !void {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2084,7 +2094,7 @@ test "an app claims a call only on its open line, a retried claim answers the sa
     command.configuration.tools = .{};
     command.configuration.permission_mode.state = .value;
     try command.configuration.permission_mode.value.set("bypass");
-    const tools = "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"}}]";
+    const tools = if (scenario == .reoffered_failure) "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"},\"replay\":\"safe\",\"restart_limit\":1}]" else "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"}}]";
     command.configuration.app_tools = .{ .state = .value, .borrowed = tools.ptr, .length = tools.len, .digest = protocol.contentDigest(tools) };
     const configured = try storage.configure(&command, .{});
     try std.testing.expect(configured == .accepted);
@@ -2114,6 +2124,12 @@ test "an app claims a call only on its open line, a retried claim answers the sa
     var claim: protocol.AppCallClaim = .{ .line = 6, .claim = 1, .served_len = 1 };
     try claim.lane.set(session);
     claim.served[0] = @import("tool_record.zig").recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}" });
+    if (scenario == .reoffered_failure) {
+        claim.served[0] = @import("tool_record.zig").recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}", .app = .{ .replay = .safe, .restart_limit = 1 } });
+        const previous = storage.appClaimant(4).handle(1);
+        try std.testing.expect((try storage.claimAppCall(session, &.{claim.served[0]}, &previous, 0, .{})) != null);
+        try std.testing.expect(try storage.cutOffAppCall(open_lines.openLine()));
+    }
     const Exchange = struct {
         fn claimed(r: *Replies, request: *const protocol.AppCallClaim) ![]u8 {
             var reply: Reply = undefined;
@@ -2146,11 +2162,12 @@ test "an app claims a call only on its open line, a retried claim answers the sa
         try std.testing.expectEqualStrings("{\"call\":null}", server_reply.bodyOf(wire));
     }
 
+    const answered_id = (try storage.heldAppCall(&handle)).?.binding.action_id;
     const answer = "the app's answer";
     const file = try tmp.dir.createFile(io, "app-claim-result", .{ .read = true });
     defer file.close(io);
     try file.writeStreamingAll(io, answer);
-    var result: @FieldType(wire_request.Request, "app_call_result") = .{ .outcome = .succeeded };
+    var result: @FieldType(wire_request.Request, "app_call_result") = .{ .outcome = if (scenario == .success) .succeeded else .failed };
     result.text = .{ .state = .value, .file = file, .length = answer.len };
     for ([_][]const u8{ &storage.appClaimant(5).handle(2), &handle, &handle }, [_][]const u8{ "false", "true", "false" }) |by, settled| {
         try result.handle.set(by);
@@ -2164,6 +2181,27 @@ test "an app claims a call only on its open line, a retried claim answers the sa
         try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{{\"settled\":{s}}}", .{settled}), server_reply.bodyOf(wire));
     }
     try std.testing.expect((try storage.heldAppCall(&handle)) == null);
+    const api = @import("diagnostic_read.zig");
+    var request: api.Request = .{};
+    try request.session.set(session);
+    var page: api.Page = undefined;
+    try storage.readDiagnostics(&request, &page);
+    const expected: u8 = switch (scenario) {
+        .success => 0,
+        .failure => 1,
+        .reoffered_failure => 2,
+    };
+    try std.testing.expectEqual(expected, page.count);
+    for (page.rows[0..page.count], 1..) |row, occurrence| {
+        try std.testing.expectEqual(answered_id, row.subject.action.id);
+        try std.testing.expectEqual(.attempted, row.subject.action.edge);
+        try std.testing.expectEqual(occurrence, row.subject.action.occurrence);
+        if (occurrence == expected) {
+            try std.testing.expectEqual(.answered, row.evidence.?.primary.effect);
+        } else {
+            try std.testing.expectEqual(.possible, row.evidence.?.primary.effect);
+        }
+    }
 }
 
 test "IMP-4 an import item whose parts pass the capture's limits refuses the request, as a live Message's parts do" {

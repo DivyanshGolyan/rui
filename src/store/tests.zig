@@ -311,7 +311,7 @@ pub const ClaimedMail = struct {
 
     pub fn seed(storage: *Store, binding: ActionAttemptBinding, outbox: u64) !void {
         try store_testing.exec(storage, "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) " ++
-            "SELECT s.session_ref,s.created_seq,s.session_ref,s.created_seq,?2,s.session_ref,s.created_seq,a.action_id,'message' " ++
+            "SELECT s.session_ref,s.birth_id,s.session_ref,s.birth_id,?2,s.session_ref,s.birth_id,a.action_id,'message' " ++
             "FROM session s JOIN action_operation a ON a.session_ref=s.session_ref WHERE a.action_id=?1", .{ binding.action_id, outbox });
         const entry = try store_core.enter(storage, .none);
         defer entry.release();
@@ -918,7 +918,7 @@ pub fn TestingConfiguring(comptime Check: type) type {
             while (true) switch (b.at) {
                 .prepare => {
                     b.reads = &r.configuring().reads;
-                    try configuration_domain.prepareConfiguration(r, b.session, b.configuration, b.reads, b.storage.hostTools());
+                    try configuration_domain.prepareConfiguration(r, b.session, b.configuration, b.reads, b.storage.hostTools(), false);
                     b.at = .{ .validate = null };
                     return .round;
                 },
@@ -1493,7 +1493,7 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .readAgentsMd = 1,
     .readAgentsMdLatest = 1,
     .settleSkillTool = 3,
-    .configure = 4,
+    .configure = 5,
     .submitMessageWithModel = 2,
     .stopSession = 2,
     .archiveSession = 2,
@@ -1562,12 +1562,12 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .finishLegacyApproval = 3,
     .approvalOrigin = 1,
     .receiveApproval = 3,
-    .startAgent = 5,
+    .startAgent = 6,
     .findTools = 5,
     .discoverCreate = 1,
     .prepareCreate = 4,
     .prepareAbortCreate = 2,
-    .receiveCreate = 2,
+    .receiveCreate = 3,
     .abortCreate = 2,
     .stopBlocked = 1,
     .receiveStop = 3,

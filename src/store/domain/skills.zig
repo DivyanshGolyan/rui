@@ -104,11 +104,11 @@ pub const Saving = struct {
         content.lookupPair(a, &saving.metadata, &saving.text, &saving.rows);
     }
 
-    pub fn save(saving: *Saving, a: anytype, faults: store_core.Faults) !Entry {
-        content.foundPair(&saving.rows, &saving.metadata, &saving.text);
+    pub fn save(saving: *Saving, a: anytype, faults: store_core.Faults) !?Entry {
+        if (saving.metadata.found == null) content.foundPair(&saving.rows, &saving.metadata, &saving.text);
         if (faults.content_import) return error.InjectedContentImportFailure;
-        const metadata_id = try content.importBytes(a, &saving.metadata, saving.encoded);
-        const text_id = try content.importBytes(a, &saving.text, saving.instruction);
+        const metadata_id = try content.ContentCopy.saveBytes(a, &saving.metadata, saving.encoded) orelse return null;
+        const text_id = try content.ContentCopy.saveBytes(a, &saving.text, saving.instruction) orelse return null;
         return .{ .catalog_content_id = metadata_id, .content_id = text_id, .text = saving.text.sized() };
     }
 };
@@ -123,9 +123,10 @@ const Appending = struct {
         a.read(ordinal, .{ .session = &appending.session.ref }, &appending.last);
     }
 
-    fn finish(appending: *Appending, a: anytype, faults: store_core.Faults) !void {
-        const entry = try appending.saving.save(a, faults);
+    fn finish(appending: *Appending, a: anytype, faults: store_core.Faults) !bool {
+        const entry = try appending.saving.save(a, faults) orelse return false;
         try entry.insert(a, appending.session, appending.last.ordinal + 1);
+        return true;
     }
 };
 
@@ -215,11 +216,11 @@ pub const Reloading = struct {
             .latest => .latest,
             .window => .window,
             .append => {
-                try reloading.phase.appending.finish(a, faults);
+                if (!try reloading.phase.appending.finish(a, faults)) return .{ .round = .append };
                 return reloading.advance(a, .{ .settled = .{ .bytes = "Skills catalog reloaded.", .succeeded = true, .reload_status = .reloaded } });
             },
             .capture => {
-                try reloading.phase.capturing.saving.save(a, faults);
+                if (!try reloading.phase.capturing.saving.save(a, faults)) return .{ .round = .capture };
                 return reloading.nextCapture(a);
             },
         } else null;
@@ -294,9 +295,9 @@ pub const ImportingFailure = struct {
         content.lookup(a, &importing.outcome);
     }
 
-    pub fn import(importing: *ImportingFailure, a: anytype, faults: store_core.Faults) !u64 {
+    pub fn import(importing: *ImportingFailure, a: anytype, faults: store_core.Faults) !?u64 {
         if (faults.content_import) return error.InjectedContentImportFailure;
-        return content.importBytes(a, &importing.outcome, importing.bytes);
+        return content.ContentCopy.saveBytes(a, &importing.outcome, importing.bytes);
     }
 };
 
@@ -358,26 +359,31 @@ pub const SavingBound = struct {
         return true;
     }
 
-    fn importNext(saving: *SavingBound, a: anytype, faults: store_core.Faults) !?creation.Capture {
+    fn importNext(saving: *SavingBound, a: anytype, faults: store_core.Faults) !agents_md.Saving.Imported {
         if (saving.saved == saving.skills.len) return saving.agents_md.importNext(a, faults);
         if (faults.content_import) return error.InjectedContentImportFailure;
         const skill = saving.skills[saving.saved];
+        const id = try content.ContentCopy.saveSequential(a, &saving.body, skill.bytes) orelse return .more;
         saving.saved += 1;
-        return .{
+        return .{ .done = .{
             .kind = .skill,
             .name_or_directory = skill.name,
-            .content_id = try content.importSequential(a, &saving.body, skill.bytes),
+            .content_id = id,
             .bytes = saving.body.length,
-        };
+        } };
     }
 
-    pub fn save(saving: *SavingBound, a: anytype, faults: store_core.Faults) !void {
-        const capture = try saving.importNext(a, faults) orelse return;
+    pub fn save(saving: *SavingBound, a: anytype, faults: store_core.Faults) !bool {
+        const capture = switch (try saving.importNext(a, faults)) {
+            .more => return false,
+            .done => |result| result orelse return true,
+        };
         const session = saving.agents_md.session.?;
         switch (capture.kind) {
             .skill => insertBound(a, session, saving.admission_id, saving.saved, capture.name_or_directory, capture.content_id),
             .agents_md => try agents_md.insert(a, session, capture.name_or_directory, capture.content_id, capture.bytes),
         }
+        return true;
     }
 };
 
@@ -396,8 +402,12 @@ pub const ImportingBound = struct {
         return importing.saving.lookupNext(a);
     }
 
-    pub fn save(importing: *ImportingBound, a: anytype, faults: store_core.Faults) !void {
-        if (try importing.saving.importNext(a, faults)) |capture| importing.captures.appendAssumeCapacity(capture);
+    pub fn save(importing: *ImportingBound, a: anytype, faults: store_core.Faults) !bool {
+        switch (try importing.saving.importNext(a, faults)) {
+            .more => return false,
+            .done => |result| if (result) |capture| importing.captures.appendAssumeCapacity(capture),
+        }
+        return true;
     }
 };
 
@@ -419,9 +429,10 @@ pub const SettleTool = struct {
         .facts = .{.always},
         .skills = .{.branch},
         .skills_window = .{.raw},
-        .skills_append = .{.branch},
+        .skills_append = .{.paged},
         .capture = .{.paged},
         .outcome = .{.always},
+        .payload = .{.paged},
     });
     pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
@@ -471,9 +482,9 @@ pub const SettleTool = struct {
             .skills_window => return t.reload(r, .window),
             .skills_append => return t.reload(r, .append),
             .capture => return t.reload(r, .capture),
-            .outcome => {
+            .outcome, .payload => {
                 if (r.faults().content_import) return error.InjectedContentImportFailure;
-                const outcome_id = try content.importBytes(r, &t.outcome, t.bytes);
+                const outcome_id = try content.ContentCopy.saveBytes(r, &t.outcome, t.bytes) orelse return .{ .round = .payload };
                 try action_domain.queueResolution(r, t.input.binding, t.facts.?.session, if (t.succeeded) .succeeded else .failed, outcome_id, t.outcome.sized(), .call_line, t.facts.?.background);
                 if (r.faults().before_commit) return error.InjectedCommitFailure;
                 return .commit;

@@ -677,7 +677,7 @@ test("session summaries preserve independent creator and parent references and n
 test("approval and ending feed entries expose the child sessionId", async () => {
 	for (const value of [
 		{ approval_requested: { session: "ch1ld1", action: "7", operation: "2", call_ordinal: "0" } },
-		{ turn_ended: { session: "ch1ld1", turn: "3", operation: "2", ending: "stopped", code: "cancelled", content: null } },
+		{ turn_ended: { timer_source: null, chatgpt: false, diagnostic: null, session: "ch1ld1", turn: "3", operation: "2", ending: "stopped", code: "cancelled", content: null } },
 	]) {
 		const link: Link = { exchange: async () => Buffer.from(JSON.stringify({ work: { actions: { stop: false, interrupt: null, decide: null } }, delta: "full", since: null, items: [{ position: "1", ordinal: "0", at: "1", value }], more: false, end: "1" })) };
 		const entry = (await listActivity(link, "p4rent").next()).value;

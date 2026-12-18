@@ -157,25 +157,49 @@ pub fn executeCommit(host: anytype, s: State) @TypeOf(host.control(.begin)) {
     const in_transaction = if (commitNeedsTransaction(s)) host.inTransaction() else false;
     try executeStep(host, commit(s, in_transaction));
 }
-pub fn executeRollback(host: anytype, s: State, fault: bool) error{CanonicalRollbackFailed}!void {
-    const prep = prepareRollback(s);
-    host.apply(prep.before);
-    const in_transaction = if (prep.probe_transaction) host.inTransaction() else false;
-    const plan = rollback(s, in_transaction);
-    if (plan.rejected) {
-        host.apply(plan.failed);
-        return error.CanonicalRollbackFailed;
+pub const Undo = struct {
+    plan: Rollback,
+    fault: bool,
+    phase: enum { first, control, reload } = .first,
+
+    pub fn start(host: anytype, s: State, fault: bool) Undo {
+        const prep = prepareRollback(s);
+        host.apply(prep.before);
+        const in_transaction = prep.probe_transaction and host.inTransaction();
+        return .{ .plan = rollback(s, in_transaction), .fault = fault };
     }
-    errdefer host.apply(plan.failed);
-    for (plan.controls) |maybe_control| {
-        const control = maybe_control orelse break;
-        if (fault) return error.CanonicalRollbackFailed;
-        host.control(control) catch return error.CanonicalRollbackFailed;
+
+    pub fn advance(undo: *Undo, host: anytype) error{CanonicalRollbackFailed}!bool {
+        const plan = undo.plan;
+        errdefer host.apply(plan.failed);
+        if (plan.rejected) return error.CanonicalRollbackFailed;
+        if (undo.phase == .first) {
+            if (plan.controls[0]) |control| {
+                if (undo.fault) return error.CanonicalRollbackFailed;
+                if (host.sendRollback(control) catch return error.CanonicalRollbackFailed) {
+                    undo.phase = .control;
+                    return true;
+                }
+            }
+        } else if (undo.phase == .control) host.receiveRollback(plan.controls[0].?) catch return error.CanonicalRollbackFailed;
+        if (undo.phase != .reload) {
+            if (plan.controls[1]) |control| host.control(control) catch return error.CanonicalRollbackFailed;
+            if (plan.must_leave_transaction and host.inTransaction()) return error.CanonicalRollbackFailed;
+            if (plan.reset_second) host.resetSecond();
+            if (plan.reload_identities and (host.sendReload() catch return error.CanonicalRollbackFailed)) {
+                undo.phase = .reload;
+                return true;
+            }
+        }
+        if (plan.reload_identities) host.receiveReload() catch return error.CanonicalRollbackFailed;
+        host.apply(plan.ok);
+        return false;
     }
-    if (plan.must_leave_transaction and host.inTransaction()) return error.CanonicalRollbackFailed;
-    if (plan.reset_second) host.resetSecond();
-    if (plan.reload_identities) host.reload() catch return error.CanonicalRollbackFailed;
-    host.apply(plan.ok);
+};
+
+fn executeRollback(host: anytype, s: State, fault: bool) error{CanonicalRollbackFailed}!void {
+    var undo = Undo.start(host, s, fault);
+    while (try undo.advance(host)) host.awaitAnswer();
 }
 pub fn executeFinish(host: anytype, plan: FinishPlan) bool {
     if (plan.result == .hold) {
@@ -336,7 +360,16 @@ const TestHost = struct {
         self.note(.reset_second);
         self.resets += 1;
     }
-    fn reload(self: *@This()) error{Injected}!void {
+    fn sendRollback(self: *@This(), value: Control) error{Injected}!bool {
+        try self.control(value);
+        return true;
+    }
+    fn receiveRollback(_: *@This(), _: Control) error{Injected}!void {}
+    fn awaitAnswer(_: *@This()) void {}
+    fn sendReload(_: *@This()) error{Injected}!bool {
+        return true;
+    }
+    fn receiveReload(self: *@This()) error{Injected}!void {
         self.note(.reload);
         self.reload_called = true;
         self.reload_state = self.state;
@@ -738,7 +771,12 @@ test "SH-93 executor probe reset and finish effects" {
     try std.testing.expectEqualDeep(open_fresh, rejected.before.?);
     try std.testing.expectEqualDeep(State.lost, rejected.state);
     var restored: TestHost = .{ .state = .first, .transaction = true };
-    try executeRollback(&restored, restored.state, false);
+    var undo = Undo.start(&restored, restored.state, false);
+    try std.testing.expect(try undo.advance(&restored));
+    try std.testing.expectEqual(@as(usize, 0), restored.resets);
+    try std.testing.expect(try undo.advance(&restored));
+    try std.testing.expect(!restored.reload_called);
+    try std.testing.expect(!try undo.advance(&restored));
     try std.testing.expectEqual(@as(usize, 2), restored.probes);
     try std.testing.expectEqual(@as(usize, 1), restored.resets);
     try std.testing.expect(restored.reload_called);

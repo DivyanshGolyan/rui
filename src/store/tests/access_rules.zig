@@ -27,9 +27,13 @@ test "the Store prepares only typed statements, its transaction control and test
 }
 
 test "Store entry points queue and fence only through canonical access" {
+    const access = @embedFile("../access.zig");
+    const content = @embedFile("../domain/content.zig");
+    const runner = @embedFile("../transition.zig");
+    const unit = @embedFile("../unit.zig");
     const sources = .{
         @embedFile("../Store.zig"),
-        @embedFile("../access.zig"),
+        access,
         @embedFile("../opening.zig"),
         @embedFile("../archive_tests.zig"),
         @embedFile("../pin_tests.zig"),
@@ -62,8 +66,11 @@ test "Store entry points queue and fence only through canonical access" {
         @embedFile("../domain/compaction_writer.zig"),
         @embedFile("../domain/configuration.zig"),
         @embedFile("../domain/creation.zig"),
+        @embedFile("../domain/birth_claim.zig"),
+        @embedFile("../domain/frozen_creation.zig"),
+        @embedFile("../domain/creation_mail.zig"),
         @embedFile("../domain/saved_configuration.zig"),
-        @embedFile("../domain/content.zig"),
+        content,
         @embedFile("../domain/content_parts.zig"),
         @embedFile("../domain/diagnostic.zig"),
         @embedFile("../domain/diagnostic_read.zig"),
@@ -76,11 +83,15 @@ test "Store entry points queue and fence only through canonical access" {
         @embedFile("../domain/model_facts.zig"),
         @embedFile("../domain/model_attempt.zig"),
         @embedFile("../domain/model_settlement.zig"),
+        @embedFile("../domain/output_fields.zig"),
         @embedFile("../domain/operation_effort.zig"),
         @embedFile("../domain/replay_wire.zig"),
         @embedFile("../domain/readiness.zig"),
         @embedFile("../domain/reads.zig"),
         @embedFile("../domain/report.zig"),
+        @embedFile("../domain/mail.zig"),
+        @embedFile("../domain/mail_activity.zig"),
+        @embedFile("../domain/tree_mail.zig"),
         @embedFile("../domain/peer.zig"),
         @embedFile("../domain/session_inbox.zig"),
         @embedFile("../domain/session_list_read.zig"),
@@ -114,6 +125,10 @@ test "Store entry points queue and fence only through canonical access" {
         @embedFile("../rule_probe_tests.zig"),
         @embedFile("../command_replay.zig"),
         @embedFile("../corpus_schema.zig"),
+        @embedFile("../mail_ready.zig"),
+        @embedFile("../mail_upgrade.zig"),
+        @embedFile("../mail_upgrade_value.zig"),
+        @embedFile("../mail_value.zig"),
         @embedFile("../page_slots.zig"),
         @embedFile("../pass_plan.zig"),
         @embedFile("../queue.zig"),
@@ -122,10 +137,11 @@ test "Store entry points queue and fence only through canonical access" {
         @embedFile("../round_order.zig"),
         @embedFile("../row_value.zig"),
         @embedFile("../schema_catalog.zig"),
+        @embedFile("../session_mail.zig"),
         @embedFile("../sqlite_cell.zig"),
         @embedFile("../write_batch.zig"),
-        @embedFile("../transition.zig"),
-        @embedFile("../unit.zig"),
+        runner,
+        unit,
     };
     const test_sources = .{
         @embedFile("../history.zig"),
@@ -196,6 +212,8 @@ test "Store entry points queue and fence only through canonical access" {
         @embedFile("fixtures.zig"),
         @embedFile("full.zig"),
         @embedFile("historical.zig"),
+        @embedFile("mail.zig"),
+        @embedFile("mail_upgrade.zig"),
         @embedFile("mcp.zig"),
         @embedFile("message.zig"),
         @embedFile("model_admission.zig"),
@@ -218,7 +236,7 @@ test "Store entry points queue and fence only through canonical access" {
         @embedFile("turn.zig"),
     };
     inline for (sources ++ test_sources) |source| {
-        if (source.ptr == sources[1].ptr or source.ptr == sources[sources.len - 1].ptr) continue;
+        if (source.ptr == access.ptr or source.ptr == unit.ptr) continue;
         var at: usize = 0;
         while (std.mem.indexOfPos(u8, source, at, "Access" ++ "(")) |index| : (at = index + 1) {
             if (index > 0 and (std.ascii.isAlphanumeric(source[index - 1]) or source[index - 1] == '_')) continue;
@@ -233,6 +251,10 @@ test "Store entry points queue and fence only through canonical access" {
     var fence_loads: usize = 0;
     var entered: usize = 0;
     inline for (sources) |source| {
+        if (source.ptr != content.ptr and source.ptr != runner.ptr) {
+            try std.testing.expect(std.mem.indexOf(u8, source, ".writeContent" ++ "(") == null);
+            try std.testing.expect(std.mem.indexOf(u8, source, ".contentSink" ++ "(") == null);
+        }
         locks += std.mem.count(u8, source, "mutex.lock" ++ "Uncancelable(");
         fence_stores += std.mem.count(u8, source, "fenced.store" ++ "(true");
         fence_loads += std.mem.count(u8, source, "fenced.load" ++ "(");

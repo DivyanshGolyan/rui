@@ -66,6 +66,7 @@ const EdgeAccess = store_access.EdgeAccess;
 const ReadAccess = reads_domain.ReadAccess;
 const EdgeReadAccess = reads_domain.EdgeReadAccess;
 const Engine = @import("engine.zig").Engine;
+const EngineFailure = @import("engine.zig").Failure;
 const Sqlite = @import("engine/Sqlite.zig");
 const Kind = @import("../store_target.zig").Kind;
 const Mysql = @import("engine/Mysql.zig");
@@ -131,6 +132,7 @@ pub const Store = struct {
     instance: [16]u8 = undefined,
     testing_content_work: if (@import("builtin").is_test) TestingContentWork else void = if (@import("builtin").is_test) .{} else {},
     testing_report_uses: if (@import("builtin").is_test) u8 else void = if (@import("builtin").is_test) 0 else {},
+    testing_mail: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
     testing_head_oracle: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) true else {},
 
     pub fn servedSet(self: *Store) *provider_route.Served {
@@ -155,6 +157,10 @@ pub const Store = struct {
 
     pub fn headsRead(self: *Store) *rsql.HeadsRead {
         return &self.shard().heads_read;
+    }
+
+    pub fn usesSessionMail(self: *const Store) bool {
+        return @import("builtin").is_test and self.testing_mail;
     }
 
     pub fn testingAccessPasses(self: *const Store) *u64 {
@@ -261,7 +267,7 @@ pub const Store = struct {
         try self.engine.serve(self.servedSet(), &owned.gate);
         if (options.instance) |instance| self.instance = instance else io.random(&self.instance);
         try self.engine.prepareRollback();
-        try loadIdentities(self, .full);
+        try BatchExecutor.loadIdentities(self);
     }
 
     pub fn adoptHostTools(self: *Store, tools: HostTools) void {
@@ -346,6 +352,10 @@ pub const Store = struct {
 
     pub fn kind(self: *const Store) Kind {
         return std.meta.activeTag(self.engine);
+    }
+
+    pub fn storedSelector(self: *const Store) *const Bounded(store_path.max_bytes) {
+        return &self.selector;
     }
 
     pub fn storeId(self: *const Store) []const u8 {
@@ -900,7 +910,7 @@ pub const Store = struct {
         values.peer_mail.forget();
         values.survey.kept = .none;
         values.ready.distrust();
-        loadIdentities(self, .full) catch |err| {
+        BatchExecutor.loadIdentities(self) catch |err| {
             stderr.print("rui: Store identities not reloaded after a reconnect: {s}\n", .{@errorName(err)});
             self.loss().fence(&self.fenced);
             return;
@@ -1315,7 +1325,8 @@ pub const Store = struct {
         command: *const command_input.SessionStopCommand,
         faults: Faults,
     ) SessionStopReply {
-        const result = transition.apply(self, command_domain.StopSession, .ofStop(command), faults) catch return .infrastructure_failure;
+        var cancel_batch: command_domain.CancellationBatch = undefined;
+        const result = transition.apply(self, command_domain.StopSession, .ofStop(command, &cancel_batch), faults) catch return .infrastructure_failure;
         return self.noteControl(result.reply);
     }
 
@@ -1341,7 +1352,8 @@ pub const Store = struct {
     }
 
     fn archiveSessionHeld(self: *Store, command: *const command_input.SessionArchiveCommand, faults: Faults) SessionArchiveReply {
-        return self.noteControl(transition.apply(self, command_domain.ArchiveSession, .{ .command = command }, faults) catch .infrastructure_failure);
+        var cancel_batch: command_domain.CancellationBatch = undefined;
+        return self.noteControl(transition.apply(self, command_domain.ArchiveSession, .{ .command = command, .scratch = &cancel_batch }, faults) catch .infrastructure_failure);
     }
 
     const ReceiveCreate = command_domain.ReceiveCreate;
@@ -1447,7 +1459,9 @@ pub const Store = struct {
     }
 
     fn receiveStopHeld(self: *Store, mail: *const peer.Envelope, faults: Faults) peer.Receipt {
+        var cancel_batch: command_domain.CancellationBatch = undefined;
         const result = transition.apply(self, command_domain.StopSession, .{
+            .scratch = &cancel_batch,
             .key = mail.key.slice(),
             .session = mail.target(),
             .digest = command_domain.mailDigest(mail),
@@ -1717,9 +1731,12 @@ pub const Store = struct {
         defer entry.release();
         const generation = self.commitGeneration();
         if (self.unchangedSessionHeld(activitySince(request), generation)) |token| return .{ .not_modified = token };
-        var access: EdgeReadAccess = .open(&entry);
-        defer access.deinit();
-        try entry.finishSessionRead(Ordinary.page, reads_domain.activityPage(&access, request, out));
+        const Query = reads_domain.ActivityQuery;
+        var storage: Query.Scratch = undefined;
+        var query: Query = .{ .io = self.io, .item_reads = self.reportScratch(reads_domain.ActivityItemReads), .request = request, .page = out, .scratch = &storage };
+        defer query.deinit();
+        try entry.finishSessionRead(Ordinary.page, transition.run(&entry, Query, &query, .{}));
+        out.work.read_version = .{ .instance = self.instance, .generation = self.commitGeneration() };
         if (request.direction == .forward and request.end == null and !out.more and
             out.work.work.state != .retrying and out.work.work.state != .pending) out.token = .{
             .instance = self.instance,
@@ -1744,7 +1761,7 @@ pub const Store = struct {
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.none, self.engine.sqlite.catchUpCorpus(&access, reads_domain.ItemRead.visitCorpus));
+        return entry.finish(Ordinary.none, self.engine.sqlite.catchUpCorpus(&access, reads_domain.visitCorpus));
     }
 
     pub fn searchSessions(self: *Store, request: *const @import("../session_search.zig").Request, out: *@import("../session_search.zig").Page) !void {
@@ -1760,7 +1777,7 @@ pub const Store = struct {
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.corpus_search, self.engine.sqlite.searchCorpus(&access, reads_domain.ItemRead.visitCorpus, request, out));
+        return entry.finish(Ordinary.corpus_search, self.engine.sqlite.searchCorpus(&access, reads_domain.visitCorpus, request, out));
     }
 
     pub fn searchActivity(self: *Store, request: *const activity_read.ActivitySearch, out: *activity_facts.Search) !void {
@@ -2048,7 +2065,7 @@ pub const Store = struct {
     fn admitModelsHeld(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
         const entry = try enter(self, .none);
         defer entry.release();
-        var starting: ?model_admission_domain.AdmitModel.Starting = if (start) |chosen| if (self.engine.batches()) .{ .start = chosen, .selector = &self.selector } else null else null;
+        var starting: ?model_admission_domain.AdmitModel.Starting = if (start) |chosen| if (self.engine.batches()) .{ .start = chosen, .selector = self.storedSelector() } else null else null;
         const outcome = admitPicked(&entry, admission_kind, faults, if (starting) |*value| value else null, preparation, out, work);
         return entry.finish(error{FloorPreparationRequired}, outcome) catch |err| {
             if (err != error.FloorPreparationRequired) return err;
@@ -2427,6 +2444,7 @@ pub const Store = struct {
     };
 
     pub const AttemptResult = struct {
+        evidence: ?@import("../diagnostic.zig").Evidence = null,
         value: ActionValue,
         agents_md: []const agents_md_domain.Candidate = &.{},
         claimant: ?*const [app_call_domain.handle_bytes]u8 = null,
@@ -2454,7 +2472,7 @@ pub const Store = struct {
             .parts => &.{},
         };
         var captures: agents_md_domain.Saving = .{ .candidates = result.agents_md };
-        return transition.apply(self, action_domain.SettleAttempt, .{ .binding = binding, .code = code, .result = text, .saving = saving, .captures = &captures, .io = self.io, .claimant = result.claimant }, faults);
+        return transition.apply(self, action_domain.SettleAttempt, .{ .binding = binding, .code = code, .result = text, .saving = saving, .captures = &captures, .io = self.io, .claimant = result.claimant, .evidence = result.evidence }, faults);
     }
 
     pub fn handActionToServer(self: *Store, binding: ActionAttemptBinding, handle: action_task_domain.Handle, faults: Faults) !void {
@@ -2626,7 +2644,7 @@ pub const Store = struct {
         var found: forward_domain.origin.Result = null;
         access.read(forward_domain.origin, .{ .session = session, .action = action }, &found);
         try entry.finish(Ordinary.none, access.run());
-        return if (found) |row| row.created_seq else null;
+        return if (found) |row| row.birth_id else null;
     }
 
     pub fn receiveApproval(self: *Store, mail: *const peer.Envelope, faults: Faults) !peer.Receipt {
@@ -2738,34 +2756,14 @@ pub const Store = struct {
     fn nextCoreWorkHeld(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
         const entry = try enter(self, .none);
         defer entry.release();
-        return entry.finish(Ordinary.none, readPicked(&entry, capacity, CoreWork, action_domain.nextCoreWork, .{}));
+        return entry.finish(Ordinary.none, readPicked(&entry, capacity, .core));
     }
 
-    fn readPicked(entry: *const Entry, capacity: action_domain.Capacity, comptime T: type, comptime read: anytype, extra: anytype) !?T {
-        const store = entry.store;
-        const ready = &store.identities().ready;
-        var refreshed = false;
-        while (true) {
-            const answers = ready.answers(store.shard().slice, connection_pause.Gate.of(store.servedSet(), store.connectionPauses()), false, capacity);
-            const picks: ?action_domain.Picks = if (ready.current(store.recordedGeneration())) .{
-                .call = if (answers.call) |pick| pick.key else null,
-                .declined = if (answers.declined) |pick| pick.key else null,
-            } else null;
-            var missed: action_domain.Picks.Miss = .{};
-            const found = found: {
-                var access: ReadAccess = .open(entry);
-                defer access.deinit();
-                break :found try @call(.auto, read, .{&access} ++ extra ++ .{ capacity, if (picks) |*chosen| chosen else null, &missed });
-            };
-            if (!missed.any()) return found;
-            if (refreshed) {
-                ready.distrust();
-                continue;
-            }
-            if (missed.declined) try refreshStale(entry, answers.declined.?.session);
-            if (missed.call) try refreshStale(entry, answers.call.?.session);
-            refreshed = true;
-        }
+    fn readPicked(entry: *const Entry, capacity: action_domain.Capacity, comptime runner: tool_record.Runner) !PickWork(runner).Result {
+        const Query = PickWork(runner);
+        var storage: Query.Scratch = .{};
+        var query: Query = .{ .store = entry.store, .capacity = capacity, .scratch = &storage };
+        return transition.run(entry, Query, &query, .{});
     }
 
     pub fn sendAgentMessage(self: *Store, binding: ActionAttemptBinding, target: []const u8, faults: Faults) !command_domain.SendResult {
@@ -2830,7 +2828,7 @@ pub const Store = struct {
 
     fn startAgentHeld(self: *Store, binding: ActionAttemptBinding, caller: []const u8, task: []const u8, attached: bool, configuration: *content_custody.Configuration, committed: ?MessageCommitted, initial_skills: ?*const skills_domain.Initial, captured: ?*const skills_domain.MessageCapture, choice: ?ModelConnectionChoice, faults: Faults) !AgentStart {
         var result_buffer: [tool_record.HostToolSet.max_refusal_message_bytes]u8 = undefined;
-        return transition.apply(self, command_domain.StartAgent, .{
+        return (try transition.apply(self, command_domain.StartAgent, .{
             .io = self.io,
             .served = self.servedSet(),
             .tools = self.hostTools(),
@@ -2844,7 +2842,7 @@ pub const Store = struct {
             .captured = captured,
             .choice = choice,
             .result_buffer = &result_buffer,
-        }, faults);
+        }, faults)).?;
     }
 
     pub fn findTools(self: *Store, binding: ActionAttemptBinding, arena: std.mem.Allocator, words: *const @import("../find_tools_words.zig").FindTools, refusal: ?[]const u8, faults: Faults) !bool {
@@ -2904,7 +2902,7 @@ pub const Store = struct {
         const entry = try enter(self, .none);
         defer entry.release();
         return entry.finish(Ordinary.none, switch (runner) {
-            inline .bash, .mcp, .read_image, .github_pr_watch, .timer => |action_runner| readPicked(&entry, capacity, ReadyAction, action_domain.nextAction, .{action_runner}),
+            inline .bash, .mcp, .read_image, .github_pr_watch, .timer => |action_runner| readPicked(&entry, capacity, action_runner),
             .core, .provider, .app, .imported => unreachable,
         });
     }
@@ -3329,6 +3327,7 @@ pub const Store = struct {
             .batch = self.settlementBatch(),
             .imported = if (imported) |*item| item else null,
         } };
+        defer settlement.deinit();
         return entry.finishTransaction(Ordinary.model_success, faults, transition.run(&entry, Settle, &settlement, faults));
     }
 
@@ -3783,15 +3782,88 @@ pub fn enter(self: *Store, trace: EntryTrace) error{StoreFenced}!Entry {
     return entry;
 }
 
-fn batchControl(self: *Store, control: write_batch.Control) !void {
-    switch (control) {
-        inline else => |which| try self.engine.control(which),
-    }
+pub fn PickWork(comptime runner: tool_record.Runner) type {
+    const Ready = readiness_domain.Ready;
+    const Gate = connection_pause.Gate;
+    return struct {
+        const Self = @This();
+        pub const rounds = transition.rounds(.{
+            .pick = .{.always},
+            .refresh = .{ .paged, error.TurnReadFailed },
+            .retry = .{.branch},
+            .fallback = .{.branch},
+        });
+        pub const round_budget = 1;
+        pub const commit: transition.Commit = .none;
+        pub const begin: ?rounds.At = null;
+        pub const Result = if (runner == .core) ?CoreWork else ?ReadyAction;
+        pub const Scratch = struct {
+            selection: action_domain.CoreSelection = .{},
+            answers: Ready.Answers = undefined,
+            refresh: ?Ready.Queued = null,
+        };
+
+        store: *Store,
+        capacity: action_domain.Capacity,
+        scratch: *Self.Scratch,
+        picks: ?action_domain.Picks = null,
+        missed: action_domain.Picks.Miss = .{},
+
+        pub fn failed(t: *Self) void {
+            if (t.scratch.refresh != null) t.store.identities().ready.distrust();
+        }
+
+        pub fn step(t: *Self, r: *transition.Round(Self), ran: ?rounds.At) !transition.Next(Self) {
+            const ready = &t.store.identities().ready;
+            const scratch = t.scratch;
+            const selection = &scratch.selection;
+            switch (ran orelse return t.pick(r, .pick)) {
+                .refresh => {
+                    try ready.settle(scratch.refresh, t.store.servedSet());
+                    scratch.refresh = null;
+                },
+                .pick, .retry, .fallback => {
+                    if (t.picks) |chosen| t.missed = chosen.missed(selection.ready, selection.declined);
+                    if (!t.missed.any()) return .{ .done = try selection.selected(runner) };
+                    if (ran == .retry) {
+                        ready.distrust();
+                        return t.pick(r, .fallback);
+                    }
+                },
+            }
+            const session = if (t.missed.declined) session: {
+                t.missed.declined = false;
+                break :session scratch.answers.declined.?.session;
+            } else if (t.missed.call) session: {
+                t.missed.call = false;
+                break :session scratch.answers.call.?.session;
+            } else return t.pick(r, .retry);
+            scratch.refresh = ready.queueStale(r, session);
+            return .{ .round = .refresh };
+        }
+
+        fn pick(t: *Self, r: *transition.Round(Self), at: rounds.At) transition.Next(Self) {
+            const store = t.store;
+            const ready = &store.identities().ready;
+            const answers = ready.answers(store.shard().slice, Gate.of(store.servedSet(), store.connectionPauses()), false, t.capacity);
+            t.scratch.answers = answers;
+            t.missed = .{};
+            t.picks = if (ready.current(store.recordedGeneration())) .{
+                .call = if (answers.call) |pick_key| pick_key.key else null,
+                .declined = if (runner == .core and answers.declined != null) answers.declined.?.key else null,
+            } else null;
+            const chosen = if (t.picks) |*keys| keys else null;
+            const selection = &t.scratch.selection;
+            if (runner == .core) selection.queue(r, t.capacity, chosen) else selection.queueRunner(r, t.capacity, chosen);
+            return .{ .round = at };
+        }
+    };
 }
 
-const BatchExecutor = struct {
+pub const BatchExecutor = struct {
     store: *Store,
     follow: ?*Store.PreflightRead = null,
+    failure: ?EngineFailure = null,
 
     pub fn apply(executor: *BatchExecutor, state: write_batch.State) void {
         executor.store.shard().batch = state;
@@ -3809,7 +3881,9 @@ const BatchExecutor = struct {
     }
 
     pub fn control(executor: *BatchExecutor, which: write_batch.Control) !void {
-        try batchControl(executor.store, which);
+        switch (which) {
+            inline else => |control_kind| try executor.store.engine.control(control_kind),
+        }
     }
 
     pub fn inTransaction(executor: *BatchExecutor) bool {
@@ -3820,9 +3894,84 @@ const BatchExecutor = struct {
         executor.store.shard().transaction.second = 0;
     }
 
-    pub fn reload(executor: *BatchExecutor) !void {
+    pub fn sendRollback(executor: *BatchExecutor, which: write_batch.Control) !bool {
+        if (executor.store.engine == .mysql) return executor.store.engine.mysql.sendRollback(which);
+        try executor.control(which);
+        return false;
+    }
+
+    pub fn receiveRollback(executor: *BatchExecutor, which: write_batch.Control) !void {
+        if (executor.failure) |err| return err;
+        try executor.store.engine.mysql.receiveRollback(which);
+    }
+
+    fn loadIdentities(self: *Store) !void {
+        const columns: std.EnumSet(Identity) = .full;
+        if (try sendIdentities(self, columns)) try self.engine.awaitAnswer();
+        try receiveIdentities(self, columns);
+    }
+
+    fn sendIdentities(self: *Store, columns: std.EnumSet(Identity)) !bool {
+        if (self.engine.batches() and columns.count() != 0) {
+            inline for (comptime std.enums.values(Identity)) |column| if (columns.contains(column)) {
+                const Ceiling = IdentityCeiling(column);
+                if (!try self.engine.fits(Ceiling, &Ceiling.Args{}, 0, false)) return error.StatementFailed;
+                try self.engine.bind(null, Ceiling, &Ceiling.Args{}, 0);
+            };
+            self.engine.noteIdentityPass();
+            try self.engine.sendPass();
+            return true;
+        }
+        return false;
+    }
+
+    fn receiveIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
+        if (columns.count() == 0) return;
+        if (self.engine.batches()) try self.engine.receivePass();
+        errdefer self.engine.finishPass() catch {};
+        inline for (comptime std.enums.values(Identity)) |column| if (columns.contains(column)) {
+            const Ceiling = IdentityCeiling(column);
+            const statement = try self.engine.statementFor(Ceiling, false);
+            defer self.engine.endStatement(statement);
+            if (!(self.engine.nextRow(statement) catch false)) return error.IdentityReadFailed;
+            var row: Ceiling.Row = undefined;
+            try self.engine.decodeRow(Ceiling.Row, statement, &row, null);
+            const reserved = if (column == .birth_id) @max(row.pending, row.reserved) else 0;
+            self.identities().next.set(column, @max(row.mark orelse return error.IdentityReadFailed, row.ceiling, reserved) + 1);
+        };
+        try self.engine.finishPass();
+        self.shard().transaction.taken = .empty;
+        self.engine.trackIssued(&self.identities().next.values);
+    }
+
+    pub fn sendReload(executor: *BatchExecutor) !bool {
         const store = executor.store;
-        try loadIdentities(store, store.shard().transaction.taken);
+        return sendIdentities(store, store.shard().transaction.taken);
+    }
+
+    pub fn receiveReload(executor: *BatchExecutor) !void {
+        if (executor.failure) |err| return err;
+        const store = executor.store;
+        try receiveIdentities(store, store.shard().transaction.taken);
+    }
+
+    pub fn startRollback(executor: *BatchExecutor, faults: Faults) write_batch.Undo {
+        executor.store.touchedSessions().rolledBack();
+        return .start(executor, executor.store.shard().batch, faults.rollback_failure);
+    }
+
+    pub fn answered(executor: *BatchExecutor) bool {
+        if (executor.failure != null) return true;
+        return executor.store.engine.answered() catch |err| {
+            executor.failure = err;
+            return true;
+        };
+    }
+
+    pub fn awaitAnswer(executor: *BatchExecutor) void {
+        executor.store.engine.awaitAnswer() catch |err| {
+            executor.failure = err;
+        };
     }
 
     fn finishGroup(executor: *BatchExecutor, offer: ?write_batch.Group, forced: CommitCause) bool {
@@ -3844,17 +3993,9 @@ const BatchExecutor = struct {
     pub fn finishCommit(executor: *BatchExecutor) !void {
         const store = executor.store;
         if (store.engine != .mysql) return store.engine.control(.commit);
-        try store.engine.mysql.queueCommit();
-        var closing: GroupCommit = .{ .engine = &store.engine };
-        var survey: SurveyPass = undefined;
-        survey.prepare(store, null, executor.follow);
-        defer survey.deinit();
-        closing.sendPass();
-        closing.awaitAnswer();
-        closing.receivePass(survey.tail());
-        survey.complete(closing.failure != null, executor.follow);
-        if (closing.failure) |err| return err;
-        if (store.identities().survey.kept == .fresh) store.identities().survey.kept = .ready;
+        var closing: GroupCommit = undefined;
+        try closing.start(store, executor.follow);
+        return transition.drive(EngineFailure!void, &closing);
     }
 
     pub fn finishFailure(executor: *BatchExecutor, err: anyerror) void {
@@ -3872,41 +4013,49 @@ const BatchExecutor = struct {
     }
 };
 
-const GroupCommit = struct {
-    engine: *Engine,
-    failure: ?anyerror = null,
+pub const GroupCommit = struct {
+    executor: BatchExecutor,
+    survey: SurveyPass = undefined,
+    delay: transition.Delay = .{},
 
-    pub fn sendPass(closing: *GroupCommit) void {
-        closing.engine.sendPass() catch |err| {
-            closing.failure = err;
+    pub fn start(closing: *GroupCommit, store: *Store, follow: ?*Store.PreflightRead) !void {
+        closing.* = .{ .executor = .{ .store = store, .follow = follow } };
+        try store.engine.mysql.queueCommit();
+        closing.survey.prepare(store, null, follow);
+        store.engine.sendPass() catch |err| {
+            closing.executor.failure = err;
         };
+        closing.delay.hold();
+    }
+
+    pub fn advance(closing: *GroupCommit) transition.Progress(EngineFailure!void) {
+        if (closing.delay.pending() or !closing.answered()) return .pending;
+        return .{ .done = closing.receive() };
     }
 
     pub fn answered(closing: *GroupCommit) bool {
-        if (closing.failure != null) return true;
-        return closing.engine.answered() catch |err| {
-            closing.failure = err;
-            return true;
-        };
+        return closing.executor.answered();
     }
 
     pub fn awaitAnswer(closing: *GroupCommit) void {
-        if (closing.failure == null) closing.engine.awaitAnswer() catch |err| {
-            closing.failure = err;
-        };
+        closing.executor.awaitAnswer();
     }
 
-    pub fn receivePass(closing: *GroupCommit, tail: ?store_access.Tail) void {
-        const engine = closing.engine;
-        if (closing.failure == null) engine.receivePass() catch |err| {
-            closing.failure = err;
+    fn receive(closing: *GroupCommit) EngineFailure!void {
+        defer closing.survey.deinit();
+        const store = closing.executor.store;
+        if (closing.executor.failure == null) store.engine.receivePass() catch |err| {
+            closing.executor.failure = err;
         };
-        if (closing.failure == null) if (tail) |reads| {
+        if (closing.executor.failure == null) if (closing.survey.tail()) |reads| {
             _ = reads.step(reads.context);
         };
-        engine.finishPass() catch |err| {
-            if (closing.failure == null) closing.failure = err;
+        store.engine.finishPass() catch |err| {
+            if (closing.executor.failure == null) closing.executor.failure = err;
         };
+        closing.survey.complete(closing.executor.failure != null, closing.executor.follow);
+        if (closing.executor.failure) |err| return err;
+        if (store.identities().survey.kept == .fresh) store.identities().survey.kept = .ready;
     }
 };
 
@@ -4083,7 +4232,7 @@ fn recoverRerun(context: *anyopaque) bool {
     const mysql = &self.engine.mysql;
     if (mysql.recover()) {
         self.shard().transaction.second = 0;
-        loadIdentities(self, .full) catch |err| {
+        BatchExecutor.loadIdentities(self) catch |err| {
             _ = @errorName(fence(self, err));
             return false;
         };
@@ -4176,7 +4325,7 @@ pub fn activityPageForTesting(self: *Store, request: activity_read.ActivityPage)
     return page;
 }
 
-pub const Identity = enum { turn_id, operation_id, action_id, content_id, created_seq, command_seq, admission_id, tool_record_id, tool_set_id, inbox_id, outbox_id };
+pub const Identity = enum { turn_id, operation_id, action_id, content_id, birth_id, command_seq, admission_id, tool_record_id, tool_set_id, inbox_id, outbox_id };
 comptime {
     const values = std.enums.values(Identity);
     if (values.len != store_schema.issued_identities.len) @compileError("Identity and the store row's marks differ: a new identity is a Store format step");
@@ -4292,19 +4441,24 @@ pub fn takeIdentity(self: *Store, comptime column: Identity) error{ IdentityExha
     return value;
 }
 
+pub fn activateMailForTesting(self: *Store) !void {
+    try reloadIdentitiesForTesting(self);
+    self.testing_mail = true;
+}
+
 pub fn reloadIdentitiesForTesting(self: *Store) !void {
-    try loadIdentities(self, .full);
+    try BatchExecutor.loadIdentities(self);
 }
 
 fn IdentityCeiling(comptime column: Identity) type {
     @setEvalBranchQuota(400_000);
     const name = @tagName(column);
     const issued = store_schema.issued_identities[@backingInt(column)];
-    const reservation = if (column == .created_seq) ",(SELECT coalesce(max(target_seq),0) FROM session_create) AS reserved" else "";
+    const reservation = if (column == .birth_id) ",(SELECT coalesce(max(target_seq),0) FROM session_create) AS pending,(SELECT coalesce(max(birth_id),0) FROM birth_reservation) AS reserved" else "";
     return rsql.Read(.{
         .sql = "SELECT coalesce(max(" ++ name ++ "),0) AS ceiling,(SELECT max(m." ++ issued.mark() ++ ") FROM store_lane m) AS mark" ++ reservation ++ " FROM " ++ issued.table,
         .Args = struct {},
-        .Row = if (column == .created_seq) struct { ceiling: u64, mark: ?u64, reserved: u64 } else struct { ceiling: u64, mark: ?u64 },
+        .Row = if (column == .birth_id) struct { ceiling: u64, mark: ?u64, pending: u64, reserved: u64 } else struct { ceiling: u64, mark: ?u64 },
         .cardinality = .one,
     });
 }
@@ -4322,35 +4476,10 @@ pub const IdentityMarks = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
-    if (self.engine.batches()) {
-        inline for (comptime std.enums.values(Identity)) |column| if (columns.contains(column)) {
-            const Ceiling = IdentityCeiling(column);
-            try self.engine.bind(null, Ceiling, &Ceiling.Args{}, 0);
-        };
-        if (columns.count() != 0) self.engine.noteIdentityPass();
-        try self.engine.startPass();
-    }
-    errdefer self.engine.finishPass() catch {};
-    inline for (comptime std.enums.values(Identity)) |column| if (columns.contains(column)) {
-        const Ceiling = IdentityCeiling(column);
-        const statement = try self.engine.statementFor(Ceiling, false);
-        defer self.engine.endStatement(statement);
-        if (!(self.engine.nextRow(statement) catch false)) return error.IdentityReadFailed;
-        var row: Ceiling.Row = undefined;
-        try self.engine.decodeRow(Ceiling.Row, statement, &row, null);
-        const reserved = if (column == .created_seq) row.reserved else 0;
-        self.identities().next.set(column, @max(row.mark orelse return error.IdentityReadFailed, row.ceiling, reserved) + 1);
-    };
-    try self.engine.finishPass();
-    self.shard().transaction.taken = .empty;
-    self.engine.trackIssued(&self.identities().next.values);
-}
-
 pub fn rollbackAfterError(self: *Store, faults: Faults) !void {
-    self.touchedSessions().rolledBack();
     var executor: BatchExecutor = .{ .store = self };
-    try write_batch.executeRollback(&executor, self.shard().batch, faults.rollback_failure);
+    var undo = executor.startRollback(faults);
+    while (try undo.advance(&executor)) executor.awaitAnswer();
 }
 
 pub fn readUnixMilliseconds(io: std.Io) !i64 {

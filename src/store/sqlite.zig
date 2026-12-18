@@ -407,3 +407,17 @@ fn readCell(statement: *c.sqlite3_stmt, column: c_int) error{CorruptStore}!sqlit
         else => .null,
     };
 }
+
+pub fn migrationHash(database: *c.sqlite3, enable: bool) !void {
+    const callback = if (enable) &upgradeSha256 else null;
+    if (c.sqlite3_create_function_v2(database, "rui_upgrade_sha256", 1, c.SQLITE_UTF8 | c.SQLITE_DETERMINISTIC, null, callback, null, null, null) != c.SQLITE_OK) return error.MigrationHashUnavailable;
+}
+
+fn upgradeSha256(context: ?*c.sqlite3_context, _: c_int, argv: [*c]?*c.sqlite3_value) callconv(.c) void {
+    const bytes: [*c]const u8 = @ptrCast(c.sqlite3_value_blob(argv[0]));
+    const length = c.sqlite3_value_bytes(argv[0]);
+    if (bytes == null or length < 0) return c.sqlite3_result_null(context);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes[0..@intCast(length)], &digest, .{});
+    c.sqlite3_result_blob(context, &digest, digest.len, transient.destructor);
+}

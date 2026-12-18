@@ -420,18 +420,18 @@ pub fn noteIdentityPass(self: *Mysql) void {
     if (is_test) self.state.testing_shape.identity_passes += 1;
 }
 
-pub fn fits(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failure!bool {
+pub fn fits(self: *Mysql, comptime S: type, args: *const S.Args, now: i64, may_stream: bool) Failure!bool {
     try self.check();
     const bound: literal.Bound = .{ .now = now, .served = self.state.served, .pauses = self.state.pauses };
     const n = try literal.length(S.mysql, S.Args, args, bound);
     if (self.state.long_query) return false;
-    const room = self.state.connection.batchRoom();
+    const room = self.state.connection.batchRoom() -| if (self.state.begin == .pending) begin_sql.len else 0;
     if (comptime prepared.eligible(S)) {
         const s = self.state;
         const preparing = prepared.For(S).preparing(s.generation, &s.prepares_building);
         if (!(preparing and cannotPrepare(s)) and try prepared.length(S, args, bound, &s.connection, preparing) <= room) return true;
     }
-    return self.state.connection.batchLen() == 0 or n + 1 <= room;
+    return (may_stream and self.state.connection.batchLen() == 0) or n + 1 <= room;
 }
 
 pub const Lane = mysql_open.Lane;
@@ -570,22 +570,12 @@ fn bindText(self: *Mysql, comptime S: type, args: *const S.Args, bound: literal.
     }
 }
 
-fn rollBackGroup(self: *Mysql) Failure!void {
-    const s = self.state;
-    if (is_test) s.testing_shape.controls += 1;
-    s.connection.query("ROLLBACK") catch return self.lost();
-    _ = self.stepWrite() catch return self.lost();
-    s.endTransaction();
-    s.rerunnable = false;
-    if (metrics.enabled) s.counters.group_rollbacks += 1;
-    s.failure = error.GroupRolledBack;
-    return error.GroupRolledBack;
-}
+const begin_sql = "START TRANSACTION;";
 
 fn appendControls(self: *Mysql) Failure!void {
     const s = self.state;
     if (s.begin == .pending) {
-        s.connection.batch().writeAll("START TRANSACTION;") catch return error.BindFailed;
+        s.connection.batch().writeAll(begin_sql) catch return error.BindFailed;
         s.prefix_results += 1;
         s.begin = .buffered;
     }
@@ -843,15 +833,53 @@ pub fn endStatement(self: *Mysql) void {
     self.state.statement_done = false;
 }
 
+pub fn sendRollback(self: *Mysql, which: engine.Control) Failure!bool {
+    const s = self.state;
+    if (s.failure) |err| {
+        if (fences(err)) return err;
+        s.failure = null;
+    }
+    s.pass_failure = null;
+    try self.discardBatch();
+    if (track_groups) s.group.control(which);
+    switch (which) {
+        .rollback => if (s.begin != .sent) {
+            s.endTransaction();
+            return false;
+        },
+        .rollback_to => {
+            const wrote = s.joined == .sent;
+            s.joined = s.joined.after(.leave);
+            if (!wrote) return false;
+        },
+        else => unreachable,
+    }
+    if (is_test) s.testing_shape.controls += 1;
+    s.connection.query("ROLLBACK") catch return self.lost();
+    return true;
+}
+
+pub fn receiveRollback(self: *Mysql, which: engine.Control) Failure!void {
+    const s = self.state;
+    _ = self.stepWrite() catch return if (which == .rollback_to) self.lost() else error.CanonicalRollbackFailed;
+    s.endTransaction();
+    if (which == .rollback_to) {
+        s.rerunnable = false;
+        if (metrics.enabled) s.counters.group_rollbacks += 1;
+        s.failure = error.GroupRolledBack;
+        return error.GroupRolledBack;
+    }
+}
+
 pub fn control(self: *Mysql, comptime which: engine.Control) Failure!void {
     if (comptime which == .rollback or which == .rollback_to) {
-        if (self.state.failure) |err| {
-            if (fences(err)) return err;
-            self.state.failure = null;
+        if (try self.sendRollback(which)) {
+            try self.awaitAnswer();
+            try self.receiveRollback(which);
         }
-        self.state.pass_failure = null;
-        try self.discardBatch();
-    } else try self.check();
+        return;
+    }
+    try self.check();
     if (track_groups) self.state.group.control(which);
     switch (which) {
         .begin => {
@@ -868,36 +896,18 @@ pub fn control(self: *Mysql, comptime which: engine.Control) Failure!void {
             self.state.joined = self.state.joined.after(.leave);
             return;
         },
-        .rollback => if (self.state.begin != .sent) {
-            self.state.endTransaction();
-            return;
-        },
-        .rollback_to => {
-            const wrote = self.state.joined == .sent;
-            self.state.joined = self.state.joined.after(.leave);
-            if (!wrote) return;
-            return self.rollBackGroup();
-        },
         else => {},
     }
     if (which == .commit) {
+        if (self.state.long_query or self.state.connection.batchLen() != 0) {
+            try self.startPass();
+            try self.finishPass();
+        }
         try self.queueCommit();
         try self.startPass();
         return self.finishPass();
     }
-    try self.appendControls();
-    if (self.state.connection.batchLen() != 0) {
-        try self.startPass();
-        try self.finishPass();
-    }
-    const text = comptime switch (which) {
-        .rollback => "ROLLBACK",
-        else => unreachable,
-    };
-    if (is_test) self.state.testing_shape.controls += 1;
-    self.state.connection.query(text) catch return self.lost();
-    _ = self.stepWrite() catch return error.CanonicalRollbackFailed;
-    if (which == .rollback) self.state.endTransaction();
+    unreachable;
 }
 
 pub fn noteTicketAsk(self: *Mysql) void {
@@ -918,10 +928,7 @@ pub fn queueCommit(self: *Mysql) Failure!void {
     }
     try self.check();
     std.debug.assert(self.state.begin != .none and self.state.commit_result == 0);
-    if (self.state.long_query or self.state.connection.batchLen() != 0) {
-        try self.startPass();
-        try self.finishPass();
-    }
+    if (self.state.long_query or self.state.connection.batchLen() != 0) return error.StatementFailed;
     try self.appendControls();
     writeSave(self.state) catch return error.BindFailed;
     self.state.fence_result = self.state.prefix_results + 1;

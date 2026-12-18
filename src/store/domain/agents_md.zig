@@ -149,23 +149,29 @@ pub const Saving = struct {
         return false;
     }
 
-    pub fn importNext(saving: *Saving, a: anytype, faults: store_core.Faults) !?Capture {
+    pub const Imported = union(enum) { more, done: ?Capture };
+
+    pub fn importNext(saving: *Saving, a: anytype, faults: store_core.Faults) !Imported {
         if (faults.content_import) return error.InjectedContentImportFailure;
         const candidate = &saving.candidates[saving.next];
         const skip = if (saving.session != null) !try admits(saving.found) else saving.repeats(candidate);
+        const id = if (skip) null else try content.ContentCopy.saveSequential(a, &saving.body, candidate.text) orelse return .more;
         saving.next += 1;
-        if (skip) return null;
-        return .{
+        return .{ .done = .{
             .kind = .agents_md,
             .name_or_directory = candidate.directory,
-            .content_id = try content.importSequential(a, &saving.body, candidate.text),
+            .content_id = id orelse return .{ .done = null },
             .bytes = saving.body.length,
-        };
+        } };
     }
 
-    pub fn save(saving: *Saving, a: anytype, faults: store_core.Faults) !void {
-        const capture = try saving.importNext(a, faults) orelse return;
+    pub fn save(saving: *Saving, a: anytype, faults: store_core.Faults) !bool {
+        const capture = switch (try saving.importNext(a, faults)) {
+            .more => return false,
+            .done => |result| result orelse return true,
+        };
         try insert(a, saving.session.?, capture.name_or_directory, capture.content_id, capture.bytes);
+        return true;
     }
 };
 

@@ -174,7 +174,7 @@ const Existing = struct {
 };
 
 pub const Save = struct {
-    pub const rounds = transition.rounds(.{ .facts = .{.always} });
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .entries = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(_: *const Save) transition.Owner {
@@ -199,7 +199,9 @@ pub const Save = struct {
             return .{ .round = .facts };
         }
         const generation = std.math.add(u64, if (t.previous) |p| p.generation else 0, 1) catch return error.CorruptStore;
-        for (t.input.entries) |entry| {
+        const capacity = @import("../pass_plan.zig").capacity(.write);
+        const page = if (r.batchesContent()) t.input.entries[0..@min(t.input.entries.len, capacity)] else t.input.entries;
+        for (page) |entry| {
             const args: FactArgs = .{
                 .id = entry.id,
                 .context_window = entry.context_window,
@@ -212,6 +214,8 @@ pub const Save = struct {
             if (old.*) r.write(update_fact, args) else r.write(insert_fact, args);
             old.* = true;
         }
+        t.input.entries = t.input.entries[page.len..];
+        if (r.batchesContent() and page.len + 2 > capacity) return .{ .round = .entries };
         const args: SourceArgs = .{ .etag = t.input.etag, .generation = generation };
         r.write(update_source, args);
         return .commit;

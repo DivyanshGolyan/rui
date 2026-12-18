@@ -2824,13 +2824,24 @@
                       },
                       "input": {
                         "$ref": "#/components/schemas/AvailableContent"
+                      },
+                      "diagnostic": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/components/schemas/DiagnosticRow"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
                       }
                     },
                     "required": [
                       "content",
                       "presentation",
                       "call",
-                      "input"
+                      "input",
+                      "diagnostic"
                     ],
                     "additionalProperties": false
                   }
@@ -2961,6 +2972,29 @@
                             "type": "null"
                           }
                         ]
+                      },
+                      "timer_source": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/components/schemas/TimerSource"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "chatgpt": {
+                        "type": "boolean"
+                      },
+                      "diagnostic": {
+                        "anyOf": [
+                          {
+                            "$ref": "#/components/schemas/DiagnosticRow"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
                       }
                     },
                     "required": [
@@ -2970,7 +3004,10 @@
                       "ending",
                       "code",
                       "content",
-                      "report"
+                      "report",
+                      "timer_source",
+                      "chatgpt",
+                      "diagnostic"
                     ],
                     "additionalProperties": false
                   }
@@ -6235,6 +6272,66 @@
           "effect",
           "status",
           "declaration"
+        ],
+        "additionalProperties": false
+      },
+      "DiagnosticRow": {
+        "type": "object",
+        "properties": {
+          "observed_at": {
+            "$ref": "#/components/schemas/Decimal"
+          },
+          "owner": {
+            "type": "string",
+            "enum": [
+              "model",
+              "attempted",
+              "unattempted",
+              "legacy_terminal"
+            ]
+          },
+          "id": {
+            "$ref": "#/components/schemas/Decimal"
+          },
+          "occurrence": {
+            "$ref": "#/components/schemas/Decimal"
+          },
+          "retry_due_ms": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Decimal"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "claimed": {
+            "type": "boolean"
+          },
+          "settled": {
+            "type": "boolean"
+          },
+          "evidence": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DiagnosticEvidence"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "observed_at",
+          "owner",
+          "id",
+          "occurrence",
+          "retry_due_ms",
+          "claimed",
+          "settled",
+          "evidence"
         ],
         "additionalProperties": false
       },
@@ -17527,6 +17624,26 @@
         },
         "required": [
           "rui_start_error"
+        ],
+        "additionalProperties": false
+      },
+      "TimerSource": {
+        "type": "object",
+        "properties": {
+          "action_id": {
+            "$ref": "#/components/schemas/Decimal"
+          },
+          "ordinal": {
+            "$ref": "#/components/schemas/Decimal"
+          },
+          "settings_revision": {
+            "$ref": "#/components/schemas/Decimal"
+          }
+        },
+        "required": [
+          "action_id",
+          "ordinal",
+          "settings_revision"
         ],
         "additionalProperties": false
       },

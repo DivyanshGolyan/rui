@@ -40,7 +40,8 @@ test "model fact refresh reads existence once before batched writes" {
                 try storage.saveModelFacts(entries, "\"batch\"");
                 const shape = RoundMeter.QueryShape.snapshot(&storage).since(before);
                 std.debug.print("model facts: {d} entries, {d} Access rounds\n", .{ count, rounds.taken() });
-                try std.testing.expectEqual(@as(u16, 2), rounds.taken());
+                const pages: u16 = if (case.engine == .mysql) count / @import("../pass_plan.zig").capacity(.write) else 0;
+                try std.testing.expectEqual(2 + pages, rounds.taken());
                 if (case.engine == .mysql) {
                     const fact_and_source_writes = count + 1;
                     const write_passes = (fact_and_source_writes + 11) / 12;
@@ -314,4 +315,27 @@ test "saved model facts replace generations and hide removed ids" {
             for ([_][]const u8{ "a", "b", "c" }) |id| try std.testing.expect(try storage.modelFact(id) == null);
         }
     }.run);
+}
+
+test "model facts publish once across the queue boundary and update a repeated ID" {
+    const width = comptime @import("../pass_plan.zig").capacity(.write);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try @import("../mysql_testing.zig").openLive(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    var ids: [width + 1][32]u8 = undefined;
+    var entries: [width + 1]@import("../../model_catalog.zig").Entry = undefined;
+    for (&entries, &ids, 0..) |*entry, *id, i| entry.* = .{
+        .id = try std.fmt.bufPrint(id, "model-{d}", .{i % width}),
+        .context_window = @intCast(i + 1),
+        .efforts = .{},
+        .openai_listed = true,
+    };
+    for ([_]usize{ width - 2, width - 1, width, width + 1 }, 1..) |count, generation| {
+        try storage.saveModelFacts(entries[0..count], null);
+        try std.testing.expectEqual(generation, (try storage.readModelCatalogSource()).?.generation);
+        const expected: u32 = if (count > width) width + 1 else 1;
+        try std.testing.expectEqual(@as(?u32, expected), (try storage.modelFact(entries[0].id)).?.context_window);
+    }
 }

@@ -285,9 +285,59 @@ pub const MessageReads = struct {
     text: content_domain.Import,
 };
 
-fn readMessage(a: anytype, command: *const content_custody.MessageCommand, reads: *MessageReads) void {
-    lookupCommand(a, command.key.slice(), &reads.saved);
-}
+const birth_claim = @import("birth_claim.zig");
+const protocol = @import("../session_mail.zig");
+const transport = @import("mail.zig");
+
+pub const CreatePlan = struct {
+    selected: @FieldType(birth_claim.Selection, "fresh"),
+    offer: ?tool_set.AppOffer = null,
+    frozen: ?*const configuration_domain.Creation = null,
+    task_id: ?u64 = null,
+    payload: union {
+        importing: skills_domain.ImportingBound,
+        posting: struct { value: content_domain.Import, bytes: []const u8 },
+    } = undefined,
+    posted: ?protocol.Address = null,
+
+    fn prepare(plan: *CreatePlan, configuration: *const content_custody.Configuration) !void {
+        if (configuration.parent.state != .value or !configuration.parent.value.eql(&plan.selected.sender.ref)) return error.CorruptStore;
+        plan.* = .{ .selected = plan.selected, .offer = plan.offer };
+    }
+
+    fn publish(plan: *CreatePlan, r: anytype, reads: *const configuration_domain.ConfigurationReads, key: []const u8, digest: [32]u8, source: creation_domain.Source, action: ?creation_domain.Action) !void {
+        const arena = r.declarationArena();
+        const frozen = plan.frozen orelse return error.CorruptStore;
+        const sender = plan.selected.sender;
+        const address = try transport.Posts.issue(r, .{ .from = sender, .to = .{ .ref = frozen.birth.ref, .id = frozen.birth.seq } });
+        const request = try frozen.reservation(arena, .{
+            .sender = .{ .ref = sender.ref, .seq = sender.id },
+            .outbox_id = address.id,
+            .source = source,
+            .command_key = key,
+            .input_digest = digest,
+            .task_content_id = plan.task_id,
+            .action = action,
+            .captures = if (source == .configure) &.{} else plan.payload.importing.captures.items,
+        });
+        const bytes = try @import("frozen_creation.zig").encode(arena, request);
+        plan.payload = .{ .posting = .{ .bytes = bytes, .value = .ofBytes(bytes, true) } };
+        birth_claim.claim(r, request);
+        try reads.registerBirth(r, request.key.sender, &request.key.target, request.parent() != null);
+        plan.posted = address;
+    }
+
+    fn post(plan: *CreatePlan, r: anytype) !bool {
+        const posting = &plan.payload.posting;
+        const id = try content_domain.ContentCopy.saveBytes(r, &posting.value, posting.bytes) orelse return false;
+        const posts = try r.declarationArena().create(transport.Posts);
+        posts.* = .{};
+        try posts.append(plan.posted.?, .create, .{ .content = id });
+        posts.post(r);
+        if (r.faults().before_commit) return error.InjectedCommitFailure;
+        return true;
+    }
+};
 
 pub const Configuring = struct {
     reads: configuration_domain.ConfigurationReads,
@@ -301,6 +351,7 @@ const ConfigureState = struct {
 };
 
 pub const SubmitMessage = struct {
+    pub const pass: transition.Pass = .wide;
     pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{
         .facts = .{.always},
@@ -312,23 +363,31 @@ pub const SubmitMessage = struct {
         .saved_loaded = .{.branch},
         .loaded_source = .{.branch},
         .loaded = .{.branch},
+        .payload = .{.paged},
         .app_set = .{.branch},
-        .app_texts = .{.branch},
+        .app_texts = .{.paged},
         .app_records = .{.branch},
         .creation = .{.paged},
-        .catalog = .{.branch},
+        .catalog = .{.paged},
+        .publication = .{.branch},
         .text = .{.branch},
-        .failure = .{.branch},
+        .failure = .{.paged},
         .input = .{.paged},
         .skill = .{.paged},
+        .post = .{.paged},
     });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn needsWidePass(t: *const SubmitMessage) bool {
+        return t.input.command.configuration != null;
+    }
     pub fn owner(t: *const SubmitMessage) transition.Owner {
+        if (t.input.plan) |plan| return transition.ownerOf(&plan.selected.sender.ref);
         return transition.ownerOf(t.input.command.session.slice());
     }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct {
+        plan: ?*CreatePlan = null,
         io: std.Io,
         served: *const provider_route.Served,
         tools: *const store_core.HostTools,
@@ -370,6 +429,12 @@ pub const SubmitMessage = struct {
     pending: enum { accepted, rejected } = .accepted,
     refusal_diagnostic: u64 = 0,
 
+    fn post(t: *SubmitMessage, r: *transition.Round(SubmitMessage)) !transition.Next(SubmitMessage) {
+        const plan = t.input.plan.?;
+        if (!try plan.post(r)) return .{ .round = .post };
+        return .commit;
+    }
+
     pub fn step(t: *SubmitMessage, r: *transition.Round(SubmitMessage), ran: ?rounds.At) !transition.Next(SubmitMessage) {
         const at = ran orelse return t.start(r);
         switch (at) {
@@ -381,28 +446,30 @@ pub const SubmitMessage = struct {
                     else => unreachable,
                 });
             },
+            .payload => return t.apply(r, .payload),
             .app_set => return t.apply(r, .app_set),
             .app_texts => return t.apply(r, .app_texts),
             .app_records => return t.apply(r, .app_records),
             .creation => return t.apply(r, .creation),
             .catalog => return t.apply(r, .catalog),
+            .publication => return t.apply(r, .publication),
             .text => {
-                const applied = t.applied.?;
-                t.head = applied.head;
-                return t.admit(r, applied);
+                return t.admit(r);
             },
             .failure => return t.rejectDiagnosed(r),
             .input => return t.continueInput(r),
             .skill => return t.saveSkill(r),
+            .post => return t.post(r),
         }
     }
 
     noinline fn rejectDiagnosed(t: *SubmitMessage, r: *transition.Round(SubmitMessage)) !transition.Next(SubmitMessage) {
-        return t.reject(r, try t.later.failure.import(r, r.faults()));
+        return t.reject(r, try t.later.failure.import(r, r.faults()) orelse return .{ .round = .failure });
     }
 
     noinline fn saveSkill(t: *SubmitMessage, r: *transition.Round(SubmitMessage)) !transition.Next(SubmitMessage) {
-        try t.later.skills.save(r, r.faults());
+        const saved = if (t.input.plan) |plan| try plan.payload.importing.save(r, r.faults()) else try t.later.skills.save(r, r.faults());
+        if (!saved) return .{ .round = .skill };
         return t.saveSkills(r);
     }
 
@@ -427,9 +494,12 @@ pub const SubmitMessage = struct {
         if (t.input.parts_saving) |saving| {
             if (try saving.step(r, t.input.io, r.faults()) != .round) return error.ContentChanged;
         }
-        readMessage(r, command, message);
+        if (t.input.plan) |plan| {
+            try plan.prepare(&command.configuration.?);
+            message.saved = null;
+        } else lookupCommand(r, command.key.slice(), &message.saved);
         if (command.configuration) |*configuration| {
-            try configuration_domain.prepareConfiguration(r, "", configuration, t.creation, t.input.tools);
+            try configuration_domain.prepareConfiguration(r, "", configuration, t.creation, t.input.tools, t.input.plan != null);
         } else {
             readTarget(r, command.session.slice(), &t.target);
             if (t.input.import_step) |own| own.queueNext(r, command.session.slice(), &t.import_next);
@@ -492,9 +562,9 @@ pub const SubmitMessage = struct {
             },
             .restore_and_admit => {
                 archive_membership.restore(r, t.head);
-                return t.admit(r, null);
+                return t.admit(r);
             },
-            .admit => return t.admit(r, null),
+            .admit => return t.admit(r),
         }
     }
 
@@ -571,6 +641,8 @@ pub const SubmitMessage = struct {
             .configuration = &t.input.command.configuration.?,
             .initial_skills = t.input.initial_skills,
             .saved = &t.later.saved,
+            .reserved_ref = if (t.input.plan) |plan| plan.selected.candidate else null,
+            .app_offer = if (t.input.plan) |plan| plan.offer else null,
             .receipt = t.input.receipt,
         };
     }
@@ -594,18 +666,17 @@ pub const SubmitMessage = struct {
     }
 
     noinline fn apply(t: *SubmitMessage, r: *transition.Round(SubmitMessage), ran: ?configuration_domain.ApplyRound) !transition.Next(SubmitMessage) {
-        const applied = switch (try configuration_domain.applyStep(r, &t.request(r), r.faults(), t.creation, ran)) {
+        switch (try configuration_domain.applyStep(r, &t.request(r), r.faults(), t.creation, ran)) {
             .round => |round| return .{ .round = switch (round) {
                 inline else => |tag| @field(rounds.At, @tagName(tag)),
             } },
-            .accepted => |value| value,
-            .frozen => unreachable,
-        };
-        t.applied = applied;
-        if (t.input.parts_saving != null) {
-            t.head = applied.head;
-            return t.admit(r, applied);
+            .accepted => |value| {
+                t.applied = value;
+                t.head = value.head;
+            },
+            .frozen => |value| t.input.plan.?.frozen = value,
         }
+        if (t.input.parts_saving != null) return t.admit(r);
         content_domain.lookup(r, &t.reads().text);
         return .{ .round = .text };
     }
@@ -621,12 +692,11 @@ pub const SubmitMessage = struct {
     fn reject(t: *SubmitMessage, r: *transition.Round(SubmitMessage), outcome_id: ?u64) !transition.Next(SubmitMessage) {
         t.refusal_diagnostic = outcome_id orelse 0;
         t.pending = .rejected;
-        if (t.input.parts_saving != null) return t.continueInput(r);
-        if (t.input.command.configuration != null) {
+        if (t.input.parts_saving == null and t.input.command.configuration != null) {
             content_domain.lookup(r, &t.reads().text);
             return .{ .round = .input };
         }
-        return t.finishRefusal(r, try content_parts.Saving.saveSealed(r, t.input.io, &t.reads().text, &t.input.command.text, r.faults()));
+        return t.continueInput(r);
     }
 
     fn continueInput(t: *SubmitMessage, r: *transition.Round(SubmitMessage)) !transition.Next(SubmitMessage) {
@@ -636,8 +706,9 @@ pub const SubmitMessage = struct {
                 .saved => |saved| if (t.pending == .rejected) try t.finishRefusal(r, saved.content_id) else try t.admitSaved(r, saved.content_id, saved.sized()),
             };
         }
-        std.debug.assert(t.pending == .rejected);
-        return t.finishRefusal(r, try content_parts.Saving.saveSealed(r, t.input.io, &t.reads().text, &t.input.command.text, r.faults()));
+        const text = &t.reads().text;
+        const id = try content_parts.Saving.saveSealed(r, t.input.io, text, &t.input.command.text, r.faults()) orelse return .{ .round = .input };
+        return if (t.pending == .rejected) t.finishRefusal(r, id) else t.admitSaved(r, id, text.sized());
     }
 
     fn finishRefusal(t: *SubmitMessage, r: *transition.Round(SubmitMessage), content_id: u64) !transition.Next(SubmitMessage) {
@@ -650,18 +721,19 @@ pub const SubmitMessage = struct {
         return .commit;
     }
 
-    noinline fn admit(t: *SubmitMessage, r: *transition.Round(SubmitMessage), configured: ?*const configuration_domain.Applied) !transition.Next(SubmitMessage) {
-        _ = configured;
+    noinline fn admit(t: *SubmitMessage, r: *transition.Round(SubmitMessage)) !transition.Next(SubmitMessage) {
         t.pending = .accepted;
-        if (t.input.parts_saving != null) return t.continueInput(r);
-        const command = t.input.command;
-        const text_id = try content_parts.Saving.saveSealed(r, t.input.io, &t.reads().text, &command.text, r.faults());
-        return t.admitSaved(r, text_id, t.reads().text.sized());
+        return t.continueInput(r);
     }
 
     noinline fn admitSaved(t: *SubmitMessage, r: *transition.Round(SubmitMessage), text_id: u64, sized: Sized) !transition.Next(SubmitMessage) {
         const command = t.input.command;
         const message = t.reads();
+        if (t.input.plan) |plan| {
+            plan.task_id = text_id;
+            plan.payload = .{ .importing = try .init(r.declarationArena(), boundOf(t.input.captured)) };
+            return t.saveSkills(r);
+        }
         const configured: ?*const configuration_domain.Applied = if (command.configuration != null) t.applied.? else null;
         t.answer = .{ .accepted = true };
         const admission_id = try admitPerson(r, &t.head, command.key.slice(), text_id, &message.digest, configured, &t.answer, skillTotals(t.input.captured), sized);
@@ -672,6 +744,11 @@ pub const SubmitMessage = struct {
     }
 
     fn saveSkills(t: *SubmitMessage, r: *transition.Round(SubmitMessage)) !transition.Next(SubmitMessage) {
+        if (t.input.plan) |plan| {
+            if (plan.payload.importing.lookupNext(r)) return .{ .round = .skill };
+            try plan.publish(r, t.creation, t.input.command.key.slice(), t.reads().digest, .message, null);
+            return t.post(r);
+        }
         if (t.later.skills.lookupNext(r)) return .{ .round = .skill };
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
@@ -688,6 +765,7 @@ pub const SubmitMessage = struct {
     }
 
     pub fn committed(t: *SubmitMessage) Result {
+        if (t.input.plan) |plan| if (plan.posted != null) return;
         const command = t.input.command;
         if (t.admission_id == 0) {
             t.input.reply.* = t.rejectedReply(t.rejection, false);
@@ -755,9 +833,9 @@ pub const Reply = struct {
 pub const SendResult = union(enum) { stopped, failed, queued: peer.Address };
 
 const session_birth = rsql.Read(.{
-    .sql = "SELECT created_seq FROM session WHERE session_ref=?1",
+    .sql = "SELECT birth_id FROM session WHERE session_ref=?1",
     .Args = struct { session: []const u8 },
-    .Row = struct { created_seq: u64 },
+    .Row = struct { birth_id: u64 },
     .cardinality = .optional,
 });
 
@@ -766,7 +844,7 @@ pub fn targetBirth(a: anytype, target: []const u8) !?u64 {
     var found: session_birth.Result = null;
     a.read(session_birth, .{ .session = target }, &found);
     try a.run();
-    return if (found) |row| row.created_seq else null;
+    return if (found) |row| row.birth_id else null;
 }
 
 fn unknownSession(buffer: []u8, target: []const u8) ![]const u8 {
@@ -774,14 +852,14 @@ fn unknownSession(buffer: []u8, target: []const u8) ![]const u8 {
 }
 
 pub const SendAgentMessage = struct {
-    pub const rounds = transition.rounds(.{ .facts = .{.always}, .unknown = .{.branch} });
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .unknown = .{.branch}, .payload = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(_: *const SendAgentMessage) transition.Owner {
         return .chosen;
     }
     pub const begin: ?rounds.At = .facts;
-    pub const Input = struct { binding: action_domain.ActionAttemptBinding, target: []const u8, birth: ?u64 };
+    pub const Input = struct { binding: action_domain.ActionAttemptBinding, target: []const u8, birth: ?u64, message: ?[]const u8 = null };
     pub const Result = SendResult;
     pub const Ordinary = store_core.Ordinary.action_attempt;
     pub const Guards = Ordinary;
@@ -797,6 +875,10 @@ pub const SendAgentMessage = struct {
     pub fn step(t: *SendAgentMessage, r: *transition.Round(SendAgentMessage), ran: ?rounds.At) !transition.Next(SendAgentMessage) {
         const binding = t.input.binding;
         const at = ran orelse {
+            if (r.usesSessionMail()) {
+                t.outcome = .ofBytes(t.input.message orelse return error.CorruptStore, false);
+                content_domain.lookup(r, &t.outcome);
+            }
             const names: action_domain.CoreNames = .of();
             r.read(action_domain.sending_facts, names.args(.{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .turn_id = binding.turn_id }), &t.facts);
             return .{ .round = .facts };
@@ -805,14 +887,32 @@ pub const SendAgentMessage = struct {
         if (caller.tool != .message_agent) return error.StaleActionAttemptBinding;
         r.own(&caller.session.ref);
         if (caller.stopped) return .{ .done = .stopped };
-        if (at == .facts) {
+        if (at != .unknown) {
             const birth = t.input.birth orelse return t.lookupRefusal(r);
-            t.address = .{ .sender = try .from(&caller.session.ref), .sender_seq = caller.created_seq, .target = try .from(t.input.target), .target_seq = birth, .id = try r.identity(.outbox_id) };
+            const message_id = if (r.usesSessionMail()) id: {
+                if (r.faults().content_import) return error.InjectedContentImportFailure;
+                break :id try content_domain.ContentCopy.saveBytes(r, &t.outcome, t.input.message.?) orelse return .{ .round = .payload };
+            } else null;
+            t.address = .{ .sender = try .from(&caller.session.ref), .sender_seq = caller.birth_id, .target = try .from(t.input.target), .target_seq = birth, .id = try r.identity(.outbox_id) };
             try action_domain.claimPeerAction(r, binding, caller.session, t.address.id);
-            peer.queueMessage(r, t.address, binding.action_id);
+            if (message_id) |id| {
+                r.resetDeclarations();
+                const arena = r.declarationArena();
+                const posts = try arena.create(transport.Posts);
+                posts.* = .{};
+                const request: MessagePost = .{
+                    .binding = binding,
+                    .content_id = id,
+                    .digest = t.outcome.digest,
+                    .length = t.outcome.length,
+                };
+                const pair: protocol.Pair = .{ .from = .{ .ref = caller.session.ref, .id = caller.birth_id }, .to = .{ .ref = t.address.target.bytes, .id = birth } };
+                try posts.append(.{ .pair = pair, .id = t.address.id }, .message, .{ .small = .{ .bytes = try codec.encode(arena, &request) } });
+                posts.post(r);
+            } else peer.queueMessage(r, t.address, binding.action_id);
         } else {
             const id = try content_parts.Saving.saveBytes(r, &t.outcome, t.text, r.faults());
-            try action_domain.queueResolution(r, binding, caller.session, .failed, id, t.outcome.sized(), .call_line, caller.background);
+            try action_domain.queueLocalResolution(r, binding, caller.session, .refused(id, t.outcome.sized()), caller.background, null);
         }
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
@@ -934,7 +1034,7 @@ fn messageOutcome(buffer: []u8, target: []const u8, reply: *const Reply) ![]cons
 
 pub const ReceiveAgentMessage = struct {
     pub const path: transition.Path = .edge;
-    pub const rounds = transition.rounds(.{ .facts = .{.always}, .skill = .{.paged} });
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .payload = .{.paged}, .skill = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(t: *const ReceiveAgentMessage) transition.Owner {
@@ -966,47 +1066,38 @@ pub const ReceiveAgentMessage = struct {
             return .{ .round = .facts };
         };
         switch (at) {
-            .facts => {
+            .facts, .payload => {
                 if (try scratch.receipts.reply(mail) != null) return .{ .done = .replayed };
-                try t.decide(r);
+                if (!try t.decide(r)) return .{ .round = .payload };
                 r.peerChanged();
             },
-            .skill => try scratch.skills.save(r, r.faults()),
+            .skill => if (!try scratch.skills.save(r, r.faults())) return .{ .round = .skill },
         }
         if (scratch.skills.lookupNext(r)) return .{ .round = .skill };
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
     }
 
-    fn decide(t: *ReceiveAgentMessage, r: *transition.Round(ReceiveAgentMessage)) !void {
+    fn decide(t: *ReceiveAgentMessage, r: *transition.Round(ReceiveAgentMessage)) !bool {
         const mail = t.input.mail;
         const key = mail.local_key.slice();
         const reach = reachTarget(mail.target(), key, if (t.receiver) |*row| row else null);
-        switch (reach) {
-            .refuse => |code| return t.refuse(r, switch (code) {
-                .invalid_session_reference, .unknown_session => .unknown_session,
-                .session_archiving => .session_archiving,
-                .session_importing => .session_importing,
-            }),
-            .admit, .restore_and_admit => {},
-        }
-        if (t.input.scratch.receipts.local != null) return t.refuse(r, .command_key_taken);
-        if (failedSkill(t.input.captured)) |failure| return t.refuse(r, switch (failure.code) {
-            inline else => |code| @field(MessageRefusal, @tagName(code)),
-        });
+        if (messageRejection(reach, t.input.scratch.receipts.local != null, t.input.captured)) |reason| return t.refuse(r, reason);
+        if (r.faults().content_import) return error.InjectedContentImportFailure;
+        const text_id = try content_domain.ContentCopy.saveBytes(r, &t.content, t.bytes) orelse return false;
         const receiver = &t.receiver.?.session;
         if (reach == .restore_and_admit) archive_membership.restore(r, receiver.*);
-        const text_id = try content_parts.Saving.saveBytes(r, &t.content, t.bytes, r.faults());
-        const admission_id = try admitFromSession(r, mail.row.origin_ref.slice(), receiver, key, text_id, &mailDigest(mail), null, &.{ .accepted = true }, skillTotals(t.input.captured), t.content.sized());
-        t.input.scratch.skills = .of(admission_id, receiver, boundOf(t.input.captured));
+        t.input.scratch.skills = try admitAgentMessage(r, mail.row.origin_ref.slice(), receiver, key, text_id, &mailDigest(mail), t.input.captured, t.content.sized());
+        return true;
     }
 
-    fn refuse(t: *ReceiveAgentMessage, r: *transition.Round(ReceiveAgentMessage), code: MessageRefusal) !void {
+    fn refuse(t: *ReceiveAgentMessage, r: *transition.Round(ReceiveAgentMessage), code: MessageRefusal) !bool {
         const mail = t.input.mail;
         const key = if (t.input.scratch.receipts.local != null) mail.key.slice() else mail.local_key.slice();
         const diagnostic = if (code.needsDiagnostic()) try content_parts.Saving.saveBytes(r, &t.content, t.bytes, r.faults()) else null;
         try t.refusal.code.set(@tagName(code));
         try queueCommand(r, key, .message, mail.target(), &mailDigest(mail), null, diagnostic, &t.refusal, .{});
+        return true;
     }
 
     pub fn committed(_: *const ReceiveAgentMessage) Result {
@@ -1014,16 +1105,206 @@ pub const ReceiveAgentMessage = struct {
     }
 };
 
+const codec = @import("frozen_creation.zig");
+
+const MessagePost = struct {
+    binding: action_domain.ActionAttemptBinding,
+    content_id: u64,
+    length: u64,
+    digest: [32]u8,
+
+    pub fn validate(self: MessagePost) !void {
+        if (!validBinding(self.binding) or !validId(self.content_id)) return error.CorruptStore;
+    }
+};
+
+fn validBinding(binding: action_domain.ActionAttemptBinding) bool {
+    return validId(binding.action_id) and validId(binding.parent_operation_id) and validId(binding.turn_id);
+}
+
+const MessageAnswer = struct {
+    pub const wire_tag = 2;
+    request_id: u64,
+    binding: action_domain.ActionAttemptBinding,
+    refusal: ?MessageRefusal,
+    diagnostic: ?[]const u8,
+
+    pub fn validate(self: MessageAnswer) !void {
+        if (!validId(self.request_id) or !validBinding(self.binding)) return error.CorruptStore;
+        const needs = if (self.refusal) |reason| reason.needsDiagnostic() else false;
+        if ((self.diagnostic != null) != needs) return error.CorruptStore;
+        if (self.diagnostic) |bytes| if (bytes.len > 120) return error.CorruptStore;
+    }
+
+    fn result(self: MessageAnswer) !Reply {
+        var reply: Reply = .{ .accepted = self.refusal == null, .present = self.refusal != .unknown_session, .reply_code = try .from(if (self.refusal) |code| @tagName(code) else "delivered") };
+        if (self.diagnostic) |bytes| {
+            reply.diagnostic = .{ .len = @intCast(bytes.len) };
+            @memcpy(reply.diagnostic.?.bytes[0..bytes.len], bytes);
+        }
+        return reply;
+    }
+};
+
+fn admitAgentMessage(
+    r: anytype,
+    sender: []const u8,
+    receiver: *const rsql.SessionHead,
+    key: []const u8,
+    text_id: u64,
+    digest: *const [32]u8,
+    captured: ?*const skills_domain.MessageCapture,
+    sized: Sized,
+) !skills_domain.SavingBound {
+    const admission_id = try admitFromSession(r, sender, receiver, key, text_id, digest, null, &.{ .accepted = true }, skillTotals(captured), sized);
+    return .of(admission_id, receiver, boundOf(captured));
+}
+
+fn messageRejection(reach: message_admission.Reach, occupied: bool, captured: ?*const skills_domain.MessageCapture) ?MessageRefusal {
+    switch (reach) {
+        .refuse => |code| return switch (code) {
+            .invalid_session_reference, .unknown_session => .unknown_session,
+            .session_archiving => .session_archiving,
+            .session_importing => .session_importing,
+        },
+        .admit, .restore_and_admit => {},
+    }
+    if (occupied) return .command_key_taken;
+    if (failedSkill(captured)) |failure| return switch (failure.code) {
+        inline else => |code| @field(MessageRefusal, @tagName(code)),
+    };
+    return null;
+}
+
+const occupied_key = rsql.Read(.{
+    .sql = "SELECT EXISTS(SELECT 1 FROM command WHERE command_key=?1) AS occupied",
+    .Args = struct { key: []const u8 },
+    .Row = struct { occupied: bool },
+    .cardinality = .one,
+});
+
+pub const MessageDelivery = struct {
+    request: MessagePost = undefined,
+    parent: target_session.Result = null,
+    existing: occupied_key.Result = undefined,
+    key_buf: [idempotency_key.max_bytes]u8 = undefined,
+    key: []const u8 = undefined,
+    content: content_domain.Import = undefined,
+    skills: skills_domain.SavingBound = .{},
+    answer: MessageAnswer = undefined,
+    claim: action_domain.claimed_action.Result = null,
+    stopped: turn_domain.stopped_turn.Result = null,
+    text: []const u8 = undefined,
+    buffer: [160]u8 = undefined,
+
+    pub fn isReply(bytes: []const u8) bool {
+        return bytes.len > 0 and bytes[0] == MessageAnswer.wire_tag;
+    }
+
+    pub fn stage(self: *MessageDelivery, r: anytype, batch: transport.Batch, ran: ?transport.Stage, captured: ?*const skills_domain.MessageCapture) !transport.Stage {
+        const head = &batch.items()[0];
+        if (head.value != .small or head.value.small != .bytes) return error.CorruptStore;
+        const bytes = head.value.small.bytes;
+        const address = &head.address;
+        if (head.kind == .reply) return self.finish(r, address, bytes, ran);
+        const target = &address.pair.to;
+        if (ran == null) {
+            self.request = try codec.decode(r.declarationArena(), bytes, MessagePost);
+            if (head.gone) return self.reply(r, batch, address.id, .unknown_session, null);
+            self.key = try std.fmt.bufPrint(&self.key_buf, idempotency_key.reserved_prefix ++ "message_agent/{d}", .{self.request.binding.action_id});
+            r.read(occupied_key, .{ .key = self.key }, &self.existing);
+            r.read(target_session, .{ .session = &target.ref, .birth = target.id }, &self.parent);
+            self.content = .{ .length = self.request.length, .digest = self.request.digest, .private = false };
+            content_domain.lookup(r, &self.content);
+            return .metadata;
+        }
+        if (ran == .metadata) {
+            const reach = reachTarget(&target.ref, self.key, if (self.parent) |*row| row else null);
+            if (messageRejection(reach, self.existing.occupied, captured)) |failure| return self.reply(r, batch, address.id, failure, captured);
+            const session = &self.parent.?.session;
+            if (reach == .restore_and_admit) archive_membership.restore(r, session.*);
+            const id = try content_parts.Saving.saveRetained(&self.content, self.request.content_id, r.faults());
+            self.skills = try admitAgentMessage(r, &address.pair.from.ref, session, self.key, id, &content_string.digest(self.key), captured, self.content.sized());
+        } else if (!try self.skills.save(r, r.faults())) return .effects;
+        if (self.skills.lookupNext(r)) return .effects;
+        return self.reply(r, batch, address.id, null, null);
+    }
+
+    fn reply(self: *MessageDelivery, r: anytype, batch: transport.Batch, id: u64, refusal: ?MessageRefusal, captured: ?*const skills_domain.MessageCapture) !transport.Stage {
+        const value: MessageAnswer = .{ .binding = self.request.binding, .request_id = id, .refusal = refusal, .diagnostic = if (refusal != null and refusal.?.needsDiagnostic()) @import("../../excerpt.zig").bytePrefix(failedSkill(captured).?.bytes, 120) else null };
+        try batch.reply(r, 0, .{ .small = .{ .bytes = try codec.encode(r.declarationArena(), &value) } });
+        return .done;
+    }
+
+    fn finish(self: *MessageDelivery, r: anytype, address: *const protocol.Address, bytes: []const u8, ran: ?transport.Stage) !transport.Stage {
+        const issuer = &address.pair.to;
+        const target = &address.pair.from.ref;
+        if (ran == null) {
+            self.answer = try codec.decode(r.declarationArena(), bytes, MessageAnswer);
+            const binding = self.answer.binding;
+            r.read(action_domain.claimed_action, .{ .action_id = binding.action_id, .sender = &issuer.ref, .birth = issuer.id, .outbox_id = self.answer.request_id, .name_digest = content_string.digest("message_agent") }, &self.claim);
+            self.text = try messageOutcome(&self.buffer, target, &try self.answer.result());
+            self.content = .ofBytes(self.text, false);
+            content_domain.lookup(r, &self.content);
+            return .metadata;
+        }
+        const claim = self.claim orelse return error.CorruptStore;
+        const binding = self.answer.binding;
+        if (binding.turn_id != claim.turn_id.get() or binding.parent_operation_id != claim.parent_operation_id.get()) return error.CorruptStore;
+        if (ran == .metadata) {
+            r.read(turn_domain.stopped_turn, .{ .turn_id = claim.turn_id.get(), .resolving_action_id = binding.action_id }, &self.stopped);
+            return .effects;
+        }
+        try action_domain.queueLocalResolution(r, binding, claim.session, .{
+            .code = if (self.answer.refusal == null) .succeeded else .failed,
+            .content_id = try content_parts.Saving.saveBytes(r, &self.content, self.text, r.faults()),
+            .sized = self.content.sized(),
+            .shown = if (self.answer.refusal == .unknown_session) .call_line else .{ .outcome = .sent("Messaged ", target) },
+        }, claim.background, .{ .outbox_id = self.answer.request_id, .stopped = self.stopped });
+        return .done;
+    }
+};
+
+const OutcomeFacts = struct {
+    outcome_code: Bounded(outcome_code.max_bytes),
+    outcome_content_id: ?u64,
+    digest: ?[32]u8,
+    byte_length: ?u64,
+    outcome_report_code: ?Bounded(failure_report.max_part_bytes),
+    outcome_report_message: ?Bounded(failure_report.max_stored_bytes),
+    outcome_report_code_cut: bool,
+    outcome_report_message_cut: bool,
+    stopped: bool,
+    confirmation: bool,
+};
+
+const ending_columns = "t.outcome_code,t.outcome_content_id,c.digest,c.byte_length," ++ turn_domain.report_columns ++ "," ++
+    "EXISTS(SELECT 1 FROM command st WHERE st.selected_turn_id=t.turn_id) AS stopped," ++
+    TurnOutcome.confirmsParentSql("t") ++ " AS confirmation ";
+
 const ending_facts = rsql.Read(.{
-    .sql = "SELECT t.outcome_code,t.outcome_content_id,c.digest,c.byte_length," ++ turn_domain.report_columns ++ "," ++
-        "EXISTS(SELECT 1 FROM command st WHERE st.selected_turn_id=t.turn_id) AS stopped," ++
-        TurnOutcome.confirmsParentSql("t") ++ " AS confirmation " ++
+    .sql = "SELECT " ++ ending_columns ++
         "FROM turn t JOIN session child ON child.session_ref=t.session_ref JOIN session_state child_state ON child_state.session_ref=child.session_ref " ++ content_domain.Field.join("c", "t.outcome_content_id") ++
-        "WHERE t.turn_id=?1 AND child.session_ref=?2 AND child.created_seq=?3 AND t.outcome_code IS NOT NULL",
+        "WHERE t.turn_id=?1 AND child.session_ref=?2 AND child.birth_id=?3 AND t.outcome_code IS NOT NULL",
     .Args = struct { turn_id: u64, origin: Bounded(session_id.bytes), birth: u64 },
+    .Row = OutcomeFacts,
+    .cardinality = .optional,
+});
+
+const closing = rsql.Read(.{
+    .sql = "SELECT s.birth_id,s.parent_ref,s.parent_seq,t.operation_id,t.outcome_at,m.admitted_at," ++ ending_columns ++
+        "FROM turn t JOIN session s ON s.session_ref=t.session_ref JOIN admission m ON m.session_ref=t.session_ref AND m.admission_id=t.first_admission_id " ++ content_domain.Field.join("c", "t.outcome_content_id") ++
+        "WHERE t.turn_id=?1 AND t.session_ref=?2 AND t.outcome_code IS NOT NULL",
+    .Args = struct { turn_id: u64, sender: []const u8 },
     .Row = struct {
+        birth_id: rsql.Positive,
+        parent_ref: ?Bounded(session_id.bytes),
+        parent_seq: ?rsql.Positive,
+        operation_id: rsql.Positive,
+        outcome_at: rsql.Positive,
+        admitted_at: rsql.Positive,
         outcome_code: Bounded(outcome_code.max_bytes),
-        outcome_content_id: ?rsql.Positive,
+        outcome_content_id: ?u64,
         digest: ?[32]u8,
         byte_length: ?u64,
         outcome_report_code: ?Bounded(failure_report.max_part_bytes),
@@ -1033,8 +1314,47 @@ const ending_facts = rsql.Read(.{
         stopped: bool,
         confirmation: bool,
     },
-    .cardinality = .optional,
+    .cardinality = .one,
 });
+
+pub const FrozenResult = struct {
+    origin: protocol.Birth,
+    operation: u64,
+    turn: u64,
+    at: u64,
+    since: u64,
+    facts: OutcomeFacts,
+
+    pub fn validate(self: *const FrozenResult) !void {
+        if (!session_id.valid(&self.origin.ref) or !validId(self.origin.id) or !validId(self.turn) or !validId(self.operation) or !validId(self.at) or !validId(self.since)) return error.CorruptStore;
+        const f = &self.facts;
+        if (f.outcome_content_id) |id| if (!validId(id)) return error.CorruptStore;
+        if ((f.digest == null) != (f.byte_length == null) or (f.digest != null and f.outcome_content_id == null)) return error.CorruptStore;
+        const outcome = try TurnOutcome.decode(f.outcome_code.slice(), if (f.outcome_content_id) |id| @intCast(id) else null);
+        if (f.confirmation and (!f.stopped or outcome != .cancelled)) return error.CorruptStore;
+        _ = try outcome.decodeReport(&.{ .code = f.outcome_report_code, .message = f.outcome_report_message, .code_cut = f.outcome_report_code_cut, .message_cut = f.outcome_report_message_cut });
+    }
+};
+
+pub const Publication = struct {
+    pub const Read = closing;
+    pair: protocol.Pair = undefined,
+    buf: [2048]u8 = undefined,
+    bytes: []const u8 = undefined,
+    held: content_domain.Import = undefined,
+
+    pub fn freeze(self: *Publication, sender: [session_id.bytes]u8, turn: u64, row: *const Read.Row) !bool {
+        const parent = row.parent_ref orelse return false;
+        var value: FrozenResult = .{ .origin = .{ .ref = sender, .id = row.birth_id.get() }, .turn = turn, .operation = row.operation_id.get(), .at = row.outcome_at.get(), .since = row.admitted_at.get(), .facts = undefined };
+        inline for (comptime std.meta.fieldNames(OutcomeFacts)) |name| @field(value.facts, name) = @field(row, name);
+        try value.validate();
+        var arena: std.heap.FixedBufferAllocator = .init(&self.buf);
+        self.bytes = @import("frozen_creation.zig").encode(arena.allocator(), &value) catch return error.CorruptStore;
+        self.held = .ofBytes(self.bytes, true);
+        self.pair = .{ .from = value.origin, .to = .{ .ref = parent.bytes, .id = rsql.Positive.optional(row.parent_seq) orelse return error.CorruptStore } };
+        return true;
+    }
+};
 
 const record_ending = rsql.Write(.{
     .sql = "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,message_delivered,applied_at,outcome) VALUES(?1,?2,?3,'ending',?4,?5,1,@now,'applied')",
@@ -1042,8 +1362,9 @@ const record_ending = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
+const input_update = "UPDATE session_inbox @index(session_inbox_source) SET message_delivered=1 WHERE target_ref=?1 AND kind='ending' AND source_id=?2 AND message_delivered=0";
 const complete_ending = rsql.Write(.{
-    .sql = "UPDATE session_inbox @index(session_inbox_source) SET message_delivered=1 WHERE target_ref=?1 AND kind='ending' AND source_id=?2 AND message_delivered=0",
+    .sql = input_update,
     .Args = struct { target: []const u8, turn: u64 },
     .expect = .{ .at_most = 1 },
 });
@@ -1084,7 +1405,7 @@ pub fn loadPayload(a: anytype, mail: *peer.Envelope) !void {
 }
 
 fn endingPayload(row: *const ending_facts.Row) !peer.Ending {
-    const outcome = try TurnOutcome.decode(row.outcome_code.slice(), if (row.outcome_content_id) |id| @intCast(id.get()) else null);
+    const outcome = try TurnOutcome.decode(row.outcome_code.slice(), if (row.outcome_content_id) |id| @intCast(id) else null);
     const information = message_admission.Information.fromCommand(row.confirmation);
     var payload: peer.Ending = .{ .wakes = information.wakes() };
     if (!payload.wakes) return payload;
@@ -1104,6 +1425,117 @@ fn endingPayload(row: *const ending_facts.Row) !peer.Ending {
     return payload;
 }
 
+const ResultAdmission = struct {
+    message: content_domain.Import = undefined,
+    skills: skills_domain.SavingBound = .{},
+
+    fn prepare(self: *ResultAdmission, r: anytype, payload: *const peer.Ending) void {
+        self.message = if (payload.answer) |answer| .{ .length = answer.length, .digest = answer.digest, .private = false } else .ofBytes(payload.text.slice(), false);
+        content_domain.lookup(r, &self.message);
+    }
+
+    fn admit(t: *ResultAdmission, r: anytype, payload: *const peer.Ending, parent: *const target_session.Row, sender: []const u8, key: []const u8, captured: ?*const skills_domain.MessageCapture) !void {
+        if (r.faults().content_import) return error.InjectedContentImportFailure;
+        const content_id = if (payload.content_id) |id| try content_parts.Saving.saveRetained(&t.message, id, r.faults()) else try content_parts.Saving.saveBytes(r, &t.message, payload.text.slice(), r.faults());
+        const digest = sentDigest("rui/core/child_ending/v1", &t.message.digest);
+        const admission_id = try admitFromSession(r, sender, &parent.session, key, content_id, &digest, null, &.{ .accepted = true }, skillTotals(captured), t.message.sized());
+        t.skills = .of(admission_id, &parent.session, boundOf(captured));
+    }
+};
+
+const finish_input = rsql.Write(.{
+    .sql = input_update ++ " AND position IS NOT NULL AND source_ref=?3",
+    .Args = struct { target: []const u8, turn: u64, source: []const u8 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+const dependency = rsql.Read(.{
+    .sql = "SELECT EXISTS(SELECT 1 FROM action_operation a @index(action_operation_open) WHERE a.session_ref=?1 AND a.resolved_at=0 AND a.peer_outbox_id IS NOT NULL) AS claimed," ++
+        "EXISTS(SELECT 1 FROM pending_child_result p WHERE p.target_ref=?1 AND p.target_birth=?2 AND p.source_ref=?3 AND p.source_birth=?4) AS earlier",
+    .Args = struct { target: []const u8, birth: u64, source: []const u8, child: u64 },
+    .Row = struct { claimed: bool, earlier: bool },
+    .cardinality = .one,
+});
+
+const retain_result = rsql.Write(.{
+    .sql = "INSERT INTO pending_child_result(target_ref,target_birth,source_ref,source_birth,turn_id,order_id,kind,frame_content_id,since) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+    .Args = struct { target: []const u8, birth: u64, source: []const u8, child: u64, turn: u64, id: u64, kind: protocol.Kind, content: u64, since: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+pub const ReceiveResult = struct {
+    draining: ?struct { turn: u64, since: u64 } = null,
+    blocked_by: dependency.Row = .{ .claimed = false, .earlier = false },
+    bytes: [2048]u8 = undefined,
+    saved: FrozenResult = undefined,
+    payload: peer.Ending = undefined,
+    receiver: target_session.Result = null,
+    admission: ResultAdmission = .{},
+    key_buf: [idempotency_key.max_bytes]u8 = undefined,
+    key: []const u8 = undefined,
+    admitting: bool = false,
+
+    pub fn stage(self: *ReceiveResult, r: anytype, address: *const protocol.Address, kind: protocol.Kind, handle: content_domain.Field.Present, ran: ?transport.Stage, captured: ?*const skills_domain.MessageCapture) !transport.Stage {
+        const meta = handle.metadata;
+        if (!meta.private or meta.form != 0 or meta.byte_length == 0 or meta.byte_length > self.bytes.len) return error.CorruptStore;
+        const bytes = self.bytes[0..meta.byte_length];
+        const target = &address.pair.to;
+        if (ran == null) {
+            try r.readRaw(handle.content_id, 0, bytes);
+            return .payload;
+        }
+        if (ran == .payload) {
+            if (!std.mem.eql(u8, &content_string.digest(bytes), &meta.digest)) return error.CorruptStore;
+            self.saved = try @import("frozen_creation.zig").decode(r.declarationArena(), bytes, FrozenResult);
+            if (kind != .event and !address.pair.from.eql(self.saved.origin)) return error.CorruptStore;
+            self.payload = try endingPayload(&self.saved.facts);
+            if (kind == .input and !self.payload.wakes) return error.CorruptStore;
+            if (self.draining) |held| {
+                if (!self.payload.wakes or held.turn != self.saved.turn or held.since != self.saved.since) return error.CorruptStore;
+            } else if (self.payload.wakes and kind != .event) {
+                r.read(dependency, .{ .target = &target.ref, .birth = target.id, .source = &self.saved.origin.ref, .child = self.saved.origin.id }, &self.blocked_by);
+            }
+            r.read(target_session, .{ .session = &target.ref, .birth = target.id }, &self.receiver);
+            if (self.payload.wakes and kind != .event) {
+                self.key = try std.fmt.bufPrint(&self.key_buf, idempotency_key.reserved_prefix ++ "result/{d}/{d}", .{ target.id, address.id });
+                self.admission.prepare(r, &self.payload);
+            }
+            return .effects;
+        }
+        if (self.admitting) {
+            if (!try self.admission.skills.save(r, r.faults())) return .effects;
+        } else {
+            const parent = if (self.receiver) |*row| row else return error.CorruptStore;
+            const wakes = self.payload.wakes and kind != .event;
+            if (wakes and (self.blocked_by.earlier or (parent.archive_state == .archiving and self.blocked_by.claimed))) {
+                r.write(retain_result, .{ .target = &target.ref, .birth = target.id, .source = &self.saved.origin.ref, .child = self.saved.origin.id, .turn = self.saved.turn, .id = address.id, .kind = kind, .content = handle.content_id, .since = self.saved.since });
+                r.obligationsChanged(parent.session);
+                return .done;
+            }
+            if (wakes) switch (reachTarget(&target.ref, self.key, parent)) {
+                .refuse => |code| return switch (code) {
+                    .session_archiving, .session_importing => .blocked,
+                    .invalid_session_reference, .unknown_session => error.CorruptStore,
+                },
+                .restore_and_admit => archive_membership.restore(r, parent.session),
+                .admit => {},
+            };
+            const origin = &self.saved.origin.ref;
+            if (kind == .input) {
+                r.write(finish_input, .{ .target = &target.ref, .turn = self.saved.turn, .source = origin });
+            } else {
+                const position = try (try r.positions(parent.session)).take(1);
+                try @import("mail_activity.zig").positionMail(r, &target.ref, position, .ending, origin, self.saved.turn, handle.content_id);
+            }
+            if (wakes) {
+                try self.admission.admit(r, &self.payload, parent, origin, self.key, captured);
+                self.admitting = true;
+            }
+        }
+        return if (self.admission.skills.lookupNext(r)) .effects else .done;
+    }
+};
+
 pub const DeliverChildEnding = struct {
     pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .skill = .{.paged} });
@@ -1122,8 +1554,7 @@ pub const DeliverChildEnding = struct {
     input: Input,
     receipt: DeliveryFacts = .{},
     receiver: target_session.Result = null,
-    message: content_domain.Import = undefined,
-    skills: skills_domain.SavingBound = .{},
+    admission: ResultAdmission = .{},
 
     pub fn step(t: *DeliverChildEnding, r: *transition.Round(DeliverChildEnding), ran: ?rounds.At) !transition.Next(DeliverChildEnding) {
         const mail = t.input.mail;
@@ -1132,8 +1563,7 @@ pub const DeliverChildEnding = struct {
             if (mail.row.kind == .owed) return .{ .round = .facts };
             readTarget(r, mail.target(), &t.receiver);
             if (mail.wakingEnding()) |payload| {
-                t.message = if (payload.answer) |answer| .{ .length = answer.length, .digest = answer.digest, .private = false } else .ofBytes(payload.text.slice(), false);
-                content_domain.lookup(r, &t.message);
+                t.admission.prepare(r, payload);
             }
             return .{ .round = .facts };
         };
@@ -1164,21 +1594,13 @@ pub const DeliverChildEnding = struct {
                     r.write(record_ending, .{ .id = try r.identity(.inbox_id), .target = mail.target(), .source = mail.row.origin_ref.slice(), .turn = turn, .position = position });
                     try peer.publish(r, mail.target(), turn, mail);
                 }
-                if (mail.wakingEnding()) |payload| try t.admit(r, payload, parent);
+                if (mail.wakingEnding()) |payload| try t.admission.admit(r, payload, parent, mail.row.origin_ref.slice(), mail.local_key.slice(), t.input.captured);
             },
-            .skill => try t.skills.save(r, r.faults()),
+            .skill => if (!try t.admission.skills.save(r, r.faults())) return .{ .round = .skill },
         }
-        if (t.skills.lookupNext(r)) return .{ .round = .skill };
+        if (t.admission.skills.lookupNext(r)) return .{ .round = .skill };
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
-    }
-
-    fn admit(t: *DeliverChildEnding, r: *transition.Round(DeliverChildEnding), payload: *const peer.Ending, parent: *const target_session.Row) !void {
-        if (r.faults().content_import) return error.InjectedContentImportFailure;
-        const content_id = if (payload.content_id) |id| try content_parts.Saving.saveRetained(&t.message, id, r.faults()) else try content_parts.Saving.saveBytes(r, &t.message, payload.text.slice(), r.faults());
-        const digest = sentDigest("rui/core/child_ending/v1", &t.message.digest);
-        const admission_id = try admitFromSession(r, t.input.mail.row.origin_ref.slice(), &parent.session, t.input.mail.local_key.slice(), content_id, &digest, null, &.{ .accepted = true }, skillTotals(t.input.captured), t.message.sized());
-        t.skills = .of(admission_id, &parent.session, boundOf(t.input.captured));
     }
 
     pub fn committed(_: *const DeliverChildEnding) Result {
@@ -1219,13 +1641,13 @@ pub const ModelConnectionChoice = struct {
     model: []const u8,
     connection: []const u8,
 
-    const Previous = current_model_connection_matches.Result;
+    pub const Previous = current_model_connection_matches.Result;
 
-    fn read(choice: ModelConnectionChoice, r: anytype, session: []const u8, previous: *Previous) void {
+    pub fn read(choice: ModelConnectionChoice, r: anytype, session: []const u8, previous: *Previous) void {
         r.read(current_model_connection_matches, .{ .session = session, .model = choice.model, .provider = choice.connection }, previous);
     }
 
-    fn apply(choice: ModelConnectionChoice, r: anytype, session: rsql.SessionHead, previous: Previous) void {
+    pub fn apply(choice: ModelConnectionChoice, r: anytype, session: rsql.SessionHead, previous: Previous) void {
         if (previous) |saved| {
             if (!saved.matches) r.write(update_model_connection_choice, .{ .session = session, .model = choice.model, .provider = choice.connection });
         } else {
@@ -1234,12 +1656,15 @@ pub const ModelConnectionChoice = struct {
     }
 };
 
-fn startedText(buffer: []u8, child: []const u8) []const u8 {
+pub fn startedText(buffer: []u8, child: []const u8) []const u8 {
     return std.fmt.bufPrint(buffer, "Started {s}.", .{child}) catch unreachable;
 }
 
-pub fn startAgentKey(buffer: *[idempotency_key.max_bytes]u8, action_id: u64) []const u8 {
-    return std.fmt.bufPrint(buffer, "rui.core/start_agent/{d}", .{action_id}) catch unreachable;
+const start_agent_format = "rui.core/start_agent/{d}";
+const start_agent_key_size = std.fmt.count(start_agent_format, .{@as(u64, std.math.maxInt(u64))});
+
+pub fn startAgentKey(buffer: []u8, action_id: u64) []const u8 {
+    return std.fmt.bufPrint(buffer, start_agent_format, .{action_id}) catch unreachable;
 }
 
 pub fn startAgentDigest(digest: *const [32]u8) [32]u8 {
@@ -1349,7 +1774,7 @@ const CreateProof = struct {
 
 pub const ReceiveCreate = struct {
     pub const path: transition.Path = .edge;
-    pub const rounds = transition.rounds(.{ .receipt = .{.always} });
+    pub const rounds = transition.rounds(.{ .receipt = .{.always}, .publication = .{.branch}, .install = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub const begin: ?rounds.At = .receipt;
@@ -1367,38 +1792,61 @@ pub const ReceiveCreate = struct {
     pub const Declined = error{};
 
     input: Input,
-    proof: CreateProof = .{},
-    answer: StoredAnswer = undefined,
+    work: union { proof: CreateProof, install: FrozenInstall, abort: StoredAnswer } = .{ .proof = .{} },
+    publication: configuration_domain.Publication = undefined,
 
     pub fn step(t: *ReceiveCreate, r: *transition.Round(ReceiveCreate), ran: ?rounds.At) !transition.Next(ReceiveCreate) {
         const id = t.input.identity;
         const command_key = id.command.command_key.slice();
         if (ran == null) {
             r.resetDeclarations();
-            r.read(target_command, .{ .key = command_key, .target = id.key.child() }, &t.proof.saved);
-            creation_domain.readOccupied(r, &id.key, &id.command, &t.proof.child);
+            r.read(target_command, .{ .key = command_key, .target = id.key.child() }, &t.work.proof.saved);
+            creation_domain.readOccupied(r, &id.key, &id.command, &t.work.proof.child);
             return .{ .round = .receipt };
         }
-        if (try t.proof.receipt(id)) |result| return .{ .done = result };
+        if (ran == .receipt) {
+            if (try t.work.proof.receipt(id)) |result| return .{ .done = result };
+        }
         switch (t.input.operation) {
             .replay => return error.CorruptStore,
             .abort => {
-                t.answer = .{ .accepted = false, .code = try .from("aborted") };
-                try queueCommand(r, command_key, id.kind(), id.key.child(), &id.command.input_digest, null, null, &t.answer, .{});
+                t.work = .{ .abort = .{ .accepted = false, .code = try .from("aborted") } };
+                try queueCommand(r, command_key, id.kind(), id.key.child(), &id.command.input_digest, null, null, &t.work.abort, .{});
             },
-            .install => |*payload| try t.install(r, payload),
+            .install => |*payload| {
+                if (ran == .receipt) {
+                    try t.publication.allocate(r, 1);
+                    return .{ .round = .publication };
+                }
+                if (ran == .publication) {
+                    t.work = .{ .install = try .start(r, payload.request, try t.publication.at(0)) };
+                    if (payload.task != null) return .{ .round = .install };
+                }
+                if (try t.work.install.next(r, payload.request, payload.task)) return .{ .round = .install };
+            },
         }
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
     }
 
-    fn install(t: *ReceiveCreate, r: *transition.Round(ReceiveCreate), payload: *const creation_domain.Frozen) !void {
+    pub fn committed(t: *const ReceiveCreate) Result {
+        return if (t.input.operation == .abort) .aborted else .applied;
+    }
+};
+
+pub const FrozenInstall = struct {
+    applied: *const configuration_domain.Applied,
+    admission: ?u64 = null,
+    answer: StoredAnswer = undefined,
+    cursor: usize = 0,
+    position: u64 = 0,
+
+    pub fn start(r: anytype, request: *const creation_domain.Request, sequence: configuration_domain.CreatedSeq) !FrozenInstall {
         const arena = r.declarationArena();
-        const request = payload.request;
         const frozen = configuration_domain.Creation.of(request);
         const applied = try arena.create(configuration_domain.Applied);
         applied.* = .{
-            .head = try frozen.install(r),
+            .head = try frozen.install(r, sequence),
             .session = try .from(&frozen.birth.ref),
             .revision = request.settings.revision,
             .codec = request.settings.codec,
@@ -1407,40 +1855,54 @@ pub const ReceiveCreate = struct {
             .instructions_updated = true,
             .beside = &request.settings,
         };
-        (try r.positions(applied.head)).new_leaf = true;
+        if (!r.usesSessionMail()) (try r.positions(applied.head)).new_leaf = true;
+        return .{ .applied = applied };
+    }
+
+    pub fn next(self: *FrozenInstall, r: anytype, request: *const creation_domain.Request, saved: ?content_parts.Saved) !bool {
+        const admission = self.admission orelse {
+            self.admission = try self.admit(r, request, saved);
+            return self.admission != null;
+        };
+        if (self.cursor == request.captures.len) return false;
+        const end = @min(request.captures.len, self.cursor + @import("../pass_plan.zig").capacity(.write));
+        for (request.captures[self.cursor..end]) |capture| switch (capture.kind) {
+            .skill => {
+                self.position += 1;
+                skills_domain.insertBound(r, self.applied.head, admission, self.position, capture.name_or_directory, capture.content_id);
+            },
+            .agents_md => try @import("agents_md.zig").insert(r, self.applied.head, capture.name_or_directory, capture.content_id, capture.bytes),
+        };
+        self.cursor = end;
+        return true;
+    }
+
+    fn admit(self: *FrozenInstall, r: anytype, request: *const creation_domain.Request, saved: ?content_parts.Saved) !?u64 {
+        const applied = self.applied;
+        const answer = &self.answer;
         const key = request.command_key.slice();
         const digest = &request.input_digest;
-        t.answer = .{ .accepted = true, .created = true, .revision = applied.revision };
-        const task = payload.task orelse {
-            return configuration_domain.queueConfiguredCommand(r, applied, key, .configure, digest, applied.instructions_id, applied.output_schema_id, &t.answer);
+        answer.* = .{ .accepted = true, .created = true, .revision = applied.revision };
+        const task = saved orelse {
+            try configuration_domain.queueConfiguredCommand(r, applied, key, .configure, digest, applied.instructions_id, applied.output_schema_id, answer);
+            return null;
         };
         var totals: sourced_input.Skills = .{ .count = 0, .bytes = 0 };
         for (request.captures) |capture| if (capture.kind == .skill) {
             totals.count += 1;
             totals.bytes += capture.bytes;
         };
-        const admission_id = if (request.action) |action| agent: {
+        return if (request.action) |action| agent: {
             var buffer: [idempotency_key.max_bytes]u8 = undefined;
             if (!request.command_key.eql(startAgentKey(&buffer, action.action_id)) or task.reference != .bytes or
                 !std.mem.eql(u8, digest, &startAgentDigest(&task.reference.bytes.digest))) return error.CorruptStore;
-            break :agent try admitAgentTask(r, &request.key.sender.ref, applied, key, task.content_id, digest, &t.answer, totals, task.sized());
-        } else try admitPerson(r, &applied.head, key, task.content_id, digest, applied, &t.answer, totals, task.sized());
-        var position: u64 = 0;
-        for (request.captures) |capture| switch (capture.kind) {
-            .skill => {
-                position += 1;
-                skills_domain.insertBound(r, applied.head, admission_id, position, capture.name_or_directory, capture.content_id);
-            },
-            .agents_md => try @import("agents_md.zig").insert(r, applied.head, capture.name_or_directory, capture.content_id, capture.bytes),
-        };
-    }
-
-    pub fn committed(t: *const ReceiveCreate) Result {
-        return if (t.input.operation == .abort) .aborted else .applied;
+            break :agent try admitAgentTask(r, &request.key.sender.ref, applied, key, task.content_id, digest, answer, totals, task.sized());
+        } else try admitPerson(r, &applied.head, key, task.content_id, digest, applied, answer, totals, task.sized());
     }
 };
 
 pub const StartAgent = struct {
+    pub const pass: transition.Pass = .wide;
     pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{
         .facts = .{.always},
@@ -1451,13 +1913,18 @@ pub const StartAgent = struct {
         .saved_loaded = .{.branch},
         .loaded_source = .{.branch},
         .loaded = .{.branch},
+        .payload = .{.paged},
         .app_set = .{.branch},
-        .app_texts = .{.branch},
+        .app_texts = .{.paged},
         .app_records = .{.branch},
         .creation = .{.paged},
-        .catalog = .{.branch},
+        .catalog = .{.paged},
+        .publication = .{.branch},
         .outcome = .{.always},
+        .task = .{.paged},
         .skill = .{.paged},
+        .result = .{.paged},
+        .post = .{.paged},
     });
     pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
@@ -1466,6 +1933,7 @@ pub const StartAgent = struct {
     }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct {
+        plan: ?*CreatePlan = null,
         io: std.Io,
         served: *const provider_route.Served,
         tools: *const store_core.HostTools,
@@ -1480,13 +1948,13 @@ pub const StartAgent = struct {
         choice: ?ModelConnectionChoice,
         result_buffer: *[tool_defs.HostToolSet.max_refusal_message_bytes]u8,
     };
-    pub const Result = AgentStart;
+    pub const Result = ?AgentStart;
     pub const Ordinary = store_core.Ordinary.agent_start;
     pub const Guards = store_core.Ordinary.agent_start;
     pub const Declined = error{};
 
     input: Input,
-    key_buffer: [idempotency_key.max_bytes]u8 = undefined,
+    key_buffer: [start_agent_key_size]u8 = undefined,
     key: []const u8 = &.{},
     facts: action_domain.core_facts.Result = undefined,
     previous_choice: ModelConnectionChoice.Previous = null,
@@ -1504,6 +1972,13 @@ pub const StartAgent = struct {
     } = undefined,
     admission_id: u64 = 0,
 
+    fn post(t: *StartAgent, r: *transition.Round(StartAgent)) !transition.Next(StartAgent) {
+        const plan = t.input.plan.?;
+        if (!try plan.post(r)) return .{ .round = .post };
+        try action_domain.claimPeerAction(r, t.input.binding, t.facts.?.session, plan.posted.?.id);
+        return .commit;
+    }
+
     pub fn step(t: *StartAgent, r: *transition.Round(StartAgent), ran: ?rounds.At) !transition.Next(StartAgent) {
         const at = ran orelse return t.start(r);
         switch (at) {
@@ -1512,13 +1987,17 @@ pub const StartAgent = struct {
                 inline .lane, .declaration_host, .model, .saved_tools, .saved_loaded, .loaded_source, .loaded => |tag| @field(configuration_domain.ValidationRound, @tagName(tag)),
                 else => unreachable,
             }),
+            .payload => return t.apply(r, .payload),
             .app_set => return t.apply(r, .app_set),
             .app_texts => return t.apply(r, .app_texts),
             .app_records => return t.apply(r, .app_records),
             .creation => return t.apply(r, .creation),
             .catalog => return t.apply(r, .catalog),
-            .outcome => return t.settle(r),
+            .publication => return t.apply(r, .publication),
+            .outcome, .task => return t.settle(r),
+            .result => return t.resolve(r),
             .skill => return t.saveSkill(r),
+            .post => return t.post(r),
         }
     }
 
@@ -1529,19 +2008,24 @@ pub const StartAgent = struct {
         t.key = startAgentKey(&t.key_buffer, binding.action_id);
         const names: action_domain.CoreNames = .of();
         r.read(action_domain.core_facts, names.args(.{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .turn_id = binding.turn_id }), &t.facts);
-        if (t.input.choice) |choice| choice.read(r, t.input.caller, &t.previous_choice);
+        if (t.input.choice) |choice| if (t.input.plan == null) choice.read(r, t.input.caller, &t.previous_choice);
         t.later = .{ .taken = undefined };
-        lookupCommand(r, t.key, &t.later.taken);
+
         configuration.parent.state = .value;
         try configuration.parent.value.set(t.input.caller);
+        if (t.input.plan) |plan| {
+            try plan.prepare(configuration);
+            t.later.taken = null;
+        } else lookupCommand(r, t.key, &t.later.taken);
         t.creation = &r.configuring().reads;
-        try configuration_domain.prepareConfiguration(r, "", configuration, t.creation, t.input.tools);
+        try configuration_domain.prepareConfiguration(r, "", configuration, t.creation, t.input.tools, t.input.plan != null);
         return .{ .round = .facts };
     }
 
     noinline fn decide(t: *StartAgent, r: *transition.Round(StartAgent)) !transition.Next(StartAgent) {
         const found = if (t.facts) |*row| row else return error.StaleActionAttemptBinding;
         if (!std.mem.eql(u8, &found.session.ref, t.input.caller)) return error.CorruptStore;
+        if (t.input.plan != null and found.tool != .start_agent) return error.StaleActionAttemptBinding;
         if (found.stopped) return .{ .done = .stopped };
         const creation = t.creation;
         if (!creation.parent_found.get()) return error.CorruptStore;
@@ -1594,6 +2078,8 @@ pub const StartAgent = struct {
             .configuration = t.input.configuration,
             .initial_skills = t.input.initial_skills,
             .saved = &t.later.saved,
+            .reserved_ref = if (t.input.plan) |plan| plan.selected.candidate else null,
+            .app_offer = if (t.input.plan) |plan| plan.offer else null,
             .parent_creation = t.parentCreation(),
         };
     }
@@ -1614,7 +2100,12 @@ pub const StartAgent = struct {
                 inline else => |tag| @field(rounds.At, @tagName(tag)),
             } },
             .accepted => |value| value,
-            .frozen => unreachable,
+            .frozen => |value| {
+                t.input.plan.?.frozen = value;
+                t.message = .ofBytes(t.input.task, false);
+                content_domain.lookup(r, &t.message);
+                return .{ .round = .outcome };
+            },
         };
         t.applied = applied;
         if (t.input.choice) |choice| choice.apply(r, t.facts.?.session, t.previous_choice);
@@ -1633,14 +2124,20 @@ pub const StartAgent = struct {
     }
 
     noinline fn settle(t: *StartAgent, r: *transition.Round(StartAgent)) !transition.Next(StartAgent) {
+        if (t.input.plan) |plan| if (plan.frozen != null) {
+            if (r.faults().content_import) return error.InjectedContentImportFailure;
+            plan.task_id = try content_domain.ContentCopy.saveBytes(r, &t.message, t.input.task) orelse return .{ .round = .task };
+            plan.payload = .{ .importing = try .init(r.declarationArena(), boundOf(t.input.captured)) };
+            return t.saveSkills(r);
+        };
         const applied = t.applied orelse {
             if (r.faults().content_import) return error.InjectedContentImportFailure;
             return t.resolve(r);
         };
-        content_domain.foundPair(&t.rows, &t.message, &t.outcome);
+        if (t.message.found == null) content_domain.foundPair(&t.rows, &t.message, &t.outcome);
         if (r.faults().content_import) return error.InjectedContentImportFailure;
         const task = t.input.task;
-        const text_id = try content_parts.Saving.saveBytes(r, &t.message, task, r.faults());
+        const text_id = try content_domain.ContentCopy.saveBytes(r, &t.message, task) orelse return .{ .round = .task };
         const digest = startAgentDigest(&content_string.digest(task));
         t.admission_id = try admitAgentTask(r, &t.facts.?.session.ref, applied, t.key, text_id, &digest, &t.answer, skillTotals(t.input.captured), t.message.sized());
         t.later = .{ .skills = .of(t.admission_id, &applied.head, boundOf(t.input.captured)) };
@@ -1648,18 +2145,36 @@ pub const StartAgent = struct {
     }
 
     noinline fn saveSkill(t: *StartAgent, r: *transition.Round(StartAgent)) !transition.Next(StartAgent) {
-        try t.later.skills.save(r, r.faults());
+        const saved = if (t.input.plan) |plan| try plan.payload.importing.save(r, r.faults()) else try t.later.skills.save(r, r.faults());
+        if (!saved) return .{ .round = .skill };
         return t.saveSkills(r);
     }
 
     fn saveSkills(t: *StartAgent, r: *transition.Round(StartAgent)) !transition.Next(StartAgent) {
+        if (t.input.plan) |plan| {
+            if (plan.payload.importing.lookupNext(r)) return .{ .round = .skill };
+            const binding = t.input.binding;
+            try plan.publish(r, t.creation, t.key, startAgentDigest(&t.message.digest), if (t.input.attached) .attached_agent else .standalone_agent, .{
+                .action_id = binding.action_id,
+                .parent_operation_id = binding.parent_operation_id,
+                .turn_id = binding.turn_id,
+                .choice = if (t.input.choice) |choice| .{ .model = try .from(choice.model), .connection = connection.Name.parse(choice.connection) orelse return error.CorruptStore } else null,
+            });
+            return t.post(r);
+        }
         if (t.later.skills.lookupNext(r)) return .{ .round = .skill };
         return t.resolve(r);
     }
 
     fn resolve(t: *StartAgent, r: *transition.Round(StartAgent)) !transition.Next(StartAgent) {
-        const outcome_id = try content_domain.importBytes(r, &t.outcome, t.result);
-        try action_domain.queueResolution(r, t.input.binding, t.facts.?.session, if (t.applied != null) .succeeded else .failed, outcome_id, t.outcome.sized(), t.shown(), t.facts.?.background);
+        const outcome_id = try content_domain.ContentCopy.saveBytes(r, &t.outcome, t.result) orelse return .{ .round = .result };
+        const result: action_domain.LocalResult = if (t.applied != null) .{
+            .code = .succeeded,
+            .content_id = outcome_id,
+            .sized = t.outcome.sized(),
+            .shown = t.shown(),
+        } else .refused(outcome_id, t.outcome.sized());
+        try action_domain.queueLocalResolution(r, t.input.binding, t.facts.?.session, result, t.facts.?.background, null);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
     }
@@ -1680,12 +2195,14 @@ pub const StartAgent = struct {
     }
 
     pub fn committed(t: *const StartAgent) Result {
+        if (t.input.plan) |plan| if (plan.posted != null) return null;
         return if (t.applied != null) .started else .failed;
     }
 };
 
 pub const Configure = struct {
     pub const path: transition.Path = .edge;
+    pub const pass: transition.Pass = .wide;
     pub const rounds = transition.rounds(.{
         .facts = .{.always},
         .lane = .{.branch},
@@ -1695,26 +2212,31 @@ pub const Configure = struct {
         .saved_loaded = .{.branch},
         .loaded_source = .{.branch},
         .loaded = .{.branch},
+        .payload = .{.paged},
         .app_set = .{.branch},
-        .app_texts = .{.branch},
+        .app_texts = .{.paged},
         .app_records = .{.branch},
         .creation = .{.paged},
-        .catalog = .{.branch},
+        .catalog = .{.paged},
+        .publication = .{.branch},
         .skills = .{.branch},
         .skills_window = .{.raw},
-        .skills_append = .{.branch},
+        .skills_append = .{.paged},
         .capture = .{.paged},
-        .outcome = .{.branch},
-        .failure = .{.branch},
+        .outcome = .{.paged},
+        .failure = .{.paged},
+        .post = .{.paged},
         .receipt = .{.branch},
     });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(t: *const Configure) transition.Owner {
+        if (t.input.plan) |plan| return transition.ownerOf(&plan.selected.sender.ref);
         return transition.ownerOf(t.input.command.session.slice());
     }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct {
+        plan: ?*CreatePlan = null,
         io: std.Io,
         served: *const provider_route.Served,
         tools: *const store_core.HostTools,
@@ -1739,7 +2261,6 @@ pub const Configure = struct {
     target: target_session.Result = null,
     import_next: history_import_domain.Step.Next = .{ .fits = false },
     applied: ?*const configuration_domain.Applied = null,
-    replay: creation_receipt_read.Row = undefined,
     receipt_found: store_access.Found = .missing,
     rejection: ?configuration_admission.Rejection = null,
     reloaded: ?skills_domain.Result = null,
@@ -1747,10 +2268,17 @@ pub const Configure = struct {
     memory: ?std.heap.ArenaAllocator = null,
     parent_text: [256]u8 = undefined,
     later: union {
+        replay: creation_receipt_read.Row,
         saved: tool_set.SavedSelection,
         failure: skills_domain.ImportingFailure,
         reload: skills_domain.Reloading,
     } = undefined,
+
+    fn post(t: *Configure, r: *transition.Round(Configure)) !transition.Next(Configure) {
+        const plan = t.input.plan.?;
+        if (!try plan.post(r)) return .{ .round = .post };
+        return .commit;
+    }
 
     pub fn step(t: *Configure, r: *transition.Round(Configure), ran: ?rounds.At) !transition.Next(Configure) {
         const at = ran orelse return t.start(r);
@@ -1764,16 +2292,19 @@ pub const Configure = struct {
                 inline .lane, .declaration_host, .model, .saved_tools, .saved_loaded, .loaded_source, .loaded => |tag| @field(configuration_domain.ValidationRound, @tagName(tag)),
                 else => unreachable,
             }),
+            .payload => return t.apply(r, .payload),
             .app_set => return t.apply(r, .app_set),
             .app_texts => return t.apply(r, .app_texts),
             .app_records => return t.apply(r, .app_records),
             .creation => return t.apply(r, .creation),
             .catalog => return t.apply(r, .catalog),
+            .publication => return t.apply(r, .publication),
             .skills => return t.reload(r, .latest),
             .skills_window => return t.reload(r, .window),
             .skills_append => return t.reload(r, .append),
             .capture => return t.reload(r, .capture),
             .outcome => return t.settleReload(r),
+            .post => return t.post(r),
             .failure => return t.rejectDiagnosed(r),
         }
     }
@@ -1785,8 +2316,11 @@ pub const Configure = struct {
         scratch.command = .{ .configure = undefined };
         t.reads = &scratch.reads;
         t.state = &scratch.command.configure;
-        lookupCommand(r, command.key.slice(), &t.state.saved);
-        try configuration_domain.prepareConfiguration(r, command.session.slice(), &command.configuration, t.reads, t.input.tools);
+        if (t.input.plan) |plan| {
+            try plan.prepare(&command.configuration);
+            t.state.saved = null;
+        } else lookupCommand(r, command.key.slice(), &t.state.saved);
+        try configuration_domain.prepareConfiguration(r, command.session.slice(), &command.configuration, t.reads, t.input.tools, t.input.plan != null);
         if (command.session.len != 0) {
             readTarget(r, command.session.slice(), &t.target);
             if (t.input.import_step) |own| own.queueNext(r, command.session.slice(), &t.import_next);
@@ -1805,8 +2339,9 @@ pub const Configure = struct {
             .conflict => return t.done(.conflict),
             .accepted => |existing| {
                 if (existing.created and t.input.receipt != null) {
-                    prepareReceipt(&t.replay, t.input.receipt.?);
-                    r.readInto(creation_receipt_read, .{ .session = t.state.saved.?.target.slice(), .key = command.key.slice() }, &t.replay, &t.receipt_found);
+                    t.later = .{ .replay = undefined };
+                    prepareReceipt(&t.later.replay, t.input.receipt.?);
+                    r.readInto(creation_receipt_read, .{ .session = t.state.saved.?.target.slice(), .key = command.key.slice() }, &t.later.replay, &t.receipt_found);
                     return .{ .round = .receipt };
                 }
                 if (command_replay.owesChoice(existing.created, command.reload_skills)) {
@@ -1842,7 +2377,7 @@ pub const Configure = struct {
             .accepted => |value| value,
             else => unreachable,
         };
-        if (existing.created and t.input.receipt != null) try replayedReceipt(&t.replay, t.input.receipt orelse return error.CorruptStore);
+        if (existing.created and t.input.receipt != null) try replayedReceipt(&t.later.replay, t.input.receipt orelse return error.CorruptStore);
         return t.done(.{ .accepted = .{
             .replayed = true,
             .revision = existing.revision,
@@ -1869,6 +2404,8 @@ pub const Configure = struct {
             .configuration = &t.input.command.configuration,
             .initial_skills = t.input.initial_skills,
             .saved = &t.later.saved,
+            .reserved_ref = if (t.input.plan) |plan| plan.selected.candidate else null,
+            .app_offer = if (t.input.plan) |plan| plan.offer else null,
             .receipt = t.input.receipt,
         };
     }
@@ -1889,7 +2426,12 @@ pub const Configure = struct {
                 inline else => |tag| @field(rounds.At, @tagName(tag)),
             } },
             .accepted => |value| value,
-            .frozen => unreachable,
+            .frozen => |value| {
+                const plan = t.input.plan.?;
+                plan.frozen = value;
+                try plan.publish(r, t.reads, t.input.command.key.slice(), t.state.digest, .configure, null);
+                return t.post(r);
+            },
         };
         t.applied = applied;
         const command = t.input.command;
@@ -1943,7 +2485,7 @@ pub const Configure = struct {
         const command = t.input.command;
         const reads = t.reads;
         const result = t.reloaded.?;
-        const outcome_id = try content_domain.importBytes(r, &t.outcome, result.bytes);
+        const outcome_id = try content_domain.ContentCopy.saveBytes(r, &t.outcome, result.bytes) orelse return .{ .round = .outcome };
         const status = result.reload_status orelse return error.CorruptStore;
         t.state.answer = .{ .accepted = true, .revision = reads.next.revision };
         try t.state.answer.code.set(command_replay.skillsCode(status));
@@ -1961,7 +2503,7 @@ pub const Configure = struct {
     }
 
     noinline fn rejectDiagnosed(t: *Configure, r: *transition.Round(Configure)) !transition.Next(Configure) {
-        return t.reject(r, try t.later.failure.import(r, r.faults()));
+        return t.reject(r, try t.later.failure.import(r, r.faults()) orelse return .{ .round = .failure });
     }
 
     fn reject(t: *Configure, r: *transition.Round(Configure), outcome_id: ?u64) !transition.Next(Configure) {
@@ -1975,12 +2517,14 @@ pub const Configure = struct {
     }
 
     pub fn announced(t: *const Configure) ?store_core.Announcement {
+        if (t.input.plan != null) return null;
         if (t.rejection != null or t.reloaded != null or t.input.command.session.len != 0) return null;
         const callback = t.input.committed orelse return null;
         return .{ .creation = .{ .callback = callback, .session = t.applied.?.session.slice() } };
     }
 
     pub fn committed(t: *const Configure) Result {
+        if (t.input.plan) |plan| if (plan.posted != null) return;
         const command = t.input.command;
         t.input.reply.* = if (t.rejection) |code|
             .{ .rejected = .{ .replayed = false, .code = code, .message = t.reads.missingTool(code), .missing = if (code == .missing_settings) t.reads.missing.? else null } }
@@ -1998,7 +2542,7 @@ pub const Configure = struct {
 };
 
 pub const ResolveCoreCall = struct {
-    pub const rounds = transition.rounds(.{ .facts = .{.always} });
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .payload = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(_: *const ResolveCoreCall) transition.Owner {
@@ -2028,7 +2572,7 @@ pub const ResolveCoreCall = struct {
         r.own(&found.session.ref);
         if (found.stopped) return .{ .done = false };
         if (r.faults().content_import) return error.InjectedContentImportFailure;
-        const outcome_id = try content_domain.importBytes(r, &t.outcome, t.input.result);
+        const outcome_id = try content_domain.ContentCopy.saveBytes(r, &t.outcome, t.input.result) orelse return .{ .round = .payload };
         try action_domain.queueResolution(r, binding, found.session, t.input.code, outcome_id, t.outcome.sized(), .call_line, found.background);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
@@ -2044,7 +2588,7 @@ const stop_target = rsql.Read(.{
         "(SELECT coalesce(max(action_id),0) FROM action_operation WHERE session_ref=?1) AS action_cutoff," ++
         "(SELECT count(*) FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_read.unstarted("") ++ ") AS cancellable," ++
         "EXISTS(SELECT 1 FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_read.inFlight("") ++ ") AS in_flight," ++
-        "session.created_seq," ++ peer.Children.countSql("session.session_ref", "session.created_seq") ++ " AS child_count " ++
+        "session.birth_id," ++ peer.Children.countSql("session.session_ref", "session.birth_id") ++ " AS child_count " ++
         "FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct {
@@ -2053,7 +2597,7 @@ const stop_target = rsql.Read(.{
         action_cutoff: u64,
         cancellable: u32,
         in_flight: bool,
-        created_seq: rsql.Positive,
+        birth_id: rsql.Positive,
         child_count: u64,
     },
     .cardinality = .optional,
@@ -2079,6 +2623,7 @@ const cancellable_actions = rsql.Read(.{
 });
 
 const cancel_chunk = 13;
+pub const CancellationBatch = rsql.RowListOf(action_domain.cancelled_facts.Args.Row, cancel_chunk).Buffer;
 
 const cancel_actions = blk: {
     // Zig: the comptime branch quota counts every backward branch in the block, across every call it makes.
@@ -2210,15 +2755,16 @@ pub const StopSession = struct {
         key: []const u8,
         session: []const u8,
         digest: [32]u8,
+        scratch: *CancellationBatch,
         incoming: ?*const peer.Envelope = null,
         archive: bool = false,
 
-        pub fn ofStop(command: *const command_input.SessionStopCommand) Input {
-            return .{ .key = command.key.slice(), .session = command.session.slice(), .digest = command.semanticDigest() };
+        pub fn ofStop(command: *const command_input.SessionStopCommand, scratch: *CancellationBatch) Input {
+            return .{ .scratch = scratch, .key = command.key.slice(), .session = command.session.slice(), .digest = command.semanticDigest() };
         }
 
-        pub fn ofArchive(command: *const command_input.SessionArchiveCommand) Input {
-            return .{ .key = command.key.slice(), .session = command.session.slice(), .digest = command.semanticDigest(), .archive = true };
+        pub fn ofArchive(command: *const command_input.SessionArchiveCommand, scratch: *CancellationBatch) Input {
+            return .{ .scratch = scratch, .key = command.key.slice(), .session = command.session.slice(), .digest = command.semanticDigest(), .archive = true };
         }
 
         fn kind(input: *const Input) cli_value.CommandKind {
@@ -2240,6 +2786,10 @@ pub const StopSession = struct {
     trace: ?store_core.ControlTrace = null,
 
     pub fn step(t: *StopSession, r: *transition.Round(StopSession), ran: ?rounds.At) !transition.Next(StopSession) {
+        return t.select(r, ran, null);
+    }
+
+    pub fn select(t: *StopSession, r: anytype, ran: ?rounds.At, relay: ?@import("../mail_value.zig").StopCause) !transition.Next(StopSession) {
         const at = ran orelse {
             const session = t.input.session;
             lookupCommand(r, t.input.key, &t.saved);
@@ -2251,7 +2801,7 @@ pub const StopSession = struct {
             return .{ .round = .facts };
         };
         switch (at) {
-            .facts => return t.decide(r),
+            .facts => return t.decide(r, relay),
             .replay => {
                 const observed = stopObservation(&t.selection);
                 return .{ .done = .{ .reply = .{ .accepted = .{
@@ -2263,17 +2813,18 @@ pub const StopSession = struct {
             },
             .cancel => {
                 if (r.faults().content_import) return error.InjectedContentImportFailure;
-                _ = try content_domain.importBytes(r, &t.cancellation, unattempted_stop_text);
+                _ = try content_domain.singleChunk(r, &t.cancellation, unattempted_stop_text);
                 return t.cancelPage(r);
             },
             .page => return t.cancelPage(r),
         }
     }
 
-    fn decide(t: *StopSession, r: *transition.Round(StopSession)) !transition.Next(StopSession) {
+    fn decide(t: *StopSession, r: anytype, relay: ?@import("../mail_value.zig").StopCause) !transition.Next(StopSession) {
         const key = t.input.key;
         const session = t.input.session;
         const kind = t.input.kind();
+        if (relay != null and t.saved != null) return error.CorruptStore;
         switch (try classify(mutation_answer.SessionStopRejection, &t.saved, kind, session, &t.input.digest)) {
             .fresh => {},
             .conflict => return .{ .done = .{ .reply = .conflict } },
@@ -2310,7 +2861,7 @@ pub const StopSession = struct {
             try DeliveryFacts.queueReceipt(r, mail);
             break :local mail.local_key.slice();
         } else key;
-        const seq = try queueStop(r, local_key, kind, session, &t.input.digest, &t.answer, .{ .archived = if (t.input.archive) true else null }, .{ .session = head.*, .selected_turn_id = selection.selected_turn_id, .admission_cutoff = selection.admission_cutoff, .position = stop_position, .parent_caused = t.input.incoming != null, .action_cutoff = found.action_cutoff });
+        const seq = try queueStop(r, local_key, kind, session, &t.input.digest, &t.answer, .{ .archived = if (t.input.archive) true else null }, .{ .session = head.*, .selected_turn_id = selection.selected_turn_id, .admission_cutoff = selection.admission_cutoff, .position = stop_position, .parent_caused = relay != null or t.input.incoming != null, .action_cutoff = found.action_cutoff });
         if (selection.selected_turn_id) |turn| positions.event(.{ .turn_selected = .{ .turn = turn } });
         positions.event(.{ .inputs_taken = .{ .through = selection.admission_cutoff, .next = null } });
         if (t.input.archive) {
@@ -2326,7 +2877,7 @@ pub const StopSession = struct {
                 t.reply.accepted.interrupted_operation_id = open.operation_id.get();
             }
         }
-        try peer.propagate(r, &head.ref, found.created_seq.get(), stop_position, found.child_count, t.input.incoming);
+        try peer.propagate(r, &head.ref, found.birth_id.get(), stop_position, found.child_count, t.input.incoming, relay);
         if (found.cancellable != 0) {
             content_domain.lookup(r, &t.cancellation);
             r.readEach(cancellable_actions, .{ .session = t.input.session, .after = 0, .cutoff = found.action_cutoff }, cancel_chunk, &t.cancellations);
@@ -2335,7 +2886,7 @@ pub const StopSession = struct {
         return t.finish(r);
     }
 
-    fn cancelPage(t: *StopSession, r: *transition.Round(StopSession)) !transition.Next(StopSession) {
+    fn cancelPage(t: *StopSession, r: anytype) !transition.Next(StopSession) {
         const target = &t.target.?;
         const chunk = &t.cancellations;
         if (chunk.len != 0) {
@@ -2348,6 +2899,7 @@ pub const StopSession = struct {
                     args.session = t.target.?.session;
                     inline for (0..n) |k| @field(args, cancelField(k)) = chunk.action_ids[k];
                     r.write(cancel_actions[n - 1], args);
+                    action_domain.queueCancellations(r, t.input.scratch, args.session, chunk.action_ids[0..n]);
                     const positions = try r.positions(t.target.?.session);
                     const cancellation = t.cancellation.sized();
                     for (0..chunk.answered.foreground) |_| positions.added(.{ .result = cancellation });
@@ -2368,7 +2920,7 @@ pub const StopSession = struct {
         return t.finish(r);
     }
 
-    fn finish(t: *StopSession, r: *transition.Round(StopSession)) !transition.Next(StopSession) {
+    fn finish(t: *StopSession, r: anytype) !transition.Next(StopSession) {
         if (t.turn) |open| {
             if (open.in_flight) t.reply.accepted.completion = .pending else try turn_domain.queueClose(r, try r.positions(t.target.?.session), open.turn_id.get(), .cancelled);
         }
@@ -2669,7 +3221,7 @@ pub const AcknowledgeDelivery = struct {
             if (t.create.choice) |choice| choice.apply(r, claim.session, t.create.previous);
         }
         if (r.faults().content_import) return error.InjectedContentImportFailure;
-        const id = try content_domain.importBytes(r, &t.result, t.text);
+        const id = try content_domain.singleChunk(r, &t.result, t.text);
         try action_domain.queueLocalResolution(r, .{
             .action_id = row.cause_position.get(),
             .parent_operation_id = claim.parent_operation_id.get(),
@@ -2722,7 +3274,7 @@ pub const ArchiveSession = struct {
         return transition.ownerOf(t.input.command.session.slice());
     }
     pub const begin = StopSession.begin;
-    pub const Input = struct { command: *const command_input.SessionArchiveCommand };
+    pub const Input = struct { command: *const command_input.SessionArchiveCommand, scratch: *CancellationBatch };
     pub const Result = SessionArchiveReply;
     pub const Ordinary = StopSession.Ordinary;
     pub const Guards = StopSession.Guards;
@@ -2733,7 +3285,7 @@ pub const ArchiveSession = struct {
 
     pub fn step(t: *ArchiveSession, r: *transition.Round(ArchiveSession), ran: ?rounds.At) !transition.Next(ArchiveSession) {
         const command = t.input.command;
-        if (ran == null) t.way = if (command.archived) .{ .stop = .{ .input = .ofArchive(command) } } else .{ .restore = .{ .command = command } };
+        if (ran == null) t.way = if (command.archived) .{ .stop = .{ .input = .ofArchive(command, t.input.scratch) } } else .{ .restore = .{ .command = command } };
         switch (t.way) {
             .stop => |*stop| return switch (try stop.step(r, ran)) {
                 .round => |at| .{ .round = at },
@@ -3009,7 +3561,7 @@ const selected_model = rsql.Read(.{
 const target_session = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",@served(provider) AS served," ++ archive_membership.stateSql("session") ++ " AS archive_state," ++
-        history_import_domain.importingSql("session.session_ref") ++ " AS importing FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1 AND (?2 IS NULL OR session.created_seq=?2)",
+        history_import_domain.importingSql("session.session_ref") ++ " AS importing FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1 AND (?2 IS NULL OR session.birth_id=?2)",
     .Args = struct { session: []const u8, birth: ?u64 = null },
     .Row = struct { session: rsql.SessionHead, served: bool, archive_state: session_archive.State, importing: bool },
     .cardinality = .optional,
@@ -3257,7 +3809,7 @@ fn decisionRejection(
 
 pub const DecidePermission = struct {
     pub const path: transition.Path = .edge;
-    pub const rounds = transition.rounds(.{ .facts = .{.always} });
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .payload = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(_: *const DecidePermission) transition.Owner {
@@ -3313,14 +3865,18 @@ pub const DecidePermission = struct {
         t.rejection = decisionRejection(command, t.input.target, t.action, t.input.denial_reason != null, t.external_eligible);
         t.answer = .{ .accepted = t.rejection == null };
         if (t.rejection) |code| try t.answer.code.set(@tagName(code));
+        const denied_id = if (t.rejection == null and command.decision == .deny) denied: {
+            if (r.faults().content_import) return error.InjectedContentImportFailure;
+            break :denied try content_domain.ContentCopy.saveBytes(r, &t.content, t.input.denial_reason orelse denial_text) orelse return .{ .round = .payload };
+        } else null;
         try queueCommand(r, command.key.slice(), .permission_decision, session, &t.digest, null, null, &t.answer, .{ .action_id = command.action_id, .decision = command.decision });
-        if (t.rejection == null) try t.applyDecision(r);
+        if (t.rejection == null) try t.applyDecision(r, denied_id);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         t.trace = r.faults().control_trace;
         return .commit;
     }
 
-    fn applyDecision(t: *DecidePermission, r: *transition.Round(DecidePermission)) !void {
+    fn applyDecision(t: *DecidePermission, r: *transition.Round(DecidePermission), denied_id: ?u64) !void {
         const command = t.input.command;
         const found = &t.action.?;
         const head = found.session;
@@ -3330,12 +3886,15 @@ pub const DecidePermission = struct {
                 app_call_domain.allowed(r, command.action_id, head);
             },
             .deny => {
-                if (r.faults().content_import) return error.InjectedContentImportFailure;
                 const positions = try r.positions(head);
-                const content_id = try content_domain.importBytes(r, &t.content, t.input.denial_reason orelse denial_text);
+                const content_id = denied_id.?;
                 const position = try positions.take(1);
                 if (!found.background) positions.added(.{ .result = t.content.sized() });
                 r.write(deny_action, .{ .action_id = command.action_id, .content_id = content_id, .position = position, .session = head });
+                action_domain.queueAction(r, head, command.action_id, .{ .primary = .{
+                    .cause = .{ .tool = if (t.input.denial_reason == null) .denied else .superseded },
+                    .effect = .excluded,
+                } });
                 positions.event(.{ .call_answered = .{ .operation = found.parent_operation_id.get(), .background = found.background, .attempted = false } });
                 if (!found.background) tool_fulfillment.placeGroup(r, positions, found.parent_operation_id.get(), position);
                 try t.final_input.admit(r, &found.session, command.action_id, content_id, t.content.sized(), .{ .background = found.background, .stopped = found.stopped });

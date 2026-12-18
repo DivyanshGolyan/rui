@@ -2101,6 +2101,17 @@ test "SH-170 an app call waits as a row until its wait limit, then resolves once
             try std.testing.expect((try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})) == null);
             try std.testing.expect(try storage.expireAppCall(due, .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='failed'", .{call.action_id}));
+            const api = @import("../../diagnostic_read.zig");
+            var request: api.Request = .{};
+            try request.session.set(call.root);
+            var page: api.Page = undefined;
+            try storage.readDiagnostics(&request, &page);
+            try std.testing.expectEqual(1, page.count);
+            const row = page.rows[0];
+            try std.testing.expectEqual(call.action_id, row.subject.action.id);
+            try std.testing.expectEqual(.unattempted, row.subject.action.edge);
+            try std.testing.expectEqual(0, row.subject.action.occurrence);
+            try std.testing.expectEqual(.excluded, row.evidence.?.primary.effect);
             try resolutionText(&storage, call.action_id, app_wait_text);
             try std.testing.expectEqual(@as(?u64, null), try waitUntil(&storage, call.action_id));
             try std.testing.expectEqual(@as(?u64, null), try storage.nextAppCallDue());
@@ -2401,7 +2412,7 @@ test "SH-174 a request offers the Host's full tool set beside every app tool a l
             covered.configuration.tools = try .of(&.{ "ask", "bash" });
             const before_covered = storage.testing_content_work.rounds;
             try std.testing.expect((try storage.configure(&covered, .{})) == .accepted);
-            try std.testing.expectEqual(configureWriteRounds(case, 7), storage.testing_content_work.rounds - before_covered);
+            try std.testing.expectEqual(configureWriteRounds(case, 8), storage.testing_content_work.rounds - before_covered);
             try covered.key.set("covered-miss");
             covered.configuration.tools = try .of(&.{ "ask", "no_such_tool" });
             const before_miss = storage.testing_content_work.rounds;
@@ -2423,7 +2434,7 @@ test "SH-174 a request offers the Host's full tool set beside every app tool a l
             root_create.configuration.tools = configured;
             const before_create = storage.testing_content_work.rounds;
             const root_reply = try storage.configure(&root_create, .{});
-            try std.testing.expectEqual(configureWriteRounds(case, 7), storage.testing_content_work.rounds - before_create);
+            try std.testing.expectEqual(configureWriteRounds(case, 8), storage.testing_content_work.rounds - before_create);
             try expectAccepted("root", root_reply);
             var root_buffer: [128]u8 = undefined;
             const root = keepRef(&root_buffer, root_reply.accepted.session.slice());
@@ -2748,6 +2759,17 @@ test "SH-195 a cut-off safe call is offered again under its id while it has rest
             try std.testing.expect(!try storage.recoverOneUncertainAction(.empty()));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='failed'", .{call.action_id}));
             try resolutionText(&storage, call.action_id, app_call_domain.restart_limit_text);
+            const api = @import("../../diagnostic_read.zig");
+            var request: api.Request = .{};
+            try request.session.set(call.root);
+            for (1..3) |occurrence| {
+                request.selector = .{ .one = .{ .action = .{ .id = call.action_id, .occurrence = occurrence, .edge = .attempted } } };
+                var page: api.Page = undefined;
+                try storage.readDiagnostics(&request, &page);
+                try std.testing.expectEqual(1, page.count);
+                try std.testing.expect(page.rows[0].evidence.?.primary.cause == .interrupted);
+                try std.testing.expectEqual(.possible, page.rows[0].evidence.?.primary.effect);
+            }
 
             var stopped_buffer: [128]u8 = undefined;
             const stopped = try appCall(&storage, &tmp, "sh195-stopped", "bypass", safe_ask_tool, &stopped_buffer);
@@ -2758,6 +2780,67 @@ test "SH-195 a cut-off safe call is offered again under its id while it has rest
             try std.testing.expect(try storage.cutOffAppCall(.{ .context = &storage, .contains = NoLine.contains }));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, offered_again_text, .{stopped.action_id}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NOT NULL", .{stopped.action_id}));
+        }
+    }.run);
+}
+
+test "Action diagnostics keep each interrupted offer after the App succeeds" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var buffer: [128]u8 = undefined;
+            const declaration = "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"},\"replay\":\"safe\",\"restart_limit\":2}]";
+            const digest = tool_record.recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}", .app = .{ .replay = .safe, .restart_limit = 2 } });
+            const call = try appCall(&storage, &tmp, "offers", "bypass", declaration, &buffer);
+            const now = (try waitUntil(&storage, call.action_id)).? - 1;
+            for (1..4) |n| {
+                storage.instance[0..4].* = .{ 0, 0, 0, @intCast(n) };
+                if (n > 1) try std.testing.expect(try storage.recoverOneUncertainAction(.empty()));
+                const handle = (app_call_domain.Claimant{ .instance = hostId(@intCast(n)), .line = 1 }).handle(1);
+                const claimed = (try storage.claimAppCall(call.root, &.{digest}, &handle, now, .{})).?;
+                if (n == 3) _ = try storage.settleActionAttemptResult(claimed.binding, .succeeded, .{ .value = .{ .text = "answered" }, .claimant = &handle }, .{});
+            }
+            const api = @import("../../diagnostic_read.zig");
+            var request: api.Request = .{};
+            try request.session.set(call.root);
+            var page: api.Page = undefined;
+            try storage.readDiagnostics(&request, &page);
+            try std.testing.expectEqual(2, page.count);
+            for (page.rows[0..page.count], 1..) |row, n| {
+                try std.testing.expectEqual(call.action_id, row.subject.action.id);
+                try std.testing.expectEqual(n, row.subject.action.occurrence);
+                try std.testing.expectEqual(.attempted, row.subject.action.edge);
+                try std.testing.expect(row.evidence.?.primary.cause == .interrupted);
+            }
+        }
+    }.run);
+}
+
+test "Action diagnostics fall back to acceptance position when the restart count exceeds the frozen limit" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var buffer: [128]u8 = undefined;
+            const call = try appCall(&storage, &tmp, "legacy", "bypass", safe_ask_tool, &buffer);
+            try store_testing.exec(&storage, "UPDATE action_operation SET app_restarts_left=2 WHERE action_id=?1", .{call.action_id});
+            try std.testing.expect(try storage.expireAppCall((try waitUntil(&storage, call.action_id)).?, .{}));
+            const position = try store_testing.queryU64(&storage, "SELECT acceptance_position FROM action_operation WHERE action_id=?1", .{call.action_id});
+            const api = @import("../../diagnostic_read.zig");
+            var request: api.Request = .{};
+            try request.session.set(call.root);
+            var page: api.Page = undefined;
+            try storage.readDiagnostics(&request, &page);
+            try std.testing.expectEqual(1, page.count);
+            try std.testing.expectEqual(.legacy_terminal, page.rows[0].subject.action.edge);
+            try std.testing.expectEqual(position, page.rows[0].subject.action.occurrence);
         }
     }.run);
 }
@@ -2813,6 +2896,21 @@ test "SH-197 after a real Store reopen clears every claim, recovery still offers
             try std.testing.expect(!try storage.recoverOneUncertainAction(.empty()));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, offered_again_text, .{safe.action_id}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='indeterminate'", .{unsafe.action_id}));
+            try std.testing.expect(try storage.expireAppCall((try waitUntil(&storage, safe.action_id)).?, .{}));
+            const api = @import("../../diagnostic_read.zig");
+            var request: api.Request = .{};
+            try request.session.set(safe.root);
+            var page: api.Page = undefined;
+            try storage.readDiagnostics(&request, &page);
+            try std.testing.expectEqual(2, page.count);
+            for ([_]api.ActionEdge{ .attempted, .unattempted }, 0..) |edge, index| {
+                const subject = page.rows[index].subject.action;
+                try std.testing.expectEqual(safe.action_id, subject.id);
+                try std.testing.expectEqual(1, subject.occurrence);
+                const effect = page.rows[index].evidence.?.primary.effect;
+                if (edge == .attempted) try std.testing.expectEqual(.possible, effect) else try std.testing.expectEqual(.excluded, effect);
+                try std.testing.expectEqual(edge, subject.edge);
+            }
         }
     }.run);
 }

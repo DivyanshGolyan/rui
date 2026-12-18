@@ -1,0 +1,95 @@
+const std = @import("std");
+const rsql = @import("../rsql.zig");
+const mail = @import("../session_mail.zig");
+const creation = @import("creation.zig");
+const Id = @import("../../change_ring.zig").Id;
+const Ref = @import("../../bounded.zig").Bounded(@import("../../session_id.zig").bytes);
+
+const lookup = rsql.Read(.{
+    .sql = "SELECT sender_ref,sender_birth,target_ref,birth_id,request_id,source,input_digest FROM birth_reservation WHERE command_key=?1",
+    .Args = struct { key: []const u8 },
+    .Row = struct { sender_ref: Ref, sender_birth: rsql.Positive, target_ref: Ref, birth_id: rsql.Positive, request_id: ?rsql.Positive, source: creation.Source, input_digest: [32]u8 },
+    .cardinality = .optional,
+});
+const namespace = rsql.Read(.{
+    .sql = "SELECT (SELECT birth_id FROM session WHERE session_ref=?1) AS sender_birth,EXISTS(SELECT 1 FROM command WHERE command_key=?2) AS occupied",
+    .Args = struct { session: []const u8, key: []const u8 },
+    .Row = struct { sender_birth: ?rsql.Positive, occupied: bool },
+    .cardinality = .one,
+});
+const pending = rsql.Read(.{
+    .sql = "SELECT EXISTS(SELECT 1 FROM session_mail WHERE target_ref=?1) AS taken",
+    .Args = creation.reference_taken.Args,
+    .Row = struct { taken: bool },
+    .cardinality = .one,
+});
+
+pub const Selection = union(enum) {
+    fresh: struct { sender: mail.Birth, candidate: Id },
+    join: mail.Address,
+    conflict,
+    aborted,
+    existing_command,
+};
+
+pub fn select(a: anytype, io: std.Io, sender: Id, key: []const u8, source: creation.Source, digest: [32]u8) !Selection {
+    var saved: lookup.Result = null;
+    var facts: namespace.Row = undefined;
+    a.read(lookup, .{ .key = key }, &saved);
+    a.read(namespace, .{ .session = &sender, .key = key }, &facts);
+    try a.run();
+    const from: mail.Birth = .{ .ref = sender, .id = rsql.Positive.optional(facts.sender_birth) orelse 0 };
+    if (saved) |row| {
+        if (!row.sender_ref.eql(&sender) or row.sender_birth.get() != from.id or row.source != source or !std.mem.eql(u8, &row.input_digest, &digest)) return .conflict;
+        const id = row.request_id orelse return .aborted;
+        return .{ .join = .{ .id = id.get(), .pair = .{ .from = from, .to = .{ .ref = row.target_ref.bytes, .id = row.birth_id.get() } } } };
+    }
+    if (facts.occupied) return .existing_command;
+    while (true) {
+        var ref: Id = undefined;
+        try creation.newReference(io, &ref);
+        var taken: creation.reference_taken.Row = undefined;
+        var stale: pending.Row = undefined;
+        const args: creation.reference_taken.Args = .{ .reference = try .from(&ref) };
+        a.read(creation.reference_taken, args, &taken);
+        a.read(pending, args, &stale);
+        try a.run();
+        if (!taken.taken and !stale.taken) return .{ .fresh = .{ .sender = from, .candidate = ref } };
+    }
+}
+
+const Fields = struct {
+    sender: []const u8,
+    sender_birth: u64,
+    target: []const u8,
+    birth: u64,
+    key: []const u8,
+    digest: [32]u8,
+    source: creation.Source,
+    request: u64,
+};
+const reserve = rsql.Write(.{
+    .sql = "INSERT INTO birth_reservation(sender_ref,sender_birth,target_ref,birth_id,command_key,input_digest,source,request_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+    .Args = Fields,
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+fn complete(comptime aborted: bool) type {
+    return rsql.Write(.{
+        .sql = (if (aborted) "UPDATE birth_reservation SET request_id=NULL" else "DELETE FROM birth_reservation") ++
+            " WHERE sender_ref=?1 AND sender_birth=?2 AND target_ref=?3 AND birth_id=?4 AND command_key=?5 AND input_digest=?6 AND source=?7 AND request_id=?8",
+        .Args = Fields,
+        .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+    });
+}
+
+fn fields(req: *const creation.Request) Fields {
+    return .{ .sender = &req.key.sender.ref, .sender_birth = req.key.sender.seq, .target = req.key.child(), .birth = req.key.target.seq, .key = req.command_key.slice(), .digest = req.input_digest, .source = req.source, .request = req.key.outbox_id };
+}
+
+pub fn claim(r: anytype, req: *const creation.Request) void {
+    r.write(reserve, fields(req));
+}
+
+pub fn finish(r: anytype, req: *const creation.Request, aborted: bool) void {
+    if (aborted) r.write(complete(true), fields(req)) else r.write(complete(false), fields(req));
+}
