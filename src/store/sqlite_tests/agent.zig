@@ -47,7 +47,7 @@ fn callText(storage: *Store, request: protocol.ActivityPage, ordinal: u64, out: 
     return error.TestUnexpectedResult;
 }
 
-test "a message_agent call runs as one core command: the Message is admitted from its Session and the call resolves" {
+test "a message_agent call claims, admits from its Session and resolves on acknowledgement" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -85,13 +85,13 @@ test "a message_agent call runs as one core command: the Message is admitted fro
     const first = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
     try std.testing.expectEqualStrings(caller.slice(), first.session.slice());
     const bound: @import("../domain/skills.zig").MessageCapture = .{ .bound = .{ .skills = &.{.{ .name = "demo", .bytes = "demo body" }} } };
-    try std.testing.expectEqual(command_domain.AgentDelivery.delivered, try storage.deliverAgentMessageBound(first.binding, receiver.slice(), "report back", &bound, .{}));
+    try std.testing.expect(try store_testing.sendMessage(&storage, first.binding, receiver.slice(), &bound));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM context_capture k JOIN admission m ON m.admission_id=k.admission_id WHERE m.session_ref=?1 AND k.position=1 AND k.name='demo'", .{receiver.slice()}));
     const second = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
     try std.testing.expect(second.binding.action_id != first.binding.action_id);
-    try std.testing.expectEqual(command_domain.AgentDelivery.failed, try storage.deliverAgentMessage(second.binding, "zzzzzz", "hi", .{}));
+    try std.testing.expect(try storage.sendAgentMessage(second.binding, "zzzzzz", .{}) == .failed);
     try std.testing.expect(try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) == null);
-    try std.testing.expectError(error.StaleActionAttemptBinding, storage.deliverAgentMessage(first.binding, receiver.slice(), "report back", .{}));
+    try std.testing.expectError(error.StaleActionAttemptBinding, storage.sendAgentMessage(first.binding, receiver.slice(), .{}));
 
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission m WHERE m.session_ref=?1 AND m.sender_session_ref=?2 AND m.turn_id IS NULL", .{ receiver.slice(), caller.slice() }));
     const text_id = try store_testing.sqlite_only.queryU64(&storage, "SELECT content_id FROM admission WHERE session_ref=?1", .{receiver.slice()});
@@ -145,20 +145,10 @@ test "a message_agent call of the longest escaped text is read back past one con
     defer gpa.free(bytes);
     try storage.readCoreArguments(&input, bytes);
     try std.testing.expectEqualStrings(decoded.items, bytes);
-    var source: tool_defs.core_tools.SliceSource = .{ .bytes = bytes };
-    const Text = struct {
-        list: std.ArrayList(u8) = .empty,
-
-        pub fn writeAll(self: *@This(), part: []const u8) !void {
-            try self.list.appendSlice(std.testing.allocator, part);
-        }
-    };
-    var read_text: Text = .{};
-    defer read_text.list.deinit(gpa);
-    const check = try tool_defs.core_tools.checkMessageAgent(&source, &read_text);
-    try std.testing.expect(check == .accepted);
-    try std.testing.expectEqualStrings(text, read_text.list.items);
-    try std.testing.expectEqual(command_domain.AgentDelivery.delivered, try storage.deliverAgentMessage(input.binding, check.accepted.id.slice(), read_text.list.items, .{}));
+    _ = try storage.sendAgentMessage(input.binding, receiver.slice(), .{});
+    try storage.close();
+    try testingStore(&storage, &tmp, std.testing.io);
+    try store_testing.drainPeerMail(&storage);
     const text_id = try store_testing.sqlite_only.queryU64(&storage, "SELECT content_id FROM admission WHERE session_ref=?1", .{receiver.slice()});
     var reader: content_domain.ContentReader = undefined;
     reader.open(try storage.openContent(try testingContentReference(&storage, text_id)));
@@ -344,7 +334,7 @@ test "a child's core call selected before its parent stopped can deliver before 
 
     var stop = try completeSessionStop("priority-stop", parent.slice());
     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-    try std.testing.expectEqual(command_domain.AgentDelivery.delivered, try storage.deliverAgentMessage(selected.binding, parent.slice(), "late", .{}));
+    try std.testing.expect(try store_testing.sendMessage(&storage, selected.binding, parent.slice(), null));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
     const owed = (try storage.nextDelivery()).?;
     try store_testing.deliverStop(&storage, &owed);
@@ -447,7 +437,7 @@ test "a stop that selects a message_agent call's Turn cancels it before it runs"
     var stop = try completeSessionStop("stopped-stop", caller.slice());
     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
     try std.testing.expect(try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }) == null);
-    try std.testing.expectError(error.StaleActionAttemptBinding, storage.deliverAgentMessage(pending.binding, caller.slice(), "later", .{}));
+    try std.testing.expectError(error.StaleActionAttemptBinding, storage.sendAgentMessage(pending.binding, caller.slice(), .{}));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='cancelled'", .{}));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{caller.slice()}));
 }
@@ -605,8 +595,8 @@ test "outbox completion abandons the whole write if either exact guard loses" {
         try testingStore(&storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
         const session = try tests.configurePeerSender(&storage, "claim-race");
-        const binding = try tests.proposeMessageAgentCalls(&storage, &tmp, session.slice(), &.{session.slice()});
-        try tests.ClaimedMail.seed(&storage, binding.action_id, 1);
+        const binding = try tests.proposeMessageAgent(&storage, &tmp, session.slice(), session.slice(), "hello");
+        try tests.ClaimedMail.seed(&storage, binding, 1);
         const mail = (try storage.nextDelivery()).?;
         const receipt = try tests.ClaimedMail.reply(&mail, true);
         const position = try count(&storage, "SELECT next_position FROM session_state", .{});
@@ -623,4 +613,101 @@ test "outbox completion abandons the whole write if either exact guard loses" {
         try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_outbox WHERE answer IS NULL AND reply_code IS NULL", .{}));
         try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM action_operation WHERE peer_outbox_id=1 AND resolution_code IS NULL", .{}));
     }
+}
+
+test "message_agent stops before and after apply keep the real answer and close only a stopped Turn" {
+    for ([_]bool{ false, true }) |session_stop| {
+        for ([_]bool{ false, true }) |after_apply| {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testingStore(&storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const caller = try configureMessagingSession(&storage, "stop-caller");
+            const target = try configureTestSession(&storage, "stop-target");
+            const binding = try tests.proposeMessageAgent(&storage, &tmp, caller.slice(), target.slice(), "finish");
+            const sent = try storage.sendAgentMessage(binding, target.slice(), .{});
+            const mail = (try storage.nextDeliveryOnPair(sent.queued)).?;
+            if (after_apply) try std.testing.expectEqual(.applied, try store_testing.applyMessage(&storage, &mail, null, .{}));
+            if (session_stop) {
+                var stop = try completeSessionStop("session-stop", caller.slice());
+                try std.testing.expectEqual(.pending, storage.stopSession(&stop, .{}).accepted.completion);
+            } else {
+                var stop: @import("../../command_input.zig").ActionStopCommand = .{ .action_id = binding.action_id };
+                try stop.session.set(caller.slice());
+                try stop.key.set("action-stop");
+                try std.testing.expect(storage.requestActionStop(&stop, .{}).accepted.resolution == null);
+            }
+            const count = store_testing.sqlite_only.queryU64;
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code IS NULL AND peer_outbox_id IS NOT NULL", .{}));
+            try store_testing.drainPeerMail(&storage);
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='succeeded'", .{}));
+            try std.testing.expectEqual(@as(u64, @intFromBool(session_stop)), try count(&storage, "SELECT count(*) FROM turn WHERE outcome_code='cancelled'", .{}));
+            try std.testing.expectEqual(@as(u64, @intFromBool(!session_stop)), try count(&storage, "SELECT turn_continues FROM session_state WHERE session_ref=?1", .{caller.slice()}));
+        }
+    }
+}
+
+test "message_agent refuses a replaced target and replays the refusal after its birth changes back" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const caller = try configureMessagingSession(&storage, "birth-caller");
+    const target = try configureTestSession(&storage, "birth-target");
+    const binding = try tests.proposeMessageAgent(&storage, &tmp, caller.slice(), target.slice(), "old target");
+    const sent = try storage.sendAgentMessage(binding, target.slice(), .{});
+    const mail = (try storage.nextDeliveryOnPair(sent.queued)).?;
+    const change_birth = "UPDATE session SET created_seq=?1 WHERE session_ref=?2";
+    try store_testing.sqlite_only.exec(&storage, change_birth, .{ sent.queued.target_seq + 100, target.slice() });
+    try std.testing.expectEqual(.applied, try store_testing.applyMessage(&storage, &mail, null, .{}));
+    try store_testing.sqlite_only.exec(&storage, change_birth, .{ sent.queued.target_seq, target.slice() });
+    try std.testing.expectEqual(.replayed, try store_testing.applyMessage(&storage, &mail, null, .{}));
+    try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
+    const count = store_testing.sqlite_only.queryU64;
+    try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{target.slice()}));
+    try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_outbox WHERE answer=0 AND reply_code='unknown_session'", .{}));
+    try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='failed' AND outcome_text IS NULL", .{}));
+}
+
+test "message_agent requires its argument content only until a durable target decision" {
+    for ([_]bool{ false, true }) |applied| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testingStore(&storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        const caller = try configureMessagingSession(&storage, "loss-caller");
+        const binding = try tests.proposeMessageAgent(&storage, &tmp, caller.slice(), caller.slice(), "self");
+        const sent = try storage.sendAgentMessage(binding, caller.slice(), .{});
+        const mail = (try storage.nextDeliveryOnPair(sent.queued)).?;
+        if (applied) try std.testing.expectEqual(.applied, try store_testing.applyMessage(&storage, &mail, null, .{}));
+        try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{mail.arguments.?.content_id});
+        const pending = (try storage.nextDelivery()).?;
+        try std.testing.expect(pending.arguments == null);
+        if (applied) {
+            try store_testing.drainPeerMail(&storage);
+            try std.testing.expect(try storage.nextDelivery() == null);
+        } else {
+            try std.testing.expectError(error.CorruptStore, store_testing.drainPeerMail(&storage));
+            try std.testing.expect(!try storage.acknowledgeDelivery(&pending, .{}));
+        }
+        try std.testing.expectEqual(@as(u64, @intFromBool(applied)), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM admission WHERE sender_session_ref=?1", .{caller.slice()}));
+    }
+}
+
+test "creation delivery rolls back abort retirement when the answer guard loses" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const mail = try @import("../tests/creation.zig").postConfigure(&storage);
+    try std.testing.expectEqual(.aborted, storage.abortCreate(try command_domain.CreateIdentity.mailKey(&mail), .{}));
+    try @import("../sqlite.zig").exec(storage.sqliteDatabase(), "CREATE TEMP TRIGGER lose_guard BEFORE UPDATE OF answer ON main.session_outbox BEGIN SELECT RAISE(IGNORE); END");
+    try std.testing.expectError(error.CorruptStore, storage.acknowledgeDelivery(&mail, .{}));
+    try std.testing.expect(storage.isFenced());
+    try std.testing.expectEqual(1, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_child WHERE retired=0", .{}));
+    try std.testing.expectEqual(1, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE answer IS NULL AND reply_code IS NULL", .{}));
 }

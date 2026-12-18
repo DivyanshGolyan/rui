@@ -5,7 +5,6 @@ const wire_request = @import("../../wire_request.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const action_domain = @import("../domain/action.zig");
-const command_domain = @import("../domain/command.zig");
 const historical_domain = @import("../domain/historical.zig");
 const model_admission_domain = @import("../domain/model_admission.zig");
 const model_settlement_domain = @import("../domain/model_settlement.zig");
@@ -709,7 +708,7 @@ test "the dispatch work read answers as each admission owner does, in every stat
             try std.testing.expect((try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true })).core);
             try WorkParity.idle(&storage);
             const call = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
-            try std.testing.expectEqual(command_domain.AgentDelivery.failed, try storage.deliverAgentMessage(call.binding, "zzzzzz", "hi", .{}));
+            try std.testing.expect(try storage.sendAgentMessage(call.binding, "zzzzzz", .{}) == .failed);
             try std.testing.expect(!(try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true })).core);
             _ = (try WorkParity.model(&storage, .tool_continuation)).?;
             try WorkParity.idle(&storage);
@@ -2270,7 +2269,7 @@ test "a Session retry resumes its saved peer task and tool result before later i
                 const encoded = try std.fmt.bufPrint(&encoded_buf, "{{\\\"id\\\":\\\"{s}\\\",\\\"text\\\":\\\"Inspect the report\\\"}}", .{session.slice()});
                 try settleCallsForTesting(&storage, &tmp, delegation, "send-task", &.{.{ .item_id = "send", .name = "message_agent", .encoded_call_id = "delegate", .decoded_call_id = "delegate", .encoded_arguments = encoded, .decoded_arguments = args }});
                 const send = (try storage.nextCoreWork(.fromFree(1, true))).?.action.binding;
-                try std.testing.expectEqual(command_domain.AgentDelivery.delivered, try storage.deliverAgentMessage(send, session.slice(), "Inspect the report", .{}));
+                try std.testing.expect(try store_testing.sendMessage(&storage, send, session.slice(), null));
                 const finish_sender = (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
                 try store_testing.settleAnswerTestTurn(&storage, &tmp, finish_sender, "sent", &.{.{ .encoded = "sent", .decoded = "sent" }});
 
@@ -2378,7 +2377,7 @@ test "a Session retry sends the model configured after the failure and each earl
             const encoded = try std.fmt.bufPrint(&encoded_buf, "{{\\\"id\\\":\\\"{s}\\\",\\\"text\\\":\\\"Inspect the report\\\"}}", .{session.slice()});
             try settleCallsForTesting(&storage, &tmp, delegation, "send-task", &.{.{ .item_id = "send", .name = "message_agent", .encoded_call_id = "delegate", .decoded_call_id = "delegate", .encoded_arguments = encoded, .decoded_arguments = args }});
             const send = (try storage.nextCoreWork(.fromFree(1, true))).?.action.binding;
-            try std.testing.expectEqual(command_domain.AgentDelivery.delivered, try storage.deliverAgentMessage(send, session.slice(), "Inspect the report", .{}));
+            try std.testing.expect(try store_testing.sendMessage(&storage, send, session.slice(), null));
             const finish_sender = (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
             try store_testing.settleAnswerTestTurn(&storage, &tmp, finish_sender, "sent", &.{.{ .encoded = "sent", .decoded = "sent" }});
             const failed = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;

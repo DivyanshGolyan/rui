@@ -47,6 +47,12 @@ pub const checkSaved = saved_configuration.checkSaved;
 const Faults = store_core.Faults;
 const StoredAnswer = command_domain.StoredAnswer;
 
+const attach_child = rsql.Write(.{
+    .sql = "INSERT INTO session_child(sender_ref,sender_seq,child_ref,child_seq) SELECT session_ref,created_seq,?2,?3 FROM session WHERE session_ref=?1",
+    .Args = struct { parent: []const u8, child: []const u8, created_seq: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
 pub const AcceptedConfiguration = command_reply.AcceptedConfiguration;
 
 pub const RejectedConfiguration = command_reply.RejectedConfiguration;
@@ -1659,7 +1665,7 @@ fn finishCreation(a: anytype, request: *const Request, faults: Faults, reads: *C
     const head = try creation.install(a);
     if (creation.parent) |*parent| {
         a.grant(.child_registration, &parent.ref);
-        @import("peer.zig").register(a, &parent.ref, &creation.birth.ref, creation.birth.seq);
+        @import("peer.zig").Children.register(a, &parent.ref, &creation.birth.ref, creation.birth.seq);
         (try a.positions(reads.inherited.head)).event(.child_started);
     }
     try accept(reads, head, &creation.birth.ref);

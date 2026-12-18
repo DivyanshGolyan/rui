@@ -72,7 +72,6 @@ const Mysql = @import("engine/Mysql.zig");
 const mysql_connection = @import("wire/mysql_connection.zig");
 const ActionAttemptAdmission = action_domain.ActionAttemptAdmission;
 const ActionAttemptBinding = action_domain.ActionAttemptBinding;
-const AgentDelivery = command_domain.AgentDelivery;
 const AgentStart = command_domain.AgentStart;
 const CoreActionInput = action_domain.CoreActionInput;
 const forward_domain = @import("domain/forward.zig");
@@ -144,10 +143,6 @@ pub const Store = struct {
 
     pub fn modelTimingSource(self: *Store) *@import("../model_timing.zig").Source {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).model_timings;
-    }
-
-    pub fn links(self: *Store) *link_probe.State {
-        return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).links;
     }
 
     pub fn shard(self: *const Store) *Shard {
@@ -895,7 +890,6 @@ pub const Store = struct {
             stderr.print("rui: a write failed inside a pass's group; the group was rolled back and its chats are redone from the Store one by one\n", .{})
         else
             stderr.print("rui: Store connection lost; reconnected, and the unsaved work is redone from the Store\n", .{});
-        self.links().forget();
         self.shard().batch = .none;
         self.shard().transaction = .{};
         const values = self.identities();
@@ -1347,10 +1341,19 @@ pub const Store = struct {
     }
 
     const ReceiveCreate = command_domain.ReceiveCreate;
-    const CreateMode = enum { receive, abort };
+    const CreateMode = union(enum) { receive, abort, delivery: u64 };
 
     pub fn receiveCreate(self: *Store, key: creation_domain.Key, faults: Faults) ReceiveCreate.Result {
         return self.decideCreate(key, .receive, faults);
+    }
+
+    pub fn receiveCreateMail(self: *Store, mail: *const peer.Envelope, faults: Faults) peer.Receipt {
+        const key = command_domain.CreateIdentity.mailKey(mail) catch return .infrastructure_failure;
+        return switch (self.decideCreate(key, .{ .delivery = mail.row.cause_position.get() }, faults)) {
+            .applied => .applied,
+            .replayed, .aborted => .replayed,
+            .infrastructure_failure => .infrastructure_failure,
+        };
     }
 
     pub fn abortCreate(self: *Store, key: creation_domain.Key, faults: Faults) ReceiveCreate.Result {
@@ -1394,8 +1397,9 @@ pub const Store = struct {
         {
             var access: EdgeReadAccess = .open(entry);
             defer access.deinit();
-            try creation_domain.readCommand(&access, key, &identity.command);
+            try creation_domain.readCommand(&access, key, &identity.command, null);
             try access.run();
+            if (mode == .delivery) try identity.checkCause(mode.delivery);
         }
         {
             var access: EdgeReadAccess = .open(entry);
@@ -1451,24 +1455,58 @@ pub const Store = struct {
         return self.recordReceipt(receipt, faults);
     }
 
-    pub fn readReceipt(self: *Store, mail: *const peer.Envelope) !?command_domain.AcknowledgeDelivery.Input {
-        return self.queue().run(readReceiptHeld, .{ self, mail });
+    const Ack = command_domain.AcknowledgeDelivery;
+
+    pub fn finishCreate(self: *Store, mail: *const peer.Envelope, configuration: ?*command_reply.CreationConfiguration, faults: Faults) !?command_domain.CreationResult {
+        var projection: command_domain.CreateProjection = .{ .configuration = configuration };
+        const receipt = try self.queue().run(readReceiptHeld, .{ self, mail, &projection }) orelse return null;
+        if (try self.completeReceipt(receipt, faults) == .verify_create) switch (projection.result) {
+            .configure => |*reply| reply.replayed = true,
+            .message => |*reply| reply.replayed = true,
+            .agent, .aborted => {},
+        };
+        return projection.result;
     }
 
-    pub fn recordReceipt(self: *Store, receipt: command_domain.AcknowledgeDelivery.Input, faults: Faults) !bool {
-        return self.queue().write(recordReceiptHeld, .{ self, receipt, faults });
+    pub fn readReceipt(self: *Store, mail: *const peer.Envelope) !?Ack.Input {
+        return self.queue().run(readReceiptHeld, .{ self, mail, null });
     }
 
-    fn readReceiptHeld(self: *Store, mail: *const peer.Envelope) !?command_domain.AcknowledgeDelivery.Input {
+    pub fn recordReceipt(self: *Store, receipt: Ack.Input, faults: Faults) !bool {
+        _ = try self.completeReceipt(receipt, faults);
+        return true;
+    }
+
+    fn completeReceipt(self: *Store, receipt: Ack.Input, faults: Faults) !Ack.Result {
+        const result = try self.queue().write(recordReceiptHeld, .{ self, receipt, faults });
+        if (receipt.mail.row.kind == .create) try self.settle();
+        if (result == .verify_create) try self.queue().run(verifyCreateHeld, .{ self, &receipt });
+        return result;
+    }
+
+    fn readReceiptHeld(self: *Store, mail: *const peer.Envelope, projection: ?*command_domain.CreateProjection) !?Ack.Input {
+        if (mail.row.kind == .create and self.queue().defers()) try self.settleHeld(.settle);
         const entry = try enter(self, .none);
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.none, command_domain.AcknowledgeDelivery.readReceipt(&access, mail));
+        if (mail.row.kind == .approval) {
+            const reply = try entry.finish(Ordinary.none, forward_domain.readReceipt(&access, mail)) orelse return null;
+            return .{ .mail = mail, .reply = reply };
+        }
+        return entry.finish(Ordinary.none, Ack.readReceipt(&access, mail, projection));
     }
 
-    fn recordReceiptHeld(self: *Store, receipt: command_domain.AcknowledgeDelivery.Input, faults: Faults) !bool {
-        return transition.apply(self, command_domain.AcknowledgeDelivery, receipt, faults);
+    fn recordReceiptHeld(self: *Store, receipt: Ack.Input, faults: Faults) !Ack.Result {
+        return transition.apply(self, Ack, receipt, faults);
+    }
+
+    fn verifyCreateHeld(self: *Store, receipt: *const Ack.Input) !void {
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: EdgeReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finish(Ordinary.none, Ack.verifyCreate(&access, receipt));
     }
 
     pub fn interruptModel(
@@ -2531,7 +2569,7 @@ pub const Store = struct {
     pub fn receiveEnding(self: *Store, mail: *const peer.Envelope, captured: ?*const skills_domain.MessageCapture, faults: Faults) !peer.Receipt {
         switch (mail.row.kind) {
             .ending, .input, .event, .owed => {},
-            .stop, .message => return error.CorruptStore,
+            .stop, .message, .create, .approval => return error.CorruptStore,
         }
         return self.queue().write(receiveEndingHeld, .{ self, mail, captured, faults });
     }
@@ -2542,12 +2580,32 @@ pub const Store = struct {
         return receipt;
     }
 
-    pub fn deliverSessionForward(self: *Store, inbox_id: u64, faults: Faults) !bool {
-        return self.queue().write(deliverSessionForwardHeld, .{ self, inbox_id, faults });
+    pub fn approvalOrigin(self: *Store, session: []const u8, action: u64) !?u64 {
+        return self.queue().run(approvalOriginHeld, .{ self, session, action });
     }
 
-    fn deliverSessionForwardHeld(self: *Store, inbox_id: u64, faults: Faults) !bool {
-        return transition.apply(self, forward_domain.Deliver, .{ .inbox_id = inbox_id }, faults);
+    fn approvalOriginHeld(self: *Store, session: []const u8, action: u64) !?u64 {
+        if (self.queue().defers()) try self.settle();
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: EdgeReadAccess = .open(&entry);
+        defer access.deinit();
+        var found: forward_domain.origin.Result = null;
+        access.read(forward_domain.origin, .{ .session = session, .action = action }, &found);
+        try entry.finish(Ordinary.none, access.run());
+        return if (found) |row| row.created_seq else null;
+    }
+
+    pub fn receiveApproval(self: *Store, mail: *const peer.Envelope, faults: Faults) !peer.Receipt {
+        if (mail.row.kind != .approval) return error.CorruptStore;
+        const birth = try self.approvalOrigin(mail.row.origin_ref.slice(), mail.row.cause_position.get());
+        const receipt = try self.queue().write(receiveApprovalHeld, .{ self, mail, birth, faults });
+        if (self.queue().defers()) try self.settle();
+        return receipt;
+    }
+
+    fn receiveApprovalHeld(self: *Store, mail: *const peer.Envelope, birth: ?u64, faults: Faults) !peer.Receipt {
+        return transition.apply(self, forward_domain.Receive, .{ .mail = mail, .origin_birth = birth }, faults);
     }
 
     pub fn dispatchWork(self: *Store, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
@@ -2624,10 +2682,20 @@ pub const Store = struct {
         const values = self.identities();
         if (address == null and values.peer_mail.quiet()) return;
         const seen = values.peer_mail.writes;
-        var access: ReadAccess = .open(&entry);
-        defer access.deinit();
-        try entry.finish(Ordinary.none, command_domain.nextDelivery(&access, &values.discovery, address, out));
+        try entry.finish(Ordinary.none, nextMail(&entry, &values.discovery, address, out));
         if (address == null) values.peer_mail.found(seen, out.* != null);
+    }
+
+    fn nextMail(entry: *const Entry, discovery: *peer.Discovery, address: ?peer.Address, out: *?peer.Envelope) !void {
+        {
+            var access: ReadAccess = .open(entry);
+            defer access.deinit();
+            out.* = try command_domain.nextDelivery(&access, discovery, address);
+        }
+        const mail = if (out.*) |*value| value else return;
+        var payload: reads_domain.EdgeReadAccess = .open(entry);
+        defer payload.deinit();
+        try command_domain.loadPayload(&payload, mail);
     }
 
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
@@ -2667,17 +2735,35 @@ pub const Store = struct {
         }
     }
 
-    pub fn deliverAgentMessage(self: *Store, binding: ActionAttemptBinding, target: []const u8, text: []const u8, faults: Faults) !AgentDelivery {
-        return self.deliverAgentMessageBound(binding, target, text, null, faults);
+    pub fn sendAgentMessage(self: *Store, binding: ActionAttemptBinding, target: []const u8, faults: Faults) !command_domain.SendResult {
+        const birth = try self.targetBirth(target);
+        return self.queue().write(sendAgentMessageHeld, .{ self, binding, target, birth, faults });
     }
 
-    pub fn deliverAgentMessageBound(self: *Store, binding: ActionAttemptBinding, target: []const u8, text: []const u8, captured: ?*const skills_domain.MessageCapture, faults: Faults) !AgentDelivery {
-        return self.queue().write(deliverAgentMessageHeld, .{ self, binding, target, text, captured, faults });
+    pub fn targetBirth(self: *Store, target: []const u8) !?u64 {
+        return self.queue().run(targetBirthHeld, .{ self, target });
     }
 
-    fn deliverAgentMessageHeld(self: *Store, binding: ActionAttemptBinding, target: []const u8, text: []const u8, captured: ?*const skills_domain.MessageCapture, faults: Faults) !AgentDelivery {
-        var skills: skills_domain.SavingBound = .{};
-        return transition.apply(self, command_domain.DeliverAgentMessage, .{ .binding = binding, .target = target, .text = text, .captured = captured, .skills = &skills }, faults);
+    fn targetBirthHeld(self: *Store, target: []const u8) !?u64 {
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: ReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finish(Ordinary.none, command_domain.targetBirth(&access, target));
+    }
+
+    fn sendAgentMessageHeld(self: *Store, binding: ActionAttemptBinding, target: []const u8, birth: ?u64, faults: Faults) !command_domain.SendResult {
+        return transition.apply(self, command_domain.SendAgentMessage, .{ .binding = binding, .target = target, .birth = birth }, faults);
+    }
+
+    pub fn receiveAgentMessage(self: *Store, mail: *const peer.Envelope, text: []const u8, captured: ?*const skills_domain.MessageCapture, faults: Faults) !peer.Receipt {
+        if (mail.row.kind != .message) return error.CorruptStore;
+        return self.queue().write(receiveAgentMessageHeld, .{ self, mail, text, captured, faults });
+    }
+
+    fn receiveAgentMessageHeld(self: *Store, mail: *const peer.Envelope, text: []const u8, captured: ?*const skills_domain.MessageCapture, faults: Faults) !peer.Receipt {
+        var work: command_domain.ReceiveAgentMessage.Scratch = .{};
+        return transition.apply(self, command_domain.ReceiveAgentMessage, .{ .mail = mail, .text = text, .captured = captured, .scratch = &work }, faults);
     }
 
     pub fn startAgent(self: *Store, binding: ActionAttemptBinding, caller: []const u8, task: []const u8, attached: bool, configuration: *content_custody.Configuration, committed: ?MessageCommitted, faults: Faults) !AgentStart {
@@ -3222,8 +3308,34 @@ pub const Store = struct {
     }
 
     pub fn readCoreArguments(self: *Store, input: *const CoreActionInput, bytes: []u8) !void {
+        return self.readArguments(input.arguments, bytes);
+    }
+
+    pub const AgentMessage = struct { id: Bounded(session_id.bytes), text: []const u8 };
+
+    pub fn decodeAgentMessage(self: *Store, arena: std.mem.Allocator, arguments: content_domain.StoredContent) !AgentMessage {
+        const tools = @import("../core_tools.zig");
+        const bytes = try arena.alloc(u8, std.math.cast(usize, arguments.reference.length) orelse return error.CorruptStore);
+        try self.readArguments(arguments, bytes);
+        var source: tools.SliceSource = .{ .bytes = bytes };
+        var text: std.Io.Writer.Allocating = .init(arena);
+        const check = tools.checkMessageAgent(&source, &text.writer) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+            else => return err,
+        };
+        if (check != .accepted) return error.CorruptStore;
+        return .{ .id = check.accepted.id, .text = text.written() };
+    }
+
+    pub fn readPeerMessage(self: *Store, arena: std.mem.Allocator, mail: *const peer.Envelope) ![]const u8 {
+        const message = try self.decodeAgentMessage(arena, mail.arguments orelse return error.CorruptStore);
+        if (!message.id.eql(mail.target())) return error.CorruptStore;
+        return message.text;
+    }
+
+    fn readArguments(self: *Store, arguments: content_domain.StoredContent, bytes: []u8) !void {
         var reader: content_domain.ContentReader = undefined;
-        reader.open(self.locate(input.arguments));
+        reader.open(self.locate(arguments));
         defer reader.close();
         var offset: usize = 0;
         while (offset < bytes.len) {
@@ -3365,7 +3477,6 @@ const OutOfLine = struct {
     settled_generation: std.atomic.Value(u64),
     loss: Loss,
     testing_access_passes: if (@import("builtin").is_test) u64 else void,
-    links: link_probe.State,
     served: provider_route.Served,
     pauses: connection_pause.Pauses,
     gate: connection_pause.Gate,
@@ -3442,7 +3553,6 @@ fn createRing() error{OutOfMemory}!*Guarded(change_ring.Ring) {
     owned.loss = .{};
     owned.served = .{};
     owned.shard = .{};
-    owned.links = .{};
     if (@import("builtin").is_test) owned.testing_access_passes = 0;
     owned.ring.mutex = .init;
     const ring: *change_ring.Ring = &owned.ring.under_lock;
@@ -3792,7 +3902,6 @@ pub const SurveyPass = struct {
     carried: enum { none, dropped, carried },
     surveyed: bool,
     reads: store_access.Access(.survey, error{}),
-    survey: model_admission_domain.DispatchSurvey,
     queued: ?readiness_domain.Ready.Queued,
     oracle_fits_tail: bool,
     oracle: readiness_domain.Oracle,
@@ -3805,7 +3914,6 @@ pub const SurveyPass = struct {
             .carried = .none,
             .surveyed = surveyed,
             .reads = .{ .store = store, .tail = true },
-            .survey = .{},
             .queued = null,
             .oracle_fits_tail = false,
             .oracle = .{},
@@ -3815,7 +3923,6 @@ pub const SurveyPass = struct {
         kept.kept = .none;
         store.engine.markTail();
         if (follow) |after| after.queue(&pass.reads);
-        if (surveyed) pass.survey.queue(&pass.reads, false);
         const ready = &store.identities().ready;
         pass.queued = if (surveyed and ready.trusted()) store.catchUpReady(&pass.reads, true, committed) else null;
         pass.oracle_fits_tail = @import("builtin").is_test and surveyed and ready.trusted() and !store.engine.batches();
@@ -3846,7 +3953,6 @@ pub const SurveyPass = struct {
         }
         if (follow) |after| after.followed();
         if (!pass.surveyed) return;
-        pass.survey.actions.settle(self.links());
         if (@import("builtin").is_test) if (pass.oracle_fits_tail)
             pass.oracle.expectConsistent(ready) catch |err| std.debug.panic("the idle statements disagree with the ready set's facts: {s}", .{@errorName(err)});
         if (ready.trusted()) ready.settle(pass.queued, self.servedSet()) catch |err| {
@@ -3862,7 +3968,7 @@ pub const SurveyPass = struct {
                 };
         }
         if (!ready.trusted()) return;
-        const found = pass.survey.work(answered);
+        const found = model_admission_domain.DispatchSurvey.work(answered);
         kept.core = found.core;
         kept.mcp = found.mcp;
         kept.bash = found.bash;

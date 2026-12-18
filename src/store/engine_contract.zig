@@ -2464,6 +2464,7 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
         return err;
     };
     try @import("tests/creation.zig").measureCreate(&meter, &replies);
+    try @import("tests/creation.zig").measureAgentFinish(case, &meter, &replies);
     if (case.engine == .sqlite) {
         sh110_sqlite_digest = .{
             .plain = try store_testing.logicalDigest(&storage, false),
@@ -3043,8 +3044,26 @@ fn coreTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     const core = (try replies.keep(storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }))).?.action;
     try meter.stop(.nextCoreWork);
     meter.start();
-    try std.testing.expect(try replies.keep(storage.deliverAgentMessage(core.binding, session.slice(), "hi", .{})) == .delivered);
-    try meter.stop(.deliverAgentMessage);
+    try std.testing.expect(try storage.targetBirth(session.slice()) != null);
+    try meter.stop(.targetBirth);
+    meter.start();
+    const sent = try replies.keep(storage.sendAgentMessage(core.binding, session.slice(), .{}));
+    try meter.stop(.sendAgentMessage);
+    meter.start();
+    const message = (try storage.nextDeliveryOnPair(sent.queued)).?;
+    try meter.stop(.nextDeliveryOnPair);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const text = try storage.readPeerMessage(arena.allocator(), &message);
+    meter.start();
+    try std.testing.expectEqual(.applied, try replies.keep(storage.receiveAgentMessage(&message, text, null, .{})));
+    try meter.stop(.receiveAgentMessage);
+    meter.start();
+    const saved = (try storage.readReceipt(&message)).?;
+    try meter.stop(.readMessageReceipt);
+    meter.start();
+    try std.testing.expect(try replies.keep(storage.recordReceipt(saved, .{})));
+    try meter.stop(.completeMessage);
     const start = (try replies.keep(storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }))).?.action;
     try std.testing.expect(start.tool == .start_agent);
     meter.start();
@@ -3132,12 +3151,27 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
         .{ .item_id = "item-b", .name = "bash", .encoded_call_id = "call-b", .decoded_call_id = "call-b", .encoded_arguments = arguments, .decoded_arguments = decoded },
     };
     try settleCallsForTesting(storage, tmp, first, "budget-calls", &calls);
-    const forward = (try replies.keep(storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }))).?.forward;
+    const approval_mail = (try storage.nextDelivery()).?;
+    try std.testing.expectEqual(.approval, approval_mail.row.kind);
     meter.start();
-    try std.testing.expect(try replies.keep(storage.deliverSessionForward(forward, .{})));
-    try meter.stop(.deliverSessionForward);
-    const second = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.forward;
-    try std.testing.expect(try storage.deliverSessionForward(second, .{}));
+    try std.testing.expectEqual(approval_mail.row.origin_seq, (try storage.approvalOrigin(session.slice(), approval_mail.row.cause_position.get())).?);
+    try meter.stop(.approvalOrigin);
+    meter.start();
+    try std.testing.expect(try replies.keep(storage.receiveApproval(&approval_mail, .{})) == .applied);
+    try meter.stop(.receiveApproval);
+    try std.testing.expect(try storage.acknowledgeDelivery(&approval_mail, .{}));
+    const second = (try storage.nextDelivery()).?;
+    const legacy_id = 1 + try store_testing.queryU64(storage, "SELECT max(inbox_id) FROM session_inbox", .{});
+    try store_testing.exec(storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id) VALUES(?1,?2,?3,'approval',?4)", .{ legacy_id, parent.slice(), session.slice(), second.row.cause_position.get() });
+    try store_core.reloadIdentitiesForTesting(storage);
+    meter.start();
+    const legacy = (try opening.nextLegacyApproval(storage)).?;
+    try meter.stop(.nextLegacyApproval);
+    meter.start();
+    try opening.finishLegacyApproval(storage, legacy);
+    try meter.stop(.finishLegacyApproval);
+    try std.testing.expectEqual(.replayed, try storage.receiveApproval(&second, .{}));
+    try std.testing.expect(try storage.acknowledgeDelivery(&second, .{}));
     const allowed = try store_testing.queryU64(storage, "SELECT min(action_id) FROM action_operation", .{});
     const denied = try store_testing.queryU64(storage, "SELECT max(action_id) FROM action_operation", .{});
     meter.start();

@@ -356,8 +356,8 @@ test "Session work includes only attached descendants with unfinished work" {
 const LocalChanges = struct {
     pub const Guards = error{SetCountMiss};
     keys: []const change_ring.Id = &.{},
-    retire: []const peer.Retirement.Edge = &.{},
-    retirement: peer.Retirement = .{},
+    retire: []const peer.Children.Edge = &.{},
+    retirement: peer.Children = .{},
 
     pub fn step(self: *LocalChanges, r: anytype, ran: u32) !shared_fixtures.TestingAsk {
         if (self.retire.len == 0) {
@@ -462,7 +462,7 @@ test "owed mail replaces one live edge in id order and forwards exactly the chan
                         try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT obligation_since IS NULL FROM session WHERE session_ref=?1", .{parent.slice()}));
                     },
                     .retire => {
-                        const edge: peer.Retirement.Edge = .{ .session = mail.row.target_ref.bytes, .parent_seq = mail.row.target_seq, .child = mail.row.sender_ref, .child_seq = mail.row.sender_seq };
+                        const edge: peer.Children.Edge = .{ .session = mail.row.target_ref.bytes, .parent_seq = mail.row.target_seq, .child = mail.row.sender_ref, .child_seq = mail.row.sender_seq };
                         var stale_parent = edge;
                         stale_parent.parent_seq += 1;
                         var stale_child = edge;

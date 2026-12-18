@@ -8,7 +8,7 @@ const Allocator = std.mem.Allocator;
 pub const max_skill_bytes = skill_reference.max_skill_bytes;
 pub const max_frontmatter_bytes = 64 * 1024;
 const max_description_characters = 1024;
-pub const max_entries = 4096;
+pub const max_entries = skill_reference.max_entries;
 pub const max_root_children = 4096;
 pub const max_catalog_bytes = @import("skill_catalog_head.zig").max_catalog_bytes;
 

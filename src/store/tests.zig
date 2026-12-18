@@ -293,53 +293,64 @@ pub fn configurePeerSender(
 pub const ClaimedMail = struct {
     const peer = @import("domain/peer.zig");
 
-    pub fn seed(storage: *Store, id: u64, outbox: u64) !void {
+    pub const Guards = error{StaleActionAttemptBinding};
+    binding: ActionAttemptBinding,
+    outbox: u64,
+    facts: action_domain.core_facts.Result = null,
+
+    pub fn step(self: *ClaimedMail, r: anytype, ran: u32) !TestingAsk {
+        const binding = self.binding;
+        if (ran == 0) {
+            const names: action_domain.CoreNames = .of();
+            r.read(action_domain.core_facts, names.args(.{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .turn_id = binding.turn_id }), &self.facts);
+            return .round;
+        }
+        try action_domain.claimPeerAction(r, binding, self.facts.?.session, self.outbox);
+        return .commit;
+    }
+
+    pub fn seed(storage: *Store, binding: ActionAttemptBinding, outbox: u64) !void {
         try store_testing.exec(storage, "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) " ++
             "SELECT s.session_ref,s.created_seq,s.session_ref,s.created_seq,?2,s.session_ref,s.created_seq,a.action_id,'message' " ++
-            "FROM session s JOIN action_operation a ON a.session_ref=s.session_ref WHERE a.action_id=?1", .{ id, outbox });
-        try store_testing.exec(storage, "UPDATE action_operation SET peer_outbox_id=?2,updated_at=123456 WHERE action_id=?1", .{ id, outbox });
+            "FROM session s JOIN action_operation a ON a.session_ref=s.session_ref WHERE a.action_id=?1", .{ binding.action_id, outbox });
+        const entry = try store_core.enter(storage, .none);
+        defer entry.release();
+        var claim: ClaimedMail = .{ .binding = binding, .outbox = outbox };
+        try TestingScript(ClaimedMail).run(&entry, &claim);
     }
 
     pub fn reply(mail: *const peer.Envelope, accepted: bool) !command_domain.AcknowledgeDelivery.Input {
-        var outcome: command_domain.AcknowledgeDelivery.Outcome = .{ .shown = .call_line };
-        const result: []const u8 = if (accepted) "saved success" else "saved refusal";
-        @memcpy(outcome.text.bytes[0..result.len], result);
-        outcome.text.len = @intCast(result.len);
         return .{
             .mail = mail,
             .reply = .{ .accepted = accepted, .present = true, .reply_code = try protocol.Bounded(32).from(if (accepted) "delivered" else "session_archiving") },
-            .outcome = outcome,
         };
     }
 };
+
+pub const TestMessage = struct { id: []const u8, text: []const u8 };
+
+pub fn messageCall(arena: std.mem.Allocator, id: []const u8, message: TestMessage) !TestingCall {
+    const decoded = try std.json.Stringify.valueAlloc(arena, message, .{});
+    const quoted = try std.json.Stringify.valueAlloc(arena, decoded, .{});
+    return .{ .item_id = id, .name = "message_agent", .encoded_call_id = id, .decoded_call_id = id, .encoded_arguments = quoted[1 .. quoted.len - 1], .decoded_arguments = decoded };
+}
 
 pub fn proposeMessageAgentCalls(
     storage: *Store,
     tmp: *std.testing.TmpDir,
     sender: []const u8,
-    targets: []const []const u8,
+    messages: []const TestMessage,
 ) !ActionAttemptBinding {
     var key_buffer: [96]u8 = undefined;
     const key = try std.fmt.bufPrint(&key_buffer, "send-task-{s}", .{sender});
     try store_testing.submitTestMessage(storage, tmp, key, key, sender, "Send the message.");
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-    var decoded_buffers: [4][256]u8 = undefined;
-    var encoded_buffers: [4][384]u8 = undefined;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
     var calls: [4]TestingCall = undefined;
     const ids = [_][]const u8{ "a", "b", "c", "d" };
-    for (targets, 0..) |target, index| {
-        const decoded = try std.fmt.bufPrint(&decoded_buffers[index], "{{\"id\":\"{s}\",\"text\":\"hello\"}}", .{target});
-        const encoded = try std.fmt.bufPrint(&encoded_buffers[index], "{{\\\"id\\\":\\\"{s}\\\",\\\"text\\\":\\\"hello\\\"}}", .{target});
-        calls[index] = .{
-            .item_id = ids[index],
-            .name = "message_agent",
-            .encoded_call_id = ids[index],
-            .decoded_call_id = ids[index],
-            .encoded_arguments = encoded,
-            .decoded_arguments = decoded,
-        };
-    }
-    try settleCallsForTesting(storage, tmp, model, "send-calls", calls[0..targets.len]);
+    for (messages, 0..) |message, index| calls[index] = try messageCall(arena.allocator(), ids[index], message);
+    try settleCallsForTesting(storage, tmp, model, "send-calls", calls[0..messages.len]);
     return nextMessageAgent(storage);
 }
 
@@ -352,9 +363,9 @@ pub fn proposeMessageAgent(
     tmp: *std.testing.TmpDir,
     sender: []const u8,
     target: []const u8,
-    _: []const u8,
+    text: []const u8,
 ) !ActionAttemptBinding {
-    return proposeMessageAgentCalls(storage, tmp, sender, &.{target});
+    return proposeMessageAgentCalls(storage, tmp, sender, &.{.{ .id = target, .text = text }});
 }
 
 pub const TestingCall = struct {
@@ -1397,7 +1408,12 @@ pub const EntryPoint = enum {
     nextDelivery,
     nextAction,
     resolveAction,
-    deliverAgentMessage,
+    targetBirth,
+    sendAgentMessage,
+    nextDeliveryOnPair,
+    receiveAgentMessage,
+    readMessageReceipt,
+    completeMessage,
     receiveEnding,
     handActionToServer,
     readServerTasks,
@@ -1415,7 +1431,10 @@ pub const EntryPoint = enum {
     expireAppCall,
     heldAppCall,
     nextAppCallDue,
-    deliverSessionForward,
+    nextLegacyApproval,
+    finishLegacyApproval,
+    approvalOrigin,
+    receiveApproval,
     startAgent,
     findTools,
     discoverCreate,
@@ -1426,6 +1445,10 @@ pub const EntryPoint = enum {
     receiveStop,
     readReceipt,
     recordReceipt,
+    readCreateReceipt,
+    recordCreateReceipt,
+    recordAgentCreation,
+    verifyCreate,
     resolveCoreCall,
     actionSupersededByStop,
     withActionDispatchHandoff,
@@ -1508,7 +1531,12 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .nextDelivery = 1,
     .nextAction = 1,
     .resolveAction = 2,
-    .deliverAgentMessage = 3,
+    .targetBirth = 1,
+    .sendAgentMessage = 3,
+    .nextDeliveryOnPair = 2,
+    .receiveAgentMessage = 2,
+    .readMessageReceipt = 1,
+    .completeMessage = 3,
     .receiveEnding = 2,
     .handActionToServer = 2,
     .readServerTasks = 1,
@@ -1526,7 +1554,10 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .expireAppCall = 3,
     .heldAppCall = 1,
     .nextAppCallDue = 1,
-    .deliverSessionForward = 2,
+    .nextLegacyApproval = 1,
+    .finishLegacyApproval = 3,
+    .approvalOrigin = 1,
+    .receiveApproval = 3,
     .startAgent = 5,
     .findTools = 5,
     .discoverCreate = 1,
@@ -1537,6 +1568,10 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .receiveStop = 2,
     .readReceipt = 1,
     .recordReceipt = 1,
+    .readCreateReceipt = 2,
+    .recordCreateReceipt = 2,
+    .recordAgentCreation = 3,
+    .verifyCreate = 2,
     .resolveCoreCall = 2,
     .actionSupersededByStop = 1,
     .withActionDispatchHandoff = 1,
