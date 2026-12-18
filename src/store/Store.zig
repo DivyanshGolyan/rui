@@ -664,14 +664,17 @@ pub const Store = struct {
     }
 
     pub fn close(self: *Store) !void {
-        self.closeGroup() catch {};
+        const group = if (self.isFenced()) {} else self.closeGroup();
         self.queue().closing();
+        const lost_group = self.loss().lost_group;
         self.syncer().stop();
         const closed = self.engine.close();
         self.identities().ready.deinit();
         destroyRing(self.changes);
-        try closed;
         self.* = undefined;
+        try closed;
+        group catch return error.StoreCloseFailed;
+        if (lost_group) return error.StoreCloseFailed;
     }
 
     pub fn settlementBatch(self: *Store) *model_settlement_domain.Batch {
@@ -788,6 +791,7 @@ pub const Store = struct {
     fn finishRedoHeld(self: *Store) error{StoreFenced}!void {
         self.rewindLost();
         if (self.isFenced()) return error.StoreFenced;
+        self.loss().lost_group = false;
         self.loss().redo.store(false, .release);
     }
 
@@ -3519,6 +3523,7 @@ const Loss = struct {
     loop_alone: std.atomic.Value(bool) = .init(false),
     redo_alone: bool = false,
     rewind_pending: bool = false,
+    lost_group: bool = false,
     redo: std.atomic.Value(bool) = .init(false),
 
     fn runsAlone(loss: *const Loss) bool {
@@ -4285,6 +4290,7 @@ pub fn fence(self: *Store, err: anytype) @TypeOf(err) {
     if (self.engine == .mysql and self.engine.mysql.defersFence()) return err;
     if (self.engine == .mysql and self.engine.mysql.rewinds()) {
         if (self.engine.mysql.rolledBackGroup()) self.loss().redo_alone = true;
+        if (write_batch.outlived(self.shard().batch)) self.loss().lost_group = true;
         self.loss().rewind_pending = true;
         self.loss().redo.store(true, .release);
         return err;
