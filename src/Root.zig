@@ -19,8 +19,6 @@ const focus_place = @import("focus_place.zig");
 
 const chat_open = @import("chat_open.zig");
 const Switch = struct {
-    started: u64 = 0,
-    input_rejected: bool = false,
     handoff: chat_open.Handoff,
     projection: chat_open.Projection = .{},
     permission_row: ?focus_place.Rect = null,
@@ -418,27 +416,26 @@ pub fn focusSearch(self: *Self, ctx: *vxfw.EventContext) !void {
 }
 
 pub fn endSwitch(self: *Self) void {
-    self.finishSwitch(.cancelled);
+    const interval = self.takeSwitch() orelse return;
+    timing.end(interval.started_ns, if (interval.input_rejected) .switch_cancelled_input_rejected else .switch_cancelled, 0);
 }
 
-fn finishSwitch(self: *Self, outcome: enum { published, cancelled }) void {
-    const pending = if (self.switching) |*active| active else return;
-    timing.end(pending.started, switch (outcome) {
-        .published => if (pending.input_rejected) .switch_published_input_rejected else .switch_published,
-        .cancelled => if (pending.input_rejected) .switch_cancelled_input_rejected else .switch_cancelled,
-    }, 0);
+fn takeSwitch(self: *Self) ?chat_open.Handoff.Interval {
+    const pending = if (self.switching) |*active| active else return null;
+    const interval = pending.handoff.interval();
     pending.arena.deinit();
     self.switching = null;
+    return interval;
 }
 
 pub fn beginSwitch(self: *Self, gpa: std.mem.Allocator, vx: *vaxis.Vaxis, from: ?[@import("session_id.zig").bytes]u8) !void {
     if (self.switching != null or !self.input.onMain()) return;
-    const handoff = chat_open.Handoff.start(self.committed, from) orelse return;
+    const handoff = chat_open.Handoff.start(self.committed, from, timing.begin()) orelse return;
     self.focus_frame = .{};
     self.pointer_regions = @splat(null);
     self.clipboard_target = null;
     self.tickets.supersede(.clipboard_paste);
-    self.switching = .{ .started = timing.begin(), .arena = .init(gpa), .handoff = handoff };
+    self.switching = .{ .arena = .init(gpa), .handoff = handoff };
     errdefer self.endSwitch();
     const pending = &self.switching.?;
     if (self.committed != .chat) return;
@@ -632,10 +629,7 @@ fn routeInput(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !voi
             .list => return,
             .pass => {},
             .ignore => return ctx.consumeEvent(),
-            .reject => {
-                self.switching.?.input_rejected = true;
-                return ctx.consumeAndRedraw();
-            },
+            .reject => return ctx.consumeAndRedraw(),
             .cancel => {
                 try self.overview.handleEvent(ctx, routed);
                 return ctx.consumeAndRedraw();
@@ -972,10 +966,11 @@ fn switchSurface(self: *Self, layout: Layout, surface: vxfw.Surface) chat_open.P
     return if (layout.pane == .session and focus_place.find(surface, self.session.?) != null) .chat else .none;
 }
 
-fn commitSwitch(self: *Self, layout: Layout, surface: vxfw.Surface) void {
-    const pending = if (self.switching) |*active| active else return;
+fn commitSwitch(self: *Self, layout: Layout, surface: vxfw.Surface) ?chat_open.Handoff.Interval {
+    const pending = if (self.switching) |*active| active else return null;
     const shown = self.switchSurface(layout, surface);
-    if (pending.projection.drawn(pending.handoff, self.input, self.landing(), shown)) self.finishSwitch(.published);
+    if (!pending.projection.drawn(pending.handoff, self.input, self.landing(), shown)) return null;
+    return self.takeSwitch();
 }
 
 fn recordFrame(self: *Self, frame: chat_open.Visible) void {
@@ -1009,10 +1004,16 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     _ = stall.mark(.render);
     const painting = timing.begin();
     defer frames.drew(painting);
-    return drawRoot(raw, ctx);
+    const drawn = try drawRoot(raw, ctx);
+    if (drawn.published) |interval| {
+        timing.end(interval.started_ns, if (interval.input_rejected) .switch_published_input_rejected else .switch_published, 0);
+    }
+    return drawn.surface;
 }
 
-fn drawRoot(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+const Drawn = struct { surface: vxfw.Surface, published: ?chat_open.Handoff.Interval = null };
+
+fn drawRoot(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!Drawn {
     const self: *Self = @ptrCast(@alignCast(raw));
     const size = ctx.max.size();
     self.size = size;
@@ -1035,7 +1036,7 @@ fn drawRoot(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
         self.settings_page.retireFrame();
         const blank = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
         self.recordFrame(.none);
-        return blank;
+        return .{ .surface = blank };
     };
     const signing = self.input.signInOpen();
     const covering = !self.input.onMain();
@@ -1071,7 +1072,7 @@ fn drawRoot(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
         self.settings_page.retireFrame();
     }
     session_shown = !switching and !covering and chat_cover == null and layout.pane == .session and size.width != 0 and size.height != 0;
-    if (!covering and chat_cover == null and size.width != 0 and size.height != 0) self.commitSwitch(layout, child);
+    const published = if (!covering and chat_cover == null and size.width != 0 and size.height != 0) self.commitSwitch(layout, child) else null;
     if (publishing) if (self.switching) |*pending| {
         pending.projection.revoke();
         self.input = before;
@@ -1084,7 +1085,10 @@ fn drawRoot(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
     self.recordFrame(if (session_shown and self.switching == null) self.visibleSession() else if (!covering and layout.pane == .overview and size.width != 0 and size.height != 0) .list else .none);
     if (self.frame_drawn) |hook| hook.drawn(hook.context);
     const caret = if (!covering and self.input.listCaret()) caretIn(children[0].surface, .{ .row = 0, .col = 0 }) else null;
-    return .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = children, .cursor = caret };
+    return .{
+        .surface = .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = children, .cursor = caret },
+        .published = published,
+    };
 }
 
 fn caretIn(surface: vxfw.Surface, origin: vxfw.RelativePoint) ?vxfw.CursorState {
@@ -2319,7 +2323,7 @@ test "navigation waits for a matching successful draw and temporarily routes onl
         .session_readiness = .immediate,
         .session_focus = .{ .context = &chat, .changed = Pane.changed, .candidates = Pane.candidates, .permission_selector = Pane.selector },
         .committed = .list,
-        .switching = .{ .handoff = chat_open.Handoff.start(.list, null).?, .arena = .init(std.testing.allocator) },
+        .switching = .{ .handoff = chat_open.Handoff.start(.list, null, 0).?, .arena = .init(std.testing.allocator) },
     };
     defer root.endSwitch();
     var visits: chat_open.Visits = .{};
@@ -2394,7 +2398,7 @@ test "navigation waits for a matching successful draw and temporarily routes onl
     var search: @import("overview_search.zig").Search = .{};
     _ = search.step(.{ .open = true });
     root.search = &search;
-    root.switching = .{ .handoff = chat_open.Handoff.start(.chat, "aaaaaa".*).?, .arena = .init(std.testing.allocator) };
+    root.switching = .{ .handoff = chat_open.Handoff.start(.chat, "aaaaaa".*, 0).?, .arena = .init(std.testing.allocator) };
     const restored = visits.accept("aaaaaa".*);
     root.visit(.{ .select = restored });
     root.visit(.{ .restoring = true });
