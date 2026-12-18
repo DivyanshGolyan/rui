@@ -4,10 +4,6 @@ const schema = @import("../schema.zig");
 
 pub const Kind = enum { approval, ending };
 
-pub fn present(comptime column: []const u8) []const u8 {
-    return "EXISTS(SELECT 1 FROM session inbox_end WHERE inbox_end.session_ref=" ++ column ++ ")";
-}
-
 const inbox_gone = blk: {
     var names: []const []const u8 = &.{};
     for (schema.tables) |table| for (table.foreign_keys) |key| {

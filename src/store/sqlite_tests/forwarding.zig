@@ -29,7 +29,7 @@ const ApprovalTrace = struct {
         const trace: *ApprovalTrace = @ptrCast(@alignCast(context.?));
         const sql = std.mem.span(@as([*:0]const u8, @ptrCast(text.?)));
         const inside = c.sqlite3_get_autocommit(trace.database) == 0;
-        if (std.mem.indexOf(u8, sql, "session_inbox") != null and (std.mem.indexOf(u8, sql, "f.position IS NOT NULL") != null or std.mem.indexOf(u8, sql, "f.position=k.position") != null)) {
+        if (std.mem.indexOf(u8, sql, "session_inbox") != null and (std.mem.indexOf(u8, sql, "f.kind='approval'") != null or std.mem.indexOf(u8, sql, "f.position=k.position") != null)) {
             trace.positioned_reads += 1;
             if (inside) trace.transactional_reads += 1;
         }
@@ -213,7 +213,7 @@ test "K4 ending hops rollback reopen once and never backfill frozen feeds" {
         const relayed = page.items[0].value.turn_ended;
         try std.testing.expectEqualStrings(child.slice(), relayed.session.slice());
         try std.testing.expectEqualStrings(original.code.slice(), relayed.code.slice());
-        inline for (std.meta.fieldNames(@TypeOf(original))) |name| {
+        inline for (comptime std.meta.fieldNames(@TypeOf(original))) |name| {
             if (comptime !std.mem.eql(u8, name, "code") and !std.mem.eql(u8, name, "session"))
                 try std.testing.expectEqualDeep(@field(original, name), @field(relayed, name));
         }

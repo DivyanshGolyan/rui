@@ -2960,7 +2960,7 @@ pub const InterruptModel = struct {
 
 const permission_target_session = rsql.Read(.{
     .sql = "SELECT f.source_ref AS source FROM session s JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
-        "LEFT JOIN session_inbox f @index(session_inbox_source) ON f.target_ref=s.session_ref AND f.kind='approval' AND f.source_id=?2 AND f.position IS NOT NULL " ++
+        "LEFT JOIN session_inbox f @index(session_inbox_source) ON f.target_ref=s.session_ref AND f.kind='approval' AND f.source_id=?2 " ++
         "WHERE s.session_ref=?1",
     .Args = struct { session: []const u8, action: u64 },
     .Row = struct { source: ?Bounded(session_id.bytes) },
