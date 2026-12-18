@@ -12,7 +12,7 @@ const Self = @This();
 const limit = @import("MarkdownBlock.zig").payload_limit;
 const terminal_limit = 32 * 1024 * 1024;
 pub const enabled = @hasDecl(pele, "renderPng");
-const profile: feed.Profile = .{ .renderer = "pele-1.13.0-unified-dev", .backend = "restricted-svg-indexed-v2", .options = "feed-paper-v1", .fonts = "jetbrains-mono-2.304", .metrics = "mono" };
+const profile: feed.Profile = .{ .renderer = @import("build_options").pele_hash, .backend = "restricted-svg-indexed-v2", .options = "feed-paper-v1", .fonts = "jetbrains-mono-2.304", .metrics = "mono" };
 
 io: std.Io,
 terminal: @import("TerminalApp.zig").Images,

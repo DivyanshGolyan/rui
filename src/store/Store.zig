@@ -735,6 +735,10 @@ pub const Store = struct {
         return settleHeld(self, .settle);
     }
 
+    fn settleDeferred(self: *Store) error{StoreFenced}!void {
+        if (self.queue().defers()) try self.settle();
+    }
+
     fn settleHeld(self: *Store, cause: CommitCause) error{StoreFenced}!void {
         if (settleForObservation(self, cause, null) != .durable) return error.StoreFenced;
     }
@@ -1544,23 +1548,37 @@ pub const Store = struct {
         faults: Faults,
     ) PermissionDecisionReply {
         EntryTrace.fromControl(faults.control_trace).mark(.requested);
-        return self.queue().write(decidePermissionHeld, .{ self, command, faults });
-    }
-
-    fn decidePermissionHeld(
-        self: *Store,
-        command: *const command_input.PermissionDecisionCommand,
-        faults: Faults,
-    ) PermissionDecisionReply {
-        return self.noteControl(transition.apply(self, command_domain.DecidePermission, .{ .command = command }, faults) catch .infrastructure_failure);
+        return self.permissionDecision(command, null, faults);
     }
 
     pub fn declineForMessage(self: *Store, command: *const command_input.PermissionDecisionCommand, faults: Faults) PermissionDecisionReply {
-        return self.queue().write(declineForMessageHeld, .{ self, command, faults });
+        return self.permissionDecision(command, "declined: a new message arrived; ask again if still needed", faults);
     }
 
-    fn declineForMessageHeld(self: *Store, command: *const command_input.PermissionDecisionCommand, faults: Faults) PermissionDecisionReply {
-        return self.noteControl(transition.apply(self, command_domain.DecidePermission, .{ .command = command, .denial_reason = "declined: a new message arrived; ask again if still needed" }, faults) catch .infrastructure_failure);
+    fn permissionDecision(self: *Store, command: *const command_input.PermissionDecisionCommand, reason: ?[]const u8, faults: Faults) PermissionDecisionReply {
+        const input: command_domain.DecidePermission.Input = .{
+            .command = command,
+            .target = self.permissionTarget(command) catch return .infrastructure_failure,
+            .denial_reason = reason,
+        };
+        return self.queue().write(decidePermissionHeld, .{ self, input, faults });
+    }
+
+    pub fn permissionTarget(self: *Store, command: *const command_input.PermissionDecisionCommand) !command_domain.PermissionTarget {
+        return self.queue().run(permissionTargetHeld, .{ self, command });
+    }
+
+    fn permissionTargetHeld(self: *Store, command: *const command_input.PermissionDecisionCommand) !command_domain.PermissionTarget {
+        try self.settleDeferred();
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: EdgeReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finish(Ordinary.none, command_domain.permissionTarget(&access, command));
+    }
+
+    fn decidePermissionHeld(self: *Store, input: command_domain.DecidePermission.Input, faults: Faults) PermissionDecisionReply {
+        return self.noteControl(transition.apply(self, command_domain.DecidePermission, input, faults) catch .infrastructure_failure);
     }
 
     pub fn publishActionValue(self: *Store, handle: []const u8, key: []const u8, payload: []const u8) !@import("domain/action_value.zig").Result {
@@ -1694,6 +1712,7 @@ pub const Store = struct {
 
     fn activityPageHeld(self: *Store, request: *const activity_read.ActivityPage, out: *activity_facts.Page) !ActivityAnswer {
         try request.validate();
+        try self.settleDeferred();
         const entry = try enter(self, .none);
         defer entry.release();
         const generation = self.commitGeneration();
@@ -1750,6 +1769,7 @@ pub const Store = struct {
 
     fn searchActivityHeld(self: *Store, request: *const activity_read.ActivitySearch, out: *activity_facts.Search) !void {
         try request.validate();
+        try self.settleDeferred();
         const entry = try enter(self, .none);
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
@@ -1763,6 +1783,7 @@ pub const Store = struct {
 
     fn openActivityBodyHeld(self: *Store, request: *const activity_read.ReadActivityContent) !reads_domain.ActivityBody {
         if (request.position == 0 or request.position > std.math.maxInt(i64) or request.ordinal > std.math.maxInt(i64)) return error.ContentNotFound;
+        try self.settleDeferred();
         const entry = try enter(self, .none);
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
@@ -2597,7 +2618,7 @@ pub const Store = struct {
     }
 
     fn approvalOriginHeld(self: *Store, session: []const u8, action: u64) !?u64 {
-        if (self.queue().defers()) try self.settle();
+        try self.settleDeferred();
         const entry = try enter(self, .none);
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
@@ -2612,7 +2633,7 @@ pub const Store = struct {
         if (mail.row.kind != .approval) return error.CorruptStore;
         const birth = try self.approvalOrigin(mail.row.origin_ref.slice(), mail.row.cause_position.get());
         const receipt = try self.queue().write(receiveApprovalHeld, .{ self, mail, birth, faults });
-        if (self.queue().defers()) try self.settle();
+        try self.settleDeferred();
         return receipt;
     }
 

@@ -73,7 +73,6 @@ pub const Crossing = enum {
     ancestor_reconcile,
     child_registration,
     sourced_sender_head,
-    approval_forward,
 };
 
 test "a unit admits the Sessions it owns, its cohort's, and any Session inside a crossing" {

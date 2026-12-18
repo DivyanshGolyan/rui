@@ -1381,6 +1381,52 @@
         }
       }
     },
+    "/v1/diagnostics": {
+      "post": {
+        "operationId": "diagnostics",
+        "summary": "Read one failure or a page of safe diagnostic facts for a Session.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WireVersion"
+          },
+          {
+            "$ref": "#/components/parameters/HostInstance"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DiagnosticsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The reply.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiagnosticsReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "A refusal or failure.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorReply"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/session-search": {
       "post": {
         "operationId": "sessionSearch",
@@ -6047,6 +6093,336 @@
         "type": "string",
         "pattern": "^(0|[1-9][0-9]*)$",
         "description": "An unsigned 64-bit integer in decimal."
+      },
+      "DiagnosticCause": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "unknown",
+              "credential",
+              "codec",
+              "transport",
+              "http",
+              "tool",
+              "storage",
+              "interrupted",
+              "provider"
+            ]
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32,
+                "x-rui-max-bytes": 32
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "http": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Decimal"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "detail",
+          "http"
+        ],
+        "additionalProperties": false
+      },
+      "DiagnosticEvidence": {
+        "type": "object",
+        "properties": {
+          "primary": {
+            "$ref": "#/components/schemas/DiagnosticFact"
+          },
+          "renewal": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DiagnosticFact"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "cleanup": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DiagnosticCause"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "capture": {
+            "type": "string",
+            "enum": [
+              "unknown",
+              "inapplicable",
+              "disabled",
+              "empty",
+              "complete",
+              "partial",
+              "omitted",
+              "failed"
+            ]
+          },
+          "dropped": {
+            "$ref": "#/components/schemas/Decimal"
+          }
+        },
+        "required": [
+          "primary",
+          "renewal",
+          "cleanup",
+          "capture",
+          "dropped"
+        ],
+        "additionalProperties": false
+      },
+      "DiagnosticFact": {
+        "type": "object",
+        "properties": {
+          "cause": {
+            "$ref": "#/components/schemas/DiagnosticCause"
+          },
+          "effect": {
+            "type": "string",
+            "enum": [
+              "unknown",
+              "excluded",
+              "possible",
+              "answered",
+              "committed"
+            ]
+          },
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Decimal"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "declaration": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Decimal"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "cause",
+          "effect",
+          "status",
+          "declaration"
+        ],
+        "additionalProperties": false
+      },
+      "DiagnosticsReply": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "$ref": "#/components/schemas/WireVersion"
+          },
+          "type": {
+            "const": "diagnostics"
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "observed_at": {
+                  "$ref": "#/components/schemas/Decimal"
+                },
+                "owner": {
+                  "type": "string",
+                  "enum": [
+                    "model",
+                    "attempted",
+                    "unattempted",
+                    "legacy_terminal"
+                  ]
+                },
+                "id": {
+                  "$ref": "#/components/schemas/Decimal"
+                },
+                "occurrence": {
+                  "$ref": "#/components/schemas/Decimal"
+                },
+                "retry_due_ms": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/Decimal"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "claimed": {
+                  "type": "boolean"
+                },
+                "settled": {
+                  "type": "boolean"
+                },
+                "evidence": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/DiagnosticEvidence"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "observed_at",
+                "owner",
+                "id",
+                "occurrence",
+                "retry_due_ms",
+                "claimed",
+                "settled",
+                "evidence"
+              ],
+              "additionalProperties": false
+            },
+            "maxItems": 16,
+            "uniqueItems": false
+          },
+          "next": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128,
+                "x-rui-max-bytes": 128
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "version",
+          "type",
+          "rows",
+          "next"
+        ],
+        "additionalProperties": false
+      },
+      "DiagnosticsRequest": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "version": {
+                "$ref": "#/components/schemas/WireVersion"
+              },
+              "kind": {
+                "const": "diagnostics"
+              },
+              "store": {
+                "type": "string",
+                "maxLength": 492,
+                "x-rui-max-bytes": 492
+              },
+              "session": {
+                "type": "string",
+                "maxLength": 128,
+                "x-rui-max-bytes": 128
+              },
+              "owner": {
+                "type": "string",
+                "enum": [
+                  "model",
+                  "attempted",
+                  "unattempted",
+                  "legacy_terminal"
+                ]
+              },
+              "id": {
+                "$ref": "#/components/schemas/Decimal"
+              },
+              "occurrence": {
+                "$ref": "#/components/schemas/Decimal"
+              }
+            },
+            "required": [
+              "version",
+              "kind",
+              "store",
+              "session",
+              "owner",
+              "id",
+              "occurrence"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "version": {
+                "$ref": "#/components/schemas/WireVersion"
+              },
+              "kind": {
+                "const": "diagnostics"
+              },
+              "store": {
+                "type": "string",
+                "maxLength": 492,
+                "x-rui-max-bytes": 492
+              },
+              "session": {
+                "type": "string",
+                "maxLength": 128,
+                "x-rui-max-bytes": 128
+              },
+              "cursor": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "maxLength": 128,
+                    "x-rui-max-bytes": 128
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "version",
+              "kind",
+              "store",
+              "session",
+              "cursor"
+            ],
+            "additionalProperties": false
+          }
+        ]
       },
       "ErrorReply": {
         "type": "object",

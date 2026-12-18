@@ -10,7 +10,6 @@ const link_table = @import("build/link_table.zig");
 const deep_modules = @import("build/deep_modules.zig");
 
 pub fn build(b: *std.Build) void {
-    product.pele_root = b.option(std.Build.LazyPath, "pele-root", "Local Pele root.zig for development Mermaid previews and tests");
     const pr_ci = b.option(bool, "pr-ci", "Use the Linux x86_64 PR-only integration artifact") orelse false;
     const ci_targets = b.option([]const u8, "ci-targets", "Comma-separated CI targets to compile");
     const ci_part = b.option(ci_module.CiPart, "ci-part", "Which selected CI compiles this producer emits") orelse .all;

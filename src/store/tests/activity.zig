@@ -2451,8 +2451,12 @@ test "approval mail places Activity and relays once across rollback and reopen b
             try std.testing.expectEqual(1, placed.count);
             try std.testing.expectEqual(direct.row.cause_position.get(), placed.items[0].value.approval_requested.action);
             try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
+            var deny: protocol.PermissionDecisionCommand = .{ .session = parent, .action_id = direct.row.cause_position.get() };
+            try deny.key.set("approval-before-ack");
+            try std.testing.expect(storage.decidePermission(&deny, .{}) == .accepted);
             try storage.close();
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            try std.testing.expect(storage.decidePermission(&deny, .{}).accepted.replayed);
             const retry = (try storage.nextDeliveryOnPair(direct.address())).?;
             try std.testing.expectEqual(.replayed, try storage.receiveApproval(&retry, .{}));
             try std.testing.expect(try storage.acknowledgeDelivery(&retry, .{}));
@@ -2471,6 +2475,10 @@ test "approval mail places Activity and relays once across rollback and reopen b
             try std.testing.expectEqual(direct.row.origin_seq, relay.row.origin_seq);
             try std.testing.expectEqual(direct.row.cause_position, relay.row.cause_position);
             try store_testing.drainPeerMail(&storage);
+            deny.session = root;
+            try std.testing.expect(storage.decidePermission(&deny, .{}) == .conflict);
+            try deny.key.set("approval-after-relay");
+            try std.testing.expectEqual(.action_not_pending, storage.decidePermission(&deny, .{}).rejected.code);
             try std.testing.expectEqual(4, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE kind='approval' AND position IS NOT NULL AND outcome='applied'", .{}));
             try std.testing.expectEqual(4, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE kind='approval' AND answer=1 AND since IS NULL", .{}));
         }
