@@ -2401,7 +2401,7 @@ test "SH-174 a request offers the Host's full tool set beside every app tool a l
             covered.configuration.tools = try .of(&.{ "ask", "bash" });
             const before_covered = storage.testing_content_work.rounds;
             try std.testing.expect((try storage.configure(&covered, .{})) == .accepted);
-            try std.testing.expectEqual(configureWriteRounds(case, 7), storage.testing_content_work.rounds - before_covered);
+            try std.testing.expectEqual(configureWriteRounds(case, 8), storage.testing_content_work.rounds - before_covered);
             try covered.key.set("covered-miss");
             covered.configuration.tools = try .of(&.{ "ask", "no_such_tool" });
             const before_miss = storage.testing_content_work.rounds;
@@ -2423,7 +2423,7 @@ test "SH-174 a request offers the Host's full tool set beside every app tool a l
             root_create.configuration.tools = configured;
             const before_create = storage.testing_content_work.rounds;
             const root_reply = try storage.configure(&root_create, .{});
-            try std.testing.expectEqual(configureWriteRounds(case, 7), storage.testing_content_work.rounds - before_create);
+            try std.testing.expectEqual(configureWriteRounds(case, 8), storage.testing_content_work.rounds - before_create);
             try expectAccepted("root", root_reply);
             var root_buffer: [128]u8 = undefined;
             const root = keepRef(&root_buffer, root_reply.accepted.session.slice());

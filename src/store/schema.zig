@@ -2098,7 +2098,7 @@ test "schema 80 creator migration retains all prior session facts and backfills 
                 if (column.after_stamps or std.mem.eql(u8, column.name, "updated_at") or std.mem.eql(u8, column.name, "creator_ref") or std.mem.eql(u8, column.name, "archive_seq") or
                     std.mem.eql(u8, column.name, "app_tool_set_id") or std.mem.eql(u8, column.name, "app_lane") or
                     std.mem.eql(u8, column.name, "pin_command_key") or std.mem.eql(u8, column.name, "compaction_default_derived") or
-                    std.mem.startsWith(u8, column.name, "import_")) continue;
+                    std.mem.eql(u8, column.name, "birth_id") or std.mem.startsWith(u8, column.name, "import_")) continue;
                 if (names.len != 0) names = names ++ ",";
                 names = names ++ column.name;
             }
