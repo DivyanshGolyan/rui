@@ -72,7 +72,6 @@ const Output = struct {
     wake: @FieldType(vaxis.vxfw.App.Options, "wake") = null,
     failure: ?std.Io.File.Writer.Error = null,
     transfer: terminal.ImageTransfer = .{},
-    queued_frame: frames.Queued = .{},
     mutex: std.Io.Mutex = .init,
 
     fn watch(self: *Output, options: *vaxis.vxfw.App.Options) void {
@@ -133,8 +132,7 @@ const Output = struct {
                 return;
             };
             self.mutex.lockUncancelable(self.tty.io);
-            self.transfer.sent(n);
-            const frame = self.queued_frame.sent(self.transfer.written);
+            const frame = self.transfer.sent(n);
             self.mutex.unlock(self.tty.io);
             frames.wrote(writing, frame);
         }
@@ -143,9 +141,9 @@ const Output = struct {
     fn send(self: *Output, bytes: []const u8) std.Io.Writer.Error!void {
         if (bytes.len == 0) return;
         const frame = frames.take();
-        if (frame.input != 0 or frame.skills != 0) {
+        if (frame.pending()) {
             self.mutex.lockUncancelable(self.tty.io);
-            self.queued_frame.submit(self.transfer.submitted, frame);
+            if (!self.transfer.track(frame)) timing.drop(1);
             self.mutex.unlock(self.tty.io);
         }
         const n = self.queue.putUncancelable(self.tty.io, bytes, bytes.len) catch 0;

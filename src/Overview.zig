@@ -1540,7 +1540,7 @@ noinline fn finishDeparture(self: *Self, ended: anyerror!void, answered: anyerro
     var bytes: [view.max_departure_bytes]u8 = undefined;
     var text = std.Io.Writer.fixed(&bytes);
     self.departureText(&text);
-    const has_failure = std.meta.isError(ended) or std.meta.isError(answered) or std.meta.isError(saved) or std.meta.isError(kept) or std.meta.isError(sign_in_ended);
+    const has_failure = std.meta.isError(overviewEnd(ended, answered, saved, kept, sign_in_ended));
     const guidance = has_failure or self.kept.guidance or self.connection_failures.any() or text.buffered().len != 0 or
         (if (departure) |value| value.has_guidance else left != null);
     const outcome: session_upgrade.Outcome = if (self.state.upgradeRun()) |stands| if (stands == .ended) stands.ended.outcome else .unchanged else .unchanged;
@@ -2331,7 +2331,7 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
             const start = recording.begin();
             var attempt: u64 = 0;
             if (start != 0) {
-                requests.io.random(std.mem.asBytes(&attempt));
+                self.init.io.random(std.mem.asBytes(&attempt));
                 if (dial.retry) recording.span(start, .line_retry, attempt, 0);
             }
             defer if (start != 0) {

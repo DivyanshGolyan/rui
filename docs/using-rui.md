@@ -56,7 +56,7 @@ rui profile status
 rui profile read --last 200
 ```
 
-Read while recording. `status` reports the location, bytes used, limit, record count, oldest and newest timestamps in Unix milliseconds, and gaps. `evicted` counts records replaced as the file filled. `dropped` counts missed measurements. `read` prints a JSON status line followed by up to the requested number of timing records (default 100, maximum 100000). Durations are in nanoseconds.
+Read while recording. `status` reports the location, bytes used, limit, record count, oldest and newest timestamps in Unix milliseconds, and gaps. `enabled` is the saved preference. A separate CLI process cannot verify a running terminal’s writer, so `local_writer` is `unknown` there. Check Settings in the affected terminal. A recording failure shows as incomplete and Rui warns if losses cannot be saved at shutdown. The on-disk counts exclude unflushed measurements and losses until the writer recovers. `evicted` counts records replaced as the file filled. `dropped` counts missed measurements. `read` prints a JSON status line followed by up to the requested number of timing records (default 100, maximum 100000). Durations are in nanoseconds.
 
 `host` reports coverage since enabling or clearing. `pending` means no results yet, `partial` means only client timings have arrived, `observed` means Host timings arrived for all measured attempts, and `mixed` means some attempts lack Host timings. Line connections record client dial and retry activity only. HTTP requests can return Host timings when the Host verifies the same local user. Missing, unmatched or unsupported replies produce `host_unavailable`.
 

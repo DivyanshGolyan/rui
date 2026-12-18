@@ -2838,8 +2838,7 @@ fn configureCaptured(init: std.process.Init, requester: client.Requests, parsed:
 
     var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const target = try captureTarget(init, parsed, &directory_buffer);
-    var sender = requester;
-    sender.drop_reply = parsed.get("test-drop-reply");
+    const sender = requester.withTestDropReply(parsed.get("test-drop-reply"));
     var captured = try takeCapture(step, client.captureConfigure(io, input, target));
     const saved = captured.identity().*;
     const replay = captured.replay;

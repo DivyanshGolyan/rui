@@ -372,9 +372,7 @@ fn serviceSkills(self: *Self) !bool {
             .host_lost => _ = self.hostFailure(),
         }
         outcome catch |err| if (err == error.CanonicalStoreFailure) return err;
-        if (self.skills.held) |*held| {
-            if (held.read == job.ask.read) frames.skills(started);
-        }
+        if (self.skills.accepted(job.ask)) frames.skills(started);
         changed = true;
     }
     const draft = self.input.composition();
@@ -4376,11 +4374,11 @@ fn watchValid(self: *const Self, end: ReadEnd) bool {
 
 fn settleReader(self: *Self) !void {
     const joined = self.joinReader();
-    const applying = if (joined.end == .absent) 0 else timing.begin();
-    defer timing.end(applying, .task_apply, 0);
     const request = &self.job.request;
     const phase = request.phase;
     if (joined.end == .absent) return self.answerChatRead(joined, .absent);
+    const applying = timing.begin();
+    defer timing.end(applying, .task_apply, 0);
     const fenced = self.reading.diagnostic.fenced();
     const inspection = self.readInspection();
     const plan = reader_policy.settle(.{
