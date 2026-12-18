@@ -66,6 +66,7 @@ const EdgeAccess = store_access.EdgeAccess;
 const ReadAccess = reads_domain.ReadAccess;
 const EdgeReadAccess = reads_domain.EdgeReadAccess;
 const Engine = @import("engine.zig").Engine;
+const EngineFailure = @import("engine.zig").Failure;
 const Sqlite = @import("engine/Sqlite.zig");
 const Kind = @import("../store_target.zig").Kind;
 const Mysql = @import("engine/Mysql.zig");
@@ -3773,6 +3774,7 @@ fn batchControl(self: *Store, control: write_batch.Control) !void {
 const BatchExecutor = struct {
     store: *Store,
     follow: ?*Store.PreflightRead = null,
+    failure: ?EngineFailure = null,
 
     pub fn apply(executor: *BatchExecutor, state: write_batch.State) void {
         executor.store.shard().batch = state;
@@ -3801,9 +3803,32 @@ const BatchExecutor = struct {
         executor.store.shard().transaction.second = 0;
     }
 
-    pub fn reload(executor: *BatchExecutor) !void {
+    pub fn sendRollback(executor: *BatchExecutor, which: write_batch.Control) !bool {
+        if (executor.store.engine == .mysql) return executor.store.engine.mysql.sendRollback(which);
+        try executor.control(which);
+        return false;
+    }
+
+    pub fn receiveRollback(executor: *BatchExecutor, which: write_batch.Control) !void {
+        if (executor.failure) |err| return err;
+        try executor.store.engine.mysql.receiveRollback(which);
+    }
+
+    pub fn sendReload(executor: *BatchExecutor) !bool {
         const store = executor.store;
-        try loadIdentities(store, store.shard().transaction.taken);
+        return sendIdentities(store, store.shard().transaction.taken);
+    }
+
+    pub fn receiveReload(executor: *BatchExecutor) !void {
+        if (executor.failure) |err| return err;
+        const store = executor.store;
+        try receiveIdentities(store, store.shard().transaction.taken);
+    }
+
+    pub fn awaitAnswer(executor: *BatchExecutor) void {
+        executor.store.engine.awaitAnswer() catch |err| {
+            executor.failure = err;
+        };
     }
 
     fn finishGroup(executor: *BatchExecutor, offer: ?write_batch.Group, forced: CommitCause) bool {
@@ -3827,7 +3852,7 @@ const BatchExecutor = struct {
         if (store.engine != .mysql) return store.engine.control(.commit);
         var closing: GroupCommit = undefined;
         try closing.start(store, executor.follow);
-        return transition.drive(@import("engine.zig").Failure!void, &closing);
+        return transition.drive(EngineFailure!void, &closing);
     }
 
     pub fn finishFailure(executor: *BatchExecutor, err: anyerror) void {
@@ -3849,7 +3874,7 @@ pub const GroupCommit = struct {
     store: *Store,
     follow: ?*Store.PreflightRead,
     survey: SurveyPass = undefined,
-    failure: ?@import("engine.zig").Failure = null,
+    failure: ?EngineFailure = null,
     delay: transition.Delay = .{},
 
     pub fn start(closing: *GroupCommit, store: *Store, follow: ?*Store.PreflightRead) !void {
@@ -3862,7 +3887,7 @@ pub const GroupCommit = struct {
         closing.delay.hold();
     }
 
-    pub fn advance(closing: *GroupCommit) transition.Progress(@import("engine.zig").Failure!void) {
+    pub fn advance(closing: *GroupCommit) transition.Progress(EngineFailure!void) {
         if (closing.delay.pending() or !closing.answered()) return .pending;
         return .{ .done = closing.receive() };
     }
@@ -3881,7 +3906,7 @@ pub const GroupCommit = struct {
         };
     }
 
-    fn receive(closing: *GroupCommit) @import("engine.zig").Failure!void {
+    fn receive(closing: *GroupCommit) EngineFailure!void {
         defer closing.survey.deinit();
         const store = closing.store;
         if (closing.failure == null) store.engine.receivePass() catch |err| {
@@ -4312,14 +4337,25 @@ pub const IdentityMarks = rsql.Write(.{
 });
 
 fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
-    if (self.engine.batches()) {
+    if (try sendIdentities(self, columns)) try self.engine.awaitAnswer();
+    try receiveIdentities(self, columns);
+}
+
+fn sendIdentities(self: *Store, columns: std.EnumSet(Identity)) !bool {
+    if (self.engine.batches() and columns.count() != 0) {
         inline for (comptime std.enums.values(Identity)) |column| if (columns.contains(column)) {
             const Ceiling = IdentityCeiling(column);
             try self.engine.bind(null, Ceiling, &Ceiling.Args{}, 0);
         };
-        if (columns.count() != 0) self.engine.noteIdentityPass();
-        try self.engine.startPass();
+        self.engine.noteIdentityPass();
+        try self.engine.sendPass();
+        return true;
     }
+    return false;
+}
+
+fn receiveIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
+    if (self.engine.batches() and columns.count() != 0) try self.engine.receivePass();
     errdefer self.engine.finishPass() catch {};
     inline for (comptime std.enums.values(Identity)) |column| if (columns.contains(column)) {
         const Ceiling = IdentityCeiling(column);
@@ -4335,6 +4371,33 @@ fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
     self.shard().transaction.taken = .empty;
     self.engine.trackIssued(&self.identities().next.values);
 }
+
+pub const Rollback = struct {
+    executor: BatchExecutor,
+    undo: write_batch.Undo,
+
+    pub fn start(self: *Rollback, store: *Store, faults: Faults) void {
+        store.touchedSessions().rolledBack();
+        self.executor = .{ .store = store };
+        self.undo = .start(&self.executor, store.shard().batch, faults.rollback_failure);
+    }
+
+    pub fn advance(self: *Rollback) error{CanonicalRollbackFailed}!bool {
+        return self.undo.advance(&self.executor);
+    }
+
+    pub fn answered(self: *Rollback) bool {
+        if (self.executor.failure != null) return true;
+        return self.executor.store.engine.answered() catch |err| {
+            self.executor.failure = err;
+            return true;
+        };
+    }
+
+    pub fn awaitAnswer(self: *Rollback) void {
+        self.executor.awaitAnswer();
+    }
+};
 
 pub fn rollbackAfterError(self: *Store, faults: Faults) !void {
     self.touchedSessions().rolledBack();

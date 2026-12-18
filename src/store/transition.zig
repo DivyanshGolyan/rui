@@ -403,9 +403,10 @@ pub fn Run(comptime T: type) type {
             none,
             round: T.rounds.At,
             raw: Window,
+            abandon,
             commit: if (T.commit != .none) store_access.WritePass(Writer.Error) else void,
 
-            const Event = union(enum) { round: T.rounds.At, raw: Window, commit, received };
+            const Event = union(enum) { round: T.rounds.At, raw: Window, commit, abandon, received };
 
             fn on(waiting: *Waiting, event: Event) void {
                 std.debug.assert((waiting.* == .none) == (event != .received));
@@ -413,6 +414,7 @@ pub fn Run(comptime T: type) type {
                     .round => |at| .{ .round = at },
                     .raw => |window| .{ .raw = window },
                     .commit => if (T.commit != .none) .{ .commit = .{} } else unreachable,
+                    .abandon => .abandon,
                     .received => .none,
                 };
             }
@@ -422,6 +424,9 @@ pub fn Run(comptime T: type) type {
         core: State,
         reader: Reader,
         waiting: Waiting,
+        cleanup: if (T.commit != .none) store_access.Abandon else void = undefined,
+        outcome: if (T.commit != .none) Error!T.Result else void = undefined,
+        decline: if (T.commit != .none) ?T.Declined else void = if (T.commit != .none) null else {},
         survey: if (T.commit != .none) store_core.SurveyPass else void,
         trips: if (store_core.metrics_enabled) u64 else void,
         delay: Delay,
@@ -464,20 +469,18 @@ pub fn Run(comptime T: type) type {
                 if (r.waiting != .none) {
                     if (r.delay.pending()) return .pending;
                     if (!r.answered()) return .pending;
-                    if (r.receive()) |ended| return .{ .done = r.finish(ended) };
+                    if (T.commit != .none and r.waiting == .abandon) return r.resumeAbandon();
+                    if (r.receive()) |ended| return r.finish(ended);
                 }
                 var round: Round(T) = .{ .core = &r.core };
-                const next = T.step(r.t, &round, r.core.last) catch |err| return .{ .done = r.finish(err) };
+                const next = T.step(r.t, &round, r.core.last) catch |err| return r.finish(err);
                 switch (next) {
                     .round => |at| r.send(at),
                     .commit => if (T.commit == .none) unreachable else switch (round_order.ending(T.commit, .commit, .none)) {
                         .commit => r.sendCommit(),
                         else => unreachable,
                     },
-                    .done => |result| {
-                        if (comptime round_order.ending(T.commit, .done, .none) == .abandon_then_answer) r.core.writer.abandon(r.core.faults) catch |err| return .{ .done = r.finish(err) };
-                        return .{ .done = r.finish(result) };
-                    },
+                    .done => |result| return r.finish(result),
                 }
             }
         }
@@ -487,6 +490,7 @@ pub fn Run(comptime T: type) type {
                 .none => true,
                 .round => |at| if (r.onReader(at)) r.reader.answered() else r.core.writer.answered(),
                 .raw => |raw| if (r.onReader(raw.at)) r.reader.rawAnswered() else r.core.writer.rawAnswered(),
+                .abandon => if (T.commit != .none) r.cleanup.answered() else unreachable,
                 .commit => if (T.commit != .none) r.core.writer.answered() else unreachable,
             };
         }
@@ -496,6 +500,7 @@ pub fn Run(comptime T: type) type {
                 .none => {},
                 .round => |at| if (r.onReader(at)) r.reader.awaitAnswer() else r.core.writer.awaitAnswer(),
                 .raw => |raw| if (r.onReader(raw.at)) r.reader.awaitRaw() else r.core.writer.awaitRaw(),
+                .abandon => if (T.commit != .none) r.cleanup.awaitAnswer() else unreachable,
                 .commit => if (T.commit != .none) r.core.writer.awaitAnswer() else unreachable,
             }
         }
@@ -558,7 +563,7 @@ pub fn Run(comptime T: type) type {
         fn receive(r: *Self) ?(Error!T.Result) {
             defer r.waiting.on(.received);
             switch (r.waiting) {
-                .none => unreachable,
+                .none, .abandon => unreachable,
                 .round => |at| {
                     if (r.onReader(at)) {
                         r.reader.receiveRound() catch |err| return named(T, at, err, r.reader);
@@ -588,8 +593,8 @@ pub fn Run(comptime T: type) type {
                     null;
                 switch (round_order.ending(T.commit, .commit, if (declined != null) .declined else .other)) {
                     .declined_abandon_then_answer => if (comptime @typeInfo(T.Declined).error_set.error_names.?.len != 0) {
-                        try r.core.writer.abandon(r.core.faults);
-                        return T.declined(t, declined.?);
+                        r.decline = declined;
+                        return err;
                     } else unreachable,
                     .fail => return err,
                     else => unreachable,
@@ -599,11 +604,32 @@ pub fn Run(comptime T: type) type {
             return T.committed(t);
         }
 
-        fn finish(r: *Self, ended: anytype) Error!T.Result {
-            const result: Error!T.Result = ended;
+        fn finish(r: *Self, result: Error!T.Result) Progress(Error!T.Result) {
+            if (T.commit != .none and r.core.writer.phase != .ended) {
+                r.outcome = result;
+                r.cleanup = r.core.writer.startAbandon(r.core.faults);
+                return r.resumeAbandon();
+            }
+            return r.complete(result);
+        }
+
+        fn resumeAbandon(r: *Self) Progress(Error!T.Result) {
+            if (r.waiting == .abandon) r.waiting.on(.received);
+            if (r.cleanup.advance() catch |err| return r.complete(err)) {
+                r.waiting.on(.abandon);
+                r.delay.hold();
+                return .pending;
+            }
+            if (comptime @typeInfo(T.Declined).error_set.error_names.?.len != 0) {
+                if (r.decline) |declined| return r.complete(T.declined(r.t, declined));
+            }
+            return r.complete(r.outcome);
+        }
+
+        fn complete(r: *Self, result: Error!T.Result) Progress(Error!T.Result) {
             if (comptime store_core.metrics_enabled) r.storeOf().noteTransition(comptime metrics.transitionName(T), r.trips);
             if (comptime @hasDecl(T, "failed")) if (result) |_| {} else |_| T.failed(r.t);
-            if (T.commit != .none) return r.core.writer.end(r.core.faults, result) else return result;
+            return .{ .done = result };
         }
 
         fn storeOf(r: *Self) *Store {
@@ -719,17 +745,19 @@ fn PlanWaiting(comptime Refusal: type) type {
     return union(enum) {
         none,
         read,
+        abandon,
         queued,
         last: store_access.WritePass(Refusal),
         commit: store_access.WritePass(Refusal),
 
         const Self = @This();
-        const Event = enum { read, queued, last, commit, received };
+        const Event = enum { read, queued, last, commit, abandon, received };
 
         fn on(waiting: *Self, event: Event) void {
             std.debug.assert((waiting.* == .none) == (event != .received));
             waiting.* = switch (event) {
                 .read => .read,
+                .abandon => .abandon,
                 .queued => .queued,
                 .last => .{ .last = .{} },
                 .commit => .{ .commit = .{} },
@@ -1026,6 +1054,9 @@ pub fn Plan(comptime T: type) type {
             unknown: [rsql.HeadsRead.capacity]@import("../change_ring.zig").Id,
             pending: usize,
             waiting: PlanWaiting(Writer.Error),
+            cleanup: store_access.Abandon,
+            reason: Error,
+            retryable: bool,
             survey: store_core.SurveyPass,
             delay: Delay,
 
@@ -1048,13 +1079,17 @@ pub fn Plan(comptime T: type) type {
             }
 
             pub fn advance(r: *Resumable) Progress(Error!Selection) {
-                if (r.waiting == .none and !r.opened) if (r.begin()) |formed| return .{ .done = formed };
                 while (true) {
+                    if (!r.opened) if (r.begin()) |formed| return .{ .done = formed };
                     if (r.delay.pending()) return .pending;
                     if (!r.answered()) return .pending;
+                    if (r.waiting == .abandon) {
+                        r.waiting.on(.received);
+                        if (r.resumeAbandon()) |ended| return .{ .done = ended };
+                        continue;
+                    }
                     const step = r.receive() catch |err| {
                         if (r.failed(err)) |ended| return .{ .done = ended };
-                        if (r.begin()) |formed| return .{ .done = formed };
                         continue;
                     };
                     if (step) |ended| return .{ .done = ended };
@@ -1064,6 +1099,7 @@ pub fn Plan(comptime T: type) type {
             pub fn answered(r: *Resumable) bool {
                 return switch (r.waiting) {
                     .none => true,
+                    .abandon => r.cleanup.answered(),
                     .read => r.reader.answered(),
                     .queued, .last, .commit => r.writer.answered(),
                 };
@@ -1072,6 +1108,7 @@ pub fn Plan(comptime T: type) type {
             pub fn awaitAnswer(r: *Resumable) void {
                 switch (r.waiting) {
                     .none => {},
+                    .abandon => r.cleanup.awaitAnswer(),
                     .read => r.reader.awaitAnswer(),
                     .queued, .last, .commit => r.writer.awaitAnswer(),
                 }
@@ -1116,6 +1153,7 @@ pub fn Plan(comptime T: type) type {
                 const waiting = r.waiting;
                 switch (waiting) {
                     .none => {},
+                    .abandon => unreachable,
                     .read => {
                         defer r.waiting.on(.received);
                         defer r.closeReader();
@@ -1133,8 +1171,11 @@ pub fn Plan(comptime T: type) type {
                         r.follow.sent = try r.writer.receiveLastWrites(&r.waiting.last, &r.survey, r.follow.read);
                     },
                     .commit => {
-                        defer r.waiting.on(.received);
-                        return r.committed();
+                        const result = r.writer.receiveCommit(&r.waiting.commit, &r.survey, r.follow.unsent());
+                        r.waiting.on(.received);
+                        result catch |err| return r.abandon(err, false);
+                        if (comptime @hasDecl(T, "follow")) T.followed(r.follow.read, &r.plan.answers[0]);
+                        return r.scatter();
                     },
                 }
                 if (waiting == .last) {
@@ -1158,17 +1199,6 @@ pub fn Plan(comptime T: type) type {
                 return null;
             }
 
-            fn committed(r: *Resumable) Error!Selection {
-                const result = r.writer.end(r.options.faults, r.writer.receiveCommit(&r.waiting.commit, &r.survey, r.follow.unsent()));
-                result catch |err| {
-                    if (comptime @hasDecl(T, "follow")) T.followed(r.follow.read, null);
-                    r.endAttempt();
-                    return err;
-                };
-                if (comptime @hasDecl(T, "follow")) T.followed(r.follow.read, &r.plan.answers[0]);
-                return r.scatter().?;
-            }
-
             fn scatter(r: *Resumable) ?(Error!Selection) {
                 defer r.endAttempt();
                 const plan = r.plan;
@@ -1182,15 +1212,30 @@ pub fn Plan(comptime T: type) type {
             }
 
             fn failed(r: *Resumable, err: Error) ?(Error!Selection) {
+                return r.abandon(err, err == error.StatementFailed or store_core.Ordinary.contains(Guards, err));
+            }
+
+            fn abandon(r: *Resumable, err: Error, retryable: bool) ?(Error!Selection) {
                 r.closeReader();
                 if (comptime @hasDecl(T, "follow")) T.followed(r.follow.read, null);
-                r.writer.abandon(r.options.faults) catch |abandoned| {
+                r.reason = err;
+                r.retryable = retryable;
+                r.cleanup = r.writer.startAbandon(r.options.faults);
+                return r.resumeAbandon();
+            }
+
+            fn resumeAbandon(r: *Resumable) ?(Error!Selection) {
+                if (r.cleanup.advance() catch |abandoned| {
                     r.endAttempt();
                     return abandoned;
-                };
+                }) {
+                    r.hold(.abandon);
+                    return null;
+                }
+                const err = r.reason;
                 const selected = r.selected;
                 r.endAttempt();
-                if (err != error.StatementFailed and !store_core.Ordinary.contains(Guards, err)) return err;
+                if (!r.retryable) return err;
                 if (r.attempt == 0) {
                     r.attempt = 1;
                     return null;

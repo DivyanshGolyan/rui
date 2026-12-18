@@ -570,18 +570,6 @@ fn bindText(self: *Mysql, comptime S: type, args: *const S.Args, bound: literal.
     }
 }
 
-fn rollBackGroup(self: *Mysql) Failure!void {
-    const s = self.state;
-    if (is_test) s.testing_shape.controls += 1;
-    s.connection.query("ROLLBACK") catch return self.lost();
-    _ = self.stepWrite() catch return self.lost();
-    s.endTransaction();
-    s.rerunnable = false;
-    if (metrics.enabled) s.counters.group_rollbacks += 1;
-    s.failure = error.GroupRolledBack;
-    return error.GroupRolledBack;
-}
-
 fn appendControls(self: *Mysql) Failure!void {
     const s = self.state;
     if (s.begin == .pending) {
@@ -843,15 +831,53 @@ pub fn endStatement(self: *Mysql) void {
     self.state.statement_done = false;
 }
 
+pub fn sendRollback(self: *Mysql, which: engine.Control) Failure!bool {
+    const s = self.state;
+    if (s.failure) |err| {
+        if (fences(err)) return err;
+        s.failure = null;
+    }
+    s.pass_failure = null;
+    try self.discardBatch();
+    if (track_groups) s.group.control(which);
+    switch (which) {
+        .rollback => if (s.begin != .sent) {
+            s.endTransaction();
+            return false;
+        },
+        .rollback_to => {
+            const wrote = s.joined == .sent;
+            s.joined = s.joined.after(.leave);
+            if (!wrote) return false;
+        },
+        else => unreachable,
+    }
+    if (is_test) s.testing_shape.controls += 1;
+    s.connection.query("ROLLBACK") catch return self.lost();
+    return true;
+}
+
+pub fn receiveRollback(self: *Mysql, which: engine.Control) Failure!void {
+    const s = self.state;
+    _ = self.stepWrite() catch return if (which == .rollback_to) self.lost() else error.CanonicalRollbackFailed;
+    s.endTransaction();
+    if (which == .rollback_to) {
+        s.rerunnable = false;
+        if (metrics.enabled) s.counters.group_rollbacks += 1;
+        s.failure = error.GroupRolledBack;
+        return error.GroupRolledBack;
+    }
+}
+
 pub fn control(self: *Mysql, comptime which: engine.Control) Failure!void {
     if (comptime which == .rollback or which == .rollback_to) {
-        if (self.state.failure) |err| {
-            if (fences(err)) return err;
-            self.state.failure = null;
+        if (try self.sendRollback(which)) {
+            try self.awaitAnswer();
+            try self.receiveRollback(which);
         }
-        self.state.pass_failure = null;
-        try self.discardBatch();
-    } else try self.check();
+        return;
+    }
+    try self.check();
     if (track_groups) self.state.group.control(which);
     switch (which) {
         .begin => {
@@ -868,16 +894,6 @@ pub fn control(self: *Mysql, comptime which: engine.Control) Failure!void {
             self.state.joined = self.state.joined.after(.leave);
             return;
         },
-        .rollback => if (self.state.begin != .sent) {
-            self.state.endTransaction();
-            return;
-        },
-        .rollback_to => {
-            const wrote = self.state.joined == .sent;
-            self.state.joined = self.state.joined.after(.leave);
-            if (!wrote) return;
-            return self.rollBackGroup();
-        },
         else => {},
     }
     if (which == .commit) {
@@ -889,19 +905,7 @@ pub fn control(self: *Mysql, comptime which: engine.Control) Failure!void {
         try self.startPass();
         return self.finishPass();
     }
-    try self.appendControls();
-    if (self.state.connection.batchLen() != 0) {
-        try self.startPass();
-        try self.finishPass();
-    }
-    const text = comptime switch (which) {
-        .rollback => "ROLLBACK",
-        else => unreachable,
-    };
-    if (is_test) self.state.testing_shape.controls += 1;
-    self.state.connection.query(text) catch return self.lost();
-    _ = self.stepWrite() catch return error.CanonicalRollbackFailed;
-    if (which == .rollback) self.state.endTransaction();
+    unreachable;
 }
 
 pub fn noteTicketAsk(self: *Mysql) void {

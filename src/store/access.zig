@@ -494,6 +494,25 @@ const RawRead = union(enum) {
     }
 };
 
+pub const Abandon = struct {
+    rollback: ?store_core.Rollback = null,
+    discarded: Failure!void = {},
+
+    pub fn advance(self: *Abandon) Failure!bool {
+        if (self.rollback) |*rollback| if (try rollback.advance()) return true;
+        try self.discarded;
+        return false;
+    }
+
+    pub fn answered(self: *Abandon) bool {
+        return self.rollback.?.answered();
+    }
+
+    pub fn awaitAnswer(self: *Abandon) void {
+        self.rollback.?.awaitAnswer();
+    }
+};
+
 pub fn WritePass(comptime Refusal: type) type {
     return struct {
         shape: Shape = .plain,
@@ -1105,15 +1124,23 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (a.peer_mail) store_core.announce(a.store, .peer);
         }
 
-        pub fn abandon(a: *Self, faults: store_core.Faults) Error!void {
+        pub fn startAbandon(a: *Self, faults: store_core.Faults) Abandon {
             comptime std.debug.assert(transacts or mode == .single);
-            if (a.phase == .ended) return;
+            if (a.phase == .ended) return .{};
             const opened = a.phase == .opened;
-            const discarded = a.resetQueued();
+            var cleanup: Abandon = .{ .discarded = a.resetQueued() };
             a.claimed = 0;
             a.phase = .ended;
-            if (a.transactional() and opened) try store_core.rollbackAfterError(a.store, faults);
-            try discarded;
+            if (a.transactional() and opened) {
+                cleanup.rollback = @as(store_core.Rollback, undefined);
+                cleanup.rollback.?.start(a.store, faults);
+            }
+            return cleanup;
+        }
+
+        pub fn abandon(a: *Self, faults: store_core.Faults) Error!void {
+            var cleanup = a.startAbandon(faults);
+            while (try cleanup.advance()) cleanup.awaitAnswer();
         }
 
         pub fn end(a: *Self, faults: store_core.Faults, result: anytype) @TypeOf(result) {
