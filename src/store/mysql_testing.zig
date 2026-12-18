@@ -1200,7 +1200,8 @@ fn insertLiveContent(r: anytype, id: u64, digest: [32]u8, length: u64) void {
 }
 
 test "store.mysql live abandoning an Access drains an already-sent large content chunk" {
-    for ([_]bool{ false, true }) |duplicate| {
+    const Case = enum { refused, sent, duplicate };
+    for (std.enums.values(Case)) |case| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: Store = undefined;
@@ -1209,34 +1210,48 @@ test "store.mysql live abandoning an Access drains an already-sent large content
         const wire_connection = &storage.engine.mysql.state.connection;
         const limit = wire_connection.batch_limit;
         defer wire_connection.batch_limit = limit;
-        wire_connection.batch_limit = 16 * 1024;
         const bytes = try std.testing.allocator.alloc(u8, 32 * 1024);
         defer std.testing.allocator.free(bytes);
         @memset(bytes, 'x');
+        const Chunks = struct {
+            pub const Guards = error{LiveGuard};
+            mysql: *Mysql,
+            row: Mysql.insert_head.Args,
+            case: Case,
+
+            pub fn step(b: *@This(), r: anytype, ran: u32) !TestingAsk {
+                const socket = &b.mysql.state.connection;
+                if (b.case == .refused) {
+                    socket.batch_limit = 16 * 1024;
+                    try std.testing.expect(r.pendContentRow(&.{ .content_id = b.row.content_id, .digest = b.row.digest, .length = b.row.length, .private = false, .form = 0 }));
+                    r.writeContent(b.row.content_id, b.row.head.bytes);
+                    return .commit;
+                }
+                if (ran == 0) {
+                    if (b.case == .duplicate) r.write(Mysql.insert_head, b.row) else r.write(live_noop, .{});
+                    return .round;
+                }
+                socket.batch_limit = 16 * 1024;
+                try b.mysql.bind(Mysql.insert_head, &b.row, 0);
+                try std.testing.expect(b.mysql.state.long_query);
+                try std.testing.expect(!socket.isReady());
+                return .done;
+            }
+        };
         {
             const entry = try store_core.enter(&storage, .none);
             defer entry.release();
-            var access: @import("access.zig").Access(.write, error{}) = .open(&entry);
-            const row = @import("access.zig").ContentRow{ .content_id = 9000030, .digest = protocol.contentDigest(bytes), .length = bytes.len, .private = false, .form = 0 };
-            access.initResumable(&entry);
+            var chunks: Chunks = .{
+                .mysql = &storage.engine.mysql,
+                .row = .{ .content_id = 9000030, .digest = protocol.contentDigest(bytes), .length = bytes.len, .private = false, .form = 0, .head = .{ .bytes = bytes } },
+                .case = case,
+            };
             const before = wire_connection.queries;
-            try std.testing.expect(access.pendContentRow(&row));
-            access.writeContent(9000030, bytes);
-            try std.testing.expectError(error.StatementFailed, access.commit());
-            try access.abandon(.{});
-            try std.testing.expectEqual(before, wire_connection.queries);
-
-            access = .open(&entry);
-            if (duplicate) {
-                try std.testing.expect(access.pendContentRow(&row));
-                access.writeContent(9000030, bytes);
-                try access.run();
-            }
-            try std.testing.expect(access.pendContentRow(&row));
-            access.writeContent(9000030, bytes);
-            try std.testing.expect(storage.engine.mysql.state.long_query);
-            try std.testing.expect(!wire_connection.isReady());
-            try access.abandon(.{});
+            const result = TestingScript(Chunks).run(&entry, &chunks);
+            if (case == .refused) {
+                try std.testing.expectError(error.StatementFailed, result);
+                try std.testing.expectEqual(before, wire_connection.queries);
+            } else try result;
         }
         try std.testing.expect(!storage.engine.inTransaction());
         try std.testing.expect(storage.engine.mysql.state.connection.isReady());
