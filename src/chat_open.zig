@@ -79,11 +79,18 @@ pub const Handoff = struct {
         return .{ .started_ns = self.started_ns, .input_rejected = self.rejection != .none };
     }
 
+    fn note(self: *Handoff, event: enum { selected, rejected }) void {
+        self.rejection = switch (event) {
+            .selected => if (self.rejection == .none) .none else .previous,
+            .rejected => .current,
+        };
+    }
+
     pub fn update(self: *Handoff, event: VisitEvent) void {
         switch (event) {
             .select => |visit| {
                 self.visit = visit;
-                if (self.rejection == .current) self.rejection = .previous;
+                self.note(.selected);
             },
             .restoring => |search| if (self.visit) |*visit| {
                 visit.focus = if (search) .search else if (self.list_visible) .list else .chat;
@@ -147,7 +154,7 @@ pub const Handoff = struct {
                 .next, .previous, .pane => {},
             },
         }
-        self.rejection = .current;
+        self.note(.rejected);
         return .reject;
     }
 };

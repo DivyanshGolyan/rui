@@ -417,7 +417,7 @@ pub fn focusSearch(self: *Self, ctx: *vxfw.EventContext) !void {
 
 pub fn endSwitch(self: *Self) void {
     const interval = self.takeSwitch() orelse return;
-    timing.end(interval.started_ns, if (interval.input_rejected) .switch_cancelled_input_rejected else .switch_cancelled, 0);
+    frames.switched(interval, .cancelled);
 }
 
 fn takeSwitch(self: *Self) ?chat_open.Handoff.Interval {
@@ -1005,9 +1005,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const painting = timing.begin();
     defer frames.drew(painting);
     const drawn = try drawRoot(raw, ctx);
-    if (drawn.published) |interval| {
-        timing.end(interval.started_ns, if (interval.input_rejected) .switch_published_input_rejected else .switch_published, 0);
-    }
+    if (drawn.published) |interval| frames.switched(interval, .published);
     return drawn.surface;
 }
 
