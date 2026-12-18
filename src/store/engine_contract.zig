@@ -902,10 +902,13 @@ fn settleCommitCarriesTheRead(case: *store_testing.Case, drop: @FieldType(Mysql.
     try std.testing.expect(storage.engine.inTransaction());
     state.testing_drop = drop;
     const before = queries.*;
+    transition.Delay.watch(store_core.GroupCommit);
     const answered = storage.messagePreflight("pass-0", session, &found);
+    const polls = transition.Delay.stop();
     state.testing_drop = .none;
     switch (drop) {
         .none => {
+            try std.testing.expect(polls >= 3);
             try std.testing.expectEqual(Store.MessagePreflight.replay, try answered);
             try std.testing.expectEqual(before + 1, queries.*);
             try std.testing.expect(!storage.engine.inTransaction());
@@ -3928,6 +3931,91 @@ test "SH-205 plan allocates only the selected width before reading and falls bac
                 }
                 for (answers[probe.width..]) |answer| try std.testing.expect(answer.verdict == .gone);
             }
+        }
+    }.run);
+}
+
+test "loop reads suspend before delivering historical settings, entries, activity and core work" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "suspend-config");
+            try submitTestMessage(&storage, &tmp, "suspend-file", "suspend-message", session.slice(), "hello");
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            var view: TestingPage = undefined;
+            view.open(&storage, binding);
+            defer view.close();
+            defer _ = transition.Delay.stop();
+            var settings: HistoricalSettings = undefined;
+            transition.Delay.watch(transition.Run(historical_domain.SettingsQuery));
+            try view.settings(&settings);
+            try std.testing.expect(transition.Delay.stop() >= 3);
+            transition.Delay.watch(transition.Run(historical_domain.EntryQuery));
+            const message = (try view.nextEntry(0)).?;
+            try std.testing.expect(transition.Delay.stop() >= 3);
+            try std.testing.expect(message.position > 0);
+            var activity: protocol.ActivityPage = .{};
+            try activity.session.set(session.slice());
+            var page: protocol.ActivityFacts = undefined;
+            transition.Delay.watch(transition.Run(reads_domain.ActivityQuery));
+            try storage.activityPage(&activity, &page);
+            try std.testing.expect(transition.Delay.stop() >= 9);
+            try std.testing.expect(page.count != 0);
+            storage.identities().ready.distrust();
+            transition.Delay.watch(transition.Run(action_domain.PickWork(.core)));
+            try std.testing.expect(try storage.nextCoreWork(.fromFree(1, true)) == null);
+            try std.testing.expect(transition.Delay.stop() >= 3);
+        }
+    }.run);
+}
+
+test "a write batch that cannot fit retries alone without sending a partial pass" {
+    try store_testing.forEachEngine(struct {
+        const T = TestingCohortDating;
+        const Probe = struct {
+            storage: *Store,
+            limit: usize,
+            before: u64 = 0,
+            widths: [2]usize = @splat(0),
+            count: usize = 0,
+
+            fn afterRead(context: *anyopaque, inputs: []const T.Input) !void {
+                const probe: *@This() = @ptrCast(@alignCast(context));
+                const connection = &probe.storage.engine.mysql.state.connection;
+                probe.widths[probe.count] = inputs.len;
+                probe.count += 1;
+                if (inputs.len > 1) {
+                    probe.before = probe.storage.testingAccessPasses().*;
+                    connection.batch_limit = 1200;
+                } else {
+                    connection.batch_limit = probe.limit;
+                    try std.testing.expectEqual(probe.before + 1, probe.storage.testingAccessPasses().*);
+                }
+            }
+        };
+
+        fn run(case: *store_testing.Case) !void {
+            if (case.engine != .mysql or case.rerun) return;
+            var seed: PlanSnapshot = undefined;
+            try seed.open(case, 3);
+            defer seed.close();
+            const connection = &seed.storage.engine.mysql.state.connection;
+            var probe: Probe = .{ .storage = &seed.storage, .limit = connection.batch_limit };
+            defer connection.batch_limit = probe.limit;
+            var inputs: [3]T.Input = undefined;
+            for (&inputs, seed.sessions[0..3]) |*input, session| input.* = .{ .session = session };
+            var answers: [3]transition.Plan(T).Answer = @splat(.{ .verdict = .gone });
+            const selected = try transition.applyGroup(&seed.storage, T, &inputs, &answers, .{
+                .testing = .{ .context = &probe, .afterRead = Probe.afterRead },
+            });
+            try std.testing.expectEqualSlices(usize, &.{ 3, 1 }, probe.widths[0..probe.count]);
+            try std.testing.expectEqualSlices(usize, &.{0}, selected.slice());
+            try std.testing.expect(answers[0].verdict == .committed);
+            try std.testing.expect(answers[1].verdict == .gone and answers[2].verdict == .gone);
         }
     }.run);
 }

@@ -349,7 +349,10 @@ pub noinline fn run(entry: *const store_core.Entry, comptime T: type, t: *T, fau
 
 pub fn drive(comptime Outcome: type, resumable: anytype) Outcome {
     while (true) switch (resumable.advance()) {
-        .pending => if (!resumable.answered()) resumable.awaitAnswer(),
+        .pending => {
+            if (builtin.is_test) Delay.note(@TypeOf(resumable.*));
+            if (!resumable.answered()) resumable.awaitAnswer();
+        },
         .done => |result| return result,
     };
 }
@@ -357,9 +360,25 @@ pub fn drive(comptime Outcome: type, resumable: anytype) Outcome {
 pub const Delay = if (builtin.is_test) struct {
     remaining: u8 = 0,
     var turns = std.atomic.Value(u32).init(0);
+    threadlocal var script: ?struct { driver: []const u8, polls: usize = 0 } = null;
+
+    pub fn watch(comptime Driver: type) void {
+        script = .{ .driver = @typeName(Driver) };
+    }
+
+    fn note(comptime Driver: type) void {
+        if (script) |*expected| if (std.mem.eql(u8, expected.driver, @typeName(Driver))) {
+            expected.polls += 1;
+        };
+    }
+
+    pub fn stop() usize {
+        defer script = null;
+        return if (script) |expected| expected.polls else 0;
+    }
 
     pub fn hold(d: *Delay) void {
-        d.remaining = @intCast(turns.fetchAdd(1, .monotonic) % 4);
+        d.remaining = if (script != null) 3 else @intCast(turns.fetchAdd(1, .monotonic) % 4);
     }
 
     pub fn pending(d: *Delay) bool {
