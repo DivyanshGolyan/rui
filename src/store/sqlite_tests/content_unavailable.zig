@@ -118,6 +118,7 @@ test "retired tools fail before dispatch, keep approvals and never replay interr
             open = true;
             try std.testing.expect((try nextAny(&storage)) == null);
             try std.testing.expectEqual(stage == .interrupted and pass == 0, try storage.recoverOneUncertainAction(.empty()));
+            if (!attempted) try store_testing.expectActionEvidence(&storage, session.slice(), id, .unattempted, .{ .primary = .{ .effect = .excluded } });
             switch (stage) {
                 .pending, .approved, .bypass => try expectResolution(&storage, id, "failed", "This tool was removed."),
                 .interrupted => try expectResolution(&storage, id, "indeterminate", unknown_tool_indeterminate),

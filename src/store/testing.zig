@@ -903,6 +903,16 @@ pub fn setRevisionProviderForTesting(storage: *Store, session: []const u8, revis
     try exec(storage, "UPDATE session_revision SET provider=?3 WHERE session_ref=?1 AND revision=?2", .{ session, revision, provider });
 }
 
+pub fn expectActionEvidence(storage: *Store, session: []const u8, id: u64, edge: @import("../diagnostic_read.zig").ActionEdge, expected: ?@import("../diagnostic.zig").Evidence) !void {
+    const api = @import("../diagnostic_read.zig");
+    var request: api.Request = .{ .selector = .{ .one = .{ .action = .{ .id = id, .occurrence = @intFromBool(edge == .attempted), .edge = edge } } } };
+    try request.session.set(session);
+    var page: api.Page = undefined;
+    try storage.readDiagnostics(&request, &page);
+    try std.testing.expectEqual(@as(u8, @intFromBool(expected != null)), page.count);
+    if (expected) |evidence| try std.testing.expectEqualDeep(evidence, page.rows[0].evidence.?);
+}
+
 pub fn queryU64(storage: *Store, comptime sql: [:0]const u8, args: anytype) !u64 {
     _ = fixtureText(sql);
     if (storage.engine == .mysql) return mysql_testing.queryU64(storage, sql, args);

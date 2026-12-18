@@ -4,7 +4,7 @@ const store = @import("store.zig");
 pub const Value = store.Store.ActionValue;
 
 pub const Delivery = union(enum) {
-    attempt: struct { binding: store.ActionAttemptBinding, agents_md: []const store.AgentsMdCandidate = &.{} },
+    attempt: struct { binding: store.ActionAttemptBinding, evidence: ?@import("diagnostic.zig").Evidence = null, agents_md: []const store.AgentsMdCandidate = &.{} },
     core: store.ActionAttemptBinding,
 };
 
@@ -26,6 +26,7 @@ pub fn deliver(database: *store.Store, delivery: Delivery, code: store.ActionRes
         .attempt => |attempt| .{ .attempt = try database.settleActionAttemptResult(attempt.binding, code, .{
             .value = value,
             .agents_md = attempt.agents_md,
+            .evidence = attempt.evidence,
         }, faults) },
     };
 }
