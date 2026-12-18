@@ -4,7 +4,7 @@ const round_order = @import("round_order.zig");
 const store_core = @import("Store.zig");
 const ReconcileSet = @import("domain/session_obligation.zig").ReconcileSet;
 const store_access = @import("access.zig");
-const Store = store_core.Store;
+const Lane = store_core.Lane;
 const ContentCopy = @import("domain/content.zig").ContentCopy;
 const Faults = store_core.Faults;
 const rsql = @import("rsql.zig");
@@ -146,7 +146,7 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
         pub fn registerCorpusPublication(r: *Self, session: []const u8, position: u64, search_kind: @import("../session_search.zig").Kind) !void {
             transacts("registers search publications");
             const writer = &r.get().writer;
-            if (writer.transactionOpen()) try writer.lane.host.registerCorpusPublication(session, position, search_kind);
+            if (writer.transactionOpen()) try writer.lane.registerCorpusPublication(session, position, search_kind);
         }
 
         pub fn noteAppCallWaits(r: *Self) void {
@@ -243,7 +243,7 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
 
         pub fn batchesContent(r: *Self) bool {
             transacts("streams content");
-            return r.get().writer.lane.host.engine.batches();
+            return r.get().writer.lane.engine.batches();
         }
 
         pub fn contentCopy(r: *Self) !*ContentCopy {
@@ -276,9 +276,9 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             r.get().writer.lane.resetDeclarations();
         }
 
-        pub fn configuring(r: *Self) @typeInfo(@TypeOf(Store.configuring)).@"fn".return_type.? {
+        pub fn configuring(r: *Self) @typeInfo(@TypeOf(Lane.configuring)).@"fn".return_type.? {
             transacts("leases the configuring scratch");
-            return r.get().writer.lane.host.configuring();
+            return r.get().writer.lane.configuring();
         }
 
         pub fn attemptTimings(r: *Self, operation: u64) @import("../model_timing.zig").Values {
@@ -492,7 +492,7 @@ pub fn Run(comptime T: type) type {
                 .reader = undefined,
                 .waiting = .none,
                 .survey = undefined,
-                .trips = if (comptime store_core.metrics_enabled) entry.lane.host.metricTrips() else {},
+                .trips = if (comptime store_core.metrics_enabled) entry.lane.metricTrips() else {},
                 .delay = .{},
             };
             r.core.faults = faults;
@@ -680,7 +680,7 @@ pub fn Run(comptime T: type) type {
                     else => unreachable,
                 }
             };
-            if (comptime @hasDecl(T, "announced")) if (T.announced(t)) |announcement| store_core.announce(r.core.writer.lane.host, announcement);
+            if (comptime @hasDecl(T, "announced")) if (T.announced(t)) |announcement| store_core.announce(r.core.writer.lane, announcement);
             return T.committed(t);
         }
 
@@ -710,12 +710,12 @@ pub fn Run(comptime T: type) type {
         }
 
         fn complete(r: *Self, result: Error!T.Result) Progress(Error!T.Result) {
-            if (comptime store_core.metrics_enabled) r.storeOf().noteTransition(comptime metrics.transitionName(T), r.trips);
+            if (comptime store_core.metrics_enabled) r.laneOf().noteTransition(comptime metrics.transitionName(T), r.trips);
             return .{ .done = result };
         }
 
-        fn storeOf(r: *Self) *Store {
-            return if (T.commit != .none) r.core.writer.lane.host else r.reader.lane.host;
+        fn laneOf(r: *Self) *Lane {
+            return if (T.commit != .none) r.core.writer.lane else r.reader.lane;
         }
     };
 }
@@ -1036,7 +1036,7 @@ pub fn Plan(comptime T: type) type {
                         inline for (comptime std.meta.fieldNames(T.Identities)) |name| {
                             @field(issued, name) = if (@FieldType(T.Identities, name) == ?u64 and !T.needsIdentity(&values, name)) null else try writer.identity(@field(store_core.Identity, name));
                         }
-                        entry.lane.host.touchedSessions().touch(&row.head.ref, row.head.workspace_key.get());
+                        entry.lane.shard.touched.touch(&row.head.ref, row.head.workspace_key.get());
                         const batch = if (@hasDecl(T, "collect")) try T.collect(&values, issued, head) else .{
                             .rows = T.rows(&values, issued),
                             .counts = @as([T.writes.len]u64, @splat(1)),
@@ -1213,7 +1213,7 @@ pub fn Plan(comptime T: type) type {
                 const allocator = if (builtin.is_test) options.allocator else std.heap.page_allocator;
                 r.extra = if (r.selected.len > 1) allocator.alignedAlloc(u8, .fromByteUnits(alignment), groupBytes(r.selected.len)) catch null else null;
                 if (r.extra == null) r.selected.len = 1;
-                r.trips = if (comptime store_core.metrics_enabled) entry.lane.host.metricTrips() else {};
+                r.trips = if (comptime store_core.metrics_enabled) entry.lane.metricTrips() else {};
                 r.plan = entry.lane.reportScratch(Self);
                 r.plan.prepare(r.selected.len, r.extra orelse &r.plan.single);
                 for (r.selected.slice(), 0..) |index, i| r.plan.inputs[i] = r.inputs[index];
@@ -1221,7 +1221,7 @@ pub fn Plan(comptime T: type) type {
                 r.writer.ownCohort(.{ .context = r.plan, .holds = Self.holds });
                 r.opened = true;
                 r.follow = .{};
-                for (r.plan.inputs) |*input| if (!entry.lane.host.shard().slice.contains(&input.session)) return r.failed(error.SessionOutsideSlice);
+                for (r.plan.inputs) |*input| if (!entry.lane.shard.slice.contains(&input.session)) return r.failed(error.SessionOutsideSlice);
                 r.plan.queueRead(r);
                 if (r.reading) r.hold(.read);
                 return null;
@@ -1353,7 +1353,7 @@ pub fn Plan(comptime T: type) type {
                 if (r.opened) {
                     r.opened = false;
                     r.writer.deinit();
-                    if (comptime store_core.metrics_enabled) r.entry.lane.host.noteCohort(comptime metrics.transitionName(T), r.selected.len, r.trips);
+                    if (comptime store_core.metrics_enabled) r.entry.lane.noteCohort(comptime metrics.transitionName(T), r.selected.len, r.trips);
                 }
                 if (r.extra) |space| {
                     const allocator = if (builtin.is_test) r.options.allocator else std.heap.page_allocator;

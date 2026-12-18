@@ -614,7 +614,7 @@ test "a Message replay whose input a database team deleted answers with the acce
             try std.testing.expect(storage.submitMessageWithModel(&message, null, .{}) == .accepted);
 
             const content_id = try store_testing.queryU64(&storage, "SELECT m.content_id FROM admission m WHERE m.command_key=?1", .{message.key.slice()});
-            if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "UPDATE content SET head=NULL WHERE content_id=?1", .{content_id});
+            if (storage.kind() == .mysql) try store_testing.withoutForeignKeys(&storage, "UPDATE content SET head=NULL WHERE content_id=?1", .{content_id});
             try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
             const replay = storage.submitMessageWithModel(&message, null, .{});
             try std.testing.expect(replay == .accepted);
@@ -642,7 +642,7 @@ test "an observed Message whose input and answer a database team deleted reads b
             const input = try store_testing.queryU64(&storage, "SELECT m.content_id FROM admission m WHERE m.command_key=?1", .{"observe-deleted"});
             const answer = try store_testing.queryU64(&storage, "SELECT outcome_content_id FROM turn WHERE turn_id=?1", .{model.turn_id});
             for ([_]u64{ input, answer }) |content_id| {
-                if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "UPDATE content SET head=NULL WHERE content_id=?1", .{content_id});
+                if (storage.kind() == .mysql) try store_testing.withoutForeignKeys(&storage, "UPDATE content SET head=NULL WHERE content_id=?1", .{content_id});
                 try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
             }
             const observed = (try store_testing.observeCommandForTesting(&storage, "observe-deleted")).kind.message.?;
@@ -929,7 +929,7 @@ test "INS-12 every public reader projects parts with their owner" {
             switch (target) {
                 .part, .message => {
                     const gone = if (target == .part) first else message;
-                    if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "UPDATE content SET head=NULL WHERE content_id=?1", .{gone});
+                    if (storage.kind() == .mysql) try store_testing.withoutForeignKeys(&storage, "UPDATE content SET head=NULL WHERE content_id=?1", .{gone});
                     try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{gone});
                     try std.testing.expectError(error.ContentNotFound, storage.openPublicPart(session.slice(), owner, 0, 0));
                     if (target == .part) {
@@ -1826,7 +1826,7 @@ test "queued creation receipt survives later job and lost batch" {
                 defer second_message.removeTemporaryContent(std.testing.io) catch unreachable;
                 var first_job: Job = .{ .storage = &storage, .configure = &first, .message = &first_message, .as_message = as_message, .faults = .{} };
                 var second_job: Job = .{ .storage = &storage, .configure = &second, .message = &second_message, .as_message = as_message, .faults = if (lost) .{ .before_commit = true, .rollback_failure = true } else .{} };
-                const reconnects = if (storage.engine == .mysql) storage.engine.mysql.state.testing_shape.reconnects else 0;
+                const reconnects = if (storage.kind() == .mysql) store_testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects else 0;
                 const queue = storage.queue();
                 queue.borrow();
                 const first_thread = try std.Thread.spawn(.{}, Job.run, .{&first_job});
@@ -1843,8 +1843,8 @@ test "queued creation receipt survives later job and lost batch" {
                 } else {
                     try first_job.expectSuccess("model-a");
                     try second_job.expectSuccess("model-b");
-                    if (storage.engine == .mysql and case.rerun)
-                        try std.testing.expect(storage.engine.mysql.state.testing_shape.reconnects > reconnects);
+                    if (storage.kind() == .mysql and case.rerun)
+                        try std.testing.expect(store_testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects > reconnects);
                 }
             };
         }

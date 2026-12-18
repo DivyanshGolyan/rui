@@ -887,7 +887,7 @@ test "child ending Message includes bounded provider report done answer and quie
                     try settleItemsForTesting(&storage, &tmp, model, &.{"{\"type\":\"message\",\"id\":\"answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"saved answer\"}]}"}, "saved answer");
                     if (ending == .deleted) {
                         const answer = try store_testing.queryU64(&storage, "SELECT outcome_content_id FROM turn WHERE turn_id=?1", .{model.turn_id});
-                        if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "UPDATE content SET head=NULL WHERE content_id=?1", .{answer});
+                        if (storage.kind() == .mysql) try store_testing.withoutForeignKeys(&storage, "UPDATE content SET head=NULL WHERE content_id=?1", .{answer});
                         try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{answer});
                         const mail = (try storage.nextDelivery()).?;
                         try std.testing.expectEqual(model.turn_id, mail.row.cause_position.get());
@@ -1268,7 +1268,7 @@ test "configure parent inherits binding without a task, uses the create round bu
             try child.configuration.parent.value.set(parent.slice());
             var meter: RoundMeter = .{ .storage = &storage };
             if (!case.rerun) meter.start();
-            const reconnects_before = if (case.rerun) storage.engine.mysql.state.testing_shape.reconnects else 0;
+            const reconnects_before = if (case.rerun) store_testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects else 0;
             const result = try storage.configure(&child, .{});
             try std.testing.expect(result == .accepted);
             if (!case.rerun) {
@@ -1277,7 +1277,7 @@ test "configure parent inherits binding without a task, uses the create round bu
                 try std.testing.expectEqual(round_budgets.get(.configure), measured.rounds);
                 if (case.engine == .mysql) try std.testing.expectEqual(measured.shape.expected(), measured.shape.queries);
             } else {
-                try std.testing.expect(storage.engine.mysql.state.testing_shape.reconnects > reconnects_before);
+                try std.testing.expect(store_testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects > reconnects_before);
             }
             const session = result.accepted.session;
             const configured = try storage.inspectSessionForTesting(session.slice());
@@ -1904,7 +1904,7 @@ test "stop delivery resumes at every commit boundary and replay cannot cut off f
             try storage.close();
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox", .{}));
-            if (case.engine == .mysql and !case.rerun) storage.engine.mysql.state.testing_drop = .after_commit;
+            if (case.engine == .mysql and !case.rerun) store_testing.engineOf(storage.testingLane()).mysql.state.testing_drop = .after_commit;
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             try storage.close();
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
@@ -1918,7 +1918,7 @@ test "stop delivery resumes at every commit boundary and replay cannot cut off f
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             try std.testing.expect(!try storage.acknowledgeDelivery(&mail, .{}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox", .{}));
-            if (case.engine == .mysql and !case.rerun) storage.engine.mysql.state.testing_drop = .after_commit;
+            if (case.engine == .mysql and !case.rerun) store_testing.engineOf(storage.testingLane()).mysql.state.testing_drop = .after_commit;
             try std.testing.expect(storage.receiveStop(&mail, .{}) == .applied);
             try storage.close();
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
@@ -1929,7 +1929,7 @@ test "stop delivery resumes at every commit boundary and replay cannot cut off f
             try storage.close();
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE answer IS NULL", .{}));
-            if (case.engine == .mysql and !case.rerun) storage.engine.mysql.state.testing_drop = .after_commit;
+            if (case.engine == .mysql and !case.rerun) store_testing.engineOf(storage.testingLane()).mysql.state.testing_drop = .after_commit;
             try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
             try storage.close();
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
@@ -2037,7 +2037,7 @@ test "deferred stop commits release mail in pair order and each receipt selects 
 }
 
 fn expectPeerCommitReleased(storage: *Store) !void {
-    if (storage.engine == .mysql) try std.testing.expect(!storage.engine.mysql.inTransaction());
+    if (storage.kind() == .mysql) try std.testing.expect(!store_testing.engineOf(storage.testingLane()).mysql.inTransaction());
 }
 
 test "a missing stop command answers gone without selecting fresh input in every receiver state" {
@@ -2366,17 +2366,17 @@ test "message_agent acceptance survives an archived target and lost commit repli
             const caller = try shared_fixtures.configurePeerSender(&storage, "archive-caller");
             const target = try configureTestSession(&storage, "archive-target");
             const action = try shared_fixtures.proposeMessageAgent(&storage, &tmp, caller.slice(), target.slice(), "saved");
-            if (case.engine == .mysql and !case.rerun) storage.engine.mysql.state.testing_drop = .after_commit;
+            if (case.engine == .mysql and !case.rerun) store_testing.engineOf(storage.testingLane()).mysql.state.testing_drop = .after_commit;
             const sent = try storage.sendAgentMessage(action, target.slice(), .{});
             const mail = (try storage.nextDeliveryOnPair(sent.queued)).?;
-            if (case.engine == .mysql and !case.rerun) storage.engine.mysql.state.testing_drop = .after_commit;
+            if (case.engine == .mysql and !case.rerun) store_testing.engineOf(storage.testingLane()).mysql.state.testing_drop = .after_commit;
             try std.testing.expectEqual(.applied, try store_testing.applyMessage(&storage, &mail, null, .{}));
             var archive: protocol.SessionArchiveCommand = .{};
             try archive.key.set("archive-between");
             try archive.session.set(target.slice());
             try std.testing.expect(storage.archiveSession(&archive, .{}) == .accepted);
             try std.testing.expectEqual(.replayed, try store_testing.applyMessage(&storage, &mail, null, .{}));
-            if (case.engine == .mysql and !case.rerun) storage.engine.mysql.state.testing_drop = .after_commit;
+            if (case.engine == .mysql and !case.rerun) store_testing.engineOf(storage.testingLane()).mysql.state.testing_drop = .after_commit;
             try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
             const count = store_testing.queryU64;
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_outbox WHERE answer=1 AND reply_code='delivered'", .{}));

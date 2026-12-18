@@ -59,7 +59,7 @@ test "SH-205 SQLite runs each plan statement once without full scans" {
         inline for (.{T.Read} ++ T.writes) |S| {
             const one = comptime rsql.sqliteOne(S) orelse S.sql;
             const sql = if (width == 1) one else S.sql;
-            const statement = storage.engine.sqlite.statements.find(sql.ptr) orelse return error.StatementNotRun;
+            const statement = store_testing.engineOf(storage.testingLane()).sqlite.statements.find(sql.ptr) orelse return error.StatementNotRun;
             const touched = comptime S.kind == .write and for (sqlite.touch_oracle_tables) |table| {
                 if (std.mem.eql(u8, S.target, table)) break true;
             } else false;
@@ -131,7 +131,7 @@ fn takeEveryIdentityForTesting(storage: *Store) ![std.enums.values(store_core.Id
     inline for (comptime std.enums.values(store_core.Identity), maxima, &taken) |column, maximum, *value| {
         const committed = try store_testing.sqliteQueryU64(storage.sqliteDatabase(), maximum, .{});
         try std.testing.expect(committed > 0);
-        value.* = try store_core.takeIdentity(storage, column);
+        value.* = try store_core.takeIdentity(storage.testingLane(), column);
         try std.testing.expectEqual(committed + 1, value.*);
     }
     try store_core.rollbackAfterError(storage.testingLane(), .{});
@@ -350,7 +350,7 @@ test "SQLite single commit keeps autocommit on success guard failure and abandon
                 r.read(read, .{}, &t.row);
                 return .{ .round = .read };
             }
-            t.read_open = t.storage.engine.inTransaction();
+            t.read_open = store_testing.engineOf(t.storage.testingLane()).inTransaction();
             if (t.outcome != .no_op) r.write(write, .{ .id = if (t.outcome == .guard) 0 else t.row.id });
             return if (t.outcome == .no_op or t.outcome == .abandon) .{ .done = {} } else .commit;
         }
@@ -369,7 +369,7 @@ test "SQLite single commit keeps autocommit on success guard failure and abandon
         if (outcome == .guard) try std.testing.expectError(error.TestingGuard, result) else try result;
         try std.testing.expect(!single.read_open);
         try std.testing.expectEqual(@as(u64, if (outcome == .success or outcome == .guard) 2 else 1), statements.count);
-        try std.testing.expect(!storage.engine.inTransaction());
+        try std.testing.expect(!store_testing.engineOf(storage.testingLane()).inTransaction());
         try std.testing.expect(!storage.isFenced());
     }
 }

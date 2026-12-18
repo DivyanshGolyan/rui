@@ -369,7 +369,7 @@ pub const ReconcileSet = struct {
         for (level.rows[0..level.count], level.places[0..level.count], 0..) |*row, *place, i| {
             const found = if (row.*) |*each| each else if (Source != Read) return error.CorruptStore else continue;
             if (found.id != i) return error.CorruptStore;
-            writer.lane.host.touchedSessions().touch(place, found.workspace_key.get());
+            writer.lane.shard.touched.touch(place, found.workspace_key.get());
             const update = decide(found) orelse continue;
             changes.add(.{ .session = place.*, .since = update.since });
             if (Source == edge_facts) try state.mail.snapshots.add(writer, found, update.since);

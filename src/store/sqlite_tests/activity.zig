@@ -181,7 +181,7 @@ test "the queued Messages cost the queue, not the history after a page's end" {
         );
         defer std.testing.allocator.free(insert);
         try sqlite.exec(storage.sqliteDatabase(), insert);
-        const statement = try storage.engine.sqlite.cachedTyped(reads_domain.queued);
+        const statement = try store_testing.engineOf(storage.testingLane()).sqlite.cachedTyped(reads_domain.queued);
         for ([_]u64{ 2, 2 * history + 1 }, [_]u64{ 1, history }, cost) |end, newest, *probe| {
             _ = c.sqlite3_stmt_status(statement, c.SQLITE_STMTSTATUS_VM_STEP, 1);
             const entry = try store_core.enter(storage.testingLane(), .none);

@@ -276,8 +276,8 @@ test "a Store slice fences rather than write a Session homed on another slice, a
             defer storage.close() catch unreachable;
             const session = try store_testing.configureTestSession(&storage, "slice-owner");
             const current = (try store_core.readSessionForTesting(&storage, session.slice())).?;
-            storage.shard().slice = .of(1, 2);
-            defer storage.shard().slice = .whole;
+            storage.testingLane().shard.slice = .of(1, 2);
+            defer storage.testingLane().shard.slice = .whole;
             try writeSessionForTesting(&storage, &current, "k7m2qz", .commit);
             try std.testing.expectError(error.SessionOutsideSlice, writeSessionForTesting(&storage, &current, "k7m2qy", .commit));
             try std.testing.expect(storage.isFenced());

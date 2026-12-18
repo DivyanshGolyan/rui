@@ -389,9 +389,9 @@ fn reservedFloor(case: *testing.Case) !void {
     };
     try testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    const before = if (case.rerun) storage.engine.mysql.state.testing_shape.reconnects else 0;
+    const before = if (case.rerun) testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects else 0;
     const next = try testing.configureTestSession(&storage, "after-reopen");
-    if (case.rerun) try std.testing.expect(storage.engine.mysql.state.testing_shape.reconnects > before);
+    if (case.rerun) try std.testing.expect(testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects > before);
     const seq = try testing.queryU64(&storage, "SELECT birth_id FROM session WHERE session_ref=?1", .{next.slice()});
     try std.testing.expectEqual(reserved + 1, seq);
     try std.testing.expectEqual(reserved, try published(&storage));

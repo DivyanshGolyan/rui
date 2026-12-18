@@ -182,10 +182,10 @@ const TreeAdmission = struct {
         defer serial.close() catch unreachable;
 
         var actual: [members.len]model.AttemptAdmission = undefined;
-        const reconnects = if (case.rerun) storage.engine.mysql.state.testing_shape.reconnects else 0;
+        const reconnects = if (case.rerun) store_testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects else 0;
         var count = try admit(&storage, &actual);
         if (case.rerun) {
-            try std.testing.expect(storage.engine.mysql.state.testing_shape.reconnects > reconnects);
+            try std.testing.expect(store_testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects > reconnects);
             while (count < actual.len) {
                 const more = try admit(&storage, actual[count..]);
                 try std.testing.expect(more != 0);
@@ -446,7 +446,7 @@ test "owed mail replaces one live edge in id order and forwards exactly the chan
                 const child = children[step.child].slice();
                 try store_testing.exec(&storage, "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind,since) " ++
                     "SELECT session_ref,birth_id,parent_ref,parent_seq,?2,session_ref,birth_id,99,'owed',nullif(?3,0) FROM session WHERE session_ref=?1", .{ child, step.id, step.since orelse 0 });
-                store_core.announce(&storage, .peer);
+                store_core.announce(storage.testingLane(), .peer);
                 const mail = (try storage.nextDelivery()).?;
                 try std.testing.expectEqual(.owed, mail.row.kind);
                 try std.testing.expectEqual(step.since, rsql.Positive.optional(mail.row.since));

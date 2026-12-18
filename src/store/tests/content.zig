@@ -611,7 +611,7 @@ fn expectPagedPayload(kind: Payload) !void {
         defer storage.close() catch unreachable;
         errdefer std.debug.print("{s} failed with {d} bytes\n", .{ @tagName(kind), length });
         const text = bytes[0..length];
-        const connection = &storage.engine.mysql.state.connection;
+        const connection = &store_testing.engineOf(storage.testingLane()).mysql.state.connection;
         if (length <= 2 * chunk + 1024) connection.batch_limit = 4 * chunk + 1024;
         if (length == chunk / 2) connection.batch_limit = 2 * chunk;
         switch (kind) {

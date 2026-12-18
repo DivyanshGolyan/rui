@@ -124,7 +124,6 @@ pub const metrics_enabled = @import("engine/mysql_metrics.zig").enabled;
 
 pub const Store = struct {
     io: std.Io,
-    engine: Engine,
     selector: Bounded(store_path.max_bytes),
     fenced: std.atomic.Value(bool) = .init(false),
     commit_generation: std.atomic.Value(u64) = .init(0),
@@ -147,7 +146,7 @@ pub const Store = struct {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).model_timings;
     }
 
-    pub fn bind(self: *Store) *Lane {
+    pub fn bind(self: *const Store) *Lane {
         const lanes: *[1]Lane = &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).lanes;
         return &lanes[0];
     }
@@ -157,16 +156,19 @@ pub const Store = struct {
         return self.bind();
     }
 
-    pub fn shard(self: *const Store) *Shard {
-        return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).shard;
+    pub fn initKindForTesting(self: *Store, io: std.Io, tag: Kind) !void {
+        comptime std.debug.assert(@import("builtin").is_test);
+        self.* = .{ .io = io, .selector = .{}, .changes = try createRing() };
+        self.testingLane().* = .{ .host = self, .engine = switch (tag) {
+            .mysql => .{ .mysql = undefined },
+            .sqlite => .{ .sqlite = undefined },
+        } };
     }
 
-    pub fn touchedSessions(self: *const Store) *change_ring.Touched {
-        return &self.shard().touched;
-    }
-
-    pub fn headsRead(self: *Store) *rsql.HeadsRead {
-        return &self.shard().heads_read;
+    pub fn deinitKindForTesting(self: *Store) void {
+        comptime std.debug.assert(@import("builtin").is_test);
+        destroyRing(self.changes);
+        self.* = undefined;
     }
 
     pub fn usesSessionMail(self: *const Store) bool {
@@ -236,12 +238,12 @@ pub const Store = struct {
         var bounded: Bounded(model_capability.max_model_bytes) = .{};
         try bounded.set(model);
         if (bounded.len == 0) return error.InvalidModel;
-        try self.engine.sqlite.setHistoricalModelForTesting(binding.operation_id, model);
+        try self.testingLane().engineOf().sqlite.setHistoricalModelForTesting(binding.operation_id, model);
     }
 
     pub fn damageOutputBagForTesting(self: *Store, binding: AttemptBinding) !void {
         if (!@import("builtin").is_test) @compileError("test-only Store fixture");
-        try self.engine.sqlite.damageOutputBagForTesting(binding.operation_id);
+        try self.testingLane().engineOf().sqlite.damageOutputBagForTesting(binding.operation_id);
     }
 
     pub noinline fn openEngine(
@@ -252,35 +254,40 @@ pub const Store = struct {
         options: OpenOptions,
     ) !void {
         errdefer self.* = undefined;
-        var opened: Engine = switch (target) {
-            .sqlite => |path| .{ .sqlite = try Sqlite.open(io, path, selector, options) },
-            .mysql => |connection| .{ .mysql = try Mysql.open(io, connection, selector, options) },
+        const lane = transfer: {
+            var opened: Engine = switch (target) {
+                .sqlite => |path| .{ .sqlite = try Sqlite.open(io, path, selector, options) },
+                .mysql => |connection| .{ .mysql = try Mysql.open(io, connection, selector, options) },
+            };
+            errdefer opened.close() catch {};
+            try options.acquired(.engine);
+            var stored_selector: Bounded(store_path.max_bytes) = .{};
+            try stored_selector.set(opened.publicSelector(selector));
+            self.* = .{ .io = io, .selector = stored_selector, .changes = try createRing() };
+            const first = self.bind();
+            first.* = .{ .host = self, .engine = opened };
+            break :transfer first;
         };
-        var opening: *Engine = &opened;
-        errdefer opening.close() catch {};
-
-        var stored_selector: Bounded(store_path.max_bytes) = .{};
-        try stored_selector.set(opened.publicSelector(selector));
-        const changes = try createRing();
-        errdefer destroyRing(changes);
-        const owned: *OutOfLine = @fieldParentPtr("ring", changes);
-        owned.ids = .{ .next = undefined };
-        self.* = .{ .io = io, .engine = opened, .selector = stored_selector, .changes = changes };
-        const lane = self.bind();
-        lane.* = .{ .host = self };
+        errdefer destroyRing(self.changes);
+        errdefer lane.close() catch {};
+        try options.acquired(.lane);
         lane.resetDeclarations();
-        errdefer lane.ready.deinit();
+        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
+        owned.ids = .{ .next = undefined };
         owned.served = options.served;
-        opening = &self.engine;
         self.queue().* = .init(io, Lane.batch);
         owned.syncer = .init(io, .{ .context = self, .durable = landedDurable, .failed = landedFailed, .woken = landedWoken });
         errdefer owned.syncer.stop();
+        try options.acquired(.syncer);
         owned.pauses = .{};
         owned.gate = .of(&owned.served, &owned.pauses);
-        try self.engine.serve(self.servedSet(), &owned.gate);
+        try lane.engine.serve(self.servedSet(), &owned.gate);
+        try options.acquired(.served);
         if (options.instance) |instance| self.instance = instance else io.random(&self.instance);
-        try self.engine.prepareRollback();
-        try BatchExecutor.loadIdentities(self);
+        try lane.engine.prepareRollback();
+        try options.acquired(.rollback);
+        try BatchExecutor.loadIdentities(lane);
+        try options.acquired(.identities);
     }
 
     pub fn adoptHostTools(self: *Store, tools: HostTools) void {
@@ -294,10 +301,7 @@ pub const Store = struct {
     }
 
     fn saveModelFactsHeld(lane: *Lane, entries: []const model_catalog.Entry, etag: ?[]const u8) !void {
-        const self = lane.host;
-        defer if (self.shard().batch == .none) self.engine.releaseUnusedMemory(model_facts_domain.save_statements) else {
-            self.shard().release_bulk_memory = true;
-        };
+        defer lane.releaseBulkMemory(.saved);
         return transition.apply(lane, model_facts_domain.Save, .{ .entries = entries, .etag = etag }, .{});
     }
 
@@ -365,7 +369,7 @@ pub const Store = struct {
     }
 
     pub fn kind(self: *const Store) Kind {
-        return std.meta.activeTag(self.engine);
+        return std.meta.activeTag(self.bind().engine);
     }
 
     pub fn storedSelector(self: *const Store) *const Bounded(store_path.max_bytes) {
@@ -377,7 +381,7 @@ pub const Store = struct {
     }
 
     pub fn admissionDiagnostic(self: *const Store) AdmissionDiagnostic {
-        return .{ .doublewrite = self.engine.admissionDoublewrite() };
+        return .{ .doublewrite = self.bind().engine.admissionDoublewrite() };
     }
 
     pub fn hostTools(self: *Store) *const HostTools {
@@ -671,30 +675,28 @@ pub const Store = struct {
     fn diagnosticHeld(lane: *Lane) error{StoreFenced}!Diagnostic {
         const self = lane.host;
         if (self.isFenced()) return error.StoreFenced;
-        return self.engine.diagnostic();
+        return lane.engine.diagnostic();
     }
 
     pub fn sqliteDatabase(self: *const Store) Sqlite.Database {
-        return self.engine.sqlite.database;
+        return self.bind().engine.sqlite.database;
     }
 
     pub fn close(self: *Store) !void {
-        self.closeGroup() catch {};
+        const already_fenced = self.isFenced();
+        var failure: ?error{ StoreFenced, StoreCloseFailed } = null;
+        self.closeGroup() catch |err| {
+            if (!already_fenced) failure = err;
+        };
         self.queue().closing();
         self.syncer().stop();
-        const closed = self.engine.close();
-        self.bind().ready.deinit();
+        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
+        for (&owned.lanes) |*lane| lane.close() catch |err| {
+            if (failure == null) failure = err;
+        };
         destroyRing(self.changes);
-        try closed;
         self.* = undefined;
-    }
-
-    pub fn settlementBatch(self: *Store) *model_settlement_domain.Batch {
-        return @ptrCast(self.scratch(.settlement));
-    }
-
-    pub fn configuring(self: *Store) *command_domain.Configuring {
-        return @ptrCast(self.scratch(.configuration));
+        if (failure) |err| return err;
     }
 
     fn peerCommitted(self: *Store) void {
@@ -757,21 +759,9 @@ pub const Store = struct {
         const self = lane.host;
         rewindLost(lane);
         if (self.redoPending() and self.queue().defers()) return .failed;
-        if (self.isFenced()) return if (self.engine == .mysql) .committed_but_fenced else .failed;
+        if (self.isFenced()) return if (lane.engine == .mysql) .committed_but_fenced else .failed;
         const ticket = requestDurable(lane, cause, follow) orelse return .failed;
         return if (self.syncer().wait(ticket)) .durable else .failed;
-    }
-
-    fn groupFacts(self: *Store) write_batch.Group {
-        return .{
-            .batches = self.engine.batches(),
-            .observed = self.queue().drainObserved(),
-            .foreign_waiting = self.queue().writeWaiting(),
-            .fenced = self.isFenced(),
-            .bytes = self.engine.groupBytes(),
-            .announcements = self.shard().transaction.admitted_len + @as(u8, @intFromBool(self.shard().transaction.announce_peer)),
-            .alone = self.loss().runsAlone(),
-        };
     }
 
     pub fn redoPending(self: *const Store) bool {
@@ -794,31 +784,18 @@ pub const Store = struct {
     }
 
     pub fn notePass(self: *Store, reactor: anytype) void {
-        if (!metrics_enabled or self.engine != .mysql) return;
+        if (!metrics_enabled or self.kind() != .mysql) return;
         const model_completions = if (reactor) |r| r.finishedModelCount() else 0;
         self.queue().run(notePassHeld, self.bind(), .{model_completions}) catch {};
     }
 
     fn notePassHeld(lane: *Lane, model_completions: usize) error{}!void {
-        const self = lane.host;
         const ready = &lane.ready;
-        self.engine.mysql.notePass(.init(.{
+        lane.engine.mysql.notePass(.init(.{
             .model_completion = model_completions,
             .model_admission = ready.modelsReady(),
             .bash_admission = ready.actionsReady(.bash),
         }));
-    }
-
-    pub fn metricTrips(self: *const Store) u64 {
-        return if (self.engine == .mysql) self.engine.mysql.roundTrips() else 0;
-    }
-
-    pub fn noteTransition(self: *Store, name: []const u8, trips_before: u64) void {
-        if (self.engine == .mysql) self.engine.mysql.noteTransition(name, trips_before);
-    }
-
-    pub fn noteCohort(self: *Store, name: []const u8, members: usize, trips_before: u64) void {
-        if (self.engine == .mysql) self.engine.mysql.noteCohort(name, members, trips_before);
     }
 
     pub fn passAlone(self: *Store, alone: bool) void {
@@ -848,7 +825,7 @@ pub const Store = struct {
         const self = lane.host;
         std.debug.assert(self.queue().owned());
         rewindLost(lane);
-        if (!write_batch.outlived(self.shard().batch)) return;
+        if (!write_batch.outlived(lane.shard.batch)) return;
         var executor: BatchExecutor = .{ .lane = lane, .follow = follow };
         if (executor.finishGroup(null, cause)) return;
         rewindLost(lane);
@@ -858,7 +835,7 @@ pub const Store = struct {
     fn requestDurable(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) ?Ticket {
         const self = lane.host;
         closeGroupHeld(lane, cause, follow) catch if (self.isFenced()) return null;
-        return self.syncer().request(&self.engine, self.commitGeneration());
+        return self.syncer().request(&lane.engine, self.commitGeneration());
     }
 
     pub fn syncerForTesting(self: *Store) *Syncer {
@@ -901,9 +878,9 @@ pub const Store = struct {
         if (!self.loss().rewind_pending) return;
         std.debug.assert(self.queue().owned());
         self.loss().rewind_pending = false;
-        const rolled_back = self.engine.mysql.rolledBackGroup();
-        if (!self.engine.mysql.rewind()) {
-            stderr.print("rui: Store connection lost and not regained: {s}\n", .{@errorName(self.engine.mysql.state.failure orelse error.StoreConnectionLost)});
+        const rolled_back = lane.engine.mysql.rolledBackGroup();
+        if (!lane.engine.mysql.rewind()) {
+            stderr.print("rui: Store connection lost and not regained: {s}\n", .{@errorName(lane.engine.mysql.state.failure orelse error.StoreConnectionLost)});
             self.loss().fence(&self.fenced);
             return;
         }
@@ -911,13 +888,14 @@ pub const Store = struct {
             stderr.print("rui: a write failed inside a pass's group; the group was rolled back and its chats are redone from the Store one by one\n", .{})
         else
             stderr.print("rui: Store connection lost; reconnected, and the unsaved work is redone from the Store\n", .{});
-        self.shard().batch = .none;
-        self.shard().transaction = .{};
+        var executor: BatchExecutor = .{ .lane = lane };
+        executor.apply(.none);
+        executor.endTransaction();
         const values = self.identities();
         values.peer_mail.forget();
         values.survey.kept = .none;
         lane.ready.distrust();
-        BatchExecutor.loadIdentities(self) catch |err| {
+        BatchExecutor.loadIdentities(lane) catch |err| {
             stderr.print("rui: Store identities not reloaded after a reconnect: {s}\n", .{@errorName(err)});
             self.loss().fence(&self.fenced);
             return;
@@ -925,11 +903,6 @@ pub const Store = struct {
         self.syncer().giveUpAsked();
         const generation = self.commit_generation.fetchAdd(1, .release) + 1;
         self.recordCommit(generation, &.{ .everything = true });
-    }
-
-    fn landGroupTickets(self: *Store) void {
-        self.syncer().landGroup(if (self.engine == .mysql) self.engine.mysql.ticketGroup() else null);
-        if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
     }
 
     fn loss(self: *Store) *Loss {
@@ -945,17 +918,6 @@ pub const Store = struct {
     pub fn queue(self: *Store) *Queue {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         return &owned.queue;
-    }
-
-    pub fn releaseScratch(self: *Store) void {
-        self.shard().useScratch(.none);
-    }
-
-    pub fn scratch(self: *Store, use: ScratchUse) *align(scratch_align) [scratch_bytes]u8 {
-        std.debug.assert(self.queue().owned());
-        if (@import("builtin").is_test and use == .report) self.testing_report_uses +%= 1;
-        self.shard().useScratch(use);
-        return &self.shard().scratch;
     }
 
     pub fn validateRetryWaits(self: *Store, waits_ms: retry_policy.Waits) !void {
@@ -1202,7 +1164,7 @@ pub const Store = struct {
             .receipt = receipt,
             .import_step = import_step,
         }, faults) catch |err| {
-            stderr.print("rui: Store configure transition failed: {s}{f}\n", .{ @errorName(err), self.engine.lastError() });
+            stderr.print("rui: Store configure transition failed: {s}{f}\n", .{ @errorName(err), lane.engine.lastError() });
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => reply = .infrastructure_failure,
@@ -1769,23 +1731,17 @@ pub const Store = struct {
         return .read;
     }
 
-    pub fn registerCorpusPublication(self: *Store, session: []const u8, position: u64, search_kind: @import("../session_search.zig").Kind) !void {
-        if (self.engine != .sqlite) return;
-        try self.engine.sqlite.registerCorpusPublication(session, position, search_kind);
-    }
-
     pub fn catchUpCorpus(self: *Store) !bool {
-        if (self.engine != .sqlite) return false;
+        if (self.kind() != .sqlite) return false;
         return self.queue().run(catchUpCorpusHeld, self.bind(), .{});
     }
 
     fn catchUpCorpusHeld(lane: *Lane) !bool {
-        const self = lane.host;
         const entry = try enter(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.none, self.engine.sqlite.catchUpCorpus(&access, reads_domain.visitCorpus));
+        return entry.finish(Ordinary.none, lane.engine.sqlite.catchUpCorpus(&access, reads_domain.visitCorpus));
     }
 
     pub fn searchSessions(self: *Store, request: *const @import("../session_search.zig").Request, out: *@import("../session_search.zig").Page) !void {
@@ -1793,8 +1749,7 @@ pub const Store = struct {
     }
 
     fn searchSessionsHeld(lane: *Lane, request: *const @import("../session_search.zig").Request, out: *@import("../session_search.zig").Page) !void {
-        const self = lane.host;
-        if (self.engine != .sqlite) {
+        if (lane.engine != .sqlite) {
             out.reset(.unsupported);
             return;
         }
@@ -1802,7 +1757,7 @@ pub const Store = struct {
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.corpus_search, self.engine.sqlite.searchCorpus(&access, reads_domain.visitCorpus, request, out));
+        return entry.finish(Ordinary.corpus_search, lane.engine.sqlite.searchCorpus(&access, reads_domain.visitCorpus, request, out));
     }
 
     pub fn searchActivity(self: *Store, request: *const activity_read.ActivitySearch, out: *activity_facts.Search) !void {
@@ -2094,7 +2049,7 @@ pub const Store = struct {
         const self = lane.host;
         const entry = try enter(lane, .none);
         defer entry.release();
-        var starting: ?model_admission_domain.AdmitModel.Starting = if (start) |chosen| if (self.engine.batches()) .{ .start = chosen, .selector = self.storedSelector() } else null else null;
+        var starting: ?model_admission_domain.AdmitModel.Starting = if (start) |chosen| if (lane.engine.batches()) .{ .start = chosen, .selector = self.storedSelector() } else null else null;
         const outcome = admitPicked(&entry, admission_kind, faults, if (starting) |*value| value else null, preparation, out, work);
         return entry.finish(error{FloorPreparationRequired}, outcome) catch |err| {
             if (err != error.FloorPreparationRequired) return err;
@@ -2137,17 +2092,17 @@ pub const Store = struct {
             const width = if (work.select.target != null or cold) width: {
                 const session = work.select.target orelse try T.survey(entry, admission_kind) orelse return .{ .done = 0 };
                 if (work.select.skip) |owner| if (std.mem.eql(u8, &session, &owner)) return .{ .done = 0 };
-                inputs[0] = T.input(store, admission_kind, session, 0, if (work.select.skip == null) preparation else null, &contexts[0]);
+                inputs[0] = T.input(entry.lane, admission_kind, session, 0, if (work.select.skip == null) preparation else null, &contexts[0]);
                 inputs[0].offer = work.select.offer;
                 break :width 1;
             } else width: {
-                const gate = connection_pause.Gate.of(store.servedSet(), store.connectionPauses());
-                const run = ready.oldestModels(store.shard().slice, gate, admission_kind, picks[0..@min(out.len, picks.len)]);
+                const gate = entry.lane.admissionGate();
+                const run = ready.oldestModels(entry.lane.shard.slice, gate, admission_kind, picks[0..@min(out.len, picks.len)]);
                 var count: usize = 0;
                 for (run) |pick| {
                     if (work.select.skip) |owner| if (std.mem.eql(u8, &pick.session, &owner)) continue;
                     const slot = if (count == 0 and work.select.skip == null) preparation else null;
-                    inputs[count] = T.input(store, admission_kind, pick.session, count, slot, &contexts[count]);
+                    inputs[count] = T.input(entry.lane, admission_kind, pick.session, count, slot, &contexts[count]);
                     count += 1;
                 }
                 if (count == 0) return .{ .done = 0 };
@@ -2224,7 +2179,7 @@ pub const Store = struct {
         const ready = &lane.ready;
         if (!ready.current(self.recordedGeneration())) return @min(most, 1);
         var picks: [transition.cohort_max]ready_set.ActionPick = undefined;
-        return ready.oldestBash(self.shard().slice, capacity, picks[0..@min(most, picks.len)]).len;
+        return ready.oldestBash(lane.shard.slice, capacity, picks[0..@min(most, picks.len)]).len;
     }
 
     pub fn admitBash(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
@@ -2270,7 +2225,7 @@ pub const Store = struct {
         while (free_len != 0) {
             var picks: [transition.cohort_max]ready_set.ActionPick = undefined;
             const surveyed = !ready.current(store.recordedGeneration());
-            const run = if (surveyed) try oldestBash(entry, capacity, &picks) else ready.oldestBash(store.shard().slice, capacity, picks[0..free_len]);
+            const run = if (surveyed) try oldestBash(entry, capacity, &picks) else ready.oldestBash(entry.lane.shard.slice, capacity, picks[0..free_len]);
             if (run.len == 0) return;
             var inputs: [transition.cohort_max]T.Input = undefined;
             var answers: [transition.cohort_max]Group.Answer = undefined;
@@ -2412,20 +2367,13 @@ pub const Store = struct {
         try handoff(context, watch);
     }
 
-    fn watchHolds(self: *Store, watch: attempt.Watch, hints: []const change_ring.Hint) bool {
-        const changes = self.lockChanges();
-        defer self.unlockChanges();
-        for (hints) |hint| if (changes.mayHave(&watch.session, watch.generation, changes.newest, hint, self.touchedSessions())) return false;
-        return true;
-    }
-
     fn withActionDispatchHandoffHeld(lane: *Lane, binding: ActionAttemptBinding, ticket: ?Ticket, watch: ?attempt.MessageCutoff) !attempt.MessageCutoff {
         const self = lane.host;
         const entry = try enter(lane, .none);
         defer entry.release();
         if (watch) |known| {
             if (ticket == null or !self.durable(ticket.?)) try settleHeld(lane, .action_handoff);
-            if (self.watchHolds(known.watch(), &.{ .control, .message })) return known;
+            if (lane.watchHolds(known.watch(), &.{ .control, .message })) return known;
         }
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -2500,8 +2448,8 @@ pub const Store = struct {
     fn settleActionAttemptHeld(lane: *Lane, binding: ActionAttemptBinding, code: ActionResolutionCode, result: AttemptResult, faults: Faults) !ActionSettlement {
         const self = lane.host;
         comptime std.debug.assert(@sizeOf(content_parts.Saving) <= scratch_bytes and @alignOf(content_parts.Saving) <= scratch_align);
-        const saving: *content_parts.Saving = @ptrCast(@alignCast(self.scratch(.action)));
-        defer self.releaseScratch();
+        const saving: *content_parts.Saving = @ptrCast(@alignCast(lane.scratch(.action)));
+        defer lane.releaseScratch();
         try result.value.save(saving);
         const text = switch (result.value) {
             .text => |text| text,
@@ -2542,6 +2490,7 @@ pub const Store = struct {
     }
 
     fn openImportedOperationHeld(lane: *Lane, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, faults: Faults) !import_open.Answer {
+        defer lane.releaseScratch();
         return transition.apply(lane, import_open.OpenImported, .{ .lists = lane.reportScratch(model_admission_domain.ImportLists), .session = session, .step = &step, .tool_set_id = tool_set_id }, faults);
     }
 
@@ -2550,6 +2499,7 @@ pub const Store = struct {
     }
 
     fn openImportedHeadHeld(lane: *Lane, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, first_kept: u64, faults: Faults) !import_open.Answer {
+        defer lane.releaseScratch();
         return transition.apply(lane, import_open.OpenImported, .{ .lists = lane.reportScratch(model_admission_domain.ImportLists), .session = session, .step = &step, .tool_set_id = tool_set_id, .head = .{ .first_kept = first_kept } }, faults);
     }
 
@@ -2559,8 +2509,8 @@ pub const Store = struct {
 
     fn resolveImportedCallHeld(lane: *Lane, session: []const u8, step: history_import_domain.Step, call_id: []const u8, recorded: ImportedResult, faults: Faults) !import_result.Answer {
         const self = lane.host;
-        const saving: *content_parts.Saving = @ptrCast(@alignCast(self.scratch(.action)));
-        defer self.releaseScratch();
+        const saving: *content_parts.Saving = @ptrCast(@alignCast(lane.scratch(.action)));
+        defer lane.releaseScratch();
         switch (recorded) {
             .succeeded, .failed => |value| try value.save(saving),
             .lost => {},
@@ -2751,14 +2701,14 @@ pub const Store = struct {
         const self = lane.host;
         const ready = &lane.ready;
         if (!ready.trusted()) return .unknown;
-        return ready.answers(self.shard().slice, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), paused, capacity).kept();
+        return ready.answers(lane.shard.slice, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), paused, capacity).kept();
     }
 
     fn catchUpReady(lane: *Lane, reader: anytype, touching: bool, committed: ?*const rsql.HeadsRead) readiness_domain.Ready.Queued {
         const self = lane.host;
         const changes = self.lockChanges();
         defer self.unlockChanges();
-        return lane.ready.catchUp(&lane.reading, reader, self.servedSet(), changes, if (touching) self.touchedSessions() else null, committed);
+        return lane.ready.catchUp(&lane.reading, reader, self.servedSet(), changes, if (touching) &lane.shard.touched else null, committed);
     }
 
     pub fn nextDelivery(self: *Store) !?peer.Envelope {
@@ -2918,6 +2868,7 @@ pub const Store = struct {
     }
 
     fn stopActionHeld(lane: *Lane, source: @import("domain/action_stop.zig").Source, faults: Faults) !@import("domain/action_stop.zig").Stop.Result {
+        defer lane.releaseScratch();
         const self = lane.host;
         const Stop = @import("domain/action_stop.zig").Stop;
         const result = try transition.apply(lane, Stop, .{ .source = source, .scratch = lane.reportScratch(Stop.Scratch) }, faults);
@@ -3023,9 +2974,9 @@ pub const Store = struct {
         const width = @min(out.len, picked.len);
         const ready = &entry.lane.ready;
         const sessions = if (ready.current(store.recordedGeneration())) ready: {
-            const admitted = readiness_domain.admitted(connection_pause.Gate.of(store.servedSet(), store.connectionPauses()));
+            const admitted = readiness_domain.admitted(entry.lane.admissionGate());
             if (scheduled) |next| next.* = ready.set.nextRetryDue(now_ms, admitted);
-            break :ready ready.set.pickDueRetries(store.shard().slice, now_ms, admitted, active, picked[0..width]);
+            break :ready ready.set.pickDueRetries(entry.lane.shard.slice, now_ms, admitted, active, picked[0..width]);
         } else surveyed: {
             var access: ReadAccess = .open(entry);
             defer access.deinit();
@@ -3128,7 +3079,7 @@ pub const Store = struct {
         const controls = controls: {
             const changes = self.lockChanges();
             defer self.unlockChanges();
-            break :controls changes.controls(since, self.touchedSessions(), &named);
+            break :controls changes.controls(since, &lane.shard.touched, &named);
         };
         if (!model_settlement_domain.reached(&controls, models, bashes)) return controls.through;
         const entry = try enter(lane, .none);
@@ -3166,7 +3117,7 @@ pub const Store = struct {
         defer entry.release();
         if (watch) |known| {
             if (!self.durable(ticket)) try settleHeld(lane, .model_handoff);
-            if (self.watchHolds(known, &.{.control})) return;
+            if (lane.watchHolds(known, &.{.control})) return;
         }
         _ = try entry.finish(Ordinary.attempt_binding, model_settlement_domain.readAttemptKind(&entry, binding));
         if (!self.durable(ticket)) try settleHeld(lane, .model_handoff);
@@ -3183,8 +3134,8 @@ pub const Store = struct {
     fn durableTicketHeld(lane: *Lane, timed: bool) error{StoreFenced}!Ticket {
         const self = lane.host;
         if (self.isFenced() or (self.redoPending() and self.queue().defers())) return error.StoreFenced;
-        if (write_batch.outlived(self.shard().batch) and self.queue().defers()) {
-            if (timed and self.engine == .mysql) self.engine.mysql.noteTicketAsk();
+        if (write_batch.outlived(lane.shard.batch) and self.queue().defers()) {
+            if (timed and lane.engine == .mysql) lane.engine.mysql.noteTicketAsk();
             return self.syncer().askUncommitted(self.commitGeneration());
         }
         return requestDurable(lane, .queue_observation, null) orelse error.StoreFenced;
@@ -3343,7 +3294,7 @@ pub const Store = struct {
     fn bashOffer(lane: *Lane, reserved: BashReservation) ?action_domain.BashOffer {
         const self = lane.host;
         const ready = &lane.ready;
-        if (!ready.canStartBash(self.shard().slice, self.recordedGeneration(), reserved.capacity)) return null;
+        if (!ready.canStartBash(lane.shard.slice, self.recordedGeneration(), reserved.capacity)) return null;
         return .{ .timeout_ms = reserved.timeout_ms, .out = reserved.out, .head = reserved.head };
     }
 
@@ -3380,7 +3331,7 @@ pub const Store = struct {
             .binding = binding,
             .output = output,
             .faults = faults,
-            .batch = self.settlementBatch(),
+            .batch = lane.settlementBatch(),
             .imported = if (imported) |*item| item else null,
         } };
         defer settlement.deinit();
@@ -3496,6 +3447,9 @@ pub const TestingOracle = struct {
 };
 
 pub const OpenOptions = struct {
+    pub const Acquisition = enum { engine, lane, syncer, served, rollback, identities };
+    testing_fail_after: if (@import("builtin").is_test) ?Acquisition else void = if (@import("builtin").is_test) null else {},
+
     served: provider_route.Served = provider_route.builtIns(.endpoint),
     instance: ?[16]u8 = null,
     cache_spill: bool = true,
@@ -3505,6 +3459,10 @@ pub const OpenOptions = struct {
     migration_notice: ?store_schema.MigrationNotice = null,
     host_tool_set: ?*const tool_record.HostToolSet = &tool_record.built_in_tool_set,
     testing_oracle: if (@import("builtin").is_test) ?TestingOracle else void = if (@import("builtin").is_test) null else {},
+
+    fn acquired(options: OpenOptions, stage: Acquisition) !void {
+        if (@import("builtin").is_test and options.testing_fail_after == stage) return error.InjectedOpenFailure;
+    }
 };
 
 pub const Target = union(Kind) {
@@ -3552,12 +3510,11 @@ pub const CommitSubscriber = struct {
 
 pub const Lane = struct {
     host: *Store,
+    engine: Engine,
+    shard: Shard = .{},
     ready: readiness_domain.Ready = .{},
     reading: readiness_domain.Reading = .{},
     hand_edits: readiness_domain.HandEdits = .{},
-    declaration_bytes: [@import("../tool_record.zig").app_tools.arena_bytes]u8 = undefined,
-    declarations: std.heap.FixedBufferAllocator = undefined,
-
     const batch: Queue.Batch = .{ .start = startBatch, .finish = finishBatch, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .settle = settleBatch };
 
     fn fromContext(context: *anyopaque) *Lane {
@@ -3566,50 +3523,46 @@ pub const Lane = struct {
 
     fn startBatch(context: *anyopaque) void {
         const lane = fromContext(context);
-        const self = lane.host;
         Store.rewindLost(lane);
         var executor: BatchExecutor = .{ .lane = lane };
-        switch (write_batch.startDecision(self.shard().batch)) {
+        switch (write_batch.startDecision(lane.shard.batch)) {
             .continue_open => {},
-            .start => write_batch.executeStart(&executor, self.shard().batch) catch unreachable,
+            .start => write_batch.executeStart(&executor, lane.shard.batch) catch unreachable,
             .assertion => unreachable,
         }
     }
 
     fn finishBatch(context: *anyopaque, may_hold: bool) bool {
         const lane = fromContext(context);
-        const self = lane.host;
         var executor: BatchExecutor = .{ .lane = lane };
-        return executor.finishGroup(if (may_hold) self.groupFacts() else null, .retry);
+        return executor.finishGroup(if (may_hold) lane.groupFacts() else null, .retry);
     }
 
     fn batchClosed(context: *anyopaque) bool {
         const lane = fromContext(context);
-        const self = lane.host;
-        return write_batch.closed(self.shard().batch);
+        return write_batch.closed(lane.shard.batch);
     }
 
     fn armRerun(context: *anyopaque, on: bool) void {
         const lane = fromContext(context);
-        const self = lane.host;
-        if (self.engine == .mysql) self.engine.mysql.state.armed = on and !write_batch.outlived(self.shard().batch);
+        if (lane.engine == .mysql) lane.engine.mysql.state.armed = on and !write_batch.outlived(lane.shard.batch);
     }
 
     fn recoverRerun(context: *anyopaque) bool {
         const lane = fromContext(context);
-        const self = lane.host;
-        if (self.engine != .mysql) return false;
-        const mysql = &self.engine.mysql;
+        if (lane.engine != .mysql) return false;
+        const mysql = &lane.engine.mysql;
         if (mysql.recover()) {
-            self.shard().transaction.second = 0;
-            BatchExecutor.loadIdentities(self) catch |err| {
-                _ = @errorName(fence(self, err));
+            var executor: BatchExecutor = .{ .lane = lane };
+            executor.resetSecond();
+            BatchExecutor.loadIdentities(lane) catch |err| {
+                _ = @errorName(lane.classify(err));
                 return false;
             };
             return true;
         }
         if (mysql.state.failure) |err| if (pass_plan.fences(err)) {
-            _ = @errorName(fence(self, err));
+            _ = @errorName(lane.classify(err));
         };
         Store.rewindLost(lane);
         return false;
@@ -3620,17 +3573,122 @@ pub const Lane = struct {
         return Store.settleForObservation(lane, .queue_observation, @ptrCast(@alignCast(follow)));
     }
 
+    pub fn engineOf(lane: *Lane) *Engine {
+        comptime std.debug.assert(@import("builtin").is_test);
+        return &lane.engine;
+    }
+
+    pub fn touchedForTesting(lane: *Lane) *change_ring.Touched {
+        comptime std.debug.assert(@import("builtin").is_test);
+        return &lane.shard.touched;
+    }
+
+    pub fn releaseOpeningMemory(lane: *Lane) !void {
+        lane.engine.releaseUnusedMemory(.{});
+    }
+
+    pub fn admissionGate(lane: *Lane) connection_pause.Gate {
+        return .of(lane.host.servedSet(), lane.host.connectionPauses());
+    }
+
+    pub fn admissionHeads(lane: *Lane) *const rsql.HeadsRead {
+        return &lane.shard.heads_read;
+    }
+
+    fn close(lane: *Lane) !void {
+        defer lane.ready.deinit();
+        try lane.engine.close();
+    }
+
+    pub fn settlementBatch(lane: *Lane) *model_settlement_domain.Batch {
+        return @ptrCast(lane.scratch(.settlement));
+    }
+
+    pub fn configuring(lane: *Lane) *command_domain.Configuring {
+        return @ptrCast(lane.scratch(.configuration));
+    }
+
+    fn groupFacts(lane: *Lane) write_batch.Group {
+        return .{
+            .batches = lane.engine.batches(),
+            .observed = lane.host.queue().drainObserved(),
+            .foreign_waiting = lane.host.queue().writeWaiting(),
+            .fenced = lane.host.isFenced(),
+            .bytes = lane.engine.groupBytes(),
+            .announcements = lane.shard.transaction.admitted_len + @as(u8, @intFromBool(lane.shard.transaction.announce_peer)),
+            .alone = lane.host.loss().runsAlone(),
+        };
+    }
+
+    pub fn metricTrips(lane: *const Lane) u64 {
+        return if (lane.engine == .mysql) lane.engine.mysql.roundTrips() else 0;
+    }
+
+    pub fn noteTransition(lane: *Lane, name: []const u8, trips_before: u64) void {
+        if (lane.engine == .mysql) lane.engine.mysql.noteTransition(name, trips_before);
+    }
+
+    pub fn noteCohort(lane: *Lane, name: []const u8, members: usize, trips_before: u64) void {
+        if (lane.engine == .mysql) lane.engine.mysql.noteCohort(name, members, trips_before);
+    }
+
+    fn landGroupTickets(lane: *Lane) void {
+        lane.host.syncer().landGroup(if (lane.engine == .mysql) lane.engine.mysql.ticketGroup() else null);
+        if (lane.host.commitWake().load(.acquire)) |wake| wake.set(lane.host.io);
+    }
+
+    fn releaseBulkMemory(lane: *Lane, at: enum { saved, batch_finished }) void {
+        if (at == .batch_finished and !lane.shard.release_bulk_memory) return;
+        lane.shard.release_bulk_memory = at == .saved and lane.shard.batch != .none;
+        if (!lane.shard.release_bulk_memory) lane.engine.releaseUnusedMemory(model_facts_domain.save_statements);
+    }
+
+    fn releaseScratch(lane: *Lane) void {
+        lane.shard.useScratch(.none);
+    }
+
+    fn scratch(lane: *Lane, use: ScratchUse) *align(scratch_align) [scratch_bytes]u8 {
+        std.debug.assert(lane.host.queue().owned());
+        if (@import("builtin").is_test and use == .report) lane.host.testing_report_uses +%= 1;
+        lane.shard.useScratch(use);
+        return &lane.shard.scratch;
+    }
+
+    pub fn registerCorpusPublication(lane: *Lane, session: []const u8, position: u64, search_kind: @import("../session_search.zig").Kind) !void {
+        if (lane.engine != .sqlite) return;
+        try lane.engine.sqlite.registerCorpusPublication(session, position, search_kind);
+    }
+
+    fn watchHolds(lane: *Lane, watch: attempt.Watch, hints: []const change_ring.Hint) bool {
+        const changes = lane.host.lockChanges();
+        defer lane.host.unlockChanges();
+        for (hints) |hint| if (changes.mayHave(&watch.session, watch.generation, changes.newest, hint, &lane.shard.touched)) return false;
+        return true;
+    }
+
+    fn classify(lane: *Lane, err: anytype) @TypeOf(err) {
+        if (lane.engine == .mysql and lane.engine.mysql.defersFence()) return err;
+        if (lane.engine == .mysql and lane.engine.mysql.rewinds()) {
+            const loss = lane.host.loss();
+            if (lane.engine.mysql.rolledBackGroup()) loss.redo_alone = true;
+            loss.rewind_pending = true;
+            loss.redo.store(true, .release);
+            return err;
+        }
+        return fence(lane.host, err);
+    }
+
     pub fn reportScratch(lane: *Lane, comptime T: type) *T {
         comptime std.debug.assert(@sizeOf(T) <= scratch_bytes and @alignOf(T) <= scratch_align);
-        return @ptrCast(@alignCast(lane.host.scratch(.report)));
+        return @ptrCast(@alignCast(lane.scratch(.report)));
     }
 
     pub fn declarationArena(lane: *Lane) std.mem.Allocator {
-        return lane.declarations.allocator();
+        return lane.shard.declarations.allocator();
     }
 
     pub fn resetDeclarations(lane: *Lane) void {
-        lane.declarations = .init(&lane.declaration_bytes);
+        lane.shard.declarations = .init(&lane.shard.declaration_bytes);
     }
 };
 
@@ -3651,7 +3709,6 @@ const OutOfLine = struct {
     served: provider_route.Served,
     pauses: connection_pause.Pauses,
     gate: connection_pause.Gate,
-    shard: Shard,
 };
 
 const Loss = struct {
@@ -3685,12 +3742,19 @@ pub const Shard = struct {
     scratch_use: ScratchUse = .none,
     scratch: Scratch align(scratch_align) = undefined,
 
+    declaration_bytes: [@import("../tool_record.zig").app_tools.arena_bytes]u8 = undefined,
+    declarations: std.heap.FixedBufferAllocator = undefined,
+
     const Transaction = struct {
         taken: std.EnumSet(Identity) = .empty,
         second: u32 = 0,
         admitted: [Queue.drain_limit + 1]Admitted = undefined,
         admitted_len: u8 = 0,
         announce_peer: bool = false,
+
+        fn clearTaken(transaction: *Transaction) void {
+            transaction.taken = .empty;
+        }
     };
 
     fn useScratch(shard: *Shard, use: ScratchUse) void {
@@ -3723,7 +3787,6 @@ fn createRing() error{OutOfMemory}!*Guarded(change_ring.Ring) {
     owned.settled_generation = .init(0);
     owned.loss = .{};
     owned.served = .{};
-    owned.shard = .{};
     if (@import("builtin").is_test) owned.testing_access_passes = 0;
     owned.ring.mutex = .init;
     const ring: *change_ring.Ring = &owned.ring.under_lock;
@@ -3824,7 +3887,7 @@ pub const Entry = struct {
         comptime assertSmallResult(@TypeOf(result));
         return result catch |err| {
             if (Ordinary.contains(Expected, err)) return err;
-            return fence(self.lane.host, err);
+            return self.lane.classify(err);
         };
     }
 
@@ -3832,9 +3895,9 @@ pub const Entry = struct {
         comptime Ordinary.produced(Expected, @TypeOf(result));
         comptime assertSmallResult(@TypeOf(result));
         return result catch |err| {
-            rollbackAfterError(self.lane, faults) catch |rollback_err| return fence(self.lane.host, rollback_err);
+            rollbackAfterError(self.lane, faults) catch |rollback_err| return self.lane.classify(rollback_err);
             if (Ordinary.contains(Expected, err)) return err;
-            return fence(self.lane.host, err);
+            return self.lane.classify(err);
         };
     }
 
@@ -3859,25 +3922,25 @@ pub const Entry = struct {
         comptime assertSmallResult(@TypeOf(result));
         return result catch |err| {
             if (ordinary) return err;
-            return fence(self.lane.host, err);
+            return self.lane.classify(err);
         };
     }
 
     pub fn release(self: Entry) void {
         const store = self.lane.host;
-        store.engine.releaseEntry();
-        store.releaseScratch();
-        const reruns = store.engine == .mysql and store.engine.mysql.defersFence();
-        if (store.engine.totalChanges() != self.changes and !reruns) {
-            if (@import("builtin").is_test) if (untouchedForTesting(store)) |id|
+        self.lane.engine.releaseEntry();
+        self.lane.releaseScratch();
+        const reruns = self.lane.engine == .mysql and self.lane.engine.mysql.defersFence();
+        if (self.lane.engine.totalChanges() != self.changes and !reruns) {
+            if (@import("builtin").is_test) if (untouchedForTesting(self.lane)) |id|
                 std.debug.panic("rows of Session {s} changed, but the entry point that changed them did not touch it", .{&id});
             const generation = store.commit_generation.fetchAdd(1, .release) + 1;
             store.identities().survey.kept = if (store.identities().survey.kept == .fresh) .ready else .none;
-            self.lane.ready.recorded(generation, store.touchedSessions());
-            store.recordCommit(generation, store.touchedSessions());
+            self.lane.ready.recorded(generation, &self.lane.shard.touched);
+            store.recordCommit(generation, &self.lane.shard.touched);
         }
         self.trace.mark(.complete);
-        if (@import("builtin").is_test) self.lane.hand_edits.left(store.engine.totalChanges());
+        if (@import("builtin").is_test) self.lane.hand_edits.left(self.lane.engine.totalChanges());
         if (@import("builtin").is_test) if (self.borrowed) store.queue().giveBack();
     }
 
@@ -3901,19 +3964,19 @@ pub const Entry = struct {
 
 pub fn enter(lane: *Lane, trace: EntryTrace) error{StoreFenced}!Entry {
     const self = lane.host;
-    if (self.loss().refusesEntry(self.isFenced(), write_batch.admits(self.shard().batch), self.queue().defers())) return error.StoreFenced;
+    if (self.loss().refusesEntry(self.isFenced(), write_batch.admits(lane.shard.batch), self.queue().defers())) return error.StoreFenced;
     const borrowed = if (@import("builtin").is_test) borrowed: {
         const off = !self.queue().owned();
         if (off) self.queue().borrow();
         break :borrowed off;
     } else std.debug.assert(self.queue().owned());
-    self.touchedSessions().* = .{};
+    lane.shard.touched = .{};
     lane.ready.entering();
     if (@import("builtin").is_test) {
-        lane.hand_edits.entering(self.engine.totalChanges(), &lane.ready);
-        clearTouchOracleForTesting(self);
+        lane.hand_edits.entering(lane.engine.totalChanges(), &lane.ready);
+        clearTouchOracleForTesting(lane);
     }
-    const entry: Entry = .{ .lane = lane, .trace = trace, .changes = self.engine.totalChanges(), .borrowed = borrowed };
+    const entry: Entry = .{ .lane = lane, .trace = trace, .changes = lane.engine.totalChanges(), .borrowed = borrowed };
     trace.mark(.acquired);
     if (self.isFenced()) {
         entry.release();
@@ -3985,7 +4048,7 @@ pub fn PickWork(comptime runner: tool_record.Runner) type {
         fn pick(t: *Self, r: *transition.Round(Self), at: rounds.At) transition.Next(Self) {
             const store = t.lane.host;
             const ready = &t.lane.ready;
-            const answers = ready.answers(store.shard().slice, Gate.of(store.servedSet(), store.connectionPauses()), false, t.capacity);
+            const answers = ready.answers(t.lane.shard.slice, Gate.of(store.servedSet(), store.connectionPauses()), false, t.capacity);
             t.scratch.answers = answers;
             t.missed = .{};
             t.picks = if (ready.current(store.recordedGeneration())) .{
@@ -4006,148 +4069,148 @@ pub const BatchExecutor = struct {
     failure: ?EngineFailure = null,
 
     pub fn apply(executor: *BatchExecutor, state: write_batch.State) void {
-        executor.lane.host.shard().batch = state;
+        executor.lane.shard.batch = state;
     }
 
     pub fn verifyIdentities(executor: *BatchExecutor) void {
-        const values = &executor.lane.host.shard().transaction;
+        const values = &executor.lane.shard.transaction;
         std.debug.assert(values.taken.count() == 0 and values.second == 0);
     }
 
     pub fn resetIdentities(executor: *BatchExecutor) void {
-        const values = &executor.lane.host.shard().transaction;
-        values.taken = .empty;
-        values.second = 0;
+        executor.lane.shard.transaction.clearTaken();
+        executor.resetSecond();
     }
 
     pub fn control(executor: *BatchExecutor, which: write_batch.Control) !void {
         switch (which) {
-            inline else => |control_kind| try executor.lane.host.engine.control(control_kind),
+            inline else => |control_kind| try executor.lane.engine.control(control_kind),
         }
     }
 
     pub fn inTransaction(executor: *BatchExecutor) bool {
-        return executor.lane.host.engine.inTransaction();
+        return executor.lane.engine.inTransaction();
     }
 
     pub fn resetSecond(executor: *BatchExecutor) void {
-        executor.lane.host.shard().transaction.second = 0;
+        executor.lane.shard.transaction.second = 0;
     }
 
     pub fn sendRollback(executor: *BatchExecutor, which: write_batch.Control) !bool {
-        if (executor.lane.host.engine == .mysql) return executor.lane.host.engine.mysql.sendRollback(which);
+        if (executor.lane.engine == .mysql) return executor.lane.engine.mysql.sendRollback(which);
         try executor.control(which);
         return false;
     }
 
     pub fn receiveRollback(executor: *BatchExecutor, which: write_batch.Control) !void {
         if (executor.failure) |err| return err;
-        try executor.lane.host.engine.mysql.receiveRollback(which);
+        try executor.lane.engine.mysql.receiveRollback(which);
     }
 
-    fn loadIdentities(self: *Store) !void {
+    fn loadIdentities(lane: *Lane) !void {
         const columns: std.EnumSet(Identity) = .full;
-        if (try sendIdentities(self, columns)) try self.engine.awaitAnswer();
-        try receiveIdentities(self, columns);
+        if (try sendIdentities(lane, columns)) try lane.engine.awaitAnswer();
+        try receiveIdentities(lane, columns);
     }
 
-    fn sendIdentities(self: *Store, columns: std.EnumSet(Identity)) !bool {
-        if (self.engine.batches() and columns.count() != 0) {
+    fn sendIdentities(lane: *Lane, columns: std.EnumSet(Identity)) !bool {
+        if (lane.engine.batches() and columns.count() != 0) {
             inline for (comptime std.enums.values(Identity)) |column| if (columns.contains(column)) {
                 const Ceiling = IdentityCeiling(column);
-                if (!try self.engine.fits(Ceiling, &Ceiling.Args{}, 0, false)) return error.StatementFailed;
-                try self.engine.bind(null, Ceiling, &Ceiling.Args{}, 0);
+                if (!try lane.engine.fits(Ceiling, &Ceiling.Args{}, 0, false)) return error.StatementFailed;
+                try lane.engine.bind(null, Ceiling, &Ceiling.Args{}, 0);
             };
-            self.engine.noteIdentityPass();
-            try self.engine.sendPass();
+            lane.engine.noteIdentityPass();
+            try lane.engine.sendPass();
             return true;
         }
         return false;
     }
 
-    fn receiveIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
+    fn receiveIdentities(lane: *Lane, columns: std.EnumSet(Identity)) !void {
         if (columns.count() == 0) return;
-        if (self.engine.batches()) try self.engine.receivePass();
-        errdefer self.engine.finishPass() catch {};
+        if (lane.engine.batches()) try lane.engine.receivePass();
+        errdefer lane.engine.finishPass() catch {};
         inline for (comptime std.enums.values(Identity)) |column| if (columns.contains(column)) {
             const Ceiling = IdentityCeiling(column);
-            const statement = try self.engine.statementFor(Ceiling, false);
-            defer self.engine.endStatement(statement);
-            if (!(self.engine.nextRow(statement) catch false)) return error.IdentityReadFailed;
+            const statement = try lane.engine.statementFor(Ceiling, false);
+            defer lane.engine.endStatement(statement);
+            if (!(lane.engine.nextRow(statement) catch false)) return error.IdentityReadFailed;
             var row: Ceiling.Row = undefined;
-            try self.engine.decodeRow(Ceiling.Row, statement, &row, null);
+            try lane.engine.decodeRow(Ceiling.Row, statement, &row, null);
             const reserved = if (column == .birth_id) @max(row.pending, row.reserved) else 0;
-            self.identities().next.set(column, @max(row.mark orelse return error.IdentityReadFailed, row.ceiling, reserved) + 1);
+            lane.host.identities().next.set(column, @max(row.mark orelse return error.IdentityReadFailed, row.ceiling, reserved) + 1);
         };
-        try self.engine.finishPass();
-        self.shard().transaction.taken = .empty;
-        self.engine.trackIssued(&self.identities().next.values);
+        try lane.engine.finishPass();
+        lane.shard.transaction.clearTaken();
+        lane.engine.trackIssued(&lane.host.identities().next.values);
     }
 
     pub fn sendReload(executor: *BatchExecutor) !bool {
-        const store = executor.lane.host;
-        return sendIdentities(store, store.shard().transaction.taken);
+        const lane = executor.lane;
+        return sendIdentities(lane, lane.shard.transaction.taken);
     }
 
     pub fn receiveReload(executor: *BatchExecutor) !void {
         if (executor.failure) |err| return err;
-        const store = executor.lane.host;
-        try receiveIdentities(store, store.shard().transaction.taken);
+        const lane = executor.lane;
+        try receiveIdentities(lane, lane.shard.transaction.taken);
     }
 
     pub fn startRollback(executor: *BatchExecutor, faults: Faults) write_batch.Undo {
-        executor.lane.host.touchedSessions().rolledBack();
-        return .start(executor, executor.lane.host.shard().batch, faults.rollback_failure);
+        executor.lane.shard.touched.rolledBack();
+        return .start(executor, executor.lane.shard.batch, faults.rollback_failure);
     }
 
     pub fn answered(executor: *BatchExecutor) bool {
         if (executor.failure != null) return true;
-        return executor.lane.host.engine.answered() catch |err| {
+        return executor.lane.engine.answered() catch |err| {
             executor.failure = err;
             return true;
         };
     }
 
     pub fn awaitAnswer(executor: *BatchExecutor) void {
-        executor.lane.host.engine.awaitAnswer() catch |err| {
+        executor.lane.engine.awaitAnswer() catch |err| {
             executor.failure = err;
         };
     }
 
+    fn endTransaction(executor: *BatchExecutor) void {
+        executor.lane.shard.transaction = .{};
+    }
+
     fn finishGroup(executor: *BatchExecutor, offer: ?write_batch.Group, forced: CommitCause) bool {
-        const self = executor.lane.host;
-        const plan = write_batch.finish(self.shard().batch, offer);
-        if (plan.result == .commit and self.engine == .mysql) self.engine.mysql.noteCommitCause(offer, forced);
+        const lane = executor.lane;
+        const plan = write_batch.finish(lane.shard.batch, offer);
+        if (plan.result == .commit and lane.engine == .mysql) lane.engine.mysql.noteCommitCause(offer, forced);
         defer {
-            if (plan.result != .hold) self.shard().transaction = .{};
-            if (self.shard().release_bulk_memory) {
-                self.shard().release_bulk_memory = false;
-                self.engine.releaseUnusedMemory(model_facts_domain.save_statements);
-            }
+            if (plan.result != .hold) executor.endTransaction();
+            lane.releaseBulkMemory(.batch_finished);
         }
         const ok = write_batch.executeFinish(executor, plan);
-        if (ok and plan.result == .commit and self.engine.batches()) self.landGroupTickets();
+        if (ok and plan.result == .commit and lane.engine.batches()) lane.landGroupTickets();
         return ok;
     }
 
     pub fn finishCommit(executor: *BatchExecutor) !void {
-        const store = executor.lane.host;
-        if (store.engine != .mysql) return store.engine.control(.commit);
+        const lane = executor.lane;
+        if (lane.engine != .mysql) return lane.engine.control(.commit);
         var closing: GroupCommit = undefined;
-        try closing.start(executor.lane, executor.follow);
+        try closing.start(lane, executor.follow);
         return transition.drive(EngineFailure!void, &closing);
     }
 
     pub fn finishFailure(executor: *BatchExecutor, err: anyerror) void {
-        const store = executor.lane.host;
-        const rolled_back = store.engine == .mysql and store.engine.mysql.rolledBackGroup();
-        _ = @errorName(fence(store, err));
+        const lane = executor.lane;
+        const rolled_back = lane.engine == .mysql and lane.engine.mysql.rolledBackGroup();
+        _ = @errorName(lane.classify(err));
         if (rolled_back) return;
-        stderr.print("rui: Store batch commit failed: {s}{f}\n", .{ @errorName(err), store.engine.lastError() });
+        stderr.print("rui: Store batch commit failed: {s}{f}\n", .{ @errorName(err), lane.engine.lastError() });
     }
 
     pub fn announce(executor: *BatchExecutor) void {
-        const values = &executor.lane.host.shard().transaction;
+        const values = &executor.lane.shard.transaction;
         if (values.announce_peer) executor.lane.host.peerCommitted();
         for (values.admitted[0..values.admitted_len]) |*admission| admission.tell();
     }
@@ -4159,11 +4222,10 @@ pub const GroupCommit = struct {
     delay: transition.Delay = .{},
 
     pub fn start(closing: *GroupCommit, lane: *Lane, follow: ?*Store.PreflightRead) !void {
-        const store = lane.host;
         closing.* = .{ .executor = .{ .lane = lane, .follow = follow } };
-        try store.engine.mysql.queueCommit();
+        try lane.engine.mysql.queueCommit();
         closing.survey.prepare(lane, null, follow);
-        store.engine.sendPass() catch |err| {
+        lane.engine.sendPass() catch |err| {
             closing.executor.failure = err;
         };
         closing.delay.hold();
@@ -4184,14 +4246,15 @@ pub const GroupCommit = struct {
 
     fn receive(closing: *GroupCommit) EngineFailure!void {
         defer closing.survey.deinit();
-        const store = closing.executor.lane.host;
-        if (closing.executor.failure == null) store.engine.receivePass() catch |err| {
+        const lane = closing.executor.lane;
+        const store = lane.host;
+        if (closing.executor.failure == null) lane.engine.receivePass() catch |err| {
             closing.executor.failure = err;
         };
         if (closing.executor.failure == null) if (closing.survey.tail()) |reads| {
             _ = reads.step(reads.context);
         };
-        store.engine.finishPass() catch |err| {
+        lane.engine.finishPass() catch |err| {
             if (closing.executor.failure == null) closing.executor.failure = err;
         };
         closing.survey.complete(closing.executor.failure != null, closing.executor.follow);
@@ -4202,21 +4265,21 @@ pub const GroupCommit = struct {
 
 pub fn begin(lane: *Lane) !void {
     var executor: BatchExecutor = .{ .lane = lane };
-    try write_batch.executeBegin(&executor, lane.host.shard().batch);
+    try write_batch.executeBegin(&executor, lane.shard.batch);
 }
 
 pub fn commit(lane: *Lane) !void {
     var executor: BatchExecutor = .{ .lane = lane };
-    try write_batch.executeCommit(&executor, lane.host.shard().batch);
+    try write_batch.executeCommit(&executor, lane.shard.batch);
 }
 
-pub fn commitsWithWrites(self: *Store, comptime why: enum { asked, committing }) bool {
-    const state = self.shard().batch;
-    const armed = self.engine.commitArmed();
+pub fn commitsWithWrites(lane: *Lane, comptime why: enum { asked, committing }) bool {
+    const state = lane.shard.batch;
+    const armed = lane.engine.commitArmed();
     if (!write_batch.maybeCommitsWithWrites(state, armed)) return false;
-    const facts = self.groupFacts();
+    const facts = lane.groupFacts();
     const inline_commit = write_batch.commitsWithWrites(state, armed, facts);
-    if (why == .committing and inline_commit and self.engine == .mysql) self.engine.mysql.noteCommitCause(facts, .standalone);
+    if (why == .committing and inline_commit and lane.engine == .mysql) lane.engine.mysql.noteCommitCause(facts, .standalone);
     return inline_commit;
 }
 
@@ -4245,17 +4308,17 @@ pub const SurveyPass = struct {
         if (!surveyed and follow == null) return;
         pass.carried = .carried;
         kept.kept = .none;
-        store.engine.markTail();
+        lane.engine.markTail();
         if (follow) |after| after.queue(&pass.reads);
         const ready = &lane.ready;
         if (surveyed and ready.trusted()) pass.queued = Store.catchUpReady(lane, &pass.reads, true, committed);
-        pass.oracle_fits_tail = @import("builtin").is_test and surveyed and ready.trusted() and !store.engine.batches();
+        pass.oracle_fits_tail = @import("builtin").is_test and surveyed and ready.trusted() and !lane.engine.batches();
         if (@import("builtin").is_test) if (pass.oracle_fits_tail) {
             pass.oracle.queue(&pass.reads, store.servedSet(), kept.asked == .paused, kept.capacity);
             pass.oracle.queueChecks(&pass.reads, &pass.queued);
         };
         if (pass.reads.failure != null) {
-            store.engine.dropTail();
+            lane.engine.dropTail();
             pass.carried = .dropped;
         }
     }
@@ -4272,7 +4335,7 @@ pub const SurveyPass = struct {
         if (writer_failed) return ready.distrust();
         if (pass.reads.failure) |err| {
             ready.distrust();
-            @as(anyerror!void, fence(self, err)) catch {};
+            @as(anyerror!void, pass.lane.classify(err)) catch {};
             return;
         }
         if (follow) |after| after.followed();
@@ -4280,7 +4343,7 @@ pub const SurveyPass = struct {
         if (@import("builtin").is_test) if (pass.oracle_fits_tail)
             pass.oracle.expectConsistent(&pass.queued) catch |err| std.debug.panic("the idle statements disagree with the ready set's facts: {s}", .{@errorName(err)});
         if (ready.trusted()) ready.settle(&pass.queued, self.servedSet()) catch |err| {
-            @as(anyerror!void, fence(self, err)) catch {};
+            @as(anyerror!void, pass.lane.classify(err)) catch {};
             return;
         };
         const answered = Store.readyKept(pass.lane, kept.asked == .paused, kept.capacity);
@@ -4316,12 +4379,12 @@ pub const Announcement = union(enum) {
     creation: struct { callback: Store.CreationCommitted, session: []const u8 },
 };
 
-pub fn announce(self: *Store, announcement: Announcement) void {
-    const values = &self.shard().transaction;
-    const delayed = write_batch.defersAnnouncement(self.shard().batch);
+pub fn announce(lane: *Lane, announcement: Announcement) void {
+    const values = &lane.shard.transaction;
+    const delayed = write_batch.defersAnnouncement(lane.shard.batch);
     const event: Admitted = switch (announcement) {
         .peer => {
-            if (delayed) values.announce_peer = true else self.peerCommitted();
+            if (delayed) values.announce_peer = true else lane.host.peerCommitted();
             return;
         },
         .message => |message| .{
@@ -4342,11 +4405,11 @@ pub fn announce(self: *Store, announcement: Announcement) void {
     values.admitted_len += 1;
 }
 
-pub fn transactionSecond(self: *Store) error{ClockReadFailed}!i64 {
-    if (self.shard().transaction.second != 0) return self.shard().transaction.second;
-    const second = std.math.cast(u32, @divFloor(try readUnixMilliseconds(self.io), 1000)) orelse return error.ClockReadFailed;
+pub fn transactionSecond(lane: *Lane) error{ClockReadFailed}!i64 {
+    if (lane.shard.transaction.second != 0) return lane.shard.transaction.second;
+    const second = std.math.cast(u32, @divFloor(try readUnixMilliseconds(lane.host.io), 1000)) orelse return error.ClockReadFailed;
     if (second == 0) return error.ClockReadFailed;
-    if (self.engine.inTransaction()) self.shard().transaction.second = second;
+    if (lane.engine.inTransaction()) lane.shard.transaction.second = second;
     return second;
 }
 
@@ -4356,31 +4419,24 @@ pub fn workspaceDigest(workspace: []const u8) [32]u8 {
     return digest;
 }
 
-pub fn untouchedForTesting(self: *Store) ?change_ring.Id {
+pub fn untouchedForTesting(lane: *Lane) ?change_ring.Id {
     if (!@import("builtin").is_test) @compileError("test-only check");
-    if (self.touchedSessions().everything) return null;
-    return switch (self.engine) {
-        .sqlite => |*s| s.untouchedForTesting(self.touchedSessions()),
-        .mysql => |*m| m.untouchedForTesting(self.touchedSessions()),
+    if (lane.shard.touched.everything) return null;
+    return switch (lane.engine) {
+        .sqlite => |*s| s.untouchedForTesting(&lane.shard.touched),
+        .mysql => |*m| m.untouchedForTesting(&lane.shard.touched),
     };
 }
 
-fn clearTouchOracleForTesting(self: *Store) void {
+fn clearTouchOracleForTesting(lane: *Lane) void {
     if (!@import("builtin").is_test) @compileError("test-only oracle");
-    switch (self.engine) {
+    switch (lane.engine) {
         .sqlite => |*s| s.clearTouchOracleForTesting(),
         .mysql => |*m| m.clearTouchOracleForTesting(),
     }
 }
 
 pub fn fence(self: *Store, err: anytype) @TypeOf(err) {
-    if (self.engine == .mysql and self.engine.mysql.defersFence()) return err;
-    if (self.engine == .mysql and self.engine.mysql.rewinds()) {
-        if (self.engine.mysql.rolledBackGroup()) self.loss().redo_alone = true;
-        self.loss().rewind_pending = true;
-        self.loss().redo.store(true, .release);
-        return err;
-    }
     self.loss().fence(&self.fenced);
     return err;
 }
@@ -4483,6 +4539,73 @@ const Survey = packed struct(u16) {
     }
 };
 
+test "only the failed lane's connection can defer fencing or request a rewind" {
+    var storage: Store = undefined;
+    try storage.initKindForTesting(std.testing.io, .sqlite);
+    defer storage.deinitKindForTesting();
+    const state = try std.testing.allocator.create(Mysql.State);
+    defer std.testing.allocator.destroy(state);
+    state.* = .{ .connection = undefined, .login = .{ .address = .unix_socket, .deadline_ms = 1 }, .armed = true, .rerunnable = true, .failure = error.StoreConnectionLost };
+    const other = try std.testing.allocator.create(Lane);
+    defer std.testing.allocator.destroy(other);
+    other.* = .{ .host = &storage, .engine = .{ .mysql = .{ .state = state } } };
+    const entry: Entry = .{ .lane = other, .trace = .none, .changes = 0, .borrowed = false };
+    const lost: EngineFailure!void = error.StoreConnectionLost;
+    try std.testing.expectError(error.StoreConnectionLost, entry.finish(Ordinary.none, lost));
+    try std.testing.expect(!storage.isFenced() and !storage.redoPending());
+    state.armed = false;
+    try std.testing.expectError(error.StoreConnectionLost, entry.finish(Ordinary.none, lost));
+    try std.testing.expect(!storage.isFenced() and storage.redoPending());
+    const local: Entry = .{ .lane = storage.testingLane(), .trace = .none, .changes = 0, .borrowed = false };
+    try std.testing.expectError(error.StoreConnectionLost, local.finish(Ordinary.none, lost));
+    try std.testing.expect(storage.isFenced() and !storage.redoPending());
+}
+
+test "a savepoint rollback leaves another executor's second, identities, touched Sessions and announcements intact" {
+    const Notice = struct {
+        calls: usize = 0,
+        fn receive(context: *anyopaque, session: []const u8) void {
+            const notice: *@This() = @ptrCast(@alignCast(context));
+            std.debug.assert(std.mem.eql(u8, session, "second"));
+            notice.calls += 1;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try @import("testing.zig").testingSqliteStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const first = storage.testingLane();
+    const second = try std.testing.allocator.create(Lane);
+    defer std.testing.allocator.destroy(second);
+    second.* = .{ .host = &storage, .engine = undefined };
+    var a: BatchExecutor = .{ .lane = first };
+    var b: BatchExecutor = .{ .lane = second };
+    try write_batch.executeStart(&a, .none);
+    try begin(first);
+    try commit(first);
+    try begin(first);
+    _ = try takeIdentity(first, .content_id);
+    first.shard.touched.touch("firsta", 1);
+    var undo = a.startRollback(.{});
+
+    b.apply(.{ .open = .{ .savepoint = true, .outlived = false } });
+    second.shard.transaction = .{ .second = 42, .taken = .initOne(.action_id) };
+    second.shard.touched.touch("second", 2);
+    var notice: Notice = .{};
+    announce(second, .{ .creation = .{ .callback = .{ .context = &notice, .call = Notice.receive }, .session = "second" } });
+    while (try undo.advance(&a)) a.awaitAnswer();
+    try std.testing.expect(a.finishGroup(null, .explicit_close));
+    try std.testing.expect(first.shard.touched.everything);
+    try std.testing.expectEqual(0, notice.calls);
+    try std.testing.expect(second.shard.batch.open.savepoint);
+    try std.testing.expectEqual(42, try transactionSecond(second));
+    try std.testing.expect(second.shard.transaction.taken.eql(.initOne(.action_id)));
+    try std.testing.expectEqualStrings("second", &second.shard.touched.listed()[0].session);
+    b.announce();
+    try std.testing.expectEqual(1, notice.calls);
+}
+
 test "a kept survey answers dispatch again only when it is ready, was asked the same way with the same work capacity, and the Store is not fenced" {
     const one: action_domain.Capacity = .{ .free_credit = .one, .mcp_open = true };
     const kept: Survey = .{ .asked = .running, .kept = .ready, .core = true, .retry_waiting = true, .capacity = one };
@@ -4524,22 +4647,22 @@ const Admitted = struct {
     }
 };
 
-pub fn takeIdentity(self: *Store, comptime column: Identity) error{ IdentityExhausted, IdentityOutsideTransaction }!u64 {
-    if (!self.engine.inTransaction()) return error.IdentityOutsideTransaction;
-    const value = self.identities().next.get(column);
+pub fn takeIdentity(lane: *Lane, comptime column: Identity) error{ IdentityExhausted, IdentityOutsideTransaction }!u64 {
+    if (!lane.engine.inTransaction()) return error.IdentityOutsideTransaction;
+    const value = lane.host.identities().next.get(column);
     if (value > std.math.maxInt(i64)) return error.IdentityExhausted;
-    self.identities().next.set(column, value + 1);
-    self.shard().transaction.taken.insert(column);
+    lane.host.identities().next.set(column, value + 1);
+    lane.shard.transaction.taken.insert(column);
     return value;
 }
 
 pub fn activateMailForTesting(self: *Store) !void {
-    try reloadIdentitiesForTesting(self);
+    try reloadIdentitiesForTesting(self.testingLane());
     self.testing_mail = true;
 }
 
-pub fn reloadIdentitiesForTesting(self: *Store) !void {
-    try BatchExecutor.loadIdentities(self);
+pub fn reloadIdentitiesForTesting(lane: *Lane) !void {
+    try BatchExecutor.loadIdentities(lane);
 }
 
 fn IdentityCeiling(comptime column: Identity) type {

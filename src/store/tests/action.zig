@@ -851,7 +851,7 @@ test "runner action seam covers selection admission input settlement stop and re
                             try std.testing.expectEqualSlices(u8, &protocol.contentDigest("{\"type\":\"object\"}"), &input.runner.mcp.input_schema.?.digest);
                             try std.testing.expectEqualSlices(u8, &protocol.contentDigest("{\"drift/map\":\"1234\"}"), &input.runner.mcp.metadata.?.digest);
                             const schema = input.runner.mcp.input_schema.?.digest;
-                            if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "UPDATE content SET head=NULL WHERE digest=?1", .{store_testing.Blob{ .bytes = &schema }});
+                            if (storage.kind() == .mysql) try store_testing.withoutForeignKeys(&storage, "UPDATE content SET head=NULL WHERE digest=?1", .{store_testing.Blob{ .bytes = &schema }});
                             try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE digest=?1", .{store_testing.Blob{ .bytes = &schema }});
                             try storage.readActionExecutionInput(runner, binding, &input);
                             try std.testing.expectEqual(null, input.runner.mcp.input_schema);
@@ -1317,7 +1317,7 @@ test "Bash cohort replays all, fewer or no candidates after a lost commit messag
                 const storage = replay.storage;
                 replay.calls += 1;
                 switch (replay.calls) {
-                    1 => storage.engine.mysql.state.testing_drop = .before_commit,
+                    1 => store_testing.engineOf(storage.testingLane()).mysql.state.testing_drop = .before_commit,
                     2 => for (replay.deleted) |id| try store_testing.handDelete(storage, "DELETE FROM action_operation WHERE action_id=?1", .{id}),
                     else => return error.ReplayedTwice,
                 }
@@ -1347,7 +1347,7 @@ test "Bash cohort replays all, fewer or no candidates after a lost commit messag
                     .outs = &.{ &inputs[0], &inputs[1], &inputs[2] },
                     .testing = .{ .context = &replay, .beforePick = Replay.beforePick },
                 };
-                const reconnects = storage.engine.mysql.state.testing_shape.reconnects;
+                const reconnects = store_testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects;
                 var next: usize = 0;
                 while (true) {
                     try storage.admitBash(capacity, 30_000, .{}, &admissions);
@@ -1368,7 +1368,7 @@ test "Bash cohort replays all, fewer or no candidates after a lost commit messag
                 }
                 if (next == drop.start) next = drop.end;
                 try std.testing.expectEqual(actions.len, next);
-                try std.testing.expectEqual(reconnects + 1, storage.engine.mysql.state.testing_shape.reconnects);
+                try std.testing.expectEqual(reconnects + 1, store_testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects);
                 try std.testing.expectEqual(2, replay.calls);
                 try std.testing.expectEqual(actions.len - replay.deleted.len, try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE attempt_ordinal=1", .{}));
                 try std.testing.expect(!storage.isFenced());
@@ -2712,7 +2712,7 @@ test "an Action Resolution or value a database team deleted reads as unavailable
                 if (private) {
                     try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=?1", .{content_id});
                 } else {
-                    if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "UPDATE content SET head=NULL WHERE content_id=?1", .{content_id});
+                    if (storage.kind() == .mysql) try store_testing.withoutForeignKeys(&storage, "UPDATE content SET head=NULL WHERE content_id=?1", .{content_id});
                     try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
                 }
                 const result = try std.testing.allocator.create(action_read.Read);

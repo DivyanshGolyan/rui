@@ -279,7 +279,7 @@ test "a survey fences the Store when a commit writes a Session whose open Turn's
                 try settleTwoActionsForTesting(&storage, &tmp, binding, "written-calls");
                 _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
                 try store_testing.withoutForeignKeys(&storage, edit, .{session.slice()});
-                storage.testingLane().hand_edits.left(storage.engine.totalChanges());
+                storage.testingLane().hand_edits.left(store_testing.engineOf(storage.testingLane()).totalChanges());
                 try submitTestMessage(&storage, &tmp, "written-more", "written-more", session.slice(), "more");
                 if (case.engine == .sqlite or case.rerun)
                     try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
@@ -1664,7 +1664,7 @@ test "a member admitted earlier and opened just before an admission reads its se
                 const before = storage.testing_content_work.rounds;
                 try view.settings(&settings);
                 try std.testing.expectEqualStrings(opened.slice(), settings.session.slice());
-                const carried = writes and storage.engine.batches();
+                const carried = writes and store_testing.engineOf(storage.testingLane()).batches();
                 try std.testing.expectEqual(carried, before == storage.testing_content_work.rounds);
             }
         }
@@ -2591,7 +2591,7 @@ const DeferredAdmission = struct {
     fn apply(storage: *Store, kind: ModelAdmissionKind, sessions: []const Session, answers: []Answer, grouped: bool, replay: bool) !void {
         var contexts: [3]T.Context = undefined;
         var inputs: [3]T.Input = undefined;
-        for (sessions, 0..) |session, i| inputs[i] = T.input(storage, kind, session.slice()[0..change_ring.id_bytes].*, i + 1, null, &contexts[i]);
+        for (sessions, 0..) |session, i| inputs[i] = T.input(storage.testingLane(), kind, session.slice()[0..change_ring.id_bytes].*, i + 1, null, &contexts[i]);
         var start: usize = 0;
         while (start < sessions.len) {
             const end = if (grouped) sessions.len else start + 1;
@@ -2738,9 +2738,9 @@ const DeferredAdmission = struct {
                 }
                 var many: [3]Answer = @splat(.{ .verdict = .gone });
                 var one: [3]Answer = @splat(.{ .verdict = .gone });
-                const reconnects = if (case.rerun) storage.engine.mysql.state.testing_shape.reconnects else 0;
+                const reconnects = if (case.rerun) store_testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects else 0;
                 try apply(&storage, kind, members[0..width], many[0..width], true, case.rerun);
-                if (case.rerun) try std.testing.expect(storage.engine.mysql.state.testing_shape.reconnects > reconnects);
+                if (case.rerun) try std.testing.expect(store_testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects > reconnects);
                 try apply(&serial, kind, members[0..width], one[0..width], false, false);
                 for (many[0..width], one[0..width], 0..) |actual, expected, i| {
                     if (i == position) {
@@ -2810,7 +2810,7 @@ test "model admission oracle refreshes a deleted oldest input when a live third 
             try ModelOracle.submit(&storage, &tmp, peers[1], "live", 0);
             _ = try storage.dispatchWork(false, .fromFree(3, true));
             try store_testing.handDelete(&storage, "DELETE FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{peers[0].slice()});
-            storage.testingLane().hand_edits.left(storage.engine.totalChanges());
+            storage.testingLane().hand_edits.left(store_testing.engineOf(storage.testingLane()).totalChanges());
             const mapped = try @import("../../os/pages.zig").Mapped(ModelOracle.Preparation).map();
             defer mapped.unmap();
             mapped.value.init();
@@ -2946,10 +2946,10 @@ const ModelOracle = struct {
         var expected: [max_width]Admission = undefined;
         _ = try storage.dispatchWork(false, .fromFree(max_width, true));
         const generation = storage.commitGeneration();
-        const reconnects = if (case.engine == .mysql) storage.engine.mysql.state.testing_shape.reconnects else 0;
+        const reconnects = if (case.engine == .mysql) store_testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects else 0;
         const progress = try drain(&storage, .message, &actual, max_width);
         if (case.rerun) {
-            try std.testing.expect(storage.engine.mysql.state.testing_shape.reconnects > reconnects);
+            try std.testing.expect(store_testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects > reconnects);
         } else {
             try std.testing.expectEqual(16, progress.first);
             try std.testing.expect(progress.stayed_trusted);
@@ -3218,7 +3218,7 @@ const ModelPlanTrial = struct {
     }
 
     fn input(storage: *Store, session: Session, id: u64, context: *T.Context) T.Input {
-        return T.input(storage, .message, session.slice()[0..change_ring.id_bytes].*, id, null, context);
+        return T.input(storage.testingLane(), .message, session.slice()[0..change_ring.id_bytes].*, id, null, context);
     }
 
     fn removeBetween(removal: Removal, victim: usize, case: *store_testing.Case) !void {
@@ -3285,8 +3285,8 @@ const ModelPlanTrial = struct {
         var stop = try completeSessionStop("picked-local-stop", sessions[@backingInt(State.stopped)].slice());
         try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
         try std.testing.expect(serial.stopSession(&stop, .{}) == .accepted);
-        try store_core.reloadIdentitiesForTesting(&storage);
-        try store_core.reloadIdentitiesForTesting(&serial);
+        try store_core.reloadIdentitiesForTesting(storage.testingLane());
+        try store_core.reloadIdentitiesForTesting(serial.testingLane());
         const states = std.enums.values(State);
         for (0..std.math.pow(usize, states.len, width)) |code| {
             var contexts: [3]T.Context = undefined;

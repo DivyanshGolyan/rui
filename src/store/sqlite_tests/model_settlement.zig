@@ -224,7 +224,7 @@ test "an item id repeated in a later batch or the same batch fails the settlemen
 
 fn digestReadsForTesting(storage: *Store) [4]i64 {
     var reads: [4]i64 = @splat(0);
-    for (storage.engine.sqlite.statements.slots) |slot| if (slot.statement) |statement| {
+    for (store_testing.engineOf(storage.testingLane()).sqlite.statements.slots) |slot| if (slot.statement) |statement| {
         const sql = std.mem.span(slot.sql.?);
         const kind: usize = if (std.mem.startsWith(u8, sql, "SELECT item_id_digest AS digest FROM model_output_item WHERE operation_id=?1"))
             0
