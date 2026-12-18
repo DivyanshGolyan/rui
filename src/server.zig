@@ -506,7 +506,7 @@ const Intake = struct {
             defer self.releaseRequest();
             const reply = try self.ensureReply();
             defer self.releaseEnvironment();
-            var store_time: @import("store/queue.zig").Measurement = .{};
+            var store_time: store_module.QueueMeasurement = .{};
             const start = if (self.profile_id != 0) nowNs(self.owner.facts.io) else 0;
             if (self.profile_id != 0) store_time.start();
             defer if (self.profile_id != 0) store_time.stop();

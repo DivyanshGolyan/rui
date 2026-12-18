@@ -331,7 +331,10 @@ fn readProfile(self: *Self) void {
         .mixed => "on (partial Host timings)",
     };
     self.profile_enabled = status.enabled;
-    self.profile_text = std.fmt.bufPrint(&self.profile_buffer, "{s} · {d} B / {d} MiB · rui profile status", .{ mode, status.used_bytes, status.limit_bytes / (1024 * 1024) }) catch unreachable;
+    const size = @import("byte_size.zig");
+    var used: [size.max_text_bytes]u8 = undefined;
+    var limit: [size.max_text_bytes]u8 = undefined;
+    self.profile_text = std.fmt.bufPrint(&self.profile_buffer, "{s} · {s} / {s} · rui profile status", .{ mode, size.text(status.used_bytes, &used), size.text(status.limit_bytes, &limit) }) catch unreachable;
 }
 
 fn setProfile(self: *Self, enabled: bool) void {
