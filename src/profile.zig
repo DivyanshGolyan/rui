@@ -173,6 +173,16 @@ pub fn writeRecent(io: Io, home: []const u8, allocator: std.mem.Allocator, max_r
     }
 }
 
+pub fn advice(err: anyerror) []const u8 {
+    return switch (err) {
+        error.ProfileClearRequired => "Changing the limit requires empty history. To discard it, run rui profile disable and rui profile clear first.",
+        error.InvalidProfile => "The recording is damaged. Run rui profile clear to discard its history.",
+        error.ProfileBusy => "Another client is using the recording. Try again shortly.",
+        error.InsecureProfile, error.InsecureCredentialDirectory, error.InsecureCredentialFile => "Check ownership and private permissions on the profiling directory and recording file.",
+        else => "Check local disk space and permissions, then retry rui profile status.",
+    };
+}
+
 pub fn enable(io: Io, home: []const u8, limit: ?u64) !void {
     try configure(io, home, .{ .enable = limit });
 }

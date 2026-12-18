@@ -873,11 +873,7 @@ noinline fn runProfile(init: std.process.Init, request: cli_invocation.Profile) 
     var buffer: [4096]u8 = undefined;
     var output = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     profileCommand(init.io, home, init.arena.allocator(), request, &output.interface) catch |err| {
-        if (err == error.ProfileClearRequired) {
-            stderr.diagnosticBytes("rui: changing the limit requires empty history. To discard it, run rui profile disable and rui profile clear first.\n");
-        } else {
-            stderr.diagnostic("rui: profile {s} failed ({s}). Check rui profile status before retrying.\n", .{ @tagName(request), @errorName(err) });
-        }
+        stderr.diagnostic("rui: profile {s} failed. {s}\n", .{ @tagName(request), @import("profile.zig").advice(err) });
         return error.Reported;
     };
     try output.interface.flush();
