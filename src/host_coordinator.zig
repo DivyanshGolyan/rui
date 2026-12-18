@@ -168,16 +168,19 @@ fn finish(received: host_restart_report.Batch, waited: anyerror!std.process.Chil
 
 fn readEvents(io: std.Io, allocator: std.mem.Allocator, file: std.Io.File, progress: ?HostLifecycle.Progress) host_restart_report.Batch {
     var result: host_restart_report.Batch = .{};
+    var entries: std.ArrayList(host_restart_report.Entry) = .empty;
     var buffer: [event_limit]u8 = undefined;
     var output = file.readerStreaming(io, &buffer);
-    receiveEvents(allocator, &output.interface, progress, &result) catch |err| {
+    receiveEvents(allocator, &output.interface, progress, &result, &entries) catch |err| {
         stderr.diagnostic("Host coordinator result could not be read ({s}); Host state is unconfirmed.\n", .{@errorName(err)});
         result.failure = error.HostRestartUnconfirmed;
     };
+    result.entries = entries.items;
+    result.spare = entries.unusedCapacitySlice().len;
     return result;
 }
 
-fn receiveEvents(allocator: std.mem.Allocator, output: *std.Io.Reader, progress: ?HostLifecycle.Progress, result: *host_restart_report.Batch) !void {
+fn receiveEvents(allocator: std.mem.Allocator, output: *std.Io.Reader, progress: ?HostLifecycle.Progress, result: *host_restart_report.Batch, entries: *std.ArrayList(host_restart_report.Entry)) !void {
     while (try output.takeDelimiter('\n')) |line| {
         const parsed = try std.json.parseFromSlice(Event, allocator, line, .{});
         defer parsed.deinit();
@@ -187,11 +190,11 @@ fn receiveEvents(allocator: std.mem.Allocator, output: *std.Io.Reader, progress:
             .failure => |failure| result.failure = failure.cause(),
             .entry => |entry| {
                 if (Event.Crossing.of(entry) != .entry) return error.InvalidCoordinatorEvent;
-                try receiveEntry(allocator, result, entry);
+                try receiveEntry(allocator, entries, entry);
             },
             .refused => |refusal| {
                 const failure = (try @import("start_report.zig").parseLine(allocator, refusal.failure_line)) orelse return error.InvalidCoordinatorEvent;
-                try receiveEntry(allocator, result, .{
+                try receiveEntry(allocator, entries, .{
                     .socket = refusal.socket,
                     .directory = refusal.directory,
                     .store = refusal.store,
@@ -205,7 +208,7 @@ fn receiveEvents(allocator: std.mem.Allocator, output: *std.Io.Reader, progress:
     return error.HostRestartUnconfirmed;
 }
 
-fn receiveEntry(allocator: std.mem.Allocator, batch: *host_restart_report.Batch, entry: host_restart_report.Entry) !void {
+fn receiveEntry(allocator: std.mem.Allocator, entries: *std.ArrayList(host_restart_report.Entry), entry: host_restart_report.Entry) !void {
     if (entry.state == .outcome and entry.directory == null and entry.store == null) return error.InvalidCoordinatorEvent;
     const socket = if (entry.socket) |path| try allocator.dupe(u8, path) else null;
     errdefer if (socket) |path| allocator.free(path);
@@ -213,7 +216,7 @@ fn receiveEntry(allocator: std.mem.Allocator, batch: *host_restart_report.Batch,
     errdefer if (directory) |path| allocator.free(path);
     const store = if (entry.store) |path| try allocator.dupe(u8, path) else null;
     errdefer if (store) |path| allocator.free(path);
-    try batch.append(allocator, .{ .socket = socket, .directory = directory, .pid = entry.pid, .store = store, .state = entry.state });
+    try entries.append(allocator, .{ .socket = socket, .directory = directory, .pid = entry.pid, .store = store, .state = entry.state });
 }
 
 fn writeEvent(value: Event, writer: *std.Io.Writer) !void {
