@@ -68,7 +68,7 @@ pub fn setWidth(self: *Self, method: vaxis.gwidth.Method) void {
     self.vx.queueRefresh();
 }
 
-pub fn actionVisible(self: *const Self) bool {
+fn actionVisible(self: *const Self) bool {
     return self.view == .action;
 }
 
@@ -87,40 +87,20 @@ pub fn moveRow(self: *Self, row: ConsentPolicy.Row) void {
     pending.row = row;
 }
 
-pub fn liveApproval(self: *const Self, command_blocked: bool) ConsentPolicy.Approval {
-    return ConsentPolicy.project(self.consent, self.shownAction(), command_blocked).approval;
+pub fn waitingAction(self: *const Self, command_blocked: bool) @import("session_notice.zig").Action {
+    const pending = self.consent.?;
+    const shown = self.shownAction();
+    const approval = ConsentPolicy.project(pending, shown, command_blocked).approval;
+    return .{ .preview = pending.previewed(), .visible = shown.action_page, .reason = approval == .reason };
 }
 
-pub fn browse(self: *Self, down: bool, page: bool) void {
+pub fn browse(self: *Self, down: bool) void {
     std.debug.assert(self.view != .feed);
-    self.browsing.browse(self.textLayout(), down, if (page) self.height else 1, self.height, null);
+    self.browsing.browse(self.textLayout(), down, 1, self.height, null);
 }
 
-pub fn scrollFeed(self: *Self, rows: i32) void {
+fn scrollFeed(self: *Self, rows: i32) void {
     self.anchor.scroll(self.feed.layoutEntries(self.textLayout()), self.height, rows, self.feed.edges());
-}
-
-pub fn dragScroll(self: *Self, up: bool) void {
-    if (self.view == .feed) self.scrollFeed(if (up) -1 else 1) else self.browse(!up, false);
-}
-
-pub fn revealLine(self: *Self, line: usize) void {
-    std.debug.assert(self.view == .inspection);
-    const document = &self.browsing;
-    const start = lineStart(document, line) orelse return;
-    const layout = self.textLayout();
-    const first = document.first(layout, self.height);
-    if (start < first.offset or (start == first.offset and first.row != 0)) {
-        document.top = .{ .offset = start };
-    } else if (document.measure(layout, first, self.height).next.order(.{ .offset = start }) != .gt) {
-        document.top = document.up(layout, .{ .offset = start }, self.height -| 1);
-    }
-}
-
-fn lineStart(document: *const Document, line: usize) ?usize {
-    var offset: usize = 0;
-    for (0..line) |_| offset = document.nextLine(offset) orelse return null;
-    return offset;
 }
 
 pub fn shownPage(self: *Self) *const Document {
@@ -204,17 +184,6 @@ fn open(self: *Self, source: Source, view: FileView) !void {
         self.action_view = source.file;
         if (self.consent) |*pending| pending.presentation = if (whole) .complete else .preview;
     }
-}
-
-pub fn refreshFile(self: *Self, io: std.Io, file: std.Io.File) !void {
-    std.debug.assert(self.view == .inspection);
-    const document = &self.browsing;
-    const first = document.first(self.textLayout(), self.height).offset;
-    const line = std.mem.count(u8, document.bytes[0..@min(first, document.length)], "\n");
-    _ = try self.load(document, .{ .file = .{ .io = io, .file = file } });
-    var offset: usize = 0;
-    for (0..line) |_| offset = 1 + (std.mem.indexOfScalarPos(u8, document.bytes[0..document.length], offset, '\n') orelse break);
-    document.top = .{ .offset = offset };
 }
 
 fn prepareAction(self: *Self, io: std.Io, file: std.Io.File) !void {
@@ -387,7 +356,7 @@ test "SessionScreen feed scrolling includes tail and latest only changes the vie
     try screen.browsing.append("one\ntwo\nthree\nfour\n");
     screen.view = .inspection;
     screen.browsing.top = .{};
-    screen.browse(true, false);
+    screen.browse(true);
     try std.testing.expectEqualDeep(held, screen.anchor.anchor);
     try std.testing.expectEqual(@as(usize, 4), screen.browsing.top.?.offset);
 }
