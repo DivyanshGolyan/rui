@@ -388,6 +388,7 @@ fn serviceSkills(self: *Self) !bool {
 }
 
 fn dropSkills(self: *Self) ?anyerror {
+    self.menu.reset(self.init.gpa);
     self.skill_task.cancel();
     const ended = self.skill_task.join();
     if (self.skill_job.page) |*page| page.deinit(self.init.gpa);
@@ -609,8 +610,8 @@ fn modalFocus(raw: *anyopaque) bool {
 
 fn acceptsTab(raw: *anyopaque) bool {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const pick = self.menu.drawnPick() orelse return false;
-    const row = self.acceptingRow(self.menuSource(), .{ .pick = pick }) != null;
+    const source = self.menuSource();
+    const row = self.menu.refreshing(source) or if (self.menu.drawnPick()) |pick| self.acceptingRow(source, .{ .pick = pick }) != null else false;
     return (slash_menu.Tab{ .row = row, .typed = self.input.textTyped(), .asking = self.app_consent.asking() }).takes();
 }
 
@@ -1296,7 +1297,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
     const previous = self.app_consent.focus();
     const consent: ?*ActionConsent = if (self.app_consent.asking()) &self.app_consent else null;
     const tiles_shown = self.app_input.composer.tilesDrawn();
-    const facts = self.keyFacts(quote_held, clear_armed, row.accepted != null, tiles_shown);
+    const facts = self.keyFacts(quote_held, clear_armed, &row, tiles_shown);
     const take = session_keys.step(.{ .footer = &self.footer, .focus = self.app_hooks.root.input(), .consent = consent }, facts, input);
     switch (take) {
         .tile_enter => {
@@ -1424,13 +1425,15 @@ fn menuRow(self: *Self, input: session_keys.Input) MenuRow {
         .enter
     else
         null;
-    const source: slash_menu.Source = if (how != null) self.menuSource() else .none;
+    const source = self.menuSource();
     const accepted = if (how) |intent| self.acceptingRow(source, intent) else null;
     return .{ .source = source, .accepted = accepted };
 }
 
-fn keyFacts(self: *Self, quote_held: bool, clear_armed: bool, shown_row: bool, tiles_shown: usize) session_keys.Facts {
+fn keyFacts(self: *Self, quote_held: bool, clear_armed: bool, row: *const MenuRow, tiles_shown: usize) session_keys.Facts {
+    const refreshing = self.menu.refreshing(row.source);
     return .{
+        .refreshing = refreshing,
         .quote_held = quote_held,
         .tools_open = self.tools.shown(),
         .info_open = self.panel.shown(),
@@ -1444,10 +1447,10 @@ fn keyFacts(self: *Self, quote_held: bool, clear_armed: bool, shown_row: bool, t
         .browsing = self.input.browsing(),
         .settled = self.settledView(),
         .clear_armed = clear_armed,
-        .menu_open = self.menu.drawnPick() != null,
+        .menu_open = self.menu.drawnPick() != null or refreshing,
         .pasting = self.input.isPasting(),
         .host_startable = if (self.app_hooks.host) |host| host.startable(host.context) else false,
-        .shown_row = shown_row,
+        .shown_row = row.accepted != null,
         .first_pending = self.firstPending(),
         .image_attached = self.input.images().len != 0,
         .caret_at_start = self.input.composition().cursor == 0,
@@ -1780,6 +1783,7 @@ fn afterInput(self: *Self, ctx: *vxfw.EventContext) !void {
 }
 
 pub fn deinit(self: *Self) void {
+    self.menu.reset(self.init.gpa);
     self.input.deinit();
 }
 
@@ -1835,7 +1839,8 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
     } else null;
     self.app_document.present(.{ .caps = caps, .document = screen.shownPage(), .colour = self.screen.colour });
     self.app_body.shown = if (screen.view != .feed) self.app_document.widget() else self.app_content.widget();
-    const menu_frame = self.menu.frame(if (!self.app_consent.asking()) self.menuSource() else .none);
+    const menu_source: slash_menu.Source = if (!self.app_consent.asking()) self.menuSource() else .none;
+    const menu_frame = self.menu.frame(menu_source);
     const list_visible = self.app_hooks.root.listVisible();
     const keyboard = self.app_hooks.root.input().draftFocused() and !self.panel.covers(self.app_info.standaloneOpen());
     const temporary = self.app_consent.asking() and self.app_hooks.root.temporaryPermission();
@@ -1946,6 +1951,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
             surface = try self.drawScreen(ctx);
         };
     }
+    try self.menu.remember(self.init.gpa, menu_source);
     if (screen.view == .feed) self.app_content.findOnScreen(surface);
     const size = if (self.app_consent.asking()) self.app_preview.size else if (screen.view == .feed) self.app_content.size else self.app_document.size;
     screen.measured(size, if (screen.view == .feed) null else if (self.app_consent.asking()) self.app_preview.first else self.app_document.first);
@@ -2362,7 +2368,7 @@ fn firstPending(self: *const Self) bool {
 fn startInput(self: *Self) void {
     self.footer = .{};
     self.input.init();
-    self.menu = .{};
+    self.menu.reset(self.init.gpa);
 }
 
 pub const Back = union(enum) {
@@ -3168,7 +3174,7 @@ test "a Session lists the skills it saved for the caret's /word, and Tab or Ente
     try std.testing.expectEqualStrings("/review this change", try held.self.input.message(held.self.submission.core.intent.?.message));
 }
 
-test "slash preview keeps its height and exposes no picks while a capped page cannot answer" {
+test "slash preview keeps its rows and exposes no picks while a capped page cannot answer" {
     const Entry = skill_suggestions.Entry;
     const first = [_]Entry{
         .{ .name = "arc-first", .description = "First capture" },
@@ -3195,23 +3201,27 @@ test "slash preview keeps its height and exposes no picks while a capped page ca
         const before = try held.draw();
         const origin = FeedView.originIn(before, self.app_input.widget(), 0, 0).?;
         const stale = self.menu.drawnPick().?;
+        const row: i16 = @intCast(self.app_palette.hover.targets[0].row);
         stage = "edited draft";
         _ = self.input.append("c");
         const read = self.skills.next("arc", false).?;
         try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) == null);
         try std.testing.expect(self.menu.accepting(self.menuSource(), .{ .pick = stale }) == null);
+        try expectPreviewInert(held, row);
         stage = "waiting frame";
         const waiting = try held.draw();
         try std.testing.expectEqual(origin, FeedView.originIn(waiting, self.app_input.widget(), 0, 0).?);
         const text = try held.rendered(waiting);
         errdefer std.debug.print("waiting frame:\n{s}\n", .{text});
         try std.testing.expect(std.mem.indexOf(u8, text, "use /arc") != null);
-        try std.testing.expect(std.mem.indexOf(u8, text, if (unicode) "Loading skills…" else "Loading skills.") != null);
-        try std.testing.expect(std.mem.indexOf(u8, text, "First capture") == null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "Loading skills") == null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "/arc-first") != null);
         try std.testing.expect(self.menu.drawnPick() == null);
+        try expectPreviewInert(held, row);
         stage = "settled reply";
         try std.testing.expect(self.skills.end(read, .{ .answered = .{ .entries = &answer, .total = answer.len } }, "arc") != .none);
         try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) == null);
+        try expectPreviewInert(held, row);
         stage = "settled frame";
         const settled = try held.shown();
         errdefer std.debug.print("settled frame:\n{s}\n", .{settled});
@@ -3220,6 +3230,61 @@ test "slash preview keeps its height and exposes no picks while a capped page ca
         try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) != null);
         try std.testing.expect(self.menu.accepting(self.menuSource(), .{ .pick = stale }) == null);
     };
+}
+
+fn expectPreviewInert(held: *HeldFrontend, row: i16) !void {
+    const self = &held.self;
+    var events = held.context();
+    try self.app_palette.widget().handleEvent(&events, .{ .mouse = .{ .col = 2, .row = row, .button = .left, .type = .press, .mods = .{} } });
+    try std.testing.expectEqualStrings("use /arc", self.input.composition().bytes);
+    for ([_][]const u8{ "\t", "\r" }) |key| {
+        try held.keys(key);
+        try std.testing.expectEqualStrings("use /arc", self.input.composition().bytes);
+        try std.testing.expect(self.submission.core.intent == null);
+    }
+}
+
+test "slash preview survives held and superseded reads until cancellation, failure or empty results" {
+    const entries = [_]skill_suggestions.Entry{.{ .name = "stage", .description = "First capture" }};
+    const outcome = enum { cancelled, failed, empty, closed };
+    for (std.enums.values(outcome)) |result| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        const self = &held.self;
+        defer _ = self.skills.reset();
+        _ = self.input.append("use /");
+        try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "Loading skills") != null);
+        const initial = self.skills.next("", false).?;
+        const page: skill_suggestions.Page = .{ .entries = &entries, .total = 25 };
+        _ = self.skills.end(initial, .{ .answered = page }, "");
+        try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "/stage") != null);
+        _ = self.input.append("s");
+        try std.testing.expect(self.skills.next("s", true) == null);
+        try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "/stage") != null);
+        const older = self.skills.next("s", false).?;
+        for ([_][]const u8{ "t", "a", "\x7f" }) |edit| {
+            try held.keys(edit);
+            const frame = try held.shown();
+            try std.testing.expect(std.mem.indexOf(u8, frame, "/stage") != null);
+            try std.testing.expect(std.mem.indexOf(u8, frame, "Loading skills") == null);
+            try std.testing.expect(self.menu.drawnPick() == null);
+        }
+        try std.testing.expectEqualStrings("use /st", self.input.composition().bytes);
+        try std.testing.expect(self.skills.end(older, .{ .answered = page }, "st") == .free);
+        try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "/stage") != null);
+        const current = self.skills.next("st", false).?;
+        if (result == .closed) try held.keys("\x1b");
+        _ = self.skills.end(current, switch (result) {
+            .cancelled, .failed => .{ .failed = .{ .cancelled = result == .cancelled } },
+            .empty => .{ .answered = .{} },
+            .closed => .{ .answered = page },
+        }, "st");
+        const settled = try held.shown();
+        try std.testing.expect(std.mem.indexOf(u8, settled, "/stage") == null);
+        try std.testing.expect(std.mem.indexOf(u8, settled, "Loading skills") == null);
+        try std.testing.expect(self.menu.drawnPick() == null);
+        try std.testing.expect(self.submission.core.intent == null);
+    }
 }
 
 test "Enter and Esc read every draft as the grammar does, with and without a drawn list" {
