@@ -211,6 +211,8 @@ pub const HeadChange = struct {
         });
     }
 
+    const Obligation = union(enum) { unchanged, changed: ObligationStatement.Args.Row, unknown };
+
     head: rsql.SessionHead,
     following: u64,
     state: session_state.State,
@@ -219,13 +221,21 @@ pub const HeadChange = struct {
     effort: @FieldType(Positions, "effort"),
     offer: @FieldType(Positions, "offer"),
     opened_call: u64,
+    owed: Obligation = .unknown,
 
     pub fn of(positions: *const Positions) error{CorruptStore}!?HeadChange {
         std.debug.assert(positions.context == null);
         var saved = try positions.change() orelse return null;
         if (!saved.writes_open and positions.claim != .folded) return error.CorruptStore;
         saved.writes_open = true;
+        if (positions.owed()) |owed| {
+            saved.owed = if (owed.changed) .{ .changed = .{ .session = saved.head.ref, .since = owed.after.since } } else .unchanged;
+        }
         return saved;
+    }
+
+    pub fn obligation(self: *const HeadChange) Obligation {
+        return self.owed;
     }
 
     fn args(self: *const HeadChange, encoded: *session_state.detail.Bytes, projection: @FieldType(Positions, "context")) record_state.Args {
@@ -1758,6 +1768,34 @@ test "a Bash action started at binding leaves the same head as a later attempt" 
         try std.testing.expectEqualDeep(expected, (try HeadChange.of(&direct)).?);
         try std.testing.expectEqual(earlier, direct.bound.count);
     }
+}
+
+test "SH-205 set head obligations follow the stored and projected admission times" {
+    const head: rsql.SessionHead = .{ .ref = "abc123".*, .workspace_key = .of(1), .next_position = .of(3) };
+    var queued = Positions.of(head, .{ .state = .idle });
+    queued.event(.{ .input_admitted = .{ .admission = 2, .at = 13 } });
+    const first = (try HeadChange.of(&queued)).?;
+    try std.testing.expectEqualDeep(HeadChange.ObligationStatement.Args.Row{ .session = head.ref, .since = 13 }, first.obligation().changed);
+    const opened: session_state.Event = .{ .turn_opened = .{ .turn = 5, .operation = 7, .first_admission = 2, .input_cutoff = 2, .retry_start = false } };
+    var one = Positions.of(head, .{ .state = first.state });
+    one.event(opened);
+    one.event(.{ .inputs_taken = .{ .through = 2, .next = null } });
+    try std.testing.expect((try HeadChange.of(&one)).?.obligation() == .unchanged);
+    queued.event(.{ .input_admitted = .{ .admission = 3, .at = 11 } });
+    const both = (try HeadChange.of(&queued)).?;
+    var partial = Positions.of(head, .{ .state = both.state });
+    partial.event(opened);
+    var all = partial;
+    partial.event(.{ .inputs_taken = .{ .through = 2, .next = 3 } });
+    try std.testing.expect((try HeadChange.of(&partial)).?.obligation() == .unknown);
+    all.event(.{ .inputs_taken = .{ .through = 3, .next = null } });
+    try std.testing.expectEqual(@as(?u64, 13), (try HeadChange.of(&all)).?.obligation().changed.since);
+    var tree = Positions.of(head, .{ .state = .in_tree });
+    tree.event(.{ .input_admitted = .{ .admission = 2, .at = 13 } });
+    try std.testing.expect((try HeadChange.of(&tree)).?.obligation() == .unknown);
+    var cleared = Positions.of(head, .{ .state = first.state });
+    cleared.event(.{ .inputs_taken = .{ .through = 2, .next = null } });
+    try std.testing.expectEqual(@as(?u64, null), (try HeadChange.of(&cleared)).?.obligation().changed.since);
 }
 
 test "SH-205 the set head write and record_state save the same Session claim" {

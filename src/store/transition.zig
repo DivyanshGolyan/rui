@@ -885,6 +885,7 @@ pub fn Plan(comptime T: type) type {
         answers: []Answer,
         keys: T.Read.Args.Slice,
         lists: Lists,
+        obligations: if (moves) Head.ObligationStatement.Args.Slice else void,
         single: [groupBytes(1)]u8 align(alignment),
 
         const alignment = @max(@alignOf(T.Input), @alignOf(?T.Read.Row), @alignOf(Answer));
@@ -902,6 +903,7 @@ pub fn Plan(comptime T: type) type {
             }
             bytes += T.Read.Args.bufferBytes(width);
             inline for (T.writes) |S| bytes += S.Args.bufferBytes(width);
+            if (moves) bytes += Head.ObligationStatement.Args.bufferBytes(width);
             return bytes;
         }
 
@@ -913,6 +915,7 @@ pub fn Plan(comptime T: type) type {
             plan.answers = arena.alloc(Answer, width) catch unreachable;
             plan.keys = .init(arena.alloc(u8, T.Read.Args.bufferBytes(width)) catch unreachable);
             inline for (T.writes, 0..) |S, i| plan.lists[i] = .init(arena.alloc(u8, S.Args.bufferBytes(width)) catch unreachable);
+            if (moves) plan.obligations = .init(arena.alloc(u8, Head.ObligationStatement.Args.bufferBytes(width)) catch unreachable);
             std.debug.assert(fixed.end_index == space.len);
             @memset(plan.found, null);
         }
@@ -1027,8 +1030,14 @@ pub fn Plan(comptime T: type) type {
                                 if (moves) {
                                     writer.openedCall(value.opened_call);
                                     reconciled = true;
-                                    r.unknown[r.pending] = row.head.ref;
-                                    r.pending += 1;
+                                    switch (value.obligation()) {
+                                        .unchanged => {},
+                                        .changed => |change| plan.obligations.add(change),
+                                        .unknown => {
+                                            r.unknown[r.pending] = row.head.ref;
+                                            r.pending += 1;
+                                        },
+                                    }
                                 }
                             }
                         };
@@ -1042,6 +1051,10 @@ pub fn Plan(comptime T: type) type {
                 if (list.count != 0) {
                     if (comptime Head.isStatement(S)) writer.writeHeads(list) else writer.writeStaged(S, list.args(), counts[w]);
                 }
+            }
+            if (moves) {
+                const list = &plan.obligations;
+                if (list.count != 0) writer.writeCount(Head.ObligationStatement, list.args(), list.count);
             }
             if (writer.phase == .lazy) return false;
             if (options.before_commit) |fault| return fault;
