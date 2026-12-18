@@ -1348,6 +1348,7 @@ const CreateProof = struct {
 };
 
 pub const ReceiveCreate = struct {
+    pub const pass: transition.Pass = .wide;
     pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{ .receipt = .{.always} });
     pub const round_budget = 2;
