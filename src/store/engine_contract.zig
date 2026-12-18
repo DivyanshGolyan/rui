@@ -1284,6 +1284,7 @@ fn roundBudget(engine: store_testing.Engine, point: EntryPoint) u32 {
 fn contentRoundBudget(engine: store_testing.Engine, point: EntryPoint) u16 {
     return switch (point) {
         .catchUpCorpus, .searchSessions => @intFromBool(engine == .sqlite),
+        .startAgent => 2,
         .readOwnedContent, .readHostToolSetText, .searchActivity, .findTools, .readSkills => 1,
         else => 0,
     };
@@ -2406,8 +2407,18 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
-    try store_testing.legacyStore(case, &storage, &tmp, std.testing.io);
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
+    const MailClock = struct {
+        fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            if (clock == .real) return .{ .nanoseconds = 1_800_000_000 * std.time.ns_per_s };
+            return std.testing.io.vtable.now(userdata, clock);
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = MailClock.now;
+    storage.io.vtable = &vtable;
+    defer storage.io = std.testing.io;
     var meter: RoundMeter = .{ .storage = &storage, .checked = !case.rerun };
     var replies: store_testing.ReplyDigest = .init(std.testing.allocator);
     defer replies.deinit();
@@ -2483,9 +2494,6 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
         return err;
     };
     try @import("tests/mail.zig").measureMail(case, &meter);
-    try @import("tests/creation.zig").measureCreate(&meter, &replies);
-    try @import("tests/creation.zig").measureAgentFinish(case, &meter, &replies);
-    try @import("tests/creation.zig").measureStopOrder(case, &meter, &replies);
     if (case.engine == .sqlite) {
         sh110_sqlite_digest = .{
             .plain = try store_testing.logicalDigest(&storage, false),
@@ -3068,23 +3076,10 @@ fn coreTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     try std.testing.expect(try storage.targetBirth(session.slice()) != null);
     try meter.stop(.targetBirth);
     meter.start();
-    const sent = try replies.keep(storage.sendAgentMessage(core.binding, session.slice(), .{}));
+    const sent = try replies.keep(storage.postAgentMessage(core.binding, session.slice(), "hi", .{}));
     try meter.stop(.sendAgentMessage);
-    meter.start();
-    const message = (try storage.nextDeliveryOnPair(sent.queued)).?;
-    try meter.stop(.nextDeliveryOnPair);
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const text = try storage.readPeerMessage(arena.allocator(), &message);
-    meter.start();
-    try std.testing.expectEqual(.applied, try replies.keep(storage.receiveAgentMessage(&message, text, null, .{})));
-    try meter.stop(.receiveAgentMessage);
-    meter.start();
-    const saved = (try storage.readReceipt(&message)).?;
-    try meter.stop(.readMessageReceipt);
-    meter.start();
-    try std.testing.expect(try replies.keep(storage.recordReceipt(saved, .{})));
-    try meter.stop(.completeMessage);
+    try std.testing.expect(sent == .queued);
+    try store_testing.drainPeerMail(storage);
     const start = (try replies.keep(storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true }))).?.action;
     try std.testing.expect(start.tool == .start_agent);
     meter.start();
@@ -3109,23 +3104,7 @@ fn coreTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     while (try replies.keep(storage.admitNextModelAttempt(.{}))) |_| {}
     var stop = try completeSessionStop("budget-core-stop", session.slice());
     try std.testing.expect(replies.keep(storage.stopSession(&stop, .{})) == .accepted);
-    meter.start();
-    const owed = (try replies.keep(storage.nextDelivery())).?;
-    try meter.stop(.nextDelivery);
-    meter.start();
-    try std.testing.expect(replies.keep(storage.receiveStop(&owed, .{})) == .applied);
-    try meter.stop(.receiveStop);
-    meter.start();
-    const receipt = (try storage.readReceipt(&owed)).?;
-    try meter.stop(.readReceipt);
-    meter.start();
-    try std.testing.expect(try replies.keep(storage.recordReceipt(receipt, .{})));
-    try meter.stop(.recordReceipt);
-    const ending = (try replies.keep(storage.nextDelivery())).?;
-    meter.start();
-    try std.testing.expect(try replies.keep(storage.receiveEnding(&ending, null, .{})) == .applied);
-    try meter.stop(.receiveEnding);
-    try std.testing.expect(try replies.keep(storage.acknowledgeDelivery(&ending, .{})));
+    try store_testing.drainPeerMail(storage);
 }
 
 fn stopTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testing.ReplyDigest) !void {
@@ -3172,27 +3151,7 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
         .{ .item_id = "item-b", .name = "bash", .encoded_call_id = "call-b", .decoded_call_id = "call-b", .encoded_arguments = arguments, .decoded_arguments = decoded },
     };
     try settleCallsForTesting(storage, tmp, first, "budget-calls", &calls);
-    const approval_mail = (try storage.nextDelivery()).?;
-    try std.testing.expectEqual(.approval, approval_mail.row.kind);
-    meter.start();
-    try std.testing.expectEqual(approval_mail.row.origin_seq, (try storage.approvalOrigin(session.slice(), approval_mail.row.cause_position.get())).?);
-    try meter.stop(.approvalOrigin);
-    meter.start();
-    try std.testing.expect(try replies.keep(storage.receiveApproval(&approval_mail, .{})) == .applied);
-    try meter.stop(.receiveApproval);
-    try std.testing.expect(try storage.acknowledgeDelivery(&approval_mail, .{}));
-    const second = (try storage.nextDelivery()).?;
-    const legacy_id = 1 + try store_testing.queryU64(storage, "SELECT max(inbox_id) FROM session_inbox", .{});
-    try store_testing.exec(storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id) VALUES(?1,?2,?3,'approval',?4)", .{ legacy_id, parent.slice(), session.slice(), second.row.cause_position.get() });
-    try store_core.reloadIdentitiesForTesting(storage);
-    meter.start();
-    const legacy = (try opening.nextLegacyApproval(storage)).?;
-    try meter.stop(.nextLegacyApproval);
-    meter.start();
-    try opening.finishLegacyApproval(storage, legacy);
-    try meter.stop(.finishLegacyApproval);
-    try std.testing.expectEqual(.replayed, try storage.receiveApproval(&second, .{}));
-    try std.testing.expect(try storage.acknowledgeDelivery(&second, .{}));
+    try store_testing.drainPeerMail(storage);
     const allowed = try store_testing.queryU64(storage, "SELECT min(action_id) FROM action_operation", .{});
     const denied = try store_testing.queryU64(storage, "SELECT max(action_id) FROM action_operation", .{});
     meter.start();
@@ -3363,8 +3322,7 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     try std.testing.expect(try store_testing.deliverChildEnding(storage, continuation.turn_id, .{}));
     const cancel = try completeSessionStop("budget-tools-parent-stop", parent.slice());
     try std.testing.expect(storage.stopSession(&cancel, .{}) == .accepted);
-    const mail = (try storage.nextDelivery()).?;
-    try store_testing.deliverStop(storage, &mail);
+    try store_testing.drainPeerMail(storage);
 }
 
 fn compactedTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, replies: *store_testing.ReplyDigest) !void {
@@ -3407,14 +3365,19 @@ fn compactedTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, 
     try std.testing.expectEqual(@as(u16, 0), rounds.taken().rounds);
 }
 
+fn openCrashStore(storage: *mt.Store, tmp: *std.testing.TmpDir, converted: bool) !void {
+    if (!converted) return mt.openLive(storage, tmp);
+    if (!try mt.available()) return error.SkipZigTest;
+    try @import("history.zig").openBeforeMail(&.{ .engine = .mysql }, storage, tmp);
+}
+
 fn sh2_store_mysql_live_a_connection_lost_around(converted: bool) !void {
     for ([_]Drop{ .before_commit, .after_commit }) |drop| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: mt.Store = undefined;
-        try mt.openLive(&storage, &tmp);
+        try openCrashStore(&storage, &tmp, converted);
         defer storage.close() catch {};
-        if (converted) try store_testing.convertMail(&storage);
         const state = storage.engine.mysql.state;
         const old_connection = state.connection_id;
         const got = try mt.commitLosing(&storage, drop);
@@ -3434,7 +3397,7 @@ fn sh2_store_mysql_live_a_connection_lost_around(converted: bool) !void {
         try std.testing.expectEqual(@as(u64, 1), state.testing_shape.reconnects);
         try std.testing.expect(state.connection_id != old_connection);
         var second: mt.Store = undefined;
-        try std.testing.expectError(error.StoreLocked, testing.openMysql(&second, &tmp, std.testing.io, .{}));
+        try std.testing.expectError(error.StoreLocked, if (converted) @import("history.zig").reopen(&.{ .engine = .mysql }, &second, &tmp, std.testing.io) else testing.openMysql(&second, &tmp, std.testing.io, .{}));
         if (drop == .after_commit) {
             try std.testing.expectEqual(@as(u64, 1), try mt.liveWrite(&storage, mt.live_noop, .{}));
             try std.testing.expect(!storage.isFenced());
@@ -3447,9 +3410,8 @@ fn sh2_store_mysql_live_a_reconnect_onto_a(converted: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: mt.Store = undefined;
-    try mt.openLive(&storage, &tmp);
+    try openCrashStore(&storage, &tmp, converted);
     defer storage.close() catch {};
-    if (converted) try store_testing.convertMail(&storage);
     const old = old: {
         mt.mutex.lockUncancelable(std.testing.io);
         defer mt.mutex.unlock(std.testing.io);
@@ -3473,9 +3435,8 @@ fn sh2_store_mysql_live_a_reconnect_never_ends(converted: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: mt.Store = undefined;
-    try mt.openLive(&storage, &tmp);
+    try openCrashStore(&storage, &tmp, converted);
     defer storage.close() catch {};
-    if (converted) try store_testing.convertMail(&storage);
     var other_tmp = std.testing.tmpDir(.{});
     defer other_tmp.cleanup();
     var other: mt.Store = undefined;
@@ -3498,9 +3459,8 @@ fn sh2_store_mysql_live_a_commit_and_the(converted: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: mt.Store = undefined;
-    try mt.openLive(&storage, &tmp);
+    try openCrashStore(&storage, &tmp, converted);
     defer storage.close() catch unreachable;
-    if (converted) try store_testing.convertMail(&storage);
     const mysql = &storage.engine.mysql;
     const state = mysql.state;
     try mysql.control(.begin);
@@ -3523,9 +3483,8 @@ fn sh2_store_mysql_live_a_connection_lost_after(converted: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: mt.Store = undefined;
-    try mt.openLive(&storage, &tmp);
+    try openCrashStore(&storage, &tmp, converted);
     defer storage.close() catch {};
-    if (converted) try store_testing.convertMail(&storage);
     const mysql = &storage.engine.mysql;
     const state = mysql.state;
     state.armed = true;
@@ -3556,9 +3515,8 @@ fn sh2_store_mysql_live_a_commit_lost_with(converted: bool) !void {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: mt.Store = undefined;
-        try mt.openLive(&storage, &tmp);
+        try openCrashStore(&storage, &tmp, converted);
         defer storage.close() catch {};
-        if (converted) try store_testing.convertMail(&storage);
         const mysql = &storage.engine.mysql;
         const state = mysql.state;
         const id: u64 = 9000420 + index;
@@ -3602,9 +3560,8 @@ fn sh2_store_mysql_live_a_write_whose_connection(converted: bool) !void {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: mt.Store = undefined;
-        try mt.openLive(&storage, &tmp);
+        try openCrashStore(&storage, &tmp, converted);
         defer storage.close() catch {};
-        if (converted) try store_testing.convertMail(&storage);
         const state = storage.engine.mysql.state;
         const id: u64 = 9000100;
         state.testing_drop = drop;
@@ -3621,9 +3578,8 @@ fn sh2_store_mysql_live_a_batch_that_loses(converted: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: mt.Store = undefined;
-    try mt.openLive(&storage, &tmp);
+    try openCrashStore(&storage, &tmp, converted);
     defer storage.close() catch {};
-    if (converted) try store_testing.convertMail(&storage);
     const state = storage.engine.mysql.state;
     const Writer = struct {
         result: anyerror!void = {},
@@ -3652,9 +3608,8 @@ fn sh2_store_mysql_live_a_write_that_loses(converted: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: mt.Store = undefined;
-    try mt.openLive(&storage, &tmp);
+    try openCrashStore(&storage, &tmp, converted);
     defer storage.close() catch {};
-    if (converted) try store_testing.convertMail(&storage);
     const state = storage.engine.mysql.state;
     state.testing_drop_armed = true;
     const Twice = struct {
@@ -3680,9 +3635,8 @@ fn sh2_store_mysql_live_a_survey_lost_after(converted: bool) !void {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: mt.Store = undefined;
-        try mt.openLive(&storage, &tmp);
+        try openCrashStore(&storage, &tmp, converted);
         defer storage.close() catch {};
-        if (converted) try store_testing.convertMail(&storage);
         const state = storage.engine.mysql.state;
         const id: u64 = 9000700 + index;
         _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
@@ -3729,10 +3683,9 @@ fn sh115_a_transition_s_commit_failure_saves_nothing(case: *store_testing.Case, 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
-    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    if (converted) try @import("history.zig").openBeforeMail(case, &storage, &tmp) else try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const session = try configureTestSession(&storage, "transition-refused-commit");
-    if (converted) try store_testing.convertMail(&storage);
     const before: TestingDatingState = try .of(&storage);
     store_testing.failCommits(&storage, true);
     const result = transition.apply(&storage, TestingDating, .{ .session = session.slice(), .revision = 1, .finish = .commit }, .{});
@@ -4505,9 +4458,8 @@ test "SH-110 mail upgrade rehearses plain, compound and compacted Turns on the c
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
-            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            try @import("history.zig").openBeforeMail(case, &storage, &tmp);
             defer storage.close() catch unreachable;
-            try store_testing.convertMail(&storage);
             var meter: RoundMeter = .{ .storage = &storage, .checked = !case.rerun };
             var replies: store_testing.ReplyDigest = .init(std.testing.allocator);
             defer replies.deinit();

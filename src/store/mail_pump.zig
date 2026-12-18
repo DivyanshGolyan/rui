@@ -299,7 +299,7 @@ fn Producer(comptime T: type) type {
         fn submit(db: *Store, input: T.Input, faults: core.Faults) !T.Result {
             const pump = db.mailState();
             var buffer: [128]u8 = undefined;
-            const submission = if (db.usesSessionMail()) submissionFor(T, input, &buffer) else null;
+            const submission = submissionFor(T, input, &buffer);
             const pending = submission orelse return db.queue().write(job, .{ db, input, faults });
             pump.mutex.lockUncancelable(db.io);
             defer pump.mutex.unlock(db.io);

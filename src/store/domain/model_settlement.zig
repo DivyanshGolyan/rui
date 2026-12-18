@@ -1,7 +1,7 @@
 const output_fields = @import("output_fields.zig");
 const Evidence = @import("../../diagnostic.zig").Evidence;
 const facts_writer = @import("diagnostic.zig");
-const peer = @import("peer.zig");
+const child_domain = @import("session_child.zig");
 const session_id = @import("../../session_id.zig");
 const compaction_writer = @import("compaction_writer.zig");
 const std = @import("std");
@@ -243,7 +243,7 @@ const attempt_facts = rsql.Read(.{
         "coalesce(o.retry_due_at_ms,0)<>0 AS retry_waiting,o.auth_refresh_claimed AS refresh_claimed," ++
         rsql.session_head_columns ++ "," ++
         "CASE WHEN ?2 THEN " ++ open_call_sql ++ " ELSE 0 END AS turn_open," ++
-        "s.created_seq,s.birth_id,CASE WHEN ?3 THEN " ++ peer.Children.countSql("s.session_ref", "s.birth_id") ++ " ELSE 0 END AS child_count," ++
+        "s.created_seq,s.birth_id,CASE WHEN ?3 THEN " ++ child_domain.Children.countSql("s.session_ref", "s.birth_id") ++ " ELSE 0 END AS child_count," ++
         "CASE WHEN ?4 AND " ++ operation_effort.refusalEligibleSql("o") ++ " THEN o.effort_source_revision END AS refusable_revision " ++
         "FROM model_call o JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1",
     .Args = struct { operation_id: u64, closes: bool, context_full: bool = false, refusal: bool = false },
@@ -568,7 +568,7 @@ pub const SettleFailure = struct {
                         const outcome = closedOutcome(close);
                         const positions = try r.positions(session);
                         try turn_domain.queueCloseOr(r, positions, binding.turn_id, outcome, failure.report(), error.StaleAttemptBinding);
-                        if (close.fillsContext()) try peer.propagate(r, &row.session.ref, row.birth_id.get(), positions.head.next_position.get() + positions.taken - 1, row.child_count, null, null);
+                        if (close.fillsContext()) try child_domain.propagate(r, &row.session.ref, row.birth_id.get(), positions.head.next_position.get() + positions.taken - 1, row.child_count, null);
                     },
                 }
             },
@@ -577,10 +577,6 @@ pub const SettleFailure = struct {
         if (t.refused_revision) |revision| try queueEffortRefusal(r, session, revision, binding.operation_id, failure.report());
         if (faults.before_commit) return error.InjectedCommitFailure;
         return .commit;
-    }
-
-    pub fn announced(t: *const SettleFailure) ?store_core.Announcement {
-        return if (t.facts != null and t.facts.?.child_count != 0) .peer else null;
     }
 
     pub fn committed(_: *const SettleFailure) Result {}
@@ -1601,7 +1597,7 @@ pub const SettleSuccess = struct {
     }
 
     noinline fn queueFacts(t: *SettleSuccess, r: *transition.Round(SettleSuccess)) !transition.Next(SettleSuccess) {
-        if (r.usesSessionMail()) r.resetDeclarations();
+        r.resetDeclarations();
         const batch = t.input.batch;
         const operation_id = t.input.binding.operation_id;
         t.input.scratch.* = .{ .workspace = .{} };
@@ -1612,7 +1608,7 @@ pub const SettleSuccess = struct {
         } else r.readInto(settle_facts, .{ .operation_id = operation_id }, &t.facts, &t.found);
         if (t.input.imported) |item| item.step.queueNext(r, item.session, &t.import_next);
         if (t.input.faults.settlement_trace) |trace| if (r.transactionOpen()) trace.mark(.transaction_active);
-        if (r.usesSessionMail() and t.input.output.call_count != 0) {
+        if (t.input.output.call_count != 0) {
             t.servers = try Approval.readServers(r, operation_id);
         }
         collectItems(batch, t.input.output, t.input.io, 0, false, null, &t.oversized.cut);
@@ -2073,23 +2069,21 @@ const Settlement = struct {
         s.positions.actionBound(s.binding.operation_id, action_id, runner, action.authorized, s.started);
         if (action.app) app_call_domain.record(a, action_id, s.session, s.binding.operation_id, call.facts.tool.?.name, action.authorized);
         if (!action.authorized) {
-            if (a.usesSessionMail()) {
-                const approval: Approval = .{
-                    .origin = .{ .ref = s.session.ref, .id = s.birth_id },
-                    .action = action_id,
-                    .operation = s.binding.operation_id,
-                    .ordinal = s.imported_calls,
-                    .position = action.approval_position.?,
-                    .at = try a.second(),
-                    .tool = try .from(call.facts.tool.?.name),
-                    .server = try Approval.serverName(s.servers, call.facts.tool.?.name),
-                    .label = call.label,
-                    .subject = call.subject,
-                    .fields = call.content_ids,
-                    .certificate = call.field_metadata,
-                };
-                try approval.publish(a);
-            } else try peer.publishApproval(a, &s.session.ref, action_id, &s.session.ref, null);
+            const approval: Approval = .{
+                .origin = .{ .ref = s.session.ref, .id = s.birth_id },
+                .action = action_id,
+                .operation = s.binding.operation_id,
+                .ordinal = s.imported_calls,
+                .position = action.approval_position.?,
+                .at = try a.second(),
+                .tool = try .from(call.facts.tool.?.name),
+                .server = try Approval.serverName(s.servers, call.facts.tool.?.name),
+                .label = call.label,
+                .subject = call.subject,
+                .fields = call.content_ids,
+                .certificate = call.field_metadata,
+            };
+            try approval.publish(a);
         }
     }
 };

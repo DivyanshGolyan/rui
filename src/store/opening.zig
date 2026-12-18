@@ -4,7 +4,6 @@ const tool_record = @import("../tool_record.zig");
 const tool_set_domain = @import("domain/tool_set.zig");
 const transition = @import("transition.zig");
 const change_ring = @import("../change_ring.zig");
-const forward = @import("domain/forward.zig");
 const action = @import("domain/action.zig");
 const head_derivation = @import("domain/head_derivation.zig");
 
@@ -29,30 +28,6 @@ pub fn openTarget(self: *Store, io: std.Io, target: Target, selector: []const u8
         while (try retireOne(self, .{ .after = after, .authorized = authorized })) |id| after = id;
     }
     try self.queue().run(releaseOpeningMemoryHeld, .{self});
-}
-
-pub fn nextLegacyApproval(self: *Store) !forward.next_legacy.Result {
-    return self.queue().run(nextLegacyApprovalHeld, .{self});
-}
-
-fn nextLegacyApprovalHeld(self: *Store) !forward.next_legacy.Result {
-    const entry = try store_core.enter(self, .none);
-    defer entry.release();
-    var access: @import("domain/reads.zig").EdgeReadAccess = .open(&entry);
-    defer access.deinit();
-    var row: forward.next_legacy.Result = null;
-    access.read(forward.next_legacy, .{}, &row);
-    try entry.finish(store_core.Ordinary.none, access.run());
-    return row;
-}
-
-pub fn finishLegacyApproval(self: *Store, row: forward.next_legacy.Row) !void {
-    const birth = try self.approvalOrigin(row.source.slice(), row.action.get());
-    return self.queue().write(finishLegacyApprovalHeld, .{ self, row, birth });
-}
-
-fn finishLegacyApprovalHeld(self: *Store, row: forward.next_legacy.Row, birth: ?u64) !void {
-    return transition.apply(self, forward.FinishLegacy, .{ .row = row, .origin_birth = birth }, .{});
 }
 
 fn releaseOpeningMemoryHeld(self: *Store) !void {

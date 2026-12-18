@@ -276,34 +276,6 @@ pub fn testingStoreToolSet(storage: *Store, tmp: *std.testing.TmpDir, io: std.Io
     return opening.openTarget(storage, io, .{ .sqlite = database }, root, .{ .host_tool_set = host_tool_set });
 }
 
-pub fn convertMail(db: *Store) !void {
-    if (db.engine == .mysql) {
-        try mysql_testing.convertMail(db);
-    } else {
-        const upgrade = @import("mail_upgrade.zig");
-        const database = db.sqliteDatabase();
-        try sqlite.migrationHash(database, true);
-        defer sqlite.migrationHash(database, false) catch unreachable;
-        try sqlite.exec(database, "BEGIN EXCLUSIVE");
-        errdefer sqlite.rollback(database);
-        for (upgrade.conversion.sqlite) |statement| sqlite.exec(database, statement) catch |err| {
-            std.debug.print("{s} in {s}\n", .{ sqlite.c.sqlite3_errmsg(database), statement });
-            return upgrade.failure(statement, err);
-        };
-        try sqlite.exec(database, "COMMIT");
-    }
-    try store_core.activateMailForTesting(db);
-}
-
-pub fn bootstrapPlain(tmp: *std.testing.TmpDir) !void {
-    var buf: [4096]u8 = undefined;
-    const root = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
-    var path: [4100]u8 = undefined;
-    const file = try @import("sqlite_tests.zig").openRaw(try std.fmt.bufPrint(&path, "{s}/store.sqlite3", .{root}));
-    defer _ = sqlite.c.sqlite3_close(file);
-    try @import("schema.zig").bootstrapIn(file, root, .plain);
-}
-
 pub fn testingSqliteStore(storage: *Store, tmp: *std.testing.TmpDir, io: std.Io) !void {
     return openSqlite(storage, tmp, io, .{});
 }
@@ -514,11 +486,6 @@ pub fn testingStore(case: *const Case, storage: *Store, tmp: *std.testing.TmpDir
     return testingStoreWith(case, storage, tmp, io, .{});
 }
 
-pub fn legacyStore(case: *const Case, storage: *Store, tmp: *std.testing.TmpDir, io: std.Io) !void {
-    try testingStore(case, storage, tmp, io);
-    storage.testing_legacy_mail = true;
-}
-
 pub const TestingStoreOptions = struct {
     host_tool_set: *const tool_defs.HostToolSet = &tool_defs.built_in_tool_set,
     identity: ?[]const u8 = null,
@@ -675,47 +642,19 @@ pub fn deliverChildEnding(storage: *Store, turn_id: u64, faults: store_core.Faul
 }
 
 pub fn deliverChildEndingBound(storage: *Store, turn_id: u64, captured: ?*const @import("domain/skills.zig").MessageCapture, faults: store_core.Faults) !bool {
-    if (storage.usesSessionMail()) {
-        const positioned = "SELECT count(*) FROM session_inbox WHERE source_id=?1 AND kind='ending' AND position IS NOT NULL AND message_delivered=1";
-        const before = try queryU64(storage, positioned, .{turn_id});
-        try pumpMail(storage, captured, faults);
-        return before < try queryU64(storage, positioned, .{turn_id});
-    }
-    const mail = try storage.nextDelivery() orelse return false;
-    if ((mail.row.kind != .ending and mail.row.kind != .input) or mail.row.cause_position.get() != turn_id) return false;
-    const receipt = try storage.receiveEnding(&mail, captured, faults);
-    if (receipt == .deferred) return false;
-    try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
-    return receipt == .applied;
+    const positioned = "SELECT count(*) FROM session_inbox WHERE source_id=?1 AND kind='ending'";
+    const before = try queryU64(storage, positioned, .{turn_id});
+    try pumpMail(storage, captured, faults);
+    return before < try queryU64(storage, positioned, .{turn_id});
 }
 
-const peer = @import("domain/peer.zig");
 const MessageCapture = @import("domain/skills.zig").MessageCapture;
-
-pub fn applyMessage(storage: *Store, mail: *const peer.Envelope, captured: ?*const MessageCapture, faults: store_core.Faults) !peer.Receipt {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const text = try storage.readPeerMessage(arena.allocator(), mail);
-    return storage.receiveAgentMessage(mail, text, captured, faults);
-}
-
-fn finishMessage(storage: *Store, mail: *const peer.Envelope, captured: ?*const MessageCapture) !bool {
-    if (try storage.readReceipt(mail) == null) try std.testing.expectEqual(.applied, try applyMessage(storage, mail, captured, .{}));
-    const receipt = try storage.readReceipt(mail) orelse return error.ExpectedReceipt;
-    try std.testing.expect(try storage.recordReceipt(receipt, .{}));
-    return receipt.reply.accepted;
-}
 
 pub fn sendMessage(storage: *Store, binding: action_domain.ActionAttemptBinding, target: []const u8, captured: ?*const MessageCapture) !bool {
     const sent = try storage.sendAgentMessage(binding, target, .{});
-    if (storage.usesSessionMail()) {
-        if (sent != .queued) return false;
-        try pumpMail(storage, captured, .{});
-        return 1 == try queryU64(storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='succeeded'", .{binding.action_id});
-    }
-    const mail = try storage.nextDeliveryOnPair(sent.queued) orelse return error.ExpectedMessage;
-    try std.testing.expectEqual(sent.queued.id, mail.row.outbox_id.get());
-    return finishMessage(storage, &mail, captured);
+    if (sent != .queued) return false;
+    try pumpMail(storage, captured, .{});
+    return 1 == try queryU64(storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='succeeded'", .{binding.action_id});
 }
 
 fn pumpMail(storage: *Store, captured: ?*const MessageCapture, faults: store_core.Faults) !void {
@@ -723,34 +662,7 @@ fn pumpMail(storage: *Store, captured: ?*const MessageCapture, faults: store_cor
 }
 
 pub fn drainPeerMail(storage: *Store) !void {
-    if (storage.usesSessionMail()) return pumpMail(storage, null, .{});
-    while (try storage.nextDelivery()) |mail| switch (mail.row.kind) {
-        .stop => try deliverStop(storage, &mail),
-        .create => switch (storage.receiveCreateMail(&mail, .{})) {
-            .applied, .replayed => try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{})),
-            else => return error.CanonicalStoreFailure,
-        },
-        .message => _ = try finishMessage(storage, &mail, null),
-        .approval => {
-            switch (try storage.receiveApproval(&mail, .{})) {
-                .applied, .replayed, .gone => {},
-                else => return error.ExpectedReceipt,
-            }
-            try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
-        },
-        .ending, .input, .event, .owed => {
-            try std.testing.expectEqual(.applied, try storage.receiveEnding(&mail, null, .{}));
-            try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
-        },
-    };
-}
-
-pub fn deliverStop(storage: *Store, mail: *const @import("domain/peer.zig").Envelope) !void {
-    switch (storage.receiveStop(mail, .{})) {
-        .applied, .replayed => {},
-        else => return error.ExpectedReceipt,
-    }
-    try std.testing.expect(try storage.acknowledgeDelivery(mail, .{}));
+    return pumpMail(storage, null, .{});
 }
 
 pub fn exec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {

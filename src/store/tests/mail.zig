@@ -461,7 +461,6 @@ test "Session mail ending before clear, direct wake and quiet parent Stop across
                 try std.testing.expectEqual(wakes, try count(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='skill'", .{parent.slice()}));
                 try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{root.slice()}));
                 try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_inbox WHERE source_ref=?1 AND source_id=?2 AND position IS NOT NULL", .{ child.slice(), model.turn_id }));
-                try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_outbox", .{}));
                 try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
                 try compare(&storage, &sessions, "after clear");
                 var request: @import("../../protocol.zig").ActivityPage = .{ .kinds = .initMany(&.{.turn_ended}) };
@@ -491,12 +490,12 @@ test "Session mail input completes a positioned ending without repeating Activit
             var tree: Tree = .{};
             try testing.answerTestTurn(&storage, &tmp, child.slice(), "input-task", &.{.{ .encoded = "answer", .decoded = "answer" }});
             try hop(&storage, child.slice(), parent.slice(), &tree, false);
-            try testing.exec(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position,message_delivered,applied_at,outcome) SELECT 1000,?1,?2,'ending',turn_id,1,0,1,'applied' FROM turn WHERE session_ref=?2", .{ parent.slice(), child.slice() });
+            try testing.exec(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id,position) SELECT 1000,?1,?2,'ending',turn_id,1 FROM turn WHERE session_ref=?2", .{ parent.slice(), child.slice() });
             try testing.exec(&storage, "UPDATE session_state SET next_position=2 WHERE session_ref=?1", .{parent.slice()});
             try testing.exec(&storage, "UPDATE session_mail SET kind='input' WHERE kind='ending'", .{});
             try hop(&storage, child.slice(), parent.slice(), &tree, true);
             try hop(&storage, child.slice(), parent.slice(), &tree, false);
-            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_inbox WHERE position=1 AND message_delivered=1", .{}));
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_inbox WHERE position=1", .{}));
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
             try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='event'", .{}));
         }

@@ -20,7 +20,6 @@ const tool_record = @import("../tool_record.zig");
 const unit_rule = @import("unit.zig");
 pub const Unit = unit_rule.Unit;
 pub const Id = change_ring.Id;
-pub const Crossing = unit_rule.Crossing;
 pub const Owner = unit_rule.Owner;
 
 pub const Mode = pass_plan.Mode;
@@ -121,12 +120,10 @@ pub const Positions = struct {
         if (key != stored_key or set != stored_set) self.offer = .{ .key = key, .set = set };
     }
 
-    pub fn closed(self: *Positions, a: anytype, turn_id: u64) !void {
+    pub fn closed(self: *Positions, turn_id: u64) !void {
         self.event(.turn_closed);
-        if (a.usesSessionMail()) {
-            if (self.closing_turn != null) return error.CorruptStore;
-            self.closing_turn = turn_id;
-        } else try @import("domain/peer.zig").publish(a, &self.head.ref, turn_id, null);
+        if (self.closing_turn != null) return error.CorruptStore;
+        self.closing_turn = turn_id;
     }
 
     pub fn firstTaken(self: *const Positions) u64 {
@@ -594,12 +591,12 @@ const MailPass = struct {
 
 pub fn WritePass(comptime Refusal: type) type {
     return struct {
-        shape: Shape = .{ .reconcile = .{} },
+        shape: Shape = .reconcile,
         follows: bool = false,
 
         pub const Shape = union(enum) {
             plain,
-            reconcile: session_obligation.Walk,
+            reconcile,
             standalone,
             refused: Refusal,
             writes: struct { commits: bool, carries: bool },
@@ -705,10 +702,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         fn slotsOf(a: *Self) []Queued {
             if (expandable) if (a.expanded) |slots| return slots;
             return &a.queue;
-        }
-
-        pub fn usesSessionMail(a: *const Self) bool {
-            return a.store.usesSessionMail();
         }
 
         fn headsOf(store: *Store) ?*rsql.HeadsRead {
@@ -878,15 +871,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.unit.on(.{ .cohort = cohort });
         }
 
-        pub fn cross(a: *Self, crossing: ?Crossing) ?Crossing {
-            defer a.unit.on(.{ .cross = crossing });
-            return a.unit.crossing;
-        }
-
-        pub fn grant(a: *Self, crossing: Crossing, ref: *const change_ring.Id) void {
-            a.unit.on(.{ .grant = .{ .crossing = crossing, .ref = ref.* } });
-        }
-
         fn sessionsOf(value: anytype) [sessionCount(@TypeOf(value.*))]*const change_ring.Id {
             const Value = @TypeOf(value.*);
             var refs: [sessionCount(Value)]*const change_ring.Id = undefined;
@@ -1007,7 +991,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         fn queueWrite(a: *Self, comptime S: type, args: anytype, target: @FieldType(Queued, "target"), comptime rows: Rows) void {
             comptime std.debug.assert(S.kind == .write and !reads_only and S.session_fields.len <= max_sessions);
             const moves = comptime session_obligation.moves(S.sql);
-            if (comptime moves and S.session_fields.len == 0) a.movedObligations();
+            if (comptime moves and S.session_fields.len == 0) a.touch(null, true);
             if (comptime session_facts.movesReadiness(S.sql) and S.session_fields.len == 0) a.readiness_moved = true;
             const controls = comptime session_facts.movesControl(S.sql);
             if (comptime controls and S.session_fields.len == 0 and rows == .unnamed) a.store.touchedSessions().mark(null, .{ .controlled = true });
@@ -1015,7 +999,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 heads.movedRows();
             };
             inline for (S.session_fields) |field| {
-                a.touch(@field(args, field), moves);
+                if (S != session_obligation.set_since) a.touch(@field(args, field), moves);
                 a.store.touchedSessions().mark(&@field(args, field).ref, .{ .moved = comptime session_facts.movesReadiness(S.sql), .controlled = controls });
             }
             _ = a.queueStatement(S, args, runWrite(S, .host), target);
@@ -1219,7 +1203,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         const Ending = enum { last, commit };
 
         fn sendWrites(a: *Self, writes: *WritePass(Error), survey: *store_core.SurveyPass, follow: anytype, comptime ending: Ending) void {
-            a.publishWrites(&writes.shape.reconcile) catch |err| return a.sendShaped(writes, survey, .{ .refused = err }, follow);
+            a.publishWrites() catch |err| return a.sendShaped(writes, survey, .{ .refused = err }, follow);
             a.sendNext(writes, survey, follow, ending);
         }
 
@@ -1234,9 +1218,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (comptime mode == .single) return false;
             if (writes.shape != .reconcile) return false;
             a.receivePass(null);
-            if (@import("builtin").is_test and a.failure == null and a.mail == null) a.settleObligations(&writes.shape.reconcile) catch |err| {
-                a.failure = err;
-            };
             a.sendNext(writes, survey, follow, ending);
             return true;
         }
@@ -1247,7 +1228,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 if (more) return a.sendPass();
                 a.markIdentities();
             }
-            if (@import("builtin").is_test and mode != .single and a.failure == null and writes.shape.reconcile.len != 0 and writes.shape.reconcile.queue(a)) return a.sendPass();
             const commits = ending == .commit and a.bindCommit();
             if (a.failure) |err| return a.sendShaped(writes, survey, .{ .refused = err }, follow);
             const shape = a.writesShape(commits);
@@ -1321,7 +1301,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (a.transactional() and a.phase == .opened) @panic("a write Access neither committed nor abandoned its transaction");
         }
 
-        fn publishWrites(a: *Self, walk: *session_obligation.Walk) Error!void {
+        fn publishWrites(a: *Self) Error!void {
             for (a.pending_rows) |row| if (row != null) {
                 a.failure = a.failure orelse error.ContentWriteFailed;
             };
@@ -1342,8 +1322,8 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.store.touchedSessions().mark(null, .{ .moved = a.readiness_moved });
             a.readiness_moved = false;
             if (mode == .single) return;
-            try a.collectObligations(walk);
-            if (publishes and a.usesSessionMail()) {
+            try a.collectObligations();
+            if (publishes) {
                 const closing = for (a.claims[0..a.claimed]) |*claim| {
                     if (claim.closing_turn != null) break true;
                 } else false;
@@ -1446,16 +1426,11 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             };
         }
 
-        fn movedObligations(a: *Self) void {
-            if (a.unit.crossing != .ancestor_reconcile) a.obligation_moved = true;
-        }
-
-        fn touch(a: *Self, head: rsql.SessionHead, moved: bool) void {
-            const touched = a.store.touchedSessions();
-            touched.touch(&head.ref, head.workspace_key.get());
+        fn touch(a: *Self, session: ?rsql.SessionHead, moved: bool) void {
+            if (session) |head| a.store.touchedSessions().touch(&head.ref, head.workspace_key.get());
             if (reads_only or mode == .single) return;
-            if (a.unit.crossing == .ancestor_reconcile) return;
-            defer if (moved) a.movedObligations();
+            defer a.obligation_moved = a.obligation_moved or moved;
+            const head = session orelse return;
             for (a.obligation_heads[0..a.obligation_count]) |known| if (std.mem.eql(u8, &known, &head.ref)) return;
             if (a.obligation_count == a.obligation_heads.len and !a.obligation_moved) a.obligation_count = 0;
             if (a.obligation_count == a.obligation_heads.len) {
@@ -1473,11 +1448,6 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         pub fn obligationsChanged(a: *Self, head: rsql.SessionHead) void {
             comptime std.debug.assert(transacts);
             a.touch(head, true);
-        }
-
-        pub fn obligationTouch(a: *Self, head: rsql.SessionHead) void {
-            const touched = a.store.touchedSessions();
-            touched.touch(&head.ref, head.workspace_key.get());
         }
 
         pub fn stepQueued(a: *Self) Error!void {
@@ -1512,30 +1482,22 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             }
         }
 
-        fn settleObligations(a: *Self, walk: *session_obligation.Walk) Error!void {
-            const crossing = a.cross(.ancestor_reconcile);
-            defer _ = a.cross(crossing);
-            try walk.settle(a);
-        }
-
-        noinline fn collectObligations(a: *Self, walk: *session_obligation.Walk) Error!void {
+        noinline fn collectObligations(a: *Self) Error!void {
             if (a.failure) |err| return err;
             if (a.obligation_count == 0) return;
             const heads = a.obligation_heads[0..a.obligation_count];
             a.obligation_count = 0;
             if (!a.obligation_moved) return;
-            const crossing = a.cross(.ancestor_reconcile);
-            defer _ = a.cross(crossing);
             for (heads) |ref| {
                 if (a.ownedObligation(ref)) |claim| {
                     const owed = claim.owed().?;
                     if (owed.changed) a.write(session_obligation.set_since, .{ .session = claim.head, .since = owed.after.since });
                     claim.owed_written = owed.after;
                     claim.closing_turn = null;
-                } else if (a.usesSessionMail()) {
+                } else {
                     a.obligation_heads[a.obligation_count] = ref;
                     a.obligation_count += 1;
-                } else walk.add(ref);
+                }
             }
             a.obligation_moved = a.obligation_count != 0;
         }
@@ -1543,7 +1505,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         fn ownedObligation(a: *Self, ref: change_ring.Id) ?*Positions {
             for (a.claims[0..a.claimed]) |*claim| {
                 if (!std.mem.eql(u8, &claim.head.ref, &ref)) continue;
-                if (a.usesSessionMail() and claim.closing_turn == null) return null;
+                if (claim.closing_turn == null) return null;
                 return if (claim.owed() != null) claim else null;
             }
             return null;
@@ -1716,9 +1678,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 fn run(a: *Self, entry: *const Queued) Error!void {
                     const changed = try a.store.engine.stepWrite(entry.statement);
                     const held = checked == .host or try a.store.engine.stepRowGuard();
-                    if (comptime @hasDecl(S, "target") and (std.mem.eql(u8, S.target, "session_mail") or std.mem.eql(u8, S.target, "pending_child_result") or
-                        (@import("builtin").is_test and std.mem.eql(u8, S.target, "session_outbox"))))
-                    {
+                    if (comptime @hasDecl(S, "target") and (std.mem.eql(u8, S.target, "session_mail") or std.mem.eql(u8, S.target, "pending_child_result"))) {
                         if (changed != 0) {
                             a.store.shard().forgetEmptyMail();
                             a.peerChanged();
@@ -1983,10 +1943,4 @@ test "a write names its Session outside the unit unless the decision owns it, it
     rows.add(.{ .session = "aaaaaa".*, .ordinal = 1 });
     rows.add(.{ .session = "cccccc".*, .ordinal = 2 });
     try std.testing.expectEqualSlices(u8, "cccccc", &a.outsider(&rows.args()).?);
-    a.grant(.child_registration, &pair.sender.ref);
-    try std.testing.expectEqual(null, a.outsider(&pair));
-    const previous = a.cross(.ancestor_reconcile);
-    try std.testing.expectEqual(null, a.outsider(&Row{ .session = "bbbbbb".*, .ordinal = 1 }));
-    _ = a.cross(previous);
-    try std.testing.expect(a.outsider(&Row{ .session = "bbbbbb".*, .ordinal = 1 }) != null);
 }

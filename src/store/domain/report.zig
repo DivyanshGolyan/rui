@@ -527,13 +527,13 @@ fn stopAfterSql(comptime columns: []const u8, comptime session: []const u8, comp
 }
 
 const LatestArgs = struct { session: []const u8 };
-const work_latest = WorkLatest(LatestArgs, "?1", false);
+const work_latest = WorkLatest(LatestArgs, "?1");
 
-fn latestColumnsSql(comptime turn: []const u8, comptime operation: []const u8, comptime session: []const u8, comptime local: bool) []const u8 {
+fn latestColumnsSql(comptime turn: []const u8, comptime operation: []const u8, comptime session: []const u8) []const u8 {
     const t = turn ++ ".";
     const o = operation ++ ".";
     const birth = if (comptime std.mem.eql(u8, session, work_session_ref)) "work_session.birth_id" else "(SELECT birth_id FROM session WHERE session_ref=" ++ t ++ "session_ref)";
-    const remaining = if (local) obligation.remainingSql(t ++ "session_ref", birth) else obligation.firstChildSql(session, "");
+    const remaining = obligation.remainingSql(t ++ "session_ref", birth);
     return t ++ "turn_id," ++ t ++ "operation_id," ++ t ++ "input_cutoff," ++ t ++ "outcome_code," ++ t ++ "outcome_content_id," ++ t ++ "outcome_at," ++ t ++ "outcome_position," ++
         o ++ "purpose AS compaction,coalesce(" ++ o ++ "resolution_code," ++ o ++ "last_failure_code) AS operation_code," ++ o ++ "retry_due_at_ms," ++ o ++ "attempt_ordinal," ++
         o ++ "attempt_at," ++ o ++ "retry_scheduled_at,nullif(" ++ o ++ "resolved_at,0) AS resolved_at," ++
@@ -546,10 +546,10 @@ fn latestColumnsSql(comptime turn: []const u8, comptime operation: []const u8, c
         command_domain.retryOfferSql(turn, operation) ++ " AS retry_offer";
 }
 
-fn WorkLatest(comptime Args: type, comptime session: []const u8, comptime local: bool) type {
+fn WorkLatest(comptime Args: type, comptime session: []const u8) type {
     return rsql.Read(.{
         .loop_debt = true,
-        .sql = "SELECT " ++ latestColumnsSql("t", "o", session, local) ++ " " ++ command_domain.latestTurnFromSql(session),
+        .sql = "SELECT " ++ latestColumnsSql("t", "o", session) ++ " " ++ command_domain.latestTurnFromSql(session),
         .Args = Args,
         .Row = WorkLatestRow,
         .cardinality = .each,
@@ -656,7 +656,7 @@ const pending_operation_sql = "(SELECT CASE WHEN latest.outcome_code IS NULL THE
     "WHERE latest.session_ref=" ++ pending_session_sql ++ " ORDER BY latest.turn_id DESC LIMIT 1)";
 
 const PendingArgs = struct { key: []const u8 };
-const pending_latest = WorkLatest(PendingArgs, pending_session_sql, false);
+const pending_latest = WorkLatest(PendingArgs, pending_session_sql);
 const pending_actions = WorkActions(PendingArgs, pending_operation_sql, pending_session_sql);
 const pending_oldest = WorkOldest(PendingArgs, pending_operation_sql);
 
@@ -687,9 +687,9 @@ const work_session_ref = "work_session.session_ref";
 const work_live_operation = "(CASE WHEN work_turn.outcome_code IS NULL THEN work_turn.operation_id END)";
 const work_cutoff = "coalesce(" ++ rules.render(command_domain.newestStopCutoff(rules.of(work_session_ref, .{}))) ++ ",0)";
 
-pub const work_columns = workColumns(false);
-pub fn workColumns(comptime local: bool) []const u8 {
-    return latestColumnsSql("work_turn", "work_operation", work_session_ref, local) ++ "," ++
+pub const work_columns = workColumns();
+pub fn workColumns() []const u8 {
+    return latestColumnsSql("work_turn", "work_operation", work_session_ref) ++ "," ++
         "(" ++ firstApprovalSql(work_session_ref) ++ ") AS first_action," ++
         actionProbeSql("count(*)", work_live_operation, "a.action_id IS NOT NULL") ++ " AS actions_total," ++
         actionProbeSql("count(*)", work_live_operation, unresolved_action) ++ " AS actions_unresolved," ++
@@ -718,9 +718,9 @@ pub const work_joins = "LEFT JOIN turn work_turn ON work_turn.turn_id=(SELECT t.
     "LEFT JOIN admission work_excluded ON work_excluded.admission_id=(" ++ excludedByCutoffSql("admission_id", work_session_ref, work_cutoff) ++ ") " ++
     "LEFT JOIN command work_stop ON work_stop.command_seq=(" ++ stopAfterSql("command_seq", work_session_ref, "work_excluded.admission_id") ++ ") ";
 
-pub const work_rows_source = workRowsSource(false);
-fn workRowsSource(comptime local: bool) []const u8 {
-    return "SELECT work_session.session_ref AS work_ref," ++ workColumns(local) ++ " FROM session work_session " ++ work_joins ++
+pub const work_rows_source = workRowsSource();
+fn workRowsSource() []const u8 {
+    return "SELECT work_session.session_ref AS work_ref," ++ workColumns() ++ " FROM session work_session " ++ work_joins ++
         "WHERE work_session.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8)";
 }
 pub const work_rows = rsql.Read(.{
@@ -729,8 +729,6 @@ pub const work_rows = rsql.Read(.{
     .Row = WithWork(struct { work_ref: SessionText }),
     .cardinality = .each,
 });
-
-const local_work_rows = rsql.Read(.{ .sql = page_slots.statement(workRowsSource(true)), .Args = work_rows.Args, .Row = work_rows.Row, .cardinality = .each });
 
 pub const WorkRows = struct {
     decoded: work_rows.Row = undefined,
@@ -741,7 +739,7 @@ pub const WorkRows = struct {
         rows.reads = reads;
         try rows.slots.bind("session", reads);
         if (rows.slots.args()) |args| {
-            if (a.usesSessionMail()) a.readEach(local_work_rows, args, std.math.maxInt(u64), rows) else a.readEach(work_rows, args, std.math.maxInt(u64), rows);
+            a.readEach(work_rows, args, std.math.maxInt(u64), rows);
         }
     }
 
@@ -840,7 +838,7 @@ fn checkWorkFields(comptime Row: type) void {
     }
 }
 
-pub const work_rows_failures = .{.{ local_work_rows, error.TurnReadFailed }};
+pub const work_rows_failures = .{.{ work_rows, error.TurnReadFailed }};
 
 pub const report_failures = .{
     .{ person_message, error.SessionReadFailed },
@@ -848,7 +846,7 @@ pub const report_failures = .{
 } ++ work_failures;
 
 pub const work_failures = .{
-    .{ WorkLatest(LatestArgs, "?1", true), error.TurnReadFailed },
+    .{ work_latest, error.TurnReadFailed },
     .{ work_actions, error.ActionReadFailed },
     .{ work_approval, error.ActionReadFailed },
     .{ command_domain.stop_cutoff, error.SessionStopReadFailed },
@@ -857,7 +855,7 @@ pub const work_failures = .{
 };
 
 pub const pending_failures = .{
-    .{ WorkLatest(PendingArgs, pending_session_sql, true), error.TurnReadFailed },
+    .{ pending_latest, error.TurnReadFailed },
     .{ pending_actions, error.ActionReadFailed },
 };
 
@@ -883,7 +881,7 @@ pub const WorkRead = struct {
     pub fn queue(w: *WorkRead, a: anytype) bool {
         if (w.stage == .latest and w.ahead != null) return false;
         switch (w.stage) {
-            .latest => if (a.usesSessionMail()) reads_domain.readFirst(a, WorkLatest(LatestArgs, "?1", true), .{ .session = w.session }, w) else reads_domain.readFirst(a, work_latest, .{ .session = w.session }, w),
+            .latest => reads_domain.readFirst(a, work_latest, .{ .session = w.session }, w),
             .actions => reads_domain.readFirst(a, work_actions, .{ .operation = w.inputs.latest.?.operation_id, .session = w.session }, w),
             .oldest => reads_domain.readFirst(a, work_oldest, .{ .operation = w.inputs.latest.?.operation_id }, w),
             .cutoff => {
@@ -903,7 +901,7 @@ pub const WorkRead = struct {
         std.debug.assert(w.stage == .latest);
         w.count = .{};
         w.ahead = @splat(.{});
-        if (a.usesSessionMail()) a.readEach(WorkLatest(PendingArgs, pending_session_sql, true), .{ .key = key }, 1, w) else a.readEach(pending_latest, .{ .key = key }, 1, w);
+        a.readEach(pending_latest, .{ .key = key }, 1, w);
         a.readEach(pending_actions, .{ .key = key }, 1, w);
         a.readEach(pending_oldest, .{ .key = key }, 1, w);
     }
