@@ -884,9 +884,13 @@ fn checkDelivery(storage: *store.Store, created: bool) !void {
 
 pub fn postConfigure(storage: *store.Store) !peer.Envelope {
     const parent = try testing.configureTestSession(storage, "parent");
+    return postAttached(storage, parent.slice());
+}
+
+fn postAttached(storage: *store.Store, parent: []const u8) !peer.Envelope {
     var configure: wire.ConfigureCommand = .{ .configuration = try fixtures.testingAgentSpec(&.{}, "ask"), .key = try .from("request") };
     configure.configuration.parent.state = .value;
-    try configure.configuration.parent.value.set(parent.slice());
+    try configure.configuration.parent.value.set(parent);
     var reserve: Reserve = .{
         .configuring = .{ .storage = storage, .session = "", .configuration = &configure.configuration },
         .source = .configure,
@@ -1133,11 +1137,15 @@ test "creation agent F preserves the Action claim through direct Stop, success a
                 try direct.session.set(agent.parent.slice());
                 try direct.key.set("stop-claimed");
                 try std.testing.expect(storage.requestActionStop(&direct, .{}).accepted.resolution == null);
+                try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE kind='stop'", .{}));
                 try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code IS NULL AND peer_outbox_id=?1", .{mail.address().id}));
                 if (abort) try std.testing.expectEqual(.aborted, storage.abortCreate(try commands.CreateIdentity.mailKey(&mail), .{}));
                 try std.testing.expectEqual(if (abort) peer.Receipt.replayed else .applied, storage.receiveCreateMail(&mail, .{}));
                 var stop = try fixtures.completeSessionStop("stop-turn", agent.parent.slice());
-                if (!attached) try std.testing.expectEqual(.pending, storage.stopSession(&stop, .{}).accepted.completion);
+                if (!attached) {
+                    try std.testing.expectEqual(.pending, storage.stopSession(&stop, .{}).accepted.completion);
+                    try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE kind='stop'", .{}));
+                }
                 const expected: commands.AgentStart = if (abort) .failed else .started;
                 const since = storage.recordedGeneration();
                 try std.testing.expectEqual(expected, (try storage.finishCreate(&mail, null, .{})).?.agent);
@@ -1249,6 +1257,233 @@ test "creation delivery fences partial effects, changed request facts and unveri
                 }
                 try std.testing.expect(storage.isFenced());
             }
+        }
+    }.run);
+}
+
+fn pendingStop(storage: *store.Store, create: *const peer.Envelope) !peer.Envelope {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const id = try testing.storeIdentity(storage, arena.allocator());
+    var row = create.row;
+    row.kind = .stop;
+    row.outbox_id = .of(try testing.queryU64(storage, "SELECT outbox_id FROM session_outbox WHERE kind='stop' AND answer IS NULL AND target_ref=?1 AND target_seq=?2 AND sender_ref=?3 AND sender_seq=?4", .{ create.target(), row.target_seq, row.sender_ref.slice(), row.sender_seq }));
+    row.cause_position = .of(try testing.queryU64(storage, "SELECT cause_position FROM session_outbox WHERE outbox_id=?1 AND origin_ref=?2 AND origin_seq=?3", .{ row.outbox_id.get(), row.origin_ref.slice(), row.origin_seq }));
+    try std.testing.expect(row.outbox_id.get() > create.address().id);
+    return peer.Envelope.fromRow(row, &id);
+}
+
+fn expectDeferred(storage: *store.Store, create: *const peer.Envelope, stop: *const peer.Envelope) !void {
+    try std.testing.expectEqualDeep(create.address(), (try storage.nextDeliveryOnPair(stop.address())).?.address());
+    try std.testing.expectEqual(.deferred, storage.receiveStop(stop, .{}));
+    try std.testing.expect(try storage.readReceipt(stop) == null);
+    try std.testing.expect(!try storage.acknowledgeDelivery(stop, .{}));
+    const stale: commands.AcknowledgeDelivery.Input = .{ .mail = stop, .reply = .{ .accepted = false, .present = false } };
+    try std.testing.expect(!try storage.recordReceipt(stale, .{}));
+    try std.testing.expectEqual(1, try testing.queryU64(storage, "SELECT count(*) FROM session_child WHERE child_ref=?1 AND retired=0 AND since IS NULL", .{stop.target()}));
+    try std.testing.expectEqual(2, try testing.queryU64(storage, "SELECT count(*) FROM session_outbox WHERE answer IS NULL AND target_ref=?1", .{stop.target()}));
+    try std.testing.expectEqual(0, try testing.queryU64(storage, "SELECT count(*) FROM command WHERE command_key IN (?1,?2)", .{ stop.key.slice(), stop.local_key.slice() }));
+    try std.testing.expectEqualDeep(create.address(), (try storage.nextDelivery()).?.address());
+}
+
+fn expectVisible(storage: *store.Store, tmp: *std.testing.TmpDir, create: *const peer.Envelope, installed: bool) !void {
+    const bytes = try fixtures.testingSessionReport(storage, tmp, create.target(), 1024 * 1024);
+    defer std.testing.allocator.free(bytes);
+    var report = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+    defer report.deinit();
+    try std.testing.expectEqual(installed, report.value.object.get("session").? != .null);
+    const listing = try fixtures.TestingListing.read(storage, tmp, .{});
+    const parent = create.row.sender_ref.bytes;
+    if (installed) try listing.expectReferences(&.{ parent, create.row.target_ref.bytes }) else try listing.expectReferences(&.{parent});
+    var listed = try fixtures.testingListRow(storage, tmp, &parent);
+    defer listed.deinit();
+    try std.testing.expectEqual(@intFromBool(installed), try listed.number(&.{"descendant_count"}));
+}
+
+fn deliverOnce(storage: *store.Store, stop: *const peer.Envelope) !void {
+    const head = (try storage.nextDeliveryOnPair(stop.address())).?;
+    try std.testing.expectEqualDeep(stop.address(), head.address());
+    try std.testing.expectEqualStrings(stop.key.slice(), head.key.slice());
+    try std.testing.expectEqual(.applied, storage.receiveStop(stop, .{}));
+    try std.testing.expectEqual(.replayed, storage.receiveStop(&head, .{}));
+    try std.testing.expect(try storage.acknowledgeDelivery(stop, .{}));
+    try std.testing.expect(try storage.nextDeliveryOnPair(stop.address()) == null);
+    try std.testing.expectEqual(1, try testing.queryU64(storage, "SELECT count(*) FROM command WHERE session_ref=?1 AND stop_position IS NOT NULL AND parent_caused=1 AND command_key=?2", .{ stop.target(), stop.local_key.slice() }));
+    try std.testing.expectEqual(1, try testing.queryU64(storage, "SELECT count(*) FROM session_outbox WHERE outbox_id=?1 AND answer=1", .{stop.address().id}));
+}
+
+test "creation Stop after reservation or installation waits for F and selects the initial input once" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            for ([_]bool{ false, true }) |installed| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: store.Store = undefined;
+                try testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const agent = try Agent.propose(&storage, &tmp, false);
+                const create = try agent.post(&storage, true, false);
+                try expectVisible(&storage, &tmp, &create, false);
+                if (installed) try std.testing.expectEqual(.applied, storage.receiveCreateMail(&create, .{}));
+                var request = try fixtures.completeSessionStop("stop-parent", agent.parent.slice());
+                try std.testing.expectEqual(.pending, storage.stopSession(&request, .{}).accepted.completion);
+                const stop = try pendingStop(&storage, &create);
+                try expectDeferred(&storage, &create, &stop);
+                if (!installed) try std.testing.expectEqual(.applied, storage.receiveCreateMail(&create, .{}));
+                try expectVisible(&storage, &tmp, &create, true);
+                try std.testing.expectEqual(.started, (try storage.finishCreate(&create, null, .{})).?.agent);
+                try std.testing.expectEqual(1, (try storage.inspectSessionForTesting(create.target())).pending_messages);
+                try deliverOnce(&storage, &stop);
+                try std.testing.expectEqual(0, (try storage.inspectSessionForTesting(create.target())).pending_messages);
+                try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM command c JOIN admission m ON m.session_ref=c.session_ref AND m.admission_id=c.admission_cutoff WHERE c.command_key=?1", .{stop.local_key.slice()}));
+                try std.testing.expectEqual(.completed, storage.stopSession(&request, .{}).accepted.completion);
+                try expectVisible(&storage, &tmp, &create, true);
+            }
+        }
+    }.run);
+}
+
+test "creation Stop from archive or full context includes the reservation and relays to descendants" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            for ([_]bool{ true, false }) |archive| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: store.Store = undefined;
+                try testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const create = try postConfigure(&storage);
+                const parent = create.row.sender_ref.slice();
+                if (archive) {
+                    var request: @import("../../protocol.zig").SessionArchiveCommand = .{ .archived = true };
+                    try request.session.set(parent);
+                    try request.key.set("archive");
+                    try std.testing.expect(storage.archiveSession(&request, .{}) == .accepted);
+                } else {
+                    try testing.submitTestMessage(&storage, &tmp, "full", "message", parent, "input");
+                    const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                    try storage.settleModelAttemptFailure(model, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
+                    const compact = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                    try testing.settleCompactionForTesting(&storage, &tmp, compact, &.{.compaction});
+                    const successor = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                    try storage.settleModelAttemptFailure(successor, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
+                }
+                const stop = try pendingStop(&storage, &create);
+                try expectDeferred(&storage, &create, &stop);
+                try std.testing.expectEqual(.applied, storage.receiveCreateMail(&create, .{}));
+                try std.testing.expect(try storage.acknowledgeDelivery(&create, .{}));
+                const leaf = try testing.configureTestSession(&storage, "leaf");
+                try testing.attach(&storage, create.target(), leaf.slice());
+                try deliverOnce(&storage, &stop);
+                const relay = (try storage.nextDelivery()).?;
+                try std.testing.expectEqualStrings(leaf.slice(), relay.target());
+                try std.testing.expectEqualStrings(create.target(), relay.row.sender_ref.slice());
+                try std.testing.expectEqual(stop.row.target_seq, relay.row.sender_seq);
+                try std.testing.expectEqualStrings(parent, relay.row.origin_ref.slice());
+                try std.testing.expectEqual(stop.row.origin_seq, relay.row.origin_seq);
+                try std.testing.expectEqual(stop.row.cause_position, relay.row.cause_position);
+                try deliverOnce(&storage, &relay);
+                try std.testing.expect(try storage.nextDelivery() == null);
+            }
+        }
+    }.run);
+}
+
+pub fn measureStopOrder(case: *testing.Case, meter: *fixtures.RoundMeter, replies: *testing.ReplyDigest) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store.Store = undefined;
+    try testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const previous = meter.storage;
+    meter.storage = &storage;
+    defer meter.storage = previous;
+    const create = try postConfigure(&storage);
+    var request = try fixtures.completeSessionStop("stop-unborn", create.row.sender_ref.slice());
+    try std.testing.expect(storage.stopSession(&request, .{}) == .accepted);
+    const stop = try pendingStop(&storage, &create);
+    meter.start();
+    try std.testing.expectEqual(.deferred, replies.keep(storage.receiveStop(&stop, .{})));
+    try meter.stop(.stopBlocked);
+    try std.testing.expectEqual(.aborted, storage.abortCreate(try commands.CreateIdentity.mailKey(&create), .{}));
+    try expectDeferred(&storage, &create, &stop);
+    try std.testing.expectEqual(.aborted, (try storage.finishCreate(&create, null, .{})).?);
+    try std.testing.expectEqual(.gone, storage.receiveStop(&stop, .{}));
+    const receipt = (try storage.readReceipt(&stop)).?;
+    try std.testing.expect(!receipt.reply.present and !receipt.reply.accepted);
+    meter.start();
+    try std.testing.expect(try replies.keep(storage.recordReceipt(receipt, .{})));
+    try meter.stop(.recordGoneStop);
+    try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE kind='stop' AND answer=0", .{}));
+    try checkDelivery(&storage, false);
+}
+
+test "creation Stop before P selects no future edge and a later Stop answers gone only after abort F" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: store.Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const parent = try testing.configureTestSession(&storage, "parent");
+            var before = try fixtures.completeSessionStop("before", parent.slice());
+            try std.testing.expect(storage.stopSession(&before, .{}) == .accepted);
+            const create = try postAttached(&storage, parent.slice());
+            try std.testing.expect(storage.stopSession(&before, .{}).accepted.replayed);
+            try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE kind='stop'", .{}));
+            var after = try fixtures.completeSessionStop("after", parent.slice());
+            try std.testing.expect(storage.stopSession(&after, .{}) == .accepted);
+            const stop = try pendingStop(&storage, &create);
+            try std.testing.expectEqual(.aborted, storage.abortCreate(try commands.CreateIdentity.mailKey(&create), .{}));
+            try expectDeferred(&storage, &create, &stop);
+            try std.testing.expect(try storage.acknowledgeDelivery(&create, .{}));
+            try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM session_child WHERE retired=1 AND since IS NULL", .{}));
+            try std.testing.expectEqual(.gone, storage.receiveStop(&stop, .{}));
+            try std.testing.expect(try storage.acknowledgeDelivery(&stop, .{}));
+            try checkDelivery(&storage, false);
+            try expectVisible(&storage, &tmp, &create, false);
+        }
+    }.run);
+}
+
+test "creation Stop deferral skips the pair once, wraps to create and preserves incoming origin" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: store.Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const root = try testing.configureTestSession(&storage, "root");
+            const parent = try testing.configureTestSession(&storage, "parent");
+            const sibling = try testing.configureTestSession(&storage, "sibling");
+            try testing.attach(&storage, root.slice(), parent.slice());
+            var request = try fixtures.completeSessionStop("root-stop", root.slice());
+            try std.testing.expect(storage.stopSession(&request, .{}) == .accepted);
+            const incoming = (try storage.nextDelivery()).?;
+            const create = try postAttached(&storage, parent.slice());
+            try testing.deliverStop(&storage, &incoming);
+            var origin = create;
+            origin.row.origin_ref = incoming.row.origin_ref;
+            origin.row.origin_seq = incoming.row.origin_seq;
+            const stop = try pendingStop(&storage, &origin);
+            try std.testing.expectEqual(incoming.row.cause_position, stop.row.cause_position);
+            try testing.attach(&storage, root.slice(), sibling.slice());
+            var later = try fixtures.completeSessionStop("later", root.slice());
+            try std.testing.expect(storage.stopSession(&later, .{}) == .accepted);
+            const deferral = storage.queue().deferOnThisThread();
+            defer deferral.end();
+            try std.testing.expectEqual(.deferred, storage.receiveStop(&stop, .{}));
+            const other = (try storage.nextDelivery()).?;
+            try std.testing.expectEqual(.stop, other.row.kind);
+            try std.testing.expect(other.row.sender_ref.eql(root.slice()));
+            try std.testing.expectEqualDeep(create.address(), (try storage.nextDelivery()).?.address());
+            try std.testing.expectEqual(.applied, storage.receiveCreateMail(&create, .{}));
+            try std.testing.expect(try storage.acknowledgeDelivery(&create, .{}));
+            try deliverOnce(&storage, &stop);
+            try testing.drainPeerMail(&storage);
+            try std.testing.expectEqual(2, try testing.queryU64(&storage, "SELECT count(*) FROM command WHERE session_ref=?1 AND stop_position IS NOT NULL AND parent_caused=1", .{create.target()}));
         }
     }.run);
 }

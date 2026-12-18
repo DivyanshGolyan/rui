@@ -1433,7 +1433,17 @@ pub const Store = struct {
 
     pub fn receiveStop(self: *Store, mail: *const peer.Envelope, faults: Faults) peer.Receipt {
         std.debug.assert(mail.row.kind == .stop);
+        if (self.queue().run(stopBlockedHeld, .{ self, mail }) catch return .infrastructure_failure) return .deferred;
         return self.queue().write(receiveStopHeld, .{ self, mail, faults });
+    }
+
+    fn stopBlockedHeld(self: *Store, mail: *const peer.Envelope) !bool {
+        if (self.queue().defers()) try self.settleHeld(.settle);
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: EdgeReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finish(Ordinary.none, self.identities().discovery.deferStop(&access, mail));
     }
 
     fn receiveStopHeld(self: *Store, mail: *const peer.Envelope, faults: Faults) peer.Receipt {
@@ -1477,8 +1487,7 @@ pub const Store = struct {
     }
 
     pub fn recordReceipt(self: *Store, receipt: Ack.Input, faults: Faults) !bool {
-        _ = try self.completeReceipt(receipt, faults);
-        return true;
+        return try self.completeReceipt(receipt, faults) != .deferred;
     }
 
     fn completeReceipt(self: *Store, receipt: Ack.Input, faults: Faults) !Ack.Result {
@@ -1489,6 +1498,7 @@ pub const Store = struct {
     }
 
     fn readReceiptHeld(self: *Store, mail: *const peer.Envelope, projection: ?*command_domain.CreateProjection) !?Ack.Input {
+        if (mail.row.kind == .stop and try self.stopBlockedHeld(mail)) return null;
         if (mail.row.kind == .create and self.queue().defers()) try self.settleHeld(.settle);
         const entry = try enter(self, .none);
         defer entry.release();
@@ -1502,7 +1512,9 @@ pub const Store = struct {
     }
 
     fn recordReceiptHeld(self: *Store, receipt: Ack.Input, faults: Faults) !Ack.Result {
-        return transition.apply(self, Ack, receipt, faults);
+        const result = try transition.apply(self, Ack, receipt, faults);
+        if (result == .deferred) self.identities().discovery.skipPairOnce(receipt.mail);
+        return result;
     }
 
     fn verifyCreateHeld(self: *Store, receipt: *const Ack.Input) !void {
