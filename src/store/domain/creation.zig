@@ -216,8 +216,13 @@ pub fn save(a: anytype, request: *const Request) !void {
     });
     const arena = a.declarationArena();
     a.writeCount(insert_request, .{ .rows = try arena.dupe(u8, header.args().rows) }, 1);
+    try saveCaptures(a, key, target, request.captures);
+}
+
+fn saveCaptures(a: anytype, key: Key, target: Ref, captures: []const Capture) !void {
+    const arena = a.declarationArena();
     var rows: insert_captures.Args.Buffer = .{};
-    for (request.captures, 1..) |capture, ordinal| {
+    for (captures, 1..) |capture, ordinal| {
         rows.add(.{
             .session = key.sender.ref,
             .sender_seq = key.sender.seq,
@@ -230,7 +235,7 @@ pub fn save(a: anytype, request: *const Request) !void {
             .directory = if (capture.kind == .agents_md) try Path.from(capture.name_or_directory) else null,
             .content_id = capture.content_id,
         });
-        if (rows.count == insert_captures.Args.max or ordinal == request.captures.len) {
+        if (rows.count == insert_captures.Args.max or ordinal == captures.len) {
             a.writeCount(insert_captures, .{ .rows = try arena.dupe(u8, rows.args().rows) }, rows.count);
             rows = .{};
         }
@@ -321,8 +326,9 @@ pub fn referenceTakenSql(comptime ref: []const u8) []const u8 {
 }
 
 const reference_taken = rsql.Read(.{
-    .sql = "SELECT " ++ referenceTakenSql("?1") ++ " AS taken",
-    .Args = struct { reference: Ref },
+    .sql = "SELECT " ++ referenceTakenSql("?1") ++
+        " OR EXISTS(SELECT 1 FROM session_outbox @index(session_outbox_target) WHERE answer IS NULL AND target_ref=?1 AND sender_ref=?2) AS taken",
+    .Args = struct { reference: Ref, sender: Ref },
     .Row = struct { taken: bool },
     .cardinality = .one,
 });
@@ -330,13 +336,7 @@ const reference_taken = rsql.Read(.{
 pub fn discover(a: anytype, io: std.Io, inquiry: Inquiry, candidate: *Id) !?Pending {
     var pending: unanswered.Result = undefined;
     a.read(unanswered, .{ .key = inquiry.command_key }, &pending);
-    while (true) {
-        try newReference(io, candidate);
-        var occupied: reference_taken.Row = undefined;
-        a.read(reference_taken, .{ .reference = try .from(candidate) }, &occupied);
-        try a.run();
-        if (!occupied.taken) break;
-    }
+    try drawAvailable(a, io, try .from(&inquiry.sender.ref), candidate);
     const row = pending orelse return null;
     const key: Key = .{
         .sender = .{ .ref = row.sender_ref.bytes, .seq = row.sender_seq },
@@ -353,6 +353,16 @@ pub fn discover(a: anytype, io: std.Io, inquiry: Inquiry, candidate: *Id) !?Pend
         .parent_operation_id = row.parent_operation_id,
         .turn_id = row.turn_id,
     };
+}
+
+fn drawAvailable(a: anytype, io: std.Io, sender: Ref, candidate: *Id) !void {
+    while (true) {
+        try newReference(io, candidate);
+        var occupied: reference_taken.Row = undefined;
+        a.read(reference_taken, .{ .reference = try .from(candidate), .sender = sender }, &occupied);
+        try a.run();
+        if (!occupied.taken) break;
+    }
 }
 
 pub const sequence_collision = rsql.Read(.{

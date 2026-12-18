@@ -928,20 +928,15 @@ pub const TestingReservation = struct {
             .action = self.action,
             .captures = self.importing.captures.items,
         });
-        try creation.save(r, request);
         self.key = request.key;
         if (self.publish) {
-            if (request.parent() != null) {
-                peer.Children.register(r, &request.key.sender.ref, request.key.child(), request.key.target.seq);
-                (try r.positions(parent.head)).event(.child_started);
-            }
+            _ = try command_domain.queueCreate(r, parent.head, request);
             if (request.action) |action| try action_domain.claimPeerAction(r, .{
                 .action_id = action.action_id,
                 .parent_operation_id = action.parent_operation_id,
                 .turn_id = action.turn_id,
             }, parent.head, request.key.outbox_id);
-            r.write(send_create, try address(request.key));
-        }
+        } else try creation.save(r, request);
         return .commit;
     }
 
@@ -970,17 +965,7 @@ pub const TestingReservation = struct {
         return mail;
     }
 
-    const send_create = rsql.Write(.{
-        .sql = "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) " ++
-            "SELECT ?1,?2,?3,?4,?5,?1,?2,coalesce(action_id,target_seq),'create' FROM session_create " ++
-            "WHERE sender_ref=?1 AND sender_seq=?2 AND target_ref=?3 AND target_seq=?4 AND outbox_id=?5",
-        .Args = peer.Address,
-        .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
-    });
-
-    pub fn address(key: creation.Key) !peer.Address {
-        return .{ .sender = try .from(&key.sender.ref), .sender_seq = key.sender.seq, .target = try .from(key.child()), .target_seq = key.target.seq, .id = key.outbox_id };
-    }
+    pub const address = command_domain.createAddress;
 
     pub fn postConfigure(storage: *Store) !peer.Envelope {
         const parent = try store_testing.configureTestSession(storage, "parent");
@@ -998,14 +983,28 @@ pub const TestingReservation = struct {
             .key = try .from(key),
             .text = .{ .state = .value, .borrowed = task.ptr, .length = task.len, .digest = @import("../content_string.zig").digest(task) },
         };
-        var reserve: TestingReservation = .{
-            .configuring = .{ .storage = storage, .session = "", .configuration = &spec, .reserved_ref = ref },
-            .source = source,
-            .command_key = key,
-            .digest = if (source == .configure) configure.semanticDigest() else message.semanticDigest(),
-            .message = if (source == .configure) null else &message.text,
-        };
-        return reserve.post();
+        const client: Store.ClientCreation = .{ .input = if (source == .configure) .{ .configure = .{ .command = &configure } } else .{ .message = .{ .command = &message } } };
+        return postPrepared(storage, &client, ref, null);
+    }
+
+    pub fn postPrepared(storage: *Store, client: *const Store.ClientCreation, ref: ?[6]u8, meter: ?*RoundMeter) !peer.Envelope {
+        const posted = try storage.queue().run(postHeld, .{ storage, client, ref, meter });
+        return (try storage.nextDeliveryOnPair(posted)).?;
+    }
+
+    fn postHeld(storage: *Store, client: *const Store.ClientCreation, ref: ?[6]u8, meter: ?*RoundMeter) !peer.Address {
+        var plan: command_domain.CreatePlan = undefined;
+        var reply: Store.ClientCreation.Reply = undefined;
+        if (meter) |m| m.start();
+        try std.testing.expect(try Store.CreateForTesting.prepareClient(storage, client, &plan) == null);
+        if (meter) |m| {
+            if (client.input == .configure) try m.stop(.prepareClient);
+            m.start();
+        }
+        if (ref) |candidate| plan.discovery.candidate = candidate;
+        try Store.CreateForTesting.publishClient(storage, client, &plan, &reply, .{});
+        if (meter) |m| try m.stop(if (client.input == .configure) .publishClient else .publishMessage);
+        return plan.queued orelse error.ExpectedCreation;
     }
 };
 
@@ -1050,7 +1049,7 @@ pub fn TestingConfiguring(comptime Check: type) type {
             while (true) switch (b.at) {
                 .prepare => {
                     b.reads = &r.configuring().reads;
-                    try configuration_domain.prepareConfiguration(r, b.session, b.configuration, b.reads, b.storage.hostTools());
+                    try configuration_domain.prepareConfiguration(r, b.session, b.configuration, b.reads, b.storage.hostTools(), .local);
                     b.at = .{ .validate = null };
                     return .round;
                 },
@@ -1573,6 +1572,9 @@ pub const EntryPoint = enum {
     deliverCreate,
     resumeCreate,
     recoverCreates,
+    prepareClient,
+    publishClient,
+    publishMessage,
     discoverCreate,
     prepareCreate,
     prepareAbortCreate,
@@ -1702,6 +1704,9 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .deliverCreate = 12,
     .resumeCreate = 8,
     .recoverCreates = 1,
+    .prepareClient = 2,
+    .publishClient = 4,
+    .publishMessage = 5,
     .discoverCreate = 1,
     .prepareCreate = 4,
     .prepareAbortCreate = 2,

@@ -285,8 +285,70 @@ pub const MessageReads = struct {
     text: content_domain.Import,
 };
 
-fn readMessage(a: anytype, command: *const content_custody.MessageCommand, reads: *MessageReads) void {
-    lookupCommand(a, command.key.slice(), &reads.saved);
+pub const CreatePlan = struct {
+    parent: configuration_domain.PreparedParent,
+    discovery: CreateDiscovery = undefined,
+    sender: ?rsql.SessionHead = null,
+    frozen: *const configuration_domain.Creation = undefined,
+    task_id: ?u64 = null,
+    importing: skills_domain.ImportingBound = undefined,
+    queued: ?peer.Address = null,
+
+    pub fn discover(plan: *CreatePlan, a: anytype, io: std.Io, host: u64, ref: [session_id.bytes]u8, key: []const u8, source: creation_domain.Source) !?peer.Address {
+        plan.* = .{ .parent = .{ .ref = ref, .host = host } };
+        plan.discovery = try CreateDiscovery.read(a, io, .{
+            .sender = try plan.parent.prepare(a),
+            .command_key = key,
+            .source = source,
+        });
+        return if (plan.discovery.pending) |pending| try createAddress(pending.key) else null;
+    }
+
+    fn owner(plan: *const CreatePlan) transition.Owner {
+        if (plan.discovery.receipt) |*saved| if (saved.accepted) return transition.ownerOf(saved.target.slice());
+        return transition.ownerOf(&plan.parent.ref);
+    }
+
+    fn prepare(plan: ?*CreatePlan, r: anytype, key: []const u8, saved: *saved_command.Result) configuration_domain.Preparation {
+        const split = plan orelse {
+            lookupCommand(r, key, saved);
+            return .local;
+        };
+        split.queued = null;
+        saved.* = split.discovery.receipt;
+        return if (saved.* == null) .split else .replay;
+    }
+
+    fn publish(plan: *CreatePlan, r: anytype, key: []const u8, digest: [32]u8, source: creation_domain.Source) !void {
+        const request = try plan.frozen.reservation(r.declarationArena(), .{
+            .sender = plan.frozen.parent orelse return error.CorruptStore,
+            .outbox_id = try r.identity(.outbox_id),
+            .source = source,
+            .command_key = key,
+            .input_digest = digest,
+            .task_content_id = plan.task_id,
+            .captures = if (source == .message) plan.importing.captures.items else &.{},
+        });
+        plan.queued = try queueCreate(r, plan.sender orelse return error.CorruptStore, request);
+        if (r.faults().before_commit) return error.InjectedCommitFailure;
+    }
+};
+
+pub fn createAddress(key: creation_domain.Key) !peer.Address {
+    return .{ .sender = try .from(&key.sender.ref), .sender_seq = key.sender.seq, .target = try .from(key.child()), .target_seq = key.target.seq, .id = key.outbox_id };
+}
+
+pub fn queueCreate(r: anytype, sender: rsql.SessionHead, request: *const creation_domain.Request) !peer.Address {
+    const key = &request.key;
+    if (!std.mem.eql(u8, &sender.ref, &key.sender.ref)) return error.CorruptStore;
+    try creation_domain.save(r, request);
+    if (request.parent() != null) {
+        peer.Children.register(r, &key.sender.ref, key.sender.seq, key.child(), key.target.seq);
+        (try r.positions(sender)).event(.child_started);
+    }
+    const address = try createAddress(key.*);
+    peer.queueCreate(r, address, if (request.action) |action| action.action_id else key.target.seq);
+    return address;
 }
 
 pub const Configuring = struct {
@@ -325,17 +387,19 @@ pub const SubmitMessage = struct {
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(t: *const SubmitMessage) transition.Owner {
+        if (t.input.plan) |plan| return plan.owner();
         return transition.ownerOf(t.input.command.session.slice());
     }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct {
+        plan: ?*CreatePlan = null,
         io: std.Io,
         served: *const provider_route.Served,
         tools: *const store_core.HostTools,
         command: *const content_custody.MessageCommand,
         committed: ?MessageCommitted,
         initial_skills: ?*const skills_domain.Initial,
-        captured: ?*const skills_domain.MessageCapture,
+        captured: ?*const skills_domain.MessageCapture = null,
         parts_saving: ?*content_parts.Saving = null,
         reply: *MessageReply,
         receipt: ?*command_reply.CreationConfiguration,
@@ -386,11 +450,7 @@ pub const SubmitMessage = struct {
             .app_records => return t.apply(r, .app_records),
             .creation => return t.apply(r, .creation),
             .catalog => return t.apply(r, .catalog),
-            .text => {
-                const applied = t.applied.?;
-                t.head = applied.head;
-                return t.admit(r, applied);
-            },
+            .text => return t.admit(r),
             .failure => return t.rejectDiagnosed(r),
             .input => return t.continueInput(r),
             .skill => return t.saveSkill(r),
@@ -402,7 +462,7 @@ pub const SubmitMessage = struct {
     }
 
     noinline fn saveSkill(t: *SubmitMessage, r: *transition.Round(SubmitMessage)) !transition.Next(SubmitMessage) {
-        try t.later.skills.save(r, r.faults());
+        if (t.input.plan) |plan| try plan.importing.save(r, r.faults()) else try t.later.skills.save(r, r.faults());
         return t.saveSkills(r);
     }
 
@@ -427,9 +487,9 @@ pub const SubmitMessage = struct {
         if (t.input.parts_saving) |saving| {
             if (try saving.step(r, t.input.io, r.faults()) != .round) return error.ContentChanged;
         }
-        readMessage(r, command, message);
+        const mode = CreatePlan.prepare(t.input.plan, r, command.key.slice(), &message.saved);
         if (command.configuration) |*configuration| {
-            try configuration_domain.prepareConfiguration(r, "", configuration, t.creation, t.input.tools);
+            try configuration_domain.prepareConfiguration(r, "", configuration, t.creation, t.input.tools, mode);
         } else {
             readTarget(r, command.session.slice(), &t.target);
             if (t.input.import_step) |own| own.queueNext(r, command.session.slice(), &t.import_next);
@@ -447,7 +507,9 @@ pub const SubmitMessage = struct {
         const message = t.reads();
         if (command.configuration != null) try t.creation.checkHost();
         switch (try classify(message_admission.Rejection, &message.saved, .message, command.session.slice(), &message.digest)) {
-            .fresh => {},
+            .fresh => if (t.input.plan) |plan| {
+                plan.sender = try plan.parent.check(t.creation);
+            },
             .conflict => return t.done(.conflict),
             .rejected => |code| {
                 t.missing = try savedMissing(&message.saved);
@@ -492,9 +554,9 @@ pub const SubmitMessage = struct {
             },
             .restore_and_admit => {
                 archive_membership.restore(r, t.head);
-                return t.admit(r, null);
+                return t.admit(r);
             },
-            .admit => return t.admit(r, null),
+            .admit => return t.admit(r),
         }
     }
 
@@ -572,6 +634,8 @@ pub const SubmitMessage = struct {
             .initial_skills = t.input.initial_skills,
             .saved = &t.later.saved,
             .receipt = t.input.receipt,
+            .reserved_ref = if (t.input.plan) |plan| plan.discovery.candidate else null,
+            .prepared_parent = if (t.input.plan) |plan| &plan.parent else null,
         };
     }
 
@@ -594,18 +658,17 @@ pub const SubmitMessage = struct {
     }
 
     noinline fn apply(t: *SubmitMessage, r: *transition.Round(SubmitMessage), ran: ?configuration_domain.ApplyRound) !transition.Next(SubmitMessage) {
-        const applied = switch (try configuration_domain.applyStep(r, &t.request(r), r.faults(), t.creation, ran)) {
+        switch (try configuration_domain.applyStep(r, &t.request(r), r.faults(), t.creation, ran)) {
             .round => |round| return .{ .round = switch (round) {
                 inline else => |tag| @field(rounds.At, @tagName(tag)),
             } },
-            .accepted => |value| value,
-            .frozen => unreachable,
-        };
-        t.applied = applied;
-        if (t.input.parts_saving != null) {
-            t.head = applied.head;
-            return t.admit(r, applied);
+            .accepted => |value| {
+                t.applied = value;
+                t.head = value.head;
+            },
+            .frozen => |value| t.input.plan.?.frozen = value,
         }
+        if (t.input.parts_saving != null) return t.admit(r);
         content_domain.lookup(r, &t.reads().text);
         return .{ .round = .text };
     }
@@ -650,8 +713,7 @@ pub const SubmitMessage = struct {
         return .commit;
     }
 
-    noinline fn admit(t: *SubmitMessage, r: *transition.Round(SubmitMessage), configured: ?*const configuration_domain.Applied) !transition.Next(SubmitMessage) {
-        _ = configured;
+    noinline fn admit(t: *SubmitMessage, r: *transition.Round(SubmitMessage)) !transition.Next(SubmitMessage) {
         t.pending = .accepted;
         if (t.input.parts_saving != null) return t.continueInput(r);
         const command = t.input.command;
@@ -662,6 +724,11 @@ pub const SubmitMessage = struct {
     noinline fn admitSaved(t: *SubmitMessage, r: *transition.Round(SubmitMessage), text_id: u64, sized: Sized) !transition.Next(SubmitMessage) {
         const command = t.input.command;
         const message = t.reads();
+        if (t.input.plan) |plan| {
+            plan.task_id = text_id;
+            plan.importing = try .init(r.declarationArena(), boundOf(t.input.captured));
+            return t.saveSkills(r);
+        }
         const configured: ?*const configuration_domain.Applied = if (command.configuration != null) t.applied.? else null;
         t.answer = .{ .accepted = true };
         const admission_id = try admitPerson(r, &t.head, command.key.slice(), text_id, &message.digest, configured, &t.answer, skillTotals(t.input.captured), sized);
@@ -672,6 +739,11 @@ pub const SubmitMessage = struct {
     }
 
     fn saveSkills(t: *SubmitMessage, r: *transition.Round(SubmitMessage)) !transition.Next(SubmitMessage) {
+        if (t.input.plan) |plan| {
+            if (plan.importing.lookupNext(r)) return .{ .round = .skill };
+            try plan.publish(r, t.input.command.key.slice(), t.reads().digest, .message);
+            return .commit;
+        }
         if (t.later.skills.lookupNext(r)) return .{ .round = .skill };
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
@@ -679,6 +751,7 @@ pub const SubmitMessage = struct {
 
     pub fn announced(t: *const SubmitMessage) ?store_core.Announcement {
         if (t.admission_id == 0) return null;
+        if (t.input.plan != null) return null;
         const callback = t.input.committed orelse return null;
         return .{ .message = .{ .callback = callback, .admission = .{
             .session = &t.head.ref,
@@ -688,6 +761,7 @@ pub const SubmitMessage = struct {
     }
 
     pub fn committed(t: *SubmitMessage) Result {
+        if (t.input.plan) |plan| if (plan.queued != null) return;
         const command = t.input.command;
         if (t.admission_id == 0) {
             t.input.reply.* = t.rejectedReply(t.rejection, false);
@@ -1562,7 +1636,7 @@ pub const StartAgent = struct {
         configuration.parent.state = .value;
         try configuration.parent.value.set(t.input.caller);
         t.creation = &r.configuring().reads;
-        try configuration_domain.prepareConfiguration(r, "", configuration, t.creation, t.input.tools);
+        try configuration_domain.prepareConfiguration(r, "", configuration, t.creation, t.input.tools, .local);
         return .{ .round = .facts };
     }
 
@@ -1738,18 +1812,20 @@ pub const Configure = struct {
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(t: *const Configure) transition.Owner {
+        if (t.input.plan) |plan| return plan.owner();
         return transition.ownerOf(t.input.command.session.slice());
     }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct {
+        plan: ?*CreatePlan = null,
         io: std.Io,
         served: *const provider_route.Served,
         tools: *const store_core.HostTools,
         command: *const content_custody.ConfigureCommand,
-        preset: ?*const configuration_domain.PresetDecision,
+        preset: ?*const configuration_domain.PresetDecision = null,
         initial_skills: ?*const skills_domain.Initial,
-        reload_capture: ?*const skills_domain.Capture,
-        allocator: std.mem.Allocator,
+        reload_capture: ?*const skills_domain.Capture = null,
+        allocator: std.mem.Allocator = std.heap.c_allocator,
         committed: ?Store.CreationCommitted,
         reply: *configuration_domain.ConfigureReply,
         receipt: ?*command_reply.CreationConfiguration,
@@ -1772,7 +1848,6 @@ pub const Configure = struct {
     reloaded: ?skills_domain.Result = null,
     outcome: content_domain.Import = undefined,
     memory: ?std.heap.ArenaAllocator = null,
-    parent_text: [256]u8 = undefined,
     later: union {
         saved: tool_set.SavedSelection,
         failure: skills_domain.ImportingFailure,
@@ -1812,8 +1887,8 @@ pub const Configure = struct {
         scratch.command = .{ .configure = undefined };
         t.reads = &scratch.reads;
         t.state = &scratch.command.configure;
-        lookupCommand(r, command.key.slice(), &t.state.saved);
-        try configuration_domain.prepareConfiguration(r, command.session.slice(), &command.configuration, t.reads, t.input.tools);
+        const mode = CreatePlan.prepare(t.input.plan, r, command.key.slice(), &t.state.saved);
+        try configuration_domain.prepareConfiguration(r, command.session.slice(), &command.configuration, t.reads, t.input.tools, mode);
         if (command.session.len != 0) {
             readTarget(r, command.session.slice(), &t.target);
             if (t.input.import_step) |own| own.queueNext(r, command.session.slice(), &t.import_next);
@@ -1828,7 +1903,9 @@ pub const Configure = struct {
         const saved = &t.state.saved;
         configuration_domain.configureDigest(command, t.input.preset, saved, &t.state.digest);
         switch (try classify(configuration_admission.Rejection, saved, .configure, command.session.slice(), &t.state.digest)) {
-            .fresh => {},
+            .fresh => if (t.input.plan) |plan| {
+                plan.sender = try plan.parent.check(reads);
+            },
             .conflict => return t.done(.conflict),
             .accepted => |existing| {
                 if (existing.created and t.input.receipt != null) {
@@ -1897,6 +1974,8 @@ pub const Configure = struct {
             .initial_skills = t.input.initial_skills,
             .saved = &t.later.saved,
             .receipt = t.input.receipt,
+            .reserved_ref = if (t.input.plan) |plan| plan.discovery.candidate else null,
+            .prepared_parent = if (t.input.plan) |plan| &plan.parent else null,
         };
     }
 
@@ -1916,7 +1995,12 @@ pub const Configure = struct {
                 inline else => |tag| @field(rounds.At, @tagName(tag)),
             } },
             .accepted => |value| value,
-            .frozen => unreachable,
+            .frozen => |value| {
+                const plan = t.input.plan.?;
+                plan.frozen = value;
+                try plan.publish(r, t.input.command.key.slice(), t.state.digest, .configure);
+                return .commit;
+            },
         };
         t.applied = applied;
         const command = t.input.command;
@@ -1981,7 +2065,7 @@ pub const Configure = struct {
 
     fn refuse(t: *Configure, r: *transition.Round(Configure), code: configuration_admission.Rejection, diagnostic: ?[]const u8) !transition.Next(Configure) {
         t.rejection = code;
-        const bytes = diagnostic orelse if (t.reads.parent_failure) |parent| parent.text(&t.parent_text, "created") else return t.reject(r, null);
+        const bytes = diagnostic orelse if (t.reads.parent_failure) |parent| parent.text(try r.declarationArena().create([256]u8), "created") else return t.reject(r, null);
         t.later = .{ .failure = .{ .bytes = bytes } };
         t.later.failure.lookup(r);
         return .{ .round = .failure };
@@ -2003,11 +2087,13 @@ pub const Configure = struct {
 
     pub fn announced(t: *const Configure) ?store_core.Announcement {
         if (t.rejection != null or t.reloaded != null or t.input.command.session.len != 0) return null;
+        if (t.input.plan != null) return null;
         const callback = t.input.committed orelse return null;
         return .{ .creation = .{ .callback = callback, .session = t.applied.?.session.slice() } };
     }
 
     pub fn committed(t: *const Configure) Result {
+        if (t.input.plan) |plan| if (plan.queued != null) return;
         const command = t.input.command;
         t.input.reply.* = if (t.rejection) |code|
             .{ .rejected = .{ .replayed = false, .code = code, .message = t.reads.missingTool(code), .missing = if (code == .missing_settings) t.reads.missing.? else null } }

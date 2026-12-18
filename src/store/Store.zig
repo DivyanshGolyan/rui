@@ -1344,6 +1344,97 @@ pub const Store = struct {
         return self.noteControl(transition.apply(self, command_domain.ArchiveSession, .{ .command = command }, faults) catch .infrastructure_failure);
     }
 
+    pub const ClientCreation = struct {
+        input: union(enum) {
+            configure: struct { command: *const content_custody.ConfigureCommand, preset: ?*const configuration_domain.PresetDecision = null },
+            message: struct { command: *const content_custody.MessageCommand, captured: ?*const skills_domain.MessageCapture = null, parts: ?@import("../InputCapture.zig").Loan = null },
+        },
+        initial_skills: ?*const skills_domain.Initial = null,
+        receipt: ?*command_reply.CreationConfiguration = null,
+
+        pub const Reply = union(enum) { configure: ConfigureReply, message: MessageReply };
+    };
+
+    pub fn createClient(self: *Store, client: ClientCreation, faults: Faults) error{OutOfMemory}!ClientCreation.Reply {
+        return self.queue().run(createClientHeld, .{ self, &client, faults }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return switch (client.input) {
+                .configure => .{ .configure = .infrastructure_failure },
+                .message => .{ .message = .infrastructure_failure },
+            },
+        };
+    }
+
+    fn createClientHeld(self: *Store, client: *const ClientCreation, faults: Faults) !ClientCreation.Reply {
+        var plan: command_domain.CreatePlan = undefined;
+        if (try self.prepareClientHeld(client, &plan)) |pending| {
+            try self.deliverCreateHeld(pending, null, null, .{});
+            if (try self.prepareClientHeld(client, &plan) != null) return error.CorruptStore;
+        }
+        var reply: ClientCreation.Reply = undefined;
+        try self.publishClientHeld(client, &plan, &reply, faults);
+        const address = plan.queued orelse return reply;
+        var projection: command_domain.CreateProjection = .{ .configuration = client.receipt };
+        try self.deliverCreateHeld(address, null, &projection, faults);
+        return switch (projection.result) {
+            .configure => |accepted| .{ .configure = .{ .accepted = accepted } },
+            .message => |accepted| .{ .message = .{ .accepted = accepted } },
+            .agent, .aborted => return error.CorruptStore,
+        };
+    }
+
+    fn prepareClientHeld(self: *Store, client: *const ClientCreation, plan: *command_domain.CreatePlan) !?peer.Address {
+        try self.settle();
+        std.debug.assert(self.shard().batch == .none);
+        const config = switch (client.input) {
+            .configure => |input| &input.command.configuration,
+            .message => |input| if (input.command.configuration) |*config| config else return error.InvalidSession,
+        };
+        if (config.parent.state != .value or !session_id.valid(config.parent.value.slice())) return error.InvalidSession;
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: EdgeReadAccess = .open(&entry);
+        defer access.deinit();
+        switch (client.input) {
+            inline else => |input, tag| {
+                if (input.command.session.len != 0) return error.InvalidSession;
+                return entry.finish(Ordinary.none, plan.discover(&access, self.io, self.hostTools().set_id, config.parent.value.slice()[0..session_id.bytes].*, input.command.key.slice(), @field(creation_domain.Source, @tagName(tag))));
+            },
+        }
+    }
+
+    fn publishClientHeld(self: *Store, client: *const ClientCreation, plan: *command_domain.CreatePlan, reply: *ClientCreation.Reply, faults: Faults) !void {
+        switch (client.input) {
+            inline else => |input, tag| {
+                const T = if (tag == .configure) command_domain.Configure else command_domain.SubmitMessage;
+                reply.* = @unionInit(ClientCreation.Reply, @tagName(tag), undefined);
+                var saving: content_parts.Saving = undefined;
+                var args: T.Input = .{
+                    .io = self.io,
+                    .served = self.servedSet(),
+                    .tools = self.hostTools(),
+                    .command = input.command,
+                    .plan = plan,
+                    .committed = null,
+                    .initial_skills = client.initial_skills,
+                    .receipt = client.receipt,
+                    .reply = &@field(reply, @tagName(tag)),
+                };
+                if (tag == .configure) {
+                    args.preset = input.preset;
+                } else {
+                    args.captured = input.captured;
+                    if (input.parts) |loan| {
+                        saving = try .init(.{ .captured = loan });
+                        args.parts_saving = &saving;
+                    }
+                }
+                try transition.apply(self, T, args, faults);
+            },
+        }
+        try self.settle();
+    }
+
     const ReceiveCreate = command_domain.ReceiveCreate;
     const CreateMode = union(enum) { receive, abort, delivery: u64, pending: *const peer.Envelope };
 
@@ -1361,25 +1452,26 @@ pub const Store = struct {
             defer access.deinit();
             try entry.finish(Ordinary.none, command_domain.pendingCreate(&access, &self.identities().discovery, &mail));
         }
-        if (mail) |*pending| try self.deliverCreateHeld(pending, .{});
+        if (mail) |*pending| try self.deliverCreateHeld(pending.address(), pending, null, .{});
     }
 
     pub fn deliverCreate(self: *Store, mail: *const peer.Envelope, faults: Faults) !void {
-        return self.queue().run(deliverCreateHeld, .{ self, mail, faults });
+        return self.queue().run(deliverCreateHeld, .{ self, mail.address(), mail, null, faults });
     }
 
-    fn deliverCreateHeld(self: *Store, requested: *const peer.Envelope, faults: Faults) !void {
+    fn deliverCreateHeld(self: *Store, address: peer.Address, requested: ?*const peer.Envelope, projection: ?*command_domain.CreateProjection, faults: Faults) !void {
         errdefer self.loss().fence(&self.fenced);
         try self.settle();
         std.debug.assert(self.shard().batch == .none);
-        const key = try command_domain.CreateIdentity.mailKey(requested);
         var head: ?peer.Envelope = null;
-        try self.nextDeliveryHeld(requested.address(), &head);
+        try self.nextDeliveryHeld(address, &head);
         const mail = if (head) |*value| value else {
-            const saved = try self.readReceiptHeld(requested, null) orelse return error.CorruptStore;
+            const saved = try self.readReceiptHeld(requested orelse return error.CorruptStore, null) orelse return error.CorruptStore;
             return self.verifyCreateHeld(&saved);
         };
-        if (!std.meta.eql(mail.row, requested.row)) return error.CorruptStore;
+        if (!std.meta.eql(address, mail.address())) return error.CorruptStore;
+        if (requested) |expected| if (!std.meta.eql(mail.row, expected.row)) return error.CorruptStore;
+        const key = try command_domain.CreateIdentity.mailKey(mail);
         var arena: std.heap.ArenaAllocator = .init(std.heap.c_allocator);
         defer arena.deinit();
         const input = try self.prepareCreateHeld(key, .{ .pending = mail }, arena.allocator());
@@ -1387,7 +1479,7 @@ pub const Store = struct {
             _ = try self.receiveCreateHeld(input, faults);
             try self.settle();
         }
-        const receipt = try self.readReceiptHeld(mail, null) orelse return error.CorruptStore;
+        const receipt = try self.readReceiptHeld(mail, projection) orelse return error.CorruptStore;
         _ = try self.completeCreateHeld(receipt, faults);
     }
 
@@ -1475,6 +1567,8 @@ pub const Store = struct {
     }
 
     pub const CreateForTesting = if (@import("builtin").is_test) struct {
+        pub const prepareClient = prepareClientHeld;
+        pub const publishClient = publishClientHeld;
         pub const discover = discoverCreate;
         pub const prepare = prepareCreate;
         pub const write = writeCreate;

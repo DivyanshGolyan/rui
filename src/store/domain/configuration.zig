@@ -348,17 +348,64 @@ pub const creation_hint = rsql.Read(.{
     .cardinality = .optional,
 });
 
-const parent_settings = rsql.Read(.{
-    .loop_debt = true,
-    .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("parent") ++ ",parent.created_seq,parent.workspace,parent.provider,parent.permission_mode,parent.app_lane," ++
-        "(SELECT m.metadata_content_id FROM session_revision m WHERE m.session_ref=parent.session_ref AND m.revision=parent.revision) AS metadata_id," ++
-        history_import_domain.importingSql("parent.session_ref") ++ " AS importing,parent.discover_mcp,parent.follow_defaults," ++
-        "EXISTS(SELECT 1 FROM session lane WHERE lane.session_ref=parent.app_lane AND lane.app_tool_set_id IS NOT NULL) AS lane_apps FROM session parent JOIN session_state parent_state ON parent_state.session_ref=parent.session_ref WHERE parent.session_ref=?1 " ++
-        "AND parent.archive_seq IS NULL",
+const ParentSettings = struct { head: rsql.SessionHead, created_seq: rsql.Positive, workspace: *Bounded(workspace_path.max_bytes), provider: connection.Name, permission_mode: u8, app_lane: *Bounded(session_id.bytes), metadata_id: ?i64, importing: bool, discover_mcp: ?bool, follow_defaults: ?bool, lane_apps: bool };
+
+fn parentSettings(comptime split: bool) type {
+    return rsql.Read(.{
+        .loop_debt = true,
+        .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("parent") ++ ",parent.created_seq,parent.workspace,parent.provider,parent.permission_mode,parent.app_lane," ++
+            "(SELECT m.metadata_content_id FROM session_revision m WHERE m.session_ref=parent.session_ref AND m.revision=parent.revision) AS metadata_id," ++
+            history_import_domain.importingSql("parent.session_ref") ++ " AS importing,parent.discover_mcp,parent.follow_defaults," ++
+            (if (split) "0" else "EXISTS(SELECT 1 FROM session lane WHERE lane.session_ref=parent.app_lane AND lane.app_tool_set_id IS NOT NULL)") ++ " AS lane_apps FROM session parent JOIN session_state parent_state ON parent_state.session_ref=parent.session_ref WHERE parent.session_ref=?1 " ++
+            "AND parent.archive_seq IS NULL",
+        .Args = struct { session: []const u8 },
+        .Row = ParentSettings,
+        .cardinality = .optional,
+    });
+}
+
+const parent_identity = rsql.Read(.{
+    .sql = "SELECT created_seq,workspace_key,app_lane FROM session WHERE session_ref=?1 AND archive_seq IS NULL",
     .Args = struct { session: []const u8 },
-    .Row = struct { head: rsql.SessionHead, created_seq: rsql.Positive, workspace: *Bounded(workspace_path.max_bytes), provider: connection.Name, permission_mode: u8, app_lane: *Bounded(session_id.bytes), metadata_id: ?i64, importing: bool, discover_mcp: ?bool, follow_defaults: ?bool, lane_apps: bool },
+    .Row = struct { created_seq: u64, workspace_key: u64, app_lane: Bounded(session_id.bytes) },
     .cardinality = .optional,
 });
+const lane_identity = rsql.Read(.{
+    .sql = "SELECT created_seq,app_tool_set_id FROM session WHERE session_ref=?1",
+    .Args = struct { session: []const u8 },
+    .Row = struct { created_seq: rsql.Positive, app_tool_set_id: ?u64 },
+    .cardinality = .one,
+});
+
+pub const PreparedParent = struct {
+    ref: [session_id.bytes]u8,
+    identity: parent_identity.Result = null,
+    lane: lane_identity.Row = undefined,
+    apps: tool_set.LaneApps = .{},
+    host: u64,
+
+    pub fn prepare(parent: *PreparedParent, a: anytype) !Birth {
+        a.read(parent_identity, .{ .session = &parent.ref }, &parent.identity);
+        try a.run();
+        if (parent.identity) |*found| {
+            const lane = found.app_lane.slice();
+            a.read(lane_identity, .{ .session = lane }, &parent.lane);
+            parent.apps.queue(a, lane, parent.host);
+        }
+        return .{ .ref = parent.ref, .seq = if (parent.identity) |found| found.created_seq else 0 };
+    }
+
+    pub fn check(parent: *const PreparedParent, reads: *ConfigurationReads) !?rsql.SessionHead {
+        if (reads.parent_found.get() != (parent.identity != null)) return error.CorruptStore;
+        const expected = parent.identity orelse return null;
+        const current = &reads.inherited;
+        if (!std.mem.eql(u8, &current.head.ref, &parent.ref) or current.created_seq.get() != expected.created_seq or
+            current.head.workspace_key.get() != expected.workspace_key or !expected.app_lane.eql(reads.parent_lane.slice()) or
+            reads.host.id != parent.host or (parent.apps.set != 0 and parent.apps.set != parent.lane.app_tool_set_id)) return error.CorruptStore;
+        reads.inherited.lane_apps = parent.lane.app_tool_set_id != null;
+        return current.head;
+    }
+};
 
 pub const ParentFailure = struct {
     code: configuration_admission.Rejection,
@@ -382,10 +429,12 @@ pub const ParentFailure = struct {
     }
 };
 
-fn prepareParent(a: anytype, reference: []const u8, reads: *ConfigurationReads) void {
+fn prepareParent(a: anytype, reference: []const u8, reads: *ConfigurationReads, split: bool) void {
     reads.inherits_parent = true;
     reads.inherited = .{ .head = undefined, .created_seq = undefined, .workspace = &reads.next.workspace, .provider = undefined, .permission_mode = undefined, .app_lane = &reads.parent_lane, .metadata_id = null, .importing = undefined, .discover_mcp = undefined, .follow_defaults = undefined, .lane_apps = undefined };
-    a.readInto(parent_settings, .{ .session = reference }, &reads.inherited, &reads.parent_found);
+    switch (split) {
+        inline else => |prepared| a.readInto(parentSettings(prepared), .{ .session = reference }, &reads.inherited, &reads.parent_found),
+    }
     reads.parent_names = .{
         .tools = NameSelection.init(&reads.saved_tools, null),
         .loaded = NameSelection.init(&reads.saved_loaded, null),
@@ -475,7 +524,7 @@ pub const ConfigurationReads = struct {
     saved_loaded: command_input.ToolsField = undefined,
     creator: ?[session_id.bytes]u8 = null,
     inherits_parent: bool = false,
-    inherited: parent_settings.Row = undefined,
+    inherited: ParentSettings = undefined,
     parent_lane: Bounded(session_id.bytes) = .{},
     parent_found: store_access.Found = .missing,
     parent_names: struct { tools: NameSelection, loaded: NameSelection } = undefined,
@@ -759,13 +808,16 @@ pub fn readSaved(a: anytype, session_ref: []const u8, current: *CurrentConfigura
     a.readInto(saved_session, .{ .session = session_ref }, current, found);
 }
 
-pub noinline fn prepareConfiguration(a: anytype, session: []const u8, configuration: *const content_custody.Configuration, reads: *ConfigurationReads, host: *const store_core.HostTools) !void {
+pub const Preparation = enum { local, split, replay };
+
+pub noinline fn prepareConfiguration(a: anytype, session: []const u8, configuration: *const content_custody.Configuration, reads: *ConfigurationReads, host: *const store_core.HostTools, mode: Preparation) !void {
     reads.* = .{ .next = .{ .workspace = .{ .len = 0 }, .model = .{ .len = 0 } } };
     const creating = session.len == 0;
     reads.configuration.init(configuration);
     reads.host.prepare(a, host, &configuration.tools);
+    if (mode == .replay) return;
     if (!creating) readSaved(a, session, &reads.next, &reads.found);
-    if (creating and configuration.parent.state == .value) prepareParent(a, configuration.parent.value.slice(), reads);
+    if (creating and configuration.parent.state == .value) prepareParent(a, configuration.parent.value.slice(), reads, mode == .split);
     const instructions: ?*content_domain.Import = if (configuration.instructions.state == .value) requested: {
         reads.instructions = content_domain.sealedIdentity(&configuration.instructions);
         break :requested &reads.instructions;
@@ -931,6 +983,7 @@ pub const Request = struct {
     declarations: std.mem.Allocator,
     parent_creation: ParentCreation = .configure,
     reserved_ref: ?[session_id.bytes]u8 = null,
+    prepared_parent: ?*const PreparedParent = null,
     receipt: ?*command_reply.CreationConfiguration = null,
 };
 
@@ -1067,6 +1120,10 @@ fn validateRequest(a: anytype, request: *const Request, reads: *ConfigurationRea
         if (configuration.tools.state == .omitted) configuration.tools = &reads.saved_tools;
     }
     if (!namesLaneTool(try reads.host.checked(), configuration.tools)) return validateLane(a, request, reads);
+    if (request.prepared_parent) |parent| {
+        reads.lane = parent.apps;
+        return validateLane(a, request, reads);
+    }
     const app_lane: ?[]const u8 = if (next.app_lane) |*ref| ref.slice() else null;
     if (configure_shape.laneToCheck(creating, reads.parent_lane.slice(), app_lane)) |ref| reads.lane.queue(a, ref, request.tools.set_id);
     return .{ .round = .lane };
@@ -1665,7 +1722,7 @@ fn finishCreation(a: anytype, request: *const Request, faults: Faults, reads: *C
     const head = try creation.install(a);
     if (creation.parent) |*parent| {
         a.grant(.child_registration, &parent.ref);
-        @import("peer.zig").Children.register(a, &parent.ref, &creation.birth.ref, creation.birth.seq);
+        @import("peer.zig").Children.register(a, &parent.ref, parent.seq, &creation.birth.ref, creation.birth.seq);
         (try a.positions(reads.inherited.head)).event(.child_started);
     }
     try accept(reads, head, &creation.birth.ref);

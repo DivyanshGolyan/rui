@@ -7,22 +7,30 @@ const Id = @import("../../change_ring.zig").Id;
 const Ref = Bounded(session_id.bytes);
 
 const attach = rsql.Write(.{
-    .sql = "INSERT INTO session_child(sender_ref,sender_seq,child_ref,child_seq) SELECT session_ref,created_seq,?2,?3 FROM session WHERE session_ref=?1",
-    .Args = struct { parent: []const u8, child: []const u8, created_seq: u64 },
+    .sql = "INSERT INTO session_child(sender_ref,sender_seq,child_ref,child_seq) SELECT session_ref,created_seq,?2,?3 FROM session WHERE session_ref=?1 AND created_seq=?4",
+    .Args = struct { parent: []const u8, child: []const u8, created_seq: u64, parent_seq: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
 const active_children = " FROM session_child c WHERE c.retired=0 AND c.sender_ref=";
 
-const insert_action_mail = rsql.Write(.{
+const insert_mail = rsql.Write(.{
     .sql = "INSERT INTO session_outbox(sender_ref,sender_seq,target_ref,target_seq,outbox_id,origin_ref,origin_seq,cause_position,kind) " ++
         "VALUES(?1,?2,?3,?4,?5,?1,?2,?6,?7)",
-    .Args = struct { sender: Ref, sender_seq: u64, target: Ref, target_seq: u64, id: u64, action: u64, kind: Kind },
+    .Args = struct { sender: Ref, sender_seq: u64, target: Ref, target_seq: u64, id: u64, cause: u64, kind: Kind },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
 pub fn queueMessage(r: anytype, address: Address, action: u64) void {
-    r.write(insert_action_mail, .{ .sender = address.sender, .sender_seq = address.sender_seq, .target = address.target, .target_seq = address.target_seq, .id = address.id, .action = action, .kind = .message });
+    queueMail(r, address, action, .message);
+}
+
+pub fn queueCreate(r: anytype, address: Address, cause: u64) void {
+    queueMail(r, address, cause, .create);
+}
+
+fn queueMail(r: anytype, address: Address, cause: u64, kind: Kind) void {
+    r.write(insert_mail, .{ .sender = address.sender, .sender_seq = address.sender_seq, .target = address.target, .target_seq = address.target_seq, .id = address.id, .cause = cause, .kind = kind });
 }
 
 const send = rsql.Write(.{
@@ -462,8 +470,8 @@ const Owed = struct {
 };
 
 pub const Children = struct {
-    pub fn register(a: anytype, parent: *const [session_id.bytes]u8, child: *const [session_id.bytes]u8, created_seq: u64) void {
-        a.write(attach, .{ .parent = parent, .child = child, .created_seq = created_seq });
+    pub fn register(a: anytype, parent: *const [session_id.bytes]u8, parent_seq: u64, child: *const [session_id.bytes]u8, created_seq: u64) void {
+        a.write(attach, .{ .parent = parent, .child = child, .created_seq = created_seq, .parent_seq = parent_seq });
     }
 
     pub fn countSql(comptime parent: []const u8, comptime birth: []const u8) []const u8 {
