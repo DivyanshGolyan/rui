@@ -1731,8 +1731,13 @@ const presentation_failure = @import("failure_presentation.zig");
 pub const ErrorCopy = struct {
     session: [@import("session_id.zig").bytes]u8,
     explanation: presentation_failure.Explanation,
+    previous_failure: ?u64 = null,
+    failed_updates: u16 = 1,
+
+    pub const count_text = "{d} failed timer updates in this part of the conversation";
 
     pub fn write(self: ErrorCopy, writer: *std.Io.Writer) !void {
+        if (self.failed_updates > 1) try writer.print(count_text ++ ". Latest update:\n", .{self.failed_updates});
         try self.explanation.writeCopy(writer, self.session);
     }
 };
