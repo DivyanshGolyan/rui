@@ -1021,16 +1021,15 @@ pub const ActivityQuery = struct {
         const request = t.request;
         const page = t.page;
         const session = request.session.slice();
-        switch (ran) {
-            null => {
-                page.* = .{ .end = 0, .direction = request.direction, .work = .{ .workspace = .{ .len = 0 } } };
-                s.* = .{ .work = .{ .session = session } };
-                s.session.workspace = &page.work.workspace;
-                r.readInto(page_session, .{ .session = session }, &s.session, &s.found);
-                r.read(activity_sequence_guard, .{ .session = session }, &s.guard);
-                _ = s.work.queue(r);
-                return .{ .round = .session };
-            },
+        switch (ran orelse {
+            page.* = .{ .end = 0, .direction = request.direction, .work = .{ .workspace = .{ .len = 0 } } };
+            s.* = .{ .work = .{ .session = session } };
+            s.session.workspace = &page.work.workspace;
+            r.readInto(page_session, .{ .session = session }, &s.session, &s.found);
+            r.read(activity_sequence_guard, .{ .session = session }, &s.guard);
+            _ = s.work.queue(r);
+            return .{ .round = .session };
+        }) {
             .session => return t.queueRows(r),
             .rows => {
                 if (request.ordinal != null and try t.cursor(r)) return .{ .round = .rows };

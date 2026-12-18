@@ -613,8 +613,7 @@ pub fn PickWork(comptime runner: tool_defs.Runner) type {
             const ready = &t.store.identities().ready;
             const scratch = t.scratch;
             const selection = &scratch.selection;
-            switch (ran) {
-                null => return t.pick(r, .pick),
+            switch (ran orelse return t.pick(r, .pick)) {
                 .refresh => {
                     try ready.settle(scratch.refresh, t.store.servedSet());
                     scratch.refresh = null;

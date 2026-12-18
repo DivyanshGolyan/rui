@@ -1487,20 +1487,7 @@ pub const EntryQuery = struct {
     pub fn step(t: *EntryQuery, r: *transition.Round(EntryQuery), ran: ?rounds.At) !transition.Next(EntryQuery) {
         const view = t.view;
         const after_position = t.after;
-        const ordinary = switch (ran) {
-            null => found: {
-                std.debug.assert(view.outputs_validated and view.active_tool_group_source_id == null);
-                if (view.read_ahead) {
-                    if (view.scan_after == after_position) view.read_ahead = false else dropReadAhead(view);
-                } else if (after_position < view.scan_after) view.entries_end = 0;
-                view.scan_after = after_position;
-                if (needsBatch(view, after_position)) {
-                    t.batch.?.queue(r, view, keysOf(view), view.aheadWalk(), after_position, .seek);
-                    return .{ .round = .entries };
-                }
-                t.batch = null;
-                break :found bufferedEntry(view, after_position);
-            },
+        const ordinary = (if (ran) |at| switch (at) {
             .entries => found: {
                 const batch = t.batch.?;
                 t.batch = null;
@@ -1508,7 +1495,19 @@ pub const EntryQuery = struct {
                 break :found if (view.entries_end == 0) null else &view.entries[0];
             },
             .resolution => return .{ .done = try t.resolved() },
-        } orelse return .{ .done = null };
+        } else found: {
+            std.debug.assert(view.outputs_validated and view.active_tool_group_source_id == null);
+            if (view.read_ahead) {
+                if (view.scan_after == after_position) view.read_ahead = false else dropReadAhead(view);
+            } else if (after_position < view.scan_after) view.entries_end = 0;
+            view.scan_after = after_position;
+            if (needsBatch(view, after_position)) {
+                t.batch.?.queue(r, view, keysOf(view), view.aheadWalk(), after_position, .seek);
+                return .{ .round = .entries };
+            }
+            t.batch = null;
+            break :found bufferedEntry(view, after_position);
+        }) orelse return .{ .done = null };
         if (ordinary.tool_group_source) |source| {
             view.active_tool_group_source_id = source;
             view.active_tool_group_count = 0;

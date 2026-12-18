@@ -185,24 +185,33 @@ fn scalarArgs(level: *const Level) Args {
     return out;
 }
 
-pub fn reconcile(a: anytype, changed: []const rsql.SessionHead) !void {
-    std.debug.assert(changed.len > 0 and changed.len <= obligation_rule.max_chains);
-    var chains: [obligation_rule.max_chains]obligation_rule.Chain = undefined;
-    for (chains[0..changed.len], changed) |*chain, *head| chain.* = .start(head.ref);
-    while (true) {
-        var level = Level.gather(chains[0..changed.len]);
-        if (level.count == 0) return;
-        a.readEach(facts, scalarArgs(&level), level.count, &level);
-        try a.stepQueued();
-        for (level.rows[0..level.count]) |*row| {
+pub const Walk = struct {
+    chains: [obligation_rule.max_chains]obligation_rule.Chain = undefined,
+    len: usize = 0,
+    level: Level = undefined,
+
+    pub fn add(self: *Walk, head: rsql.SessionHead) void {
+        self.chains[self.len] = .start(head.ref);
+        self.len += 1;
+    }
+
+    pub fn queue(self: *Walk, a: anytype) bool {
+        self.level = .gather(self.chains[0..self.len]);
+        if (self.level.count == 0) return false;
+        a.readEach(facts, scalarArgs(&self.level), self.level.count, &self.level);
+        return true;
+    }
+
+    pub fn settle(self: *Walk, a: anytype) !void {
+        for (self.level.rows[0..self.level.count]) |*row| {
             const found = if (row.*) |*each| each else continue;
             a.obligationTouch(found.session);
             const update = decide(found) orelse continue;
             a.write(set_since, .{ .session = found.session, .since = update.since });
         }
-        try level.advance(chains[0..changed.len]);
+        try self.level.advance(self.chains[0..self.len]);
     }
-}
+};
 
 const Update = struct { since: ?u64 };
 
@@ -262,48 +271,72 @@ pub const ReconcileSet = struct {
         .cardinality = .each,
     });
 
-    const SetLevel = LevelFor(Read.Row, Read.Args.max);
+    const Changes = @import("../access.zig").HeadChange.ObligationStatement.Args.Buffer;
+    pub const Edges = struct {
+        level: LevelFor(edge_facts.Row, Read.Args.max) = .{},
+        batch: Read.Args.Buffer = .{},
+        changes: Changes = .{},
+        mail: peer.Snapshots = .{},
+    };
+    pub const WalkSet = struct {
+        chains: [Read.Args.max]obligation_rule.Chain = undefined,
+        len: usize,
+        level: LevelFor(Read.Row, Read.Args.max) = undefined,
+        batch: Read.Args.Buffer = .{},
+        changes: Changes = .{},
 
-    pub fn run(writer: anytype, keys: []const change_ring.Id, comptime Write: type) !void {
-        if (keys.len == 0) return;
-        var storage: [Read.Args.max]obligation_rule.Chain = undefined;
-        const chains = storage[0..keys.len];
-        for (chains, keys) |*chain, key| chain.* = .start(key);
-        while (true) {
-            var level = SetLevel.gather(chains);
-            if (level.count == 0) return;
-            try reconcileLevel(Read, writer, &level, Write);
-            try level.advance(chains);
+        pub fn start(self: *WalkSet, keys: []const change_ring.Id) void {
+            self.len = keys.len;
+            for (self.chains[0..self.len], keys) |*chain, key| chain.* = .start(key);
         }
+
+        pub fn queue(self: *WalkSet, writer: anytype) bool {
+            self.level = .gather(self.chains[0..self.len]);
+            if (self.level.count == 0) return false;
+            queueLevel(Read, writer, self);
+            return true;
+        }
+
+        pub fn settle(self: *WalkSet, writer: anytype, comptime Write: type) !void {
+            const crossing = writer.cross(.ancestor_reconcile);
+            defer _ = writer.cross(crossing);
+            try settleLevel(Read, writer, self, Write);
+            try self.level.advance(self.chains[0..self.len]);
+        }
+    };
+
+    pub fn queueEdges(writer: anytype, level: *Edges, keys: []const change_ring.Id) void {
+        for (keys) |key| level.level.add(key);
+        queueLevel(edge_facts, writer, level);
     }
 
-    pub fn fromEdges(writer: anytype, keys: []const change_ring.Id, comptime Write: type) !void {
-        if (keys.len == 0) return;
-        var level: LevelFor(edge_facts.Row, Read.Args.max) = .{};
-        for (keys) |key| level.add(key);
-        try reconcileLevel(edge_facts, writer, &level, Write);
+    pub fn settleEdges(writer: anytype, level: *Edges, comptime Write: type) !void {
+        try settleLevel(edge_facts, writer, level, Write);
     }
 
-    fn reconcileLevel(comptime Source: type, writer: anytype, level: anytype, comptime Write: type) !void {
-        var batch: Read.Args.Buffer = .{};
+    fn queueLevel(comptime Source: type, writer: anytype, state: anytype) void {
+        const level = &state.level;
+        const batch = &state.batch;
+        batch.* = .{};
         for (level.places[0..level.count], 0..) |place, i| batch.add(.{ .id = i, .session = place });
         writer.readEach(Source, batch.args(), batch.count, level);
-        try writer.stepQueued();
+    }
 
-        var changes: Write.Args.Buffer = .{};
-        var mail: peer.Snapshots = .{};
+    fn settleLevel(comptime Source: type, writer: anytype, state: anytype, comptime Write: type) !void {
+        const level = &state.level;
+        const changes = &state.changes;
+        changes.* = .{};
         for (level.rows[0..level.count], level.places[0..level.count], 0..) |*row, *place, i| {
             const found = if (row.*) |*each| each else if (Source == edge_facts) return error.CorruptStore else continue;
             if (found.id != i) return error.CorruptStore;
             writer.store.touchedSessions().touch(place, found.workspace_key.get());
             const update = decide(found) orelse continue;
             changes.add(.{ .session = place.*, .since = update.since });
-            if (Source == edge_facts) try mail.add(writer, found, update.since);
+            if (Source == edge_facts) try state.mail.add(writer, found, update.since);
         }
         if (changes.count != 0) {
             writer.writeCount(Write, changes.args(), changes.count);
-            if (Source == edge_facts) mail.publish(writer);
-            try writer.stepQueued();
+            if (Source == edge_facts) state.mail.publish(writer);
         }
     }
 };
