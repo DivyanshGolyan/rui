@@ -97,9 +97,10 @@ pub const Saving = struct {
         return content.importBytes(a, value, bytes);
     }
 
-    pub fn saveSealed(a: anytype, io: std.Io, value: *content.Import, field: *const custody.ContentField, faults: core.Faults) !u64 {
+    pub fn saveSealed(a: anytype, io: std.Io, value: *content.Import, field: *const custody.ContentField, faults: core.Faults) !?u64 {
         if (faults.content_import) return error.InjectedContentImportFailure;
-        return content.importSealed(a, io, field, value, faults);
+        if (try content.ContentCopy.pageSealed(a, io, field, value, faults)) return null;
+        return try content.importSealed(a, io, field, value, faults);
     }
 
     pub fn saveRetained(value: *const content.Import, content_id: u64, faults: core.Faults) !u64 {
@@ -155,8 +156,8 @@ pub const Saving = struct {
                 if (self.reference == .bytes) {
                     self.content_id = switch (self.source) {
                         .text => |text| switch (text) {
-                            .sealed => |field| try content.importSealed(a, io, field, &self.value, faults),
-                            .slice => |bytes| try content.importBytes(a, &self.value, bytes),
+                            .sealed => |field| try saveSealed(a, io, &self.value, field, faults) orelse return .round,
+                            .slice => |bytes| try content.ContentCopy.saveBytes(a, &self.value, bytes) orelse return .round,
                             .retained => |retained| retained: {
                                 const found = self.value.found orelse return error.CorruptStore;
                                 if (found.content_id.get() != retained.content_id) return error.CorruptStore;
@@ -164,8 +165,8 @@ pub const Saving = struct {
                             },
                         },
                         .captured => captured: {
-                            try self.select();
-                            break :captured try content.importRange(a, io, self.selected.?.range, &self.value, faults);
+                            if (self.selected == null) try self.select();
+                            break :captured try content.ContentCopy.savePart(a, io, self.selected.?.range, &self.value, faults) orelse return .round;
                         },
                     };
                     self.stage = .done;
@@ -187,7 +188,7 @@ pub const Saving = struct {
     }
 
     fn savePart(self: *Saving, a: anytype, io: std.Io, faults: core.Faults) !Step {
-        const id = try content.importRange(a, io, self.selected.?.range, &self.part, faults);
+        const id = try content.ContentCopy.savePart(a, io, self.selected.?.range, &self.part, faults) orelse return .round;
         a.write(insert_part, .{ .content_id = self.content_id, .ordinal = self.ordinal, .part_content_id = id });
         self.ordinal += 1;
         if (self.ordinal == self.source.captured.count) {

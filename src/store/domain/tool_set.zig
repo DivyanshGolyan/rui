@@ -166,24 +166,27 @@ pub fn SavingRecordsOf(comptime capacity: usize) type {
             }
         }
 
-        pub fn importTexts(saving: *Self, a: anytype) !bool {
+        pub fn importTexts(saving: *Self, a: anytype) !enum { more, lookup, done } {
+            for (saving.records, 0..) |*each, index| {
+                const description = &saving.descriptions[index];
+                const schema = &saving.schemas[index];
+                if (description.found == null) content_domain.foundPair(&saving.pairs[index], description, schema);
+                const ids = &saving.content_ids[index];
+                ids[0] = try content_domain.ContentCopy.saveBytes(a, description, each.description) orelse return .more;
+                ids[1] = try content_domain.ContentCopy.saveBytes(a, schema, each.input_schema) orelse return .more;
+            }
             var known = false;
             for (saving.records, 0..) |*each, index| {
-                content_domain.foundPair(&saving.pairs[index], &saving.descriptions[index], &saving.schemas[index]);
-                const both = saving.descriptions[index].found != null and saving.schemas[index].found != null;
-                const ids = &saving.content_ids[index];
-                ids.* = .{
-                    try content_domain.importBytes(a, &saving.descriptions[index], each.description),
-                    try content_domain.importBytes(a, &saving.schemas[index], each.input_schema),
-                };
+                const pair = saving.pairs[index];
                 saving.existing[index] = null;
-                if (both) {
+                if (pair.first != null and pair.second != null) {
+                    const ids = &saving.content_ids[index];
                     known = true;
                     const policy = storedPolicy(each);
                     a.read(lookup_record, .{ .name = each.name, .remote = each.storedRemoteName(), .owner = each.owner, .server = each.server, .replay = policy.replay, .restart_limit = policy.restart_limit, .wait_ms = policy.wait_ms, .description = ids[0], .input_schema = ids[1] }, &saving.existing[index]);
                 }
             }
-            return known;
+            return if (known) .lookup else .done;
         }
 
         pub fn insert(saving: *Self, a: anytype) !void {
@@ -202,7 +205,7 @@ pub const AppSaving = SavingRecordsOf(app_tools.max_records);
 
 pub const SaveHostToolSet = struct {
     pub const path: transition.Path = .edge;
-    pub const rounds = transition.rounds(.{ .set = .{.branch}, .texts = .{.branch}, .records = .{.branch}, .members = .{.paged} });
+    pub const rounds = transition.rounds(.{ .set = .{.branch}, .texts = .{.paged}, .records = .{.branch}, .members = .{.paged} });
     pub const round_budget = 1;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(_: *const SaveHostToolSet) transition.Owner {
@@ -249,7 +252,11 @@ pub const SaveHostToolSet = struct {
                 t.set_id = row.tool_set_id.get();
                 return .commit;
             },
-            .texts => if (try t.saving.importTexts(r)) return .{ .round = .records },
+            .texts => switch (try t.saving.importTexts(r)) {
+                .more => return .{ .round = .texts },
+                .lookup => return .{ .round = .records },
+                .done => {},
+            },
             .records => {},
             .members => return t.members(r),
         }

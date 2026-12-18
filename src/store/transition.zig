@@ -5,6 +5,7 @@ const store_core = @import("Store.zig");
 const ReconcileSet = @import("domain/session_obligation.zig").ReconcileSet;
 const store_access = @import("access.zig");
 const Store = store_core.Store;
+const ContentCopy = @import("domain/content.zig").ContentCopy;
 const Faults = store_core.Faults;
 const rsql = @import("rsql.zig");
 const metrics = @import("engine/mysql_metrics.zig");
@@ -241,6 +242,21 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             return r.get().writer.store.engine.batches();
         }
 
+        pub fn contentCopy(r: *Self) !*ContentCopy {
+            transacts("streams content");
+            const core = r.get();
+            if (core.copy) |copy| return copy;
+            const copy = try std.heap.page_allocator.create(ContentCopy);
+            copy.* = .{};
+            core.copy = copy;
+            return copy;
+        }
+
+        pub fn chunkFits(r: *Self, id: u64, index: u64, n: usize) !bool {
+            transacts("streams content");
+            return r.get().writer.chunkFits(id, index, n);
+        }
+
         pub fn contentSink(r: *Self, content_id: u64, length: u64) !store_access.ContentSink {
             transacts("streams content");
             return r.get().writer.contentSink(content_id, length);
@@ -302,6 +318,8 @@ fn Core(comptime R: type, comptime commit: Commit, comptime Guards: type, compti
     const reads_outside = (begin orelse 1) > 0;
     return struct {
         const Self = @This();
+        const reads_raw = std.mem.findScalar(Kind, &R.kinds, .raw) != null;
+        const pages = commit == .transaction and std.mem.findScalar(Kind, &R.kinds, .paged) != null;
         reader: if (reads_outside) *store_access.AccessOn(path, .read, error{}) else void,
         writer: switch (commit) {
             .none => void,
@@ -311,7 +329,8 @@ fn Core(comptime R: type, comptime commit: Commit, comptime Guards: type, compti
         edges: if (commit == .transaction and store_core.Ordinary.contains(Guards, error.SetCountMiss)) ?ReconcileSet.Edges else void,
         faults: Faults,
         last: ?R.At = null,
-        raw: ?struct { content_id: u64, offset: u64, destination: []u8 } = null,
+        copy: if (pages) ?*ContentCopy else void,
+        raw: if (reads_raw) ?struct { content_id: u64, offset: u64, destination: []u8 } else void,
 
         fn opened(core: *const Self) bool {
             return round_order.opened(begin, if (core.last) |last| @backingInt(last) else null);
@@ -474,7 +493,8 @@ pub fn Run(comptime T: type) type {
             };
             r.core.faults = faults;
             r.core.last = null;
-            r.core.raw = null;
+            if (State.reads_raw) r.core.raw = null;
+            if (State.pages) r.core.copy = null;
             if (@FieldType(State, "edges") != void) r.core.edges = null;
             if (has_reader) {
                 r.core.reader = &r.reader;
@@ -495,6 +515,10 @@ pub fn Run(comptime T: type) type {
         }
 
         pub fn deinit(r: *Self) void {
+            if (State.pages) if (r.core.copy) |copy| {
+                copy.close();
+                std.heap.page_allocator.destroy(copy);
+            };
             if (T.commit != .none) r.core.writer.deinit();
             if (has_reader) r.reader.deinit();
         }
@@ -576,7 +600,7 @@ pub fn Run(comptime T: type) type {
             );
             const in = r.inside(at);
             std.debug.assert(in == core.opened());
-            if (T.rounds.kind(at) == .raw) {
+            if (State.reads_raw and T.rounds.kind(at) == .raw) {
                 const window = core.raw orelse @panic("a raw round reads the window Round.readRaw asked for");
                 core.raw = null;
                 if (has_reader and !in) {
@@ -585,7 +609,7 @@ pub fn Run(comptime T: type) type {
                     core.writer.sendRaw(window.content_id, window.offset, window.destination.len);
                 } else unreachable;
                 r.waiting.on(.{ .raw = .{ .at = at, .content_id = window.content_id, .offset = window.offset, .destination = window.destination } });
-            } else if (core.raw != null) {
+            } else if (State.reads_raw and core.raw != null) {
                 @panic("a window Round.readRaw asked for is read only by a .raw round");
             } else if (has_reader and !in) {
                 if (T.commit != .none) std.debug.assert(core.writer.queued == 0);
@@ -601,7 +625,7 @@ pub fn Run(comptime T: type) type {
         fn sendCommit(r: *Self) void {
             if (T.commit == .none) unreachable;
             if (has_reader) std.debug.assert(r.reader.queued == 0);
-            std.debug.assert(r.core.raw == null);
+            if (State.reads_raw) std.debug.assert(r.core.raw == null);
             r.waiting.on(.commit);
             r.core.writer.sendCommit(&r.waiting.commit, &r.survey, r.follow());
             r.delay.hold();

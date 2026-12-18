@@ -1320,7 +1320,7 @@ fn finishValidation(request: *const Request, reads: *ConfigurationReads) Validat
     return .{ .ready = &reads.validated };
 }
 
-pub const ApplyRound = enum { app_set, app_texts, app_records, creation, catalog, publication };
+pub const ApplyRound = enum { payload, app_set, app_texts, app_records, creation, catalog, publication };
 
 pub const Applying = union(enum) {
     round: ApplyRound,
@@ -1566,8 +1566,14 @@ pub fn applyStep(a: anytype, request: *const Request, faults: Faults, reads: *Co
 }
 
 fn applyRound(a: anytype, request: *const Request, faults: Faults, reads: *ConfigurationReads, ran: ?ApplyRound) !Applying {
-    const at = ran orelse return applyContent(a, request, faults, reads);
-    switch (at) {
+    switch (ran orelse .payload) {
+        .payload => {
+            inline for (.{ "instructions", "output_schema", "compaction_instructions", "metadata" }) |name| {
+                if (@field(reads.validated.content_actions, name) == .import_requested and
+                    try content_domain.ContentCopy.pageSealed(a, request.io, @field(reads.configuration, name), &@field(reads, name), faults)) return .{ .round = .payload };
+            }
+            return applyContent(a, request, faults, reads);
+        },
         .app_set => {
             const apps = &reads.apps;
             if (apps.set) |row| {
@@ -1580,9 +1586,10 @@ fn applyRound(a: anytype, request: *const Request, faults: Faults, reads: *Confi
             apps.saving.lookup(a);
             return .{ .round = .app_texts };
         },
-        .app_texts => {
-            if (try reads.apps.saving.importTexts(a)) return .{ .round = .app_records };
-            return appInsert(a, request, faults, reads);
+        .app_texts => switch (try reads.apps.saving.importTexts(a)) {
+            .more => return .{ .round = .app_texts },
+            .lookup => return .{ .round = .app_records },
+            .done => return appInsert(a, request, faults, reads),
         },
         .app_records => return appInsert(a, request, faults, reads),
         .creation => {

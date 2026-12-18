@@ -404,7 +404,9 @@ pub fn importSlot(a: anytype, value: *Import) !ContentSlot {
     return acquireSlot(a, value, .tracked);
 }
 
-fn acquireSlot(a: anytype, value: *Import, policy: enum { tracked, sequential }) !ContentSlot {
+const Policy = enum { tracked, sequential };
+
+fn acquireSlot(a: anytype, value: *Import, policy: Policy) !ContentSlot {
     adoptInserted(a, value);
     if (value.found) |row| return .{ .id = @intCast(row.content_id.get()), .existing = true };
     const id = try insertRow(a, value);
@@ -623,34 +625,79 @@ pub fn HashedWindow(comptime window_bytes: usize) type {
 }
 
 pub const ContentCopy = struct {
-    pub const page = 8 * @import("../schema.zig").content_chunk_bytes;
+    const chunk = @import("../schema.zig").content_chunk_bytes;
+    const Input = union(enum) {
+        bytes: []const u8,
+        file: struct { io: std.Io, range: content_custody.Range, faults: Faults },
+    };
     hash: @TypeOf(content_string.hasher()) = content_string.hasher(),
     offset: u64 = 0,
     sink: ?store_access.ContentSink = null,
 
     pub fn close(copy: *ContentCopy) void {
         if (copy.sink) |sink| sink.close();
+        copy.sink = null;
     }
 
-    pub fn advance(copy: *ContentCopy, a: anytype, io: std.Io, field: *const content_custody.ContentField, value: *Import, faults: Faults) !bool {
-        if (copy.offset == 0) {
-            const slot = try importSlot(a, value);
+    pub fn pageSealed(a: anytype, io: std.Io, field: *const content_custody.ContentField, value: *Import, faults: Faults) !bool {
+        if (!needsPages(a, value)) return deferChunk(a, value);
+        const input: Input = if (field.borrowedBytes()) |bytes| .{ .bytes = bytes } else .{ .file = .{
+            .io = io,
+            .range = field.sealedRange() orelse return error.MissingContentCustody,
+            .faults = faults,
+        } };
+        return advance(a, value, input, .tracked);
+    }
+
+    pub fn saveBytes(a: anytype, value: *Import, bytes: []const u8) !?u64 {
+        if (try deferChunk(a, value)) return null;
+        if (needsPages(a, value) and try advance(a, value, .{ .bytes = bytes }, .tracked)) return null;
+        return try importBytes(a, value, bytes);
+    }
+
+    pub fn savePart(a: anytype, io: std.Io, range: content_custody.Range, value: *Import, faults: Faults) !?u64 {
+        if (try deferChunk(a, value)) return null;
+        if (needsPages(a, value) and try advance(a, value, .{ .file = .{ .io = io, .range = range, .faults = faults } }, .sequential)) return null;
+        if (value.streamed) return value.found.?.content_id.get();
+        return try importRange(a, io, range, value, faults);
+    }
+
+    fn deferChunk(a: anytype, value: *const Import) !bool {
+        if (value.found != null or value.length == 0 or value.length > chunk or !a.batchesContent()) return false;
+        return !try a.chunkFits(std.math.maxInt(u64), 0, @intCast(value.length));
+    }
+
+    fn needsPages(a: anytype, value: *const Import) bool {
+        return !value.streamed and value.length > chunk and a.batchesContent();
+    }
+
+    fn advance(a: anytype, value: *Import, input: Input, policy: Policy) !bool {
+        const copy = try a.contentCopy();
+        errdefer copy.close();
+        if (copy.sink == null) {
+            const slot = try acquireSlot(a, value, policy);
             if (!slot.existing) copy.sink = try a.contentSink(@intCast(slot.id), value.length);
         }
-        const end = copy.offset + @min(page, value.length - copy.offset);
-        if (field.borrowedBytes()) |bytes| {
-            const part = bytes[@intCast(copy.offset)..@intCast(end)];
-            copy.hash.update(part);
-            if (copy.sink) |sink| try sink.write(part, copy.offset);
-            copy.offset = end;
-            if (end == value.length and !std.mem.eql(u8, &copy.hash.finalResult(), &value.digest)) return error.ContentChanged;
-        } else try copy.writeRange(io, field.sealedRange() orelse return error.MissingContentCustody, end, faults);
-        const sent = copy.sink != null;
-        if (end == value.length) {
-            copy.close();
-            copy.* = .{};
-            value.streamed = true;
+        const id = value.found.?.content_id.get();
+        while (copy.offset < value.length) {
+            const n: usize = @intCast(@min(chunk, value.length - copy.offset));
+            if (copy.sink != null and !try a.chunkFits(id, copy.offset / chunk, n)) return true;
+            const end = copy.offset + n;
+            switch (input) {
+                .bytes => |bytes| {
+                    const part = bytes[@intCast(copy.offset)..@intCast(end)];
+                    copy.hash.update(part);
+                    if (copy.sink) |sink| try sink.write(part, copy.offset);
+                    copy.offset = end;
+                    if (end == value.length and !std.mem.eql(u8, &copy.hash.finalResult(), &value.digest)) return error.ContentChanged;
+                },
+                .file => |file| try copy.writeRange(file.io, file.range, end, file.faults),
+            }
         }
+        const sent = copy.sink != null;
+        copy.close();
+        copy.* = .{};
+        value.streamed = true;
         return sent;
     }
 

@@ -1074,6 +1074,14 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             return a.store.engine.openSink(content_id, length, .{ .context = a, .chunk = queueChunk });
         }
 
+        pub fn chunkFits(a: *Self, id: u64, index: u64, n: usize) !bool {
+            if (a.failure) |err| return err;
+            if (a.queued == a.slotsOf().len) return false;
+            if (a.store.engine.chunkFits(id, index, n, try store_core.transactionSecond(a.store))) return true;
+            if (a.queued == 0) return error.ContentWriteFailed;
+            return false;
+        }
+
         fn queueChunk(context: *anyopaque, id: u64, index: u64, n: usize) error{ContentWriteFailed}!*std.Io.Writer {
             const a: *Self = @ptrCast(@alignCast(context));
             a.ensureOpen();

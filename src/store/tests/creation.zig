@@ -663,7 +663,7 @@ const Reserve = struct {
             }
         } else if (self.task_id == null) {
             self.task_id = if (self.message) |field|
-                try Saving.saveSealed(r, preparing.storage.io, &self.text, field, r.faults())
+                try Saving.saveSealed(r, preparing.storage.io, &self.text, field, r.faults()) orelse return .round
             else
                 try Saving.saveBytes(r, &self.text, task, r.faults());
         } else try self.importing.save(r, r.faults());
