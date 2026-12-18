@@ -855,8 +855,8 @@ pub const SendAgentMessage = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .unknown = .{.branch}, .payload = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
-    pub fn owner(_: *const SendAgentMessage) transition.Owner {
-        return .chosen;
+    pub fn owner(t: *const SendAgentMessage) transition.Owner {
+        return .{ .session = t.input.binding.session };
     }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { binding: action_domain.ActionAttemptBinding, target: []const u8, birth: ?u64, message: ?[]const u8 = null };
@@ -880,12 +880,11 @@ pub const SendAgentMessage = struct {
                 content_domain.lookup(r, &t.outcome);
             }
             const names: action_domain.CoreNames = .of();
-            r.read(action_domain.sending_facts, names.args(.{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .turn_id = binding.turn_id }), &t.facts);
+            r.read(action_domain.sending_facts, names.call(&t.input.binding), &t.facts);
             return .{ .round = .facts };
         };
         const caller = t.facts orelse return error.StaleActionAttemptBinding;
         if (caller.tool != .message_agent) return error.StaleActionAttemptBinding;
-        r.own(&caller.session.ref);
         if (caller.stopped) return .{ .done = .stopped };
         if (at != .unknown) {
             const birth = t.input.birth orelse return t.lookupRefusal(r);
@@ -901,7 +900,7 @@ pub const SendAgentMessage = struct {
                 const posts = try arena.create(transport.Posts);
                 posts.* = .{};
                 const request: MessagePost = .{
-                    .binding = binding,
+                    .binding = .{ .turn_id = binding.turn_id, .parent_operation_id = binding.parent_operation_id, .action_id = binding.action_id },
                     .content_id = id,
                     .digest = t.outcome.digest,
                     .length = t.outcome.length,
@@ -1107,30 +1106,40 @@ pub const ReceiveAgentMessage = struct {
 
 const codec = @import("frozen_creation.zig");
 
+const MessageAction = struct {
+    turn_id: u64,
+    parent_operation_id: u64,
+    action_id: u64,
+
+    fn valid(self: MessageAction) bool {
+        return validId(self.action_id) and validId(self.parent_operation_id) and validId(self.turn_id);
+    }
+
+    fn bind(self: MessageAction, session: [session_id.bytes]u8) action_domain.ActionAttemptBinding {
+        return .{ .session = session, .turn_id = self.turn_id, .parent_operation_id = self.parent_operation_id, .action_id = self.action_id };
+    }
+};
+
 const MessagePost = struct {
-    binding: action_domain.ActionAttemptBinding,
+    binding: MessageAction,
     content_id: u64,
     length: u64,
     digest: [32]u8,
 
     pub fn validate(self: MessagePost) !void {
-        if (!validBinding(self.binding) or !validId(self.content_id)) return error.CorruptStore;
+        if (!self.binding.valid() or !validId(self.content_id)) return error.CorruptStore;
     }
 };
-
-fn validBinding(binding: action_domain.ActionAttemptBinding) bool {
-    return validId(binding.action_id) and validId(binding.parent_operation_id) and validId(binding.turn_id);
-}
 
 const MessageAnswer = struct {
     pub const wire_tag = 2;
     request_id: u64,
-    binding: action_domain.ActionAttemptBinding,
+    binding: MessageAction,
     refusal: ?MessageRefusal,
     diagnostic: ?[]const u8,
 
     pub fn validate(self: MessageAnswer) !void {
-        if (!validId(self.request_id) or !validBinding(self.binding)) return error.CorruptStore;
+        if (!validId(self.request_id) or !self.binding.valid()) return error.CorruptStore;
         const needs = if (self.refusal) |reason| reason.needsDiagnostic() else false;
         if ((self.diagnostic != null) != needs) return error.CorruptStore;
         if (self.diagnostic) |bytes| if (bytes.len > 120) return error.CorruptStore;
@@ -1255,7 +1264,7 @@ pub const MessageDelivery = struct {
             r.read(turn_domain.stopped_turn, .{ .turn_id = claim.turn_id.get(), .resolving_action_id = binding.action_id }, &self.stopped);
             return .effects;
         }
-        try action_domain.queueLocalResolution(r, binding, claim.session, .{
+        try action_domain.queueLocalResolution(r, binding.bind(issuer.ref), claim.session, .{
             .code = if (self.answer.refusal == null) .succeeded else .failed,
             .content_id = try content_parts.Saving.saveBytes(r, &self.content, self.text, r.faults()),
             .sized = self.content.sized(),
@@ -1929,7 +1938,7 @@ pub const StartAgent = struct {
     pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(t: *const StartAgent) transition.Owner {
-        return transition.ownerOf(t.input.caller);
+        return .{ .session = t.input.binding.session };
     }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct {
@@ -1937,7 +1946,7 @@ pub const StartAgent = struct {
         io: std.Io,
         served: *const provider_route.Served,
         tools: *const store_core.HostTools,
-        binding: action_domain.ActionAttemptBinding,
+        binding: *const action_domain.ActionAttemptBinding,
         caller: []const u8,
         task: []const u8,
         attached: bool,
@@ -1975,7 +1984,7 @@ pub const StartAgent = struct {
     fn post(t: *StartAgent, r: *transition.Round(StartAgent)) !transition.Next(StartAgent) {
         const plan = t.input.plan.?;
         if (!try plan.post(r)) return .{ .round = .post };
-        try action_domain.claimPeerAction(r, t.input.binding, t.facts.?.session, plan.posted.?.id);
+        try action_domain.claimPeerAction(r, t.input.binding.*, t.facts.?.session, plan.posted.?.id);
         return .commit;
     }
 
@@ -2007,7 +2016,7 @@ pub const StartAgent = struct {
         const configuration = t.input.configuration;
         t.key = startAgentKey(&t.key_buffer, binding.action_id);
         const names: action_domain.CoreNames = .of();
-        r.read(action_domain.core_facts, names.args(.{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .turn_id = binding.turn_id }), &t.facts);
+        r.read(action_domain.core_facts, names.call(binding), &t.facts);
         if (t.input.choice) |choice| if (t.input.plan == null) choice.read(r, t.input.caller, &t.previous_choice);
         t.later = .{ .taken = undefined };
 
@@ -2174,7 +2183,7 @@ pub const StartAgent = struct {
             .sized = t.outcome.sized(),
             .shown = t.shown(),
         } else .refused(outcome_id, t.outcome.sized());
-        try action_domain.queueLocalResolution(r, t.input.binding, t.facts.?.session, result, t.facts.?.background, null);
+        try action_domain.queueLocalResolution(r, t.input.binding.*, t.facts.?.session, result, t.facts.?.background, null);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
     }
@@ -2545,8 +2554,8 @@ pub const ResolveCoreCall = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .payload = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
-    pub fn owner(_: *const ResolveCoreCall) transition.Owner {
-        return .chosen;
+    pub fn owner(t: *const ResolveCoreCall) transition.Owner {
+        return .{ .session = t.input.binding.session };
     }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { binding: action_domain.ActionAttemptBinding, code: action_domain.ActionResolutionCode, result: []const u8 };
@@ -2563,13 +2572,12 @@ pub const ResolveCoreCall = struct {
         const binding = t.input.binding;
         if (ran == null) {
             const names: action_domain.CoreNames = .of();
-            r.read(action_domain.core_facts, names.args(.{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .turn_id = binding.turn_id }), &t.facts);
+            r.read(action_domain.core_facts, names.call(&t.input.binding), &t.facts);
             t.outcome = .ofBytes(t.input.result, false);
             content_domain.lookup(r, &t.outcome);
             return .{ .round = .facts };
         }
         const found = t.facts orelse return error.StaleActionAttemptBinding;
-        r.own(&found.session.ref);
         if (found.stopped) return .{ .done = false };
         if (r.faults().content_import) return error.InjectedContentImportFailure;
         const outcome_id = try content_domain.ContentCopy.saveBytes(r, &t.outcome, t.input.result) orelse return .{ .round = .payload };
@@ -3223,6 +3231,7 @@ pub const AcknowledgeDelivery = struct {
         if (r.faults().content_import) return error.InjectedContentImportFailure;
         const id = try content_domain.singleChunk(r, &t.result, t.text);
         try action_domain.queueLocalResolution(r, .{
+            .session = claim.session.ref,
             .action_id = row.cause_position.get(),
             .parent_operation_id = claim.parent_operation_id.get(),
             .turn_id = claim.turn_id.get(),
@@ -3730,11 +3739,12 @@ pub const InterruptModel = struct {
 };
 
 const permission_target_session = rsql.Read(.{
-    .sql = "SELECT f.source_ref AS source FROM session s JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
+    .sql = "SELECT f.source_ref AS source,a.session_ref AS action_session FROM session s JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
+        "LEFT JOIN action_operation a ON a.action_id=?2 " ++
         "LEFT JOIN session_inbox f @index(session_inbox_source) ON f.target_ref=s.session_ref AND f.kind='approval' AND f.source_id=?2 AND f.position IS NOT NULL " ++
         "WHERE s.session_ref=?1",
     .Args = struct { session: []const u8, action: u64 },
-    .Row = struct { source: ?Bounded(session_id.bytes) },
+    .Row = struct { source: ?Bounded(session_id.bytes), action_session: ?Bounded(session_id.bytes) },
     .cardinality = .optional,
 });
 
@@ -3752,16 +3762,16 @@ pub fn permissionTarget(a: anytype, command: *const command_input.PermissionDeci
 const decision_action = rsql.Read(.{
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",a.authorized,a.background_position IS NOT NULL AS background," ++ rules.render(action_domain.actionStopped("a", "operation")) ++ " AS stopped,a.resolution_code IS NULL AS unresolved,(t.outcome_at=0 OR a.background_position IS NOT NULL) AS turn_open,a.parent_operation_id,t.turn_id " ++
         "FROM action_operation a JOIN session s ON s.session_ref=a.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
-        "JOIN model_call operation ON operation.operation_id=a.parent_operation_id JOIN turn t ON t.turn_id=operation.turn_id WHERE a.action_id=?1",
-    .Args = struct { action_id: u64 },
+        "JOIN model_call operation ON operation.operation_id=a.parent_operation_id JOIN turn t ON t.turn_id=operation.turn_id WHERE a.action_id=?1 AND a.session_ref=?2",
+    .Args = struct { action_id: u64, session: []const u8 },
     .Row = struct { session: rsql.SessionHead, authorized: bool, background: bool, stopped: bool, unresolved: bool, turn_open: bool, parent_operation_id: rsql.Positive, turn_id: rsql.Positive },
     .cardinality = .optional,
 });
 
 const external_decision_eligible = rsql.Read(.{
     .sql = "SELECT " ++ rules.render(action_domain.externalDecisionEligible("a", "t")) ++ " AS eligible FROM action_operation a " ++
-        "JOIN model_call operation ON operation.operation_id=a.parent_operation_id JOIN turn t ON t.turn_id=operation.turn_id WHERE a.action_id=?1",
-    .Args = struct { action_id: u64 },
+        "JOIN model_call operation ON operation.operation_id=a.parent_operation_id JOIN turn t ON t.turn_id=operation.turn_id WHERE a.action_id=?1 AND a.session_ref=?2",
+    .Args = struct { action_id: u64, session: []const u8 },
     .Row = struct { eligible: bool },
     .cardinality = .optional,
 });
@@ -3812,8 +3822,9 @@ pub const DecidePermission = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .payload = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
-    pub fn owner(_: *const DecidePermission) transition.Owner {
-        return .chosen;
+    pub fn owner(t: *const DecidePermission) transition.Owner {
+        if (t.input.target) |target| if (target.action_session) |ref| return transition.ownerOf(ref.slice());
+        return transition.ownerOf(t.input.command.session.slice());
     }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct {
@@ -3843,17 +3854,16 @@ pub const DecidePermission = struct {
         if (ran == null) {
             t.digest = command.semanticDigest();
             lookupCommand(r, command.key.slice(), &t.saved);
-            if (t.input.target != null) {
-                r.read(decision_action, .{ .action_id = command.action_id }, &t.action);
-                if (t.input.denial_reason == null) r.read(external_decision_eligible, .{ .action_id = command.action_id }, &t.external_eligible);
-            }
+            if (t.input.target) |*target| if (target.action_session) |*ref| {
+                r.read(decision_action, .{ .action_id = command.action_id, .session = ref.slice() }, &t.action);
+                if (t.input.denial_reason == null) r.read(external_decision_eligible, .{ .action_id = command.action_id, .session = ref.slice() }, &t.external_eligible);
+            };
             if (command.decision == .deny) {
                 if (t.input.denial_reason) |reason| t.content = .ofBytes(reason, false);
                 content_domain.lookup(r, &t.content);
             }
             return .{ .round = .facts };
         }
-        if (t.action) |*found| r.own(&found.session.ref);
         switch (try classify(mutation_answer.PermissionDecisionRejection, &t.saved, .permission_decision, session, &t.digest)) {
             .fresh => {},
             .conflict => return .{ .done = .conflict },
@@ -4510,8 +4520,10 @@ pub fn projectMessage(row: anytype, excluding_stop: ?[]const u8) !MessageProject
     if (excluding_stop != null) return error.CorruptStore;
     if (row.outcome_code) |code| if (code.len == 0) return error.CorruptStore;
     if (row.outcome_code == null and row.outcome_content_id != null) return error.CorruptStore;
+    if (row.session_ref.len != session_id.bytes) return error.CorruptStore;
     projection.state = .{ .applied = .{
         .binding = .{
+            .session = row.session_ref.slice()[0..session_id.bytes].*,
             .turn_id = turn_id.get(),
             .operation_id = (row.operation_id orelse return error.CorruptStore).get(),
             .attempt_ordinal = (row.attempt_ordinal orelse return error.CorruptStore).get(),

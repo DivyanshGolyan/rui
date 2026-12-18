@@ -89,9 +89,7 @@ pub const ExpireOne = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
-    pub fn owner(_: *const ExpireOne) transition.Owner {
-        return .chosen;
-    }
+    pub const scans_sessions = true;
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { now_ms: u64 };
     pub const Result = bool;
@@ -118,19 +116,19 @@ pub const ExpireOne = struct {
         };
         const due = t.due orelse return .{ .done = false };
         const waiting = t.waiting orelse {
-            r.own(&due.session.ref);
+            r.discovered(&due.session.ref);
             app_call.endWait(r, due.action_id.get(), due.session);
             t.ended = true;
             return .commit;
         };
         const action_id = waiting.action_id.get();
-        r.own(&waiting.session.ref);
+        r.discovered(&waiting.session.ref);
         if (at == .facts) {
             t.text = if (waiting.claimed and waiting.direct_stop) action.stopped_text else expiredText(if (waiting.claimed) .claimed else .unclaimed, waiting.wait_ms, &t.text_bytes);
             t.content = .ofBytes(t.text, false);
             content.lookup(r, &t.content);
             if (waiting.claimed) {
-                r.read(action.held_facts, .{ .action_id = action_id }, &t.held);
+                r.read(action.held_facts, .{ .action_id = action_id, .session = &t.waiting.?.session.ref }, &t.held);
                 r.read(turn_domain.stopped_turn, .{ .turn_id = waiting.turn_id.get(), .resolving_action_id = action_id }, &t.completion);
             }
             return .{ .round = .content };
@@ -142,6 +140,7 @@ pub const ExpireOne = struct {
             try action.endHeld(r, &t.final_input, action_id, held, t.completion, content_id, t.content.sized(), .indeterminate);
         } else {
             try action.queueLocalResolution(r, .{
+                .session = waiting.session.ref,
                 .action_id = action_id,
                 .parent_operation_id = waiting.parent_operation_id.get(),
                 .turn_id = waiting.turn_id.get(),
@@ -245,7 +244,7 @@ pub const Claimed = struct { binding: ActionAttemptBinding, session: rsql.Sessio
 
 fn claimedOf(held: @typeInfo(held_by_handle.Result).optional.child) !Claimed {
     return .{
-        .binding = .{ .action_id = held.action_id.get(), .parent_operation_id = held.parent_operation_id.get(), .turn_id = held.turn_id.get() },
+        .binding = .{ .session = held.session.ref, .action_id = held.action_id.get(), .parent_operation_id = held.parent_operation_id.get(), .turn_id = held.turn_id.get() },
         .session = held.session,
         .name = held.name orelse return error.CorruptStore,
     };
@@ -262,9 +261,7 @@ pub const ClaimNext = struct {
     pub const rounds = transition.rounds(.{ .scan = .{.always}, .facts = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
-    pub fn owner(_: *const ClaimNext) transition.Owner {
-        return .chosen;
-    }
+    pub const scans_sessions = true;
     pub const begin: ?rounds.At = .scan;
     pub const Input = struct { lane: []const u8, served: []const [32]u8, handle: *const [app_call.handle_bytes]u8, now_ms: u64 };
     pub const Result = ?Claimed;
@@ -297,10 +294,10 @@ pub const ClaimNext = struct {
             return .{ .round = .facts };
         }
         const found = t.facts orelse return error.ActionSelectionChanged;
-        r.own(&found.session.ref);
+        r.discovered(&found.session.ref);
         try action.queueAttempt(r, .{ .action_id = chosen.action_id, .sender_handle = t.input.handle, .session = found.session, .timeout_ms = chosen.wait_ms });
         t.claimed = .{
-            .binding = .{ .action_id = chosen.action_id, .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() },
+            .binding = .{ .session = found.session.ref, .action_id = chosen.action_id, .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() },
             .session = found.session,
             .name = chosen.name,
         };

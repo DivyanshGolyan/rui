@@ -14,13 +14,14 @@ const rules = @import("../rules/rule.zig");
 
 const target = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT " ++ rsql.session_head_columns ++ ",a.parent_operation_id,op.turn_id," ++ action_read.inFlight("a") ++ " AS in_flight,a.acceptance_position,a.background_position IS NOT NULL AS background," ++
+    .sql = "SELECT " ++ rsql.session_head_columns ++ ",a.session_ref=?2 AS matches,a.parent_operation_id,op.turn_id," ++ action_read.inFlight("a") ++ " AS in_flight,a.acceptance_position,a.background_position IS NOT NULL AS background," ++
         rules.render(action.directStop("a")) ++ " AS selected " ++
         "FROM action_operation a JOIN model_call op ON op.operation_id=a.parent_operation_id " ++
         "JOIN session s ON s.session_ref=a.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE a.action_id=?1",
-    .Args = struct { action_id: u64 },
+    .Args = struct { action_id: u64, session: []const u8 },
     .Row = struct {
         session: rsql.SessionHead,
+        matches: bool,
         parent_operation_id: rsql.Positive,
         turn_id: rsql.Positive,
         in_flight: bool,
@@ -76,8 +77,11 @@ pub const Stop = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.branch}, .replay = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
-    pub fn owner(_: *const Stop) transition.Owner {
-        return .chosen;
+    pub fn owner(t: *const Stop) transition.Owner {
+        return switch (t.input.source) {
+            .model => |model| .{ .session = model.binding.session },
+            .command => |c| transition.ownerOf(c.session.slice()),
+        };
     }
     pub const begin: ?rounds.At = .facts;
     pub const Scratch = struct { stop_key: [130]u8 };
@@ -105,13 +109,13 @@ pub const Stop = struct {
         };
         const at = ran orelse {
             switch (t.input.source) {
-                .model => |m| r.read(action.core_facts, action.CoreNames.of().args(.{ .action_id = m.binding.action_id, .parent_operation_id = m.binding.parent_operation_id, .turn_id = m.binding.turn_id }), &t.source),
+                .model => |*m| r.read(action.core_facts, action.CoreNames.of().call(&m.binding), &t.source),
                 .command => |c| {
                     command.lookupCommand(r, c.key.slice(), &t.saved);
                     if (session_id.valid(c.session.slice())) r.read(receiver, .{ .session = c.session.slice() }, &t.receiver);
                 },
             }
-            if (id > 0 and id <= std.math.maxInt(i64)) r.read(target, .{ .action_id = id }, &t.target);
+            if (id > 0 and id <= std.math.maxInt(i64)) r.read(target, .{ .action_id = id, .session = if (t.input.source == .model) &t.input.source.model.binding.session else t.input.source.command.session.slice() }, &t.target);
             return .{ .round = .facts };
         };
         switch (t.input.source) {
@@ -119,8 +123,7 @@ pub const Stop = struct {
                 const source = t.source orelse return error.StaleActionAttemptBinding;
                 if (source.stopped or source.tool != .stop_action) return error.StaleActionAttemptBinding;
                 if (id == m.binding.action_id) return .{ .done = .{ .model = .invalid_target } };
-                const found = t.target orelse return .{ .done = .{ .model = .not_found } };
-                if (!std.mem.eql(u8, &source.session.ref, &found.session.ref)) return .{ .done = .{ .model = .not_found } };
+                if (t.target == null or !t.target.?.matches) return .{ .done = .{ .model = .not_found } };
             },
             .command => |c| if (at == .facts) {
                 t.digest = c.semanticDigest();
@@ -133,7 +136,7 @@ pub const Stop = struct {
                     },
                     .rejected => |code| return .{ .done = .{ .command = .{ .rejected = .{ .replayed = true, .code = code } } } },
                 }
-                const refusal: ?control.Rejection = if (!session_id.valid(c.session.slice())) .invalid_session_reference else if (id == 0 or id > std.math.maxInt(i64)) .invalid_target else if (t.receiver == null) .unknown_session else if (t.target == null) .unknown_action else if (!std.mem.eql(u8, &t.target.?.session.ref, c.session.slice())) .target_mismatch else null;
+                const refusal: ?control.Rejection = if (!session_id.valid(c.session.slice())) .invalid_session_reference else if (id == 0 or id > std.math.maxInt(i64)) .invalid_target else if (t.receiver == null) .unknown_session else if (t.target == null) .unknown_action else if (!t.target.?.matches) .target_mismatch else null;
                 if (refusal) |code| return t.record(r, .{ .rejected = .{ .replayed = false, .code = code } });
             } else if (at == .replay) {
                 const old = try observation(t.replay);
@@ -141,10 +144,9 @@ pub const Stop = struct {
             },
         }
         const found = t.target.?;
-        r.own(&found.session.ref);
         if (at == .content) {
             const content_id = try content.singleChunk(r, &t.content, stopped_text);
-            try action.queueResolution(r, .{ .action_id = id, .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() }, found.session, .cancelled, content_id, t.content.sized(), .call_line, found.background);
+            try action.queueResolution(r, .{ .session = found.session.ref, .action_id = id, .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() }, found.session, .cancelled, content_id, t.content.sized(), .call_line, found.background);
             if (r.faults().before_commit) return error.InjectedCommitFailure;
             return .commit;
         }

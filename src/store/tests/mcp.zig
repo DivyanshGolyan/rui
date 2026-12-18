@@ -226,7 +226,7 @@ test "MCP calls of one reply run at once and settle in any order" {
                 var ready: [4]action_domain.ReadyAction = undefined;
                 var bindings: [4]ActionAttemptBinding = undefined;
                 for (ready[0..pattern.reads.len], 0..) |*action, index| {
-                    action.* = .{ .action_id = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1 AND call_ordinal=?2", .{ model.operation_id, index }), .runner = .mcp };
+                    action.* = .{ .session = model.session, .action_id = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1 AND call_ordinal=?2", .{ model.operation_id, index }), .runner = .mcp };
                     try action.server.set("docs");
                 }
                 for (ready[0..pattern.reads.len], bindings[0..pattern.reads.len]) |action, *attempt| {

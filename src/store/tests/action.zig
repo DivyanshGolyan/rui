@@ -95,6 +95,49 @@ test "allow once survives mode changes and reopen without granting another Attem
     }.run);
 }
 
+test "a foreign Session cannot claim or settle another Session's live model and Action keys" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try shared_fixtures.configureTestSessionWithMode(&storage, "owner", "bypass");
+            const other = try configureTestSessionAsk(&storage, "other");
+            _ = try NativePromotion.propose(&storage, &tmp, session.slice());
+            const selected = (try storage.nextAction(.bash, .fromFree(1, true))).?;
+            try std.testing.expectEqualStrings(session.slice(), &selected.session);
+            var wrong = selected;
+            wrong.session = other.slice()[0..@import("../../session_id.zig").bytes].*;
+            try storage.resolveAction(wrong, .failed, "foreign", .{});
+            try std.testing.expect(try storage.admitActionAttempt(wrong, 1000, .{}) == null);
+            var input: action_domain.ActionExecutionInput = undefined;
+            const action = (try storage.admitNextBash(.fromFree(1, true), 1000, .{}, &input)).?.permit.binding;
+            try std.testing.expectEqual(selected.session, action.session);
+            var stale = action;
+            stale.session = wrong.session;
+            try storage.revokeActionSender(stale);
+            const handle = input.sender_handle.slice();
+            try std.testing.expectEqual(.unknown_handle, (try storage.publishActionValueFrom(stale.session, handle, "value", "foreign", .{})).refused);
+            try std.testing.expect((try storage.publishActionValue(handle, "value", "local")) == .accepted);
+            try std.testing.expectEqual(.unknown_handle, (try storage.publishActionValueFrom(stale.session, handle, "value", "local", .{})).refused);
+            try std.testing.expect((try storage.publishActionValueFrom(action.session, handle, "value", "local", .{})).accepted.replayed);
+            try std.testing.expectError(error.StaleActionAttemptBinding, storage.settleActionAttempt(stale, .failed, "foreign", .{}));
+            _ = try storage.settleActionAttempt(action, .succeeded, "local", .{});
+            const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try std.testing.expectEqual(selected.session, model.session);
+            var foreign = model;
+            foreign.session = wrong.session;
+            try std.testing.expectError(error.StaleAttemptBinding, storage.claimModelAuthRefresh(foreign));
+            try std.testing.expectError(error.StaleAttemptBinding, storage.settleModelAttemptFailure(foreign, .{ .uncorrelated = "provider_http_422" }, .ordinary, .{}));
+            try std.testing.expectError(error.StaleAttemptBinding, NativePromotion.finishModel(&storage, &tmp, foreign));
+            try NativePromotion.finishModel(&storage, &tmp, model);
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
 test "earlier Action settlement remains authoritative after Session stop" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -969,11 +1012,11 @@ test "read_image exact permission frozen workspace capacity background and stop 
                     .{ .item_id = "image-item", .name = "read_image", .encoded_call_id = "image-call", .decoded_call_id = "image-call", .encoded_arguments = "{\\\"path\\\":\\\"missing.png\\\"}", .decoded_arguments = "{\"path\":\"missing.png\"}" },
                 });
                 const action_id = try store_testing.queryU64(&storage, "SELECT action_id FROM action_operation", .{});
-                const forged: action_domain.ReadyAction = .{ .action_id = action_id, .runner = .read_image };
+                const forged: action_domain.ReadyAction = .{ .session = model.session, .action_id = action_id, .runner = .read_image };
                 try std.testing.expect((try storage.nextAction(.read_image, .fromFree(1, false))) == null);
                 try std.testing.expect((try storage.nextAction(.bash, .fromFree(1, false))) == null);
                 try std.testing.expect((try storage.admitActionAttempt(forged, 1234, .{})) == null);
-                const unattempted: action_domain.ActionAttemptBinding = .{ .action_id = action_id, .parent_operation_id = model.operation_id, .turn_id = model.turn_id };
+                const unattempted: action_domain.ActionAttemptBinding = .{ .session = model.session, .action_id = action_id, .parent_operation_id = model.operation_id, .turn_id = model.turn_id };
                 var input: action_domain.ActionExecutionInput = undefined;
                 try std.testing.expectError(error.StaleActionAttemptBinding, storage.readActionExecutionInput(.read_image, unattempted, &input));
                 var allow: protocol.PermissionDecisionCommand = .{ .action_id = action_id, .decision = .allow_once };
@@ -1013,7 +1056,7 @@ test "read_image exact permission frozen workspace capacity background and stop 
                     const ready = (try storage.nextAction(.read_image, .fromFree(1, mcp_open))).?;
                     try std.testing.expectEqual(action_id, ready.action_id);
                     try std.testing.expectEqual(background, ready.background);
-                    try std.testing.expectEqualDeep(action_domain.ReadyAction{ .action_id = action_id, .runner = .read_image, .background = background }, (try storage.nextCoreWork(.fromFree(1, mcp_open))).?.read_image);
+                    try std.testing.expectEqualDeep(action_domain.ReadyAction{ .session = model.session, .action_id = action_id, .runner = .read_image, .background = background }, (try storage.nextCoreWork(.fromFree(1, mcp_open))).?.read_image);
                     const work = try storage.dispatchWork(false, .fromFree(1, mcp_open));
                     try std.testing.expect(work.mcp and !work.bash and !work.core);
                     try std.testing.expect((try storage.admitNextActionAttempt(.fromFree(1, mcp_open), 1234, .{})) == null);
@@ -2106,13 +2149,13 @@ test "automatic background promotion shares receipts replay stop and the origina
                     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
                 }
                 if (state == .final) _ = try storage.settleActionAttempt(binding, .succeeded, "done", .{});
-                const reply = storage.backgroundAction(.{ .live_action = action }, .{});
+                const reply = storage.backgroundAction(.{ .live_action = .{ .session = binding.session, .action_id = action } }, .{});
                 if (state == .stopped) {
                     try std.testing.expectEqual(@import("../../action_control.zig").Rejection.source_stopped, reply.rejected.code);
                     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND background_position IS NOT NULL", .{action}));
                 } else {
                     try std.testing.expectEqual(if (state == .final) .final else @as(@FieldType(@import("../../action_control.zig").Selection, "kind"), .background), reply.accepted.selection.kind);
-                    const replay = storage.backgroundAction(.{ .live_action = action }, .{});
+                    const replay = storage.backgroundAction(.{ .live_action = .{ .session = binding.session, .action_id = action } }, .{});
                     try std.testing.expect(replay.accepted.replayed);
                     try std.testing.expectEqual(reply.accepted.selection, replay.accepted.selection);
                     try std.testing.expectEqual(deadline, try store_testing.queryU64(&storage, "SELECT attempt_timeout_ms FROM action_operation WHERE action_id=?1", .{action}));
@@ -2321,7 +2364,7 @@ test "background stop receipt excludes person peer and previously admitted final
                     const child = (try storage.configure(&configure, .{})).accepted.session;
                     const peer_send = if (source == .peer) try shared_fixtures.proposeMessageAgent(&storage, &tmp, parent.slice(), child.slice(), "Pending peer input") else null;
                     const promoted = try NativePromotion.promoted(&storage, &tmp, child.slice());
-                    const binding = (try storage.admitActionAttempt(.{ .action_id = promoted, .runner = .bash, .background = true }, 30_000, .{})).?.permit.binding;
+                    const binding = (try storage.admitActionAttempt(.{ .session = child.slice()[0..@import("../../session_id.zig").bytes].*, .action_id = promoted, .runner = .bash, .background = true }, 30_000, .{})).?.permit.binding;
                     if (idle) {
                         const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                         try NativePromotion.finishModel(&storage, &tmp, continuation);
@@ -2515,7 +2558,7 @@ test "interrupt regression: person and peer Messages decline approval alongside 
                 try allow.key.set("allow-running");
                 allow.session = target;
                 try std.testing.expect(storage.decidePermission(&allow, .{}) == .accepted);
-                const running = (try storage.admitActionAttempt(.{ .action_id = running_id, .runner = .bash }, 30_000, .{})).?.permit.binding;
+                const running = (try storage.admitActionAttempt(.{ .session = model.session, .action_id = running_id, .runner = .bash }, 30_000, .{})).?.permit.binding;
                 try std.testing.expectEqual(running_id, running.action_id);
                 var watch: MessageCutoff = undefined;
                 try storage.withActionLaunchHandoff(running, null, null, &watch, struct {
@@ -2537,7 +2580,7 @@ test "interrupt regression: person and peer Messages decline approval alongside 
                 }
                 try std.testing.expect(storage.sessionMessaged(&watch.session, before_message, storage.recordedGeneration()));
                 try std.testing.expect(try storage.messageAfterActionLaunch(running, cutoff));
-                try std.testing.expect(storage.backgroundAction(.{ .live_action = running.action_id }, .{}) == .accepted);
+                try std.testing.expect(storage.backgroundAction(.{ .live_action = .{ .session = running.session, .action_id = running.action_id } }, .{}) == .accepted);
                 const work = (try storage.nextCoreWork(.fromFree(2, true))).?;
                 try std.testing.expect(work == .auto_deny);
                 var decision: protocol.PermissionDecisionCommand = .{ .action_id = work.auto_deny.action_id };
@@ -2581,7 +2624,7 @@ test "interrupt regression: Message promotion watches running calls and ignores 
                         try submitTestMessage(&storage, &tmp, "watch-message", "watch-message", session.slice(), "interrupt both");
                         for ([_]@TypeOf(first){ first, second }, cutoffs) |binding, cutoff| {
                             try std.testing.expect(try storage.messageAfterActionLaunch(binding, cutoff));
-                            try std.testing.expect(storage.backgroundAction(.{ .live_action = binding.action_id }, .{}) == .accepted);
+                            try std.testing.expect(storage.backgroundAction(.{ .live_action = .{ .session = binding.session, .action_id = binding.action_id } }, .{}) == .accepted);
                             try std.testing.expect(!try storage.messageAfterActionLaunch(binding, cutoff));
                         }
                     },
@@ -2590,7 +2633,7 @@ test "interrupt regression: Message promotion watches running calls and ignores 
                         try std.testing.expect(!try storage.messageAfterActionLaunch(second, cutoffs[1]));
                     },
                     2 => {
-                        try std.testing.expect(storage.backgroundAction(.{ .live_action = first.action_id }, .{}) == .accepted);
+                        try std.testing.expect(storage.backgroundAction(.{ .live_action = .{ .session = first.session, .action_id = first.action_id } }, .{}) == .accepted);
                         _ = try storage.settleActionAttempt(first, .succeeded, "background final", .{});
                         try std.testing.expect(!try storage.messageAfterActionLaunch(second, cutoffs[1]));
                     },
@@ -2811,6 +2854,7 @@ test "an Action whose owner rows a database team deleted reads as gone while his
                     .session_deleted => try store_testing.handDelete(&storage, "DELETE FROM session WHERE session_ref=?1", .{session.slice()}),
                     .resolution_disagrees => try store_testing.exec(&storage, "UPDATE action_operation SET resolution_content_id=(SELECT content_id FROM action_value WHERE action_id=?1) WHERE action_id=?1", .{action}),
                 }
+                if (owner == .action_deleted) try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "progress", "published words")).accepted.replayed);
                 const result = try std.testing.allocator.create(action_read.Read);
                 defer std.testing.allocator.destroy(result);
                 const read = storage.readAction(&.{ .session = session, .action_id = action }, result);

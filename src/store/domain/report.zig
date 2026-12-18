@@ -200,7 +200,7 @@ pub fn failedResponseBinding(a: *EdgeReadAccess, session: []const u8, operation:
     a.read(failed_response_turn, .{ .operation = operation, .session = session, .attempt = attempt_ordinal }, &found);
     try store_access.runAs(a, error.OperationReadFailed);
     const row = found orelse return error.ContentNotFound;
-    return .{ .turn_id = row.turn_id.get(), .operation_id = operation, .attempt_ordinal = attempt_ordinal };
+    return .{ .session = session[0..session_id.bytes].*, .turn_id = row.turn_id.get(), .operation_id = operation, .attempt_ordinal = attempt_ordinal };
 }
 
 pub const archive_state = rsql.Read(.{
@@ -1742,7 +1742,7 @@ pub const full_messages = rsql.Page(.{
     .arms = &.{.{
         .on = .{ .index = "admission_position" },
         .alias = "m",
-        .columns = "m.admission_id,m.command_key,m.content_id," ++ content_domain.Field.columns("input", "m.content_id") ++ "," ++
+        .columns = "m.admission_id,m.session_ref,m.command_key,m.content_id," ++ content_domain.Field.columns("input", "m.content_id") ++ "," ++
             "m.turn_id,t.operation_id,o.attempt_ordinal,t.outcome_code,t.outcome_content_id," ++ content_domain.Field.columns("outcome", "t.outcome_content_id") ++ "," ++
             "CASE WHEN m.turn_id IS NULL THEN (SELECT stopped.command_key FROM command stopped " ++
             "WHERE stopped.session_ref=m.session_ref AND stopped.admission_cutoff>=m.admission_id " ++
@@ -1754,6 +1754,7 @@ pub const full_messages = rsql.Page(.{
     .Row = struct {
         admission_position: rsql.Positive,
         admission_id: rsql.Positive,
+        session_ref: Bounded(session_id.bytes),
         command_key: Bounded(128),
         content_id: rsql.Positive,
         input_ref: rsql.Positive,

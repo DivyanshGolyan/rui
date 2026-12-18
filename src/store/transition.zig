@@ -14,9 +14,10 @@ pub const Kind = round_order.Kind;
 pub const Path = store_access.Path;
 pub const Commit = round_order.Commit;
 pub const Owner = store_access.Owner;
+pub const Cohort = store_access.Unit.Cohort;
 
 pub fn ownerOf(ref: []const u8) Owner {
-    return if (ref.len == @sizeOf(store_access.Id)) .{ .session = ref[0..@sizeOf(store_access.Id)].* } else .chosen;
+    return if (ref.len == @sizeOf(store_access.Id)) .{ .session = ref[0..@sizeOf(store_access.Id)].* } else .host;
 }
 
 pub const Pass = enum {
@@ -84,10 +85,10 @@ fn NextOf(comptime At: type, comptime commit: Commit, comptime Result: type) typ
 }
 
 pub fn Round(comptime T: type) type {
-    return RoundOf(T.rounds, T.commit, GuardsOf(T), beginIndex(T), passOf(T), pathOf(T));
+    return RoundOf(T.rounds, T.commit, GuardsOf(T), beginIndex(T), passOf(T), pathOf(T), @hasDecl(T, "scans_sessions"));
 }
 
-fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, comptime begin: ?u8, comptime pass: Pass, comptime path: store_access.Path) type {
+fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, comptime begin: ?u8, comptime pass: Pass, comptime path: store_access.Path, comptime scans_sessions: bool) type {
     return struct {
         const Self = @This();
         core: *anyopaque,
@@ -124,8 +125,9 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             if (core.inside()) core.writer.readEachFrom(S, args, limit, visitor) else core.reader.readEachFrom(S, args, limit, visitor);
         }
 
-        pub fn own(r: *Self, ref: *const store_access.Id) void {
-            if (commit != .none) r.get().writer.own(ref);
+        pub fn discovered(r: *Self, ref: *const store_access.Id) void {
+            if (!scans_sessions) @compileError("only a Session scan discovers members");
+            r.get().writer.unit.on(.{ .discovered = ref });
         }
 
         pub fn grant(r: *Self, crossing: store_access.Crossing, ref: *const store_access.Id) void {
@@ -432,9 +434,17 @@ fn ErrorsOf(comptime f: anytype) type {
     };
 }
 
-fn ownerFor(comptime T: type, t: *const T) Owner {
-    if (@hasDecl(T, "owner")) return T.owner(t);
-    if (comptime builtin.is_test and !std.mem.startsWith(u8, @typeName(T), "store.domain.")) return .fixture;
+fn unitFor(comptime T: type, t: *const T) store_access.Unit {
+    if (@hasDecl(T, "scans_sessions")) {
+        if (!T.scans_sessions or @hasDecl(T, "owner") or @hasDecl(T, "cohort")) @compileError(@typeName(T) ++ " cannot combine a Session scan with a static owner");
+        return .{};
+    }
+    if (@hasDecl(T, "cohort")) {
+        if (@hasDecl(T, "owner")) @compileError(@typeName(T) ++ " declares both an owner and a cohort");
+        return .{ .cohort = T.cohort(t) };
+    }
+    if (@hasDecl(T, "owner")) return .init(T.owner(t));
+    if (comptime builtin.is_test and !std.mem.startsWith(u8, @typeName(T), "store.domain.")) return .init(.fixture);
     @compileError(@typeName(T) ++ " declares no owner");
 }
 
@@ -505,14 +515,9 @@ pub fn Run(comptime T: type) type {
                 r.reader.initResumable(entry);
             }
             if (T.commit != .none) {
-                r.core.writer.initResumable(entry);
+                r.core.writer.initUnit(entry, unitFor(T, t));
                 if (comptime passOf(T) == .wide) {
                     if (!@hasDecl(T, "needsWidePass") or t.needsWidePass()) r.core.writer.reserveWidePass();
-                }
-                switch (ownerFor(T, t)) {
-                    .session => |*ref| r.core.writer.own(ref),
-                    .fixture => r.core.writer.unit.on(.fixture),
-                    .host, .chosen => {},
                 }
             }
             if (has_reader and T.commit != .none) r.reader.readHeadsFor(&r.core.writer);
@@ -1217,8 +1222,7 @@ pub fn Plan(comptime T: type) type {
                 r.plan = entry.store.reportScratch(Self);
                 r.plan.prepare(r.selected.len, r.extra orelse &r.plan.single);
                 for (r.selected.slice(), 0..) |index, i| r.plan.inputs[i] = r.inputs[index];
-                r.writer.initResumable(entry);
-                r.writer.ownCohort(.{ .context = r.plan, .holds = Self.holds });
+                r.writer.initUnit(entry, .{ .cohort = .{ .context = r.plan, .holds = Self.holds } });
                 r.opened = true;
                 r.follow = .{};
                 for (r.plan.inputs) |*input| if (!entry.store.shard().slice.contains(&input.session)) return r.failed(error.SessionOutsideSlice);

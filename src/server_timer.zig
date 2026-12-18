@@ -265,7 +265,7 @@ const TestFixture = struct {
     }
 
     fn background(self: *TestFixture) !void {
-        try std.testing.expect(self.storage.backgroundAction(.{ .live_action = self.id }, .{}) == .accepted);
+        try std.testing.expect(self.storage.backgroundAction(.{ .live_action = .{ .session = self.session.slice()[0..@import("session_id.zig").bytes].*, .action_id = self.id } }, .{}) == .accepted);
     }
 
     fn read(self: *TestFixture, after: u64, result: *Read) !void {

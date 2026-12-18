@@ -687,6 +687,7 @@ const Reserve = struct {
                 (try r.positions(parent.head)).event(.child_started);
             }
             if (request.action) |action| try actions.claimPeerAction(r, .{
+                .session = parent.head.ref,
                 .action_id = action.action_id,
                 .parent_operation_id = action.parent_operation_id,
                 .turn_id = action.turn_id,
@@ -1724,7 +1725,7 @@ fn mailCreation(case: *testing.Case, source: creation.Source, scenario: enum { c
     const posted = switch (source) {
         .configure => try submission.send(&storage, commands.Configure, .{ .io = storage.io, .served = storage.servedSet(), .tools = storage.hostTools(), .command = &configure, .preset = null, .initial_skills = &initial, .reload_capture = null, .allocator = std.testing.allocator, .committed = null, .reply = &config_reply, .receipt = &receipt }),
         .message => try submission.send(&storage, commands.SubmitMessage, .{ .io = storage.io, .served = storage.servedSet(), .tools = storage.hostTools(), .command = &message, .initial_skills = &initial, .captured = &bound, .committed = null, .parts_saving = &saving, .reply = &message_reply, .receipt = &receipt }),
-        else => try submission.send(&storage, commands.StartAgent, .{ .io = storage.io, .served = storage.servedSet(), .tools = storage.hostTools(), .caller = parent.slice(), .task = task, .attached = source == .attached_agent, .configuration = &spec, .binding = agent.?.binding, .initial_skills = &initial, .captured = &bound, .committed = null, .choice = .{ .model = "model-a", .connection = "codex" }, .result_buffer = &result_buffer }),
+        else => try submission.send(&storage, commands.StartAgent, .{ .io = storage.io, .served = storage.servedSet(), .tools = storage.hostTools(), .caller = parent.slice(), .task = task, .attached = source == .attached_agent, .configuration = &spec, .binding = &agent.?.binding, .initial_skills = &initial, .captured = &bound, .committed = null, .choice = .{ .model = "model-a", .connection = "codex" }, .result_buffer = &result_buffer }),
     };
     const child: []const u8 = &posted.pair.to.ref;
     const count = testing.queryU64;

@@ -33,34 +33,6 @@ const agents_md = @import("agents_md.zig");
 const ContentReference = content_domain.ContentReference;
 const Faults = store_core.Faults;
 
-fn handleSql(comptime projection: []const u8, comptime extra: []const u8) []const u8 {
-    return "SELECT " ++ projection ++ " FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
-        "JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE action.sender_handle=?1 AND action.attempt_ordinal=1 " ++ extra ++ " LIMIT 1";
-}
-
-pub const live_by_handle = rsql.Read(.{
-    .loop_debt = true,
-    .sql = handleSql("action.action_id," ++ rsql.session_head_columns ++ ",action.background_position IS NOT NULL AS background,action.resolution_code IS NOT NULL AS resolved," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped", ""),
-    .Args = struct { handle: []const u8 },
-    .Row = struct { action_id: rsql.Positive, session: rsql.SessionHead, background: bool, resolved: bool, stopped: bool },
-    .cardinality = .optional,
-});
-
-pub const peer_by_handle = rsql.Read(.{
-    .sql = handleSql(rsql.session_head_columns, "AND action.resolution_code IS NULL AND NOT " ++ rules.render(actionStopped("action", "operation"))),
-    .Args = struct { handle: []const u8 },
-    .Row = struct { session: rsql.SessionHead },
-    .cardinality = .optional,
-});
-
-pub fn liveByHandle(a: anytype, handle: []const u8, result: anytype) void {
-    if (@TypeOf(result) == *peer_by_handle.Result) {
-        a.read(peer_by_handle, .{ .handle = handle }, result);
-    } else {
-        a.read(live_by_handle, .{ .handle = handle }, result);
-    }
-}
-
 const action_attempted_sql = std.fmt.comptimePrint("attempt_ordinal={d}", .{attempt.action_attempt_ordinal});
 
 fn callNameSql(comptime test_sql: []const u8) []const u8 {
@@ -115,6 +87,12 @@ pub const CoreNames = struct {
             types[i] = [32]u8;
         }
         return @Struct(.auto, null, &fields, &types, &@splat(.{}));
+    }
+
+    const Call = struct { action_id: u64, parent_operation_id: u64, turn_id: u64, session: []const u8 };
+
+    pub fn call(self: CoreNames, binding: *const ActionAttemptBinding) Args(Call) {
+        return self.args(@as(Call, .{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .turn_id = binding.turn_id, .session = &binding.session }));
     }
 
     pub fn args(self: CoreNames, prefix: anytype) Args(@TypeOf(prefix)) {
@@ -541,7 +519,7 @@ pub const CoreSelection = struct {
 };
 
 fn readyAction(found: *const @typeInfo(next_ready_action.Result).optional.child) ReadyAction {
-    return .{ .action_id = found.action_id.get(), .runner = found.runner, .background = found.background, .server = if (found.runner == .mcp) found.server else .{} };
+    return .{ .session = found.session.ref, .action_id = found.action_id.get(), .runner = found.runner, .background = found.background, .server = if (found.runner == .mcp) found.server else .{} };
 }
 
 const claimed_arguments = rsql.Read(.{
@@ -601,7 +579,7 @@ fn coreWork(selection: *const CoreSelection) !?CoreWork {
         .timer => .{ .timer = readyAction(found) },
         .core => .{
             .action = .{
-                .binding = .{ .turn_id = found.turn_id.get(), .parent_operation_id = found.parent_operation_id.get(), .action_id = found.action_id.get() },
+                .binding = .{ .session = found.session.ref, .turn_id = found.turn_id.get(), .parent_operation_id = found.parent_operation_id.get(), .action_id = found.action_id.get() },
                 .tool = tool_defs.coreTool(found.name.slice()) orelse return error.CorruptStore,
                 .calling_connection = found.calling_connection,
                 .calling_model = found.calling_model,
@@ -762,7 +740,7 @@ pub const BashLaunch = struct {
 };
 
 test "a Bash action launch requires bytes and preserves the certified arguments and cutoff" {
-    const binding: ActionAttemptBinding = .{ .turn_id = 3, .parent_operation_id = 5, .action_id = 7 };
+    const binding: ActionAttemptBinding = .{ .session = "abcdef".*, .turn_id = 3, .parent_operation_id = 5, .action_id = 7 };
     const arguments: activity_read.ProposalFieldReference = .{ .length = 11, .digest = @splat(17) };
     for ([_]?u64{ null, 23 }) |override| {
         const launch = try BashLaunch.of(binding, arguments, 13, 0, override, 19, 29);
@@ -861,6 +839,7 @@ pub const AdmitNextBash = struct {
         const fields = reads_domain.certifiedFields(row) catch |err| return .{ .failed = err };
         const arguments = fields[@backingInt(tool_proposal.Field.arguments)] orelse return .{ .failed = error.CorruptStore };
         const launch = BashLaunch.of(.{
+            .session = row.head.ref,
             .turn_id = row.turn_id.get(),
             .parent_operation_id = row.parent_operation_id.get(),
             .action_id = row.id,
@@ -893,9 +872,9 @@ fn localInput(comptime runner: tool_defs.Runner) type {
             "JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
             "JOIN session_revision revision ON revision.session_ref=action.session_ref AND revision.revision=action.permission_revision " ++
             "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
-            "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND operation.turn_id=?3 AND action." ++ action_attempted_sql ++
+            "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND operation.turn_id=?3 AND action.session_ref=?4 AND action." ++ action_attempted_sql ++
             " AND action.authorized=1 AND action.resolution_code IS NULL",
-        .Args = struct { action_id: u64, parent_operation_id: u64, turn_id: u64 },
+        .Args = CoreNames.Call,
         .Row = struct {
             position: ?rsql.Positive,
             workspace: *Bounded(workspace_path.max_bytes),
@@ -914,7 +893,7 @@ pub fn readLocalExecutionInput(a: anytype, comptime runner: tool_defs.Runner, bi
     out.runner = @unionInit(@FieldType(ActionExecutionInput, "runner"), @tagName(runner), .{ .workspace = .{ .len = 0 } });
     var row: input.Row = .{ .position = null, .workspace = &@field(out.runner, @tagName(runner)).workspace, .session = &out.session, .sender_handle = &out.sender_handle, .timeout_ms = undefined, .runner_matches = undefined };
     var found: store_access.Found = undefined;
-    a.readInto(input, .{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .turn_id = binding.turn_id }, &row, &found);
+    a.readInto(input, .{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .turn_id = binding.turn_id, .session = &binding.session }, &row, &found);
     try a.run();
     if (!found.get()) return error.StaleActionAttemptBinding;
     const position = (row.position orelse return error.CorruptStore).get();
@@ -932,12 +911,12 @@ fn CoreFacts(comptime with_birth: bool) type {
     return rsql.Read(.{
         .loop_debt = true,
         .sql = "SELECT " ++ rsql.session_head_columns ++ (if (with_birth) ",s.birth_id" else "") ++ ",action.background_position IS NOT NULL AS background," ++
-            rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ coreCaseSql(4) ++
+            rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ coreCaseSql(5) ++
             "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
             "JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
-            "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND operation.turn_id=?3 " ++
-            "AND action.authorized=1 AND " ++ action_read.unstarted("action") ++ " AND action.resolution_code IS NULL AND " ++ coreCallSql(4),
-        .Args = CoreNames.Args(struct { action_id: u64, parent_operation_id: u64, turn_id: u64 }),
+            "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND operation.turn_id=?3 AND action.session_ref=?4 " ++
+            "AND action.authorized=1 AND " ++ action_read.unstarted("action") ++ " AND action.resolution_code IS NULL AND " ++ coreCallSql(5),
+        .Args = CoreNames.Args(CoreNames.Call),
         .Row = if (with_birth) struct { session: rsql.SessionHead, birth_id: u64, background: bool, stopped: bool, tool: CoreTool } else struct { session: rsql.SessionHead, background: bool, stopped: bool, tool: CoreTool },
         .cardinality = .optional,
     });
@@ -1131,8 +1110,8 @@ pub fn queueLocalResolution(a: anytype, binding: ActionAttemptBinding, session: 
 const attempt_session = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT " ++ rsql.session_head_columns ++ " FROM action_operation action JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
-        "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND action." ++ action_attempted_sql,
-    .Args = struct { action_id: u64, parent_operation_id: u64 },
+        "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND action.session_ref=?3 AND action." ++ action_attempted_sql,
+    .Args = struct { action_id: u64, parent_operation_id: u64, session: []const u8 },
     .Row = struct { session: rsql.SessionHead },
     .cardinality = .optional,
 });
@@ -1147,8 +1126,8 @@ pub const RevokeSender = struct {
     pub const rounds = transition.rounds(.{ .attempt = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .single;
-    pub fn owner(_: *const RevokeSender) transition.Owner {
-        return .chosen;
+    pub fn owner(t: *const RevokeSender) transition.Owner {
+        return .{ .session = t.input.binding.session };
     }
     pub const begin: ?rounds.At = .attempt;
     pub const Input = struct { binding: ActionAttemptBinding };
@@ -1163,11 +1142,10 @@ pub const RevokeSender = struct {
     pub fn step(t: *RevokeSender, r: *transition.Round(RevokeSender), ran: ?rounds.At) !transition.Next(RevokeSender) {
         const binding = t.input.binding;
         if (ran == null) {
-            r.read(attempt_session, .{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id }, &t.found);
+            r.read(attempt_session, .{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .session = &t.input.binding.session }, &t.found);
             return .{ .round = .attempt };
         }
         const row = t.found orelse return .{ .done = {} };
-        r.own(&row.session.ref);
         r.write(revoke_sender, .{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .session = row.session });
         return .commit;
     }
@@ -1178,9 +1156,9 @@ pub const RevokeSender = struct {
 pub const SupersedingStops = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT k.id,coalesce((" ++ actionStopKeysSql("action", "operation") ++ " ORDER BY source_stop.command_seq LIMIT 1),'rui.core/action-stop') AS command_key " ++
-        "FROM @rows(?1) k JOIN action_operation action ON action.action_id=k.action_id AND action.parent_operation_id=k.parent_operation_id JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
+        "FROM @rows(?1) k JOIN action_operation action ON action.action_id=k.action_id AND action.session_ref=k.session AND action.parent_operation_id=k.parent_operation_id JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
         "WHERE action." ++ action_attempted_sql ++ " AND (EXISTS(" ++ actionStopKeysSql("action", "operation") ++ ") OR " ++ rules.render(directStop("action")) ++ ")",
-    .Args = rsql.RowListOf(struct { id: u64, action_id: u64, parent_operation_id: u64 }, superseded_keys),
+    .Args = rsql.RowListOf(struct { id: u64, action_id: u64, parent_operation_id: u64, session: change_ring.Id }, superseded_keys),
     .Row = struct { id: u64, command_key: Bounded(idempotency_key.max_bytes) },
     .cardinality = .each,
 });
@@ -1189,7 +1167,7 @@ pub const superseded_keys = 64;
 
 pub fn actionSupersededByStop(a: anytype, binding: ActionAttemptBinding) !?SupersedingControl {
     var keys: SupersedingStops.Args.Buffer = .{};
-    keys.add(.{ .id = 0, .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id });
+    keys.add(.{ .id = 0, .session = binding.session, .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id });
     var stop: StopFound = .{};
     a.readEach(SupersedingStops, keys.args(), 1, &stop);
     try a.run();
@@ -1211,15 +1189,15 @@ const dispatch_facts = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT operation.turn_id,action.session_ref AS session," ++ message_cutoff_sql ++ " AS message_cutoff," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped " ++
         "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
-        "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND action." ++ action_attempted_sql ++ " AND action.resolution_code IS NULL",
-    .Args = struct { action_id: u64, parent_operation_id: u64 },
+        "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND action.session_ref=?3 AND action." ++ action_attempted_sql ++ " AND action.resolution_code IS NULL",
+    .Args = struct { action_id: u64, parent_operation_id: u64, session: []const u8 },
     .Row = struct { turn_id: rsql.Positive, session: Bounded(change_ring.id_bytes), message_cutoff: u64, stopped: bool },
     .cardinality = .optional,
 });
 
 pub fn validateActionDispatch(a: anytype, binding: ActionAttemptBinding, generation: u64) !attempt.MessageCutoff {
     var facts: dispatch_facts.Result = undefined;
-    a.read(dispatch_facts, .{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id }, &facts);
+    a.read(dispatch_facts, .{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .session = &binding.session }, &facts);
     try a.run();
     const found = facts orelse return error.StaleActionAttemptBinding;
     if (found.turn_id.get() != binding.turn_id) return error.StaleActionAttemptBinding;
@@ -1230,15 +1208,15 @@ pub fn validateActionDispatch(a: anytype, binding: ActionAttemptBinding, generat
 
 const message_after_launch = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT EXISTS(SELECT 1 FROM admission m WHERE m.session_ref=action.session_ref AND m.admission_id>?2 AND m.turn_id IS NULL AND " ++ rules.render(sourced_input.message("m")) ++ ") AS present FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id WHERE action.action_id=?1 AND action.background_position IS NULL AND action.resolution_code IS NULL AND active.outcome_code IS NULL AND NOT " ++ rules.render(actionStopped("action", "operation")),
-    .Args = struct { action_id: u64, cutoff: u64 },
+    .sql = "SELECT EXISTS(SELECT 1 FROM admission m WHERE m.session_ref=action.session_ref AND m.admission_id>?2 AND m.turn_id IS NULL AND " ++ rules.render(sourced_input.message("m")) ++ ") AS present FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id WHERE action.action_id=?1 AND action.session_ref=?3 AND action.background_position IS NULL AND action.resolution_code IS NULL AND active.outcome_code IS NULL AND NOT " ++ rules.render(actionStopped("action", "operation")),
+    .Args = struct { action_id: u64, cutoff: u64, session: []const u8 },
     .Row = struct { present: bool },
     .cardinality = .optional,
 });
 
 pub fn messageAfterLaunch(a: anytype, binding: ActionAttemptBinding, cutoff: u64) !bool {
     var result: message_after_launch.Result = undefined;
-    a.read(message_after_launch, .{ .action_id = binding.action_id, .cutoff = cutoff }, &result);
+    a.read(message_after_launch, .{ .action_id = binding.action_id, .cutoff = cutoff, .session = &binding.session }, &result);
     try a.run();
     return if (result) |row| row.present else false;
 }
@@ -1254,8 +1232,8 @@ pub const SettleAttempt = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.branch}, .parts = .{.paged}, .capture = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
-    pub fn owner(_: *const SettleAttempt) transition.Owner {
-        return .chosen;
+    pub fn owner(t: *const SettleAttempt) transition.Owner {
+        return .{ .session = t.input.binding.session };
     }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { binding: ActionAttemptBinding, code: ActionResolutionCode, evidence: ?Evidence = null, result: []const u8, saving: *@import("content_parts.zig").Saving, captures: *agents_md.Saving, io: std.Io, claimant: ?*const [app_call.handle_bytes]u8 = null };
@@ -1275,12 +1253,11 @@ pub const SettleAttempt = struct {
         const binding = t.input.binding;
         const at = ran orelse {
             t.input.saving.restart();
-            r.read(held_facts, .{ .action_id = binding.action_id }, &t.facts);
+            r.read(held_facts, .{ .action_id = binding.action_id, .session = &t.input.binding.session }, &t.facts);
             if (try t.input.saving.step(r, t.input.io, r.faults()) != .round) return error.ContentChanged;
             return .{ .round = .facts };
         };
         const found = if (t.facts) |*row| row else return error.StaleActionAttemptBinding;
-        r.own(&found.session.ref);
         if (found.parent_operation_id.get() != binding.parent_operation_id) return error.StaleActionAttemptBinding;
         switch (at) {
             .facts => {
@@ -1378,8 +1355,8 @@ pub const held_facts = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",action.parent_operation_id,operation.turn_id,action.background_position IS NOT NULL AS background," ++ attemptRunnerSql() ++ " AS runner," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ rules.render(directStop("action")) ++ " AS direct_stop,action.sender_handle,action.app_restarts_left AS restarts_left FROM action_operation action " ++
         "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
-        "WHERE action.action_id=?1 AND action.resolution_code IS NULL AND action." ++ action_attempted_sql,
-    .Args = struct { action_id: u64 },
+        "WHERE action.action_id=?1 AND (?2 IS NULL OR action.session_ref=?2) AND action.resolution_code IS NULL AND action." ++ action_attempted_sql,
+    .Args = struct { action_id: u64, session: ?[]const u8 = null },
     .Row = struct { session: rsql.SessionHead, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, background: bool, runner: ?tool_defs.Runner, stopped: bool, direct_stop: bool, sender_handle: ?Bounded(app_call.handle_bytes), restarts_left: ?u64 },
     .cardinality = .optional,
 });
@@ -1463,9 +1440,7 @@ pub const RecoverUncertain = struct {
     pub const rounds = transition.rounds(.{ .scan = .{.always}, .facts = .{.always}, .completion = .{.branch} });
     pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
-    pub fn owner(_: *const RecoverUncertain) transition.Owner {
-        return .chosen;
-    }
+    pub const scans_sessions = true;
     pub const begin: ?rounds.At = .facts;
     pub const Scope = union(enum) { host: app_call.Range, closed: Closed };
     pub const Closed = struct { instance: app_call.Range, open: app_call.OpenLine };
@@ -1504,7 +1479,7 @@ pub const RecoverUncertain = struct {
             },
             .facts => {
                 const found = t.facts orelse return error.ActionSelectionChanged;
-                r.own(&found.session.ref);
+                r.discovered(&found.session.ref);
                 t.cut = if (found.direct_stop or found.stopped or found.runner != .app) .indeterminate else app_call.decide(found.restarts_left);
                 if (t.cut == .offer_again) {
                     queueAction(r, found.session, action_id, facts_writer.interrupted);
@@ -1554,23 +1529,24 @@ fn readyFacts(comptime runner: tool_defs.Runner) type {
     return rsql.Read(.{
         .loop_debt = true,
         .sql = ready_facts_sql ++ (if (runner == .bash) "action.bash_timeout_override_ms" else "NULL") ++ " AS timeout_override_ms " ++ ready_facts_from_sql ++
-            "WHERE action.action_id=?1 AND " ++ ready_sql ++ " AND " ++ builtinCallSql(runner),
-        .Args = struct { action_id: u64 },
+            "WHERE action.action_id=?1 AND action.session_ref=?2 AND " ++ ready_sql ++ " AND " ++ builtinCallSql(runner),
+        .Args = struct { action_id: u64, session: []const u8 },
         .Row = ReadyFacts,
         .cardinality = .optional,
     });
 }
 
 pub const ReadyAction = struct {
+    session: change_ring.Id,
     action_id: u64,
     runner: tool_defs.Runner,
     background: bool = false,
     server: Bounded(tool_defs.max_server_bytes) = .{},
 };
 
-fn queueReadyFacts(a: anytype, selected: ReadyAction, facts: *?ReadyFacts) void {
+fn queueReadyFacts(a: anytype, selected: *const ReadyAction, facts: *?ReadyFacts) void {
     switch (selected.runner) {
-        inline .core, .bash, .mcp, .read_image, .github_pr_watch, .timer => |runner| a.read(readyFacts(runner), .{ .action_id = selected.action_id }, facts),
+        inline .core, .bash, .mcp, .read_image, .github_pr_watch, .timer => |runner| a.read(readyFacts(runner), .{ .action_id = selected.action_id, .session = &selected.session }, facts),
         .provider, .app, .imported => unreachable,
     }
 }
@@ -1584,7 +1560,7 @@ fn resolveUnattempted(r: anytype, found: *const ReadyFacts, code: ActionResoluti
         .sized = content.sized(),
         .shown = .call_line,
     };
-    try queueLocalResolution(r, .{ .action_id = found.action_id.get(), .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() }, found.session, result, found.background, null);
+    try queueLocalResolution(r, .{ .session = found.session.ref, .action_id = found.action_id.get(), .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() }, found.session, result, found.background, null);
     try final_input.admit(r, &found.session, found.action_id.get(), content_id, content.sized(), .{ .background = found.background, .stopped = false });
     if (r.faults().before_commit) return error.InjectedCommitFailure;
 }
@@ -1606,9 +1582,7 @@ pub const RetireOne = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
-    pub fn owner(_: *const RetireOne) transition.Owner {
-        return .chosen;
-    }
+    pub const scans_sessions = true;
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { after: u64, authorized: bool };
     pub const Result = ?u64;
@@ -1628,7 +1602,7 @@ pub const RetireOne = struct {
             return .{ .round = .facts };
         };
         const found = if (t.facts) |*row| row else return .{ .done = null };
-        r.own(&found.session.ref);
+        r.discovered(&found.session.ref);
         if (at == .facts) {
             t.content = .ofBytes(text, false);
             content_domain.lookup(r, &t.content);
@@ -1647,8 +1621,8 @@ pub const ResolveSelected = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
-    pub fn owner(_: *const ResolveSelected) transition.Owner {
-        return .chosen;
+    pub fn owner(t: *const ResolveSelected) transition.Owner {
+        return .{ .session = t.input.selected.session };
     }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { selected: ReadyAction, code: ActionResolutionCode, text: []const u8 };
@@ -1665,12 +1639,11 @@ pub const ResolveSelected = struct {
     pub fn step(t: *ResolveSelected, r: *transition.Round(ResolveSelected), ran: ?rounds.At) !transition.Next(ResolveSelected) {
         if (ran == null) {
             t.content = .ofBytes(t.input.text, false);
-            queueReadyFacts(r, t.input.selected, &t.facts);
+            queueReadyFacts(r, &t.input.selected, &t.facts);
             content_domain.lookup(r, &t.content);
             return .{ .round = .facts };
         }
         const found = if (t.facts) |*row| row else return .commit;
-        r.own(&found.session.ref);
         try resolveUnattempted(r, found, t.input.code, t.input.text, &t.content, &t.final_input);
         return .commit;
     }
@@ -1682,8 +1655,8 @@ pub const AdmitSelected = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
-    pub fn owner(_: *const AdmitSelected) transition.Owner {
-        return .chosen;
+    pub fn owner(t: *const AdmitSelected) transition.Owner {
+        return .{ .session = t.input.selected.session };
     }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { io: std.Io, selected: ReadyAction, timeout_ms: u64 };
@@ -1698,11 +1671,10 @@ pub const AdmitSelected = struct {
 
     pub fn step(t: *AdmitSelected, r: *transition.Round(AdmitSelected), ran: ?rounds.At) !transition.Next(AdmitSelected) {
         if (ran == null) {
-            queueReadyFacts(r, t.input.selected, &t.facts);
+            queueReadyFacts(r, &t.input.selected, &t.facts);
             return .{ .round = .facts };
         }
         const found = t.facts orelse return .commit;
-        r.own(&found.session.ref);
         if (found.background != t.input.selected.background) {
             t.facts = null;
             return .commit;
@@ -1717,7 +1689,7 @@ pub const AdmitSelected = struct {
 
     pub fn committed(t: *const AdmitSelected) Result {
         const found = t.facts orelse return null;
-        return .{ .permit = .{ .binding = .{ .action_id = t.input.selected.action_id, .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() } } };
+        return .{ .permit = .{ .binding = .{ .session = found.session.ref, .action_id = t.input.selected.action_id, .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() } } };
     }
 };
 const mcp_input = rsql.Read(.{
@@ -1732,9 +1704,9 @@ const mcp_input = rsql.Read(.{
         "JOIN tool_set_member member ON member.tool_set_id=operation.tool_set_id " ++
         "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++ mcp_name_sql ++ " " ++
         content_domain.Field.join("input_schema", "tool.input_schema_content_id") ++
-        "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND operation.turn_id=?3 AND action." ++ action_attempted_sql ++
+        "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND operation.turn_id=?3 AND action.session_ref=?4 AND action." ++ action_attempted_sql ++
         " AND action.resolution_code IS NULL AND " ++ mcpCallSql("action", "operation"),
-    .Args = struct { action_id: u64, parent_operation_id: u64, turn_id: u64 },
+    .Args = CoreNames.Call,
     .Row = struct { position: ?rsql.Positive, session: *Bounded(session_id.max_reference_bytes), sender_handle: *Bounded(32), name: *Bounded(tool_name.max_bytes), remote_name: *Bounded(tool_name.max_bytes), server: *Bounded(tool_defs.max_server_bytes), input_schema_ref: rsql.Positive, input_schema_length: ?u64, input_schema_digest: ?[32]u8, input_schema_private: ?bool, timeout_ms: rsql.Positive, bash_offered: bool, metadata_id: ?rsql.Positive },
     .cardinality = .optional,
 });
@@ -1760,7 +1732,7 @@ pub fn readMcpExecutionInput(a: anytype, binding: ActionAttemptBinding, out: *Ac
     const specific = &out.runner.mcp;
     var row: mcp_input.Row = .{ .position = null, .session = &out.session, .sender_handle = &out.sender_handle, .name = &specific.name, .remote_name = &specific.remote_name, .server = &specific.server, .input_schema_ref = undefined, .input_schema_length = null, .input_schema_digest = null, .input_schema_private = null, .timeout_ms = undefined, .bash_offered = undefined, .metadata_id = null };
     var found: store_access.Found = undefined;
-    a.readInto(mcp_input, .{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .turn_id = binding.turn_id }, &row, &found);
+    a.readInto(mcp_input, .{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .turn_id = binding.turn_id, .session = &binding.session }, &row, &found);
     try a.run();
     if (!found.get()) return error.StaleActionAttemptBinding;
     specific.input_schema = switch (try content_domain.Field.of(&row, "input_schema")) {

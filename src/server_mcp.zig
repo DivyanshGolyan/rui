@@ -584,7 +584,7 @@ test "MCP ordinary custody covers preparation failure init failure stop shutdown
             const detached = if (case == .capacity_detached) detach: {
                 execution_state.custody = execution.CustodyPool.initialize(custody_records[0..1]);
                 const token = execution_state.custody.reserve().?;
-                var permit: store.DispatchPermit = .{ .binding = .{ .turn_id = 97, .operation_id = 98, .attempt_ordinal = 1 } };
+                var permit: store.DispatchPermit = .{ .binding = .{ .session = "abcdef".*, .turn_id = 97, .operation_id = 98, .attempt_ordinal = 1 } };
                 _ = try execution_state.custody.attach(token, &permit);
                 try execution_state.custody.detach(token);
                 break :detach token;

@@ -299,13 +299,12 @@ pub const ClaimedMail = struct {
     facts: action_domain.core_facts.Result = null,
 
     pub fn step(self: *ClaimedMail, r: anytype, ran: u32) !TestingAsk {
-        const binding = self.binding;
         if (ran == 0) {
             const names: action_domain.CoreNames = .of();
-            r.read(action_domain.core_facts, names.args(.{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .turn_id = binding.turn_id }), &self.facts);
+            r.read(action_domain.core_facts, names.call(&self.binding), &self.facts);
             return .round;
         }
-        try action_domain.claimPeerAction(r, binding, self.facts.?.session, self.outbox);
+        try action_domain.claimPeerAction(r, self.binding, self.facts.?.session, self.outbox);
         return .commit;
     }
 
@@ -1767,7 +1766,7 @@ pub fn recoverPairForTesting(storage: *Store, tmp: *std.testing.TmpDir, binding:
     var ids: [2]u64 = undefined;
     for (&ids, 0..) |*id, ordinal| {
         id.* = try store_testing.queryU64(storage, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1 AND call_ordinal=?2", .{ binding.operation_id, ordinal });
-        try std.testing.expect(try storage.admitActionAttempt(.{ .action_id = id.*, .runner = .bash }, 300_000, .{}) != null);
+        try std.testing.expect(try storage.admitActionAttempt(.{ .session = binding.session, .action_id = id.*, .runner = .bash }, 300_000, .{}) != null);
     }
     for (ids) |_| try std.testing.expect(try storage.recoverOneUncertainAction(ActiveOperationFilter.empty()));
     return ids;

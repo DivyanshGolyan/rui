@@ -60,10 +60,18 @@ fn importBindsOneFreshSessionPerSource(case: *store_testing.Case) !void {
     try std.testing.expectEqual(history_import.BeginAnswer{ .refused = .session_holds_other_source }, try storage.beginHistoryImport(session.slice(), second_source, 1, .{}));
     try std.testing.expectEqual(history_import.BeginAnswer{ .refused = .session_not_found }, try storage.beginHistoryImport("zzzzzz", second_source, 1, .{}));
 
+    const second = try begun(try storage.beginHistoryImport(other.slice(), second_source, 1, .{}));
+    const facts = lookup: {
+        const entry = try store_core.enter(&storage, .none);
+        defer entry.release();
+        break :lookup (try entry.lookup(history_import.SealFacts, second.import_id)).?;
+    };
+    try std.testing.expectEqual(history_import.SealAnswer.import_not_found, try @import("../transition.zig").apply(&storage, history_import.Seal, .{ .import_id = first.import_id, .items = 0, .facts = facts }, .{}));
+    try std.testing.expectEqual(second, try begun(try storage.beginHistoryImport(other.slice(), second_source, 1, .{})));
     try std.testing.expectEqual(history_import.SealAnswer{ .count_mismatch = .{ .landed = 0 } }, try storage.sealHistoryImport(first.import_id, 3, .{}));
     try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(first.import_id, 0, .{}));
     try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(first.import_id, 0, .{}));
-    try std.testing.expectEqual(history_import.SealAnswer.import_not_found, try storage.sealHistoryImport(first.import_id + 1, 0, .{}));
+    try std.testing.expectEqual(history_import.SealAnswer.import_not_found, try storage.sealHistoryImport(second.import_id + 1, 0, .{}));
     try std.testing.expectEqual(history_import.Begun{ .import_id = first.import_id, .next_ordinal = 0, .sealed = true }, try begun(try storage.beginHistoryImport(session.slice(), source, 1, .{})));
 }
 

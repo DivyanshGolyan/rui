@@ -418,11 +418,13 @@ test "MCP calls in one Session run at once and recover without replay" {
     for (&replacement_records, &replacement_digests) |*record, *digest| digest.* = tool_defs.recordDigest(record);
     const replacement_tool_set: tool_defs.HostToolSet = .{ .records = &replacement_records, .digests = &replacement_digests };
     try opening.saveHostToolSet(&storage, &replacement_tool_set);
-    const first = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.mcp.action_id;
+    const first_call = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.mcp;
+    const first = first_call.action_id;
     try std.testing.expectEqual(first, (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.mcp.action_id);
-    const binding = (try storage.admitActionAttempt(.{ .action_id = first, .runner = .mcp }, 1234, .{})).?.permit.binding;
-    try std.testing.expectEqual(first + 1, (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.mcp.action_id);
-    _ = (try storage.admitActionAttempt(.{ .action_id = first + 1, .runner = .mcp }, 1234, .{})).?.permit.binding;
+    const binding = (try storage.admitActionAttempt(first_call, 1234, .{})).?.permit.binding;
+    const first_next = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.mcp;
+    try std.testing.expectEqual(first + 1, first_next.action_id);
+    _ = (try storage.admitActionAttempt(first_next, 1234, .{})).?.permit.binding;
     var input: action_domain.ActionExecutionInput = undefined;
     try storage.readActionExecutionInput(.mcp, binding, &input);
     try std.testing.expectEqualStrings(sessions[0].slice(), input.session.slice());
@@ -442,11 +444,13 @@ test "MCP calls in one Session run at once and recover without replay" {
     for ([_]u64{ first, first + 1 }) |recovered| {
         try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation action JOIN content c ON c.content_id=action.resolution_content_id WHERE action.action_id=?1 AND action.attempt_ordinal=1 AND action.resolution_code='indeterminate' AND CAST(c.payload AS TEXT) LIKE ?2", .{ recovered, "%Host stopped%" }));
     }
-    const other = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.mcp.action_id;
+    const other_call = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.mcp;
+    const other = other_call.action_id;
     try std.testing.expect(other > first + 2);
-    const unsent = (try storage.admitActionAttempt(.{ .action_id = other, .runner = .mcp }, 600_000, .{})).?.permit.binding;
-    try std.testing.expectEqual(other + 1, (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.mcp.action_id);
-    const sent = (try storage.admitActionAttempt(.{ .action_id = other + 1, .runner = .mcp }, 5_000, .{})).?.permit.binding;
+    const unsent = (try storage.admitActionAttempt(other_call, 600_000, .{})).?.permit.binding;
+    const other_next = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.mcp;
+    try std.testing.expectEqual(other + 1, other_next.action_id);
+    const sent = (try storage.admitActionAttempt(other_next, 5_000, .{})).?.permit.binding;
     var stop = try completeSessionStop("mcp-parallel-stop", sessions[1].slice());
     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
     _ = try storage.settleActionAttempt(unsent, .spawn_failed, "not available", .{});
@@ -476,8 +480,8 @@ test "a call handed to a server task is backgrounded, skipped by recovery and se
     };
     try settleCallsForTesting(&storage, &tmp, model, "mcp-task-calls", &calls);
     const capacity: DispatchCapacity = .{ .free_credit = .one, .mcp_open = true };
-    const held = (try storage.admitActionAttempt(.{ .action_id = (try storage.nextCoreWork(capacity)).?.mcp.action_id, .runner = .mcp }, 1000, .{})).?.permit.binding;
-    const local = (try storage.admitActionAttempt(.{ .action_id = (try storage.nextCoreWork(capacity)).?.mcp.action_id, .runner = .mcp }, 1000, .{})).?.permit.binding;
+    const held = (try storage.admitActionAttempt((try storage.nextCoreWork(capacity)).?.mcp, 1000, .{})).?.permit.binding;
+    const local = (try storage.admitActionAttempt((try storage.nextCoreWork(capacity)).?.mcp, 1000, .{})).?.permit.binding;
 
     const handle: action_task.Handle = .{ .server = "docs", .task_id = "t\\u002d1", .ttl_ms = 1_800_000, .poll_interval_ms = null };
     const longest: [action_task.max_task_id_bytes + 1]u8 = @splat('t');
@@ -507,7 +511,7 @@ test "a call handed to a server task is backgrounded, skipped by recovery and se
     _ = try storage.settleActionAttempt(open[0].binding, .succeeded, "42 rows", .{});
     try std.testing.expectEqual(@as(usize, 0), try storage.readServerTasks(0, &open));
 
-    const stopped = (try storage.admitActionAttempt(.{ .action_id = (try storage.nextCoreWork(capacity)).?.mcp.action_id, .runner = .mcp }, 1000, .{})).?.permit.binding;
+    const stopped = (try storage.admitActionAttempt((try storage.nextCoreWork(capacity)).?.mcp, 1000, .{})).?.permit.binding;
     var stop = try completeSessionStop("mcp-task-stop", session.slice());
     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
     try std.testing.expectError(error.SupersededByControl, storage.handActionToServer(stopped, handle, .{}));
