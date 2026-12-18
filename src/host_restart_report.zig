@@ -125,12 +125,25 @@ pub const Entry = struct {
 
 pub const Batch = struct {
     entries: []Entry = &.{},
+    spare: usize = 0,
     version: ?release.Version = null,
     failure: ?anyerror = null,
 
+    fn storage(self: *const Batch) []Entry {
+        return self.entries.ptr[0 .. self.entries.len + self.spare];
+    }
+
+    pub fn append(self: *Batch, allocator: std.mem.Allocator, entry: Entry) !void {
+        var list: std.ArrayList(Entry) = .fromOwnedSlice(self.storage());
+        list.items.len = self.entries.len;
+        try list.append(allocator, entry);
+        self.entries = list.items;
+        self.spare = list.unusedCapacitySlice().len;
+    }
+
     pub fn deinit(self: *Batch, allocator: std.mem.Allocator) void {
         for (self.entries) |entry| entry.deinit(allocator);
-        allocator.free(self.entries);
+        allocator.free(self.storage());
         self.* = .{};
     }
 
