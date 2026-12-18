@@ -18,7 +18,7 @@ import { openRecorder, type Recorder } from "./profile.ts";
 import { resolveBinary } from "./binary.ts";
 import { TRANSPORT_ENVIRONMENT } from "./host-environment.ts";
 import { RuiRequestError, RuiStartError, RuiStoreFailedError, RuiUnavailableError } from "./errors.ts";
-import { models, reloadTools, Session, Sessions, setPaused, type AgentSpec, type ModelSummary, type ToolReloadOutcome } from "./sessions.ts";
+import { models, reloadTools, Session, Sessions, setPaused, type ModelSummary, type ToolReloadOutcome } from "./sessions.ts";
 import { ConnectionError, HostFenceReply, post, WIRE_VERSION, type ReplyLimits } from "./transport.ts";
 import type { components } from "./wire.ts";
 
