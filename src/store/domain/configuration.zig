@@ -497,7 +497,7 @@ pub const ConfigurationReads = struct {
         const parent = &reads.inherited;
         if (!std.mem.eql(u8, &parent.head.ref, &sender.ref) or sender.seq != parent.birth_id.get()) return error.CorruptStore;
         if (!attached) return;
-        @import("peer.zig").Children.register(r, &parent.head.ref, &child.ref, child.seq);
+        @import("session_child.zig").Children.register(r, &parent.head.ref, &child.ref, child.seq);
         (try r.positions(parent.head)).event(.child_started);
     }
 
@@ -1735,20 +1735,17 @@ fn finishCreation(a: anytype, request: *const Request, faults: Faults, reads: *C
     const catalog = if (reads.step.applying.catalog) |*saving| try saving.save(a, faults) orelse return .{ .round = .catalog } else null;
     creation.* = try freeze(a, request, catalog, reads);
     if (request.reserved_ref != null) return .{ .frozen = creation };
+    if (reads.inherits_parent) return error.CorruptStore;
     try reads.publication.allocate(a, 1);
-    if (!reads.inherits_parent) a.read(workspace_key, .{ .digest = creation.workspace_digest, .workspace = creation.settings.workspace.slice() }, &reads.step.applying.workspace);
+    a.read(workspace_key, .{ .digest = creation.workspace_digest, .workspace = creation.settings.workspace.slice() }, &reads.step.applying.workspace);
     return .{ .round = .publication };
 }
 
 fn publishCreation(a: anytype, reads: *ConfigurationReads) !Applying {
     const creation = &reads.step.applying.creation;
     const sequence = try reads.publication.at(0);
-    if (!reads.inherits_parent) creation.workspace_key = if (reads.step.applying.workspace) |row| row.workspace_key.get() else sequence.value;
+    creation.workspace_key = if (reads.step.applying.workspace) |row| row.workspace_key.get() else sequence.value;
     const head = try creation.install(a, sequence);
-    if (creation.parent) |*parent| {
-        a.grant(.child_registration, &parent.ref);
-        try reads.registerBirth(a, parent.*, &creation.birth, true);
-    }
     try accept(reads, head, &creation.birth.ref);
     return .{ .accepted = &reads.applied };
 }

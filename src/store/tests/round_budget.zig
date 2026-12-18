@@ -44,7 +44,7 @@ const testingSessionList = shared_fixtures.testingSessionList;
 const testingSessionReport = shared_fixtures.testingSessionReport;
 
 const entering_fixtures = [_][]const u8{ "attemptHeadForTesting", "deriveHeadsForTesting", "loadClaimForTesting", "prefixSealForTesting", "readSessionForTesting", "readToolDigestsForTesting", "writeClaimForTesting" };
-const dispatched_points = [_]EntryPoint{ .prepareAbortCreate, .abortCreate, .readCreateReceipt, .recordCreateReceipt, .recordAgentCreation, .recordGoneStop, .readArchivedWindow, .readChangedSessionList, .settleModelSuccessForBash, .nextDeliveryOnPair, .readMessageReceipt, .completeMessage, .declineForMessage };
+const dispatched_points = [_]EntryPoint{ .readArchivedWindow, .readChangedSessionList, .settleModelSuccessForBash, .declineForMessage };
 
 test "every function that enters the Store has a round budget" {
     const sources = .{
@@ -76,7 +76,6 @@ test "every function that enters the Store has a round budget" {
         @embedFile("../domain/action_read.zig"),
         @embedFile("../domain/action_value.zig"),
         @embedFile("../domain/archive_membership.zig"),
-        @embedFile("../domain/forward.zig"),
         @embedFile("../domain/command.zig"),
         @embedFile("../domain/compaction_writer.zig"),
         @embedFile("../domain/configuration.zig"),
@@ -108,7 +107,7 @@ test "every function that enters the Store has a round budget" {
         @embedFile("../domain/mail.zig"),
         @embedFile("../domain/mail_activity.zig"),
         @embedFile("../domain/tree_mail.zig"),
-        @embedFile("../domain/peer.zig"),
+        @embedFile("../domain/session_child.zig"),
         @embedFile("../domain/session_inbox.zig"),
         @embedFile("../domain/session_list_read.zig"),
         @embedFile("../domain/session_obligation.zig"),

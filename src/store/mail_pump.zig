@@ -40,7 +40,7 @@ fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Fault
             self.cursor = page.after;
         }
         if (start or self.held != null) {
-            const page = try db.queue().run(discoverResultsHeld, .{ db, self.held });
+            const page = try discoverResults(db, self.held);
             const count = @min(page.len, ready.credit / 2);
             remaining -= count;
             for (page.targets[0..count]) |target| {
@@ -70,11 +70,23 @@ fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Fault
 }
 
 fn discoverMailHeld(self: *Store, cursor: ?ready.Key) !mail.Discover.Result {
-    return transition.apply(self, mail.Discover, cursor, .{});
+    const empty = if (cursor == null) self.emptyMail() else null;
+    if (empty) |indexes| if (indexes.contains(.pairs)) return .{};
+    const page = try transition.apply(self, mail.Discover, cursor, .{});
+    if (empty) |indexes| if (page.len == 0) indexes.insert(.pairs);
+    return page;
 }
 
 fn discoverResultsHeld(self: *Store, cursor: ?Id) !tree.DiscoverHeld.Result {
-    return transition.apply(self, tree.DiscoverHeld, cursor, .{});
+    const empty = if (cursor == null) self.emptyMail() else null;
+    if (empty) |indexes| if (indexes.contains(.results)) return .{ .len = 0 };
+    const page = try transition.apply(self, tree.DiscoverHeld, cursor, .{});
+    if (empty) |indexes| if (page.len == 0) indexes.insert(.results);
+    return page;
+}
+
+pub fn discoverResults(self: *Store, cursor: ?Id) !tree.DiscoverHeld.Result {
+    return self.queue().run(discoverResultsHeld, .{ self, cursor });
 }
 
 fn drainResultHeld(self: *Store, target: protocol.Birth, captured: ?*const Capture, faults: core.Faults) !tree.Drain.Result {
@@ -287,7 +299,7 @@ fn Producer(comptime T: type) type {
         fn submit(db: *Store, input: T.Input, faults: core.Faults) !T.Result {
             const pump = db.mailState();
             var buffer: [128]u8 = undefined;
-            const submission = if (db.usesSessionMail()) submissionFor(T, input, &buffer) else null;
+            const submission = submissionFor(T, input, &buffer);
             const pending = submission orelse return db.queue().write(job, .{ db, input, faults });
             pump.mutex.lockUncancelable(db.io);
             defer pump.mutex.unlock(db.io);
@@ -348,7 +360,7 @@ pub fn measureForTesting(db: *Store, meter: anytype, pair: protocol.Pair, hook: 
     _ = try db.queue().run(discoverMailHeld, .{ db, null });
     try meter.stop(.discoverMail);
     meter.start();
-    _ = try db.queue().run(discoverResultsHeld, .{ db, null });
+    _ = try discoverResults(db, null);
     try meter.stop(.discoverResults);
     meter.start();
     _ = try db.queue().run(heldReferenceHeld, .{ db, pair.to, arena.allocator() });

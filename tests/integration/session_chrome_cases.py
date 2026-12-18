@@ -216,9 +216,10 @@ def sidebar_point(frame, label):
     raise AssertionError((label, frame))
 
 
-def sidebar_click(frame, label):
+def sidebar_click(frame, label, *, ctrl=False):
     col, row = sidebar_point(frame, label)
-    return f"\x1b[<0;{col+1};{row+1}M\x1b[<0;{col+1};{row+1}m".encode()
+    button = 16 if ctrl else 0
+    return f"\x1b[<{button};{col+1};{row+1}M\x1b[<{button};{col+1};{row+1}m".encode()
 
 
 def sidebar_switch_case():
@@ -319,36 +320,55 @@ def sidebar_switch_case():
         beta = chrome.frame(master, point("release", "beta"), lambda frame: visible(frame) == "beta")
         assert "Input ignored" not in beta
         chrome.frame(master, b"other draft", lambda frame: composing(frame, "other draft"))
-        draft = chrome.frame(master, sidebar_click(beta, "alpha"), lambda frame: visible(frame) == "alpha")
+        chrome.frame(master, sidebar_click(beta, "alpha"), lambda frame: visible(frame) == "alpha")
+
+        def cancel_switch(route, keys, *, rapid, from_list):
+            captured.clear()
+            release.clear()
+            replacing = threading.Event()
+
+            def hold_both(record):
+                if sessions["gamma"].encode() in record:
+                    replacing.set()
+                    release.wait(30)
+                    return False
+                return hold_destination(record)
+
+            proxy = canonical_fixture.ReplyProxy(chrome.host, route, lambda response: response, before_forward=hold_both)
+            try:
+                capture.listener = lambda frame, *_: visible(frame)
+                chrome.send_while_held(master, keys)
+                fixture.wait_for(draining(master, captured.is_set), "pending beta before Escape")
+                if rapid:
+                    chrome.send_while_held(master, sidebar_click(capture.completed, "gamma"))
+                    fixture.wait_for(draining(master, replacing.is_set), "pending gamma before Escape")
+                if from_list:
+                    assert "A Archive" in capture.completed, "opening a chat discarded the selection before it arrived"
+                chrome.frame(master, ESCAPE, lambda frame:
+                    visible(frame) == "alpha" and composing(frame, "saved draft") and capture.frame.visible != from_list)
+            finally:
+                release.set()
+                proxy.close()
+            chrome.await_release(master)
+            assert visible(capture.completed) == "alpha" and capture.frame.visible != from_list
+
         for route in ("/v1/inspect-session", "/v1/activity-page"):
             for rapid in (False, True):
-                captured.clear()
-                release.clear()
-                replacing = threading.Event()
+                cancel_switch(route, sidebar_click(capture.completed, "beta"), rapid=rapid, from_list=False)
 
-                def hold_both(record):
-                    if sessions["gamma"].encode() in record:
-                        replacing.set()
-                        release.wait(30)
-                        return False
-                    return hold_destination(record)
-
-                proxy = canonical_fixture.ReplyProxy(chrome.host, route, lambda response: response, before_forward=hold_both)
-                try:
-                    capture.listener = lambda frame, *_: visible(frame)
-                    chrome.send_while_held(master, sidebar_click(draft, "beta"))
-                    fixture.wait_for(draining(master, captured.is_set), "pending beta before Escape")
-                    if rapid:
-                        chrome.send_while_held(master, sidebar_click(draft, "gamma"))
-                        fixture.wait_for(draining(master, replacing.is_set), "pending gamma before Escape")
-                    draft = chrome.frame(master, ESCAPE, lambda frame:
-                        visible(frame) == "alpha" and composing(frame, "saved draft") and capture.frame.visible)
-                finally:
-                    release.set()
-                    proxy.close()
-                chrome.await_release(master)
-        beta = chrome.frame(master, sidebar_click(draft, "beta"), lambda frame: visible(frame) == "beta")
-        assert composing(beta, "other draft")
+        gesture(sidebar_click(capture.completed, "beta", ctrl=True))
+        assert "A Archive" in capture.completed and not capture.frame.visible
+        marked = capture.frame.colors(capture.style("beta"))
+        for rapid in (False, True):
+            keys = sidebar_click(capture.completed, "beta") if rapid else b"\r"
+            cancel_switch("/v1/activity-page", keys, rapid=rapid, from_list=True)
+            assert capture.frame.colors(capture.style("beta")) == marked
+            gesture(b" ")
+            assert "A Archive" not in capture.completed and composing(capture.completed, "saved draft")
+            gesture(b" ")
+            assert "A Archive" in capture.completed
+        beta = chrome.frame(master, sidebar_click(capture.completed, "beta"), lambda frame: visible(frame) == "beta")
+        assert composing(beta, "other draft") and "A Archive" not in beta
         chrome.leave(master, caller)
 
 

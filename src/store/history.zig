@@ -31,6 +31,7 @@ pub const Portable = struct {
 
     pub fn of(comptime text: [:0]const u8) Portable {
         comptime {
+            @setEvalBranchQuota(100_000);
             const refused = [_][]const u8{ "zeroblob", "randomblob", "unixepoch", "RANDOM_BYTES", "REPEAT(", "||", "`", "INSERT OR", "ON CONFLICT", "PRAGMA" };
             for (refused) |token| if (std.mem.indexOf(u8, text, token) != null)
                 @compileError("history: portable format SQL uses the engine-only form " ++ token ++ "; use per_engine or a portable literal");
@@ -73,6 +74,16 @@ pub const Built = struct {
     pub fn storedFormat(self: *const Built) !u32 {
         if (self.engine == .mysql) return mysql_dialect_check.historyFormat();
         return @intCast(try sqlite.pragmaInt(self.raw orelse return error.HistoryClosed, "PRAGMA user_version"));
+    }
+
+    pub fn checkMailUpgradeGuards(self: *Built) !void {
+        const mail_upgrade = @import("mail_upgrade.zig");
+        const database = self.raw orelse return mysql_testing.checkMailUpgradeGuards();
+        try sqlite.migrationHash(database, true);
+        defer sqlite.migrationHash(database, false) catch unreachable;
+        try self.exec("BEGIN EXCLUSIVE");
+        defer sqlite.rollback(database);
+        for (mail_upgrade.conversion.sqlite) |statement| self.exec(statement) catch |err| return mail_upgrade.failure(statement, err);
     }
 
     pub fn upgrade(self: *Built) !void {
@@ -205,6 +216,10 @@ fn expectNoForeignKeyViolations(database: *c.sqlite3) !void {
         c.SQLITE_ROW => return error.HistoryRowBreaksForeignKey,
         else => return error.StatementFailed,
     }
+}
+
+pub fn openBeforeMail(case: *const store_testing.Case, storage: *store_core.Store, tmp: *std.testing.TmpDir) !void {
+    try openAt(case, storage, tmp, std.testing.io, &.{ .format = 175, .baseline_rows = false });
 }
 
 pub fn openAt(case: *const store_testing.Case, storage: *store_core.Store, tmp: *std.testing.TmpDir, io: std.Io, start: *const Start) !void {
@@ -351,14 +366,10 @@ test "schema 165 migrates only missing ending effects in sender position order" 
             defer storage.close() catch unreachable;
             const count = store_testing.queryU64;
             try std.testing.expectEqual(@as(u64, 3), try count(&storage, "SELECT count(*) FROM session WHERE (created_seq=1 AND parent_seq=2) OR (created_seq=2 AND parent_seq=3) OR (created_seq=3 AND parent_seq IS NULL)", .{}));
-            try std.testing.expectEqual(@as(u64, 4), try count(&storage, "SELECT count(*) FROM session_outbox", .{}));
-            try std.testing.expectEqual(@as(u64, 1), try count(&storage, "SELECT count(*) FROM session_outbox WHERE sender_ref='d8mv7p' AND sender_seq=1 AND target_ref='brhkcj' AND target_seq=2 AND outbox_id=5 AND origin_ref='d8mv7p' AND origin_seq=1 AND cause_position=1 AND kind='input' AND answer IS NULL", .{}));
-            try std.testing.expectEqual(@as(u64, 3), try count(&storage, "SELECT count(*) FROM session_outbox WHERE sender_ref='brhkcj' AND sender_seq=2 AND target_ref='rhvzwc' AND target_seq=3 AND answer IS NULL AND (" ++
-                "(outbox_id=5 AND origin_ref='brhkcj' AND origin_seq=2 AND cause_position=2 AND kind='ending') OR " ++
-                "(outbox_id=6 AND origin_ref='d8mv7p' AND origin_seq=1 AND cause_position=1 AND kind='event') OR " ++
-                "(outbox_id=7 AND origin_ref='brhkcj' AND origin_seq=2 AND cause_position=3 AND kind='event'))", .{}));
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE sender_ref='d8mv7p' AND sender_birth=1 AND target_ref='brhkcj' AND target_birth=2 AND kind='input' AND delivered IS NULL", .{}));
+            try std.testing.expectEqual(3, try count(&storage, "SELECT count(*) FROM session_mail WHERE sender_ref='brhkcj' AND sender_birth=2 AND target_ref='rhvzwc' AND target_birth=3 AND delivered IS NULL AND kind IN ('ending','event')", .{}));
             try std.testing.expectEqual(@as(u64, 2), try count(&storage, "SELECT count(*) FROM session_inbox", .{}));
-            try std.testing.expectEqual(@as(u64, 2), try count(&storage, "SELECT count(*) FROM session_inbox WHERE (inbox_id=101 AND position=6 AND applied_at>0 AND outcome='applied' AND message_delivered=0) OR (inbox_id=106 AND position=4 AND applied_at=123 AND message_delivered=1 AND created_at=121 AND updated_at=123)", .{}));
+            try std.testing.expectEqual(@as(u64, 2), try count(&storage, "SELECT count(*) FROM session_inbox WHERE (inbox_id=101 AND position=6) OR (inbox_id=106 AND position=4 AND created_at=121 AND updated_at=123)", .{}));
         }
     }.run);
 }
@@ -528,8 +539,6 @@ test "outbox upgrade preserves legacy mail and leaves existing Actions unclaimed
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='stop'", .{}));
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_received WHERE through_id=1", .{}));
             try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM pending_child_result", .{}));
-            try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_outbox WHERE reply_code IS NULL AND " ++
-                "((outbox_id=1 AND answer=1 AND created_at=120 AND updated_at=121) OR (outbox_id=2 AND answer IS NULL AND created_at=122 AND updated_at=123))", .{}));
             try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM action_operation WHERE peer_outbox_id IS NULL AND " ++
                 "((action_id=1 AND authorized=1 AND resolution_code IS NULL) OR (action_id=2 AND resolution_code='denied'))", .{}));
             try store_testing.drainPeerMail(&storage);

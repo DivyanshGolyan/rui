@@ -1019,7 +1019,7 @@ pub fn targetOf(comptime sql: []const u8) []const u8 {
 
 test "a write names the table it writes" {
     try std.testing.expectEqualStrings("session_inbox", comptime targetOf("INSERT INTO session_inbox(inbox_id) VALUES(?1)"));
-    try std.testing.expectEqualStrings("session_inbox", comptime targetOf("UPDATE session_inbox SET applied_at=1 WHERE target_ref=?1"));
+    try std.testing.expectEqualStrings("session_inbox", comptime targetOf("UPDATE session_inbox SET position=1 WHERE target_ref=?1"));
     try std.testing.expectEqualStrings("session", comptime targetOf("UPDATE session SET head=?1"));
     try std.testing.expectEqualStrings("admission", comptime targetOf("DELETE FROM admission WHERE admission_id=?1"));
     try std.testing.expectEqualStrings("", comptime targetOf("SELECT 1"));
@@ -4821,11 +4821,11 @@ test "a reserved word is a keyword only in its own place, and a name anywhere el
 }
 
 test "an UPDATE accepts only an index of its own table on both engines" {
-    const sql = "UPDATE session_inbox @index(session_inbox_source) SET message_delivered=1 WHERE target_ref=?1";
+    const sql = "UPDATE session_inbox @index(session_inbox_source) SET position=1 WHERE target_ref=?1";
     const S = Write(.{ .sql = sql, .Args = struct { target: []const u8 }, .expect = .{ .at_most = 1 } });
-    try std.testing.expectEqualStrings("UPDATE session_inbox INDEXED BY session_inbox_source SET updated_at=?2, message_delivered=1 WHERE target_ref=?1", S.sql);
-    try std.testing.expectEqualStrings("UPDATE session_inbox FORCE INDEX (session_inbox_source) SET message_delivered=1 WHERE target_ref=?", comptime mysqlRendering(sql).rendered.prepared());
-    try std.testing.expectEqualStrings("rsql: @index names an index of its own table, and session_inbox has no index turn_open", comptime statementError(.write, "UPDATE session_inbox @index(turn_open) SET message_delivered=1 WHERE target_ref=?1", struct { target: []const u8 }, void).?);
+    try std.testing.expectEqualStrings("UPDATE session_inbox INDEXED BY session_inbox_source SET updated_at=?2, position=1 WHERE target_ref=?1", S.sql);
+    try std.testing.expectEqualStrings("UPDATE session_inbox FORCE INDEX (session_inbox_source) SET position=1 WHERE target_ref=?", comptime mysqlRendering(sql).rendered.prepared());
+    try std.testing.expectEqualStrings("rsql: @index names an index of its own table, and session_inbox has no index turn_open", comptime statementError(.write, "UPDATE session_inbox @index(turn_open) SET position=1 WHERE target_ref=?1", struct { target: []const u8 }, void).?);
 }
 
 test "a typed statement renders @now after its Args, @session as its parameter and @index as INDEXED BY" {
@@ -5800,7 +5800,7 @@ test "a cohort member neither writes nor reads a table whose rows name Sessions 
     const written: []const []const u8 = &.{"session_inbox"};
     const cases = .{
         .{ .kind = StatementKind.read, .sql = "SELECT inbox_id FROM session_inbox WHERE target_ref=?1", .touches = "reads session_inbox without tying it to one Session parameter" },
-        .{ .kind = StatementKind.write, .sql = "UPDATE session_inbox SET applied_at=@now WHERE inbox_id=?1", .touches = "writes session_inbox, whose rows name Sessions but no one Session owns" },
+        .{ .kind = StatementKind.write, .sql = "UPDATE session_inbox SET position=@now WHERE inbox_id=?1", .touches = "writes session_inbox, whose rows name Sessions but no one Session owns" },
         .{ .kind = StatementKind.write, .sql = "UPDATE action_stop SET stop_key=?2 WHERE stop_key=?1", .touches = "writes action_stop, whose rows a parent row owns" },
     };
     inline for (cases) |case| {

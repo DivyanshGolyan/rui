@@ -522,43 +522,6 @@ fn readyAction(found: *const @typeInfo(next_ready_action.Result).optional.child)
     return .{ .session = found.session.ref, .action_id = found.action_id.get(), .runner = found.runner, .background = found.background, .server = if (found.runner == .mcp) found.server else .{} };
 }
 
-const claimed_arguments = rsql.Read(.{
-    .sql = "SELECT arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++
-        reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" }) ++
-        " FROM action_operation action JOIN session s ON s.session_ref=action.session_ref " ++
-        "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id " ++
-        "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
-        content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++ content_domain.Field.join("name", "tool_call.name_content_id") ++
-        content_domain.Field.join("call_id", "tool_call.call_id_content_id") ++ content_domain.Field.join("arguments", "tool_call.arguments_content_id") ++
-        "WHERE action.action_id=?1 AND action.session_ref=?2 AND s.birth_id=?3 AND action.peer_outbox_id=?4 AND action.resolution_code IS NULL",
-    .Args = struct { action: u64, sender: []const u8, birth: u64, claim: u64 },
-    .Row = struct {
-        arguments_content: ?rsql.Positive,
-        arguments_form: ?u8,
-        consistent: bool,
-        field_metadata: activity_read.FieldCertificate.Bytes,
-        length0: ?u64,
-        digest0: ?[32]u8,
-        private0: ?bool,
-        length1: ?u64,
-        digest1: ?[32]u8,
-        private1: ?bool,
-        length2: ?u64,
-        digest2: ?[32]u8,
-        private2: ?bool,
-    },
-    .cardinality = .optional,
-});
-
-pub fn claimedArguments(a: anytype, args: claimed_arguments.Args) !?content_domain.StoredContent {
-    var saved: claimed_arguments.Result = null;
-    a.read(claimed_arguments, args, &saved);
-    try a.run();
-    const found = saved orelse return null;
-    if (found.arguments_content == null) return null;
-    return try certifiedArguments(found);
-}
-
 fn certifiedArguments(found: anytype) error{CorruptStore}!content_domain.StoredContent {
     const content = found.arguments_content orelse return error.CorruptStore;
     if (found.arguments_form != @backingInt(@import("../../input_parts.zig").Form.bytes)) return error.CorruptStore;
