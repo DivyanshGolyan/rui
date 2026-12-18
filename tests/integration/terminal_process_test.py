@@ -1085,6 +1085,15 @@ class TerminalProcessTest(unittest.TestCase):
             output += chunk
         return output
 
+    def test_terminal_jobs_keep_release_checks_offline_unless_given_a_fixture(self):
+        key = "RUI_TEST_UPGRADE_RELEASES_URL"
+        local = "http://127.0.0.1:12345/releases"
+        for env, expected in (({}, ""), ({key: local}, local)):
+            with self.subTest(env=env):
+                process, master = self.converse(f"import os; print(os.getenv('{key}'), end='!')", env)
+                self.assertEqual(self.output(process, master, b"!"), expected.encode() + b"!")
+                self.assertEqual(process.wait(timeout=5), 0)
+
     def test_answers_reach_the_terminal_the_command_reads(self):
         input_master, input_slave = open_pty()
         output_master, output_slave = open_pty()
