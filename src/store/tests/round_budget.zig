@@ -44,7 +44,7 @@ const testingSessionList = shared_fixtures.testingSessionList;
 const testingSessionReport = shared_fixtures.testingSessionReport;
 
 const entering_fixtures = [_][]const u8{ "attemptHeadForTesting", "deriveHeadsForTesting", "loadClaimForTesting", "prefixSealForTesting", "readSessionForTesting", "readToolDigestsForTesting", "writeClaimForTesting" };
-const dispatched_points = [_]EntryPoint{ .prepareAbortCreate, .abortCreate, .readCreateReceipt, .recordCreateReceipt, .recordAgentCreation, .deliverCreate, .resumeCreate, .recordGoneStop, .readArchivedWindow, .readChangedSessionList, .settleModelSuccessForBash, .nextDeliveryOnPair, .readMessageReceipt, .completeMessage };
+const dispatched_points = [_]EntryPoint{ .prepareAbortCreate, .abortCreate, .readCreateReceipt, .recordCreateReceipt, .recordAgentCreation, .deliverCreate, .resumeCreate, .recordGoneStop, .readArchivedWindow, .readChangedSessionList, .settleModelSuccessForBash, .nextDeliveryOnPair, .readMessageReceipt, .completeMessage, .declineForMessage };
 
 test "every function that enters the Store has a round budget" {
     const sources = .{

@@ -2116,6 +2116,31 @@ test "automatic background promotion shares receipts replay stop and the origina
     }.run);
 }
 
+test "a forwarded denial before Stop admits final input once on the Action Session" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const parent = try store_testing.configureTestSession(&storage, "denial-parent");
+            const child = try configureTestSessionAsk(&storage, "denial-child");
+            try store_testing.attach(&storage, parent.slice(), child.slice());
+            const action = try NativePromotion.promoted(&storage, &tmp, child.slice());
+            try store_testing.drainPeerMail(&storage);
+            var deny: protocol.PermissionDecisionCommand = .{ .session = parent, .action_id = action };
+            try deny.key.set("deny-before-stop");
+            try std.testing.expect(storage.decidePermission(&deny, .{}) == .accepted);
+            const stop = try completeSessionStop("stop-after-denial", child.slice());
+            try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+            try std.testing.expect(storage.decidePermission(&deny, .{}).accepted.replayed);
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE source_action_id=?1 AND session_ref=?2", .{ action, child.slice() }));
+            try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
+        }
+    }.run);
+}
+
 test "background stop receipt suppresses final admission across settlement recovery and permission decisions" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -2153,9 +2178,12 @@ test "background stop receipt suppresses final admission across settlement recov
                         try std.testing.expect(!try storage.recoverOneUncertainAction(ActiveOperationFilter.empty()));
                     },
                     .deny => {
-                        var decision: @import("../../command_input.zig").PermissionDecisionCommand = .{ .action_id = action, .decision = .deny, .session = child };
-                        try decision.key.set("deny-after-parent-stop");
-                        try std.testing.expect(storage.decidePermission(&decision, .{}).rejected.code == .action_not_pending);
+                        for ([_]@TypeOf(child){ child, parent }, 0..) |target, i| {
+                            var decision: protocol.PermissionDecisionCommand = .{ .action_id = action, .decision = .deny, .session = target };
+                            try decision.key.set(if (i == 0) "deny-after-parent-stop" else "forwarded-deny-after-stop");
+                            try std.testing.expectEqual(.action_not_pending, storage.decidePermission(&decision, .{}).rejected.code);
+                            try std.testing.expect(storage.decidePermission(&decision, .{}).rejected.replayed);
+                        }
                     },
                 }
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NOT NULL", .{action}));
@@ -2328,16 +2356,19 @@ test "interrupt regression: a new Message declines pending approvals through the
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const session = try configureTestSessionAsk(&storage, "message-decline-config");
+            const parent = try store_testing.configureTestSession(&storage, "message-decline-parent");
+            try store_testing.attach(&storage, parent.slice(), session.slice());
             try submitTestMessage(&storage, &tmp, "message-decline-first", "message-decline-first", session.slice(), "run");
             const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try settleTwoActionsForTesting(&storage, &tmp, binding, "message-decline-calls");
+            try store_testing.drainPeerMail(&storage);
             try std.testing.expect((try storage.nextCoreWork(.fromFree(2, true))) == null);
             try submitTestMessage(&storage, &tmp, "message-decline-next", "message-decline-next", session.slice(), "new instructions");
-            for (0..2) |_| {
+            for ([_]@TypeOf(session){ session, parent }) |target| {
                 const work = (try storage.nextCoreWork(.fromFree(2, true))).?;
                 try std.testing.expect(work == .auto_deny);
                 var late_allow: protocol.PermissionDecisionCommand = .{ .action_id = work.auto_deny.action_id, .decision = .allow_once };
-                late_allow.session = work.auto_deny.session;
+                late_allow.session = target;
                 const allow_key = try std.fmt.bufPrint(&late_allow.key.bytes, "late-allow-{d}", .{late_allow.action_id});
                 late_allow.key.len = allow_key.len;
                 const late_result = storage.decidePermission(&late_allow, .{});
@@ -2346,7 +2377,9 @@ test "interrupt regression: a new Message declines pending approvals through the
                 decision.session = work.auto_deny.session;
                 const key = try std.fmt.bufPrint(&decision.key.bytes, "rui.core/message-decline/{d}", .{decision.action_id});
                 decision.key.len = key.len;
+                try std.testing.expectEqualStrings(session.slice(), decision.session.slice());
                 try std.testing.expect(storage.declineForMessage(&decision, .{}) == .accepted);
+                try std.testing.expect(storage.declineForMessage(&decision, .{}).accepted.replayed);
                 const content_id = try store_testing.queryU64(&storage, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1 AND resolution_code='denied'", .{decision.action_id});
                 try expectContent(&storage, try testingContentReference(&storage, content_id), "declined: a new message arrived; ask again if still needed");
             }

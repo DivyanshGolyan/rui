@@ -3185,7 +3185,11 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     _ = replies.keep(&action_read);
     var allow: protocol.PermissionDecisionCommand = .{ .action_id = allowed, .decision = .allow_once };
     try allow.key.set("budget-allow");
-    try allow.session.set(session.slice());
+    try allow.session.set(parent.slice());
+    meter.start();
+    const target = (try storage.permissionTarget(&allow)).?;
+    try std.testing.expectEqualStrings(session.slice(), target.source.?.slice());
+    try meter.stop(.permissionTarget);
     meter.start();
     try std.testing.expect(replies.keep(storage.decidePermission(&allow, .{})) == .accepted);
     try meter.stop(.decidePermission);

@@ -71,7 +71,7 @@ test "an approval forward with a gone endpoint is closed as gone once and later 
             .sender_seq = (try storage.targetBirth(absent.child.slice())).?,
             .target = try .from(absent.parent.slice()),
             .target_seq = (try storage.targetBirth(absent.parent.slice())).?,
-            .id = 1,
+            .id = try store_testing.sqlite_only.queryU64(&storage, "SELECT min(outbox_id) FROM session_outbox WHERE sender_ref=?1 AND kind='approval'", .{absent.child.slice()}),
         };
         const picked = if (deletion == .after_pick) (try storage.nextDeliveryOnPair(address)).? else null;
         if (gone == .target or gone == .both) try deleteSessionRow(&storage, absent.parent.slice());
@@ -311,16 +311,26 @@ test "opening places legacy approvals once and sends only remaining hops by mail
     const pair = try forwardPair(&storage, &tmp, .approval, "approval-legacy");
     const root = try configureTestSession(&storage, "approval-legacy-root");
     try store_testing.attach(&storage, root.slice(), pair.parent.slice());
+    const action = try store_testing.sqlite_only.queryU64(&storage, "SELECT min(cause_position) FROM session_outbox WHERE kind='approval'", .{});
     try store_testing.sqlite_only.exec(&storage, "INSERT INTO session_inbox(inbox_id,target_ref,source_ref,kind,source_id) SELECT outbox_id+40,target_ref,origin_ref,kind,cause_position FROM session_outbox WHERE kind='approval'", .{});
     try store_testing.sqlite_only.exec(&storage, "DELETE FROM session_outbox WHERE kind='approval'", .{});
-    try store_testing.sqlite_only.exec(&storage, "UPDATE session_inbox SET source_id=9999 WHERE inbox_id=42", .{});
+    try store_testing.sqlite_only.exec(&storage, "UPDATE session_inbox SET source_id=9999 WHERE source_id<>?1", .{action});
+    var decision: protocol.PermissionDecisionCommand = .{ .session = pair.parent, .action_id = action };
+    try decision.key.set("approval-unpositioned");
+    try std.testing.expectEqual(.target_mismatch, storage.decidePermission(&decision, .{}).rejected.code);
     for (0..2) |_| {
         try storage.close();
         try testingStore(&storage, &tmp, std.testing.io);
-        try std.testing.expectEqual(1, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE inbox_id=41 AND position IS NOT NULL AND outcome='applied'", .{}));
-        try std.testing.expectEqual(1, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE inbox_id=42 AND position IS NULL AND outcome='gone'", .{}));
+        try std.testing.expectEqual(1, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE source_id=?1 AND position IS NOT NULL AND outcome='applied'", .{action}));
+        try std.testing.expectEqual(1, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE source_id=9999 AND position IS NULL AND outcome='gone'", .{}));
         try std.testing.expectEqual(1, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE kind='approval' AND sender_ref=?1 AND target_ref=?2 AND origin_ref=?3", .{ pair.parent.slice(), root.slice(), pair.child.slice() }));
     }
+    try std.testing.expect(storage.decidePermission(&decision, .{}).rejected.replayed);
+    try decision.key.set("approval-positioned");
+    try std.testing.expect(storage.decidePermission(&decision, .{}) == .accepted);
+    decision.action_id = 9999;
+    try decision.key.set("approval-missing");
+    try std.testing.expectEqual(.unknown_action, storage.decidePermission(&decision, .{}).rejected.code);
     try store_testing.drainPeerMail(&storage);
     const page = try store_core.activityPageForTesting(&storage, .{ .session = root, .kinds = .initOne(.approval_requested) });
     try std.testing.expectEqual(1, page.count);
