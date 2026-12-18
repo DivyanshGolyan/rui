@@ -342,7 +342,8 @@ fn planLostRead(case: *store_testing.Case) !void {
     defer tmp.cleanup();
     var storage: Store = undefined;
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-    defer storage.close() catch unreachable;
+    var open = true;
+    defer if (open) storage.close() catch unreachable;
     var inputs: [2]T.Input = undefined;
     for (&inputs, [_][]const u8{ "lost-a", "lost-b" }) |*input, name| {
         const ref = try configureTestSession(&storage, name);
@@ -354,8 +355,10 @@ fn planLostRead(case: *store_testing.Case) !void {
     storage.engine.mysql.state.testing_drop = .next_pass;
     try std.testing.expectError(error.StoreConnectionLost, transition.applyGroup(&storage, T, &inputs, &answers, .{}));
     for (answers) |answer| try std.testing.expect(answer.verdict == .gone and answer.effect == null);
+    open = false;
     try storage.close();
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    open = true;
     try std.testing.expectEqual(contents, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
     try std.testing.expectEqual(positions, try store_testing.queryU64(&storage, "SELECT sum(next_position) FROM session_state", .{}));
 }
@@ -921,6 +924,13 @@ fn settleCommitCarriesTheRead(case: *store_testing.Case, drop: @FieldType(Mysql.
     if (answered) |answer| try std.testing.expectEqual(serial, answer) else |_| {}
     try std.testing.expectEqual(Store.MessagePreflight.fresh, try storage.messagePreflight("fresh-key", session, &found));
     try std.testing.expect(found.len != 0);
+    try std.testing.expectEqual(drop == .before_commit, storage.redoPending());
+    if (drop == .before_commit) {
+        try std.testing.expect(serial != .replay);
+        try storage.finishRedo();
+        try configureInPass(storage, workspace, 0);
+        try std.testing.expectEqual(Store.MessagePreflight.replay, try storage.messagePreflight("pass-0", session, &found));
+    }
 }
 
 const TestingDatingState = struct {
@@ -4314,6 +4324,43 @@ test "SH-201 a pass of Accesses shares one MySQL transaction, which a settle or 
             try sh201_a_pass_of_accesses_shares_one_transaction(case);
         }
     }.run);
+}
+
+fn expectMysqlShutdown(drop: Drop, close_group_first: bool) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: mt.Store = undefined;
+    try mt.openLive(&storage, &tmp);
+    {
+        errdefer storage.close() catch |err| std.debug.print("Store cleanup failed: {s}\n", .{@errorName(err)});
+        const deferral = storage.queue().deferOnThisThread();
+        defer deferral.end();
+        var root: [protocol.max_store_bytes]u8 = undefined;
+        try configureInPass(&storage, root[0..try tmp.dir.realPath(std.testing.io, &root)], 0);
+        const ticket = try storage.durableTicket();
+        try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketState(ticket));
+        storage.engine.mysql.state.testing_drop = drop;
+        if (close_group_first) {
+            try std.testing.expectError(error.StoreFenced, storage.closeGroup());
+            try std.testing.expect(storage.redoPending());
+            try std.testing.expect(!storage.isFenced());
+        }
+    }
+    const closed = storage.close();
+    try mt.openLive(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    const saved = drop != .before_commit;
+    try std.testing.expectEqual(saved, try storage.commandExists("pass-0"));
+    try std.testing.expectEqual(@as(u64, @intFromBool(saved)), try mt.queryU64(&storage, "SELECT count(*) AS value FROM session", .{}));
+    if (saved) try closed else try std.testing.expectError(error.StoreCloseFailed, closed);
+}
+
+test "store.mysql live shutdown reports whether its group committed across disconnects" {
+    for ([_]Drop{ .none, .after_commit, .before_commit }) |drop| try expectMysqlShutdown(drop, false);
+}
+
+test "store.mysql live shutdown reports redo pending from an earlier group close" {
+    try expectMysqlShutdown(.before_commit, true);
 }
 
 fn sh202_store_mysql_live_a_lost_group_commit() !void {
