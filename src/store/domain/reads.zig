@@ -1004,7 +1004,6 @@ pub const ActivityQuery = struct {
         lower: u64 = 0,
         rows: Collected(ActivityPageRow, capacity) = .{},
         at: [capacity]ItemAt = undefined,
-        merged: ReasoningScan = undefined,
         missing: missing_assistant_entry.Result = null,
         calls: CallRows = undefined,
         waiting: QueuedMessages = .{},
@@ -1016,6 +1015,11 @@ pub const ActivityQuery = struct {
     request: *const activity_read.ActivityPage,
     page: *activity_facts.Page,
     scratch: *Scratch,
+    scan: ReasoningScan.Storage = .{},
+
+    pub fn deinit(t: *ActivityQuery) void {
+        t.scan.deinit();
+    }
 
     pub fn step(t: *ActivityQuery, r: *Round, ran: ?rounds.At) !Next {
         const s = t.scratch;
@@ -1043,7 +1047,7 @@ pub const ActivityQuery = struct {
             .earlier, .work => {},
             .reasoning => return t.merge(r),
             .items => {
-                if (try s.items.advance(r)) return .{ .round = .items };
+                if (try s.items.advance(r, &t.scan)) return .{ .round = .items };
                 try t.finish();
                 return .{ .done = {} };
             },
@@ -1052,25 +1056,26 @@ pub const ActivityQuery = struct {
         if (s.work.queue(r)) return .{ .round = .work };
         page.work.work = try s.work.work(s.session.created_at.get(), std.math.cast(u64, try store_core.readUnixMilliseconds(t.io)) orelse return error.IntegerOutOfRange);
         for (s.rows.slice(), s.at[0..s.rows.len]) |row, *item| item.* = .{ .position = row.position.get(), .ordinal = row.ordinal };
-        s.merged = .{ .items = s.at[0 .. @as(usize, request.limit) + 1], .count = s.rows.len, .forward = s.window.direction == .forward };
         const start = s.window.start;
         if (s.session.has_reasoning and request.kinds.contains(.reasoning)) {
-            if (s.merged.forward) {
-                s.merged.start(session, .{ .position = start.position, .ordinal = start.ordinal + 1 }, .{ .position = page.end, .ordinal = std.math.maxInt(i64) });
+            const merged = try t.scan.obtain();
+            merged.* = .{ .items = s.at[0 .. @as(usize, request.limit) + 1], .count = s.rows.len, .forward = s.window.direction == .forward };
+            if (merged.forward) {
+                merged.start(session, .{ .position = start.position, .ordinal = start.ordinal + 1 }, .{ .position = page.end, .ordinal = std.math.maxInt(i64) });
             } else if (start.position != 0) {
                 const upper: ReasoningScan.Cursor = if (start.ordinal == 0)
                     .{ .position = start.position - 1, .ordinal = std.math.maxInt(i64) }
                 else
                     .{ .position = start.position, .ordinal = start.ordinal - 1 };
-                s.merged.start(session, .{ .position = 1, .ordinal = 0 }, upper);
-            } else return t.queueItems(r);
+                merged.start(session, .{ .position = 1, .ordinal = 0 }, upper);
+            } else return t.queueItems(r, s.rows.len);
             return t.merge(r);
         }
-        return t.queueItems(r);
+        return t.queueItems(r, s.rows.len);
     }
 
     fn cursor(t: *ActivityQuery, r: *Round) !bool {
-        return t.scratch.items.advance(r) catch |err| switch (err) {
+        return t.scratch.items.advance(r, &t.scan) catch |err| switch (err) {
             error.ContentNotFound => error.InvalidCursor,
             else => err,
         };
@@ -1109,17 +1114,18 @@ pub const ActivityQuery = struct {
     }
 
     fn merge(t: *ActivityQuery, r: *Round) !Next {
-        if (try t.scratch.merged.advance(r)) return .{ .round = .reasoning };
-        return t.queueItems(r);
+        const merged = t.scan.value.?;
+        if (try merged.advance(r)) return .{ .round = .reasoning };
+        return t.queueItems(r, merged.count);
     }
 
-    fn queueItems(t: *ActivityQuery, r: *Round) !Next {
+    fn queueItems(t: *ActivityQuery, r: *Round, count: usize) !Next {
         const s = t.scratch;
         const page = t.page;
         const request = t.request;
         const session = request.session.slice();
-        page.count = @min(s.merged.count, request.limit);
-        page.more = s.merged.count > request.limit;
+        page.count = @min(count, request.limit);
+        page.more = count > request.limit;
         const tail = s.window.tail(if (page.more) .{ .position = s.at[page.count - 1].position, .ordinal = s.at[page.count - 1].ordinal } else null);
         page.aggregates = .{ .as_of = tail.aggregates_at };
         s.calls = .{ .activity = &page.aggregates.?.call_activity, .args = .{ .session = session, .position = tail.aggregates_at, .ordinal = tail.aggregates_ordinal } };
@@ -1129,7 +1135,7 @@ pub const ActivityQuery = struct {
             r.readEach(queued, .{ .session = session, .position = tail.aggregates_at }, std.math.maxInt(u64), &s.waiting);
         }
         try s.items.start(t.item_reads, session, page.end, s.at[0..page.count], page.items[0..page.count], &s.calls);
-        _ = try s.items.advance(r);
+        _ = try s.items.advance(r, &t.scan);
         return .{ .round = .items };
     }
 
@@ -1583,6 +1589,19 @@ const reasoning_metadata = rsql.Read(.{
 });
 
 const ReasoningScan = struct {
+    const Storage = struct {
+        value: ?*ReasoningScan = null,
+
+        fn obtain(storage: *Storage) !*ReasoningScan {
+            if (storage.value == null) storage.value = try std.heap.page_allocator.create(ReasoningScan);
+            return storage.value.?;
+        }
+
+        fn deinit(storage: *Storage) void {
+            if (storage.value) |scan| std.heap.page_allocator.destroy(scan);
+        }
+    };
+
     items: []ItemAt,
     count: usize,
     forward: bool,
@@ -2392,7 +2411,7 @@ const Items = struct {
     hosted: hosted_call.Row = undefined,
     round: u8 = 0,
     exact: [1]ItemAt = undefined,
-    scan: ?ReasoningScan = null,
+    scan: ?*ReasoningScan = null,
 
     fn start(self: *Items, storage: *ActivityItemReads, session: []const u8, end: u64, at: []const ItemAt, items: []activity_facts.Item, calls: ?*CallRows) !void {
         self.* = .{ .session = session, .end = end, .calls = calls, .reads = storage.items[0..at.len], .model = &storage.model_call };
@@ -2402,8 +2421,8 @@ const Items = struct {
         }
     }
 
-    fn advance(self: *Items, a: anytype) !bool {
-        if (self.scan) |*scan| {
+    fn advance(self: *Items, a: anytype, storage: *ReasoningScan.Storage) !bool {
+        if (self.scan) |scan| {
             if (try scan.advance(a)) return true;
             if (scan.count == 0) return error.ContentNotFound;
             try self.reads[0].take(self.exact[0].reasoning.?);
@@ -2412,7 +2431,8 @@ const Items = struct {
             for (self.reads) |*read| if (!read.done) {
                 if (self.calls == null and self.round == 1 and read.state.first.row == null and read.state.first.missing == null and read.position <= self.end) {
                     std.debug.assert(self.reads.len == 1);
-                    self.scan = .{ .items = &self.exact, .count = 0, .forward = true };
+                    self.scan = try storage.obtain();
+                    self.scan.?.* = .{ .items = &self.exact, .count = 0, .forward = true };
                     const cursor: ReasoningScan.Cursor = .{ .position = read.position, .ordinal = read.ordinal };
                     self.scan.?.start(self.session, cursor, cursor);
                     return self.scan.?.advance(a);
@@ -2440,7 +2460,9 @@ const Items = struct {
 noinline fn readItem(a: anytype, session: []const u8, end: u64, at: ItemAt, item: *activity_facts.Item, projection: ?*ItemProjection) !void {
     var read: Items = undefined;
     try read.start(a.store.reportScratch(ActivityItemReads), session, end, &.{at}, item[0..1], null);
-    while (try read.advance(a)) try runRows(a);
+    var scan: ReasoningScan.Storage = .{};
+    defer scan.deinit();
+    while (try read.advance(a, &scan)) try runRows(a);
     if (projection) |first| first.* = read.reads[0].projected();
 }
 

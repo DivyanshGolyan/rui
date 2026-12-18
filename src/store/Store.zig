@@ -1721,6 +1721,7 @@ pub const Store = struct {
         const Query = reads_domain.ActivityQuery;
         var storage: Query.Scratch = undefined;
         var query: Query = .{ .io = self.io, .item_reads = self.reportScratch(reads_domain.ActivityItemReads), .request = request, .page = out, .scratch = &storage };
+        defer query.deinit();
         try entry.finishSessionRead(Ordinary.page, transition.run(&entry, Query, &query, .{}));
         out.work.read_version = .{ .instance = self.instance, .generation = self.commitGeneration() };
         if (request.direction == .forward and request.end == null and !out.more and
