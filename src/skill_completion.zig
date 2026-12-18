@@ -148,6 +148,11 @@ pub const Reads = struct {
         host_lost,
     };
 
+    pub fn accepted(self: *const Reads, asked: Ask) bool {
+        const held = self.held orelse return false;
+        return held.read == asked.read;
+    }
+
     pub fn end(self: *Reads, asked: Ask, ended: Ended, typed: ?[]const u8) Settled {
         const read = asked.read;
         switch (ended) {

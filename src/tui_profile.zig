@@ -3,14 +3,8 @@ const profile = @import("profile.zig");
 
 const slow = 16 * std.time.ns_per_ms;
 
-pub const Frame = struct {
-    input: u64 = 0,
-    skills: u64 = 0,
-
-    fn pending(self: Frame) bool {
-        return self.input != 0 or self.skills != 0;
-    }
-};
+const terminal = @import("terminal.zig");
+pub const Frame = terminal.OutputFrame;
 
 threadlocal var waiting: Frame = .{};
 threadlocal var painted: Frame = .{};
@@ -53,23 +47,6 @@ pub fn wrote(start: u64, frame: Frame) void {
     if (frame.skills != 0) profile.span(frame.skills, .skills_to_write, 0, now -| frame.skills);
 }
 
-pub const Queued = struct {
-    after: u64 = 0,
-    frame: Frame = .{},
-
-    pub fn submit(self: *Queued, submitted: u64, frame: Frame) void {
-        if (self.frame.pending()) return profile.drop(1);
-        self.* = .{ .after = submitted, .frame = frame };
-    }
-
-    pub fn sent(self: *Queued, written: u64) Frame {
-        if (written <= self.after) return .{};
-        const frame = self.frame;
-        self.* = .{};
-        return frame;
-    }
-};
-
 test "TUI profile follows a coalesced frame past earlier queued output and ignores idle frames" {
     profile.testStart();
     defer profile.testStop();
@@ -85,14 +62,15 @@ test "TUI profile follows a coalesced frame past earlier queued output and ignor
     skills(profile.begin());
     try std.testing.expect(!take().pending());
     drew(profile.begin());
-    var queue: Queued = .{};
-    queue.submit(12, take());
+    var queue: terminal.ImageTransfer = .{};
+    queue.queued(12);
+    try std.testing.expect(queue.track(take()));
     try std.testing.expect(!take().pending());
     try std.testing.expect(!queue.sent(12).pending());
-    const frame = queue.sent(13);
+    const frame = queue.sent(1);
     try std.testing.expectEqual(first, frame.input);
     wrote(profile.begin(), frame);
-    try std.testing.expect(!queue.sent(18).pending());
+    try std.testing.expect(!queue.sent(5).pending());
     try std.testing.expectEqual(2, profile.testCount(.input_route));
     try std.testing.expectEqual(1, profile.testCount(.paint));
     try std.testing.expectEqual(1, profile.testCount(.write));

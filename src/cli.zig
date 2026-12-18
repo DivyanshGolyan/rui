@@ -874,7 +874,7 @@ noinline fn runProfile(init: std.process.Init, request: cli_invocation.Profile) 
     var buffer: [4096]u8 = undefined;
     var output = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     profileCommand(init.io, home, init.arena.allocator(), request, &output.interface) catch |err| {
-        if (err == error.InvalidInvocation) return err;
+        if (err == error.InvalidInvocation or err == error.Reported) return err;
         stderr.diagnostic("rui: profile {s} failed. {s}\n", .{ @tagName(request), @import("profile.zig").advice(err) });
         return error.Reported;
     };
@@ -909,7 +909,13 @@ const RecordingResult = enum { finished, disabled, malformed };
 fn recordProfile(io: std.Io, home: []const u8, writer: *std.Io.Writer) !RecordingResult {
     const profile = @import("profile.zig");
     try profile.startPinned(io, home);
-    defer profile.stop();
+    const result = readProfileStream(writer);
+    if (!profile.stopChecked()) return error.Reported;
+    return result;
+}
+
+fn readProfileStream(writer: *std.Io.Writer) !RecordingResult {
+    const profile = @import("profile.zig");
     if (!profile.enabled()) return .disabled;
     try writer.writeAll("1\n");
     try writer.flush();
@@ -917,7 +923,7 @@ fn recordProfile(io: std.Io, home: []const u8, writer: *std.Io.Writer) !Recordin
     var buffer: [4096]u8 = undefined;
     var line: [125]u8 = undefined;
     var len: usize = 0;
-    while (profile.enabled()) {
+    while (profile.enabled() and !profile.writerFailed()) {
         if (try std.posix.poll(&input, 1000) == 0) continue;
         const n = try std.posix.read(input[0].fd, &buffer);
         if (n == 0) return if (len == 0) .finished else .malformed;
@@ -2924,8 +2930,7 @@ fn configureCaptured(init: std.process.Init, requester: client.Requests, parsed:
 
     var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const target = try captureTarget(init, parsed, &directory_buffer);
-    var sender = requester;
-    sender.drop_reply = parsed.get("test-drop-reply");
+    const sender = requester.withTestDropReply(parsed.get("test-drop-reply"));
     var captured = try takeCapture(step, client.captureConfigure(io, input, target));
     const saved = captured.identity().*;
     const replay = captured.replay;

@@ -238,7 +238,7 @@ fn runAttempt(self: *Self) !Published {
             .anthropic => |key| {
                 const existing = try host_start.inspectSavedConnections(init_, store, &failure);
                 const name = @import("connection_name.zig").Name.fromLabel("Anthropic", &existing, host_start.SavedConnections.admitsNew) orelse return error.NoConnectionName;
-                const model = self.discover(init_, store, name, key, &self.task.requests().cancellation.?.stopped) catch {
+                const model = self.discover(init_, store, name, key, self.task.requests().stopSignal().?) catch {
                     return if (cancelled()) error.LoginInterrupted else error.AnthropicListingFailed;
                 };
                 if (!publish()) return error.LoginInterrupted;

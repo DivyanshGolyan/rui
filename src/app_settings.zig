@@ -324,7 +324,7 @@ fn readProfile(self: *Self) void {
     var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&path);
     const status = profile.status(local.io, local.home, fixed.allocator()) catch return;
-    const mode: []const u8 = if (!status.enabled) "off" else switch (status.host) {
+    const mode: []const u8 = if (!status.enabled) "off" else if (status.local_writer == .failed) "recording incomplete" else if (status.local_writer == .inactive) "on (inactive here)" else switch (status.host) {
         .pending => "on (Host pending)",
         .partial => "on (client only)",
         .observed => "on (Host observed)",

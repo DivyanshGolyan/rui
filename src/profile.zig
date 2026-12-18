@@ -136,6 +136,8 @@ pub const Status = struct {
     newest_ms: ?i64,
     host: storage.Host,
     path: []const u8,
+    local_writer: enum { unknown, inactive, recording, failed },
+    unpersisted_drops: ?u64,
 };
 
 fn filePath(home: []const u8, buffer: []u8) ![]const u8 {
@@ -147,8 +149,11 @@ pub fn status(io: Io, home: []const u8, allocator: std.mem.Allocator) !Status {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = try filePath(home, &buf);
     const s = try storage.status(io, path);
+    const local = terminal_path != null and std.mem.eql(u8, terminal_path.?, path);
     return .{
         .enabled = s.enabled,
+        .local_writer = if (!local) .unknown else if (writerFailed()) .failed else if (enabled()) .recording else .inactive,
+        .unpersisted_drops = if (local) unresolved.load(.acquire) else null,
         .limit_bytes = s.limit_bytes,
         .used_bytes = s.used_bytes,
         .records = s.records,
@@ -202,7 +207,7 @@ fn configure(io: Io, home: []const u8, action: storage.Action) !void {
     if (terminal_path) |current| {
         if (!std.mem.eql(u8, current, path)) return;
         if (enabled() and next.enabled and writing_generation.load(.acquire) == next.generation) return;
-        stopWriter();
+        if (!stopWriter()) reportFailure();
         if (next.enabled) try startWriter(io, current, next.generation, .follow);
     }
 }
@@ -233,6 +238,8 @@ fn startWithPolicy(io: Io, home: []const u8, recording: Recording) !void {
 
 fn startWriter(io: Io, path: []const u8, generation: u64, recording: Recording) !void {
     stopping.store(false, .release);
+    unresolved.store(0, .release);
+    degraded.store(false, .release);
     since.store(now(), .release);
     writing_generation.store(generation, .release);
     io.random(std.mem.asBytes(&participant));
@@ -240,18 +247,40 @@ fn startWriter(io: Io, path: []const u8, generation: u64, recording: Recording) 
     active.store(true, .release);
 }
 
-fn stopWriter() void {
+var degraded: Atomic(bool) = .init(false);
+var unresolved: Atomic(u64) = .init(0);
+
+pub fn writerFailed() bool {
+    return degraded.load(.acquire);
+}
+
+fn reportFailure() void {
+    if (!@import("builtin").is_test) @import("stderr.zig").diagnosticBytes("rui: performance recording incomplete. Check disk space and permissions, then run rui profile status.\n");
+}
+
+fn failed(losses: u64) void {
+    unresolved.store(losses, .release);
+    if (!degraded.swap(true, .acq_rel)) reportFailure();
+}
+
+fn stopWriter() bool {
     active.store(false, .release);
     stopping.store(true, .release);
     if (worker) |thread| thread.join();
     active.store(false, .release);
     worker = null;
+    return !writerFailed();
 }
 
 pub fn stop() void {
-    stopWriter();
+    if (!stopChecked()) reportFailure();
+}
+
+pub fn stopChecked() bool {
+    const ok = stopWriter();
     if (terminal_path) |path| std.heap.page_allocator.free(path);
     terminal_path = null;
+    return ok;
 }
 
 fn run(path: []const u8, initial: u64, recording: Recording) void {
@@ -260,43 +289,95 @@ fn run(path: []const u8, initial: u64, recording: Recording) void {
     const io = threaded.io();
     var generation = initial;
     var batch: Batch = .{};
-    var failures: u64 = 0;
     var ticks: u8 = 0;
     while (true) {
         io.sleep(.fromMilliseconds(100), .awake) catch {};
         const final = stopping.load(.acquire);
-        const gaps = failures +| take(&batch);
         ticks += 1;
-        failures = 0;
-        if (batch.len != 0 or gaps != 0) {
-            storage.append(io, path, generation, batch.records[0..batch.len], gaps) catch |err| switch (err) {
-                error.ProfileBatchDropped => {},
-                error.ProfileChanged => ticks = 10,
-                else => {
-                    failures = gaps +| batch.len;
-                    ticks = 10;
-                },
-            };
-        }
+        const changed = flush(io, path, generation, &batch);
         if (final) return;
-        if (ticks >= 10) {
+        if (changed or ticks >= 10) {
             ticks = 0;
-            const state = storage.status(io, path) catch {
-                active.store(false, .release);
-                continue;
-            };
-            if (generation != state.generation) {
-                active.store(false, .release);
-                _ = take(&batch);
-                failures = 0;
-                if (recording == .pinned) return;
-                generation = state.generation;
-                writing_generation.store(generation, .release);
-                since.store(now(), .release);
-            }
-            active.store(state.enabled and !stopping.load(.acquire), .release);
+            poll(io, path, &generation, &batch, recording);
         }
     }
+}
+
+fn flush(io: Io, path: []const u8, generation: u64, batch: *Batch) bool {
+    const gaps = unresolved.load(.acquire) +| take(batch);
+    if (batch.len == 0 and gaps == 0) return false;
+    storage.append(io, path, generation, batch.records[0..batch.len], gaps) catch |err| {
+        if (err == error.ProfileChanged) return true;
+        failed(if (err == error.ProfileBatchDropped) 0 else gaps +| batch.len);
+        return false;
+    };
+    unresolved.store(0, .release);
+    degraded.store(false, .release);
+    return false;
+}
+
+fn poll(io: Io, path: []const u8, generation: *u64, batch: *Batch, recording: Recording) void {
+    const state = storage.status(io, path) catch {
+        active.store(false, .release);
+        failed(unresolved.load(.acquire));
+        return;
+    };
+    if (generation.* != state.generation) {
+        active.store(false, .release);
+        _ = take(batch);
+        unresolved.store(0, .release);
+        if (recording == .pinned) return;
+        generation.* = state.generation;
+        writing_generation.store(state.generation, .release);
+        since.store(now(), .release);
+    }
+    active.store(state.enabled and !stopping.load(.acquire), .release);
+}
+
+test "profile persistent append failure survives a successful poll and reports final flush loss" {
+    const t = std.testing;
+    if (!@import("os").supported) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    try enable(t.io, home, null);
+    var name: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try filePath(home, &name);
+    const lock = try Io.Dir.openFileAbsolute(t.io, path, .{ .mode = .read_write });
+    defer lock.close(t.io);
+    var generation = (try storage.status(t.io, path)).generation;
+    var batch: Batch = .{};
+    testStart();
+    defer testStop();
+    stopping.store(false, .release);
+    defer {
+        degraded.store(false, .release);
+        unresolved.store(0, .release);
+    }
+    try lock.lock(t.io, .shared);
+    for (1..3) |n| {
+        end(begin(), .paint, 0);
+        try t.expect(!flush(t.io, path, generation, &batch));
+        poll(t.io, path, &generation, &batch, .follow);
+        try t.expect(writerFailed());
+        try t.expectEqual(n, unresolved.load(.acquire));
+    }
+    lock.unlock(t.io);
+    end(begin(), .paint, 0);
+    try t.expect(!flush(t.io, path, generation, &batch));
+    try t.expect(!writerFailed());
+    try t.expectEqual(2, (try storage.status(t.io, path)).dropped);
+    try lock.lock(t.io, .exclusive);
+    poll(t.io, path, &generation, &batch, .follow);
+    try t.expect(!enabled() and writerFailed());
+    lock.unlock(t.io);
+    try start(t.io, home);
+    try lock.lock(t.io, .shared);
+    defer lock.unlock(t.io);
+    end(begin(), .paint, 0);
+    try t.expect(!stopChecked());
+    try t.expectEqual(1, unresolved.load(.acquire));
 }
 
 test "profile live enable, flush on shutdown, private snapshot and restart" {
