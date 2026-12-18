@@ -200,6 +200,23 @@ def failed_response_export_case(state, processes, endpoints):
     before = snapshot()
     host = start_host(store, None)
     processes.append(host)
+    diagnostics = ["diagnostics", "list", "--store", store, "--session", session, "--json"]
+    page = command(*diagnostics)
+    assert page["next"] is None and len(page["rows"]) == len(records), page
+    for row, (metadata, _) in zip(page["rows"], records, strict=True):
+        assert (row["owner"], row["id"], row["occurrence"]) == ("model", metadata["operation"], "1"), row
+        assert row["settled"] and row["retry_due_ms"] is None, row
+        assert set(row) == {"owner", "id", "occurrence", "observed_at", "claimed", "settled", "retry_due_ms", "evidence"}, row
+        show = ["diagnostics", "show", "--store", store, "--operation", row["id"], "--attempt", "1", "--session"]
+        assert command(*show, session, "--json")["rows"] == [row]
+        assert command(*show, other_session, "--json")["rows"] == []
+        human = subprocess.run([RUI, *show, session], capture_output=True, text=True, timeout=15, check=True)
+        assert f'Operation {row["id"]}, attempt 1' in human.stdout and not human.stderr, human
+        assert "IncompleteProviderOutput" not in human.stdout and "response.incomplete" not in human.stdout, human
+    missing = next(key for key in ("k7m2qx", "v948er", "d8mv7p") if key not in (session, other_session))
+    refused = subprocess.run([RUI, *diagnostics[:-2], missing, "--json"], capture_output=True, text=True, timeout=15)
+    assert refused.returncode == 3 and not refused.stdout, refused
+    assert refused.stderr.splitlines() == ["rui: Diagnostics unavailable. Check the Store and Session, then list diagnostics again."], refused
     for metadata, expected in records:
         operation = metadata["operation"]
         metadata_path = root / metadata["body"].replace(".body", ".json")

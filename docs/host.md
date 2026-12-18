@@ -276,6 +276,25 @@ A document with no `connections` list adds no connection: OpenAI is served, or n
 Saving a replacement `connections` list or unsetting it reserves removed names in `retiredConnections`. A retired built-in name stays unavailable on subsequent Host starts, even when a default credential still exists. The reservation list holds up to 256 names. To restore the same connection deliberately, set `retiredConnections` to the list with only that name removed, then restore the connection's settings. Removal keeps private key files and sign-in records.
 The [Host reference](contracts/host.md#platforms-and-server-lifetime) states the startup and shutdown guarantees.
 
+## Inspect a failure
+
+With a compatible Host serving the Store, start with the Session's recorded failures. You do not need access to files on the Host.
+
+```sh
+rui diagnostics list --store "$STORE" --session SESSION_REF
+```
+
+Use the identifiers from the list to inspect one model attempt or one Action. For an Action, use the edge shown in the list in place of `attempted` if it differs.
+
+```sh
+rui diagnostics show --store "$STORE" --session SESSION_REF --operation 7 --attempt 1
+rui diagnostics show --store "$STORE" --session SESSION_REF --action 9 --occurrence 1 --edge attempted
+```
+
+Add `--json` to either command for structured output. If `list` returns a continuation, repeat it with `--cursor TOKEN` on the same Store and Session. An empty page can still have a continuation.
+
+These details exclude response bodies, credential values and tool output. Older failures may have no recorded details. A retry time describes a past decision. Check the current Session before repeating work.
+
 ## Export a failed model response
 
 When a model request fails after the provider sent bytes, the Host keeps those bytes in the Store's private `diagnostics/failed-responses/` directory.
@@ -285,7 +304,7 @@ They can contain private conversation content.
 Each response keeps at most 16 MiB, and each Store keeps at most 64 MiB, deleting the oldest first.
 A metadata file records the failure reason, length, SHA-256 and whether the copy is `complete`, `partial` or `omitted`.
 
-To export one, find its Operation and Attempt with `rui session inspect --profile full`.
+For a recorded model failure, use the Operation and attempt shown by `rui diagnostics list`. A diagnostic does not guarantee the response is still available.
 Then, with a compatible Host serving the Store, export the metadata and the body separately:
 
 ```sh
