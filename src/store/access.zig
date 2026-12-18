@@ -609,7 +609,11 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         pub fn initResumable(a: *Self, entry: *const store_core.Entry) void {
             a.* = .open(entry);
             a.resumable = entry.store.engine.batches();
-            if (mode == .settlement and a.resumable) a.expand(512);
+        }
+
+        pub fn reserveWidePass(a: *Self) void {
+            comptime std.debug.assert(mode == .settlement);
+            if (a.resumable) a.expand(512);
         }
 
         fn expand(a: *Self, limit: u16) void {

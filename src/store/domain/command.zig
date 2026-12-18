@@ -301,6 +301,7 @@ const ConfigureState = struct {
 };
 
 pub const SubmitMessage = struct {
+    pub const pass: transition.Pass = .wide;
     pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{
         .facts = .{.always},
@@ -325,6 +326,9 @@ pub const SubmitMessage = struct {
     });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn needsWidePass(t: *const SubmitMessage) bool {
+        return t.input.command.configuration != null;
+    }
     pub fn owner(t: *const SubmitMessage) transition.Owner {
         return transition.ownerOf(t.input.command.session.slice());
     }
@@ -1453,6 +1457,7 @@ pub const ReceiveCreate = struct {
 };
 
 pub const StartAgent = struct {
+    pub const pass: transition.Pass = .wide;
     pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{
         .facts = .{.always},

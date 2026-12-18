@@ -482,6 +482,9 @@ pub fn Run(comptime T: type) type {
             }
             if (T.commit != .none) {
                 r.core.writer.initResumable(entry);
+                if (comptime passOf(T) == .wide) {
+                    if (!@hasDecl(T, "needsWidePass") or t.needsWidePass()) r.core.writer.reserveWidePass();
+                }
                 switch (ownerFor(T, t)) {
                     .session => |*ref| r.core.writer.own(ref),
                     .fixture => r.core.writer.unit.on(.fixture),
