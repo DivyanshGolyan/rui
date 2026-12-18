@@ -3781,7 +3781,7 @@ fn recover(self: *Self, key: ?[]const u8) !void {
         .retry_offered = offer != null,
     })) {
         .nothing => {},
-        .needs_decision => self.notice.update(.{ .post = session_notice.decision(self.waitingAction().?) }),
+        .needs_decision => self.notice.update(.{ .post = session_notice.decision(self.screen.waitingAction(self.commandActive())) }),
         .recover => _ = try self.submission.send(.{ .recover = key }),
         .refresh => self.refreshAcceptedMessage(),
         .retry => try self.retrySession(offer.?),
@@ -4112,7 +4112,7 @@ fn scroll(self: *Self, down: bool, rows: usize) !void {
         self.app_content.scroll(if (down) amount else -amount);
         self.reading.fills = self.reading.fills.scrolled(self.feedState(), down);
         self.unseen.update(.{ .viewed = .{ .following = screen.anchor.following() } });
-    } else for (0..rows) |_| screen.browse(down, false);
+    } else for (0..rows) |_| screen.browse(down);
 }
 
 fn showRecalled(self: *Self) !void {
@@ -4313,12 +4313,6 @@ fn observeFeed(self: *Self) void {
 
 fn observeFeedAt(self: *Self, now_ns: @FieldType(FeedPolicy.State, "now_ns")) void {
     self.reading.fills = self.reading.fills.observe(self.feedStateAt(now_ns));
-}
-
-fn waitingAction(self: *const Self) ?session_notice.Action {
-    const screen = self.screen;
-    const pending = screen.consent orelse return null;
-    return .{ .preview = pending.previewed(), .visible = screen.actionVisible(), .reason = screen.liveApproval(self.commandActive()) == .reason };
 }
 
 fn heldOriginal(self: *const Self) ?session_notice.Held {
@@ -6817,6 +6811,26 @@ fn stepKeys(held: *HeldFrontend, bytes: []const u8) !void {
     try held.keys(bytes);
     var ctx = held.context();
     try held.deliver(&ctx, .tick);
+}
+
+test "recovery explains whether the waiting Action can be approved and where to return" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    for ([_]bool{ false, true }) |preview| {
+        for ([_]bool{ false, true }) |visible| {
+            self.screen.view = if (visible) .action else .feed;
+            self.screen.consent = .{ .action = 7, .presentation = if (preview) .preview else .complete, .row = .draft };
+            try self.recover(null);
+            try say_text.expect(if (preview)
+                "! Action exceeds in-app preview. Approval disabled."
+            else if (visible)
+                "! Action needs a decision; esc returns to the choice."
+            else
+                "! Action needs a decision; esc returns to it.", self.notice.pending().?);
+            try std.testing.expect(self.submission.facts().view == null);
+        }
+    }
 }
 
 test "Ctrl-R while an Action waits recovers nothing and keeps the draft" {
