@@ -924,6 +924,13 @@ fn settleCommitCarriesTheRead(case: *store_testing.Case, drop: @FieldType(Mysql.
     if (answered) |answer| try std.testing.expectEqual(serial, answer) else |_| {}
     try std.testing.expectEqual(Store.MessagePreflight.fresh, try storage.messagePreflight("fresh-key", session, &found));
     try std.testing.expect(found.len != 0);
+    try std.testing.expectEqual(drop == .before_commit, storage.redoPending());
+    if (drop == .before_commit) {
+        try std.testing.expect(serial != .replay);
+        try storage.finishRedo();
+        try configureInPass(storage, workspace, 0);
+        try std.testing.expectEqual(Store.MessagePreflight.replay, try storage.messagePreflight("pass-0", session, &found));
+    }
 }
 
 const TestingDatingState = struct {
