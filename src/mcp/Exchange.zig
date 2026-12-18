@@ -11,7 +11,7 @@ pub const sink_bytes = http.read_allowance_bytes + http.read_buffer_bytes;
 const max_content_type_bytes = 128;
 const authenticate_bytes = 4096;
 
-pub const Error = error{
+pub const Error = http.DriveError || error{
     LocalFailure,
     ConnectFailed,
     ResolveFailed,
@@ -105,7 +105,9 @@ pub fn deinit(self: *Exchange) void {
     self.sent = self.stream.requestSent();
     self.transport.client.cancel(&self.stream);
     self.stream.deinit();
-    drive(self.transport);
+    drive(self.transport) catch |err| switch (err) {
+        error.PollFailed => {},
+    };
     pages.unmapZeroed(self.memory);
     self.memory = &.{};
     self.state = self.state.next(.finished);
@@ -115,11 +117,12 @@ fn ofStream(stream: *http.Stream) *Exchange {
     return @fieldParentPtr("stream", stream);
 }
 
-fn drive(transport: *Transport) void {
+fn drive(transport: *Transport) http.DriveError!void {
     var routes: Routes = .{};
     defer routes.drain();
-    transport.client.drive(&routes) catch return;
+    const result = transport.client.drive(&routes);
     while (transport.client.nextFinished()) |stream| ofStream(stream).collected = true;
+    return result;
 }
 
 const Routes = struct {
@@ -212,7 +215,9 @@ pub fn advance(self: *Exchange) Error!Event {
         self.transport.client.launch(&self.stream);
         self.state = self.state.next(.launched);
     }
-    drive(self.transport);
+    drive(self.transport) catch |err| {
+        if (!self.collected) return err;
+    };
     if (self.takeHead()) |head| return .{ .head = head };
     const held: usize = @intCast(self.stream.responseLength());
     if (held != 0) {
