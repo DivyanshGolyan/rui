@@ -53,7 +53,7 @@ pub fn deriveHeads(self: *Store) !void {
 }
 
 fn deriveHeadsHeld(self: *Store, after: []const u8, derived: *head_derivation.CheckHeads.Scratch) !?change_ring.Id {
-    return transition.apply(self, head_derivation.CheckHeads, .{ .after = after, .slice = self.shard().slice, .derived = derived }, .{});
+    return transition.apply(self, head_derivation.CheckHeads, .{ .after = after, .derived = derived }, .{});
 }
 
 pub fn saveHostToolSet(self: *Store, offered: *const tool_record.HostToolSet) !void {

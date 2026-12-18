@@ -159,6 +159,7 @@ pub const Route = union(enum) {
     publish_install: []const []const u8,
     installation: enum { path, state, facts },
     upgrade: Upgrade,
+    profile: Profile,
     root_help,
     version,
     resource_help: cli_args.Resource,
@@ -168,6 +169,67 @@ pub const Route = union(enum) {
     new_session: []const []const u8,
     dispatch: struct { command: cli_args.Command, parsed: cli_args.Parsed },
 };
+
+pub const Profile = union(enum) {
+    help,
+    invalid,
+    status,
+    enable: ?u64,
+    disable,
+    clear,
+    read: usize,
+    record,
+};
+
+fn profile(args: []const []const u8) Profile {
+    const eql = std.mem.eql;
+    if (args.len == 1) {
+        if (eql(u8, args[0], "--help") or eql(u8, args[0], "-h")) return .help;
+        if (eql(u8, args[0], "record")) return .record;
+        if (eql(u8, args[0], "status")) return .status;
+        if (eql(u8, args[0], "enable")) return .{ .enable = null };
+        if (eql(u8, args[0], "disable")) return .disable;
+        if (eql(u8, args[0], "clear")) return .clear;
+        if (eql(u8, args[0], "read")) return .{ .read = 100 };
+    }
+    if (args.len != 3) return .invalid;
+    for (args[2]) |c| if (!std.ascii.isDigit(c)) return .invalid;
+    const count = std.fmt.parseInt(usize, args[2], 10) catch return .invalid;
+    if (count == 0) return .invalid;
+    if (eql(u8, args[0], "enable") and eql(u8, args[1], "--limit-mib") and count <= 4096)
+        return .{ .enable = @as(u64, count) * 1024 * 1024 };
+    if (eql(u8, args[0], "read") and eql(u8, args[1], "--last") and count <= 100000)
+        return .{ .read = count };
+    return .invalid;
+}
+
+test "rui profile accepts only complete local operations with bounded sizes" {
+    const Case = struct { args: []const []const u8, want: Profile };
+    for ([_]Case{
+        .{ .args = &.{"-h"}, .want = .help },
+        .{ .args = &.{"--help"}, .want = .help },
+        .{ .args = &.{"status"}, .want = .status },
+        .{ .args = &.{"record"}, .want = .record },
+        .{ .args = &.{ "record", "1" }, .want = .invalid },
+        .{ .args = &.{"disable"}, .want = .disable },
+        .{ .args = &.{"clear"}, .want = .clear },
+        .{ .args = &.{"enable"}, .want = .{ .enable = null } },
+        .{ .args = &.{ "enable", "--limit-mib", "1" }, .want = .{ .enable = 1048576 } },
+        .{ .args = &.{ "enable", "--limit-mib", "4096" }, .want = .{ .enable = 4294967296 } },
+        .{ .args = &.{"read"}, .want = .{ .read = 100 } },
+        .{ .args = &.{ "read", "--last", "100000" }, .want = .{ .read = 100000 } },
+        .{ .args = &.{}, .want = .invalid },
+        .{ .args = &.{ "clear", "--help" }, .want = .invalid },
+        .{ .args = &.{ "enable", "--limit-mib", "0" }, .want = .invalid },
+        .{ .args = &.{ "enable", "--limit-mib", "4097" }, .want = .invalid },
+        .{ .args = &.{ "enable", "--limit-mib", "1_0" }, .want = .invalid },
+        .{ .args = &.{ "enable", "--store", "1" }, .want = .invalid },
+        .{ .args = &.{ "read", "--last", "100001" }, .want = .invalid },
+        .{ .args = &.{ "disable", "--limit-mib", "1" }, .want = .invalid },
+    }) |case| try std.testing.expectEqualDeep(case.want, profile(case.args));
+    const routed = next(.{ .args = &.{ "rui", "profile", "read" } }, std.testing.allocator);
+    try std.testing.expectEqual(100, routed.profile.read);
+}
 
 pub const Upgrade = union(enum) {
     help,
@@ -240,6 +302,7 @@ pub fn next(facts: Facts, allocator: std.mem.Allocator) Route {
     if (args.len == 2 and std.mem.eql(u8, args[1], host_check_connection_argument)) return .host_check_connection;
     if (args.len == 2 and (std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "-h"))) return .root_help;
     if (args.len == 2 and std.mem.eql(u8, args[1], "--version")) return .version;
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "profile")) return .{ .profile = profile(args[2..]) };
     if (args.len >= 2 and std.mem.eql(u8, args[1], "upgrade")) return .{ .upgrade = upgrade(args[2..]) };
     if (args.len >= 2 and std.mem.eql(u8, args[1], "--publish-install")) return .{ .publish_install = args[2..] };
     if (args.len == 2 and std.mem.eql(u8, args[1], "--installation-path")) return .{ .installation = .path };

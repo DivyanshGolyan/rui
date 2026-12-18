@@ -64,6 +64,7 @@ anchor: *Feed,
 props: Props = .{},
 look: Look = .{},
 hover: Hover = .{},
+error_hover: ?struct { rect: Hover.Rect, revision: u64 } = null,
 size: vxfw.Size = .{},
 cell_size: vxfw.Size = .{},
 selection_revision: u64 = 0,
@@ -91,6 +92,7 @@ pub const Handler = struct {
     userdata: *anyopaque,
     on_open: ?*const fn (*anyopaque, *vxfw.EventContext, []const u8) anyerror!void = null,
     on_external: ?*const fn (*anyopaque, *vxfw.EventContext, []const u8) anyerror!void = null,
+    on_error_copy: ?*const fn (*anyopaque, *vxfw.EventContext, View.ErrorCopy) anyerror!void = null,
     on_copy: ?*const fn (*anyopaque, *vxfw.EventContext, resident.MessageCopy) anyerror!void = null,
     on_notice: *const fn (*anyopaque, *vxfw.EventContext, []const u8) anyerror!void,
     on_scroll: *const fn (*anyopaque, *vxfw.EventContext, up: bool) anyerror!void,
@@ -135,6 +137,7 @@ const Drawn = struct {
     peers: []const Hover.Rect = &.{},
     messages: []const Hover.Rect = &.{},
     links: []const LinkRegion = &.{},
+    errors: []const ErrorRegion = &.{},
     retry_regions: []const RetryRegion = &.{},
     reveal: ?Revealed = null,
     actions: []const ActionRegion = &.{},
@@ -150,6 +153,8 @@ const ActionRegion = struct {
 };
 const ActionClick = struct { action: Action, rect: Hover.Rect, frame: QuoteFrame, anchor: Feed.Anchor };
 const Revealed = struct { key: resident.Key, row: u16, mark: ?Hover.Rect };
+const ErrorRegion = struct { rect: Hover.Rect, key: resident.Key, copy: View.ErrorCopy, focused: bool };
+const ErrorClick = struct { region: ErrorRegion, frame: QuoteFrame, anchor: Feed.Anchor };
 const RetryRegion = struct { rect: Hover.Rect, padding: bool = false };
 const LinkRegion = struct { rect: Hover.Rect, point: resident.Point };
 
@@ -407,6 +412,7 @@ const Hit = union(enum) {
     tile: Opened,
     retry: u64,
     web: resident.Point,
+    error_copy: ErrorClick,
     copy: resident.Key,
     peer,
     action: ActionClick,
@@ -435,10 +441,13 @@ fn hitAt(self: *const Self, value: vaxis.Mouse) ?Hit {
     const at: Cell = .{ .row = value.row, .col = value.col };
     if (at.row < 0 or at.col < 0 or at.row >= self.drawn.height or at.col >= self.drawn.width) return null;
     if (handler.on_image != null) if (self.tileAt(at)) |opened| return .{ .tile = opened };
-    if (handler.on_retry != null) if (regionAt(self.drawn.retry_regions, at)) |region| {
-        return if (region.padding) null else .{ .retry = self.drawn.quote.presentation.retry.?.offer };
-    };
+    const retry = if (handler.on_retry != null) regionAt(self.drawn.retry_regions, at) else null;
+    if (retry) |region| if (!region.padding) return .{ .retry = self.drawn.quote.presentation.retry.?.offer };
     if (!std.meta.eql(self.drawn.quote, self.quoteFrame()) or !std.meta.eql(self.drawn.anchor, self.anchor.anchor)) return null;
+    if (handler.on_error_copy != null) if (regionAt(self.drawn.errors, at)) |region| {
+        return .{ .error_copy = .{ .region = region, .frame = self.drawn.quote, .anchor = self.drawn.anchor } };
+    };
+    if (retry != null) return null;
     if (handler.on_external != null) if (regionAt(self.drawn.links, at)) |link| return .{ .web = link.point };
     if (self.drawn.reveal) |shown| if (shown.mark) |mark| if (mark.contains(value.col, value.row)) return .{ .copy = shown.key };
     if (handler.on_open != null and regionAt(self.drawn.peers, at) != null) return .peer;
@@ -704,10 +713,11 @@ fn drawnRetry(self: *Self, arena: std.mem.Allocator, surface: vxfw.Surface) !voi
         while (col < width) {
             const start = col;
             col += 1;
-            const part = resident.retryCell(cells[start]) orelse continue;
+            const part = resident.endingCell(cells[start]) orelse continue;
+            if (part == .copy) continue;
             decorated = true;
             if (part == .separator) continue;
-            while (col < width and resident.retryCell(cells[col]) == .hint) col += 1;
+            while (col < width and resident.endingCell(cells[col]) == .hint) col += 1;
             try regions.append(arena, .{ .rect = .{ .row = @intCast(row), .col = @intCast(start), .width = @intCast(col - start) } });
         }
         if (decorated) for (cells) |cell| {
@@ -749,6 +759,7 @@ fn buttonOf(value: vaxis.Mouse) feed_drag.Button {
 }
 
 fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse, hit: ?Hit) !void {
+    self.error_hover = if (hit != null and hit.? == .error_copy) .{ .rect = hit.?.error_copy.region.rect, .revision = self.window.revision } else null;
     if (self.capturePointerLifecycle(ctx, value)) return;
     const handler = self.handler orelse return;
     const at: Cell = .{ .row = value.row, .col = value.col };
@@ -906,6 +917,11 @@ fn releaseLink(self: *Self, ctx: *vxfw.EventContext, handler: Handler, target: ?
     if (handler.on_external) |open| try open(handler.userdata, ctx, uri);
 }
 
+pub fn copyText(self: *Self, ctx: *vxfw.EventContext, text: []const u8) !void {
+    self.selection_revision +%= 1;
+    try self.clipboard.text(ctx, text);
+}
+
 fn releaseCopy(self: *Self, ctx: *vxfw.EventContext, handler: Handler, held: Selection, anchor: text_drag.Spot, head: text_drag.Spot) !void {
     self.reveal.interrupt();
     const selected = self.window.selection(held.anchor.pinned, anchor, held.head.pinned, head) orelse return;
@@ -922,8 +938,7 @@ fn releaseCopy(self: *Self, ctx: *vxfw.EventContext, handler: Handler, held: Sel
     }
     if (result == .text) {
         defer ctx.alloc.free(result.text.bytes);
-        try self.clipboard.text(ctx, result.text.bytes);
-        self.selection_revision +%= 1;
+        try self.copyText(ctx, result.text.bytes);
     }
     var buffer: [64]u8 = undefined;
     if (selecting.notice(result, &buffer)) |text| try handler.on_notice(handler.userdata, ctx, text);
@@ -931,6 +946,7 @@ fn releaseCopy(self: *Self, ctx: *vxfw.EventContext, handler: Handler, held: Sel
 
 const ClickTarget = union(enum) {
     elsewhere,
+    error_copy: ErrorClick,
     copy: resident.Key,
     message: @FieldType(Reveal.Event, "message"),
     peer: [@import("session_id.zig").bytes]u8,
@@ -948,6 +964,7 @@ fn clickTarget(self: *const Self, at: Cell, spot: Spot, hit: ?Hit) ClickTarget {
         .peer => if (pin == null) {
             if (self.resolved(spot)) |cell| if (selecting.opens(&self.window.document, cell)) |peer| return .{ .peer = peer[0..@import("session_id.zig").bytes].* };
         },
+        .error_copy => |click| return .{ .error_copy = click },
         .action => |action| return .{ .action = action },
         else => {},
     };
@@ -961,6 +978,11 @@ fn releaseClick(self: *Self, ctx: *vxfw.EventContext, handler: Handler, at: Cell
         self.reveal.interrupt();
         return;
     }
+    if (target == .error_copy) {
+        self.reveal.interrupt();
+        if (plain) if (handler.on_error_copy) |copy| try copy(handler.userdata, ctx, target.error_copy.region.copy);
+        return;
+    }
     const reveal: Reveal.Event = switch (target) {
         .message => |m| .{ .message = .{ .key = m.key, .copyable = m.copyable and plain } },
         .copy => |key| .{ .copy = key },
@@ -972,6 +994,7 @@ fn releaseClick(self: *Self, ctx: *vxfw.EventContext, handler: Handler, at: Cell
         self.anchor.show(self.laidEntries(), self.drawn.height, spot.start.key, .{ .click = self.laidVisible() }, self.window.edges());
     }
     switch (target) {
+        .error_copy => unreachable,
         .copy, .elsewhere => {},
         .message, .select => if (handler.on_focus) |focus| try focus(handler.userdata, ctx),
         .peer => |peer| if (handler.on_open) |open| try open(handler.userdata, ctx, &peer),
@@ -1211,6 +1234,23 @@ fn actionRegion(self: *const Self, position: viewport.Position, source: ?residen
     return .{ .rect = .{ .row = full.row, .col = @intCast(start), .width = @intCast(end - start) }, .action = .{ .collapsed = span.target }, .offset = position.offset };
 }
 
+fn copySelected(self: *const Self, key: resident.Key) bool {
+    const at = self.selectedSpot() orelse return false;
+    return self.props.keys and at.key.order(key) == .eq and at.part == null and at.copy == self.window.separateCopy(key);
+}
+
+pub fn focusedError(self: *const Self) ?View.ErrorCopy {
+    if (!std.meta.eql(self.drawn.quote, self.quoteFrame()) or !std.meta.eql(self.drawn.anchor, self.anchor.anchor)) return null;
+    for (self.drawn.errors) |region| if (region.focused and self.copySelected(region.key)) return region.copy;
+    return null;
+}
+
+pub fn labelsError(self: *const Self) bool {
+    if (self.error_hover) |over| if (self.window.revision == over.revision and self.hover.contains(over.rect)) return true;
+    const at = self.selectedSpot() orelse return false;
+    return self.copySelected(at.key) and self.window.errorAt(.{ .key = at.key, .offset = 0 }) != null;
+}
+
 fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, pin_caret: ?u16) !void {
     const arena = ctx.arena;
     const handler = self.handler orelse return;
@@ -1219,6 +1259,7 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, pin_care
     var peer_hover: selecting.PeerHover = .{};
     var peers: std.ArrayList(Hover.Rect) = .empty;
     var messages: std.ArrayList(Hover.Rect) = .empty;
+    var errors: std.ArrayList(ErrorRegion) = .empty;
     var actions: std.ArrayList(ActionRegion) = .empty;
     var rows = self.window.rowsWith(self.drawn.visible, self.layout(), self.presentation());
     for (0..surface.size.height) |row| {
@@ -1226,6 +1267,22 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, pin_care
         const cells = surface.buffer[row * width ..][0..width];
         rows.recordPin(&self.drawn.pinned, row, position, cells);
         const source = self.window.pointAt(position.offset);
+        if (handler.on_error_copy != null) if (source) |point| {
+            if (self.window.errorAt(point)) |copy| {
+                var col: usize = 0;
+                while (col < cells.len) : (col += 1) {
+                    if (resident.endingCell(cells[col]) != .copy) continue;
+                    const start = col;
+                    while (col < cells.len and resident.endingCell(cells[col]) == .copy) col += 1;
+                    const rect: Hover.Rect = .{ .row = @intCast(row), .col = @intCast(start), .width = @intCast(col - start) };
+                    const focused = self.copySelected(point.key);
+                    try errors.append(arena, .{ .rect = rect, .key = point.key, .copy = copy, .focused = focused });
+                    if (focused or self.hover.contains(rect)) for (cells[start..col]) |*cell| {
+                        cell.style = Hover.underlined(cell.style);
+                    };
+                }
+            }
+        };
         if (self.landing) |at| if (source) |point| {
             if (point.key.item().order(at.key) == .eq) for (cells) |*cell| {
                 cell.style.bg = self.look.selected_style.bg;
@@ -1244,6 +1301,7 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, pin_care
         }
         if (handler.on_open != null) try peer_hover.row(&self.window.document, cells, row, &self.hover, &peers, arena);
     }
+    self.drawn.errors = errors.items;
     self.drawn.actions = actions.items;
     if (handler.on_retry != null) for (self.drawn.retry_regions) |region| {
         if (region.padding) continue;
@@ -1272,7 +1330,7 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, pin_care
         }
         const on_item = if (part_line) |offset| region.offset == offset else match: {
             const at = selected orelse break :match false;
-            if (!region.heading) break :match false;
+            if (at.copy or !region.heading) break :match false;
             const point = self.window.pointAt(region.offset) orelse break :match false;
             const group = region.action == .fold and region.action.fold == .group;
             break :match point.key.order(at.key) == .eq and group == at.group;
@@ -1521,7 +1579,7 @@ test "retry frame keeps a painted press and release across an unrelated resident
     try std.testing.expectEqual(@as(usize, 1), clicks.count);
 }
 
-test "retry frame paints the largest escaped stored failure report with its hint" {
+test "error copy omits even a maximal untrusted report and keeps the retry hint" {
     const protocol = @import("protocol.zig");
     const failure = @import("failure_report.zig");
     var message: [failure.max_stored_bytes]u8 = undefined;
@@ -1547,7 +1605,7 @@ test "retry frame paints the largest escaped stored failure report with its hint
     var sink: Sink = .{};
     _ = try View.render(undefined, "unused", "k7m2qx", undefined, null, item, false, &sink, true, "", .{ .viewport = .unicode }, .none, false);
     try sink.doc.prepare();
-    try std.testing.expectEqual(message.len / 2, std.mem.count(u8, sink.doc.text(), "\\u0085"));
+    try std.testing.expectEqualStrings("× Retries ran out\n", sink.doc.text());
     const window = try testWindow();
     defer std.testing.allocator.destroy(window);
     try window.append(&.{.{ .key = .{ .position = 20 }, .ended_turn = 8, .text = resident.Text.fromDocument(&sink.doc) }});
@@ -4960,4 +5018,182 @@ test "Mermaid placement respects leading and interior message text, caps, wraps 
             try t.expect(view.tileAt(.{ .row = 1, .col = band.x }) == null);
         }
     };
+}
+
+test "error copy matches the drawn cell, rejects stale releases and preserves drag" {
+    const Sink = struct {
+        count: usize = 0,
+        retries: usize = 0,
+        fn retry(raw: *anyopaque, _: *vxfw.EventContext, offer: u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqual(91, offer);
+            self.retries += 1;
+        }
+        fn copy(raw: *anyopaque, _: *vxfw.EventContext, value: View.ErrorCopy) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqualStrings("k7m2qx", &value.session);
+            self.count += 1;
+        }
+    };
+    const window = try testWindow();
+    defer std.testing.allocator.destroy(window);
+    defer window.deinit();
+    const key: resident.Key = .{ .position = 7 };
+    const failure: View.ErrorCopy = .{ .session = "k7m2qx".*, .explanation = @import("failure_presentation.zig").legacy(.{ .legacy_code = "retry_exhausted" }) };
+    try window.append(&.{.{ .key = key, .ended_turn = 2, .error_copy = failure, .text = .{ .bytes = "× Retries ran out\n" } }});
+    var anchor: Feed = .{};
+    var sink: Sink = .{};
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = .{ .userdata = &sink, .on_error_copy = Sink.copy, .on_retry = Sink.retry, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll } };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    for ([_]bool{ true, false }) |unicode| {
+        var wrapped = false;
+        for ([_]u16{ 7, 17, 18, 80 }) |width| {
+            view.present(.{ .caps = .{ .unicode = unicode, .width = .unicode }, .retry = .{ .turn = 2, .offer = 91 } });
+            const frame = try testFrame(&view, arena.allocator(), width, 12);
+            try std.testing.expect(view.drawn.errors.len > 0);
+            const rect = view.drawn.errors[0].rect;
+            const at: Cell = .{ .col = rect.col, .row = rect.row };
+            try std.testing.expectEqualStrings(if (unicode) "⧉" else "[", testCell(frame, @intCast(rect.row), @intCast(rect.col)));
+            try retryMouse(&view, &ctx, at, .motion);
+            try std.testing.expect(view.labelsError());
+            const before = sink.count;
+            const retries = sink.retries;
+            const hint = for (view.drawn.retry_regions) |region| {
+                if (!region.padding) break region.rect;
+            } else return error.MissingRetryHint;
+            const retry_at: Cell = .{ .col = hint.col, .row = hint.row };
+            if (regionAt(view.drawn.retry_regions, at)) |region| wrapped = wrapped or region.padding;
+            try retryMouse(&view, &ctx, at, .press);
+            try retryMouse(&view, &ctx, retry_at, .release);
+            try retryMouse(&view, &ctx, retry_at, .press);
+            try retryMouse(&view, &ctx, at, .release);
+            try std.testing.expectEqual(before, sink.count);
+            try std.testing.expectEqual(retries, sink.retries);
+            try retryMouse(&view, &ctx, at, .press);
+            try retryMouse(&view, &ctx, at, .release);
+            try std.testing.expectEqual(before + 1, sink.count);
+            try retryMouse(&view, &ctx, at, .press);
+            try retryMouse(&view, &ctx, .{ .row = at.row, .col = at.col + 1 }, .release);
+            try retryMouse(&view, &ctx, at, .press);
+            try view.widget().handleEvent(&ctx, .focus_out);
+            try retryMouse(&view, &ctx, at, .release);
+            try retryMouse(&view, &ctx, at, .press);
+            try retryMouse(&view, &ctx, .{ .row = at.row - 1, .col = 0 }, .drag);
+            try retryMouse(&view, &ctx, at, .release);
+            try retryMouse(&view, &ctx, at, .press);
+            try window.replace(key, .{ .bytes = "× Retries ran out\n" });
+            _ = try testFrame(&view, arena.allocator(), width, 12);
+            try retryMouse(&view, &ctx, at, .release);
+            try std.testing.expectEqual(before + 1, sink.count);
+            try std.testing.expectEqual(retries, sink.retries);
+            try retryMouse(&view, &ctx, retry_at, .press);
+            try retryMouse(&view, &ctx, retry_at, .release);
+            try std.testing.expectEqual(retries + 1, sink.retries);
+            try std.testing.expectEqual(before + 1, sink.count);
+        }
+        try std.testing.expect(wrapped);
+    }
+}
+
+test "error copy follows each failed step through group expansion and collapse" {
+    const Sink = struct {
+        doc: viewport.Sized(4096, true) = .{},
+        copies: usize = 0,
+        pub fn feed(self: *@This(), bytes: []const u8) !void {
+            try self.doc.append(bytes);
+        }
+        pub fn excluding(_: *@This(), _: u64) void {}
+        fn copy(raw: *anyopaque, _: *vxfw.EventContext, value: View.ErrorCopy) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const action = value.explanation.row.?.subject.action;
+            try std.testing.expectEqual(2 + self.copies % 2, action.id);
+            try std.testing.expectEqual(1 + self.copies % 2, action.occurrence);
+            self.copies += 1;
+        }
+    };
+    const protocol = @import("protocol.zig");
+    const item: protocol.ActivityItem = .{ .position = 10, .at = 1, .value = .{ .tool_result = .{
+        .presentation = .{ .line = try protocol.ToolLine.plain("Fetch"), .code = .failed, .sign = .failed, .publication_position = 1 },
+        .content = .unavailable,
+        .input = .unavailable,
+        .call = 1,
+        .diagnostic = .{ .subject = .{ .action = .{ .id = 2, .occurrence = 1, .edge = .attempted } }, .observed_at = 86400, .evidence = .{ .primary = .{ .cause = .{ .transport = .timeout }, .effect = .possible } } },
+    } } };
+    var sink: Sink = .{};
+    const rendered = try View.renderWith(@import("client.zig").SessionReads.selected(undefined, "unused", "k7m2qx"), undefined, null, item, false, &sink, false, "", .{ .viewport = .unicode }, .closed, false, null);
+    try sink.doc.prepare();
+    try std.testing.expect(rendered.joins_group);
+    var other = rendered.error_copy.?;
+    other.explanation.row.?.subject.action.id = 3;
+    other.explanation.row.?.subject.action.occurrence = 2;
+    const window = try testWindow();
+    defer std.testing.allocator.destroy(window);
+    defer window.deinit();
+    const head: resident.Key = .{ .position = 9 };
+    try window.append(&.{
+        .{ .key = head, .text = .{ .bytes = "List files\n" }, .joins_group = true },
+        .{ .key = .{ .position = 10 }, .text = resident.Text.fromDocument(&sink.doc), .joins_group = rendered.joins_group, .error_copy = rendered.error_copy },
+        .{ .key = .{ .position = 11 }, .text = resident.Text.fromDocument(&sink.doc), .joins_group = rendered.joins_group, .error_copy = other },
+    });
+    var anchor: Feed = .{};
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = .{ .userdata = &sink, .on_error_copy = Sink.copy, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll } };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    view.present(.{ .keys = true, .caps = .{ .unicode = true, .width = .unicode } });
+    const closed = try testFrame(&view, arena.allocator(), 80, 1);
+    try std.testing.expectEqualStrings("3", testCell(closed, 0, 2));
+    try std.testing.expectEqual(0, view.drawn.errors.len);
+    const group = window.spot(null, .newest).?;
+    try std.testing.expect(group.group);
+    try std.testing.expect(window.spot(group, .next) == null);
+    try window.toggleGroup(head);
+    const first = window.spot(group, .next).?;
+    const tool = window.spot(first, .next).?;
+    view.select(tool);
+    _ = try testFrame(&view, arena.allocator(), 80, 8);
+    try std.testing.expect(view.focusedError() == null);
+    try std.testing.expectEqual(2, view.drawn.errors.len);
+    try std.testing.expect(window.itemAct(tool.key).?.act == .tool);
+    view.select(window.spot(tool, .next).?);
+    _ = try testFrame(&view, arena.allocator(), 80, 8);
+    const error_copy = view.focusedError() orelse return error.MissingCopyControl;
+    var bytes: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&bytes);
+    try error_copy.write(&writer);
+    try std.testing.expect(std.mem.endsWith(u8, writer.buffered(), "--session k7m2qx --action 2 --occurrence 1 --edge attempted"));
+    view.select(window.spot(view.selectedSpot(), .previous).?);
+    try std.testing.expectEqualDeep(tool, view.selectedSpot().?);
+    try std.testing.expect(view.focusedError() == null);
+    const next_tool = window.spot(window.spot(tool, .next), .next).?;
+    view.select(window.spot(next_tool, .next).?);
+    _ = try testFrame(&view, arena.allocator(), 80, 8);
+    try std.testing.expectEqualDeep(other, view.focusedError().?);
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    for ([_]bool{ true, false }) |unicode| {
+        view.present(.{ .keys = true, .caps = .{ .unicode = unicode, .width = .unicode } });
+        for ([_]u16{ 120, 32 }) |width| {
+            const frame = try testFrame(&view, arena.allocator(), width, 18);
+            try std.testing.expectEqual(2, view.drawn.errors.len);
+            for (view.drawn.errors) |region| {
+                const rect = region.rect;
+                try std.testing.expectEqualStrings(if (unicode) "⧉" else "[", testCell(frame, @intCast(rect.row), @intCast(rect.col)));
+                try std.testing.expectEqual(@as(u16, if (unicode) 1 else 6), rect.width);
+                const at: Cell = .{ .col = rect.col, .row = rect.row };
+                try retryMouse(&view, &ctx, at, .press);
+                try retryMouse(&view, &ctx, at, .release);
+            }
+        }
+        const rect = view.drawn.errors[1].rect;
+        const at: Cell = .{ .col = rect.col, .row = rect.row };
+        try retryMouse(&view, &ctx, at, .press);
+        try window.toggleGroup(head);
+        try std.testing.expect(view.focusedError() == null);
+        _ = try testFrame(&view, arena.allocator(), 32, 18);
+        try std.testing.expectEqual(0, view.drawn.errors.len);
+        try retryMouse(&view, &ctx, at, .release);
+        try window.toggleGroup(head);
+    }
+    try std.testing.expectEqual(8, sink.copies);
 }

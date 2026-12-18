@@ -695,17 +695,36 @@ fn leader(sink: anytype, mark: marks.Mark, glyph: []const u8, colour: bool) !voi
 }
 
 pub fn toolHeading(presentation: protocol.ToolPresentation, sink: anytype, colour: bool) !void {
-    return toolHeadingWith(presentation, sink, colour, false);
+    return toolHeadingWith(presentation, sink, colour, false, null);
 }
 
-fn toolHeadingWith(presentation: protocol.ToolPresentation, sink: anytype, colour: bool, foldable: bool) !void {
+fn toolExplanation(failure: ?ErrorCopy) ?ErrorCopy {
+    const copy = failure orelse return null;
+    const row = copy.explanation.row orelse return copy;
+    const evidence = row.evidence orelse return copy;
+    if (!row.settled or row.claimed or row.retry_due_ms != null) return copy;
+    switch (evidence.capture) {
+        .unknown, .inapplicable, .empty, .complete => {},
+        else => return copy,
+    }
+    const plain: @TypeOf(evidence) = .{ .primary = .{ .effect = .answered }, .capture = evidence.capture };
+    return if (std.meta.eql(evidence, plain)) null else copy;
+}
+
+fn toolHeadingWith(presentation: protocol.ToolPresentation, sink: anytype, colour: bool, foldable: bool, failure: ?ErrorCopy) !void {
     const state = toolState(presentation);
     if (foldable) try sink.feed(tool_fold.heading_marker);
     try leader(sink, state.mark, state.glyph, colour);
     try sink.feed(" ");
     var indented: Indented(@TypeOf(sink)) = .{ .sink = sink };
     try writeLine(&indented, presentation.line, Mark.summary);
-    try indented.feed(state.suffix);
+    if (toolExplanation(failure)) |copy| {
+        var buffer: [2048]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try copy.explanation.write(&writer, .conversation);
+        try indented.feed(" · ");
+        try indented.feed(writer.buffered());
+    } else try indented.feed(state.suffix);
     try indented.finish();
     try sink.feed("\n");
 }
@@ -1570,7 +1589,7 @@ fn stream(reads: client.SessionReads, display: *const value_reads.Display, targe
 }
 
 pub fn toolResult(presentation: protocol.ToolPresentation, sink: anytype, colour: bool) !void {
-    return toolHeadingWith(presentation, sink, colour, false);
+    return toolHeadingWith(presentation, sink, colour, false, null);
 }
 
 test "SUI-125 a tool heading draws its line's words, a linked Session and the mark its sign names" {
@@ -1599,6 +1618,24 @@ test "SUI-125 a tool heading draws its line's words, a linked Session and the ma
         var sink: Sink = .{};
         try toolResult(presentation, &sink, false);
         try std.testing.expectEqualStrings(case.expected ++ "\n", row_text.visible(sink.bytes[0..sink.length]));
+    }
+}
+
+test "error copy keeps plain answered tools compact but shows causes and execution uncertainty" {
+    const Evidence = @import("diagnostic.zig").Evidence;
+    const row: @import("diagnostic_read.zig").Row = .{ .subject = .{ .action = .{ .id = 2, .occurrence = 1, .edge = .attempted } }, .observed_at = 1, .evidence = .{ .primary = .{ .effect = .answered } } };
+    var copy: ErrorCopy = .{ .session = "k7m2qx".*, .explanation = presentation_failure.describe(row, .{}) };
+    try std.testing.expect(toolExplanation(copy) == null);
+    for ([_]Evidence{
+        .{ .primary = .{ .cause = .{ .transport = .timeout } } },
+        .{ .primary = .{ .effect = .possible } },
+        .{ .primary = .{ .effect = .excluded } },
+        .{ .primary = .{ .effect = .committed } },
+        .{ .primary = .{ .effect = .answered, .status = 503 } },
+        .{ .primary = .{ .effect = .answered }, .cleanup = .interrupted },
+    }) |evidence| {
+        copy.explanation.row.?.evidence = evidence;
+        try std.testing.expect(toolExplanation(copy) != null);
     }
 }
 
@@ -1658,7 +1695,6 @@ const Ending = struct {
     words: []const u8,
     place: ?[]const u8 = null,
     agent: ?[]const u8 = null,
-    detail: ?[]const u8 = null,
 };
 
 fn ending(sink: anytype, end: Ending, colour: bool) !void {
@@ -1672,14 +1708,6 @@ fn ending(sink: anytype, end: Ending, colour: bool) !void {
         try sink.feed(if (end.mark == .stopped) " " else " · ");
     }
     try sink.feed(end.words);
-    if (end.detail) |detail| {
-        try sink.feed(Style.quiet.code(colour));
-        try sink.feed(" · ");
-        var text: Escaped(@TypeOf(sink)) = .{ .sink = sink, .text = .{ .mode = .label } };
-        try text.feed(detail);
-        try text.finish();
-        try sink.feed(Style.normal.code(colour));
-    }
     if (end.place) |place| {
         try sink.feed(Style.quiet.code(colour));
         try sink.feed(" · ");
@@ -1729,12 +1757,26 @@ test "SUI-187 a change of connection draws one quiet line naming it and no other
     try std.testing.expectEqual(@as(usize, 0), out.end);
 }
 
-fn workEnded(sink: anytype, ended: protocol.TurnEnding, code: []const u8, provider: ?@import("connection.zig").Name, report: *const @import("failure_report.zig").Report, colour: bool) !void {
+const presentation_failure = @import("failure_presentation.zig");
+
+pub const ErrorCopy = struct {
+    session: [@import("session_id.zig").bytes]u8,
+    explanation: presentation_failure.Explanation,
+
+    pub fn write(self: ErrorCopy, writer: *std.Io.Writer) !void {
+        try self.explanation.writeCopy(writer, self.session);
+    }
+};
+
+fn workEnded(sink: anytype, ended: protocol.TurnEnding, code: []const u8, provider: ?@import("connection.zig").Name, explanation: ?presentation_failure.Explanation, colour: bool) !void {
     const cause = marks.cause(code, provider);
-    var line: [@import("outcome_code.zig").max_report_bytes]u8 = undefined;
-    const text = report.joined(&line);
-    const detail: ?[]const u8 = if (cause.detail and text.len != 0) text else null;
-    try ending(sink, .{ .mark = if (ended.sign() == .stopped) .stopped else .failed, .words = ended.words() orelse cause.words, .place = cause.place, .detail = detail }, colour);
+    if (explanation) |safe| if (safe.row != null or safe.timer_update) {
+        var buffer: [2048]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try safe.write(&writer, .conversation);
+        return ending(sink, .{ .mark = .failed, .words = writer.buffered() }, colour);
+    };
+    try ending(sink, .{ .mark = if (ended.sign() == .stopped) .stopped else .failed, .words = ended.words() orelse cause.words, .place = cause.place }, colour);
 }
 
 fn agentEnded(sink: anytype, agent: []const u8, ended: protocol.TurnEnding, code: []const u8, colour: bool) !void {
@@ -1792,7 +1834,7 @@ test "an ended Turn shows one plain cause line for every failure class, and its 
         var buffer: [512]u8 = undefined;
         var out = std.Io.Writer.fixed(&buffer);
         var sink: Sink = .{ .out = &out };
-        try workEnded(&sink, if (comptime std.mem.eql(u8, case[0], "cancelled")) .interrupted else .failed, case[0], case[1], &.empty, false);
+        try workEnded(&sink, if (comptime std.mem.eql(u8, case[0], "cancelled")) .interrupted else .failed, case[0], case[1], null, false);
         try std.testing.expectEqualStrings(case[2] ++ "\n", row_text.visible(out.buffered()));
     }
     try std.testing.expect(seen.eql(.full));
@@ -1808,8 +1850,8 @@ test "turn and agent ending marks use their table tones" {
     var buffer: [512]u8 = undefined;
     var out = std.Io.Writer.fixed(&buffer);
     var sink: Sink = .{ .out = &out };
-    try workEnded(&sink, .failed, "malformed_provider_output", null, &.empty, true);
-    try workEnded(&sink, .interrupted, "cancelled", null, &.empty, true);
+    try workEnded(&sink, .failed, "malformed_provider_output", null, null, true);
+    try workEnded(&sink, .interrupted, "cancelled", null, null, true);
     try agentEnded(&sink, "9f8e7d", .failed, "malformed_provider_output", true);
     try agentEnded(&sink, "9f8e7d", .interrupted, "cancelled", true);
     try std.testing.expectEqualStrings("\x1b[91m×\x1b[39m The model's reply didn't come through\n" ++
@@ -1818,46 +1860,46 @@ test "turn and agent ending marks use their table tones" {
         "\x1b[39m▪\x1b[39m Agent 9f8e7d stopped\n", row_text.visible(out.buffered()));
 }
 
-test "an unreachable, retried-out or refused ending shows the whole report stored with its turn, escaped" {
-    const Report = @import("failure_report.zig").Report;
+test "error copy renders only safe facts and includes a command only for a scoped occurrence" {
     const Sink = struct {
         out: *std.Io.Writer,
         pub fn feed(self: *@This(), bytes: []const u8) !void {
             try self.out.writeAll(bytes);
         }
+        pub fn excluding(_: *@This(), _: u64) void {}
     };
-    var buffer: [1024]u8 = undefined;
+    var item: protocol.ActivityItem = .{ .position = 20, .at = 1, .value = .{ .turn_ended = .{
+        .session = .{ .bytes = "k7m2qx".*, .len = 6 },
+        .turn = 8,
+        .operation = 9,
+        .ending = .failed,
+        .code = .{},
+        .content = null,
+        .report = .ofMessage("private-message\x1b[2J"),
+    } } };
+    const ended = &item.value.turn_ended;
+    try ended.code.set("provider_http_400");
+    try ended.report.code.text.set("private-code");
+    var buffer: [4096]u8 = undefined;
     var out = std.Io.Writer.fixed(&buffer);
     var sink: Sink = .{ .out = &out };
-    const openai = @import("connection.zig").Name.parse("openai");
-    var code_only: Report = .{};
-    code_only.code.text.set("server_is_overloaded") catch unreachable;
-    var combined: Report = .ofMessage("Try again later.");
-    combined.code.text.set("server_is_overloaded") catch unreachable;
-    var cut: Report = .ofMessage("Try again la");
-    cut.message.cut = true;
-    var refused: Report = .ofMessage("`input[3]` did not match any supported type");
-    refused.code.text.set("invalid_request_error") catch unreachable;
-    try workEnded(&sink, .provider_unavailable, "retry_exhausted", openai, &.ofMessage("codex: connection refused"), false);
-    try workEnded(&sink, .failed, "provider_transport_permanent", null, &.ofMessage("certificate not trusted"), false);
-    try workEnded(&sink, .failed, "provider_transport_permanent", openai, &.empty, false);
-    try workEnded(&sink, .provider_unavailable, "retry_exhausted", openai, &code_only, false);
-    try workEnded(&sink, .provider_unavailable, "retry_exhausted", openai, &combined, false);
-    try workEnded(&sink, .provider_unavailable, "retry_exhausted", openai, &cut, false);
-    try workEnded(&sink, .failed, "provider_quota", openai, &.ofMessage("ignored words"), false);
-    try workEnded(&sink, .failed, "provider_transport_permanent", openai, &.ofMessage("bad\x1b[2Jtext"), false);
-    try workEnded(&sink, .failed, "provider_http_400", openai, &refused, false);
-    try workEnded(&sink, .failed, "provider_http_400", openai, &.empty, false);
-    try std.testing.expectEqualStrings("× Retries ran out · codex: connection refused\n" ++
-        "× Provider unreachable · certificate not trusted\n" ++
-        "× Provider unreachable\n" ++
-        "× Retries ran out · server_is_overloaded\n" ++
-        "× Retries ran out · server_is_overloaded: Try again later.\n" ++
-        "× Retries ran out · Try again la…\n" ++
-        "× Out of quota · Settings\n" ++
-        "× Provider unreachable · bad\\x1b[2Jtext\n" ++
-        "× Provider refused the request · invalid_request_error: `input[3]` did not match any supported type\n" ++
-        "× Provider refused the request\n", row_text.visible(out.buffered()));
+    const reads = client.SessionReads.selected(undefined, "unused", "k7m2qx");
+    try std.testing.expect(Projection.from(&item.value, "zzzzzz").row.error_copy == null);
+    const legacy = try renderWith(reads, undefined, null, item, false, &sink, false, "", .{ .viewport = .unicode }, .none, false, null);
+    try std.testing.expectEqualStrings("× Provider refused the request\n", row_text.visible(out.buffered()));
+    out.end = 0;
+    try legacy.error_copy.?.write(&out);
+    try std.testing.expectEqualStrings("Provider refused the request.", out.buffered());
+    out.end = 0;
+    ended.timer_update = true;
+    ended.chatgpt = true;
+    try ended.code.set(failure_class.authentication_backend_failed);
+    ended.diagnostic = .{ .subject = .{ .model = .{ .operation = 9, .attempt = 1 } }, .observed_at = 86400, .evidence = .{ .primary = .{ .cause = .{ .credential = .unknown }, .effect = .excluded } } };
+    const typed = try renderWith(reads, undefined, null, item, false, &sink, false, "", .{ .viewport = .unicode }, .none, false, null);
+    try std.testing.expect(std.mem.startsWith(u8, row_text.visible(out.buffered()), "× Timer update · Rui couldn't authenticate with ChatGPT."));
+    try typed.error_copy.?.write(&out);
+    try std.testing.expect(!std.mem.containsAtLeast(u8, out.buffered(), 1, "private-"));
+    try std.testing.expect(std.mem.endsWith(u8, out.buffered(), "rui diagnostics show --session k7m2qx --operation 9 --attempt 1"));
 }
 
 test "an ending's place is quiet and joined after its words" {
@@ -1870,7 +1912,7 @@ test "an ending's place is quiet and joined after its words" {
     var buffer: [256]u8 = undefined;
     var out = std.Io.Writer.fixed(&buffer);
     var sink: Sink = .{ .out = &out };
-    try workEnded(&sink, .provider_refused, "provider_http_401", null, &.empty, true);
+    try workEnded(&sink, .provider_refused, "provider_http_401", null, null, true);
     try std.testing.expectEqualStrings("\x1b[91m×\x1b[39m Sign-in expired\x1b[90m · Settings\x1b[39m\n", row_text.visible(out.buffered()));
     out.end = 0;
     try ending(&sink, .{ .mark = .failed, .words = "Cause", .place = "Place" }, false);
@@ -2190,6 +2232,7 @@ fn PartLines(comptime Sink: type) type {
 }
 
 pub const Rendered = struct {
+    error_copy: ?ErrorCopy = null,
     tight: bool,
     joins_group: bool,
 };
@@ -2198,8 +2241,26 @@ const Projection = struct {
     activity: ?FeedActivity,
     row: Rendered,
 
-    fn from(value: *const protocol.ActivityItem.Value) Projection {
+    fn failure(value: *const protocol.ActivityItem.Value, session: []const u8) ?ErrorCopy {
+        switch (value.*) {
+            .tool_result => |*tool| {
+                if (tool.presentation.sign != .failed) return null;
+                const diagnostic = tool.diagnostic orelse return null;
+                if (!@import("session_id.zig").valid(session)) return null;
+                return .{ .session = session[0..@import("session_id.zig").bytes].*, .explanation = presentation_failure.describe(diagnostic, .{}) };
+            },
+            .turn_ended => |*ended| {
+                if (ended.ending.sign() != .failed or !std.mem.eql(u8, ended.session.slice(), session)) return null;
+                const context: presentation_failure.Context = .{ .legacy_code = ended.code.slice(), .timer_update = ended.timer_update, .chatgpt = ended.chatgpt };
+                return .{ .session = ended.session.bytes, .explanation = if (ended.diagnostic) |d| presentation_failure.describe(d, context) else presentation_failure.legacy(context) };
+            },
+            else => return null,
+        }
+    }
+
+    fn from(value: *const protocol.ActivityItem.Value, session: ?[]const u8) Projection {
         const activity = FeedActivity.from(value);
+        const error_copy = if (session) |id| failure(value, id) else null;
         return .{
             .activity = activity,
             .row = .{
@@ -2207,6 +2268,7 @@ const Projection = struct {
                     .admission, .received, .user => |message_| message_.origin == .peer,
                     else => false,
                 },
+                .error_copy = error_copy,
                 .joins_group = if (activity) |a| a.joinsGroup() else false,
             },
         };
@@ -2214,7 +2276,7 @@ const Projection = struct {
 };
 
 pub fn tight(value: protocol.ActivityItem.Value) bool {
-    return Projection.from(&value).row.tight;
+    return Projection.from(&value, null).row.tight;
 }
 
 pub fn gap(above: bool, below: bool, tool_pair: bool) bool {
@@ -2232,7 +2294,7 @@ pub fn render(requests: client.Requests, store: []const u8, session: []const u8,
 
 pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@import("connection.zig").Name, item: protocol.ActivityItem, held: bool, sink: anytype, colour: bool, home: []const u8, destination: Destination, fold: Fold, tiles: bool, captures: ?*Captures) !Rendered {
     const format: Format = .{ .captures = captures, .colour = colour, .home = home, .destination = destination };
-    const projection = Projection.from(&item.value);
+    const projection = Projection.from(&item.value, reads.sessionId());
     const row = projection.row;
     switch (item.value) {
         .admission, .received, .user => |value| if (!visibleMessage(value)) return .{ .tight = false, .joins_group = false },
@@ -2254,7 +2316,7 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
             .tool => |presentation| {
                 const shows = fold.toolRow(projected.content != null);
                 if (shows.marker) try sink.feed(tool_fold.row_marker);
-                try toolHeadingWith(presentation.*, sink, colour, shows.foldable);
+                try toolHeadingWith(presentation.*, sink, colour, shows.foldable, row.error_copy);
                 if (shows.parts) |parts| {
                     const result = &item.value.tool_result;
                     try toolPart(reads, scratch, .{ .position = result.call, .ordinal = 0 }, item, .input, result.input, parts.input, false, sink);
@@ -2286,7 +2348,9 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
             if (ended.ending.sign() == .finished) return row;
             if (!std.mem.eql(u8, ended.session.slice(), reads.sessionId())) {
                 try agentEnded(sink, ended.session.slice(), ended.ending, ended.code.slice(), colour);
-            } else try workEnded(sink, ended.ending, ended.code.slice(), provider, &ended.report, colour);
+            } else {
+                try workEnded(sink, ended.ending, ended.code.slice(), provider, if (row.error_copy) |copy| copy.explanation else null, colour);
+            }
         },
         .stop => |stop| {
             const excluded = try excludedAtStop(reads, scratch, item, sink, format);

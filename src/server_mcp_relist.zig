@@ -16,10 +16,12 @@ const Listen = @import("server_mcp_listen.zig").Listen;
 const listen_core = @import("mcp/listen.zig");
 
 pub const Relist = struct {
+    const Result = enum { listed, failed, authentication_required, sign_in_load };
+
     const View = struct {
         status: relist.Status = .{ .state = .idle, .last = .never, .finished = 0, .tools = 0, .left_out = 0 },
         listen: listen_core.State = .off,
-        auth_required: bool = false,
+        result: Result = .failed,
     };
 
     allocator: std.mem.Allocator,
@@ -88,16 +90,20 @@ pub const Relist = struct {
         }
         const index = self.servers.indexOf(name) orelse return null;
         const view = self.status(index);
-        const auth = self.rows[index].view.auth_required;
+        const result = self.rows[index].view.result;
         return .{
             .status = switch (view.last) {
                 .listed => .connected,
                 .never => .connecting,
-                .failed => if (auth) .authentication_required else .disconnected,
+                .failed => if (result == .authentication_required) .authentication_required else .disconnected,
             },
             .tools = view.tools,
             .left_out = view.left_out,
-            .failure = if (view.last != .failed) null else if (auth) "Authentication required" else "Could not list MCP tools",
+            .failure = if (view.last != .failed) null else switch (result) {
+                .listed, .failed => "Could not list MCP tools",
+                .authentication_required => "Authentication required",
+                .sign_in_load => "Could not load saved MCP sign-in",
+            },
         };
     }
 
@@ -502,9 +508,14 @@ pub const Relist = struct {
                 self.publishViewLocked(index);
                 self.unlock();
                 progress = true;
-                row.pending = self.startList(index, now_ms) catch {
-                    self.diagnoseFailure(index);
-                    self.settle(index, .authentication_required, now_ms);
+                row.pending = self.startList(index, now_ms) catch |err| {
+                    switch (err) {
+                        error.AuthenticationRequired => {
+                            self.diagnoseFailure(index);
+                            self.settle(index, .authentication_required, now_ms);
+                        },
+                        error.SignInLoadFailed => self.settle(index, .sign_in_load, now_ms),
+                    }
                     continue;
                 };
                 if (row.pending == null) {
@@ -516,7 +527,7 @@ pub const Relist = struct {
         return progress;
     }
 
-    fn startList(self: *Relist, index: usize, now_ms: u64) error{AuthenticationRequired}!?*offered.Pending {
+    fn startList(self: *Relist, index: usize, now_ms: u64) error{ AuthenticationRequired, SignInLoadFailed }!?*offered.Pending {
         const server = self.servers.entries[index];
         server.listing_generation = null;
         const target: Listing.Target = switch (server.link()) {
@@ -526,6 +537,10 @@ pub const Relist = struct {
                     break :ready .{ .http = ready.server };
                 },
                 .hold => return null,
+                .load_failed => |err| {
+                    stderr.diagnostic("rui: MCP server {s} could not load its saved sign-in ({s}); keeping its saved tools\n", .{ server.name(), @errorName(err) });
+                    return error.SignInLoadFailed;
+                },
                 .sign_in => return error.AuthenticationRequired,
             },
             .connected => |connection| .{ .stdio = connection },
@@ -534,7 +549,7 @@ pub const Relist = struct {
         return offered.Pending.start(self.allocator, self.catalog_storage, target, server.name(), server_mcp_settings.client, now_ms);
     }
 
-    fn settle(self: *Relist, index: usize, result: enum { listed, failed, authentication_required }, now_ms: u64) void {
+    fn settle(self: *Relist, index: usize, result: Result, now_ms: u64) void {
         const server = self.servers.entries[index];
         const pending = self.rows[index].pending;
         const refusal = if (pending) |list| list.listing.auth_refusal else null;
@@ -548,7 +563,7 @@ pub const Relist = struct {
                     .seed = relist.mix(self.seed, index, self.rows[index].slot.started, now_ms),
                 } };
             },
-            .failed, .authentication_required => .failed,
+            .failed, .authentication_required, .sign_in_load => .failed,
         };
         if (refusal) |reason| {
             if (server.listing_generation) |generation| server.transport.http.sign_in.?.refused(generation, if (reason == .unauthorized) .unauthorized else .insufficient_scope);
@@ -558,7 +573,7 @@ pub const Relist = struct {
         self.rows[index].slot.end(outcome, now_ms);
         self.lock();
         defer self.unlock();
-        self.rows[index].view.auth_required = result == .authentication_required or refusal != null;
+        self.rows[index].view.result = if (refusal != null) .authentication_required else result;
         self.publishViewLocked(index);
     }
 
@@ -932,6 +947,48 @@ test "published status follows each list and keeps its tool count through a fail
     try serviceUntilFinished(&owner, &storage, third);
     try std.testing.expectEqual(relist.Status{ .state = .idle, .last = .listed, .finished = 3, .tools = 2, .left_out = 0 }, owner.status(0));
     try std.testing.expect((try store_module.testing.hasHostTool(&storage, "beta")));
+}
+
+test "a failed sign-in file read explains a disconnected relist until repair" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var transport: Transport = undefined;
+    try transport.init(gpa, io, .{});
+    defer transport.deinit();
+    const Script = @import("mcp/test_server.zig");
+    var script: Script = .{ .reply = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}") };
+    try script.start();
+    defer script.stop();
+    var servers = [_]Server{try oneServer(&transport, "docs", script.port)};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    try store_module.testing.testingStoreToolSet(&storage, &tmp, io, null);
+    defer storage.close() catch unreachable;
+    var private = try tmp.dir.createDirPathOpen(io, "mcp", .{ .permissions = .fromMode(0o700) });
+    defer private.close(io);
+    var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const len = try private.realPath(io, &directory);
+    const scratch = try gpa.create(@import("mcp/auth_file.zig").Scratch);
+    defer gpa.destroy(scratch);
+    var signed: Server.SignedIn = .{ .state = undefined, .scratch = scratch, .io = io };
+    try signed.state.init(directory[0..len], servers[0].transport.http.url.slice());
+    defer signed.state.deinit();
+    servers[0].transport.http.token.wipe();
+    servers[0].transport.http.sign_in = &signed;
+    var owner = try Relist.init(gpa, &servers, 1);
+    defer owner.deinit();
+    try @import("mcp/auth_file.zig").writeMalformedForTesting(signed.state.path.slice());
+    try serviceUntilFinished(&owner, &storage, owner.ask(0));
+    const failed = owner.inspectServer("docs").?;
+    try std.testing.expectEqual(.disconnected, failed.status);
+    try std.testing.expectEqualStrings("Could not load saved MCP sign-in", failed.failure.?);
+    try std.testing.expect(!script.request_received.load(.acquire));
+    try std.Io.Dir.deleteFileAbsolute(io, signed.state.path.slice());
+    try serviceUntilFinished(&owner, &storage, owner.ask(0));
+    const restored = owner.inspectServer("docs").?;
+    try std.testing.expectEqual(.connected, restored.status);
+    try std.testing.expect(restored.failure == null);
 }
 
 fn serviceUntilFinishedQuietly(owner: *Relist, storage: *store_module.Store, generation: u64) !void {

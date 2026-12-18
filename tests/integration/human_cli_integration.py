@@ -2168,8 +2168,8 @@ def main(selected="all"):
             col = line.index("Settings") + 1
             gesture = f"\x1b[<0;{col};{row + 1}M\x1b[<0;{col};{row + 1}m".encode()
             app_settings = keyed_frame(master, gesture, lambda screen, x, y: "Notifications" in screen and "Version" in screen)
-            assert "Connections" in app_settings and "Sign-in" not in app_settings, app_settings
-            keys = keyed_frame(master, b"\x1b[B" * 5 + b"\r", lambda screen, x, y: "ctrl+n   new chat" in screen)
+            assert "Profiling" in app_settings and "Connections" in app_settings and "Sign-in" not in app_settings, app_settings
+            keys = keyed_frame(master, b"\x1b[B" * 6 + b"\r", lambda screen, x, y: "ctrl+n   new chat" in screen)
             for expected in ('enter    open / send', 'esc      back', '⇧enter   new line', 'ctrl+x   stop', '↑↓       earlier/later message', '⇧↑↓      scroll', 'ctrl+n   new chat', 'ctrl+r   retry', '/        skills', 'ctrl+c   leave'):
                 assert expected in keys, (expected, keys)
             for key, meaning in (('tab', 'next focus'), ('⇧tab', 'previous focus'),

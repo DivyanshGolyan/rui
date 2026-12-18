@@ -35,7 +35,7 @@ test("an app computes the record digests the Host stores for its declaration", (
 
 type Call = { handle: string; session: string; action: string; name: string };
 
-function scripted(options: { calls: Call[]; resolved?: Set<string>; argumentsText?: string; claim?: (request: Record<string, unknown>) => Promise<Buffer> | undefined; openedClosed?: boolean }) {
+function scripted(options: { intercept?: (path: string, signal?: AbortSignal) => Promise<Buffer> | undefined; calls: Call[]; resolved?: Set<string>; argumentsText?: string; claim?: (request: Record<string, unknown>) => Promise<Buffer> | undefined; openedClosed?: boolean }) {
 	const requests: Record<string, unknown>[] = [];
 	let handler: LineHandler | undefined;
 	let opens = 0;
@@ -52,9 +52,11 @@ function scripted(options: { calls: Call[]; resolved?: Set<string>; argumentsTex
 	};
 	let current: Line | undefined;
 	const link: ServeLink = {
-		async exchange(path, build) {
+		async exchange(path, build, _environment, _limits, signal) {
 			const request = JSON.parse(build("/store")) as Record<string, unknown>;
 			requests.push({ path, ...request });
+			const intercepted = options.intercept?.(path, signal);
+			if (intercepted) return intercepted;
 			switch (path) {
 				case "/v1/app-call-claim":
 					return (await options.claim?.(request)) ?? Buffer.from(JSON.stringify({ call: options.calls.shift() ?? null }));
@@ -239,4 +241,165 @@ test("a line that ended before serve saw it open is reopened", async () => {
 	await until(() => host.opens() === 2);
 	server.close();
 	await server.done;
+});
+
+const firstCall = { handle: "h1", session: "abc123", action: "1", name: "alpha" };
+
+test("a pre-aborted server opens no line and starts no tool", async (t) => {
+	const host = scripted({ calls: [firstCall] });
+	const server = serveAppTools(host.link, firstCall.session, [alpha], { signal: AbortSignal.abort() });
+	t.after(() => server.close());
+	assert.equal(host.opens(), 0);
+	await server.done;
+	assert.deepEqual(host.requests, []);
+});
+
+for (const [stage, cancellations] of Object.entries({
+	"app-call-claim": ["close", "abort", "disconnect"],
+	"read-action-arguments": ["close", "abort", "disconnect", "resolution"],
+})) {
+	for (const cancel of cancellations) {
+		test(`${cancel} during ${stage} cancels the exchange and prevents execution even if the reply arrives`, async () => {
+			const external = new AbortController();
+			let runs = 0;
+			let release: (() => void) | undefined;
+			let pending: AbortSignal | undefined;
+			const host = scripted({
+				calls: [firstCall],
+				resolved: new Set([firstCall.action]),
+				intercept(path, signal) {
+					if (path !== `/v1/${stage}`) return;
+					pending = signal;
+					return new Promise((resolve) => {
+						release = () => resolve(Buffer.from(stage === "app-call-claim" ? JSON.stringify({ call: firstCall }) : "{}"));
+					});
+				},
+			});
+			const server = serveAppTools(host.link, firstCall.session, [{ ...alpha, run() { runs++; return "ok"; } }], { signal: external.signal });
+			await settle();
+			host.hello();
+			await settle();
+			assert.ok(release);
+			if (cancel === "close") server.close();
+			else if (cancel === "abort") external.abort();
+			else if (cancel === "resolution") {
+				host.changed(firstCall.session);
+				await settle();
+			} else host.closeLine();
+			const cancelled = pending?.aborted;
+			release();
+			await settle();
+			server.close();
+			await server.done;
+			assert.equal(runs, 0);
+			assert.equal(cancelled, true);
+			assert.ok(!host.requests.some((request) => request.kind === "app_call_result"));
+		});
+	}
+}
+
+for (const reply of ["accepted", "stale", "refused", "lost", "malformed"]) {
+	test(`serve accounts for a result once across shutdown (${reply})`, async () => {
+		let runs = 0;
+		let release: (() => void) | undefined;
+		const failure = new Error(reply);
+		const host = scripted({
+			calls: [firstCall],
+			intercept(path) {
+				if (path !== "/v1/app-call-result") return;
+				return new Promise((resolve, reject) => {
+					release = () => {
+						if (reply === "refused" || reply === "lost") reject(failure);
+						else resolve(Buffer.from(reply === "malformed" ? "{}" : JSON.stringify({ settled: reply === "accepted" })));
+					};
+				});
+			},
+		});
+		const server = serveAppTools(host.link, firstCall.session, [{ ...alpha, run() { runs++; return "ok"; } }]);
+		let finished = false;
+		const outcome = server.done.then(() => { finished = true; }, (error: unknown) => { finished = true; return error; });
+		await settle();
+		host.hello();
+		await settle();
+		assert.ok(release);
+		if (reply === "lost") host.closeLine();
+		if (reply === "accepted" || reply === "lost") server.close();
+		await settle();
+		const early = finished;
+		release();
+		await settle();
+		const stopped = host.isClosed();
+		server.close();
+		const error = await outcome;
+		assert.equal(early, false);
+		assert.equal(runs, 1);
+		assert.equal(host.requests.filter((request) => request.kind === "app_call_result").length, 1);
+		if (reply === "accepted" || reply === "stale") assert.equal(error, undefined);
+		else if (reply === "malformed") assert.ok(error instanceof Error);
+		else assert.equal(error, failure);
+		assert.equal(stopped, reply !== "stale");
+	});
+}
+
+test("a failed delivery aborts running tools, closes the line and reports all failed submissions", async () => {
+	const pending: ((error: Error) => void)[] = [];
+	const running: AbortSignal[] = [];
+	const host = scripted({
+		calls: [firstCall, { ...firstCall, handle: "h2", action: "2" }, { ...firstCall, handle: "h3", action: "3" }],
+		intercept(path) {
+			if (path === "/v1/app-call-result") return new Promise((_resolve, reject) => pending.push(reject));
+		},
+	});
+	const server = serveAppTools(host.link, firstCall.session, [{ ...alpha, run(_input, context) {
+		if (context.action !== "3") return "ok";
+		running.push(context.signal);
+		return new Promise<string>(() => {});
+	} }]);
+	const errors: [Error, Error] = [new Error("refused"), new Error("lost")];
+	const done = server.done.catch((error: unknown) => error);
+	await settle();
+	host.hello();
+	await settle();
+	assert.equal(pending.length, 2);
+	const [first, second] = pending;
+	assert.ok(first && second);
+	first(errors[0]);
+	await settle();
+	const stopped = host.isClosed() && running.length === 1 && running[0]?.aborted;
+	second(errors[1]);
+	server.close();
+	const error = await done;
+	assert.ok(stopped);
+	assert.ok(error instanceof AggregateError);
+	assert.deepEqual(error.errors, errors);
+});
+
+test("a change before the claim reply rechecks the Action before starting the tool", async () => {
+	for (const ended of [true, false]) {
+		const resolved = new Set<string>();
+		let release: (() => void) | undefined;
+		let runs = 0;
+		const host = scripted({
+			calls: [], resolved,
+			claim(request) {
+				if (request.claim !== "1") return;
+				return new Promise((resolve) => {
+					release = () => resolve(Buffer.from(JSON.stringify({ call: firstCall })));
+				});
+			},
+		});
+		const server = serveAppTools(host.link, firstCall.session, [{ ...alpha, run() { runs++; return "ok"; } }]);
+		await settle();
+		host.hello();
+		await settle();
+		assert.ok(release);
+		if (ended) resolved.add(firstCall.action);
+		host.changed(firstCall.session);
+		release();
+		await settle();
+		server.close();
+		await server.done;
+		assert.equal(runs, ended ? 0 : 1);
+		assert.equal(host.requests.filter((request) => request.kind === "app_call_result").length, runs);
+	}
 });

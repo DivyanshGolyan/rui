@@ -224,6 +224,8 @@ const Intake = struct {
         input: std.ArrayList(u8) = .empty,
         route: ?Route = null,
         header: Header = undefined,
+        profile_id: u64 = 0,
+        queued_ns: u64 = 0,
         number: ?u64 = null,
         ingress: ?*wire_request.Ingress = null,
         request: ?*wire_request.Request = null,
@@ -400,6 +402,7 @@ const Intake = struct {
                 try self.owner.upgradeLine(self, rest);
                 return false;
             }
+            self.profile_id = @import("host_identity.zig").profileAttempt(self.fd, self.header.profile_request.id);
             self.number = try nextRequestNumber(&self.owner.requests);
             switch (self.route.?) {
                 inline else => |route| self.owner.probes.traceRequest("connection_request_" ++ @tagName(route), self.number.?, null),
@@ -493,6 +496,7 @@ const Intake = struct {
                 self.request = try ingress.finish();
                 self.input.deinit(self.owner.facts.allocator);
                 self.input = .empty;
+                if (self.profile_id != 0) self.queued_ns = nowNs(self.owner.facts.io);
                 return .body_complete;
             }
             return .body_partial;
@@ -502,6 +506,10 @@ const Intake = struct {
             defer self.releaseRequest();
             const reply = try self.ensureReply();
             defer self.releaseEnvironment();
+            var store_time: store_module.QueueMeasurement = .{};
+            const start = if (self.profile_id != 0) nowNs(self.owner.facts.io) else 0;
+            if (self.profile_id != 0) store_time.start();
+            defer if (self.profile_id != 0) store_time.stop();
             try self.owner.replies.prepare(reply, .{
                 .socket = self.fd,
                 .drop = self.header.drop,
@@ -513,6 +521,11 @@ const Intake = struct {
                 .environment = if (self.environment) |*offer| offer else null,
                 .parts = if (self.ingress) |ingress| ingress.parts_loan else null,
                 .retained_scratch = &self.retained_scratch,
+            });
+            if (self.profile_id != 0) reply.addTiming(self.profile_id, .{
+                .queue_ns = start -| self.queued_ns,
+                .handler_ns = nowNs(self.owner.facts.io) -| start,
+                .store_ns = store_time.ns,
             });
         }
 
@@ -1718,7 +1731,10 @@ const Store = store_module.Store;
 const Lifecycle = server_host.Lifecycle;
 const Probes = server_host.Probes;
 
+const profile_header = @import("profile_header.zig");
+
 const Header = struct {
+    profile_request: profile_header.Request = .{},
     route: Route,
     content_length: u64,
     environment_bytes: ?u64 = null,
@@ -1862,6 +1878,7 @@ const HeaderReader = struct {
         var drop: DropMode = .none;
         var instance: ?protocol.InstanceId = null;
         var environment_bytes: ?u64 = null;
+        var profile_request: profile_header.Request = .{};
         while (lines.next()) |line| {
             if (line.len == 0) break;
             const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.InvalidHeader;
@@ -1880,6 +1897,8 @@ const HeaderReader = struct {
             } else if (std.ascii.eqlIgnoreCase(name, "X-Rui-Host-Instance")) {
                 if (instance != null) return error.DuplicateHostInstance;
                 instance = try protocol.parseInstanceId(value);
+            } else if (std.ascii.eqlIgnoreCase(name, profile_header.name)) {
+                profile_request.receive(value);
             } else if (std.ascii.eqlIgnoreCase(name, "X-Rui-Test-Drop-Reply")) {
                 drop = if (std.mem.eql(u8, value, "before-admission"))
                     .before_admission
@@ -1899,6 +1918,7 @@ const HeaderReader = struct {
             .route = route,
             .content_length = content_length orelse return error.MissingContentLength,
             .environment_bytes = environment_bytes,
+            .profile_request = profile_request,
             .drop = drop,
             .instance = instance,
         };
@@ -3264,7 +3284,7 @@ test "Host settings fields decide fenced MySQL shutdown once at the return bound
     }
 }
 
-test "blocked ingress file work leaves controls discovery and shutdown responsive" {
+test "blocked ingress file work leaves controls discovery and shutdown responsive with per-request profile timing" {
     const Probe = struct {
         const Phase = enum { write, cleanup };
         var entered = std.atomic.Value(bool).init(false);
@@ -3296,7 +3316,7 @@ test "blocked ingress file work leaves controls discovery and shutdown responsiv
         fn send(fd: c_int, route: []const u8, body: []const u8, identity: bool) !void {
             var header: [512]u8 = undefined;
             const message = std.mem.eql(u8, route, "/v1/message");
-            const bytes = try std.fmt.bufPrint(&header, "POST {s} HTTP/1.1\r\nContent-Type: application/json\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n{s}{s}Content-Length: {d}\r\n\r\n", .{ route, if (identity) "X-Rui-Host-Instance: 00000000000000000000000000000000\r\n" else "", if (message) "X-Rui-Environment-Bytes: 0\r\n" else "", body.len });
+            const bytes = try std.fmt.bufPrint(&header, "POST {s} HTTP/1.1\r\nContent-Type: application/json\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n{s}{s}Content-Length: {d}\r\n\r\n", .{ route, if (identity) "X-Rui-Host-Instance: 00000000000000000000000000000000\r\n" else "", if (message) "X-Rui-Environment-Bytes: 0\r\n" else if (std.mem.startsWith(u8, route, "/v1/control/") and !identity) "X-Rui-Profile: 41\r\n" else "", body.len });
             try writeAll(std.testing.io, fd, bytes);
             if (phase == .cleanup and message) {
                 try writeAll(std.testing.io, fd, body[0 .. body.len - 3]);
@@ -3304,7 +3324,7 @@ test "blocked ingress file work leaves controls discovery and shutdown responsiv
             } else try writeAll(std.testing.io, fd, body);
         }
 
-        fn response(fd: c_int) !void {
+        fn response(fd: c_int, profiled: bool) !void {
             var polls = [_]std.c.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
             var bytes: [1024]u8 = undefined;
             var used: usize = 0;
@@ -3322,6 +3342,11 @@ test "blocked ingress file work leaves controls discovery and shutdown responsiv
             const response_bytes = bytes[0..used];
             try std.testing.expect(std.mem.startsWith(u8, response_bytes, "HTTP/1.1 200 "));
             const header_end = std.mem.indexOf(u8, response_bytes, "\r\n\r\n") orelse return error.IncompleteReply;
+            const timing = profile_header.Timing.parse(response_bytes[0..header_end], 41);
+            if (profiled) {
+                try std.testing.expect(timing != null);
+                try std.testing.expect(timing.?.store_ns > 0);
+            } else try std.testing.expect(std.mem.indexOf(u8, response_bytes[0..header_end], profile_header.name) == null);
             const length_start = (std.mem.indexOf(u8, response_bytes[0..header_end], "Content-Length: ") orelse return error.MissingReplyLength) + "Content-Length: ".len;
             const length_end = std.mem.indexOfPos(u8, response_bytes, length_start, "\r\n").?;
             const length = try std.fmt.parseInt(usize, response_bytes[length_start..length_end], 10);
@@ -3456,7 +3481,7 @@ test "blocked ingress file work leaves controls discovery and shutdown responsiv
             const body = try std.mem.replaceOwned(u8, std.testing.allocator, control.body, "peer", session);
             defer std.testing.allocator.free(body);
             try Probe.send(peer.socket.handle, control.route, body, false);
-            try Probe.response(peer.socket.handle);
+            try Probe.response(peer.socket.handle, true);
             var saved: store_module.Observed = undefined;
             try storage.observeCommand(control.key, null, &saved);
             try std.testing.expectEqual(control.kind, std.meta.activeTag(saved.full.observation.kind));
@@ -3466,11 +3491,11 @@ test "blocked ingress file work leaves controls discovery and shutdown responsiv
         const discovery = try address.connect(std.testing.io);
         defer discovery.socket.close(std.testing.io);
         try Probe.send(discovery.socket.handle, "/v1/host-info", "{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"host_info\",\"store\":\"s\"}", false);
-        try Probe.response(discovery.socket.handle);
+        try Probe.response(discovery.socket.handle, false);
         const stop = try address.connect(std.testing.io);
         defer stop.socket.close(std.testing.io);
         try Probe.send(stop.socket.handle, "/v1/control/host-stop", "{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"host_stop\",\"store\":\"s\"}", true);
-        try Probe.response(stop.socket.handle);
+        try Probe.response(stop.socket.handle, false);
         try std.testing.expect(host.lifecycle.stopping());
         try std.testing.expect(!Probe.released.load(.acquire));
         for ([_]c_int{ partial_header.socket.handle, partial_body.socket.handle }) |peer| {

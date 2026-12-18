@@ -36,17 +36,18 @@ pub const SignIn = struct {
         self.token.len = 0;
     }
 
-    pub fn load(self: *SignIn, scratch: *auth_file.Scratch, now_seconds: i64) void {
-        const record = auth_file.read(self.path.slice(), scratch) catch null;
+    pub fn load(self: *SignIn, scratch: *auth_file.Scratch, now_seconds: i64) !Bearer {
         defer scratch.record.wipe();
         self.clearToken();
+        const record = try auth_file.read(self.path.slice(), scratch);
         if (record) |found| {
-            if (found.state != .signed_out) self.token.set(found.access_token.slice()) catch self.clearToken();
+            if (found.state != .signed_out) try self.token.set(found.access_token.slice());
         }
         self.apply(.{ .loaded = if (record) |found| auth_machine.Loaded.of(found) else null }, now_seconds);
+        return self.bearer(now_seconds);
     }
 
-    pub fn bearer(self: *const SignIn, now_seconds: i64) Bearer {
+    fn bearer(self: *const SignIn, now_seconds: i64) Bearer {
         return switch (auth_machine.bearer(&self.slot, now_seconds)) {
             .none => .none,
             .token => |generation| .{ .token = .{ .bytes = self.token.slice(), .generation = generation } },
@@ -55,18 +56,18 @@ pub const SignIn = struct {
         };
     }
 
-    pub fn refused(self: *SignIn, scratch: *auth_file.Scratch, generation: u64, refusal: Refusal, now_seconds: i64) void {
-        self.load(scratch, now_seconds);
+    pub fn refused(self: *SignIn, scratch: *auth_file.Scratch, generation: u64, refusal: Refusal, now_seconds: i64) !void {
+        _ = try self.load(scratch, now_seconds);
         self.apply(switch (refusal) {
             .unauthorized => .{ .unauthorized = generation },
             .insufficient_scope => .{ .insufficient_scope = generation },
         }, now_seconds);
     }
 
-    pub fn refreshEnded(self: *SignIn, scratch: *auth_file.Scratch, ended: auth_machine.Ended, now_seconds: i64) void {
+    pub fn refreshEnded(self: *SignIn, scratch: *auth_file.Scratch, ended: auth_machine.Ended, now_seconds: i64) !void {
         self.apply(.{ .refresh_ended = ended }, now_seconds);
         switch (ended) {
-            .refreshed, .unsent, .unknown => self.load(scratch, now_seconds),
+            .refreshed, .unsent, .unknown => _ = try self.load(scratch, now_seconds),
             .refused => {},
         }
     }
@@ -107,39 +108,37 @@ test "a server's sign-in follows its record file: token, refusal, refresh and si
 
     try sign_in.init(directory, "https://mcp.example.test/mcp");
     defer sign_in.deinit();
-    sign_in.load(scratch, 0);
-    try std.testing.expectEqual(Bearer.none, sign_in.bearer(0));
+    try std.testing.expectEqual(Bearer.none, try sign_in.load(scratch, 0));
 
     var fresh = try testRecord("access.one", 1_000);
     _ = try auth_file.signIn(sign_in.path.slice(), scratch, &fresh);
-    sign_in.load(scratch, 0);
-    const first = sign_in.bearer(0).token;
+    const first = (try sign_in.load(scratch, 0)).token;
     try std.testing.expectEqualStrings("access.one", first.bytes);
     try std.testing.expectEqual(@as(u64, 1), first.generation);
 
-    sign_in.refused(scratch, first.generation, .unauthorized, 0);
+    try sign_in.refused(scratch, first.generation, .unauthorized, 0);
     try std.testing.expectEqual(Bearer.hold, sign_in.bearer(0));
     const generation = sign_in.takeRefresh().?;
     try std.testing.expectEqual(@as(?u64, null), sign_in.takeRefresh());
     _ = try auth_file.change(sign_in.path.slice(), scratch, generation, .refresh_claimed, 0);
     _ = try auth_file.change(sign_in.path.slice(), scratch, generation + 1, .{ .refreshed = .{ .access_token = "access.two", .refresh_token = null, .expires_in = 600, .scope = null } }, 0);
     const record = (try auth_file.read(sign_in.path.slice(), scratch)).?;
-    sign_in.refreshEnded(scratch, .{ .refreshed = auth_machine.Loaded.of(record) }, 0);
+    try sign_in.refreshEnded(scratch, .{ .refreshed = auth_machine.Loaded.of(record) }, 0);
     const second = sign_in.bearer(0).token;
     try std.testing.expectEqualStrings("access.two", second.bytes);
     try std.testing.expectEqual(@as(u64, 3), second.generation);
 
-    sign_in.refused(scratch, second.generation, .unauthorized, 0);
+    try sign_in.refused(scratch, second.generation, .unauthorized, 0);
     try std.testing.expectEqual(Bearer{ .refused = .refused }, sign_in.bearer(0));
     try std.testing.expectEqual(@as(?u64, null), sign_in.takeRefresh());
 
     var again = try testRecord("access.three", 1_000);
     _ = try auth_file.signIn(sign_in.path.slice(), scratch, &again);
-    sign_in.load(scratch, 950);
+    _ = try sign_in.load(scratch, 950);
     try std.testing.expectEqual(@as(?u64, 4), sign_in.takeRefresh());
 
     _ = try auth_file.change(sign_in.path.slice(), scratch, 4, .signed_out, 0);
-    sign_in.refreshEnded(scratch, .unknown, 0);
+    try sign_in.refreshEnded(scratch, .unknown, 0);
     try std.testing.expectEqual(Bearer.none, sign_in.bearer(0));
     try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&sign_in.token), 0));
 }
@@ -163,12 +162,10 @@ test "a removed record file leaves the sign-in with no token and wiped token byt
     defer sign_in.deinit();
     var fresh = try testRecord("access.one", 1_000);
     _ = try auth_file.signIn(sign_in.path.slice(), scratch, &fresh);
-    sign_in.load(scratch, 0);
-    try std.testing.expectEqualStrings("access.one", sign_in.bearer(0).token.bytes);
+    try std.testing.expectEqualStrings("access.one", (try sign_in.load(scratch, 0)).token.bytes);
 
     try std.Io.Dir.deleteFileAbsolute(io, sign_in.path.slice());
-    sign_in.load(scratch, 0);
+    try std.testing.expectEqual(Bearer.none, try sign_in.load(scratch, 0));
     try std.testing.expectEqual(@as(usize, 0), sign_in.token.len);
     try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&sign_in.token), 0));
-    try std.testing.expectEqual(Bearer.none, sign_in.bearer(0));
 }

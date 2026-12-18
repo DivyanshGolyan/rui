@@ -96,8 +96,10 @@ pub const Event = union(enum) {
     tick,
 };
 
+pub const Dial = struct { ticket: Ticket, instance: ?[16]u8, retry: bool };
+
 pub const Effect = union(enum) {
-    dial: struct { ticket: Ticket, instance: ?[16]u8 },
+    dial: Dial,
     send_watch: Watch,
     close_line: Ticket,
     reread: struct { target: Target, ticket: Ticket, instance: [16]u8 },
@@ -645,10 +647,10 @@ fn dropLine(state: *State, out: *Effects, close: bool) void {
     if (close) out.push(.{ .close_line = ticket });
 }
 
-fn dialLine(state: *State, out: *Effects) void {
+fn dialLine(state: *State, retry: bool, out: *Effects) void {
     state.tickets.supersede(.line);
     const ticket = state.tickets.issue(.line);
-    out.push(.{ .dial = .{ .ticket = ticket, .instance = state.instance } });
+    out.push(.{ .dial = .{ .ticket = ticket, .instance = state.instance, .retry = retry } });
 }
 
 fn move(state: *State, event: LinkEvent, now_ms: u64, out: *Effects) void {
@@ -660,12 +662,12 @@ fn move(state: *State, event: LinkEvent, now_ms: u64, out: *Effects) void {
     }
     const after = linkAfter(before, event, now_ms);
     state.link = after;
-    if (std.meta.activeTag(before) != std.meta.activeTag(after)) enter(state, after, now_ms, out);
+    if (std.meta.activeTag(before) != std.meta.activeTag(after)) enter(state, before, now_ms, out);
 }
 
-fn enter(state: *State, link: Link, now_ms: u64, out: *Effects) void {
-    switch (link) {
-        .dialing => dialLine(state, out),
+fn enter(state: *State, before: Link, now_ms: u64, out: *Effects) void {
+    switch (state.link) {
+        .dialing => dialLine(state, before != .idle, out),
         .open => eachWatched(state, .changed, now_ms),
         .polling => eachWatched(state, .entered_polling, now_ms),
         .idle, .probing, .backoff, .held, .store_failed => {},
@@ -1111,6 +1113,19 @@ test "a probe that finds the Host stopped starts it once, then redials after the
     const again = readHostTicket(released) orelse return error.TestUnexpectedResult;
     const second = step(&state, .{ .host_read = .{ .ticket = again, .seen = stopped, .instance = instance_a, .start_available = true } }, 302);
     try std.testing.expectEqual(@as(usize, 0), countOf(second, .start_host));
+}
+
+test "Line dial distinguishes first interest from capacity and backoff retries" {
+    for ([_]Refusal{ .capacity, .other }) |why| {
+        var state: State = .{};
+        const first = step(&state, .{ .interest = chatInterest(alpha) }, 0);
+        const ticket = dialTicket(first) orelse return error.TestUnexpectedResult;
+        for (first.slice()) |effect| if (effect == .dial) try std.testing.expect(!effect.dial.retry);
+        _ = step(&state, .{ .dialed = .{ .ticket = ticket, .outcome = .{ .refused = why } } }, 0);
+        const next = step(&state, .tick, capacity_retry_ms);
+        try std.testing.expectEqual(@as(usize, 1), countOf(next, .dial));
+        for (next.slice()) |effect| if (effect == .dial) try std.testing.expect(effect.dial.retry);
+    }
 }
 
 test "every way a line fails to come up probes the Host, so a crash starts it once whichever path saw it" {

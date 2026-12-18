@@ -112,7 +112,18 @@ const known = [_]Known{
     .{ .name = "Terminal", .variable = "TERM_PROGRAM", .outer = true, .value = .{ .equals = "Apple_Terminal" }, .since = 470, .depth = .direct },
 };
 
+pub const OutputFrame = struct {
+    input: u64 = 0,
+    skills: u64 = 0,
+
+    pub fn pending(self: OutputFrame) bool {
+        return self.input != 0 or self.skills != 0;
+    }
+};
+
 pub const ImageTransfer = struct {
+    after: u64 = 0,
+    frame: OutputFrame = .{},
     submitted: u64 = 0,
     image_end: u64 = 0,
     written: u64 = 0,
@@ -125,8 +136,19 @@ pub const ImageTransfer = struct {
         self.image_end = self.submitted;
     }
 
-    pub fn sent(self: *ImageTransfer, bytes: usize) void {
+    pub fn track(self: *ImageTransfer, frame: OutputFrame) bool {
+        if (self.frame.pending()) return false;
+        self.after = self.submitted;
+        self.frame = frame;
+        return true;
+    }
+
+    pub fn sent(self: *ImageTransfer, bytes: usize) OutputFrame {
         self.written += bytes;
+        if (self.written <= self.after) return .{};
+        const frame = self.frame;
+        self.frame = .{};
+        return frame;
     }
 
     pub fn pending(self: *const ImageTransfer) bool {
@@ -142,15 +164,15 @@ test "Mermaid image transfer waits for preceding text and the complete image, no
     transfer.queued(32);
     transfer.imageQueued();
     transfer.queued(100);
-    transfer.sent(4139);
+    _ = transfer.sent(4139);
     try std.testing.expect(transfer.pending());
-    transfer.sent(1);
+    _ = transfer.sent(1);
     try std.testing.expect(!transfer.pending());
     transfer.queued(10);
     transfer.imageQueued();
-    transfer.sent(109);
+    _ = transfer.sent(109);
     try std.testing.expect(transfer.pending());
-    transfer.sent(1);
+    _ = transfer.sent(1);
     try std.testing.expect(!transfer.pending());
 }
 
