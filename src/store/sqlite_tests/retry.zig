@@ -666,7 +666,7 @@ test "retry transitions preserve age and settle one exhausted outcome per call" 
         var buffer: [32]u8 = undefined;
         const key = try std.fmt.bufPrint(&buffer, "exhausted-{d}", .{value});
         const session = try configureTestSession(&storage, key);
-        const insert_turn = try sqlite.prepare(storage.sqliteDatabase(), "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id) VALUES(?1,?2,1,1,?1)");
+        const insert_turn = try sqlite.prepare(storage.sqliteDatabase(), "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id) VALUES(?1,?2,?1,?1,?1)");
         defer _ = c.sqlite3_finalize(insert_turn);
         try sqlite.bindU64(insert_turn, 1, value);
         try sqlite.bindText(insert_turn, 2, session.slice());
@@ -679,6 +679,8 @@ test "retry transitions preserve age and settle one exhausted outcome per call" 
         try sqlite.bindText(insert_operation, 2, session.slice());
         try sqlite.expectDone(insert_operation);
     }
+    try sqlite.exec(storage.sqliteDatabase(), "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,content_id,admission_position,admitted_at,source_kind) " ++
+        "SELECT turn_id,session_ref,'retry-input-'||turn_id,turn_id,1,1,1,1 FROM turn WHERE turn_id BETWEEN 6000 AND 6101");
     try storage.close();
     try testingStore(&storage, &tmp, std.testing.io);
 

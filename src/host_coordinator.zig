@@ -153,27 +153,35 @@ pub fn restart(init: std.process.Init, allocator: std.mem.Allocator, options: re
     const received = readEvents(init.io, allocator, child.stdout.?, options.progress);
     child.stdout.?.close(init.io);
     child.stdout = null;
-    var batch = received catch |err| {
-        _ = waitResult(child.wait(init.io)) catch {};
-        stderr.diagnostic("Host coordinator result could not be read ({s}); Host state is unconfirmed.\n", .{@errorName(err)});
-        return error.HostRestartUnconfirmed;
+    return finish(received, child.wait(init.io));
+}
+
+fn finish(received: host_restart_report.Batch, waited: anyerror!std.process.Child.Term) host_restart_report.Batch {
+    var batch = received;
+    const term = waitResult(waited) catch |err| {
+        batch.failure = err;
+        return batch;
     };
-    errdefer batch.deinit(allocator);
-    const term = try waitResult(child.wait(init.io));
     if (!term.success()) batch.failure = error.HostRestartUnconfirmed;
     return batch;
 }
 
-fn readEvents(io: std.Io, allocator: std.mem.Allocator, file: std.Io.File, progress: ?HostLifecycle.Progress) !host_restart_report.Batch {
+fn readEvents(io: std.Io, allocator: std.mem.Allocator, file: std.Io.File, progress: ?HostLifecycle.Progress) host_restart_report.Batch {
+    var result: host_restart_report.Batch = .{};
+    var entries: std.ArrayList(host_restart_report.Entry) = .empty;
     var buffer: [event_limit]u8 = undefined;
     var output = file.readerStreaming(io, &buffer);
-    var entries: std.ArrayList(host_restart_report.Entry) = .empty;
-    errdefer {
-        for (entries.items) |entry| entry.deinit(allocator);
-        entries.deinit(allocator);
-    }
-    var result: host_restart_report.Batch = .{};
-    while (try output.interface.takeDelimiter('\n')) |line| {
+    receiveEvents(allocator, &output.interface, progress, &result, &entries) catch |err| {
+        stderr.diagnostic("Host coordinator result could not be read ({s}); Host state is unconfirmed.\n", .{@errorName(err)});
+        result.failure = error.HostRestartUnconfirmed;
+    };
+    result.entries = entries.items;
+    result.spare = entries.unusedCapacitySlice().len;
+    return result;
+}
+
+fn receiveEvents(allocator: std.mem.Allocator, output: *std.Io.Reader, progress: ?HostLifecycle.Progress, result: *host_restart_report.Batch, entries: *std.ArrayList(host_restart_report.Entry)) !void {
+    while (try output.takeDelimiter('\n')) |line| {
         const parsed = try std.json.parseFromSlice(Event, allocator, line, .{});
         defer parsed.deinit();
         switch (parsed.value) {
@@ -182,11 +190,11 @@ fn readEvents(io: std.Io, allocator: std.mem.Allocator, file: std.Io.File, progr
             .failure => |failure| result.failure = failure.cause(),
             .entry => |entry| {
                 if (Event.Crossing.of(entry) != .entry) return error.InvalidCoordinatorEvent;
-                try receiveEntry(allocator, &entries, entry);
+                try receiveEntry(allocator, entries, entry);
             },
             .refused => |refusal| {
                 const failure = (try @import("start_report.zig").parseLine(allocator, refusal.failure_line)) orelse return error.InvalidCoordinatorEvent;
-                try receiveEntry(allocator, &entries, .{
+                try receiveEntry(allocator, entries, .{
                     .socket = refusal.socket,
                     .directory = refusal.directory,
                     .store = refusal.store,
@@ -194,16 +202,14 @@ fn readEvents(io: std.Io, allocator: std.mem.Allocator, file: std.Io.File, progr
                     .state = .{ .outcome = .{ .refused = .{ .stage = refusal.stage, .failure = failure } } },
                 });
             },
-            .done => {
-                result.entries = try entries.toOwnedSlice(allocator);
-                return result;
-            },
+            .done => return,
         }
     }
     return error.HostRestartUnconfirmed;
 }
 
 fn receiveEntry(allocator: std.mem.Allocator, entries: *std.ArrayList(host_restart_report.Entry), entry: host_restart_report.Entry) !void {
+    if (entry.state == .outcome and entry.directory == null and entry.store == null) return error.InvalidCoordinatorEvent;
     const socket = if (entry.socket) |path| try allocator.dupe(u8, path) else null;
     errdefer if (socket) |path| allocator.free(path);
     const directory = if (entry.directory) |path| try allocator.dupe(u8, path) else null;
@@ -341,7 +347,7 @@ test "coordinator events keep each failed Host's cause after the line is freed" 
     try tmp.dir.writeFile(io, .{ .sub_path = "events", .data = lines.written() });
     const file = try tmp.dir.openFile(io, "events", .{});
     defer file.close(io);
-    var batch = try readEvents(io, std.testing.allocator, file, null);
+    var batch = readEvents(io, std.testing.allocator, file, null);
     defer batch.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("HostPeerPidMismatch", batch.entries[0].state.failed.cause.slice());
     try std.testing.expectEqualStrings("ConnectionRefused", batch.entries[1].state.failed.cause.slice());
@@ -375,7 +381,7 @@ test "coordinator event transport preserves OS routing bytes and typed refusals"
     try tmp.dir.writeFile(io, .{ .sub_path = "events", .data = lines.written() });
     const file = try tmp.dir.openFile(io, "events", .{});
     defer file.close(io);
-    var batch = try readEvents(io, std.testing.allocator, file, null);
+    var batch = readEvents(io, std.testing.allocator, file, null);
     defer batch.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("/runtime/\xff.sock", batch.entries[0].socket.?);
     try std.testing.expectEqualStrings("/host/\xfe", batch.entries[0].directory.?);
@@ -437,7 +443,7 @@ test "SH-138 coordinator round-trips every faulted effect and keeps later Host o
     try tmp.dir.writeFile(io, .{ .sub_path = "events", .data = lines.written() });
     const file = try tmp.dir.openFile(io, "events", .{});
     defer file.close(io);
-    var batch = try readEvents(io, std.testing.allocator, file, null);
+    var batch = readEvents(io, std.testing.allocator, file, null);
     defer batch.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 3), batch.entries.len);
     try std.testing.expectEqual(.resolve_target, batch.entries[0].state.outcome.faulted.effect);
@@ -457,4 +463,66 @@ test "SH-140 coordinator exit preserves certainty across the child boundary" {
     try std.testing.expectError(error.HostRestartUnconfirmed, lineResult(.{ .exited = @backingInt(@import("caller_exit.zig").Status.unconfirmed) }));
     try std.testing.expectError(error.HostRestartUnconfirmed, lineResult(.{ .exited = 1 }));
     try std.testing.expectError(error.HostRestartUnconfirmed, lineResult(.{ .unknown = 0 }));
+}
+
+test "coordinator keeps every confirmed Host visible through upgrade across stream and wait outcomes" {
+    const upgrade = @import("upgrade.zig");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (0..3) |count| {
+        for ([_]enum { eof, malformed, unlocated, done }{ .eof, .malformed, .unlocated, .done }) |stream| {
+            var lines: std.Io.Writer.Allocating = .init(allocator);
+            defer lines.deinit();
+            const events = [_]Event{
+                .{ .entry = .{ .directory = "/selected-host", .state = .{ .outcome = .{ .ready = .{ .instance = @splat(7), .pid = 321 } } } } },
+                .{ .entry = .{ .socket = "/other.sock", .directory = "/other-host", .store = "/store", .state = .{ .outcome = .{ .refused = .{ .stage = .starting, .failure = .init(.settings_invalid, "typed refusal") } } } } },
+            };
+            for (events[0..count]) |value| {
+                try writeEvent(value, &lines.writer);
+                try lines.writer.writeByte('\n');
+            }
+            switch (stream) {
+                .eof => {},
+                .malformed => try lines.writer.writeAll("{bad\n"),
+                .unlocated => {
+                    try writeEvent(.{ .entry = .{ .state = .{ .outcome = .not_needed } } }, &lines.writer);
+                    try lines.writer.writeByte('\n');
+                },
+                .done => {
+                    try writeEvent(.done, &lines.writer);
+                    try lines.writer.writeByte('\n');
+                },
+            }
+            try tmp.dir.writeFile(io, .{ .sub_path = "events", .data = lines.written() });
+            for ([_]anyerror!std.process.Child.Term{ .{ .exited = 0 }, error.AccessDenied, .{ .exited = 1 } }, 0..) |waited, index| {
+                const file = try tmp.dir.openFile(io, "events", .{});
+                const received = readEvents(io, allocator, file, null);
+                file.close(io);
+                var result: upgrade.Result = .{
+                    .installation = .{ .installed = .{ .operation_build = "/build", .selected_after = "/build", .selected_version = .{ .schema = 99, .patch = 1 } } },
+                    .hosts = finish(received, waited),
+                    .store = "/selected-host",
+                };
+                defer result.hosts.deinit(allocator);
+                var output: std.Io.Writer.Allocating = .init(allocator);
+                defer output.deinit();
+                try upgrade.writeResult(&output.writer, &result);
+                const uncertain = stream != .done or index != 0;
+                try std.testing.expectEqual(uncertain, std.mem.indexOf(u8, output.written(), "HostRestartUnconfirmed") != null);
+                try std.testing.expectEqual(count, result.hosts.entries.len);
+                var facts: @import("upgrade_run.zig").Facts = .{ .mode = .install };
+                result.addFacts(&facts);
+                const summary = facts.hosts.?.ok;
+                try std.testing.expectEqual(@as(usize, @intFromBool(count > 0)), summary.counts.restarted);
+                try std.testing.expectEqual(@as(usize, @intFromBool(uncertain)) + @intFromBool(count == 2), summary.counts.failed);
+                if (count > 0) {
+                    try std.testing.expectEqual(@as(c_int, 321), result.selectedAnswer().outcome.ready.pid);
+                    try std.testing.expect(std.mem.indexOf(u8, output.written(), "/selected-host") != null);
+                } else if (uncertain) try std.testing.expect(result.selectedAnswer().outcome == .unconfirmed);
+                if (count == 2) try std.testing.expect(std.mem.indexOf(u8, output.written(), "typed refusal") != null);
+            }
+        }
+    }
 }

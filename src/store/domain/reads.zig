@@ -1627,7 +1627,7 @@ const reasoning_metadata = rsql.Read(.{
 const ReasoningScan = struct {
     const Storage = struct {
         value: ?*ReasoningScan = null,
-        forwarded: if (@import("builtin").is_test) ?*ForwardedItems else void = if (@import("builtin").is_test) null else {},
+        forwarded: ?*ForwardedItems = null,
 
         fn obtain(storage: *Storage) !*ReasoningScan {
             if (storage.value == null) storage.value = try std.heap.page_allocator.create(ReasoningScan);
@@ -1636,7 +1636,7 @@ const ReasoningScan = struct {
 
         fn deinit(storage: *Storage) void {
             if (storage.value) |scan| std.heap.page_allocator.destroy(scan);
-            if (@import("builtin").is_test) if (storage.forwarded) |found| std.heap.page_allocator.destroy(found);
+            if (storage.forwarded) |found| std.heap.page_allocator.destroy(found);
         }
     };
 
@@ -2530,10 +2530,10 @@ pub const ActivityItemReads = struct {
 };
 
 const forwarded_items = rsql.Read(.{
-    .sql = "SELECT k.slot,f.source_ref,f.kind,c.digest," ++ content_domain.Field.boundedBytes("f.frame_content_id", 2048, "private=1 AND form=0") ++ " AS frame " ++
-        "FROM @rows(?1) k JOIN session_inbox f @index(session_inbox_feed) ON f.target_ref=k.session AND f.position=k.position " ++
+    .sql = "SELECT k.slot,f.source_ref,f.kind,c.digest,CASE WHEN c.private=1 AND c.form=0 AND c.byte_length<=2048 THEN " ++ content_domain.Field.bytes("c") ++ " END AS frame " ++
+        "FROM @rows(?1) k JOIN session_inbox f @index(session_inbox_source) ON f.target_ref=k.session AND f.kind=k.kind AND f.source_id=k.subject AND f.position=k.position " ++
         content_domain.Field.join("c", "f.frame_content_id") ++ "WHERE f.frame_content_id IS NOT NULL",
-    .Args = rsql.RowList(struct { slot: u64, session: [session_id.bytes]u8, position: u64 }),
+    .Args = rsql.RowList(struct { slot: u64, session: [session_id.bytes]u8, position: u64, kind: @import("session_inbox.zig").Kind, subject: u64 }),
     .Row = struct { slot: u64, source_ref: SessionText, kind: @import("session_inbox.zig").Kind, digest: ?[32]u8, frame: ?rsql.Blob(2048) },
     .cardinality = .each,
 });
@@ -2609,8 +2609,7 @@ const Items = struct {
     }
 
     fn advance(self: *Items, a: anytype, storage: *ReasoningScan.Storage) !bool {
-        if (@import("builtin").is_test and storage.forwarded != null) {
-            const found = storage.forwarded.?;
+        if (storage.forwarded) |found| {
             storage.forwarded = null;
             defer std.heap.page_allocator.destroy(found);
             if (found.failed) return error.CorruptStore;
@@ -2633,7 +2632,7 @@ const Items = struct {
                 try read.take(null);
             };
             if (self.calls) |activity| try activity.take(self.round - 1);
-            if (@import("builtin").is_test and self.round == 1 and a.usesSessionMail() and session_id.valid(self.session)) {
+            if (self.round == 1 and a.usesSessionMail() and session_id.valid(self.session)) {
                 for (self.reads, 0..) |*read, slot| {
                     if (read.done or (read.kind != 6 and read.kind != 12)) continue;
                     if (read.kind == 6) read.item.value.turn_ended.turn = read.state.outcome.read.turn;
@@ -2641,7 +2640,13 @@ const Items = struct {
                         storage.forwarded = try std.heap.page_allocator.create(ForwardedItems);
                         storage.forwarded.?.* = .{ .reads = self.reads };
                     }
-                    storage.forwarded.?.keys.add(.{ .slot = slot, .session = self.session[0..session_id.bytes].*, .position = read.position });
+                    storage.forwarded.?.keys.add(.{
+                        .slot = slot,
+                        .session = self.session[0..session_id.bytes].*,
+                        .position = read.position,
+                        .kind = if (read.kind == 6) .ending else .approval,
+                        .subject = if (read.kind == 6) read.state.outcome.read.turn else read.item.value.approval_requested.action,
+                    });
                 }
                 if (storage.forwarded) |found| {
                     a.readEach(forwarded_items, found.keys.args(), found.keys.count, found);

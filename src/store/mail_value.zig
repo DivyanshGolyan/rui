@@ -80,15 +80,17 @@ const session_id = @import("../session_id.zig");
 pub const StopCause = struct {
     origin: protocol.Birth,
     position: u64,
+    fan_out: bool = true,
 
-    const body_size = session_id.bytes + 16;
+    const body_size = session_id.bytes + 17;
     pub const Frame = [body_size + 3]u8;
 
     pub fn encode(cause: StopCause) !Frame {
         var body: [body_size]u8 = undefined;
         @memcpy(body[0..session_id.bytes], &cause.origin.ref);
         std.mem.writeInt(u64, body[session_id.bytes..][0..8], cause.origin.id, .little);
-        std.mem.writeInt(u64, body[session_id.bytes + 8 ..], cause.position, .little);
+        std.mem.writeInt(u64, body[session_id.bytes + 8 ..][0..8], cause.position, .little);
+        body[body_size - 1] = @intFromBool(cause.fan_out);
         var buffer: [limit]u8 = undefined;
         const value: Inline = .{ .bytes = &body };
         return (try value.encode(&buffer))[0..@sizeOf(Frame)].*;
@@ -100,7 +102,9 @@ pub const StopCause = struct {
         const birth = std.mem.readInt(u64, value.bytes[session_id.bytes..][0..8], .little);
         const position = std.mem.readInt(u64, value.bytes[session_id.bytes + 8 ..][0..8], .little);
         if (!session_id.valid(ref) or !validId(birth) or !validId(position)) return error.CorruptStore;
-        return .{ .origin = .{ .ref = ref.*, .id = birth }, .position = position };
+        const flag = value.bytes[body_size - 1];
+        if (flag > 1) return error.CorruptStore;
+        return .{ .origin = .{ .ref = ref.*, .id = birth }, .position = position, .fan_out = flag == 1 };
     }
 };
 

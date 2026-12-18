@@ -19,12 +19,13 @@ pub fn Reveal(comptime Key: type, comptime Part: type) type {
             }
         };
 
-        pub const Spot = struct { key: Key, group: bool = false, part: ?Part = null };
+        pub const Spot = struct { key: Key, group: bool = false, part: ?Part = null, copy: bool = false };
 
         pub const State = struct {
             mark: Mark = .hidden,
             group: bool = false,
             part: ?Part = null,
+            copy: bool = false,
             previous: ?struct { key: Key, at_ms: u64 } = null,
 
             pub fn revealed(state: State) ?Key {
@@ -32,7 +33,7 @@ pub fn Reveal(comptime Key: type, comptime Part: type) type {
             }
 
             pub fn spot(state: State) ?Spot {
-                return .{ .key = state.revealed() orelse return null, .group = state.group, .part = state.part };
+                return .{ .key = state.revealed() orelse return null, .group = state.group, .part = state.part, .copy = state.copy };
             }
 
             pub fn done(state: State) bool {
@@ -71,8 +72,8 @@ pub fn Reveal(comptime Key: type, comptime Part: type) type {
                         .previous = if (click.copyable) .{ .key = click.key, .at_ms = now_ms } else null,
                     } };
                 },
-                .copy => |key| return if (same(state.revealed(), key)) copyStep(key, now_ms) else .{ .state = .{ .mark = state.mark, .group = state.group, .part = state.part } },
-                .select => |at| return .{ .state = .{ .mark = if (state.mark == .copied and same(state.revealed(), at.key)) state.mark else .{ .shown = at.key }, .group = at.group, .part = at.part } },
+                .copy => |key| return if (same(state.revealed(), key)) copyStep(key, now_ms) else .{ .state = .{ .mark = state.mark, .group = state.group, .part = state.part, .copy = state.copy } },
+                .select => |at| return .{ .state = .{ .mark = if (state.mark == .copied and same(state.revealed(), at.key)) state.mark else .{ .shown = at.key }, .group = at.group, .part = at.part, .copy = at.copy } },
                 .elsewhere => return .{ .state = .{} },
                 .tick => {
                     var next = state;

@@ -1,6 +1,7 @@
 const peer = @import("domain/peer.zig");
 const store_slice = @import("../store_slice.zig");
 const std = @import("std");
+const mail_ready = @import("mail_ready.zig");
 const stderr = @import("../stderr.zig");
 const command_reply = @import("../command_reply.zig");
 const store_schema = @import("schema.zig");
@@ -122,7 +123,23 @@ pub const TicketState = enum {
 pub const Observed = command_reply.Observed;
 pub const metrics_enabled = @import("engine/mysql_metrics.zig").enabled;
 
+pub const MailState = struct {
+    mutex: std.Io.Mutex = .init,
+    pairs: mail_ready.Ready = .init(1),
+    cursor: ?mail_ready.Key = null,
+    held: ?change_ring.Id = null,
+    generation: ?u64 = null,
+};
+
 pub const Store = struct {
+    pub const Binder = *const fn (std.mem.Allocator, *Store, []const u8, ContentReference) anyerror!?skills_domain.MessageCapture;
+    mail: struct {
+        configure: *const fn (*Store, command_domain.Configure.Input, Faults) anyerror!void,
+        submit_message: *const fn (*Store, command_domain.SubmitMessage.Input, Faults) anyerror!void,
+        start_agent: *const fn (*Store, command_domain.StartAgent.Input, Faults) anyerror!?AgentStart,
+        poll: *const fn (*Store, ?Binder, ?*const skills_domain.MessageCapture, Faults) anyerror!bool,
+    },
+
     io: std.Io,
     engine: Engine,
     selector: Bounded(store_path.max_bytes),
@@ -132,7 +149,7 @@ pub const Store = struct {
     instance: [16]u8 = undefined,
     testing_content_work: if (@import("builtin").is_test) TestingContentWork else void = if (@import("builtin").is_test) .{} else {},
     testing_report_uses: if (@import("builtin").is_test) u8 else void = if (@import("builtin").is_test) 0 else {},
-    testing_mail: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
+    testing_legacy_mail: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
     testing_head_oracle: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) true else {},
 
     pub fn servedSet(self: *Store) *provider_route.Served {
@@ -169,8 +186,20 @@ pub const Store = struct {
         return &self.shard().heads_read;
     }
 
+    pub fn pollCapturedForTesting(self: *Store, captured: ?*const skills_domain.MessageCapture, faults: Faults) !bool {
+        return self.mail.poll(self, null, captured, faults);
+    }
+
+    pub fn mailState(self: *Store) *MailState {
+        return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).pump;
+    }
+
+    pub fn pollMail(self: *Store, binder: ?Binder, faults: Faults) !bool {
+        return self.mail.poll(self, binder, null, faults);
+    }
+
     pub fn usesSessionMail(self: *const Store) bool {
-        return @import("builtin").is_test and self.testing_mail;
+        return !@import("builtin").is_test or !self.testing_legacy_mail;
     }
 
     pub fn testingAccessPasses(self: *const Store) *u64 {
@@ -250,6 +279,7 @@ pub const Store = struct {
         target: Target,
         selector: []const u8,
         options: OpenOptions,
+        mail: @FieldType(Store, "mail"),
     ) !void {
         errdefer self.* = undefined;
         var opened: Engine = switch (target) {
@@ -265,7 +295,7 @@ pub const Store = struct {
         errdefer destroyRing(changes);
         const owned: *OutOfLine = @fieldParentPtr("ring", changes);
         owned.ids = .{ .next = undefined };
-        self.* = .{ .io = io, .engine = opened, .selector = stored_selector, .changes = changes };
+        self.* = .{ .mail = mail, .io = io, .engine = opened, .selector = stored_selector, .changes = changes };
         const lane = self.bind();
         lane.* = .{ .host = self };
         lane.resetDeclarations();
@@ -763,13 +793,14 @@ pub const Store = struct {
     }
 
     fn groupFacts(self: *Store) write_batch.Group {
+        const transaction = &self.shard().transaction;
         return .{
             .batches = self.engine.batches(),
             .observed = self.queue().drainObserved(),
             .foreign_waiting = self.queue().writeWaiting(),
             .fenced = self.isFenced(),
             .bytes = self.engine.groupBytes(),
-            .announcements = self.shard().transaction.admitted_len + @as(u8, @intFromBool(self.shard().transaction.announce_peer)),
+            .announcements = transaction.admitted_len + @as(u8, @intFromBool(transaction.announce_peer)) + @as(u8, @intFromBool(transaction.announce_control)),
             .alone = self.loss().runsAlone(),
         };
     }
@@ -1163,7 +1194,7 @@ pub const Store = struct {
     };
 
     pub fn configureWithCreationCommittedInto(self: *Store, command: *const content_custody.ConfigureCommand, preset: ?*const configuration_domain.PresetDecision, initial_skills: ?*const skills_domain.Initial, reload_capture: ?*const skills_domain.Capture, allocator: std.mem.Allocator, committed: ?CreationCommitted, receipt: ?*command_reply.CreationConfiguration, faults: Faults) error{OutOfMemory}!ConfigureReply {
-        return self.queue().write(configureHeld, self.bind(), .{ command, preset, initial_skills, reload_capture, allocator, committed, receipt, null, faults });
+        return configureCommand(self, command, preset, initial_skills, reload_capture, allocator, committed, receipt, null, faults);
     }
 
     pub fn configureWithCreationCommitted(self: *Store, command: *const content_custody.ConfigureCommand, preset: ?*const configuration_domain.PresetDecision, initial_skills: ?*const skills_domain.Initial, reload_capture: ?*const skills_domain.Capture, allocator: std.mem.Allocator, committed: ?CreationCommitted, faults: Faults) error{OutOfMemory}!ConfigureReply {
@@ -1174,8 +1205,8 @@ pub const Store = struct {
         return self.configureWithCreationCommittedInto(command, null, null, null, std.heap.c_allocator, null, receipt, faults);
     }
 
-    fn configureHeld(
-        lane: *Lane,
+    fn configureCommand(
+        self: *Store,
         command: *const content_custody.ConfigureCommand,
         preset: ?*const configuration_domain.PresetDecision,
         initial_skills: ?*const skills_domain.Initial,
@@ -1186,12 +1217,11 @@ pub const Store = struct {
         import_step: ?*const history_import_domain.Step,
         faults: Faults,
     ) error{OutOfMemory}!ConfigureReply {
-        const self = lane.host;
         var reply: ConfigureReply = undefined;
-        transition.apply(lane, command_domain.Configure, .{
+        self.mail.configure(self, .{
             .io = self.io,
-            .served = self.servedSet(),
-            .tools = self.hostTools(),
+            .served = undefined,
+            .tools = undefined,
             .command = command,
             .preset = preset,
             .initial_skills = initial_skills,
@@ -1288,12 +1318,8 @@ pub const Store = struct {
         return self.submitMessagePartsCapturedSkills(command, loan, null, initial_skills, captured_skill, .{});
     }
 
-    fn submitMessageQueued(self: *Store, command: *const content_custody.MessageCommand, committed: ?MessageCommitted, initial_skills: ?*const skills_domain.Initial, captured_skill: ?*const skills_domain.MessageCapture, saving: ?*content_parts.Saving, receipt: ?*command_reply.CreationConfiguration, faults: Faults) MessageReply {
-        return self.queue().write(submitMessageWithModelHeld, self.bind(), .{ command, committed, initial_skills, captured_skill, saving, receipt, faults });
-    }
-
-    fn submitMessageWithModelHeld(
-        lane: *Lane,
+    fn submitMessageQueued(
+        self: *Store,
         command: *const content_custody.MessageCommand,
         committed: ?MessageCommitted,
         initial_skills: ?*const skills_domain.Initial,
@@ -1302,12 +1328,11 @@ pub const Store = struct {
         receipt: ?*command_reply.CreationConfiguration,
         faults: Faults,
     ) MessageReply {
-        const self = lane.host;
         var reply: MessageReply = undefined;
-        transition.apply(lane, command_domain.SubmitMessage, .{
+        self.mail.submit_message(self, .{
             .io = self.io,
-            .served = self.servedSet(),
-            .tools = self.hostTools(),
+            .served = undefined,
+            .tools = undefined,
             .command = command,
             .committed = committed,
             .initial_skills = initial_skills,
@@ -2569,11 +2594,7 @@ pub const Store = struct {
     }
 
     pub fn configureImported(self: *Store, command: *const content_custody.ConfigureCommand, step: history_import_domain.Step, faults: Faults) error{OutOfMemory}!ConfigureReply {
-        return self.queue().write(configureImportedHeld, self.bind(), .{ command, step, faults });
-    }
-
-    fn configureImportedHeld(lane: *Lane, command: *const content_custody.ConfigureCommand, step: history_import_domain.Step, faults: Faults) error{OutOfMemory}!ConfigureReply {
-        return configureHeld(lane, command, null, null, null, std.heap.c_allocator, null, null, &step, faults);
+        return configureCommand(self, command, null, null, null, std.heap.c_allocator, null, null, &step, faults);
     }
 
     pub fn appendImportedMessage(self: *Store, command: *const content_custody.MessageCommand, loan: ?@import("../InputCapture.zig").Loan, step: history_import_domain.Step, faults: Faults) !MessageReply {
@@ -2812,8 +2833,19 @@ pub const Store = struct {
     }
 
     pub fn sendAgentMessage(self: *Store, binding: ActionAttemptBinding, target: []const u8, faults: Faults) !command_domain.SendResult {
+        if (!@import("builtin").is_test) @compileError("use postAgentMessage with the decoded text");
+        if (!self.usesSessionMail()) return self.postAgentMessage(binding, target, null, faults);
+        var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        defer arena.deinit();
+        const work = try self.nextCoreWork(.fromFree(1, true)) orelse return error.StaleActionAttemptBinding;
+        if (work != .action or work.action.binding.action_id != binding.action_id) return error.StaleActionAttemptBinding;
+        const decoded = try self.decodeAgentMessage(arena.allocator(), work.action.arguments);
+        return self.postAgentMessage(binding, target, decoded.text, faults);
+    }
+
+    pub fn postAgentMessage(self: *Store, binding: ActionAttemptBinding, target: []const u8, text: ?[]const u8, faults: Faults) !command_domain.SendResult {
         const birth = try self.targetBirth(target);
-        return self.queue().write(sendAgentMessageHeld, self.bind(), .{ binding, target, birth, faults });
+        return self.queue().write(sendAgentMessageHeld, self.bind(), .{ binding, target, birth, text, faults });
     }
 
     pub fn targetBirth(self: *Store, target: []const u8) !?u64 {
@@ -2828,8 +2860,8 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, command_domain.targetBirth(&access, target));
     }
 
-    fn sendAgentMessageHeld(lane: *Lane, binding: ActionAttemptBinding, target: []const u8, birth: ?u64, faults: Faults) !command_domain.SendResult {
-        return transition.apply(lane, command_domain.SendAgentMessage, .{ .binding = binding, .target = target, .birth = birth }, faults);
+    fn sendAgentMessageHeld(lane: *Lane, binding: ActionAttemptBinding, target: []const u8, birth: ?u64, text: ?[]const u8, faults: Faults) !command_domain.SendResult {
+        return transition.apply(lane, command_domain.SendAgentMessage, .{ .binding = binding, .target = target, .birth = birth, .message = text }, faults);
     }
 
     pub fn receiveAgentMessage(self: *Store, mail: *const peer.Envelope, text: []const u8, captured: ?*const skills_domain.MessageCapture, faults: Faults) !peer.Receipt {
@@ -2868,16 +2900,11 @@ pub const Store = struct {
     }
 
     pub fn startAgentWithChoice(self: *Store, binding: ActionAttemptBinding, caller: []const u8, task: []const u8, attached: bool, configuration: *content_custody.Configuration, committed: ?MessageCommitted, initial_skills: ?*const skills_domain.Initial, captured: ?*const skills_domain.MessageCapture, choice: ?ModelConnectionChoice, faults: Faults) !AgentStart {
-        return self.queue().write(startAgentHeld, self.bind(), .{ binding, caller, task, attached, configuration, committed, initial_skills, captured, choice, faults });
-    }
-
-    fn startAgentHeld(lane: *Lane, binding: ActionAttemptBinding, caller: []const u8, task: []const u8, attached: bool, configuration: *content_custody.Configuration, committed: ?MessageCommitted, initial_skills: ?*const skills_domain.Initial, captured: ?*const skills_domain.MessageCapture, choice: ?ModelConnectionChoice, faults: Faults) !AgentStart {
-        const self = lane.host;
         var result_buffer: [tool_record.HostToolSet.max_refusal_message_bytes]u8 = undefined;
-        return (try transition.apply(lane, command_domain.StartAgent, .{
+        return (try self.mail.start_agent(self, .{
             .io = self.io,
-            .served = self.servedSet(),
-            .tools = self.hostTools(),
+            .served = undefined,
+            .tools = undefined,
             .binding = binding,
             .caller = caller,
             .task = task,
@@ -2925,7 +2952,7 @@ pub const Store = struct {
             .model => |outcome| outcome == .selected or outcome == .pending,
             .command => |reply| reply == .accepted,
         };
-        if (selected) _ = @as(*OutOfLine, @fieldParentPtr("ring", self.changes)).control_generation.fetchAdd(1, .release);
+        if (selected) self.controlCommitted();
         return result;
     }
 
@@ -3109,8 +3136,12 @@ pub const Store = struct {
         return @as(*OutOfLine, @fieldParentPtr("ring", self.changes)).control_generation.load(.acquire);
     }
 
+    fn controlCommitted(self: *Store) void {
+        _ = @as(*OutOfLine, @fieldParentPtr("ring", self.changes)).control_generation.fetchAdd(1, .release);
+    }
+
     fn noteControl(self: *Store, reply: anytype) @TypeOf(reply) {
-        if (reply == .accepted) _ = @as(*OutOfLine, @fieldParentPtr("ring", self.changes)).control_generation.fetchAdd(1, .release);
+        if (reply == .accepted) self.controlCommitted();
         return reply;
     }
 
@@ -3635,6 +3666,7 @@ pub const Lane = struct {
 };
 
 const OutOfLine = struct {
+    pump: MailState,
     lanes: [1]Lane,
     model_timings: @import("../model_timing.zig").Source,
     ring: Guarded(change_ring.Ring),
@@ -3691,6 +3723,7 @@ pub const Shard = struct {
         admitted: [Queue.drain_limit + 1]Admitted = undefined,
         admitted_len: u8 = 0,
         announce_peer: bool = false,
+        announce_control: bool = false,
     };
 
     fn useScratch(shard: *Shard, use: ScratchUse) void {
@@ -3716,6 +3749,7 @@ comptime {
 fn createRing() error{OutOfMemory}!*Guarded(change_ring.Ring) {
     const bytes = std.heap.page_allocator.rawAlloc(@sizeOf(OutOfLine), .of(OutOfLine), @returnAddress()) orelse return error.OutOfMemory;
     const owned: *OutOfLine = @ptrCast(@alignCast(bytes));
+    owned.pump = .{};
     owned.model_timings = .{};
     owned.control_generation = .init(0);
     owned.commit_wake = .init(null);
@@ -3737,6 +3771,7 @@ fn createRing() error{OutOfMemory}!*Guarded(change_ring.Ring) {
 
 fn destroyRing(ring: *Guarded(change_ring.Ring)) void {
     const owned: *OutOfLine = @fieldParentPtr("ring", ring);
+    owned.pump.pairs.deinit(std.heap.c_allocator);
     std.heap.page_allocator.rawFree(@as([*]u8, @ptrCast(owned))[0..@sizeOf(OutOfLine)], .of(OutOfLine), @returnAddress());
 }
 
@@ -4148,6 +4183,7 @@ pub const BatchExecutor = struct {
 
     pub fn announce(executor: *BatchExecutor) void {
         const values = &executor.lane.host.shard().transaction;
+        if (values.announce_control) executor.lane.host.controlCommitted();
         if (values.announce_peer) executor.lane.host.peerCommitted();
         for (values.admitted[0..values.admitted_len]) |*admission| admission.tell();
     }
@@ -4311,6 +4347,7 @@ pub const SurveyPass = struct {
 };
 
 pub const Announcement = union(enum) {
+    control,
     peer,
     message: struct { callback: Store.MessageCommitted, admission: Store.MessageAdmission },
     creation: struct { callback: Store.CreationCommitted, session: []const u8 },
@@ -4320,6 +4357,10 @@ pub fn announce(self: *Store, announcement: Announcement) void {
     const values = &self.shard().transaction;
     const delayed = write_batch.defersAnnouncement(self.shard().batch);
     const event: Admitted = switch (announcement) {
+        .control => {
+            if (delayed) values.announce_control = true else self.controlCommitted();
+            return;
+        },
         .peer => {
             if (delayed) values.announce_peer = true else self.peerCommitted();
             return;
@@ -4535,7 +4576,7 @@ pub fn takeIdentity(self: *Store, comptime column: Identity) error{ IdentityExha
 
 pub fn activateMailForTesting(self: *Store) !void {
     try reloadIdentitiesForTesting(self);
-    self.testing_mail = true;
+    self.testing_legacy_mail = false;
 }
 
 pub fn reloadIdentitiesForTesting(self: *Store) !void {

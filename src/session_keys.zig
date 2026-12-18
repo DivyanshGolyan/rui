@@ -104,6 +104,7 @@ pub const Input = struct {
     action: ?Action = null,
     pasted: bool = false,
     finishes_paste: bool = false,
+    copy_space: bool = false,
 
     pub fn bound(input: Input) ?Action {
         if (input.pasted) return null;
@@ -197,6 +198,7 @@ pub const FeedKey = enum { previous, next, toggle, open, close };
 
 fn feedRoute(focus: *@import("app_input.zig").State, input: Input) ?Take {
     if (focus.field != .feed) return null;
+    if (!input.pasted and input.copy_space) return .{ .feed = .toggle };
     if (!input.pasted) switch (input.key) {
         .enter => return .{ .feed = .toggle },
         .intent => |intent| switch (intent) {
@@ -890,6 +892,15 @@ test "a footer choice waiting to open is dropped by the next key, Escape doing n
         try std.testing.expectEqual(if (opens) FooterTake.open_choice else .taken, take);
         try std.testing.expectEqual(if (opens) @as(?session_chrome.FooterField, .effort) else null, footer_state.pending);
     }
+}
+
+test "error copy Space is scoped to the feed and excludes paste and tools" {
+    for ([_]bool{ false, true }) |pasted| for ([_]bool{ false, true }) |tools| for ([_]bool{ false, true }) |feed| {
+        var focus: @import("app_input.zig").State = .{ .field = if (feed) .feed else .input };
+        var footer_state: session_chrome.Footer = .{};
+        const take = step(.{ .footer = &footer_state, .focus = &focus }, .{ .tools_open = tools }, .{ .key = .text, .copy_space = true, .pasted = pasted });
+        try std.testing.expectEqual(feed and !tools and !pasted, take == .feed and take.feed == .toggle);
+    };
 }
 
 test "while the feed's items have the keys, arrows and Enter act on them, Escape hands the keys back, and typing goes to the draft" {

@@ -72,7 +72,7 @@ pub const list_failures = .{
     .{ workspace_key, error.SessionReadFailed },
     .{ list_rows, error.SessionReadFailed },
     .{ changed_ancestors, error.SessionReadFailed },
-    .{ descendant_work, error.SessionReadFailed },
+    .{ local_descendant_work, error.SessionReadFailed },
 } ++ report_domain.work_rows_failures;
 
 fn runList(a: anytype) !void {

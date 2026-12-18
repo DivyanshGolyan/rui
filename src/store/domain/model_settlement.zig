@@ -1131,6 +1131,8 @@ const DuplicateVisitor = struct {
     }
 };
 
+const Approval = @import("mail_activity.zig").Approval;
+
 const historical_names = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT DISTINCT tool.name FROM model_call o JOIN tool_set_member member ON " ++
@@ -1540,6 +1542,7 @@ pub const SettleSuccess = struct {
         .{ duplicate_calls, error.OutputReadFailed },
         .{ duplicate_calls_wide, error.OutputReadFailed },
         .{ historical_names, error.OutputReadFailed },
+        .{ Approval.Servers, error.OperationReadFailed },
     };
     pub const rounds = transition.rounds(.{
         .facts = .{ .always, error.StatementFailed, named },
@@ -1561,6 +1564,10 @@ pub const SettleSuccess = struct {
         scratch: *SettlementScratch,
         imported: ?*const ImportedItem = null,
         bash: ?action_domain.BashOffer = null,
+
+        fn bashOffer(input: *const Input) ?action_domain.BashOffer {
+            return if (input.output.call_count == 1 and input.imported == null) input.bash else null;
+        }
     };
     pub const Result = ?action_domain.ActionAttemptAdmission;
     pub const Ordinary = store_core.Ordinary.model_success;
@@ -1573,6 +1580,7 @@ pub const SettleSuccess = struct {
     input_waiting: bool = false,
     import_next: history_import.Step.Next = .{ .fits = false },
     oversized: Oversized = .{},
+    servers: ?*Approval.Servers.Result = null,
     settlement: Settlement = undefined,
 
     pub fn step(t: *SettleSuccess, r: *transition.Round(SettleSuccess), ran: ?rounds.At) !transition.Next(SettleSuccess) {
@@ -1598,13 +1606,15 @@ pub const SettleSuccess = struct {
         const operation_id = t.input.binding.operation_id;
         t.input.scratch.* = .{ .workspace = .{} };
         t.facts = batch.settleFacts(&t.input.scratch.workspace);
-        if (t.input.output.call_count != 1 or t.input.imported != null) t.input.bash = null;
-        if (t.input.bash) |offer| t.facts.workspace = offer.workspace();
-        if (t.input.bash != null) {
+        if (t.input.bashOffer()) |offer| {
+            t.facts.workspace = offer.workspace();
             r.readInto(settle_facts_offered, .{ .operation_id = operation_id }, &t.facts, &t.found);
         } else r.readInto(settle_facts, .{ .operation_id = operation_id }, &t.facts, &t.found);
         if (t.input.imported) |item| item.step.queueNext(r, item.session, &t.import_next);
         if (t.input.faults.settlement_trace) |trace| if (r.transactionOpen()) trace.mark(.transaction_active);
+        if (r.usesSessionMail() and t.input.output.call_count != 0) {
+            t.servers = try Approval.readServers(r, operation_id);
+        }
         collectItems(batch, t.input.output, t.input.io, 0, false, null, &t.oversized.cut);
         try batch.queueReads(r, operation_id, t.input.output, t.input.io, false);
         return .{ .round = .facts };
@@ -1636,7 +1646,7 @@ pub const SettleSuccess = struct {
         const first_item_position = try positions.take(output.item_count);
         t.input.scratch.* = .{ .output = .{} };
         t.settlement = .{
-            .bash = if (row.turn_open and !row.compaction and !row.imported_call and !row.stopped) t.input.bash else null,
+            .bash = if (row.turn_open and !row.compaction and !row.imported_call and !row.stopped) t.input.bashOffer() else null,
             .message_cutoff = row.message_cutoff,
             .pages = &t.input.scratch.output,
             .io = io,
@@ -1649,6 +1659,7 @@ pub const SettleSuccess = struct {
             .first_item_position = first_item_position,
             .purpose = purpose,
             .tools = batch.offered(),
+            .servers = t.servers,
             .entry_base = t.facts.entry_base,
             .permission_mode = t.facts.permission_mode,
             .revision = t.facts.revision.get(),
@@ -1760,6 +1771,7 @@ const Settlement = struct {
     first_item_position: u64,
     purpose: ModelOperationKind,
     tools: tool_record.Offered,
+    servers: ?*const Approval.Servers.Result,
     entry_base: u64,
     permission_mode: bool,
     revision: u64,
@@ -2061,8 +2073,8 @@ const Settlement = struct {
         s.positions.actionBound(s.binding.operation_id, action_id, runner, action.authorized, s.started);
         if (action.app) app_call_domain.record(a, action_id, s.session, s.binding.operation_id, call.facts.tool.?.name, action.authorized);
         if (!action.authorized) {
-            if (@import("builtin").is_test and a.usesSessionMail()) {
-                const approval: @import("mail_activity.zig").Approval = .{
+            if (a.usesSessionMail()) {
+                const approval: Approval = .{
                     .origin = .{ .ref = s.session.ref, .id = s.birth_id },
                     .action = action_id,
                     .operation = s.binding.operation_id,
@@ -2070,7 +2082,7 @@ const Settlement = struct {
                     .position = action.approval_position.?,
                     .at = try a.second(),
                     .tool = try .from(call.facts.tool.?.name),
-                    .server = try @import("mail_activity.zig").Approval.serverName(call.facts.tool.?.server),
+                    .server = try Approval.serverName(s.servers, call.facts.tool.?.name),
                     .label = call.label,
                     .subject = call.subject,
                     .fields = call.content_ids,

@@ -112,7 +112,6 @@ test "Session mail replays a lost token and forgets only the exact address befor
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const pair: protocol.Pair = .{ .from = sender, .to = try installed(&storage) };
-            try testing.convertMail(&storage);
             const other: protocol.Pair = .{ .from = sender, .to = vacant };
             const sent = try post(&storage, &.{ letter(pair, .event), letter(other, .input), letter(pair, .stop) });
             try std.testing.expect(sent[0].id < sent[1].id and sent[1].id < sent[2].id);
@@ -125,12 +124,11 @@ test "Session mail replays a lost token and forgets only the exact address befor
             try std.testing.expect(first.replied);
             try storage.close();
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
-            try @import("../Store.zig").activateMailForTesting(&storage);
             const again = (try receive(&storage, &hook, &keys))[0].delivered;
             try std.testing.expectEqual(first.token, again.token);
             try std.testing.expect(!again.replied);
             try std.testing.expectEqual(1, hook.staged);
-            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='reply'", .{}));
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='reply'", .{}));
             var wrong: [5]mail.DeliveryToken = @splat(first.token);
             wrong[0].address.pair.from.id += 1;
             wrong[1].address.pair.to.id += 1;
@@ -138,9 +136,10 @@ test "Session mail replays a lost token and forgets only the exact address befor
             wrong[3].address.pair.to.ref[0] ^= 1;
             wrong[4].address.id = sent[1].id;
             try forget(&storage, &wrong);
-            try std.testing.expectEqual(4, try count(&storage, "SELECT count(*) FROM session_mail", .{}));
+            try std.testing.expectEqual(4, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
             try forget(&storage, &.{ first.token, again.token });
             try forget(&storage, &.{first.token});
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered=1 AND outbox_id=?1", .{sent[0].id}));
             const next = (try receive(&storage, &hook, &keys))[0].delivered;
             try std.testing.expectEqual(sent[2], next.token.address);
             try std.testing.expectEqual(2, hook.staged);
@@ -173,7 +172,7 @@ test "Session mail gone sends only the required reverse reply and reused refs ke
             try std.testing.expect(deliveries[0].delivered.replied);
             try std.testing.expect(!deliveries[1].delivered.replied);
             _ = try receive(&storage, &hook, &keys);
-            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='reply' AND sender_birth=?1 AND target_birth=?2", .{ old.to.id, sender.id }));
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='reply' AND sender_birth=?1 AND target_birth=?2", .{ old.to.id, sender.id }));
             try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_received", .{}));
             try forget(&storage, &.{ deliveries[0].delivered.token, deliveries[1].delivered.token });
             const second = try receive(&storage, &hook, &keys);
@@ -194,7 +193,6 @@ test "Session mail guard loss rolls back the whole cohort including its reverse 
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const pair: protocol.Pair = .{ .from = sender, .to = try installed(&storage) };
-            try testing.convertMail(&storage);
             const gone: protocol.Pair = .{ .from = sender, .to = vacant };
             const sent = try post(&storage, &.{ letter(pair, .event), letter(pair, .event), letter(gone, .ending) });
             const keys = [_]Key{ Key.of(pair), Key.of(gone) };
@@ -205,12 +203,12 @@ test "Session mail guard loss rolls back the whole cohort including its reverse 
             try std.testing.expectError(error.SetCountMiss, receive(&storage, &hook, &keys));
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_received", .{}));
             try std.testing.expectEqual(sent[0].id, try count(&storage, "SELECT through_id FROM session_received", .{}));
-            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='reply'", .{}));
+            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='reply'", .{}));
             hook = .{ .reply = true };
             const retry = try receive(&storage, &hook, &keys);
             try std.testing.expectEqual(sent[1], retry[0].delivered.token.address);
             try std.testing.expectEqual(sent[2], retry[1].delivered.token.address);
-            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='reply'", .{}));
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='reply'", .{}));
         }
     }.run);
 }
@@ -298,13 +296,13 @@ test "Session mail cold poll spans index pages and a blocked self send resumes a
             _ = try driver.poll();
             _ = try driver.poll();
             try std.testing.expectEqual(0, try driver.poll());
-            try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_mail", .{}));
+            try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
             try std.testing.expectEqual(16, try count(&storage, "SELECT count(*) FROM session_received", .{}));
             driver.hook = .{ .reply = true };
             try driver.queue.notice(std.testing.allocator, Key.of(self));
             for (0..4) |_| try std.testing.expectEqual(1, try driver.poll());
             try std.testing.expectEqual(4, driver.hook.staged);
-            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail", .{}));
+            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
             try std.testing.expectEqual(17, try count(&storage, "SELECT count(*) FROM session_received", .{}));
             try std.testing.expectEqual(1, try driver.poll());
             try std.testing.expectEqual(0, try driver.poll());
@@ -349,7 +347,7 @@ test "Session mail retains private bytes and multipart handles across post, rece
                 .{ .pair = create, .kind = .create, .value = .{ .content = secret.id } },
                 .{ .pair = input, .kind = .input, .value = .{ .content = parts } },
             });
-            try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_mail WHERE inline_value IS NULL AND content_id IS NOT NULL", .{}));
+            try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND inline_value IS NULL AND content_id IS NOT NULL", .{}));
             var hook: Hook = .{ .secret = &secret, .parts = parts };
             const result = try receive(&storage, &hook, &.{ Key.of(create), Key.of(input) });
             try std.testing.expectEqual(2, hook.staged);
@@ -382,7 +380,6 @@ test "Session mail ending before clear, direct wake and quiet parent Stop across
                 const child = try testing.configureTestSession(&storage, "child");
                 try testing.attach(&storage, root.slice(), parent.slice());
                 try testing.attach(&storage, parent.slice(), child.slice());
-                try testing.convertMail(&storage);
                 const capture: @import("../domain/skills.zig").MessageCapture = .{ .bound = .{ .skills = &.{.{ .name = "example", .bytes = "bound at admission" }} } };
                 var tree: Tree = .{ .captured = &capture };
                 try testing.submitTestMessage(&storage, &tmp, "child-task", "child-task", child.slice(), "answer");
@@ -408,7 +405,7 @@ test "Session mail ending before clear, direct wake and quiet parent Stop across
                 try hop(&storage, child.slice(), parent.slice(), &tree, false);
                 try hop(&storage, child.slice(), parent.slice(), &tree, false);
                 for (0..3) |_| {
-                    if (try count(&storage, "SELECT count(*) FROM session_mail WHERE target_ref=?1", .{root.slice()}) == 0) break;
+                    if (try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND target_ref=?1", .{root.slice()}) == 0) break;
                     try hop(&storage, parent.slice(), root.slice(), &tree, false);
                 }
                 const wakes: u64 = @intFromBool(scenario != .quiet);
@@ -417,7 +414,7 @@ test "Session mail ending before clear, direct wake and quiet parent Stop across
                 try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{root.slice()}));
                 try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_inbox WHERE source_ref=?1 AND source_id=?2 AND position IS NOT NULL", .{ child.slice(), model.turn_id }));
                 try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_outbox", .{}));
-                try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail", .{}));
+                try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
                 try compare(&storage, &sessions, "after clear");
                 var request: @import("../../protocol.zig").ActivityPage = .{ .kinds = .initMany(&.{.turn_ended}) };
                 try request.session.set(root.slice());
@@ -443,7 +440,6 @@ test "Session mail input completes a positioned ending without repeating Activit
             const parent = try testing.configureTestSession(&storage, "input-parent");
             const child = try testing.configureTestSession(&storage, "input-child");
             try testing.attach(&storage, parent.slice(), child.slice());
-            try testing.convertMail(&storage);
             var tree: Tree = .{};
             try testing.answerTestTurn(&storage, &tmp, child.slice(), "input-task", &.{.{ .encoded = "answer", .decoded = "answer" }});
             try hop(&storage, child.slice(), parent.slice(), &tree, false);
@@ -454,7 +450,7 @@ test "Session mail input completes a positioned ending without repeating Activit
             try hop(&storage, child.slice(), parent.slice(), &tree, false);
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_inbox WHERE position=1 AND message_delivered=1", .{}));
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
-            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='event'", .{}));
+            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='event'", .{}));
         }
     }.run);
 }
@@ -472,7 +468,6 @@ test "Session mail overlapping Stops cover wide and deep live edges and retire o
             const leaf = try testing.configureTestSession(&storage, "leaf");
             try testing.attach(&storage, root.slice(), relay.slice());
             try testing.attach(&storage, relay.slice(), leaf.slice());
-            try testing.convertMail(&storage);
             const root_birth = try count(&storage, "SELECT birth_id FROM session WHERE session_ref=?1", .{root.slice()});
             for (0..18) |i| {
                 var name: [6]u8 = undefined;
@@ -485,14 +480,16 @@ test "Session mail overlapping Stops cover wide and deep live edges and retire o
                 try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
                 try std.testing.expect(storage.stopSession(&stop, .{}).accepted.replayed);
             }
-            try std.testing.expectEqual(36, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='stop'", .{}));
+            try std.testing.expectEqual(36, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='stop'", .{}));
             for (0..2) |_| try hop(&storage, root.slice(), relay.slice(), &tree, false);
             try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_mail a JOIN session_mail b ON a.inline_value=b.inline_value AND b.target_birth=100 WHERE a.sender_ref=?1", .{relay.slice()}));
             for (0..2) |_| try hop(&storage, relay.slice(), leaf.slice(), &tree, false);
             try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM command WHERE session_ref=?1 AND parent_caused=1", .{leaf.slice()}));
+            const before_gone = storage.controlGeneration();
             try hop(&storage, root.slice(), leaf.slice(), &tree, true);
             try hop(&storage, root.slice(), leaf.slice(), &tree, false);
-            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='reply'", .{}));
+            try std.testing.expectEqual(before_gone, storage.controlGeneration());
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='reply'", .{}));
             try hop(&storage, leaf.slice(), root.slice(), &tree, true);
             try hop(&storage, leaf.slice(), root.slice(), &tree, false);
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_child WHERE retired=1 AND child_seq=100 AND since IS NULL", .{}));
@@ -543,7 +540,6 @@ test "Session mail claimed Message reply completes archive while the child endin
             const parent = try fixtures.configurePeerSender(&storage, "claim");
             const child = try testing.configureTestSession(&storage, "answer");
             try testing.attach(&storage, parent.slice(), child.slice());
-            try testing.convertMail(&storage);
             var tree: Tree = .{};
             try testing.answerTestTurn(&storage, &tmp, child.slice(), "answer-task", &.{.{ .encoded = "answer", .decoded = "answer" }});
             try hop(&storage, child.slice(), parent.slice(), &tree, false);
@@ -558,33 +554,34 @@ test "Session mail claimed Message reply completes archive while the child endin
             const target: protocol.Birth = .{ .ref = parent.slice()[0..6].*, .id = try count(&storage, "SELECT birth_id FROM session WHERE session_ref=?1", .{parent.slice()}) };
             try hop(&storage, child.slice(), parent.slice(), &tree, true);
             try hop(&storage, child.slice(), parent.slice(), &tree, false);
-            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM pending_child_result", .{}));
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM pending_child_result WHERE delivered IS NULL", .{}));
             try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_inbox", .{}));
             const DiscoverHeld = @import("../domain/tree_mail.zig").DiscoverHeld;
-            try std.testing.expectEqual(0, (try transition.apply(storage.testingLane(), DiscoverHeld, null, .{})).len);
+            try std.testing.expectEqual(1, (try transition.apply(storage.testingLane(), DiscoverHeld, null, .{})).len);
             try std.testing.expectEqual(.blocked, try drain(&storage, target, .{}));
             try hop(&storage, child.slice(), parent.slice(), &tree, false);
             try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_child WHERE since IS NOT NULL", .{}));
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM action_operation WHERE peer_outbox_id=?1 AND resolution_code IS NULL", .{claim}));
             try std.testing.expectEqual(.archiving, (try storage.inspectSessionForTesting(parent.slice())).archive_state);
+            try testing.exec(&storage, "UPDATE session_child SET retired=1 WHERE child_ref=?1", .{child.slice()});
             try hop(&storage, child.slice(), parent.slice(), &tree, false);
             try std.testing.expectEqual(.archived, (try storage.inspectSessionForTesting(parent.slice())).archive_state);
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session s JOIN pending_child_result p ON s.session_ref=p.target_ref AND s.obligation_since=p.since", .{}));
             const compared = try fixtures.compareWorkForTesting(&storage, parent.slice());
             try compared.status;
             try std.testing.expect(compared.staged.inputs.latest.?.stop_remaining);
-            try std.testing.expectEqual(try count(&storage, "SELECT since FROM pending_child_result", .{}), compared.staged.inputs.owed_since.?);
+            try std.testing.expectEqual(try count(&storage, "SELECT since FROM pending_child_result WHERE delivered IS NULL", .{}), compared.staged.inputs.owed_since.?);
             try std.testing.expectError(error.InjectedCommitFailure, drain(&storage, target, .{ .before_commit = true }));
             try storage.close();
             opened = false;
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             opened = true;
-            try @import("../Store.zig").activateMailForTesting(&storage);
-            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM pending_child_result", .{}));
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM pending_child_result WHERE delivered IS NULL", .{}));
             const page = try transition.apply(storage.testingLane(), DiscoverHeld, null, .{});
             try std.testing.expectEqual(1, page.len);
             try std.testing.expectEqual(target, page.targets[0]);
-            try std.testing.expectEqual(.admitted, try drain(&storage, page.targets[0], .{}));
+            try testing.drainPeerMail(&storage);
+            try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM pending_child_result WHERE delivered=1", .{}));
             try std.testing.expectEqual(0, (try transition.apply(storage.testingLane(), DiscoverHeld, null, .{})).len);
             try std.testing.expectEqual(.empty, try drain(&storage, target, .{}));
             try std.testing.expectEqual(.active, (try storage.inspectSessionForTesting(parent.slice())).archive_state);
@@ -605,7 +602,6 @@ test "Session mail Message to self or crossed uses ordinary replies and settles 
                 defer storage.close() catch unreachable;
                 const one = try fixtures.configurePeerSender(&storage, "one");
                 const two = if (crossed) try fixtures.configurePeerSender(&storage, "two") else one;
-                try testing.convertMail(&storage);
                 var tree: Tree = .{};
                 _ = try fixtures.proposeMessageAgent(&storage, &tmp, one.slice(), two.slice(), "first");
                 _ = try sendNext(&storage);
@@ -621,7 +617,7 @@ test "Session mail Message to self or crossed uses ordinary replies and settles 
                 const n: u64 = if (crossed) 2 else 1;
                 try std.testing.expectEqual(n, try count(&storage, "SELECT count(*) FROM admission WHERE source_kind=2", .{}));
                 try std.testing.expectEqual(n, try count(&storage, "SELECT count(*) FROM action_operation WHERE peer_outbox_id IS NOT NULL AND resolution_code='succeeded'", .{}));
-                try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail", .{}));
+                try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
             }
         }
     }.run);
@@ -638,7 +634,6 @@ test "Session mail Message answers occupied keys, failed skill and wrong birth w
                 defer storage.close() catch unreachable;
                 const one = try fixtures.configurePeerSender(&storage, "source");
                 const two = try testing.configureTestSession(&storage, "destination");
-                try testing.convertMail(&storage);
                 const binding = try fixtures.proposeMessageAgent(&storage, &tmp, one.slice(), two.slice(), "hello");
                 const claim = try sendNext(&storage);
                 const digest = @import("../../content_string.zig").digest;
@@ -664,7 +659,7 @@ test "Session mail Message answers occupied keys, failed skill and wrong birth w
                     .replaced => try std.fmt.bufPrint(&text, "No Session {s} in this Store; nothing was sent.", .{two.slice()}),
                 };
                 try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE a.peer_outbox_id=?1 AND a.resolution_code='failed' AND c.digest=?2", .{ claim, testing.Blob{ .bytes = &digest(expected) } }));
-                try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail", .{}));
+                try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
             }
         }
     }.run);
@@ -683,14 +678,13 @@ test "Session mail approval survives origin replacement and positions history wi
             const child = try fixtures.configureTestSessionAsk(&storage, "approval-child");
             try testing.attach(&storage, root.slice(), parent.slice());
             try testing.attach(&storage, parent.slice(), child.slice());
-            try testing.convertMail(&storage);
             var tree: Tree = .{};
             try testing.submitTestMessage(&storage, &tmp, "approval-input", "approval-input", child.slice(), "request");
             const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try hop(&storage, child.slice(), parent.slice(), &tree, false);
             try hop(&storage, parent.slice(), root.slice(), &tree, false);
             try fixtures.settleTwoActionsForTesting(&storage, &tmp, binding, "approvals");
-            try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='approval'", .{}));
+            try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='approval'", .{}));
             try testing.exec(&storage, "UPDATE session SET birth_id=birth_id+100 WHERE session_ref=?1", .{child.slice()});
             for (0..2) |_| {
                 try hop(&storage, child.slice(), parent.slice(), &tree, true);
@@ -700,7 +694,7 @@ test "Session mail approval survives origin replacement and positions history wi
             try std.testing.expectEqual(4, try count(&storage, "SELECT count(*) FROM session_inbox WHERE kind='approval' AND source_ref=?1 AND position IS NOT NULL", .{child.slice()}));
             try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_inbox a JOIN session_inbox b ON a.frame_content_id=b.frame_content_id AND a.source_id=b.source_id WHERE a.target_ref=?1 AND b.target_ref=?2", .{ parent.slice(), root.slice() }));
             try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM admission WHERE session_ref<>?1", .{child.slice()}));
-            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail", .{}));
+            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
             try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM action_operation WHERE authorized=1", .{}));
             try testing.exec(&storage, "UPDATE action_operation SET approval_position=NULL WHERE session_ref=?1", .{child.slice()});
             var request: @import("../../protocol.zig").ActivityPage = .{ .kinds = .initMany(&.{.approval_requested}) };
@@ -717,6 +711,68 @@ test "Session mail approval survives origin replacement and positions history wi
     }.run);
 }
 
+pub fn measureMail(case: *testing.Case, meter: *fixtures.RoundMeter) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db: Store = undefined;
+    try testing.testingStore(case, &db, &tmp, std.testing.io);
+    defer db.close() catch unreachable;
+    const previous = meter.storage;
+    meter.storage = &db;
+    defer meter.storage = previous;
+    const pair: protocol.Pair = .{ .from = sender, .to = try installed(&db) };
+    _ = try post(&db, &.{letter(pair, .event)});
+    var hook: Hook = .{};
+    try @import("../mail_pump.zig").measureForTesting(&db, meter, pair, &hook);
+}
+
+test "Session mail discovery and head lookup stay flat behind ten thousand delivered addresses" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var db: Store = undefined;
+            try testing.testingStore(case, &db, &tmp, std.testing.io);
+            defer db.close() catch unreachable;
+            const pair: protocol.Pair = .{ .from = sender, .to = try installed(&db) };
+            const first = (try post(&db, &.{letter(pair, .event)}))[0];
+            const baseline = try measure(case, &db, first);
+            var hook: Hook = .{};
+            const token = (try receive(&db, &hook, &.{Key.of(pair)}))[0].delivered.token;
+            try forget(&db, &.{token});
+            try testing.exec(&db, "INSERT INTO session_mail(sender_ref,sender_birth,target_ref,target_birth,outbox_id,kind,inline_value,delivered) " ++
+                "WITH RECURSIVE digits(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM digits WHERE n<99) " ++
+                "SELECT m.sender_ref,m.sender_birth,m.target_ref,m.target_birth,m.outbox_id+1+a.n*100+b.n,m.kind,m.inline_value,1 " ++
+                "FROM session_mail m CROSS JOIN digits a CROSS JOIN digits b WHERE m.outbox_id=?1", .{first.id});
+            try @import("../Store.zig").reloadIdentitiesForTesting(&db);
+            const last = (try post(&db, &.{letter(pair, .event)}))[0];
+            try std.testing.expect(last.id > first.id + 10_000);
+            const large = try measure(case, &db, last);
+            try std.testing.expect(baseline > 0 and large > 0 and large <= baseline + baseline / 10 + 2);
+        }
+
+        fn measure(case: *testing.Case, db: *Store, address: protocol.Address) !u64 {
+            var counter: testing.ReadWork = .{};
+            try counter.begin(case, db);
+            errdefer counter.cancel();
+            const page = try transition.apply(db.testingLane(), mail.Discover, null, .{});
+            try std.testing.expectEqual(1, page.len);
+            {
+                const entry = try @import("../Store.zig").enter(db.testingLane(), .none);
+                defer entry.release();
+                var reader: @import("../domain/reads.zig").EdgeReadAccess = .open(&entry);
+                defer reader.deinit();
+                var scratch: mail.Scratch = undefined;
+                var facts: [1]?mail.Preview = .{null};
+                try entry.finish(error{}, mail.preview(&reader, page.keys[0..1], &scratch, &facts));
+                try std.testing.expect(facts[0].?.fresh);
+                try std.testing.expectEqual(address.id, scratch.rows.slice()[0].outbox_id.get());
+            }
+            return counter.finish();
+        }
+    }.run);
+}
+
 test "Session mail suspends a fresh Message across queue and packet limits and claims it once" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -724,7 +780,6 @@ test "Session mail suspends a fresh Message across queue and packet limits and c
     try @import("../mysql_testing.zig").openLive(&storage, &tmp);
     defer storage.close() catch unreachable;
     const session = try fixtures.configurePeerSender(&storage, "sender");
-    storage.testing_mail = true;
     const action = try fixtures.proposeMessageAgent(&storage, &tmp, session.slice(), session.slice(), "body");
     const text = try std.testing.allocator.alloc(u8, @import("../wire/mysql_connection.zig").batch_bytes / 2 + 1);
     defer std.testing.allocator.free(text);
@@ -734,11 +789,11 @@ test "Session mail suspends a fresh Message across queue and packet limits and c
     _ = try sendBody(&storage, action, session.slice(), text);
     try std.testing.expect(transition.Delay.stop() >= 12);
     try @import("content.zig").expectStoredBytes(&storage, text);
-    try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='message'", .{}));
+    try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='message'", .{}));
     var tree: Tree = .{};
     try hop(&storage, session.slice(), session.slice(), &tree, true);
     try hop(&storage, session.slice(), session.slice(), &tree, false);
     try hop(&storage, session.slice(), session.slice(), &tree, false);
     try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM admission WHERE source_kind=2", .{}));
-    try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail", .{}));
+    try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
 }

@@ -77,9 +77,12 @@ pub fn sessionInput(event: vaxis.vxfw.Event, command_key: bool) session_keys.Inp
     return switch (event) {
         .paste_start => .{ .key = .paste_start },
         .paste_end => .{ .key = .paste_end },
-        .key_press => |key| if (composerUndo(key)) .{ .key = .undo } else if (isPasteImage(key, command_key)) .{ .key = .paste_image } else if (named(key)) |name| tui_keys.sessionInput(name) else if (isEnter(key)) .{ .key = .enter } else if (isLetter(key, .start_host)) .{ .key = .host_start } else if (key.matchExact(vaxis.Key.backspace, .{})) .{ .key = .backspace } else if (isDelete(key)) .{ .key = .delete } else switch (selectKey(tui_keys.session, key)) {
-            .text => .{ .key = .text },
-            else => .{ .key = .other },
+        .key_press => |key| if (composerUndo(key)) .{ .key = .undo } else if (isPasteImage(key, command_key)) .{ .key = .paste_image } else if (named(key)) |name| tui_keys.sessionInput(name) else if (isEnter(key)) .{ .key = .enter } else if (isLetter(key, .start_host)) .{ .key = .host_start } else if (key.matchExact(vaxis.Key.backspace, .{})) .{ .key = .backspace } else if (isDelete(key)) .{ .key = .delete } else .{
+            .key = switch (selectKey(tui_keys.session, key)) {
+                .text => .text,
+                else => .other,
+            },
+            .copy_space = key.matchExact(' ', .{}),
         },
         else => unreachable,
     };
