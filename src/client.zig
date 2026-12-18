@@ -157,15 +157,23 @@ pub const Requests = struct {
 
     const HostInfoReply = union(enum) { current: protocol_reply.CommandReply, foreign: protocol.Bounded(8) };
 
-    fn hostInfoAt(self: Requests, fd: std.posix.fd_t, store: []const u8, mode: HostObservationMode, reply_buffer: *ReplyBuffer, until: i128) !HostInfoReply {
-        var attempt = Attempt.begin(self.io);
+    fn probeHost(requests: Requests, probe: HostProbe, buffer: *ReplyBuffer, comptime connect: anytype) !HostInfoReply {
+        var attempt = Attempt.begin(requests.io);
         defer attempt.finish();
+        const bound = requests.measured(&attempt);
+        const fd = try connect(bound, probe.address, probe.until);
+        defer closeSocket(requests.io, fd);
+        if (probe.peer) |pid| pid.* = try @import("host_identity.zig").peer(fd);
+        return bound.hostInfoAt(fd, probe.store, probe.mode, buffer, probe.until);
+    }
+
+    fn hostInfoAt(self: Requests, fd: std.posix.fd_t, store: []const u8, mode: HostObservationMode, reply_buffer: *ReplyBuffer, until: i128) !HostInfoReply {
         var body: protocol.FixedJsonBuffer(protocol.max_host_info_request_bytes) = .{};
         try body.appendShape(protocol.host_info_request, .{store});
         var header_buffer: [512]u8 = undefined;
-        const header = try requestHead(&header_buffer, .{ .route = "/v1/host-info", .attempt = attempt.id, .length = body.len, .environment_bytes = null, .instance = null, .drop_reply = null });
+        const header = try requestHead(&header_buffer, .{ .route = "/v1/host-info", .attempt = if (self.attempt) |a| a.id else 0, .length = body.len, .environment_bytes = null, .instance = null, .drop_reply = null });
         try writeAllRequest(self, fd, header, until);
-        const envelope = try self.measured(&attempt).finishHostInfo(fd, body.slice(), until);
+        const envelope = try self.finishHostInfo(fd, body.slice(), until);
         if (!envelope.wire_matches and mode == .strict) return error.WrongWireVersion;
         const head = envelope.head;
         if (head.kind != .command_json) return error.InvalidResponse;
@@ -1460,15 +1468,22 @@ const CurrentReading = struct {
 const HostControlReading = union(enum) { compatible: CurrentReading, incompatible: struct { pid: c_int, wire: protocol.Bounded(8) } };
 const HostObservationMode = enum { strict, upgrade };
 
+const HostProbe = struct {
+    address: std.Io.net.UnixAddress,
+    store: []const u8,
+    mode: HostObservationMode,
+    until: i128,
+    peer: ?*c_int = null,
+};
+
 fn readHostControlAt(io: std.Io, paths: *const platform.Paths, deadline: ?i128, mode: HostObservationMode) !HostControlReading {
     const until = hostObservationDeadline(io, deadline);
     const requests: Requests = .{ .io = io };
     const address = try std.Io.net.UnixAddress.init(paths.socket.slice());
-    const fd = try connectRequest(requests, address, until);
-    defer closeSocket(io, fd);
-    const pid = try @import("host_identity.zig").peer(fd);
+    var pid: c_int = undefined;
+    const probe: HostProbe = .{ .address = address, .store = paths.store_identity.slice(), .mode = mode, .until = until, .peer = &pid };
     var reply_buffer: ReplyBuffer = .{};
-    const reply = switch (try requests.hostInfoAt(fd, paths.store_identity.slice(), mode, &reply_buffer, until)) {
+    const reply = switch (try requests.probeHost(probe, &reply_buffer, connectRequest)) {
         .current => |current| current,
         .foreign => |wire| return .{ .incompatible = .{ .pid = pid, .wire = wire } },
     };
@@ -1972,10 +1987,9 @@ fn readHostInfo(io: std.Io, paths: *const platform.Paths, deadline: ?i128) proto
     const requests: Requests = .{ .io = io };
     const until = hostObservationDeadline(io, deadline);
     const address = std.Io.net.UnixAddress.init(paths.socket.slice()) catch |err| return hostInfoFailure(err);
-    const fd = connectRequest(requests, address, until) catch |err| return hostInfoFailure(err);
-    defer closeSocket(io, fd);
+    const probe: HostProbe = .{ .address = address, .store = store orelse "", .mode = .strict, .until = until };
     var reply_buffer: ReplyBuffer = .{};
-    const result = requests.hostInfoAt(fd, store orelse "", .strict, &reply_buffer, until) catch |err| return hostInfoFailure(err);
+    const result = requests.probeHost(probe, &reply_buffer, connectRequest) catch |err| return hostInfoFailure(err);
     return hostInfoStatus(result.current.status, result.current.body, store);
 }
 
@@ -4403,6 +4417,38 @@ test "profile records matched timings once and marks old or unmatched replies cl
     try std.testing.expectEqual(1, recorder.testCount(.host_queue));
     try std.testing.expectEqual(1, recorder.testCount(.host_handler));
     try std.testing.expectEqual(1, recorder.testCount(.host_store));
+}
+
+test "profile Host probes bind one attempt before delayed connection, refusal or cancellation" {
+    const t = std.testing;
+    const Connector = struct {
+        fn delayed(requests: Requests, _: std.Io.net.UnixAddress, _: i128) !std.posix.fd_t {
+            try t.expect(requests.attempt.?.start != 0);
+            try requests.io.sleep(.fromMilliseconds(2), .awake);
+            const sockets = try socketPair();
+            errdefer closeTestDescriptor(sockets[0]);
+            errdefer closeTestDescriptor(sockets[1]);
+            try writeAll(sockets[1], empty_test_response);
+            peer_fd = sockets[1];
+            return sockets[0];
+        }
+        threadlocal var peer_fd: ?std.posix.fd_t = null;
+        fn refused(_: Requests, _: std.Io.net.UnixAddress, _: i128) !std.posix.fd_t {
+            return error.ConnectionRefused;
+        }
+    };
+    recorder.testStart();
+    defer recorder.testStop();
+    defer if (Connector.peer_fd) |fd| closeTestDescriptor(fd);
+    var buffer: ReplyBuffer = .{};
+    const probe: HostProbe = .{ .address = try .init("/unused"), .store = "", .mode = .strict, .until = hostObservationDeadline(t.io, null) };
+    _ = try (Requests{ .io = t.io }).probeHost(probe, &buffer, Connector.delayed);
+    try t.expectError(error.ConnectionRefused, (Requests{ .io = t.io }).probeHost(probe, &buffer, Connector.refused));
+    var token: Cancellation = .{};
+    token.requestStop();
+    try t.expectError(error.Cancelled, (Requests{ .io = t.io, .cancellation = &token }).probeHost(probe, &buffer, connectRequest));
+    try t.expectEqual(3, recorder.testCount(.client_attempt));
+    try t.expectEqual(3, recorder.testCount(.host_unavailable));
 }
 
 test "upgrade Host observation encoder sends exactly the current read-only request" {
