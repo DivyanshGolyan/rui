@@ -277,6 +277,13 @@ pub const routes = [_]Route{
         }, .{ live_list_deltas, live_list_deltas, live_list_deltas, .{"window"} }),
     },
     .{
+        .path = "/v1/diagnostics",
+        .kind = .diagnostics,
+        .summary = "Read one failure or a page of safe diagnostic facts for a Session.",
+        .variants = &.{ variant(protocol.diagnostics_request.one, .{}), variant(protocol.diagnostics_request.list, .{}) },
+        .reply = jsonReply(.{diagnostic_wire.page_head ++ .{BoundedListOf(diagnostic_wire.row_shape, @import("diagnostic_read.zig").Page.capacity, false)} ++ diagnostic_wire.page_tail}),
+    },
+    .{
         .path = "/v1/session-search",
         .kind = .session_search,
         .summary = "Search Session labels and public Session Activity, or continue from an opaque cursor.",
@@ -398,6 +405,7 @@ fn actionValuesShape() @TypeOf(.{protocol.action_read_reply.values_head} ++ .{Bo
     return .{protocol.action_read_reply.values_head} ++ .{BoundedListOf(protocol.action_read_reply.item, @import("action_read.zig").page_items, false)} ++ protocol.action_read_reply.values_tail;
 }
 
+const diagnostic_wire = @import("diagnostic_wire.zig");
 const search_wire = @import("session_search_reply.zig");
 const SearchWitness = struct {
     pub const openapi_shape = search_wire.witness_head ++ .{BoundedListOf(search_wire.highlight_shape, @import("session_search.zig").max_highlights, false)} ++ .{"]}"};
@@ -1724,7 +1732,7 @@ fn publishedRequestSchemas() !void {
                 try std.testing.expectEqual(@as(usize, 3), route.variants.len);
                 try std.testing.expect(schema.contains("anyOf"));
             },
-            .list_sessions, .session_search, .host_stop, .tools_reload => {
+            .list_sessions, .session_search, .diagnostics, .host_stop, .tools_reload => {
                 try std.testing.expectEqual(@as(usize, 2), route.variants.len);
                 try std.testing.expect(schema.contains("anyOf"));
             },

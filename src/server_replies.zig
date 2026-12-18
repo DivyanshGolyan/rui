@@ -191,6 +191,7 @@ pub const Replies = struct {
             .read_action_call_id => |*command| Replies.deliverActionContent(self, reply, command, true),
             .inspect_session => |*request_value| try Replies.replyInspectSession(self, reply, request_value, number),
             .list_sessions => |*request_value| try Replies.replyListSessions(self, reply, request_value, number),
+            .diagnostics => |*command| try Replies.replyDiagnostics(self, reply, command),
             .session_search => |*command| try Replies.replySessionSearch(self, reply, command),
             .activity_page => |*command| try Replies.replyActivityPage(self, reply, command),
             .activity_search => |*command| try Replies.replyActivitySearch(self, reply, command),
@@ -607,6 +608,16 @@ pub const Replies = struct {
             return Replies.refuseRead(self, fd, "Session list", err);
         };
         _ = try fd.start(.{ .report = .{ .status = 200, .content_type = "application/json", .value = page } }, .{});
+    }
+
+    noinline fn replyDiagnostics(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "diagnostics")) !void {
+        const wire = @import("diagnostic_wire.zig");
+        var page: @import("diagnostic_read.zig").Page = .{};
+        self.store.readDiagnostics(&command.request, &page) catch |err| switch (err) {
+            error.SessionNotFound, error.InvalidCursor => return refuse(fd, 409, .activity_unavailable, "DiagnosticsUnavailable"),
+            else => return Replies.refuseRead(self, fd, "diagnostics", err),
+        };
+        try replyJsonGrowing(fd, 200, wire.max_bytes, wire.render, .{ command.store.slice(), &page });
     }
 
     noinline fn replySessionSearch(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "session_search")) !void {

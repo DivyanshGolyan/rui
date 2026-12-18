@@ -3177,13 +3177,32 @@ pub const InterruptModel = struct {
     }
 };
 
+const permission_target_session = rsql.Read(.{
+    .sql = "SELECT f.source_ref AS source FROM session s JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
+        "LEFT JOIN session_inbox f @index(session_inbox_source) ON f.target_ref=s.session_ref AND f.kind='approval' AND f.source_id=?2 AND f.position IS NOT NULL " ++
+        "WHERE s.session_ref=?1",
+    .Args = struct { session: []const u8, action: u64 },
+    .Row = struct { source: ?Bounded(session_id.bytes) },
+    .cardinality = .optional,
+});
+
+pub const PermissionTarget = permission_target_session.Result;
+
+pub fn permissionTarget(a: anytype, command: *const command_input.PermissionDecisionCommand) !PermissionTarget {
+    const session = command.session.slice();
+    if (!session_id.valid(session) or !validId(command.action_id)) return null;
+    var target: PermissionTarget = null;
+    a.read(permission_target_session, .{ .session = session, .action = command.action_id }, &target);
+    try a.run();
+    return target;
+}
+
 const decision_action = rsql.Read(.{
-    .sql = "SELECT " ++ rsql.session_head_columns ++ ",a.authorized,a.background_position IS NOT NULL AS background," ++ rules.render(action_domain.actionStopped("a", "operation")) ++ " AS stopped,a.resolution_code IS NULL AS unresolved,(t.outcome_at=0 OR a.background_position IS NOT NULL) AS turn_open,a.parent_operation_id,t.turn_id," ++
-        "EXISTS(SELECT 1 FROM session_inbox f WHERE f.target_ref=?2 AND f.kind='approval' AND f.source_id=a.action_id AND f.position IS NOT NULL) AS forwarded " ++
+    .sql = "SELECT " ++ rsql.session_head_columns ++ ",a.authorized,a.background_position IS NOT NULL AS background," ++ rules.render(action_domain.actionStopped("a", "operation")) ++ " AS stopped,a.resolution_code IS NULL AS unresolved,(t.outcome_at=0 OR a.background_position IS NOT NULL) AS turn_open,a.parent_operation_id,t.turn_id " ++
         "FROM action_operation a JOIN session s ON s.session_ref=a.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "JOIN model_call operation ON operation.operation_id=a.parent_operation_id JOIN turn t ON t.turn_id=operation.turn_id WHERE a.action_id=?1",
-    .Args = struct { action_id: u64, target: []const u8 },
-    .Row = struct { session: rsql.SessionHead, authorized: bool, background: bool, stopped: bool, unresolved: bool, turn_open: bool, parent_operation_id: rsql.Positive, turn_id: rsql.Positive, forwarded: bool },
+    .Args = struct { action_id: u64 },
+    .Row = struct { session: rsql.SessionHead, authorized: bool, background: bool, stopped: bool, unresolved: bool, turn_open: bool, parent_operation_id: rsql.Positive, turn_id: rsql.Positive },
     .cardinality = .optional,
 });
 
@@ -3217,16 +3236,19 @@ const denial: content_domain.Import = blk: {
 
 fn decisionRejection(
     command: *const command_input.PermissionDecisionCommand,
-    target: target_session.Result,
+    target: PermissionTarget,
     action: decision_action.Result,
     automatic: bool,
     external_eligible: external_decision_eligible.Result,
 ) ?mutation_answer.PermissionDecisionRejection {
     if (!session_id.valid(command.session.slice())) return .invalid_session_reference;
     if (!validId(command.action_id)) return .invalid_target;
-    if (target == null) return .unknown_session;
+    const addressed = target orelse return .unknown_session;
     const found = action orelse return .unknown_action;
-    if (!std.mem.eql(u8, &found.session.ref, command.session.slice()) and !found.forwarded) return .target_mismatch;
+    if (!command.session.eql(&found.session.ref)) {
+        const source = addressed.source orelse return .target_mismatch;
+        if (!source.eql(&found.session.ref)) return .target_mismatch;
+    }
     if (automatic) {
         if (found.authorized or !found.unresolved or !found.turn_open) return .action_not_pending;
     } else if (!(external_eligible orelse return .action_not_pending).eligible) return .action_not_pending;
@@ -3238,11 +3260,15 @@ pub const DecidePermission = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
-    pub fn owner(t: *const DecidePermission) transition.Owner {
-        return transition.ownerOf(t.input.command.session.slice());
+    pub fn owner(_: *const DecidePermission) transition.Owner {
+        return .chosen;
     }
     pub const begin: ?rounds.At = .facts;
-    pub const Input = struct { command: *const command_input.PermissionDecisionCommand, denial_reason: ?[]const u8 = null };
+    pub const Input = struct {
+        command: *const command_input.PermissionDecisionCommand,
+        target: PermissionTarget,
+        denial_reason: ?[]const u8,
+    };
     pub const Result = PermissionDecisionReply;
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{ActionSelectionChanged};
@@ -3252,7 +3278,6 @@ pub const DecidePermission = struct {
     final_input: sourced_input.Final = .{},
     digest: [32]u8 = undefined,
     saved: saved_command.Result = undefined,
-    target: target_session.Result = null,
     action: decision_action.Result = null,
     external_eligible: external_decision_eligible.Result = null,
     content: content_domain.Import = denial,
@@ -3266,12 +3291,9 @@ pub const DecidePermission = struct {
         if (ran == null) {
             t.digest = command.semanticDigest();
             lookupCommand(r, command.key.slice(), &t.saved);
-            if (validId(command.action_id)) {
-                readTarget(r, session, &t.target);
-                if (session_id.valid(session)) {
-                    r.read(decision_action, .{ .action_id = command.action_id, .target = session }, &t.action);
-                    if (t.input.denial_reason == null) r.read(external_decision_eligible, .{ .action_id = command.action_id }, &t.external_eligible);
-                }
+            if (t.input.target != null) {
+                r.read(decision_action, .{ .action_id = command.action_id }, &t.action);
+                if (t.input.denial_reason == null) r.read(external_decision_eligible, .{ .action_id = command.action_id }, &t.external_eligible);
             }
             if (command.decision == .deny) {
                 if (t.input.denial_reason) |reason| t.content = .ofBytes(reason, false);
@@ -3279,6 +3301,7 @@ pub const DecidePermission = struct {
             }
             return .{ .round = .facts };
         }
+        if (t.action) |*found| r.own(&found.session.ref);
         switch (try classify(mutation_answer.PermissionDecisionRejection, &t.saved, .permission_decision, session, &t.digest)) {
             .fresh => {},
             .conflict => return .{ .done = .conflict },
@@ -3287,40 +3310,42 @@ pub const DecidePermission = struct {
         }
 
         if (t.input.denial_reason == null and t.action != null and t.external_eligible == null) return error.CorruptStore;
-        t.rejection = decisionRejection(command, t.target, t.action, t.input.denial_reason != null, t.external_eligible);
+        t.rejection = decisionRejection(command, t.input.target, t.action, t.input.denial_reason != null, t.external_eligible);
         t.answer = .{ .accepted = t.rejection == null };
         if (t.rejection) |code| try t.answer.code.set(@tagName(code));
         try queueCommand(r, command.key.slice(), .permission_decision, session, &t.digest, null, null, &t.answer, .{ .action_id = command.action_id, .decision = command.decision });
-        if (t.rejection == null) {
-            const found = &t.action.?;
-            const head = found.session;
-            r.grant(.approval_forward, &head.ref);
-            switch (command.decision) {
-                .allow_once => {
-                    r.write(allow_action, .{ .action_id = command.action_id, .session = head });
-                    app_call_domain.allowed(r, command.action_id, head);
-                },
-                .deny => {
-                    if (r.faults().content_import) return error.InjectedContentImportFailure;
-                    const positions = try r.positions(head);
-                    const content_id = try content_domain.importBytes(r, &t.content, t.input.denial_reason orelse denial_text);
-                    const position = try positions.take(1);
-                    if (!found.background) positions.added(.{ .result = t.content.sized() });
-                    r.write(deny_action, .{ .action_id = command.action_id, .content_id = content_id, .position = position, .session = head });
-                    action_domain.queueAction(r, head, command.action_id, .{ .primary = .{
-                        .cause = .{ .tool = if (t.input.denial_reason == null) .denied else .superseded },
-                        .effect = .excluded,
-                    } });
-                    positions.event(.{ .call_answered = .{ .operation = found.parent_operation_id.get(), .background = found.background, .attempted = false } });
-                    if (!found.background) tool_fulfillment.placeGroup(r, positions, found.parent_operation_id.get(), position);
-                    try t.final_input.admit(r, &found.session, command.action_id, content_id, t.content.sized(), .{ .background = found.background, .stopped = found.stopped });
-                    try turn_domain.queueContinuation(r, found.turn_id.get(), head);
-                },
-            }
-        }
+        if (t.rejection == null) try t.applyDecision(r);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         t.trace = r.faults().control_trace;
         return .commit;
+    }
+
+    fn applyDecision(t: *DecidePermission, r: *transition.Round(DecidePermission)) !void {
+        const command = t.input.command;
+        const found = &t.action.?;
+        const head = found.session;
+        switch (command.decision) {
+            .allow_once => {
+                r.write(allow_action, .{ .action_id = command.action_id, .session = head });
+                app_call_domain.allowed(r, command.action_id, head);
+            },
+            .deny => {
+                if (r.faults().content_import) return error.InjectedContentImportFailure;
+                const positions = try r.positions(head);
+                const content_id = try content_domain.importBytes(r, &t.content, t.input.denial_reason orelse denial_text);
+                const position = try positions.take(1);
+                if (!found.background) positions.added(.{ .result = t.content.sized() });
+                r.write(deny_action, .{ .action_id = command.action_id, .content_id = content_id, .position = position, .session = head });
+                action_domain.queueAction(r, head, command.action_id, .{ .primary = .{
+                    .cause = .{ .tool = if (t.input.denial_reason == null) .denied else .superseded },
+                    .effect = .excluded,
+                } });
+                positions.event(.{ .call_answered = .{ .operation = found.parent_operation_id.get(), .background = found.background, .attempted = false } });
+                if (!found.background) tool_fulfillment.placeGroup(r, positions, found.parent_operation_id.get(), position);
+                try t.final_input.admit(r, &found.session, command.action_id, content_id, t.content.sized(), .{ .background = found.background, .stopped = found.stopped });
+                try turn_domain.queueContinuation(r, found.turn_id.get(), head);
+            },
+        }
     }
 
     pub fn committed(t: *const DecidePermission) Result {
