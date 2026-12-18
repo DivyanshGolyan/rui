@@ -3837,9 +3837,9 @@ test "SH-205 plan fits the Store scratch reservation" {
     const Model = @import("domain/model_admission.zig").AdmitModel;
     const Admission = transition.Plan(Model);
     try std.testing.expectEqual(104, @sizeOf(Model.Context));
-    try std.testing.expectEqual(8496, @sizeOf(Admission));
-    try std.testing.expectEqual(11852, Admission.groupBytes(2));
-    try std.testing.expectEqual(94718, Admission.groupBytes(transition.cohort_max));
+    try std.testing.expectEqual(8432, @sizeOf(Admission));
+    try std.testing.expectEqual(11787, Admission.groupBytes(2));
+    try std.testing.expectEqual(94205, Admission.groupBytes(transition.cohort_max));
     try std.testing.expectEqual(6760, @sizeOf(transition.Plan(action_domain.AdmitNextBash)));
     try std.testing.expectEqual(2320, @sizeOf(transition.Plan(TestingCohortDating)));
 }

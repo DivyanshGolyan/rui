@@ -902,7 +902,6 @@ pub fn Plan(comptime T: type) type {
             }
             bytes += T.Read.Args.bufferBytes(width);
             inline for (T.writes) |S| bytes += S.Args.bufferBytes(width);
-            if (moves) bytes += Head.ObligationStatement.Args.bufferBytes(width);
             return bytes;
         }
 
