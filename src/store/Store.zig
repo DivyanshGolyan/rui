@@ -923,6 +923,7 @@ pub const Store = struct {
         executor.endTransaction();
         const values = self.identities();
         values.peer_mail.forget();
+        lane.shard.forgetEmptyMail();
         values.survey.kept = .none;
         lane.ready.distrust();
         BatchExecutor.loadIdentities(lane) catch |err| {
@@ -3603,6 +3604,14 @@ pub const Lane = struct {
         return Store.settleForObservation(lane, .queue_observation, @ptrCast(@alignCast(follow)));
     }
 
+    pub fn emptyMail(lane: *Lane) ?*std.EnumSet(Shard.MailIndex) {
+        const self = lane.host;
+        std.debug.assert(self.queue().owned());
+        const shard = &lane.shard;
+        if (shard.slice.count != 1 or shard.batch != .none or self.isFenced() or self.redoPending()) return null;
+        return &shard.empty_mail;
+    }
+
     pub fn engineOf(lane: *Lane) *Engine {
         comptime std.debug.assert(@import("builtin").is_test);
         return &lane.engine;
@@ -3764,6 +3773,9 @@ const Loss = struct {
 };
 
 pub const Shard = struct {
+    const MailIndex = enum { pairs, results };
+
+    empty_mail: std.EnumSet(MailIndex) = .empty,
     slice: store_slice.Slice = .whole,
     batch: write_batch.State = .none,
     transaction: Transaction = .{},
@@ -3788,6 +3800,10 @@ pub const Shard = struct {
             transaction.taken = .empty;
         }
     };
+
+    pub fn forgetEmptyMail(shard: *Shard) void {
+        shard.empty_mail = .empty;
+    }
 
     fn useScratch(shard: *Shard, use: ScratchUse) void {
         std.debug.assert(use == .none or shard.scratch_use == .none or shard.scratch_use == use);

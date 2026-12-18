@@ -748,7 +748,10 @@ fn bindVisit(self: *Self, ctx: *vxfw.EventContext, frontend: *SessionFrontend, v
     frontend.retryOpening();
     if (visit.activity()) |activity| frontend.revealActivity(.{ .position = activity.position, .ordinal = activity.ordinal });
     switch (visit.requestedFocus()) {
-        .chat => if (self.root.switching == null) try self.root.focusInput(ctx),
+        .chat => if (self.root.switching == null) {
+            try self.root.focusInput(ctx);
+            view.publishChat(&self.state, visit.destination());
+        },
         .search => try self.root.focusSearch(ctx),
         .list => _ = try self.root.focusList(ctx),
     }
@@ -997,7 +1000,9 @@ fn appPointerFree(raw: *anyopaque, ctx: *vxfw.EventContext) anyerror!void {
 fn carryPointer(self: *Self, ctx: *vxfw.EventContext, value: view.Pointer) !void {
     if (!self.state.carrying()) return;
     const revision = self.state.revision();
-    try self.appNext(ctx, try self.event(.{ .pointer = value }));
+    var pointer = value;
+    pointer.opening = if (self.root.switching != null) .retarget else if (self.root.input.listFocused() and self.root.committed != .none) .defer_selection else .select;
+    try self.appNext(ctx, try self.event(.{ .pointer = pointer }));
     ctx.redraw = ctx.redraw or self.state.revision() != revision or value.phase == .released;
 }
 
@@ -1045,14 +1050,15 @@ fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
         },
 
         .open => |opening| {
-            try self.root.showMain(ctx);
+            if (self.root.session == null or !self.root.input.listFocused()) try self.root.showMain(ctx);
             try self.selectDestination(ctx, opening);
         },
     }
 }
 
-fn frameDrawn(raw: *anyopaque) void {
+fn frameDrawn(raw: *anyopaque, published: ?@import("chat_open.zig").Visit) void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    if (published) |visit| if (visit.requestedFocus() == .chat) view.publishChat(&self.state, visit.destination());
     self.frames.frameDrawn();
 }
 
@@ -1095,7 +1101,7 @@ fn cancelDestination(self: *Self, ctx: *vxfw.EventContext) !void {
         if (std.mem.eql(u8, &resident, &current.session)) {
             current.frontend.?.cancelReveal();
             self.cancelOpen();
-            if (self.search.presentation() != null or held.list_visible) return self.root.focusSearch(ctx);
+            if (self.search.presentation() != null or held.list != .unfocused) return self.root.focusSearch(ctx);
             return self.root.focusInput(ctx);
         }
     };
@@ -1107,7 +1113,12 @@ fn cancelDestination(self: *Self, ctx: *vxfw.EventContext) !void {
         return self.followNext(ctx, null);
     } else self.cancelOpen();
     if (origin == .prospect) try self.openComposer(ctx, .kept);
-    if (origin == .list and self.root.switching == null and self.search.presentation() != null) try self.root.focusSearch(ctx);
+    if (self.root.switching == null and (held.list != .unfocused or self.search.presentation() != null)) try self.root.focusSearch(ctx);
+}
+
+fn listOrigin(self: *const Self) bool {
+    if (self.root.switching) |pending| if (pending.projection.showing() == .held) return pending.handoff.view().list != .unfocused;
+    return self.root.input.listFocused();
 }
 
 fn holdingList(self: *const Self) bool {
@@ -1144,7 +1155,10 @@ fn applyOpen(self: *Self, ctx: *vxfw.EventContext, first: view.Opening.Change) !
             },
             .confirm_initial => |reference| change = .{ .completed = self.confirmInitial(reference) },
             .start, .recover => |reference| {
-                if (action == .recover) try self.dropFailedOpen(ctx);
+                if (action == .recover) {
+                    self.root.visit(.{ .restoring = self.search.presentation() != null });
+                    try self.dropFailedOpen(ctx);
+                }
                 self.confirmation.start(self.init, self.options.store, self.hooks.confirm, reference) catch |err| {
                     change = .{ .completed = .{ .failed = err } };
                     continue;
@@ -1409,11 +1423,13 @@ fn appSessionLeft(raw: *anyopaque, ctx: *vxfw.EventContext, outcome: SessionFron
 
 fn appSessionFollow(raw: *anyopaque, _: *vxfw.EventContext, target: *const [session_id.bytes]u8) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    const current = self.app_session.?;
+    try self.root.beginSwitch(self.init.gpa, self.attention.vx, if (current.frontend.?.isDraft()) null else current.session);
     self.follow.pending = target.*;
 }
 
 fn followNext(self: *Self, ctx: *vxfw.EventContext, from: ?view.Reference) !void {
-    if (self.follow.next(from)) |target| try self.appNext(ctx, try self.event(.{ .open = target }));
+    if (self.follow.next(from)) |target| try self.appNext(ctx, try self.event(if (self.root.switching != null) .{ .follow = target } else .{ .open = target }));
 }
 
 fn appCopy(raw: *anyopaque, file: std.Io.File, start: u64, length: u64) !void {
@@ -1777,7 +1793,7 @@ fn drawBottom(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
         children[count] = footer.widget();
         count += 1;
     }
-    if (self.state.hasMarks()) {
+    if (self.state.showsMarks()) {
         const width = @import("widgets/RowInset.zig").contentWidth(ctx.max.width.?);
         const line = try view.selectionControls(ctx.arena, &self.state, width, self.caps);
         const rows = try ctx.arena.create([]const GroupedList.Row);
@@ -1808,12 +1824,13 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     if (part == .whole) _ = try view.stepWithAllocator(self.init.gpa, &self.state, .{ .launch_size = .{ .size = .{ .width = size.width, .height = size.height }, .wide = app_input.sideBySide(size.width) } });
     const normal = @import("widget_style.zig").of(self.caps, .{});
     self.app_screen.style = normal;
+    const list_focused = self.listOrigin();
     const scene: view.Scene = .of(.{
         .whole = part == .whole,
         .first_run_sign_in = self.signInIsFirstRun(),
         .hides_overview = self.state.hidesOverview(),
         .chat_open = part == .list,
-        .list_focused = self.root.input.listFocused(),
+        .list_focused = list_focused,
         .on_settings_row = self.root.input.onSettingsRow(),
         .settings_chosen = self.state.selection() == .settings,
         .search_shown = self.search.presentation() != null,
@@ -1829,11 +1846,12 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     _ = try view.stepWithAllocator(self.init.gpa, &self.state, .{ .layout = .{
         .size = .{ .width = inner.width, .height = inner.height },
         .sidebar = if (part == .list) self.state.sidebarDays(@import("session_view.zig").localMidnights) else null,
-        .list_focused = self.root.input.listFocused() and !self.root.input.onSettingsRow(),
+        .list_focused = list_focused and !self.root.input.onSettingsRow(),
         .card = card != null,
         .host_line = host != null,
         .pending_footer = self.holdingList(),
         .held_origin = self.root.heldOrigin(),
+        .publishing_chat = if (self.root.switching) |pending| pending.projection.showing() == .publish and !self.root.input.listFocused() else false,
     } });
     const awake_ms = self.animationMs();
     const frame = awake_ms / view.spin_interval_ms;
@@ -1859,7 +1877,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
         .caps = self.caps,
         .edge = card,
     });
-    self.app_screen.input = if (part == .whole or self.state.hasMarks()) self.bottomWidget() else self.settingsWidget();
+    self.app_screen.input = if (part == .whole or self.state.showsMarks()) self.bottomWidget() else self.settingsWidget();
     self.app_header.caps = self.caps;
     self.app_new_session.present(self.caps, card, scene.search_lit, !scene.chat_in_front);
     const header = try ctx.arena.create(vxfw.BoundedColumn);
@@ -9641,6 +9659,88 @@ test "App settings live memory follows Overview readings while chat info stays c
     }
     try std.testing.expect(!@hasField(@import("chat_info.zig").Backend, "memory"));
     try std.testing.expect(!@hasField(SessionFrontend.Lender, "memory"));
+}
+
+test "list switch keeps the range and cursor until a chat is published" {
+    const Outcome = enum { publish, escape, unavailable, missing, keyboard, replace };
+    for ([_]u16{ 80, 140 }) |width| for (std.enums.values(Outcome)) |outcome| {
+        errdefer std.debug.print("width {d}, outcome {s}\n", .{ width, @tagName(outcome) });
+        const cancel = outcome != .publish;
+        const marked = outcome != .keyboard;
+        const rig = try openListed();
+        defer rig.close();
+        const overview = rig.overview;
+        overview.ops.open = openSession;
+        const source = shownRow(rig, 0);
+        const target = shownRow(rig, 1);
+        const last = shownRow(rig, 2);
+        try std.testing.expect(try rig.next(.{ .open = .{ .reference = source } }) == null);
+        const chat = overview.app_session.?.frontend.?;
+        chat.reading.opening.on(.{ .landed = .opening });
+        chat.pace.update(.hold);
+        var shown = try rig.shown(width, 30);
+        defer shown.deinit();
+        var ctx = rig.context();
+        defer ctx.cmds.deinit(std.testing.allocator);
+        const root = overview.root.widget();
+        try app_events.send(&ctx, "\x1b[17~", root, chat.widget());
+        var listing = try rig.shown(width, 30);
+        defer listing.deinit();
+        const Missing = struct {
+            var missing: view.Reference = undefined;
+            fn confirm(_: std.process.Init, _: client.ReadContext, _: []const u8, ref: []const u8) !void {
+                if (std.mem.eql(u8, ref, &missing)) return error.SessionNotFound;
+            }
+        };
+        if (outcome == .missing) {
+            Missing.missing = target;
+            overview.hooks.confirm = Missing.confirm;
+        }
+        if (marked) {
+            try appClick(overview, &ctx, .{ .mark = .{ .reference = source, .range = false } });
+            try appClick(overview, &ctx, .{ .mark = .{ .reference = last, .range = true } });
+            const click: view.Click = .{ .open = target };
+            try appClick(overview, &ctx, click);
+            try overview.carryPointer(&ctx, .{ .over = click, .phase = .released });
+        } else try app_events.send(&ctx, "\x1b[B\x1b[C", root, root);
+        if (width == 140) {
+            var checking = try rig.shown(width, 30);
+            defer checking.deinit();
+            try std.testing.expect(std.mem.indexOf(u8, try checking.text(), @import("session_notice.zig").opening_not_ready.words) == null);
+        }
+        if (outcome == .replace) try overview.appNext(&ctx, .{ .open = .{ .reference = last } });
+        try rig.finishOpen(&ctx);
+        if (outcome == .unavailable) overview.app_session.?.frontend.?.reading.opening.on(.failed);
+        var pending = try rig.shown(width, 30);
+        defer pending.deinit();
+        const state = &overview.state;
+        const cursor = if (marked) last else target;
+        try std.testing.expectEqual(marked, state.marked(source) and state.marked(target) and state.marked(last));
+        try std.testing.expectEqual(cursor, state.selection().session);
+        try std.testing.expectEqual(view.Lines.highlighted(state, true).?, overview.app_sessions.props.selected.?);
+        try std.testing.expectEqual(marked, std.mem.indexOf(u8, try pending.text(), "A Archive") != null);
+        if (cancel and outcome != .missing) {
+            try app_events.send(&ctx, "\x1b", root, root);
+            try rig.finishOpen(&ctx);
+        }
+        const opened = overview.app_session.?.frontend.?;
+        try std.testing.expectEqualStrings(if (cancel) &source else &target, opened.session);
+        opened.reading.opening.on(.{ .landed = .opening });
+        opened.pace.update(.hold);
+        var ready = try rig.shown(width, 30);
+        defer ready.deinit();
+        try std.testing.expect(overview.root.switching == null);
+        try std.testing.expectEqual(cancel, overview.root.input.listFocused());
+        try std.testing.expectEqual(cancel and marked, state.hasMarks());
+        try std.testing.expectEqual(cancel and marked, std.mem.indexOf(u8, try ready.text(), "A Archive") != null);
+        try std.testing.expectEqual(if (cancel) cursor else target, state.selection().session);
+        if (cancel and marked) {
+            try appClick(overview, &ctx, .{ .mark = .{ .reference = target, .range = true } });
+            try std.testing.expect(state.marked(source) and state.marked(target) and !state.marked(last));
+            try overview.appNext(&ctx, .{ .open = .{ .reference = source } });
+            try std.testing.expect(!state.hasMarks() and overview.root.input.draftFocused());
+        }
+    };
 }
 
 test "keyboard pane cancellation keeps the compact overview over the original draft" {
