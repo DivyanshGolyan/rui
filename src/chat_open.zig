@@ -51,7 +51,9 @@ pub const Visits = struct {
 
     pub fn retry(self: *Visits, previous: Visit) Visit {
         self.request(previous.goal);
-        return self.accept(previous.goal.chat());
+        var visit = self.accept(previous.goal.chat());
+        visit.focus = previous.focus;
+        return visit;
     }
     pub fn accept(self: *Visits, reference: [@import("session_id.zig").bytes]u8) Visit {
         const goal = self.outgoing orelse Destination{ .session = reference };
@@ -65,8 +67,9 @@ pub const Visible = enum { none, list, chat, transient_chat };
 
 pub const Handoff = struct {
     pub const Origin = union(enum) { list, prospect, chat: [@import("session_id.zig").bytes]u8 };
+    pub const List = enum { unfocused, sidebar, whole };
     origin: Origin,
-    list_visible: bool,
+    list: List,
     visit: ?Visit = null,
     resident: ?[@import("session_id.zig").bytes]u8 = null,
 
@@ -93,7 +96,7 @@ pub const Handoff = struct {
                 self.note(.selected);
             },
             .restoring => |search| if (self.visit) |*visit| {
-                visit.focus = if (search) .search else if (self.list_visible) .list else .chat;
+                visit.focus = if (search) .search else if (self.list != .unfocused) .list else .chat;
             },
             .bound => {},
             .unbound => self.resident = null,
@@ -105,7 +108,7 @@ pub const Handoff = struct {
         return .{
             .started_ns = started_ns,
             .resident = from,
-            .list_visible = visible == .list,
+            .list = if (visible == .list) .whole else .unfocused,
             .origin = if (from) |id| .{ .chat = id } else if (visible == .list) .list else .prospect,
         };
     }
@@ -114,7 +117,7 @@ pub const Handoff = struct {
         destination_on_cancel: Origin,
         visit: ?Visit,
         resident: ?[@import("session_id.zig").bytes]u8,
-        list_visible: bool,
+        list: List,
         show_rejection: bool,
     };
 
@@ -123,7 +126,7 @@ pub const Handoff = struct {
             .destination_on_cancel = self.origin,
             .visit = self.visit,
             .resident = self.resident,
-            .list_visible = self.list_visible,
+            .list = self.list,
             .show_rejection = self.rejection == .current,
         };
     }
@@ -145,7 +148,7 @@ pub const Handoff = struct {
         const self = pending.?;
         switch (input) {
             .other => return .pass,
-            .pointer => |in_list| return if (self.list_visible) .list else if (in_list) .pass else .ignore,
+            .pointer => |in_list| return if (self.list == .whole) .list else if (in_list) .pass else .ignore,
             .paste_start => {},
             .paste_end => return .pass,
             .key => |intent| if (intent) |action| switch (action) {
@@ -591,7 +594,7 @@ test "navigation replaces the visit without losing the original location or reus
         pending.update(.{ .select = visits.accept(a) });
         pending.update(.{ .restoring = true });
         const restored = pending.view();
-        try std.testing.expectEqual(origin == .list, restored.list_visible);
+        try std.testing.expectEqual(origin == .list, restored.list == .whole);
         try std.testing.expectEqual(a, restored.resident.?);
         try std.testing.expect(restored.visit.?.matches(a));
         try std.testing.expectEqual(.search, restored.visit.?.requestedFocus());
@@ -709,7 +712,7 @@ pub const Projection = struct {
     pub fn holdsList(self: Projection, handoff: Handoff, wide: bool) bool {
         if (self.showing() != .held) return false;
         const origin = handoff.view();
-        return origin.list_visible or (!wide and wantsSearch(origin));
+        return origin.list == .whole or (!wide and wantsSearch(origin));
     }
 
     fn wantsSearch(origin: Handoff.View) bool {

@@ -95,7 +95,7 @@ tickets: ticket_ledger.Ledger = .{},
 main_presentation: ?MainPresentation = null,
 presentation_hold: ?struct { context: *anyopaque, held: *const fn (*anyopaque, u16) bool } = null,
 pointer_free: ?struct { context: *anyopaque, free: *const fn (*anyopaque, *vxfw.EventContext) anyerror!void } = null,
-frame_drawn: ?struct { context: *anyopaque, drawn: *const fn (*anyopaque) void } = null,
+frame_drawn: ?struct { context: *anyopaque, drawn: *const fn (*anyopaque, ?chat_open.Visit) void } = null,
 list_entered: ?struct { context: *anyopaque, entered: *const fn (*anyopaque, bool) anyerror!void } = null,
 settle: ?struct { state: tui_settle.State = .{}, context: *anyopaque, report: *const fn (*anyopaque, u16) anyerror!void } = null,
 
@@ -430,7 +430,8 @@ fn takeSwitch(self: *Self) ?chat_open.Handoff.Interval {
 
 pub fn beginSwitch(self: *Self, gpa: std.mem.Allocator, vx: *vaxis.Vaxis, from: ?[@import("session_id.zig").bytes]u8) !void {
     if (self.switching != null or !self.input.onMain()) return;
-    const handoff = chat_open.Handoff.start(self.committed, from, timing.begin()) orelse return;
+    var handoff = chat_open.Handoff.start(self.committed, from, timing.begin()) orelse return;
+    if (self.committed != .list and self.input.listFocused()) handoff.list = .sidebar;
     self.focus_frame = .{};
     self.pointer_regions = @splat(null);
     self.clipboard_target = null;
@@ -966,11 +967,14 @@ fn switchSurface(self: *Self, layout: Layout, surface: vxfw.Surface) chat_open.P
     return if (layout.pane == .session and focus_place.find(surface, self.session.?) != null) .chat else .none;
 }
 
-fn commitSwitch(self: *Self, layout: Layout, surface: vxfw.Surface) ?chat_open.Handoff.Interval {
+const Publication = struct { interval: chat_open.Handoff.Interval, visit: chat_open.Visit };
+
+fn commitSwitch(self: *Self, layout: Layout, surface: vxfw.Surface) ?Publication {
     const pending = if (self.switching) |*active| active else return null;
     const shown = self.switchSurface(layout, surface);
     if (!pending.projection.drawn(pending.handoff, self.input, self.landing(), shown)) return null;
-    return self.takeSwitch();
+    const destination = pending.handoff.view().visit.?;
+    return .{ .interval = self.takeSwitch().?, .visit = destination };
 }
 
 fn recordFrame(self: *Self, frame: chat_open.Visible) void {
@@ -1081,11 +1085,11 @@ fn drawRoot(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!Draw
         self.pointer_regions = @splat(null);
     } else self.projectFocus(child, layout);
     self.recordFrame(if (session_shown and self.switching == null) self.visibleSession() else if (!covering and layout.pane == .overview and size.width != 0 and size.height != 0) .list else .none);
-    if (self.frame_drawn) |hook| hook.drawn(hook.context);
+    if (self.frame_drawn) |hook| hook.drawn(hook.context, if (published) |chat| chat.visit else null);
     const caret = if (!covering and self.input.listCaret()) caretIn(children[0].surface, .{ .row = 0, .col = 0 }) else null;
     return .{
         .surface = .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = children, .cursor = caret },
-        .published = published,
+        .published = if (published) |chat| chat.interval else null,
     };
 }
 
