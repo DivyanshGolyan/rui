@@ -207,7 +207,11 @@ pub const Server = struct {
         }
 
         pub fn refused(self: *SignedIn, generation: u64, refusal: server_mcp_auth.Refusal) void {
-            self.state.refused(self.scratch, generation, refusal, self.nowSeconds());
+            self.state.refused(self.scratch, generation, refusal, self.nowSeconds()) catch |err| diagnoseLoadFailure(err);
+        }
+
+        fn diagnoseLoadFailure(err: anyerror) void {
+            stderr.diagnostic("rui: could not reload saved MCP sign-in ({s})\n", .{@errorName(err)});
         }
     };
 
@@ -215,6 +219,7 @@ pub const Server = struct {
         ready: struct { server: Transport.Server, generation: ?u64 = null },
         hold,
         sign_in: @import("mcp/auth_machine.zig").Reason,
+        load_failed: anyerror,
     };
 
     pub fn name(self: *const Server) []const u8 {
@@ -235,8 +240,8 @@ pub const Server = struct {
         };
         const signed = connection.sign_in orelse return .{ .ready = .{ .server = server } };
         const now = signed.nowSeconds();
-        signed.state.load(signed.scratch, now);
-        return switch (signed.state.bearer(now)) {
+        const bearer = signed.state.load(signed.scratch, now) catch |err| return .{ .load_failed = err };
+        return switch (bearer) {
             .none => .{ .ready = .{ .server = server } },
             .token => |token| ready: {
                 server.bearer_token = token.bytes;
@@ -529,7 +534,7 @@ pub const Connections = struct {
     pub fn refreshEnded(_: Connections, server: *Server, ended: @import("mcp/auth_machine.zig").Ended) void {
         defer server.release();
         const signed = signedIn(server).?;
-        signed.state.refreshEnded(signed.scratch, ended, signed.nowSeconds());
+        signed.state.refreshEnded(signed.scratch, ended, signed.nowSeconds()) catch |err| Server.SignedIn.diagnoseLoadFailure(err);
     }
 
     fn signedIn(server: *const Server) ?*Server.SignedIn {
@@ -697,6 +702,18 @@ test "MCP Host runtime owns HTTP targets and the child's argv, cwd and envp" {
 }
 
 test "a server without a token sends what its sign-in file holds, and a refused sign-in sends nothing" {
+    try checkSignInFile(null);
+}
+
+test "malformed sign-in file blocks HTTP until repaired" {
+    try checkSignInFile(error.InvalidRecord);
+}
+
+test "unreadable sign-in file blocks HTTP until repaired" {
+    try checkSignInFile(error.InsecureCredentialFile);
+}
+
+fn checkSignInFile(failure: ?anyerror) !void {
     const gpa = std.testing.allocator;
     const auth_record = @import("mcp/auth_record.zig");
     var transport: Transport = undefined;
@@ -727,6 +744,29 @@ test "a server without a token sends what its sign-in file holds, and a refused 
     try record.client_id.set("rui-test");
     try record.token_endpoint.set("https://auth.example.test/token");
     try record.access_token.set("access.one");
+    if (failure) |expected| {
+        const path = signed.state.path.slice();
+        for ([_]bool{ false, true }) |prior| {
+            if (prior) try std.testing.expectEqualStrings("access.one", server.httpTarget().?.ready.server.bearer_token);
+            try auth_file.writeMalformedForTesting(path);
+            if (expected == error.InsecureCredentialFile) {
+                const file = try std.Io.Dir.openFileAbsolute(std.testing.io, path, .{});
+                defer file.close(std.testing.io);
+                try file.setPermissions(std.testing.io, .fromMode(0o644));
+            }
+            try std.testing.expectEqual(Server.HttpTarget{ .load_failed = expected }, server.httpTarget().?);
+            try std.testing.expect(server.sendable() == null);
+            try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&signed.state.token), 0));
+            try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&scratch.record), 0));
+            try std.Io.Dir.deleteFileAbsolute(std.testing.io, path);
+            if (prior) {
+                try record.access_token.set("access.two");
+            } else try std.testing.expectEqualStrings("", server.httpTarget().?.ready.server.bearer_token);
+            _ = try auth_file.signIn(path, scratch, &record);
+        }
+        try std.testing.expectEqualStrings("access.two", server.httpTarget().?.ready.server.bearer_token);
+        return;
+    }
     _ = try auth_file.signIn(signed.state.path.slice(), scratch, &record);
     const after = server.httpTarget().?.ready;
     try std.testing.expectEqualStrings("access.one", after.server.bearer_token);
