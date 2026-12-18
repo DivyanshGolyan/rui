@@ -1,3 +1,5 @@
+const frames = @import("tui_profile.zig");
+const timing = @import("profile.zig");
 const std = @import("std");
 const stall = @import("tui_stall.zig");
 const vaxis = @import("vaxis");
@@ -19,6 +21,7 @@ pub fn init(self: *Self, io: std.Io, environ: *std.process.Environ.Map) !*Attent
     self.app = try .init(io, std.heap.page_allocator, environ, &self.output.buffer);
     if (!@import("builtin").is_test) {
         self.output.tty = &self.app.tty.tty_writer;
+        if (environ.get("HOME")) |home| timing.start(io, home) catch @import("stderr.zig").diagnosticBytes("rui: performance recording unavailable. Check rui profile status.\n");
         stall.start(environ, self.output.tty);
     }
     self.attention = .{ .vx = &self.app.vx, .out = self.app.tty.writer(), .output = if (@import("builtin").is_test) null else &self.output };
@@ -27,7 +30,9 @@ pub fn init(self: *Self, io: std.Io, environ: *std.process.Environ.Map) !*Attent
 
 pub fn deinit(self: *Self, ended: anyerror!void) anyerror!void {
     defer stop_signals.restore(&self.previous, .keep_hangup);
+    defer if (!@import("builtin").is_test) timing.stop();
     defer stall.stop();
+    defer frames.reset();
     defer self.app.deinit();
     return self.finishOutput(ended);
 }
@@ -67,6 +72,7 @@ const Output = struct {
     wake: @FieldType(vaxis.vxfw.App.Options, "wake") = null,
     failure: ?std.Io.File.Writer.Error = null,
     transfer: terminal.ImageTransfer = .{},
+    queued_frame: frames.Queued = .{},
     mutex: std.Io.Mutex = .init,
 
     fn watch(self: *Output, options: *vaxis.vxfw.App.Options) void {
@@ -117,6 +123,7 @@ const Output = struct {
         var chunk: [16384]u8 = undefined;
         while (true) {
             const n = self.queue.getUncancelable(self.tty.io, &chunk, 1) catch return;
+            const writing = timing.begin();
             self.tty.file.writeStreamingAll(self.tty.io, chunk[0..n]) catch |err| {
                 self.mutex.lockUncancelable(self.tty.io);
                 self.failure = err;
@@ -127,12 +134,20 @@ const Output = struct {
             };
             self.mutex.lockUncancelable(self.tty.io);
             self.transfer.sent(n);
+            const frame = self.queued_frame.sent(self.transfer.written);
             self.mutex.unlock(self.tty.io);
+            frames.wrote(writing, frame);
         }
     }
 
     fn send(self: *Output, bytes: []const u8) std.Io.Writer.Error!void {
         if (bytes.len == 0) return;
+        const frame = frames.take();
+        if (frame.input != 0 or frame.skills != 0) {
+            self.mutex.lockUncancelable(self.tty.io);
+            self.queued_frame.submit(self.transfer.submitted, frame);
+            self.mutex.unlock(self.tty.io);
+        }
         const n = self.queue.putUncancelable(self.tty.io, bytes, bytes.len) catch 0;
         if (n != bytes.len) {
             self.tty.err = self.failure;
@@ -577,5 +592,34 @@ test "Mermaid terminal writer wakes an idle app and reports a failed final frame
             try t.expectError(error.WriteFailed, app.finishOutput({}));
         }
         try t.expect(tty.err != null and tty.err.? == error.InputOutput);
+    }
+}
+
+test "TUI profile observes direct and pumped writes without a hang observer" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "terminal", .{});
+    defer file.close(t.io);
+    var output: Output = .{};
+    var tty = file.writerStreaming(t.io, &output.buffer);
+    output.tty = &tty;
+    var environment: std.process.Environ.Map = .init(t.allocator);
+    defer environment.deinit();
+    stall.start(&environment, &tty);
+    defer stall.stop();
+    timing.testStart();
+    defer timing.testStop();
+    frames.reset();
+    defer frames.reset();
+    for ([_]bool{ false, true }, 1..) |pump, count| {
+        if (pump) try output.start();
+        defer output.stop();
+        frames.routed(timing.begin(), true);
+        frames.drew(timing.begin());
+        try tty.interface.writeAll("redraw");
+        try tty.interface.flush();
+        output.stop();
+        try t.expectEqual(count, timing.testCount(.input_to_write));
     }
 }

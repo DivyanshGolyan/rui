@@ -1,3 +1,4 @@
+const timing = @import("profile.zig");
 const std = @import("std");
 const glyphs = @import("widgets/glyphs.zig");
 const terminal = @import("terminal.zig");
@@ -214,7 +215,7 @@ const Prospect = struct {
 const Job = union(enum) {
     host: ?host_link.Ticket,
     start_host: struct { restore: bool = false },
-    dial: struct { ticket: host_link.Ticket, instance: ?[16]u8 },
+    dial: host_link.Dial,
     list,
     archived: view.ArchivedRead,
     lines: view.Reads,
@@ -2171,7 +2172,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             return view.connectionCheck(&owner(raw).state, name);
         }
     };
-    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .release = Callbacks.release, .check_updates = Callbacks.checkUpdates, .caps = Callbacks.caps, .models = modelsSnapshot, .pick_startup_model = Callbacks.pickStartupModel, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .mcp = .{ .clipboard = &self.clipboard, .allocator = self.init.gpa, .context = self, .submit = Callbacks.mcp, .open_link = Callbacks.openLink }, .ask_connections = Callbacks.askConnections, .edit_connections = if (platform.resolveClientSelection(self.options.store) == .directory) .{ .allocator = self.init.gpa, .detail = Callbacks.connectionDetail, .submit = Callbacks.editConnection, .check = .{ .submit = Callbacks.checkDraftConnection, .cancel = Callbacks.cancelDraftConnectionCheck } } else null, .sign_out = if (platform.resolveClientSelection(self.options.store) == .directory) Callbacks.signOut else null, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
+    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .profiling = .{ .io = self.init.io, .home = self.options.home }, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .release = Callbacks.release, .check_updates = Callbacks.checkUpdates, .caps = Callbacks.caps, .models = modelsSnapshot, .pick_startup_model = Callbacks.pickStartupModel, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .mcp = .{ .clipboard = &self.clipboard, .allocator = self.init.gpa, .context = self, .submit = Callbacks.mcp, .open_link = Callbacks.openLink }, .ask_connections = Callbacks.askConnections, .edit_connections = if (platform.resolveClientSelection(self.options.store) == .directory) .{ .allocator = self.init.gpa, .detail = Callbacks.connectionDetail, .submit = Callbacks.editConnection, .check = .{ .submit = Callbacks.checkDraftConnection, .cancel = Callbacks.cancelDraftConnectionCheck } } else null, .sign_out = if (platform.resolveClientSelection(self.options.store) == .directory) Callbacks.signOut else null, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
 }
 
 fn destroy(self: *Self) void {
@@ -2326,6 +2327,17 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
     switch (self.job) {
         .host => self.answer = .{ .host = self.ops.host(self) },
         .dial => |dial| {
+            const recording = @import("profile.zig");
+            const start = recording.begin();
+            var attempt: u64 = 0;
+            if (start != 0) {
+                requests.io.random(std.mem.asBytes(&attempt));
+                if (dial.retry) recording.span(start, .line_retry, attempt, 0);
+            }
+            defer if (start != 0) {
+                recording.end(start, .line_dial, attempt);
+                recording.span(start, .host_unavailable, attempt, 0);
+            };
             self.answer = .{ .dialed = .{ .refused = .other } };
             self.answer.dialed = try self.ops.dial(self, requests, if (dial.instance) |*id| id else null);
         },
@@ -2416,6 +2428,8 @@ fn flushSaves(self: *Self) !void {
 fn complete(self: *Self) !?Next {
     if (self.worker.thread == null) return null;
     const outcome = self.worker.join();
+    const applying = timing.begin();
+    defer timing.end(applying, .task_apply, 0);
     const next = try self.deliver(outcome);
     outcome catch |err| if (err == error.CanonicalStoreFailure) return err;
     return next;
@@ -2721,7 +2735,7 @@ fn runLink(self: *Self, effect: host_link.Effect) void {
     switch (effect) {
         .dial => |dial| {
             self.closeLine();
-            self.queue(.{ .dial = .{ .ticket = dial.ticket, .instance = dial.instance } });
+            self.queue(.{ .dial = dial });
         },
         .send_watch => |watch| {
             const line = &(self.line orelse return);
@@ -3520,6 +3534,20 @@ test "startup model picker owns focus on its first frame and accepts a typed ID"
         try std.testing.expect(!root.input.layer.settingsOpen());
         try std.testing.expect(rig.overview.app_session.?.frontend.?.isDraft());
     }
+}
+
+test "Line dial records client duration and missing Host timing on refusal" {
+    const recording = @import("profile.zig");
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, fake_operations, &cancellation);
+    defer rig.close();
+    recording.testStart();
+    defer recording.testStop();
+    _ = try rig.overview.event(.{ .tick = test_now_s * 1000 });
+    try rig.untilListQueued();
+    try std.testing.expectEqual(@as(usize, 1), recording.testCount(.line_dial));
+    try std.testing.expectEqual(@as(usize, 1), recording.testCount(.host_unavailable));
+    try std.testing.expectEqual(@as(usize, 0), recording.testCount(.line_retry));
 }
 
 test "the first tick dials the live line, and without one the roster is read once a Host read names the Host" {

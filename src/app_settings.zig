@@ -29,6 +29,7 @@ const view = @import("overview_view.zig");
 const widget_style = @import("widget_style.zig");
 const upgrade_status = @import("upgrade_status.zig");
 const Self = @This();
+const profile = @import("profile.zig");
 const Mcp = @import("McpPanel.zig");
 
 pub const SaveState = enum { idle, pending, saved, failed };
@@ -43,6 +44,7 @@ pub const Backend = struct {
     release: ?*const fn (*anyopaque) upgrade_status.Release = null,
     check_updates: ?*const fn (*anyopaque) void = null,
     caps: *const fn (*anyopaque) Caps,
+    profiling: ?struct { io: std.Io, home: []const u8 } = null,
     memory: ?*const fn (*anyopaque) ?view.Memory = null,
     models: ?*const fn (*anyopaque) ModelChoice.Snapshot = null,
     pick_startup_model: ?*const fn (*anyopaque, *vxfw.EventContext, connection.Name, []const u8) anyerror!void = null,
@@ -134,6 +136,9 @@ failures: std.EnumArray(Row, ?[]const u8) = .initFill(null),
 effort_choices: setting_words.EffortChoices = .{},
 version: []const u8 = "",
 upgrade_buffer: [upgrade_status.max_line_bytes]u8 = undefined,
+profile_buffer: [160]u8 = undefined,
+profile_text: []const u8 = "unavailable",
+profile_enabled: ?bool = null,
 
 pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
@@ -307,7 +312,33 @@ const unavailable_rows = [_]Panel.Field{.{ .label = "", .value = "unavailable: t
 
 pub fn show(self: *Self) !void {
     try self.refresh();
+    self.readProfile();
     if (self.backend) |backend| if (backend.check_updates) |check| check(backend.context);
+}
+
+fn readProfile(self: *Self) void {
+    self.profile_text = "unavailable";
+    self.profile_enabled = null;
+    self.failures.set(.profiling, null);
+    const local = (self.backend orelse return).profiling orelse return;
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&path);
+    const status = profile.status(local.io, local.home, fixed.allocator()) catch return;
+    const mode: []const u8 = if (!status.enabled) "off" else switch (status.host) {
+        .pending => "on (Host pending)",
+        .partial => "on (client only)",
+        .observed => "on (Host observed)",
+        .mixed => "on (partial Host timings)",
+    };
+    self.profile_enabled = status.enabled;
+    self.profile_text = std.fmt.bufPrint(&self.profile_buffer, "{s} · {d} B / {d} MiB · rui profile status", .{ mode, status.used_bytes, status.limit_bytes / (1024 * 1024) }) catch unreachable;
+}
+
+fn setProfile(self: *Self, enabled: bool) void {
+    const local = self.backend.?.profiling.?;
+    const result = if (enabled) profile.enable(local.io, local.home, null) else profile.disable(local.io, local.home);
+    self.readProfile();
+    result catch self.failures.set(.profiling, " · change failed");
 }
 
 pub fn refresh(self: *Self) !void {
@@ -350,13 +381,14 @@ fn permissionMode(self: *const Self) protocol.PermissionMode {
 fn value(self: *const Self, row: Row) []const u8 {
     if (row == .keys or row == .memory or row == .connections or row == .mcp) return "";
     if (row == .version) return self.version;
+    if (row == .profiling) return self.profile_text;
     if (self.stored.failed) return "unavailable";
     return switch (row) {
         .model => self.model(),
         .effort => setting_words.effort(self.choiceEffort()),
         .permissions => setting_words.permission(self.permissionMode()),
         .notifications => if (self.stored.values.notifications) "on" else "off",
-        .version, .memory, .keys, .connections, .mcp => unreachable,
+        .version, .memory, .profiling, .keys, .connections, .mcp => unreachable,
     };
 }
 
@@ -383,12 +415,13 @@ fn bind(self: *Self) void {
             .mcp => Mcp.heading,
             .version => "Version",
             .memory => "Memory",
+            .profiling => "Profiling",
             .keys => "Keys",
         },
         .value = self.value(row),
         .tail = self.tail(row),
         .selectable = row != .memory,
-        .visible = row != .memory and (!startup_choice or row == .model),
+        .visible = row != .memory and (!startup_choice or row == .model) and (row != .profiling or (self.backend != null and self.backend.?.profiling != null)),
     };
     const caps = if (self.backend) |b| b.caps(b.context) else Caps{};
     const look: @import("Dialog.zig").Look = .of(caps);
@@ -425,6 +458,11 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     const row: Row = @fromBackingInt(@intCast(index));
     if (row == .memory) return;
+    if (row == .profiling) {
+        self.readProfile();
+        if (self.profile_enabled) |enabled| self.panel.openChoice(&.{ "Off", "On · record local timings" }, @intFromBool(enabled));
+        return ctx.consumeAndRedraw();
+    }
     if (row == .mcp) {
         self.openMcp();
         return ctx.consumeAndRedraw();
@@ -452,7 +490,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
         .version => backend.upgrade(backend.context) catch {
             self.failures.set(.version, " · couldn't start upgrade");
         },
-        .memory, .keys, .connections, .mcp => unreachable,
+        .memory, .profiling, .keys, .connections, .mcp => unreachable,
         .model, .effort, .permissions, .notifications => {
             try self.refresh();
             if (self.stored.failed) {
@@ -479,7 +517,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
         },
         .permissions => self.panel.openChoice(&setting_words.permission_labels, setting_words.permissionChoice(self.permissionMode())),
         .notifications => try self.save(ctx, row, .{ .notifications = !self.stored.values.notifications }),
-        .version, .memory, .keys, .connections, .mcp => {},
+        .version, .memory, .profiling, .keys, .connections, .mcp => {},
     }
     ctx.redraw = true;
 }
@@ -487,12 +525,16 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
 fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, field: usize, choice: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     const row: Row = @fromBackingInt(@intCast(field));
+    if (row == .profiling) {
+        self.setProfile(choice == 1);
+        return ctx.consumeAndRedraw();
+    }
     try self.save(ctx, row, switch (row) {
         .effort => .{
             .reasoning_effort = if (self.effort_choices.effortAt(choice)) |effort| .{ .set = effort } else .clear,
         },
         .permissions => .{ .permission_mode = .{ .set = setting_words.permissionAt(choice) } },
-        .model, .notifications, .version, .memory, .keys, .connections, .mcp => unreachable,
+        .model, .notifications, .version, .memory, .profiling, .keys, .connections, .mcp => unreachable,
     });
 }
 
@@ -1938,6 +1980,33 @@ test "App settings: a second click on a row whose list is open closes it without
     try std.testing.expectEqual(@as(?preferences.Edit, null), fixture.last_edit);
 }
 
+test "App settings Profiling applies explicit choices locally without saving chat defaults" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    var fixture: Fixture = .{};
+    var backend = fixture.backend();
+    backend.profiling = .{ .io = std.testing.io, .home = home };
+    var page: Self = .{ .backend = backend };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    try page.show();
+    page.select(.profiling);
+    try std.testing.expect(std.mem.startsWith(u8, page.value(.profiling), "off"));
+    for ([_]bool{ true, false }) |enabled| {
+        try press(&page, &ctx, vaxis.Key.enter);
+        try std.testing.expect(page.hasChoice());
+        try press(&page, &ctx, if (enabled) vaxis.Key.down else vaxis.Key.up);
+        try press(&page, &ctx, vaxis.Key.enter);
+        try std.testing.expect(!page.hasChoice());
+        try std.testing.expectEqual(enabled, (try profile.status(std.testing.io, home, arena.allocator())).enabled);
+        try std.testing.expect(std.mem.startsWith(u8, page.value(.profiling), if (enabled) "on" else "off"));
+        try std.testing.expectEqual(0, fixture.save_calls);
+    }
+}
+
 test "App settings Keys, Connections and MCP servers are last and Keys opens by Enter or click without a backend" {
     try std.testing.expectEqual(row_count - 3, @as(usize, @backingInt(Row.keys)));
     try std.testing.expectEqual(row_count - 2, @as(usize, @backingInt(Row.connections)));
@@ -1953,7 +2022,7 @@ test "App settings Keys, Connections and MCP servers are last and Keys opens by 
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         if (click) {
             _ = try page.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 20 }, .cell_size = .{} });
-            try page.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .left, .type = .press, .row = @intCast(page.panel.body.top + @as(u16, @backingInt(Row.keys)) - 1), .col = 4, .mods = .{} } });
+            try page.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .left, .type = .press, .row = @intCast(page.panel.fieldRow(@backingInt(Row.keys)).?), .col = 4, .mods = .{} } });
         } else {
             page.select(.keys);
             try press(&page, &ctx, vaxis.Key.enter);

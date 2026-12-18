@@ -1,3 +1,5 @@
+const frames = @import("tui_profile.zig");
+const timing = @import("profile.zig");
 const std = @import("std");
 const stall = @import("tui_stall.zig");
 const glyphs = @import("widgets/glyphs.zig");
@@ -588,6 +590,12 @@ fn routeSwitchControl(self: *Self, ctx: *vxfw.EventContext, routed: vxfw.Event) 
 
 fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
     _ = stall.mark(.input);
+    const routing = switch (routed) {
+        .key_press, .paste_start, .paste_end => timing.begin(),
+        .mouse => |mouse| if (mouse.type == .press or mouse.type == .release) timing.begin() else 0,
+        else => 0,
+    };
+    defer frames.routed(routing, ctx.redraw);
     const self: *Self = @ptrCast(@alignCast(raw));
     if (routed == .focus_out and self.input.signInOpen() and self.input.settingsOpen()) return self.sign_in.?.handleEvent(ctx, routed);
     if (self.settle) |*settle| if (routed == .key_press and settle.state.take(routed.key_press.codepoint)) {
@@ -981,6 +989,8 @@ fn projectVisitFocus(self: *Self) void {
 
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     _ = stall.mark(.render);
+    const painting = timing.begin();
+    defer frames.drew(painting);
     const self: *Self = @ptrCast(@alignCast(raw));
     const size = ctx.max.size();
     self.size = size;

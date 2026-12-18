@@ -1,3 +1,5 @@
+const frames = @import("tui_profile.zig");
+const timing = @import("profile.zig");
 const std = @import("std");
 const Caps = @import("terminal.zig").Caps;
 const activity_facts = @import("activity_facts.zig");
@@ -348,6 +350,10 @@ fn serviceSkills(self: *Self) !bool {
     if (self.skill_task.thread != null) {
         if (!self.skill_task.completed()) return false;
         const outcome = self.skill_task.join();
+        const started = self.skill_task.result.started;
+        timing.end(started, .skills_wait, 0);
+        const applying = timing.begin();
+        defer timing.end(applying, .task_apply, 0);
         const job = &self.skill_job;
         const ended: skill_completion.Reads.Ended = if (outcome) |_| .{ .answered = job.page.? } else |err| .{ .failed = .{
             .cancelled = err == error.Cancelled,
@@ -366,6 +372,9 @@ fn serviceSkills(self: *Self) !bool {
             .host_lost => _ = self.hostFailure(),
         }
         outcome catch |err| if (err == error.CanonicalStoreFailure) return err;
+        if (self.skills.held) |*held| {
+            if (held.read == job.ask.read) frames.skills(started);
+        }
         changed = true;
     }
     const draft = self.input.composition();
@@ -4272,6 +4281,8 @@ fn beginSubmission(self: *Self, intent: Submission.Intent) !bool {
 
 fn joinAdmission(self: *Self) AdmissionEnd {
     const end = self.submission.join();
+    const applying = if (end == .absent) 0 else timing.begin();
+    defer timing.end(applying, .task_apply, 0);
     self.presentAdmission(end) catch |err| return .{ .failed = .{ .err = err } };
     return end;
 }
@@ -4365,6 +4376,8 @@ fn watchValid(self: *const Self, end: ReadEnd) bool {
 
 fn settleReader(self: *Self) !void {
     const joined = self.joinReader();
+    const applying = if (joined.end == .absent) 0 else timing.begin();
+    defer timing.end(applying, .task_apply, 0);
     const request = &self.job.request;
     const phase = request.phase;
     if (joined.end == .absent) return self.answerChatRead(joined, .absent);
@@ -7054,6 +7067,82 @@ test "a pending decision, or a Message that carries one, has no /recover row, an
         try std.testing.expect(self.submission.core.retry == null);
         try std.testing.expectEqualStrings("/result " ++ newer, self.pending.takeCommand().?);
         self.submission.core.intent = null;
+    }
+}
+
+test "TUI profile links skills to the result frame after the loading frame" {
+    const Fake = struct {
+        fn read(_: client.ReadContext, _: std.mem.Allocator, _: []const u8, _: skill_suggestions.Scope, _: []const u8) !skill_suggestions.Page {
+            return .{};
+        }
+        fn done(self: *Self) bool {
+            return self.skill_task.completed();
+        }
+    };
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    self.skill_read = Fake.read;
+    timing.testStart();
+    defer timing.testStop();
+    frames.reset();
+    defer frames.reset();
+    try held.keys("use /");
+    try held.frame();
+    frames.wrote(timing.begin(), frames.take());
+    try std.testing.expect(timing.testCount(.input_route) > 0);
+    try std.testing.expectEqual(1, timing.testCount(.input_to_write));
+    try std.testing.expectEqual(0, timing.testCount(.skills_to_write));
+    const io = std.testing.io;
+    try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(10)), self, Fake.done);
+    try std.testing.expect(try self.serviceSkills());
+    try std.testing.expectEqual(1, timing.testCount(.skills_wait));
+    try std.testing.expectEqual(1, timing.testCount(.task_apply));
+    try held.frame();
+    frames.wrote(timing.begin(), frames.take());
+    try std.testing.expectEqual(1, timing.testCount(.skills_to_write));
+}
+
+test "TUI profile attributes a skill write only to the read accepted over an older page" {
+    const Fake = struct {
+        fn read(_: client.ReadContext, _: std.mem.Allocator, _: []const u8, _: skill_suggestions.Scope, prefix: []const u8) !skill_suggestions.Page {
+            if (std.mem.eql(u8, prefix, "fail")) return error.FileNotFound;
+            return .{};
+        }
+        fn done(self: *Self) bool {
+            return self.skill_task.completed();
+        }
+    };
+    const Case = struct { request: []const u8, current: []const u8, accepted: bool };
+    for ([_]Case{
+        .{ .request = "use /new", .current = "use /old", .accepted = false },
+        .{ .request = "use /new", .current = "use", .accepted = false },
+        .{ .request = "use /fail", .current = "use /fail", .accepted = false },
+        .{ .request = "use /new", .current = "use /new", .accepted = true },
+    }) |case| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        const self = &held.self;
+        self.skill_read = Fake.read;
+        const old = self.skills.next("old", false).?;
+        try std.testing.expect(self.skills.end(old, .{ .answered = .{} }, "old") == .none);
+        timing.testStart();
+        defer timing.testStop();
+        frames.reset();
+        defer frames.reset();
+        _ = self.input.replace(.{ .start = 0, .end = 0, .text = case.request });
+        _ = try self.serviceSkills();
+        const requested = self.skill_job.ask.read;
+        const io = std.testing.io;
+        try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(10)), self, Fake.done);
+        _ = self.input.replace(.{ .start = 0, .end = case.request.len, .text = case.current });
+        try std.testing.expect(try self.serviceSkills());
+        try std.testing.expectEqual(if (case.accepted) requested else old.read, self.skills.held.?.read);
+        try held.frame();
+        frames.wrote(timing.begin(), frames.take());
+        try std.testing.expectEqual(1, timing.testCount(.skills_wait));
+        try std.testing.expectEqual(1, timing.testCount(.task_apply));
+        try std.testing.expectEqual(@as(usize, @intFromBool(case.accepted)), timing.testCount(.skills_to_write));
     }
 }
 

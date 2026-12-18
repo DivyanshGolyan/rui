@@ -64,7 +64,7 @@ pub const Next = @import("intake_wait.zig").Wait.Reply;
 pub const Reply = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
-    header: [320]u8 = undefined,
+    header: [432]u8 = undefined,
     header_length: usize = 0,
     header_sent: usize = 0,
     window: [protocol.content_window_bytes]u8 = undefined,
@@ -194,6 +194,16 @@ pub const Reply = struct {
             self.gate = null;
         }
         return true;
+    }
+
+    pub fn addTiming(self: *Reply, id: u64, timing: @import("profile_header.zig").Timing) void {
+        if (self.header_length < 4 or self.header_sent != 0) return;
+        var buffer: [112]u8 = undefined;
+        const field = std.fmt.bufPrint(&buffer, @import("profile_header.zig").name ++ ": {d},{d},{d},{d}\r\n\r\n", .{ id, timing.queue_ns, timing.handler_ns, timing.store_ns }) catch unreachable;
+        const offset = self.header_length - 2;
+        if (field.len > self.header.len - offset) return;
+        @memcpy(self.header[offset..][0..field.len], field);
+        self.header_length = offset + field.len;
     }
 
     fn prepareHeader(self: *Reply, status: u16, content_type: []const u8, length: u64) !void {

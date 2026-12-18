@@ -1,3 +1,5 @@
+const frames = @import("tui_profile.zig");
+const timing = @import("profile.zig");
 const std = @import("std");
 const log = @import("stall_log.zig");
 const signal_stack = @import("signal_stack.zig");
@@ -42,6 +44,7 @@ const Observer = struct {
 threadlocal var active: ?*Observer = null;
 
 pub fn start(environ: *std.process.Environ.Map, tty: *std.Io.File.Writer) void {
+    tty.interface.vtable = &.{ .drain = drain, .sendFile = std.Io.File.Writer.sendFile };
     const home = environ.get("HOME") orelse return;
     if (!std.fs.path.isAbsolute(home) or active != null) return;
     const observer = std.heap.page_allocator.create(Observer) catch return;
@@ -55,7 +58,6 @@ pub fn start(environ: *std.process.Environ.Map, tty: *std.Io.File.Writer) void {
     };
     thread.detach();
     active = observer;
-    tty.interface.vtable = &.{ .drain = drain, .sendFile = std.Io.File.Writer.sendFile };
 }
 
 pub fn stop() void {
@@ -74,7 +76,11 @@ pub fn mark(phase: Phase) Phase {
 fn drain(writer: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
     const prior = mark(.write);
     defer _ = mark(prior);
-    return std.Io.File.Writer.drain(writer, data, splat);
+    const writing = timing.begin();
+    const buffered = writer.end;
+    const n = try std.Io.File.Writer.drain(writer, data, splat);
+    if (n != 0 or writer.end < buffered) frames.wrote(writing, frames.take());
+    return n;
 }
 
 const Detector = struct {

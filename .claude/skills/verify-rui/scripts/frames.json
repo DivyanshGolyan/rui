@@ -2845,6 +2845,23 @@
       ]
     },
     {
+      "name": "settings-profiling",
+      "note": "Open the local profiling choices without starting a recording.",
+      "open": "overview",
+      "steps": [
+        {"wait": "Chats  Archived"},
+        {"wait": "What shall we work on?", "min_columns": 100},
+        {"keys": ["Esc"]},
+        {"gone": "What shall we work on?"},
+        {"keys": ["End", "Enter"]},
+        {"wait": "Profiling"},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"wait": "On · record"}
+      ],
+      "expect": ["Profiling", "Off", "On · record"],
+      "absent": ["change failed", "What shall we work on?"]
+    },
+    {
       "name": "settings-available",
       "theme": "night",
       "upgrade": "available",
@@ -5994,6 +6011,7 @@
             "Down",
             "Down",
             "Down",
+            "Down",
             "Enter"
           ]
         },
@@ -6109,6 +6127,7 @@
             "Down",
             "Down",
             "Down",
+            "Down",
             "Enter"
           ]
         },
@@ -6174,7 +6193,7 @@
       "steps": [
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
-        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "Add server"},
         {"gone": "Reading servers"},
         {"mouse": {"at": "Add server", "do": "click"}},
@@ -6215,7 +6234,7 @@
       "steps": [
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
-        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "Restart Host"},
         {"wait": "Add connection"},
         {"mouse": {"at": "Add connection", "do": "click"}},
@@ -6237,7 +6256,7 @@
       "steps": [
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
-        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "Restart Host"},
         {"wait": "Add connection"},
         {"mouse": {"at": "Add connection", "do": "click"}},
@@ -6257,7 +6276,7 @@
       "steps": [
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
-        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "Restart Host"},
         {"wait": "Add connection"},
         {"mouse": {"at": "Add connection", "do": "click"}},
@@ -6278,7 +6297,7 @@
       "steps": [
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
-        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "Restart Host"},
         {"wait": "Add connection"},
         {"mouse": {"at": "Add connection", "do": "click"}},
@@ -6299,7 +6318,7 @@
       "steps": [
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
-        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "Restart Host"},
         {"wait": "Add connection"},
         {"mouse": {"at": "Add connection", "do": "click"}},
@@ -6324,7 +6343,7 @@
       "steps": [
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
-        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "Restart Host"},
         {"wait": "Add connection"},
         {"wait": "Saved, not active"},
@@ -6344,7 +6363,7 @@
       "steps": [
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
-        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "Restart Host"},
         {"wait": "Add connection"},
         {"wait": "Saved, not active"},
@@ -6372,7 +6391,7 @@
       "steps": [
         {"keys": ["Left", "End", "Enter"]},
         {"wait": "Notifications"},
-        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "Restart Host"},
         {"wait": "Add connection"},
         {"wait": "Saved, not active"},
@@ -6430,6 +6449,7 @@
         },
         {
           "keys": [
+            "Down",
             "Down",
             "Down",
             "Down",
@@ -6494,6 +6514,7 @@
         },
         {
           "keys": [
+            "Down",
             "Down",
             "Down",
             "Down",
@@ -6567,6 +6588,7 @@
             "Down",
             "Down",
             "Down",
+            "Down",
             "Enter"
           ]
         },
@@ -6628,6 +6650,7 @@
             "Down",
             "Down",
             "Down",
+            "Down",
             "Enter"
           ]
         },
@@ -6671,7 +6694,7 @@
         {"gone": "What shall we work on?"},
         {"keys": ["End", "Enter"]},
         {"wait": "Notifications"},
-        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "7d 47%"},
         {"keys": ["Enter"]},
         {"wait": "47% used"},
@@ -6699,7 +6722,7 @@
         {"gone": "What shall we work on?"},
         {"keys": ["End", "Enter"]},
         {"wait": "Notifications"},
-        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "7d 47%"},
         {"keys": ["Enter"]},
         {"wait": "47% used"},
@@ -6722,7 +6745,7 @@
         {"gone": "What shall we work on?"},
         {"keys": ["End", "Enter"]},
         {"wait": "Notifications"},
-        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
+        {"keys": ["Down", "Down", "Down", "Down", "Down", "Down", "Down", "Enter"]},
         {"wait": "7d 47%"},
         {"keys": ["Enter"]},
         {"wait": "47% used"},
