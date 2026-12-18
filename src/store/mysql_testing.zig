@@ -2199,23 +2199,38 @@ test "store.mysql live buffered payloads keep streamed query budgets under queue
         id: u64 = 0,
         before: u64 = 0,
 
-        fn write(v: *@This(), entry: *const store_core.Entry) !void {
-            var access: @import("access.zig").Access(.write, Guards) = .open(entry);
-            const r = &access;
-            errdefer r.abandon(.{}) catch unreachable;
-            v.id = try r.identity(.content_id);
-            v.before = v.storage.engine.mysql.state.connection.queries;
-            insertLiveContent(r, v.id, v.digest, v.value.len);
-            if (v.buffered) {
-                r.writeContent(v.id, v.value);
-            } else {
-                r.recordContentRow(v.id);
-                const sink = try r.contentSink(v.id, v.value.len);
-                defer sink.close();
-                try sink.write(v.value, 0);
+        page: usize = @import("pass_plan.zig").capacity(.write) * @as(usize, chunk),
+        sink: ?@import("access.zig").ContentSink = null,
+
+        pub fn step(v: *@This(), r: anytype, ran: u32) !TestingAsk {
+            if (ran == 0) {
+                v.id = try r.identity(.content_id);
+                v.before = v.storage.engine.mysql.state.connection.queries;
+                insertLiveContent(r, v.id, v.digest, v.value.len);
+                if (!v.buffered) v.sink = try r.contentSink(v.id, v.value.len);
             }
+            const start = ran * v.page;
+            const end = @min(start + v.page, v.value.len);
+            if (v.sink) |sink| {
+                try sink.write(v.value[start..end], start);
+            } else if (start == 0) {
+                r.writeContent(v.id, v.value[0..end]);
+            } else {
+                var offset = start;
+                while (offset < end) : (offset += chunk) r.write(Mysql.insert_chunk, .{
+                    .content_id = v.id,
+                    .chunk_index = offset / chunk,
+                    .bytes = .{ .bytes = v.value[offset..@min(offset + chunk, end)] },
+                });
+            }
+            if (end < v.value.len) return .round;
+            if (v.sink) |sink| sink.close();
             if (v.noop) r.write(live_noop, .{});
-            try r.commit();
+            return .commit;
+        }
+
+        pub fn failed(v: *@This()) void {
+            if (v.sink) |sink| sink.close();
         }
     };
     for ([_]usize{ 0, 1, chunk - 1, chunk, chunk + 1, 3 * chunk + 17, bytes.len }) |length| {
@@ -2226,7 +2241,7 @@ test "store.mysql live buffered payloads keep streamed query budgets under queue
             var key: [64]u8 = undefined;
             const digest = protocol.contentDigest(try std.fmt.bufPrint(&key, "budget-{d}-{any}", .{ length, buffered }));
             var value: Value = .{ .storage = &storage, .value = bytes[0..length], .digest = digest, .buffered = buffered, .noop = true };
-            try value.write(&entry);
+            try TestingScript(Value).run(&entry, &value);
             const id = value.id;
             const queries: u64 = if (length > 12 * chunk) 3 else 2;
             try std.testing.expectEqual(value.before + queries, storage.engine.mysql.state.connection.queries);
@@ -2241,8 +2256,8 @@ test "store.mysql live buffered payloads keep streamed query budgets under queue
     for ([_]bool{ false, true }) |buffered| {
         const entry = try store_core.enter(&storage, .none);
         defer entry.release();
-        var value: Value = .{ .storage = &storage, .value = bytes[0 .. 2 * chunk], .digest = protocol.contentDigest(if (buffered) "packet-buffered" else "packet-streamed"), .buffered = buffered, .noop = false };
-        try value.write(&entry);
+        var value: Value = .{ .storage = &storage, .value = bytes[0 .. 2 * chunk], .digest = protocol.contentDigest(if (buffered) "packet-buffered" else "packet-streamed"), .buffered = buffered, .noop = false, .page = chunk };
+        try TestingScript(Value).run(&entry, &value);
         try std.testing.expectEqual(value.before + 3, connection_state.queries);
     }
 }
