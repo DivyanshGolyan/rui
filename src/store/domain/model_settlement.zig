@@ -579,10 +579,6 @@ pub const SettleFailure = struct {
         return .commit;
     }
 
-    pub fn announced(t: *const SettleFailure) ?store_core.Announcement {
-        return if (t.facts != null and t.facts.?.child_count != 0) .peer else null;
-    }
-
     pub fn committed(_: *const SettleFailure) Result {}
 };
 

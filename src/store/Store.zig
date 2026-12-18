@@ -23,7 +23,6 @@ const content_custody = @import("../content_custody.zig");
 const command_input = @import("../command_input.zig");
 const retry_policy = @import("../retry_policy.zig");
 const change_ring = @import("../change_ring.zig");
-const link_probe = @import("../link_probe.zig");
 const Guarded = @import("../guarded.zig").Guarded;
 const action_domain = @import("domain/action.zig");
 const action_task_domain = @import("domain/action_task.zig");
@@ -720,7 +719,6 @@ pub const Store = struct {
     }
 
     fn peerCommitted(self: *Store) void {
-        self.identities().peer_mail.wrote();
         if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
     }
 
@@ -930,7 +928,6 @@ pub const Store = struct {
         self.shard().batch = .none;
         self.shard().transaction = .{};
         const values = self.identities();
-        values.peer_mail.forget();
         values.survey.kept = .none;
         values.ready.distrust();
         BatchExecutor.loadIdentities(self) catch |err| {
@@ -4125,7 +4122,6 @@ pub const HostTools = struct {
 
 const HostValues = struct {
     next: std.EnumArray(Identity, u64),
-    peer_mail: link_probe.State = .{},
     survey: Survey = .{},
     app_call_waits: std.atomic.Value(u64) = .init(1),
     ready: readiness_domain.Ready = .{},
