@@ -39,6 +39,7 @@ pub const Positions = struct {
     bound: readiness_rule.Bound = .{},
     owed_written: ?session_state.Owed = null,
     new_leaf: bool = false,
+    closing_turn: if (@import("builtin").is_test) ?u64 else void = if (@import("builtin").is_test) null else {},
     context: ?struct { text: []const u8, base_position: u64, new_base: u64 } = null,
     offer: ?struct { key: u64, set: u64 } = null,
     history: history_totals.Totals = .{},
@@ -129,7 +130,10 @@ pub const Positions = struct {
 
     pub fn closed(self: *Positions, a: anytype, turn_id: u64) !void {
         self.event(.turn_closed);
-        try @import("domain/peer.zig").publish(a, &self.head.ref, turn_id, null);
+        if (@import("builtin").is_test and a.usesSessionMail()) {
+            if (self.closing_turn != null) return error.CorruptStore;
+            self.closing_turn = turn_id;
+        } else try @import("domain/peer.zig").publish(a, &self.head.ref, turn_id, null);
     }
 
     pub fn firstTaken(self: *const Positions) u64 {
@@ -207,11 +211,15 @@ pub const HeadChange = struct {
         });
     }
 
-    pub const ObligationStatement = rsql.Write(.{
-        .sql = "UPDATE session SET obligation_since=r.since FROM @rows(?1) r WHERE session.session_ref=r.session",
-        .Args = rsql.RowList(struct { session: change_ring.Id, since: ?u64 }),
-        .expect = .{ .counted = .{ .otherwise = error.SetCountMiss } },
-    });
+    pub const ObligationStatement = writeObligation(error.SetCountMiss);
+
+    fn writeObligation(comptime otherwise: anyerror) type {
+        return rsql.Write(.{
+            .sql = "UPDATE session SET obligation_since=r.since FROM @rows(?1) r WHERE session.session_ref=r.session",
+            .Args = rsql.RowList(struct { session: change_ring.Id, since: ?u64 }),
+            .expect = .{ .counted = .{ .otherwise = otherwise } },
+        });
+    }
 
     const Obligation = union(enum) { unchanged, changed: ObligationStatement.Args.Row, unknown };
 
@@ -584,6 +592,10 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         pub fn init(a: *Self, entry: *const store_core.Entry) void {
             a.* = .{ .store = entry.store, .heads_read = headsOf(entry.store) };
+        }
+
+        pub fn usesSessionMail(a: *const Self) bool {
+            return a.store.usesSessionMail();
         }
 
         fn headsOf(store: *Store) ?*rsql.HeadsRead {
@@ -1132,6 +1144,24 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (a.transactional() and a.phase == .opened) @panic("a write Access neither committed nor abandoned its transaction");
         }
 
+        noinline fn publishResult(a: *Self, sender: *const Id, turn: u64) Error!void {
+            const Publication = @import("domain/command.zig").Publication;
+            const content = @import("domain/content.zig");
+            const Posts = @import("domain/mail.zig").Posts;
+            var row: Publication.Read.Row = undefined;
+            a.read(Publication.Read, .{ .turn_id = turn, .sender = sender }, &row);
+            try a.stepQueued();
+            var result: Publication = .{};
+            if (!try result.freeze(sender.*, turn, &row)) return;
+            content.lookup(a, &result.held);
+            try a.stepQueued();
+            const id = try content.importBytes(a, &result.held, result.bytes);
+            var posts: Posts = .{};
+            posts.append(try Posts.issue(a, result.pair), .ending, .{ .content = id }) catch return error.CorruptStore;
+            posts.post(a);
+            try a.stepQueued();
+        }
+
         fn publishWrites(a: *Self) Error!void {
             for (a.pending_rows) |row| if (row != null) {
                 a.failure = a.failure orelse error.ContentWriteFailed;
@@ -1147,6 +1177,12 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 if (a.heads_read) |heads| switch (claim.claim.write()) {
                     .set => |state| heads.wrote(&claim.head.ref, state, claim.bound.handed(state.unattempted, if (state.turn) |turn| turn.facts else null)),
                     .keep, .unknown => {},
+                };
+            }
+            if (comptime @import("builtin").is_test and mode != .single) {
+                for (a.claims[0..a.claimed]) |*claim| if (claim.closing_turn) |turn| {
+                    try a.publishResult(&claim.head.ref, turn);
+                    claim.closing_turn = null;
                 };
             }
             if (comptime @import("builtin").is_test) try session_facts.HeadOracle.check(a, a.store.engine.batches());
@@ -1319,6 +1355,11 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.obligation_moved = false;
             a.reconciling = true;
             defer a.reconciling = false;
+            if (@import("builtin").is_test and a.store.usesSessionMail()) {
+                var keys: [max_claims]Id = undefined;
+                for (heads[0..count], 0..) |head, i| keys[i] = head.ref;
+                return session_obligation.ReconcileSet.fromEdges(a, keys[0..count], HeadChange.writeObligation(error.CorruptStore));
+            }
             const crossing = a.cross(.ancestor_reconcile);
             defer _ = a.cross(crossing);
             var unknown: usize = 0;

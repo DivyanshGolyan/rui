@@ -3022,4 +3022,24 @@ pub const steps = [_]Step{
             "CREATE INDEX birth_reservation_updated_at ON birth_reservation(updated_at)",
         },
     },
+    .{
+        .sqlite = &.{
+            "CREATE TABLE pending_child_result(\n target_ref TEXT NOT NULL CHECK(length(CAST(target_ref AS BLOB))=6),\n target_birth INTEGER NOT NULL CHECK(target_birth>0),\n source_ref TEXT NOT NULL CHECK(length(CAST(source_ref AS BLOB))=6),\n source_birth INTEGER NOT NULL CHECK(source_birth>0),\n turn_id INTEGER NOT NULL CHECK(turn_id>0),\n order_id INTEGER NOT NULL CHECK(order_id>0),\n kind TEXT NOT NULL CHECK(kind IN ('ending','input')),\n frame_content_id INTEGER NOT NULL REFERENCES content(content_id) CHECK(frame_content_id>0),\n since INTEGER NOT NULL CHECK(since>0),\n PRIMARY KEY(target_ref,target_birth,source_ref,source_birth,turn_id)\n) STRICT, WITHOUT ROWID",
+            "ALTER TABLE pending_child_result ADD COLUMN created_at INTEGER",
+            "ALTER TABLE pending_child_result ADD COLUMN updated_at INTEGER",
+            "CREATE INDEX pending_child_result_created_at ON pending_child_result(created_at)",
+            "CREATE INDEX pending_child_result_updated_at ON pending_child_result(updated_at)",
+            "CREATE INDEX pending_child_result_order ON pending_child_result(target_ref,target_birth,order_id)",
+            "ALTER TABLE session_inbox ADD COLUMN frame_content_id INTEGER REFERENCES content(content_id) CHECK(frame_content_id IS NULL OR frame_content_id>0)",
+        },
+        .mysql = &.{
+            "CREATE TABLE pending_child_result(\n target_ref VARBINARY(6) NOT NULL,\n target_birth BIGINT NOT NULL,\n source_ref VARBINARY(6) NOT NULL,\n source_birth BIGINT NOT NULL,\n turn_id BIGINT NOT NULL,\n order_id BIGINT NOT NULL,\n kind VARBINARY(6) NOT NULL,\n frame_content_id BIGINT NOT NULL,\n since BIGINT NOT NULL,\n PRIMARY KEY(target_ref,target_birth,source_ref,source_birth,turn_id),\n KEY(frame_content_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+            "ALTER TABLE pending_child_result ADD COLUMN created_at BIGINT",
+            "ALTER TABLE pending_child_result ADD COLUMN updated_at BIGINT",
+            "CREATE INDEX pending_child_result_created_at ON pending_child_result(created_at)",
+            "CREATE INDEX pending_child_result_updated_at ON pending_child_result(updated_at)",
+            "CREATE INDEX pending_child_result_order ON pending_child_result(target_ref,target_birth,order_id)",
+            "ALTER TABLE session_inbox ADD COLUMN frame_content_id BIGINT, ADD KEY(frame_content_id)",
+        },
+    },
 };

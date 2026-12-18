@@ -193,7 +193,7 @@ pub const DeliveryToken = struct { address: mail.Address };
 pub const Settlement = union(enum) { empty, blocked, delivered: struct { token: DeliveryToken, replied: bool } };
 pub const Results = [width]Settlement;
 
-pub const Stage = enum { metadata, payload, effects, done };
+pub const Stage = enum { metadata, payload, effects, blocked, done };
 
 pub const Scratch = struct {
     count: usize = 0,
@@ -236,7 +236,7 @@ pub fn Receive(comptime Hook: type) type {
         pub const begin: ?rounds.At = .select;
         pub const Input = struct { keys: []const ready.Key, hook: *Hook, scratch: *Scratch };
         pub const Ordinary = error{SetCountMiss};
-        pub const Guards = error{ SetCountMiss, CorruptStore, SessionUpdateFailed, StaleActionAttemptBinding };
+        pub const Guards = error{ SetCountMiss, CorruptStore, SessionUpdateFailed, StaleActionAttemptBinding, InterruptionTargetChanged, StopSelectionChanged };
         pub const Declined = error{};
         pub const Result = Results;
 
@@ -273,6 +273,11 @@ pub fn Receive(comptime Hook: type) type {
                     .effects => .effects,
                 })) {
                     .done => {},
+                    .blocked => {
+                        if (keys.len != 1) return error.TooManyLookupKeys;
+                        self.results[0] = .blocked;
+                        return .{ .done = self.results };
+                    },
                     .metadata => return .{ .round = .metadata },
                     .payload => return .{ .round = .payload },
                     .effects => return .{ .round = .effects },

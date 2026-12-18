@@ -74,6 +74,36 @@ pub const Value = union(enum) {
     }
 };
 
+const protocol = @import("session_mail.zig");
+const session_id = @import("../session_id.zig");
+
+pub const StopCause = struct {
+    origin: protocol.Birth,
+    position: u64,
+
+    const body_size = session_id.bytes + 16;
+    pub const Frame = [body_size + 3]u8;
+
+    pub fn encode(cause: StopCause) !Frame {
+        var body: [body_size]u8 = undefined;
+        @memcpy(body[0..session_id.bytes], &cause.origin.ref);
+        std.mem.writeInt(u64, body[session_id.bytes..][0..8], cause.origin.id, .little);
+        std.mem.writeInt(u64, body[session_id.bytes + 8 ..], cause.position, .little);
+        var buffer: [limit]u8 = undefined;
+        const value: Inline = .{ .bytes = &body };
+        return (try value.encode(&buffer))[0..@sizeOf(Frame)].*;
+    }
+
+    pub fn decode(value: Inline) !StopCause {
+        if (value != .bytes or value.bytes.len != body_size) return error.CorruptStore;
+        const ref = value.bytes[0..session_id.bytes];
+        const birth = std.mem.readInt(u64, value.bytes[session_id.bytes..][0..8], .little);
+        const position = std.mem.readInt(u64, value.bytes[session_id.bytes + 8 ..][0..8], .little);
+        if (!session_id.valid(ref) or !validId(birth) or !validId(position)) return error.CorruptStore;
+        return .{ .origin = .{ .ref = ref.*, .id = birth }, .position = position };
+    }
+};
+
 test "Session mail inline frames distinguish clear, empty bytes, numbers and correlated gone replies" {
     var buffer: [limit]u8 = undefined;
     const cases = [_]struct { value: Inline, encoded: []const u8 }{

@@ -770,6 +770,25 @@ const written_tables = blk: {
             .without_rowid = true,
         },
         .{
+            .name = "pending_child_result",
+            .columns = &.{
+                .{ .name = "target_ref", .type = .{ .text = .{ .min = 6, .max = 6 } }, .text_role = .exact },
+                .{ .name = "target_birth", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "source_ref", .type = .{ .text = .{ .min = 6, .max = 6 } }, .text_role = .exact },
+                .{ .name = "source_birth", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "turn_id", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "order_id", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "kind", .type = .{ .tag = &.{ "ending", "input" } } },
+                .{ .name = "frame_content_id", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "since", .type = .int, .range = .{ .min = 1 } },
+            },
+            .primary_key = &.{ "target_ref", "target_birth", "source_ref", "source_birth", "turn_id" },
+            .foreign_keys = &.{references("frame_content_id", "content", content_reference)},
+            .owned_through = &.{references("target_ref", "session", session_reference)},
+            .owner = "target_ref",
+            .without_rowid = true,
+        },
+        .{
             .name = "birth_reservation",
             .columns = &.{
                 .{ .name = "target_ref", .type = .{ .text = .{ .min = 6, .max = 6 } }, .text_role = .exact },
@@ -904,6 +923,7 @@ const written_tables = blk: {
                 .{ .name = "cause_position", .type = .int, .nullable = true, .range = .{ .min = 1 } },
                 .{ .name = "applied_at", .type = .int, .default = "0", .range = .{ .min = 0 } },
                 .{ .name = "outcome", .text_role = .exact, .type = .{ .text = .{ .min = 4, .max = 7 } }, .nullable = true, .check = r.of("outcome IN ('applied','gone')", .{}) },
+                .{ .name = "frame_content_id", .type = .int, .nullable = true, .range = .{ .min = 1 }, .after_stamps = true },
             },
             .primary_key = &.{"inbox_id"},
             .checks = &.{
@@ -916,6 +936,7 @@ const written_tables = blk: {
             .foreign_keys = &.{
                 references("target_ref", "session", session_reference),
                 references("source_ref", "session", session_reference),
+                references("frame_content_id", "content", content_reference),
             },
         },
         .{
@@ -1294,6 +1315,7 @@ const written_indexes = [_]Index{
     .{ .name = "command_stop_turn", .table = "command", .columns = &.{"selected_turn_id"} },
     .{ .name = "session_child_since", .table = "session_child", .columns = &.{ "sender_ref", "sender_seq", "retired", "since" } },
     .{ .name = "session_create_command", .table = "session_create", .columns = &.{ "command_key", "target_seq" } },
+    .{ .name = "pending_child_result_order", .table = "pending_child_result", .columns = &.{ "target_ref", "target_birth", "order_id" } },
     .{ .name = "session_mail_target", .table = "session_mail", .columns = &.{ "target_ref", "sender_ref", "outbox_id" } },
     .{ .name = "session_outbox_pending", .table = "session_outbox", .columns = &.{ "answer", "outbox_id", "sender_ref", "sender_seq", "target_ref", "target_seq" } },
     .{ .name = "session_outbox_target", .table = "session_outbox", .columns = &.{ "answer", "target_ref", "sender_ref", "outbox_id" } },

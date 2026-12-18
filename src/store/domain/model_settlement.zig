@@ -568,7 +568,7 @@ pub const SettleFailure = struct {
                         const outcome = closedOutcome(close);
                         const positions = try r.positions(session);
                         try turn_domain.queueCloseOr(r, positions, binding.turn_id, outcome, failure.report(), error.StaleAttemptBinding);
-                        if (close.fillsContext()) try peer.propagate(r, &row.session.ref, row.birth_id.get(), positions.head.next_position.get() + positions.taken - 1, row.child_count, null);
+                        if (close.fillsContext()) try peer.propagate(r, &row.session.ref, row.birth_id.get(), positions.head.next_position.get() + positions.taken - 1, row.child_count, null, null);
                     },
                 }
             },
@@ -776,7 +776,7 @@ fn SettleFacts(comptime offered: bool) type {
         .loop_debt = true,
         .sql = "SELECT " ++ standing_columns ++ ",o.purpose AS compaction,o.admission_position," ++
             "coalesce(o.retry_due_at_ms,0)<>0 AS retry_waiting,o.auth_refresh_claimed AS refresh_claimed," ++
-            rsql.session_head_columns ++ "," ++
+            rsql.session_head_columns ++ ",s.birth_id," ++
             open_call_sql ++ " AS turn_open," ++
             "r.revision AS frozen_revision,coalesce(offered.detail,'{}') AS tool_detail," ++
             history_import.importOpenSql("s") ++ " AS importing," ++
@@ -811,6 +811,7 @@ const SettleFactsRow = struct {
     retry_waiting: bool = undefined,
     refresh_claimed: bool = undefined,
     session: rsql.SessionHead = undefined,
+    birth_id: rsql.Positive = undefined,
     turn_open: bool = undefined,
     frozen_revision: ?rsql.Positive = null,
     tool_detail: *Bounded(max_offered_detail_bytes),
@@ -1579,6 +1580,7 @@ pub const SettleSuccess = struct {
     }
 
     noinline fn queueFacts(t: *SettleSuccess, r: *transition.Round(SettleSuccess)) !transition.Next(SettleSuccess) {
+        if (r.usesSessionMail()) r.resetDeclarations();
         const batch = t.input.batch;
         const operation_id = t.input.binding.operation_id;
         t.input.scratch.* = .{ .workspace = .{} };
@@ -1629,6 +1631,7 @@ pub const SettleSuccess = struct {
             .output = output,
             .faults = t.input.faults,
             .session = row.session,
+            .birth_id = row.birth_id.get(),
             .positions = positions,
             .first_item_position = first_item_position,
             .purpose = purpose,
@@ -1738,6 +1741,7 @@ const Settlement = struct {
     output: *const ValidatedOutput,
     faults: Faults,
     session: rsql.SessionHead,
+    birth_id: u64,
     positions: *store_access.Positions,
     first_item_position: u64,
     purpose: ModelOperationKind,
@@ -1875,7 +1879,7 @@ const Settlement = struct {
             .rejection_code = if (call) |row| row.settled.rejection() else null,
             .rejection_content_id = if (call) |row| row.rejection_content_id else null,
             .acceptance_position = if (call) |row| row.acceptance_position else null,
-            .action_kind = if (call) |row| (if (row.settled.accepted() != null) @as(u64, 1) else null) else null,
+            .action_kind = if (call) |*row| row.actionKind() else null,
             .label = if (call) |row| row.label else null,
             .subject = if (call) |row| row.subject else null,
             .field_metadata = if (call) |row| row.field_metadata else null,
@@ -2077,7 +2081,25 @@ const Settlement = struct {
         });
         s.positions.actionBound(s.binding.operation_id, action_id, runner, action.authorized, s.started);
         if (action.app) app_call_domain.record(a, action_id, s.session, s.binding.operation_id, call.facts.tool.?.name, action.authorized);
-        if (!action.authorized) try peer.publishApproval(a, &s.session.ref, action_id, &s.session.ref, null);
+        if (!action.authorized) {
+            if (@import("builtin").is_test and a.usesSessionMail()) {
+                const approval: @import("mail_activity.zig").Approval = .{
+                    .origin = .{ .ref = s.session.ref, .id = s.birth_id },
+                    .action = action_id,
+                    .operation = s.binding.operation_id,
+                    .ordinal = s.imported_calls,
+                    .position = action.approval_position.?,
+                    .at = try a.second(),
+                    .tool = try .from(call.facts.tool.?.name),
+                    .server = try @import("mail_activity.zig").Approval.serverName(call.facts.tool.?.server),
+                    .label = call.label,
+                    .subject = call.subject,
+                    .fields = call.content_ids,
+                    .certificate = call.field_metadata,
+                };
+                try approval.publish(a);
+            } else try peer.publishApproval(a, &s.session.ref, action_id, &s.session.ref, null);
+        }
     }
 };
 
@@ -2091,6 +2113,10 @@ const CallRow = struct {
     label: ?tool_record.Description,
     subject: ?tool_record.Description,
     field_metadata: FieldCertificate.Bytes,
+
+    fn actionKind(row: *const CallRow) ?u64 {
+        return if (row.settled.accepted() != null) 1 else null;
+    }
 };
 
 const BatchOrder = struct {
