@@ -226,6 +226,7 @@ pub const Faults = struct {
 
 pub const Completion = struct {
     transfer: *Transfer,
+    fact: @import("diagnostic.zig").Fact,
     outcome: transport_policy.TransferOutcome,
     queued_after: usize,
 };
@@ -570,7 +571,12 @@ pub const Reactor = struct {
             },
             else => {},
         }
-        return .{ .transfer = transfer, .outcome = outcome, .queued_after = self.client.finishedCount() };
+        return .{
+            .transfer = transfer,
+            .fact = @import("provider_diagnostics.zig").transfer(stream.end().?, stream.status(), outcome),
+            .outcome = outcome,
+            .queued_after = self.client.finishedCount(),
+        };
     }
 
     pub fn observe(self: *Reactor, stream: *http.Stream, event: http.Event) http.Verdict {
