@@ -6,13 +6,15 @@ Row order, permission choices and Settings-panel selection are unit-tested in [a
 
 ## How to get to it (user POV)
 
-On Overview press End then Enter, or click **Settings** beside a wide chat. From the first field, press Down five times then Enter for Keys. Esc returns from Keys to Settings. Select **MCP servers** below Connections, or type `/mcp` in a chat.
+On Overview press End then Enter, or click **Settings** beside a wide chat. From Model, press Down five times for **Profiling**, six for **Keys**, seven for **Connections** or eight for **MCP servers**. Memory is read-only and skipped. Press Enter to open the selected row. Esc returns from Keys to Settings. You can also type `/mcp` in a chat.
 
 ## Driving it with verify-rui
 
-Run `$V frames FULLSHA --only settings,settings-field-hover,mouse-settings,settings-key-hides-hover,keys,settings-connections,settings-connections-signed-in,settings-connections-signed-in-open,settings-connections-check,settings-connections-restart`.
+Run `$V frames FULLSHA --only settings,settings-profiling,settings-field-hover,mouse-settings,settings-key-hides-hover,keys,settings-connections,settings-connections-signed-in,settings-connections-signed-in-open,settings-connections-check,settings-connections-restart`.
 
-Frame states: `settings`, `settings-field-hover`, `mouse-settings`, `settings-key-hides-hover`, `keys`, `settings-mcp`, `settings-mcp-target`, `settings-mcp-http`, `settings-mcp-stdio`, `settings-connections`, `settings-connections-signed-in`, `settings-connections-signed-in-open`, `settings-connections-check`, `settings-connections-restart`, `settings-connections-anthropic`, `settings-connections-editor`, `settings-connections-editor-choices`, `settings-connections-editor-formats`, `settings-connections-saved`, `settings-connections-edit`, `settings-connections-remove`, `settings-connections-removed`, `settings-connections-reauth`, `settings-connections-sign-out`, `settings-connections-signed-out`, `panels-settings`
+The `settings-profiling` frame opens the Off and On choices without changing the recording setting.
+
+Frame states: `settings`, `settings-profiling`, `settings-field-hover`, `mouse-settings`, `settings-key-hides-hover`, `keys`, `settings-mcp`, `settings-mcp-target`, `settings-mcp-http`, `settings-mcp-stdio`, `settings-connections`, `settings-connections-signed-in`, `settings-connections-signed-in-open`, `settings-connections-check`, `settings-connections-restart`, `settings-connections-anthropic`, `settings-connections-editor`, `settings-connections-editor-choices`, `settings-connections-editor-formats`, `settings-connections-saved`, `settings-connections-edit`, `settings-connections-remove`, `settings-connections-removed`, `settings-connections-reauth`, `settings-connections-sign-out`, `settings-connections-signed-out`, `panels-settings`
 
 To add a named endpoint, open **Connections › Add connection**, then press Down three times and Enter for **Custom connection**. Capture `settings-connections-editor,settings-connections-editor-choices,settings-connections-editor-formats,settings-connections-saved,settings-connections-edit,settings-connections-remove,settings-connections-removed` at 140×40 and 46×30. The fixture keeps the original Host running through save, edit and removal.
 

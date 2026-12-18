@@ -1,0 +1,440 @@
+const std = @import("std");
+const storage = @import("profile_storage.zig");
+const schema = @import("profile_record.zig");
+const Record = schema.Record;
+pub const Phase = schema.Phase;
+const Io = std.Io;
+const Atomic = std.atomic.Value;
+const capacity = 4096;
+
+const Batch = struct {
+    records: [capacity]Record = undefined,
+    len: usize = 0,
+};
+
+var active: Atomic(bool) = .init(false);
+var busy: Atomic(bool) = .init(false);
+var lost: Atomic(u64) = .init(0);
+var pending: Batch = .{};
+var participant: u64 = 0;
+var since: Atomic(u64) = .init(0);
+var writing_generation: Atomic(u64) = .init(0);
+
+fn now() u64 {
+    return @intCast(@max(1, Io.Clock.awake.now(Io.Threaded.global_single_threaded.io()).nanoseconds));
+}
+
+pub fn begin() u64 {
+    return if (active.load(.acquire)) now() else 0;
+}
+
+pub fn end(started: u64, phase: Phase, attempt: u64) void {
+    if (started == 0 or !active.load(.acquire)) return;
+    enqueue(phase, attempt, started, now() -| started);
+}
+
+pub fn duration(phase: Phase, attempt: u64, ns: u64) void {
+    if (enabled()) enqueue(phase, attempt, now(), ns);
+}
+
+fn enqueue(phase: Phase, attempt: u64, started: u64, ns: u64) void {
+    const ms = Io.Clock.real.now(Io.Threaded.global_single_threaded.io()).toMilliseconds();
+    if (busy.swap(true, .acquire)) {
+        _ = lost.fetchAdd(1, .monotonic);
+        return;
+    }
+    defer busy.store(false, .release);
+    if (!active.load(.acquire)) return;
+    if (started < since.load(.acquire)) return;
+    if (pending.len == capacity) {
+        _ = lost.fetchAdd(1, .monotonic);
+        return;
+    }
+    pending.records[pending.len] = .{
+        .unix_ms = ms,
+        .start_ns = switch (phase) {
+            .host_handler, .host_queue, .host_store, .host_unavailable => 0,
+            else => started,
+        },
+        .duration_ns = ns,
+        .attempt = attempt,
+        .participant = participant,
+        .phase = phase,
+    };
+    pending.len += 1;
+}
+
+fn take(batch: *Batch) u64 {
+    while (busy.swap(true, .acquire)) std.atomic.spinLoopHint();
+    defer busy.store(false, .release);
+    batch.len = pending.len;
+    @memcpy(batch.records[0..batch.len], pending.records[0..pending.len]);
+    pending.len = 0;
+    return lost.swap(0, .monotonic);
+}
+
+pub fn testStart() void {
+    pending.len = 0;
+    lost.store(0, .monotonic);
+    active.store(true, .release);
+}
+
+pub fn testStop() void {
+    active.store(false, .release);
+    pending.len = 0;
+}
+
+pub fn testCount(phase: Phase) usize {
+    while (busy.swap(true, .acquire)) std.atomic.spinLoopHint();
+    defer busy.store(false, .release);
+    var count: usize = 0;
+    for (pending.records[0..pending.len]) |r| {
+        if (r.phase == phase) count += 1;
+    }
+    return count;
+}
+
+test "profile bounded producer reports lost measurements and ignores disabled spans" {
+    const testing = std.testing;
+    try testing.expectEqual(0, begin());
+    testStart();
+    defer testStop();
+    end(0, .paint, 0);
+    end(begin(), .input_route, 0);
+    for (0..capacity) |_| duration(.host_queue, 17, 500);
+    try testing.expectEqual(0, testCount(.paint));
+    try testing.expectEqual(1, testCount(.input_route));
+    var batch: Batch = .{};
+    try testing.expectEqual(1, take(&batch));
+    try testing.expectEqual(capacity, batch.len);
+    try testing.expectEqual(17, batch.records[1].attempt);
+    try testing.expectEqual(500, batch.records[1].duration_ns);
+    try testing.expectEqual(0, take(&batch));
+    try testing.expectEqual(0, batch.len);
+}
+
+pub fn span(start_ns: u64, phase: Phase, attempt: u64, ns: u64) void {
+    if (start_ns != 0 and enabled()) enqueue(phase, attempt, start_ns, ns);
+}
+
+pub fn enabled() bool {
+    return active.load(.acquire);
+}
+
+pub fn drop(count: u64) void {
+    if (enabled()) _ = lost.fetchAdd(count, .monotonic);
+}
+
+pub const Status = struct {
+    enabled: bool,
+    limit_bytes: u64,
+    used_bytes: u64,
+    records: u64,
+    evicted: u64,
+    dropped: u64,
+    oldest_ms: ?i64,
+    newest_ms: ?i64,
+    host: storage.Host,
+    path: []const u8,
+    local_writer: enum { unknown, inactive, recording, failed },
+    unpersisted_drops: ?u64,
+};
+
+fn filePath(home: []const u8, buffer: []u8) ![]const u8 {
+    if (!std.fs.path.isAbsolute(home) or std.mem.indexOfScalar(u8, home, 0) != null) return error.InvalidHome;
+    return std.fmt.bufPrint(buffer, "{s}/.rui-profile/profile.bin", .{home});
+}
+
+pub fn status(io: Io, home: []const u8, allocator: std.mem.Allocator) !Status {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try filePath(home, &buf);
+    const s = try storage.status(io, path);
+    const local = terminal_path != null and std.mem.eql(u8, terminal_path.?, path);
+    return .{
+        .enabled = s.enabled,
+        .local_writer = if (!local) .unknown else if (writerFailed()) .failed else if (enabled()) .recording else .inactive,
+        .unpersisted_drops = if (local) unresolved.load(.acquire) else null,
+        .limit_bytes = s.limit_bytes,
+        .used_bytes = s.used_bytes,
+        .records = s.records,
+        .evicted = s.evicted,
+        .dropped = s.dropped,
+        .oldest_ms = s.oldest_ms,
+        .newest_ms = s.newest_ms,
+        .host = s.host,
+        .path = try allocator.dupe(u8, path),
+    };
+}
+
+pub fn writeRecent(io: Io, home: []const u8, allocator: std.mem.Allocator, max_records: usize, writer: *Io.Writer) !void {
+    if (max_records == 0 or max_records > 100_000) return error.InvalidProfileCount;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const snapshot = try storage.read(io, try filePath(home, &buf), allocator, max_records);
+    defer allocator.free(snapshot.records);
+    try std.json.Stringify.value(.{ .status = snapshot.status }, .{}, writer);
+    try writer.writeByte('\n');
+    for (snapshot.records) |r| {
+        try writer.print("{{\"unix_ms\":{d},\"participant\":\"{x}\",\"phase\":\"{s}\",\"attempt\":\"{x}\",\"start_ns\":{d},\"duration_ns\":{d}}}\n", .{ r.unix_ms, r.participant, @tagName(r.phase), r.attempt, r.start_ns, r.duration_ns });
+    }
+}
+
+pub fn advice(err: anyerror) []const u8 {
+    return switch (err) {
+        error.ProfileClearRequired => "Changing the limit requires empty history. To discard it, run rui profile disable and rui profile clear first.",
+        error.InvalidProfile => "The recording is damaged. Run rui profile clear to discard its history.",
+        error.ProfileBusy => "Another client is using the recording. Try again shortly.",
+        error.InsecureProfile, error.InsecureCredentialDirectory, error.InsecureCredentialFile => "Check ownership and private permissions on the profiling directory and recording file.",
+        else => "Check local disk space and permissions, then retry rui profile status.",
+    };
+}
+
+pub fn enable(io: Io, home: []const u8, limit: ?u64) !void {
+    try configure(io, home, .{ .enable = limit });
+}
+
+pub fn disable(io: Io, home: []const u8) !void {
+    try configure(io, home, .disable);
+}
+
+pub fn clear(io: Io, home: []const u8) !void {
+    try configure(io, home, .clear);
+}
+
+fn configure(io: Io, home: []const u8, action: storage.Action) !void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try filePath(home, &buf);
+    const next = try storage.configure(io, path, action);
+    if (terminal_path) |current| {
+        if (!std.mem.eql(u8, current, path)) return;
+        if (enabled() and next.enabled and writing_generation.load(.acquire) == next.generation) return;
+        if (!stopWriter()) reportFailure();
+        if (next.enabled) try startWriter(io, current, next.generation);
+    }
+}
+
+var terminal_path: ?[]const u8 = null;
+var worker: ?std.Thread = null;
+var stopping: Atomic(bool) = .init(false);
+
+pub fn start(io: Io, home: []const u8) !void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try filePath(home, &buf);
+    if (terminal_path != null) return error.AlreadyStarted;
+    terminal_path = try std.heap.page_allocator.dupe(u8, path);
+    errdefer stop();
+    const current = try storage.status(io, path);
+    if (current.enabled) try startWriter(io, terminal_path.?, current.generation);
+}
+
+fn startWriter(io: Io, path: []const u8, generation: u64) !void {
+    stopping.store(false, .release);
+    unresolved.store(0, .release);
+    degraded.store(false, .release);
+    since.store(now(), .release);
+    writing_generation.store(generation, .release);
+    io.random(std.mem.asBytes(&participant));
+    worker = try @import("signal_stack.zig").spawn(.{}, run, .{ path, generation });
+    active.store(true, .release);
+}
+
+var degraded: Atomic(bool) = .init(false);
+var unresolved: Atomic(u64) = .init(0);
+
+pub fn writerFailed() bool {
+    return degraded.load(.acquire);
+}
+
+fn reportFailure() void {
+    if (!@import("builtin").is_test) @import("stderr.zig").diagnosticBytes("rui: performance recording incomplete. Check disk space and permissions, then run rui profile status.\n");
+}
+
+fn failed(losses: u64) void {
+    unresolved.store(losses, .release);
+    if (!degraded.swap(true, .acq_rel)) reportFailure();
+}
+
+fn stopWriter() bool {
+    active.store(false, .release);
+    stopping.store(true, .release);
+    if (worker) |thread| thread.join();
+    active.store(false, .release);
+    worker = null;
+    return !writerFailed();
+}
+
+pub fn stop() void {
+    if (!stopChecked()) reportFailure();
+}
+
+pub fn stopChecked() bool {
+    const ok = stopWriter();
+    if (terminal_path) |path| std.heap.page_allocator.free(path);
+    terminal_path = null;
+    return ok;
+}
+
+fn run(path: []const u8, initial: u64) void {
+    var threaded: Io.Threaded = .init_single_threaded;
+    defer threaded.deinit();
+    const io = threaded.io();
+    var generation = initial;
+    var batch: Batch = .{};
+    var ticks: u8 = 0;
+    while (true) {
+        io.sleep(.fromMilliseconds(100), .awake) catch {};
+        const final = stopping.load(.acquire);
+        ticks += 1;
+        const changed = flush(io, path, generation, &batch);
+        if (final) return;
+        if (changed or ticks >= 10) {
+            ticks = 0;
+            poll(io, path, &generation, &batch);
+        }
+    }
+}
+
+fn flush(io: Io, path: []const u8, generation: u64, batch: *Batch) bool {
+    const gaps = unresolved.load(.acquire) +| take(batch);
+    if (batch.len == 0 and gaps == 0) return false;
+    storage.append(io, path, generation, batch.records[0..batch.len], gaps) catch |err| {
+        if (err == error.ProfileChanged) return true;
+        failed(if (err == error.ProfileBatchDropped) 0 else gaps +| batch.len);
+        return false;
+    };
+    unresolved.store(0, .release);
+    degraded.store(false, .release);
+    return false;
+}
+
+fn poll(io: Io, path: []const u8, generation: *u64, batch: *Batch) void {
+    const state = storage.status(io, path) catch {
+        active.store(false, .release);
+        failed(unresolved.load(.acquire));
+        return;
+    };
+    if (generation.* != state.generation) {
+        active.store(false, .release);
+        _ = take(batch);
+        unresolved.store(0, .release);
+        generation.* = state.generation;
+        writing_generation.store(state.generation, .release);
+        since.store(now(), .release);
+    }
+    active.store(state.enabled and !stopping.load(.acquire), .release);
+}
+
+test "profile counts incoming gaps and failed records exactly once through recovery" {
+    const t = std.testing;
+    if (!@import("os").supported) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    try enable(t.io, home, null);
+    var name: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try filePath(home, &name);
+    const generation = (try storage.status(t.io, path)).generation;
+    var batch: Batch = .{};
+    testStart();
+    defer testStop();
+    defer storage.test_fault = .none;
+    var total: u64 = 0;
+    for ([_]@TypeOf(storage.test_fault){ .reserve, .payload, .finalize }) |fault| {
+        storage.test_fault = fault;
+        drop(2);
+        end(begin(), .paint, 0);
+        try t.expect(!flush(t.io, path, generation, &batch));
+        try t.expect(writerFailed());
+        try t.expectEqual(@as(u64, if (fault == .reserve) 3 else 0), unresolved.load(.acquire));
+        storage.test_fault = .none;
+        end(begin(), .write, 0);
+        try t.expect(!flush(t.io, path, generation, &batch));
+        total += 3;
+        try t.expectEqual(total, (try storage.status(t.io, path)).dropped);
+        try t.expect(!writerFailed());
+    }
+}
+
+test "profile persistent append failure survives a successful poll and reports final flush loss" {
+    const t = std.testing;
+    if (!@import("os").supported) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    try enable(t.io, home, null);
+    var name: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try filePath(home, &name);
+    const lock = try Io.Dir.openFileAbsolute(t.io, path, .{ .mode = .read_write });
+    defer lock.close(t.io);
+    var generation = (try storage.status(t.io, path)).generation;
+    var batch: Batch = .{};
+    testStart();
+    defer testStop();
+    stopping.store(false, .release);
+    defer {
+        degraded.store(false, .release);
+        unresolved.store(0, .release);
+    }
+    try lock.lock(t.io, .shared);
+    for (1..3) |n| {
+        end(begin(), .paint, 0);
+        try t.expect(!flush(t.io, path, generation, &batch));
+        poll(t.io, path, &generation, &batch);
+        try t.expect(writerFailed());
+        try t.expectEqual(n, unresolved.load(.acquire));
+    }
+    lock.unlock(t.io);
+    end(begin(), .paint, 0);
+    try t.expect(!flush(t.io, path, generation, &batch));
+    try t.expect(!writerFailed());
+    try t.expectEqual(2, (try storage.status(t.io, path)).dropped);
+    try lock.lock(t.io, .exclusive);
+    poll(t.io, path, &generation, &batch);
+    try t.expect(!enabled() and writerFailed());
+    lock.unlock(t.io);
+    try start(t.io, home);
+    try lock.lock(t.io, .shared);
+    defer lock.unlock(t.io);
+    end(begin(), .paint, 0);
+    try t.expect(!stopChecked());
+    try t.expectEqual(1, unresolved.load(.acquire));
+}
+
+test "profile live enable, flush on shutdown, private snapshot and restart" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    {
+        try start(t.io, home);
+        defer stop();
+        try t.expect(!enabled());
+        try enable(t.io, home, null);
+        try t.expect(enabled());
+        const prior = begin();
+        try clear(t.io, home);
+        end(prior, .task_wait, 0);
+        span(prior, .host_handler, 10, 500);
+        try t.expectEqual(0, testCount(.task_wait));
+        try t.expectEqual(0, testCount(.host_handler));
+        duration(.host_handler, 21, 500);
+        end(begin(), .client_attempt, 21);
+    }
+    try start(t.io, home);
+    defer stop();
+    try t.expect(enabled());
+    var output: Io.Writer.Allocating = .init(t.allocator);
+    defer output.deinit();
+    try writeRecent(t.io, home, t.allocator, 10, &output.writer);
+    try t.expect(std.mem.indexOf(u8, output.written(), "host_handler") != null);
+    try t.expect(std.mem.indexOf(u8, output.written(), home) == null);
+    try t.expectEqual(2, (try storage.status(t.io, terminal_path.?)).records);
+    try disable(t.io, home);
+    try t.expect(!enabled());
+    try clear(t.io, home);
+    const info = try status(t.io, home, t.allocator);
+    defer t.allocator.free(info.path);
+    try t.expectEqual(0, info.records);
+}

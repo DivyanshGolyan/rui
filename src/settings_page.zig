@@ -2,7 +2,7 @@ const std = @import("std");
 
 pub const Reference = enum { keys, connections, mcp };
 
-pub const Row = enum { model, effort, permissions, notifications, version, memory, keys, connections, mcp };
+pub const Row = enum { model, effort, permissions, notifications, version, memory, profiling, keys, connections, mcp };
 
 pub const State = struct {
     open: ?Reference = null,

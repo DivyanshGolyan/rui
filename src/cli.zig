@@ -133,6 +133,7 @@ fn run(init: std.process.Init) !void {
         .host_check_connection => return @import("host_start.zig").runDraftConnectionCheck(init),
         .root_help => return std.Io.File.stdout().writeStreamingAll(init.io, usage_text),
         .version => return std.Io.File.stdout().writeStreamingAll(init.io, @import("build_identity.zig").versionLine()),
+        .profile => |request| return runProfile(init, request),
         .upgrade => |request| return runUpgrade(init, request),
         .publish_install => |tail| return publishInstall(init, tail),
         .installation => |kind| switch (kind) {
@@ -846,6 +847,77 @@ fn writeDefaultsJson(io: std.Io, facts: *const defaults_report.Facts) !void {
     const writer = output.init(io, .stdout);
     try defaults_report.writeJson(writer, facts);
     try output.finish();
+}
+
+const profile_usage =
+    \\Usage: rui profile status | enable [--limit-mib N] | disable | read [--last N] | clear
+    \\Record local client timings and available Host timings until disabled.
+    \\Enable before starting Rui or use Settings > Profiling in an open client.
+    \\The oldest records expire first. Limit: 1-4096 MiB (default 256).
+    \\Read the last 1-100000 records (default 100). Clear deletes recording history.
+    \\
+;
+
+noinline fn runProfile(init: std.process.Init, request: cli_invocation.Profile) !void {
+    failure_held.resource = "profile";
+    failure_held.operation = @tagName(request);
+    switch (request) {
+        .help => return std.Io.File.stdout().writeStreamingAll(init.io, profile_usage),
+        .invalid => {
+            stderr.diagnosticBytes(profile_usage);
+            return error.InvalidInvocation;
+        },
+        else => {},
+    }
+    const home = init.environ_map.get("HOME") orelse return error.HomeUnavailable;
+    var buffer: [4096]u8 = undefined;
+    var output = std.Io.File.stdout().writerStreaming(init.io, &buffer);
+    profileCommand(init.io, home, init.arena.allocator(), request, &output.interface) catch |err| {
+        stderr.diagnostic("rui: profile {s} failed. {s}\n", .{ @tagName(request), @import("profile.zig").advice(err) });
+        return error.Reported;
+    };
+    try output.interface.flush();
+}
+
+fn profileCommand(io: std.Io, home: []const u8, allocator: std.mem.Allocator, request: cli_invocation.Profile, writer: *std.Io.Writer) !void {
+    const profile = @import("profile.zig");
+    switch (request) {
+        .help, .invalid => unreachable,
+        .status => {},
+        .enable => |limit| try profile.enable(io, home, limit),
+        .disable => try profile.disable(io, home),
+        .clear => try profile.clear(io, home),
+        .read => |count| return profile.writeRecent(io, home, allocator, count, writer),
+    }
+    const status = try profile.status(io, home, allocator);
+    try std.json.Stringify.value(status, .{ .escape_unicode = true }, writer);
+    try writer.writeByte('\n');
+}
+
+test "rui profile commands report persisted state and location in a temporary home" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = buffer[0..try tmp.dir.realPath(std.testing.io, &buffer)];
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const Case = struct { request: cli_invocation.Profile, enabled: bool };
+    for ([_]Case{
+        .{ .request = .status, .enabled = false },
+        .{ .request = .{ .enable = 1048576 }, .enabled = true },
+        .{ .request = .status, .enabled = true },
+        .{ .request = .disable, .enabled = false },
+        .{ .request = .clear, .enabled = false },
+    }) |case| {
+        var output: std.Io.Writer.Allocating = .init(allocator);
+        try profileCommand(std.testing.io, home, allocator, case.request, &output.writer);
+        const Report = struct { enabled: bool, path: []const u8, limit_bytes: u64 };
+        const report = try std.json.parseFromSliceLeaky(Report, allocator, output.written(), .{ .ignore_unknown_fields = true });
+        try std.testing.expectEqual(case.enabled, report.enabled);
+        try std.testing.expect(std.mem.startsWith(u8, report.path, home));
+        if (case.enabled) try std.testing.expectEqual(1048576, report.limit_bytes);
+    }
 }
 
 const upgrade_usage = "Usage: rui upgrade [--check] [--store PATH]\nInstall the latest published stable release in the managed user installation.\nRestart every running same-user Host with a supported launch; affects ALL Sessions across their Stores.\n--store selects the client context, not the restart scope.\n--check only observes, without installation, Host startup, restart or Store migration.\n";
@@ -2766,8 +2838,7 @@ fn configureCaptured(init: std.process.Init, requester: client.Requests, parsed:
 
     var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const target = try captureTarget(init, parsed, &directory_buffer);
-    var sender = requester;
-    sender.drop_reply = parsed.get("test-drop-reply");
+    const sender = requester.withTestDropReply(parsed.get("test-drop-reply"));
     var captured = try takeCapture(step, client.captureConfigure(io, input, target));
     const saved = captured.identity().*;
     const replay = captured.replay;
@@ -5202,6 +5273,7 @@ const usage_text =
 ++ "    Resources: " ++ resource_list ++ ".\n" ++
     \\  rui RESOURCE COMMAND --help
     \\    Installed operation help owns exact options. Help needs no Host or credentials.
+    \\  rui profile status | enable [--limit-mib N] | disable | read [--last N] | clear
     \\  rui upgrade [--check] [--store PATH]
     \\    Check/install published stable; restart every eligible running same-user Host.
     \\  rui --version

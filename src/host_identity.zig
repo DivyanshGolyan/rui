@@ -50,6 +50,17 @@ pub const Processes = struct {
     }
 };
 
+pub fn profileAttempt(fd: std.posix.fd_t, requested: ?u64) u64 {
+    const id = requested orelse return 0;
+    if (id == 0) return 0;
+    _ = peer(fd) catch return 0;
+    return id;
+}
+
+test "profile refuses attempts from unverifiable peers" {
+    try std.testing.expectEqual(0, profileAttempt(-1, 19));
+}
+
 pub fn peer(fd: c_int) !c_int {
     var pid: c_int = 0;
     if (rui_host_peer_pid(fd, &pid) != 0 or pid <= 0) return error.HostPeerIdentityUnavailable;
