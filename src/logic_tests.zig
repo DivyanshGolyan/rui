@@ -440,6 +440,7 @@ const cores = .{
     .{ "store/rules/row.zig", @import("store/rules/row.zig") },
     .{ "store/rules/rule.zig", @import("store/rules/rule.zig") },
     .{ "store/schema_catalog.zig", @import("store/schema_catalog.zig") },
+    .{ "store/session_mail.zig", @import("store/session_mail.zig") },
     .{ "store/sqlite_cell.zig", @import("store/sqlite_cell.zig") },
     .{ "store/wire/mysql.zig", @import("store/wire/mysql.zig") },
     .{ "store/write_batch.zig", @import("store/write_batch.zig") },
