@@ -19,7 +19,7 @@ pub const find_tools_schema = "{\"type\":\"object\",\"properties\":{\"words\":{\
 pub const stop_action_description = "Stop an Action in your own Session by its decimal Action ID. Returns its final Resolution once it has ended.";
 pub const stop_action_schema = "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"pattern\":\"^[1-9][0-9]*$\",\"maxLength\":19}},\"required\":[\"action\"],\"additionalProperties\":false}";
 
-pub const read_transcript_description = "Read any Rui Session's public transcript, newest first. Omit id to read your own. Outline lines give entry addresses, kinds, people or tools, call notes, result codes, byte sizes and quoted first-line previews (at most 100 bytes). Use before to page older entries. An Action's final Resolution and each value it publishes are entries of kind received; reading never consumes or stops the Action. Open an entry with full and continue its 16 KiB text windows with offset; call entries show the tool name and arguments JSON. Use query for ASCII-case-insensitive word search with quoted snippets; query cannot be combined with full. Private content is never shown.";
+pub const read_transcript_description = "Read any Rui Session's public transcript, newest first. Omit id to read your own. Outline lines give entry addresses, kinds, people or tools, call notes, result codes, byte sizes and quoted first-line previews (at most 100 bytes). Use before to page older entries. An Action's final Resolution and each value it publishes are entries of kind received; reading never consumes or stops the Action. Open an entry with full and continue its 16 KiB text windows with offset; call entries show the tool name and arguments JSON. Use query for ASCII-case-insensitive word search with quoted snippets; query cannot be combined with full. Use diagnostic alone for a safe explanation of a failed entry in your own Session. Private content is never shown.";
 const transcript_kind_schema = blk: {
     var names: []const u8 = "";
     for (std.enums.values(@import("activity_read.zig").Kind), 0..) |kind, index| {
@@ -34,6 +34,7 @@ pub const read_transcript_schema = "{\"type\":\"object\",\"properties\":{" ++
     "\"before\":{\"type\":\"string\",\"description\":\"List entries strictly older than this P or P.O address.\"}," ++
     "\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":16}," ++
     "\"full\":{\"type\":\"string\",\"description\":\"Open entry P.O instead of listing; omit kinds, before and limit.\"}," ++
+    "\"diagnostic\":{\"type\":\"string\",\"description\":\"Entry P.O in your own Session. Omit all other fields.\"}," ++
     "\"offset\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Byte offset, only with full.\"}" ++
     "},\"additionalProperties\":false}";
 
