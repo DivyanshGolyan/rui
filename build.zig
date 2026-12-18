@@ -276,7 +276,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     session_list_client.root_module.link_libc = true;
-    const read_client = product.addSettingsReader(b, "src/client.zig", target);
+    const read_client = product.addClientReader(b, target);
     session_list_client.root_module.addImport("rui_client", read_client);
     const session_list_integration = b.addSystemCommand(&.{"python3"});
     session_list_integration.addFileArg(b.path("tests/integration/session_list_integration.py"));
