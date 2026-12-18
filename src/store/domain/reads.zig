@@ -2339,6 +2339,7 @@ const Historical = struct {
 };
 
 const ForwardedItems = struct {
+    decoded: forwarded_items.Row = undefined,
     items: []activity_facts.Item,
     historical: [page_size]?Historical = @splat(null),
     failed: bool = false,
