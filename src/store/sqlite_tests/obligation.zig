@@ -283,7 +283,10 @@ test "local obligation reconciliation follows inputs and sends changed minima on
     _ = statementWorkSince(database);
     try submitTestMessage(&storage, &tmp, "lone-file", "lone-message", lone.slice(), "work");
     try std.testing.expectEqual(try store_testing.queryU64(&storage, admitted, .{}), try store_testing.queryU64(&storage, saved, .{lone.slice()}));
+    const input_reads = reconcileReadRuns(database);
+    try std.testing.expect(input_reads > 0);
     const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try std.testing.expectEqual(input_reads, reconcileReadRuns(database));
     try std.testing.expectEqual(try store_testing.queryU64(&storage, admitted, .{}), try store_testing.queryU64(&storage, saved, .{lone.slice()}));
     try store_testing.settleItemsForTesting(&storage, &tmp, binding, &.{"{\"type\":\"message\",\"id\":\"lone-answer\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done.\"}]}"}, "Done.");
     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, saved, .{lone.slice()}));
@@ -297,6 +300,11 @@ test "local obligation reconciliation follows inputs and sends changed minima on
     try store_testing.drainPeerMail(&storage);
     const child_admitted = try store_testing.queryU64(&storage, "SELECT admitted_at FROM admission WHERE command_key='tree-message'", .{});
     try std.testing.expectEqual(child_admitted, try store_testing.queryU64(&storage, saved, .{lone.slice()}));
+    _ = statementWorkSince(database);
+    const child_attempt = (try storage.admitNextModelAttempt(.{})).?;
+    try std.testing.expectEqualStrings(child.slice(), &child_attempt.watch.?.session);
+    try std.testing.expect(reconcileReadRuns(database) > 0);
+    try std.testing.expectEqual(child_admitted, try store_testing.queryU64(&storage, saved, .{child.slice()}));
 }
 
 test "a parent drops the deleted child's debt when Stop answers gone after reopen" {

@@ -1049,7 +1049,7 @@ pub fn Plan(comptime T: type) type {
                                 if (moves) {
                                     writer.openedCall(value.opened_call);
                                     reconciled = true;
-                                    switch (if (writer.store.usesSessionMail()) @as(@TypeOf(value.obligation()), .unknown) else value.obligation()) {
+                                    switch (value.obligation()) {
                                         .unchanged => {},
                                         .changed => |change| plan.obligations.add(change),
                                         .unknown => {
