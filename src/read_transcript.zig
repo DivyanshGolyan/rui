@@ -48,6 +48,14 @@ fn render(store: *storage.Store, arena: std.mem.Allocator, session: []const u8, 
     const page = try arena.create(protocol.ActivityFacts);
     var output: std.Io.Writer.Allocating = .init(arena);
     const out = &output.writer;
+    if (arguments.diagnostic) |address| {
+        request.end = address.position;
+        const item = findEntry(store, page, request, address) catch |err| switch (err) {
+            error.EntryNotFound, error.InvalidCursor => return no_diagnostic,
+            else => return err,
+        };
+        return explainEntry(arena, session, item);
+    }
     if (arguments.query) |query| {
         const search = try arena.create(protocol.ActivitySearch);
         search.* = .{ .query = query, .kinds = arguments.kinds, .limit = arguments.limit };
@@ -89,6 +97,24 @@ fn render(store: *storage.Store, arena: std.mem.Allocator, session: []const u8, 
             try arguments.writeContinuation(out, session, last.position, last.ordinal);
         } else try out.writeAll("Start of the Session.\n");
     }
+    return output.written();
+}
+
+const no_diagnostic = "No diagnostic is available for this entry.";
+
+fn explainEntry(arena: std.mem.Allocator, session: []const u8, item: *const protocol.ActivityItem) ![]const u8 {
+    const presentation = @import("failure_presentation.zig");
+    const explanation = switch (item.value) {
+        .turn_ended => |*ended| blk: {
+            if (ended.ending.sign() != .failed or !ended.session.eql(session)) return no_diagnostic;
+            const context: presentation.Context = .{ .timer_update = ended.timer_update, .chatgpt = ended.chatgpt, .legacy_code = ended.code.slice() };
+            break :blk if (ended.diagnostic) |row| presentation.describe(row, context) else presentation.legacy(context);
+        },
+        .tool_result => |*result| presentation.describe(result.diagnostic orelse return no_diagnostic, .{}),
+        else => return no_diagnostic,
+    };
+    var output: std.Io.Writer.Allocating = .init(arena);
+    try explanation.write(&output.writer, .agent);
     return output.written();
 }
 
@@ -967,6 +993,62 @@ test "read_transcript lists skill rows with their facts, size and first line" {
             const line = try outlineLine(arena, output.written(), try std.fmt.allocPrint(arena, "{d}.0 skill at=", .{item.position}));
             try std.testing.expect(std.mem.indexOf(u8, line, try std.fmt.allocPrint(arena, " admission={d} turn={d} ordinal=1 name=\"release-notes\" ", .{ item.value.skill.admission, item.value.skill.turn })) != null);
             try std.testing.expect(std.mem.endsWith(u8, line, try std.fmt.allocPrint(arena, " {d} bytes: \"# Release notes\"", .{text.len})));
+        }
+    }.check);
+}
+
+test "read_transcript diagnostic omits private report text and refuses descendant evidence" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const session = "k7m2qx";
+    var item: protocol.ActivityItem = .{ .position = 42, .ordinal = 0, .at = 1, .value = .{ .turn_ended = .{
+        .session = try .from(session),
+        .turn = 1,
+        .operation = 7,
+        .ending = .failed,
+        .code = try .from("private-sentinel"),
+        .report = .ofMessage("private-sentinel"),
+        .content = null,
+        .timer_update = true,
+        .diagnostic = .{ .subject = .{ .model = .{ .operation = 7, .attempt = 1 } }, .observed_at = 1, .evidence = .{ .primary = .{ .cause = .{ .credential = .read }, .effect = .excluded } } },
+    } } };
+    const result = try explainEntry(arena.allocator(), session, &item);
+    try std.testing.expect(std.mem.indexOf(u8, result, "Timer update") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result, "No model request was sent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result, "private-sentinel") == null);
+    try std.testing.expectEqualStrings(no_diagnostic, try explainEntry(arena.allocator(), "v948er", &item));
+    item.value.turn_ended.diagnostic = null;
+    const legacy = try explainEntry(arena.allocator(), session, &item);
+    try std.testing.expect(std.mem.indexOf(u8, legacy, "private-sentinel") == null);
+    try std.testing.expect(std.mem.indexOf(u8, legacy, "No model request was sent") == null);
+}
+
+test "read_transcript diagnostic reads only the addressed failure in the caller's Store page" {
+    try storage.testing.forEachEngine(struct {
+        fn check(case: *storage.testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var database: storage.Store = undefined;
+            try storage.testing.testingStore(case, &database, &tmp, std.testing.io);
+            defer database.close() catch unreachable;
+            var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer memory.deinit();
+            const arena = memory.allocator();
+            const session = try storage.testing.configureTestSession(&database, "diagnostic-transcript");
+            try storage.testingSubmitMessage(&database, &tmp, "input", "input", session.slice(), "private-sentinel");
+            const binding = (try database.admitNextModelAttempt(.{})).?.permit.binding;
+            const failure: storage.ModelFailure = .{ .uncorrelated = "provider_authentication_backend_failed" };
+            try database.settleModelAttemptFailure(binding, failure.withEvidence(.{ .primary = .{ .cause = .{ .credential = .read }, .effect = .excluded } }), .ordinary, .{});
+            const page = try arena.create(protocol.ActivityFacts);
+            try database.activityPage(&.{ .session = session, .kinds = .initOne(.turn_ended) }, page);
+            try std.testing.expectEqual(1, page.count);
+            const entry = &page.items[0];
+            var args: core.ReadTranscript = .{ .diagnostic = .{ .position = entry.position, .ordinal = entry.ordinal } };
+            const text = try render(&database, arena, session.slice(), &args);
+            try std.testing.expect(std.mem.indexOf(u8, text, "No model request was sent") != null);
+            try std.testing.expect(std.mem.indexOf(u8, text, "private-sentinel") == null);
+            args.diagnostic.?.ordinal = entry.ordinal + 1;
+            try std.testing.expectEqualStrings(no_diagnostic, try render(&database, arena, session.slice(), &args));
         }
     }.check);
 }
