@@ -1332,9 +1332,10 @@ test "store.mysql live content chunks keep each batch within a small max_allowed
         pub const Guards = error{LiveGuard};
         bytes: []u8,
         ids: [2]u64 = undefined,
+        split: bool,
 
-        pub fn step(b: *@This(), r: anytype, _: u32) !TestingAsk {
-            for (&b.ids, 0..) |*id, i| {
+        pub fn step(b: *@This(), r: anytype, ran: u32) !TestingAsk {
+            for (b.ids[ran..], ran..) |*id, i| {
                 @memset(b.bytes, 'a' + @as(u8, @intCast(i)));
                 id.* = try r.identity(.content_id);
                 insertLiveContent(r, id.*, protocol.contentDigest(b.bytes), b.bytes.len);
@@ -1342,14 +1343,20 @@ test "store.mysql live content chunks keep each batch within a small max_allowed
                 const sink = try r.contentSink(id.*, b.bytes.len);
                 try sink.write(b.bytes, 0);
                 sink.close();
+                if (b.split and i == 0) return .round;
             }
             return .commit;
         }
     };
     const entry = try store_core.enter(&storage, .none);
     defer entry.release();
+    var values: Values = .{ .bytes = bytes, .split = false };
+    const passes = storage.testingAccessPasses().*;
+    try std.testing.expectError(error.ContentWriteFailed, TestingScript(Values).run(&entry, &values));
+    try std.testing.expectEqual(passes, storage.testingAccessPasses().*);
+    try std.testing.expect(!storage.engine.inTransaction());
     const before = storage.engine.mysql.state.connection.queries;
-    var values: Values = .{ .bytes = bytes };
+    values.split = true;
     try TestingScript(Values).run(&entry, &values);
     const ids = values.ids;
     try std.testing.expectEqual(before + 3, storage.engine.mysql.state.connection.queries);
