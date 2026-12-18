@@ -93,7 +93,6 @@ const expected = [_]struct { []const u8, Outcome }{
     .{ "session_create_capture(content_id)->content", .content_unavailable },
     .{ "session_inbox(frame_content_id)->content", .content_unavailable },
     .{ "session_inbox(target_ref)->session", .inbox_gone },
-    .{ "session_inbox(source_ref)->session", .inbox_gone },
     .{ "model_call(tool_set_id)->tool_set", .undecided },
     .{ "model_call(turn_id)->turn", .undecided },
     .{ "model_call(resolution_content_id)->content", .content_unavailable },

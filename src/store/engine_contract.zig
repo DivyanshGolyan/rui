@@ -1887,6 +1887,7 @@ fn sh106_a_success_settlement_sends_its_rows_in_declared_rounds(case: *store_tes
     try std.testing.expectEqual(@as(u16, 2), storage.testing_content_work.rounds - rounds);
     try std.testing.expectEqual(@as(u64, 2), shape.access_passes);
     try std.testing.expectEqual(shape.expected(), shape.queries);
+    try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE obligation_since IS NOT NULL", .{}));
     try std.testing.expect(!storage.isFenced());
 }
 
@@ -2395,7 +2396,7 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
-    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    try store_testing.legacyStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     var meter: RoundMeter = .{ .storage = &storage, .checked = !case.rerun };
     var replies: store_testing.ReplyDigest = .init(std.testing.allocator);
@@ -2471,6 +2472,7 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
         std.debug.print("stop budget setup failed: {s}\n", .{@errorName(err)});
         return err;
     };
+    try @import("tests/mail.zig").measureMail(case, &meter);
     try @import("tests/creation.zig").measureCreate(&meter, &replies);
     try @import("tests/creation.zig").measureAgentFinish(case, &meter, &replies);
     try @import("tests/creation.zig").measureStopOrder(case, &meter, &replies);

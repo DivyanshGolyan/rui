@@ -103,7 +103,7 @@ fn SessionFacts(comptime local: bool) type {
             agents_md.pendingCountSql("s.session_ref") ++ " AS agents_md," ++
             agents_md.pendingBytesSql("s.session_ref") ++ " AS agents_md_bytes," ++
             "(SELECT queued_first.admitted_at FROM admission queued_first WHERE queued_first.admission_id=queued.admission_id) AS queued_first_at,queued.earliest_at AS queued_earliest_at," ++
-            "initial.admitted_at AS turn_admitted_at,(s.parent_ref IS NOT NULL OR " ++ @import("session_obligation.zig").hasChildrenSql(local) ++ ") AS tree," ++
+            "initial.admitted_at AS turn_admitted_at," ++ @import("session_obligation.zig").treeSql(local) ++ " AS tree," ++
             "active.operation_id AS operation,active.turn_id,active.first_admission_id,active.input_cutoff,coalesce(state.turn_continues,0)=1 AS continues," ++
             "EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=active.session_ref AND source_stop.selected_turn_id=active.turn_id) AS selected," ++
             "initial.retry_turn_id IS NOT NULL AS retry_start," ++

@@ -367,6 +367,8 @@ pub fn openRaw(path: []const u8) !*c.sqlite3 {
         if (raw) |database| _ = c.sqlite3_close(database);
         return error.StoreOpenFailed;
     }
+    errdefer _ = c.sqlite3_close(raw.?);
+    try sqlite.migrationHash(raw.?, true);
     return raw.?;
 }
 

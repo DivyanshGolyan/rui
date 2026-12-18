@@ -114,6 +114,7 @@ test "a message_agent call of the longest escaped text is read back past one con
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
+    storage.testing_legacy_mail = true;
     defer storage.close() catch unreachable;
 
     const caller = try configureMessagingSession(&storage, "long-caller");
@@ -148,6 +149,7 @@ test "a message_agent call of the longest escaped text is read back past one con
     _ = try storage.sendAgentMessage(input.binding, receiver.slice(), .{});
     try storage.close();
     try testingStore(&storage, &tmp, std.testing.io);
+    storage.testing_legacy_mail = true;
     try store_testing.drainPeerMail(&storage);
     const text_id = try store_testing.sqlite_only.queryU64(&storage, "SELECT content_id FROM admission WHERE session_ref=?1", .{receiver.slice()});
     var reader: content_domain.ContentReader = undefined;
@@ -179,6 +181,7 @@ test "stop and context full propagate through idle children with the original ca
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
+    storage.testing_legacy_mail = true;
     defer storage.close() catch unreachable;
 
     const parent = try configureTestSession(&storage, "tree-parent");
@@ -227,6 +230,7 @@ test "child endings deliver once with their answer and sender; standalone ending
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
+    storage.testing_legacy_mail = true;
     defer storage.close() catch unreachable;
     const parent = try configureTestSession(&storage, "ending-parent");
     const child = try configureTestSession(&storage, "ending-child");
@@ -260,6 +264,7 @@ test "a child receives two distinct parent stops" {
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
+    storage.testing_legacy_mail = true;
     defer storage.close() catch unreachable;
 
     const parent = try configureTestSession(&storage, "repeat-stop-parent");
@@ -317,6 +322,7 @@ test "a child's core call selected before its parent stopped can deliver before 
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
+    storage.testing_legacy_mail = true;
     defer storage.close() catch unreachable;
 
     const parent = try configureTestSession(&storage, "priority-parent");
@@ -349,6 +355,7 @@ test "a child's start_agent call selected before its parent stopped is cancelled
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
+    storage.testing_legacy_mail = true;
     defer storage.close() catch unreachable;
 
     var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
@@ -385,6 +392,7 @@ test "a local stop does not consume mail and stale replay cannot select new work
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
+    storage.testing_legacy_mail = true;
     defer storage.close() catch unreachable;
 
     const parent = try configureTestSession(&storage, "stale-parent");
@@ -593,6 +601,7 @@ test "outbox completion abandons the whole write if either exact guard loses" {
         defer tmp.cleanup();
         var storage: Store = undefined;
         try testingStore(&storage, &tmp, std.testing.io);
+        storage.testing_legacy_mail = true;
         defer storage.close() catch unreachable;
         const session = try tests.configurePeerSender(&storage, "claim-race");
         const binding = try tests.proposeMessageAgent(&storage, &tmp, session.slice(), session.slice(), "hello");
@@ -622,6 +631,7 @@ test "message_agent stops before and after apply keep the real answer and close 
             defer tmp.cleanup();
             var storage: Store = undefined;
             try testingStore(&storage, &tmp, std.testing.io);
+            storage.testing_legacy_mail = true;
             defer storage.close() catch unreachable;
             const caller = try configureMessagingSession(&storage, "stop-caller");
             const target = try configureTestSession(&storage, "stop-target");
@@ -653,6 +663,7 @@ test "message_agent refuses a replaced target and replays the refusal after its 
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
+    storage.testing_legacy_mail = true;
     defer storage.close() catch unreachable;
     const caller = try configureMessagingSession(&storage, "birth-caller");
     const target = try configureTestSession(&storage, "birth-target");
@@ -684,6 +695,7 @@ test "message_agent requires its argument content only until a durable target de
         defer tmp.cleanup();
         var storage: Store = undefined;
         try testingStore(&storage, &tmp, std.testing.io);
+        storage.testing_legacy_mail = true;
         defer storage.close() catch unreachable;
         const caller = try configureMessagingSession(&storage, "loss-caller");
         const binding = try tests.proposeMessageAgent(&storage, &tmp, caller.slice(), caller.slice(), "self");
@@ -709,6 +721,7 @@ test "creation delivery rolls back abort retirement when the answer guard loses"
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
+    storage.testing_legacy_mail = true;
     defer storage.close() catch unreachable;
     const mail = try @import("../tests/creation.zig").postConfigure(&storage);
     try std.testing.expectEqual(.aborted, storage.abortCreate(try command_domain.CreateIdentity.mailKey(&mail), .{}));

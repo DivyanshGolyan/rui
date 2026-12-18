@@ -169,7 +169,7 @@ pub const issued_identities = [_]IssuedIdentity{
     .{ .column = "tool_record_id", .table = "tool_record" },
     .{ .column = "tool_set_id", .table = "tool_set" },
     .{ .column = "inbox_id", .table = "session_inbox" },
-    .{ .column = "outbox_id", .table = "session_outbox" },
+    .{ .column = "outbox_id", .table = "session_mail" },
 };
 const store_columns = blk: {
     const columns: []const Column = &.{
@@ -746,6 +746,7 @@ const written_tables = blk: {
                 .{ .name = "kind", .type = .{ .tag = &.{ "create", "stop", "ending", "input", "event", "owed", "message", "approval", "reply" } } },
                 .{ .name = "inline_value", .type = .{ .bytes = .{ .min = 3, .max = 256 } }, .nullable = true },
                 .{ .name = "content_id", .type = .int, .nullable = true, .range = .{ .min = 1 }, .holds = .value },
+                .{ .name = "delivered", .type = .flag, .nullable = true, .after_stamps = true },
             },
             .primary_key = &.{ "sender_ref", "target_ref", "outbox_id" },
             .uniques = &.{&.{"outbox_id"}},
@@ -781,6 +782,7 @@ const written_tables = blk: {
                 .{ .name = "kind", .type = .{ .tag = &.{ "ending", "input" } } },
                 .{ .name = "frame_content_id", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "since", .type = .int, .range = .{ .min = 1 } },
+                .{ .name = "delivered", .type = .flag, .nullable = true, .after_stamps = true },
             },
             .primary_key = &.{ "target_ref", "target_birth", "source_ref", "source_birth", "turn_id" },
             .foreign_keys = &.{references("frame_content_id", "content", content_reference)},
@@ -935,7 +937,6 @@ const written_tables = blk: {
             },
             .foreign_keys = &.{
                 references("target_ref", "session", session_reference),
-                references("source_ref", "session", session_reference),
                 references("frame_content_id", "content", content_reference),
             },
         },
@@ -1315,8 +1316,8 @@ const written_indexes = [_]Index{
     .{ .name = "command_stop_turn", .table = "command", .columns = &.{"selected_turn_id"} },
     .{ .name = "session_child_since", .table = "session_child", .columns = &.{ "sender_ref", "sender_seq", "retired", "since" } },
     .{ .name = "session_create_command", .table = "session_create", .columns = &.{ "command_key", "target_seq" } },
-    .{ .name = "pending_child_result_order", .table = "pending_child_result", .columns = &.{ "target_ref", "target_birth", "order_id" } },
-    .{ .name = "session_mail_target", .table = "session_mail", .columns = &.{ "target_ref", "sender_ref", "outbox_id" } },
+    .{ .name = "pending_child_result_order", .table = "pending_child_result", .columns = &.{ "delivered", "target_ref", "target_birth", "order_id" } },
+    .{ .name = "session_mail_target", .table = "session_mail", .columns = &.{ "delivered", "target_ref", "sender_ref", "outbox_id" } },
     .{ .name = "session_outbox_pending", .table = "session_outbox", .columns = &.{ "answer", "outbox_id", "sender_ref", "sender_seq", "target_ref", "target_seq" } },
     .{ .name = "session_outbox_target", .table = "session_outbox", .columns = &.{ "answer", "target_ref", "sender_ref", "outbox_id" } },
     .{ .name = "session_inbox_open", .table = "session_inbox", .columns = &.{ "applied_at", "kind", "target_ref", "inbox_id" } },
