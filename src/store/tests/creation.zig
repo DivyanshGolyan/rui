@@ -1739,7 +1739,6 @@ fn mailCreation(case: *testing.Case, source: creation.Source, scenario: enum { c
     defer driver.queue.deinit(std.testing.allocator);
     var hook: creation_mail.Hook = .{ .projection = &receipt, .abort = abort };
     if (stopped) {
-        storage.testing_mail = true;
         const request = try fixtures.completeSessionStop("stop-after-P", parent.slice());
         try std.testing.expectEqual(.pending, storage.stopSession(&request, .{}).accepted.completion);
         try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE kind='stop' AND outbox_id>?1 AND target_birth=?2", .{ posted.id, posted.pair.to.id }));
@@ -1825,6 +1824,11 @@ fn mailCreation(case: *testing.Case, source: creation.Source, scenario: enum { c
 test "creation mail C rollback preserves the request and spends no publication" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
+            try rollback(case, false);
+            try rollback(case, true);
+        }
+
+        fn rollback(case: *testing.Case, converted: bool) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: store.Store = undefined;
@@ -1832,7 +1836,7 @@ test "creation mail C rollback preserves the request and spends no publication" 
             var opened = true;
             defer if (opened) storage.close() catch unreachable;
             const parent = try Ref.from((try testing.configureTestSession(&storage, "parent")).slice());
-            try testing.convertMail(&storage);
+            if (converted) try testing.convertMail(&storage);
             var spec = try fixtures.testingAgentSpec(&.{}, "ask");
             spec.parent.state = .value;
             try spec.parent.value.set(parent.slice());
@@ -1850,13 +1854,15 @@ test "creation mail C rollback preserves the request and spends no publication" 
             opened = false;
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             opened = true;
+            if (converted) try store.activateMailForTesting(&storage);
             try std.testing.expectEqualDeep(posted, (try input.retry(&storage)).join);
             try std.testing.expectEqual(1, try published(&storage));
             try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
             try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM session_received", .{}));
             try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM session_mail WHERE kind='reply'", .{}));
-            try testing.failReadsOf(&storage, "session_child");
+            if (!converted) try testing.failReadsOf(&storage, "session_child");
             try std.testing.expectEqual(1, try driver.deliver(&hook, false, .{}));
+            if (converted) try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM session_child WHERE sender_ref=?1 AND sender_seq=?2 AND child_ref=?3 AND child_seq=?4 AND retired=0 AND since IS NULL", .{ parent.slice(), posted.pair.from.id, @as([]const u8, &posted.pair.to.ref), posted.pair.to.id }));
             try std.testing.expectEqual(2, try published(&storage));
             try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM session WHERE birth_id=?1 AND created_seq=2", .{posted.pair.to.id}));
         }
