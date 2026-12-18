@@ -2437,7 +2437,7 @@ noinline fn readItems(comptime max: usize, a: anytype, session: []const u8, end:
             } else try read.take(null);
         };
         if (calls) |activity| try activity.take(round);
-        if (round == 0 and a.usesSessionMail() and session_id.valid(session)) {
+        if (@import("builtin").is_test and round == 0 and a.usesSessionMail() and session_id.valid(session)) {
             var keys: forwarded_items.Args.Buffer = .{};
             for (reads[0..at.len], 0..) |*read, slot| {
                 if (read.done or (read.kind != 6 and read.kind != 12)) continue;

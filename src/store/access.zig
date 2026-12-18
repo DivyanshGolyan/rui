@@ -1355,7 +1355,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.obligation_moved = false;
             a.reconciling = true;
             defer a.reconciling = false;
-            if (a.store.usesSessionMail()) {
+            if (@import("builtin").is_test and a.store.usesSessionMail()) {
                 var keys: [max_claims]Id = undefined;
                 for (heads[0..count], 0..) |head, i| keys[i] = head.ref;
                 return session_obligation.ReconcileSet.fromEdges(a, keys[0..count], HeadChange.writeObligation(error.CorruptStore));

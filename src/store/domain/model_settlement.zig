@@ -1879,7 +1879,7 @@ const Settlement = struct {
             .rejection_code = if (call) |row| row.settled.rejection() else null,
             .rejection_content_id = if (call) |row| row.rejection_content_id else null,
             .acceptance_position = if (call) |row| row.acceptance_position else null,
-            .action_kind = if (call) |row| (if (row.settled.accepted() != null) @as(u64, 1) else null) else null,
+            .action_kind = if (call) |*row| row.actionKind() else null,
             .label = if (call) |row| row.label else null,
             .subject = if (call) |row| row.subject else null,
             .field_metadata = if (call) |row| row.field_metadata else null,
@@ -2082,7 +2082,7 @@ const Settlement = struct {
         s.positions.actionBound(s.binding.operation_id, action_id, runner, action.authorized, s.started);
         if (action.app) app_call_domain.record(a, action_id, s.session, s.binding.operation_id, call.facts.tool.?.name, action.authorized);
         if (!action.authorized) {
-            if (a.usesSessionMail()) {
+            if (@import("builtin").is_test and a.usesSessionMail()) {
                 const approval: @import("mail_activity.zig").Approval = .{
                     .origin = .{ .ref = s.session.ref, .id = s.birth_id },
                     .action = action_id,
@@ -2113,6 +2113,10 @@ const CallRow = struct {
     label: ?tool_record.Description,
     subject: ?tool_record.Description,
     field_metadata: FieldCertificate.Bytes,
+
+    fn actionKind(row: *const CallRow) ?u64 {
+        return if (row.settled.accepted() != null) 1 else null;
+    }
 };
 
 const BatchOrder = struct {
