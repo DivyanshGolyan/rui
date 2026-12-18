@@ -5,6 +5,7 @@ const terminal = @import("terminal.zig");
 const disclosure = @import("widgets/disclosure.zig");
 const Caps = terminal.Caps;
 const provider_route = @import("provider_route.zig");
+const tui_settle = @import("tui_settle.zig");
 const session_list = @import("session_list.zig");
 const model_catalog = @import("model_catalog.zig");
 const vaxis = @import("vaxis");
@@ -518,6 +519,11 @@ fn notifyReader(raw: *anyopaque, io: std.Io) void {
 fn reportSettled(raw: *anyopaque, fence: u16) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     try self.attention.settled(fence);
+}
+
+fn explainSettle(raw: *anyopaque, explanation: tui_settle.Explanation) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    try self.attention.held(explanation);
 }
 
 fn appReaderWake(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
@@ -1976,7 +1982,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
         .interrupted = interrupted,
     };
     self.root = .{ .settings_control = self.app_settings_line.widget(), .settings_activate = OverviewLines.Settings.activate, .main_presentation = .{ .context = self, .close = closeMainPresentation }, .presentation_hold = .{ .context = self, .held = prepareFrame }, .pointer_free = .{ .context = self, .free = appPointerFree }, .list_entered = .{ .context = self, .entered = appListEntered }, .frame_drawn = .{ .context = self, .drawn = frameDrawn }, .overview = self.widget(), .overview_keys = .{ .context = self, .take = appKey, .takes_text = takesListText }, .search = &self.search, .list = self.listWidget(), .settings_page = .{ .backend = self.settingsBackend(), .version = @import("build_identity.zig").version() }, .input = .{ .area = .list, .layer = if (options.sign_in) .{ .sign_in = .{ .over = .main } } else .main } };
-    if (init.environ_map.get("RUI_TEST_SETTLE") != null) self.root.settle = .{ .context = self, .report = reportSettled };
+    if (init.environ_map.get("RUI_TEST_SETTLE") != null) self.root.settle = .{ .context = self, .report = reportSettled, .explain = explainSettle };
     self.sign_in = .{ .clipboard = &self.clipboard, .init = init, .activate = hooks.activate, .ready = hooks.ready, .scratch = hooks.scratch, .userdata = self, .on_done = signedIn, .on_named = addNamed, .on_close = closeSignIn, .caps = &self.caps };
     try self.sign_in.open(options.selectors, options.store);
     self.root.sign_in = self.sign_in.widget();

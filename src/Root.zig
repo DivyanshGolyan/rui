@@ -97,7 +97,7 @@ presentation_hold: ?struct { context: *anyopaque, held: *const fn (*anyopaque, u
 pointer_free: ?struct { context: *anyopaque, free: *const fn (*anyopaque, *vxfw.EventContext) anyerror!void } = null,
 frame_drawn: ?struct { context: *anyopaque, drawn: *const fn (*anyopaque, ?chat_open.Visit) void } = null,
 list_entered: ?struct { context: *anyopaque, entered: *const fn (*anyopaque, bool) anyerror!void } = null,
-settle: ?struct { state: tui_settle.State = .{}, context: *anyopaque, report: *const fn (*anyopaque, u16) anyerror!void } = null,
+settle: ?struct { state: tui_settle.State = .{}, context: *anyopaque, report: *const fn (*anyopaque, u16) anyerror!void, explain: *const fn (*anyopaque, tui_settle.Explanation) anyerror!void } = null,
 
 overview: vxfw.Widget,
 overview_keys: ?Keys = null,
@@ -614,9 +614,17 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
 fn routeInput(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (routed == .focus_out and self.input.signInOpen() and self.input.settingsOpen()) return self.sign_in.?.handleEvent(ctx, routed);
-    if (self.settle) |*settle| if (routed == .key_press and settle.state.take(routed.key_press.codepoint)) {
-        ctx.consumeEvent();
-        return;
+    if (self.settle) |*settle| if (routed == .key_press) switch (settle.state.take(routed.key_press.codepoint)) {
+        .other => {},
+        .fence => {
+            ctx.consumeEvent();
+            return;
+        },
+        .probe => {
+            try settle.explain(settle.context, settle.state.explanation());
+            ctx.consumeEvent();
+            return;
+        },
     };
     if (self.switching != null and self.input.onMain() and !self.input.inPaste()) {
         if (try self.routeSwitchControl(ctx, routed)) return;
