@@ -16,13 +16,21 @@ pub const Approval = struct {
     ordinal: u64,
     position: u64,
     at: u64,
+    tool: @import("../../activity_read.zig").CallText.Tool,
+    server: ?@import("../../activity_read.zig").CallText.Server,
     label: ?Description,
     subject: ?Description,
     fields: [3]?u64,
     certificate: @import("../../activity_read.zig").FieldCertificate.Bytes,
 
+    pub fn serverName(bytes: []const u8) !?@import("../../activity_read.zig").CallText.Server {
+        return if (bytes.len == 0) null else try @import("../../activity_read.zig").CallText.Server.from(bytes);
+    }
+
     pub fn validate(self: *const Approval) !void {
         if (!session_id.valid(&self.origin.ref) or !validId(self.origin.id) or !validId(self.action) or !validId(self.operation) or !validId(self.position) or !validId(self.at)) return error.CorruptStore;
+        const name = @import("../../activity_read.zig").FieldCertificate.read(&self.certificate, 0);
+        if (self.tool.len != name.length or !@import("std").mem.eql(u8, &@import("../../content_string.zig").digest(self.tool.slice()), &name.digest)) return error.CorruptStore;
         for (self.fields) |field| if (!validId(field orelse return error.CorruptStore)) return error.CorruptStore;
     }
 

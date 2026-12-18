@@ -81,6 +81,7 @@ pub const Hook = struct {
 const Selection = struct {
     buffer: [key.max_bytes]u8 = undefined,
     command: Stop = undefined,
+    cancellations: commands.CancellationBatch = undefined,
     cause: mail_value.StopCause,
     next: ?Stop.rounds.At = null,
 
@@ -89,7 +90,7 @@ const Selection = struct {
         self.* = .{ .cause = try mail_value.StopCause.decode(item.value.small) };
         const target = &item.address.pair.to;
         const effect = try std.fmt.bufPrint(&self.buffer, key.reserved_prefix ++ "stop/{d}/{d}", .{ target.id, item.address.id });
-        self.command = .{ .input = .{ .session = &target.ref, .key = effect, .digest = undefined } };
+        self.command = .{ .input = .{ .scratch = &self.cancellations, .session = &target.ref, .key = effect, .digest = undefined } };
         std.crypto.hash.sha2.Sha256.hash(effect, &self.command.input.digest, .{});
     }
 

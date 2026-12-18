@@ -416,6 +416,14 @@ test "Session mail ending before clear, direct wake and quiet parent Stop across
                 try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_outbox", .{}));
                 try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail", .{}));
                 try compare(&storage, &sessions, "after clear");
+                var request: @import("../../protocol.zig").ActivityPage = .{ .kinds = .initMany(&.{.turn_ended}) };
+                try request.session.set(root.slice());
+                const page = try @import("../Store.zig").activityPageForTesting(&storage, request);
+                try std.testing.expectEqual(1, page.count);
+                const fact = page.items[0].value.turn_ended;
+                try std.testing.expectEqualStrings(child.slice(), fact.session.slice());
+                try std.testing.expectEqual(model.turn_id, fact.turn);
+                try std.testing.expectEqual(model.operation_id, fact.operation);
             }
         }
     }.run);
@@ -555,6 +563,10 @@ test "Session mail claimed Message reply completes archive while the child endin
             try hop(&storage, child.slice(), parent.slice(), &tree, false);
             try std.testing.expectEqual(.archived, (try storage.inspectSessionForTesting(parent.slice())).archive_state);
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session s JOIN pending_child_result p ON s.session_ref=p.target_ref AND s.obligation_since=p.since", .{}));
+            const compared = try fixtures.compareWorkForTesting(&storage, parent.slice());
+            try compared.status;
+            try std.testing.expect(compared.staged.inputs.latest.?.stop_remaining);
+            try std.testing.expectEqual(try count(&storage, "SELECT since FROM pending_child_result", .{}), compared.staged.inputs.owed_since.?);
             try std.testing.expectError(error.InjectedCommitFailure, drain(&storage, target, .{ .before_commit = true }));
             try storage.close();
             opened = false;
@@ -683,6 +695,17 @@ test "Session mail approval survives origin replacement and positions history wi
             try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM admission WHERE session_ref<>?1", .{child.slice()}));
             try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail", .{}));
             try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM action_operation WHERE authorized=1", .{}));
+            try testing.exec(&storage, "UPDATE action_operation SET approval_position=NULL WHERE session_ref=?1", .{child.slice()});
+            var request: @import("../../protocol.zig").ActivityPage = .{ .kinds = .initMany(&.{.approval_requested}) };
+            try request.session.set(root.slice());
+            const page = try @import("../Store.zig").activityPageForTesting(&storage, request);
+            try std.testing.expectEqual(2, page.count);
+            for (page.items[0..page.count]) |*item| {
+                const fact = &item.value.approval_requested;
+                try std.testing.expectEqualStrings(child.slice(), fact.session.slice());
+                try std.testing.expectEqual(binding.operation_id, fact.operation);
+                try std.testing.expect(fact.tool != null and fact.description != null);
+            }
         }
     }.run);
 }

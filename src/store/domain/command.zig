@@ -1253,7 +1253,7 @@ const ending_facts = rsql.Read(.{
 });
 
 const closing = rsql.Read(.{
-    .sql = "SELECT s.birth_id,s.parent_ref,s.parent_seq,t.outcome_at,m.admitted_at," ++ ending_columns ++
+    .sql = "SELECT s.birth_id,s.parent_ref,s.parent_seq,t.operation_id,t.outcome_at,m.admitted_at," ++ ending_columns ++
         "FROM turn t JOIN session s ON s.session_ref=t.session_ref JOIN admission m ON m.session_ref=t.session_ref AND m.admission_id=t.first_admission_id " ++ content_domain.Field.join("c", "t.outcome_content_id") ++
         "WHERE t.turn_id=?1 AND t.session_ref=?2 AND t.outcome_code IS NOT NULL",
     .Args = struct { turn_id: u64, sender: []const u8 },
@@ -1261,6 +1261,7 @@ const closing = rsql.Read(.{
         birth_id: rsql.Positive,
         parent_ref: ?Bounded(session_id.bytes),
         parent_seq: ?rsql.Positive,
+        operation_id: rsql.Positive,
         outcome_at: rsql.Positive,
         admitted_at: rsql.Positive,
         outcome_code: Bounded(outcome_code.max_bytes),
@@ -1277,15 +1278,16 @@ const closing = rsql.Read(.{
     .cardinality = .one,
 });
 
-const FrozenResult = struct {
+pub const FrozenResult = struct {
     origin: protocol.Birth,
+    operation: u64,
     turn: u64,
     at: u64,
     since: u64,
     facts: OutcomeFacts,
 
     pub fn validate(self: *const FrozenResult) !void {
-        if (!session_id.valid(&self.origin.ref) or !validId(self.origin.id) or !validId(self.turn) or !validId(self.at) or !validId(self.since)) return error.CorruptStore;
+        if (!session_id.valid(&self.origin.ref) or !validId(self.origin.id) or !validId(self.turn) or !validId(self.operation) or !validId(self.at) or !validId(self.since)) return error.CorruptStore;
         const f = &self.facts;
         if (f.outcome_content_id) |id| if (!validId(id)) return error.CorruptStore;
         if ((f.digest == null) != (f.byte_length == null) or (f.digest != null and f.outcome_content_id == null)) return error.CorruptStore;
@@ -1304,7 +1306,7 @@ pub const Publication = struct {
 
     pub fn freeze(self: *Publication, sender: [session_id.bytes]u8, turn: u64, row: *const Read.Row) !bool {
         const parent = row.parent_ref orelse return false;
-        var value: FrozenResult = .{ .origin = .{ .ref = sender, .id = row.birth_id.get() }, .turn = turn, .at = row.outcome_at.get(), .since = row.admitted_at.get(), .facts = undefined };
+        var value: FrozenResult = .{ .origin = .{ .ref = sender, .id = row.birth_id.get() }, .turn = turn, .operation = row.operation_id.get(), .at = row.outcome_at.get(), .since = row.admitted_at.get(), .facts = undefined };
         inline for (comptime std.meta.fieldNames(OutcomeFacts)) |name| @field(value.facts, name) = @field(row, name);
         try value.validate();
         var arena: std.heap.FixedBufferAllocator = .init(&self.buf);
