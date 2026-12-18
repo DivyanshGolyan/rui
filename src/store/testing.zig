@@ -639,10 +639,45 @@ pub fn deliverChildEndingBound(storage: *Store, turn_id: u64, captured: ?*const 
     return receipt == .applied;
 }
 
+const peer = @import("domain/peer.zig");
+const MessageCapture = @import("domain/skills.zig").MessageCapture;
+
+pub fn applyMessage(storage: *Store, mail: *const peer.Envelope, captured: ?*const MessageCapture, faults: store_core.Faults) !peer.Receipt {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const text = try storage.readPeerMessage(arena.allocator(), mail);
+    return storage.receiveAgentMessage(mail, text, captured, faults);
+}
+
+fn finishMessage(storage: *Store, mail: *const peer.Envelope, captured: ?*const MessageCapture) !bool {
+    if (try storage.readReceipt(mail) == null) try std.testing.expectEqual(.applied, try applyMessage(storage, mail, captured, .{}));
+    const receipt = try storage.readReceipt(mail) orelse return error.ExpectedReceipt;
+    try std.testing.expect(try storage.recordReceipt(receipt, .{}));
+    return receipt.reply.accepted;
+}
+
+pub fn sendMessage(storage: *Store, binding: action_domain.ActionAttemptBinding, target: []const u8, captured: ?*const MessageCapture) !bool {
+    const sent = try storage.sendAgentMessage(binding, target, .{});
+    const mail = try storage.nextDeliveryOnPair(sent.queued) orelse return error.ExpectedMessage;
+    try std.testing.expectEqual(sent.queued.id, mail.row.outbox_id.get());
+    return finishMessage(storage, &mail, captured);
+}
+
 pub fn drainPeerMail(storage: *Store) !void {
     while (try storage.nextDelivery()) |mail| switch (mail.row.kind) {
         .stop => try deliverStop(storage, &mail),
-        .message => return error.CorruptStore,
+        .create => switch (storage.receiveCreateMail(&mail, .{})) {
+            .applied, .replayed => try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{})),
+            else => return error.CanonicalStoreFailure,
+        },
+        .message => _ = try finishMessage(storage, &mail, null),
+        .approval => {
+            switch (try storage.receiveApproval(&mail, .{})) {
+                .applied, .replayed, .gone => {},
+                else => return error.ExpectedReceipt,
+            }
+            try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
+        },
         .ending, .input, .event, .owed => {
             try std.testing.expectEqual(.applied, try storage.receiveEnding(&mail, null, .{}));
             try std.testing.expect(try storage.acknowledgeDelivery(&mail, .{}));
@@ -661,7 +696,6 @@ pub fn deliverStop(storage: *Store, mail: *const @import("domain/peer.zig").Enve
 pub fn exec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
     _ = fixtureText(sql);
     if (storage.engine == .mysql) try mysql_testing.exec(storage, sql, args) else try sqliteExec(storage.sqliteDatabase(), sql, args);
-    if (comptime !std.mem.startsWith(u8, sql, "SELECT")) storage.links().forget();
     if (comptime editsItems(sql)) try syncItemEntries(storage);
     if (comptime editsEffort(sql)) try forgetEffort(storage);
     if (comptime !std.mem.startsWith(u8, sql, "SELECT")) try rederiveHeads(storage);
@@ -932,7 +966,6 @@ pub fn withoutForeignKeys(storage: *Store, comptime sql: [:0]const u8, args: any
 }
 
 pub fn handDelete(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
-    storage.links().forget();
     if (storage.engine == .mysql) return mysql_testing.execWithoutForeignKeys(storage, sql, args);
     return sqlite_only.withoutForeignKeys(storage, sql, args);
 }
@@ -965,7 +998,6 @@ pub const sqlite_only = struct {
     }
 
     pub fn exec(storage: *Store, sql: [:0]const u8, args: anytype) !void {
-        storage.links().forget();
         try sqliteExec(storage.sqliteDatabase(), sql, args);
         if (std.mem.indexOf(u8, sql, "SET parent_ref") != null) try rederiveHeads(storage);
     }

@@ -31,7 +31,16 @@ pub const Key = struct {
     }
 };
 
-pub const Source = enum { configure, message, attached_agent, standalone_agent };
+pub const Source = enum {
+    configure,
+    message,
+    attached_agent,
+    standalone_agent,
+
+    pub fn agent(source: Source) bool {
+        return source == .attached_agent or source == .standalone_agent;
+    }
+};
 pub const Action = struct {
     action_id: u64,
     parent_operation_id: u64,
@@ -253,6 +262,15 @@ const read_command = rsql.Read(.{
 
 pub const Command = read_command.Row;
 
+const read_choice = rsql.Read(.{
+    .sql = "SELECT choice_model AS model,choice_connection AS provider FROM session_create" ++ by_key,
+    .Args = Lookup,
+    .Row = struct { model: ?Model, provider: ?connection.Name },
+    .cardinality = .one,
+});
+
+pub const Choice = read_choice.Row;
+
 pub const Inquiry = struct {
     command_key: []const u8,
     source: Source,
@@ -348,20 +366,26 @@ const read_occupied = rsql.Read(.{
     .sql = "SELECT EXISTS(SELECT 1 FROM session WHERE session_ref=?1) OR " ++
         "EXISTS(SELECT 1 FROM session_state WHERE session_ref=?1) OR EXISTS(SELECT 1 FROM session_revision WHERE session_ref=?1) OR " ++
         "EXISTS(SELECT 1 FROM admission WHERE session_ref=?1) OR EXISTS(SELECT 1 FROM context_capture WHERE session_ref=?1) OR " ++
-        "EXISTS(SELECT 1 FROM conversation_entry WHERE session_ref=?1) AS taken",
-    .Args = struct { target: []const u8 },
-    .Row = struct { taken: bool },
+        "EXISTS(SELECT 1 FROM conversation_entry WHERE session_ref=?1) AS taken," ++
+        "EXISTS(SELECT 1 FROM session s JOIN session_state h ON h.session_ref=s.session_ref " ++
+        "JOIN session_revision v ON v.session_ref=s.session_ref AND v.revision=1 " ++
+        "WHERE s.session_ref=?1 AND s.created_seq=?2 AND v.command_key=?3) AS installed," ++
+        "(SELECT content_id FROM admission WHERE session_ref=?1 AND command_key=?3 AND source_kind IS NOT NULL) AS task",
+    .Args = struct { target: []const u8, seq: u64, command_key: []const u8 },
+    .Row = struct { taken: bool, installed: bool, task: ?u64 },
     .cardinality = .one,
 });
 
 pub const Occupied = read_occupied.Row;
 
-pub fn readOccupied(a: anytype, key: *const Key, out: *Occupied) void {
-    a.read(read_occupied, .{ .target = key.child() }, out);
+pub fn readOccupied(a: anytype, key: *const Key, command: *const Command, out: *Occupied) void {
+    a.read(read_occupied, .{ .target = key.child(), .seq = key.target.seq, .command_key = command.command_key.slice() }, out);
 }
 
-pub fn readCommand(a: anytype, key: Key, out: *Command) !void {
-    a.read(read_command, try lookup(key), out);
+pub fn readCommand(a: anytype, key: Key, out: *Command, choice: ?*Choice) !void {
+    const args = try lookup(key);
+    a.read(read_command, args, out);
+    if (choice) |saved| a.read(read_choice, args, saved);
 }
 
 const read_request = blk: {
@@ -497,14 +521,18 @@ pub const Frozen = struct {
     task: ?content_parts.Saved,
 };
 
+pub fn matchesCommand(command: *const Command, row: anytype) bool {
+    if (!command.command_key.eql(row.command_key.slice())) return false;
+    inline for (.{ "source", "input_digest", "task_content_id", "action_id", "parent_operation_id", "turn_id" }) |field| {
+        if (!std.meta.eql(@field(command, field), @field(row, field))) return false;
+    }
+    return true;
+}
+
 pub fn freeze(a: anytype, arena: std.mem.Allocator, key: Key, command: *const Command) !Frozen {
     const loading = try load(a, arena, key);
     try a.run();
-    const row = &loading.row;
-    if (!command.command_key.eql(row.command_key.slice())) return error.CorruptStore;
-    inline for (.{ "source", "input_digest", "task_content_id", "action_id", "parent_operation_id", "turn_id" }) |field| {
-        if (!std.meta.eql(@field(command, field), @field(row, field))) return error.CorruptStore;
-    }
+    if (!matchesCommand(command, &loading.row)) return error.CorruptStore;
     try loading.readContent(a);
     try a.run();
     const request = try arena.create(Request);
@@ -512,16 +540,21 @@ pub fn freeze(a: anytype, arena: std.mem.Allocator, key: Key, command: *const Co
     return .{ .request = request, .task = loading.task };
 }
 
-fn decode(key: Key, row: *const read_request.Row, captures: []const Capture) !Request {
-    const agent = row.source == .attached_agent or row.source == .standalone_agent;
-    if (row.capture_count != captures.len or (row.source == .configure and row.capture_count != 0) or
-        (row.source == .configure) != (row.task_content_id == null) or (row.catalog_content_id == null) != (row.instruction_entry_content_id == null) or
+pub fn checkBinding(row: anytype) !void {
+    const agent = row.source.agent();
+    if ((row.source == .configure) != (row.task_content_id == null) or row.task_content_id == 0 or
         agent != (row.action_id != null) or agent != (row.parent_operation_id != null) or agent != (row.turn_id != null) or
-        (row.choice_model == null) != (row.choice_connection == null) or (!agent and row.choice_model != null)) return error.CorruptStore;
+        row.action_id == 0 or row.parent_operation_id == 0 or row.turn_id == 0) return error.CorruptStore;
+}
+
+fn decode(key: Key, row: *const read_request.Row, captures: []const Capture) !Request {
+    try checkBinding(row);
+    if (row.capture_count != captures.len or (row.source == .configure and row.capture_count != 0) or
+        (row.catalog_content_id == null) != (row.instruction_entry_content_id == null) or
+        (row.choice_model == null) != (row.choice_connection == null) or (!row.source.agent() and row.choice_model != null)) return error.CorruptStore;
     if (row.workspace.len == 0 or row.model.len == 0 or row.workspace_key == 0 or row.workspace_key > key.target.seq or row.tool_set_id == 0 or
         row.loaded_tool_set_id == 0 or row.app_tool_set_id == 0 or row.compaction_trigger == 0 or
-        row.catalog_content_id == 0 or row.instruction_entry_content_id == 0 or row.task_content_id == 0 or
-        row.action_id == 0 or row.parent_operation_id == 0 or row.turn_id == 0) return error.CorruptStore;
+        row.catalog_content_id == 0 or row.instruction_entry_content_id == 0) return error.CorruptStore;
     if (row.creator_ref) |*ref| if (!session_id.valid(ref.slice())) return error.CorruptStore;
     if (row.app_lane) |*ref| if (!session_id.valid(ref.slice())) return error.CorruptStore;
     if (row.label) |label| if (label.len == 0) return error.CorruptStore;

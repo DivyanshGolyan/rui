@@ -2,6 +2,8 @@ const std = @import("std");
 
 pub const max_skill_bytes = 1024 * 1024;
 
+pub const max_entries = 4096;
+
 pub const max_name_bytes = 64;
 
 pub fn validName(name: []const u8) bool {

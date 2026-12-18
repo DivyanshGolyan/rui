@@ -1548,31 +1548,10 @@ const NativeTurn = struct {
     pub noinline fn deliverOnePeerMessage(self: *NativeTurn) error{Fence}!bool {
         const store = self.run.shared.store;
         const mail = (store.nextDelivery() catch |err| return self.deliveryFailure(err)) orelse return false;
-        const faults = self.run.shared.probes.storeFaults(.action_result);
-        var arena: std.heap.ArenaAllocator = .init(self.run.shared.allocator);
-        defer arena.deinit();
-        const receipt = switch (mail.row.kind) {
-            .stop => store.receiveStop(&mail, faults),
-            .message => return self.deliveryFailure(error.CorruptStore),
-            .ending, .input, .event, .owed => blk: {
-                const answer = if (mail.ending) |*ending| ending.answer else null;
-                const captured: ?store_module.MessageCapture = if (answer) |reference|
-                    session_skills.bindTo(arena.allocator(), self.run.shared.io, store, mail.target(), .{ .stored = .{ .store = store, .reference = reference } }) catch |err| switch (err) {
-                        error.OutOfMemory => return false,
-                        else => return self.deliveryFailure(err),
-                    }
-                else
-                    null;
-                break :blk store.receiveEnding(&mail, if (captured) |*value| value else null, faults) catch |err| return self.deliveryFailure(err);
-            },
+        return deliverPeerMessage(self.run, &mail) catch |err| switch (err) {
+            error.OutOfMemory => false,
+            else => self.deliveryFailure(err),
         };
-        switch (receipt) {
-            .applied => if (mail.row.kind == .stop) self.run.shared.lifecycle.noteControlsChanged(),
-            .replayed, .gone => {},
-            .deferred => return false,
-            .conflict, .infrastructure_failure => return self.deliveryFailure(error.CanonicalStoreFailure),
-        }
-        return store.acknowledgeDelivery(&mail, faults) catch |err| self.deliveryFailure(err);
     }
 
     fn deliveryFailure(self: *NativeTurn, err: anyerror) error{Fence} {
@@ -2546,7 +2525,6 @@ noinline fn runNextCoreAction(run: *Run, capacity: DispatchCapacity, attempts: a
         .read_image => |call| if (images) |calls| calls.admit(attempts, toolResults(run), call) else .retry_later,
         .github_pr_watch => |call| if (watches) |calls| calls.admit(attempts, toolResults(run), call) else .retry_later,
         .timer => |call| if (timers) |calls| calls.admit(attempts, run.shared.allocator, run.shared.io, call) else .retry_later,
-        .forward => |id| runSessionForward(run, id),
         .auto_deny => |decision| runMessageDecline(run, decision.action_id, decision.session.slice()),
         .unavailable_arguments => |call| runUnavailableArguments(run, call),
         .action => |*input| switch (input.tool) {
@@ -2585,63 +2563,65 @@ noinline fn runMessageDecline(run: *Run, action_id: u64, session: []const u8) ex
     }
 }
 
-noinline fn runSessionForward(run: *Run, inbox_id: u64) execution_turn.Admission {
-    _ = run.shared.store.deliverSessionForward(inbox_id, run.shared.probes.storeFaults(.action_result)) catch |err| {
-        run.shared.lifecycle.fenceDispatch("session forward", err);
-        return .retry_later;
+noinline fn deliverPeerMessage(run: *Run, mail: *const store_module.Delivery) !bool {
+    const store = run.shared.store;
+    const faults = run.shared.probes.storeFaults(.action_result);
+    var arena: std.heap.ArenaAllocator = .init(run.shared.allocator);
+    defer arena.deinit();
+    const receipt = switch (mail.row.kind) {
+        .stop => store.receiveStop(mail, faults),
+        .approval => try store.receiveApproval(mail, faults),
+        .create => store.receiveCreateMail(mail, faults),
+        .message => blk: {
+            if (try store.readReceipt(mail)) |saved| return store.recordReceipt(saved, faults);
+            const text = try store.readPeerMessage(arena.allocator(), mail);
+            const captured = try session_skills.bindTo(arena.allocator(), run.shared.io, store, mail.target(), .{ .bytes = text });
+            break :blk try store.receiveAgentMessage(mail, text, if (captured) |*value| value else null, faults);
+        },
+        .ending, .input, .event, .owed => blk: {
+            const answer = if (mail.ending) |*ending| ending.answer else null;
+            const captured = if (answer) |reference|
+                try session_skills.bindTo(arena.allocator(), run.shared.io, store, mail.target(), .{ .stored = .{ .store = store, .reference = reference } })
+            else
+                null;
+            break :blk try store.receiveEnding(mail, if (captured) |*value| value else null, faults);
+        },
     };
-    return .admitted;
+    switch (receipt) {
+        .applied => if (mail.row.kind == .stop) run.shared.lifecycle.noteControlsChanged(),
+        .replayed, .gone => {},
+        .deferred => return false,
+        .conflict, .infrastructure_failure => return error.CanonicalStoreFailure,
+    }
+    return store.acknowledgeDelivery(mail, faults);
 }
 
 noinline fn runMessageAgent(run: *Run, input: *const store_module.CoreActionInput) execution_turn.Admission {
-    const arguments_bytes = run.shared.allocator.alloc(u8, std.math.cast(usize, input.arguments.reference.length) orelse return .retry_later) catch return .retry_later;
-    defer run.shared.allocator.free(arguments_bytes);
-    run.shared.store.readCoreArguments(input, arguments_bytes) catch |err| {
-        run.shared.lifecycle.fenceDispatch("core tool input", err);
+    var arena: std.heap.ArenaAllocator = .init(run.shared.allocator);
+    defer arena.deinit();
+    const store = run.shared.store;
+    const message = store.decodeAgentMessage(arena.allocator(), input.arguments) catch |err| {
+        if (err != error.OutOfMemory) run.shared.lifecycle.fenceDispatch("core tool input", err);
         return .retry_later;
     };
-    var source: tools.core_tools.SliceSource = .{ .bytes = arguments_bytes };
-    const Text = struct {
-        list: std.ArrayList(u8) = .empty,
-        allocator: std.mem.Allocator,
-
-        pub fn writeAll(self: *@This(), bytes: []const u8) !void {
-            try self.list.appendSlice(self.allocator, bytes);
-        }
-    };
-    var text: Text = .{ .allocator = run.shared.allocator };
-    defer text.list.deinit(run.shared.allocator);
-    const check = tools.core_tools.checkMessageAgent(&source, &text) catch |err| switch (err) {
-        error.OutOfMemory => return .retry_later,
-        else => {
-            run.shared.lifecycle.fenceDispatch("core tool input", err);
-            return .retry_later;
-        },
-    };
-    const arguments = switch (check) {
-        .accepted => |accepted| accepted,
-        .rejected => {
-            run.shared.lifecycle.fenceDispatch("core tool input", error.CorruptStore);
-            return .retry_later;
-        },
-    };
-    var arena_state: std.heap.ArenaAllocator = .init(run.shared.allocator);
-    defer arena_state.deinit();
-    const captured = session_skills.bindTo(arena_state.allocator(), run.shared.io, run.shared.store, arguments.id.slice(), .{ .bytes = text.list.items }) catch |err| switch (err) {
-        error.OutOfMemory => return .retry_later,
-        else => {
-            run.shared.lifecycle.fenceDispatch("core tool command", err);
-            return .retry_later;
-        },
-    };
-    _ = run.shared.store.deliverAgentMessageBound(input.binding, arguments.id.slice(), text.list.items, if (captured) |*value| value else null, run.shared.probes.storeFaults(.action_result)) catch |err| switch (err) {
+    const sent = store.sendAgentMessage(input.binding, message.id.slice(), run.shared.probes.storeFaults(.action_result)) catch |err| switch (err) {
         error.StaleActionAttemptBinding => return .admitted,
         else => {
             run.shared.lifecycle.fenceDispatch("core tool command", err);
             return .retry_later;
         },
     };
+    if (sent == .queued) deliverThrough(run, sent.queued) catch |err| {
+        if (err != error.OutOfMemory) run.shared.lifecycle.fenceDispatch("Session delivery", err);
+    };
     return .admitted;
+}
+
+fn deliverThrough(run: *Run, address: @FieldType(store_module.SendResult, "queued")) !void {
+    for (0..execution_turn.peer_delivery_limit) |_| {
+        const mail = try run.shared.store.nextDeliveryOnPair(address) orelse return;
+        if (!try deliverPeerMessage(run, &mail) or mail.row.outbox_id.get() == address.id) return;
+    }
 }
 
 noinline fn runFindTools(run: *Run, input: *const store_module.CoreActionInput) execution_turn.Admission {
@@ -6279,6 +6259,67 @@ test "no-work admission restores only its temporary custody reservation" {
             try checkSlotCustodyAgreement(run.slots.entries(), &execution_state.custody, null);
         }
     }
+}
+
+fn configureSkillTarget(storage: *store_module.Store, tmp: *std.testing.TmpDir) !protocol.Bounded(protocol.max_session_bytes) {
+    const io = std.testing.io;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try tmp.dir.createDirPath(io, ".git");
+    const directory = ".agents/skills/demo";
+    try @import("skills.zig").fixtureSkill(tmp.dir, directory, "demo", "Test skill");
+    var buffer: [protocol.max_workspace_bytes]u8 = undefined;
+    const workspace = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    var config = try store_module.testingCompleteConfiguration("pump-target", "", workspace, "model-a");
+    const initial = try session_skills.captureInitial(arena.allocator(), std.testing.allocator, io, workspace, null);
+    return (try storage.configureWithInitialSkills(&config, null, initial, .{})).accepted.session;
+}
+
+test "message_agent live delivery drains the older pair head and the pump resumes across both boundaries" {
+    const testing = store_module.testing;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    try testing.testingSqliteStore(&storage, &tmp, io);
+    defer storage.close() catch unreachable;
+    const target = try configureSkillTarget(&storage, &tmp);
+    const caller = try store_module.testingConfigurePeerSender(&storage, "pump-sender");
+    const first = try store_module.testingProposeMessageAgentCalls(&storage, &tmp, caller.slice(), &.{
+        .{ .id = target.slice(), .text = "first /demo" },
+        .{ .id = target.slice(), .text = "second" },
+        .{ .id = target.slice(), .text = "third /demo" },
+        .{ .id = target.slice(), .text = "fourth" },
+    });
+    var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage };
+    var parts: TestParts = undefined;
+    parts.attach(&host, undefined);
+    var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .custody = undefined };
+    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .mcp = undefined, .attempts = undefined, .fenced = false };
+    _ = try storage.sendAgentMessage(first, target.slice(), .{});
+    const second = (try storage.nextCoreWork(.fromFree(1, true))).?.action;
+    try std.testing.expectEqual(.admitted, runMessageAgent(&dispatch, &second));
+    try std.testing.expect(try storage.nextDelivery() == null);
+    const count = testing.queryU64;
+    try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_outbox WHERE answer=1", .{}));
+    try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM context_capture WHERE name='demo' AND session_ref=?1", .{target.slice()}));
+
+    _ = try storage.sendAgentMessage((try storage.nextCoreWork(.fromFree(1, true))).?.action.binding, target.slice(), .{});
+    try storage.close();
+    try testing.testingSqliteStore(&storage, &tmp, io);
+    try std.testing.expect(try native.deliverOnePeerMessage());
+    try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM context_capture WHERE name='demo' AND session_ref=?1", .{target.slice()}));
+    _ = try storage.sendAgentMessage((try storage.nextCoreWork(.fromFree(1, true))).?.action.binding, target.slice(), .{});
+    const mail = (try storage.nextDelivery()).?;
+    try std.testing.expectEqual(.applied, try testing.applyMessage(&storage, &mail, null, .{}));
+    try storage.close();
+    try testing.testingSqliteStore(&storage, &tmp, io);
+    try testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{mail.arguments.?.content_id});
+    try std.testing.expect(try native.deliverOnePeerMessage());
+    try std.testing.expect(!try native.deliverOnePeerMessage());
+    try std.testing.expectEqual(4, try count(&storage, "SELECT count(*) FROM admission WHERE sender_session_ref=?1", .{caller.slice()}));
+    try std.testing.expectEqual(4, try count(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='succeeded'", .{}));
+    try std.testing.expect(host.lifecycle.launchAllowed());
 }
 
 test "stop delivery fences dispatch on a conflicting receipt and still fences after restart" {
