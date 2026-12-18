@@ -3834,6 +3834,7 @@
         "retry policy notes"
       ],
       "absent": [
+        "\u29c9",
         "asks before Bash/MCP",
         "Type a message",
         "enter sends",
@@ -5735,21 +5736,23 @@
     },
     {
       "name": "chat-failed",
-      "note": "16-conversation-failed: \u00d7 The model's reply didn't come through, without a saved code or provider report",
+      "note": "16-conversation-failed: malformed output shows the typed response, copy mark and retry offer",
       "open": "Flaky upload test",
       "needs": ["start"],
       "steps": [
         {
-          "wait": "\u00d7 The model's reply didn't come through \u00b7 ctrl+r retries"
+          "wait": "\u00d7 Rui couldn't read the provider's reply."
         }
+      ],
+      "expect": [
+        "\u00d7 Rui couldn't read the provider's reply.",
+        "HTTP 200. The provider answered the model",
+        "request. \u29c9 \u00b7 ctrl+r retries"
       ],
       "expect_viewport": {
         "46x30": {
-          "expect": [
-            "ctrl+r retries"
-          ],
           "expect_regex": [
-            "\u00d7 The model's reply didn't come through \u00b7 *\\n +ctrl\\+r retries *$"
+            "\u00d7 Rui couldn't read the provider's reply\\. *\\n +HTTP 200\\. The provider answered the model *\\n +request\\. \u29c9 \u00b7 ctrl\\+r retries *$"
           ]
         }
       },

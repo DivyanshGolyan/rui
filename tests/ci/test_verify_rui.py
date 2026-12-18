@@ -1606,11 +1606,13 @@ while True:
     def test_default_frames_use_plain_endings_and_active_tool_marks(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
         states = {state["name"]: state for state in scenario["states"]}
-        for name, words in (("stopped", "▪ Stopped"),
-                            ("chat-failed", "× The model's reply didn't come through · ctrl+r retries")):
-            with self.subTest(state=name):
-                self.assertEqual(states[name]["steps"], [{"wait": words}])
-                self.assertEqual(states[name]["expect"], [words])
+        self.assertEqual(states["stopped"]["steps"], [{"wait": "▪ Stopped"}])
+        self.assertEqual(states["stopped"]["expect"], ["▪ Stopped"])
+        failed = states["chat-failed"]
+        cause = "× Rui couldn't read the provider's reply."
+        self.assertEqual(failed["steps"], [{"wait": cause}])
+        self.assertEqual(failed["expect"], [cause, "HTTP 200. The provider answered the model",
+                                            "request. ⧉ · ctrl+r retries"])
         self.assertEqual(states["tools-running"]["expect"],
                          ["◝ Run the slow tests", "\u25aa stop"])
 
