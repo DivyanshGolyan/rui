@@ -617,13 +617,14 @@ fn measureDiagrams(self: *Self, storage: *[diagram_feed.capacity]Diagram) []cons
         const request = block.request(cell, head.box.text.width, .{ .caps = self.props.caps, .sent = head.sent }, diagrams.day_ms);
         const diagram = &storage[count];
         diagram.* = .{ .first_line = block.source.first, .index = entry.index, .start = start, .end = end, .head = head, .bottom = tail.bottom, .request = request, .digest = request.digest(diagrams.profile) };
-        if (lookup.at(lookup.userdata, diagram.digest)) |image| {
-            if (!request.fits(image.width, image.height)) continue;
+        const live = lookup.at(lookup.userdata, diagram.digest);
+        if (live) |image| if (!request.fits(image.width, image.height)) continue;
+        if (block.dimensions(diagram.digest, live)) |pixels| {
             const size: vxfw.Size = .{
-                .width = @intCast(std.math.divCeil(u32, image.width, cell.width) catch unreachable),
-                .height = @intCast(std.math.divCeil(u32, image.height, cell.height) catch unreachable),
+                .width = @intCast(std.math.divCeil(u32, pixels.width, cell.width) catch unreachable),
+                .height = @intCast(std.math.divCeil(u32, pixels.height, cell.height) catch unreachable),
             };
-            diagram.preview = .{ .image = image, .size = size };
+            if (live) |image| diagram.preview = .{ .image = image, .size = size };
             const height = @as(usize, size.height) + head.top + tail.bottom;
             if (self.window.diagramSpace(entry.index, start, last, height, layout_now, source)) |space| {
                 self.diagram_space[self.spaces] = space;

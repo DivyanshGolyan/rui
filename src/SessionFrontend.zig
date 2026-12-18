@@ -14655,6 +14655,11 @@ test "Mermaid runtime uploads rendered Markdown once, expands, releases and reco
             try std.testing.expect(fixture.self.app_hooks.root.sessionMain());
             try expectTick(fixture, true);
         }
+        fn placement(surface: vxfw.Surface) ?vaxis.Image.Placement {
+            for (surface.buffer) |cell| if (cell.image) |image| return image.*;
+            for (surface.children) |child| if (placement(child.surface)) |image| return image;
+            return null;
+        }
         fn wait(runtime: *Runtime) !void {
             if (runtime.task.thread == null) return error.MissingConversion;
             try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), runtime, Runtime.completed);
@@ -14791,6 +14796,33 @@ test "Mermaid runtime uploads rendered Markdown once, expands, releases and reco
     _ = try drawPictured(held);
     try std.testing.expectEqual(before, bytes.written().len);
     try std.testing.expectEqual(0, runtime.count);
+
+    const tall = "flowchart TD\nA --> B\nB --> C\nC --> D\nD --> E\nE --> F\nF --> G\nG --> H\n";
+    const second: feed_window.Key = .{ .position = 2 };
+    try held.screen.feed.append(&.{.{ .key = second, .text = .{ .bytes = tall } }});
+    previews.beginRead().add(second, 0, tall);
+    previews.install(&held.screen.feed, second);
+    _ = try drawPictured(held);
+    try Helper.wait(&runtime);
+    const shown = Helper.placement(try drawPictured(held)) orelse return error.MissingTallPreview;
+    const image = runtime.lookup(self.app_content.tileImages()[0].digest).?;
+    try std.testing.expect(image.height > self.app_content.size.height * 20);
+    try held.screen.feed.append(&.{.{ .key = .{ .position = 3 }, .text = .{ .bytes = @as([48]u8, @splat(10)) ++ "after\n" } }});
+    for (0..2) |_| {
+        try std.testing.expect(Helper.placement(try drawPictured(held)) == null);
+        try std.testing.expectEqual(0, runtime.count);
+    }
+    for (0..50) |_| {
+        self.app_content.scroll(-1);
+        _ = try drawPictured(held);
+        if (runtime.task.thread != null) break;
+    }
+    try Helper.wait(&runtime);
+    const restored = Helper.placement(try drawPictured(held)) orelse return error.MissingRestoredPreview;
+    try std.testing.expect(restored.img_id != shown.img_id);
+    const crop = restored.options.clip_region orelse return error.MissingBottomCrop;
+    try std.testing.expectEqual(image.height, (crop.y orelse 0) + crop.height.?);
+    try std.testing.expect(crop.height.? <= 20);
 }
 
 test "error copy uses the drawn offline identity for Enter and Space and keeps refused details selectable" {

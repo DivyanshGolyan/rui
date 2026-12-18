@@ -199,6 +199,13 @@ pub const Block = struct {
     inserted: u64,
     start: usize,
     end: usize,
+    measured: ?struct { digest: Digest, pixels: Size } = null,
+
+    pub fn dimensions(self: *Block, digest: Digest, image: ?@import("vaxis").Image) ?Size {
+        if (image) |ready| self.measured = .{ .digest = digest, .pixels = .{ .width = ready.width, .height = ready.height } };
+        const known = self.measured orelse return null;
+        return if (std.mem.eql(u8, &digest, &known.digest)) known.pixels else null;
+    }
 
     pub fn request(self: *const Block, cell: Size, columns: u16, presentation: struct { caps: Caps = .{}, sent: bool = false }, day_ms: i64) Request {
         const captured: Request = .{
@@ -262,7 +269,7 @@ pub const Diagrams = struct {
         return &self.visible;
     }
 
-    pub fn retainedBlocks(self: *const Diagrams) []const Block {
+    pub fn retainedBlocks(self: *Diagrams) []Block {
         return self.blocks[0..self.count];
     }
 
