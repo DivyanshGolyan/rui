@@ -318,6 +318,14 @@ const Copied = struct {
     at: usize,
     source: usize,
     len: usize,
+    suffix: []const u8,
+
+    fn suffixAt(copy: ?Copied, index: usize) ?[]const u8 {
+        const span = copy orelse return null;
+        const start = span.at + span.len;
+        if (index < start or index >= start + span.suffix.len) return null;
+        return span.suffix[index - start ..];
+    }
 
     fn sourceAt(copy: ?Copied, index: usize) ?usize {
         const span = copy orelse return null;
@@ -1424,6 +1432,8 @@ pub const Window = struct {
                 if (source_bytes[source] == '\t') {
                     cell.char = .tab(source_bytes[source..][0..1], source_bytes);
                 } else cell.char.grapheme = source_bytes[source..][0..cell.char.grapheme.len];
+            } else if (Copied.suffixAt(copied, at)) |suffix| {
+                cell.char.grapheme = suffix[0..cell.char.grapheme.len];
             } else if (held.bytes[at] == '\t') {
                 cell.char = .{};
             } else continue;
@@ -1577,23 +1587,24 @@ pub const Window = struct {
         else if (presentation.unicode)
             if (open) "  ▾ " else "  › "
         else if (open) "  v " else "  > ";
+        const suffix = self.endingSuffix(entry, line, presentation);
         if (timed_row) {
-            const timed = self.stepLine(index, line, start, end, marker, layout, true);
+            const timed = self.stepLine(index, line, start, end, marker, suffix, layout, true);
             if (timed.doc.lineRows(layout, 0) == 1) return timed;
         }
-        return self.stepLine(index, line, start, end, marker, layout, false);
+        return self.stepLine(index, line, start, end, marker, suffix, layout, false);
     }
 
-    fn stepLine(self: *const Window, index: usize, line: usize, start: usize, end: usize, marker: []const u8, layout: viewport.Layout, timed: bool) FoldLine {
+    fn stepLine(self: *const Window, index: usize, line: usize, start: usize, end: usize, marker: []const u8, suffix: []const u8, layout: viewport.Layout, timed: bool) FoldLine {
         var doc = self.foldDoc();
         var seconds: [duration_text.max_one_bytes]u8 = undefined;
         const duration: []const u8 = if (timed) duration_text.one(&seconds, tool_fold.stepSeconds(self.foldRows(), index)) else "";
-        const used = marker_cells + self.document.cellsBetween(start, end) + duration.len;
+        const used = marker_cells + self.document.cellsBetween(start, end) + vaxis.gwidth.gwidth(suffix, layout.method) + duration.len;
         const pad = @as(usize, layout.width) -| used;
         const fits = timed and pad >= 1 and pad <= fold_pad.len;
-        const tail: []const []const u8 = if (fits) &.{ fold_pad[0..pad], duration } else &.{};
+        const tail: []const []const u8 = if (fits) &.{ suffix, fold_pad[0..pad], duration } else &.{suffix};
         const at = doc.copyActivity(&self.document, line, marker, tail);
-        return .{ .doc = doc, .copied = .{ .at = at, .source = start, .len = end - start } };
+        return .{ .doc = doc, .copied = .{ .at = at, .source = start, .len = end - start, .suffix = suffix } };
     }
 
     pub fn toolOpenAt(self: *const Window, position: viewport.Position, layout: viewport.Layout, presentation: Presentation) bool {
