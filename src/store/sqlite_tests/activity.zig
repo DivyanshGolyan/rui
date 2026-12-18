@@ -849,7 +849,11 @@ test "Activity failure details select only the resolved action occurrence" {
     const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     const model_evidence: @import("../../diagnostic.zig").Evidence = .{ .primary = .{ .cause = .{ .credential = .read }, .effect = .excluded } };
     try storage.settleModelAttemptFailure(continuation, .{ .unanswered = .{ .code = "provider_failure", .report = .empty, .evidence = model_evidence } }, .ordinary, .{});
+    const transition = @import("../transition.zig");
+    transition.Delay.watch(transition.Run(reads_domain.ActivityQuery));
+    defer _ = transition.Delay.stop();
     const mixed = try store_core.activityPageForTesting(&storage, .{ .session = session, .kinds = .initMany(&.{ .turn_ended, .tool_result }) });
+    try std.testing.expect(transition.Delay.stop() >= 15);
     try std.testing.expectEqual(2, mixed.count);
     try std.testing.expectEqualDeep(detail, mixed.items[0].value.tool_result.diagnostic.?);
     const model = mixed.items[1].value.turn_ended.diagnostic.?;

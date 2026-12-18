@@ -1320,7 +1320,7 @@ fn finishValidation(request: *const Request, reads: *ConfigurationReads) Validat
     return .{ .ready = &reads.validated };
 }
 
-pub const ApplyRound = enum { app_set, app_texts, app_records, creation, catalog, publication };
+pub const ApplyRound = enum { payload, app_set, app_texts, app_records, creation, catalog, publication };
 
 pub const Applying = union(enum) {
     round: ApplyRound,
@@ -1566,8 +1566,14 @@ pub fn applyStep(a: anytype, request: *const Request, faults: Faults, reads: *Co
 }
 
 fn applyRound(a: anytype, request: *const Request, faults: Faults, reads: *ConfigurationReads, ran: ?ApplyRound) !Applying {
-    const at = ran orelse return applyContent(a, request, faults, reads);
-    switch (at) {
+    switch (ran orelse .payload) {
+        .payload => {
+            inline for (.{ "instructions", "output_schema", "compaction_instructions", "metadata" }) |name| {
+                if (@field(reads.validated.content_actions, name) == .import_requested and
+                    try content_domain.ContentCopy.pageSealed(a, request.io, @field(reads.configuration, name), &@field(reads, name), faults)) return .{ .round = .payload };
+            }
+            return applyContent(a, request, faults, reads);
+        },
         .app_set => {
             const apps = &reads.apps;
             if (apps.set) |row| {
@@ -1580,9 +1586,10 @@ fn applyRound(a: anytype, request: *const Request, faults: Faults, reads: *Confi
             apps.saving.lookup(a);
             return .{ .round = .app_texts };
         },
-        .app_texts => {
-            if (try reads.apps.saving.importTexts(a)) return .{ .round = .app_records };
-            return appInsert(a, request, faults, reads);
+        .app_texts => switch (try reads.apps.saving.importTexts(a)) {
+            .more => return .{ .round = .app_texts },
+            .lookup => return .{ .round = .app_records },
+            .done => return appInsert(a, request, faults, reads),
         },
         .app_records => return appInsert(a, request, faults, reads),
         .creation => {
@@ -1636,7 +1643,7 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
             applied.instructions_id = try content_domain.importSealed(a, io, configuration.instructions, &reads.instructions, faults);
             next.instructions_id = @intCast(applied.instructions_id.?);
         },
-        .default_empty => next.instructions_id = @intCast(try content_domain.importBytes(a, &reads.empty, "")),
+        .default_empty => next.instructions_id = @intCast(try content_domain.singleChunk(a, &reads.empty, "")),
         .clear => next.instructions_id = null,
     }
     applied.output_schema_id = null;
@@ -1727,7 +1734,8 @@ fn drawReference(a: anytype, io: std.Io, reads: *ConfigurationReads) !Applying {
 
 fn finishCreation(a: anytype, request: *const Request, faults: Faults, reads: *ConfigurationReads) !Applying {
     const creation = &reads.step.applying.creation;
-    creation.* = try freeze(a, request, faults, reads);
+    const catalog = if (reads.step.applying.catalog) |*saving| try saving.save(a, faults) orelse return .{ .round = .catalog } else null;
+    creation.* = try freeze(a, request, catalog, reads);
     if (request.reserved_ref != null) return .{ .frozen = creation };
     try reads.publication.allocate(a, 1);
     if (!reads.inherits_parent) a.read(workspace_key, .{ .digest = creation.workspace_digest, .workspace = creation.settings.workspace.slice() }, &reads.step.applying.workspace);
@@ -1747,7 +1755,7 @@ fn publishCreation(a: anytype, reads: *ConfigurationReads) !Applying {
     return .{ .accepted = &reads.applied };
 }
 
-fn freeze(a: anytype, request: *const Request, faults: Faults, reads: *ConfigurationReads) !Creation {
+fn freeze(a: anytype, request: *const Request, catalog: ?skills_domain.Entry, reads: *ConfigurationReads) !Creation {
     const lane_apps = if (reads.inherits_parent) reads.inherited.lane_apps else reads.next.app_tool_set_id != null;
     const mode: u64 = if (reads.next.follow_defaults != true) 0 else if (reads.inherits_parent) 2 else 1;
     const attached = reads.creator != null and request.parent_creation != .standalone_agent;
@@ -1762,7 +1770,7 @@ fn freeze(a: anytype, request: *const Request, faults: Faults, reads: *Configura
         .offer = tool_offer.created(reads.next.tool_set_id, reads.next.loaded_tool_set_id, request.tools.set_id, lane_apps, mode),
         .compaction_choice = reads.compaction_choice_after,
         .supplied_instructions = reads.configuration.instructions.state == .value,
-        .catalog = if (reads.step.applying.catalog) |*saving| try saving.save(a, faults) else null,
+        .catalog = catalog,
     };
 }
 

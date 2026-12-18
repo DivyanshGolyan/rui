@@ -100,6 +100,7 @@ test "every function that enters the Store has a round budget" {
         @embedFile("../domain/model_attempt.zig"),
         @embedFile("../domain/model_settlement.zig"),
         @embedFile("../domain/operation_effort.zig"),
+        @embedFile("../domain/output_fields.zig"),
         @embedFile("../domain/replay_wire.zig"),
         @embedFile("../domain/readiness.zig"),
         @embedFile("../domain/reads.zig"),

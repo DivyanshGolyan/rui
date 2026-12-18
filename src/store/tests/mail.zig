@@ -322,7 +322,7 @@ const Private = struct {
             content.lookup(r, &self.value);
             return .round;
         }
-        self.id = try content.importBytes(r, &self.value, self.bytes);
+        self.id = try content.ContentCopy.saveBytes(r, &self.value, self.bytes) orelse return .round;
         return .commit;
     }
 };
@@ -497,18 +497,22 @@ test "Session mail overlapping Stops cover wide and deep live edges and retire o
 }
 
 fn sendNext(storage: *Store) !u64 {
-    const send = @import("../domain/command.zig").SendAgentMessage;
     const input = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const message = try storage.decodeAgentMessage(arena.allocator(), input.arguments);
-    const birth = try storage.targetBirth(message.id.slice());
+    return sendBody(storage, input.binding, message.id.slice(), message.text);
+}
+
+fn sendBody(storage: *Store, binding: @import("../domain/action.zig").ActionAttemptBinding, target: []const u8, text: []const u8) !u64 {
+    const send = @import("../domain/command.zig").SendAgentMessage;
+    const birth = try storage.targetBirth(target);
     const Job = struct {
         fn commit(db: *Store, args: send.Input) !send.Result {
             return transition.apply(db, send, args, .{});
         }
     };
-    const result = try storage.queue().write(Job.commit, .{ storage, send.Input{ .target = message.id.slice(), .birth = birth, .binding = input.binding, .message = message.text } });
+    const result = try storage.queue().write(Job.commit, .{ storage, send.Input{ .target = target, .birth = birth, .binding = binding, .message = text } });
     return result.queued.id;
 }
 
@@ -764,4 +768,29 @@ test "Session mail discovery and head lookup stay flat behind ten thousand deliv
             return counter.finish();
         }
     }.run);
+}
+
+test "Session mail suspends a fresh Message across queue and packet limits and claims it once" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try @import("../mysql_testing.zig").openLive(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    const session = try fixtures.configurePeerSender(&storage, "sender");
+    const action = try fixtures.proposeMessageAgent(&storage, &tmp, session.slice(), session.slice(), "body");
+    const text = try std.testing.allocator.alloc(u8, @import("../wire/mysql_connection.zig").batch_bytes / 2 + 1);
+    defer std.testing.allocator.free(text);
+    @memset(text, 'p');
+    transition.Delay.watch(transition.Run(@import("../domain/command.zig").SendAgentMessage));
+    defer _ = transition.Delay.stop();
+    _ = try sendBody(&storage, action, session.slice(), text);
+    try std.testing.expect(transition.Delay.stop() >= 12);
+    try @import("content.zig").expectStoredBytes(&storage, text);
+    try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='message'", .{}));
+    var tree: Tree = .{};
+    try hop(&storage, session.slice(), session.slice(), &tree, true);
+    try hop(&storage, session.slice(), session.slice(), &tree, false);
+    try hop(&storage, session.slice(), session.slice(), &tree, false);
+    try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM admission WHERE source_kind=2", .{}));
+    try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
 }

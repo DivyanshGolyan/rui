@@ -258,10 +258,10 @@ fn settleStreamForTesting(storage: *Store, tmp: *std.testing.TmpDir, binding: At
     const root_length = try tmp.dir.realPath(std.testing.io, &root);
     var used: std.atomic.Value(u64) = .init(0);
     var retained: ?named_scratch.Owner = null;
-    var metadata = try OutputMetadataWriter.init(std.testing.io, root[0..root_length], "stream-metadata", .{ .used = &used, .limit = 1 << 20 }, .{}, &retained);
+    var metadata = try OutputMetadataWriter.init(std.testing.io, root[0..root_length], "stream-metadata", .{ .used = &used, .limit = bytes.len + (1 << 20) }, .{}, &retained);
     defer metadata.deinit();
     var event_data: output_decode.EventData = undefined;
-    try event_data.init(std.testing.io, root[0..root_length], "stream-event-data", .{ .used = &used, .limit = 1 << 20 }, false, &retained);
+    try event_data.init(std.testing.io, root[0..root_length], "stream-event-data", .{ .used = &used, .limit = bytes.len + (1 << 20) }, false, &retained);
     defer event_data.deinit();
     var interpreted: output_decode.Interpretation = undefined;
     output_decode.interpret(output_decode.testingInterpret(), codec, std.testing.io, source, bytes.len, &metadata, &event_data, .assistant_response, .{}, output_decode.testingProviderFailure(), &interpreted);
@@ -1003,4 +1003,30 @@ test "retries that never reached the provider end the Turn with the last attempt
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE outcome_code='retry_exhausted' AND outcome_report_message=?1", .{"connection refused"}));
         }
     }.run);
+}
+
+test "model output pages generated extras and decoded text across MySQL queue and packet boundaries" {
+    const chunk: usize = @import("../schema.zig").content_chunk_bytes;
+    const queue = @import("../pass_plan.zig").capacity(.write) * chunk;
+    const packet = @import("../wire/mysql_connection.zig").batch_bytes / 2;
+    const allocator = std.testing.allocator;
+    for ([_]usize{ queue - 1, queue + 1, packet - 4096, packet + 1 }) |length| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try @import("../mysql_testing.zig").openLive(&storage, &tmp);
+        defer storage.close() catch unreachable;
+        const session = try configureTestSession(&storage, "wide-model");
+        try submitTestMessage(&storage, &tmp, "source", "message", session.slice(), "answer");
+        const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        const text = try allocator.alloc(u8, length);
+        defer allocator.free(text);
+        @memset(text, 'x');
+        const stream = try std.fmt.allocPrint(allocator, "data: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"type\":\"message\",\"id\":\"large\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{s}\",\"extra\":\"{s}\"}},{{\"type\":\"output_text\",\"text\":\"\\u0078\"}}]}}}}\n\n" ++
+            "data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"response-1\",\"status\":\"completed\",\"output\":[]}}}}\n\n", .{ text[0 .. length - 1], text });
+        defer allocator.free(stream);
+        try settleStreamForTesting(&storage, &tmp, binding, .@"openai-responses/1", stream);
+        try @import("content.zig").expectStoredBytes(&storage, text);
+        try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM content WHERE private=1 AND byte_length>?1", .{length}));
+    }
 }

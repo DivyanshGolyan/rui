@@ -98,7 +98,7 @@ class ParallelRootsTest(unittest.TestCase):
             "import os, subprocess, sys\nfrom pathlib import Path\n"
             "expected = {'store root.py': 'run', 'native root.py': 'native'}.get(Path(sys.argv[2]).name, 'aggregate')\n"
             "assert sys.argv[1] == expected, sys.argv\n"
-            "assert sys.argv[3:] == ['--timeout', '1200'], sys.argv\n"
+            "assert sys.argv[3:] == [], sys.argv\n"
             "assert os.environ['RUI_TEST_EXACT_INACTIVITY'] == '0'\n"
             "raise SystemExit(subprocess.call([sys.argv[2]]))\n")
 
@@ -245,8 +245,8 @@ class BuildWiringTest(unittest.TestCase):
         self.assertIn("dependOnDirectoryContents", build)
         self.assertIn("directory.walk", build)
         shell = (ROOT / "tests/integration/check.sh").read_text()
-        self.assertRegex(shell, r'run_case execution native .*store_shards\.py" "\$unit_mode" "\$test_binary" --timeout 1200')
-        self.assertRegex(shell, r'run_case execution store .*store_shards\.py" run "\$store_binary" --timeout 1200')
+        self.assertRegex(shell, r'(?m)run_case execution native .*store_shards\.py" "\$unit_mode" "\$test_binary"$')
+        self.assertRegex(shell, r'(?m)run_case execution store .*store_shards\.py" run "\$store_binary"$')
         self.assertNotIn("--unit-roots", shell)
 
 

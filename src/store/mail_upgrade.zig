@@ -207,7 +207,7 @@ pub const release_source: Step = .{
     },
 };
 
-pub const switch_step: Step = .{
+const switch_step: Step = .{
     .sqlite = conversion.sqlite ++ release_source.sqlite ++ pendingIndexes(false),
     .mysql = release_source.mysql ++ pendingIndexes(true) ++ &[_][:0]const u8{"START TRANSACTION"} ++ conversion.mysql ++ &[_][:0]const u8{"COMMIT"},
 };
@@ -222,4 +222,11 @@ fn pendingIndexes(comptime mysql: bool) []const [:0]const u8 {
         "CREATE INDEX session_mail_target ON session_mail(delivered,target_ref,sender_ref,outbox_id)",
         "CREATE INDEX pending_child_result_order ON pending_child_result(delivered,target_ref,target_birth,order_id)",
     };
+}
+
+test "mail upgrade rehearsal matches every format 176 statement" {
+    const std = @import("std");
+    const migrations = @import("migrations.zig");
+    const step = migrations.steps[175 - migrations.baseline];
+    try std.testing.expectEqualDeep(switch_step, step);
 }

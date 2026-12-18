@@ -171,10 +171,10 @@ if [ "$part" = parallel ] || [ "$part" = callers ] || [ -n "$parallel_execution"
         unit_mode=aggregate
         if [ -n "$store_binary" ]; then unit_mode=native; fi
         if [ -n "$store_binary" ]; then
-            run_case execution store python3 "$directory/host_process.py" exec env RUI_TEST_EXACT_INACTIVITY=0 python3 "$directory/../ci/store_shards.py" run "$store_binary" --timeout 1200
+            run_case execution store python3 "$directory/host_process.py" exec env RUI_TEST_EXACT_INACTIVITY=0 python3 "$directory/../ci/store_shards.py" run "$store_binary"
         fi
         if [ -n "$test_binary" ]; then
-            run_case execution native python3 "$directory/host_process.py" exec env RUI_TEST_EXACT_INACTIVITY=0 python3 "$directory/../ci/store_shards.py" "$unit_mode" "$test_binary" --timeout 1200
+            run_case execution native python3 "$directory/host_process.py" exec env RUI_TEST_EXACT_INACTIVITY=0 python3 "$directory/../ci/store_shards.py" "$unit_mode" "$test_binary"
         fi
     fi
     cases

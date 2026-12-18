@@ -120,6 +120,7 @@ fn grown(result: std.Io.Writer.Error!void) error{OutOfMemory}!void {
 }
 
 pub const FindTools = struct {
+    pub const pass: transition.Pass = .wide;
     pub const rounds = transition.rounds(.{
         .facts = .{.always},
         .settings = .{.always},
@@ -128,6 +129,7 @@ pub const FindTools = struct {
         .loaded = .{.branch},
         .describe = .{.raw},
         .outcome = .{.always},
+        .payload = .{.paged},
         .selection = .{.branch},
         .selected = .{.branch},
     });
@@ -179,7 +181,7 @@ pub const FindTools = struct {
             .search => return t.searchWindow(r),
             .loaded => return t.includeLoaded(r),
             .describe => return t.describeWindow(r),
-            .outcome => return t.settle(r),
+            .outcome, .payload => return t.settle(r),
             .selection => return t.select(r),
             .selected => return t.load(r),
         }
@@ -388,7 +390,7 @@ pub const FindTools = struct {
     noinline fn settle(t: *FindTools, r: *transition.Round(FindTools)) !transition.Next(FindTools) {
         if (r.faults().content_import) return error.InjectedContentImportFailure;
         const refused = t.input.refusal != null;
-        const outcome_id = try content.importBytes(r, &t.outcome, t.output.written());
+        const outcome_id = try content.ContentCopy.saveBytes(r, &t.outcome, t.output.written()) orelse return .{ .round = .payload };
         const revision = t.current.revision.get() + @as(u64, if (t.matches.count > 0) 1 else 0);
         t.answer = .{ .accepted = !refused, .revision = revision };
         if (refused) try t.answer.code.set("invalid_arguments");

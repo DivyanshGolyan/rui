@@ -136,7 +136,7 @@ pub const ExpireOne = struct {
             return .{ .round = .content };
         }
         if (r.faults().content_import) return error.InjectedContentImportFailure;
-        const content_id = try content.importBytes(r, &t.content, t.text);
+        const content_id = try content.singleChunk(r, &t.content, t.text);
         if (waiting.claimed) {
             const held = &(t.held orelse return error.ActionSelectionChanged);
             try action.endHeld(r, &t.final_input, action_id, held, t.completion, content_id, t.content.sized(), .indeterminate);

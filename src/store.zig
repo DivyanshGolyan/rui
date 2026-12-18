@@ -194,6 +194,7 @@ test {
     _ = @import("store/tests/full.zig");
     _ = @import("store/tests/historical.zig");
     _ = @import("store/tests/mail.zig");
+    _ = @import("store/mail_upgrade.zig");
     _ = @import("store/tests/mail_upgrade.zig");
     _ = @import("store/tests/mcp.zig");
     _ = @import("store/tests/message.zig");

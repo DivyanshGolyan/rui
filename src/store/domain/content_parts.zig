@@ -82,7 +82,7 @@ pub const Saving = struct {
 
     pub fn restart(self: *Saving) void {
         self.stage = .start;
-        self.value.found = null;
+        self.value.restart();
         self.cursor = switch (self.source) {
             .captured => |loan| loan.cursor(),
             .text => null,
@@ -94,12 +94,13 @@ pub const Saving = struct {
 
     pub fn saveBytes(a: anytype, value: *content.Import, bytes: []const u8, faults: core.Faults) !u64 {
         if (faults.content_import) return error.InjectedContentImportFailure;
-        return content.importBytes(a, value, bytes);
+        return content.singleChunk(a, value, bytes);
     }
 
-    pub fn saveSealed(a: anytype, io: std.Io, value: *content.Import, field: *const custody.ContentField, faults: core.Faults) !u64 {
+    pub fn saveSealed(a: anytype, io: std.Io, value: *content.Import, field: *const custody.ContentField, faults: core.Faults) !?u64 {
         if (faults.content_import) return error.InjectedContentImportFailure;
-        return content.importSealed(a, io, field, value, faults);
+        if (try content.ContentCopy.pageSealed(a, io, field, value, faults)) return null;
+        return try content.importSealed(a, io, field, value, faults);
     }
 
     pub fn saveRetained(value: *const content.Import, content_id: u64, faults: core.Faults) !u64 {
@@ -115,29 +116,44 @@ pub const Saving = struct {
         self.part = .{ .digest = range.digest, .length = range.length, .private = false };
     }
 
-    noinline fn writeManifest(self: *Saving, a: anytype) !void {
-        const sink = try a.contentSink(self.content_id, self.value.length);
-        defer sink.close();
-        try self.writeManifestTo(sink);
-    }
+    const ManifestSource = struct {
+        cursor: capture.Cursor,
+        skip: u64,
+        encoder: parts.Manifest.Encoder = .{},
+        entry: [parts.Manifest.max_entry_bytes]u8 = undefined,
+        length: usize = 0,
+        trailer: bool = false,
 
-    noinline fn writeManifestTo(self: *Saving, sink: anytype) !void {
-        const loan = self.source.captured;
-        var cursor = loan.cursor();
-        var encoder: parts.Manifest.Encoder = .{};
-        var entry: [parts.Manifest.max_entry_bytes]u8 = undefined;
-        var offset: u64 = 0;
-        while (try cursor.next()) |selected| {
-            const identity: parts.Identity = .{ .length = selected.range.length, .digest = selected.range.digest, .kind = selected.kind };
-            const bytes = try encoder.append(&identity, &entry);
-            try sink.write(bytes, offset);
-            offset += bytes.len;
+        pub fn read(source: *ManifestSource, dest: []u8) !usize {
+            while (source.skip >= source.length) {
+                if (source.trailer) return 0;
+                source.skip -= source.length;
+                if (try source.cursor.next()) |selected| {
+                    const identity: parts.Identity = .{ .length = selected.range.length, .digest = selected.range.digest, .kind = selected.kind };
+                    source.length = (try source.encoder.append(&identity, &source.entry)).len;
+                } else {
+                    std.mem.writeInt(u64, source.entry[0..parts.Manifest.trailer_bytes], source.encoder.digest.count, .big);
+                    source.length = parts.Manifest.trailer_bytes;
+                    source.trailer = true;
+                }
+            }
+            const start: usize = @intCast(source.skip);
+            const n = @min(dest.len, source.length - start);
+            @memcpy(dest[0..n], source.entry[start..][0..n]);
+            source.skip += n;
+            return n;
         }
-        var trailer: [parts.Manifest.trailer_bytes]u8 = undefined;
-        std.mem.writeInt(u64, &trailer, encoder.digest.count, .big);
-        try sink.write(&trailer, offset);
-        const actual = try encoder.finish();
-        if (actual != .parts or actual.parts.length != self.value.length or !std.mem.eql(u8, &actual.parts.digest, &self.value.digest)) return error.ContentChanged;
+    };
+
+    noinline fn writeManifest(self: *Saving, a: anytype) !bool {
+        var local: content.ContentCopy = .{};
+        const copy = if (a.batchesContent() and self.value.length > @import("../schema.zig").content_chunk_bytes) try a.contentCopy() else &local;
+        if (self.content_id == 0) {
+            self.content_id = try content.insertRow(a, &self.value);
+            try copy.begin(a, self.content_id, &self.value);
+        }
+        var source: ManifestSource = .{ .cursor = self.source.captured.cursor(), .skip = copy.position() };
+        return copy.generate(a, self.content_id, &self.value, &source);
     }
 
     pub fn step(self: *Saving, a: anytype, io: std.Io, faults: core.Faults) !Step {
@@ -155,8 +171,8 @@ pub const Saving = struct {
                 if (self.reference == .bytes) {
                     self.content_id = switch (self.source) {
                         .text => |text| switch (text) {
-                            .sealed => |field| try content.importSealed(a, io, field, &self.value, faults),
-                            .slice => |bytes| try content.importBytes(a, &self.value, bytes),
+                            .sealed => |field| try saveSealed(a, io, &self.value, field, faults) orelse return .round,
+                            .slice => |bytes| try content.ContentCopy.saveBytes(a, &self.value, bytes) orelse return .round,
                             .retained => |retained| retained: {
                                 const found = self.value.found orelse return error.CorruptStore;
                                 if (found.content_id.get() != retained.content_id) return error.CorruptStore;
@@ -164,8 +180,8 @@ pub const Saving = struct {
                             },
                         },
                         .captured => captured: {
-                            try self.select();
-                            break :captured try content.importRange(a, io, self.selected.?.range, &self.value, faults);
+                            if (self.selected == null) try self.select();
+                            break :captured try content.ContentCopy.savePart(a, io, self.selected.?.range, &self.value, faults) orelse return .round;
                         },
                     };
                     self.stage = .done;
@@ -176,8 +192,7 @@ pub const Saving = struct {
                     self.stage = .done;
                     return .{ .saved = .{ .content_id = self.content_id, .reference = self.reference } };
                 }
-                self.content_id = try content.insertRow(a, &self.value);
-                try self.writeManifest(a);
+                if (try self.writeManifest(a)) return .round;
                 self.stage = .part;
                 return self.savePart(a, io, faults);
             },
@@ -187,7 +202,7 @@ pub const Saving = struct {
     }
 
     fn savePart(self: *Saving, a: anytype, io: std.Io, faults: core.Faults) !Step {
-        const id = try content.importRange(a, io, self.selected.?.range, &self.part, faults);
+        const id = try content.ContentCopy.savePart(a, io, self.selected.?.range, &self.part, faults) orelse return .round;
         a.write(insert_part, .{ .content_id = self.content_id, .ordinal = self.ordinal, .part_content_id = id });
         self.ordinal += 1;
         if (self.ordinal == self.source.captured.count) {

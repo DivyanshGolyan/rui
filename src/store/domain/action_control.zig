@@ -192,7 +192,7 @@ pub const Control = struct {
 pub const Live = struct { action_id: u64, operation_id: u64, turn_id: u64, session: rsql.SessionHead };
 
 pub fn background(r: anytype, live: Live, receipt: *content_domain.Import, text: []const u8) !u64 {
-    const content_id = try content_domain.importBytes(r, receipt, text);
+    const content_id = try content_domain.singleChunk(r, receipt, text);
     const positions = try r.positions(live.session);
     const position = try positions.take(1);
     positions.added(.{ .result = receipt.sized() });
