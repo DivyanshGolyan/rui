@@ -1140,9 +1140,27 @@ class SelectionTest(unittest.TestCase):
                                                  'NATIVE_RESULT': native, 'TYPECHECK_RESULT': typecheck,
                                                  'TYPECHECK': typecheck_selected,
                                                  'SPLIT': split, 'UNIT_RESULT': unit,
-                                                 'COMPILE_ONLY': 'false', 'PR_JOB': 'false', 'PR_RESULT': 'skipped'})
+                                                 'COMPILE_ONLY': 'false', 'PR_JOB': 'false', 'PR_RESULT': 'skipped',
+                                                 'PROMOTION_HEAD': '', 'EARLY_UNITS_RESULT': 'skipped'})
                     actual = 'success' if result.returncode == 0 else 'failure'
                 self.assertEqual(actual, expected)
+
+    def test_linux_status_requires_early_units_exactly_when_a_promotion_selects_check_full(self):
+        script = Path('tests/ci/require_linux_parts.sh').read_text()
+        green = {'DRAFT_RUN': 'false', 'CHANGE_KIND': 'normal', 'PLAN_RESULT': 'success', 'POLICY_RESULT': 'success',
+                 'BUILD_RESULT': 'success', 'NATIVE_RESULT': 'success', 'TYPECHECK': 'false', 'TYPECHECK_RESULT': 'skipped',
+                 'SPLIT': 'true', 'UNIT_RESULT': 'success', 'COMPILE_ONLY': 'false', 'PR_JOB': 'false', 'PR_RESULT': 'skipped'}
+        full, logic = '["check-full", "test-logic"]', '["test-logic"]'
+        cases = []
+        for early in ('success', 'skipped', 'failure', 'cancelled', ''):
+            cases += [('abc123', full, early, early == 'success'),
+                      ('abc123', logic, early, early == 'skipped'),
+                      ('', full, early, early == 'skipped')]
+        for head, targets, early, admitted in cases:
+            with self.subTest(head=head, targets=targets, early=early):
+                result = subprocess.run(['bash', '-euc', script], capture_output=True, env=dict(
+                    green, TARGETS=targets, COMPILE_TARGETS=targets, PROMOTION_HEAD=head, EARLY_UNITS_RESULT=early))
+                self.assertEqual(result.returncode == 0, admitted, result.stderr)
 
     def test_producers_split_only_beside_other_compiles(self):
         from qualification import split_build
