@@ -1540,13 +1540,12 @@ test "Session mail archive waits with ending ahead of clear then restores and ad
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
-            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            try @import("history.zig").openBeforeMail(case, &storage, &tmp);
             defer storage.close() catch unreachable;
             const receiver = try runningBash(&storage, &tmp, "mail-archive");
             const parent = receiver.session.slice();
             const child = try testing.configureTestSession(&storage, "mail-result");
             try testing.attach(&storage, parent, child.slice());
-            try testing.convertMail(&storage);
             const hop = @import("tests/mail.zig").hop;
             var tree: @import("domain/tree_mail.zig").Hook = .{};
             try testing.answerTestTurn(&storage, &tmp, child.slice(), "result", &.{.{ .encoded = "answer", .decoded = "answer" }});

@@ -31,6 +31,7 @@ pub const Portable = struct {
 
     pub fn of(comptime text: [:0]const u8) Portable {
         comptime {
+            @setEvalBranchQuota(100_000);
             const refused = [_][]const u8{ "zeroblob", "randomblob", "unixepoch", "RANDOM_BYTES", "REPEAT(", "||", "`", "INSERT OR", "ON CONFLICT", "PRAGMA" };
             for (refused) |token| if (std.mem.indexOf(u8, text, token) != null)
                 @compileError("history: portable format SQL uses the engine-only form " ++ token ++ "; use per_engine or a portable literal");
@@ -205,6 +206,10 @@ fn expectNoForeignKeyViolations(database: *c.sqlite3) !void {
         c.SQLITE_ROW => return error.HistoryRowBreaksForeignKey,
         else => return error.StatementFailed,
     }
+}
+
+pub fn openBeforeMail(case: *const store_testing.Case, storage: *store_core.Store, tmp: *std.testing.TmpDir) !void {
+    try openAt(case, storage, tmp, std.testing.io, &.{ .format = 175, .baseline_rows = false });
 }
 
 pub fn openAt(case: *const store_testing.Case, storage: *store_core.Store, tmp: *std.testing.TmpDir, io: std.Io, start: *const Start) !void {

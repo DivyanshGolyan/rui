@@ -3397,14 +3397,19 @@ fn compactedTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, 
     try std.testing.expectEqual(@as(u16, 0), rounds.taken().rounds);
 }
 
+fn openCrashStore(storage: *mt.Store, tmp: *std.testing.TmpDir, converted: bool) !void {
+    if (!converted) return mt.openLive(storage, tmp);
+    if (!try mt.available()) return error.SkipZigTest;
+    try @import("history.zig").openBeforeMail(&.{ .engine = .mysql }, storage, tmp);
+}
+
 fn sh2_store_mysql_live_a_connection_lost_around(converted: bool) !void {
     for ([_]Drop{ .before_commit, .after_commit }) |drop| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: mt.Store = undefined;
-        try mt.openLive(&storage, &tmp);
+        try openCrashStore(&storage, &tmp, converted);
         defer storage.close() catch {};
-        if (converted) try store_testing.convertMail(&storage);
         const state = storage.engine.mysql.state;
         const old_connection = state.connection_id;
         const got = try mt.commitLosing(&storage, drop);
@@ -3424,7 +3429,7 @@ fn sh2_store_mysql_live_a_connection_lost_around(converted: bool) !void {
         try std.testing.expectEqual(@as(u64, 1), state.testing_shape.reconnects);
         try std.testing.expect(state.connection_id != old_connection);
         var second: mt.Store = undefined;
-        try std.testing.expectError(error.StoreLocked, testing.openMysql(&second, &tmp, std.testing.io, .{}));
+        try std.testing.expectError(error.StoreLocked, if (converted) @import("history.zig").reopen(&.{ .engine = .mysql }, &second, &tmp, std.testing.io) else testing.openMysql(&second, &tmp, std.testing.io, .{}));
         if (drop == .after_commit) {
             try std.testing.expectEqual(@as(u64, 1), try mt.liveWrite(&storage, mt.live_noop, .{}));
             try std.testing.expect(!storage.isFenced());
@@ -3437,9 +3442,8 @@ fn sh2_store_mysql_live_a_reconnect_onto_a(converted: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: mt.Store = undefined;
-    try mt.openLive(&storage, &tmp);
+    try openCrashStore(&storage, &tmp, converted);
     defer storage.close() catch {};
-    if (converted) try store_testing.convertMail(&storage);
     const old = old: {
         mt.mutex.lockUncancelable(std.testing.io);
         defer mt.mutex.unlock(std.testing.io);
@@ -3463,9 +3467,8 @@ fn sh2_store_mysql_live_a_reconnect_never_ends(converted: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: mt.Store = undefined;
-    try mt.openLive(&storage, &tmp);
+    try openCrashStore(&storage, &tmp, converted);
     defer storage.close() catch {};
-    if (converted) try store_testing.convertMail(&storage);
     var other_tmp = std.testing.tmpDir(.{});
     defer other_tmp.cleanup();
     var other: mt.Store = undefined;
@@ -3488,9 +3491,8 @@ fn sh2_store_mysql_live_a_commit_and_the(converted: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: mt.Store = undefined;
-    try mt.openLive(&storage, &tmp);
+    try openCrashStore(&storage, &tmp, converted);
     defer storage.close() catch unreachable;
-    if (converted) try store_testing.convertMail(&storage);
     const mysql = &storage.engine.mysql;
     const state = mysql.state;
     try mysql.control(.begin);
@@ -3513,9 +3515,8 @@ fn sh2_store_mysql_live_a_connection_lost_after(converted: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: mt.Store = undefined;
-    try mt.openLive(&storage, &tmp);
+    try openCrashStore(&storage, &tmp, converted);
     defer storage.close() catch {};
-    if (converted) try store_testing.convertMail(&storage);
     const mysql = &storage.engine.mysql;
     const state = mysql.state;
     state.armed = true;
@@ -3546,9 +3547,8 @@ fn sh2_store_mysql_live_a_commit_lost_with(converted: bool) !void {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: mt.Store = undefined;
-        try mt.openLive(&storage, &tmp);
+        try openCrashStore(&storage, &tmp, converted);
         defer storage.close() catch {};
-        if (converted) try store_testing.convertMail(&storage);
         const mysql = &storage.engine.mysql;
         const state = mysql.state;
         const id: u64 = 9000420 + index;
@@ -3592,9 +3592,8 @@ fn sh2_store_mysql_live_a_write_whose_connection(converted: bool) !void {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: mt.Store = undefined;
-        try mt.openLive(&storage, &tmp);
+        try openCrashStore(&storage, &tmp, converted);
         defer storage.close() catch {};
-        if (converted) try store_testing.convertMail(&storage);
         const state = storage.engine.mysql.state;
         const id: u64 = 9000100;
         state.testing_drop = drop;
@@ -3611,9 +3610,8 @@ fn sh2_store_mysql_live_a_batch_that_loses(converted: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: mt.Store = undefined;
-    try mt.openLive(&storage, &tmp);
+    try openCrashStore(&storage, &tmp, converted);
     defer storage.close() catch {};
-    if (converted) try store_testing.convertMail(&storage);
     const state = storage.engine.mysql.state;
     const Writer = struct {
         result: anyerror!void = {},
@@ -3642,9 +3640,8 @@ fn sh2_store_mysql_live_a_write_that_loses(converted: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: mt.Store = undefined;
-    try mt.openLive(&storage, &tmp);
+    try openCrashStore(&storage, &tmp, converted);
     defer storage.close() catch {};
-    if (converted) try store_testing.convertMail(&storage);
     const state = storage.engine.mysql.state;
     state.testing_drop_armed = true;
     const Twice = struct {
@@ -3670,9 +3667,8 @@ fn sh2_store_mysql_live_a_survey_lost_after(converted: bool) !void {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: mt.Store = undefined;
-        try mt.openLive(&storage, &tmp);
+        try openCrashStore(&storage, &tmp, converted);
         defer storage.close() catch {};
-        if (converted) try store_testing.convertMail(&storage);
         const state = storage.engine.mysql.state;
         const id: u64 = 9000700 + index;
         _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
@@ -3719,10 +3715,9 @@ fn sh115_a_transition_s_commit_failure_saves_nothing(case: *store_testing.Case, 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
-    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    if (converted) try @import("history.zig").openBeforeMail(case, &storage, &tmp) else try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const session = try configureTestSession(&storage, "transition-refused-commit");
-    if (converted) try store_testing.convertMail(&storage);
     const before: TestingDatingState = try .of(&storage);
     store_testing.failCommits(&storage, true);
     const result = transition.apply(&storage, TestingDating, .{ .session = session.slice(), .revision = 1, .finish = .commit }, .{});
@@ -4458,9 +4453,8 @@ test "SH-110 mail upgrade rehearses plain, compound and compacted Turns on the c
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
-            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            try @import("history.zig").openBeforeMail(case, &storage, &tmp);
             defer storage.close() catch unreachable;
-            try store_testing.convertMail(&storage);
             var meter: RoundMeter = .{ .storage = &storage, .checked = !case.rerun };
             var replies: store_testing.ReplyDigest = .init(std.testing.allocator);
             defer replies.deinit();
