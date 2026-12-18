@@ -125,12 +125,13 @@ pub const Entry = struct {
 
 pub const Batch = struct {
     entries: []Entry = &.{},
+    spare: usize = 0,
     version: ?release.Version = null,
     failure: ?anyerror = null,
 
     pub fn deinit(self: *Batch, allocator: std.mem.Allocator) void {
         for (self.entries) |entry| entry.deinit(allocator);
-        allocator.free(self.entries);
+        allocator.free(self.entries.ptr[0 .. self.entries.len + self.spare]);
         self.* = .{};
     }
 
