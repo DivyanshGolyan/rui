@@ -776,7 +776,7 @@ fn configureHostLaunch(b: *std.Build, compile: *std.Build.Step.Compile) void {
     addHostIdentity(b, compile.root_module);
 }
 
-fn addHostIdentity(b: *std.Build, module: *std.Build.Module) void {
+pub fn addHostIdentity(b: *std.Build, module: *std.Build.Module) void {
     module.addCSourceFile(.{
         .file = b.path("src/host_identity.c"),
         .flags = native_c_flags,

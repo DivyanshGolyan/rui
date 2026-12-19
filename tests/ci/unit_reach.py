@@ -13,6 +13,7 @@ on SQLite, and the Store tests among them again on MySQL when a local MySQL answ
 seen (new since the nightly map) runs the tests in its own file and in the files that import it.
 """
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -150,6 +151,10 @@ def run_root(binaries, target, environ, root):
     return subprocess.run(command, cwd=root, env=dict(environ, RUI_TEST_EXACT_INACTIVITY="0")).returncode
 
 
+def inventory_digest(names):
+    return hashlib.sha256(json.dumps(sorted(names)).encode()).hexdigest()
+
+
 def run(directory, root, legs, environ):
     recorded = Path(directory).resolve() / "reach"
     binaries = install(Path(directory) / "binaries", root, "-j1", f"-Dtest-reach={recorded}")
@@ -163,6 +168,7 @@ def run(directory, root, legs, environ):
         maps[leg] = collect(recorded, root)
         inventory = {name for target in LEGS[leg]
                      for name in unit_test_metadata.query(binaries / ROOTS[target][0], environ=leg_environment(leg, environ))}
+        maps[leg]["inventory"] = inventory_digest(inventory)
         maps[leg]["unrecorded"] = sorted(inventory - set(maps[leg]["tests"]))
     commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True).stdout.strip()
     return {"commit": commit, "failed": failed, "legs": maps}

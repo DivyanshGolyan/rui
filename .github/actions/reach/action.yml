@@ -1,0 +1,20 @@
+name: Prepare reach recording
+description: Set up the read-only build caches, test packages and live MySQL for either recorder
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/setup
+      with:
+        targets: '["check"]'
+        publish-caches: 'false'
+    - uses: ./.github/actions/linux-live-engines
+      with:
+        mysql: 'true'
+    - name: Install the pinned packages the fixtures import
+      shell: bash
+      run: python3 -m pip install --disable-pip-version-check -r tests/integration/requirements.txt -r tests/ci/requirements.txt
+    - name: Wait for MySQL 8.4
+      shell: bash
+      run: |
+        python3 -B tests/integration/mysql_server.py wait rui-mysql "$RUNNER_TEMP/mysql-started" \
+          || { cat "$RUNNER_TEMP/mysql-start.log"; exit 1; }
