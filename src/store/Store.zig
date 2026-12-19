@@ -2650,7 +2650,7 @@ pub const Store = struct {
         const changes = self.lockChanges();
         defer self.unlockChanges();
         const targets: readiness_domain.Ready.Targets = .of(&.{lane.recorded});
-        return lane.destination().catchUp(&lane.reading, reader, self.servedSet(), changes, if (touching) &lane.shard.touched else null, if (lane.ready.held) &lane.outbox.touched else null, committed, targets);
+        return lane.destination().catchUp(&lane.reading, reader, self.servedSet(), changes, if (touching) &lane.shard.touched else null, if (lane.ready.held) lane.outbox.pending() else null, committed, targets);
     }
 
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
@@ -3562,20 +3562,17 @@ pub const Lane = struct {
     }
 
     pub fn noteAppCallWaits(lane: *Lane) void {
-        lane.outbox.app_waits = true;
+        lane.outbox.noteAppWaits();
     }
 
     pub fn publish(lane: *Lane) void {
-        if (!lane.outbox.dirty) {
-            lane.outbox.app_waits = false;
+        const touched = lane.outbox.pending() orelse {
+            lane.outbox.discard();
             return;
-        }
+        };
         var at: [change_ring.outbox_max]u64 = undefined;
-        for (lane.outbox.touched.listed(), 0..) |entry, i| {
-            at[i] = if (lane.homes(&entry.session)) lane.outbox.marked_at[i] else std.math.maxInt(u64);
-        }
-        const marked = Store.recordCommit(lane, &lane.outbox.touched, at[0..lane.outbox.touched.count]);
-        if (lane.outbox.app_waits) lane.host.noteAppCallWaits();
+        const marked = Store.recordCommit(lane, touched, lane.outbox.stamps(lane.index, lane.count, store_slice.home, &at));
+        if (lane.outbox.wakesAppCalls()) lane.host.noteAppCallWaits();
         lane.outbox.discard();
         lane.ready.published(marked.previous, marked.generation);
     }

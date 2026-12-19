@@ -47,8 +47,11 @@ pub fn TouchedOf(comptime max_entries: usize) type {
         }
 
         pub fn merge(dst: *Self, src: anytype) void {
-            if (src.everything) dst.everything = true;
-            dst.controlled_all = dst.controlled_all or src.controlled_all;
+            if (src.everything) {
+                dst.* = .{ .everything = true, .controlled_all = dst.controlled_all or src.controlled_all };
+                return;
+            }
+            if (src.controlled_all) dst.mark(null, .{ .controlled = true });
             for (src.entries[0..src.count], 0..) |entry, from| {
                 if (dst.indexOf(&entry.session)) |to| {
                     dst.entries[to].moved = dst.entries[to].moved or entry.moved;
@@ -62,8 +65,8 @@ pub fn TouchedOf(comptime max_entries: usize) type {
                     if (src.controlled.isSet(from)) dst.controlled.set(dst.count);
                     dst.add(entry);
                 } else {
-                    dst.everything = true;
-                    dst.controlled_all = true;
+                    dst.* = .{ .everything = true, .controlled_all = true };
+                    return;
                 }
             }
         }
@@ -139,6 +142,27 @@ pub const Outbox = struct {
         if (self.touched.everything or (hint == .control and self.touched.controlled_all)) return true;
         const index = self.touched.indexOf(id) orelse return false;
         return self.touched.mayHave(id, hint) and self.marked_at[index] > after;
+    }
+
+    pub const HomeOf = *const fn (ref: *const Id, count: u8) u8;
+
+    pub fn pending(self: *const Outbox) ?*const TouchedOf(outbox_max) {
+        return if (self.dirty) &self.touched else null;
+    }
+
+    pub fn noteAppWaits(self: *Outbox) void {
+        self.app_waits = true;
+    }
+
+    pub fn wakesAppCalls(self: *const Outbox) bool {
+        return self.dirty and self.app_waits;
+    }
+
+    pub fn stamps(self: *const Outbox, index: u8, count: u8, homeOf: HomeOf, out: *[outbox_max]u64) []const u64 {
+        for (self.touched.listed(), out[0..self.touched.count], self.marked_at[0..self.touched.count]) |*entry, *stamp, at| {
+            stamp.* = if (homeOf(&entry.session, count) == index) at else std.math.maxInt(u64);
+        }
+        return out[0..self.touched.count];
     }
 
     pub fn discard(self: *Outbox) void {
