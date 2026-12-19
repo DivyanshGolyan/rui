@@ -244,13 +244,29 @@ def settled_frame(master, keys=b"", timeout=15, *, output=None):
         if silent:
             print(terminal_stall_evidence(master), file=sys.stderr, flush=True)
         if remaining <= 0 or silent:
-            raise AssertionError(("TUI never settled", keys, capture.completed))
+            raise AssertionError(("TUI never settled", keys, capture.completed, explain_unsettled(master, capture, fence)))
         chunk = os.read(master, 65536)
         assert chunk, ("terminal closed before the TUI settled", keys)
         if output is not None:
             output.extend(chunk)
         capture.feed(chunk)
     return capture.settled_frame
+
+
+def explain_unsettled(master, capture, fence, timeout=2):
+    from terminal_screen import PROBE_KEY, fence_key
+    reports = capture.held_reports
+    os.write(master, PROBE_KEY + fence_key(fence))
+    deadline = time.monotonic() + timeout
+    while capture.held_reports == reports:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
+            break
+        chunk = os.read(master, 65536)
+        if not chunk:
+            break
+        capture.feed(chunk)
+    return capture.held if capture.held_reports != reports else "no held report"
 
 
 SETTINGS_TOP = re.compile(r"[╭+][─-] Settings [─-]+[╮+]")
