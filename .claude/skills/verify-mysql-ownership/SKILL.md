@@ -77,13 +77,13 @@ The same race breaks `RefusedMeansNotSaved` there: the rerun's row guard refuses
 
 ## Several lanes
 
-`tests/formal/mysql_lanes/MysqlLanes.tla` adds the lane dimension the planned Store lanes need: each lane is its own MySQL connection with its own `GET_LOCK` and its own `store_lane.commit_seq`, the epoch stays on `store`, and ids come from one Host counter. It leaves out groups, row guards and rerun, which this model covers for one lane. `Lanes.cfg` checks two Hosts with two lanes each, one loss or crash, and five sessions. A deeper run (two losses, six sessions, 12.5 million states, about 10 minutes on four workers) also held when the model was written.
+`tests/formal/mysql_lanes/MysqlLanes.tla` adds the lane dimension the planned Store lanes need: each lane is its own MySQL connection with its own `GET_LOCK` and its own `store_lane.commit_seq`, the epoch stays on `store`, and ids come from one Host counter. A unit leaves as two messages, its writes in an open transaction and then the fence with COMMIT; a lane whose COMMIT did not land settles, rewinds and redoes alone. It leaves out groups, row guards and rerun, which this model covers for one lane. `Lanes.cfg` checks two Hosts with two lanes each, one loss or crash, and five sessions. A deeper run (two losses, six sessions, 12.5 million states, about 10 minutes on four workers) also held when the model was written.
 
 | Invariant | Rule | Guard that keeps it (mutation switch) |
 | --- | --- | --- |
 | `SavedOnce`, `SavedMeansSaved`, `NoGapInSavedWork` | As above, per lane. | |
 | `OnlyLatestOwnerWrites` | A stale lane's COMMIT never lands after another Host opens. | The lane fence also compares the epoch (`BreakLaneEpoch`). |
 | `RedoOnlyUnsaved` | A lost lane redoes a unit only while it is unsaved. | The lane's reconnect waits for its own `GET_LOCK` (`BreakLaneLock`). |
-| `NoIdTwice` | Two saved rows never share an id. | A rewind waits until no lane has a unit in flight, and no unit starts meanwhile (`BreakQuiesce`). |
+| `NoIdTwice` | Two saved rows never share an id. | A lost lane rewinds alone while other lanes keep committing, so its reload never lowers the shared counter: `max(counter, max(mark, ceiling) + 1)` (`BreakMonotone`). |
 
 No code implements lanes yet. Each PR that builds them maps its functions onto these actions here.
