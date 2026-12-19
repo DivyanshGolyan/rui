@@ -1,4 +1,5 @@
 const std = @import("std");
+const grant = @import("oauth/grant.zig");
 const provider_name = @import("provider_name.zig");
 const endpoint_value = @import("endpoint_value.zig");
 const url = @import("url");
@@ -289,7 +290,7 @@ pub fn validate(c: *const Connection, host_field: HostField) ?Refusal {
         .@"openai-device", .key, .none => {},
     }
     switch (c.credential) {
-        .oauth => |oauth| if (!scopeListed(oauth.scopes, oauth.required_scope)) return refusal(.scope_not_granted, "required_scope"),
+        .oauth => |oauth| if (!grant.contains(oauth.scopes, oauth.required_scope)) return refusal(.scope_not_granted, "required_scope"),
         .@"openai-device", .key, .none => {},
     }
     if (c.credential.audience()) |audience| {
@@ -319,14 +320,6 @@ pub fn validate(c: *const Connection, host_field: HostField) ?Refusal {
         }
     }
     return null;
-}
-
-fn scopeListed(scopes: []const u8, required: []const u8) bool {
-    var words = std.mem.tokenizeScalar(u8, scopes, ' ');
-    while (words.next()) |word| {
-        if (std.mem.eql(u8, word, required)) return true;
-    }
-    return false;
 }
 
 fn credentialHeader(credential: Credential) ?[]const u8 {
@@ -1115,6 +1108,9 @@ test "validate refuses a claim header on a credential with no token, and a requi
     };
 
     const scope_cases = [_]struct { scopes: []const u8, required: []const u8, refused: bool }{
+        .{ .scopes = "  read   write  ", .required = "write", .refused = false },
+        .{ .scopes = "read\twrite", .required = "write", .refused = true },
+        .{ .scopes = "Write", .required = "write", .refused = true },
         .{ .scopes = "openid chatgpt.tokens.use.direct", .required = "chatgpt.tokens.use.direct", .refused = false },
         .{ .scopes = "chatgpt.tokens.use.direct openid", .required = "chatgpt.tokens.use.direct", .refused = false },
         .{ .scopes = "openid", .required = "chatgpt.tokens.use.direct", .refused = true },
