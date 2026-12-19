@@ -121,6 +121,21 @@ class StoreConformanceTest(unittest.TestCase):
             with self.subTest(module=module):
                 self.assertIsNone(check([("src/store/tests/a.zig", f'const s = @import("{module}");\n')]))
 
+    def test_check_recognizes_imports_in_helpers_and_tests(self):
+        for source in ('const s = @import( "sqlite.zig" );',
+                       'test "t" { _ = @import(// helper\n "../sqlite_tests/a.zig"); }'):
+            with self.subTest(source=source):
+                self.assertIn("imports a SQLite module", check([(TESTS, source)]) or "")
+
+    def test_check_ignores_import_examples(self):
+        for source in ('// @import("sqlite.zig")', r'const s = "@import(\"sqlite.zig\")";',
+                       'const s =\n' + r'    \\@import("sqlite.zig")' + '\n;'):
+            with self.subTest(source=source):
+                self.assertIsNone(check([(TESTS, source)]))
+
+    def test_check_reports_unrecognized_imports_with_the_file(self):
+        self.assertIn(TESTS, check([(TESTS, 'const s = @import(path);')]) or "")
+
     def test_check_refuses_each_sqlite_name_in_code(self):
         for line in ("x(storage.database);", "try sqlite.exec(db, s);", "_ = c.sqlite3_step(s);",
                      "if (r == c.SQLITE_ROW) {}", "try expect(2, a.passes);", "storage.statements.count();",
