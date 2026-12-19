@@ -62,11 +62,11 @@ fn importBindsOneFreshSessionPerSource(case: *store_testing.Case) !void {
 
     const second = try begun(try storage.beginHistoryImport(other.slice(), second_source, 1, .{}));
     const facts = lookup: {
-        const entry = try store_core.enter(&storage, .none);
+        const entry = try store_core.enter(storage.testingLane(), .none);
         defer entry.release();
         break :lookup (try entry.lookup(history_import.SealFacts, second.import_id)).?;
     };
-    try std.testing.expectEqual(history_import.SealAnswer.import_not_found, try @import("../transition.zig").apply(&storage, history_import.Seal, .{ .import_id = first.import_id, .items = 0, .facts = facts }, .{}));
+    try std.testing.expectEqual(history_import.SealAnswer.import_not_found, try @import("../transition.zig").apply(storage.testingLane(), history_import.Seal, .{ .import_id = first.import_id, .items = 0, .facts = facts }, .{}));
     try std.testing.expectEqual(second, try begun(try storage.beginHistoryImport(other.slice(), second_source, 1, .{})));
     try std.testing.expectEqual(history_import.SealAnswer{ .count_mismatch = .{ .landed = 0 } }, try storage.sealHistoryImport(first.import_id, 3, .{}));
     try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(first.import_id, 0, .{}));
