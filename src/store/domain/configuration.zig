@@ -1730,7 +1730,7 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
 }
 
 fn drawReference(a: anytype, io: std.Io, reads: *ConfigurationReads) !Applying {
-    try creation_domain.newReference(io, &reads.reference);
+    try a.rootReference(io, &reads.reference);
     a.read(creation_domain.reference_taken, .{ .reference = try .from(&reads.reference) }, &reads.candidate);
     return .{ .round = .creation };
 }

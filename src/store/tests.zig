@@ -115,6 +115,7 @@ test {
     _ = @import("domain/session_obligation.zig");
     _ = @import("domain/session_inbox.zig");
     _ = @import("domain/readiness.zig");
+    _ = @import("domain/head_derivation.zig");
     _ = @import("rsql.zig");
     _ = @import("column_rules_tests.zig");
     _ = @import("rule_probe_tests.zig");
@@ -1375,6 +1376,8 @@ pub const EntryPoint = enum {
     appendImportedMessage,
     saveImportedToolSet,
     deriveHeads,
+    readPage,
+    deriveSelected,
     retireOne,
     openImportedOperation,
     openImportedHead,
@@ -1485,6 +1488,8 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .appendImportedMessage = 2,
     .saveImportedToolSet = 1,
     .deriveHeads = 1,
+    .readPage = 1,
+    .deriveSelected = 2,
     .retireOne = 1,
     .openImportedOperation = 2,
     .openImportedHead = 2,

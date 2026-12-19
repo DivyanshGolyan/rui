@@ -149,6 +149,32 @@ fn childCommand(key: []const u8, parent: []const u8) !wire_request.ConfigureComm
     return command;
 }
 
+fn sealHandsToHomeLaneAndSealsOnce(case: *store_testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const session = try store_testing.configureTestSessionHomedOn(&storage, 1, 2, "seal-route");
+    const imported = try begun(try storage.beginHistoryImport(session.slice(), source, 1, .{}));
+    try store_testing.exec(&storage, "UPDATE session SET import_next_ordinal=3 WHERE import_id=?1", .{imported.import_id});
+    const lane = storage.testingLane();
+    lane.count = 2;
+    try std.testing.expectEqual(history_import.SealAnswer.import_not_found, try storage.sealHistoryImport(imported.import_id + 1, 0, .{}));
+    try std.testing.expectError(error.SessionOutsideLane, storage.sealHistoryImport(imported.import_id, 3, .{}));
+    const sealed = "SELECT count(*) FROM session WHERE import_id=?1 AND import_sealed_at IS NOT NULL";
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, sealed, .{imported.import_id}));
+    lane.count = 1;
+    try std.testing.expectEqual(history_import.SealAnswer{ .count_mismatch = .{ .landed = 3 } }, try storage.sealHistoryImport(imported.import_id, 4, .{}));
+    try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(imported.import_id, 3, .{}));
+    try std.testing.expectEqual(history_import.SealAnswer.sealed, try storage.sealHistoryImport(imported.import_id, 3, .{}));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, sealed, .{imported.import_id}));
+}
+
+test "a history import seal hands a Session homed on another lane to that lane and seals it once" {
+    try store_testing.forEachEngine(sealHandsToHomeLaneAndSealsOnce);
+}
+
 test "a Session refuses Messages while its import runs and takes them once it is sealed" {
     try store_testing.forEachEngine(sessionTakesMessagesOnlyOnceItsImportIsSealed);
 }

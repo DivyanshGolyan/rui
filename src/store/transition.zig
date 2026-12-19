@@ -9,6 +9,7 @@ const ContentCopy = @import("domain/content.zig").ContentCopy;
 const Faults = store_core.Faults;
 const rsql = @import("rsql.zig");
 const metrics = @import("engine/mysql_metrics.zig");
+const creation = @import("domain/creation.zig");
 
 pub const Kind = round_order.Kind;
 pub const Path = store_access.Path;
@@ -140,6 +141,12 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             }
             core.writer.unit.on(.{ .discovered = ref });
             if (scan == .routed) return null;
+        }
+
+        pub fn rootReference(r: *Self, io: std.Io, out: *store_access.Id) !void {
+            writes("draws no root reference");
+            const lane = r.get().writer.lane;
+            try creation.newHomedReference(io, out, lane.index, lane.count);
         }
 
         pub fn write(r: *Self, comptime S: type, args: S.Args) void {

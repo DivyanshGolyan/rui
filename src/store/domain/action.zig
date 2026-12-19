@@ -1545,10 +1545,10 @@ pub const RetireOne = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
-    pub const scans_sessions: transition.Scan = .opening;
+    pub const scans_sessions: transition.Scan = .routed;
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { after: u64, authorized: bool };
-    pub const Result = ?u64;
+    pub const Result = transition.Routed(?u64);
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{};
     pub const Declined = error{};
@@ -1564,9 +1564,9 @@ pub const RetireOne = struct {
             r.read(retired_action, t.input, &t.facts);
             return .{ .round = .facts };
         };
-        const found = if (t.facts) |*row| row else return .{ .done = null };
-        r.discovered(&found.session.ref);
+        const found = if (t.facts) |*row| row else return .{ .done = .{ .done = null } };
         if (at == .facts) {
+            if (r.discovered(&found.session.ref)) |away| return .{ .done = .{ .routed = away } };
             t.content = .ofBytes(text, false);
             content_domain.lookup(r, &t.content);
             return .{ .round = .content };
@@ -1576,7 +1576,7 @@ pub const RetireOne = struct {
     }
 
     pub fn committed(t: *const RetireOne) Result {
-        return t.facts.?.action_id.get();
+        return .{ .done = t.facts.?.action_id.get() };
     }
 };
 

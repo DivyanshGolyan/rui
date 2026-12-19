@@ -705,7 +705,7 @@ const declared_tools = rsql.Read(.{
 });
 
 fn readTools(self: *Store, view: *RequestPage, walk: Page.ToolWalk, ordinal: u64) !void {
-    return self.queue().run(readToolsHeld, self.bind(), .{ view, walk, ordinal });
+    return self.queue().run(readToolsHeld, self.bindTo(&view.binding.session), .{ view, walk, ordinal });
 }
 
 fn readToolsHeld(lane: *store_core.Lane, view: *RequestPage, walk: Page.ToolWalk, ordinal: u64) !void {
@@ -737,7 +737,7 @@ const historical_provider_tool = rsql.Read(.{
 });
 
 fn readProviderTool(self: *Store, view: *RequestPage, out: *HistoricalTool) !void {
-    return self.queue().run(readProviderToolHeld, self.bind(), .{ view, out });
+    return self.queue().run(readProviderToolHeld, self.bindTo(&view.binding.session), .{ view, out });
 }
 
 fn readProviderToolHeld(lane: *store_core.Lane, view: *RequestPage, out: *HistoricalTool) !void {
@@ -764,7 +764,7 @@ pub fn requestBinding(settings: *const HistoricalSettings) replay_binding.Bindin
 }
 
 fn readHistoricalSettings(self: *Store, view: *RequestPage, out: *HistoricalSettings) !void {
-    return self.queue().run(readHistoricalSettingsHeld, self.bind(), .{ view, out });
+    return self.queue().run(readHistoricalSettingsHeld, self.bindTo(&view.binding.session), .{ view, out });
 }
 
 fn readHistoricalSettingsHeld(lane: *store_core.Lane, view: *RequestPage, out: *HistoricalSettings) !void {
@@ -1176,7 +1176,7 @@ noinline fn answerQuestion(self: *Store, page: *RequestPage, question: RequestPa
 }
 
 fn readHistoricalEntry(self: *Store, view: *RequestPage, after_position: u64) !RequestPage.EntryProgress {
-    return self.queue().run(readHistoricalEntryHeld, self.bind(), .{ view, after_position });
+    return self.queue().run(readHistoricalEntryHeld, self.bindTo(&view.binding.session), .{ view, after_position });
 }
 
 fn readHistoricalEntryHeld(lane: *store_core.Lane, view: *RequestPage, after_position: u64) !RequestPage.EntryProgress {
@@ -1188,7 +1188,7 @@ fn readHistoricalEntryHeld(lane: *store_core.Lane, view: *RequestPage, after_pos
 }
 
 fn validateHistoricalOutputsStep(self: *Store, view: *RequestPage) !bool {
-    return self.queue().run(validateHistoricalOutputsStepHeld, self.bind(), .{view});
+    return self.queue().run(validateHistoricalOutputsStepHeld, self.bindTo(&view.binding.session), .{view});
 }
 
 fn validateHistoricalOutputsStepHeld(lane: *store_core.Lane, view: *RequestPage) !bool {
@@ -1200,7 +1200,7 @@ fn validateHistoricalOutputsStepHeld(lane: *store_core.Lane, view: *RequestPage)
 }
 
 fn readPrefixSeal(self: *Store, binding: AttemptBinding) !?PrefixSeal {
-    return self.queue().run(readPrefixSealHeld, self.bind(), .{binding});
+    return self.queue().run(readPrefixSealHeld, self.bindTo(&binding.session), .{binding});
 }
 
 fn readPrefixSealHeld(lane: *store_core.Lane, binding: AttemptBinding) !?PrefixSeal {
@@ -2459,7 +2459,7 @@ pub fn messagePartFrom(a: *ReadAccess, view: *RequestPage) !RequestPage.MessageP
 }
 
 fn readHistoricalParts(self: *Store, view: *RequestPage) !void {
-    return self.queue().run(readHistoricalPartsHeld, self.bind(), .{view});
+    return self.queue().run(readHistoricalPartsHeld, self.bindTo(&view.binding.session), .{view});
 }
 
 fn readHistoricalPartsHeld(lane: *store_core.Lane, view: *RequestPage) !void {
@@ -2577,7 +2577,7 @@ fn readHistoricalToolResult(
     self: *Store,
     view: *RequestPage,
 ) !?HistoricalToolResult {
-    return self.queue().run(readHistoricalToolResultHeld, self.bind(), .{view});
+    return self.queue().run(readHistoricalToolResultHeld, self.bindTo(&view.binding.session), .{view});
 }
 
 fn readHistoricalToolResultHeld(

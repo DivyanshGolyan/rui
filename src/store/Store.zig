@@ -124,7 +124,7 @@ pub const metrics_enabled = mysql_metrics.enabled;
 
 pub const MailState = struct {
     mutex: std.Io.Mutex = .init,
-    pairs: mail_ready.Ready = .init(1),
+    pairs: mail_ready.Ready,
     cursor: ?mail_ready.Key = null,
     held: ?change_ring.Id = null,
     generation: ?u64 = null,
@@ -162,21 +162,25 @@ pub const Store = struct {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).model_timings;
     }
 
-    pub fn homes(self: *Store) readiness_domain.Ready.Homes {
+    pub fn lanes(self: *const Store) []Lane {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
+        return &owned.lanes;
+    }
+
+    pub fn homes(self: *Store) readiness_domain.Ready.Homes {
+        const owned_lanes = self.lanes();
         var readies: [store_slice.max_count]*readiness_domain.Ready = undefined;
-        for (&owned.lanes, 0..) |*lane, index| readies[index] = &lane.ready;
-        return .from(readies[0..owned.lanes.len]);
+        for (owned_lanes, 0..) |*lane, index| readies[index] = &lane.ready;
+        return .from(readies[0..owned_lanes.len]);
     }
 
     pub fn bind(self: *const Store) *Lane {
-        const lanes: *[1]Lane = &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).lanes;
-        return &lanes[0];
+        return &self.lanes()[0];
     }
 
     pub fn bindTo(self: *const Store, session: *const change_ring.Id) *Lane {
-        const lanes: *[1]Lane = &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).lanes;
-        return &lanes[store_slice.home(session, lanes.len)];
+        const owned_lanes = self.lanes();
+        return &owned_lanes[store_slice.home(session, @intCast(owned_lanes.len))];
     }
 
     pub fn bindToRef(self: *const Store, session: []const u8) *Lane {
@@ -238,7 +242,7 @@ pub const Store = struct {
     }
 
     pub fn prefixSealForTesting(self: *Store, binding: AttemptBinding) !?PrefixSeal {
-        return self.queue().run(prefixSealForTestingHeld, self.bind(), .{binding});
+        return self.queue().run(prefixSealForTestingHeld, self.bindTo(&binding.session), .{binding});
     }
 
     fn prefixSealForTestingHeld(lane: *Lane, binding: AttemptBinding) !?PrefixSeal {
@@ -256,7 +260,7 @@ pub const Store = struct {
     }
 
     pub fn attemptHeadForTesting(self: *Store, binding: AttemptBinding) !rsql.SessionHead {
-        return self.queue().run(attemptHeadForTestingHeld, self.bind(), .{binding});
+        return self.queue().run(attemptHeadForTestingHeld, self.bindTo(&binding.session), .{binding});
     }
 
     fn attemptHeadForTestingHeld(lane: *Lane, binding: AttemptBinding) !rsql.SessionHead {
@@ -1035,7 +1039,7 @@ pub const Store = struct {
 
     pub fn messagePreflight(self: *Store, key: []const u8, session: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !MessagePreflight {
         var settled: PreflightRead = .{ .key = key, .session = session, .row = .{ .workspace = workspace } };
-        return self.queue().runFollowed(messagePreflightHeld, self.bind(), .{&settled}, &settled);
+        return self.queue().runFollowed(messagePreflightHeld, self.bindToRef(session), .{&settled}, &settled);
     }
 
     fn messagePreflightHeld(lane: *Lane, settled: *const PreflightRead) !MessagePreflight {
@@ -1079,7 +1083,7 @@ pub const Store = struct {
     };
 
     pub fn creationHint(self: *Store, key: []const u8, parent: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !bool {
-        return self.queue().run(commandExistsHeld, self.bind(), .{ key, parent, workspace });
+        return self.queue().run(commandExistsHeld, self.bindToRef(parent), .{ key, parent, workspace });
     }
 
     fn creationHintOn(a: anytype, row: *const configuration_domain.creation_hint.Row, found: *const @import("access.zig").Found) !bool {
@@ -1096,7 +1100,7 @@ pub const Store = struct {
     pub fn readSkills(self: *Store, allocator: std.mem.Allocator, session: []const u8) !*SkillsState {
         const out = try allocator.create(SkillsState);
         out.* = .{ .workspace = .{ .len = 0 } };
-        try self.queue().run(readSkillsHeld, self.bind(), .{ allocator, session, out });
+        try self.queue().run(readSkillsHeld, self.bindToRef(session), .{ allocator, session, out });
         return out;
     }
 
@@ -1131,7 +1135,7 @@ pub const Store = struct {
 
     pub fn readAgentsMd(self: *Store, session: []const u8, query: *AgentsMdQuery) !void {
         std.debug.assert(query.directories.len == query.captured.len);
-        try self.queue().run(readAgentsMdHeld, self.bind(), .{ session, query });
+        try self.queue().run(readAgentsMdHeld, self.bindToRef(session), .{ session, query });
     }
 
     fn readAgentsMdHeld(lane: *Lane, session: []const u8, query: *AgentsMdQuery) !void {
@@ -1152,7 +1156,7 @@ pub const Store = struct {
     }
 
     pub fn readAgentsMdLatest(self: *Store, arena: std.mem.Allocator, session: []const u8) ![]const agents_md_domain.Latest {
-        return self.queue().run(readAgentsMdLatestHeld, self.bind(), .{ arena, session });
+        return self.queue().run(readAgentsMdLatestHeld, self.bindToRef(session), .{ arena, session });
     }
 
     fn readAgentsMdLatestHeld(lane: *Lane, arena: std.mem.Allocator, session: []const u8) ![]const agents_md_domain.Latest {
@@ -1447,7 +1451,7 @@ pub const Store = struct {
     }
 
     pub fn permissionTarget(self: *Store, command: *const command_input.PermissionDecisionCommand) !command_domain.PermissionTarget {
-        return self.queue().run(permissionTargetHeld, self.bind(), .{command});
+        return self.queue().run(permissionTargetHeld, self.bindToRef(command.session.slice()), .{command});
     }
 
     fn permissionTargetHeld(lane: *Lane, command: *const command_input.PermissionDecisionCommand) !command_domain.PermissionTarget {
@@ -1473,18 +1477,28 @@ pub const Store = struct {
     }
 
     pub fn publishActionValueFrom(self: *Store, session: ?change_ring.Id, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !action_value.Result {
-        return self.queue().write(publishActionValueHeld, if (session) |*id| self.bindTo(id) else self.bind(), .{ session, handle, key, payload, faults });
+        const known = session orelse return self.routeScan(publishActionValueHeld, .{ session, handle, key, payload, faults });
+        return switch (try self.queue().write(publishActionValueHeld, self.bindTo(&known), .{ session, handle, key, payload, faults })) {
+            .done => |result| result,
+            .routed => error.SessionOutsideLane,
+        };
     }
 
-    fn publishActionValueHeld(lane: *Lane, session: ?change_ring.Id, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !action_value.Result {
+    pub fn publishActionValuePassForTesting(self: *Store, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !transition.Routed(action_value.Result) {
+        comptime std.debug.assert(@import("builtin").is_test);
+        return self.queue().write(publishActionValueHeld, self.bind(), .{ @as(?change_ring.Id, null), handle, key, payload, faults });
+    }
+
+    fn publishActionValueHeld(lane: *Lane, session: ?change_ring.Id, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !transition.Routed(action_value.Result) {
         const entry = try enter(lane, .fromControl(faults.control_trace));
         defer entry.release();
         const publication = try entry.lookup(action_value.Publication, .{ .known = session, .handle = handle, .key = key, .bytes = payload });
         var publish: action_value.Publish = .{ .input = switch (publication) {
-            .answered => |result| return result,
+            .answered => |result| return .{ .done = result },
             .publish => |input| input,
         } };
-        return entry.finishTransaction(action_value.Publish.Ordinary, faults, transition.run(&entry, action_value.Publish, &publish, faults));
+        if (!lane.homes(&publish.input.session)) return .{ .routed = publish.input.session };
+        return .{ .done = try entry.finishTransaction(action_value.Publish.Ordinary, faults, transition.run(&entry, action_value.Publish, &publish, faults)) };
     }
 
     pub fn backgroundAction(self: *Store, source: action_control_domain.Control.Source, faults: Faults) @import("../action_control.zig").Reply {
@@ -1568,7 +1582,7 @@ pub const Store = struct {
     }
 
     pub fn inspectSession(self: *Store, session_ref: []const u8, out: *SessionObservation) !void {
-        return self.queue().run(inspectSessionHeld, self.bind(), .{ session_ref, out });
+        return self.queue().run(inspectSessionHeld, self.bindToRef(session_ref), .{ session_ref, out });
     }
 
     fn inspectSessionHeld(lane: *Lane, session_ref: []const u8, out: *SessionObservation) !void {
@@ -1586,7 +1600,7 @@ pub const Store = struct {
 
     pub fn readDiagnostics(self: *Store, request: *const diagnostic_read.Request, out: *diagnostic_read.Page) !void {
         try request.validate();
-        return self.queue().run(readDiagnosticsHeld, self.bind(), .{ request, out });
+        return self.queue().run(readDiagnosticsHeld, self.bindToRef(request.session.slice()), .{ request, out });
     }
 
     fn readDiagnosticsHeld(lane: *Lane, request: *const diagnostic_read.Request, out: *diagnostic_read.Page) !void {
@@ -1599,7 +1613,7 @@ pub const Store = struct {
 
     pub fn activityPage(self: *Store, request: *const activity_read.ActivityPage, out: *activity_facts.Page) !void {
         try request.validate();
-        const answer: ActivityAnswer = if (self.unchangedSession(activitySince(request))) |token| .{ .not_modified = token } else try self.queue().run(activityPageHeld, self.bind(), .{ request, out });
+        const answer: ActivityAnswer = if (self.unchangedSession(activitySince(request))) |token| .{ .not_modified = token } else try self.queue().run(activityPageHeld, self.bindToRef(request.session.slice()), .{ request, out });
         switch (answer) {
             .not_modified => |token| {
                 out.not_modified = true;
@@ -1662,7 +1676,7 @@ pub const Store = struct {
     }
 
     pub fn searchActivity(self: *Store, request: *const activity_read.ActivitySearch, out: *activity_facts.Search) !void {
-        return self.queue().run(searchActivityHeld, self.bind(), .{ request, out });
+        return self.queue().run(searchActivityHeld, self.bindToRef(request.session.slice()), .{ request, out });
     }
 
     fn searchActivityHeld(lane: *Lane, request: *const activity_read.ActivitySearch, out: *activity_facts.Search) !void {
@@ -1676,7 +1690,7 @@ pub const Store = struct {
     }
 
     pub fn openActivityBody(self: *Store, request: *const activity_read.ReadActivityContent) !reads_domain.ActivityBody {
-        return self.queue().run(openActivityBodyHeld, self.bind(), .{request});
+        return self.queue().run(openActivityBodyHeld, self.bindToRef(request.session.slice()), .{request});
     }
 
     fn openActivityBodyHeld(lane: *Lane, request: *const activity_read.ReadActivityContent) !reads_domain.ActivityBody {
@@ -1701,7 +1715,7 @@ pub const Store = struct {
     }
 
     pub fn activityTool(self: *Store, request: *const activity_read.ReadActivityContent) !reads_domain.ActivityTool {
-        return self.queue().run(activityToolHeld, self.bind(), .{request});
+        return self.queue().run(activityToolHeld, self.bindToRef(request.session.slice()), .{request});
     }
 
     fn activityToolHeld(lane: *Lane, request: *const activity_read.ReadActivityContent) !reads_domain.ActivityTool {
@@ -1714,7 +1728,7 @@ pub const Store = struct {
     }
 
     pub fn failedResponseBinding(self: *Store, session_ref: []const u8, operation: u64, attempt_ordinal: u64) !AttemptBinding {
-        return self.queue().run(failedResponseBindingHeld, self.bind(), .{ session_ref, operation, attempt_ordinal });
+        return self.queue().run(failedResponseBindingHeld, self.bindToRef(session_ref), .{ session_ref, operation, attempt_ordinal });
     }
 
     fn failedResponseBindingHeld(lane: *Lane, session_ref: []const u8, operation: u64, attempt_ordinal: u64) !AttemptBinding {
@@ -1749,7 +1763,7 @@ pub const Store = struct {
 
     pub fn readSessionReportStep(self: *Store, session_ref: []const u8, profile: cli_value.ReportProfile, visitor: anytype, pressure: *session_report_read.Pressure, token: *?change_ring.SessionToken) !bool {
         var watched: session_report_read.Watched(@TypeOf(visitor)) = .{ .visitor = visitor };
-        return self.queue().run(SessionReportHeld(@TypeOf(visitor)).readSessionReportHeld, self.bind(), .{ session_ref, profile, &watched, pressure, token });
+        return self.queue().run(SessionReportHeld(@TypeOf(visitor)).readSessionReportHeld, self.bindToRef(session_ref), .{ session_ref, profile, &watched, pressure, token });
     }
 
     fn SessionReportHeld(comptime Visitor: type) type {
@@ -1816,7 +1830,7 @@ pub const Store = struct {
     }
 
     pub fn readAction(self: *Store, request: *const @import("../action_read.zig").Request, out: *@import("../action_read.zig").Read) !void {
-        return self.queue().run(readActionHeld, self.bind(), .{ request, out });
+        return self.queue().run(readActionHeld, self.bindToRef(request.session.slice()), .{ request, out });
     }
 
     fn readActionHeld(lane: *Lane, request: *const @import("../action_read.zig").Request, out: *@import("../action_read.zig").Read) !void {
@@ -1836,7 +1850,7 @@ pub const Store = struct {
     }
 
     fn actionContent(self: *Store, session_ref: []const u8, action_id: u64, field: tool_proposal.Field) !ContentReference {
-        return self.queue().run(actionContentHeld, self.bind(), .{ session_ref, action_id, field });
+        return self.queue().run(actionContentHeld, self.bindToRef(session_ref), .{ session_ref, action_id, field });
     }
 
     fn actionContentHeld(lane: *Lane, session_ref: []const u8, action_id: u64, field: tool_proposal.Field) !ContentReference {
@@ -1880,7 +1894,7 @@ pub const Store = struct {
         errdefer preparation.deinit();
         if (preparation.phase == .weighing) {
             if (try self.advancePartsPressure(&preparation.read)) preparation.phase = .ready;
-        } else _ = try self.advanceHistoryFloor(preparation.floor.?.value);
+        } else _ = try self.advanceHistoryFloorFor(&preparation.floor_session, preparation.floor.?.value);
         return true;
     }
 
@@ -1936,7 +1950,7 @@ pub const Store = struct {
     }
 
     pub fn advancePartsPressure(self: *Store, read: *model_admission_domain.PartsPressure.Read) !bool {
-        return self.queue().run(advancePartsPressureHeld, self.bind(), .{read});
+        return self.queue().run(advancePartsPressureHeld, self.bindTo(read.owner()), .{read});
     }
 
     fn advancePartsPressureHeld(lane: *Lane, read: *model_admission_domain.PartsPressure.Read) !bool {
@@ -2260,8 +2274,8 @@ pub const Store = struct {
     }
     pub fn readActionExecutionInput(self: *Store, comptime runner: tool_record.Runner, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
         return switch (runner) {
-            .read_image, .github_pr_watch, .timer => self.queue().run(readLocalExecutionInputHeld, self.bind(), .{ runner, binding, out }),
-            .mcp => self.queue().run(readMcpExecutionInputHeld, self.bind(), .{ binding, out }),
+            .read_image, .github_pr_watch, .timer => self.queue().run(readLocalExecutionInputHeld, self.bindTo(&binding.session), .{ runner, binding, out }),
+            .mcp => self.queue().run(readMcpExecutionInputHeld, self.bindTo(&binding.session), .{ binding, out }),
             .bash, .core, .provider, .app, .imported => @compileError("Bash reads its execution input with its admission (admitNextBash); only other Action runners read it here"),
         };
     }
@@ -2294,7 +2308,7 @@ pub const Store = struct {
     }
 
     pub fn actionSupersededByStop(self: *Store, binding: ActionAttemptBinding) !?SupersedingControl {
-        return self.queue().run(actionSupersededByStopHeld, self.bind(), .{binding});
+        return self.queue().run(actionSupersededByStopHeld, self.bindTo(&binding.session), .{binding});
     }
 
     fn actionSupersededByStopHeld(lane: *Lane, binding: ActionAttemptBinding) !?SupersedingControl {
@@ -2311,13 +2325,13 @@ pub const Store = struct {
         context: anytype,
         comptime handoff: anytype,
     ) !void {
-        _ = try self.queue().callHeld(withActionDispatchHandoffHeld, self.bind(), .{ binding, null, null });
+        _ = try self.queue().callHeld(withActionDispatchHandoffHeld, self.bindTo(&binding.session), .{ binding, null, null });
         defer self.queue().release();
         try handoff(context);
     }
 
     pub fn withActionLaunchHandoff(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket, admission: ?attempt.MessageCutoff, context: anytype, comptime handoff: anytype) !void {
-        const watch = try self.queue().callHeld(withActionDispatchHandoffHeld, self.bind(), .{ binding, ticket, admission });
+        const watch = try self.queue().callHeld(withActionDispatchHandoffHeld, self.bindTo(&binding.session), .{ binding, ticket, admission });
         defer self.queue().release();
         try handoff(context, watch);
     }
@@ -2351,7 +2365,7 @@ pub const Store = struct {
     }
 
     pub fn messageAfterActionLaunch(self: *Store, binding: ActionAttemptBinding, cutoff: u64) !bool {
-        return self.queue().run(messageAfterActionLaunchHeld, self.bind(), .{ binding, cutoff });
+        return self.queue().run(messageAfterActionLaunchHeld, self.bindTo(&binding.session), .{ binding, cutoff });
     }
 
     fn messageAfterActionLaunchHeld(lane: *Lane, binding: ActionAttemptBinding, cutoff: u64) !bool {
@@ -2433,15 +2447,16 @@ pub const Store = struct {
     }
 
     pub fn sealHistoryImport(self: *Store, import_id: u64, items: u64, faults: Faults) !history_import_domain.SealAnswer {
-        return self.queue().write(sealHistoryImportHeld, self.bind(), .{ import_id, items, faults });
+        return self.routeScan(sealHistoryImportHeld, .{ import_id, items, faults });
     }
 
-    fn sealHistoryImportHeld(lane: *Lane, import_id: u64, items: u64, faults: Faults) !history_import_domain.SealAnswer {
+    fn sealHistoryImportHeld(lane: *Lane, import_id: u64, items: u64, faults: Faults) !transition.Routed(history_import_domain.SealAnswer) {
         const entry = try enter(lane, .fromControl(faults.control_trace));
         defer entry.release();
-        const facts = try entry.lookup(history_import_domain.SealFacts, import_id) orelse return .import_not_found;
+        const facts = try entry.lookup(history_import_domain.SealFacts, import_id) orelse return .{ .done = .import_not_found };
+        if (!lane.homes(&facts.session.ref)) return .{ .routed = facts.session.ref };
         var seal: history_import_domain.Seal = .{ .input = .{ .import_id = import_id, .items = items, .facts = facts } };
-        return entry.finishTransaction(history_import_domain.Seal.Ordinary, faults, transition.run(&entry, history_import_domain.Seal, &seal, faults));
+        return .{ .done = try entry.finishTransaction(history_import_domain.Seal.Ordinary, faults, transition.run(&entry, history_import_domain.Seal, &seal, faults)) };
     }
 
     pub fn openImportedOperation(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, faults: Faults) !import_open.Answer {
@@ -2556,7 +2571,7 @@ pub const Store = struct {
         return @FieldType(@typeInfo(@typeInfo(@TypeOf(held)).@"fn".return_type.?).error_union.payload, "done");
     }
 
-    fn routeScan(self: *Store, comptime held: anytype, args: anytype) !ScanAnswer(held) {
+    pub fn routeScan(self: *Store, comptime held: anytype, args: anytype) !ScanAnswer(held) {
         var lane = self.bind();
         while (true) switch (try self.queue().write(held, lane, args)) {
             .done => |answer| return answer,
@@ -2676,7 +2691,7 @@ pub const Store = struct {
     }
 
     pub fn targetBirth(self: *Store, target: []const u8) !?u64 {
-        return self.queue().run(targetBirthHeld, self.bind(), .{target});
+        return self.queue().run(targetBirthHeld, self.bindToRef(target), .{target});
     }
 
     fn targetBirthHeld(lane: *Lane, target: []const u8) !?u64 {
@@ -2702,7 +2717,7 @@ pub const Store = struct {
     pub const ModelConnectionChoice = command_domain.ModelConnectionChoice;
 
     pub fn modelConnectionChoice(self: *Store, parent: []const u8, model: []const u8) !?@import("../connection.zig").Name {
-        return self.queue().run(modelConnectionChoiceHeld, self.bind(), .{ parent, model });
+        return self.queue().run(modelConnectionChoiceHeld, self.bindToRef(parent), .{ parent, model });
     }
 
     fn modelConnectionChoiceHeld(lane: *Lane, parent: []const u8, model: []const u8) !?@import("../connection.zig").Name {
@@ -2978,7 +2993,7 @@ pub const Store = struct {
     }
 
     pub fn readHistoricalMessagePart(self: *Store, page: *RequestPage) !RequestPage.MessageProgress {
-        return self.queue().run(readHistoricalMessagePartHeld, self.bind(), .{page});
+        return self.queue().run(readHistoricalMessagePartHeld, self.bindTo(&page.binding.session), .{page});
     }
 
     fn readHistoricalMessagePartHeld(lane: *Lane, page: *RequestPage) !RequestPage.MessageProgress {
@@ -2990,7 +3005,7 @@ pub const Store = struct {
     }
 
     pub fn readPublicParts(self: *Store, reader: *@import("domain/public_parts.zig").Reader) !@import("domain/public_parts.zig").Progress {
-        return self.queue().run(readPublicPartsHeld, self.bind(), .{reader});
+        return self.queue().run(readPublicPartsHeld, self.bindToRef(reader.session.slice()), .{reader});
     }
 
     fn readPublicPartsHeld(lane: *Lane, reader: *@import("domain/public_parts.zig").Reader) !@import("domain/public_parts.zig").Progress {
@@ -3002,7 +3017,7 @@ pub const Store = struct {
     }
 
     pub fn openPublicPart(self: *Store, session: []const u8, owner: @import("../content_value.zig").Owner, part: u32, start: u64) !ContentLocation {
-        return self.queue().run(openPublicPartHeld, self.bind(), .{ session, owner, part, start });
+        return self.queue().run(openPublicPartHeld, self.bindToRef(session), .{ session, owner, part, start });
     }
 
     fn openPublicPartHeld(lane: *Lane, session: []const u8, owner: @import("../content_value.zig").Owner, part: u32, start: u64) !ContentLocation {
@@ -3039,7 +3054,7 @@ pub const Store = struct {
     }
 
     pub fn operationSupersededByControl(self: *Store, binding: AttemptBinding) !?SupersedingControl {
-        return self.queue().run(operationSupersededByControlHeld, self.bind(), .{binding});
+        return self.queue().run(operationSupersededByControlHeld, self.bindTo(&binding.session), .{binding});
     }
 
     pub fn supersededSince(self: *Store, since: u64, models: []model_settlement_domain.SupersededModel, bashes: []model_settlement_domain.SupersededBash) !u64 {
@@ -3079,7 +3094,7 @@ pub const Store = struct {
         context: anytype,
         comptime handoff: anytype,
     ) !void {
-        try self.queue().callHeld(withDispatchHandoffHeld, self.bind(), .{ binding, watch, ticket });
+        try self.queue().callHeld(withDispatchHandoffHeld, self.bindTo(&binding.session), .{ binding, watch, ticket });
         defer self.queue().release();
         try handoff(context);
     }
@@ -3101,6 +3116,10 @@ pub const Store = struct {
 
     pub fn durableTicketWithTiming(self: *Store, timed: bool) error{StoreFenced}!Ticket {
         return self.queue().run(durableTicketHeld, self.bind(), .{timed});
+    }
+
+    pub fn durableTicketFor(self: *Store, session: *const change_ring.Id, timed: bool) error{StoreFenced}!Ticket {
+        return self.queue().run(durableTicketHeld, self.bindTo(session), .{timed});
     }
 
     fn durableTicketHeld(lane: *Lane, timed: bool) error{StoreFenced}!Ticket {
@@ -3156,7 +3175,7 @@ pub const Store = struct {
         work.init(binding.operation_id);
         defer work.deinit();
         while (true) {
-            while (!try self.advanceHistoryFloor(work)) {}
+            while (!try self.advanceHistoryFloorFor(&binding.session, work)) {}
             if (try self.settleModelAttemptFailurePrepared(binding, failure, disposition, faults, &work.prepared.?)) return;
             work.deinit();
             work.init(binding.operation_id);
@@ -3164,7 +3183,12 @@ pub const Store = struct {
     }
 
     pub fn advanceHistoryFloor(self: *Store, work: *@import("domain/history_floor.zig").Preparation) !bool {
+        comptime std.debug.assert(@import("builtin").is_test);
         return self.queue().run(advanceHistoryFloorHeld, self.bind(), .{work});
+    }
+
+    pub fn advanceHistoryFloorFor(self: *Store, session: *const change_ring.Id, work: *@import("domain/history_floor.zig").Preparation) !bool {
+        return self.queue().run(advanceHistoryFloorHeld, self.bindTo(session), .{work});
     }
 
     fn advanceHistoryFloorHeld(lane: *Lane, work: *@import("domain/history_floor.zig").Preparation) !bool {
@@ -3821,7 +3845,7 @@ comptime {
 fn createRing() error{OutOfMemory}!*Guarded(change_ring.Ring) {
     const bytes = std.heap.page_allocator.rawAlloc(@sizeOf(OutOfLine), .of(OutOfLine), @returnAddress()) orelse return error.OutOfMemory;
     const owned: *OutOfLine = @ptrCast(@alignCast(bytes));
-    owned.pump = .{};
+    owned.pump = .{ .pairs = .init(@intCast(owned.lanes.len)) };
     owned.model_timings = .{};
     owned.control_generation = .init(0);
     owned.commit_wake = .init(null);
