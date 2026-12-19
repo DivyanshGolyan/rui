@@ -792,44 +792,9 @@ fn testOk(arena: std.mem.Allocator, text: []const u8) !Connection {
     };
 }
 
-fn oauthOf(c: Connection) OAuth {
-    return switch (c.credential) {
-        .oauth => |oauth| oauth,
-        else => unreachable,
-    };
-}
-
-fn deviceOf(c: Connection) Device {
-    return switch (c.credential) {
-        .@"openai-device" => |device| device,
-        else => unreachable,
-    };
-}
-
 fn keyOf(c: Connection) Key {
     return switch (c.credential) {
         .key => |key| key,
-        else => unreachable,
-    };
-}
-
-fn issuedId(id: OAuth.ClientId) []const u8 {
-    return switch (id) {
-        .issued_at_sign_in => |text| text,
-        else => unreachable,
-    };
-}
-
-fn literalOf(source: OAuth.LinkSource) []const u8 {
-    return switch (source) {
-        .literal => |text| text,
-        else => unreachable,
-    };
-}
-
-fn claimOf(source: Header.Source) []const u8 {
-    return switch (source) {
-        .claim => |name| name,
         else => unreachable,
     };
 }

@@ -416,14 +416,6 @@ pub const Watch = struct {
         if (self.metadata_sets) |sets| self.allocator.destroy(sets);
     }
 
-    pub fn hasDiscussionObservation(self: *const Watch) bool {
-        return self.discussion_state != null;
-    }
-
-    pub fn attemptBaseline(self: *const Watch) *const AttemptTracker {
-        return self.attempt_tracker orelse &AttemptTracker.empty;
-    }
-
     pub fn step(self: *Watch, event: Event) Decision {
         const decision = switch (event) {
             .expired => self.schedule.step(.expired),

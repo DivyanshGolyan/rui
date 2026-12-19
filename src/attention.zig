@@ -95,8 +95,6 @@ pub fn writeStatus(out: *std.Io.Writer, session: []const u8, name: []const u8, s
     try out.writeAll("\x1b\\");
 }
 
-pub const clear_statuses = "\x1b]7501;state=clear:id=" ++ status_root ++ "\x1b\\";
-
 fn printable(buffer: []u8, bytes: []const u8) []const u8 {
     var len: usize = 0;
     var at: usize = 0;

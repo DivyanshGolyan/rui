@@ -42,7 +42,6 @@ const model_attempt = @import("model_attempt.zig");
 const reads_domain = @import("reads.zig");
 const tool_offer = @import("tool_offer.zig");
 const store_schema = @import("../schema.zig");
-const turn_domain = @import("turn.zig");
 const history_import_domain = @import("history_import.zig");
 const admission_rule = @import("../../admission_rule.zig");
 const history_totals = @import("../../history_totals.zig");

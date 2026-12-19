@@ -136,15 +136,6 @@ pub fn address(self: *const Origin, index: u8) ?Resolver.Address {
     return if (index < addresses.len) addresses[index] else null;
 }
 
-fn awaitFinished(waker: *Waker, job: *Resolver.Job) !void {
-    var poll = [_]std.c.pollfd{.{ .fd = waker.read_fd, .events = std.c.POLL.IN, .revents = 0 }};
-    var rounds: u32 = 0;
-    while (job.result() == null) : (rounds += 1) {
-        if (rounds == 10_000) return error.TimedOut;
-        _ = std.c.poll(&poll, 1, 5);
-    }
-}
-
 fn sameAddress(a: Resolver.Address, b: Resolver.Address) bool {
     return a.family == b.family and a.length == b.length and
         std.mem.eql(u8, std.mem.asBytes(&a.storage)[0..a.length], std.mem.asBytes(&b.storage)[0..b.length]);

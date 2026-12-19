@@ -57,11 +57,6 @@ pub fn choice(name: []const u8, comptime E: type) Option {
     };
     return .{ .name = name, .argument = placeholder, .choices = accepted };
 }
-pub fn repeatedChoice(name: []const u8, comptime E: type) Option {
-    var option = choice(name, E);
-    option.repeated = true;
-    return option;
-}
 pub fn flag(name: []const u8) Option {
     return .{ .name = name };
 }

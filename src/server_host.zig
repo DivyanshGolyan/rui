@@ -17,7 +17,6 @@ const output_retention = @import("output_retention.zig");
 const platform = @import("platform.zig");
 const product_defaults = @import("product_defaults.zig");
 const provider = @import("provider.zig");
-const providers_module = @import("providers.zig");
 const protocol = @import("protocol.zig");
 const settings_handoff = @import("host_settings_handoff.zig");
 const wire_request = @import("wire_request.zig");
