@@ -610,7 +610,6 @@ pub const Ready = struct {
             return true;
         }
     };
-
 };
 
 const StatementRow = struct {
