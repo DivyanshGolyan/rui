@@ -1060,6 +1060,7 @@ pub noinline fn serve(
     const endpoint = &serving.endpoint;
     try acquireLease(io, lease, endpoint, settings, mysql_url != null, socket_path);
     defer lease.release();
+    defer endpoint.releaseClaim();
     if (tuning.admitted_directory) |directory|
         try lease.paths.host_directory.set(directory)
     else
@@ -1087,7 +1088,7 @@ pub noinline fn serve(
     mcp_relist.catalog_storage = .{ .io = io, .directory = lease.paths.scratch.slice(), .action = 1, .catalog = true, .budget = .{ .used = &scratch_charge, .limit = scratch_limit_bytes } };
     defer mcp_relist.deinit();
     const storage = &serving.storage;
-    openStore(io, storage, lease, endpoint, served, &limits, mcp_servers.len != 0, mysql_url, instance, if (diagnostics) |*writer| writer else null) catch |err| {
+    openStoreForHost(io, storage, lease, served, &limits, mcp_servers.len != 0, mysql_url, instance, if (diagnostics) |*writer| writer else null) catch |err| {
         if (err == error.StoreIdentityMismatch) startup_failure = "store_identity_mismatch";
         return err;
     };
@@ -1136,30 +1137,12 @@ noinline fn acquireLease(
 ) !void {
     if (mysql) {
         endpoint.* = try claimEndpoint(io, settings.interface.dir.slice());
-        errdefer endpoint.retire() catch {};
+        errdefer endpoint.releaseClaim();
         return lease.acquireMysql(io, settings.interface.dir.slice(), socket_path);
     }
     lease.* = try platform.StoreLease.acquire(io, settings.store.sqlite.dir.slice());
     errdefer lease.release();
     if (!settings.interface.dir.anchored) try lease.paths.socket.set(socket_path);
-}
-
-noinline fn openStore(
-    io: std.Io,
-    storage: *store_module.Store,
-    lease: *platform.StoreLease,
-    endpoint: *host_endpoint.Endpoint,
-    served: *const providers.Providers,
-    limits: *const Limits,
-    has_mcp: bool,
-    mysql_url: ?*MysqlUrl,
-    instance: protocol.InstanceId,
-    diagnostics: ?*HostDiagnostics,
-) !void {
-    errdefer if (mysql_url != null) endpoint.retire() catch {};
-    try openStoreForHost(io, storage, lease, served, limits, has_mcp, mysql_url, instance, diagnostics);
-    if (mysql_url != null) return;
-    errdefer storage.close() catch {};
     endpoint.* = try claimEndpoint(io, std.fs.path.dirname(lease.paths.socket.slice()).?);
 }
 
@@ -1486,6 +1469,82 @@ const StartupMigration = struct {
 
 const TestParts = if (@import("builtin").is_test) @import("server_host_testing.zig").TestParts else void;
 const Fixture = if (@import("builtin").is_test) @import("server_host_testing.zig").Fixture else void;
+
+fn attemptStartup(root: []const u8, interface: ?[]const u8, kind: platform.Kind, tuning: Tuning) !void {
+    const settings = try std.testing.allocator.create(host_settings.Settings);
+    defer std.testing.allocator.destroy(settings);
+    settings.* = .{};
+    defer settings.deinit();
+    if (interface) |directory| {
+        settings.interface.dir.anchored = false;
+        try settings.interface.dir.text.set(directory);
+    }
+    if (kind == .mysql) {
+        settings.store = .{ .mysql = .{} };
+        var buffer: [256]u8 = undefined;
+        const url = try std.fmt.bufPrint(&buffer, "mysql://u:p@{s}/fixture.sock/db", .{root});
+        try settings.store.mysql.url.bytes.set(std.testing.allocator, url);
+    }
+    settings.providers.entries = .{ .codex = null, .chatgpt = null, .openai = null };
+    try host_settings.anchor(settings, root);
+    var reason: start_report.Failure = undefined;
+    const prepared = try host_settings.seal(settings, &reason);
+    var failure: ?start_report.Failure = null;
+    var lifetime: StartupLifetime = .{};
+    const connected: providers.Connected = .{};
+    try serve(std.testing.io, std.testing.allocator, root, prepared, &connected, tuning, &failure, &lifetime);
+}
+
+test "startup endpoint contention leaves SQLite unopened and its Store lease free" {
+    const io = std.testing.io;
+    for ([_]bool{ false, true }) |derived| {
+        var tmp = try @import("socket_fixture.zig").Directory.init();
+        defer tmp.cleanup();
+        const root = tmp.root[0..tmp.root_len];
+        var buffer: [platform.max_interface_directory_bytes]u8 = undefined;
+        const interface = if (derived) try platform.interfaceFor(root, &buffer) else root;
+        var holder = try claimEndpoint(io, interface);
+        defer holder.retire() catch unreachable;
+        var listener = try holder.listen(.{ .kernel_backlog = 1 });
+        defer listener.deinit(io);
+        try std.testing.expectError(error.RuntimeDirectoryInUse, attemptStartup(root, if (derived) null else interface, .sqlite, .{}));
+        var lease = try platform.StoreLease.acquire(io, root);
+        defer lease.release();
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "rui.sqlite3", .{}));
+    }
+}
+
+test "startup endpoint is reclaimable after MySQL refusal before Store open" {
+    const io = std.testing.io;
+    var tmp = try @import("socket_fixture.zig").Directory.init();
+    defer tmp.cleanup();
+    const root = tmp.root[0..tmp.root_len];
+    const too_long: [protocol.max_store_bytes + 1]u8 = @splat('x');
+    try std.testing.expectError(error.SettingsInvalid, attemptStartup(root, root, .mysql, .{ .admitted_directory = &too_long }));
+    try std.testing.expectEqual(host_endpoint.Occupancy.free, host_endpoint.occupancy(io, root));
+    var next = try claimEndpoint(io, root);
+    defer next.retire() catch unreachable;
+    var listener = try next.listen(.{ .kernel_backlog = 1 });
+    defer listener.deinit(io);
+    try std.testing.expectError(error.RuntimeDirectoryInUse, attemptStartup(root, root, .mysql, .{}));
+    try std.testing.expectEqual(host_endpoint.Occupancy.held, host_endpoint.occupancy(io, root));
+    try std.testing.expectEqual(std.Io.File.Kind.unix_domain_socket, (try tmp.dir.statFile(io, host_settings.socket_name, .{})).kind);
+}
+
+test "startup endpoint refusal on invalid SQLite database preserves the stale socket" {
+    const io = std.testing.io;
+    var tmp = try @import("socket_fixture.zig").Directory.init();
+    defer tmp.cleanup();
+    const root = tmp.root[0..tmp.root_len];
+    try tmp.dir.createDir(io, "rui.sqlite3", .fromMode(0o700));
+    var buffer: [std.Io.net.UnixAddress.max_len]u8 = undefined;
+    const address = try tmp.address(host_settings.socket_name, &buffer);
+    var listener = try address.listen(io, .{});
+    listener.deinit(io);
+    try std.testing.expectError(error.InvalidStoreDatabase, attemptStartup(root, root, .sqlite, .{}));
+    try std.testing.expectEqual(host_endpoint.Occupancy.free, host_endpoint.occupancy(io, root));
+    try std.testing.expectEqual(std.Io.File.Kind.unix_domain_socket, (try tmp.dir.statFile(io, host_settings.socket_name, .{})).kind);
+}
 
 test "migration notices reach the launcher while serve holds stderr custody" {
     var pipe: [2]c_int = undefined;
