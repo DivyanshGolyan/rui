@@ -2997,9 +2997,11 @@ const Capture = struct {
             else => return err,
         };
         var buffer: [std.Io.Dir.max_name_bytes]u8 = undefined;
-        const companion = try CaptureRouting.name(candidate, &buffer);
+        const companion = CaptureRouting.name(candidate, &buffer) catch |err| switch (err) {
+            error.NoSpaceLeft => return parent.deleteFile(io, candidate),
+        };
         if (parent.statFile(io, companion, .{ .follow_symlinks = false })) |_| return error.RecordAlreadyExists else |err| switch (err) {
-            error.FileNotFound => try parent.deleteFile(io, candidate),
+            error.FileNotFound, error.NameTooLong => try parent.deleteFile(io, candidate),
             else => return err,
         }
     }
@@ -7626,6 +7628,25 @@ test "capture routing metadata rejects invalid, missing and public companions" {
     try tmp.dir.deleteFile(io, name);
     try std.testing.expectError(error.InvalidRequestRecord, openCaptured(io, .{ .generated = .{ .directory = root, .handle = key.slice() } }));
     try std.testing.expectError(error.InvalidRequestRecord, inspectCapturedRequest(io, root, key.slice()));
+}
+
+test "capture routing reclaims orphans at the capture lock name limit" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = try @import("socket_fixture.zig").Directory.init();
+    defer tmp.cleanup();
+    const root = tmp.root[0..tmp.root_len];
+    const name = "" ++ @as([255 - "..capture.lock".len]u8, @splat('x'));
+    const path = try std.fs.path.join(gpa, &.{ root, name });
+    defer gpa.free(path);
+    for ([_][]const u8{ "." ++ name ++ ".capture.tmp", "." ++ name ++ ".routing.tmp", name ++ ".routing" }) |orphan| {
+        try tmp.dir.writeFile(io, .{ .sub_path = orphan, .data = "orphan" });
+    }
+    var saved = try captureSessionStop(io, .{ .store = root, .session = "k7m2qx" }, .{ .explicit = .{ .record = path, .key = "stable" } });
+    saved.close(io);
+    var recovered = try openCaptured(io, .{ .explicit = .{ .store = root, .record = path, .kind = .session_stop } });
+    defer recovered.close(io);
+    try std.testing.expectEqualStrings(root, (try recovered.resolvePaths(io)).selector());
 }
 
 test "capture routing collisions preserve other explicit recovery records" {
