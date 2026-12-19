@@ -916,6 +916,23 @@ test('historical executable publishes only after its pinned build succeeds', () 
   assert.doesNotMatch(maintenance.previous_release, /actions\/cache\/save@/);
 });
 
+test('selected checks only restore the Actionlint cache published by main', () => {
+  const workflows = `${__dirname}/../../.github/workflows`;
+  const {baseline} = workflowJobs(readFileSync(`${workflows}/cache-maintenance.yml`, 'utf8'));
+  const check = workflowJobs(readFileSync(`${workflows}/check.yml`, 'utf8'));
+  const linter = job => workflowSteps(job).filter(step => step.includes('path: ${{ runner.temp }}/actionlint'));
+  const [restore, save] = linter(baseline);
+  assert.match(restore, /uses: actions\/cache\/restore@/);
+  assert.match(save, /uses: actions\/cache\/save@/);
+  const key = restore.match(/key: (.+)/)[1];
+  for (const name of ['policy', 'pr_linux']) {
+    const steps = linter(check[name]);
+    assert.equal(steps.length, 1, name);
+    assert.match(steps[0], /uses: actions\/cache\/restore@/, name);
+    assert.equal(steps[0].match(/key: (.+)/)[1], key, name);
+  }
+});
+
 test('every saved cache x work outcome x restore state chooses exact, partial, or none', () => {
   const root = `${__dirname}/../..`;
   const action = readFileSync(`${root}/.github/actions/setup/caches/action.yml`, 'utf8');
