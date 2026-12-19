@@ -203,9 +203,10 @@ test "a launch's ticket is durable once synced, pending until then, and lost onc
         try storage.settle();
         try sqlite.exec(storage.sqliteDatabase(), "INSERT INTO ticket_probe VALUES (1)");
         const landed = try storage.durableTicket();
-        try std.testing.expect(storage.syncerForTesting().wait(landed));
+        const next: store_core.Ticket = .{ .lane = landed.lane, .serial = landed.serial + 1 };
+        try std.testing.expect(storage.syncerForTesting().wait(landed.serial));
         try std.testing.expectEqual(.durable, storage.ticketState(landed));
-        try std.testing.expectEqual(.pending, storage.ticketState(landed + 1));
+        try std.testing.expectEqual(.pending, storage.ticketState(next));
         switch (cause) {
             .sync_failed => {
                 var fault: store_testing.TestingWalSyncFault = undefined;
@@ -216,7 +217,7 @@ test "a launch's ticket is durable once synced, pending until then, and lost onc
             },
             .other_fence => store_core.fence(&storage, error.CanonicalStorageFull) catch {},
         }
-        try std.testing.expectEqual(.lost, storage.ticketState(landed + 1));
+        try std.testing.expectEqual(.lost, storage.ticketState(next));
         try std.testing.expectEqual(.durable, storage.ticketState(landed));
         try std.testing.expectError(error.StoreFenced, storage.durableTicket());
     }

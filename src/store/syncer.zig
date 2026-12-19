@@ -5,7 +5,7 @@ const std = @import("std");
 const os = @import("os");
 const Guarded = @import("../guarded.zig").Guarded;
 
-pub const Ticket = u64;
+pub const Serial = u64;
 
 pub const Landed = struct {
     context: *anyopaque,
@@ -20,25 +20,25 @@ pub const Syncer = struct {
     shared: Guarded(Shared) = .init(.{}),
     work: std.Io.Condition = .init,
     synced: std.Io.Condition = .init,
-    done: std.atomic.Value(Ticket) = .init(0),
+    done: std.atomic.Value(Serial) = .init(0),
     wal: std.posix.fd_t = -1,
     thread: ?std.Thread = null,
     testing_fault: if (builtin.is_test) std.atomic.Value(bool) else void = if (builtin.is_test) .init(false) else {},
 
     const Shared = struct {
         watched: [cohort_max]Watched = @splat(.{}),
-        requested: Ticket = 0,
+        requested: Serial = 0,
         requested_version: u32 = 0,
         requested_generation: u64 = 0,
         failed: bool = false,
         stopping: bool = false,
-        given_up: struct { after: Ticket = 0, through: Ticket = 0 } = .{},
+        given_up: struct { after: Serial = 0, through: Serial = 0 } = .{},
     };
 
     pub const State = enum { given_up, durable, pending };
 
     const Watched = struct {
-        ticket: Ticket = 0,
+        ticket: Serial = 0,
         publication: ?timing.Publication = null,
     };
 
@@ -46,7 +46,7 @@ pub const Syncer = struct {
         return .{ .io = io, .landed = landed };
     }
 
-    pub fn request(self: *Syncer, engine: anytype, generation: u64) ?Ticket {
+    pub fn request(self: *Syncer, engine: anytype, generation: u64) ?Serial {
         const version = engine.dataVersion() catch |err| {
             self.fail(err);
             return null;
@@ -65,7 +65,7 @@ pub const Syncer = struct {
         return ticket;
     }
 
-    pub fn askUncommitted(self: *Syncer, generation: u64) Ticket {
+    pub fn askUncommitted(self: *Syncer, generation: u64) Serial {
         std.debug.assert(self.thread == null);
         if (self.covered(null, generation)) |ticket| return ticket;
         return self.ask(null, generation);
@@ -91,11 +91,11 @@ pub const Syncer = struct {
         shared.given_up = .{ .after = self.done.raw, .through = shared.requested };
     }
 
-    pub fn state(self: *Syncer, ticket: Ticket) State {
+    pub fn state(self: *Syncer, ticket: Serial) State {
         return self.stateWithTiming(ticket, null);
     }
 
-    pub fn stateWithTiming(self: *Syncer, ticket: Ticket, publication: ?*?timing.Publication) State {
+    pub fn stateWithTiming(self: *Syncer, ticket: Serial, publication: ?*?timing.Publication) State {
         const shared = self.shared.lock(self.io);
         defer self.shared.unlock(self.io);
         const given_up = shared.given_up;
@@ -108,7 +108,7 @@ pub const Syncer = struct {
         return if (done) .durable else .pending;
     }
 
-    fn watch(shared: *Shared, ticket: Ticket, done: Ticket) void {
+    fn watch(shared: *Shared, ticket: Serial, done: Serial) void {
         var free: ?*Watched = null;
         for (&shared.watched) |*entry| {
             if (entry.ticket == ticket) return;
@@ -117,18 +117,18 @@ pub const Syncer = struct {
         if (free) |entry| entry.* = .{ .ticket = ticket };
     }
 
-    fn published(shared: *const Shared, ticket: Ticket) ?timing.Publication {
+    fn published(shared: *const Shared, ticket: Serial) ?timing.Publication {
         for (shared.watched) |entry| {
             if (entry.ticket == ticket) return entry.publication;
         }
         return null;
     }
 
-    pub fn durable(self: *const Syncer, ticket: Ticket) bool {
+    pub fn durable(self: *const Syncer, ticket: Serial) bool {
         return self.done.load(.acquire) >= ticket;
     }
 
-    pub fn wait(self: *Syncer, ticket: Ticket) bool {
+    pub fn wait(self: *Syncer, ticket: Serial) bool {
         if (self.durable(ticket)) return true;
         const shared = self.shared.lock(self.io);
         defer self.shared.unlock(self.io);
@@ -150,14 +150,14 @@ pub const Syncer = struct {
         self.wal = -1;
     }
 
-    fn covered(self: *Syncer, version: ?u32, generation: u64) ?Ticket {
+    fn covered(self: *Syncer, version: ?u32, generation: u64) ?Serial {
         const shared = self.shared.lock(self.io);
         defer self.shared.unlock(self.io);
         if ((version orelse shared.requested_version) != shared.requested_version or generation > shared.requested_generation) return null;
         return shared.requested;
     }
 
-    fn ask(self: *Syncer, version: ?u32, generation: u64) Ticket {
+    fn ask(self: *Syncer, version: ?u32, generation: u64) Serial {
         const shared = self.shared.lock(self.io);
         defer self.shared.unlock(self.io);
         shared.requested_version = version orelse shared.requested_version;
@@ -195,11 +195,11 @@ pub const Syncer = struct {
         }
     }
 
-    fn land(self: *Syncer, ticket: Ticket, generation: u64) void {
+    fn land(self: *Syncer, ticket: Serial, generation: u64) void {
         self.publish(ticket, generation, null);
     }
 
-    fn publish(self: *Syncer, ticket: Ticket, generation: u64, group: ?timing.Group) void {
+    fn publish(self: *Syncer, ticket: Serial, generation: u64, group: ?timing.Group) void {
         self.landed.durable(self.landed.context, generation);
         const shared = self.shared.lock(self.io);
         defer self.shared.unlock(self.io);
@@ -224,7 +224,7 @@ const Recorder = struct {
     generations: std.atomic.Value(u64) = .init(0),
     landings: std.atomic.Value(u32) = .init(0),
     failures: std.atomic.Value(u32) = .init(0),
-    watched: ?struct { syncer: *Syncer, ticket: Ticket } = null,
+    watched: ?struct { syncer: *Syncer, ticket: Serial } = null,
     woke_durable: std.atomic.Value(bool) = .init(false),
     wakes: std.atomic.Value(u32) = .init(0),
 
@@ -274,7 +274,7 @@ test "the helper thread wakes its owner only once the ticket answers durable" {
     defer tmp.cleanup();
     var recorder: Recorder = .{};
     var syncer: Syncer = .init(std.testing.io, recorder.landed());
-    const ticket: Ticket = 1;
+    const ticket: Serial = 1;
     recorder.watched = .{ .syncer = &syncer, .ticket = ticket };
     try syncer.start(try tempWal(&tmp));
     defer syncer.stop();
@@ -292,7 +292,7 @@ test "requests made before a sync starts share it" {
     const shared = syncer.shared.lock(std.testing.io);
     try syncer.start(try tempWal(&tmp));
     defer syncer.stop();
-    var tickets: [16]Ticket = undefined;
+    var tickets: [16]Serial = undefined;
     for (&tickets, 1..) |*ticket, generation| {
         shared.requested += 1;
         shared.requested_generation = generation;
@@ -372,7 +372,7 @@ test "every parked ticket keeps the time of the publication that made it durable
     try std.testing.expectEqual(2, ready.?.group.?.other_queries);
     try std.testing.expectEqual(Syncer.State.durable, syncer.stateWithTiming(first, &ready));
     try std.testing.expectEqual(1, ready.?.group.?.other_queries);
-    var parked: [cohort_max]Ticket = undefined;
+    var parked: [cohort_max]Serial = undefined;
     for (&parked, 0..) |*ticket, generation| {
         ticket.* = syncer.askUncommitted(3 + generation);
         try std.testing.expectEqual(Syncer.State.pending, syncer.stateWithTiming(ticket.*, &ready));
