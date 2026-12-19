@@ -340,6 +340,8 @@ def download_artifact(path, destination, *, opportunistic=False):
 def verified_zip(artifact_id, *, name=None):
     repository = os.environ["GITHUB_REPOSITORY"]
     artifact = api(f"repos/{repository}/actions/artifacts/{artifact_id}")
+    if str(artifact.get("id")) != artifact_id:
+        raise ValueError("Unexpected Actions artifact ID")
     if artifact["expired"] or artifact["workflow_run"]["id"] != int(os.environ["GITHUB_RUN_ID"]):
         raise ValueError("Foreign or expired artifact")
     if name is not None and artifact["name"] != name:
