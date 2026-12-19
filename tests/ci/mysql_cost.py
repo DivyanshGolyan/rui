@@ -7,13 +7,18 @@ _V2_CAUSES = (
 )
 _PASS_CAUSES = ('pass_idle', 'pass_cap', 'pass_ending', 'pass_redo')
 _V3_CAUSES = tuple('pass_idle' if name == 'pass_end' else name for name in _V2_CAUSES) + _PASS_CAUSES[1:]
-_CAUSES_BY_VERSION = {1: (), 2: _V2_CAUSES, 3: _V3_CAUSES, 4: _V3_CAUSES, 5: _V3_CAUSES}
+_CAUSES_BY_VERSION = {1: (), 2: _V2_CAUSES, 3: _V3_CAUSES, 4: _V3_CAUSES, 5: _V3_CAUSES, 6: _V3_CAUSES}
 WIDTHS = ('model_completion', 'model_admission', 'bash_admission')
 _BUCKETS = 18
 _SLOTS = 64
 _NAME_WORDS = 7
-_SLOT_WORDS_BY_VERSION = {4: _NAME_WORDS + 3 + _BUCKETS, 5: _NAME_WORDS + 3 + 2 * _BUCKETS}
+_SLOT_WORDS_BY_VERSION = {4: _NAME_WORDS + 3 + _BUCKETS, 5: _NAME_WORDS + 3 + 2 * _BUCKETS,
+                          6: _NAME_WORDS + 3 + 2 * _BUCKETS}
 _PASS_WORDS_BY_VERSION = {version: 3 + len(WIDTHS) * _BUCKETS + _SLOTS * words for version, words in _SLOT_WORDS_BY_VERSION.items()}
+_HOMES = ('changed', 'everything', 'no_session', 'one_session', 'many_one_home2', 'span_home2', 'span_home4')
+_HOMES_WORDS_BY_VERSION = {6: len(_HOMES)}
+_HOMES_SIZES = {72 + len(_V3_CAUSES) + _PASS_WORDS_BY_VERSION[version] + words
+                for version, words in _HOMES_WORDS_BY_VERSION.items()}
 _PARSE_OPTIMIZE = {
     'stage/sql/starting', 'stage/sql/optimizing', 'stage/sql/statistics', 'stage/sql/preparing',
 }
@@ -101,7 +106,8 @@ def read_wire(directory, pid):
     version, = struct.unpack_from('=Q', data)
     if version not in _CAUSES_BY_VERSION:
         raise ValueError('Unsupported MySQL counter version')
-    words = 73 + len(_CAUSES_BY_VERSION[version]) + _PASS_WORDS_BY_VERSION.get(version, 0)
+    words = (73 + len(_CAUSES_BY_VERSION[version]) + _PASS_WORDS_BY_VERSION.get(version, 0)
+             + _HOMES_WORDS_BY_VERSION.get(version, 0))
     record = struct.Struct(f'={words}Q')
     if len(data) != record.size:
         raise ValueError('Unexpected size of MySQL connection counters')
@@ -165,7 +171,23 @@ def _pass_delta(before, after, round_trips):
             'transitions': transitions}
 
 
+def _homes_delta(values):
+    if min(values) < 0:
+        raise ValueError('MySQL home counters reset during benchmark')
+    homes = dict(zip(_HOMES, values, strict=True))
+    partition = homes['everything'] + homes['no_session'] + homes['one_session'] + homes['many_one_home2'] + homes['span_home2']
+    multi = homes['many_one_home2'] + homes['span_home2']
+    if homes['changed'] != partition or not homes['span_home2'] <= homes['span_home4'] <= multi:
+        raise ValueError('MySQL lane homes do not reconcile with commits')
+    return homes
+
+
 def wire_delta(before, after, calls, commits):
+    homes = None
+    if len(after) in _HOMES_SIZES:
+        cut = len(after) - len(_HOMES)
+        homes = _homes_delta([end - start for start, end in zip(before[cut:], after[cut:], strict=True)])
+        before, after = before[:cut], after[:cut]
     passes = None
     pass_words = next((words for words in _PASS_WORDS_BY_VERSION.values() if len(after) == 72 + len(_V3_CAUSES) + words), 0)
     if pass_words:
@@ -192,6 +214,8 @@ def wire_delta(before, after, calls, commits):
         result['commit_causes'] = dict(zip(names, causes, strict=True))
     if passes:
         result |= _pass_delta(*passes, rounds)
+    if homes:
+        result['homes'] = homes
     return result
 
 
@@ -237,6 +261,10 @@ def _passes(cost, calls):
     return row
 
 
+def _homes(cost, calls):
+    return {f'homes_{name}_per_call': round(value / calls, 4) for name, value in cost.get('homes', {}).items()}
+
+
 def per_call(cost, calls):
     groups = cost['calls_per_committed_group']
     causes = cost.get('commit_causes', {})
@@ -253,4 +281,5 @@ def per_call(cost, calls):
         **{f'{key}_per_call': round(value / calls, 4) for key, value in cost.items()
            if key.startswith(('stage_', 'protocol_'))},
         **_passes(cost, calls),
+        **_homes(cost, calls),
     }

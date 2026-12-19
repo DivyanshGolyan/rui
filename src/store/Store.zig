@@ -3977,6 +3977,7 @@ pub const Entry = struct {
             if (@import("builtin").is_test) if (untouchedForTesting(self.lane)) |id|
                 std.debug.panic("rows of Session {s} changed, but the entry point that changed them did not touch it", .{&id});
             const marked = Store.recordCommit(self.lane, &self.lane.shard.touched);
+            if (metrics_enabled and self.lane.engine == .mysql) self.lane.engine.mysql.noteHomes(&self.lane.shard.touched);
             store.identities().survey.kept = if (store.identities().survey.kept == .fresh) .ready else .none;
             self.lane.ready.recorded(marked.previous, marked.generation, &self.lane.shard.touched);
         }

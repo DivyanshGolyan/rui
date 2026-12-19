@@ -1118,6 +1118,10 @@ pub fn notePass(self: *Mysql, widths: std.enums.EnumArray(metrics.Width, usize))
     if (metrics.enabled) self.state.counters.passed(widths);
 }
 
+pub fn noteHomes(self: *Mysql, touched: *const change_ring.Touched) void {
+    if (metrics.enabled) self.state.counters.homes.add(metrics.homeSpread(touched));
+}
+
 fn reconnectUnsaved(self: *Mysql) bool {
     const s = self.state;
     const owner = self.reconnect() catch return false;
