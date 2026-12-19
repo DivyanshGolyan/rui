@@ -261,6 +261,7 @@ pub const Resume = struct {
 pub fn Sized(comptime limit: usize, comptime styled: bool) type {
     return struct {
         const Self = @This();
+        const RowCount = if (limit > std.math.maxInt(u16)) u32 else u16;
         const Mark = struct { origin: u64 = 0, length: usize = 0, replacements: u32 = 0, width_method: gwidth.Method = .wcwidth };
         bytes: [limit]u8 = undefined,
         styles: [if (styled) limit else 0]RetainedStyle = undefined,
@@ -753,7 +754,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             return std.math.cast(u16, widest) orelse std.math.maxInt(u16);
         }
 
-        pub fn printLine(self: *const Self, window: vaxis.Window, row: i17, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours) u16 {
+        pub fn printLine(self: *const Self, window: vaxis.Window, row: i32, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours) RowCount {
             return self.printLineWithSuffix(window, row, offset, commit, colour, base, colours, "", self.labelRows(offset), null);
         }
 
@@ -769,16 +770,16 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             return if (self.textRun().mark(start) != null) start else null;
         }
 
-        pub fn printLineWithSuffix(self: *const Self, window: vaxis.Window, row: i17, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours, suffix: []const u8, tile_rows: u16, projection: ?*Grid.Projection) u16 {
+        pub fn printLineWithSuffix(self: *const Self, window: vaxis.Window, row: i32, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours, suffix: []const u8, tile_rows: u16, projection: ?*Grid.Projection) RowCount {
             const content = self.contentBand(offset, window.width, tile_rows);
             const top = content.top - tile_rows;
-            const body_row = row + @as(i17, content.top);
+            const body_row = row + content.top;
             const can_colour = colour and !colours.no_depth;
             const used = self.printBody(window, body_row, offset, commit, can_colour, base, colours, content.box, suffix, projection);
             if (commit and content.sent) {
                 if (top != 0) paintCap(window, row, top, content.box.band, can_colour, base, colours);
-                if (tile_rows != 0) paintCap(window, row + @as(i17, top), tile_rows, content.box.band, can_colour, base, colours);
-                if (content.bottom != 0) paintCap(window, body_row + @as(i17, used), content.bottom, content.box.band, can_colour, base, colours);
+                if (tile_rows != 0) paintCap(window, row + top, tile_rows, content.box.band, can_colour, base, colours);
+                if (content.bottom != 0) paintCap(window, body_row + @as(i32, @intCast(used)), content.bottom, content.box.band, can_colour, base, colours);
             }
             return content.top + used + content.bottom;
         }
@@ -805,16 +806,16 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             return box(width, if (kind == .user_message) self.messageCells(offset) else null);
         }
 
-        fn paintCap(window: vaxis.Window, row: i17, rows: u16, band: Span, colour: bool, base: vaxis.Style, colours: Colours) void {
+        fn paintCap(window: vaxis.Window, row: i32, rows: u16, band: Span, colour: bool, base: vaxis.Style, colours: Colours) void {
             const from_row: i32 = @max(row, 0);
-            const to_row: i32 = @min(@as(i32, row) + rows, window.height);
+            const to_row: i32 = @min(row + rows, window.height);
             if (to_row <= from_row) return;
             var style = base;
             if (colour) style.bg = colours.user_band else style.reverse = true;
             window.child(.{ .x_off = band.x, .y_off = @intCast(from_row), .width = band.width, .height = @intCast(to_row - from_row) }).fill(.{ .style = style });
         }
 
-        fn printBody(self: *const Self, window: vaxis.Window, row: i17, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours, geometry: Box, suffix: []const u8, projection: ?*Grid.Projection) u16 {
+        fn printBody(self: *const Self, window: vaxis.Window, row: i32, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours, geometry: Box, suffix: []const u8, projection: ?*Grid.Projection) RowCount {
             const end = self.lineEnd(offset);
             const mark = self.lineMarker(offset);
             const content_start = if (mark) |value| value.end else self.skipSidenote(offset);
@@ -822,27 +823,29 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             const output = kind == .output;
             const plain = kind.style(colour, base, colours);
             if (commit and kind.paintsBand(colour)) {
-                const used = self.printBody(window, row, offset, false, colour, base, colours, geometry, suffix, null);
+                var measuring = window;
+                measuring.height = std.math.maxInt(u16);
+                const used = self.printBody(measuring, 0, offset, false, colour, base, colours, geometry, suffix, null);
                 const first_row: i32 = @max(row, 0);
-                const last_row: i32 = @min(@as(i32, row) + used, window.height);
+                const last_row: i32 = @min(row + @as(i32, @intCast(used)), window.height);
                 if (last_row > first_row) window.child(.{ .x_off = geometry.band.x, .y_off = @intCast(first_row), .width = geometry.band.width, .height = @intCast(last_row - first_row) }).fill(.{ .style = plain });
             }
             if (self.tableStart(offset)) |start| {
                 const pane = window.child(.{ .x_off = geometry.text.x, .width = geometry.text.width });
                 const source = self.textRun().slice(start, end);
-                const grid: Grid = .{ .projection = projection, .fingerprint = if (projection != null) answer_grid.fingerprint(source.bytes, source.styles) else 0, .source = source, .window = pane, .top = row, .commit = commit, .colour = colour, .base = plain, .colours = colours };
+                const grid: Grid = .{ .projection = projection, .fingerprint = if (projection != null) answer_grid.fingerprint(source.bytes, source.styles) else 0, .source = source, .window = pane, .top = @intCast(row), .commit = commit, .colour = colour, .base = plain, .colours = colours };
                 const rows = answer_grid.layout(grid.source.bytes, pane.width, self.width_method, grid);
                 if (suffix.len == 0 or pane.width == 0) return rows;
-                const lower = pane.child(.{ .y_off = @intCast(@min(std.math.maxInt(i17), @as(i32, row) + rows)), .height = std.math.maxInt(u16) });
+                const lower = pane.child(.{ .y_off = @intCast(@min(std.math.maxInt(i17), row + rows)), .height = std.math.maxInt(u16) });
                 return rows +| rowsUsed(lower.print(&.{.{ .text = suffix, .style = plain }}, .{ .commit = commit }));
             }
             if (kind == .code) {
-                const line = window.child(.{ .x_off = geometry.text.x, .y_off = row, .width = geometry.text.width });
+                const line = window.child(.{ .x_off = geometry.text.x, .width = geometry.text.width });
                 var leading: usize = offset;
                 while (leading < end and (self.bytes[leading] == ' ' or self.bytes[leading] == '\t')) leading += 1;
                 const indent = @min(display_text.width(self.bytes[offset..leading], .{ .viewport = self.width_method }), line.width -| 1);
-                if (commit) _ = self.printRange(line.child(.{ .width = indent, .height = 1 }), offset, leading, .word, false, true, colour, plain, colours, "");
-                return rowsUsed(self.printRange(line.child(.{ .x_off = indent }), leading, end, .word, false, commit, colour, plain, colours, ""));
+                if (commit and row >= 0) _ = self.printRange(line.child(.{ .y_off = @intCast(row), .width = indent, .height = 1 }), offset, leading, .word, false, true, colour, plain, colours, "");
+                return self.wrapRows(line.child(.{ .x_off = indent }), row, leading, end, commit, colour, plain, colours, "");
             }
             var single = styled and end != offset;
             var note: ?struct { start: usize, end: usize } = null;
@@ -858,19 +861,48 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             const body = window.child(.{ .x_off = geometry.text.x, .width = geometry.text.width });
             if (single) {
                 if (commit) {
-                    const line = body.child(.{ .y_off = row, .height = 1 });
+                    const line = body.child(.{ .y_off = @intCast(row), .height = 1 });
                     self.printTruncated(line, offset, shown, colour, plain, colours);
                 }
                 return 1;
             }
             const split = self.hanging(content_start, end, body.width);
-            if (commit) _ = self.printRange(body.child(.{ .y_off = row, .height = 1 }), content_start, content_start + split.bytes, .none, false, true, colour, plain, colours, "");
-            const rows = rowsUsed(self.printRange(body.child(.{ .x_off = split.cells, .y_off = row }), content_start + split.bytes, end, .word, false, commit, colour, plain, colours, suffix));
-            if (commit and self.quotes and split.quoted) for (1..rows) |index| {
-                const quote_mark = body.child(.{ .x_off = split.mark_column, .y_off = row + @as(i17, @intCast(index)), .width = 1, .height = 1 });
-                _ = quote_mark.printSegment(.{ .text = "┆", .style = self.textRun().segment(split.mark, "┆", colour, plain, colours).style }, .{ .wrap = .none });
-            };
+            if (commit and row >= 0) _ = self.printRange(body.child(.{ .y_off = @intCast(row), .height = 1 }), content_start, content_start + split.bytes, .none, false, true, colour, plain, colours, "");
+            const rows = self.wrapRows(body.child(.{ .x_off = split.cells }), row, content_start + split.bytes, end, commit, colour, plain, colours, suffix);
+            if (commit and self.quotes and split.quoted) {
+                const first_row = @max(row + 1, 0);
+                const last = @min(row + @as(i32, @intCast(rows)), body.height);
+                if (last > first_row) for (@as(usize, @intCast(first_row))..@as(usize, @intCast(last))) |y| {
+                    const quote_mark = body.child(.{ .x_off = split.mark_column, .y_off = @intCast(y), .width = 1, .height = 1 });
+                    _ = quote_mark.printSegment(.{ .text = "┆", .style = self.textRun().segment(split.mark, "┆", colour, plain, colours).style }, .{ .wrap = .none });
+                };
+            }
             return rows;
+        }
+
+        fn wrapRows(self: *const Self, window: vaxis.Window, row: i32, start: usize, end: usize, commit: bool, colour: bool, plain: vaxis.Style, colours: Colours, suffix: []const u8) RowCount {
+            const page = std.math.maxInt(@FieldType(vaxis.Window, "height")) - 1;
+            var from = start;
+            var prior: u32 = 0;
+            while (true) : (prior += page) {
+                const top = row + @as(i32, @intCast(prior));
+                if (commit and top + page > 0) {
+                    var pane = window;
+                    pane.height = @intCast(@min(window.height, top + page));
+                    const visible = pane.child(.{ .y_off = @intCast(top) });
+                    const result = self.printRange(visible, from, end, .word, false, true, colour, plain, colours, suffix);
+                    if (!result.overflow or pane.height == window.height) return @intCast(prior + rowsUsed(result));
+                }
+                if (!commit and end - from <= page) {
+                    const result = self.printRange(window, from, end, .word, false, false, colour, plain, colours, suffix);
+                    return @intCast(prior + rowsUsed(result));
+                }
+                var next_row: [1]vaxis.Cell = .{.{}};
+                var screen: vaxis.Screen = .{ .width = 1, .height = 1, .width_method = window.screen.width_method, .buf = &next_row };
+                const probe: vaxis.Window = .{ .screen = &screen, .width = window.width, .height = page + 1, .x_off = 0, .parent_x_off = 0, .y_off = -page, .parent_y_off = -page };
+                const result = self.printRange(probe, from, end, .word, false, true, colour, plain, colours, suffix);
+                from = self.cellOffset(next_row[0]) orelse return @intCast(prior + rowsUsed(result));
+            }
         }
 
         const Hang = struct { bytes: usize, cells: u16, quoted: bool = false, mark: usize = 0, mark_column: u16 = 0 };
@@ -1005,11 +1037,11 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             return .{ .top = 0, .text = box(width, null).text };
         }
 
-        pub fn lineRows(self: *const Self, layout: Layout, offset: usize) u16 {
+        pub fn lineRows(self: *const Self, layout: Layout, offset: usize) RowCount {
             return self.lineRowsWithSuffix(layout, offset, "", self.labelRows(offset));
         }
 
-        pub fn lineRowsWithSuffix(self: *const Self, layout: Layout, offset: usize, suffix: []const u8, tile_rows: u16) u16 {
+        pub fn lineRowsWithSuffix(self: *const Self, layout: Layout, offset: usize, suffix: []const u8, tile_rows: u16) RowCount {
             if (@import("builtin").is_test) measured_lines += 1;
             var screen: vaxis.Screen = undefined;
             return self.printLineWithSuffix(layout.measuring(&screen), 0, offset, false, false, .{}, .{}, suffix, tile_rows, null);
@@ -1022,13 +1054,20 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         }
 
         pub fn project(self: *const Self, window: vaxis.Window, from: Position, commit: bool, colour: bool, plain: vaxis.Style, colours: Colours, projection: ?*Grid.Projection) Drawn {
+            return self.layoutRows(window, window.height, from, commit, colour, plain, colours, projection);
+        }
+
+        fn layoutRows(self: *const Self, window: vaxis.Window, height: usize, from: Position, commit: bool, colour: bool, plain: vaxis.Style, colours: Colours, projection: ?*Grid.Projection) Drawn {
             if (self.text().len == 0) return .{ .rows = 0, .next = .end };
-            var row: i32 = -@as(i32, from.row);
+            var row: i32 = -@as(i32, @intCast(from.row));
             var line: ?usize = from.offset;
             while (line) |offset| : (line = self.nextLine(offset)) {
-                if (row >= window.height) return .{ .rows = window.height, .next = .{ .offset = offset } };
-                const used = self.printLineWithSuffix(window, @intCast(row), offset, commit, colour, plain, colours, "", self.labelRows(offset), projection);
-                if (row + used > window.height) return .{ .rows = window.height, .next = .{ .offset = offset, .row = @intCast(window.height - row) } };
+                if (row >= height) return .{ .rows = height, .next = .{ .offset = offset } };
+                const used: i32 = @intCast(if (commit)
+                    self.printLineWithSuffix(window, row, offset, true, colour, plain, colours, "", self.labelRows(offset), projection)
+                else
+                    self.lineRows(.{ .width = window.width, .method = window.screen.width_method }, offset));
+                if (row + used > height) return .{ .rows = height, .next = .{ .offset = offset, .row = @intCast(@as(i64, @intCast(height)) - row) } };
                 row += used;
             }
             return .{ .rows = @intCast(row), .next = .end };
@@ -1042,7 +1081,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             document: *const Self,
             layout: Layout,
             position: ?Position,
-            used: ?u16 = null,
+            used: ?RowCount = null,
 
             pub fn next(self: *Rows) ?Position {
                 const position = self.position orelse return null;
@@ -1058,12 +1097,9 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             }
         };
 
-        pub fn measure(self: *const Self, layout: Layout, from: Position, height: u16) struct { rows: usize, next: Position } {
+        pub fn measure(self: *const Self, layout: Layout, from: Position, height: usize) Drawn {
             var screen: vaxis.Screen = undefined;
-            var window = layout.measuring(&screen);
-            window.height = height;
-            const result = self.draw(window, from, false, false, .{}, .{});
-            return .{ .rows = result.rows, .next = result.next };
+            return self.layoutRows(layout.measuring(&screen), height, from, false, false, .{}, .{}, null);
         }
 
         pub fn clamp(self: *const Self, layout: Layout, position: Position) Position {
@@ -3258,4 +3294,33 @@ test "tabs in sent messages occupy eight spaces before word wrapping" {
             try std.testing.expectEqual(rows, measured);
         }
     };
+}
+
+test "long wrapped lines reach the next logical line exactly once across the terminal row limit" {
+    const max = std.math.maxInt(u16);
+    const doc = try std.testing.allocator.create(Document);
+    defer std.testing.allocator.destroy(doc);
+    const fill = try std.testing.allocator.alloc(u8, 2 * max);
+    defer std.testing.allocator.free(fill);
+    @memset(fill, 'a');
+    const shape: Layout = .{ .width = 1, .method = .unicode };
+    for ([_]usize{ max - 1, max, max + 1, 2 * max }) |length| {
+        doc.* = .{};
+        try doc.append(fill[0 .. length - 1]);
+        try doc.append("z\n!");
+        try doc.prepare();
+        try std.testing.expectEqual(length + 1, doc.measure(shape, .{}, std.math.maxInt(usize)).rows);
+        const last = doc.down(shape, .{}, length - 1);
+        const after: Position = .{ .offset = length + 1 };
+        try std.testing.expectEqual(last, doc.up(shape, after, 1));
+        var rows = doc.rowsFrom(shape, last);
+        try std.testing.expectEqual(last, rows.next());
+        try std.testing.expectEqual(after, rows.next());
+        try std.testing.expectEqual(null, rows.next());
+        var screen: TestScreen = undefined;
+        const drawn = doc.draw(screen.window(1, 2), last, true, false, .{}, .{});
+        try std.testing.expectEqual(Position.end, drawn.next);
+        try std.testing.expectEqualStrings("z", screen.screen.readCell(0, 0).?.char.grapheme);
+        try std.testing.expectEqualStrings("!", screen.screen.readCell(0, 1).?.char.grapheme);
+    }
 }

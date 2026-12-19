@@ -2,7 +2,7 @@ const std = @import("std");
 const Self = @This();
 
 offset: usize = 0,
-row: u16 = 0,
+row: u32 = 0,
 
 pub const end: Self = .{ .offset = std.math.maxInt(usize) };
 
