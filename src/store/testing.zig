@@ -9,6 +9,7 @@ const Bounded = @import("../bounded.zig").Bounded;
 const session_id = @import("../session_id.zig");
 const action_domain = @import("domain/action.zig");
 const change_ring = @import("../change_ring.zig");
+const store_slice = @import("../store_slice.zig");
 const session_state = @import("../session_state.zig");
 const wire_request = @import("../wire_request.zig");
 const output_format = @import("../output_format.zig");
@@ -1762,6 +1763,16 @@ pub fn configureTestSession(
     const reply = try storage.configure(&command, .{});
     try std.testing.expect(reply == .accepted);
     return reply.accepted.session;
+}
+
+pub fn configureTestSessionHomedOn(storage: *Store, home: u8, count: u8, prefix: []const u8) !protocol.Bounded(protocol.max_session_bytes) {
+    var key: [64]u8 = undefined;
+    for (0..64) |index| {
+        const candidate = try configureTestSession(storage, try std.fmt.bufPrint(&key, "{s}-{d}", .{ prefix, index }));
+        const id: change_ring.Id = candidate.slice()[0..change_ring.id_bytes].*;
+        if (store_slice.home(&id, count) == home) return candidate;
+    }
+    return error.TestUnexpectedResult;
 }
 
 pub fn submitTestMessage(
