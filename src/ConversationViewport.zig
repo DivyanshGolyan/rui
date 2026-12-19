@@ -711,14 +711,18 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             return .plain;
         }
 
-        fn shownCells(self: *const Self, from: usize, end: usize) usize {
+        fn shownCells(self: *const Self, from: usize, end: usize, wrap: @FieldType(vaxis.PrintOptions, "wrap")) usize {
             const text_bytes = self.bytes[from..end];
             var cells: usize = 0;
             var clusters = unicode.graphemeIterator(text_bytes);
             while (clusters.next()) |cluster| {
                 const position = from + cluster.start;
                 if (self.textRun().hidden(position) or (styled and isSidenote(self.styles[position]))) continue;
-                cells += gwidth.gwidth(cluster.bytes(text_bytes), self.width_method);
+                const raw = cluster.bytes(text_bytes);
+                cells += if (wrap == .word and raw[0] == '\t')
+                    display_text.width(raw, .{ .viewport = self.width_method })
+                else
+                    gwidth.gwidth(raw, self.width_method);
             }
             return cells;
         }
@@ -741,7 +745,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             var line: ?usize = head;
             while (line) |start| {
                 if (self.tableStart(start) != null) return bubble_text_width;
-                widest = @max(widest, self.shownCells(start, self.lineEnd(start)));
+                widest = @max(widest, self.shownCells(start, self.lineEnd(start), .word));
                 if (self.lineHas(start, user_end_bit)) break;
                 line = self.nextLine(start);
                 if (line) |next| if (self.lineKind(next, self.lineMarker(next)) != .user_message) break;
@@ -899,10 +903,11 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
 
         fn printTruncated(self: *const Self, line: vaxis.Window, from: usize, end: usize, colour: bool, plain: vaxis.Style, colours: Colours) void {
             const text_bytes = self.bytes[from..end];
-            if (self.shownCells(from, end) <= line.width) {
+            const cells = self.shownCells(from, end, .none);
+            if (cells <= line.width) {
                 _ = self.printRange(line, from, end, .none, false, true, colour, plain, colours, "");
             } else if (line.width != 0) {
-                const fitted = text_cut.plan(self.shownCells(from, end), line.width, .unicode, self.width_method);
+                const fitted = text_cut.plan(cells, line.width, .unicode, self.width_method);
                 var clusters = unicode.graphemeIterator(text_bytes);
                 var used: u16 = 0;
                 var cut = from;
@@ -3223,4 +3228,34 @@ test "wrapped answer links keep complete addresses on each viewport row after re
             }
         }
     }
+}
+
+test "tabs in sent messages occupy eight spaces before word wrapping" {
+    const Case = struct { line: []const u8, fit: []const u8, narrow: []const u8, continuation: []const u8 = "" };
+    for ([_]bool{ false, true }) |cached| for ([_]Case{
+        .{ .line = "a\tb", .fit = "  a        b", .narrow = "  a", .continuation = "  b" },
+        .{ .line = "a        b", .fit = "  a        b", .narrow = "  a", .continuation = "  b" },
+        .{ .line = "ab", .fit = "          ab", .narrow = "         ab" },
+    }) |case| {
+        var view: Sized(256, true) = .{};
+        try view.append(TerminalText.user_message_on);
+        try view.append(case.line);
+        if (cached) for (0..32) |_| try view.append("\nx");
+        try view.append(TerminalText.user_message_off);
+        try view.prepare();
+        try std.testing.expectEqual(cached, view.measured.cellsAt(0) != null);
+        for ([_]u16{ 14, 13 }) |width| {
+            var screen: TestScreen = undefined;
+            const band = view.contentBand(0, width, 0);
+            const rows = view.printLine(screen.window(width, 6), 0, 0, true, false, .{}, .{});
+            const measured = view.lineRows(.{ .width = width, .method = .unicode }, 0);
+            var storage: [64]u8 = undefined;
+            const second = if (width == 14) "" else case.continuation;
+            try std.testing.expectEqualStrings(if (width == 14) case.fit else case.narrow, screen.row(band.top, &storage));
+            try std.testing.expectEqualStrings(second, screen.row(band.top + 1, &storage));
+            const body_rows: u16 = if (second.len == 0) 1 else 2;
+            try std.testing.expectEqual(band.top + band.bottom + body_rows, rows);
+            try std.testing.expectEqual(rows, measured);
+        }
+    };
 }
