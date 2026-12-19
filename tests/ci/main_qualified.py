@@ -37,12 +37,12 @@ import subprocess
 import sys
 
 import git_command
+from release_publication import PLATFORMS
 from report_issue import gh
 
 CONTEXT = "main-qualified"
 CREATOR = "github-actions[bot]"
 WORKFLOWS = (".github/workflows/main-qualifier.yml", ".github/workflows/promote.yml")
-PLATFORMS = ("linux-x86_64", "linux-arm64", "darwin-arm64")
 RELEASE_ARTIFACTS = frozenset({*(f"rui-{platform}" for platform in PLATFORMS), "rui-npm", "rui-digests", "rui-host-memory"})
 EXPIRY_MARGIN = timedelta(hours=2)
 RUN_URL = re.compile(r"/actions/runs/([1-9][0-9]*)$")

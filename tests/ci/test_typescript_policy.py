@@ -26,10 +26,16 @@ class TypescriptPolicyTest(unittest.TestCase):
         with TemporaryDirectory() as directory, chdir(directory):
             git_command.git("init", "-q")
             example = Path("README.md")
+            inventory = Path("release/platforms.json")
+            inventory.parent.mkdir()
+            inventory.write_text("{}")
             example.write_text("original example")
-            git_command.git("add", str(example))
+            git_command.git("add", str(example), str(inventory))
             git_command.git("-c", "user.name=Policy", "-c", "user.email=policy@example.invalid", "commit", "-qm", "example")
             self.assertTrue(owner.clean_inputs())
+            inventory.write_text('{"linux-arm64": {}}')
+            self.assertFalse(owner.clean_inputs())
+            inventory.write_text("{}")
             example.write_text("different example")
             self.assertFalse(owner.clean_inputs())
 

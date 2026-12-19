@@ -455,7 +455,7 @@ RULES = (
     (RENDERER_HARNESSES, (), (), "Renderer harnesses: only the promotion renderer contracts run them"),
     (("src/openapi*.zig", "openapi.json", "clients/ts/src/rejections.ts", "clients/ts/src/host-environment.ts", "clients/ts/src/turn-endings.ts", "clients/ts/src/session-update.ts"), ("test",), ("test",),
      "WIR-4 published request schemas, generated wire contract and the TS rejection sentences, Turn ending signs, update fields and transport variables generated beside it"),
-    (("clients/ts/*",), ("ts-client",), ("ts-client",), "The TypeScript client and its launch of a real Host"),
+    (("clients/ts/*", "release/platforms.json"), ("ts-client",), ("ts-client",), "The TypeScript client and its launch of a real Host"),
     (("clients/ts/test/fixtures/*",),
      ("settings-integration",), ("settings-integration",),
      "Three-client creation parity uses the TypeScript helper against both Store engines"),

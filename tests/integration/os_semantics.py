@@ -1,6 +1,7 @@
 import asyncio
 import ctypes
 import fcntl
+import json
 import os
 import pathlib
 import platform
@@ -165,10 +166,8 @@ def processes_executing(executable):
 
 
 def release_target(system, machine):
-    return {("Darwin", "arm64"): "darwin-arm64",
-            ("Linux", "x86_64"): "linux-x86_64",
-            ("Linux", "arm64"): "linux-arm64",
-            ("Linux", "aarch64"): "linux-arm64"}.get((system, machine))
+    targets = json.loads((pathlib.Path(__file__).resolve().parents[2] / "release/platforms.json").read_text())
+    return next((key for key, target in targets.items() if f"{system}/{machine}" in target["uname"]), None)
 
 
 def native_release_target():

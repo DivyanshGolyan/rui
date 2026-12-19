@@ -7,11 +7,9 @@ import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-export const PLATFORMS = {
-	"linux-x86_64": { name: "ruicode-linux-x64", os: "linux", cpu: "x64" },
-	"linux-arm64": { name: "ruicode-linux-arm64", os: "linux", cpu: "arm64" },
-	"darwin-arm64": { name: "ruicode-darwin-arm64", os: "darwin", cpu: "arm64" },
-};
+const targets = JSON.parse(readFileSync(join(root, "../../release/platforms.json"), "utf8"));
+export const PLATFORMS = Object.fromEntries(Object.entries(targets).map(([platform, { os, cpu }]) =>
+	[platform, { name: `ruicode-${os}-${cpu}`, os, cpu }]));
 
 const REPOSITORY = { type: "git", url: "git+https://github.com/DivyanshGolyan/rui.git" };
 const HOMEPAGE = "https://github.com/DivyanshGolyan/rui";
