@@ -159,11 +159,6 @@ pub const Store = struct {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).model_timings;
     }
 
-    pub fn homeLane(self: *const Store, ref: *const change_ring.Id) *Lane {
-        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        return &owned.lanes[store_slice.home(ref, @intCast(owned.lanes.len))];
-    }
-
     pub fn homes(self: *Store) readiness_domain.Ready.Homes {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         var readies: [store_slice.max_count]*readiness_domain.Ready = undefined;
