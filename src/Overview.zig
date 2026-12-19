@@ -354,7 +354,7 @@ ops: Operations,
 state: view.State,
 storage: *view.Storage,
 models_menu: model_picker.Menu = .{},
-search: overview_search.Search,
+search: overview_search.Search = .{},
 search_editor: @import("DraftEditor.zig") = .init(&.{}),
 search_bytes: [@typeInfo(@FieldType(overview_search.Query, "bytes")).array.len]u8 = undefined,
 search_worker: ?SearchWorker = null,
@@ -727,8 +727,12 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, delivery:
     ctx.consumeAndRedraw();
 }
 
+fn searchStep(self: *Self, change: overview_search.Event) overview_search.Effect {
+    return self.search.stepWithAllocator(self.init.gpa, change);
+}
+
 pub fn takeSearchWork(self: *Self) ?overview_search.Work {
-    return self.search.step(.take_work).work;
+    return self.searchStep(.take_work).work;
 }
 
 fn selectDestination(self: *Self, ctx: *vxfw.EventContext, opening: view.Opening.Destination) !void {
@@ -772,21 +776,21 @@ fn retryDestination(self: *Self, ctx: *vxfw.EventContext) !void {
 pub fn takeSearchTarget(self: *Self) ?overview_search.Destination {
     if (!self.root.input.onMain() or self.root.input.inPaste() or self.state.upgrading()) return null;
     if (self.root.committed == .none and self.root.switching == null) return null;
-    return self.search.step(.take_target).target;
+    return self.searchStep(.take_target).target;
 }
 
 pub fn acceptSearchPage(self: *Self, asked: overview_search.Work, page: overview_search.Page) bool {
-    return self.search.step(.{ .answered = .{ .work = asked, .answer = .{ .ready = page } } }).accepted;
+    return self.searchStep(.{ .answered = .{ .work = asked, .answer = .{ .ready = page } } }).accepted;
 }
 
 pub fn failSearch(self: *Self, asked: overview_search.Work) bool {
-    return self.search.step(.{ .answered = .{ .work = asked, .answer = .failed, .at_ms = self.realMs() } }).accepted;
+    return self.searchStep(.{ .answered = .{ .work = asked, .answer = .failed, .at_ms = self.realMs() } }).accepted;
 }
 
 fn closeSearch(self: *Self, ctx: *vxfw.EventContext) !void {
     try self.cancelDestination(ctx);
     self.root.visit(.{ .restoring = false });
-    const effect = self.search.step(.close);
+    const effect = self.searchStep(.close);
     self.search_editor = .init(&.{});
     if (effect.focus_chat and self.root.session != null) try self.root.focusChat(ctx);
 }
@@ -798,7 +802,7 @@ fn openSearch(self: *Self, ctx: *vxfw.EventContext) !void {
     self.root.visit(.{ .restoring = true });
     if (self.search.presentation() != null) return;
     self.search_editor = .initLocked(&self.search_bytes, .line_refusals_release);
-    _ = self.search.step(.{ .open = in_front });
+    _ = self.searchStep(.{ .open = in_front });
 }
 
 fn searchPress(input: vxfw.Event) overview_search.Press {
@@ -824,10 +828,10 @@ fn searchKey(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, pasted: bo
     const text = flat[0..self.search_editor.text().len];
     @memcpy(text, self.search_editor.text());
     if (overview_search.oneLine(text)) self.search_editor.revert(text, self.search_editor.cursor());
-    var follow = self.search.step(.{ .typed = .{ .text = self.search_editor.text(), .cursor = self.search_editor.cursor() } }).follow;
+    var follow = self.searchStep(.{ .typed = .{ .text = self.search_editor.text(), .cursor = self.search_editor.cursor() } }).follow;
     switch (outcome) {
-        .action => |action| follow = self.search.step(.{ .key = action }).follow or follow,
-        .submit => follow = self.search.step(.{ .key = .enter }).follow or follow,
+        .action => |action| follow = self.searchStep(.{ .key = action }).follow or follow,
+        .submit => follow = self.searchStep(.{ .key = .enter }).follow or follow,
         .none => if (taken == .edit_key) return false,
         .append, .redraw, .refused => {},
     }
@@ -838,13 +842,13 @@ fn searchKey(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, pasted: bo
 fn pumpSearch(self: *Self, ctx: *vxfw.EventContext) !void {
     const upgrading = self.state.upgrading();
     const busy = if (self.search_worker) |*worker| worker.task.thread != null else false;
-    const decision = self.search.step(.{ .poll = .{ .busy = busy, .upgrading = upgrading, .at_ms = self.realMs() } });
+    const decision = self.searchStep(.{ .poll = .{ .busy = busy, .upgrading = upgrading, .at_ms = self.realMs() } });
     if (decision.cancel) if (self.search_worker) |*worker| worker.cancel();
     if (self.search_worker) |*worker| if (worker.take()) |finished| {
-        if (self.search.step(.{ .answered = .{ .work = finished.work, .answer = try finished.answer(), .at_ms = self.realMs(), .upgrading = upgrading } }).accepted) ctx.redraw = true;
+        if (self.searchStep(.{ .answered = .{ .work = finished.work, .answer = try finished.answer(), .at_ms = self.realMs(), .upgrading = upgrading } }).accepted) ctx.redraw = true;
     };
     if (upgrading) return;
-    const ready = if (decision.work) |request| request else self.search.step(.{ .poll = .{
+    const ready = if (decision.work) |request| request else self.searchStep(.{ .poll = .{
         .busy = if (self.search_worker) |*worker| worker.task.thread != null else false,
         .upgrading = false,
         .at_ms = self.realMs(),
@@ -950,7 +954,7 @@ fn appPresence(raw: *anyopaque, ctx: *vxfw.EventContext, over: bool) anyerror!vo
 fn appScrolled(raw: *anyopaque, ctx: *vxfw.EventContext, top: u32, height: u32) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.search.presentation() != null) {
-        _ = self.search.step(.{ .remaining = view.Lines.sessionsFrom(&self.state, top + height) });
+        _ = self.searchStep(.{ .remaining = view.Lines.sessionsFrom(&self.state, top + height) });
         ctx.redraw = true;
         return;
     }
@@ -975,7 +979,7 @@ fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, click: view.Click) anyerro
         return;
     }
     if (click == .search_result) {
-        const effect = self.search.step(.{ .choose = click.search_result });
+        const effect = self.searchStep(.{ .choose = click.search_result });
         if (effect.follow) self.app_sessions.followSelection();
         ctx.redraw = true;
         return;
@@ -1012,7 +1016,7 @@ fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
     const destination = next orelse return;
     switch (destination) {
         .open_settings, .open_search => {},
-        .open, .focus_chat, .compose, .new_session, .choose_startup_model, .leave => _ = self.search.step(.supersede_activation),
+        .open, .focus_chat, .compose, .new_session, .choose_startup_model, .leave => _ = self.searchStep(.supersede_activation),
     }
     switch (destination) {
         .open, .focus_chat, .open_search => {},
@@ -1966,7 +1970,6 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
     const storage: *view.Storage = try .create(init.gpa);
     errdefer storage.destroy(init.gpa);
     self.* = .{
-        .search = .{ .allocator = init.gpa },
         .init = init,
         .memory_override = process_memory.testOverride(init.environ_map.get("RUI_TEST_MEMORY_BYTES")),
         .options = options,
@@ -2199,7 +2202,7 @@ fn destroy(self: *Self) void {
     self.root.endSwitch();
     std.debug.assert(self.confirmation.task.thread == null);
     if (self.search_worker) |*search_worker| search_worker.deinit();
-    self.search.deinit();
+    self.search.deinit(self.init.gpa);
     self.root.closeSettingsReference();
     self.connection_failures.deinit(self.init.gpa);
     self.sign_in.deinit();
@@ -2249,7 +2252,7 @@ const EventResult = struct { next: ?Next = null, intent_admission: view.IntentAd
 fn eventResult(self: *Self, value: view.Event) !EventResult {
     const held_host = self.state.holdsHost();
     const effects = try view.stepWithAllocator(self.init.gpa, &self.state, value);
-    if (self.state.upgrading()) _ = self.search.step(.supersede_activation);
+    if (self.state.upgrading()) _ = self.searchStep(.supersede_activation);
     if (self.state.upgrading() or self.state.hasLeft()) self.cancelOpen();
     if (held_host and !self.state.holdsHost()) {
         self.host.apply(.released);
@@ -3933,9 +3936,9 @@ test "overview search preserves canonical Store failures during polling upgrade 
         const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, fake_operations, &cancellation);
         defer rig.close();
         const overview = rig.overview;
-        _ = overview.search.step(.{ .open = false });
-        _ = overview.search.step(.{ .typed = .{ .text = "search", .cursor = 6 } });
-        const request = overview.search.step(.take_work).work.?;
+        _ = overview.searchStep(.{ .open = false });
+        _ = overview.searchStep(.{ .typed = .{ .text = "search", .cursor = 6 } });
+        const request = overview.searchStep(.take_work).work.?;
         const file = try tmp.dir.createFile(std.testing.io, "search", .{ .read = true });
         overview.search_worker = .{ .io = std.testing.io, .store = "/store", .file = file, .work = request };
         var canonical = scenario != .recoverable;
@@ -6096,14 +6099,14 @@ test "Session confirmation lands the latest search match when it replaces a pend
     defer ctx.cmds.deinit(std.testing.allocator);
     defer Gate.release.store(true, .release);
     try overview.openSearch(&ctx);
-    _ = overview.search.step(.{ .typed = .{ .text = "needle", .cursor = 6 } });
+    _ = overview.searchStep(.{ .typed = .{ .text = "needle", .cursor = 6 } });
     const target: overview_search.Target = .{ .session = "a1b2c3".*, .position = 17, .ordinal = 2 };
     const row: overview_search.Row = .{ .target = target, .label = null, .snippet = try overview_search.Snippet.from("needle"), .archived = false };
     try std.testing.expect(overview.acceptSearchPage(overview.takeSearchWork().?, .{ .rows = &.{row}, .next = null, .catching_up = false }));
     var listed = try rig.shown(140, 28);
     defer listed.deinit();
     try Gate.begin(rig, &ctx, error.SessionNotConfigured);
-    _ = overview.search.step(.{ .key = .enter });
+    _ = overview.searchStep(.{ .key = .enter });
     try overview.pumpSearch(&ctx);
     Gate.release.store(true, .release);
     try rig.finishOpen(&ctx);
@@ -10530,13 +10533,13 @@ test "Settings defers Search activation while New and Upgrade supersede it" {
         var ctx = rig.context();
         defer ctx.cmds.deinit(std.testing.allocator);
         try overview.openSearch(&ctx);
-        _ = overview.search.step(.{ .typed = .{ .text = "needle", .cursor = 6 } });
+        _ = overview.searchStep(.{ .typed = .{ .text = "needle", .cursor = 6 } });
         const query_work = overview.takeSearchWork().?;
         const row: overview_search.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 3, .ordinal = 1 }, .label = null, .snippet = try overview_search.Snippet.from("needle"), .archived = false };
         const page: overview_search.Page = .{ .rows = &.{row}, .next = null, .catching_up = false };
         var origin = try rig.shown(75, 28);
         defer origin.deinit();
-        _ = overview.search.step(.{ .key = .enter });
+        _ = overview.searchStep(.{ .key = .enter });
         if (ready) try std.testing.expect(overview.acceptSearchPage(query_work, page));
         switch (action) {
             .settings => try appClick(overview, &ctx, .settings),
@@ -10557,7 +10560,7 @@ test "Settings defers Search activation while New and Upgrade supersede it" {
             defer uncovered.deinit();
             try std.testing.expectEqualDeep(row.destination(), overview.takeSearchTarget().?);
         }
-        try std.testing.expect(overview.search.step(.take_target).target == null);
+        try std.testing.expect(overview.searchStep(.take_target).target == null);
     };
 }
 

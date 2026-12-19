@@ -113,7 +113,6 @@ pub const Search = struct {
     query: Query = .{},
     cursor: usize = 0,
     generation: u64 = 0,
-    allocator: std.mem.Allocator,
     rows: std.ArrayList(Row) = .empty,
     limited: bool = false,
     selected: ?usize = null,
@@ -126,8 +125,8 @@ pub const Search = struct {
     activation: Activation = .none,
     retry_at: u64 = 0,
 
-    pub fn deinit(self: *Search) void {
-        self.rows.deinit(self.allocator);
+    pub fn deinit(self: *Search, allocator: std.mem.Allocator) void {
+        self.rows.deinit(allocator);
     }
 
     pub fn presentation(self: *const Search) ?Presentation {
@@ -154,6 +153,10 @@ pub const Search = struct {
     }
 
     pub fn step(self: *Search, event: Event) Effect {
+        return self.stepWithAllocator(std.testing.allocator, event);
+    }
+
+    pub fn stepWithAllocator(self: *Search, allocator: std.mem.Allocator, event: Event) Effect {
         var effect: Effect = .{};
         switch (event) {
             .open => |return_chat| if (!self.opened) {
@@ -166,7 +169,7 @@ pub const Search = struct {
                 self.query = .{};
                 self.cursor = 0;
                 self.generation +%= 1;
-                self.reset();
+                self.reset(allocator);
                 self.phase = .idle;
                 self.work = null;
                 self.pending = null;
@@ -178,7 +181,7 @@ pub const Search = struct {
                 if (std.mem.eql(u8, self.query.slice(), typed.text)) return effect;
                 self.query.set(typed.text) catch unreachable;
                 self.activation = .none;
-                self.phase = self.begin();
+                self.phase = self.begin(allocator);
                 effect.follow = true;
             },
             .key => |key| {
@@ -200,7 +203,7 @@ pub const Search = struct {
                     },
                     .refresh => {
                         self.activation = .none;
-                        self.phase = self.begin();
+                        self.phase = self.begin(allocator);
                         effect.follow = true;
                     },
                 }
@@ -219,15 +222,15 @@ pub const Search = struct {
                 self.phase = self.nearEnd(count);
             },
             .answered => |answered| {
-                if (answered.upgrading) return self.step(.interrupted);
+                if (answered.upgrading) return self.stepWithAllocator(allocator, .interrupted);
                 if (!self.opened or answered.work.generation != self.generation) return effect;
                 if (answered.answer != .restart and !self.inFlight()) return effect;
-                if (answered.answer != .restart and self.rows_generation != self.generation) self.reset();
+                if (answered.answer != .restart and self.rows_generation != self.generation) self.reset(allocator);
                 switch (answered.answer) {
-                    .restart => _ = self.step(.interrupted),
+                    .restart => _ = self.stepWithAllocator(allocator, .interrupted),
                     .ready => |page| {
                         const before = self.rows.items.len;
-                        if (self.add(page)) {
+                        if (self.add(allocator, page)) {
                             self.phase = .ready;
                             if (self.rows.items.len == before) self.phase = self.more();
                         } else |_| self.phase = .failed;
@@ -259,12 +262,12 @@ pub const Search = struct {
             },
             .interrupted => if (self.opened) {
                 if (self.activation == .ready) self.activation = .none;
-                self.phase = self.begin();
+                self.phase = self.begin(allocator);
             },
             .poll => |poll| {
                 if (poll.upgrading) {
                     effect.cancel = poll.busy;
-                    if (self.pending != null) _ = self.step(.interrupted);
+                    if (self.pending != null) _ = self.stepWithAllocator(allocator, .interrupted);
                     self.pending = null;
                     return effect;
                 }
@@ -305,25 +308,25 @@ pub const Search = struct {
         return self.phase == .loading or self.phase == .paging;
     }
 
-    fn reset(self: *Search) void {
+    fn reset(self: *Search, allocator: std.mem.Allocator) void {
         self.rows_generation = self.generation;
-        self.rows.clearAndFree(self.allocator);
+        self.rows.clearAndFree(allocator);
         self.limited = false;
         self.selected = null;
         self.next = null;
         self.catching_up = false;
     }
 
-    fn begin(self: *Search) Phase {
+    fn begin(self: *Search, allocator: std.mem.Allocator) Phase {
         self.generation +%= 1;
         self.next = null;
         self.pending = null;
         if (std.mem.trim(u8, self.query.slice(), " \t\r\n").len == 0) {
-            self.reset();
+            self.reset(allocator);
             self.work = null;
             return .idle;
         }
-        if (self.rows.items.len == 0) self.reset();
+        if (self.rows.items.len == 0) self.reset(allocator);
         self.work = .{ .generation = self.generation, .request = .{ .start = self.query } };
         return .loading;
     }
@@ -345,10 +348,10 @@ pub const Search = struct {
         return .loading;
     }
 
-    fn add(self: *Search, page: Page) error{OutOfMemory}!void {
+    fn add(self: *Search, allocator: std.mem.Allocator, page: Page) error{OutOfMemory}!void {
         const needed = @min(session_limit, self.rows.items.len + page.rows.len);
         if (needed > self.rows.capacity) {
-            try self.rows.ensureTotalCapacityPrecise(self.allocator, @min(session_limit, @max(needed, self.rows.capacity * 2)));
+            try self.rows.ensureTotalCapacityPrecise(allocator, @min(session_limit, @max(needed, self.rows.capacity * 2)));
         }
         self.catching_up = page.catching_up;
         incoming: for (page.rows) |row| {
@@ -435,8 +438,8 @@ test "overview search says searching until the Host has nothing more, for every 
         .{ .rows = &.{row}, .more = true, .status = .ready, .shown = 1, .asks = false },
         .{ .rows = &.{row}, .more = false, .status = .ready, .shown = 1, .asks = false },
     }) |case| {
-        var search: Search = .{ .allocator = std.testing.allocator };
-        defer search.deinit();
+        var search: Search = .{};
+        defer search.deinit(std.testing.allocator);
         _ = search.step(.{ .open = false });
         _ = search.step(typedAll("match"));
         const work = search.step(.take_work).work.?;
@@ -471,8 +474,8 @@ test "typing keeps the last query's rows on screen until the new query's first a
         .{ .typed = "chief o", .answer = .unsupported, .status = .unsupported, .shown = &.{} },
         .{ .typed = " ", .answer = null, .status = .idle, .shown = &.{} },
     }) |case| {
-        var search: Search = .{ .allocator = std.testing.allocator };
-        defer search.deinit();
+        var search: Search = .{};
+        defer search.deinit(std.testing.allocator);
         _ = search.step(.{ .open = false });
         _ = search.step(typedAll("chief"));
         const first = search.step(.take_work).work.?;
@@ -498,8 +501,8 @@ test "each worker answer settles a search only while its work is current, and an
     const settled = [_]Status{ .ready, .building, .unsupported, .failed, .loading };
     const When = enum { in_flight, stale, settled_already, closed, upgrading };
     for (answers, settled) |answer, status| for (std.enums.values(When)) |arrival| {
-        var search: Search = .{ .allocator = std.testing.allocator };
-        defer search.deinit();
+        var search: Search = .{};
+        defer search.deinit(std.testing.allocator);
         _ = search.step(.{ .open = false });
         _ = search.step(typedAll("q"));
         var work = search.step(.take_work).work.?;
@@ -525,8 +528,8 @@ test "each worker answer settles a search only while its work is current, and an
 }
 
 test "overview search invalidates stale work and refreshes indexing snapshot" {
-    var search: Search = .{ .allocator = std.testing.allocator };
-    defer search.deinit();
+    var search: Search = .{};
+    defer search.deinit(std.testing.allocator);
     _ = search.step(.{ .open = true });
     _ = search.step(typedAll("old"));
     const old = search.step(.take_work).work.?;
@@ -547,8 +550,8 @@ test "overview search invalidates stale work and refreshes indexing snapshot" {
 }
 
 test "overview search keeps distinct sessions across pages and caps results" {
-    var search: Search = .{ .allocator = std.testing.allocator };
-    defer search.deinit();
+    var search: Search = .{};
+    defer search.deinit(std.testing.allocator);
     _ = search.step(.{ .open = false });
     _ = search.step(typedAll("match"));
     var work = search.step(.take_work).work.?;
@@ -595,8 +598,8 @@ test "overview search keeps distinct sessions across pages and caps results" {
 }
 
 test "overview search edits unicode and retries a failed continuation" {
-    var search: Search = .{ .allocator = std.testing.allocator };
-    defer search.deinit();
+    var search: Search = .{};
+    defer search.deinit(std.testing.allocator);
     _ = search.step(.{ .open = false });
     _ = search.step(typedAll("aéz"));
     _ = search.step(.{ .typed = .{ .text = "az", .cursor = 1 } });
@@ -613,8 +616,8 @@ test "overview search edits unicode and retries a failed continuation" {
 }
 
 test "overview search supersedes queued worker work" {
-    var search: Search = .{ .allocator = std.testing.allocator };
-    defer search.deinit();
+    var search: Search = .{};
+    defer search.deinit(std.testing.allocator);
     _ = search.step(.{ .open = false });
     _ = search.step(typedAll("old"));
     try std.testing.expect(search.step(.{ .poll = .{ .busy = true, .upgrading = false, .at_ms = 0 } }).cancel);
@@ -624,40 +627,43 @@ test "overview search supersedes queued worker work" {
 }
 
 test "overview search holds at a continued boundary and retries a failed page without losing the target" {
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1, .resize_fail_index = 0 });
-    var search: Search = .{ .allocator = failing.allocator() };
-    defer search.deinit();
-    _ = search.step(.{ .open = false });
-    _ = search.step(typedAll("match"));
-    const work = search.step(.take_work).work.?;
+    var storage: [4]Row = undefined;
+    var buffer = std.heap.FixedBufferAllocator.init(std.mem.asBytes(&storage));
+    const allocator = buffer.allocator();
+    var search: Search = .{};
+    defer search.deinit(allocator);
+    _ = search.stepWithAllocator(allocator, .{ .open = false });
+    _ = search.stepWithAllocator(allocator, typedAll("match"));
+    const work = search.stepWithAllocator(allocator, .take_work).work.?;
     const first: Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = null, .snippet = .{}, .archived = false };
     var second = first;
     second.target.session = "bbbbbb".*;
-    _ = search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{ first, second }, .next = try Cursor.from("next"), .catching_up = false } } } });
-    _ = search.step(.{ .remaining = 5 });
-    try std.testing.expect(search.step(.take_work).work == null);
-    _ = search.step(.{ .key = .next });
-    const continuation = search.step(.take_work).work.?;
-    _ = search.step(.{ .key = .next });
-    try std.testing.expect(search.step(.take_work).work == null);
+    _ = search.stepWithAllocator(allocator, .{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{ first, second }, .next = try Cursor.from("next"), .catching_up = false } } } });
+    _ = search.stepWithAllocator(allocator, .{ .remaining = 5 });
+    try std.testing.expect(search.stepWithAllocator(allocator, .take_work).work == null);
+    _ = search.stepWithAllocator(allocator, .{ .key = .next });
+    const continuation = search.stepWithAllocator(allocator, .take_work).work.?;
+    _ = search.stepWithAllocator(allocator, .{ .key = .next });
+    try std.testing.expect(search.stepWithAllocator(allocator, .take_work).work == null);
     try std.testing.expectEqual(@as(?usize, 1), search.presentation().?.selected);
     var third = first;
     third.target.session = "cccccc".*;
     const answer: Answer = .{ .ready = .{ .rows = &.{third}, .next = null, .catching_up = false } };
-    _ = search.step(.{ .answered = .{ .work = continuation, .answer = answer } });
+    const held = try allocator.alloc(Row, 2);
+    _ = search.stepWithAllocator(allocator, .{ .answered = .{ .work = continuation, .answer = answer } });
     try std.testing.expectEqual(Status.failed, search.presentation().?.status);
     try std.testing.expect(search.presentation().?.more_below);
-    failing.fail_index = std.math.maxInt(usize);
-    _ = search.step(.{ .remaining = 4 });
-    const retry = search.step(.take_work).work.?;
+    allocator.free(held);
+    _ = search.stepWithAllocator(allocator, .{ .remaining = 4 });
+    const retry = search.stepWithAllocator(allocator, .take_work).work.?;
     try std.testing.expectEqualStrings("next", retry.request.next.slice());
-    _ = search.step(.{ .answered = .{ .work = retry, .answer = answer } });
+    _ = search.stepWithAllocator(allocator, .{ .answered = .{ .work = retry, .answer = answer } });
     try std.testing.expect(!search.presentation().?.more_below);
     try std.testing.expectEqual(@as(usize, 3), search.presentation().?.rows.len);
-    _ = search.step(.{ .key = .enter });
-    try std.testing.expectEqual(second.destination(), search.step(.take_target).target.?);
-    _ = search.step(.close);
-    _ = search.step(.{ .open = false });
+    _ = search.stepWithAllocator(allocator, .{ .key = .enter });
+    try std.testing.expectEqual(second.destination(), search.stepWithAllocator(allocator, .take_target).target.?);
+    _ = search.stepWithAllocator(allocator, .close);
+    _ = search.stepWithAllocator(allocator, .{ .open = false });
     try std.testing.expectEqual(@as(usize, 0), search.presentation().?.rows.len);
 }
 
@@ -666,8 +672,8 @@ test "search Enter waits for the first match of this query only, even across emp
     const fresh: Row = .{ .target = .{ .session = "bbbbbb".*, .position = 2, .ordinal = 1 }, .label = null, .snippet = try Snippet.from("red kite"), .archived = false };
     const Outcome = enum { match, empty, more, edit, close, refresh, failed, unsupported, restart, building, superseded };
     for ([_]bool{ false, true }) |retained| for (std.enums.values(Outcome)) |outcome| {
-        var search: Search = .{ .allocator = std.testing.allocator };
-        defer search.deinit();
+        var search: Search = .{};
+        defer search.deinit(std.testing.allocator);
         _ = search.step(.{ .open = false });
         if (retained) {
             _ = search.step(typedAll("red"));
@@ -720,8 +726,8 @@ test "search Enter waits for the first match of this query only, even across emp
 }
 
 test "a click drawn during refinement cannot open a retained row even if it also matches the new query" {
-    var search: Search = .{ .allocator = std.testing.allocator };
-    defer search.deinit();
+    var search: Search = .{};
+    defer search.deinit(std.testing.allocator);
     _ = search.step(.{ .open = false });
     _ = search.step(typedAll("red"));
     const first = search.step(.take_work).work.?;
@@ -739,8 +745,8 @@ test "a click drawn during refinement cannot open a retained row even if it also
 }
 
 test "overview search rejects an obsolete drawn result rather than opening a newer witness" {
-    var search: Search = .{ .allocator = std.testing.allocator };
-    defer search.deinit();
+    var search: Search = .{};
+    defer search.deinit(std.testing.allocator);
     _ = search.step(.{ .open = false });
     _ = search.step(typedAll("match"));
     const first = search.step(.take_work).work.?;
@@ -764,8 +770,8 @@ test "overview search arrows only move the highlight; Enter or a click names the
     }
     const Open = enum { none, enter, click };
     for ([_]Action{ .previous, .next }) |direction| for (1..5) |moves| for (std.enums.values(Open)) |open| {
-        var search: Search = .{ .allocator = std.testing.allocator };
-        defer search.deinit();
+        var search: Search = .{};
+        defer search.deinit(std.testing.allocator);
         _ = search.step(.{ .open = false });
         _ = search.step(typedAll("match"));
         const work = search.step(.take_work).work.?;

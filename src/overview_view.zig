@@ -14081,8 +14081,8 @@ test "an open search hides the provider band, so its box sits directly above its
     defer arena.deinit();
     try std.testing.expect((try headerSegments(arena.allocator(), &state, 80, .{})).len != 0);
     state.size = .{ .width = 80, .height = 24 };
-    var search: @import("overview_search.zig").Search = .{ .allocator = std.testing.allocator };
-    defer search.deinit();
+    var search: @import("overview_search.zig").Search = .{};
+    defer search.deinit(std.testing.allocator);
     state.search = &search;
     const shut = layout(&state);
     _ = search.step(.{ .open = false });
@@ -14097,8 +14097,8 @@ test "overview redraw ignores roster animation while search results are visible"
     var state = try opened(&.{session("aaaaaa", .{ .working = ago(0) }, .{ .label = "Working" })});
     defer testRelease(&state);
     const search_module = @import("overview_search.zig");
-    var search: search_module.Search = .{ .allocator = std.testing.allocator };
-    defer search.deinit();
+    var search: search_module.Search = .{};
+    defer search.deinit(std.testing.allocator);
     state.search = &search;
     _ = search.step(.{ .open = false });
     _ = search.step(.{ .typed = .{ .text = "match", .cursor = 5 } });
@@ -14114,8 +14114,8 @@ test "overview search edges include continuation, exclude notice lines and stop 
     state.newer = true;
     defer testRelease(&state);
     const search_module = @import("overview_search.zig");
-    var search: search_module.Search = .{ .allocator = std.testing.allocator };
-    defer search.deinit();
+    var search: search_module.Search = .{};
+    defer search.deinit(std.testing.allocator);
     state.search = &search;
     _ = search.step(.{ .open = false });
     _ = search.step(.{ .typed = .{ .text = "match", .cursor = 5 } });
@@ -14158,8 +14158,8 @@ test "overview search renders result lines and search control" {
     try std.testing.expect(found);
     try std.testing.expectEqual(@as(?SearchField, null), searchField(&state));
     const search_module = @import("overview_search.zig");
-    var search: search_module.Search = .{ .allocator = std.testing.allocator };
-    defer search.deinit();
+    var search: search_module.Search = .{};
+    defer search.deinit(std.testing.allocator);
     state.search = &search;
     _ = search.step(.{ .open = false });
     _ = search.step(.{ .typed = .{ .text = "match", .cursor = 5 } });
@@ -14234,8 +14234,8 @@ test "a search result centers its matches in the available cells and bolds only 
         defer testRelease(&state);
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
-        var search: search_module.Search = .{ .allocator = std.testing.allocator };
-        defer search.deinit();
+        var search: search_module.Search = .{};
+        defer search.deinit(std.testing.allocator);
         state.search = &search;
         _ = search.step(.{ .open = false });
         _ = search.step(.{ .typed = .{ .text = case.query, .cursor = case.query.len } });
