@@ -20,7 +20,7 @@ pub const Settled = enum { saved, not_saved, ownership_lost };
 
 pub fn settle(ours: Owner, theirs: Owner) Settled {
     if (theirs.epoch != ours.epoch) return .ownership_lost;
-    if (theirs.commit_seq == ours.commit_seq + 1) return .saved;
+    if (theirs.commit_seq -| ours.commit_seq == 1) return .saved;
     if (theirs.commit_seq == ours.commit_seq) return .not_saved;
     return .ownership_lost;
 }
@@ -47,7 +47,7 @@ pub fn rewindReconnects(f: Facts, replaced: bool) bool {
 }
 
 pub fn rerunAfter(ours: Owner, theirs: Owner) bool {
-    return theirs.epoch == ours.epoch and theirs.commit_seq == ours.commit_seq;
+    return settle(ours, theirs) == .not_saved;
 }
 
 test "SH-101 a lost COMMIT is saved, not saved or no longer ours by the owner row alone" {
@@ -84,6 +84,17 @@ test "SH-101 a lost COMMIT is saved, not saved or no longer ours by the owner ro
     try std.testing.expectEqual(@as(usize, 16), tally[@backingInt(Settled.saved)]);
     try std.testing.expectEqual(@as(usize, 16), tally[@backingInt(Settled.not_saved)]);
     try std.testing.expectEqual(@as(usize, 224), tally[@backingInt(Settled.ownership_lost)]);
+}
+
+test "SH-101 commit sequences stop at the maximum without wrapping" {
+    const last: Owner = .{ .epoch = 5, .commit_seq = std.math.maxInt(u64) };
+    const previous: Owner = .{ .epoch = 5, .commit_seq = last.commit_seq - 1 };
+    const zero: Owner = .{ .epoch = 5, .commit_seq = 0 };
+    try std.testing.expectEqual(Settled.saved, settle(previous, last));
+    try std.testing.expectEqual(Settled.not_saved, settle(last, last));
+    try std.testing.expectEqual(Settled.ownership_lost, settle(last, zero));
+    try std.testing.expect(rerunAfter(last, last));
+    try std.testing.expect(!rerunAfter(last, zero));
 }
 
 test "SH-102 a lost batch runs again only while unsaved and still ours, and once" {
