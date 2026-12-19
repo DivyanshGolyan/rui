@@ -22,10 +22,12 @@ pub const Decode = struct {
 };
 
 pub const ProviderFailure = struct {
+    resets_at: ?u64 = null,
     refusal: ?transport_policy.Refusal,
     report: failure_report.Report,
 
     pub fn clear(self: *ProviderFailure) void {
+        self.resets_at = null;
         self.refusal = null;
         self.report.clear();
     }
@@ -276,12 +278,15 @@ pub const Interpretation = union(enum) {
 };
 
 pub const Rejected = struct {
+    resets_at: ?u64 = null,
     reason: anyerror,
     code: []const u8,
     location: Rejection,
     kind: execution.FailureKind = .permanent,
 
     pub fn format(self: Rejected, buffer: *[512]u8) []const u8 {
+        if (self.resets_at) |reset| if (transport_policy.Quota.ofFailureCode(self.code)) |refusal|
+            return (transport_policy.Quota{ .refusal = refusal, .resets_at = reset }).format(buffer);
         return self.location.format(self.reason, buffer);
     }
 };
@@ -325,6 +330,7 @@ pub noinline fn interpret(
                 .reason = err,
                 .code = if (provider_failure.refusal) |refusal| transport_policy.refusalCode(refusal) else failureCode(err),
                 .location = rejection,
+                .resets_at = provider_failure.resets_at,
                 .kind = switch (err) {
                     error.ContextOverflow => .context_overflow,
                     error.TemporaryProviderFailure, error.ProviderConnectionClosed => .temporary,
@@ -1188,6 +1194,7 @@ const Grammar = struct {
         if (failed.report.code != null or failed.report.message != null) readReport(&self.provider_failure.report, data, failed.report);
         if (failed.reason != .reported_provider_failure) return reasonError(failed.reason);
         self.provider_failure.refusal = failed.refusal;
+        self.provider_failure.resets_at = failed.resets_at;
         return if (self.provider_failure.refusal != null) error.PermanentProviderFailure else error.TemporaryProviderFailure;
     }
 
