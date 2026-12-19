@@ -430,8 +430,8 @@ pub const Ready = struct {
         };
         var sessions: Collector = .{ .room = &reading.sessions, .actions = &reading.actions };
         while (newer.next()) |visit| if (visit.moved and admits(filter, &visit.session) and !sessions.add(&visit.session, visit.actions, .older)) return null;
-        if (touched) |commit| if (!addTouched(&sessions, commit, filter)) return null;
         if (held) |pending| if (!addTouched(&sessions, pending, filter)) return null;
+        if (touched) |commit| if (!addTouched(&sessions, commit, filter)) return null;
         return sessions.room[0..sessions.len];
     }
 
@@ -1551,4 +1551,19 @@ test "L1 S2c a split-home oracle does not certify retries from a global LIMIT 1"
     var single: Oracle = .{};
     defer single.deinit();
     try std.testing.expectError(error.TestExpectedEqual, single.expectRetry(true, false));
+}
+
+test "L1 S3d a catch-up takes the current write's Action knowledge over an earlier held write's" {
+    const id = "s00001".*;
+    const ring: change_ring.Ring = .{};
+    for ([_][2]change_ring.Actions{ .{ .none, .some }, .{ .some, .none } }) |pair| {
+        var held: change_ring.TouchedOf(change_ring.outbox_max) = .{};
+        held.add(.{ .session = id, .workspace = 1, .actions = pair[0], .moved = true });
+        var touched: change_ring.Touched = .{};
+        touched.add(.{ .session = id, .workspace = 1, .actions = pair[1], .moved = true });
+        var reading: Reading = .{};
+        const sessions = Ready.scope(ring.newest, &reading, &ring, null, &touched, &held).?;
+        try std.testing.expectEqual(@as(usize, 1), sessions.len);
+        try std.testing.expectEqual(pair[1], reading.actions[0]);
+    }
 }
