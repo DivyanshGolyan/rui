@@ -193,6 +193,7 @@ test {
     _ = @import("HostDiagnostics.zig");
     _ = @import("TestObservation.zig");
     _ = @import("store.zig");
+    _ = @import("testing/golden_json.zig");
     _ = @import("session_list_golden_tests.zig");
     _ = @import("session_report_golden_tests.zig");
     _ = @import("session_report_reply.zig");
