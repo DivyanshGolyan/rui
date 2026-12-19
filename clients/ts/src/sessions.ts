@@ -2,9 +2,10 @@ import { readDiagnostics, type DiagnosticSelector, type DiagnosticPage } from ".
 import { searchSessions, type SessionSearchRequest, type SessionSearchPage } from "./session-search.ts";
 import { randomUUID } from "node:crypto";
 
+import type { SESSION_UPDATE_FIELDS } from "./session-update.ts";
 import { mutate } from "./mutation.ts";
 import type { Follows } from "./follow.ts";
-import { RuiRequestError, RuiWaitTimeoutError } from "./errors.ts";
+import { RuiRequestError, RuiWaitTimeoutError, type RequestRejectionCode } from "./errors.ts";
 import { servedWork, listActivity, watchActivity, searchActivity, type ActivitySearchEntry, type SearchActivityOptions, readContent, readContentBytes, type ContentOptions, type FeedEntry, type ListActivityOptions, type WatchOptions } from "./feed.ts";
 import { readPartBytes, type AvailableContent } from "./parts.ts";
 import { WIRE_VERSION, type ReplyLimits } from "./transport.ts";
@@ -88,11 +89,18 @@ export type SessionCreate = CreationSettings & (
 		parent: string;
 		workspace?: never;
 		connection?: never;
+		appTools?: never;
 	}
 );
 
 /** The settings `update` may change: everything but the ones fixed at creation. */
-export type SessionUpdate = Partial<Pick<SessionSpec, "model" | "instructions" | "outputSchema" | "tools" | "permissionMode" | "effort" | "compactAt" | "label" | "loadedTools" | "outputReservation" | "appTools" | "compactionInstructions" | "metadata">>;
+export type SessionUpdate = Partial<Pick<SessionSpec, typeof SESSION_UPDATE_FIELDS[number]>>;
+
+const creationOnly = {
+	workspace: "workspace_is_immutable",
+	parent: "parent_on_update",
+	preferences: "preferences_on_update",
+} satisfies Record<Exclude<keyof Schemas["Configuration"], keyof SessionUpdate>, RequestRejectionCode>;
 
 export interface WriteOptions {
 	/** Optional caller-supplied key for replay. Takes precedence over `idempotencyKey`. */
@@ -340,7 +348,13 @@ export class Session {
 
 	/** Changes settings. Omitted fields stay as they are. Resolves once the Host accepted the change (D7). */
 	async update(fields: SessionUpdate, options?: WriteOptions): Promise<void> {
-		await mutate(this.#link, configureRequest(key(options), this.id, fields));
+		if (this.id === "") throw new RuiRequestError("invocation_error", "invalid_session_reference");
+		const request = configureRequest(key(options), this.id, fields);
+		if (request.preset !== undefined) throw new RuiRequestError("invocation_error", "preset_on_update");
+		for (const [name, code] of Object.entries(creationOnly)) {
+			if (Object.hasOwn(request.configuration, name)) throw new RuiRequestError("invocation_error", code);
+		}
+		await mutate(this.#link, request);
 	}
 
 	/** Stops the current and queued work. The Session stays usable (D14). */

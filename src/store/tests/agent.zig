@@ -1745,3 +1745,68 @@ test "Message claims hold direct and Session stop open across cancellation pages
         }
     }.run);
 }
+
+test "peer Messages enforce the recipient model policy at delivery and preserve settled outcomes" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ false, true }) |archived| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const sender = try shared_fixtures.configurePeerSender(&storage, "sender");
+                var cwd: [protocol.max_workspace_bytes]u8 = undefined;
+                const create = try completeConfiguration("receiver", "", try canonicalCwd(std.testing.io, &cwd), "model-b");
+                const receiver = (try storage.configure(&create, .{})).accepted.session;
+                if (archived) {
+                    var archive: protocol.SessionArchiveCommand = .{ .archived = true, .session = receiver };
+                    try archive.key.set("archive");
+                    try std.testing.expect(storage.archiveSession(&archive, .{}) == .accepted);
+                }
+                const target = receiver.slice();
+                var activity: protocol.ActivityPage = .{ .session = receiver };
+                activity.position = (try store_core.activityPageForTesting(&storage, activity)).end;
+                const denied = try shared_fixtures.proposeMessageAgentCalls(&storage, &tmp, sender.slice(), &.{ .{ .id = target, .text = "first" }, .{ .id = target, .text = "second" } });
+                try std.testing.expect(try storage.sendAgentMessage(denied, target, .{}) == .queued);
+                var policy: @import("../../connection.zig").Connection = undefined;
+                policy.models = .{ .list = .catalog, .allow = &.{"model-a"} };
+                for (storage.servedSet().entries[0..storage.servedSet().len]) |*entry| entry.policy = &policy;
+                const capture: skills_fixture_domain.MessageCapture = .{ .bound = .{ .skills = &.{.{ .name = "demo", .bytes = "demo" }} } };
+                if (archived) {
+                    var tree: @import("../domain/tree_mail.zig").Hook = .{ .served = storage.servedSet(), .captured = &capture };
+                    const hop = @import("mail.zig").hop;
+                    try hop(&storage, sender.slice(), target, &tree, true);
+                    try hop(&storage, sender.slice(), target, &tree, true);
+                    policy.models.allow = null;
+                    try hop(&storage, sender.slice(), target, &tree, false);
+                    try hop(&storage, target, sender.slice(), &tree, false);
+                    policy.models.allow = &.{"model-a"};
+                } else while (try storage.pollCapturedForTesting(&capture, .{})) {}
+                for ([_]bool{ false, true }) |widen| {
+                    if (widen) policy.models.allow = null;
+                    try std.testing.expectError(error.StaleActionAttemptBinding, storage.postAgentMessage(denied, target, "first", .{}));
+                    try store_testing.drainPeerMail(&storage);
+                    try expectFailedOutcomeLine(&storage, denied.action_id, "Messaged ", target);
+                    const state = try storage.inspectSessionForTesting(target);
+                    try std.testing.expectEqual(@as(protocol.SessionArchiveState, if (archived) .archived else .active), state.archive_state);
+                    try std.testing.expectEqual(0, state.pending_messages);
+                    try std.testing.expectEqual(0, (try store_core.activityPageForTesting(&storage, activity)).count);
+                    try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE session_ref=?1", .{target}));
+                    try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE name='demo'", .{}));
+                }
+                const reason = try store_testing.queryU64(&storage, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1 AND resolution_code='failed'", .{denied.action_id});
+                try expectContent(&storage, try testingContentReference(&storage, reason), "Rui could not send this Message: the recipient’s connection does not allow its selected model. Nothing was sent.");
+                const allowed = try shared_fixtures.nextMessageAgent(&storage);
+                try std.testing.expect(try store_testing.sendMessage(&storage, allowed, target, null));
+                policy.models.allow = &.{"model-a"};
+                try std.testing.expectError(error.StaleActionAttemptBinding, storage.postAgentMessage(allowed, target, "second", .{}));
+                try store_testing.drainPeerMail(&storage);
+                try expectOutcomeLine(&storage, allowed.action_id, "Messaged ", target);
+                const state = try storage.inspectSessionForTesting(target);
+                try std.testing.expectEqual(.active, state.archive_state);
+                try std.testing.expectEqual(1, state.pending_messages);
+            }
+        }
+    }.run);
+}

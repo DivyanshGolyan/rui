@@ -83,7 +83,7 @@ test "at the choice only the arrows and Enter act; typing moves to the draft unl
     }
 }
 
-pub const Intent = enum { up, down, left, right, escape, next, previous, other };
+pub const Intent = enum { up, down, left, right, escape, next, previous, delete_or_detach, other };
 
 pub const Key = union(enum) {
     intent: Intent,
@@ -109,6 +109,11 @@ pub const Input = struct {
     pub fn bound(input: Input) ?Action {
         if (input.pasted) return null;
         return input.action;
+    }
+
+    fn screenAction(input: Input, action: Action, facts: Facts) Take {
+        if (input.key == .intent and input.key.intent == .delete_or_detach and !facts.draft_empty) return .taken;
+        return .{ .perform = action };
     }
 
     pub fn closes(input: Input) bool {
@@ -289,7 +294,7 @@ pub fn step(state: State, facts: Facts, input: Input) Take {
     };
     if (!facts.info_open and facts.choice != .closed and input.closes()) return .close_choice;
     if (facts.info_open or facts.choice == .shown) {
-        if (action) |name| if (panelAction(name)) |panel| return .{ .perform = panel };
+        if (action) |name| if (panelAction(name)) |panel| return input.screenAction(panel, facts);
         if (input.closes()) return if (facts.info_choice) .cancel_panel_choice else .close_info;
         return .panel;
     }
@@ -318,7 +323,7 @@ pub fn step(state: State, facts: Facts, input: Input) Take {
         if (tileRoute(state.focus, facts, input)) |take| return take;
     }
     if (state.consent) |consent| return switch (consent.route(rowKey(input))) {
-        .screen => .{ .perform = action.? },
+        .screen => input.screenAction(action.?, facts),
         .selector => switch (input.key) {
             .enter => .{ .card = .enter },
             .intent => |intent| switch (intent) {
@@ -603,7 +608,7 @@ test "every key Root hands the Session means one thing in each Session state" {
                 .pasted_enter => .{ .key = .enter, .pasted = true },
                 .escape => namedKey(.escape, .close),
                 .ctrl_c => namedKey(.other, .detach),
-                .ctrl_d => namedKey(.other, .detach),
+                .ctrl_d => namedKey(.delete_or_detach, .detach),
                 .left => namedKey(.left, null),
                 .right => namedKey(.right, null),
                 .tab => namedKey(.next, null),
@@ -660,6 +665,16 @@ test "every key Root hands the Session means one thing in each Session state" {
         const waits = setup == .selector or setup == .draft_row;
         const take = step(.{ .footer = &footer_state, .focus = &focus_owner, .consent = if (waits) &consent else null }, Case.facts(setup), Case.input(pressed));
         try std.testing.expectEqual(row.take, take);
+        if (pressed == .ctrl_d or pressed == .ctrl_c) {
+            var facts = Case.facts(setup);
+            facts.draft_empty = false;
+            for ([_]bool{ true, false }) |text| {
+                facts.text_typed = text;
+                facts.image_attached = !text;
+                const filled = step(.{ .footer = &footer_state, .focus = &focus_owner, .consent = if (waits) &consent else null }, facts, Case.input(pressed));
+                try std.testing.expectEqual(if (pressed == .ctrl_d and row.take == .perform) Take.taken else row.take, filled);
+            }
+        }
         try std.testing.expectEqual(row.focus orelse focus, focus_owner.field);
         try std.testing.expectEqual(row.row orelse before, consent.row);
         try std.testing.expectEqual(@as(?session_chrome.FooterField, if (take == .open_choice) .model else null), footer_state.pending);

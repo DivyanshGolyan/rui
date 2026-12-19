@@ -494,6 +494,19 @@ pub const TestingStoreOptions = struct {
     served: protocol.Served = protocol.servedBuiltIns(.endpoint),
 };
 
+pub const openLiveMysql = mysql_testing.openLive;
+
+pub fn interruptMysqlGroup(storage: *Store) !void {
+    try storage.queue().write(mysql_testing.insertHeld, storage.testingLane(), .{9000500});
+    const engine = &engineOf(storage.testingLane()).mysql;
+    try std.testing.expect(engine.inTransaction());
+    try std.testing.expectEqual(.done, @import("os").socket.shutdown(engine.state.connection.fd, std.c.SHUT.RDWR));
+}
+
+pub fn mysqlReconnects(storage: *Store) u64 {
+    return engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects;
+}
+
 pub fn openMysql(storage: *Store, tmp: *std.testing.TmpDir, io: std.Io, options: TestingStoreOptions) !void {
     var path_buffer: [protocol.max_store_bytes]u8 = undefined;
     const length = try tmp.dir.realPath(io, &path_buffer);

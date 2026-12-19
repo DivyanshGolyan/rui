@@ -1610,6 +1610,18 @@ pub fn renderRejections(gpa: std.mem.Allocator) ![]u8 {
     return out.toOwnedSlice();
 }
 
+pub fn renderSessionUpdate(gpa: std.mem.Allocator) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    try out.writer.writeAll("// Generated from src/session_settings.zig by `zig build openapi`. Do not edit.\n" ++
+        "export const SESSION_UPDATE_FIELDS = [\n");
+    inline for (session_settings.spec_entries) |entry| {
+        if (entry.changeable) try out.writer.print("\t\"{s}\",\n", .{entry.spec});
+    }
+    try out.writer.writeAll("] as const;\n");
+    return out.toOwnedSlice();
+}
+
 pub fn renderTurnEndings(gpa: std.mem.Allocator) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
@@ -1643,6 +1655,15 @@ test "clients/ts/src/host-environment.ts is what the transport reads" {
     if (!std.mem.eql(u8, emitted, @embedFile("host-environment.ts"))) {
         std.debug.print("clients/ts/src/host-environment.ts is stale: run `zig build openapi` and commit it.\n", .{});
         return error.StaleHostEnvironment;
+    }
+}
+
+test "clients/ts/src/session-update.ts lists the changeable Session settings" {
+    const emitted = try renderSessionUpdate(std.testing.allocator);
+    defer std.testing.allocator.free(emitted);
+    if (!std.mem.eql(u8, emitted, @embedFile("session-update.ts"))) {
+        std.debug.print("clients/ts/src/session-update.ts is stale: run `zig build openapi` and commit it.\n", .{});
+        return error.StaleSessionUpdate;
     }
 }
 

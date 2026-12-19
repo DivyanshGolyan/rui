@@ -4,6 +4,7 @@ const reply = @import("session_search_reply.zig");
 const storage = @import("store.zig");
 const delivery = @import("tool_delivery.zig");
 
+const limit_range = std.fmt.comptimePrint("1 to {d}", .{search.max_hits});
 const max_argument_bytes = 4096;
 
 fn requestFromJson(arena: std.mem.Allocator, bytes: []const u8) !search.Request {
@@ -21,7 +22,7 @@ fn requestFromJson(arena: std.mem.Allocator, bytes: []const u8) !search.Request 
         switch (key) {
             .query => if (value == .string) try fields.start.query.set(value.string) else return error.InvalidQuery,
             .cursor => if (value == .string) try fields.cursor.set(value.string) else return error.InvalidCursor,
-            .limit => fields.start.limit = if (value == .integer) std.math.cast(u8, value.integer) orelse return error.InvalidLimit else return error.InvalidLimit,
+            .limit => if (value == .integer) fields.setLimit(value.integer) else return error.InvalidLimit,
             .archive => fields.start.archive = if (value == .string) std.meta.stringToEnum(search.Archive, value.string) orelse return error.InvalidArchive else return error.InvalidArchive,
             .kinds => {
                 if (value != .array) return error.InvalidKinds;
@@ -45,10 +46,10 @@ pub fn run(store: *storage.Store, arena: std.mem.Allocator, input: *const storag
     const request = requestFromJson(arena, bytes) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.InvalidCursor => fail(store, input, "Give a nonempty cursor alone to continue a search.", faults),
-        error.InvalidLimit => fail(store, input, "Use an integer limit from 1 to 16.", faults),
+        error.InvalidLimit => fail(store, input, "Use an integer limit from " ++ limit_range ++ ".", faults),
         error.InvalidArchive => fail(store, input, "Use all, active or archived for archive.", faults),
         error.InvalidKinds => fail(store, input, "Use a nonempty set of user, assistant, call or label kinds.", faults),
-        error.InvalidQuery => fail(store, input, "Give a query with optional kinds, archive and a limit from 1 to 16.", faults),
+        error.InvalidQuery => fail(store, input, "Give a query with optional kinds, archive and a limit from " ++ limit_range ++ ".", faults),
         error.InvalidUtf8, error.ValueTooLong => fail(store, input, "The query or cursor exceeds its UTF-8 text bound.", faults),
         error.InvalidArguments => fail(store, input, "Give one JSON object containing query and optional filters, or cursor alone.", faults),
     };
@@ -71,6 +72,8 @@ test "search_sessions accepts a start or continuation and refuses malformed tool
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    try std.testing.expectError(error.InvalidQuery, requestFromJson(a, "{\"query\":\"q\",\"limit\":256}"));
+    try std.testing.expectError(error.InvalidCursor, requestFromJson(a, "{\"limit\":256,\"cursor\":\"a\"}"));
     const start = (try requestFromJson(a, "{\"query\":\"parser\",\"kinds\":[\"call\",\"user\"],\"archive\":\"archived\",\"limit\":3}")).start;
     try std.testing.expect(start.kinds.eql(.initMany(&.{ .user, .call })));
     try std.testing.expectEqual(search.Archive.archived, start.archive);

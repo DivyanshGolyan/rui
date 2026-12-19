@@ -73,8 +73,15 @@ test("TS-16 app_tools_round_trip declares, replaces, clears and refuses a child 
 		await session.update({ appTools: [] }, { idempotencyKey: "app-tools:clear" });
 		assert.deepEqual((await session.status()).appTools, []);
 
-		const child = rui.sessions.create({ parent: session.id, model: "gpt-6-sol", tools: ["bash"], permissionMode: "ask", appTools: [alpha] }, { idempotencyKey: "app-tools:child" });
-		await assert.rejects(child, (error: unknown) => error instanceof RuiRequestError && error.code === "app_tools_on_child");
+		const spec = { parent: session.id, model: "gpt-6-sol", tools: ["bash"], permissionMode: "ask" } as const;
+		const child = await rui.sessions.create(spec, { idempotencyKey: "app-tools:child" });
+		assert.equal((await child.status()).parent, session.id);
+		for (const appTools of [[], [alpha]]) {
+			// @ts-expect-error exercise Host refusals for untyped callers
+			const invalid = rui.sessions.create({ ...spec, appTools }, { idempotencyKey: `app-tools:child:${appTools.length}` });
+			await assert.rejects(invalid, (error: unknown) => error instanceof RuiRequestError && error.code === "app_tools_on_child");
+		}
+		await assert.rejects(child.update({ appTools: [] }), { code: "app_tools_on_child" });
 	} finally {
 		await rui?.close();
 		provider.close();

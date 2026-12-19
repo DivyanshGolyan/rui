@@ -165,6 +165,7 @@ fn sessionIntent(name: keymap.Key) session_keys.Intent {
         .escape => .escape,
         .tab => .next,
         .shift_tab => .previous,
+        .ctrl_d => .delete_or_detach,
         else => .other,
     };
 }
@@ -259,6 +260,7 @@ test "the conversation binds Ctrl-N to a new chat, Ctrl-X to stop and Esc to clo
 }
 
 test "the chat box takes Up, Tab and Ctrl-X as intents with their bound actions" {
+    try std.testing.expectEqual(session_keys.Input{ .key = .{ .intent = .delete_or_detach }, .action = .detach }, sessionInput(.ctrl_d));
     try std.testing.expectEqual(session_keys.Input{ .key = .{ .intent = .up }, .action = .previous }, sessionInput(.up));
     try std.testing.expectEqual(session_keys.Input{ .key = .{ .intent = .next }, .action = null }, sessionInput(.tab));
     try std.testing.expectEqual(session_keys.Input{ .key = .{ .intent = .other }, .action = .stop }, sessionInput(.ctrl_x));
