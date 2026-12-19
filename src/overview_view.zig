@@ -2438,8 +2438,9 @@ pub const State = struct {
         return self.carry.pressed != null;
     }
 
-    pub fn relaunchFailed(self: *State, err: anyerror) void {
+    pub fn relaunchFailed(self: *State, err: anyerror) state_marks.Say {
         self.say(.attention, "Restart failed. Copy drafts before exit. ({s})", .{@errorName(err)});
+        return self.notice.?.said();
     }
 
     pub fn noticeShown(self: *const State) ?Notice {

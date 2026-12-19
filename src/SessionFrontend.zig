@@ -1109,6 +1109,11 @@ fn appCopyMessage(raw: *anyopaque, ctx: *vxfw.EventContext, message: feed_window
     ctx.redraw = true;
 }
 
+pub fn showNotice(self: *Self, notice: Say) void {
+    self.notice.update(.withdraw);
+    self.notice.update(.{ .show = .{ .say = notice, .now_ms = self.nowMs() } });
+}
+
 fn appNotice(raw: *anyopaque, ctx: *vxfw.EventContext, text: []const u8) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     self.notice.update(.{ .show = .{ .say = Say.quiet(text), .now_ms = self.nowMs() } });

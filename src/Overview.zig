@@ -1015,11 +1015,11 @@ fn carryPointer(self: *Self, ctx: *vxfw.EventContext, value: view.Pointer) !void
 fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
     const destination = next orelse return;
     switch (destination) {
-        .open_settings, .open_search => {},
+        .open_settings, .open_search, .upgrade_ended => {},
         .open, .focus_chat, .compose, .new_session, .choose_startup_model, .leave => _ = self.searchStep(.supersede_activation),
     }
     switch (destination) {
-        .open, .focus_chat, .open_search => {},
+        .open, .focus_chat, .open_search, .upgrade_ended => {},
         .open_settings, .choose_startup_model => if (self.root.switching == null) self.cancelOpen(),
         .compose, .new_session => if (self.app_session == null) self.cancelOpen(),
         .leave => self.cancelOpen(),
@@ -1028,6 +1028,14 @@ fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
         .leave => {
             self.root.closePresentations();
             ctx.quit = true;
+        },
+        .upgrade_ended => |outcome| {
+            const installed = self.upgrade_job.relaunchBuild() != null;
+            self.keepUpgrade() catch |err| {
+                if (!installed) return err;
+                return self.relaunchFailed(ctx, err);
+            };
+            if (installed) self.leaveForUpgrade(ctx, outcome);
         },
         .open_settings => try self.root.openSettings(ctx),
         .open_search => {
@@ -1459,14 +1467,7 @@ fn appUpgrade(self: *Self, ctx: *vxfw.EventContext) !void {
         try self.appNext(ctx, try self.event(.{ .upgrade = stands }));
         ctx.redraw = true;
     }
-    if (done) {
-        const installed = job.relaunchBuild() != null;
-        self.keepUpgrade() catch |err| {
-            if (!installed) return err;
-            return self.relaunchFailed(ctx, err);
-        };
-        if (installed) self.leaveForUpgrade(ctx, stands.ended.outcome);
-    }
+    if (done) try self.appNext(ctx, .{ .upgrade_ended = stands.ended.outcome });
 }
 
 fn leaveForUpgrade(self: *Self, ctx: *vxfw.EventContext, outcome: session_upgrade.Outcome) void {
@@ -1478,11 +1479,8 @@ fn leaveForUpgrade(self: *Self, ctx: *vxfw.EventContext, outcome: session_upgrad
 }
 
 fn relaunchFailed(self: *Self, ctx: *vxfw.EventContext, err: anyerror) void {
-    self.state.relaunchFailed(err);
-    if (self.app_session) |held| if (held.frontend) |frontend| {
-        frontend.notice.update(.withdraw);
-        frontend.notice.update(.{ .show = .{ .say = self.state.notice.?.said(), .now_ms = self.realMs() } });
-    };
+    const notice = self.state.relaunchFailed(err);
+    if (self.app_session) |held| if (held.frontend) |frontend| frontend.showNotice(notice);
     ctx.redraw = true;
 }
 
@@ -2241,7 +2239,7 @@ fn destroy(self: *Self) void {
 
 const Ending = union(enum) { overview, conversation: Left };
 
-const Next = union(enum) { leave, open: view.Opening.Destination, open_settings, open_search, choose_startup_model: view.Provider, compose: Composer, focus_chat, new_session };
+const Next = union(enum) { leave, upgrade_ended: session_upgrade.Outcome, open: view.Opening.Destination, open_settings, open_search, choose_startup_model: view.Provider, compose: Composer, focus_chat, new_session };
 
 const Composer = union(enum) { kept, fresh: ?view.Default };
 
@@ -2676,7 +2674,7 @@ fn quiesceUpgrade(self: *Self) !bool {
             if (try self.complete()) |next| switch (next) {
                 .leave => return error.InteractiveInterrupted,
                 .open => |opening| self.started = opening.reference,
-                .open_settings, .open_search, .choose_startup_model, .compose, .focus_chat, .new_session => unreachable,
+                .open_settings, .open_search, .choose_startup_model, .compose, .focus_chat, .new_session, .upgrade_ended => unreachable,
             };
         }
     }
