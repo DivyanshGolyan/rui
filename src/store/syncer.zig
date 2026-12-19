@@ -507,7 +507,6 @@ test "stop lands what was asked, and a cut captured before stop does not land tw
 test "a cut captured before a failed sync lands nothing" {
     var recorder: Recorder = .{};
     var syncer: Syncer = .init(std.testing.io, recorder.landed());
-    // A MySQL group has no WAL thread; its syncer is marked failed without one.
     const ticket = syncer.askUncommitted(1);
     const cut = syncer.capture();
     syncer.fail(error.SyncFailed);
