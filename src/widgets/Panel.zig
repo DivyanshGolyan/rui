@@ -1,6 +1,7 @@
 const std = @import("std");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
+const fixedRange = @import("List.zig").fixedRange;
 const Self = @This();
 const Chord = @import("Chord.zig");
 const Hover = @import("Hover.zig");
@@ -570,12 +571,9 @@ pub fn drawChoice(self: *Self, ctx: vxfw.DrawContext, index: usize) std.mem.Allo
         self.custom_origin = @min(size.height, 1 + input_rows);
         if (self.custom_height > 0) try children.append(.{ .origin = .{ .row = self.custom_origin, .col = 0 }, .surface = custom.? });
     } else if (self.cursor.choice) |choice| {
-        const height = size.height -| 1;
-        if (choice.selected < self.scroll) self.scroll = choice.selected;
-        if (choice.selected >= self.scroll + height) self.scroll = choice.selected + 1 -| height;
-        self.scroll = @min(self.scroll, choice.list.labels.len -| height);
-        for (0..height) |offset| {
-            const at = self.scroll + offset;
+        const range = fixedRange(self.scroll, choice.selected, choice.list.labels.len, size.height -| 1);
+        self.scroll = range.first;
+        for (range.first..range.end, 0..) |at, offset| {
             const row: u16 = @intCast(offset + 1);
             const rect: Hover.Rect = .{ .row = row, .width = size.width };
             const cell_style = self.look(at == choice.selected, rect);

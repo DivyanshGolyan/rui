@@ -163,12 +163,13 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const names = storage[0..shown.len];
     try self.fitNames(ctx.arena, names, layout.names);
     const at = self.state.frame(self.rows.listed());
-    self.first = @min(List.firstForSelection(self.first, at, height), shown.len - height);
+    const range = List.fixedRange(self.first, at, shown.len, height);
+    self.first = range.first;
     var screen: vaxis.Screen = undefined;
     const window = surface.window(ctx.withWidthMethod(self.caps.width), &screen);
     const selected = widget_style.of(self.caps, .{ .background = .selection });
     const selected_quiet = widget_style.of(self.caps, .{ .colour = .quiet, .background = .selection });
-    for (shown[self.first..][0..height], 0..) |*row, index| {
+    for (shown[range.first..range.end], 0..) |*row, index| {
         const y: u16 = @intCast(index);
         const look = lit.row(.{ .live = .{ .cursor = if (self.state.highlight == row.action) .enter else .none } });
         const ink = if (look == .cursor) selected else plain;
