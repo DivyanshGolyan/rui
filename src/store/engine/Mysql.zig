@@ -199,9 +199,9 @@ pub fn open(io: std.Io, options: wire.Options, selector: []const u8, store_optio
     }
     var connect = options;
     if (metrics.enabled) {
-        const counters = try metrics.Counters.create(io);
+        const counters = try metrics.Counters.create(io, 0, 1);
         state.counters = counters;
-        connect.meter = .{ .round_trips = &counters.round_trips, .sql_bytes = &counters.sql_bytes, .query_ns = &counters.query_ns, .io = io };
+        connect.meter = .{ .round_trips = &counters.round_trips, .sql_bytes = &counters.sql_bytes, .query_ns = &counters.query_ns, .wait_ns = &counters.wait_ns, .io = io };
     }
     errdefer if (metrics.enabled) state.counters.destroy();
     try state.connection.open(connect, &refusal);
@@ -707,10 +707,13 @@ pub fn drain(self: *Mysql) Failure!void {
         }
     }
 }
+fn awakeNs(io: std.Io) u64 {
+    return @intCast(std.Io.Clock.awake.now(io).toNanoseconds());
+}
 fn committed(self: *Mysql) void {
     const s = self.state;
     s.committing = false;
-    if (track_groups) s.group.committed(if (is_test) &s.testing_metrics else s.counters);
+    if (track_groups) s.group.committed(if (is_test) &s.testing_metrics else s.counters, awakeNs(s.io));
     s.commit_stood = true;
     s.endTransaction();
     s.commit_seq += 1;
@@ -880,7 +883,10 @@ pub fn control(self: *Mysql, comptime which: engine.Control) Failure!void {
         return;
     }
     try self.check();
-    if (track_groups) self.state.group.control(which);
+    if (track_groups) {
+        self.state.group.control(which);
+        if (which == .begin) self.state.group.begun_ns = awakeNs(self.state.io);
+    }
     switch (which) {
         .begin => {
             if (metrics.enabled) self.state.ticket_probe.begin(self.state.io);
@@ -1102,16 +1108,22 @@ pub fn rewind(self: *Mysql) bool {
     return true;
 }
 
-pub fn roundTrips(self: *const Mysql) u64 {
-    return if (metrics.enabled) self.state.counters.round_trips else 0;
+pub fn metricSample(self: *const Mysql) metrics.Sample {
+    return if (metrics.enabled) self.state.counters.sample() else .{};
 }
 
-pub fn noteTransition(self: *Mysql, name: []const u8, trips_before: u64) void {
-    if (metrics.enabled) self.state.counters.ran(name, self.state.counters.round_trips - trips_before);
+pub fn noteTransition(self: *Mysql, name: []const u8, before: metrics.Sample) void {
+    if (metrics.enabled) {
+        const after = self.metricSample();
+        self.state.counters.ran(name, after.trips - before.trips, after.wait_ns - before.wait_ns);
+    }
 }
 
-pub fn noteCohort(self: *Mysql, name: []const u8, members: usize, trips_before: u64) void {
-    if (metrics.enabled) self.state.counters.ranCohort(name, members, self.state.counters.round_trips - trips_before);
+pub fn noteCohort(self: *Mysql, name: []const u8, members: usize, before: metrics.Sample) void {
+    if (metrics.enabled) {
+        const after = self.metricSample();
+        self.state.counters.ranCohort(name, members, after.trips - before.trips, after.wait_ns - before.wait_ns);
+    }
 }
 
 pub fn notePass(self: *Mysql, widths: std.enums.EnumArray(metrics.Width, usize)) void {

@@ -486,7 +486,7 @@ pub fn Run(comptime T: type) type {
         outcome: if (T.commit != .none) Error!T.Result else void = undefined,
         decline: if (T.commit != .none) ?T.Declined else void = if (T.commit != .none) null else {},
         survey: if (T.commit != .none) store_core.SurveyPass else void,
-        trips: if (store_core.metrics_enabled) u64 else void,
+        trips: if (store_core.metrics_enabled) metrics.Sample else void,
         delay: Delay,
 
         pub fn start(r: *Self, entry: *const store_core.Entry, t: *T, faults: Faults) void {
@@ -496,7 +496,7 @@ pub fn Run(comptime T: type) type {
                 .reader = undefined,
                 .waiting = .none,
                 .survey = undefined,
-                .trips = if (comptime store_core.metrics_enabled) entry.lane.metricTrips() else {},
+                .trips = if (comptime store_core.metrics_enabled) entry.lane.metricSample() else {},
                 .delay = .{},
             };
             r.core.faults = faults;
@@ -1116,7 +1116,7 @@ pub fn Plan(comptime T: type) type {
             attempt: u1,
             selected: Selection,
             extra: ?[]align(alignment) u8,
-            trips: if (store_core.metrics_enabled) u64 else void,
+            trips: if (store_core.metrics_enabled) metrics.Sample else void,
             plan: *Self,
             writer: Writer,
             opened: bool,
@@ -1210,7 +1210,7 @@ pub fn Plan(comptime T: type) type {
                 const allocator = if (builtin.is_test) options.allocator else std.heap.page_allocator;
                 r.extra = if (r.selected.len > 1) allocator.alignedAlloc(u8, .fromByteUnits(alignment), groupBytes(r.selected.len)) catch null else null;
                 if (r.extra == null) r.selected.len = 1;
-                r.trips = if (comptime store_core.metrics_enabled) entry.lane.metricTrips() else {};
+                r.trips = if (comptime store_core.metrics_enabled) entry.lane.metricSample() else {};
                 r.plan = entry.lane.reportScratch(Self);
                 r.plan.prepare(r.selected.len, r.extra orelse &r.plan.single);
                 for (r.selected.slice(), 0..) |index, i| r.plan.inputs[i] = r.inputs[index];

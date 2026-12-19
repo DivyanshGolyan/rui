@@ -281,3 +281,156 @@ class WindowIntervalsTest(unittest.TestCase):
             mysql_cost.window_intervals(first, self.sample(101.0, 1, 900_000_000, 950, 0), 1)
         with self.assertRaisesRegex(ValueError, 'Empty'):
             mysql_cost.window_intervals(first, self.sample(101.0, 1, 900_000_000, 500, 0), 0)
+
+    def test_window_round_trips_and_query_time_are_summed_over_lane_wires(self):
+        first = self.sample(100.0, 0, 0, 0, 0)
+        second = self.sample(101.0, 0, 700_000_000, 500, 0)
+        first['wire'] = [(0, 0, 0, 0, 0, 0), (0, 0, 0, 0, 0, 0)]
+        second['wire'] = [(300, 0, 0, 0, 0, 400_000_000), (200, 0, 0, 0, 0, 300_000_000)]
+        row = mysql_cost.window_intervals(first, second, 20)
+        self.assertEqual(row['window_round_trips_per_call'], 25)
+        self.assertEqual(row['window_in_query_outside_mysql_ms_per_call'], 10)
+
+
+class LaneWireCostTest(unittest.TestCase):
+    @staticmethod
+    def slot(name, runs, trips, per_pass, wait_ms=0):
+        import struct
+        words = list(struct.unpack('=7Q', name.encode().ljust(56, b'\0')))
+        return words + [runs, trips, 0] + [*per_pass, *[0] * (18 - len(per_pass))] + [0] * 18 + [wait_ms * 1_000_000]
+
+    @staticmethod
+    def lane(index, lanes, groups=(), inline=0, rounds=0, query_ms=0, wait_ms=0, holds=None, slots=()):
+        import struct
+        groups = [*groups, *[0] * (66 - len(groups))]
+        commits = sum(groups)
+        calls = sum(size * count for size, count in enumerate(groups))
+        hold_counts = [0] * 32
+        for bucket, count in (holds or {}).items():
+            hold_counts[bucket] = count
+        slot_words = [n for words in slots for n in words] + [0] * (47 * (64 - len(slots)))
+        words = [rounds, 10 * rounds, commits, inline, calls, query_ms * 1_000_000, *groups, commits, *[0] * 17]
+        words += [0] * 57 + slot_words + [0] * 7
+        words += [index, lanes, wait_ms * 1_000_000, *hold_counts]
+        return struct.pack(f'=Q{len(words)}Q', 7, *words)
+
+    @staticmethod
+    def write_lanes(root, lanes):
+        for index, data in enumerate(lanes):
+            (root / f'77.{index}.mysql').write_bytes(data)
+
+    def test_lane_files_sum_into_host_totals_and_keep_each_lane(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.write_lanes(root, [self.lane(0, 2), self.lane(1, 2)])
+            before = mysql_cost.read_wire(root, 77)
+            self.write_lanes(root, [
+                self.lane(0, 2, groups=[0, 2, 0, 1], inline=1, rounds=6, query_ms=4, wait_ms=8, holds={1: 2}),
+                self.lane(1, 2, groups=[1, 0, 1], rounds=4, query_ms=2, wait_ms=4, holds={3: 1}),
+            ])
+            after = mysql_cost.read_wire(root, 77)
+            self.assertEqual(len(after), 2)
+            cost = mysql_cost.wire_delta(before, after, 7, 5)
+            self.assertEqual((cost['round_trips'], cost['commits'], cost['calls'], cost['inline_commits']), (10, 5, 7, 1))
+            self.assertEqual((cost['query_ms'], cost['wait_ms']), (6, 12))
+            self.assertEqual((cost['hold_p50_us'], cost['hold_p95_us']), (3, 15))
+            self.assertEqual([(lane['commits'], lane['round_trips']) for lane in cost['lanes']], [(3, 6), (2, 4)])
+            row = mysql_cost.per_call(cost, 7)
+            self.assertEqual(row['lane_0_commits_per_call'], round(3 / 7, 3))
+            self.assertEqual(row['lane_1_round_trips_per_call'], round(4 / 7, 3))
+            self.assertEqual(row['wait_ms_per_call'], round(12 / 7, 3))
+            self.assertEqual((row['hold_p50_us'], row['hold_p95_us']), (3, 15))
+            with self.subTest('digest commits'), self.assertRaisesRegex(ValueError, 'commit counts disagree'):
+                mysql_cost.wire_delta(before, after, 7, 4)
+            with self.subTest('model responses'), self.assertRaisesRegex(ValueError, 'calls for 6 model responses'):
+                mysql_cost.wire_delta(before, after, 6, 5)
+
+    def test_transitions_merge_by_name_when_lanes_order_their_slots_differently(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.write_lanes(root, [self.lane(0, 2), self.lane(1, 2)])
+            before = mysql_cost.read_wire(root, 77)
+            self.write_lanes(root, [
+                self.lane(0, 2, groups=[0, 2], rounds=5, query_ms=1, wait_ms=1, slots=[
+                    self.slot('Admit', 2, 3, [0, 2], wait_ms=1), self.slot('SettleAttempt', 1, 2, [0, 1])]),
+                self.lane(1, 2, groups=[0, 1, 1], rounds=6, query_ms=1, wait_ms=5, slots=[
+                    self.slot('SettleAttempt', 4, 5, [0, 0, 4], wait_ms=3), self.slot('Admit', 1, 1, [0, 1], wait_ms=2)]),
+            ])
+            cost = mysql_cost.wire_delta(before, mysql_cost.read_wire(root, 77), 5, 4)
+            self.assertEqual(set(cost['transitions']), {'Admit', 'SettleAttempt'})
+            admit, settle = cost['transitions']['Admit'], cost['transitions']['SettleAttempt']
+            self.assertEqual((admit['runs'], admit['trips'], admit['wait_ms']), (3, 4, 3.0))
+            self.assertEqual(admit['runs_per_pass'][:3], [0, 3, 0])
+            self.assertEqual((settle['runs'], settle['trips'], settle['wait_ms']), (5, 7, 3.0))
+            self.assertEqual(settle['runs_per_pass'][:3], [0, 1, 4])
+            self.assertEqual(cost['wait_ms'], 6)
+            row = mysql_cost.per_call(cost, 5)
+            self.assertEqual((row['wait_Admit_share'], row['wait_SettleAttempt_share']), (0.5, 0.5))
+            self.assertEqual(row['trips_SettleAttempt_per_call'], 1.4)
+
+    def test_single_lane_file_reports_its_wait_share_and_hold_percentiles(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.write_lanes(root, [self.lane(0, 1)])
+            before = mysql_cost.read_wire(root, 77)
+            self.write_lanes(root, [self.lane(0, 1, groups=[0, 2], rounds=3, query_ms=1, wait_ms=4, holds={0: 1},
+                                              slots=[self.slot('Admit', 2, 2, [0, 2], wait_ms=4)])])
+            after = mysql_cost.read_wire(root, 77)
+            self.assertEqual(len(after), 1)
+            cost = mysql_cost.wire_delta(before, after, 2, 2)
+            self.assertEqual(len(cost['lanes']), 1)
+            self.assertEqual(cost['transitions']['Admit']['wait_ms'], 4)
+            self.assertEqual((cost['hold_p50_us'], cost['hold_p95_us']), (1, 1))
+            row = mysql_cost.per_call(cost, 2)
+            self.assertEqual((row['wait_ms_per_call'], row['wait_Admit_share'], row['lane_0_commits_per_call']), (2, 1, 1))
+
+    def test_missing_lane_file_is_rejected(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.write_lanes(root, [self.lane(0, 3), self.lane(1, 3), self.lane(2, 3)])
+            (root / '77.1.mysql').unlink()
+            with self.assertRaisesRegex(ValueError, 'missing'):
+                mysql_cost.read_wire(root, 77)
+
+    def test_lane_file_must_be_v7_and_embed_its_own_index_and_the_lane_count(self):
+        import struct
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cases = {
+                'index': [self.lane(1, 2), self.lane(1, 2)],
+                'count': [self.lane(0, 3), self.lane(1, 3)],
+                'version': [struct.pack('=3099Q', 6, *([0] * 3098)), self.lane(1, 2)],
+            }
+            for name, lanes in cases.items():
+                with self.subTest(name), self.assertRaisesRegex(ValueError, 'Unexpected MySQL lane counters'):
+                    self.write_lanes(root, lanes)
+                    mysql_cost.read_wire(root, 77)
+
+    def test_v6_single_file_still_decodes_as_flat_words_without_lane_fields(self):
+        import struct
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            counts = [41, 401, 10, 6, 5, 2_000_000, 6, 3, 1] + [0] * 63
+            reasons = [0] * 12 + [4, 0, 0, 3, 2, 1]
+            (root / '77.mysql').write_bytes(struct.pack('=3099Q', 6, *([0] * 3098)))
+            before = mysql_cost.read_wire(root, 77)
+            (root / '77.mysql').write_bytes(struct.pack('=3099Q', 6, *counts, *reasons, *([0] * 3008)))
+            after = mysql_cost.read_wire(root, 77)
+            self.assertEqual(len(after), 3098)
+            cost = mysql_cost.wire_delta(before, after, 5, 10)
+            self.assertEqual((cost['commits'], cost['round_trips']), (10, 41))
+            self.assertNotIn('lanes', cost)
+            self.assertNotIn('wait_ms', cost)
+            self.assertNotIn('hold_p50_us', cost)
