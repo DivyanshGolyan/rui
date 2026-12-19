@@ -26,7 +26,7 @@ pub const CheckHeads = struct {
     pub const rounds = transition.rounds(.{ .unchecked = .{.always}, .derived = .{.always} });
     pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
-    pub const scans_sessions = true;
+    pub const scans_sessions: transition.Scan = .opening;
     pub const begin: ?rounds.At = .unchecked;
     pub const Scratch = session_facts.Derived(per_access);
     pub const Input = struct { after: []const u8, derived: *Scratch };

@@ -2551,11 +2551,27 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, app_call_steps.heldBy(&access, handle));
     }
 
-    pub fn expireAppCall(self: *Store, now_ms: u64, faults: Faults) !bool {
-        return self.queue().write(expireAppCallHeld, self.bind(), .{ now_ms, faults });
+    fn ScanAnswer(comptime held: anytype) type {
+        return @FieldType(@typeInfo(@typeInfo(@TypeOf(held)).@"fn".return_type.?).error_union.payload, "done");
     }
 
-    fn expireAppCallHeld(lane: *Lane, now_ms: u64, faults: Faults) !bool {
+    fn routeScan(self: *Store, comptime held: anytype, args: anytype) !ScanAnswer(held) {
+        var lane = self.bind();
+        while (true) switch (try self.queue().write(held, lane, args)) {
+            .done => |answer| return answer,
+            .routed => |session| {
+                const home = self.bindTo(&session);
+                if (home == lane) return error.SessionOutsideLane;
+                lane = home;
+            },
+        };
+    }
+
+    pub fn expireAppCall(self: *Store, now_ms: u64, faults: Faults) !bool {
+        return self.routeScan(expireAppCallHeld, .{ now_ms, faults });
+    }
+
+    fn expireAppCallHeld(lane: *Lane, now_ms: u64, faults: Faults) !transition.Routed(bool) {
         return transition.apply(lane, app_call_steps.ExpireOne, .{ .now_ms = now_ms }, faults);
     }
 
@@ -2790,6 +2806,11 @@ pub const Store = struct {
     }
 
     pub fn recoverOneUncertainAction(self: *Store, active: ActiveOperationFilter) !bool {
+        return self.routeScan(recoverOneUncertainActionHeld, .{active});
+    }
+
+    pub fn recoverUncertainPassForTesting(self: *Store, active: ActiveOperationFilter) !transition.Routed(bool) {
+        comptime std.debug.assert(@import("builtin").is_test);
         return self.queue().write(recoverOneUncertainActionHeld, self.bind(), .{active});
     }
 
@@ -2798,26 +2819,26 @@ pub const Store = struct {
     }
 
     pub fn cutOffAppCall(self: *Store, open: app_call_domain.OpenLine) !bool {
-        return self.queue().write(cutOffAppCallHeld, self.bind(), .{open});
+        return self.routeScan(cutOffAppCallHeld, .{open});
     }
 
-    fn cutOffAppCallHeld(lane: *Lane, open: app_call_domain.OpenLine) !bool {
+    fn cutOffAppCallHeld(lane: *Lane, open: app_call_domain.OpenLine) !transition.Routed(bool) {
         const self = lane.host;
         const instance = app_call_domain.Claimant.instanceRange(self.instance);
         return transition.apply(lane, action_domain.RecoverUncertain, .{ .active = ActiveOperationFilter.empty(), .scope = .{ .closed = .{ .instance = instance, .open = open } } }, .{});
     }
 
-    fn recoverOneUncertainActionHeld(lane: *Lane, active: ActiveOperationFilter) !bool {
+    fn recoverOneUncertainActionHeld(lane: *Lane, active: ActiveOperationFilter) !transition.Routed(bool) {
         const self = lane.host;
         return transition.apply(lane, action_domain.RecoverUncertain, .{ .active = active, .scope = .{ .host = app_call_domain.Claimant.instanceRange(self.instance) } }, .{});
     }
 
     pub fn claimAppCall(self: *Store, lane: []const u8, served: []const [32]u8, handle: *const [app_call_domain.handle_bytes]u8, now_ms: u64, faults: Faults) !?app_call_steps.Claimed {
         if (served.len == 0 or served.len > app_call_steps.max_served) return error.InvalidAppCallClaim;
-        return self.queue().write(claimAppCallHeld, self.bind(), .{ lane, served, handle, now_ms, faults });
+        return self.routeScan(claimAppCallHeld, .{ lane, served, handle, now_ms, faults });
     }
 
-    fn claimAppCallHeld(lane: *Lane, app_lane: []const u8, served: []const [32]u8, handle: *const [app_call_domain.handle_bytes]u8, now_ms: u64, faults: Faults) !?app_call_steps.Claimed {
+    fn claimAppCallHeld(lane: *Lane, app_lane: []const u8, served: []const [32]u8, handle: *const [app_call_domain.handle_bytes]u8, now_ms: u64, faults: Faults) !transition.Routed(?app_call_steps.Claimed) {
         return transition.apply(lane, app_call_steps.ClaimNext, .{ .lane = app_lane, .served = served, .handle = handle, .now_ms = now_ms }, faults);
     }
 
@@ -3194,13 +3215,13 @@ pub const Store = struct {
         self: *Store,
         active: ActiveOperationFilter,
     ) !bool {
-        return self.queue().write(recoverOneExhaustedModelAttemptHeld, self.bind(), .{active});
+        return self.routeScan(recoverOneExhaustedModelAttemptHeld, .{active});
     }
 
     fn recoverOneExhaustedModelAttemptHeld(
         lane: *Lane,
         active: ActiveOperationFilter,
-    ) !bool {
+    ) !transition.Routed(bool) {
         return transition.apply(lane, model_settlement_domain.RecoverExhausted, .{ .active = active }, .{});
     }
 

@@ -1403,12 +1403,12 @@ pub const RecoverUncertain = struct {
     pub const rounds = transition.rounds(.{ .scan = .{.always}, .facts = .{.always}, .completion = .{.branch} });
     pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
-    pub const scans_sessions = true;
+    pub const scans_sessions: transition.Scan = .routed;
     pub const begin: ?rounds.At = .facts;
     pub const Scope = union(enum) { host: app_call.Range, closed: Closed };
     pub const Closed = struct { instance: app_call.Range, open: app_call.OpenLine };
     pub const Input = struct { active: ActiveOperationFilter, scope: Scope };
-    pub const Result = bool;
+    pub const Result = transition.Routed(bool);
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{ActionSelectionChanged};
     pub const Declined = error{};
@@ -1434,7 +1434,7 @@ pub const RecoverUncertain = struct {
             }
             return .{ .round = .scan };
         };
-        const action_id = t.choice.chosen orelse return .{ .done = false };
+        const action_id = t.choice.chosen orelse return .{ .done = .{ .done = false } };
         switch (at) {
             .scan => {
                 r.read(held_facts, .{ .action_id = action_id }, &t.facts);
@@ -1442,7 +1442,7 @@ pub const RecoverUncertain = struct {
             },
             .facts => {
                 const found = t.facts orelse return error.ActionSelectionChanged;
-                r.discovered(&found.session.ref);
+                if (r.discovered(&found.session.ref)) |away| return .{ .done = .{ .routed = away } };
                 t.cut = if (found.direct_stop or found.stopped or found.runner != .app) .indeterminate else app_call.decide(found.restarts_left);
                 if (t.cut == .offer_again) {
                     queueAction(r, found.session, action_id, facts_writer.interrupted);
@@ -1479,7 +1479,7 @@ pub const RecoverUncertain = struct {
     }
 
     pub fn committed(_: *const RecoverUncertain) Result {
-        return true;
+        return .{ .done = true };
     }
 };
 
@@ -1545,7 +1545,7 @@ pub const RetireOne = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
-    pub const scans_sessions = true;
+    pub const scans_sessions: transition.Scan = .opening;
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { after: u64, authorized: bool };
     pub const Result = ?u64;
