@@ -1593,14 +1593,24 @@ const NativeTurn = struct {
         return error.Fence;
     }
 
-    pub noinline fn recoverUncertainAction(self: *NativeTurn) error{Fence}!bool {
-        const active_slots = ActiveSlots{ .slots = &self.run.slots, .mcp = self.mcp, .mcp_tools = self.run.mcp_tools, .images = self.images, .watches = self.watches, .timers = self.timers };
-        const active_actions = store_module.ActiveOperationFilter{
-            .context = &active_slots,
+    fn activeOperations(self: *const NativeTurn) store_module.ActiveOperationFilter {
+        return .{
+            .context = self,
+            .containsFn = activeOperationContains,
+            .maximum_exclusions = self.run.slots.entries().len,
+        };
+    }
+
+    fn activeActions(self: *const NativeTurn) store_module.ActiveOperationFilter {
+        return .{
+            .context = self,
             .containsFn = activeActionContains,
             .maximum_exclusions = self.run.custody.capacity(),
         };
-        return self.run.shared.store.recoverOneUncertainAction(active_actions) catch |err| {
+    }
+
+    pub noinline fn recoverUncertainAction(self: *NativeTurn) error{Fence}!bool {
+        return self.run.shared.store.recoverOneUncertainAction(self.activeActions()) catch |err| {
             self.run.shared.lifecycle.fenceDispatch("uncertain Action recovery", err);
             return error.Fence;
         };
@@ -1608,12 +1618,7 @@ const NativeTurn = struct {
 
     pub noinline fn recoverExhaustedRetry(self: *NativeTurn) error{Fence}!bool {
         if (self.run.shared.probes.releaseRetryRecovery()) return false;
-        const active_slots = ActiveSlots{ .slots = &self.run.slots };
-        const active_filter = store_module.ActiveOperationFilter{
-            .context = &active_slots,
-            .containsFn = activeOperationContains,
-            .maximum_exclusions = self.run.slots.entries().len,
-        };
+        const active_filter = self.activeOperations();
         const recovered = self.run.shared.store.recoverOneExhaustedModelAttempt(active_filter) catch |err| {
             self.run.shared.lifecycle.fenceDispatch("exhausted retry recovery", err);
             return error.Fence;
@@ -1632,12 +1637,7 @@ const NativeTurn = struct {
 
     pub noinline fn admitRetry(self: *NativeTurn) execution_turn.Admission {
         if (self.workspace.model_admission.pending()) return .no_work;
-        const active_slots = ActiveSlots{ .slots = &self.run.slots };
-        const active_filter = store_module.ActiveOperationFilter{
-            .context = &active_slots,
-            .containsFn = activeOperationContains,
-            .maximum_exclusions = self.run.slots.entries().len,
-        };
+        const active_filter = self.activeOperations();
         self.scheduled_retry = .unknown;
         var scanned = false;
         var due_ms: ?u64 = null;
@@ -2370,33 +2370,24 @@ test "zeroed pages are free slots and empty Turn and history memo entries" {
     try std.testing.expectEqual(@as(usize, 0), (try mapZeroed(ExecutionSlot, 0)).len);
 }
 
-const ActiveSlots = struct {
-    mcp_tools: McpToolCalls = .{},
-    slots: *SlotTable,
-    mcp: ?*const server_mcp.Calls = null,
-    images: ?*const server_read_image.Calls = null,
-    watches: ?*const server_github_pr_watch.Calls = null,
-    timers: ?*const server_timer.Calls = null,
-};
-
 fn activeOperationContains(context: *const anyopaque, operation_id: u64) bool {
-    const active: *const ActiveSlots = @ptrCast(@alignCast(context));
+    const active: *const NativeTurn = @ptrCast(@alignCast(context));
     inline for (.{ .provider, .model_preparing, .model_authenticating, .model_refreshing, .model_failure_preparing }) |kind| {
-        var walk = active.slots.each(kind);
+        var walk = active.run.slots.each(kind);
         while (walk.next()) |slot| if (slotBinding(slot).?.model.operation_id == operation_id) return true;
     }
     return false;
 }
 
 fn activeActionContains(context: *const anyopaque, action_id: u64) bool {
-    const active: *const ActiveSlots = @ptrCast(@alignCast(context));
-    if (active.mcp_tools.contains(action_id)) return true;
-    if (active.mcp) |mcp| if (mcp.contains(action_id)) return true;
+    const active: *const NativeTurn = @ptrCast(@alignCast(context));
+    if (active.run.mcp_tools.contains(action_id)) return true;
+    if (active.mcp.contains(action_id)) return true;
     if (active.images) |images| if (images.contains(action_id)) return true;
     if (active.watches) |watches| if (watches.contains(action_id)) return true;
     if (active.timers) |timers| if (timers.contains(action_id)) return true;
     inline for (.{ .bash_preparing, .bash }) |kind| {
-        var walk = active.slots.each(kind);
+        var walk = active.run.slots.each(kind);
         while (walk.next()) |slot| if (slotBinding(slot).?.action.action_id == action_id) return true;
     }
     return false;
@@ -8486,6 +8477,27 @@ test "a find_tools reload under heap exhaustion retries later without fencing, a
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
     try std.testing.expectEqual(@as(usize, 2), fixture.script.requests.load(.acquire));
     try std.testing.expect(!storage.isFenced());
+}
+
+test "recovery separates live Actions from model operations and sees backend removal" {
+    var records: [3]execution.CustodyRecord = @splat(.{});
+    var custody = execution.CustodyPool.initialize(&records);
+    var entries: [1]SlotTable.Entry = undefined;
+    var run: Run = .{ .shared = undefined, .settings = undefined, .execution = undefined, .custody = &custody };
+    run.slots = testSlots(&entries, &.{.{ .provider = .{ .owner = .{ .token = custody.reserve().?, .binding = .{ .session = "abcdef".*, .turn_id = 1, .operation_id = 2, .attempt_ordinal = 1 } } } }});
+    var active: server_mcp.Active = .{ .attempt = .{ .parts = undefined, .token = custody.reserve().?, .labels = undefined, .background_after_ms = null, .binding = .{ .session = "abcdef".*, .turn_id = 3, .parent_operation_id = 4, .action_id = 5 } } };
+    var mcp: server_mcp.Calls = .{};
+    defer mcp.entries.deinit(std.testing.allocator);
+    var turn: NativeTurn = .{ .run = &run, .reactor = null, .workspace = undefined, .measurement = undefined, .mcp = &mcp, .attempts = undefined };
+    const actions = turn.activeActions();
+    const models = turn.activeOperations();
+    try std.testing.expectEqual(records.len, actions.maximum_exclusions);
+    try std.testing.expectEqual(entries.len, models.maximum_exclusions);
+    try mcp.entries.append(std.testing.allocator, &active);
+    try std.testing.expect(actions.contains(5) and !models.contains(5));
+    try std.testing.expect(models.contains(2) and !actions.contains(2));
+    _ = mcp.entries.pop();
+    try std.testing.expect(!actions.contains(5));
 }
 
 test "aggregate custody reconciles MCP and slots and rejects tokens shared across populations" {
