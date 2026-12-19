@@ -240,6 +240,18 @@ pub fn Opening(comptime Target: type, comptime Key: type) type {
 
         pub const RevealEffect = union(enum) { none, discard_pin, retry: Key, unavailable, install: Acceptance };
 
+        pub fn settleTool(self: *Self, retry: bool, completed: ?Asked) ?Request {
+            if (retry and self.queued == .none) {
+                if (self.reading) |pending| {
+                    if (reader_policy.answerShows(pending.asked, completed.?)) _ = self.update(.{ .opened = pending });
+                }
+            }
+            return switch (self.update(.{ .read_settled = if (retry) null else completed })) {
+                .show => |shown| shown,
+                else => null,
+            };
+        }
+
         pub fn settleReveal(self: *Self, read: Reading, result: RevealResult) RevealEffect {
             if (!self.owns(read)) return .none;
             if (result.retry and !result.restoring) return .{ .retry = read.key };
