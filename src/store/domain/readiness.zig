@@ -402,16 +402,20 @@ pub const Ready = struct {
         if (ready.through == previous and covered.same(touched)) ready.through = generation;
     }
 
-    fn scope(since: u64, reading: *Reading, changes: *const change_ring.Ring, touched: ?*const change_ring.Touched) ?[]const change_ring.Id {
+    fn admits(filter: ?Home, id: *const change_ring.Id) bool {
+        return if (filter) |home| home.owns(id) else true;
+    }
+
+    fn scope(since: u64, reading: *Reading, changes: *const change_ring.Ring, filter: ?Home, touched: ?*const change_ring.Touched) ?[]const change_ring.Id {
         var newer = switch (changes.walk(since)) {
             .forgotten => return null,
             .entries => |entries| entries,
         };
         var sessions: Collector = .{ .room = &reading.sessions, .actions = &reading.actions };
-        while (newer.next()) |visit| if (visit.moved and !sessions.add(&visit.session, visit.actions, .older)) return null;
+        while (newer.next()) |visit| if (visit.moved and admits(filter, &visit.session) and !sessions.add(&visit.session, visit.actions, .older)) return null;
         if (touched) |commit| {
             if (commit.everything) return null;
-            for (commit.listed()) |*entry| if (entry.moved and !sessions.add(&entry.session, entry.actions, .newest)) return null;
+            for (commit.listed()) |*entry| if (entry.moved and admits(filter, &entry.session) and !sessions.add(&entry.session, entry.actions, .newest)) return null;
         }
         return sessions.room[0..sessions.len];
     }
@@ -456,13 +460,6 @@ pub const Ready = struct {
             queueBatch(reader, into, false, true);
         }
         return .{ .sessions = .{ .reading = reading, .len = scope_sessions.len, .targets = targets } };
-    }
-
-    pub fn queueStale(reading: *Reading, reader: anytype, session: change_ring.Id) Queued {
-        reading.use(true);
-        reading.sessions[0] = session;
-        reading.actions[0] = .unknown;
-        return queue(reading, reader, reading.sessions[0..1], null, null);
     }
 
     pub fn canStartBash(ready: *const Ready, caught_up: bool, capacity: action_domain.Capacity) bool {
@@ -515,15 +512,35 @@ pub const Ready = struct {
         }
     };
 
+    pub const Home = struct {
+        index: u8,
+        count: u8,
+
+        pub fn owns(home: Home, id: *const change_ring.Id) bool {
+            return store_slice.home(id, home.count) == home.index;
+        }
+    };
+
     pub const Homes = struct {
         readies: [store_slice.max_count]*Ready = undefined,
         len: u8 = 0,
+        filter: ?Home = null,
 
         pub fn from(readies: []const *Ready) Homes {
             std.debug.assert(readies.len != 0 and readies.len <= store_slice.max_count);
             var homes: Homes = .{ .len = @intCast(readies.len) };
             for (readies, homes.readies[0..readies.len]) |ready, *slot| slot.* = ready;
             return homes;
+        }
+
+        pub fn local(ready: *Ready, home: Home) Homes {
+            var homes: Homes = .{ .len = 1, .filter = home };
+            homes.readies[0] = ready;
+            return homes;
+        }
+
+        fn owns(homes: Homes, id: *const change_ring.Id) bool {
+            return admits(homes.filter, id);
         }
 
         fn since(homes: Homes) ?u64 {
@@ -549,7 +566,7 @@ pub const Ready = struct {
             for (homes.readies[0..homes.len], issued.bases[0..homes.len]) |ready, *base| base.* = ready.through;
             reading.use(true);
             if (homes.since()) |oldest| {
-                if (scope(oldest, reading, changes, touched)) |sessions| {
+                if (scope(oldest, reading, changes, homes.filter, touched)) |sessions| {
                     var queued = queue(reading, reader, sessions, issued, committed);
                     queued.sessions.covers = if (touched) |commit| commit.* else null;
                     return queued;
@@ -563,7 +580,16 @@ pub const Ready = struct {
             return homes.queueRebuild(reading, reader, served, issued);
         }
 
+        pub fn queueStale(homes: Homes, reading: *Reading, reader: anytype, session: change_ring.Id) Queued {
+            if (!homes.owns(&session)) return .none;
+            reading.use(true);
+            reading.sessions[0] = session;
+            reading.actions[0] = .unknown;
+            return queue(reading, reader, reading.sessions[0..1], null, null);
+        }
+
         pub fn refreshModel(homes: Homes, reader: anytype, session: change_ring.Id, stopped: bool, served: *const provider_route.Served) !void {
+            if (!homes.owns(&session)) return;
             var observed: StatementRow = .{ .session = session };
             reader.readEach(readiness, .{ .from = &session, .every = true, .limit = 1 }, 1, &observed);
             try reader.run();
@@ -641,6 +667,7 @@ pub const Ready = struct {
 
         pub fn visit(filling: *Filling, row: *const Row) bool {
             const id = idOf(row) orelse return true;
+            if (!filling.homes.owns(&id)) return true;
             filling.homes.homeOf(&id).set.apply(allocator, id, readinessOf(row, filling.served)) catch {
                 filling.failed = true;
                 return false;
@@ -867,7 +894,7 @@ test "a batch reads only Sessions a write moved, and their Actions unless every 
     touched.mark(&"000001".*, .{ .actions = false });
     touched.mark(&"000003".*, .{ .actions = false });
     var reading: Reading = .{};
-    const sessions = Ready.scope(0, &reading, &ring, &touched).?;
+    const sessions = Ready.scope(0, &reading, &ring, null, &touched).?;
     try std.testing.expectEqual(@as(usize, 4), sessions.len);
     const known = reading.actions[0..sessions.len];
     const expected = [_]struct { id: change_ring.Id, actions: change_ring.Actions }{
@@ -1128,7 +1155,7 @@ test "interleaved readiness reads keep their own heads and Actions when settled 
     touched.add(.{ .session = one, .workspace = 1, .moved = true });
     ring.record(1, &touched);
     var catch_up = onlyHome(&first).catchUp(&a, &left, &served, &ring, null, null, onlyTarget(ring.newest));
-    var stale = Ready.queueStale(&b, &right, two);
+    var stale = onlyHome(&second).queueStale(&b, &right, two);
     try left.head(one, 11);
     try right.head(two, 22);
     try left.action(one, 33);
@@ -1247,10 +1274,187 @@ test "only a settled catch-up covers its commit's changes and a failed or discar
             var rebuild = onlyHome(&ready).catchUp(&reading, &rows, &served, &ring, null, null, onlyTarget(ring.newest));
             try onlyHome(&ready).settle(&rebuild, &served);
         }
-        var next = Ready.queueStale(&reading, &rows, "s00001".*);
+        var next = onlyHome(&ready).queueStale(&reading, &rows, "s00001".*);
         try rows.head("s00001".*, 3);
         try rows.action("s00001".*, 4);
         try onlyHome(&ready).settle(&next, &served);
         try PendingRows.expectPicks(&ready, "s00001".*, 3, 4);
     }
+}
+
+const RowFeed = struct {
+    row: Row,
+
+    pub fn readEach(feed: *RowFeed, comptime S: type, _: anytype, _: u64, into: anytype) void {
+        if (S == readiness) _ = into.visit(&feed.row);
+    }
+
+    pub fn run(_: *RowFeed) !void {}
+};
+
+fn messageRow(id: change_ring.Id) !Row {
+    return .{
+        .session_ref = try .from(&id),
+        .provider = provider_route.nameOf(.codex),
+        .message = rsql.Positive.of(1),
+        .open_turn_message = null,
+        .continuation = null,
+        .declined = null,
+        .core = null,
+        .local = null,
+        .mcp = null,
+        .bash = null,
+        .retrying = false,
+        .retry_operation = null,
+        .retry_due_at_ms = null,
+    };
+}
+
+test "L1 S2a a home owns the ids its count splits and a count of one owns every id" {
+    const one = "000001".*;
+    const two = "aaaaaa".*;
+    const first: Ready.Home = .{ .index = 0, .count = 2 };
+    const second: Ready.Home = .{ .index = 1, .count = 2 };
+    try std.testing.expect(first.owns(&one) and !second.owns(&one));
+    try std.testing.expect(second.owns(&two) and !first.owns(&two));
+    const whole: Ready.Home = .{ .index = 0, .count = 1 };
+    try std.testing.expect(whole.owns(&one) and whole.owns(&two));
+}
+
+test "L1 S2a a local catch-up reads only the ring visits its home owns" {
+    const served = provider_route.builtIns(.endpoint);
+    var ready: Ready = .{ .through = 2 };
+    defer ready.deinit();
+    var reading: Reading = .{};
+    var rows: PendingRows = .{};
+    const foreign = "000001".*;
+    const owned = "aaaaaa".*;
+    var ring: change_ring.Ring = .{};
+    var touched: change_ring.Touched = .{};
+    touched.add(.{ .session = foreign, .workspace = 1, .moved = true });
+    ring.record(3, &touched);
+    touched = .{};
+    touched.add(.{ .session = owned, .workspace = 1, .moved = true });
+    ring.record(5, &touched);
+    const local = Ready.Homes.local(&ready, .{ .index = 1, .count = 2 });
+    var catch_up = local.catchUp(&reading, &rows, &served, &ring, null, null, onlyTarget(ring.newest));
+    const read = catch_up.sessions;
+    try std.testing.expectEqual(@as(usize, 1), read.len);
+    try std.testing.expectEqualSlices(u8, &owned, &reading.sessions[0]);
+    try rows.head(owned, 11);
+    try rows.action(owned, 33);
+    try local.settle(&catch_up, &served);
+    try std.testing.expectEqual(@as(?u64, 5), ready.through);
+    try PendingRows.expectPicks(&ready, owned, 11, 33);
+}
+
+test "L1 S2a a local catch-up over only foreign changes reads nothing and moves its home to its stamp" {
+    const served = provider_route.builtIns(.endpoint);
+    var ready: Ready = .{ .through = 2 };
+    defer ready.deinit();
+    var reading: Reading = .{};
+    var rows: PendingRows = .{};
+    var ring: change_ring.Ring = .{};
+    var touched: change_ring.Touched = .{};
+    touched.add(.{ .session = "000001".*, .workspace = 1, .moved = true });
+    ring.record(3, &touched);
+    const local = Ready.Homes.local(&ready, .{ .index = 1, .count = 2 });
+    var catch_up = local.catchUp(&reading, &rows, &served, &ring, null, null, onlyTarget(ring.newest));
+    try std.testing.expectEqual(@as(usize, 0), catch_up.sessions.len);
+    try local.settle(&catch_up, &served);
+    try std.testing.expectEqual(@as(?u64, 3), ready.through);
+    try std.testing.expectEqual(@as(usize, 0), ready.modelsReady());
+}
+
+test "L1 S2a a commit's pending touches admit only the sessions its home owns" {
+    const served = provider_route.builtIns(.endpoint);
+    var ready: Ready = .{ .through = 7 };
+    defer ready.deinit();
+    var reading: Reading = .{};
+    var rows: PendingRows = .{};
+    const foreign = "000001".*;
+    const owned = "aaaaaa".*;
+    const ring: change_ring.Ring = .{ .newest = 7 };
+    var touched: change_ring.Touched = .{};
+    touched.add(.{ .session = foreign, .workspace = 1, .moved = true });
+    touched.add(.{ .session = owned, .workspace = 1, .moved = true });
+    ready.entering();
+    const local = Ready.Homes.local(&ready, .{ .index = 1, .count = 2 });
+    var queued = local.catchUp(&reading, &rows, &served, &ring, &touched, null, onlyTarget(ring.newest));
+    const read = queued.sessions;
+    try std.testing.expectEqual(@as(usize, 1), read.len);
+    try std.testing.expectEqualSlices(u8, &owned, &reading.sessions[0]);
+    try rows.head(owned, 3);
+    try rows.action(owned, 4);
+    try local.settle(&queued, &served);
+    try PendingRows.expectPicks(&ready, owned, 3, 4);
+}
+
+test "L1 S2a singleton catch-ups over different homes keep their own heads and Actions when settled in reverse" {
+    const served = provider_route.builtIns(.endpoint);
+    var first: Ready = .{ .through = 0 };
+    defer first.deinit();
+    var second: Ready = .{ .through = 0 };
+    defer second.deinit();
+    var a: Reading = .{};
+    var b: Reading = .{};
+    var left: PendingRows = .{};
+    var right: PendingRows = .{};
+    const one = "000001".*;
+    const two = "aaaaaa".*;
+    var ring: change_ring.Ring = .{};
+    var touched: change_ring.Touched = .{};
+    touched.add(.{ .session = one, .workspace = 1, .moved = true });
+    ring.record(1, &touched);
+    touched = .{};
+    touched.add(.{ .session = two, .workspace = 1, .moved = true });
+    ring.record(2, &touched);
+    const home_zero = Ready.Homes.local(&first, .{ .index = 0, .count = 2 });
+    const home_one = Ready.Homes.local(&second, .{ .index = 1, .count = 2 });
+    var catch_up = home_zero.catchUp(&a, &left, &served, &ring, null, null, onlyTarget(ring.newest));
+    var other = home_one.catchUp(&b, &right, &served, &ring, null, null, onlyTarget(ring.newest));
+    try left.head(one, 11);
+    try right.head(two, 22);
+    try left.action(one, 33);
+    try right.action(two, 44);
+    try home_one.settle(&other, &served);
+    try home_zero.settle(&catch_up, &served);
+    try PendingRows.expectPicks(&first, one, 11, 33);
+    try PendingRows.expectPicks(&second, two, 22, 44);
+}
+
+test "L1 S2a a cold row another home owns is skipped and a count of one applies every row" {
+    const served = provider_route.builtIns(.endpoint);
+    var local: Ready = .{};
+    defer local.deinit();
+    var whole: Ready = .{};
+    defer whole.deinit();
+    const foreign_row = try messageRow("000001".*);
+    const owned_row = try messageRow("aaaaaa".*);
+    var filling: Ready.Filling = .{ .homes = Ready.Homes.local(&local, .{ .index = 1, .count = 2 }), .served = &served };
+    try std.testing.expect(filling.visit(&foreign_row));
+    try std.testing.expect(filling.visit(&owned_row));
+    try std.testing.expect(!filling.failed);
+    try std.testing.expectEqual(@as(usize, 1), local.modelsReady());
+    var all: Ready.Filling = .{ .homes = Ready.Homes.local(&whole, .{ .index = 0, .count = 1 }), .served = &served };
+    try std.testing.expect(all.visit(&foreign_row));
+    try std.testing.expect(all.visit(&owned_row));
+    try std.testing.expectEqual(@as(usize, 2), whole.modelsReady());
+}
+
+test "L1 S2b a refresh for a session another home owns neither reads nor inserts locally" {
+    const served = provider_route.builtIns(.endpoint);
+    var ready: Ready = .{};
+    defer ready.deinit();
+    const local = Ready.Homes.local(&ready, .{ .index = 1, .count = 2 });
+    var feed: RowFeed = .{ .row = try messageRow("000001".*) };
+    try local.refreshModel(&feed, "000001".*, false, &served);
+    try std.testing.expectEqual(@as(usize, 0), ready.modelsReady());
+    var reading: Reading = .{};
+    var rows: PendingRows = .{};
+    const queued = local.queueStale(&reading, &rows, "000001".*);
+    try std.testing.expectEqual(std.meta.Tag(Ready.Queued).none, std.meta.activeTag(queued));
+    feed.row = try messageRow("aaaaaa".*);
+    try local.refreshModel(&feed, "aaaaaa".*, false, &served);
+    try std.testing.expectEqual(@as(usize, 1), ready.modelsReady());
 }

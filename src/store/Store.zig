@@ -167,13 +167,6 @@ pub const Store = struct {
         return &owned.lanes;
     }
 
-    pub fn homes(self: *Store) readiness_domain.Ready.Homes {
-        const owned_lanes = self.lanes();
-        var readies: [store_slice.max_count]*readiness_domain.Ready = undefined;
-        for (owned_lanes, 0..) |*lane, index| readies[index] = &lane.ready;
-        return .from(readies[0..owned_lanes.len]);
-    }
-
     pub fn bind(self: *const Store) *Lane {
         return &self.lanes()[0];
     }
@@ -2025,7 +2018,7 @@ pub const Store = struct {
             var queued = catchUpReady(entry.lane, &reader, false, null);
             defer queued.discard();
             try reader.run();
-            try store.homes().settle(&queued, store.servedSet());
+            try entry.lane.destination().settle(&queued, store.servedSet());
         }
         var inputs: [transition.cohort_max]T.Input = undefined;
         var contexts: [inputs.len]T.Context = undefined;
@@ -2060,7 +2053,7 @@ pub const Store = struct {
                 var reader = ReadAccess.open(entry);
                 defer reader.deinit();
                 errdefer ready.distrust();
-                for (stale.indices.slice()) |i| try store.homes().refreshModel(&reader, inputs[i].session, stale.stopped.isSet(i), store.servedSet());
+                for (stale.indices.slice()) |i| try entry.lane.destination().refreshModel(&reader, inputs[i].session, stale.stopped.isSet(i), store.servedSet());
             }
             if (pass == .next or pass.done != 0 or preparation.pending() or cold or work.select.target != null) return pass;
             if (refreshed) ready.distrust();
@@ -2073,13 +2066,13 @@ pub const Store = struct {
         const ready = &entry.lane.ready;
         var access: ReadAccess = .open(entry);
         defer access.deinit();
-        var queued = readiness_domain.Ready.queueStale(&entry.lane.reading, &access, session);
+        var queued = entry.lane.destination().queueStale(&entry.lane.reading, &access, session);
         defer queued.discard();
         store_access.runNamed(&access, .{}, error.TurnReadFailed) catch |err| {
             ready.distrust();
             return err;
         };
-        try store.homes().settle(&queued, store.servedSet());
+        try entry.lane.destination().settle(&queued, store.servedSet());
     }
 
     pub fn admitNextActionAttempt(
@@ -2636,7 +2629,7 @@ pub const Store = struct {
         try model_admission_domain.DispatchSurvey.run(access);
         if (@import("builtin").is_test)
             oracle.expectConsistent(queued) catch |err| std.debug.panic("the idle statements disagree with the ready set's facts: {s}", .{@errorName(err)});
-        try self.homes().settle(queued, self.servedSet());
+        try lane.destination().settle(queued, self.servedSet());
         return survey.conclude(access, readyKept(lane, paused, capacity));
     }
 
@@ -2651,11 +2644,8 @@ pub const Store = struct {
         const self = lane.host;
         const changes = self.lockChanges();
         defer self.unlockChanges();
-        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        var stamps: [owned.lanes.len]u64 = undefined;
-        for (&owned.lanes, &stamps) |*owned_lane, *stamp| stamp.* = owned_lane.recorded;
-        const targets: readiness_domain.Ready.Targets = .of(&stamps);
-        return self.homes().catchUp(&lane.reading, reader, self.servedSet(), changes, if (touching) &lane.shard.touched else null, committed, targets);
+        const targets: readiness_domain.Ready.Targets = .of(&.{lane.recorded});
+        return lane.destination().catchUp(&lane.reading, reader, self.servedSet(), changes, if (touching) &lane.shard.touched else null, committed, targets);
     }
 
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
@@ -3558,6 +3548,10 @@ pub const Lane = struct {
         return store_slice.home(ref, lane.count) == lane.index;
     }
 
+    pub fn destination(lane: *Lane) readiness_domain.Ready.Homes {
+        return .local(&lane.ready, .{ .index = lane.index, .count = lane.count });
+    }
+
     fn fromContext(context: *anyopaque) *Lane {
         return @ptrCast(@alignCast(context));
     }
@@ -4110,7 +4104,7 @@ pub fn PickWork(comptime runner: tool_record.Runner) type {
             const scratch = t.scratch;
             const selection = &scratch.selection;
             switch (ran orelse return t.pick(r, .pick)) {
-                .refresh => try t.lane.host.homes().settle(&scratch.refresh, t.lane.host.servedSet()),
+                .refresh => try t.lane.destination().settle(&scratch.refresh, t.lane.host.servedSet()),
                 .pick, .retry, .fallback => {
                     if (t.picks) |chosen| t.missed = chosen.missed(selection.ready, selection.declined);
                     if (!t.missed.any()) return .{ .done = try selection.selected(runner) };
@@ -4127,7 +4121,7 @@ pub fn PickWork(comptime runner: tool_record.Runner) type {
                 t.missed.call = false;
                 break :session scratch.answers.call.?.session;
             } else return t.pick(r, .retry);
-            scratch.refresh = readiness_domain.Ready.queueStale(&t.lane.reading, r, session);
+            scratch.refresh = t.lane.destination().queueStale(&t.lane.reading, r, session);
             return .{ .round = .refresh };
         }
 
@@ -4432,7 +4426,7 @@ pub const SurveyPass = struct {
         if (!pass.surveyed) return;
         if (@import("builtin").is_test) if (pass.oracle_fits_tail)
             pass.oracle.expectConsistent(&pass.queued) catch |err| std.debug.panic("the idle statements disagree with the ready set's facts: {s}", .{@errorName(err)});
-        if (ready.trusted()) self.homes().settle(&pass.queued, self.servedSet()) catch |err| {
+        if (ready.trusted()) pass.lane.destination().settle(&pass.queued, self.servedSet()) catch |err| {
             @as(anyerror!void, pass.lane.classify(err)) catch {};
             return;
         };
