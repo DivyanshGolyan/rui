@@ -409,8 +409,7 @@ pub const SubmitMessage = struct {
     scratch: union { plain: MessageReads, receipt: creation_receipt_read.Row } = undefined,
     target: target_session.Result = null,
     import_next: history_import_domain.Step.Next = .{ .fits = false },
-    model_selection: *selected_model.Row = undefined,
-    selected_found: store_access.Found = .missing,
+    selection: MessageSelection = .{},
     creation: *configuration_domain.ConfigurationReads = undefined,
     creation_message: *MessageReads = undefined,
     applied: ?*const configuration_domain.Applied = null,
@@ -504,8 +503,7 @@ pub const SubmitMessage = struct {
             readTarget(r, command.session.slice(), &t.target);
             if (t.input.import_step) |own| own.queueNext(r, command.session.slice(), &t.import_next);
             if (session_id.valid(command.session.slice())) {
-                t.model_selection = try r.declarationArena().create(selected_model.Row);
-                r.readInto(selected_model, .{ .session = command.session.slice() }, t.model_selection, &t.selected_found);
+                try t.selection.lookup(r, command.session.slice());
             }
             if (t.input.parts_saving == null) content_domain.lookup(r, &message.text);
         }
@@ -537,12 +535,11 @@ pub const SubmitMessage = struct {
         }
         const session = command.session.slice();
         const target: ?message_admission.Target = if (t.target) |*found| target: {
-            if (!t.selected_found.get()) return error.CorruptStore;
             t.head = found.session;
             break :target .{
                 .archive = found.archive_state,
                 .served = found.served,
-                .model_allowed = t.input.served.allowsModel(t.model_selection.provider.slice(), t.model_selection.model.slice()),
+                .model_allowed = try t.selection.allowed(t.input.served),
             };
         } else null;
         const into: message_admission.Into, const importing = if (command.configuration) |*configuration| .{
@@ -919,6 +916,7 @@ pub const MessageRefusal = enum {
     skill_file_unavailable,
     skill_file_too_large,
     skill_text_invalid,
+    model_not_allowed,
 
     fn needsDiagnostic(code: MessageRefusal) bool {
         return switch (code) {
@@ -934,6 +932,7 @@ fn messageOutcome(buffer: []u8, target: []const u8, reply: *const MessageAnswer)
         .unknown_session => unknownSession(buffer, target),
         .session_archiving => "Rui could not send this Message: the Session is archiving. Nothing was sent.",
         .session_importing => "Rui could not send this Message: the Session is importing an earlier conversation. Nothing was sent.",
+        .model_not_allowed => "Rui could not send this Message: the recipient’s connection does not allow its selected model. Nothing was sent.",
         .command_key_taken => "Rui could not send this Message: its command key is already taken. Nothing was sent.",
         .skill_file_unavailable, .skill_file_too_large, .skill_text_invalid => std.fmt.bufPrint(buffer, "{s} Nothing was sent.", .{reply.diagnostic.?}),
     };
@@ -1019,6 +1018,8 @@ const occupied_key = rsql.Read(.{
 });
 
 pub const MessageDelivery = struct {
+    served: *const provider_route.Served,
+    selection: MessageSelection = .{},
     request: MessagePost = undefined,
     parent: target_session.Result = null,
     existing: occupied_key.Result = undefined,
@@ -1049,6 +1050,7 @@ pub const MessageDelivery = struct {
             self.key = try std.fmt.bufPrint(&self.key_buf, idempotency_key.reserved_prefix ++ "message_agent/{d}", .{self.request.binding.action_id});
             r.read(occupied_key, .{ .key = self.key }, &self.existing);
             r.read(target_session, .{ .session = &target.ref, .birth = target.id }, &self.parent);
+            try self.selection.lookup(r, &target.ref);
             self.content = .{ .length = self.request.length, .digest = self.request.digest, .private = false };
             content_domain.lookup(r, &self.content);
             return .metadata;
@@ -1056,6 +1058,7 @@ pub const MessageDelivery = struct {
         if (ran == .metadata) {
             const reach = reachTarget(&target.ref, self.key, if (self.parent) |*row| row else null);
             if (messageRejection(reach, self.existing.occupied, captured)) |failure| return self.reply(r, batch, address.id, failure, captured);
+            if (!try self.selection.allowed(self.served)) return self.reply(r, batch, address.id, .model_not_allowed, null);
             const session = &self.parent.?.session;
             if (reach == .restore_and_admit) archive_membership.restore(r, session.*);
             const id = try content_parts.Saving.saveRetained(&self.content, self.request.content_id, r.faults());
@@ -2786,6 +2789,21 @@ pub fn SaveSessionControl(comptime kind: cli_value.CommandKind) type {
         }
     };
 }
+
+const MessageSelection = struct {
+    row: *selected_model.Row = undefined,
+    found: store_access.Found = .missing,
+
+    fn lookup(self: *MessageSelection, r: anytype, session: []const u8) !void {
+        self.row = try r.declarationArena().create(selected_model.Row);
+        r.readInto(selected_model, .{ .session = session }, self.row, &self.found);
+    }
+
+    fn allowed(self: MessageSelection, served: *const provider_route.Served) !bool {
+        if (!self.found.get()) return error.CorruptStore;
+        return served.allowsModel(self.row.provider.slice(), self.row.model.slice());
+    }
+};
 
 const selected_model = rsql.Read(.{
     .sql = "SELECT provider,model FROM session WHERE session_ref=?1",

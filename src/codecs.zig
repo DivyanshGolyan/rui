@@ -271,6 +271,15 @@ pub noinline fn normalize(stream: *Stream, scratch: *InterpretScratch, data: []c
     }
 }
 
+pub fn supportsIndexed(codec: Codec) bool {
+    return codec == .@"openai-chat-completions/1";
+}
+
+pub noinline fn normalizeIndexed(stream: *Stream, scratch: *InterpretScratch, data: []const u8, out: *codec_abi.Normalized, indices: []const u64) void {
+    const tag = "openai-chat-completions/1";
+    chat_completions.normalizeIndexed(&@field(stream, tag), &@field(scratch, tag), data, out, indices);
+}
+
 pub noinline fn interpretEvent(stream: *Stream, scratch: *InterpretScratch, data: []const u8) codec_abi.Event {
     switch (stream.*) {
         inline else => |*state, tag| return module(tag).interpretEvent(state, &@field(scratch, @tagName(tag)), data),

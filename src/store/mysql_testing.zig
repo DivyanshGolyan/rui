@@ -733,8 +733,8 @@ fn refusesMetadata(name: []const u8, selector: []const u8, expected: anyerror) !
     if (admission) |engine| {
         var admitted = engine;
         try admitted.close();
-    } else |_| {}
-    try std.testing.expectError(expected, admission);
+        return error.TestExpectedError;
+    } else |err| try std.testing.expectEqual(expected, err);
     try expectLockFree(name);
 }
 
@@ -776,6 +776,7 @@ test "store.mysql live metadata validates canonical identity independently of a 
     try reopened.close();
     try refusesMetadata(name, selector.slice(), error.WrongStoreIdentity);
     try run(comptime storeChecks(false));
+    try refusesMetadata(name, canonical, error.StoreCatalogMismatch);
     for ([_][]const u8{
         "UPDATE store SET store_selector='different-database'",
         "UPDATE store SET store_selector=REPEAT('x',492)",

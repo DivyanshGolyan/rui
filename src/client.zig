@@ -2683,23 +2683,25 @@ const CapturedConfiguration = struct {
 };
 
 const CapturedFields = struct {
+    const Field = @import("wire_field.zig").OmittableJson;
+
     version: protocol_reply.JsonString(8),
     kind: protocol_reply.JsonString(32),
     store: protocol_reply.JsonString(protocol.max_store_bytes),
     key: protocol_reply.JsonString(protocol.max_key_bytes),
-    session: ?protocol_reply.JsonString(protocol.max_session_bytes) = null,
-    configuration: ?CapturedConfiguration = null,
-    preset: ?protocol_reply.JsonString(protocol.max_preset_name_bytes) = null,
-    require_model: ?bool = null,
-    archived: bool = true,
-    pinned: ?bool = null,
-    retry_offer: ?protocol_reply.JsonString(20) = null,
-    reload_skills: ?bool = null,
-    text: ?struct { state: protocol_reply.JsonString(8), value: CapturedText } = null,
-    parts: ?CapturedParts = null,
-    action: ?protocol_reply.JsonString(20) = null,
-    decision: ?protocol_reply.JsonString(16) = null,
-    target: ?struct { session: protocol_reply.JsonString(protocol.max_session_bytes), turn: protocol_reply.JsonString(20), operation: protocol_reply.JsonString(20) } = null,
+    session: Field(protocol_reply.JsonString(protocol.max_session_bytes)) = .{},
+    configuration: Field(CapturedConfiguration) = .{},
+    preset: Field(protocol_reply.JsonString(protocol.max_preset_name_bytes)) = .{},
+    require_model: Field(bool) = .{},
+    archived: Field(bool) = .{},
+    pinned: Field(bool) = .{},
+    retry_offer: Field(protocol_reply.JsonString(20)) = .{},
+    reload_skills: Field(bool) = .{},
+    text: Field(struct { state: protocol_reply.JsonString(8), value: CapturedText }) = .{},
+    parts: Field(CapturedParts) = .{},
+    action: Field(protocol_reply.JsonString(20)) = .{},
+    decision: Field(protocol_reply.JsonString(16)) = .{},
+    target: Field(struct { session: protocol_reply.JsonString(protocol.max_session_bytes), turn: protocol_reply.JsonString(20), operation: protocol_reply.JsonString(20) }) = .{},
 };
 const CapturedBinding = struct { saved: protocol_reply.MutationIdentity, target: protocol_reply.MutationTarget };
 
@@ -2717,50 +2719,49 @@ fn readCapturedBinding(io: std.Io, file: *std.Io.File) !CapturedBinding {
 fn capturedBinding(fields: CapturedFields) error{ SavedRequestWireVersionMismatch, InvalidRequestRecord }!CapturedBinding {
     if (!fields.version.eql(protocol.wire_version)) return error.SavedRequestWireVersionMismatch;
     const kind = std.meta.stringToEnum(protocol.CommandKind, fields.kind.slice()) orelse return error.InvalidRequestRecord;
+    switch (kind) {
+        inline else => |command| inline for (comptime std.meta.fieldNames(CapturedFields)) |name| {
+            const field = @field(fields, name);
+            if (comptime std.meta.hasFn(@TypeOf(field), "isPresent") and !@hasField(protocol.CommandField(command), name)) {
+                if (field.isPresent()) return error.InvalidRequestRecord;
+            }
+        },
+    }
     var saved: protocol_reply.MutationIdentity = .{ .store = fields.store.value, .key = fields.key.value, .kind = kind };
     if (kind == .model_interruption) {
-        if (fields.session != null) return error.InvalidRequestRecord;
-        saved.session = (fields.target orelse return error.InvalidRequestRecord).session.value;
-    } else saved.session = (fields.session orelse return error.InvalidRequestRecord).value;
-    if (!((kind == .configure or kind == .message and fields.configuration != null) and saved.session.len == 0) and !protocol.validSessionId(saved.session.slice())) return error.InvalidRequestRecord;
+        saved.session = (fields.target.value orelse return error.InvalidRequestRecord).session.value;
+    } else saved.session = (fields.session.value orelse return error.InvalidRequestRecord).value;
+    if (!((kind == .configure or kind == .message and fields.configuration.isPresent()) and saved.session.len == 0) and !protocol.validSessionId(saved.session.slice())) return error.InvalidRequestRecord;
     const target: protocol_reply.MutationTarget = switch (kind) {
         .configure => blk: {
-            if (fields.configuration == null) return error.InvalidRequestRecord;
+            if (!fields.configuration.isPresent()) return error.InvalidRequestRecord;
             break :blk .configure;
         },
         .message => blk: {
-            if (fields.configuration != null and saved.session.len != 0) return error.InvalidRequestRecord;
-            if (fields.text) |text| {
-                if (fields.parts != null or !text.state.eql("value")) return error.InvalidRequestRecord;
-                break :blk .{ .message = .{ .bytes = text.value.bytes, .digest = text.value.digest, .creates_session = fields.configuration != null } };
+            if (fields.configuration.isPresent() and saved.session.len != 0) return error.InvalidRequestRecord;
+            if (fields.text.value) |text| {
+                if (fields.parts.isPresent() or !text.state.eql("value")) return error.InvalidRequestRecord;
+                break :blk .{ .message = .{ .bytes = text.value.bytes, .digest = text.value.digest, .creates_session = fields.configuration.isPresent() } };
             }
-            const reference = (fields.parts orelse return error.InvalidRequestRecord).reference;
+            const reference = (fields.parts.value orelse return error.InvalidRequestRecord).reference;
             if (reference != .parts) return error.InvalidRequestRecord;
-            break :blk .{ .message = .{ .bytes = reference.parts.length, .digest = reference.parts.digest, .form = .parts, .creates_session = fields.configuration != null } };
+            break :blk .{ .message = .{ .bytes = reference.parts.length, .digest = reference.parts.digest, .form = .parts, .creates_session = fields.configuration.isPresent() } };
         },
         .session_stop => .session_stop,
-        .session_archive => .{ .session_archive = .{ .archived = fields.archived } },
-        .session_pin => .{ .session_pin = .{ .pinned = fields.pinned orelse return error.InvalidRequestRecord } },
-        .session_retry => .{ .session_retry = .{ .retry_offer = protocol_reply.decimalId(fields.retry_offer orelse return error.InvalidRequestRecord, false) catch return error.InvalidRequestRecord } },
+        .session_archive => .{ .session_archive = .{ .archived = fields.archived.value orelse (protocol.SessionArchiveCommand{}).archived } },
+        .session_pin => .{ .session_pin = .{ .pinned = fields.pinned.value orelse return error.InvalidRequestRecord } },
+        .session_retry => .{ .session_retry = .{ .retry_offer = protocol_reply.decimalId(fields.retry_offer.value orelse return error.InvalidRequestRecord, false) catch return error.InvalidRequestRecord } },
         .model_interruption => .{ .model_interruption = .{
-            .turn = protocol_reply.decimalId(fields.target.?.turn, true) catch return error.InvalidRequestRecord,
-            .operation = protocol_reply.decimalId(fields.target.?.operation, true) catch return error.InvalidRequestRecord,
+            .turn = protocol_reply.decimalId(fields.target.value.?.turn, true) catch return error.InvalidRequestRecord,
+            .operation = protocol_reply.decimalId(fields.target.value.?.operation, true) catch return error.InvalidRequestRecord,
         } },
-        .action_background => .{ .action_background = protocol_reply.decimalId(fields.action orelse return error.InvalidRequestRecord, false) catch return error.InvalidRequestRecord },
-        .action_stop => .{ .action_stop = protocol_reply.decimalId(fields.action orelse return error.InvalidRequestRecord, false) catch return error.InvalidRequestRecord },
+        .action_background => .{ .action_background = protocol_reply.decimalId(fields.action.value orelse return error.InvalidRequestRecord, false) catch return error.InvalidRequestRecord },
+        .action_stop => .{ .action_stop = protocol_reply.decimalId(fields.action.value orelse return error.InvalidRequestRecord, false) catch return error.InvalidRequestRecord },
         .permission_decision => .{ .permission_decision = .{
-            .action = protocol_reply.decimalId(fields.action orelse return error.InvalidRequestRecord, true) catch return error.InvalidRequestRecord,
-            .decision = std.meta.stringToEnum(protocol.PermissionDecision, (fields.decision orelse return error.InvalidRequestRecord).slice()) orelse return error.InvalidRequestRecord,
+            .action = protocol_reply.decimalId(fields.action.value orelse return error.InvalidRequestRecord, true) catch return error.InvalidRequestRecord,
+            .decision = std.meta.stringToEnum(protocol.PermissionDecision, (fields.decision.value orelse return error.InvalidRequestRecord).slice()) orelse return error.InvalidRequestRecord,
         } },
     };
-    if ((kind != .configure and kind != .message and fields.configuration != null) or
-        (fields.require_model != null and kind != .configure and kind != .message) or
-        (kind != .configure and (fields.reload_skills != null or fields.preset != null)) or
-        (kind != .session_pin and fields.pinned != null) or
-        (kind != .session_retry and fields.retry_offer != null) or
-        (kind != .message and (fields.text != null or fields.parts != null)) or (kind != .model_interruption and fields.target != null) or
-        (kind != .permission_decision and fields.decision != null) or
-        (kind != .permission_decision and kind != .action_background and kind != .action_stop and fields.action != null)) return error.InvalidRequestRecord;
     return .{ .saved = saved, .target = target };
 }
 
@@ -7084,6 +7085,39 @@ test "archive captures preserve archive and restore intent through generated and
         explicit.close(io);
         try std.testing.expectEqual(protocol.CommandKind.session_archive, (try inspectCaptured(io, root, identity.key.slice())).kind);
         try std.testing.expectError(error.RequestBindingMismatch, openCaptured(io, .{ .explicit = .{ .store = root, .record = path, .kind = .session_stop } }));
+    }
+}
+
+test "recovery checks command fields before applying defaults" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const prefix = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"store\":\"fixture\",\"key\":\"key\",\"session\":\"k7m2qx\",";
+    const stop = "\"kind\":\"session_stop\"}";
+    const instructions = @as([protocol.content_window_bytes + 1]u8, @splat('x'));
+    const configure = "\"configuration\":{\"instructions\":{\"state\":\"value\",\"value\":\"" ++ instructions ++ "\"}},\"require_model\":false,\"kind\":\"configure\"}";
+    for ([_][]const u8{ prefix ++ stop, prefix ++ configure }) |body| {
+        var file = try tmp.dir.createFile(io, "request", .{ .read = true });
+        defer file.close(io);
+        try file.writePositionalAll(io, body, 0);
+        _ = try readCapturedBinding(io, &file);
+    }
+    const cases = [_][]const u8{
+        prefix ++ "\"archived\":false," ++ stop,
+        prefix ++ "\"archived\":false," ++ configure,
+        prefix ++ "\"archived\":true," ++ stop,
+        prefix ++ "\"archived\":null," ++ stop,
+        prefix ++ "\"pinned\":null," ++ stop,
+        prefix ++ "\"require_model\":false," ++ stop,
+        prefix ++ "\"session\":\"k7m2qx\"," ++ stop,
+        prefix ++ "\"other\":true," ++ stop,
+        prefix ++ "\"kind\":\"configure\",\"configuration\":{},\"reload_skills\":null}",
+    };
+    for (cases) |body| {
+        var file = try tmp.dir.createFile(io, "request", .{ .read = true });
+        defer file.close(io);
+        try file.writePositionalAll(io, body, 0);
+        try std.testing.expectError(error.InvalidRequestRecord, readCapturedBinding(io, &file));
     }
 }
 
