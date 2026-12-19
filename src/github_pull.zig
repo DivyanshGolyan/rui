@@ -56,13 +56,6 @@ fn getPull(arena: Allocator, client: anytype, target: Target, mode: enum { cache
     return raw;
 }
 
-fn graphql(arena: Allocator, client: anytype, request: transport.GraphqlRequest) !Value {
-    const root = try json(arena, try client.graphql(arena, request));
-    if (parse.graphqlRateLimited(root)) return error.RateLimited;
-    if (root != .object or root.object.contains("errors")) return invalid;
-    return root;
-}
-
 fn ids(arena: Allocator, list: Value) !Value {
     if (list != .array) return invalid;
     var result: Value = .{ .array = .init(arena) };
@@ -154,7 +147,7 @@ pub fn queue(arena: Allocator, client: anytype, target: Target, previous: ?[]con
     var sets: watch.MetadataSets = .{};
     const base = parse.metadata(raw, &sets).base orelse return invalid;
     const pr: watch.PrKey = .{ .owner = target.owner, .repo = target.repo, .number = target.subject.pull_request };
-    const root = try graphql(arena, client, .{ .merge_queue = pr });
+    const root = try rest.graphql(arena, client, .{ .merge_queue = pr });
     const membership = try parse.mergeQueue(root, status.head, base);
     const id: Text = switch (membership) {
         .absent => "absent",
@@ -299,7 +292,7 @@ pub fn threads(arena: Allocator, client: anytype, target: Target, root_id: ?u64)
     var result: std.ArrayList(Observation) = .empty;
     var cursor: ?Text = null;
     for (0..watch.observation_page_limit) |_| {
-        const root = try graphql(arena, client, .{ .review_threads = .{ .pr = pr, .cursor = cursor } });
+        const root = try rest.graphql(arena, client, .{ .review_threads = .{ .pr = pr, .cursor = cursor } });
         const repo = try field(try field(root, "data"), "repository");
         const connection = try field(try field(repo, "pullRequest"), "reviewThreads");
         const rows = try nodes(connection);
