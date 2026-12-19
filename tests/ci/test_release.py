@@ -522,6 +522,9 @@ exit "$TEST_CODE"
             self.assertFalse((home / ".local/bin/rui").exists())
 
     def test_selects_the_archive_for_every_supported_machine(self):
+        sys.path.insert(0, str(ROOT / "tests/integration"))
+        import os_semantics
+
         digests = {"darwin-arm64": "a" * 64, "linux-x86_64": "b" * 64, "linux-arm64": "c" * 64}
         cases = (("Darwin", "arm64", "darwin-arm64"), ("Linux", "x86_64", "linux-x86_64"),
                  ("Linux", "aarch64", "linux-arm64"), ("Linux", "arm64", "linux-arm64"),
@@ -537,6 +540,7 @@ exit "$TEST_CODE"
             installer = root / "install.sh"
             installer.write_text(release.installer(TEMPLATE, "0.35.2", digests, PUBLISH, POLICY))
             for system, machine, platform in cases:
+                self.assertEqual(os_semantics.release_target(system, machine), platform, (system, machine))
                 url = root / "url"
                 url.unlink(missing_ok=True)
                 home = root / "home"

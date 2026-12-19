@@ -164,10 +164,15 @@ def processes_executing(executable):
     return {int(field[1:]) for field in mapped.stdout.splitlines() if field.startswith("p")}
 
 
-def native_release_target():
+def release_target(system, machine):
     return {("Darwin", "arm64"): "darwin-arm64",
             ("Linux", "x86_64"): "linux-x86_64",
-            ("Linux", "aarch64"): "linux-arm64"}.get((_module.SYSTEM, platform.machine()))
+            ("Linux", "arm64"): "linux-arm64",
+            ("Linux", "aarch64"): "linux-arm64"}.get((system, machine))
+
+
+def native_release_target():
+    return release_target(_module.SYSTEM, platform.machine())
 
 
 def socket_peer_pid(connection):
