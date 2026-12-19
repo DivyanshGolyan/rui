@@ -590,6 +590,21 @@ test "slash_menu caret moves retain only the same word's drawn authority" {
     try std.testing.expect(held.menu.accepting(held.source, .enter) == null);
 }
 
+test "slash_menu never applies a drawn effort row after its choices change" {
+    var held: MenuTest = undefined;
+    held.init(.none);
+    held.source = held.draft("/effort ", "/effort ".len, 7);
+    held.source.draft.context = .{ .model = "gpt-6.3-astra", .effort = .high };
+    held.draw(true);
+    const drawn = held.menu.drawnPick().?;
+    held.source.draft.context.effort = .persistent;
+    try std.testing.expect(held.menu.accepting(held.source, .enter) == null);
+    try std.testing.expect(held.menu.accepting(held.source, .{ .pick = drawn }) == null);
+    held.draw(true);
+    try std.testing.expect(held.menu.accepting(held.source, .enter) != null);
+    try std.testing.expect(held.menu.accepting(held.source, .{ .pick = drawn }) == null);
+}
+
 test "slash_menu effort model changes are new hidden lists until drawn" {
     const models = [_][]const u8{ "unlisted-model", "gpt-5.5", "gpt-4o" };
     for (models) |before| for (models) |after| {

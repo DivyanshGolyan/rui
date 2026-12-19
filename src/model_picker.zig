@@ -128,10 +128,13 @@ pub const Query = struct {
     }
 
     fn match(self: Query, entry: Entry, defaults: Defaults) ?Row {
-        var efforts: catalog.Efforts = .empty;
-        for (std.enums.values(ReasoningEffort)) |effort| {
-            if (model_capability.admitsReasoningEffort(catalog.shipped, null, entry.id, effort)) efforts.insert(effort);
-        }
+        const product_provider = comptime connection.Name.parse(product_defaults.provider).?;
+        const provider = for ([_]?connection.Name{ self.provider, defaults.provider, product_provider }) |wanted| {
+            if (wanted) |one| if (entry.providers.contains(one)) break one;
+        } else for (entry.providers.slice()) |one| {
+            break one;
+        } else unreachable;
+        const efforts = model_capability.offeredEfforts(entry.id, provider);
         var marked: fuzzy.Marked = .empty;
         var score: i32 = 0;
         var each = std.mem.tokenizeScalar(u8, self.words, ' ');
@@ -144,12 +147,6 @@ pub const Query = struct {
             if (beginsOne(word, efforts, entry.providers)) continue;
             return null;
         }
-        const product_provider = comptime connection.Name.parse(product_defaults.provider).?;
-        const provider = for ([_]?connection.Name{ self.provider, defaults.provider, product_provider }) |wanted| {
-            if (wanted) |one| if (entry.providers.contains(one)) break one;
-        } else for (entry.providers.slice()) |one| {
-            break one;
-        } else unreachable;
         return .{
             .effort = self.effort orelse defaults.effort,
             .provider = provider,
@@ -507,6 +504,15 @@ test "/model terra low api leaves one row, set to low on the API key, whatever w
     const codex = Query.parse("terra codex").row(entryOf(&menu, "gpt-6.1-terra"), .{ .provider = provider_route.nameOf(.openai), .effort = .medium }).?;
     try std.testing.expect(codex.provider.eql(provider_route.nameOf(.codex)));
     try std.testing.expectEqual(@as(?ReasoningEffort, .medium), codex.effort);
+}
+
+test "effort search follows the chosen connection on a model offered by both" {
+    const device = provider_route.nameOf(.codex);
+    const browser = provider_route.nameOf(.chatgpt);
+    const entry: Entry = .{ .id = "gpt-6.3-astra", .known = true, .catalogued = true, .providers = Providers.of(&.{ device, browser }) };
+    const query = Query.parse("persistent");
+    try std.testing.expect(query.row(entry, .{ .provider = browser }) == null);
+    try std.testing.expect(query.row(entry, .{ .provider = device }).?.provider.eql(device));
 }
 
 test "a word narrows to the rows whose ID matches it or that offer the effort or sign-in it begins" {

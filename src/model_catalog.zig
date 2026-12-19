@@ -102,6 +102,13 @@ pub fn validModelSyntax(model: []const u8) bool {
     return true;
 }
 
+pub const EffortScope = enum { adjustable, session_fixed };
+
+pub fn effortScope(model: []const u8, effort: ?ReasoningEffort) EffortScope {
+    if (effort == .persistent and offersPersistentReasoning(model)) return .session_fixed;
+    return .adjustable;
+}
+
 pub const Efforts = std.enums.EnumSet(ReasoningEffort);
 
 pub const Entry = struct {

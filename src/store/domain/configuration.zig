@@ -149,8 +149,12 @@ pub fn configurationBeforeWorkspace(
         .value => std.meta.stringToEnum(model_capability.ReasoningEffort, requested.reasoning_effort.value.slice()) orelse
             return .unsupported_reasoning_effort,
     };
-    if (requested.reasoning_effort.state == .explicit_null and retained_effort != null) return .unsupported_reasoning_effort;
     if (!model_capability.admitsReasoningEffort(selected_facts, codec, model, effort)) return .unsupported_reasoning_effort;
+    if (current) |existing| {
+        const saved = model_capability.EffortSelection.of(existing.model.slice(), retained_effort);
+        if (!saved.canChangeTo(.of(model, effort))) return .effort_requires_new_session;
+    }
+    if (requested.reasoning_effort.state == .explicit_null and retained_effort != null) return .unsupported_reasoning_effort;
     return null;
 }
 

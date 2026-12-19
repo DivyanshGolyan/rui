@@ -32,6 +32,7 @@ pub const Rejection = enum {
     compact_at_too_large,
     invalid_output_reservation,
     unsupported_reasoning_effort,
+    effort_requires_new_session,
     unknown_tool,
     mcp_server_unavailable,
     provider_tool_missing,

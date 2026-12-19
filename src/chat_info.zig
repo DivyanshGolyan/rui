@@ -238,12 +238,19 @@ fn draftChoice(self: *const Self) ?DraftChoice {
     return self.props.draft;
 }
 
+fn shownEffort(self: *const Self) ?catalog.ReasoningEffort {
+    if (self.draftChoice()) |choice| return choice.effort;
+    const session = &self.read.session;
+    if (self.rows.standalone != null or session.effort_override or catalog.effortScope(session.model.slice(), session.effort) == .session_fixed) return session.effort;
+    return null;
+}
+
 fn bind(self: *Self) void {
     const model_was_active = self.model_choice.isActive();
     if (!self.model_choice.validate() and model_was_active and self.rows.standalone != null) self.closeStandaloneChoice();
     const draft = self.draftChoice();
     self.fields = .{
-        .{ .label = "Effort", .value = if (draft) |choice| setting_words.effort(choice.effort) else if (!self.read.ready) "unavailable" else setting_words.effort(if (self.read.session.effort_override) self.read.session.effort else null), .tail = info_rows.tail(self.rows, 0) },
+        .{ .label = "Effort", .value = if (draft == null and !self.read.ready) "unavailable" else setting_words.effort(self.shownEffort()), .tail = info_rows.tail(self.rows, 0) },
         .{ .label = "Permissions", .value = if (!self.read.ready) "unavailable" else setting_words.permission(self.read.session.permission), .tail = info_rows.tail(self.rows, 1) },
         .{ .label = "Allowed tools", .value = "", .tail = info_rows.tail(self.rows, 2) },
         .{ .label = "Folder", .value = if (self.read.ready) self.read.session.workspace.slice() else "unavailable", .selectable = false },
@@ -301,8 +308,9 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize) !void {
     switch (row) {
         0 => {
             const model = if (draft) |choice| choice.model else self.read.session.model.slice();
-            const shown = if (draft) |choice| choice.effort else if (self.rows.standalone != null or self.read.session.effort_override) self.read.session.effort else null;
-            self.effort_choices = .forModel(shown, model);
+            const provider = if (draft) |choice| choice.connection else self.read.session.provider;
+            const saved = if (draft == null) capability.EffortSelection.of(model, self.read.session.effort) else null;
+            self.effort_choices = .of(self.shownEffort(), model, provider, saved);
             self.panel.openChoice(self.effort_choices.slice(), self.effort_choices.current);
         },
         1 => self.panel.openChoice(&setting_words.permission_labels, setting_words.permissionChoice(self.read.session.permission)),
@@ -370,7 +378,14 @@ const tool_labels: [std.enums.values(tools.BuiltInTool).len][]const u8 = labels:
 fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize, choice: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     switch (row) {
-        0 => try self.save(ctx, row, .{ .effort = self.effort_choices.effortAt(choice) }),
+        0 => {
+            if (self.effort_choices.blocked.isSet(choice)) {
+                self.note(row, " · start a new conversation to change effort");
+                ctx.redraw = true;
+                return;
+            }
+            try self.save(ctx, row, .{ .effort = self.effort_choices.effortAt(choice) });
+        },
         1 => try self.save(ctx, row, .{ .permission = setting_words.permissionAt(choice) }),
         account_row => self.saveDraft(ctx, row, .{ .connection = self.account_choices.slice()[choice] }),
         2 => {
@@ -811,6 +826,29 @@ test "Chat info draws standalone ground and facts at 99 and 46 columns" {
     for (0..10) |width| for (0..8) |height| {
         _ = try page.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = @intCast(width), .height = @intCast(height) }, .cell_size = .{} });
     };
+}
+
+test "Chat info explains session-fixed effort without sending a configuration change" {
+    var fixture: Fixture = .{};
+    fixture.init();
+    try fixture.session.model.set("gpt-6.3-astra");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    for ([_]catalog.ReasoningEffort{ .high, .persistent }) |initial| {
+        fixture.session.effort = initial;
+        fixture.session.effort_override = false;
+        var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
+        page.refresh();
+        page.panel.cursor.selected = effort_row;
+        try press(&page, &ctx, vaxis.Key.enter);
+        const labels = page.panel.cursor.choice.?.list.labels;
+        try std.testing.expectEqualStrings(if (initial == .high) "persistent · new conversation" else "persistent · fixed for this conversation", labels[labels.len - 1]);
+        page.panel.cursor.point(labels.len - 1);
+        try press(&page, &ctx, vaxis.Key.enter);
+        try std.testing.expectEqual(@as(usize, 0), fixture.save_calls);
+        try std.testing.expect(!page.saving());
+    }
 }
 
 test "Chat info effort permissions and tools choices pick and cancel typed edits" {

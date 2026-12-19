@@ -74,6 +74,40 @@ pub fn admitsReasoningEffort(facts: []const catalog.Entry, codec: ?provider_name
     return if (effort) |value| row.efforts.contains(value) else row.efforts.count() == 0;
 }
 
+pub fn offeredEfforts(model: []const u8, name: ?connection.Name) catalog.Efforts {
+    const provider = if (name) |value| provider_route.builtInOf(value) else null;
+    const codec = if (provider) |known| known.facts().codec else null;
+    var offered: catalog.Efforts = .empty;
+    for (std.enums.values(ReasoningEffort)) |effort| {
+        if (admitsReasoningEffort(catalog.shipped, codec, model, effort)) offered.insert(effort);
+    }
+    return offered;
+}
+
+pub const EffortSelection = struct {
+    effort: ?ReasoningEffort,
+    scope: catalog.EffortScope,
+
+    pub fn of(model: []const u8, effort: ?ReasoningEffort) EffortSelection {
+        return .{ .effort = effort, .scope = catalog.effortScope(model, effort) };
+    }
+
+    pub fn canChangeTo(self: EffortSelection, target: EffortSelection) bool {
+        if (self.scope != target.scope) return false;
+        return self.scope == .adjustable or self.effort == target.effort;
+    }
+};
+
+test "session-fixed effort cannot be entered or left even when the effort name stays the same" {
+    const high: EffortSelection = .{ .effort = .high, .scope = .session_fixed };
+    const ordinary = EffortSelection.of("another-model", .high);
+    try std.testing.expect(!ordinary.canChangeTo(high));
+    try std.testing.expect(!high.canChangeTo(ordinary));
+    try std.testing.expect(high.canChangeTo(high));
+    try std.testing.expect(!high.canChangeTo(.{ .effort = .max, .scope = .session_fixed }));
+    try std.testing.expect(ordinary.canChangeTo(.of("another-model", .max)));
+}
+
 pub fn startEffort(facts: []const catalog.Entry, codec: ?provider_name.Codec, saved: ?ReasoningEffort, model: []const u8) ?ReasoningEffort {
     const effort = saved orelse return null;
     return if (admitsReasoningEffort(facts, codec, model, effort)) effort else null;

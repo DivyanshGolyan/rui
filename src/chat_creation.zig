@@ -88,7 +88,9 @@ pub const FirstCreation = struct {
 
     fn shownEffort(self: *const FirstCreation, served: ?*const NameSet, pending: bool) ?session_line.ReasoningEffort {
         if (!pending and !self.ready(served)) return null;
-        return self.route.effort orelse model_capability.startEffort(model_catalog.shipped, null, self.preferences.reasoning_effort, self.route.model.slice());
+        if (self.route.effort) |explicit| return explicit;
+        const saved = self.preferences.reasoning_effort orelse return null;
+        return if (model_capability.offeredEfforts(self.route.model.slice(), self.route.connection).contains(saved)) saved else null;
     }
 
     pub fn footer(self: *const FirstCreation, served: ?*const NameSet, pending: bool) session_line.Line.Draft {

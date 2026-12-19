@@ -13,6 +13,7 @@ export const REJECTION_SENTENCES: Readonly<Record<string, string>> = {
 	"connection_unserved": "This Host does not serve that connection.",
 	"connection_wire_differs": "A Session can switch only to a connection that speaks the same wire format as its current one. Nothing was changed.",
 	"duplicate_app_tool_name": "Two app tools share a name.",
+	"effort_requires_new_session": "This effort change requires a new Session.",
 	"invalid_app_tool_name": "An app tool name is not a valid tool name.",
 	"invalid_app_tool_policy": "An app tool's replay, restart limit or wait is out of range.",
 	"invalid_app_tools": "The app tools are not a valid declaration.",
