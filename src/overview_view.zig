@@ -2439,7 +2439,7 @@ pub const State = struct {
     }
 
     pub fn relaunchFailed(self: *State, err: anyerror) void {
-        self.say(.attention, "Couldn't restart Rui ({s}). Copy unsent drafts before closing.", .{@errorName(err)});
+        self.say(.attention, "Restart failed. Copy drafts before exit. ({s})", .{@errorName(err)});
     }
 
     pub fn noticeShown(self: *const State) ?Notice {

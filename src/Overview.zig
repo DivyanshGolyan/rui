@@ -1479,6 +1479,10 @@ fn leaveForUpgrade(self: *Self, ctx: *vxfw.EventContext, outcome: session_upgrad
 
 fn relaunchFailed(self: *Self, ctx: *vxfw.EventContext, err: anyerror) void {
     self.state.relaunchFailed(err);
+    if (self.app_session) |held| if (held.frontend) |frontend| {
+        frontend.notice.update(.withdraw);
+        frontend.notice.update(.{ .show = .{ .say = self.state.notice.?.said(), .now_ms = self.realMs() } });
+    };
     ctx.redraw = true;
 }
 
@@ -9318,6 +9322,26 @@ test "historical empty Session saves a real model choice and remembers it for th
     try std.testing.expectEqualStrings("codex", remembered.connection.slice());
     try std.testing.expectEqual(@as(usize, 1), EmptySessionOwner.configurations);
     try std.testing.expectEqualStrings("gpt-5.5", EmptySessionOwner.canonical(&reference).model.slice());
+}
+
+test "relaunch failure reaches the visible chat without moving focus" {
+    const fixture = try EmptySessionOwner.create();
+    defer fixture.destroy();
+    _ = try fixture.resumeHistoricalEmpty();
+    const overview = fixture.rig.overview;
+    const focus = overview.root.windowFocus();
+    var ctx = fixture.rig.context();
+    defer ctx.cmds.deinit(std.testing.allocator);
+    fixture.frontend().notice.update(.{ .show = .{ .say = .quiet("Copied"), .now_ms = overview.realMs() } });
+    overview.relaunchFailed(&ctx, error.OutOfMemory);
+    for ([_]u16{ 46, 140 }) |width| {
+        var shown = try fixture.rig.shown(width, 30);
+        defer shown.deinit();
+        const text = try shown.text();
+        errdefer std.debug.print("{s}\n", .{text});
+        try std.testing.expect(std.mem.indexOf(u8, text, "Restart failed. Copy drafts") != null);
+        try std.testing.expectEqualDeep(focus, overview.root.windowFocus());
+    }
 }
 
 test "historical empty Session upgrade handoff preserves model draft and caret then hides on leave" {
