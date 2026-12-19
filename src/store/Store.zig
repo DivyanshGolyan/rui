@@ -123,7 +123,7 @@ pub const metrics_enabled = @import("engine/mysql_metrics.zig").enabled;
 
 pub const MailState = struct {
     mutex: std.Io.Mutex = .init,
-    pairs: mail_ready.Ready = .init(1),
+    pairs: mail_ready.Ready,
     cursor: ?mail_ready.Key = null,
     held: ?change_ring.Id = null,
     generation: ?u64 = null,
@@ -3844,7 +3844,7 @@ comptime {
 fn createRing() error{OutOfMemory}!*Guarded(change_ring.Ring) {
     const bytes = std.heap.page_allocator.rawAlloc(@sizeOf(OutOfLine), .of(OutOfLine), @returnAddress()) orelse return error.OutOfMemory;
     const owned: *OutOfLine = @ptrCast(@alignCast(bytes));
-    owned.pump = .{};
+    owned.pump = .{ .pairs = .init(@intCast(owned.lanes.len)) };
     owned.model_timings = .{};
     owned.control_generation = .init(0);
     owned.commit_wake = .init(null);

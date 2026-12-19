@@ -35,12 +35,12 @@ const Send = struct {
 };
 
 fn postHeld(lane: *@import("../Store.zig").Lane, letters: []const mail.Letter) ![ready.credit]protocol.Address {
-    return post(lane.host, letters);
+    return post(lane, letters);
 }
 
-fn post(storage: *Store, letters: []const mail.Letter) ![ready.credit]protocol.Address {
+fn post(lane: *@import("../Store.zig").Lane, letters: []const mail.Letter) ![ready.credit]protocol.Address {
     var send: Send = .{ .letters = letters };
-    try transition.apply(storage.testingLane(), fixtures.TestingScript(Send), &send, .{});
+    try transition.apply(lane, fixtures.TestingScript(Send), &send, .{});
     return send.sent;
 }
 
@@ -117,7 +117,7 @@ test "Session mail replays a lost token and forgets only the exact address befor
             defer storage.close() catch unreachable;
             const pair: protocol.Pair = .{ .from = sender, .to = try installed(&storage) };
             const other: protocol.Pair = .{ .from = sender, .to = vacant };
-            const sent = try post(&storage, &.{ letter(pair, .event), letter(other, .input), letter(pair, .stop) });
+            const sent = try post(storage.testingLane(), &.{ letter(pair, .event), letter(other, .input), letter(pair, .stop) });
             try std.testing.expect(sent[0].id < sent[1].id and sent[1].id < sent[2].id);
             const page = try transition.apply(storage.testingLane(), mail.Discover, null, .{});
             try std.testing.expectEqual(2, page.len);
@@ -167,7 +167,7 @@ test "Session mail gone sends only the required reverse reply and reused refs ke
             const old: protocol.Pair = .{ .from = sender, .to = .{ .ref = live.ref, .id = 1 } };
             const now: protocol.Pair = .{ .from = sender, .to = live };
             const missing: protocol.Pair = .{ .from = live, .to = vacant };
-            const sent = try post(&storage, &.{ letter(old, .message), letter(now, .event), letter(missing, .ending) });
+            const sent = try post(storage.testingLane(), &.{ letter(old, .message), letter(now, .event), letter(missing, .ending) });
             var hook: Hook = .{};
             const keys = [_]Key{ Key.of(now), Key.of(missing) };
             const deliveries = try receive(&storage, &hook, &keys);
@@ -198,7 +198,7 @@ test "Session mail guard loss rolls back the whole cohort including its reverse 
             defer storage.close() catch unreachable;
             const pair: protocol.Pair = .{ .from = sender, .to = try installed(&storage) };
             const gone: protocol.Pair = .{ .from = sender, .to = vacant };
-            const sent = try post(&storage, &.{ letter(pair, .event), letter(pair, .event), letter(gone, .ending) });
+            const sent = try post(storage.testingLane(), &.{ letter(pair, .event), letter(pair, .event), letter(gone, .ending) });
             const keys = [_]Key{ Key.of(pair), Key.of(gone) };
             var hook: Hook = .{};
             const first = try receive(&storage, &hook, keys[0..1]);
@@ -291,7 +291,7 @@ test "Session mail rests after empty scans until new mail commits" {
             const passes = storage.testingAccessPasses().*;
             try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
             try std.testing.expectEqual(passes, storage.testingAccessPasses().*);
-            _ = try post(&storage, &.{letter(.{ .from = sender, .to = vacant }, .event)});
+            _ = try post(storage.testingLane(), &.{letter(.{ .from = sender, .to = vacant }, .event)});
             try storage.settle();
             try std.testing.expect(try storage.pollCapturedForTesting(null, .{}));
             try storage.settle();
@@ -310,11 +310,11 @@ test "Session mail survives a lost inline commit reply after empty discovery" {
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
-            const state = storage.testingLane().engineOf().mysql.state;
+            const state = storage.bindTo(&sender.ref).engineOf().mysql.state;
             state.testing_metrics = .{};
             state.testing_drop = .after_commit;
             const letters = [_]mail.Letter{letter(.{ .from = sender, .to = vacant }, .event)};
-            _ = try storage.queue().write(postHeld, storage.bind(), .{&letters});
+            _ = try storage.queue().write(postHeld, storage.bindTo(&sender.ref), .{&letters});
             try std.testing.expectEqual(1, state.testing_metrics.inline_commits);
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
             try std.testing.expect(try storage.pollCapturedForTesting(null, .{}));
@@ -339,8 +339,8 @@ test "Session mail cold poll spans index pages and a blocked self send resumes a
                 target.ref[5] = @import("../../session_id.zig").alphabet[i];
                 item.* = letter(.{ .from = sender, .to = target }, .input);
             }
-            _ = try post(&storage, &letters);
-            _ = try post(&storage, &.{ letter(self, .event), letter(self, .event) });
+            _ = try post(storage.testingLane(), &letters);
+            _ = try post(storage.testingLane(), &.{ letter(self, .event), letter(self, .event) });
             var driver: Driver = .{ .storage = &storage, .hook = .{ .block = true } };
             defer driver.queue.deinit(std.testing.allocator);
             try std.testing.expectEqual(17, try driver.discover());
@@ -395,7 +395,7 @@ test "Session mail retains private bytes and multipart handles across post, rece
             try transition.apply(storage.testingLane(), fixtures.TestingScript(Private), &secret, .{});
             const create: protocol.Pair = .{ .from = sender, .to = vacant };
             const input: protocol.Pair = .{ .from = sender, .to = target };
-            _ = try post(&storage, &.{
+            _ = try post(storage.testingLane(), &.{
                 .{ .pair = create, .kind = .create, .value = .{ .content = secret.id } },
                 .{ .pair = input, .kind = .input, .value = .{ .content = parts } },
             });
@@ -776,7 +776,7 @@ pub fn measureMail(case: *testing.Case, meter: *fixtures.RoundMeter) !void {
     meter.storage = &db;
     defer meter.storage = previous;
     const pair: protocol.Pair = .{ .from = sender, .to = try installed(&db) };
-    _ = try post(&db, &.{letter(pair, .event)});
+    _ = try post(db.testingLane(), &.{letter(pair, .event)});
     var hook: Hook = .{};
     try @import("../mail_pump.zig").measureForTesting(&db, meter, pair, &hook);
 }
@@ -790,7 +790,7 @@ test "Session mail discovery and head lookup stay flat behind ten thousand deliv
             try testing.testingStore(case, &db, &tmp, std.testing.io);
             defer db.close() catch unreachable;
             const pair: protocol.Pair = .{ .from = sender, .to = try installed(&db) };
-            const first = (try post(&db, &.{letter(pair, .event)}))[0];
+            const first = (try post(db.testingLane(), &.{letter(pair, .event)}))[0];
             const baseline = try measure(case, &db, first);
             var hook: Hook = .{};
             const token = (try receive(&db, &hook, &.{Key.of(pair)}))[0].delivered.token;
@@ -800,7 +800,7 @@ test "Session mail discovery and head lookup stay flat behind ten thousand deliv
                 "SELECT m.sender_ref,m.sender_birth,m.target_ref,m.target_birth,m.outbox_id+1+a.n*100+b.n,m.kind,m.inline_value,1 " ++
                 "FROM session_mail m CROSS JOIN digits a CROSS JOIN digits b WHERE m.outbox_id=?1", .{first.id});
             try @import("../Store.zig").reloadIdentitiesForTesting(db.testingLane());
-            const last = (try post(&db, &.{letter(pair, .event)}))[0];
+            const last = (try post(db.testingLane(), &.{letter(pair, .event)}))[0];
             try std.testing.expect(last.id > first.id + 10_000);
             const large = try measure(case, &db, last);
             try std.testing.expect(baseline > 0 and large > 0 and large <= baseline + baseline / 10 + 2);
