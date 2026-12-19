@@ -1,4 +1,5 @@
 const std = @import("std");
+const hex_value = @import("hex_value.zig");
 const first_line = @import("first_line.zig");
 const activity_facts = @import("activity_facts.zig");
 const model_catalog = @import("model_catalog.zig");
@@ -43,13 +44,6 @@ pub const ActivityCursor = struct {
 };
 pub const ActivityPageReply = union(enum) { page: ActivityPage, failure: ReadFailure };
 pub const ActivityPrefixReply = union(enum) { line: []const u8, failure: ReadFailure };
-fn lowerHexDigest(hex: []const u8) error{InvalidActivityPage}![32]u8 {
-    var out: [32]u8 = undefined;
-    if (hex.len != 64) return error.InvalidActivityPage;
-    for (hex) |byte| if (!std.ascii.isDigit(byte) and (byte < 'a' or byte > 'f')) return error.InvalidActivityPage;
-    _ = std.fmt.hexToBytes(&out, hex) catch return error.InvalidActivityPage;
-    return out;
-}
 
 pub const ActivityPage = struct {
     facts: protocol.ActivityFacts,
@@ -175,7 +169,7 @@ pub const ActivityPage = struct {
                         .first_event_ms = if (call.first_event_ms) |count| try id(count, true) else null,
                         .status = call.status.value,
                         .attempts = try id(call.attempts, false),
-                        .tools = if (call.tools) |tools| .{ .digest = try lowerHexDigest(tools.sha256.slice()), .count = try id(tools.count, true) } else null,
+                        .tools = if (call.tools) |tools| .{ .digest = hex_value.decodeLowerExact(32, tools.sha256.slice()) catch return error.InvalidActivityPage, .count = try id(tools.count, true) } else null,
                     } };
                 },
                 .assistant => |assistant| {
@@ -479,11 +473,7 @@ fn parseHostInfoFacts(body: []const u8, store: []const u8) !HostInfoFacts {
     }
     var settings_digest: ?@import("host_settings_handoff.zig").Digest = null;
     if (info.settings_digest) |value| {
-        if (value.len != 64) return error.InvalidHostInfo;
-        for (value) |byte| if (!std.ascii.isDigit(byte) and !(byte >= 'a' and byte <= 'f')) return error.InvalidHostInfo;
-        var bytes: @import("host_settings_handoff.zig").Digest = undefined;
-        _ = std.fmt.hexToBytes(&bytes, value) catch return error.InvalidHostInfo;
-        settings_digest = bytes;
+        settings_digest = hex_value.decodeLowerExact(32, value) catch return error.InvalidHostInfo;
     }
     return .{
         .store = identity,
@@ -922,12 +912,7 @@ const PartWalk = struct {
     }
 
     fn digest(text: JsonString(64)) ![32]u8 {
-        var out: [32]u8 = undefined;
-        const hex = text.slice();
-        if (hex.len != 64) return error.InvalidPartList;
-        for (hex) |byte| if (!std.ascii.isDigit(byte) and (byte < 'a' or byte > 'f')) return error.InvalidPartList;
-        _ = std.fmt.hexToBytes(&out, hex) catch return error.InvalidPartList;
-        return out;
+        return hex_value.decodeLowerExact(32, text.slice()) catch error.InvalidPartList;
     }
 };
 
