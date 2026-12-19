@@ -5714,9 +5714,13 @@ export interface operations {
             };
         };
         responses: {
-            /** @description The content bytes, from the requested offset. */
+            /** @description A window of the part from the requested offset, or the remainder when streaming. */
             200: {
                 headers: {
+                    /** @description Total byte length of the content. */
+                    "X-Rui-Content-Bytes": components["schemas"]["Decimal"];
+                    /** @description Exclusive byte offset after this response. Equals X-Rui-Content-Bytes at the end. */
+                    "X-Rui-Next-Offset": components["schemas"]["Decimal"];
                     [name: string]: unknown;
                 };
                 content: {
@@ -5828,9 +5832,13 @@ export interface operations {
             };
         };
         responses: {
-            /** @description The content bytes, from the requested offset. */
+            /** @description The complete activity content. Stored content includes both headers. Tool set exports omit both. */
             200: {
                 headers: {
+                    /** @description Total byte length of the content. */
+                    "X-Rui-Content-Bytes"?: components["schemas"]["Decimal"];
+                    /** @description Exclusive byte offset after this response. Equals X-Rui-Content-Bytes at the end. */
+                    "X-Rui-Next-Offset"?: components["schemas"]["Decimal"];
                     [name: string]: unknown;
                 };
                 content: {
