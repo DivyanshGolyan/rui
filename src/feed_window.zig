@@ -599,9 +599,12 @@ pub const Window = struct {
         return null;
     }
 
-    pub fn refreshRows(self: *Window, index: usize, refresh: RowRefresh, rows: []const Entry, anchor: *Feed, layout: viewport.Layout, presentation: Presentation) Error!void {
+    pub fn refreshRows(self: *Window, index: usize, refresh: RowRefresh, rows: []Entry, anchor: *Feed, layout: viewport.Layout, presentation: Presentation) Error!void {
         const pinned = anchor.anchor == .at and anchor.anchor.at.key.item().order(refresh.key.item()) == .eq;
         const caption = if (pinned) self.captionPin(index, anchor.anchor.at, rows) else null;
+        if (rows[0].error_copy) |*copy| {
+            if (self.errors.get(rows[0].key)) |prior| copy.previous_failure = prior.previous_failure;
+        }
         try self.splice(index, refresh.resident, rows);
         if (self.low) |low| {
             if (low.order(refresh.key) == .eq) self.low = rows[0].key;
@@ -2076,7 +2079,7 @@ test "late image refresh follows a numbered caption across unchanged and reduced
         var feed: Feed = .{};
         feed.apply(.{ .pin = .{ .key = second, .row = 1 } });
         const refresh = window.nextRowRefresh(.unicode, true).?;
-        const rows = [_]Entry{
+        var rows = [_]Entry{
             .{ .key = key, .pieces = pieces, .text = .{ .bytes = if (pieces == 2) "caption 41\ncaption 42\n" else "caption 41\ncaption 42\ncaption 43\n" } },
             .{ .key = second, .pieces = pieces, .text = .{ .bytes = "caption 43\nOutput\n" }, .head_lines = 1 },
         };
@@ -4067,6 +4070,7 @@ test "timer failures keep individual copy targets and count only resident links 
     var entries: [3]Entry = undefined;
     for (&entries, 1..) |*entry, n| {
         entry.* = testEntry(n * 7, "Timer update failed\n");
+        entry.text.method = .wcwidth;
         entry.ended_turn = n;
         entry.error_copy = .{
             .session = "k7m2qx".*,
@@ -4081,6 +4085,15 @@ test "timer failures keep individual copy targets and count only resident links 
     try window.append(entries[1..]);
     try testing.expectEqual(2, window.errors.get(window.entries[1].key).?.failed_updates);
     try window.prepend(entries[0..1]);
+    var feed: Feed = .{};
+    for (entries, 0..) |entry, i| {
+        const refresh = window.nextRowRefresh(.unicode, false).?;
+        var exact = entry;
+        exact.text.method = .unicode;
+        exact.error_copy.?.previous_failure = null;
+        try window.refreshRows(i, refresh, (&exact)[0..1], &feed, test_layout, .{});
+        try testing.expectEqual(3, window.errors.get(entries[2].key).?.failed_updates);
+    }
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var screen: TestScreen = .{};
@@ -4128,7 +4141,8 @@ test "late width refresh keeps the last partial piece pinned as the piece count 
     try testing.expect(window.beforeContinuation(page, .wcwidth) == null);
     try testing.expectEqual(1, refresh.firstPiece(2));
     const new: Key = .{ .position = 7, .piece = 1 };
-    try window.refreshRows(0, refresh, &.{.{ .key = new, .pieces = 2, .text = .{ .bytes = "tail", .method = .unicode } }}, &anchor, test_layout, .{});
+    var rows = [_]Entry{.{ .key = new, .pieces = 2, .text = .{ .bytes = "tail", .method = .unicode } }};
+    try window.refreshRows(0, refresh, &rows, &anchor, test_layout, .{});
     try testing.expectEqual(new, window.low.?);
     try testing.expectEqual(new, window.high.?);
     try testing.expectEqual(new, anchor.anchor.at.key);
