@@ -164,7 +164,7 @@ pub fn open(request: *const api.Request, at: Indexed, cursor: *Cursor) error{ In
     };
     const malformed = if (request.* == .start) error.InvalidQuery else error.InvalidCursor;
     const terms = Terms.parse(cursor.start.query.slice()) catch return malformed;
-    if (cursor.start.limit == 0 or cursor.start.limit > api.max_hits or cursor.start.kinds.count() == 0) return malformed;
+    if (!cursor.start.validBounds()) return malformed;
     if (at.indexed < at.initial) return .building;
     return .{ .ready = .{ .terms = terms, .catching_up = at.indexed < at.latest } };
 }
@@ -279,6 +279,8 @@ test "a search page opens only on a current, well-formed request over a built co
         .{ .request = continued(rebuilt, "deploy", 12, 0, 16), .at = built, .expected = .restart },
         .{ .request = continued(rebuilt, " !? ", 12, 0, 16), .at = built, .expected = .restart },
         .{ .request = continued(current, " !? ", 12, 0, 16), .at = built, .expected = .{ .failed = error.InvalidCursor } },
+        .{ .request = continued(rebuilt, "deploy", 12, 0, 255), .at = built, .expected = .restart },
+        .{ .request = continued(current, "deploy", 12, 0, 255), .at = built, .expected = .{ .failed = error.InvalidCursor } },
         .{ .request = continued(current, "deploy", 12, 0, 0), .at = built, .expected = .{ .failed = error.InvalidCursor } },
         .{ .request = continued(current, "deploy", 12, 0, 16), .at = building, .expected = .building },
         .{ .request = .{ .continue_from = token }, .at = built, .expected = .{ .failed = error.InvalidCursor } },

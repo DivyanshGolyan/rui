@@ -1969,7 +1969,7 @@ fn ParserOf(comptime Custody: type) type {
                     try self.readSmallString(&text);
                     fields.start.archive = std.meta.stringToEnum(session_search.Archive, text.slice()) orelse return error.InvalidQuery;
                 },
-                .limit => fields.start.limit = std.math.cast(u8, try self.readCanonicalU64()) orelse return error.InvalidCursor,
+                .limit => fields.setLimit(try self.readCanonicalU64()),
                 .kinds => {
                     try self.expectByte('[');
                     fields.start.kinds = .empty;
@@ -4562,6 +4562,31 @@ test "diagnostics requests separate exact subjects from page cursors" {
             try std.testing.expectEqual(9, request.selector.one.model.operation);
             try std.testing.expectEqual(1, request.selector.one.model.attempt);
         } else try std.testing.expect(request.selector.list == null);
+    }
+}
+
+test "session search checks fresh bounds after distinguishing continuations" {
+    const Case = struct { limit: u64, failure: ?anyerror = null };
+    for ([_]Case{
+        .{ .limit = 1 },
+        .{ .limit = session_search.max_hits },
+        .{ .limit = 0, .failure = error.InvalidQuery },
+        .{ .limit = session_search.max_hits + 1, .failure = error.InvalidQuery },
+        .{ .limit = 255, .failure = error.InvalidQuery },
+        .{ .limit = 256, .failure = error.InvalidQuery },
+    }) |case| {
+        for ([_][]const u8{ "query", "cursor" }) |key| {
+            var text: [256]u8 = undefined;
+            const json = try std.fmt.bufPrint(&text, "{{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"session_search\",\"store\":\"s\",\"limit\":\"{d}\",\"{s}\":\"parser\"}}", .{ case.limit, key });
+            var source: MetadataSource = .{ .input = json };
+            var parser = Tested.Parser{ .source = &source };
+            const failure: ?anyerror = if (std.mem.eql(u8, key, "cursor")) error.InvalidCursor else case.failure;
+            if (failure) |err| {
+                try std.testing.expectError(err, parseForTest(&parser));
+            } else {
+                try std.testing.expectEqual(case.limit, (try parseForTest(&parser)).session_search.request.start.limit);
+            }
+        }
     }
 }
 

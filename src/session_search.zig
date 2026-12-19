@@ -37,6 +37,10 @@ pub const Start = struct {
     archive: Archive = .all,
     limit: u8 = max_hits,
 
+    pub fn validBounds(start: *const Start) bool {
+        return start.query.len != 0 and start.kinds.count() != 0 and start.limit >= 1 and start.limit <= max_hits;
+    }
+
     pub fn admits(start: *const Start, kind: Kind, archived: bool) bool {
         return start.kinds.contains(kind) and start.archive.includes(archived);
     }
@@ -48,13 +52,16 @@ pub const Arguments = struct {
     start: Start = .{ .query = .{} },
     cursor: Cursor = .{},
 
+    pub fn setLimit(self: *Arguments, value: i128) void {
+        self.start.limit = std.math.cast(u8, value) orelse 0;
+    }
+
     pub fn request(self: *const Arguments) error{ InvalidQuery, InvalidCursor }!Request {
         if (self.seen.contains(.cursor)) {
             if (self.seen.count() != 1 or self.cursor.len == 0) return error.InvalidCursor;
             return .{ .continue_from = self.cursor };
         }
-        if (!self.seen.contains(.query) or self.start.query.len == 0 or self.start.kinds.count() == 0 or
-            self.start.limit == 0 or self.start.limit > max_hits) return error.InvalidQuery;
+        if (!self.seen.contains(.query) or !self.start.validBounds()) return error.InvalidQuery;
         return .{ .start = self.start };
     }
 };
