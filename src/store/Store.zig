@@ -1476,18 +1476,28 @@ pub const Store = struct {
     }
 
     pub fn publishActionValueFrom(self: *Store, session: ?change_ring.Id, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !action_value.Result {
-        return self.queue().write(publishActionValueHeld, if (session) |*id| self.bindTo(id) else self.bind(), .{ session, handle, key, payload, faults });
+        const known = session orelse return self.routeScan(publishActionValueHeld, .{ session, handle, key, payload, faults });
+        return switch (try self.queue().write(publishActionValueHeld, self.bindTo(&known), .{ session, handle, key, payload, faults })) {
+            .done => |result| result,
+            .routed => error.SessionOutsideLane,
+        };
     }
 
-    fn publishActionValueHeld(lane: *Lane, session: ?change_ring.Id, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !action_value.Result {
+    pub fn publishActionValuePassForTesting(self: *Store, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !transition.Routed(action_value.Result) {
+        comptime std.debug.assert(@import("builtin").is_test);
+        return self.queue().write(publishActionValueHeld, self.bind(), .{ @as(?change_ring.Id, null), handle, key, payload, faults });
+    }
+
+    fn publishActionValueHeld(lane: *Lane, session: ?change_ring.Id, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !transition.Routed(action_value.Result) {
         const entry = try enter(lane, .fromControl(faults.control_trace));
         defer entry.release();
         const publication = try entry.lookup(action_value.Publication, .{ .known = session, .handle = handle, .key = key, .bytes = payload });
         var publish: action_value.Publish = .{ .input = switch (publication) {
-            .answered => |result| return result,
+            .answered => |result| return .{ .done = result },
             .publish => |input| input,
         } };
-        return entry.finishTransaction(action_value.Publish.Ordinary, faults, transition.run(&entry, action_value.Publish, &publish, faults));
+        if (!lane.homes(&publish.input.session)) return .{ .routed = publish.input.session };
+        return .{ .done = try entry.finishTransaction(action_value.Publish.Ordinary, faults, transition.run(&entry, action_value.Publish, &publish, faults)) };
     }
 
     pub fn backgroundAction(self: *Store, source: action_control_domain.Control.Source, faults: Faults) @import("../action_control.zig").Reply {
@@ -2436,15 +2446,16 @@ pub const Store = struct {
     }
 
     pub fn sealHistoryImport(self: *Store, import_id: u64, items: u64, faults: Faults) !history_import_domain.SealAnswer {
-        return self.queue().write(sealHistoryImportHeld, self.bind(), .{ import_id, items, faults });
+        return self.routeScan(sealHistoryImportHeld, .{ import_id, items, faults });
     }
 
-    fn sealHistoryImportHeld(lane: *Lane, import_id: u64, items: u64, faults: Faults) !history_import_domain.SealAnswer {
+    fn sealHistoryImportHeld(lane: *Lane, import_id: u64, items: u64, faults: Faults) !transition.Routed(history_import_domain.SealAnswer) {
         const entry = try enter(lane, .fromControl(faults.control_trace));
         defer entry.release();
-        const facts = try entry.lookup(history_import_domain.SealFacts, import_id) orelse return .import_not_found;
+        const facts = try entry.lookup(history_import_domain.SealFacts, import_id) orelse return .{ .done = .import_not_found };
+        if (!lane.homes(&facts.session.ref)) return .{ .routed = facts.session.ref };
         var seal: history_import_domain.Seal = .{ .input = .{ .import_id = import_id, .items = items, .facts = facts } };
-        return entry.finishTransaction(history_import_domain.Seal.Ordinary, faults, transition.run(&entry, history_import_domain.Seal, &seal, faults));
+        return .{ .done = try entry.finishTransaction(history_import_domain.Seal.Ordinary, faults, transition.run(&entry, history_import_domain.Seal, &seal, faults)) };
     }
 
     pub fn openImportedOperation(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, faults: Faults) !import_open.Answer {
