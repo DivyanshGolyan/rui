@@ -1,4 +1,5 @@
 const std = @import("std");
+const hold_groups = @import("build_options").store_hold_groups;
 
 pub const Phase = enum(u8) { none, ready, first, open, saved, lost };
 pub const Open = struct {
@@ -277,6 +278,10 @@ pub fn commitsWithWrites(s: State, engine_armed: bool, g: Group) bool {
     return maybeCommitsWithWrites(s, engine_armed) and !g.foreign_waiting and barrier(g) != null;
 }
 pub fn holds(s: State, g: Group) bool {
+    return holdsWith(hold_groups, s, g);
+}
+fn holdsWith(enabled: bool, s: State, g: Group) bool {
+    if (!enabled) return false;
     return switch (s) {
         .open => |o| !o.savepoint and barrier(g) == null,
         else => false,
@@ -944,6 +949,15 @@ test "SH-199 one transaction stays open past an Access and past a drain only whi
     alone.alone = true;
     try std.testing.expect(commitsWithWrites(.first, true, alone));
     try std.testing.expect(!holds(open_fresh, alone));
+}
+
+test "SH-199 turning hold groups off makes every group commit itself" {
+    const open_group = groupFactsForTesting(.{ .batches = true });
+    try std.testing.expect(holdsWith(true, open_fresh, open_group));
+    try std.testing.expect(!holdsWith(false, open_fresh, open_group));
+    for (all_states) |s| for ([_]Group{ open_group, groupFactsForTesting(.{ .batches = false }) }) |g| {
+        try std.testing.expect(!holdsWith(false, s, g));
+    };
 }
 
 fn groupFactsForTesting(overrides: struct { batches: bool, bytes: u64 = 0 }) Group {

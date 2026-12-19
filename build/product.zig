@@ -24,6 +24,8 @@ fn configureOptions(b: *std.Build, compile: *std.Build.Step.Compile, enabled: bo
     if (cohort_width == null) cohort_width = b.option(u8, "cohort-width", "Benchmarks only: the most chats one Store cohort steps together, 1 to 16 (default 16)") orelse 16;
     if (cohort_width.? == 0 or cohort_width.? > 16) @panic("cohort-width is 1 to 16: the Store reserves room for 16 and a benchmark may only narrow it");
     options.addOption(u8, "cohort_width", cohort_width.?);
+    if (store_hold_groups == null) store_hold_groups = b.option(bool, "store-hold-groups", "Benchmarks only: false makes every drain commit itself instead of holding its group open (default true)") orelse true;
+    options.addOption(bool, "store_hold_groups", store_hold_groups.?);
     const keys = rsqlKeys(b);
     options.addOption([]const u8, "rsql_checker", keys.checker);
     options.addOption([]const u8, "rsql_schema", keys.schema);
@@ -123,6 +125,7 @@ const store_migrations = @import("../src/store/migrations.zig");
 pub const schema_version: u32 = store_migrations.baseline + store_migrations.steps.len;
 
 var cohort_width: ?u8 = null;
+var store_hold_groups: ?bool = null;
 var metrics_prefix: ?[]const u8 = null;
 var rsql_collect: ?bool = null;
 
