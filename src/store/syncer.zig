@@ -427,22 +427,6 @@ test "a ticket landed inline before the thread starts is durable" {
     try std.testing.expectEqual(@as(u64, 4), recorder.generations.load(.acquire));
 }
 
-test "two syncers with equal serials never prove each other's tickets" {
-    var first_recorder: Recorder = .{};
-    var second_recorder: Recorder = .{};
-    var first: Syncer = .init(std.testing.io, first_recorder.landed());
-    var second: Syncer = .init(std.testing.io, second_recorder.landed());
-    const first_serial = first.askUncommitted(1);
-    const second_serial = second.askUncommitted(1);
-    try std.testing.expectEqual(first_serial, second_serial);
-    first.landGroup(first.capture(), null);
-    try std.testing.expect(first.durable(first_serial));
-    try std.testing.expect(!second.durable(second_serial));
-    try std.testing.expectEqual(Syncer.State.pending, second.state(second_serial));
-    try std.testing.expectEqual(@as(u32, 1), first_recorder.landings.load(.acquire));
-    try std.testing.expectEqual(@as(u32, 0), second_recorder.landings.load(.acquire));
-}
-
 test "a syncer held by its own group stays pending while an equal serial lands on another" {
     var held_recorder: Recorder = .{};
     var landed_recorder: Recorder = .{};

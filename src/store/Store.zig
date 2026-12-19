@@ -181,7 +181,7 @@ pub const Store = struct {
         comptime std.debug.assert(@import("builtin").is_test);
         self.* = .{ .mail = undefined, .io = io, .selector = .{}, .changes = try createRing() };
         const lane = self.testingLane();
-        lane.* = .{ .host = self, .engine = switch (tag) {
+        lane.* = .{ .host = self, .index = 0, .engine = switch (tag) {
             .mysql => .{ .mysql = undefined },
             .sqlite => .{ .sqlite = undefined },
         }, .syncer = laneSyncer(lane, io) };
@@ -296,7 +296,7 @@ pub const Store = struct {
             try stored_selector.set(opened.publicSelector(selector));
             self.* = .{ .mail = mail, .io = io, .selector = stored_selector, .changes = try createRing() };
             const first = self.bind();
-            first.* = .{ .host = self, .engine = opened, .syncer = laneSyncer(first, io) };
+            first.* = .{ .host = self, .index = 0, .engine = opened, .syncer = laneSyncer(first, io) };
             break :transfer first;
         };
         errdefer destroyRing(self.changes);
@@ -895,11 +895,7 @@ pub const Store = struct {
     }
 
     fn ticketOf(lane: *Lane, serial: Serial) Ticket {
-        const owned: *OutOfLine = @fieldParentPtr("ring", lane.host.changes);
-        for (&owned.lanes, 0..) |*candidate, index| {
-            if (candidate == lane) return .{ .lane = @intCast(index), .serial = serial };
-        }
-        unreachable;
+        return .{ .lane = lane.index, .serial = serial };
     }
 
     fn landedDurable(context: *anyopaque, generation: u64) void {
@@ -2942,11 +2938,10 @@ pub const Store = struct {
     }
 
     pub fn ticketStateWithTiming(self: *Store, ticket: Ticket, publication: ?*?TicketTiming) TicketState {
-        return switch (self.syncerOf(ticket).stateWithTiming(ticket.serial, publication)) {
-            .given_up => .redone,
-            .durable => .durable,
-            .pending => if (self.isFenced()) .lost else .pending,
-        };
+        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
+        var syncers: [store_slice.max_count]*Syncer = undefined;
+        for (&owned.lanes, 0..) |*lane, index| syncers[index] = &lane.syncer;
+        return ticketStateIn(syncers[0..owned.lanes.len], ticket, self.isFenced(), publication);
     }
 
     pub fn claimModelAuthRefresh(self: *Store, binding: AttemptBinding) !bool {
@@ -3172,6 +3167,14 @@ pub const Store = struct {
     }
 };
 
+fn ticketStateIn(syncers: []const *Syncer, ticket: Ticket, fenced: bool, publication: ?*?TicketTiming) TicketState {
+    return switch (syncers[ticket.lane].stateWithTiming(ticket.serial, publication)) {
+        .given_up => .redone,
+        .durable => .durable,
+        .pending => if (fenced) .lost else .pending,
+    };
+}
+
 pub const Faults = struct {
     content_read: bool = false,
     content_import: bool = false,
@@ -3296,6 +3299,7 @@ pub const CommitSubscriber = struct {
 
 pub const Lane = struct {
     host: *Store,
+    index: u8,
     engine: Engine,
     syncer: Syncer,
     shard: Shard = .{},
@@ -4385,7 +4389,7 @@ test "only the failed lane's connection can defer fencing or request a rewind" {
     state.* = .{ .connection = undefined, .login = .{ .address = .unix_socket, .deadline_ms = 1 }, .armed = true, .rerunnable = true, .failure = error.StoreConnectionLost };
     const other = try std.testing.allocator.create(Lane);
     defer std.testing.allocator.destroy(other);
-    other.* = .{ .host = &storage, .engine = .{ .mysql = .{ .state = state } }, .syncer = Store.laneSyncer(other, std.testing.io) };
+    other.* = .{ .host = &storage, .index = 0, .engine = .{ .mysql = .{ .state = state } }, .syncer = Store.laneSyncer(other, std.testing.io) };
     const entry: Entry = .{ .lane = other, .trace = .none, .changes = 0, .borrowed = false };
     const lost: EngineFailure!void = error.StoreConnectionLost;
     try std.testing.expectError(error.StoreConnectionLost, entry.finish(Ordinary.none, lost));
@@ -4396,6 +4400,56 @@ test "only the failed lane's connection can defer fencing or request a rewind" {
     const local: Entry = .{ .lane = storage.testingLane(), .trace = .none, .changes = 0, .borrowed = false };
     try std.testing.expectError(error.StoreConnectionLost, local.finish(Ordinary.none, lost));
     try std.testing.expect(storage.isFenced() and !storage.redoPending());
+}
+
+test "a ticket is decided by its own lane's syncer, so equal serials on two lanes never answer for each other" {
+    const Landed = @import("syncer.zig").Landed;
+    const Quiet = struct {
+        fn durable(_: *anyopaque, _: u64) void {}
+        fn failed(_: *anyopaque, _: anyerror) void {}
+        fn woken(_: *anyopaque) void {}
+    };
+    var context: u8 = 0;
+    const landed: Landed = .{ .context = &context, .durable = Quiet.durable, .failed = Quiet.failed, .woken = Quiet.woken };
+    const first_ticket: Ticket = .{ .lane = 0, .serial = 1 };
+    const second_ticket: Ticket = .{ .lane = 1, .serial = 1 };
+
+    {
+        var first: Syncer = .init(std.testing.io, landed);
+        var second: Syncer = .init(std.testing.io, landed);
+        var syncers = [_]*Syncer{ &first, &second };
+        try std.testing.expectEqual(@as(Serial, 1), first.askUncommitted(1));
+        try std.testing.expectEqual(@as(Serial, 1), second.askUncommitted(1));
+        first.landGroup(first.capture(), null);
+        try std.testing.expectEqual(TicketState.durable, ticketStateIn(&syncers, first_ticket, false, null));
+        try std.testing.expectEqual(TicketState.pending, ticketStateIn(&syncers, second_ticket, false, null));
+        try std.testing.expectEqual(TicketState.lost, ticketStateIn(&syncers, second_ticket, true, null));
+        try std.testing.expectEqual(TicketState.durable, ticketStateIn(&syncers, first_ticket, true, null));
+    }
+    {
+        var first: Syncer = .init(std.testing.io, landed);
+        var second: Syncer = .init(std.testing.io, landed);
+        var syncers = [_]*Syncer{ &first, &second };
+        try std.testing.expectEqual(@as(Serial, 1), first.askUncommitted(1));
+        try std.testing.expectEqual(@as(Serial, 1), second.askUncommitted(1));
+        second.landGroup(second.capture(), null);
+        try std.testing.expectEqual(TicketState.pending, ticketStateIn(&syncers, first_ticket, false, null));
+        try std.testing.expectEqual(TicketState.durable, ticketStateIn(&syncers, second_ticket, false, null));
+    }
+    {
+        var first: Syncer = .init(std.testing.io, landed);
+        var second: Syncer = .init(std.testing.io, landed);
+        var syncers = [_]*Syncer{ &first, &second };
+        try std.testing.expectEqual(@as(Serial, 1), first.askUncommitted(1));
+        try std.testing.expectEqual(@as(Serial, 1), second.askUncommitted(1));
+        second.giveUpAsked();
+        try std.testing.expectEqual(TicketState.redone, ticketStateIn(&syncers, second_ticket, false, null));
+        try std.testing.expectEqual(TicketState.redone, ticketStateIn(&syncers, second_ticket, true, null));
+        try std.testing.expectEqual(TicketState.pending, ticketStateIn(&syncers, first_ticket, false, null));
+        first.landGroup(first.capture(), null);
+        try std.testing.expectEqual(TicketState.durable, ticketStateIn(&syncers, first_ticket, false, null));
+        try std.testing.expectEqual(TicketState.redone, ticketStateIn(&syncers, second_ticket, false, null));
+    }
 }
 
 test "a savepoint rollback leaves another executor's second, identities, touched Sessions and announcements intact" {
@@ -4415,7 +4469,7 @@ test "a savepoint rollback leaves another executor's second, identities, touched
     const first = storage.testingLane();
     const second = try std.testing.allocator.create(Lane);
     defer std.testing.allocator.destroy(second);
-    second.* = .{ .host = &storage, .engine = undefined, .syncer = Store.laneSyncer(second, std.testing.io) };
+    second.* = .{ .host = &storage, .index = 1, .engine = undefined, .syncer = Store.laneSyncer(second, std.testing.io) };
     var a: BatchExecutor = .{ .lane = first };
     var b: BatchExecutor = .{ .lane = second };
     try write_batch.executeStart(&a, .none);
