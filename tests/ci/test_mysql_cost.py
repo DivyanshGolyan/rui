@@ -193,6 +193,41 @@ class WireCostTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'reconcile with passes'):
                 mysql_cost.wire_delta(before, mysql_cost.read_wire(Path(tmp), 77), 5, 10)
 
+    def test_homes_counters_split_each_commit_by_the_lane_homes_its_sessions_span(self):
+        import struct
+        import tempfile
+        from pathlib import Path
+
+        def record(version, homes, started=True):
+            counts = [41, 401, 10, 6, 5, 2_000_000, 6, 3, 1] + [0] * 63 if started else [0] * 72
+            reasons = [0] * 12 + [4, 0, 0, 3, 2, 1] if started else [0] * 18
+            tail = [0] * (3 + 54 + 64 * 46)
+            tail += homes if version == 6 else []
+            return struct.pack(f'={1 + 72 + 18 + len(tail)}Q', version, *counts, *reasons, *tail)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / '77.mysql'
+            path.write_bytes(record(6, [0] * 7, started=False))
+            before = mysql_cost.read_wire(Path(tmp), 77)
+            path.write_bytes(record(6, [5, 0, 1, 1, 2, 1, 2]))
+            after = mysql_cost.read_wire(Path(tmp), 77)
+            cost = mysql_cost.wire_delta(before, after, 5, 10)
+            self.assertEqual(cost['homes'], dict(changed=5, everything=0, no_session=1, one_session=1,
+                                                 many_one_home2=2, span_home2=1, span_home4=2))
+            row = mysql_cost.per_call(cost, 5)
+            self.assertEqual((row['homes_changed_per_call'], row['homes_span_home4_per_call']), (1.0, 0.4))
+            self.assertEqual(row['redos_per_call'], 0)
+            for bad in ([6, 0, 1, 1, 2, 1, 2], [6, 0, 1, 1, 2, 2, 1], [5, 0, 1, 1, 2, 1, 4]):
+                with self.subTest(homes=bad), self.assertRaisesRegex(ValueError, 'lane homes do not reconcile'):
+                    path.write_bytes(record(6, bad))
+                    mysql_cost.wire_delta(before, mysql_cost.read_wire(Path(tmp), 77), 5, 10)
+            path.write_bytes(record(5, [], started=False))
+            before = mysql_cost.read_wire(Path(tmp), 77)
+            path.write_bytes(record(5, []))
+            cost = mysql_cost.wire_delta(before, mysql_cost.read_wire(Path(tmp), 77), 5, 10)
+            self.assertNotIn('homes', cost)
+            self.assertFalse([key for key in mysql_cost.per_call(cost, 5) if key.startswith('homes_')])
+
     def test_cohort_counters_report_chats_per_cohort_with_partial_cohorts_at_their_size(self):
         import struct
         import tempfile

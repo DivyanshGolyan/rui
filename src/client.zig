@@ -1,4 +1,5 @@
 const std = @import("std");
+const hex_value = @import("hex_value.zig");
 const host_away = @import("host_away.zig");
 const poll_timeout = @import("poll_timeout.zig");
 const message_operands = @import("message_operands.zig");
@@ -1260,11 +1261,7 @@ pub fn parseUpgradeStatus(allocator: std.mem.Allocator, bytes: []const u8) !?Sta
     };
     facts.store.set(value.store orelse return null) catch return null;
     if (value.settings_digest) |text| {
-        if (text.len != 64) return null;
-        for (text) |byte| if (!std.ascii.isDigit(byte) and !(byte >= 'a' and byte <= 'f')) return null;
-        var digest: @import("host_settings_handoff.zig").Digest = undefined;
-        _ = std.fmt.hexToBytes(&digest, text) catch return null;
-        facts.settings_digest = digest;
+        facts.settings_digest = hex_value.decodeLowerExact(32, text) catch return null;
     }
     return facts;
 }

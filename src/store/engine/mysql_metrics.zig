@@ -1,6 +1,8 @@
 const std = @import("std");
 const Cause = @import("../write_batch.zig").CommitCause;
 const pages = @import("../../os/pages.zig");
+const change_ring = @import("../../change_ring.zig");
+const store_slice = @import("../../store_slice.zig");
 const prefix = @import("build_options").store_metrics_prefix;
 
 pub const enabled = @import("../wire/mysql_connection.zig").metrics_enabled;
@@ -19,8 +21,54 @@ pub const Transition = extern struct {
     cohorts: [width_buckets]u64 = @splat(0),
 };
 
+pub const Homes = extern struct {
+    changed: u64 = 0,
+    everything: u64 = 0,
+    no_session: u64 = 0,
+    one_session: u64 = 0,
+    many_one_home2: u64 = 0,
+    span_home2: u64 = 0,
+    span_home4: u64 = 0,
+
+    pub fn add(self: *Homes, other: Homes) void {
+        self.changed += other.changed;
+        self.everything += other.everything;
+        self.no_session += other.no_session;
+        self.one_session += other.one_session;
+        self.many_one_home2 += other.many_one_home2;
+        self.span_home2 += other.span_home2;
+        self.span_home4 += other.span_home4;
+    }
+};
+
+pub fn homeSpread(touched: *const change_ring.Touched) Homes {
+    var spread: Homes = .{ .changed = 1 };
+    if (touched.everything) {
+        spread.everything = 1;
+        return spread;
+    }
+    const sessions = touched.listed();
+    switch (sessions.len) {
+        0 => spread.no_session = 1,
+        1 => spread.one_session = 1,
+        else => {
+            const first2 = store_slice.home(&sessions[0].session, 2);
+            const first4 = store_slice.home(&sessions[0].session, 4);
+            var same2 = true;
+            var same4 = true;
+            for (sessions[1..]) |entry| {
+                same2 = same2 and store_slice.home(&entry.session, 2) == first2;
+                same4 = same4 and store_slice.home(&entry.session, 4) == first4;
+            }
+            if (same2) spread.many_one_home2 = 1 else spread.span_home2 = 1;
+            spread.span_home4 = @intFromBool(!same4);
+        },
+    }
+    return spread;
+}
+
 pub const Counters = extern struct {
-    version: u64 = 5,
+    version: u64 = 6,
     round_trips: u64 = 0,
     sql_bytes: u64 = 0,
     commits: u64 = 0,
@@ -34,6 +82,7 @@ pub const Counters = extern struct {
     passes: u64 = 0,
     widths: [std.enums.values(Width).len][width_buckets]u64 = @splat(@splat(0)),
     transitions: [transition_slots]Transition = @splat(.{}),
+    homes: Homes = .{},
 
     pub fn ran(self: *Counters, name: []const u8, trips: u64) void {
         const slot = self.slotOf(name);
@@ -141,6 +190,40 @@ test "MySQL metrics name a transition by its declaration, keeping a generic's ar
     try std.testing.expectEqualStrings("Width", transitionName(Width));
     const name = transitionName(std.EnumArray(Width, usize));
     try std.testing.expect(std.mem.startsWith(u8, name, "EnumArray("));
+}
+
+test "MySQL metrics classify a commit by the lane homes its Sessions span" {
+    var none: change_ring.Touched = .{};
+    try std.testing.expectEqual(Homes{ .changed = 1, .no_session = 1 }, homeSpread(&none));
+
+    var alone: change_ring.Touched = .{};
+    alone.add(.{ .session = "sess01".*, .workspace = 1 });
+    try std.testing.expectEqual(Homes{ .changed = 1, .one_session = 1 }, homeSpread(&alone));
+
+    var sameHome: change_ring.Touched = .{};
+    sameHome.add(.{ .session = "sess01".*, .workspace = 1 });
+    sameHome.add(.{ .session = "sess05".*, .workspace = 1 });
+    try std.testing.expectEqual(Homes{ .changed = 1, .many_one_home2 = 1 }, homeSpread(&sameHome));
+
+    var sharedHome2Only: change_ring.Touched = .{};
+    sharedHome2Only.add(.{ .session = "sess01".*, .workspace = 1 });
+    sharedHome2Only.add(.{ .session = "sess03".*, .workspace = 1 });
+    try std.testing.expectEqual(Homes{ .changed = 1, .many_one_home2 = 1, .span_home4 = 1 }, homeSpread(&sharedHome2Only));
+
+    var splitHome2: change_ring.Touched = .{};
+    splitHome2.add(.{ .session = "sess01".*, .workspace = 1 });
+    splitHome2.add(.{ .session = "sess02".*, .workspace = 1 });
+    try std.testing.expectEqual(Homes{ .changed = 1, .span_home2 = 1, .span_home4 = 1 }, homeSpread(&splitHome2));
+
+    var everything: change_ring.Touched = .{};
+    everything.add(.{ .session = "sess01".*, .workspace = 1 });
+    everything.rolledBack();
+    try std.testing.expectEqual(Homes{ .changed = 1, .everything = 1 }, homeSpread(&everything));
+
+    var total: Homes = .{};
+    total.add(homeSpread(&sameHome));
+    total.add(homeSpread(&splitHome2));
+    try std.testing.expectEqual(Homes{ .changed = 2, .many_one_home2 = 1, .span_home2 = 1, .span_home4 = 1 }, total);
 }
 
 test "MySQL metrics count a cohort's members as runs, its trips once, and its size" {

@@ -1,4 +1,5 @@
 const std = @import("std");
+const grant_http = @import("grant_http.zig");
 const http = @import("http");
 const grant = @import("../oauth/grant.zig");
 const auth_file = @import("auth_file.zig");
@@ -43,15 +44,9 @@ fn send(io: std.Io, room: *Room, trust: http.Trust, proxy: ?http.Proxy, timeouts
     const record = &room.current;
     const form = grant.refresh(record.client(), record.refresh_token.slice(), record.resource.slice(), &room.form, &room.authorization) catch return .unsent;
     var fields_buffer: [2]http.Field = undefined;
-    fields_buffer[0] = .{ .name = "content-type", .value = grant.content_type };
-    var fields: []const http.Field = fields_buffer[0..1];
-    if (form.authorization) |value| {
-        fields_buffer[1] = .{ .name = "authorization", .value = value };
-        fields = fields_buffer[0..2];
-    }
     const outcome = http.exchange(io, .{
         .url = record.token_endpoint.slice(),
-        .fields = fields,
+        .fields = grant_http.formFields(form, &fields_buffer),
         .body = form.body,
         .response = &room.response,
         .trust = trust,
@@ -153,4 +148,16 @@ test "a refresh stores the server's new tokens, rolls back when unsent, and keep
     defer private.close(io_for_tests);
     try private.writeFile(io_for_tests, .{ .sub_path = std.fs.path.basename(path), .data = "not a record\n" });
     try std.testing.expectEqual(auth_machine.Ended.unknown, refresh(io_for_tests, path, generation + 1, .system, null, .{}, 0));
+}
+
+test "MCP grant fields exclude prior authorization on a public form" {
+    var buffer: [2]http.Field = undefined;
+    const basic = grant_http.formFields(.{ .body = "", .authorization = "Basic synthetic" }, &buffer);
+    try std.testing.expectEqual(2, basic.len);
+    try std.testing.expectEqualStrings("authorization", basic[1].name);
+    try std.testing.expectEqualStrings("Basic synthetic", basic[1].value);
+    const public = grant_http.formFields(.{ .body = "", .authorization = null }, &buffer);
+    try std.testing.expectEqual(1, public.len);
+    try std.testing.expectEqualStrings("content-type", public[0].name);
+    try std.testing.expectEqualStrings(grant.content_type, public[0].value);
 }

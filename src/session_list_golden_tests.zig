@@ -1,4 +1,5 @@
 const std = @import("std");
+const golden_json = @import("testing/golden_json.zig");
 const store = @import("store.zig");
 const protocol = @import("protocol.zig");
 
@@ -25,7 +26,7 @@ fn run(case: *store.testing.Case, comptime scenario: enum { one, pages, escaping
     try store.testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     var root: [protocol.max_store_bytes]u8 = undefined;
-    const workspace = root[0..try tmp.dir.realPath(std.testing.io, &root)];
+    const workspace = try golden_json.workspacePath(tmp.dir, &root);
     var ids: [9]protocol.Bounded(protocol.max_session_bytes) = undefined;
     const count = if (scenario == .pages) 9 else 1;
     for (ids[0..count], 0..) |*id, i| {
@@ -76,17 +77,21 @@ fn compare(bytes: []const u8, storage: *store.Store, workspace: []const u8, ids:
     defer parsed.deinit();
     var normalized = try allocator.dupe(u8, bytes);
     defer allocator.free(normalized);
-    try replace(&normalized, workspace, "<workspace>");
+    try golden_json.replaceField(&normalized, "workspace", workspace, "<workspace>");
     for (ids, 0..) |id, i| {
         var placeholder: [16]u8 = undefined;
-        try replace(&normalized, id.slice(), try std.fmt.bufPrint(&placeholder, "<id{d}>", .{i}));
+        try golden_json.replaceField(&normalized, "reference", id.slice(), try std.fmt.bufPrint(&placeholder, "<id{d}>", .{i}));
     }
     var token_buffer: [protocol.SinceToken.max_bytes]u8 = undefined;
     const token = (protocol.SinceToken{ .instance = storage.instance, .generation = storage.commit_generation.load(.acquire) }).format(&token_buffer);
-    try replace(&normalized, token, "<since>");
+    try golden_json.replaceField(&normalized, "read_version", token, "<since>");
+    try golden_json.replaceField(&normalized, "since", token, "<since>");
     for (parsed.value.object.get("sessions").?.array.items) |row| {
-        try replace(&normalized, row.object.get("created_at").?.string, "<time>");
-        try replace(&normalized, row.object.get("work").?.object.get("state").?.object.get("since").?.string, "<time>");
+        const created_at = row.object.get("created_at").?.string;
+        for ([_][]const u8{ "created_at", "state_change_at", "subtree_state_change_at" }) |key| {
+            try golden_json.replaceField(&normalized, key, created_at, "<time>");
+        }
+        try golden_json.replaceField(&normalized, "since", row.object.get("work").?.object.get("state").?.object.get("since").?.string, "<time>");
     }
     const prefix = "{\"version\":\"";
     try std.testing.expect(std.mem.startsWith(u8, expected, prefix));
@@ -96,14 +101,8 @@ fn compare(bytes: []const u8, storage: *store.Store, workspace: []const u8, ids:
     const token_prefix = "\"since\":\"";
     const token_start = (std.mem.lastIndexOf(u8, current, token_prefix) orelse return error.InvalidGolden) + token_prefix.len;
     const token_end = std.mem.indexOfScalarPos(u8, current, token_start, '"') orelse return error.InvalidGolden;
-    try replace(&current, current[token_start..token_end], "<since>");
+    try golden_json.replaceField(&current, "since", current[token_start..token_end], "<since>");
     try std.testing.expectEqualStrings(current, normalized);
-}
-
-fn replace(text: *[]u8, needle: []const u8, replacement: []const u8) !void {
-    const next = try std.mem.replaceOwned(u8, std.testing.allocator, text.*, needle, replacement);
-    std.testing.allocator.free(text.*);
-    text.* = next;
 }
 
 test "session list golden one configured Session" {

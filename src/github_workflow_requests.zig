@@ -13,7 +13,7 @@ pub const Rest = union(enum) {
         try validatePr(pr);
         return switch (self) {
             .runs => |v| blk: {
-                try validatePage(v.page);
+                try watch.validatePage(v.page);
                 break :blk std.fmt.allocPrint(allocator, "/repos/{s}/{s}/actions/runs?event=pull_request&head_sha={s}&per_page={d}&page={d}", .{ pr.owner, pr.repo, std.fmt.bytesToHex(v.head, .lower), watch.observation_page_size, v.page });
             },
             .exact_attempt => |key| blk: {
@@ -21,7 +21,7 @@ pub const Rest = union(enum) {
                 break :blk std.fmt.allocPrint(allocator, "/repos/{s}/{s}/actions/runs/{d}/attempts/{d}", .{ pr.owner, pr.repo, @backingInt(key.run), @backingInt(key.number) });
             },
             .candidates => |v| blk: {
-                try validatePage(v.page);
+                try watch.validatePage(v.page);
                 try validatePr(.{ .owner = v.source_owner, .repo = pr.repo, .number = pr.number });
                 var encoded: [3 * max_ref_bytes]u8 = undefined;
                 const ref = try encodeRef(v.source_ref, &encoded);
@@ -39,10 +39,6 @@ pub fn validatePr(pr: watch.PrKey) !void {
     var buf: [185]u8 = undefined;
     const url = std.fmt.bufPrint(&buf, "https://github.com/{s}/{s}/pull/{d}", .{ pr.owner, pr.repo, pr.number }) catch unreachable;
     _ = watch.parseUrl(url) catch return error.InvalidTarget;
-}
-
-fn validatePage(page: u8) !void {
-    if (page == 0 or page > watch.observation_page_limit) return error.InvalidPage;
 }
 
 fn encodeRef(ref: []const u8, buf: *[3 * max_ref_bytes]u8) ![]const u8 {
@@ -90,7 +86,7 @@ pub const Rollup = struct {
 
     pub fn body(self: Rollup, allocator: std.mem.Allocator, pr: watch.PrKey) ![]u8 {
         try validatePr(pr);
-        try validatePage(self.page);
+        try watch.validatePage(self.page);
         const number = std.math.cast(i32, pr.number) orelse return error.InvalidTarget;
         if ((self.page == 1) != (self.after == null)) return error.InvalidCursor;
         if (self.after) |cursor| {

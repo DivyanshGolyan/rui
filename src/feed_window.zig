@@ -46,13 +46,14 @@ pub const tail_key: Key = .{ .position = std.math.maxInt(u64), .ordinal = std.ma
 pub const Feed = @import("widgets/Feed.zig").Feed(Key);
 
 pub const Text = struct {
+    method: ?viewport.Method = null,
     bytes: []const u8,
     styles: []const viewport.RetainedStyle = &.{},
 
     pub fn fromDocument(document: anytype) Text {
         std.debug.assert(!document.escapeOwed());
         const bytes = document.text();
-        return .{ .bytes = bytes, .styles = document.styles[0..bytes.len] };
+        return .{ .method = document.width_method, .bytes = bytes, .styles = document.styles[0..bytes.len] };
     }
 };
 pub const Entry = struct {
@@ -388,12 +389,15 @@ const Fold = struct {
 };
 
 pub const Window = struct {
+    const Checked = struct { revision: u64, method: viewport.Method, tiles: bool };
     const Document = viewport.Sized(byte_capacity, true);
     const Target = struct { point: Point, target: View.Collapsed };
     pub const Stored = struct {
         key: Key,
         inserted: u64,
+        method: ?viewport.Method = null,
         refresh: enum { ready, failed, full } = .ready,
+        blocked_reason: RowRefresh.Reason = .images,
         offset: usize,
         length: usize,
         tight: bool,
@@ -415,7 +419,7 @@ pub const Window = struct {
     entries: [entry_capacity]Stored = undefined,
     count: usize = 0,
     revision: u64 = 0,
-    images_checked: ?u64 = null,
+    refresh_checked: ?Checked = null,
     tools: Tools = .{},
     errors: std.AutoHashMapUnmanaged(Key, View.ErrorCopy) = .empty,
     at_start: bool = false,
@@ -469,23 +473,30 @@ pub const Window = struct {
         }
     };
 
-    pub const ImageRefresh = struct {
+    pub const RowRefresh = struct {
         key: Key,
         inserted: u64,
         resident: u32 = 1,
         pieces: u32 = 1,
 
-        pub fn replacementCount(self: ImageRefresh, pieces: u32) u32 {
+        reason: Reason = .images,
+        const Reason = enum { images, width };
+
+        pub fn replacementCount(self: RowRefresh, pieces: u32) u32 {
             return if (self.resident == self.pieces) pieces else @min(self.resident, pieces);
+        }
+
+        pub fn firstPiece(self: RowRefresh, pieces: u32) u32 {
+            const last_start = pieces - self.replacementCount(pieces);
+            if (self.key.piece + self.resident == self.pieces) return last_start;
+            return @min(self.key.piece, last_start);
         }
     };
 
-    fn labelledItem(self: *const Window, index: usize) ?ImageRefresh {
+    fn itemSpan(self: *const Window, index: usize) RowRefresh {
         const entry = &self.entries[index];
-        if (entry.key.piece != 0 or entry.images.mode != .labelled) return null;
-        if (entry.refresh != .ready) return null;
         var end = index + 1;
-        while (end < self.count and self.entries[end].key.item().order(entry.key) == .eq) end += 1;
+        while (end < self.count and self.entries[end].key.item().order(entry.key.item()) == .eq) end += 1;
         return .{ .key = entry.key, .inserted = entry.inserted, .resident = @intCast(end - index), .pieces = entry.pieces };
     }
 
@@ -496,24 +507,57 @@ pub const Window = struct {
         return supported and self.entries[index].images.mode != .labelled;
     }
 
-    pub fn settleImageFailure(self: *Window, request: ?ImageRefresh, failed: bool) void {
-        if (failed) self.stopImageRefresh(self.imageRefreshIndex(request orelse return) orelse return, .failed);
+    pub fn settleRefreshFailure(self: *Window, request: ?RowRefresh, failed: bool) void {
+        if (failed) self.stopRowRefresh(self.rowRefreshIndex(request orelse return) orelse return, request.?, .failed);
     }
 
-    pub fn nextImageRefresh(self: *Window) ?ImageRefresh {
-        if (self.images_checked == self.revision) return null;
-        for (0..self.count) |index| if (self.labelledItem(index)) |refresh| return refresh;
-        self.images_checked = self.revision;
+    fn needsWidth(self: *const Window, index: usize, span: RowRefresh, method: viewport.Method) bool {
+        const entry = &self.entries[index];
+        if (entry.refresh != .ready and entry.blocked_reason == .width) return false;
+        for (self.entries[index..][0..span.resident]) |piece| {
+            if (piece.method != null and piece.method.? != method) return true;
+        }
+        return false;
+    }
+
+    pub fn beforeContinuation(self: *const Window, page: ?@import("feed_reads.zig").Policy(Key).Page, method: viewport.Method) ?RowRefresh {
+        const next = page orelse return null;
+        if (!next.piece) return null;
+        const index = self.firstOfItem(next.from.?) orelse return null;
+        var span = self.itemSpan(index);
+        if (!self.needsWidth(index, span, method)) return null;
+        span.reason = .width;
+        return span;
+    }
+
+    pub fn nextRowRefresh(self: *Window, method: viewport.Method, tiles: bool) ?RowRefresh {
+        const checked: Checked = .{ .revision = self.revision, .method = method, .tiles = tiles };
+        if (self.refresh_checked) |last| if (std.meta.eql(last, checked)) return null;
+        var index: usize = 0;
+        while (index < self.count) {
+            var span = self.itemSpan(index);
+            defer index += span.resident;
+            if (self.needsWidth(index, span, method)) {
+                span.reason = .width;
+                return span;
+            }
+            const entry = &self.entries[index];
+            if (entry.refresh == .ready and tiles and entry.key.piece == 0 and entry.images.mode == .labelled) return span;
+        }
+        self.refresh_checked = checked;
         return null;
     }
 
-    pub fn imageRefreshIndex(self: *const Window, request: ImageRefresh) ?usize {
-        const index = self.indexOf(request.key) orelse return null;
-        if (!std.meta.eql(request, self.labelledItem(index) orelse return null)) return null;
+    pub fn rowRefreshIndex(self: *const Window, request: RowRefresh) ?usize {
+        const index = self.firstOfItem(request.key) orelse return null;
+        var current = self.itemSpan(index);
+        current.reason = request.reason;
+        if (!std.meta.eql(request, current)) return null;
         return index;
     }
 
-    pub fn stopImageRefresh(self: *Window, index: usize, reason: enum { failed, full }) void {
+    pub fn stopRowRefresh(self: *Window, index: usize, request: RowRefresh, reason: enum { failed, full }) void {
+        self.entries[index].blocked_reason = request.reason;
         self.entries[index].refresh = if (reason == .full) .full else .failed;
     }
 
@@ -555,23 +599,29 @@ pub const Window = struct {
         return null;
     }
 
-    pub fn refreshRows(self: *Window, index: usize, refresh: ImageRefresh, rows: []const Entry, anchor: *Feed, layout: viewport.Layout, presentation: Presentation) Error!void {
-        const pinned = anchor.anchor == .at and anchor.anchor.at.key.item().order(refresh.key) == .eq;
+    pub fn refreshRows(self: *Window, index: usize, refresh: RowRefresh, rows: []Entry, anchor: *Feed, layout: viewport.Layout, presentation: Presentation) Error!void {
+        const pinned = anchor.anchor == .at and anchor.anchor.at.key.item().order(refresh.key.item()) == .eq;
         const caption = if (pinned) self.captionPin(index, anchor.anchor.at, rows) else null;
+        if (rows[0].error_copy) |*copy| {
+            if (self.errors.get(rows[0].key)) |prior| copy.previous_failure = prior.previous_failure;
+        }
         try self.splice(index, refresh.resident, rows);
+        if (self.low) |low| {
+            if (low.order(refresh.key) == .eq) self.low = rows[0].key;
+        }
         if (self.high) |high| {
-            if (high.item().order(refresh.key) == .eq) self.high = rows[rows.len - 1].key;
+            if (high.item().order(refresh.key.item()) == .eq) self.high = rows[rows.len - 1].key;
         }
         if (!pinned) return;
         const pin = &anchor.anchor.at;
         if (caption) |mapped| {
             pin.* = mapped;
-            const first = index + mapped.key.piece;
+            const first = index + mapped.key.piece - rows[0].key.piece;
             const entry = self.entries[first];
             const point = self.topOf(.{ .first = first, .line = mapped.line }).?;
             pin.row +|= self.tileRows(entry, entry.offset + point.offset, layout.width, presentation);
-        } else pin.key = rows[@min(pin.key.piece, rows.len - 1)].key;
-        const selected = index + pin.key.piece;
+        } else pin.key = rows[@min(pin.key.piece - refresh.key.piece, rows.len - 1)].key;
+        const selected = index + pin.key.piece - rows[0].key.piece;
         anchor.replace(self.anchored(anchor, layout, presentation)[selected]);
     }
 
@@ -737,7 +787,7 @@ pub const Window = struct {
 
     pub fn text(self: *const Window, key: Key) Text {
         const entry = self.entries[self.indexOf(key) orelse unreachable];
-        return .{ .bytes = self.document.bytes[entry.offset..][0..entry.length], .styles = self.document.styles[entry.offset..][0..entry.length] };
+        return .{ .method = entry.method, .bytes = self.document.bytes[entry.offset..][0..entry.length], .styles = self.document.styles[entry.offset..][0..entry.length] };
     }
 
     const Measurement = struct {
@@ -806,9 +856,13 @@ pub const Window = struct {
         return self.heightsWith(layout, .{});
     }
 
+    pub fn bindWidth(self: *Window, method: viewport.Method) void {
+        if (self.document.width_method != method) self.document.adoptWidthMethod(method);
+    }
+
     pub fn heightsWith(self: *Window, layout: viewport.Layout, presentation: Presentation) []const Feed.Entry {
+        self.bindWidth(layout.method);
         if (self.measuredFor(layout, presentation)) return self.dimensions[0..self.count];
-        if (self.document.width_method != layout.method) self.document.adoptWidthMethod(layout.method);
         self.measured = .{
             .revision = self.revision,
             .layout = layout,
@@ -1967,7 +2021,7 @@ pub const Window = struct {
         for (incoming, 0..) |entry, i| {
             const p = plan(entry.text);
             if (entry.key.piece == 0) if (entry.error_copy) |copy| self.errors.putAssumeCapacity(entry.key, copy);
-            self.entries[first + i] = .{ .key = entry.key, .inserted = self.revision, .offset = offset, .length = p.length, .tight = entry.tight, .ended_turn = entry.ended_turn, .message_key = entry.message_key, .has_source = entry.has_source, .at = entry.at, .joins_group = entry.joins_group, .images = entry.images, .pieces = entry.pieces, .head = if (p.head == entry.text.bytes.len) @intCast(lastLines(entry.text.bytes, entry.head_lines)) else 0 };
+            self.entries[first + i] = .{ .key = entry.key, .inserted = self.revision, .method = entry.text.method, .offset = offset, .length = p.length, .tight = entry.tight, .ended_turn = entry.ended_turn, .message_key = entry.message_key, .has_source = entry.has_source, .at = entry.at, .joins_group = entry.joins_group, .images = entry.images, .pieces = entry.pieces, .head = if (p.head == entry.text.bytes.len) @intCast(lastLines(entry.text.bytes, entry.head_lines)) else 0 };
             for (entry.messages) |target| {
                 if (target.offset >= p.head) continue;
                 self.targets[self.target_count] = .{ .point = .{ .key = entry.key, .offset = target.offset }, .target = target.target };
@@ -2024,8 +2078,8 @@ test "late image refresh follows a numbered caption across unchanged and reduced
         });
         var feed: Feed = .{};
         feed.apply(.{ .pin = .{ .key = second, .row = 1 } });
-        const refresh = window.nextImageRefresh().?;
-        const rows = [_]Entry{
+        const refresh = window.nextRowRefresh(.unicode, true).?;
+        var rows = [_]Entry{
             .{ .key = key, .pieces = pieces, .text = .{ .bytes = if (pieces == 2) "caption 41\ncaption 42\n" else "caption 41\ncaption 42\ncaption 43\n" } },
             .{ .key = second, .pieces = pieces, .text = .{ .bytes = "caption 43\nOutput\n" }, .head_lines = 1 },
         };
@@ -4016,6 +4070,7 @@ test "timer failures keep individual copy targets and count only resident links 
     var entries: [3]Entry = undefined;
     for (&entries, 1..) |*entry, n| {
         entry.* = testEntry(n * 7, "Timer update failed\n");
+        entry.text.method = .wcwidth;
         entry.ended_turn = n;
         entry.error_copy = .{
             .session = "k7m2qx".*,
@@ -4030,6 +4085,15 @@ test "timer failures keep individual copy targets and count only resident links 
     try window.append(entries[1..]);
     try testing.expectEqual(2, window.errors.get(window.entries[1].key).?.failed_updates);
     try window.prepend(entries[0..1]);
+    var feed: Feed = .{};
+    for (entries, 0..) |entry, i| {
+        const refresh = window.nextRowRefresh(.unicode, false).?;
+        var exact = entry;
+        exact.text.method = .unicode;
+        exact.error_copy.?.previous_failure = null;
+        try window.refreshRows(i, refresh, (&exact)[0..1], &feed, test_layout, .{});
+        try testing.expectEqual(3, window.errors.get(entries[2].key).?.failed_updates);
+    }
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var screen: TestScreen = .{};
@@ -4059,4 +4123,42 @@ test "timer failures keep individual copy targets and count only resident links 
     window.trim(1, 0);
     try window.append(&.{ entries[0], entries[2] });
     try testing.expectEqual(1, window.errors.get(window.entries[1].key).?.failed_updates);
+}
+
+test "late width refresh keeps the last partial piece pinned as the piece count changes" {
+    const window = try testing.allocator.create(Window);
+    defer testing.allocator.destroy(window);
+    window.initEmpty();
+    const old: Key = .{ .position = 7, .piece = 3 };
+    try window.append(&.{.{ .key = old, .pieces = 4, .text = .{ .bytes = "tail", .method = .wcwidth } }});
+    window.low = old;
+    window.high = old;
+    var anchor: Feed = .{};
+    anchor.apply(.{ .pin = .{ .key = old } });
+    const refresh = window.nextRowRefresh(.unicode, false).?;
+    const page: @import("feed_reads.zig").Policy(Key).Page = .{ .direction = .backward, .kinds = .visible, .started_from = old, .from = old, .piece = true };
+    try testing.expectEqual(refresh, window.beforeContinuation(page, .unicode).?);
+    try testing.expect(window.beforeContinuation(page, .wcwidth) == null);
+    try testing.expectEqual(1, refresh.firstPiece(2));
+    const new: Key = .{ .position = 7, .piece = 1 };
+    var rows = [_]Entry{.{ .key = new, .pieces = 2, .text = .{ .bytes = "tail", .method = .unicode } }};
+    try window.refreshRows(0, refresh, &rows, &anchor, test_layout, .{});
+    try testing.expectEqual(new, window.low.?);
+    try testing.expectEqual(new, window.high.?);
+    try testing.expectEqual(new, anchor.anchor.at.key);
+    try testing.expect(window.nextRowRefresh(.unicode, false) == null);
+    _ = window.heights(test_layout);
+    window.bindWidth(.wcwidth);
+    _ = window.heights(test_layout);
+    try testing.expectEqual(test_layout.method, window.document.width_method);
+}
+
+test "late width refresh remains eligible after an image read failed" {
+    const window = try testing.allocator.create(Window);
+    defer testing.allocator.destroy(window);
+    window.initEmpty();
+    try window.append(&.{.{ .key = .{ .position = 1 }, .text = .{ .bytes = "caption", .method = .wcwidth }, .images = .{ .mode = .labelled } }});
+    window.settleRefreshFailure(window.nextRowRefresh(.wcwidth, true).?, true);
+    try testing.expect(window.nextRowRefresh(.wcwidth, true) == null);
+    try testing.expect(window.nextRowRefresh(.unicode, true).?.reason == .width);
 }

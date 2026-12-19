@@ -1,4 +1,5 @@
 const std = @import("std");
+const part_text = @import("part_text.zig");
 const glyphs = @import("widgets/glyphs.zig");
 const text_cut = @import("text_cut.zig");
 const Caps = @import("terminal.zig").Caps;
@@ -291,7 +292,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         const whole = labelsShown(self.images, inner);
         var column: u16 = side;
         for (0..whole) |index| {
-            const tag = try std.fmt.allocPrint(ctx.arena, "[Image {d}]", .{index + 1});
+            const tag = try imageLabel(ctx.arena, index + 1);
             _ = window.child(.{ .x_off = column, .y_off = text_row - 1, .height = 1, .width = (side + inner) -| column }).printSegment(.{ .text = tag, .style = self.quiet }, .{ .wrap = .none });
             column += @intCast(tag.len + 1);
         }
@@ -318,7 +319,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
                 controls[controls_shown] = .{ .origin = .{ .row = row, .col = column }, .surface = try opener.widget().draw(ctx), .z_index = 1 };
                 controls_shown += 1;
             } else {
-                const tag = try std.fmt.allocPrint(ctx.arena, "[Image {d}]", .{index + 1});
+                const tag = try imageLabel(ctx.arena, index + 1);
                 _ = window.child(.{ .x_off = column, .y_off = row, .height = 1, .width = size.width }).printSegment(.{ .text = tag, .style = self.quiet }, .{ .wrap = .none });
             }
             const cross_column = column + size.width;
@@ -360,8 +361,13 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     return surface;
 }
 
+fn imageLabel(arena: std.mem.Allocator, number: usize) ![]const u8 {
+    return part_text.compactLabel(@intCast(number), try arena.alloc(u8, part_text.max_compact_label_bytes));
+}
+
 fn labelWidth(number: usize) usize {
-    return std.fmt.count("[Image {d}]", .{number});
+    var buf: [part_text.max_compact_label_bytes]u8 = undefined;
+    return part_text.compactLabel(@intCast(number), &buf).len;
 }
 
 fn labelsShown(count: usize, room: usize) usize {
@@ -864,6 +870,11 @@ test "the composer is a closed line box on the page ground: rounded corners, the
             try std.testing.expectEqual(2 + last_line_cells, cursor.col);
         }
     };
+}
+
+test "composer packs the tenth image only when its extra digit fits" {
+    try std.testing.expectEqual(9, labelsShown(10, 99));
+    try std.testing.expectEqual(10, labelsShown(10, 100));
 }
 
 test "composer tiles replace the labels with a thumbnail or label and a ✕ each, only with a cell size and room" {

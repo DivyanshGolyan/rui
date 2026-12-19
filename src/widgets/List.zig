@@ -9,6 +9,28 @@ pub fn firstForSelection(first: usize, selected: usize, height: u16) usize {
     return std.math.clamp(first, selected -| (height -| 1), selected);
 }
 
+pub const FixedRange = struct { first: usize, end: usize };
+
+pub fn fixedRange(first: usize, selected: usize, count: usize, height: u16) FixedRange {
+    if (count == 0) return .{ .first = 0, .end = 0 };
+    if (height == 0) {
+        const after = @min(selected +| 1, count);
+        return .{ .first = after, .end = after };
+    }
+    const start = @min(firstForSelection(first, selected, height), count -| height);
+    return .{ .first = start, .end = @min(count, start + height) };
+}
+
+test "fixed rows keep the selection visible with minimal scrolling and fill the last page" {
+    try std.testing.expectEqual(FixedRange{ .first = 0, .end = 0 }, fixedRange(4, 0, 0, 3));
+    try std.testing.expectEqual(FixedRange{ .first = 3, .end = 3 }, fixedRange(0, 2, 6, 0));
+    try std.testing.expectEqual(FixedRange{ .first = 2, .end = 5 }, fixedRange(2, 3, 6, 3));
+    try std.testing.expectEqual(FixedRange{ .first = 1, .end = 4 }, fixedRange(2, 1, 6, 3));
+    try std.testing.expectEqual(FixedRange{ .first = 2, .end = 5 }, fixedRange(0, 4, 6, 3));
+    try std.testing.expectEqual(FixedRange{ .first = 3, .end = 6 }, fixedRange(5, 5, 6, 3));
+    try std.testing.expectEqual(FixedRange{ .first = 0, .end = 2 }, fixedRange(5, 1, 2, 3));
+}
+
 pub fn List(comptime Target: type) type {
     return struct {
         const Self = @This();

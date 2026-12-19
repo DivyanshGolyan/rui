@@ -5,6 +5,7 @@ const provider_route = @import("provider_route.zig");
 const connection = @import("connection.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
+const List = @import("widgets/List.zig");
 const picker = @import("model_picker.zig");
 const picker_view = @import("model_picker_view.zig");
 const catalog = @import("model_catalog.zig");
@@ -334,17 +335,13 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     var surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
     @memset(surface.buffer, .{ .style = self.props.ground });
     if (size.width == 0 or size.height == 0) return surface;
-    var capacity = size.height - @intFromBool(self.props.show_more and indices.items.len > size.height and size.height > 1);
-    if (selected_row < self.scroll) self.scroll = selected_row;
-    if (selected_row >= self.scroll + capacity) self.scroll = selected_row - capacity + 1;
-    self.scroll = @min(self.scroll, indices.items.len -| capacity);
-    var end = @min(self.scroll + capacity, indices.items.len);
-    if (end == indices.items.len and capacity < size.height) {
-        capacity = size.height;
-        self.scroll = @min(self.scroll, indices.items.len - capacity);
-        end = indices.items.len;
+    const capacity = size.height - @intFromBool(self.props.show_more and indices.items.len > size.height and size.height > 1);
+    var range = List.fixedRange(self.scroll, selected_row, indices.items.len, capacity);
+    if (range.end == indices.items.len and capacity < size.height) {
+        range = List.fixedRange(range.first, selected_row, indices.items.len, size.height);
     }
-    const shown = indices.items[self.scroll..end];
+    self.scroll = range.first;
+    const shown = indices.items[range.first..range.end];
     var widest: usize = 0;
     for (shown) |at| widest = @max(widest, self.menu.entries[at].id.len);
     self.hits = shown;
@@ -400,8 +397,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             if (start < inset.end) paint(ctx, surface, label, @intCast(y), @intCast(start), inset.end, dim);
         }
     }
-    if (self.props.show_more and end < indices.items.len and size.height > 1) {
-        const more = try std.fmt.allocPrint(ctx.arena, "{s} {d} more", .{ if (self.props.unicode) "↓" else "v", indices.items.len - end });
+    if (self.props.show_more and range.end < indices.items.len and size.height > 1) {
+        const more = try std.fmt.allocPrint(ctx.arena, "{s} {d} more", .{ if (self.props.unicode) "↓" else "v", indices.items.len - range.end });
         paint(ctx, surface, more, size.height - 1, @min(3, size.width), size.width, self.props.quiet);
     }
     return surface;
@@ -1319,6 +1316,15 @@ test "Model choice standalone rows use all bounded space without viewport hints"
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 2 }, .cell_size = .{} };
     _ = try choice.widget().draw(ctx);
     try std.testing.expectEqual(@as(usize, 1), choice.hits.len);
+    var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    try press(&choice, &events, vaxis.Key.down);
+    const middle = try choice.widget().draw(ctx);
+    try std.testing.expectEqual(@as(usize, 1), choice.hits.len);
+    try std.testing.expectEqualStrings("1", middle.readCell(5, 1).char.grapheme);
+    const previous = choice.hits[0];
+    try press(&choice, &events, vaxis.Key.down);
+    _ = try choice.widget().draw(ctx);
+    try std.testing.expectEqualSlices(usize, &.{ previous, choice.state.focus.selected().? }, choice.hits);
     choice.props.show_more = false;
     for ([_]u16{ 0, 1, 2, 46, 140 }) |width| for (0..5) |height| {
         const drawn = try choice.widget().draw(ctx.withConstraints(.{}, .{ .width = width, .height = @intCast(height) }));

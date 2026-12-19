@@ -603,7 +603,7 @@ fn measureDiagrams(self: *Self, storage: *[diagram_feed.capacity]Diagram) []cons
     if (!self.props.caps.placesImages() or cell.width == 0 or cell.height == 0) return &.{};
     const source = self.presentation();
     const layout_now = self.layout();
-    if (self.window.document.width_method != layout_now.method) self.window.document.adoptWidthMethod(layout_now.method);
+    self.window.bindWidth(layout_now.method);
     var count: usize = 0;
     for (diagrams.retainedBlocks()) |*block| {
         const entry = self.window.retained(block.source.key) orelse continue;
