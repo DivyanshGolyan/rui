@@ -269,26 +269,23 @@ fn eventFor(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, only: ?usiz
             ctx.consumeAndRedraw();
         },
         .mouse => |mouse| {
-            switch (mouse.button) {
-                .wheel_up => self.cursor.move(self.cursorRows(), false, only),
-                .wheel_down => self.cursor.move(self.cursorRows(), true, only),
-                .left => {
-                    if (mouse.type != .press) return;
-                    for (self.targets) |target| {
-                        if (mouse.row != target.row or mouse.col < target.start or mouse.col >= target.end) continue;
-                        if (target.choice and !self.choosing()) return;
-                        try self.run(ctx, self.cursor.press(self.cursorRows(), target.index, target.choice, only));
-                        ctx.consumeAndRedraw();
-                        return;
-                    }
-                    if (self.props.overlay_choices and self.choosing()) {
-                        self.cursor.close();
-                        ctx.consumeAndRedraw();
-                    }
+            if (@import("pointer.zig").wheelDown(mouse.button)) |down| {
+                self.cursor.move(self.cursorRows(), down, only);
+            } else if (mouse.button == .left) {
+                if (mouse.type != .press) return;
+                for (self.targets) |target| {
+                    if (mouse.row != target.row or mouse.col < target.start or mouse.col >= target.end) continue;
+                    if (target.choice and !self.choosing()) return;
+                    try self.run(ctx, self.cursor.press(self.cursorRows(), target.index, target.choice, only));
+                    ctx.consumeAndRedraw();
                     return;
-                },
-                else => return,
-            }
+                }
+                if (self.props.overlay_choices and self.choosing()) {
+                    self.cursor.close();
+                    ctx.consumeAndRedraw();
+                }
+                return;
+            } else return;
             ctx.consumeAndRedraw();
         },
         else => {},

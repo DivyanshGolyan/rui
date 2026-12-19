@@ -254,18 +254,15 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     if (input == .key_press and !self.pasting and !takesKey(input.key_press)) return;
     if (input == .mouse) {
         const mouse = input.mouse;
-        switch (mouse.button) {
-            .wheel_up => self.move(false),
-            .wheel_down => self.move(true),
-            .left => {
-                if (mouse.type != .press or mouse.row < 0) return;
-                const at: usize = @intCast(mouse.row);
-                if (at >= self.hits.len or !self.hover.targets[at].contains(mouse.col, mouse.row)) return;
-                _ = self.state.update(.{ .click = self.hits[at] });
-                try self.pick(ctx);
-            },
-            else => return,
-        }
+        if (@import("widgets/pointer.zig").wheelDown(mouse.button)) |down| {
+            self.move(down);
+        } else if (mouse.button == .left) {
+            if (mouse.type != .press or mouse.row < 0) return;
+            const at: usize = @intCast(mouse.row);
+            if (at >= self.hits.len or !self.hover.targets[at].contains(mouse.col, mouse.row)) return;
+            _ = self.state.update(.{ .click = self.hits[at] });
+            try self.pick(ctx);
+        } else return;
         ctx.consumeAndRedraw();
         return;
     }
