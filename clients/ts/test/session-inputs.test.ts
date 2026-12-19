@@ -1,3 +1,4 @@
+import { configured, queued } from "./mutation-reply.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Session, Sessions, type Link } from "../src/sessions.ts";
@@ -10,7 +11,7 @@ for (const delayed of [false, true]) {
 			const { store, version, ...request } = JSON.parse(build("/ready"));
 			assert.equal(store, "/ready");
 			requests.push(request);
-			return Buffer.from(JSON.stringify({ answer: { status: "accepted", session: "k7m2qx", admission: "1" } }));
+			return Buffer.from(JSON.stringify(request.kind === "message" ? queued(request.session, request.text.value) : configured(request.session, "k7m2qx")));
 		} };
 		const session = new Session(link, "k7m2qx");
 		const options = { idempotencyKey: "first" };

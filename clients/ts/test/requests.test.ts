@@ -1,3 +1,4 @@
+import { configured } from "./mutation-reply.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -13,7 +14,7 @@ test("configuration preserves omitted, null and value states and normalizes tool
 	const link: Link = {
 		async exchange(_path, build) {
 			requests.push(JSON.parse(build("store")));
-			return Buffer.from(JSON.stringify({ answer: { status: "accepted" } }));
+			return Buffer.from(JSON.stringify(configured("session")));
 		},
 	};
 	const session = new Session(link, "session");
@@ -35,7 +36,7 @@ test("configuration preserves omitted, null and value states and normalizes tool
 test("the shared write key takes precedence over idempotencyKey", async () => {
 	const session = new Session({ async exchange(_path, build) {
 		assert.equal(JSON.parse(build("store")).key, "preferred");
-		return Buffer.from(JSON.stringify({ answer: { status: "accepted" } }));
+		return Buffer.from(JSON.stringify(configured("session")));
 	} }, "session");
 	await session.update({}, { key: "preferred", idempotencyKey: "older" });
 });
@@ -160,7 +161,7 @@ test("interrupt sends one keyed request naming the explicit target", async () =>
 	const requests: unknown[] = [];
 	const session = new Session({ async exchange(path, build) {
 		requests.push({ path, body: JSON.parse(build("store")) });
-		return Buffer.from(JSON.stringify({ answer: { status: "accepted" } }));
+		return Buffer.from(JSON.stringify({ version: WIRE_VERSION, type: "model_interruption_reply", answer: { status: "accepted", replayed: false, target: JSON.parse(build("store")).target } }));
 	} }, "session");
 	await session.interrupt({ turn: "7", operation: "19" }, { key: "saved" });
 	assert.deepEqual(requests, [{ path: "/v1/control/model-interruption", body: {
@@ -176,7 +177,7 @@ test("interrupt snapshots its explicit target before transport readiness", async
 	const session = new Session({ async exchange(_path, build) {
 		await ready;
 		request = JSON.parse(build("store"));
-		return Buffer.from(JSON.stringify({ answer: { status: "accepted" } }));
+		return Buffer.from(JSON.stringify({ version: WIRE_VERSION, type: "model_interruption_reply", answer: { status: "accepted", replayed: false, target: JSON.parse(build("store")).target } }));
 	} }, "session");
 	const target = { turn: "1", operation: "2" };
 	const pending = session.interrupt(target, { key: "saved" });
@@ -190,7 +191,7 @@ test("interrupt also uses the established idempotencyKey option", async () => {
 	const keys: string[] = [];
 	const session = new Session({ async exchange(_path, build) {
 		keys.push(JSON.parse(build("store")).key);
-		return Buffer.from(JSON.stringify({ answer: { status: "accepted" } }));
+		return Buffer.from(JSON.stringify({ version: WIRE_VERSION, type: "model_interruption_reply", answer: { status: "accepted", replayed: false, target: JSON.parse(build("store")).target } }));
 	} }, "session");
 	const target = { turn: "1", operation: "2" };
 	await session.interrupt(target, { idempotencyKey: "same" });
@@ -207,7 +208,7 @@ test("interrupt uses the last status observation without another read", async ()
 		const body = JSON.parse(build("store"));
 		assert.deepEqual(body.target, { session: "session", turn: "7", operation: "19" });
 		assert.equal(body.key, "repeat");
-		return Buffer.from(JSON.stringify({ answer: { status: "accepted" } }));
+		return Buffer.from(JSON.stringify({ version: WIRE_VERSION, type: "model_interruption_reply", answer: { status: "accepted", replayed: false, target: JSON.parse(build("store")).target } }));
 	} }, "session");
 	await session.interrupt();
 	assert.deepEqual(paths, []);
@@ -246,7 +247,7 @@ test("creation sends explicit settings without Host client defaults", async () =
 			assert.deepEqual(request.configuration.permissionMode, "ask");
 			assert.deepEqual(request.configuration.connection, undefined);
 			assert.equal(request.configuration.workspace, "/caller");
-			return Buffer.from(JSON.stringify({ answer: { status: "accepted", session: "abc123" } }));
+			return Buffer.from(JSON.stringify(configured("")));
 		},
 	};
 	assert.equal((await new Sessions(link).create(spec, { idempotencyKey: "create" })).id, "abc123");
@@ -264,7 +265,7 @@ test("model updates serialize without changing omitted settings", async () => {
 			assert.equal(request.session, "existing-session");
 			assert.equal(request.key, "change-model");
 			assert.deepEqual(request.configuration, { model: "other-model" });
-			return Buffer.from(JSON.stringify({ answer: { status: "accepted" } }));
+			return Buffer.from(JSON.stringify(configured(request.session)));
 		},
 	};
 	await new Session(link, "existing-session").update(update, { idempotencyKey: "change-model" });
@@ -282,7 +283,7 @@ test("settings resets forward null to the Host without completing omitted settin
 			assert.equal(request.session, "existing-session");
 			assert.equal(request.key, "reset-defaults");
 			assert.deepEqual(request.configuration, { effort: null, compactAt: null });
-			return Buffer.from(JSON.stringify({ answer: { status: "accepted" } }));
+			return Buffer.from(JSON.stringify(configured(request.session)));
 		},
 	};
 	await new Session(link, "existing-session").update(update, { idempotencyKey: "reset-defaults" });
@@ -314,7 +315,7 @@ test("creation can name a preset without inventing missing fields", async () => 
 			assert.deepEqual(request.configuration.tools, undefined);
 			assert.deepEqual(request.configuration.effort, null);
 			assert.deepEqual(request.configuration.outputSchema, null);
-			return Buffer.from(JSON.stringify({ answer: { status: "accepted", session: "abc123" } }));
+			return Buffer.from(JSON.stringify(configured("")));
 		},
 	};
 	await new Sessions(link).create({ preset: "review", effort: null, outputSchema: null }, { idempotencyKey: "preset" });
@@ -384,7 +385,7 @@ test("create parent is a create-only relation in the shared wire spec", async ()
     const link: Link = { async exchange(path, build) {
         assert.equal(path, "/v1/configure");
         requests.push(JSON.parse(build("store")));
-        return Buffer.from(JSON.stringify({ context: { session: "child1" }, answer: { status: "accepted", session: "child1" } }));
+        return Buffer.from(JSON.stringify(configured("")));
     } };
     const sessions = new Sessions(link);
     await sessions.create({ parent: "p4rent", model: "model-a", tools: ["bash"], permissionMode: "ask", effort: null, compactAt: 1000 }, { idempotencyKey: "child" });
@@ -424,7 +425,7 @@ test("Action promotion preserves the key and lossless saved selection", async ()
 					version: WIRE_VERSION, kind: "action_background", store: 'store"\n',
 					key: "promote", session: "session", action,
 				});
-				return Buffer.from(JSON.stringify({ answer: { status: "accepted", replayed: true, session: "session", action, action_selection: selection } }));
+				return Buffer.from(JSON.stringify({ version: WIRE_VERSION, type: "action_background_reply", answer: { status: "accepted", replayed: true, session: "session", action, action_selection: selection } }));
 			},
 		};
 		assert.deepEqual(await new Session(link, "session").backgroundAction(action, { idempotencyKey: "promote" }), selection);
@@ -447,7 +448,7 @@ test("stop Action sends the selected Session, Action and recoverable request key
 				version: WIRE_VERSION, kind: "action_stop", store: "store",
 				key: "stop-request", session: "session", action: "42",
 			});
-			return Buffer.from(JSON.stringify({ answer: { status: "accepted", action: "42", resolution_position: null } }));
+			return Buffer.from(JSON.stringify({ version: WIRE_VERSION, type: "action_stop_reply", answer: { status: "accepted", replayed: false, session: "session", action: "42", resolution_position: null } }));
 		},
 	};
 	assert.equal(await new Session(link, "session").stopAction("42", { idempotencyKey: "stop-request" }), null);
@@ -462,7 +463,7 @@ test("stop Action reports refusal and request key conflicts", async () => {
 });
 
 test("stop Action preserves the existing Resolution position", async () => {
-    const link: Link = { exchange: async () => Buffer.from(JSON.stringify({ answer: { status: "accepted", action: "42", resolution_position: "9007199254740993" } })) };
+    const link: Link = { exchange: async () => Buffer.from(JSON.stringify({ version: WIRE_VERSION, type: "action_stop_reply", answer: { status: "accepted", replayed: false, session: "session", action: "42", resolution_position: "9007199254740993" } })) };
     assert.equal(await new Session(link, "session").stopAction("42"), "9007199254740993");
 });
 

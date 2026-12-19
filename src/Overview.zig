@@ -6536,15 +6536,44 @@ test "App overview list press follows only after the open child settles and open
     try std.testing.expect(!ctx.quit);
 }
 
+fn testWidgetOrigin(surface: vxfw.Surface, target: vxfw.Widget, from: vxfw.RelativePoint) ?vxfw.RelativePoint {
+    if (surface.widget.eql(target)) return from;
+    for (surface.children) |child| {
+        if (testWidgetOrigin(child.surface, target, .{ .row = from.row + child.origin.row, .col = from.col + child.origin.col })) |found| return found;
+    }
+    return null;
+}
+
+test "modified clicks mark without opening a chat across the overflow threshold" {
+    for ([_]bool{ false, true }) |shift| for ([_]u16{ 7, 8 }) |height| {
+        const rig = try openListed();
+        defer rig.close();
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var ctx = rig.context();
+        defer ctx.cmds.deinit(std.testing.allocator);
+        const dc: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = height }, .cell_size = .{} };
+        const frame = try rig.overview.root.widget().draw(dc);
+        const list = &rig.overview.app_sessions;
+        try std.testing.expectEqual(height == 7, list.shown.end < listed_references.len);
+        const origin = testWidgetOrigin(frame, list.widget(), .{ .row = 0, .col = 0 }) orelse return error.NoList;
+        const span = for (list.shown_at) |s| {
+            if (s.target != null and s.target.? == .open) break s;
+        } else return error.NoRow;
+        var mouse: vaxis.Mouse = .{ .col = @intCast(origin.col + 5), .row = @intCast(origin.row + span.row), .button = .left, .type = .press, .mods = .{ .ctrl = !shift, .shift = shift } };
+        try app_events.mouse(&ctx, frame, mouse);
+        try std.testing.expect(ctx.consume_event);
+        mouse.type = .release;
+        try app_events.mouse(&ctx, frame, mouse);
+        try std.testing.expect(rig.overview.state.marked(span.target.?.open));
+        try std.testing.expect(!rig.overview.state.carrying());
+        try std.testing.expect(rig.overview.root.switching == null);
+        try std.testing.expect(rig.overview.confirmation.task.thread == null);
+    };
+}
+
 test "a chat row pressed in the list and released on the Archived tab archives it, and a release off every list does not" {
     const Find = struct {
-        fn originOf(surface: vxfw.Surface, target: vxfw.Widget, from: vxfw.RelativePoint) ?vxfw.RelativePoint {
-            if (surface.widget.eql(target)) return from;
-            for (surface.children) |child| {
-                if (originOf(child.surface, target, .{ .row = from.row + child.origin.row, .col = from.col + child.origin.col })) |found| return found;
-            }
-            return null;
-        }
         fn cell(rig: *Rig, arena: std.mem.Allocator, width: u16, what: union(enum) { row: view.Reference, archived }) !struct { frame: vxfw.Surface, col: u16, row: u16 } {
             var tab: ?struct { col: u16, row: u16 } = null;
             if (what == .archived) {
@@ -6559,7 +6588,7 @@ test "a chat row pressed in the list and released on the Archived tab archives i
             const frame = try rig.overview.root.widget().draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = width, .height = 30 }, .cell_size = .{} });
             switch (what) {
                 .row => |reference| {
-                    const list = originOf(frame, rig.overview.app_sessions.widget(), .{ .row = 0, .col = 0 }).?;
+                    const list = testWidgetOrigin(frame, rig.overview.app_sessions.widget(), .{ .row = 0, .col = 0 }).?;
                     for (rig.overview.app_sessions.shown_at) |span| if (span.target) |target| {
                         if (target == .open and std.mem.eql(u8, &target.open, &reference)) return .{ .frame = frame, .col = @intCast(list.col + 4), .row = @intCast(list.row + span.row) };
                     };

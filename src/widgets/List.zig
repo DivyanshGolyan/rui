@@ -99,6 +99,7 @@ pub fn List(comptime Target: type) type {
         wheel_row: ?i16 = null,
         edges: ?Edges = null,
         on_press: ?Press = null,
+        modifiedTargetFn: ?*const fn (Target, vaxis.Mouse) ?Target = null,
         on_pointer: ?Pointer = null,
         base_style: vaxis.Style = .{},
         kept: bool = false,
@@ -146,7 +147,7 @@ pub fn List(comptime Target: type) type {
                 const press = self.on_press orelse return;
                 const span = self.spanAt(mouse) orelse self.edgeAt(mouse) orelse return;
                 const alternate = mouse.button == .right or mouse.mods.alt;
-                const target = if (alternate) span.alternate_target orelse return else targetIn(span, mouse.col) orelse return;
+                const target = if (alternate) span.alternate_target orelse return else self.primaryTarget(span, mouse) orelse return;
                 ctx.consume_event = true;
                 return press.pressed(press.userdata, ctx, target);
             }
@@ -178,6 +179,13 @@ pub fn List(comptime Target: type) type {
             if (mouse.col < 0 or mouse.col >= size.width) return null;
             for (self.edge_spans) |maybe| if (maybe) |span| if (mouse.row == span.row) return span;
             return null;
+        }
+
+        fn primaryTarget(self: *const Self, span: Span, mouse: vaxis.Mouse) ?Target {
+            if (self.modifiedTargetFn) |modify| {
+                if (span.target) |target| if (modify(target, mouse)) |modified| return modified;
+            }
+            return targetIn(span, mouse.col);
         }
 
         fn targetIn(span: Span, col: i16) ?Target {
