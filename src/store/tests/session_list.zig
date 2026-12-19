@@ -1023,7 +1023,7 @@ test "SH-110 a changed page of eight changed Sessions takes its pass budget on e
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
-            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            if (converted) try @import("../history.zig").openBeforeMail(case, &storage, &tmp) else try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
@@ -1033,7 +1033,6 @@ test "SH-110 a changed page of eight changed Sessions takes its pass budget on e
                 var command = try completeConfiguration(try std.fmt.bufPrint(&key, "changed-passes-{d}", .{index}), "", workspace, "model");
                 try std.testing.expect(try storage.configure(&command, .{}) == .accepted);
             }
-            if (converted) try store_testing.convertMail(&storage);
             var meter: RoundMeter = .{ .storage = &storage };
             meter.start();
             const page = try TestingListing.read(&storage, &tmp, .{ .since = since });

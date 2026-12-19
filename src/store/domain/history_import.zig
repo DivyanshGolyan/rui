@@ -115,11 +115,11 @@ pub const BeginAnswer = union(enum) {
 };
 
 const ImportSession = struct { session: rsql.SessionHead, has_input: bool, next_import_id: rsql.Positive };
-const session_facts = SessionFacts(false);
-fn SessionFacts(comptime local: bool) type {
+const session_facts = SessionFacts();
+fn SessionFacts() type {
     return rsql.Read(.{
         .sql = "SELECT " ++ rsql.session_head_columns ++ "," ++
-            "(EXISTS(SELECT 1 FROM admission a WHERE a.session_ref=s.session_ref) OR " ++ @import("session_obligation.zig").hasChildrenSql(local) ++ ") AS has_input," ++
+            "(EXISTS(SELECT 1 FROM admission a WHERE a.session_ref=s.session_ref) OR " ++ @import("session_obligation.zig").hasChildrenSql() ++ ") AS has_input," ++
             "(SELECT COALESCE(MAX(import_id),0)+1 FROM session) AS next_import_id " ++
             "FROM session s JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE s.session_ref=?1",
         .Args = struct { session: []const u8 },
@@ -186,7 +186,7 @@ pub const Begin = struct {
     pub fn step(t: *Begin, r: *transition.Round(Begin), ran: ?rounds.At) !transition.Next(Begin) {
         const input = t.input;
         if (ran == null) {
-            if (r.usesSessionMail()) r.read(SessionFacts(true), .{ .session = input.session }, &t.session) else r.read(session_facts, .{ .session = input.session }, &t.session);
+            r.read(session_facts, .{ .session = input.session }, &t.session);
             r.read(by_source, .{ .system = input.source.system, .id = input.source.id, .session = input.session, .version = input.source.version, .transcript_version = input.transcript_version }, &t.source_bound);
             r.read(by_session, .{ .session = input.session }, &t.session_bound);
             return .{ .round = .facts };

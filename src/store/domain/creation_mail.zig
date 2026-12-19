@@ -11,7 +11,7 @@ const content = @import("content.zig");
 const parts = @import("content_parts.zig");
 const codec = @import("frozen_creation.zig");
 const mail = @import("mail.zig");
-const Children = @import("peer.zig").Children;
+const Children = @import("session_child.zig").Children;
 const turn = @import("turn.zig");
 
 const check_handles = rsql.Read(.{

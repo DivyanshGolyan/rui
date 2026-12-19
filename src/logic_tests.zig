@@ -277,7 +277,6 @@ const cores = .{
     .{ "lifecycle_measurement.zig", @import("lifecycle_measurement.zig") },
     .{ "line.zig", @import("line.zig") },
     .{ "line_wire.zig", @import("line_wire.zig") },
-    .{ "link_probe.zig", @import("link_probe.zig") },
     .{ "listing_refresh.zig", @import("listing_refresh.zig") },
     .{ "listing_slot.zig", @import("listing_slot.zig") },
     .{ "markdown_link.zig", @import("markdown_link.zig") },

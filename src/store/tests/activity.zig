@@ -2412,13 +2412,13 @@ test "reasoning cursors cross sparse and private packed pages in both directions
     }.run);
 }
 
-test "approval mail places Activity and relays once across rollback and reopen before acknowledgment" {
+test "approval mail binds the parent decision across reopen and relay" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
-            try store_testing.legacyStore(case, &storage, &tmp, std.testing.io);
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const root = try configureTestSession(&storage, "approval-root");
             const parent = try configureTestSession(&storage, "approval-parent");
@@ -2427,56 +2427,33 @@ test "approval mail places Activity and relays once across rollback and reopen b
             try store_testing.attach(&storage, parent.slice(), child.slice());
             try submitTestMessage(&storage, &tmp, "approval-input", "approval-input", child.slice(), "propose");
             const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try store_testing.drainPeerMail(&storage);
             try settleTwoActionsForTesting(&storage, &tmp, binding, "approval-actions");
-            const direct = (try storage.nextDelivery()).?;
-            try std.testing.expectEqual(.approval, direct.row.kind);
-            try std.testing.expectEqualStrings(child.slice(), direct.row.sender_ref.slice());
-            try std.testing.expectEqualStrings(parent.slice(), direct.target());
-            try std.testing.expectEqualDeep(direct.row.sender_ref, direct.row.origin_ref);
-            try std.testing.expectEqual(direct.row.sender_seq, direct.row.origin_seq);
-            try std.testing.expect(direct.row.since == null);
-            try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox", .{}));
-            try std.testing.expectEqual(2, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE kind='approval' AND answer IS NULL", .{}));
-            try std.testing.expectError(error.InjectedCommitFailure, storage.receiveApproval(&direct, .{ .before_commit = true }));
+            var driver: @import("mail.zig").Driver = .{ .storage = &storage };
+            defer driver.queue.deinit(std.testing.allocator);
+            var tree: @import("../domain/tree_mail.zig").Hook = .{};
+            try std.testing.expectEqual(1, try driver.discover());
+            try std.testing.expectError(error.InjectedCommitFailure, driver.deliver(&tree, false, .{ .before_commit = true }));
             try storage.close();
-            try store_testing.legacyStore(case, &storage, &tmp, std.testing.io);
-            try std.testing.expect(try storage.readReceipt(&direct) == null);
-            try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE sender_ref=?1", .{parent.slice()}));
-            try std.testing.expectEqual(.applied, try storage.receiveApproval(&direct, .{}));
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox", .{}));
+            try std.testing.expectEqual(2, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_mail WHERE kind='approval' AND delivered IS NULL", .{}));
+            try std.testing.expectEqual(1, try driver.deliver(&tree, true, .{}));
             const placed = try store_core.activityPageForTesting(&storage, .{ .session = parent, .kinds = .initOne(.approval_requested) });
             try std.testing.expectEqual(1, placed.count);
-            try std.testing.expectEqual(direct.row.cause_position.get(), placed.items[0].value.approval_requested.action);
             try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
-            var deny: protocol.PermissionDecisionCommand = .{ .session = parent, .action_id = direct.row.cause_position.get() };
+            var deny: protocol.PermissionDecisionCommand = .{ .session = parent, .action_id = placed.items[0].value.approval_requested.action };
             try deny.key.set("approval-before-ack");
             try std.testing.expect(storage.decidePermission(&deny, .{}) == .accepted);
             try storage.close();
-            try store_testing.legacyStore(case, &storage, &tmp, std.testing.io);
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             try std.testing.expect(storage.decidePermission(&deny, .{}).accepted.replayed);
-            const retry = (try storage.nextDeliveryOnPair(direct.address())).?;
-            try std.testing.expectEqual(.replayed, try storage.receiveApproval(&retry, .{}));
-            try std.testing.expect(try storage.acknowledgeDelivery(&retry, .{}));
-            const relay = (try storage.nextDeliveryOnPair(.{
-                .sender = direct.row.target_ref,
-                .sender_seq = direct.row.target_seq,
-                .target = try .from(root.slice()),
-                .target_seq = try store_testing.queryU64(&storage, "SELECT birth_id FROM session WHERE session_ref=?1", .{root.slice()}),
-                .id = try store_testing.queryU64(&storage, "SELECT outbox_id FROM session_outbox WHERE sender_ref=?1", .{parent.slice()}),
-            })).?;
-            try std.testing.expectEqual(.approval, relay.row.kind);
-            try std.testing.expectEqualStrings(root.slice(), relay.target());
-            try std.testing.expectEqualStrings(parent.slice(), relay.row.sender_ref.slice());
-            try std.testing.expectEqual(direct.row.target_seq, relay.row.sender_seq);
-            try std.testing.expectEqualDeep(direct.row.origin_ref, relay.row.origin_ref);
-            try std.testing.expectEqual(direct.row.origin_seq, relay.row.origin_seq);
-            try std.testing.expectEqual(direct.row.cause_position, relay.row.cause_position);
             try store_testing.drainPeerMail(&storage);
             deny.session = root;
             try std.testing.expect(storage.decidePermission(&deny, .{}) == .conflict);
             try deny.key.set("approval-after-relay");
             try std.testing.expectEqual(.action_not_pending, storage.decidePermission(&deny, .{}).rejected.code);
-            try std.testing.expectEqual(4, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE kind='approval' AND position IS NOT NULL AND outcome='applied'", .{}));
-            try std.testing.expectEqual(4, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_outbox WHERE kind='approval' AND answer=1 AND since IS NULL", .{}));
+            try std.testing.expectEqual(4, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE kind='approval' AND frame_content_id IS NOT NULL", .{}));
         }
     }.run);
 }

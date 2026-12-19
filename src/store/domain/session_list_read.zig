@@ -72,7 +72,7 @@ pub const list_failures = .{
     .{ workspace_key, error.SessionReadFailed },
     .{ list_rows, error.SessionReadFailed },
     .{ changed_ancestors, error.SessionReadFailed },
-    .{ local_descendant_work, error.SessionReadFailed },
+    .{ descendant_work, error.SessionReadFailed },
 } ++ report_domain.work_rows_failures;
 
 fn runList(a: anytype) !void {
@@ -620,8 +620,8 @@ fn clockColumnsSql(comptime session: []const u8) []const u8 {
         "AND pending.approval_position IS NOT NULL AND pending.authorized=0 AND pending.resolution_code IS NULL)) AS clock_approval_left_at";
 }
 
-pub const descendant_work_source = descendantWorkSource(false);
-fn descendantWorkSource(comptime local: bool) []const u8 {
+pub const descendant_work_source = descendantWorkSource();
+fn descendantWorkSource() []const u8 {
     return "WITH RECURSIVE descendants(origin,root_creator,session_ref,workspace_digest,workspace) AS (" ++
         "SELECT session.session_ref,session.creator_ref,session.session_ref,session.workspace_digest,session.workspace FROM session " ++
         "WHERE session.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8) AND (?9 IS NULL OR (session.workspace_digest=?10 AND session.workspace=?9))" ++ archive_membership.filterSql("session", "?11") ++
@@ -630,11 +630,10 @@ fn descendantWorkSource(comptime local: bool) []const u8 {
         "WHERE 1=1" ++ archive_membership.filterSql("session", "?11") ++ ") " ++
         "SELECT member.origin,work_session.session_ref,work_session.created_at," ++ clockColumnsSql("work_session.session_ref") ++
         ",(member.root_creator IS NOT NULL AND member.session_ref=member.root_creator) AS cycle," ++
-        report_domain.workColumns(local) ++ " " ++
+        report_domain.workColumns() ++ " " ++
         "FROM descendants member JOIN session work_session ON work_session.session_ref=member.session_ref " ++
         report_domain.work_joins ++ "WHERE member.session_ref<>member.origin";
 }
-const local_descendant_work = rsql.Read(.{ .sql = descendantWorkSource(true), .Args = descendant_work.Args, .Row = descendant_work.Row, .cardinality = .each, .compound = true });
 pub const descendant_work = rsql.Read(.{
     .sql = descendant_work_source,
     .Args = struct {
@@ -811,7 +810,7 @@ noinline fn readRows(a: anytype, request: *const session_list.ListSessions, scra
     subtree.failure = null;
     if (references.len != 0) {
         const args = try subtreeArgs(request, references);
-        if (a.usesSessionMail()) a.readEach(local_descendant_work, args, std.math.maxInt(u64), subtree) else a.readEach(descendant_work, args, std.math.maxInt(u64), subtree);
+        a.readEach(descendant_work, args, std.math.maxInt(u64), subtree);
     }
     for (references, works) |*reference, *work| work.* = .{ .session = reference };
     try scratch.work_rows.queue(a, works);

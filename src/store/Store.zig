@@ -1,4 +1,3 @@
-const peer = @import("domain/peer.zig");
 const store_slice = @import("../store_slice.zig");
 const std = @import("std");
 const mail_ready = @import("mail_ready.zig");
@@ -24,7 +23,6 @@ const content_custody = @import("../content_custody.zig");
 const command_input = @import("../command_input.zig");
 const retry_policy = @import("../retry_policy.zig");
 const change_ring = @import("../change_ring.zig");
-const link_probe = @import("../link_probe.zig");
 const Guarded = @import("../guarded.zig").Guarded;
 const action_domain = @import("domain/action.zig");
 const action_task_domain = @import("domain/action_task.zig");
@@ -34,7 +32,6 @@ const import_result = @import("domain/import_result.zig");
 const app_call_domain = @import("domain/app_call.zig");
 const app_call_steps = @import("domain/app_call_steps.zig");
 const action_control_domain = @import("domain/action_control.zig");
-const creation_domain = @import("domain/creation.zig");
 const command_domain = @import("domain/command.zig");
 const configuration_domain = @import("domain/configuration.zig");
 const skills_domain = @import("domain/skills.zig");
@@ -76,7 +73,6 @@ const ActionAttemptAdmission = action_domain.ActionAttemptAdmission;
 const ActionAttemptBinding = action_domain.ActionAttemptBinding;
 const AgentStart = command_domain.AgentStart;
 const CoreActionInput = action_domain.CoreActionInput;
-const forward_domain = @import("domain/forward.zig");
 const CoreWork = action_domain.CoreWork;
 const ActionResolutionCode = action_domain.ActionResolutionCode;
 const ActionSettlement = action_domain.ActionSettlement;
@@ -148,7 +144,6 @@ pub const Store = struct {
     instance: [16]u8 = undefined,
     testing_content_work: if (@import("builtin").is_test) TestingContentWork else void = if (@import("builtin").is_test) .{} else {},
     testing_report_uses: if (@import("builtin").is_test) u8 else void = if (@import("builtin").is_test) 0 else {},
-    testing_legacy_mail: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
     testing_head_oracle: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) true else {},
 
     pub fn servedSet(self: *Store) *provider_route.Served {
@@ -198,10 +193,6 @@ pub const Store = struct {
 
     pub fn pollMail(self: *Store, binder: ?Binder, faults: Faults) !bool {
         return self.mail.poll(self, binder, null, faults);
-    }
-
-    pub fn usesSessionMail(self: *const Store) bool {
-        return !@import("builtin").is_test or !self.testing_legacy_mail;
     }
 
     pub fn testingAccessPasses(self: *const Store) *u64 {
@@ -713,12 +704,10 @@ pub const Store = struct {
     }
 
     pub fn close(self: *Store) !void {
-        const already_fenced = self.isFenced();
         var failure: ?error{ StoreFenced, StoreCloseFailed } = null;
-        self.closeGroup() catch |err| {
-            if (!already_fenced) failure = err;
-        };
+        const group = if (self.isFenced()) {} else self.closeGroup();
         self.queue().closing();
+        const lost_group = self.loss().lost_group;
         self.syncer().stop();
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         for (&owned.lanes) |*lane| lane.close() catch |err| {
@@ -727,10 +716,11 @@ pub const Store = struct {
         destroyRing(self.changes);
         self.* = undefined;
         if (failure) |err| return err;
+        group catch return error.StoreCloseFailed;
+        if (lost_group) return error.StoreCloseFailed;
     }
 
     fn peerCommitted(self: *Store) void {
-        self.identities().peer_mail.wrote();
         if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
     }
 
@@ -810,6 +800,7 @@ pub const Store = struct {
         const self = lane.host;
         rewindLost(lane);
         if (self.isFenced()) return error.StoreFenced;
+        self.loss().lost_group = false;
         self.loss().redo.store(false, .release);
     }
 
@@ -922,7 +913,6 @@ pub const Store = struct {
         executor.apply(.none);
         executor.endTransaction();
         const values = self.identities();
-        values.peer_mail.forget();
         lane.shard.forgetEmptyMail();
         values.survey.kept = .none;
         lane.ready.distrust();
@@ -1325,7 +1315,7 @@ pub const Store = struct {
         const self = lane.host;
         var cancel_batch: command_domain.CancellationBatch = undefined;
         const result = transition.apply(lane, command_domain.StopSession, .ofStop(command, &cancel_batch), faults) catch return .infrastructure_failure;
-        return self.noteControl(result.reply);
+        return self.noteControl(result);
     }
 
     pub fn retrySession(self: *Store, command: *const command_input.SessionRetryCommand, faults: Faults) SessionRetryReply {
@@ -1353,195 +1343,6 @@ pub const Store = struct {
         const self = lane.host;
         var cancel_batch: command_domain.CancellationBatch = undefined;
         return self.noteControl(transition.apply(lane, command_domain.ArchiveSession, .{ .command = command, .scratch = &cancel_batch }, faults) catch .infrastructure_failure);
-    }
-
-    const ReceiveCreate = command_domain.ReceiveCreate;
-    const CreateMode = union(enum) { receive, abort, delivery: u64 };
-
-    pub fn receiveCreate(self: *Store, key: creation_domain.Key, faults: Faults) ReceiveCreate.Result {
-        return self.decideCreate(key, .receive, faults);
-    }
-
-    pub fn receiveCreateMail(self: *Store, mail: *const peer.Envelope, faults: Faults) peer.Receipt {
-        const key = command_domain.CreateIdentity.mailKey(mail) catch return .infrastructure_failure;
-        return switch (self.decideCreate(key, .{ .delivery = mail.row.cause_position.get() }, faults)) {
-            .applied => .applied,
-            .replayed, .aborted => .replayed,
-            .infrastructure_failure => .infrastructure_failure,
-        };
-    }
-
-    pub fn abortCreate(self: *Store, key: creation_domain.Key, faults: Faults) ReceiveCreate.Result {
-        return self.decideCreate(key, .abort, faults);
-    }
-
-    fn decideCreate(self: *Store, key: creation_domain.Key, mode: CreateMode, faults: Faults) ReceiveCreate.Result {
-        var arena: std.heap.ArenaAllocator = .init(std.heap.c_allocator);
-        defer arena.deinit();
-        const input = self.prepareCreate(key, mode, arena.allocator()) catch return .infrastructure_failure;
-        return self.writeCreate(input, faults);
-    }
-
-    fn discoverCreate(self: *Store, inquiry: creation_domain.Inquiry) !command_domain.CreateDiscovery {
-        return self.queue().run(discoverCreateHeld, self.bind(), .{inquiry});
-    }
-
-    fn discoverCreateHeld(lane: *Lane, inquiry: creation_domain.Inquiry) !command_domain.CreateDiscovery {
-        const self = lane.host;
-        if (self.queue().defers()) try settleHeld(lane, .settle);
-        const entry = try enter(lane, .none);
-        defer entry.release();
-        var access: EdgeReadAccess = .open(&entry);
-        defer access.deinit();
-        return entry.finish(Ordinary.none, command_domain.CreateDiscovery.read(&access, self.io, inquiry));
-    }
-
-    fn prepareCreate(self: *Store, key: creation_domain.Key, mode: CreateMode, arena: std.mem.Allocator) !ReceiveCreate.Input {
-        return self.queue().run(prepareCreateHeld, self.bind(), .{ key, mode, arena });
-    }
-
-    fn prepareCreateHeld(lane: *Lane, key: creation_domain.Key, mode: CreateMode, arena: std.mem.Allocator) !ReceiveCreate.Input {
-        const self = lane.host;
-        if (self.queue().defers()) try settleHeld(lane, .settle);
-        const entry = try enter(lane, .none);
-        defer entry.release();
-        return entry.finish(Ordinary.none, prepareCreateOn(&entry, key, mode, arena));
-    }
-
-    fn prepareCreateOn(entry: *const Entry, key: creation_domain.Key, mode: CreateMode, arena: std.mem.Allocator) !ReceiveCreate.Input {
-        const identity = try arena.create(command_domain.CreateIdentity);
-        identity.key = key;
-        {
-            var access: EdgeReadAccess = .open(entry);
-            defer access.deinit();
-            try creation_domain.readCommand(&access, key, &identity.command, null);
-            try access.run();
-            if (mode == .delivery) try identity.checkCause(mode.delivery);
-        }
-        {
-            var access: EdgeReadAccess = .open(entry);
-            defer access.deinit();
-            if (try identity.hasReceipt(&access)) return .{ .identity = identity, .operation = .replay };
-        }
-        if (mode == .abort) return .{ .identity = identity, .operation = .abort };
-        var access: EdgeReadAccess = .open(entry);
-        defer access.deinit();
-        const payload = try creation_domain.freeze(&access, arena, key, &identity.command);
-        return .{ .identity = identity, .operation = .{ .install = payload } };
-    }
-
-    fn writeCreate(self: *Store, input: ReceiveCreate.Input, faults: Faults) ReceiveCreate.Result {
-        return self.queue().write(receiveCreateHeld, self.bind(), .{ input, faults });
-    }
-
-    fn receiveCreateHeld(lane: *Lane, input: ReceiveCreate.Input, faults: Faults) ReceiveCreate.Result {
-        return transition.apply(lane, ReceiveCreate, input, faults) catch .infrastructure_failure;
-    }
-
-    pub const CreateForTesting = if (@import("builtin").is_test) struct {
-        pub const discover = discoverCreate;
-        pub const prepare = prepareCreate;
-        pub const write = writeCreate;
-    } else void;
-
-    pub fn receiveStop(self: *Store, mail: *const peer.Envelope, faults: Faults) peer.Receipt {
-        std.debug.assert(mail.row.kind == .stop);
-        if (self.queue().run(stopBlockedHeld, self.bind(), .{mail}) catch return .infrastructure_failure) return .deferred;
-        return self.queue().write(receiveStopHeld, self.bind(), .{ mail, faults });
-    }
-
-    fn stopBlockedHeld(lane: *Lane, mail: *const peer.Envelope) !bool {
-        const self = lane.host;
-        if (self.queue().defers()) try settleHeld(lane, .settle);
-        const entry = try enter(lane, .none);
-        defer entry.release();
-        var access: EdgeReadAccess = .open(&entry);
-        defer access.deinit();
-        return entry.finish(Ordinary.none, self.identities().discovery.deferStop(&access, mail));
-    }
-
-    fn receiveStopHeld(lane: *Lane, mail: *const peer.Envelope, faults: Faults) peer.Receipt {
-        const self = lane.host;
-        var cancel_batch: command_domain.CancellationBatch = undefined;
-        const result = transition.apply(lane, command_domain.StopSession, .{
-            .scratch = &cancel_batch,
-            .key = mail.key.slice(),
-            .session = mail.target(),
-            .digest = command_domain.mailDigest(mail),
-            .incoming = mail,
-        }, faults) catch return .infrastructure_failure;
-        return switch (result) {
-            .receipt_replayed => .replayed,
-            .reply => |reply| switch (self.noteControl(reply)) {
-                .accepted => .applied,
-                .rejected => .gone,
-                .conflict => .conflict,
-                .infrastructure_failure => .infrastructure_failure,
-            },
-        };
-    }
-
-    pub fn acknowledgeDelivery(self: *Store, mail: *const peer.Envelope, faults: Faults) !bool {
-        const receipt = try self.readReceipt(mail) orelse return false;
-        return self.recordReceipt(receipt, faults);
-    }
-
-    const Ack = command_domain.AcknowledgeDelivery;
-
-    pub fn finishCreate(self: *Store, mail: *const peer.Envelope, configuration: ?*command_reply.CreationConfiguration, faults: Faults) !?command_domain.CreationResult {
-        var projection: command_domain.CreateProjection = .{ .configuration = configuration };
-        const receipt = try self.queue().run(readReceiptHeld, self.bind(), .{ mail, &projection }) orelse return null;
-        if (try self.completeReceipt(receipt, faults) == .verify_create) switch (projection.result) {
-            .configure => |*reply| reply.replayed = true,
-            .message => |*reply| reply.replayed = true,
-            .agent, .aborted => {},
-        };
-        return projection.result;
-    }
-
-    pub fn readReceipt(self: *Store, mail: *const peer.Envelope) !?Ack.Input {
-        return self.queue().run(readReceiptHeld, self.bind(), .{ mail, null });
-    }
-
-    pub fn recordReceipt(self: *Store, receipt: Ack.Input, faults: Faults) !bool {
-        return try self.completeReceipt(receipt, faults) != .deferred;
-    }
-
-    fn completeReceipt(self: *Store, receipt: Ack.Input, faults: Faults) !Ack.Result {
-        const result = try self.queue().write(recordReceiptHeld, self.bind(), .{ receipt, faults });
-        if (receipt.mail.row.kind == .create) try self.settle();
-        if (result == .verify_create) try self.queue().run(verifyCreateHeld, self.bind(), .{&receipt});
-        return result;
-    }
-
-    fn readReceiptHeld(lane: *Lane, mail: *const peer.Envelope, projection: ?*command_domain.CreateProjection) !?Ack.Input {
-        const self = lane.host;
-        if (mail.row.kind == .stop and try stopBlockedHeld(lane, mail)) return null;
-        if (mail.row.kind == .create and self.queue().defers()) try settleHeld(lane, .settle);
-        const entry = try enter(lane, .none);
-        defer entry.release();
-        var access: EdgeReadAccess = .open(&entry);
-        defer access.deinit();
-        if (mail.row.kind == .approval) {
-            const reply = try entry.finish(Ordinary.none, forward_domain.readReceipt(&access, mail)) orelse return null;
-            return .{ .mail = mail, .reply = reply };
-        }
-        return entry.finish(Ordinary.none, Ack.readReceipt(&access, mail, projection));
-    }
-
-    fn recordReceiptHeld(lane: *Lane, receipt: Ack.Input, faults: Faults) !Ack.Result {
-        const self = lane.host;
-        const result = try transition.apply(lane, Ack, receipt, faults);
-        if (result == .deferred) self.identities().discovery.skipPairOnce(receipt.mail);
-        return result;
-    }
-
-    fn verifyCreateHeld(lane: *Lane, receipt: *const Ack.Input) !void {
-        const entry = try enter(lane, .none);
-        defer entry.release();
-        var access: EdgeReadAccess = .open(&entry);
-        defer access.deinit();
-        return entry.finish(Ordinary.none, Ack.verifyCreate(&access, receipt));
     }
 
     pub fn interruptModel(
@@ -2626,49 +2427,6 @@ pub const Store = struct {
         return transition.apply(lane, app_call_steps.ExpireOne, .{ .now_ms = now_ms }, faults);
     }
 
-    pub fn receiveEnding(self: *Store, mail: *const peer.Envelope, captured: ?*const skills_domain.MessageCapture, faults: Faults) !peer.Receipt {
-        switch (mail.row.kind) {
-            .ending, .input, .event, .owed => {},
-            .stop, .message, .create, .approval => return error.CorruptStore,
-        }
-        return self.queue().write(receiveEndingHeld, self.bind(), .{ mail, captured, faults });
-    }
-
-    fn receiveEndingHeld(lane: *Lane, mail: *const peer.Envelope, captured: ?*const skills_domain.MessageCapture, faults: Faults) !peer.Receipt {
-        const self = lane.host;
-        const receipt = try transition.apply(lane, command_domain.DeliverChildEnding, .{ .mail = mail, .captured = captured }, faults);
-        if (receipt == .deferred) self.identities().discovery.skipPairOnce(mail);
-        return receipt;
-    }
-
-    pub fn approvalOrigin(self: *Store, session: []const u8, action: u64) !?u64 {
-        return self.queue().run(approvalOriginHeld, self.bind(), .{ session, action });
-    }
-
-    fn approvalOriginHeld(lane: *Lane, session: []const u8, action: u64) !?u64 {
-        try settleDeferred(lane);
-        const entry = try enter(lane, .none);
-        defer entry.release();
-        var access: EdgeReadAccess = .open(&entry);
-        defer access.deinit();
-        var found: forward_domain.origin.Result = null;
-        access.read(forward_domain.origin, .{ .session = session, .action = action }, &found);
-        try entry.finish(Ordinary.none, access.run());
-        return if (found) |row| row.birth_id else null;
-    }
-
-    pub fn receiveApproval(self: *Store, mail: *const peer.Envelope, faults: Faults) !peer.Receipt {
-        if (mail.row.kind != .approval) return error.CorruptStore;
-        const birth = try self.approvalOrigin(mail.row.origin_ref.slice(), mail.row.cause_position.get());
-        const receipt = try self.queue().write(receiveApprovalHeld, self.bind(), .{ mail, birth, faults });
-        if (self.queue().defers()) try self.settle();
-        return receipt;
-    }
-
-    fn receiveApprovalHeld(lane: *Lane, mail: *const peer.Envelope, birth: ?u64, faults: Faults) !peer.Receipt {
-        return transition.apply(lane, forward_domain.Receive, .{ .mail = mail, .origin_birth = birth }, faults);
-    }
-
     pub fn dispatchWork(self: *Store, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
         return self.queue().run(dispatchWorkHeld, self.bind(), .{ paused, capacity });
     }
@@ -2732,39 +2490,6 @@ pub const Store = struct {
         return lane.ready.catchUp(&lane.reading, reader, self.servedSet(), changes, if (touching) &lane.shard.touched else null, committed);
     }
 
-    pub fn nextDelivery(self: *Store) !?peer.Envelope {
-        return self.nextDeliveryOnPair(null);
-    }
-
-    pub fn nextDeliveryOnPair(self: *Store, address: ?peer.Address) !?peer.Envelope {
-        var mail: ?peer.Envelope = null;
-        try self.queue().run(nextDeliveryHeld, self.bind(), .{ address, &mail });
-        return mail;
-    }
-
-    fn nextDeliveryHeld(lane: *Lane, address: ?peer.Address, out: *?peer.Envelope) !void {
-        const self = lane.host;
-        const entry = try enter(lane, .none);
-        defer entry.release();
-        const values = self.identities();
-        if (address == null and values.peer_mail.quiet()) return;
-        const seen = values.peer_mail.writes;
-        try entry.finish(Ordinary.none, nextMail(&entry, &values.discovery, address, out));
-        if (address == null) values.peer_mail.found(seen, out.* != null);
-    }
-
-    fn nextMail(entry: *const Entry, discovery: *peer.Discovery, address: ?peer.Address, out: *?peer.Envelope) !void {
-        {
-            var access: ReadAccess = .open(entry);
-            defer access.deinit();
-            out.* = try command_domain.nextDelivery(&access, discovery, address);
-        }
-        const mail = if (out.*) |*value| value else return;
-        var payload: reads_domain.EdgeReadAccess = .open(entry);
-        defer payload.deinit();
-        try command_domain.loadPayload(&payload, mail);
-    }
-
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
         return self.queue().run(nextCoreWorkHeld, self.bind(), .{capacity});
     }
@@ -2784,7 +2509,6 @@ pub const Store = struct {
 
     pub fn sendAgentMessage(self: *Store, binding: ActionAttemptBinding, target: []const u8, faults: Faults) !command_domain.SendResult {
         if (!@import("builtin").is_test) @compileError("use postAgentMessage with the decoded text");
-        if (!self.usesSessionMail()) return self.postAgentMessage(binding, target, null, faults);
         var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
         defer arena.deinit();
         const work = try self.nextCoreWork(.fromFree(1, true)) orelse return error.StaleActionAttemptBinding;
@@ -2793,7 +2517,7 @@ pub const Store = struct {
         return self.postAgentMessage(binding, target, decoded.text, faults);
     }
 
-    pub fn postAgentMessage(self: *Store, binding: ActionAttemptBinding, target: []const u8, text: ?[]const u8, faults: Faults) !command_domain.SendResult {
+    pub fn postAgentMessage(self: *Store, binding: ActionAttemptBinding, target: []const u8, text: []const u8, faults: Faults) !command_domain.SendResult {
         const birth = try self.targetBirth(target);
         return self.queue().write(sendAgentMessageHeld, self.bind(), .{ binding, target, birth, text, faults });
     }
@@ -2810,18 +2534,8 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, command_domain.targetBirth(&access, target));
     }
 
-    fn sendAgentMessageHeld(lane: *Lane, binding: ActionAttemptBinding, target: []const u8, birth: ?u64, text: ?[]const u8, faults: Faults) !command_domain.SendResult {
+    fn sendAgentMessageHeld(lane: *Lane, binding: ActionAttemptBinding, target: []const u8, birth: ?u64, text: []const u8, faults: Faults) !command_domain.SendResult {
         return transition.apply(lane, command_domain.SendAgentMessage, .{ .binding = binding, .target = target, .birth = birth, .message = text }, faults);
-    }
-
-    pub fn receiveAgentMessage(self: *Store, mail: *const peer.Envelope, text: []const u8, captured: ?*const skills_domain.MessageCapture, faults: Faults) !peer.Receipt {
-        if (mail.row.kind != .message) return error.CorruptStore;
-        return self.queue().write(receiveAgentMessageHeld, self.bind(), .{ mail, text, captured, faults });
-    }
-
-    fn receiveAgentMessageHeld(lane: *Lane, mail: *const peer.Envelope, text: []const u8, captured: ?*const skills_domain.MessageCapture, faults: Faults) !peer.Receipt {
-        var work: command_domain.ReceiveAgentMessage.Scratch = .{};
-        return transition.apply(lane, command_domain.ReceiveAgentMessage, .{ .mail = mail, .text = text, .captured = captured, .scratch = &work }, faults);
     }
 
     pub fn startAgent(self: *Store, binding: ActionAttemptBinding, caller: []const u8, task: []const u8, attached: bool, configuration: *content_custody.Configuration, committed: ?MessageCommitted, faults: Faults) !AgentStart {
@@ -3397,12 +3111,6 @@ pub const Store = struct {
         return .{ .id = check.accepted.id, .text = text.written() };
     }
 
-    pub fn readPeerMessage(self: *Store, arena: std.mem.Allocator, mail: *const peer.Envelope) ![]const u8 {
-        const message = try self.decodeAgentMessage(arena, mail.arguments orelse return error.CorruptStore);
-        if (!message.id.eql(mail.target())) return error.CorruptStore;
-        return message.text;
-    }
-
     fn readArguments(self: *Store, arguments: content_domain.StoredContent, bytes: []u8) !void {
         var reader: content_domain.ContentReader = undefined;
         reader.open(self.locate(arguments));
@@ -3710,6 +3418,7 @@ pub const Lane = struct {
         if (lane.engine == .mysql and lane.engine.mysql.rewinds()) {
             const loss = lane.host.loss();
             if (lane.engine.mysql.rolledBackGroup()) loss.redo_alone = true;
+            if (write_batch.outlived(lane.shard.batch)) loss.lost_group = true;
             loss.rewind_pending = true;
             loss.redo.store(true, .release);
             return err;
@@ -3755,6 +3464,7 @@ const Loss = struct {
     loop_alone: std.atomic.Value(bool) = .init(false),
     redo_alone: bool = false,
     rewind_pending: bool = false,
+    lost_group: bool = false,
     redo: std.atomic.Value(bool) = .init(false),
 
     fn runsAlone(loss: *const Loss) bool {
@@ -4188,7 +3898,7 @@ pub const BatchExecutor = struct {
             if (!(lane.engine.nextRow(statement) catch false)) return error.IdentityReadFailed;
             var row: Ceiling.Row = undefined;
             try lane.engine.decodeRow(Ceiling.Row, statement, &row, null);
-            const reserved = if (column == .birth_id) @max(row.pending, row.reserved) else 0;
+            const reserved = if (column == .birth_id) row.reserved else 0;
             lane.host.identities().next.set(column, @max(row.mark orelse return error.IdentityReadFailed, row.ceiling, reserved) + 1);
         };
         try lane.engine.finishPass();
@@ -4569,8 +4279,6 @@ pub const HostTools = struct {
 
 const HostValues = struct {
     next: std.EnumArray(Identity, u64),
-    peer_mail: link_probe.State = .{},
-    discovery: peer.Discovery = .{},
     survey: Survey = .{},
     app_call_waits: std.atomic.Value(u64) = .init(1),
 };
@@ -4712,11 +4420,6 @@ pub fn takeIdentity(lane: *Lane, comptime column: Identity) error{ IdentityExhau
     return value;
 }
 
-pub fn activateMailForTesting(self: *Store) !void {
-    try reloadIdentitiesForTesting(self.testingLane());
-    self.testing_legacy_mail = false;
-}
-
 pub fn reloadIdentitiesForTesting(lane: *Lane) !void {
     try BatchExecutor.loadIdentities(lane);
 }
@@ -4725,11 +4428,11 @@ fn IdentityCeiling(comptime column: Identity) type {
     @setEvalBranchQuota(400_000);
     const name = @tagName(column);
     const issued = store_schema.issued_identities[@backingInt(column)];
-    const reservation = if (column == .birth_id) ",(SELECT coalesce(max(target_seq),0) FROM session_create) AS pending,(SELECT coalesce(max(birth_id),0) FROM birth_reservation) AS reserved" else "";
+    const reservation = if (column == .birth_id) ",(SELECT coalesce(max(birth_id),0) FROM birth_reservation) AS reserved" else "";
     return rsql.Read(.{
         .sql = "SELECT coalesce(max(" ++ name ++ "),0) AS ceiling,(SELECT max(m." ++ issued.mark() ++ ") FROM store_lane m) AS mark" ++ reservation ++ " FROM " ++ issued.table,
         .Args = struct {},
-        .Row = if (column == .birth_id) struct { ceiling: u64, mark: ?u64, pending: u64, reserved: u64 } else struct { ceiling: u64, mark: ?u64 },
+        .Row = if (column == .birth_id) struct { ceiling: u64, mark: ?u64, reserved: u64 } else struct { ceiling: u64, mark: ?u64 },
         .cardinality = .one,
     });
 }
