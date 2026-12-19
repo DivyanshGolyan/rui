@@ -3481,7 +3481,7 @@ pub fn observeCommand(a: anytype, key: []const u8, observation: *CommandObservat
                 .queued, .processing => {
                     try work.advanceFor(command.target.slice());
                     try report_domain.readWorks(a, (&work)[0..1]);
-                    const current = try work.work(accepted.row.created_at.get(), std.math.cast(u64, try store_core.readUnixMilliseconds(a.store.io)) orelse return error.IntegerOutOfRange);
+                    const current = try work.work(accepted.row.created_at.get(), std.math.cast(u64, try store_core.readUnixMilliseconds(a.lane.host.io)) orelse return error.IntegerOutOfRange);
                     if (accepted.queue.state == .processing and current.turn != accepted.queue.state.processing.turn_id) return error.CorruptStore;
                     found.work = current;
                 },

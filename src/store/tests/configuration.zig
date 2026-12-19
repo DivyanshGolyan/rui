@@ -1829,7 +1829,8 @@ test "configuration enforces selected connection model policy and replays its an
 
 test "Store failure diagnostics retain stage and error without changing replies or cleanup" {
     const FailedBatch = struct {
-        fn run(storage: *Store, accepted: configuration_domain.AcceptedConfiguration) configuration_domain.ConfigureReply {
+        fn run(lane: *store_core.Lane, accepted: configuration_domain.AcceptedConfiguration) configuration_domain.ConfigureReply {
+            const storage = lane.host;
             storage.shard().batch = .lost;
             return .{ .accepted = accepted };
         }
@@ -1857,7 +1858,7 @@ test "Store failure diagnostics retain stage and error without changing replies 
 
             const reply = switch (stage) {
                 .configure => try storage.configure(&command, .{ .before_commit = true }),
-                .batch => storage.queue().write(FailedBatch.run, .{ &storage, accepted.? }),
+                .batch => storage.queue().write(FailedBatch.run, storage.testingLane(), .{accepted.?}),
             };
             try std.testing.expect(reply == .infrastructure_failure);
             try std.testing.expect(storage.isFenced());

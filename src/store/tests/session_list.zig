@@ -350,7 +350,7 @@ test "a Session creation that rolls back never reaches a since listing" {
             {
                 var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
                 const create = try completeConfiguration("rollback-create", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
-                const entry = try store_core.enter(&storage, .none);
+                const entry = try store_core.enter(storage.testingLane(), .none);
                 defer entry.release();
                 var creating: TestingConfiguring(struct {}) = .{ .storage = &storage, .session = "", .configuration = &create.configuration };
                 try TestingScript(@TypeOf(creating)).run(&entry, &creating);
@@ -734,7 +734,7 @@ fn readListRoundsForTesting(storage: *Store, tmp: *std.testing.TmpDir, stopped: 
     var capture: report_domain.SessionReportCapture = .{ .io = std.testing.io, .writer = null, .budget = .{ .used = &used, .limit = 1024 * 1024 } };
     try capture.create(root[0..length], 1, false);
     defer capture.deinit();
-    const entry = try store_core.enter(storage, .none);
+    const entry = try store_core.enter(storage.testingLane(), .none);
     defer entry.release();
     var a: reads_domain.ReadAccess = .open(&entry);
     defer a.deinit();

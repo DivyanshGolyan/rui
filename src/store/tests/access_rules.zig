@@ -260,7 +260,7 @@ test "Store entry points queue and fence only through canonical access" {
         locks += std.mem.count(u8, source, "mutex.lock" ++ "Uncancelable(");
         fence_stores += std.mem.count(u8, source, "fenced.store" ++ "(true");
         fence_loads += std.mem.count(u8, source, "fenced.load" ++ "(");
-        const enter = "enter" ++ "(self, ";
+        const enter = "enter" ++ "(lane, ";
         var entries = std.mem.splitSequence(u8, source, enter);
         _ = entries.next();
         while (entries.next()) |rest| : (entered += 1) {

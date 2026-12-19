@@ -285,7 +285,7 @@ pub const ContentReader = struct {
     }
 
     pub fn readWithAccess(self: *ContentReader, a: anytype, start: u64, destination: []u8) !usize {
-        std.debug.assert(self.active and a.store == self.store);
+        std.debug.assert(self.active and a.lane.host == self.store);
         const wanted = try self.window.fills(start, destination);
         try self.window.readHeld(a, start, destination[0..wanted]);
         if (@import("builtin").is_test) _ = self.store.testing_content_work.read.fetchAdd(wanted, .monotonic);
@@ -491,11 +491,12 @@ pub fn Interning(comptime capacity: usize) type {
 }
 
 pub fn openContentIdentity(self: *Store, reference: ContentReference, private: bool) !ContentLocation {
-    return self.queue().run(openContentIdentityHeld, .{ self, reference, private });
+    return self.queue().run(openContentIdentityHeld, self.bind(), .{ reference, private });
 }
 
-fn openContentIdentityHeld(self: *Store, reference: ContentReference, private: bool) !ContentLocation {
-    const entry = try store_core.enter(self, .none);
+fn openContentIdentityHeld(lane: *store_core.Lane, reference: ContentReference, private: bool) !ContentLocation {
+    const self = lane.host;
+    const entry = try store_core.enter(lane, .none);
     defer entry.release();
     const id = try entry.finish(error{ContentIsParts}, readContentId(&entry, reference, private));
     return .{ .store = self, .reference = reference, .content_id = id };
@@ -541,13 +542,13 @@ pub const DigestWitness = struct {
 };
 
 pub fn readContent(self: *Store, window: *ContentWindow, start: u64, destination: []u8, witness: ?DigestWitness) !usize {
-    try self.queue().run(readOwnedContentHeld, .{ self, window, start, destination, witness });
+    try self.queue().run(readOwnedContentHeld, self.bind(), .{ window, start, destination, witness });
     if (@import("builtin").is_test) _ = self.testing_content_work.read.fetchAdd(destination.len, .monotonic);
     return destination.len;
 }
 
-fn readOwnedContentHeld(self: *Store, window: *ContentWindow, start: u64, destination: []u8, witness: ?DigestWitness) !void {
-    const entry = try store_core.enter(self, .none);
+fn readOwnedContentHeld(lane: *store_core.Lane, window: *ContentWindow, start: u64, destination: []u8, witness: ?DigestWitness) !void {
+    const entry = try store_core.enter(lane, .none);
     defer entry.release();
     var a: Access(.read, error{}) = .open(&entry);
     defer a.deinit();

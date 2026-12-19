@@ -118,7 +118,7 @@ pub fn record(a: anytype, action_id: u64, session: rsql.SessionHead, operation_i
 
 fn noteWaits(a: anytype) void {
     const T = @typeInfo(@TypeOf(a)).pointer.child;
-    if (comptime @hasDecl(T, "noteAppCallWaits")) a.noteAppCallWaits() else a.store.noteAppCallWaits();
+    if (comptime @hasDecl(T, "noteAppCallWaits")) a.noteAppCallWaits() else a.lane.host.noteAppCallWaits();
 }
 
 const start_wait = rsql.Write(.{

@@ -623,7 +623,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         const expandable = mode == .settlement or path == .activity;
         const checks_calls = keeps_heads and @import("builtin").is_test;
 
-        store: *Store,
+        lane: *store_core.Lane,
         phase: enum { lazy, opened, ended } = .lazy,
         failure: ?Error = null,
         sent: bool = false,
@@ -680,12 +680,12 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         };
 
         pub fn open(entry: *const store_core.Entry) Self {
-            return .{ .store = entry.store, .heads_read = headsOf(entry.store) };
+            return .{ .lane = entry.lane, .heads_read = headsOf(entry.lane) };
         }
 
         pub fn initResumable(a: *Self, entry: *const store_core.Entry) void {
             a.* = .open(entry);
-            a.resumable = entry.store.engine.batches();
+            a.resumable = entry.lane.host.engine.batches();
         }
 
         pub fn initUnit(a: *Self, entry: *const store_core.Entry, unit: Unit) void {
@@ -709,9 +709,9 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             return &a.queue;
         }
 
-        fn headsOf(store: *Store) ?*rsql.HeadsRead {
+        fn headsOf(lane: *store_core.Lane) ?*rsql.HeadsRead {
             if (comptime !keeps_heads) return null;
-            const heads = store.headsRead();
+            const heads = lane.host.headsRead();
             heads.* = .{};
             return heads;
         }
@@ -750,7 +750,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn sendRound(a: *Self) void {
-            if (@import("builtin").is_test) a.store.testing_content_work.rounds += 1;
+            if (@import("builtin").is_test) a.lane.host.testing_content_work.rounds += 1;
             a.sendPass();
         }
 
@@ -770,7 +770,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn awaitAnswer(a: *Self) void {
-            if (a.sent and a.failure == null) a.store.engine.awaitAnswer() catch |err| {
+            if (a.sent and a.failure == null) a.lane.host.engine.awaitAnswer() catch |err| {
                 a.failure = err;
             };
         }
@@ -782,24 +782,24 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 return;
             };
             bump(&a.passes);
-            if (a.store.engine.batches() and a.failure == null)
+            if (a.lane.host.engine.batches() and a.failure == null)
                 for (a.slotsOf()[0..a.queued]) |*entry| entry.borrowed.check();
             if (a.queued != 0 and a.failure == null) {
-                if (@import("builtin").is_test) a.store.testingAccessPasses().* += 1;
+                if (@import("builtin").is_test) a.lane.host.testingAccessPasses().* += 1;
                 a.sendMessage();
             }
         }
 
         fn sendMessage(a: *Self) void {
             a.sent = true;
-            a.store.engine.sendPass() catch |err| {
+            a.lane.host.engine.sendPass() catch |err| {
                 a.failure = err;
             };
         }
 
         pub fn answered(a: *Self) bool {
             if (!a.sent or a.failure != null) return true;
-            return a.store.engine.answered() catch |err| {
+            return a.lane.host.engine.answered() catch |err| {
                 a.failure = err;
                 return true;
             };
@@ -807,21 +807,21 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         pub fn receivePass(a: *Self, tail: ?Tail) void {
             if (mode == .survey) if (a.tail and !a.sent) return;
-            if (a.sent and a.failure == null) a.store.engine.receivePass() catch |err| {
+            if (a.sent and a.failure == null) a.lane.host.engine.receivePass() catch |err| {
                 a.failure = err;
             };
             const sent = a.sent;
             a.sent = false;
             for (a.slotsOf()[0..a.queued]) |*entry| {
                 if (a.failure != null) break;
-                if (!a.store.engine.batches()) entry.borrowed.check();
+                if (!a.lane.host.engine.batches()) entry.borrowed.check();
                 entry.run(a, entry) catch |err| {
                     a.failure = err;
                 };
-                a.store.engine.endStatement(entry.statement);
+                a.lane.host.engine.endStatement(entry.statement);
             }
             const tail_failed = if (tail) |reads| a.failure == null and !reads.step(reads.context) else false;
-            if (sent or a.queued != 0) a.store.engine.finishPass() catch |err| {
+            if (sent or a.queued != 0) a.lane.host.engine.finishPass() catch |err| {
                 if (pass_plan.surviving(failureClass(a.failure), tail_failed, failureClass(err), .none) == .finish) a.failure = err;
             };
             a.resetQueued() catch |err| {
@@ -836,7 +836,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         pub fn transactionOpen(a: *const Self) bool {
             comptime std.debug.assert(transacts);
             if (a.phase != .opened or a.failure != null) return false;
-            std.debug.assert(a.store.engine.inWriteTransaction());
+            std.debug.assert(a.lane.host.engine.inWriteTransaction());
             return true;
         }
 
@@ -847,7 +847,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn activityPosition(a: *Self, head: rsql.SessionHead) !u64 {
-            a.store.touchedSessions().touch(&head.ref, head.workspace_key.get());
+            a.lane.host.touchedSessions().touch(&head.ref, head.workspace_key.get());
             return (try a.claimPositions(head)).take(1);
         }
 
@@ -860,7 +860,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn second(a: *Self) !u64 {
-            return @intCast(try store_core.transactionSecond(a.store));
+            return @intCast(try store_core.transactionSecond(a.lane.host));
         }
 
         pub fn created(a: *Self, head: rsql.SessionHead, state: session_state.State) void {
@@ -909,7 +909,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         fn checkOwners(a: *Self, comptime S: type, value: anytype) void {
-            const slice = a.store.shard().slice;
+            const slice = a.lane.host.shard().slice;
             if (slice.count > 1) {
                 for (sessionsOf(value)) |ref| a.checkSlice(slice, ref);
                 if (comptime @hasDecl(@TypeOf(value.*), "Sessions")) {
@@ -931,7 +931,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn stopped(a: *Self, head: rsql.SessionHead) void {
-            const touched = a.store.touchedSessions();
+            const touched = a.lane.host.touchedSessions();
             touched.touch(&head.ref, head.workspace_key.get());
             touched.mark(&head.ref, .{ .controlled = true });
         }
@@ -964,7 +964,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             const row = if (comptime HeadChange.isStatement(S)) value.asRow(S, &encoded, a.heads_read.?) else value;
             a.checkOwners(S, &row);
             if (comptime session_facts.movesControl(S.sql)) a.markRowControl(row);
-            if (!single or a.store.engine.batches()) return list.add(row);
+            if (!single or a.lane.host.engine.batches()) return list.add(row);
             const target: @FieldType(Queued, "target") = .{ .counted = count };
             if (comptime rsql.sqliteOne(S) != null) {
                 if (comptime HeadChange.isStatement(S)) {
@@ -978,7 +978,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         fn markRowControl(a: *Self, row: anytype) void {
-            const touched = a.store.touchedSessions();
+            const touched = a.lane.host.touchedSessions();
             if (comptime @hasField(@TypeOf(row), "session") and @FieldType(@TypeOf(row), "session") == change_ring.Id) {
                 touched.markControl(&row.session);
             } else touched.mark(null, .{ .controlled = true });
@@ -992,13 +992,13 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (comptime moves and S.session_fields.len == 0) a.touch(null, true);
             if (comptime session_facts.movesReadiness(S.sql) and S.session_fields.len == 0) a.readiness_moved = true;
             const controls = comptime session_facts.movesControl(S.sql);
-            if (comptime controls and S.session_fields.len == 0 and rows == .unnamed) a.store.touchedSessions().mark(null, .{ .controlled = true });
+            if (comptime controls and S.session_fields.len == 0 and rows == .unnamed) a.lane.host.touchedSessions().mark(null, .{ .controlled = true });
             if (comptime session_facts.movesHead(S.sql)) if (a.heads_read) |heads| {
                 heads.movedRows();
             };
             inline for (S.session_fields) |field| {
                 if (S != session_obligation.set_since) a.touch(@field(args, field), moves);
-                a.store.touchedSessions().mark(&@field(args, field).ref, .{ .moved = comptime session_facts.movesReadiness(S.sql), .controlled = controls });
+                a.lane.host.touchedSessions().mark(&@field(args, field).ref, .{ .moved = comptime session_facts.movesReadiness(S.sql), .controlled = controls });
             }
             _ = a.queueStatement(S, args, runWrite(S, .host), target);
         }
@@ -1018,14 +1018,14 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         pub fn attemptTimings(a: *const Self, operation: u64) @import("../model_timing.zig").Values {
             comptime std.debug.assert(!reads_only);
-            return a.store.modelTimingSource().snapshot(operation, a.store.io);
+            return a.lane.host.modelTimingSource().snapshot(operation, a.lane.host.io);
         }
 
         pub fn identity(a: *Self, comptime column: store_core.Identity) !u64 {
             comptime std.debug.assert(!reads_only and mode != .single);
             a.ensureOpen();
             if (a.failure) |err| return err;
-            const id = try store_core.takeIdentity(a.store, column);
+            const id = try store_core.takeIdentity(a.lane.host, column);
             if (column == .content_id) {
                 a.taken[a.taken_count % max_taken] = id;
                 a.taken_rows[a.taken_count % max_taken] = false;
@@ -1038,7 +1038,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             comptime std.debug.assert(!reads_only and mode != .single);
             a.ensureOpen();
             if (a.failure != null) return;
-            a.store.engine.queuePayload(content_id, bytes, PayloadHost{ .access = a });
+            a.lane.host.engine.queuePayload(content_id, bytes, PayloadHost{ .access = a });
         }
 
         const PayloadHost = struct {
@@ -1069,20 +1069,20 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn awaitRaw(a: *Self) void {
-            if (a.raw == .sent) a.store.engine.awaitRaw() catch |err| a.raw.on(.{ .fail = err });
+            if (a.raw == .sent) a.lane.host.engine.awaitRaw() catch |err| a.raw.on(.{ .fail = err });
         }
 
         pub fn sendRaw(a: *Self, content_id: u64, offset: u64, length: usize) void {
             if (a.queued != 0) @panic("readRaw is a round of its own; run what is queued first");
             if (a.failure != null or length == 0) return;
-            if (@import("builtin").is_test) a.store.testing_content_work.content_rounds += 1;
+            if (@import("builtin").is_test) a.lane.host.testing_content_work.content_rounds += 1;
             a.raw.on(.send);
-            a.store.engine.sendRaw(content_id, offset, length) catch |err| a.raw.on(.{ .fail = err });
+            a.lane.host.engine.sendRaw(content_id, offset, length) catch |err| a.raw.on(.{ .fail = err });
         }
 
         pub fn rawAnswered(a: *Self) bool {
             if (a.raw != .sent) return true;
-            return a.store.engine.rawAnswered() catch |err| {
+            return a.lane.host.engine.rawAnswered() catch |err| {
                 a.raw.on(.{ .fail = err });
                 return true;
             };
@@ -1095,15 +1095,15 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 .idle => if (a.failure) |err| return err,
                 .failed => |err| return err,
                 .sent => {
-                    try a.store.engine.receiveRaw(content_id, offset, destination);
-                    if (@import("builtin").is_test) _ = a.store.testing_content_work.blob.fetchAdd(destination.len, .monotonic);
+                    try a.lane.host.engine.receiveRaw(content_id, offset, destination);
+                    if (@import("builtin").is_test) _ = a.lane.host.testing_content_work.blob.fetchAdd(destination.len, .monotonic);
                 },
             }
         }
 
         pub fn pendContentRow(a: *Self, row: *const ContentRow) bool {
             comptime std.debug.assert(!reads_only and mode != .single);
-            if (a.store.engine != .mysql or row.length == 0) return false;
+            if (a.lane.host.engine != .mysql or row.length == 0) return false;
             for (&a.pending_rows) |*slot| if (slot.* == null) {
                 slot.* = row.*;
                 return true;
@@ -1133,17 +1133,17 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (content_id == 0) return error.ContentNotInserted;
             const index = std.mem.findScalar(u64, &a.taken, content_id) orelse return error.ContentNotInserted;
             if (!a.taken_rows[index]) return error.ContentWriteFailed;
-            if (!a.store.engine.batches()) {
+            if (!a.lane.host.engine.batches()) {
                 a.flush();
                 if (a.failure) |err| return err;
             }
-            return a.store.engine.openSink(content_id, length, .{ .context = a, .chunk = queueChunk });
+            return a.lane.host.engine.openSink(content_id, length, .{ .context = a, .chunk = queueChunk });
         }
 
         pub fn chunkFits(a: *Self, id: u64, index: u64, n: usize) !bool {
             if (a.failure) |err| return err;
             if (a.queued == a.slotsOf().len) return false;
-            if (a.store.engine.chunkFits(id, index, n, try store_core.transactionSecond(a.store))) return true;
+            if (a.lane.host.engine.chunkFits(id, index, n, try store_core.transactionSecond(a.lane.host))) return true;
             if (a.queued == 0) return error.ContentWriteFailed;
             return false;
         }
@@ -1152,8 +1152,8 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             const a: *Self = @ptrCast(@alignCast(context));
             a.ensureOpen();
             if (a.failure != null) return error.ContentWriteFailed;
-            const e = &a.store.engine;
-            const now = store_core.transactionSecond(a.store) catch |err| {
+            const e = &a.lane.host.engine;
+            const now = store_core.transactionSecond(a.lane.host) catch |err| {
                 a.failure = err;
                 return error.ContentWriteFailed;
             };
@@ -1189,12 +1189,12 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         pub fn sendCommit(a: *Self, writes: *WritePass(Error), survey: *store_core.SurveyPass, follow: anytype) void {
             comptime std.debug.assert(transacts or mode == .single);
-            if (comptime @import("builtin").is_test) a.store.testing_content_work.rounds += 1;
+            if (comptime @import("builtin").is_test) a.lane.host.testing_content_work.rounds += 1;
             if (comptime mode == .single) if (a.failure == null and a.queued != 1)
                 @panic("a single Access commits exactly one write");
             if (!a.transactional()) return a.sendShaped(writes, survey, .plain, follow);
             a.ensureOpen();
-            if (!a.store.engine.batches()) a.flush();
+            if (!a.lane.host.engine.batches()) a.flush();
             a.sendWrites(writes, survey, follow, .commit);
         }
 
@@ -1206,7 +1206,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn resumeWrites(a: *Self, writes: *WritePass(Error), survey: *store_core.SurveyPass, follow: anytype, comptime ending: Ending) bool {
-            if (ending == .commit and writes.shape == .writes and a.store.engine == .mysql and a.store.shard().batch == .none) {
+            if (ending == .commit and writes.shape == .writes and a.lane.host.engine == .mysql and a.lane.host.shard().batch == .none) {
                 _ = a.receiveWrites(writes, survey, follow) catch |err| {
                     a.failure = err;
                 };
@@ -1230,7 +1230,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (a.failure) |err| return a.sendShaped(writes, survey, .{ .refused = err }, follow);
             const shape = a.writesShape(commits);
             if (ending == .last) {
-                writes.follows = !store_core.commitsWithWrites(a.store, .asked);
+                writes.follows = !store_core.commitsWithWrites(a.lane.host, .asked);
                 if (!writes.follows) return a.sendShaped(writes, survey, shape, null);
             }
             a.sendShaped(writes, survey, shape, follow);
@@ -1249,24 +1249,24 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 .standalone => {
                     a.receivePass(null);
                     if (a.failure) |err| return err;
-                    var executor: store_core.BatchExecutor = .{ .store = a.store };
+                    var executor: store_core.BatchExecutor = .{ .lane = a.lane };
                     executor.resetIdentities();
                 },
                 .writes => {
                     _ = try a.receiveWrites(writes, survey, follow);
-                    store_core.commit(a.store) catch |err| {
+                    store_core.commit(a.lane) catch |err| {
                         a.failure = err;
                         return err;
                     };
                 },
             }
             a.phase = .ended;
-            if (a.peer_mail) store_core.announce(a.store, .peer);
+            if (a.peer_mail) store_core.announce(a.lane.host, .peer);
         }
 
         pub fn startAbandon(a: *Self, faults: store_core.Faults) Abandon {
             comptime std.debug.assert(transacts or mode == .single);
-            var cleanup: Abandon = .{ .executor = .{ .store = a.store } };
+            var cleanup: Abandon = .{ .executor = .{ .lane = a.lane } };
             if (a.phase == .ended) return cleanup;
             const opened = a.phase == .opened;
             cleanup.discarded = a.resetQueued();
@@ -1307,17 +1307,17 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             for (a.claims[0..a.claimed]) |*claim| if (try claim.sessionWrite()) |state| {
                 _ = a.queueStatement(record_state, &state, runWrite(record_state, .host), .{ .none = {} });
             };
-            rsql.HeadsRead.tell(a.heads_read, a.store.touchedSessions());
+            rsql.HeadsRead.tell(a.heads_read, a.lane.host.touchedSessions());
             for (a.claims[0..a.claimed]) |*claim| {
                 a.openedCall(claim.opened_call);
-                a.store.touchedSessions().mark(&claim.head.ref, .{ .actions = claim.claim.waitingActions(), .moved = claim.claim.write() != .keep, .messaged = claim.messaged });
+                a.lane.host.touchedSessions().mark(&claim.head.ref, .{ .actions = claim.claim.waitingActions(), .moved = claim.claim.write() != .keep, .messaged = claim.messaged });
                 if (a.heads_read) |heads| switch (claim.claim.write()) {
                     .set => |state| heads.wrote(&claim.head.ref, state, claim.bound.handed(state.unattempted, if (state.turn) |turn| turn.facts else null)),
                     .keep, .unknown => {},
                 };
             }
-            if (comptime @import("builtin").is_test) try session_facts.HeadOracle.check(a, a.store.engine.batches());
-            a.store.touchedSessions().mark(null, .{ .moved = a.readiness_moved });
+            if (comptime @import("builtin").is_test) try session_facts.HeadOracle.check(a, a.lane.host.engine.batches());
+            a.lane.host.touchedSessions().mark(null, .{ .moved = a.readiness_moved });
             a.readiness_moved = false;
             if (mode == .single) return;
             try a.collectObligations();
@@ -1335,11 +1335,11 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         fn markIdentities(a: *Self) void {
-            if (identityMarks(a.store.shard().transaction.taken.count() != 0, a.store.identities().next, a.store.engine.batches())) |marks| a.write(store_core.IdentityMarks, marks);
+            if (identityMarks(a.lane.host.shard().transaction.taken.count() != 0, a.lane.host.identities().next, a.lane.host.engine.batches())) |marks| a.write(store_core.IdentityMarks, marks);
         }
 
         fn writesShape(a: *const Self, commits: bool) WritePass(Error).Shape {
-            const carries = transacts and write_batch.carriesSurvey(commits, a.store.engine.batches(), a.queued);
+            const carries = transacts and write_batch.carriesSurvey(commits, a.lane.host.engine.batches(), a.queued);
             return .{ .writes = .{ .commits = commits, .carries = carries } };
         }
 
@@ -1349,7 +1349,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 .plain => a.sendPass(),
                 .reconcile => unreachable,
                 .standalone => if (a.failure == null) {
-                    a.store.engine.mysql.queueCommit() catch |err| {
+                    a.lane.host.engine.mysql.queueCommit() catch |err| {
                         a.failure = err;
                         return;
                     };
@@ -1357,7 +1357,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 },
                 .refused => {},
                 .writes => |sent| {
-                    if (sent.carries) survey.prepare(a.store, a.heads_read, follow);
+                    if (sent.carries) survey.prepare(a.lane, a.heads_read, follow);
                     a.sendPass();
                 },
             }
@@ -1376,15 +1376,15 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 a.mail = null;
             };
             if (sent.commits) {
-                if (a.failure) |err| if (err == error.CommitOutcomeUnknown) a.store.shard().forgetEmptyMail();
-                a.failure = pass_plan.afterSettle(Error, a.failure, a.store.engine.settleCommit());
+                if (a.failure) |err| if (err == error.CommitOutcomeUnknown) a.lane.host.shard().forgetEmptyMail();
+                a.failure = pass_plan.afterSettle(Error, a.failure, a.lane.host.engine.settleCommit());
             }
             if (a.failure) |err| return err;
             return sent.carries;
         }
 
         fn transactional(a: *const Self) bool {
-            return transacts or (mode == .single and a.store.engine.batches());
+            return transacts or (mode == .single and a.lane.host.engine.batches());
         }
 
         pub fn asTail(a: *Self) Tail {
@@ -1399,16 +1399,16 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 entry.run(a, entry) catch |err| {
                     a.failure = err;
                 };
-                a.store.engine.endStatement(entry.statement);
+                a.lane.host.engine.endStatement(entry.statement);
             }
             return a.failure == null;
         }
 
         fn bindCommit(a: *Self) bool {
-            if (a.failure != null or !store_core.commitsWithWrites(a.store, .committing)) return false;
-            if (a.store.engine.commitKeptOut() or !a.store.engine.commitFits()) a.flush();
+            if (a.failure != null or !store_core.commitsWithWrites(a.lane.host, .committing)) return false;
+            if (a.lane.host.engine.commitKeptOut() or !a.lane.host.engine.commitFits()) a.flush();
             const slot = a.reserve() orelse return false;
-            if (!a.store.engine.appendCommit()) return false;
+            if (!a.lane.host.engine.appendCommit()) return false;
             slot.* = .{ .statement = null, .run = runCommit, .target = .{ .none = {} } };
             slot.borrowed = .of(struct {}, &.{});
             a.queued += 1;
@@ -1419,13 +1419,13 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             std.debug.assert(a.phase != .ended);
             if (a.phase == .opened or a.failure != null) return;
             a.phase = .opened;
-            if (a.transactional()) store_core.begin(a.store) catch |err| {
+            if (a.transactional()) store_core.begin(a.lane) catch |err| {
                 a.failure = err;
             };
         }
 
         fn touch(a: *Self, session: ?rsql.SessionHead, moved: bool) void {
-            if (session) |head| a.store.touchedSessions().touch(&head.ref, head.workspace_key.get());
+            if (session) |head| a.lane.host.touchedSessions().touch(&head.ref, head.workspace_key.get());
             if (reads_only or mode == .single) return;
             defer a.obligation_moved = a.obligation_moved or moved;
             const head = session orelse return;
@@ -1456,7 +1456,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         pub fn sendLastWrites(a: *Self, writes: *WritePass(Error), survey: *store_core.SurveyPass, follow: anytype) void {
             comptime std.debug.assert(transacts);
-            if (!a.store.engine.batches()) return a.sendShaped(writes, survey, .plain, follow);
+            if (!a.lane.host.engine.batches()) return a.sendShaped(writes, survey, .plain, follow);
             a.ensureOpen();
             a.sendWrites(writes, survey, follow, .last);
         }
@@ -1515,7 +1515,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.ensureOpen();
             if (a.failure != null) return false;
             const one = @TypeOf(args.*) != S.Args;
-            const statement = a.store.engine.statementFor(S, one) catch |err| {
+            const statement = a.lane.host.engine.statementFor(S, one) catch |err| {
                 a.failure = err;
                 return false;
             };
@@ -1523,42 +1523,42 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 a.flush();
                 break;
             };
-            const now = if (S.uses_now) store_core.transactionSecond(a.store) catch |err| {
+            const now = if (S.uses_now) store_core.transactionSecond(a.lane.host) catch |err| {
                 a.failure = err;
                 return false;
             } else 0;
-            if (comptime @import("builtin").is_test and path == .loop) @import("loop_plans.zig").check(S, switch (a.store.engine) {
+            if (comptime @import("builtin").is_test and path == .loop) @import("loop_plans.zig").check(S, switch (a.lane.host.engine) {
                 .sqlite => .sqlite,
                 .mysql => |*mysql| mysql.loopPlanner(now),
             }, args);
-            const fits = if (one) true else a.store.engine.fits(S, args, now, !a.resumable) catch |err| {
+            const fits = if (one) true else a.lane.host.engine.fits(S, args, now, !a.resumable) catch |err| {
                 a.failure = err;
                 return false;
             };
             if (pass_plan.flushBefore(0, max_queued, false, fits)) a.flush();
             const slot = a.reserve() orelse return false;
             slot.* = .{ .statement = statement, .run = runner, .target = target };
-            a.store.engine.bind(statement, S, args, now) catch |err| {
-                a.store.engine.discard(statement);
+            a.lane.host.engine.bind(statement, S, args, now) catch |err| {
+                a.lane.host.engine.discard(statement);
                 a.failure = err;
                 return false;
             };
             slot.borrowed = .of(@TypeOf(args.*), args);
-            if (comptime S.kind == .write) a.store.engine.boundWrite(S, if (comptime S.expect == .counted) target.counted else 1);
+            if (comptime S.kind == .write) a.lane.host.engine.boundWrite(S, if (comptime S.expect == .counted) target.counted else 1);
             if (comptime S.kind == .write and !reads_only) if (comptime S.guarded) {
-                if (a.guardRows(S, target)) slot.run = runWrite(S, .guarded) else a.store.engine.keepCommitOut();
+                if (a.guardRows(S, target)) slot.run = runWrite(S, .guarded) else a.lane.host.engine.keepCommitOut();
             };
             a.queued += 1;
             return true;
         }
 
         fn guardRows(a: *Self, comptime S: type, target: @FieldType(Queued, "target")) bool {
-            if (a.rides == .unasked) a.rides = if (store_core.commitsWithWrites(a.store, .asked)) .yes else .no;
+            if (a.rides == .unasked) a.rides = if (store_core.commitsWithWrites(a.lane.host, .asked)) .yes else .no;
             if (a.rides == .no) return false;
             return switch (S.expect) {
-                .exact => |guard| a.store.engine.guardRows("=", guard.rows),
-                .at_most => |rows| a.store.engine.guardRows("<=", rows),
-                .counted => a.store.engine.guardRows("=", target.counted),
+                .exact => |guard| a.lane.host.engine.guardRows("=", guard.rows),
+                .at_most => |rows| a.lane.host.engine.guardRows("<=", rows),
+                .counted => a.lane.host.engine.guardRows("=", target.counted),
             };
         }
 
@@ -1576,9 +1576,9 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         fn resetQueued(a: *Self) Failure!void {
-            for (a.slotsOf()[0..a.queued]) |entry| a.store.engine.discard(entry.statement);
+            for (a.slotsOf()[0..a.queued]) |entry| a.lane.host.engine.discard(entry.statement);
             a.queued = 0;
-            try a.store.engine.discardBatch();
+            try a.lane.host.engine.discardBatch();
         }
 
         const Runner = *const fn (*Self, *const Queued) Error!void;
@@ -1598,7 +1598,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (comptime rsql.spills(S.Row)) @compileError("rsql: a Row with Spill bytes reads through readEach, whose visitor names the room");
             return named(S, struct {
                 fn run(a: *Self, entry: *const Queued) Error!void {
-                    const e = &a.store.engine;
+                    const e = &a.lane.host.engine;
                     const statement = entry.statement;
                     const destination: *S.Result = @ptrCast(@alignCast(entry.target.destination));
                     switch (S.cardinality) {
@@ -1636,7 +1636,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (comptime rsql.spills(S.Row)) @compileError("rsql: a Row with Spill bytes reads through readEach, whose visitor names the room");
             return named(S, struct {
                 fn run(a: *Self, entry: *const Queued) Error!void {
-                    const e = &a.store.engine;
+                    const e = &a.lane.host.engine;
                     const statement = entry.statement;
                     const into = entry.target.into;
                     if (!try e.nextRow(statement)) {
@@ -1653,7 +1653,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         fn runEach(comptime S: type, comptime Visitor: type) Runner {
             return named(S, struct {
                 fn run(a: *Self, entry: *const Queued) Error!void {
-                    const e = &a.store.engine;
+                    const e = &a.lane.host.engine;
                     const statement = entry.statement;
                     const each = entry.target.each;
                     const visitor: *Visitor = @ptrCast(@alignCast(each.visitor));
@@ -1674,11 +1674,11 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         fn runWrite(comptime S: type, comptime checked: enum { host, guarded }) Runner {
             return named(S, struct {
                 fn run(a: *Self, entry: *const Queued) Error!void {
-                    const changed = try a.store.engine.stepWrite(entry.statement);
-                    const held = checked == .host or try a.store.engine.stepRowGuard();
+                    const changed = try a.lane.host.engine.stepWrite(entry.statement);
+                    const held = checked == .host or try a.lane.host.engine.stepRowGuard();
                     if (comptime @hasDecl(S, "target") and (std.mem.eql(u8, S.target, "session_mail") or std.mem.eql(u8, S.target, "pending_child_result"))) {
                         if (changed != 0) {
-                            a.store.shard().forgetEmptyMail();
+                            a.lane.host.shard().forgetEmptyMail();
                             a.peerChanged();
                         }
                     }
@@ -1688,9 +1688,9 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                         .counted => .counted,
                     };
                     const stated = if (S.expect == .counted) entry.target.counted else 0;
-                    switch (pass_plan.writeOutcome(expected, changed, stated, a.store.engine.commitSent())) {
+                    switch (pass_plan.writeOutcome(expected, changed, stated, a.lane.host.engine.commitSent())) {
                         .ok => if (!held) return error.CorruptStore,
-                        .fence => return a.store.engine.fenceAfterCommit(),
+                        .fence => return a.lane.host.engine.fenceAfterCommit(),
                         .corrupt => return error.CorruptStore,
                         .refuse => switch (S.expect) {
                             .exact => |guard| return comptime @as(Error, @errorCast(guard.otherwise)),
@@ -1703,17 +1703,17 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         fn runCommit(a: *Self, _: *const Queued) Error!void {
-            try a.store.engine.stepCommit();
+            try a.lane.host.engine.stepCommit();
         }
 
         fn runChunk(a: *Self, _: *const Queued) Error!void {
-            if (try a.store.engine.stepWrite(null) != 1) return error.CorruptStore;
+            if (try a.lane.host.engine.stepWrite(null) != 1) return error.CorruptStore;
         }
 
         fn runPayload(a: *Self, entry: *const Queued) Error!void {
             const payload = entry.target.payload;
             if (payload.bytes.len == 0) return;
-            try a.store.engine.stepPayload(payload.content_id, payload.bytes);
+            try a.lane.host.engine.stepPayload(payload.content_id, payload.bytes);
         }
     };
 }
@@ -1873,7 +1873,8 @@ test "SH-205 the set head write and record_state save the same Session claim" {
         }
 
         fn loadClaimForTesting(self: *Store, session: []const u8) !rsql.SessionHead {
-            const entry = try store_core.enter(self, .none);
+            const lane = self.testingLane();
+            const entry = try store_core.enter(lane, .none);
             defer entry.release();
             var read: Access(.read, error{}) = .open(&entry);
             defer read.deinit();
@@ -1886,7 +1887,8 @@ test "SH-205 the set head write and record_state save the same Session claim" {
 
         fn writeClaimForTesting(comptime S: type, self: *Store, claim: *Positions, change: ?HeadChange) !void {
             const scalar = if (change == null) try claim.sessionWrite() else null;
-            const entry = try store_core.enter(self, .none);
+            const lane = self.testingLane();
+            const entry = try store_core.enter(lane, .none);
             defer entry.release();
             var writer: Access(.single, error{SetCountMiss}) = undefined;
             writer.initUnit(&entry, .init(.{ .session = claim.head.ref }));
@@ -1924,7 +1926,7 @@ test {
 }
 
 test "a write names its Session outside the unit unless the decision owns it, its cohort holds it or a crossing grants it" {
-    var a: Access(.write, error{}) = .{ .store = undefined };
+    var a: Access(.write, error{}) = .{ .lane = undefined };
     const one = rsql.Positive.of(1);
     const Pair = struct { session: rsql.SessionHead, sender: rsql.SessionHead, ordinal: u64 };
     const pair: Pair = .{

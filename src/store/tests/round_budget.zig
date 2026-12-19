@@ -159,15 +159,15 @@ test "every function that enters the Store has a round budget" {
     var found: std.EnumSet(EntryPoint) = .empty;
     var fixtures: [entering_fixtures.len]bool = @splat(false);
     const runner = sources[sources.len - 1];
-    try std.testing.expect(std.mem.indexOf(u8, runner, "pub fn apply" ++ "(self: *Store") != null);
+    try std.testing.expect(std.mem.indexOf(u8, runner, "pub fn apply" ++ "(lane: *store_core.Lane") != null);
     inline for (sources) |source| inline for (.{ "enter", "transition.apply" }) |callee| {
         var at: usize = 0;
         while (std.mem.indexOfPos(u8, source, at, callee ++ "(")) |index| : (at = index + 1) {
             if (index > 0 and (std.ascii.isAlphanumeric(source[index - 1]) or source[index - 1] == '_')) continue;
             if (std.mem.endsWith(u8, source[0..index], "fn ")) continue;
-            if (!std.mem.startsWith(u8, source[index..], callee ++ "(self, ")) {
+            if (!std.mem.startsWith(u8, source[index..], callee ++ "(lane, ")) {
                 std.debug.print("an {s} call takes another first argument: {s}\n", .{ callee, source[index..][0..@min(40, source.len - index)] });
-                return error.EnterWithoutSelf;
+                return error.EnterWithoutLane;
             }
             const before = source[0..index];
             const fn_at = @max(std.mem.lastIndexOf(u8, before, " fn ") orelse 0, std.mem.lastIndexOf(u8, before, "\nfn ") orelse 0) + " fn ".len;

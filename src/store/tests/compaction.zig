@@ -1168,7 +1168,7 @@ test "built-in instructions contribute to unanchored pressure but not eligible u
 }
 
 fn expectStoredContext(storage: *Store, session: []const u8) !void {
-    const entry = try store_core.enter(storage, .none);
+    const entry = try store_core.enter(storage.testingLane(), .none);
     defer entry.release();
     var access: @import("../access.zig").Access(.read, error{}) = .open(&entry);
     defer access.deinit();
@@ -1188,7 +1188,7 @@ fn compoundPressureForTesting(storage: *Store, session: []const u8) !@import("..
 }
 
 fn compoundPressureReadForTesting(storage: *Store, session: []const u8, parts: *@import("../domain/model_admission.zig").PartsPressure.Read) !?@import("../../turn_policy.zig").CompactionFacts {
-    const entry = try store_core.enter(storage, .none);
+    const entry = try store_core.enter(storage.testingLane(), .none);
     defer entry.release();
     var access: @import("../access.zig").Access(.read, error{}) = .open(&entry);
     defer access.deinit();

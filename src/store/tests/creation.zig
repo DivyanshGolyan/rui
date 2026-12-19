@@ -22,7 +22,7 @@ fn issueBirth(storage: *store.Store) !u64 {
             return .commit;
         }
     };
-    const entry = try store.enter(storage, .none);
+    const entry = try store.enter(storage.testingLane(), .none);
     defer entry.release();
     var issue: Issue = .{};
     try fixtures.TestingScript(Issue).run(&entry, &issue);
@@ -176,7 +176,7 @@ test "creation publication counts a range once and rejects exhaustion" {
                     return .commit;
                 }
             };
-            const entry = try store.enter(storage, .none);
+            const entry = try store.enter(storage.testingLane(), .none);
             defer entry.release();
             var batch: Batch = .{ .count = count };
             try fixtures.TestingScript(Batch).run(&entry, &batch);
@@ -203,7 +203,7 @@ const Submission = struct {
     }
 
     fn retry(input: Submission, storage: *store.Store) !birth_claim.Selection {
-        const entry = try store.enter(storage, .none);
+        const entry = try store.enter(storage.testingLane(), .none);
         defer entry.release();
         return input.select(&entry, storage.io);
     }
@@ -213,10 +213,10 @@ const Submission = struct {
         const Job = struct {
             plan: ?commands.CreatePlan = null,
 
-            fn commit(job: *@This(), db: *store.Store, submission: Submission, original: T.Input) !Address {
-                const entry = try store.enter(db, .none);
+            fn commit(lane: *store.Lane, job: *@This(), submission: Submission, original: T.Input) !Address {
+                const entry = try store.enter(lane, .none);
                 defer entry.release();
-                if (job.plan == null) job.plan = .{ .selected = (try submission.select(&entry, db.io)).fresh };
+                if (job.plan == null) job.plan = .{ .selected = (try submission.select(&entry, lane.host.io)).fresh };
                 var t: T = .{ .input = original };
                 defer if (@hasDecl(T, "deinit")) t.deinit();
                 t.input.plan = &job.plan.?;
@@ -225,7 +225,7 @@ const Submission = struct {
             }
         };
         var job: Job = .{};
-        return storage.queue().write(Job.commit, .{ &job, storage, input, value });
+        return storage.queue().write(Job.commit, storage.testingLane(), .{ &job, input, value });
     }
 };
 

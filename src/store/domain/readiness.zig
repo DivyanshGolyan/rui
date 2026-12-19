@@ -270,70 +270,84 @@ pub fn openLanes(capacity: action_domain.Capacity) ready_set.Lanes {
     return out;
 }
 
+const scope_room = 256;
+comptime {
+    std.debug.assert(scope_room % batch == 0);
+}
+
+pub const Reading = struct {
+    sessions: [scope_room]change_ring.Id = undefined,
+    actions: [scope_room]change_ring.Actions = undefined,
+    found: [scope_room]Found = undefined,
+    batches: [scope_room / batch]Batch = undefined,
+    head_batches: [scope_room / batch]Batch = undefined,
+    filling: Ready.Filling = undefined,
+    borrowed: bool = false,
+
+    committed_check: if (@import("builtin").is_test) CommittedCheck else void = if (@import("builtin").is_test) .{} else {},
+
+    const CommittedCheck = struct {
+        found: [batch]Found = undefined,
+        into: Batch = .{ .sessions = &.{}, .found = &.{} },
+    };
+
+    fn use(reading: *Reading, borrowed: bool) void {
+        std.debug.assert(reading.borrowed != borrowed);
+        reading.borrowed = borrowed;
+    }
+
+    fn checkCommitted(reading: *Reading, reader: anytype, known: usize) void {
+        const check = &reading.committed_check;
+        const len = @min(known, batch);
+        check.into = .{ .sessions = reading.sessions[0..len], .found = check.found[0..len] };
+        for (check.into.found) |*found| found.* = .{};
+        if (len != 0) queueBatch(reader, &check.into, true, true);
+    }
+
+    fn expectCommitted(reading: *const Reading) void {
+        const check = &reading.committed_check;
+        for (check.into.sessions, check.into.found, reading.found[0..check.into.found.len]) |*id, *read, *given| {
+            if (read.session != null and std.meta.eql(read.session, given.session) and std.mem.eql(u8, read.provider.slice(), given.provider.slice()) and std.meta.eql(read.work, given.work)) continue;
+            std.debug.print("Session {s}: read {any} {any}, committed {any} {any} from {s}\n", .{ id, read.session, read.work, given.session, given.work, given.provider.slice() });
+            @panic("the State or Work a commit handed the ready set differs from what the Store holds");
+        }
+    }
+
+    fn takeCommitted(reading: *Reading, len: usize, committed: *const rsql.HeadsRead) usize {
+        var known: usize = 0;
+        for (0..len) |at| {
+            const head = committed.committed(&reading.sessions[at]) orelse continue;
+            std.mem.swap(change_ring.Id, &reading.sessions[known], &reading.sessions[at]);
+            std.mem.swap(change_ring.Actions, &reading.actions[known], &reading.actions[at]);
+            reading.found[known] = .{ .provider = head.provider.?, .session = plain.readinessOf(head.importing, head.state.?), .work = head.handed orelse .{} };
+            if (head.handed != null) reading.actions[known] = .none;
+            known += 1;
+        }
+        return known;
+    }
+};
+
 pub const Ready = struct {
     set: ready_set.ReadySet = .empty,
     through: ?u64 = null,
-    reading: Reading = .{},
     rebuilds: u64 = 0,
     covered: ?change_ring.Touched = null,
 
     const allocator = if (@import("builtin").is_test) std.testing.allocator else std.heap.smp_allocator;
 
-    const Reading = struct {
-        sessions: [scope_room]change_ring.Id = undefined,
-        actions: [scope_room]change_ring.Actions = undefined,
-        found: [scope_room]Found = undefined,
-        batches: [scope_room / batch]Batch = undefined,
-        head_batches: [scope_room / batch]Batch = undefined,
-        filling: Filling = undefined,
-
-        committed_check: if (@import("builtin").is_test) CommittedCheck else void = if (@import("builtin").is_test) .{} else {},
-
-        const CommittedCheck = struct {
-            found: [batch]Found = undefined,
-            into: Batch = .{ .sessions = &.{}, .found = &.{} },
-        };
-
-        fn checkCommitted(reading: *Reading, reader: anytype, known: usize) void {
-            const check = &reading.committed_check;
-            const len = @min(known, batch);
-            check.into = .{ .sessions = reading.sessions[0..len], .found = check.found[0..len] };
-            for (check.into.found) |*found| found.* = .{};
-            if (len != 0) queueBatch(reader, &check.into, true, true);
-        }
-
-        fn expectCommitted(reading: *const Reading) void {
-            const check = &reading.committed_check;
-            for (check.into.sessions, check.into.found, reading.found[0..check.into.found.len]) |*id, *read, *given| {
-                if (read.session != null and std.meta.eql(read.session, given.session) and std.mem.eql(u8, read.provider.slice(), given.provider.slice()) and std.meta.eql(read.work, given.work)) continue;
-                std.debug.print("Session {s}: read {any} {any}, committed {any} {any} from {s}\n", .{ id, read.session, read.work, given.session, given.work, given.provider.slice() });
-                @panic("the State or Work a commit handed the ready set differs from what the Store holds");
-            }
-        }
-
-        fn takeCommitted(reading: *Reading, len: usize, committed: *const rsql.HeadsRead) usize {
-            var known: usize = 0;
-            for (0..len) |at| {
-                const head = committed.committed(&reading.sessions[at]) orelse continue;
-                std.mem.swap(change_ring.Id, &reading.sessions[known], &reading.sessions[at]);
-                std.mem.swap(change_ring.Actions, &reading.actions[known], &reading.actions[at]);
-                reading.found[known] = .{ .provider = head.provider.?, .session = plain.readinessOf(head.importing, head.state.?), .work = head.handed orelse .{} };
-                if (head.handed != null) reading.actions[known] = .none;
-                known += 1;
-            }
-            return known;
-        }
-    };
-
     pub const Queued = union(enum) {
-        sessions: struct { len: usize, through: u64, covers: ?change_ring.Touched = null },
-        everything: u64,
-    };
+        none,
+        sessions: struct { reading: *Reading, len: usize, through: u64, covers: ?change_ring.Touched = null },
+        everything: struct { reading: *Reading, through: u64 },
 
-    pub const scope_room = 256;
-    comptime {
-        std.debug.assert(scope_room % batch == 0);
-    }
+        pub fn discard(queued: *Queued) void {
+            switch (queued.*) {
+                .none => return,
+                inline else => |*read| read.reading.use(false),
+            }
+            queued.* = .none;
+        }
+    };
 
     pub fn deinit(ready: *Ready) void {
         ready.set.deinit(allocator);
@@ -375,26 +389,28 @@ pub const Ready = struct {
         if (ready.through == generation - 1 and covered.same(touched)) ready.through = generation;
     }
 
-    pub fn catchUp(ready: *Ready, reader: anytype, served: *const provider_route.Served, changes: *const change_ring.Ring, touched: ?*const change_ring.Touched, committed: ?*const rsql.HeadsRead) ?Queued {
-        if (ready.scope(changes, touched)) |sessions| {
-            var queued = ready.queue(reader, sessions, changes.newest, committed);
+    pub fn catchUp(ready: *Ready, reading: *Reading, reader: anytype, served: *const provider_route.Served, changes: *const change_ring.Ring, touched: ?*const change_ring.Touched, committed: ?*const rsql.HeadsRead) Queued {
+        reading.use(true);
+        if (ready.scope(reading, changes, touched)) |sessions| {
+            var queued = queue(reading, reader, sessions, changes.newest, committed);
             queued.sessions.covers = if (touched) |commit| commit.* else null;
             return queued;
         }
         if (touched != null) {
             ready.distrust();
-            return null;
+            reading.use(false);
+            return .none;
         }
-        return ready.queueRebuild(reader, served, changes.newest);
+        return ready.queueRebuild(reading, reader, served, changes.newest);
     }
 
-    fn scope(ready: *Ready, changes: *const change_ring.Ring, touched: ?*const change_ring.Touched) ?[]const change_ring.Id {
+    fn scope(ready: *const Ready, reading: *Reading, changes: *const change_ring.Ring, touched: ?*const change_ring.Touched) ?[]const change_ring.Id {
         const since = ready.through orelse return null;
         var newer = switch (changes.walk(since)) {
             .forgotten => return null,
             .entries => |entries| entries,
         };
-        var sessions: Collector = .{ .room = &ready.reading.sessions, .actions = &ready.reading.actions };
+        var sessions: Collector = .{ .room = &reading.sessions, .actions = &reading.actions };
         while (newer.next()) |visit| if (visit.moved and !sessions.add(&visit.session, visit.actions, .older)) return null;
         if (touched) |commit| {
             if (commit.everything) return null;
@@ -423,9 +439,8 @@ pub const Ready = struct {
         }
     };
 
-    fn queue(ready: *Ready, reader: anytype, scope_sessions: []const change_ring.Id, through: u64, committed: ?*const rsql.HeadsRead) Queued {
-        std.debug.assert(scope_sessions.len <= scope_room and (scope_sessions.len == 0 or scope_sessions.ptr == &ready.reading.sessions));
-        const reading = &ready.reading;
+    fn queue(reading: *Reading, reader: anytype, scope_sessions: []const change_ring.Id, through: u64, committed: ?*const rsql.HeadsRead) Queued {
+        std.debug.assert(scope_sessions.len <= scope_room and (scope_sessions.len == 0 or scope_sessions.ptr == &reading.sessions));
         const known = if (committed) |heads| reading.takeCommitted(scope_sessions.len, heads) else 0;
         if (@import("builtin").is_test) reading.checkCommitted(reader, known);
         var start = known;
@@ -443,7 +458,7 @@ pub const Ready = struct {
             into.* = .{ .sessions = reading.sessions[start..end], .found = reading.found[start..end] };
             queueBatch(reader, into, false, true);
         }
-        return .{ .sessions = .{ .len = scope_sessions.len, .through = through } };
+        return .{ .sessions = .{ .reading = reading, .len = scope_sessions.len, .through = through } };
     }
 
     pub fn refreshModel(ready: *Ready, reader: anytype, session: change_ring.Id, stopped: bool, served: *const provider_route.Served) !void {
@@ -459,10 +474,11 @@ pub const Ready = struct {
         ready.set.apply(allocator, session, next) catch ready.distrust();
     }
 
-    pub fn queueStale(ready: *Ready, reader: anytype, session: change_ring.Id) Queued {
-        ready.reading.sessions[0] = session;
-        ready.reading.actions[0] = .unknown;
-        return ready.queue(reader, ready.reading.sessions[0..1], ready.through.?, null);
+    pub fn queueStale(ready: *const Ready, reading: *Reading, reader: anytype, session: change_ring.Id) Queued {
+        reading.use(true);
+        reading.sessions[0] = session;
+        reading.actions[0] = .unknown;
+        return queue(reading, reader, reading.sessions[0..1], ready.through.?, null);
     }
 
     pub fn canStartBash(ready: *const Ready, slice: ready_set.Slice, generation: u64, capacity: action_domain.Capacity) bool {
@@ -515,18 +531,20 @@ pub const Ready = struct {
         }
     };
 
-    fn queueRebuild(ready: *Ready, reader: anytype, served: *const provider_route.Served, through: u64) Queued {
+    fn queueRebuild(ready: *Ready, reading: *Reading, reader: anytype, served: *const provider_route.Served, through: u64) Queued {
         ready.set.clear();
         ready.through = null;
-        ready.reading.filling = .{ .set = &ready.set, .served = served };
-        readOpen(reader, &ready.reading.filling);
-        return .{ .everything = through };
+        reading.filling = .{ .set = &ready.set, .served = served };
+        readOpen(reader, &reading.filling);
+        return .{ .everything = .{ .reading = reading, .through = through } };
     }
 
-    pub fn settle(ready: *Ready, queued: ?Queued, served: *const provider_route.Served) error{CorruptStore}!void {
-        const reading = &ready.reading;
-        switch (queued orelse return) {
-            .sessions => |read| {
+    pub fn settle(ready: *Ready, queued: *Queued, served: *const provider_route.Served) error{CorruptStore}!void {
+        defer queued.discard();
+        switch (queued.*) {
+            .none => return,
+            .sessions => |*read| {
+                const reading = read.reading;
                 if (@import("builtin").is_test) reading.expectCommitted();
                 for (reading.found[0..read.len]) |*found| if (!found.consistent()) {
                     ready.distrust();
@@ -538,10 +556,10 @@ pub const Ready = struct {
                 ready.through = read.through;
                 ready.covered = read.covers;
             },
-            .everything => |through| {
+            .everything => |read| {
                 ready.covered = null;
-                if (reading.filling.failed) return;
-                ready.through = through;
+                if (read.reading.filling.failed) return;
+                ready.through = read.through;
                 ready.rebuilds += 1;
             },
         }
@@ -628,8 +646,7 @@ pub const Oracle = if (@import("builtin").is_test) struct {
     paused: bool = false,
     calls: action_domain.CoreSelection = .{},
     retry: retrying_attempt.Result = null,
-    checks: [Ready.scope_room]model_admission.ScopedIdleCheck = undefined,
-    checked: usize = 0,
+    checks: [scope_room]model_admission.ScopedIdleCheck = undefined,
 
     pub fn queue(oracle: *Oracle, reader: anytype, served: *const provider_route.Served, paused: bool, capacity: action_domain.Capacity) void {
         oracle.paused = paused;
@@ -641,17 +658,16 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         reader.read(retrying_attempt, .{}, &oracle.retry);
     }
 
-    pub fn queueChecks(oracle: *Oracle, reader: anytype, ready: *const Ready, queued: ?Ready.Queued) void {
-        const read = switch (queued orelse return) {
-            .sessions => |read| read,
-            .everything => return,
-        };
-        for (ready.reading.sessions[0..read.len], oracle.checks[0..read.len]) |*id, *check| check.queue(reader, id);
-        oracle.checked = read.len;
+    pub fn queueChecks(oracle: *Oracle, reader: anytype, queued: *const Ready.Queued) void {
+        if (queued.* != .sessions) return;
+        const read = &queued.sessions;
+        for (read.reading.sessions[0..read.len], oracle.checks[0..read.len]) |*id, *check| check.queue(reader, id);
     }
 
-    pub fn expectConsistent(oracle: *const Oracle, ready: *const Ready) !void {
-        for (ready.reading.sessions[0..oracle.checked], ready.reading.found[0..oracle.checked], oracle.checks[0..oracle.checked]) |*id, *found, *check| {
+    pub fn expectConsistent(oracle: *const Oracle, queued: *const Ready.Queued) !void {
+        if (queued.* != .sessions) return;
+        const read = &queued.sessions;
+        for (read.reading.sessions[0..read.len], read.reading.found[0..read.len], oracle.checks[0..read.len]) |*id, *found, *check| {
             std.testing.expectEqual(check.consistent(), found.consistent()) catch |err| {
                 std.debug.print("Session {s}: statements {}, facts {}\n", .{ id, check.consistent(), found.consistent() });
                 return err;
@@ -782,9 +798,10 @@ test "a batch reads only Sessions a write moved, and their Actions unless every 
     touched.mark(&"000001".*, .{ .actions = false });
     touched.mark(&"000003".*, .{ .actions = false });
     var ready: Ready = .{ .through = 0 };
-    const sessions = ready.scope(&ring, &touched).?;
+    var reading: Reading = .{};
+    const sessions = ready.scope(&reading, &ring, &touched).?;
     try std.testing.expectEqual(@as(usize, 4), sessions.len);
-    const known = ready.reading.actions[0..sessions.len];
+    const known = reading.actions[0..sessions.len];
     const expected = [_]struct { id: change_ring.Id, actions: change_ring.Actions }{
         .{ .id = "000001".*, .actions = .none },
         .{ .id = "000002".*, .actions = .unknown },
@@ -801,11 +818,11 @@ test "a batch reads only Sessions a write moved, and their Actions unless every 
 }
 
 const QueueProbe = struct {
-    reading: *const Ready.Reading,
+    reading: *const Reading,
     committed: *const rsql.HeadsRead,
-    heads: [Ready.scope_room]change_ring.Id = undefined,
+    heads: [scope_room]change_ring.Id = undefined,
     head_count: usize = 0,
-    actions: [Ready.scope_room]change_ring.Id = undefined,
+    actions: [scope_room]change_ring.Id = undefined,
     action_count: usize = 0,
     action_batches: usize = 0,
 
@@ -873,15 +890,17 @@ test "a catch-up reads heads only for Sessions its commit did not hand over, and
         };
         committed.rows_moved = rows_moved;
 
-        var ready: Ready = .{ .through = 0 };
+        var reading: Reading = .{};
         for (cases, 0..) |case, at| {
-            ready.reading.sessions[at] = case.id;
-            ready.reading.actions[at] = case.actions;
+            reading.sessions[at] = case.id;
+            reading.actions[at] = case.actions;
         }
-        var probe: QueueProbe = .{ .reading = &ready.reading, .committed = &committed };
-        const queued = ready.queue(&probe, ready.reading.sessions[0..cases.len], 7, &committed);
+        var probe: QueueProbe = .{ .reading = &reading, .committed = &committed };
+        reading.use(true);
+        var queued = Ready.queue(&reading, &probe, reading.sessions[0..cases.len], 7, &committed);
+        defer queued.discard();
         try std.testing.expectEqual(@as(usize, cases.len), queued.sessions.len);
-        ready.reading.expectCommitted();
+        reading.expectCommitted();
 
         var handed: usize = 0;
         for (cases) |case| {
@@ -889,11 +908,11 @@ test "a catch-up reads heads only for Sessions its commit did not hand over, and
             if (kept) handed += 1;
             try std.testing.expectEqual(!kept, probe.headRead(&case.id));
             if (case.actions != .none) try std.testing.expect(probe.actionRead(&case.id));
-            const at = for (ready.reading.sessions[0..cases.len], 0..) |*id, at| {
+            const at = for (reading.sessions[0..cases.len], 0..) |*id, at| {
                 if (std.mem.eql(u8, id, &case.id)) break at;
             } else return error.TestUnexpectedResult;
-            try std.testing.expectEqual(case.actions, ready.reading.actions[at]);
-            if (kept) try std.testing.expectEqual(plain.readinessOf(true, open), ready.reading.found[at].session.?);
+            try std.testing.expectEqual(case.actions, reading.actions[at]);
+            if (kept) try std.testing.expectEqual(plain.readinessOf(true, open), reading.found[at].session.?);
         }
         try std.testing.expectEqual(cases.len - handed, probe.head_count);
         try std.testing.expect(probe.action_batches >= 1 and probe.action_batches <= 2);
@@ -914,19 +933,21 @@ test "a catch-up takes the Actions a commit bound from the commit and reads Acti
     };
     for (cases) |case| {
         var committed: rsql.HeadsRead = .{};
-        var ready: Ready = .{ .through = 0 };
+        var reading: Reading = .{};
         for (case.handed, 0..) |handed, at| {
-            const id = &ready.reading.sessions[at];
+            const id = &reading.sessions[at];
             _ = std.fmt.bufPrint(id, "h{d:0>5}", .{at}) catch unreachable;
             committed.record(id, .{ .state = .idle, .provider = codex, .importing = false });
             committed.wrote(id, open, if (handed) work else null);
-            ready.reading.actions[at] = if (handed) .some else case.unhanded;
+            reading.actions[at] = if (handed) .some else case.unhanded;
         }
         committed.rows_moved = case.rows_moved;
-        var probe: QueueProbe = .{ .reading = &ready.reading, .committed = &committed };
-        _ = ready.queue(&probe, ready.reading.sessions[0..case.handed.len], 7, &committed);
+        var probe: QueueProbe = .{ .reading = &reading, .committed = &committed };
+        reading.use(true);
+        var queued = Ready.queue(&reading, &probe, reading.sessions[0..case.handed.len], 7, &committed);
+        defer queued.discard();
         try std.testing.expectEqual(case.action_batches, probe.action_batches);
-        for (ready.reading.sessions[0..case.handed.len], ready.reading.found[0..case.handed.len], ready.reading.actions[0..case.handed.len]) |*id, found, actions| {
+        for (reading.sessions[0..case.handed.len], reading.found[0..case.handed.len], reading.actions[0..case.handed.len]) |*id, found, actions| {
             const handed = !case.rows_moved and case.handed[std.fmt.parseInt(usize, id[1..], 10) catch unreachable];
             try std.testing.expectEqual(handed, actions == .none and std.meta.eql(found.work, work));
         }
@@ -966,22 +987,96 @@ test "a commit whose catch-up covered its own changes moves the ready set past t
     }
 }
 
-test "only a settled catch-up covers its commit's changes" {
+const PendingRows = struct {
+    heads: *Batch = undefined,
+    calls: *Batch = undefined,
+
+    pub fn readEach(rows: *PendingRows, comptime S: type, _: anytype, _: u64, into: anytype) void {
+        if (S == session_heads) rows.heads = into;
+        if (S == unstarted_calls) rows.calls = into;
+    }
+
+    fn head(rows: PendingRows, id: change_ring.Id, message: ?u64) !void {
+        const detail = if (message) |position| session_state.detail.encode(.{ .queue = .{ .first = position, .last = position } }) else null;
+        const row: HeadRow = .{
+            .session_ref = try .from(&id),
+            .provider = provider_route.nameOf(.codex),
+            .importing = false,
+            .detail = if (detail) |*text| try .from(text.slice()) else null,
+        };
+        try std.testing.expect(rows.heads.visit(&row));
+    }
+
+    fn action(rows: PendingRows, id: change_ring.Id, action_id: u64) !void {
+        const row: CallRow = .{
+            .session_ref = try .from(&id),
+            .action_id = .of(action_id),
+            .arguments_gone = false,
+            .runner = .bash,
+            .background = true,
+            .turn_open = false,
+            .selected = false,
+            .direct = false,
+            .waits = false,
+        };
+        try std.testing.expect(rows.calls.visit(&row));
+    }
+
+    fn expectPicks(ready: *const Ready, id: change_ring.Id, message: u64, action_id: u64) !void {
+        try std.testing.expectEqual(ready_set.Pick{ .session = id, .key = message }, ready.set.pickModel(.whole, .message, .full).?);
+        try std.testing.expectEqual(ready_set.ActionPick{ .session = id, .key = action_id, .lane = .bash, .gone = false }, ready.set.pickAction(.whole, .initOne(.bash)).?);
+    }
+};
+
+test "interleaved readiness reads keep their own heads and Actions when settled in reverse" {
+    const served = provider_route.builtIns(.endpoint);
+    var first: Ready = .{ .through = 0 };
+    defer first.deinit();
+    var second: Ready = .{ .through = 7 };
+    defer second.deinit();
+    var a: Reading = .{};
+    var b: Reading = .{};
+    var left: PendingRows = .{};
+    var right: PendingRows = .{};
+    const one = "s00001".*;
+    const two = "s00002".*;
+    var ring: change_ring.Ring = .{};
+    var touched: change_ring.Touched = .{};
+    touched.add(.{ .session = one, .workspace = 1, .moved = true });
+    ring.record(1, &touched);
+    var catch_up = first.catchUp(&a, &left, &served, &ring, null, null);
+    var stale = second.queueStale(&b, &right, two);
+    try left.head(one, 11);
+    try right.head(two, 22);
+    try left.action(one, 33);
+    try right.action(two, 44);
+    try second.settle(&stale, &served);
+    try std.testing.expect(first.current(0));
+    try first.settle(&catch_up, &served);
+    try std.testing.expect(first.current(1) and second.current(7));
+    try PendingRows.expectPicks(&first, one, 11, 33);
+    try PendingRows.expectPicks(&second, two, 22, 44);
+}
+
+test "only a settled catch-up covers its commit's changes and a failed or discarded read leaves its destinations reusable" {
     var touched: change_ring.Touched = .{};
     touched.add(.{ .session = "s00001".*, .workspace = 1, .moved = true });
-    const served: provider_route.Served = .{};
+    const served = provider_route.builtIns(.endpoint);
+    const ring: change_ring.Ring = .{ .newest = 7 };
     const Shape = enum { settled, damaged, unsettled };
     for (std.enums.values(Shape)) |shape| {
         var ready: Ready = .{ .through = 7 };
         defer ready.deinit();
-        ready.reading.sessions[0] = "s00001".*;
-        ready.reading.found[0] = .{ .damaged = shape == .damaged };
-        const queued: Ready.Queued = .{ .sessions = .{ .len = if (shape == .damaged) 1 else 0, .through = 7, .covers = touched } };
+        var reading: Reading = .{};
+        var rows: PendingRows = .{};
         ready.entering();
+        var queued = ready.catchUp(&reading, &rows, &served, &ring, &touched, null);
+        try rows.head("s00001".*, if (shape == .damaged) null else 1);
+        try rows.action("s00001".*, 2);
         switch (shape) {
-            .settled => try ready.settle(queued, &served),
-            .damaged => try std.testing.expectError(error.CorruptStore, ready.settle(queued, &served)),
-            .unsettled => {},
+            .settled => try ready.settle(&queued, &served),
+            .damaged => try std.testing.expectError(error.CorruptStore, ready.settle(&queued, &served)),
+            .unsettled => queued.discard(),
         }
         ready.recorded(8, &touched);
         try std.testing.expectEqual(@as(?u64, switch (shape) {
@@ -989,5 +1084,14 @@ test "only a settled catch-up covers its commit's changes" {
             .damaged => null,
             .unsettled => 7,
         }), ready.through);
+        if (shape == .damaged) {
+            var rebuild = ready.catchUp(&reading, &rows, &served, &ring, null, null);
+            try ready.settle(&rebuild, &served);
+        }
+        var next = ready.queueStale(&reading, &rows, "s00001".*);
+        try rows.head("s00001".*, 3);
+        try rows.action("s00001".*, 4);
+        try ready.settle(&next, &served);
+        try PendingRows.expectPicks(&ready, "s00001".*, 3, 4);
     }
 }

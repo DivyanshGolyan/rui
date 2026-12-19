@@ -38,7 +38,7 @@ const Tree = @import("../domain/tree_mail.zig").Hook;
 fn settle(db: *Store) !void {
     var hook: Tree = .{};
     for (0..100) |_| {
-        const page = try @import("../transition.zig").apply(db, mail.Discover, null, .{});
+        const page = try @import("../transition.zig").apply(db.testingLane(), mail.Discover, null, .{});
         if (page.len == 0) return;
         for (page.keys[0..page.len]) |key| {
             try hop(db, &key.sender, &key.target, &hook, true);

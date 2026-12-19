@@ -27,33 +27,34 @@ pub fn openTarget(self: *Store, io: std.Io, target: Target, selector: []const u8
         var after: u64 = 0;
         while (try retireOne(self, .{ .after = after, .authorized = authorized })) |id| after = id;
     }
-    try self.queue().run(releaseOpeningMemoryHeld, .{self});
+    try self.queue().run(releaseOpeningMemoryHeld, self.bind(), .{});
 }
 
-fn releaseOpeningMemoryHeld(self: *Store) !void {
+fn releaseOpeningMemoryHeld(lane: *store_core.Lane) !void {
+    const self = lane.host;
     self.engine.releaseUnusedMemory(.{});
 }
 
 pub fn retireOne(self: *Store, input: action.RetireOne.Input) !?u64 {
-    return self.queue().write(retireOneHeld, .{ self, input });
+    return self.queue().write(retireOneHeld, self.bind(), .{input});
 }
 
-fn retireOneHeld(self: *Store, input: action.RetireOne.Input) !?u64 {
-    return transition.apply(self, action.RetireOne, input, .{});
+fn retireOneHeld(lane: *store_core.Lane, input: action.RetireOne.Input) !?u64 {
+    return transition.apply(lane, action.RetireOne, input, .{});
 }
 
 pub fn deriveHeads(self: *Store) !void {
     var derived: head_derivation.CheckHeads.Scratch = undefined;
     var after: change_ring.Id = undefined;
     var checked: []const u8 = "";
-    while (try self.queue().write(deriveHeadsHeld, .{ self, checked, &derived })) |last| {
+    while (try self.queue().write(deriveHeadsHeld, self.bind(), .{ checked, &derived })) |last| {
         after = last;
         checked = &after;
     }
 }
 
-fn deriveHeadsHeld(self: *Store, after: []const u8, derived: *head_derivation.CheckHeads.Scratch) !?change_ring.Id {
-    return transition.apply(self, head_derivation.CheckHeads, .{ .after = after, .derived = derived }, .{});
+fn deriveHeadsHeld(lane: *store_core.Lane, after: []const u8, derived: *head_derivation.CheckHeads.Scratch) !?change_ring.Id {
+    return transition.apply(lane, head_derivation.CheckHeads, .{ .after = after, .derived = derived }, .{});
 }
 
 pub fn saveHostToolSet(self: *Store, offered: *const tool_record.HostToolSet) !void {
@@ -74,21 +75,22 @@ pub fn saveImportedToolSet(self: *Store, offered: *const tool_record.HostToolSet
     return saveToolSet(self, offered, saveImportedToolSetHeld, {});
 }
 
-fn saveImportedToolSetHeld(self: *Store, _: void, offered: *const tool_record.HostToolSet, digest: *const [32]u8, start: ?usize) !?u64 {
-    return transition.apply(self, tool_set_domain.SaveHostToolSet, .{ .offered = offered, .digest = digest, .start = start, .point = false }, .{});
+fn saveImportedToolSetHeld(lane: *store_core.Lane, _: void, offered: *const tool_record.HostToolSet, digest: *const [32]u8, start: ?usize) !?u64 {
+    return transition.apply(lane, tool_set_domain.SaveHostToolSet, .{ .offered = offered, .digest = digest, .start = start, .point = false }, .{});
 }
 
 fn saveToolSet(self: *Store, offered: *const tool_record.HostToolSet, comptime held: anytype, summary: anytype) !u64 {
     const digest = tool_set_domain.toolSetDigest(offered);
-    if (try self.queue().write(held, .{ self, summary, offered, &digest, @as(?usize, null) })) |set_id| return set_id;
+    if (try self.queue().write(held, self.bind(), .{ summary, offered, &digest, @as(?usize, null) })) |set_id| return set_id;
     var start: usize = 0;
     while (start < offered.records.len) : (start += tool_set_domain.records_per_transaction)
-        _ = try self.queue().write(held, .{ self, summary, offered, &digest, start });
-    return (try self.queue().write(held, .{ self, summary, offered, &digest, offered.records.len })) orelse error.CorruptStore;
+        _ = try self.queue().write(held, self.bind(), .{ summary, offered, &digest, start });
+    return (try self.queue().write(held, self.bind(), .{ summary, offered, &digest, offered.records.len })) orelse error.CorruptStore;
 }
 
-fn saveHostToolSetHeld(self: *Store, host: *store_core.HostTools, offered: *const tool_record.HostToolSet, digest: *const [32]u8, start: ?usize) !?u64 {
-    const set_id = (try transition.apply(self, tool_set_domain.SaveHostToolSet, .{ .offered = offered, .digest = digest, .start = start }, .{})) orelse return null;
+fn saveHostToolSetHeld(lane: *store_core.Lane, host: *store_core.HostTools, offered: *const tool_record.HostToolSet, digest: *const [32]u8, start: ?usize) !?u64 {
+    const self = lane.host;
+    const set_id = (try transition.apply(lane, tool_set_domain.SaveHostToolSet, .{ .offered = offered, .digest = digest, .start = start }, .{})) orelse return null;
     host.set_id = set_id;
     self.adoptHostTools(host.*);
     return set_id;

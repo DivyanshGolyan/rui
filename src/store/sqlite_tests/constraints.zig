@@ -176,7 +176,7 @@ test "claiming Session positions stops at the largest position, and fails when i
     };
     try store_testing.sqlite_only.exec(&storage, "UPDATE session_state SET next_position=9223372036854775805 WHERE session_ref=?1", .{session.slice()});
     {
-        const entry = try store_core.enter(&storage, .none);
+        const entry = try store_core.enter(storage.testingLane(), .none);
         defer entry.release();
         var claim: Claim = .{ .session = session.slice(), .to_last = true };
         try TestingScript(Claim).run(&entry, &claim);
@@ -186,7 +186,7 @@ test "claiming Session positions stops at the largest position, and fails when i
     try store_testing.sqlite_only.exec(&storage, "UPDATE session_state SET next_position=1 WHERE session_ref=?1", .{session.slice()});
     try sqlite.exec(storage.sqliteDatabase(), "CREATE TEMP TRIGGER skip_claim BEFORE UPDATE OF next_position ON main.session_state BEGIN SELECT RAISE(IGNORE); END");
     {
-        const entry = try store_core.enter(&storage, .none);
+        const entry = try store_core.enter(storage.testingLane(), .none);
         defer entry.release();
         var claim: Claim = .{ .session = session.slice(), .to_last = false };
         try std.testing.expectError(error.CorruptStore, TestingScript(Claim).run(&entry, &claim));

@@ -436,7 +436,7 @@ fn readArchivedWindow(a: anytype, window: session_list.ArchivedWindow, generatio
         try visitor.archivedRow(&values);
     }
     var token: [change_ring.Token.max_bytes]u8 = undefined;
-    const since = (change_ring.Token{ .instance = a.store.instance, .generation = generation }).format(&token);
+    const since = (change_ring.Token{ .instance = a.lane.host.instance, .generation = generation }).format(&token);
     try visitor.tail(.{ .window = .{
         .since = since,
         .first = page.edges().first,
@@ -457,7 +457,7 @@ pub const Scratch = struct {
 };
 
 pub fn readSessionList(a: anytype, request: *const session_list.ListSessions, scratch: *Scratch, visitor: anytype) !void {
-    const self = a.store;
+    const self = a.lane.host;
     const generation = self.commit_generation.load(.acquire);
     switch (request.read(self.instance, generation)) {
         .window => |window| try readArchivedWindow(a, window, generation, &scratch.archived, visitor),
@@ -487,7 +487,7 @@ fn readAllSessions(a: anytype, request: *const session_list.ListSessions, genera
     const ceiling = (page.maximum.row orelse return error.SessionReadFailed).ceiling;
     try readRows(a, request, scratch, page.refs[0..page.count], visitor);
     var token: [change_ring.Token.max_bytes]u8 = undefined;
-    const since = (change_ring.Token{ .instance = a.store.instance, .generation = generation }).format(&token);
+    const since = (change_ring.Token{ .instance = a.lane.host.instance, .generation = generation }).format(&token);
     try visitor.tail(if (page.more)
         .{ .full = .{ .since = since, .after = page.last, .ceiling = ceiling } }
     else
@@ -575,7 +575,7 @@ fn readChangedSessions(a: anytype, request: *const session_list.ListSessions, si
         try store_access.runAs(a, error.SessionReadFailed);
         workspace = if (key) |row| row.workspace_key.get() else 0;
     }
-    const self = a.store;
+    const self = a.lane.host;
     const after: ?*const change_ring.Id = if (request.changed) |*changed| &changed.after_reference else null;
     var candidates: ChangedCandidates = .{ .after = after };
     const seeds = seeds: {
@@ -795,9 +795,9 @@ const ListRows = struct {
 };
 
 noinline fn readRows(a: anytype, request: *const session_list.ListSessions, scratch: *Scratch, references: []const change_ring.Id, visitor: anytype) !void {
-    const now_ms = try store_core.readUnixMilliseconds(a.store.io);
+    const now_ms = try store_core.readUnixMilliseconds(a.lane.host.io);
     try visitor.head();
-    const list = a.store.reportScratch(ListScratch);
+    const list = a.lane.reportScratch(ListScratch);
     const works = list.works[0..references.len];
     const now = std.math.cast(u64, now_ms) orelse return error.IntegerOutOfRange;
     const rollups = list.rollups[0..references.len];
@@ -826,7 +826,7 @@ noinline fn readRows(a: anytype, request: *const session_list.ListSessions, scra
 const ShownRow = struct { reference: *const change_ring.Id, work: *const WorkRead };
 
 noinline fn readRowSettings(a: anytype, rows: []const ShownRow, settings: []ListRow, rollups: []const Rollup, now_ms: u64, visitor: anytype) !void {
-    const read_version: change_ring.Token = .{ .instance = a.store.instance, .generation = a.store.commitGeneration() };
+    const read_version: change_ring.Token = .{ .instance = a.lane.host.instance, .generation = a.lane.host.commitGeneration() };
     for (settings[0..rows.len], 0..) |*row, index| {
         var sorted: [tool_name.max_tools][]const u8 = undefined;
         var values = try rowValues(rows, rollups, index, now_ms, row, &sorted);

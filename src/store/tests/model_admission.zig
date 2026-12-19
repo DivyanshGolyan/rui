@@ -279,7 +279,7 @@ test "a survey fences the Store when a commit writes a Session whose open Turn's
                 try settleTwoActionsForTesting(&storage, &tmp, binding, "written-calls");
                 _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
                 try store_testing.withoutForeignKeys(&storage, edit, .{session.slice()});
-                storage.identities().hand_edits.left(storage.engine.totalChanges());
+                storage.testingLane().hand_edits.left(storage.engine.totalChanges());
                 try submitTestMessage(&storage, &tmp, "written-more", "written-more", session.slice(), "more");
                 if (case.engine == .sqlite or case.rerun)
                     try std.testing.expectError(error.CorruptStore, storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
@@ -756,7 +756,7 @@ test "a context exhaustion stop leaves child input ready until receipt" {
             try std.testing.expect((try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true })).message);
             try storage.settleModelAttemptFailure(successor, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
             _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
-            if (!case.rerun) try std.testing.expect(storage.identities().ready.trusted());
+            if (!case.rerun) try std.testing.expect(storage.testingLane().ready.trusted());
             try std.testing.expect((try storage.admitModelAttempt(.message, .{})) != null);
             try store_testing.drainPeerMail(&storage);
             try std.testing.expect((try storage.admitModelAttempt(.message, .{})) == null);
@@ -925,7 +925,7 @@ fn agreedReadiness(storage: *Store, sessions: []const change_ring.Id, out: []?re
     var start: usize = 0;
     while (start < sessions.len) : (start += readiness_domain.batch) {
         const end = @min(start + readiness_domain.batch, sessions.len);
-        const entry = try store_core.enter(storage, .none);
+        const entry = try store_core.enter(storage.testingLane(), .none);
         defer entry.release();
         var a: reads_domain.ReadAccess = .open(&entry);
         defer a.deinit();
@@ -948,7 +948,7 @@ fn consistency(storage: *Store, sessions: []const change_ring.Id, out: []@FieldT
     var start: usize = 0;
     while (start < sessions.len) : (start += readiness_domain.batch) {
         const end = @min(start + readiness_domain.batch, sessions.len);
-        const entry = try store_core.enter(storage, .none);
+        const entry = try store_core.enter(storage.testingLane(), .none);
         defer entry.release();
         var a: reads_domain.ReadAccess = .open(&entry);
         defer a.deinit();
@@ -1218,7 +1218,7 @@ test "the plain reads and the readiness rule answer what the readiness statement
 const Selected = @FieldType(model_admission_domain.Probe.Answers, "plain");
 
 fn agreedSelection(storage: *Store, kind: ModelAdmissionKind, session: *const change_ring.Id) !Selected {
-    const entry = try store_core.enter(storage, .none);
+    const entry = try store_core.enter(storage.testingLane(), .none);
     defer entry.release();
     var a: reads_domain.ReadAccess = .open(&entry);
     defer a.deinit();
@@ -2592,8 +2592,8 @@ const DeferredAdmission = struct {
         return session;
     }
 
-    fn held(storage: *Store, inputs: []const T.Input, answers: []Answer) !transition.Selection {
-        return transition.applyGroup(storage, T, inputs, answers, .{});
+    fn held(lane: *store_core.Lane, inputs: []const T.Input, answers: []Answer) !transition.Selection {
+        return transition.applyGroup(lane, T, inputs, answers, .{});
     }
 
     fn apply(storage: *Store, kind: ModelAdmissionKind, sessions: []const Session, answers: []Answer, grouped: bool, replay: bool) !void {
@@ -2603,7 +2603,7 @@ const DeferredAdmission = struct {
         var start: usize = 0;
         while (start < sessions.len) {
             const end = if (grouped) sessions.len else start + 1;
-            const selected = try storage.queue().write(held, .{ storage, inputs[start..end], answers[start..end] });
+            const selected = try storage.queue().write(held, storage.testingLane(), .{ inputs[start..end], answers[start..end] });
             try std.testing.expect(selected.len > 0);
             if (!replay) try std.testing.expectEqual(if (answers[start].verdict == .deferred) @as(usize, 1) else end - start, selected.len);
             for (selected.slice(), 0..) |index, i| try std.testing.expectEqual(i, index);
@@ -2665,7 +2665,7 @@ const DeferredAdmission = struct {
         var out: [peers.len + 1]ModelOracle.Admission = undefined;
         _ = try storage.dispatchWork(false, .fromFree(out.len, true));
         var picks: [1]ready_set.Pick = undefined;
-        const oldest = storage.identities().ready.oldestModels(.whole, .of(storage.servedSet(), storage.connectionPauses()), kind, &picks);
+        const oldest = storage.testingLane().ready.oldestModels(.whole, .of(storage.servedSet(), storage.connectionPauses()), kind, &picks);
         try std.testing.expectEqual(1, oldest.len);
         try std.testing.expectEqualStrings(owner.slice(), &oldest[0].session);
         const mapped = try @import("../../os/pages.zig").Mapped(ModelOracle.Preparation).map();
@@ -2673,7 +2673,7 @@ const DeferredAdmission = struct {
         const preparation = mapped.value;
         preparation.init();
         defer preparation.deinit();
-        if (cold) storage.identities().ready.distrust();
+        if (cold) storage.testingLane().ready.distrust();
         try std.testing.expectEqual(peers.len, try storage.admitModels(kind, .{}, null, preparation, &out));
         for (peers, out[0..peers.len]) |session, admission| {
             try std.testing.expectEqualStrings(session.slice(), &admission.watch.?.session);
@@ -2683,7 +2683,7 @@ const DeferredAdmission = struct {
         try shared_fixtures.settleMessagesForTesting(&storage, &tmp, out[0].permit.binding, 1, false, null);
         try ModelOracle.submit(&storage, &tmp, peers[0], "during-preparation", 0);
         _ = try storage.dispatchWork(false, .fromFree(out.len, true));
-        if (cold) storage.identities().ready.distrust();
+        if (cold) storage.testingLane().ready.distrust();
         try std.testing.expectEqual(1, try storage.admitModels(.message, .{}, null, preparation, &out));
         try std.testing.expectEqualStrings(peers[0].slice(), &out[0].watch.?.session);
         try std.testing.expect(preparation.pending());
@@ -2818,7 +2818,7 @@ test "model admission oracle refreshes a deleted oldest input when a live third 
             try ModelOracle.submit(&storage, &tmp, peers[1], "live", 0);
             _ = try storage.dispatchWork(false, .fromFree(3, true));
             try store_testing.handDelete(&storage, "DELETE FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{peers[0].slice()});
-            storage.identities().hand_edits.left(storage.engine.totalChanges());
+            storage.testingLane().hand_edits.left(storage.engine.totalChanges());
             const mapped = try @import("../../os/pages.zig").Mapped(ModelOracle.Preparation).map();
             defer mapped.unmap();
             mapped.value.init();
@@ -2830,7 +2830,7 @@ test "model admission oracle refreshes a deleted oldest input when a live third 
                 try std.testing.expect(live_first);
                 _ = try storage.dispatchWork(false, .fromFree(3, true));
                 var picks: [3]ready_set.Pick = undefined;
-                const remaining = storage.identities().ready.oldestModels(.whole, .of(storage.servedSet(), storage.connectionPauses()), .message, &picks);
+                const remaining = storage.testingLane().ready.oldestModels(.whole, .of(storage.servedSet(), storage.connectionPauses()), .message, &picks);
                 try std.testing.expectEqual(1, remaining.len);
                 try std.testing.expectEqualStrings(second.slice(), &remaining[0].session);
             } else if (!live_first) try std.testing.expectEqualStrings(second.slice(), &out[0].watch.?.session);
@@ -2889,7 +2889,7 @@ const ModelOracle = struct {
             var view: TestingPage = undefined;
             var settings: HistoricalSettings = undefined;
             const batch = out[done..][0..@min(cap, out.len - done)];
-            const ready = &storage.identities().ready;
+            const ready = &storage.testingLane().ready;
             const rebuilds = ready.rebuilds;
             const count = try storage.admitModels(kind, .{}, .{ .view = view.pageFor(storage), .settings = &settings }, preparation, batch);
             const trusted = ready.trusted();
@@ -3064,10 +3064,10 @@ fn MeasuredWrite(comptime S: type) type {
             return .commit;
         }
 
-        fn write(self: *Self, storage: *Store, session: change_ring.Id) !void {
-            const entry = try store_core.enter(storage, .none);
+        fn write(lane: *store_core.Lane, self: *Self, session: change_ring.Id) !void {
+            const entry = try store_core.enter(lane, .none);
             defer entry.release();
-            try shared_fixtures.touchForTesting(storage, &session);
+            try shared_fixtures.touchForTesting(lane.host, &session);
             return entry.finish(store_core.Ordinary.none, shared_fixtures.TestingScript(Self).run(&entry, self));
         }
 
@@ -3077,7 +3077,7 @@ fn MeasuredWrite(comptime S: type) type {
             var work: store_testing.ReadWork = .{};
             try work.begin(case, storage);
             defer work.cancel();
-            try storage.queue().write(write, .{ &self, storage, row.session });
+            try storage.queue().write(write, storage.testingLane(), .{ &self, row.session });
             return work.finish();
         }
     };
@@ -3217,12 +3217,12 @@ const ModelPlanTrial = struct {
         }
     }
 
-    fn held(trial: *ModelPlanTrial, inputs: []const T.Input, answers: []Plan.Answer) !transition.Selection {
-        return transition.applyGroup(trial.storage, T, inputs, answers, .{ .testing = .{ .context = trial, .afterRead = afterRead } });
+    fn held(lane: *store_core.Lane, trial: *ModelPlanTrial, inputs: []const T.Input, answers: []Plan.Answer) !transition.Selection {
+        return transition.applyGroup(lane, T, inputs, answers, .{ .testing = .{ .context = trial, .afterRead = afterRead } });
     }
 
     fn apply(trial: *ModelPlanTrial, inputs: []const T.Input, answers: []Plan.Answer) !transition.Selection {
-        return trial.storage.queue().write(held, .{ trial, inputs, answers });
+        return trial.storage.queue().write(held, trial.storage.testingLane(), .{ trial, inputs, answers });
     }
 
     fn input(storage: *Store, session: Session, id: u64, context: *T.Context) T.Input {
@@ -3589,7 +3589,7 @@ test "retry admission takes the same due calls from the ready set and from the s
                     };
                     try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=?2,attempt_at=CASE WHEN ?2=0 THEN 1 END,retry_scheduled_at=CASE WHEN ?2>0 THEN 1 END WHERE operation_id=?1", .{ operation, due });
                 }
-                storage.identities().ready.distrust();
+                storage.testingLane().ready.distrust();
                 if (!cold) _ = try storage.dispatchWork(false, .fromFree(1, true));
                 const Running = struct {
                     ids: [sessions]u64 = undefined,
@@ -3622,14 +3622,14 @@ test "retry admission takes the same due calls from the ready set and from the s
                 for (out[0..first]) |admission| held.add(admission.permit.binding.operation_id);
                 running.maximum_exclusions = held.len;
                 try std.testing.expect(!admitted[0] and !admitted[1] and !admitted[3]);
-                if (cold) storage.identities().ready.distrust();
+                if (cold) storage.testingLane().ready.distrust();
                 const second = try storage.admitRetries(running, .{}, null, &out);
                 try std.testing.expectEqual(@as(usize, 1), second);
                 const last = std.mem.indexOfScalar(u64, &operations, out[0].permit.binding.operation_id).?;
                 try std.testing.expect(!admitted[last] and last > 3);
                 held.add(out[0].permit.binding.operation_id);
                 running.maximum_exclusions = held.len;
-                if (cold) storage.identities().ready.distrust();
+                if (cold) storage.testingLane().ready.distrust();
                 try std.testing.expectEqual(@as(usize, 0), try storage.admitRetries(running, .{}, null, &out));
             }
         }

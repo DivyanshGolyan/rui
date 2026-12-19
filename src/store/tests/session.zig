@@ -184,14 +184,14 @@ const SessionInsert = struct {
 };
 
 fn insertSessionForTesting(storage: *Store, current: *const configuration_domain.CurrentConfiguration, ref: *const [protocol.session_id_bytes]u8) !void {
-    const entry = try store_core.enter(storage, .none);
+    const entry = try store_core.enter(storage.testingLane(), .none);
     defer entry.release();
     var insert: SessionInsert = .{ .current = current, .ref = ref, .then = .done };
     return TestingScript(SessionInsert).run(&entry, &insert);
 }
 
 fn writeSessionForTesting(storage: *Store, current: *const configuration_domain.CurrentConfiguration, ref: *const [protocol.session_id_bytes]u8, then: TestingAsk) !void {
-    const entry = try store_core.enter(storage, .none);
+    const entry = try store_core.enter(storage.testingLane(), .none);
     defer entry.release();
     var insert: SessionInsert = .{ .current = current, .ref = ref, .then = then };
     return entry.finish(store_core.Ordinary.none, TestingScript(SessionInsert).run(&entry, &insert));

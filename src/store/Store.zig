@@ -160,6 +160,16 @@ pub const Store = struct {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).model_timings;
     }
 
+    pub fn bind(self: *Store) *Lane {
+        const lanes: *[1]Lane = &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).lanes;
+        return &lanes[0];
+    }
+
+    pub fn testingLane(self: *Store) *Lane {
+        comptime std.debug.assert(@import("builtin").is_test);
+        return self.bind();
+    }
+
     pub fn shard(self: *const Store) *Shard {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).shard;
     }
@@ -187,8 +197,8 @@ pub const Store = struct {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).pump;
     }
 
-    pub fn pollMail(self: *Store, bind: ?Binder, faults: Faults) !bool {
-        return self.mail.poll(self, bind, null, faults);
+    pub fn pollMail(self: *Store, binder: ?Binder, faults: Faults) !bool {
+        return self.mail.poll(self, binder, null, faults);
     }
 
     pub fn testingAccessPasses(self: *const Store) *u64 {
@@ -212,12 +222,12 @@ pub const Store = struct {
     }
 
     pub fn prefixSealForTesting(self: *Store, binding: AttemptBinding) !?PrefixSeal {
-        return self.queue().run(prefixSealForTestingHeld, .{ self, binding });
+        return self.queue().run(prefixSealForTestingHeld, self.bind(), .{binding});
     }
 
-    fn prefixSealForTestingHeld(self: *Store, binding: AttemptBinding) !?PrefixSeal {
+    fn prefixSealForTestingHeld(lane: *Lane, binding: AttemptBinding) !?PrefixSeal {
         if (!@import("builtin").is_test) @compileError("test-only Store fixture");
-        const entry = try enter(self, .none);
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -230,12 +240,12 @@ pub const Store = struct {
     }
 
     pub fn attemptHeadForTesting(self: *Store, binding: AttemptBinding) !rsql.SessionHead {
-        return self.queue().run(attemptHeadForTestingHeld, .{ self, binding });
+        return self.queue().run(attemptHeadForTestingHeld, self.bind(), .{binding});
     }
 
-    fn attemptHeadForTestingHeld(self: *Store, binding: AttemptBinding) !rsql.SessionHead {
+    fn attemptHeadForTestingHeld(lane: *Lane, binding: AttemptBinding) !rsql.SessionHead {
         if (!@import("builtin").is_test) @compileError("test-only Store fixture");
-        const entry = try enter(self, .none);
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -282,13 +292,16 @@ pub const Store = struct {
         try stored_selector.set(opened.publicSelector(selector));
         const changes = try createRing();
         errdefer destroyRing(changes);
-        const ids: *HostValues = &@as(*OutOfLine, @fieldParentPtr("ring", changes)).ids;
-        ids.* = .{ .next = undefined };
+        const owned: *OutOfLine = @fieldParentPtr("ring", changes);
+        owned.ids = .{ .next = undefined };
         self.* = .{ .mail = mail, .io = io, .engine = opened, .selector = stored_selector, .changes = changes };
-        @as(*OutOfLine, @fieldParentPtr("ring", changes)).served = options.served;
+        const lane = self.bind();
+        lane.* = .{ .host = self };
+        lane.resetDeclarations();
+        errdefer lane.ready.deinit();
+        owned.served = options.served;
         opening = &self.engine;
-        self.queue().* = .init(io, .{ .context = self, .start = startBatch, .finish = finishBatch, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .settle = settleBatch });
-        const owned = @as(*OutOfLine, @fieldParentPtr("ring", changes));
+        self.queue().* = .init(io, Lane.batch);
         owned.syncer = .init(io, .{ .context = self, .durable = landedDurable, .failed = landedFailed, .woken = landedWoken });
         errdefer owned.syncer.stop();
         owned.pauses = .{};
@@ -306,22 +319,23 @@ pub const Store = struct {
 
     pub fn saveModelFacts(self: *Store, entries: []const model_catalog.Entry, etag: ?[]const u8) !void {
         if (etag) |value| if (value.len > 512) return error.InvalidCatalogEtag;
-        return self.queue().write(saveModelFactsHeld, .{ self, entries, etag });
+        return self.queue().write(saveModelFactsHeld, self.bind(), .{ entries, etag });
     }
 
-    fn saveModelFactsHeld(self: *Store, entries: []const model_catalog.Entry, etag: ?[]const u8) !void {
+    fn saveModelFactsHeld(lane: *Lane, entries: []const model_catalog.Entry, etag: ?[]const u8) !void {
+        const self = lane.host;
         defer if (self.shard().batch == .none) self.engine.releaseUnusedMemory(model_facts_domain.save_statements) else {
             self.shard().release_bulk_memory = true;
         };
-        return transition.apply(self, model_facts_domain.Save, .{ .entries = entries, .etag = etag }, .{});
+        return transition.apply(lane, model_facts_domain.Save, .{ .entries = entries, .etag = etag }, .{});
     }
 
     pub fn readModelCatalog(self: *Store, arena: std.mem.Allocator) ![]const model_catalog.Entry {
-        return self.queue().run(readModelCatalogHeld, .{ self, arena });
+        return self.queue().run(readModelCatalogHeld, self.bind(), .{arena});
     }
 
-    fn readModelCatalogHeld(self: *Store, arena: std.mem.Allocator) ![]const model_catalog.Entry {
-        const entry = try enter(self, .none);
+    fn readModelCatalogHeld(lane: *Lane, arena: std.mem.Allocator) ![]const model_catalog.Entry {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: EdgeAccess(.read, error{OutOfMemory}) = .open(&entry);
         defer access.deinit();
@@ -330,11 +344,11 @@ pub const Store = struct {
     }
 
     pub fn readModelCatalogSource(self: *Store) !?model_facts_domain.Source {
-        return self.queue().run(readModelCatalogSourceHeld, .{self});
+        return self.queue().run(readModelCatalogSourceHeld, self.bind(), .{});
     }
 
-    fn readModelCatalogSourceHeld(self: *Store) !?model_facts_domain.Source {
-        const entry = try enter(self, .none);
+    fn readModelCatalogSourceHeld(lane: *Lane) !?model_facts_domain.Source {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: Access(.read, error{}) = .open(&entry);
         defer access.deinit();
@@ -345,11 +359,11 @@ pub const Store = struct {
     }
 
     pub fn modelFact(self: *Store, id: []const u8) !?model_facts_domain.Fact {
-        return self.queue().run(modelFactHeld, .{ self, id });
+        return self.queue().run(modelFactHeld, self.bind(), .{id});
     }
 
-    fn modelFactHeld(self: *Store, id: []const u8) !?model_facts_domain.Fact {
-        const entry = try enter(self, .none);
+    fn modelFactHeld(lane: *Lane, id: []const u8) !?model_facts_domain.Fact {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: Access(.read, error{}) = .open(&entry);
         defer access.deinit();
@@ -360,11 +374,11 @@ pub const Store = struct {
     }
 
     pub fn readOpenAiModelIds(self: *Store, allocator: std.mem.Allocator) ![][]const u8 {
-        return self.queue().run(readOpenAiModelIdsHeld, .{ self, allocator });
+        return self.queue().run(readOpenAiModelIdsHeld, self.bind(), .{allocator});
     }
 
-    fn readOpenAiModelIdsHeld(self: *Store, allocator: std.mem.Allocator) ![][]const u8 {
-        const entry = try enter(self, .none);
+    fn readOpenAiModelIdsHeld(lane: *Lane, allocator: std.mem.Allocator) ![][]const u8 {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: Access(.read, error{}) = .open(&entry);
         defer access.deinit();
@@ -484,11 +498,11 @@ pub const Store = struct {
     }
 
     pub fn readToolPrefixes(self: *Store, prefixes: *tool_set_domain.ToolPrefixes, rows: []const tool_set_domain.host_tool_records.Row) !void {
-        return self.queue().run(readToolPrefixesHeld, .{ self, prefixes, rows });
+        return self.queue().run(readToolPrefixesHeld, self.bind(), .{ prefixes, rows });
     }
 
-    fn readToolPrefixesHeld(self: *Store, prefixes: *tool_set_domain.ToolPrefixes, rows: []const tool_set_domain.host_tool_records.Row) !void {
-        const entry = try enter(self, .none);
+    fn readToolPrefixesHeld(lane: *Lane, prefixes: *tool_set_domain.ToolPrefixes, rows: []const tool_set_domain.host_tool_records.Row) !void {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: EdgeAccess(.read, error{}) = .open(&entry);
         defer access.deinit();
@@ -513,7 +527,7 @@ pub const Store = struct {
         if (offset < length and page.window.len == 0) page.window = try allocator.alloc(u8, content_domain.ContentReader.content_window_bytes);
         while (offset < length) {
             const chunk = page.window[0..@min(length - offset, page.window.len)];
-            try self.queue().run(readHostToolSetTextHeld, .{ self, found.content_id, offset, chunk });
+            try self.queue().run(readHostToolSetTextHeld, self.bind(), .{ found.content_id, offset, chunk });
             if (!check.absorb(reference, offset, chunk)) return fence(self, error.CorruptStore);
             try emit(sink, .{ .text = .{ .field = field, .bytes = chunk } });
             offset += chunk.len;
@@ -532,11 +546,11 @@ pub const Store = struct {
     }
 
     pub fn readToolSetHead(self: *Store, digest: [32]u8) !tool_set_domain.SavedHostToolSet {
-        return self.queue().run(readToolSetHeadHeld, .{ self, digest });
+        return self.queue().run(readToolSetHeadHeld, self.bind(), .{digest});
     }
 
-    fn readToolSetHeadHeld(self: *Store, digest: [32]u8) !tool_set_domain.SavedHostToolSet {
-        const entry = try enter(self, .none);
+    fn readToolSetHeadHeld(lane: *Lane, digest: [32]u8) !tool_set_domain.SavedHostToolSet {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: EdgeAccess(.read, error{}) = .open(&entry);
         defer access.deinit();
@@ -627,23 +641,23 @@ pub const Store = struct {
     };
 
     pub fn readHostToolSetSet(self: *Store) !tool_set_domain.SavedHostToolSet {
-        return self.queue().run(readHostToolSetSetHeld, .{self});
+        return self.queue().run(readHostToolSetSetHeld, self.bind(), .{});
     }
 
     pub fn readHostToolSetRecords(self: *Store, set: u64, ordinal: usize, rows: []tool_set_domain.host_tool_records.Row) !usize {
-        return self.queue().run(readHostToolSetRecordsHeld, .{ self, set, ordinal, rows });
+        return self.queue().run(readHostToolSetRecordsHeld, self.bind(), .{ set, ordinal, rows });
     }
 
-    fn readHostToolSetSetHeld(self: *Store) !tool_set_domain.SavedHostToolSet {
-        const entry = try enter(self, .none);
+    fn readHostToolSetSetHeld(lane: *Lane) !tool_set_domain.SavedHostToolSet {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: EdgeAccess(.read, error{}) = .open(&entry);
         defer access.deinit();
         return entry.finish(Ordinary.none, tool_set_domain.savedToolSetOf(&access, .host));
     }
 
-    fn readHostToolSetRecordsHeld(self: *Store, set: u64, ordinal: usize, rows: []tool_set_domain.host_tool_records.Row) !usize {
-        const entry = try enter(self, .none);
+    fn readHostToolSetRecordsHeld(lane: *Lane, set: u64, ordinal: usize, rows: []tool_set_domain.host_tool_records.Row) !usize {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: EdgeAccess(.read, error{}) = .open(&entry);
         defer access.deinit();
@@ -651,11 +665,11 @@ pub const Store = struct {
     }
 
     pub fn readToolDigestsForTesting(self: *Store, set: u64, offer: *tool_offer_domain.Freeze, selection: *tool_set_domain.SavedSelection) !void {
-        return self.queue().run(readToolDigestsForTestingHeld, .{ self, set, offer, selection });
+        return self.queue().run(readToolDigestsForTestingHeld, self.bind(), .{ set, offer, selection });
     }
 
-    fn readToolDigestsForTestingHeld(self: *Store, set: u64, offer: *tool_offer_domain.Freeze, selection: *tool_set_domain.SavedSelection) !void {
-        const entry = try enter(self, .none);
+    fn readToolDigestsForTestingHeld(lane: *Lane, set: u64, offer: *tool_offer_domain.Freeze, selection: *tool_set_domain.SavedSelection) !void {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: Access(.read, error{}) = .open(&entry);
         defer access.deinit();
@@ -666,13 +680,13 @@ pub const Store = struct {
         var start: usize = 0;
         while (start < destination.len) {
             const window = destination[start..][0..@min(destination.len - start, content_domain.ContentReader.content_window_bytes)];
-            try self.queue().run(readHostToolSetTextHeld, .{ self, content_id, start, window });
+            try self.queue().run(readHostToolSetTextHeld, self.bind(), .{ content_id, start, window });
             start += window.len;
         }
     }
 
-    fn readHostToolSetTextHeld(self: *Store, content_id: u64, start: usize, window: []u8) !void {
-        const entry = try enter(self, .none);
+    fn readHostToolSetTextHeld(lane: *Lane, content_id: u64, start: usize, window: []u8) !void {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: EdgeAccess(.read, error{}) = .open(&entry);
         defer access.deinit();
@@ -680,10 +694,11 @@ pub const Store = struct {
     }
 
     pub fn diagnostic(self: *Store) error{StoreFenced}!Diagnostic {
-        return self.queue().run(diagnosticHeld, .{self});
+        return self.queue().run(diagnosticHeld, self.bind(), .{});
     }
 
-    fn diagnosticHeld(self: *Store) error{StoreFenced}!Diagnostic {
+    fn diagnosticHeld(lane: *Lane) error{StoreFenced}!Diagnostic {
+        const self = lane.host;
         if (self.isFenced()) return error.StoreFenced;
         return self.engine.diagnostic();
     }
@@ -698,7 +713,7 @@ pub const Store = struct {
         const lost_group = self.loss().lost_group;
         self.syncer().stop();
         const closed = self.engine.close();
-        self.identities().ready.deinit();
+        self.bind().ready.deinit();
         destroyRing(self.changes);
         self.* = undefined;
         try closed;
@@ -710,23 +725,8 @@ pub const Store = struct {
         return @ptrCast(self.scratch(.settlement));
     }
 
-    pub fn declarationArena(self: *Store) std.mem.Allocator {
-        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        return owned.declarations.allocator();
-    }
-
-    pub fn resetDeclarations(self: *Store) void {
-        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        owned.declarations = .init(&owned.declaration_bytes);
-    }
-
     pub fn configuring(self: *Store) *command_domain.Configuring {
         return @ptrCast(self.scratch(.configuration));
-    }
-
-    pub fn reportScratch(self: *Store, comptime T: type) *T {
-        comptime std.debug.assert(@sizeOf(T) <= scratch_bytes and @alignOf(T) <= scratch_align);
-        return @ptrCast(@alignCast(self.scratch(.report)));
     }
 
     fn peerCommitted(self: *Store) void {
@@ -772,23 +772,24 @@ pub const Store = struct {
     }
 
     pub fn settle(self: *Store) error{StoreFenced}!void {
-        if (!self.queue().owned()) return self.queue().run(settleHeld, .{ self, CommitCause.settle });
-        return settleHeld(self, .settle);
+        if (!self.queue().owned()) return self.queue().run(settleHeld, self.bind(), .{CommitCause.settle});
+        return settleHeld(self.bind(), .settle);
     }
 
-    fn settleDeferred(self: *Store) error{StoreFenced}!void {
-        if (self.queue().defers()) try self.settle();
+    fn settleDeferred(lane: *Lane) error{StoreFenced}!void {
+        if (lane.host.queue().defers()) try settleHeld(lane, .settle);
     }
 
-    fn settleHeld(self: *Store, cause: CommitCause) error{StoreFenced}!void {
-        if (settleForObservation(self, cause, null) != .durable) return error.StoreFenced;
+    fn settleHeld(lane: *Lane, cause: CommitCause) error{StoreFenced}!void {
+        if (settleForObservation(lane, cause, null) != .durable) return error.StoreFenced;
     }
 
-    fn settleForObservation(self: *Store, cause: CommitCause, follow: ?*PreflightRead) Queue.Settlement {
-        self.rewindLost();
+    fn settleForObservation(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) Queue.Settlement {
+        const self = lane.host;
+        rewindLost(lane);
         if (self.redoPending() and self.queue().defers()) return .failed;
         if (self.isFenced()) return if (self.engine == .mysql) .committed_but_fenced else .failed;
-        const ticket = self.requestDurable(cause, follow) orelse return .failed;
+        const ticket = requestDurable(lane, cause, follow) orelse return .failed;
         return if (self.syncer().wait(ticket)) .durable else .failed;
     }
 
@@ -814,11 +815,12 @@ pub const Store = struct {
     }
 
     pub fn finishRedo(self: *Store) error{StoreFenced}!void {
-        return self.queue().run(finishRedoHeld, .{self});
+        return self.queue().run(finishRedoHeld, self.bind(), .{});
     }
 
-    fn finishRedoHeld(self: *Store) error{StoreFenced}!void {
-        self.rewindLost();
+    fn finishRedoHeld(lane: *Lane) error{StoreFenced}!void {
+        const self = lane.host;
+        rewindLost(lane);
         if (self.isFenced()) return error.StoreFenced;
         self.loss().lost_group = false;
         self.loss().redo.store(false, .release);
@@ -827,11 +829,12 @@ pub const Store = struct {
     pub fn notePass(self: *Store, reactor: anytype) void {
         if (!metrics_enabled or self.engine != .mysql) return;
         const model_completions = if (reactor) |r| r.finishedModelCount() else 0;
-        self.queue().run(notePassHeld, .{ self, model_completions }) catch {};
+        self.queue().run(notePassHeld, self.bind(), .{model_completions}) catch {};
     }
 
-    fn notePassHeld(self: *Store, model_completions: usize) error{}!void {
-        const ready = &self.identities().ready;
+    fn notePassHeld(lane: *Lane, model_completions: usize) error{}!void {
+        const self = lane.host;
+        const ready = &lane.ready;
         self.engine.mysql.notePass(.init(.{
             .model_completion = model_completions,
             .model_admission = ready.modelsReady(),
@@ -856,15 +859,16 @@ pub const Store = struct {
     }
 
     pub fn closeGroup(self: *Store) error{StoreFenced}!void {
-        return self.queue().run(closeGroupHeld, .{ self, CommitCause.explicit_close, null });
+        return self.queue().run(closeGroupHeld, self.bind(), .{ CommitCause.explicit_close, null });
     }
 
     pub fn closePass(self: *Store, reason: @import("../pass_end.zig").Reason) error{StoreFenced}!void {
-        return self.queue().run(closePassHeld, .{ self, reason });
+        return self.queue().run(closePassHeld, self.bind(), .{reason});
     }
 
-    fn closePassHeld(self: *Store, reason: @import("../pass_end.zig").Reason) error{StoreFenced}!void {
-        try closeGroupHeld(self, switch (reason) {
+    fn closePassHeld(lane: *Lane, reason: @import("../pass_end.zig").Reason) error{StoreFenced}!void {
+        const self = lane.host;
+        try closeGroupHeld(lane, switch (reason) {
             .idle => .pass_idle,
             .cap => .pass_cap,
             .ending => .pass_ending,
@@ -873,18 +877,20 @@ pub const Store = struct {
         if (!self.redoPending()) self.loss().redo_alone = false;
     }
 
-    fn closeGroupHeld(self: *Store, cause: CommitCause, follow: ?*PreflightRead) error{StoreFenced}!void {
+    fn closeGroupHeld(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) error{StoreFenced}!void {
+        const self = lane.host;
         std.debug.assert(self.queue().owned());
-        self.rewindLost();
+        rewindLost(lane);
         if (!write_batch.outlived(self.shard().batch)) return;
-        var executor: BatchExecutor = .{ .store = self, .follow = follow };
+        var executor: BatchExecutor = .{ .lane = lane, .follow = follow };
         if (executor.finishGroup(null, cause)) return;
-        self.rewindLost();
+        rewindLost(lane);
         return error.StoreFenced;
     }
 
-    fn requestDurable(self: *Store, cause: CommitCause, follow: ?*PreflightRead) ?Ticket {
-        closeGroupHeld(self, cause, follow) catch if (self.isFenced()) return null;
+    fn requestDurable(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) ?Ticket {
+        const self = lane.host;
+        closeGroupHeld(lane, cause, follow) catch if (self.isFenced()) return null;
         return self.syncer().request(&self.engine, self.commitGeneration());
     }
 
@@ -923,7 +929,8 @@ pub const Store = struct {
         _ = @errorName(fence(self, err));
     }
 
-    fn rewindLost(self: *Store) void {
+    fn rewindLost(lane: *Lane) void {
+        const self = lane.host;
         if (!self.loss().rewind_pending) return;
         std.debug.assert(self.queue().owned());
         self.loss().rewind_pending = false;
@@ -942,7 +949,7 @@ pub const Store = struct {
         const values = self.identities();
         self.shard().forgetEmptyMail();
         values.survey.kept = .none;
-        values.ready.distrust();
+        lane.ready.distrust();
         BatchExecutor.loadIdentities(self) catch |err| {
             stderr.print("rui: Store identities not reloaded after a reconnect: {s}\n", .{@errorName(err)});
             self.loss().fence(&self.fenced);
@@ -989,11 +996,11 @@ pub const Store = struct {
     }
 
     pub fn commandExists(self: *Store, key: []const u8) !bool {
-        return self.queue().run(commandExistsHeld, .{ self, key, null, null });
+        return self.queue().run(commandExistsHeld, self.bind(), .{ key, null, null });
     }
 
-    fn commandExistsHeld(self: *Store, key: []const u8, parent: ?[]const u8, workspace: ?*Bounded(workspace_path.max_bytes)) !bool {
-        const entry = try enter(self, .none);
+    fn commandExistsHeld(lane: *Lane, key: []const u8, parent: ?[]const u8, workspace: ?*Bounded(workspace_path.max_bytes)) !bool {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: EdgeAccess(.read, Ordinary.none) = .open(&entry);
         defer access.deinit();
@@ -1017,13 +1024,14 @@ pub const Store = struct {
 
     pub fn messagePreflight(self: *Store, key: []const u8, session: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !MessagePreflight {
         var settled: PreflightRead = .{ .key = key, .session = session, .row = .{ .workspace = workspace } };
-        return self.queue().runFollowed(messagePreflightHeld, .{ self, &settled }, &settled);
+        return self.queue().runFollowed(messagePreflightHeld, self.bind(), .{&settled}, &settled);
     }
 
-    fn messagePreflightHeld(self: *Store, settled: *const PreflightRead) !MessagePreflight {
+    fn messagePreflightHeld(lane: *Lane, settled: *const PreflightRead) !MessagePreflight {
+        const self = lane.host;
         if (settled.answered and !self.isFenced()) return settled.answer();
         var read: PreflightRead = .{ .key = settled.key, .session = settled.session, .row = .{ .workspace = settled.row.workspace } };
-        const entry = try enter(self, .none);
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: EdgeAccess(.read, Ordinary.none) = .open(&entry);
         defer access.deinit();
@@ -1060,7 +1068,7 @@ pub const Store = struct {
     };
 
     pub fn creationHint(self: *Store, key: []const u8, parent: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !bool {
-        return self.queue().run(commandExistsHeld, .{ self, key, parent, workspace });
+        return self.queue().run(commandExistsHeld, self.bind(), .{ key, parent, workspace });
     }
 
     fn creationHintOn(a: anytype, row: *const configuration_domain.creation_hint.Row, found: *const @import("access.zig").Found) !bool {
@@ -1077,12 +1085,12 @@ pub const Store = struct {
     pub fn readSkills(self: *Store, allocator: std.mem.Allocator, session: []const u8) !*SkillsState {
         const out = try allocator.create(SkillsState);
         out.* = .{ .workspace = .{ .len = 0 } };
-        try self.queue().run(readSkillsHeld, .{ self, allocator, session, out });
+        try self.queue().run(readSkillsHeld, self.bind(), .{ allocator, session, out });
         return out;
     }
 
-    fn readSkillsHeld(self: *Store, allocator: std.mem.Allocator, session: []const u8, out: *SkillsState) !void {
-        const entry = try enter(self, .none);
+    fn readSkillsHeld(lane: *Lane, allocator: std.mem.Allocator, session: []const u8, out: *SkillsState) !void {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: Access(.read, error{ SessionNotFound, OutOfMemory }) = .open(&entry);
         defer access.deinit();
@@ -1112,11 +1120,11 @@ pub const Store = struct {
 
     pub fn readAgentsMd(self: *Store, session: []const u8, query: *AgentsMdQuery) !void {
         std.debug.assert(query.directories.len == query.captured.len);
-        try self.queue().run(readAgentsMdHeld, .{ self, session, query });
+        try self.queue().run(readAgentsMdHeld, self.bind(), .{ session, query });
     }
 
-    fn readAgentsMdHeld(self: *Store, session: []const u8, query: *AgentsMdQuery) !void {
-        const entry = try enter(self, .none);
+    fn readAgentsMdHeld(lane: *Lane, session: []const u8, query: *AgentsMdQuery) !void {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: Access(.read, error{SessionNotFound}) = .open(&entry);
         defer access.deinit();
@@ -1133,11 +1141,11 @@ pub const Store = struct {
     }
 
     pub fn readAgentsMdLatest(self: *Store, arena: std.mem.Allocator, session: []const u8) ![]const agents_md_domain.Latest {
-        return self.queue().run(readAgentsMdLatestHeld, .{ self, arena, session });
+        return self.queue().run(readAgentsMdLatestHeld, self.bind(), .{ arena, session });
     }
 
-    fn readAgentsMdLatestHeld(self: *Store, arena: std.mem.Allocator, session: []const u8) ![]const agents_md_domain.Latest {
-        const entry = try enter(self, .none);
+    fn readAgentsMdLatestHeld(lane: *Lane, arena: std.mem.Allocator, session: []const u8) ![]const agents_md_domain.Latest {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: Access(.read, error{ SessionNotFound, OutOfMemory }) = .open(&entry);
         defer access.deinit();
@@ -1346,43 +1354,45 @@ pub const Store = struct {
         faults: Faults,
     ) SessionStopReply {
         EntryTrace.fromControl(faults.control_trace).mark(.requested);
-        return self.queue().write(stopSessionHeld, .{ self, command, faults });
+        return self.queue().write(stopSessionHeld, self.bind(), .{ command, faults });
     }
 
     fn stopSessionHeld(
-        self: *Store,
+        lane: *Lane,
         command: *const command_input.SessionStopCommand,
         faults: Faults,
     ) SessionStopReply {
+        const self = lane.host;
         var cancel_batch: command_domain.CancellationBatch = undefined;
-        const result = transition.apply(self, command_domain.StopSession, .ofStop(command, &cancel_batch), faults) catch return .infrastructure_failure;
+        const result = transition.apply(lane, command_domain.StopSession, .ofStop(command, &cancel_batch), faults) catch return .infrastructure_failure;
         return self.noteControl(result);
     }
 
     pub fn retrySession(self: *Store, command: *const command_input.SessionRetryCommand, faults: Faults) SessionRetryReply {
-        return self.queue().write(retrySessionHeld, .{ self, command, faults });
+        return self.queue().write(retrySessionHeld, self.bind(), .{ command, faults });
     }
 
-    fn retrySessionHeld(self: *Store, command: *const command_input.SessionRetryCommand, faults: Faults) SessionRetryReply {
-        return transition.apply(self, command_domain.SaveSessionControl(.session_retry), .{ .command = command }, faults) catch .infrastructure_failure;
+    fn retrySessionHeld(lane: *Lane, command: *const command_input.SessionRetryCommand, faults: Faults) SessionRetryReply {
+        return transition.apply(lane, command_domain.SaveSessionControl(.session_retry), .{ .command = command }, faults) catch .infrastructure_failure;
     }
 
     pub fn pinSession(self: *Store, command: *const command_input.SessionPinCommand, faults: Faults) SessionPinReply {
-        return self.queue().write(pinSessionHeld, .{ self, command, faults });
+        return self.queue().write(pinSessionHeld, self.bind(), .{ command, faults });
     }
 
-    fn pinSessionHeld(self: *Store, command: *const command_input.SessionPinCommand, faults: Faults) SessionPinReply {
-        return transition.apply(self, command_domain.SaveSessionControl(.session_pin), .{ .command = command }, faults) catch .infrastructure_failure;
+    fn pinSessionHeld(lane: *Lane, command: *const command_input.SessionPinCommand, faults: Faults) SessionPinReply {
+        return transition.apply(lane, command_domain.SaveSessionControl(.session_pin), .{ .command = command }, faults) catch .infrastructure_failure;
     }
 
     pub fn archiveSession(self: *Store, command: *const command_input.SessionArchiveCommand, faults: Faults) SessionArchiveReply {
         EntryTrace.fromControl(faults.control_trace).mark(.requested);
-        return self.queue().write(archiveSessionHeld, .{ self, command, faults });
+        return self.queue().write(archiveSessionHeld, self.bind(), .{ command, faults });
     }
 
-    fn archiveSessionHeld(self: *Store, command: *const command_input.SessionArchiveCommand, faults: Faults) SessionArchiveReply {
+    fn archiveSessionHeld(lane: *Lane, command: *const command_input.SessionArchiveCommand, faults: Faults) SessionArchiveReply {
+        const self = lane.host;
         var cancel_batch: command_domain.CancellationBatch = undefined;
-        return self.noteControl(transition.apply(self, command_domain.ArchiveSession, .{ .command = command, .scratch = &cancel_batch }, faults) catch .infrastructure_failure);
+        return self.noteControl(transition.apply(lane, command_domain.ArchiveSession, .{ .command = command, .scratch = &cancel_batch }, faults) catch .infrastructure_failure);
     }
 
     pub fn interruptModel(
@@ -1391,15 +1401,16 @@ pub const Store = struct {
         faults: Faults,
     ) ModelInterruptionReply {
         EntryTrace.fromControl(faults.control_trace).mark(.requested);
-        return self.queue().write(interruptModelHeld, .{ self, command, faults });
+        return self.queue().write(interruptModelHeld, self.bind(), .{ command, faults });
     }
 
     fn interruptModelHeld(
-        self: *Store,
+        lane: *Lane,
         command: *const command_input.ModelInterruptionCommand,
         faults: Faults,
     ) ModelInterruptionReply {
-        return self.noteControl(transition.apply(self, command_domain.InterruptModel, .{ .command = command }, faults) catch .infrastructure_failure);
+        const self = lane.host;
+        return self.noteControl(transition.apply(lane, command_domain.InterruptModel, .{ .command = command }, faults) catch .infrastructure_failure);
     }
 
     pub fn decidePermission(
@@ -1421,24 +1432,25 @@ pub const Store = struct {
             .target = self.permissionTarget(command) catch return .infrastructure_failure,
             .denial_reason = reason,
         };
-        return self.queue().write(decidePermissionHeld, .{ self, input, faults });
+        return self.queue().write(decidePermissionHeld, self.bind(), .{ input, faults });
     }
 
     pub fn permissionTarget(self: *Store, command: *const command_input.PermissionDecisionCommand) !command_domain.PermissionTarget {
-        return self.queue().run(permissionTargetHeld, .{ self, command });
+        return self.queue().run(permissionTargetHeld, self.bind(), .{command});
     }
 
-    fn permissionTargetHeld(self: *Store, command: *const command_input.PermissionDecisionCommand) !command_domain.PermissionTarget {
-        try self.settleDeferred();
-        const entry = try enter(self, .none);
+    fn permissionTargetHeld(lane: *Lane, command: *const command_input.PermissionDecisionCommand) !command_domain.PermissionTarget {
+        try settleDeferred(lane);
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
         return entry.finish(Ordinary.none, command_domain.permissionTarget(&access, command));
     }
 
-    fn decidePermissionHeld(self: *Store, input: command_domain.DecidePermission.Input, faults: Faults) PermissionDecisionReply {
-        return self.noteControl(transition.apply(self, command_domain.DecidePermission, input, faults) catch .infrastructure_failure);
+    fn decidePermissionHeld(lane: *Lane, input: command_domain.DecidePermission.Input, faults: Faults) PermissionDecisionReply {
+        const self = lane.host;
+        return self.noteControl(transition.apply(lane, command_domain.DecidePermission, input, faults) catch .infrastructure_failure);
     }
 
     pub fn publishActionValue(self: *Store, handle: []const u8, key: []const u8, payload: []const u8) !action_value.Result {
@@ -1450,11 +1462,11 @@ pub const Store = struct {
     }
 
     pub fn publishActionValueFrom(self: *Store, session: ?change_ring.Id, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !action_value.Result {
-        return self.queue().write(publishActionValueHeld, .{ self, session, handle, key, payload, faults });
+        return self.queue().write(publishActionValueHeld, self.bind(), .{ session, handle, key, payload, faults });
     }
 
-    fn publishActionValueHeld(self: *Store, session: ?change_ring.Id, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !action_value.Result {
-        const entry = try enter(self, .fromControl(faults.control_trace));
+    fn publishActionValueHeld(lane: *Lane, session: ?change_ring.Id, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !action_value.Result {
+        const entry = try enter(lane, .fromControl(faults.control_trace));
         defer entry.release();
         const publication = try entry.lookup(action_value.Publication, .{ .known = session, .handle = handle, .key = key, .bytes = payload });
         var publish: action_value.Publish = .{ .input = switch (publication) {
@@ -1466,14 +1478,15 @@ pub const Store = struct {
 
     pub fn backgroundAction(self: *Store, source: action_control_domain.Control.Source, faults: Faults) @import("../action_control.zig").Reply {
         EntryTrace.fromControl(faults.control_trace).mark(.requested);
-        return self.queue().write(backgroundActionHeld, .{ self, source, faults });
+        return self.queue().write(backgroundActionHeld, self.bind(), .{ source, faults });
     }
 
-    fn backgroundActionHeld(self: *Store, source: action_control_domain.Control.Source, faults: Faults) @import("../action_control.zig").Reply {
-        const entry = enter(self, .fromControl(faults.control_trace)) catch return .infrastructure_failure;
+    fn backgroundActionHeld(lane: *Lane, source: action_control_domain.Control.Source, faults: Faults) @import("../action_control.zig").Reply {
+        const self = lane.host;
+        const entry = enter(lane, .fromControl(faults.control_trace)) catch return .infrastructure_failure;
         defer entry.release();
         const Control = action_control_domain.Control;
-        var control: Control = .{ .input = .{ .source = source, .scratch = self.reportScratch(Control.Scratch) } };
+        var control: Control = .{ .input = .{ .source = source, .scratch = lane.reportScratch(Control.Scratch) } };
         const result = entry.finishTransaction(Control.Ordinary, faults, transition.run(&entry, Control, &control, faults)) catch @import("../action_control.zig").Reply.infrastructure_failure;
         return self.noteControl(result);
     }
@@ -1506,11 +1519,12 @@ pub const Store = struct {
             out.* = .{ .not_modified = token };
             return;
         }
-        return self.queue().run(observeCommandHeld, .{ self, key, since, out });
+        return self.queue().run(observeCommandHeld, self.bind(), .{ key, since, out });
     }
 
-    fn observeCommandHeld(self: *Store, key: []const u8, since: ?change_ring.SessionToken, out: *Observed) !void {
-        const entry = try enter(self, .none);
+    fn observeCommandHeld(lane: *Lane, key: []const u8, since: ?change_ring.SessionToken, out: *Observed) !void {
+        const self = lane.host;
+        const entry = try enter(lane, .none);
         defer entry.release();
         const generation = self.commitGeneration();
         if (self.unchangedSessionHeld(since, generation)) |token| {
@@ -1528,11 +1542,11 @@ pub const Store = struct {
     }
 
     pub fn commandResult(self: *Store, key: []const u8) !ContentReference {
-        return self.queue().run(commandResultHeld, .{ self, key });
+        return self.queue().run(commandResultHeld, self.bind(), .{key});
     }
 
-    fn commandResultHeld(self: *Store, key: []const u8) !ContentReference {
-        const entry = try enter(self, .none);
+    fn commandResultHeld(lane: *Lane, key: []const u8) !ContentReference {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
@@ -1540,11 +1554,11 @@ pub const Store = struct {
     }
 
     pub fn inspectSession(self: *Store, session_ref: []const u8, out: *SessionObservation) !void {
-        return self.queue().run(inspectSessionHeld, .{ self, session_ref, out });
+        return self.queue().run(inspectSessionHeld, self.bind(), .{ session_ref, out });
     }
 
-    fn inspectSessionHeld(self: *Store, session_ref: []const u8, out: *SessionObservation) !void {
-        const entry = try enter(self, .none);
+    fn inspectSessionHeld(lane: *Lane, session_ref: []const u8, out: *SessionObservation) !void {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
@@ -1558,11 +1572,11 @@ pub const Store = struct {
 
     pub fn readDiagnostics(self: *Store, request: *const diagnostic_read.Request, out: *diagnostic_read.Page) !void {
         try request.validate();
-        return self.queue().run(readDiagnosticsHeld, .{ self, request, out });
+        return self.queue().run(readDiagnosticsHeld, self.bind(), .{ request, out });
     }
 
-    fn readDiagnosticsHeld(self: *Store, request: *const diagnostic_read.Request, out: *diagnostic_read.Page) !void {
-        const entry = try enter(self, .none);
+    fn readDiagnosticsHeld(lane: *Lane, request: *const diagnostic_read.Request, out: *diagnostic_read.Page) !void {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
@@ -1571,7 +1585,7 @@ pub const Store = struct {
 
     pub fn activityPage(self: *Store, request: *const activity_read.ActivityPage, out: *activity_facts.Page) !void {
         try request.validate();
-        const answer: ActivityAnswer = if (self.unchangedSession(activitySince(request))) |token| .{ .not_modified = token } else try self.queue().run(activityPageHeld, .{ self, request, out });
+        const answer: ActivityAnswer = if (self.unchangedSession(activitySince(request))) |token| .{ .not_modified = token } else try self.queue().run(activityPageHeld, self.bind(), .{ request, out });
         switch (answer) {
             .not_modified => |token| {
                 out.not_modified = true;
@@ -1581,16 +1595,17 @@ pub const Store = struct {
         }
     }
 
-    fn activityPageHeld(self: *Store, request: *const activity_read.ActivityPage, out: *activity_facts.Page) !ActivityAnswer {
+    fn activityPageHeld(lane: *Lane, request: *const activity_read.ActivityPage, out: *activity_facts.Page) !ActivityAnswer {
+        const self = lane.host;
         try request.validate();
-        try self.settleDeferred();
-        const entry = try enter(self, .none);
+        try settleDeferred(lane);
+        const entry = try enter(lane, .none);
         defer entry.release();
         const generation = self.commitGeneration();
         if (self.unchangedSessionHeld(activitySince(request), generation)) |token| return .{ .not_modified = token };
         const Query = reads_domain.ActivityQuery;
         var storage: Query.Scratch = undefined;
-        var query: Query = .{ .io = self.io, .item_reads = self.reportScratch(reads_domain.ActivityItemReads), .request = request, .page = out, .scratch = &storage };
+        var query: Query = .{ .io = self.io, .item_reads = lane.reportScratch(reads_domain.ActivityItemReads), .request = request, .page = out, .scratch = &storage };
         defer query.deinit();
         try entry.finishSessionRead(Ordinary.page, transition.run(&entry, Query, &query, .{}));
         out.work.read_version = .{ .instance = self.instance, .generation = self.commitGeneration() };
@@ -1610,11 +1625,12 @@ pub const Store = struct {
 
     pub fn catchUpCorpus(self: *Store) !bool {
         if (self.engine != .sqlite) return false;
-        return self.queue().run(catchUpCorpusHeld, .{self});
+        return self.queue().run(catchUpCorpusHeld, self.bind(), .{});
     }
 
-    fn catchUpCorpusHeld(self: *Store) !bool {
-        const entry = try enter(self, .none);
+    fn catchUpCorpusHeld(lane: *Lane) !bool {
+        const self = lane.host;
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -1622,15 +1638,16 @@ pub const Store = struct {
     }
 
     pub fn searchSessions(self: *Store, request: *const @import("../session_search.zig").Request, out: *@import("../session_search.zig").Page) !void {
-        return self.queue().run(searchSessionsHeld, .{ self, request, out });
+        return self.queue().run(searchSessionsHeld, self.bind(), .{ request, out });
     }
 
-    fn searchSessionsHeld(self: *Store, request: *const @import("../session_search.zig").Request, out: *@import("../session_search.zig").Page) !void {
+    fn searchSessionsHeld(lane: *Lane, request: *const @import("../session_search.zig").Request, out: *@import("../session_search.zig").Page) !void {
+        const self = lane.host;
         if (self.engine != .sqlite) {
             out.reset(.unsupported);
             return;
         }
-        const entry = try enter(self, .none);
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -1638,13 +1655,13 @@ pub const Store = struct {
     }
 
     pub fn searchActivity(self: *Store, request: *const activity_read.ActivitySearch, out: *activity_facts.Search) !void {
-        return self.queue().run(searchActivityHeld, .{ self, request, out });
+        return self.queue().run(searchActivityHeld, self.bind(), .{ request, out });
     }
 
-    fn searchActivityHeld(self: *Store, request: *const activity_read.ActivitySearch, out: *activity_facts.Search) !void {
+    fn searchActivityHeld(lane: *Lane, request: *const activity_read.ActivitySearch, out: *activity_facts.Search) !void {
         try request.validate();
-        try self.settleDeferred();
-        const entry = try enter(self, .none);
+        try settleDeferred(lane);
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
@@ -1652,13 +1669,13 @@ pub const Store = struct {
     }
 
     pub fn openActivityBody(self: *Store, request: *const activity_read.ReadActivityContent) !reads_domain.ActivityBody {
-        return self.queue().run(openActivityBodyHeld, .{ self, request });
+        return self.queue().run(openActivityBodyHeld, self.bind(), .{request});
     }
 
-    fn openActivityBodyHeld(self: *Store, request: *const activity_read.ReadActivityContent) !reads_domain.ActivityBody {
+    fn openActivityBodyHeld(lane: *Lane, request: *const activity_read.ReadActivityContent) !reads_domain.ActivityBody {
         if (request.position == 0 or request.position > std.math.maxInt(i64) or request.ordinal > std.math.maxInt(i64)) return error.ContentNotFound;
-        try self.settleDeferred();
-        const entry = try enter(self, .none);
+        try settleDeferred(lane);
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
@@ -1677,12 +1694,12 @@ pub const Store = struct {
     }
 
     pub fn activityTool(self: *Store, request: *const activity_read.ReadActivityContent) !reads_domain.ActivityTool {
-        return self.queue().run(activityToolHeld, .{ self, request });
+        return self.queue().run(activityToolHeld, self.bind(), .{request});
     }
 
-    fn activityToolHeld(self: *Store, request: *const activity_read.ReadActivityContent) !reads_domain.ActivityTool {
+    fn activityToolHeld(lane: *Lane, request: *const activity_read.ReadActivityContent) !reads_domain.ActivityTool {
         if (request.position == 0 or request.position > std.math.maxInt(i64) or request.ordinal > std.math.maxInt(i64)) return error.ContentNotFound;
-        const entry = try enter(self, .none);
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -1690,11 +1707,11 @@ pub const Store = struct {
     }
 
     pub fn failedResponseBinding(self: *Store, session_ref: []const u8, operation: u64, attempt_ordinal: u64) !AttemptBinding {
-        return self.queue().run(failedResponseBindingHeld, .{ self, session_ref, operation, attempt_ordinal });
+        return self.queue().run(failedResponseBindingHeld, self.bind(), .{ session_ref, operation, attempt_ordinal });
     }
 
-    fn failedResponseBindingHeld(self: *Store, session_ref: []const u8, operation: u64, attempt_ordinal: u64) !AttemptBinding {
-        const entry = try enter(self, .none);
+    fn failedResponseBindingHeld(lane: *Lane, session_ref: []const u8, operation: u64, attempt_ordinal: u64) !AttemptBinding {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
@@ -1725,13 +1742,14 @@ pub const Store = struct {
 
     pub fn readSessionReportStep(self: *Store, session_ref: []const u8, profile: cli_value.ReportProfile, visitor: anytype, pressure: *session_report_read.Pressure, token: *?change_ring.SessionToken) !bool {
         var watched: session_report_read.Watched(@TypeOf(visitor)) = .{ .visitor = visitor };
-        return self.queue().run(SessionReportHeld(@TypeOf(visitor)).readSessionReportHeld, .{ self, session_ref, profile, &watched, pressure, token });
+        return self.queue().run(SessionReportHeld(@TypeOf(visitor)).readSessionReportHeld, self.bind(), .{ session_ref, profile, &watched, pressure, token });
     }
 
     fn SessionReportHeld(comptime Visitor: type) type {
         return struct {
-            fn readSessionReportHeld(self: *Store, session_ref: []const u8, profile: cli_value.ReportProfile, watched: *session_report_read.Watched(Visitor), pressure: *session_report_read.Pressure, token: *?change_ring.SessionToken) !bool {
-                const entry = try enter(self, .none);
+            fn readSessionReportHeld(lane: *Lane, session_ref: []const u8, profile: cli_value.ReportProfile, watched: *session_report_read.Watched(Visitor), pressure: *session_report_read.Pressure, token: *?change_ring.SessionToken) !bool {
+                const self = lane.host;
+                const entry = try enter(lane, .none);
                 defer entry.release();
                 const generation = self.commitGeneration();
                 if (pressure.read != null and self.unchangedSessionHeld(token.*, generation) == null) pressure.read = null;
@@ -1754,11 +1772,12 @@ pub const Store = struct {
     pub const RetryDeadlineRead = struct { generation: u64, next: ?u64 };
 
     pub fn publishRetryCrossings(self: *Store, from: u64, now: u64) !RetryDeadlineRead {
-        return self.queue().run(publishRetryCrossingsHeld, .{ self, from, now });
+        return self.queue().run(publishRetryCrossingsHeld, self.bind(), .{ from, now });
     }
 
-    fn publishRetryCrossingsHeld(self: *Store, from: u64, now: u64) !RetryDeadlineRead {
-        const entry = try enter(self, .none);
+    fn publishRetryCrossingsHeld(lane: *Lane, from: u64, now: u64) !RetryDeadlineRead {
+        const self = lane.host;
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -1774,13 +1793,13 @@ pub const Store = struct {
     pub fn readSessionList(self: *Store, request: *const session_list.ListSessions, visitor: anytype, pages: *session_list_read.Scratch) !void {
         try request.validate();
         var watched: session_list_read.Watched(@TypeOf(visitor)) = .{ .visitor = visitor };
-        try self.queue().run(SessionListHeld(@TypeOf(visitor)).readSessionListHeld, .{ self, request, pages, &watched });
+        try self.queue().run(SessionListHeld(@TypeOf(visitor)).readSessionListHeld, self.bind(), .{ request, pages, &watched });
     }
 
     fn SessionListHeld(comptime Visitor: type) type {
         return struct {
-            fn readSessionListHeld(self: *Store, request: *const session_list.ListSessions, pages: *session_list_read.Scratch, watched: *session_list_read.Watched(Visitor)) !void {
-                const entry = try enter(self, .none);
+            fn readSessionListHeld(lane: *Lane, request: *const session_list.ListSessions, pages: *session_list_read.Scratch, watched: *session_list_read.Watched(Visitor)) !void {
+                const entry = try enter(lane, .none);
                 defer entry.release();
                 var access: EdgeReadAccess = .open(&entry);
                 defer access.deinit();
@@ -1791,11 +1810,11 @@ pub const Store = struct {
     }
 
     pub fn readAction(self: *Store, request: *const @import("../action_read.zig").Request, out: *@import("../action_read.zig").Read) !void {
-        return self.queue().run(readActionHeld, .{ self, request, out });
+        return self.queue().run(readActionHeld, self.bind(), .{ request, out });
     }
 
-    fn readActionHeld(self: *Store, request: *const @import("../action_read.zig").Request, out: *@import("../action_read.zig").Read) !void {
-        const entry = try enter(self, .none);
+    fn readActionHeld(lane: *Lane, request: *const @import("../action_read.zig").Request, out: *@import("../action_read.zig").Read) !void {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -1811,11 +1830,11 @@ pub const Store = struct {
     }
 
     fn actionContent(self: *Store, session_ref: []const u8, action_id: u64, field: tool_proposal.Field) !ContentReference {
-        return self.queue().run(actionContentHeld, .{ self, session_ref, action_id, field });
+        return self.queue().run(actionContentHeld, self.bind(), .{ session_ref, action_id, field });
     }
 
-    fn actionContentHeld(self: *Store, session_ref: []const u8, action_id: u64, field: tool_proposal.Field) !ContentReference {
-        const entry = try enter(self, .none);
+    fn actionContentHeld(lane: *Lane, session_ref: []const u8, action_id: u64, field: tool_proposal.Field) !ContentReference {
+        const entry = try enter(lane, .none);
         defer entry.release();
         if (action_id == 0 or action_id > std.math.maxInt(i64)) return error.ActionNotFound;
         var access: EdgeReadAccess = .open(&entry);
@@ -1876,7 +1895,7 @@ pub const Store = struct {
         }
         errdefer preparation.deinit();
         if (faults.admission_timing) |timing| timing.requested_ns = Faults.AdmissionTiming.now(self.io);
-        while (true) switch (try self.queue().write(admitModelsWatched, .{ self, admission_kind, faults, start, preparation, out, work })) {
+        while (true) switch (try self.queue().write(admitModelsWatched, self.bind(), .{ admission_kind, faults, start, preparation, out, work })) {
             .done => |n| {
                 if (n != 0 or out.len == 1 or work.select.skip != null or !preparation.pending()) return n;
                 work = .{ .select = .{ .skip = preparation.owner() } };
@@ -1889,23 +1908,24 @@ pub const Store = struct {
     }
 
     pub fn advancePartsPressure(self: *Store, read: *model_admission_domain.PartsPressure.Read) !bool {
-        return self.queue().run(advancePartsPressureHeld, .{ self, read });
+        return self.queue().run(advancePartsPressureHeld, self.bind(), .{read});
     }
 
-    fn advancePartsPressureHeld(self: *Store, read: *model_admission_domain.PartsPressure.Read) !bool {
-        const entry = try enter(self, .none);
+    fn advancePartsPressureHeld(lane: *Lane, read: *model_admission_domain.PartsPressure.Read) !bool {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
         return entry.finish(error{}, read.step(&access));
     }
 
-    noinline fn admitModelsWatched(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
+    noinline fn admitModelsWatched(lane: *Lane, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
+        const self = lane.host;
         if (faults.admission_timing) |timing| timing.acquired_ns = Faults.AdmissionTiming.now(self.io);
         defer if (faults.admission_timing) |timing| {
             timing.released_ns = Faults.AdmissionTiming.now(self.io);
         };
-        const pass = try self.admitModelsHeld(admission_kind, faults, start, preparation, out, work);
+        const pass = try admitModelsHeld(lane, admission_kind, faults, start, preparation, out, work);
         if (pass == .next) return pass;
         const n = pass.done;
         for (out[0..n]) |*answer| answer.* = self.watchedFrom(answer.*).?;
@@ -1919,8 +1939,9 @@ pub const Store = struct {
         return admission;
     }
 
-    fn admitModelsHeld(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
-        const entry = try enter(self, .none);
+    fn admitModelsHeld(lane: *Lane, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
+        const self = lane.host;
+        const entry = try enter(lane, .none);
         defer entry.release();
         var starting: ?model_admission_domain.AdmitModel.Starting = if (start) |chosen| if (self.engine.batches()) .{ .start = chosen, .selector = self.storedSelector() } else null else null;
         const outcome = admitPicked(&entry, admission_kind, faults, if (starting) |*value| value else null, preparation, out, work);
@@ -1945,15 +1966,16 @@ pub const Store = struct {
             const offer = try T.FreezeOffer.run(entry, work.freeze.offered, faults);
             return .{ .next = .{ .select = .{ .target = work.freeze.session, .offer = offer } } };
         }
-        const store = entry.store;
-        const ready = &store.identities().ready;
+        const store = entry.lane.host;
+        const ready = &entry.lane.ready;
         if (work.select.skip != null and out.len > 1 and !ready.current(store.recordedGeneration())) {
             var reader = ReadAccess.open(entry);
             defer reader.deinit();
             errdefer ready.distrust();
-            const queued = store.catchUpReady(&reader, false, null);
+            var queued = catchUpReady(entry.lane, &reader, false, null);
+            defer queued.discard();
             try reader.run();
-            try ready.settle(queued, store.servedSet());
+            try ready.settle(&queued, store.servedSet());
         }
         var inputs: [transition.cohort_max]T.Input = undefined;
         var contexts: [inputs.len]T.Context = undefined;
@@ -1996,16 +2018,17 @@ pub const Store = struct {
     }
 
     fn refreshStale(entry: *const Entry, session: change_ring.Id) !void {
-        const store = entry.store;
-        const ready = &store.identities().ready;
+        const store = entry.lane.host;
+        const ready = &entry.lane.ready;
         var access: ReadAccess = .open(entry);
         defer access.deinit();
-        const queued = ready.queueStale(&access, session);
+        var queued = ready.queueStale(&entry.lane.reading, &access, session);
+        defer queued.discard();
         store_access.runNamed(&access, .{}, error.TurnReadFailed) catch |err| {
             ready.distrust();
             return err;
         };
-        try ready.settle(queued, store.servedSet());
+        try ready.settle(&queued, store.servedSet());
     }
 
     pub fn admitNextActionAttempt(
@@ -2042,11 +2065,12 @@ pub const Store = struct {
     };
 
     pub fn bashDemand(self: *Store, capacity: action_domain.Capacity, most: usize) usize {
-        return self.queue().run(bashDemandHeld, .{ self, capacity, most }) catch @min(most, 1);
+        return self.queue().run(bashDemandHeld, self.bind(), .{ capacity, most }) catch @min(most, 1);
     }
 
-    fn bashDemandHeld(self: *Store, capacity: action_domain.Capacity, most: usize) error{}!usize {
-        const ready = &self.identities().ready;
+    fn bashDemandHeld(lane: *Lane, capacity: action_domain.Capacity, most: usize) error{}!usize {
+        const self = lane.host;
+        const ready = &lane.ready;
         if (!ready.current(self.recordedGeneration())) return @min(most, 1);
         var picks: [transition.cohort_max]ready_set.ActionPick = undefined;
         return ready.oldestBash(self.shard().slice, capacity, picks[0..@min(most, picks.len)]).len;
@@ -2054,14 +2078,15 @@ pub const Store = struct {
 
     pub fn admitBash(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
         std.debug.assert(admissions.outs.len != 0 and admissions.outs.len <= transition.cohort_max);
-        return self.queue().write(admitBashWatched, .{ self, capacity, timeout_ms, faults, admissions });
+        return self.queue().write(admitBashWatched, self.bind(), .{ capacity, timeout_ms, faults, admissions });
     }
 
-    fn admitBashWatched(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
+    fn admitBashWatched(lane: *Lane, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
+        const self = lane.host;
         for (admissions.answers[0..admissions.outs.len]) |*answer| answer.* = null;
         try action_domain.validateTimeout(timeout_ms);
         if (@import("builtin").is_test) if (admissions.testing) |hook| if (hook.beforePick) |before| try before(hook.context);
-        const held = self.admitBashHeld(capacity, timeout_ms, faults, admissions);
+        const held = admitBashHeld(lane, capacity, timeout_ms, faults, admissions);
         for (admissions.answers[0..admissions.outs.len], admissions.outs) |*answer, out| {
             const result = answer.* catch continue;
             answer.* = self.bashWatchedFrom(out, result);
@@ -2076,15 +2101,15 @@ pub const Store = struct {
         return result;
     }
 
-    fn admitBashHeld(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
-        const entry = try enter(self, .none);
+    fn admitBashHeld(lane: *Lane, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
+        const entry = try enter(lane, .none);
         defer entry.release();
         return entry.finish(Ordinary.none, admitBashPicked(&entry, capacity, timeout_ms, faults, admissions));
     }
 
     fn admitBashPicked(entry: *const Entry, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
-        const store = entry.store;
-        const ready = &store.identities().ready;
+        const store = entry.lane.host;
+        const ready = &entry.lane.ready;
         const T = action_domain.AdmitNextBash;
         const Group = transition.Plan(T);
         var free: [transition.cohort_max]u8 = undefined;
@@ -2165,30 +2190,31 @@ pub const Store = struct {
     }
 
     pub fn admitActionAttempt(self: *Store, selected: ReadyAction, timeout_ms: u64, faults: Faults) !?ActionAttemptAdmission {
-        return self.queue().write(admitActionAttemptHeld, .{ self, selected, timeout_ms, faults });
+        return self.queue().write(admitActionAttemptHeld, self.bind(), .{ selected, timeout_ms, faults });
     }
-    fn admitActionAttemptHeld(self: *Store, selected: ReadyAction, timeout_ms: u64, faults: Faults) !?ActionAttemptAdmission {
+    fn admitActionAttemptHeld(lane: *Lane, selected: ReadyAction, timeout_ms: u64, faults: Faults) !?ActionAttemptAdmission {
+        const self = lane.host;
         try action_domain.validateTimeout(timeout_ms);
-        return transition.apply(self, action_domain.AdmitSelected, .{ .io = self.io, .selected = selected, .timeout_ms = timeout_ms }, faults);
+        return transition.apply(lane, action_domain.AdmitSelected, .{ .io = self.io, .selected = selected, .timeout_ms = timeout_ms }, faults);
     }
     pub fn readActionExecutionInput(self: *Store, comptime runner: tool_record.Runner, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
         return switch (runner) {
-            .read_image, .github_pr_watch, .timer => self.queue().run(readLocalExecutionInputHeld, .{ self, runner, binding, out }),
-            .mcp => self.queue().run(readMcpExecutionInputHeld, .{ self, binding, out }),
+            .read_image, .github_pr_watch, .timer => self.queue().run(readLocalExecutionInputHeld, self.bind(), .{ runner, binding, out }),
+            .mcp => self.queue().run(readMcpExecutionInputHeld, self.bind(), .{ binding, out }),
             .bash, .core, .provider, .app, .imported => @compileError("Bash reads its execution input with its admission (admitNextBash); only other Action runners read it here"),
         };
     }
 
-    fn readMcpExecutionInputHeld(self: *Store, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
-        const entry = try enter(self, .none);
+    fn readMcpExecutionInputHeld(lane: *Lane, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
         return entry.finish(Ordinary.action_attempt, action_domain.readMcpExecutionInput(&access, binding, out));
     }
 
-    fn readLocalExecutionInputHeld(self: *Store, runner: tool_record.Runner, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
-        const entry = try enter(self, .none);
+    fn readLocalExecutionInputHeld(lane: *Lane, runner: tool_record.Runner, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -2199,19 +2225,19 @@ pub const Store = struct {
     }
 
     pub fn revokeActionSender(self: *Store, binding: ActionAttemptBinding) !void {
-        return self.queue().write(revokeActionSenderHeld, .{ self, binding });
+        return self.queue().write(revokeActionSenderHeld, self.bind(), .{binding});
     }
 
-    fn revokeActionSenderHeld(self: *Store, binding: ActionAttemptBinding) !void {
-        return transition.apply(self, action_domain.RevokeSender, .{ .binding = binding }, .{});
+    fn revokeActionSenderHeld(lane: *Lane, binding: ActionAttemptBinding) !void {
+        return transition.apply(lane, action_domain.RevokeSender, .{ .binding = binding }, .{});
     }
 
     pub fn actionSupersededByStop(self: *Store, binding: ActionAttemptBinding) !?SupersedingControl {
-        return self.queue().run(actionSupersededByStopHeld, .{ self, binding });
+        return self.queue().run(actionSupersededByStopHeld, self.bind(), .{binding});
     }
 
-    fn actionSupersededByStopHeld(self: *Store, binding: ActionAttemptBinding) !?SupersedingControl {
-        const entry = try enter(self, .none);
+    fn actionSupersededByStopHeld(lane: *Lane, binding: ActionAttemptBinding) !?SupersedingControl {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -2224,13 +2250,13 @@ pub const Store = struct {
         context: anytype,
         comptime handoff: anytype,
     ) !void {
-        _ = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding, null, null });
+        _ = try self.queue().callHeld(withActionDispatchHandoffHeld, self.bind(), .{ binding, null, null });
         defer self.queue().release();
         try handoff(context);
     }
 
     pub fn withActionLaunchHandoff(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket, admission: ?attempt.MessageCutoff, context: anytype, comptime handoff: anytype) !void {
-        const watch = try self.queue().callHeld(withActionDispatchHandoffHeld, .{ self, binding, ticket, admission });
+        const watch = try self.queue().callHeld(withActionDispatchHandoffHeld, self.bind(), .{ binding, ticket, admission });
         defer self.queue().release();
         try handoff(context, watch);
     }
@@ -2242,18 +2268,19 @@ pub const Store = struct {
         return true;
     }
 
-    fn withActionDispatchHandoffHeld(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket, watch: ?attempt.MessageCutoff) !attempt.MessageCutoff {
-        const entry = try enter(self, .none);
+    fn withActionDispatchHandoffHeld(lane: *Lane, binding: ActionAttemptBinding, ticket: ?Ticket, watch: ?attempt.MessageCutoff) !attempt.MessageCutoff {
+        const self = lane.host;
+        const entry = try enter(lane, .none);
         defer entry.release();
         if (watch) |known| {
-            if (ticket == null or !self.durable(ticket.?)) try self.settleHeld(.action_handoff);
+            if (ticket == null or !self.durable(ticket.?)) try settleHeld(lane, .action_handoff);
             if (self.watchHolds(known.watch(), &.{ .control, .message })) return known;
         }
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
         const generation = self.recordedGeneration();
         const facts = try entry.finish(Ordinary.action_dispatch, action_domain.validateActionDispatch(&access, binding, generation));
-        if (ticket == null or !self.durable(ticket.?)) try self.settleHeld(.action_handoff);
+        if (ticket == null or !self.durable(ticket.?)) try settleHeld(lane, .action_handoff);
         return facts;
     }
 
@@ -2270,11 +2297,11 @@ pub const Store = struct {
     }
 
     pub fn messageAfterActionLaunch(self: *Store, binding: ActionAttemptBinding, cutoff: u64) !bool {
-        return self.queue().run(messageAfterActionLaunchHeld, .{ self, binding, cutoff });
+        return self.queue().run(messageAfterActionLaunchHeld, self.bind(), .{ binding, cutoff });
     }
 
-    fn messageAfterActionLaunchHeld(self: *Store, binding: ActionAttemptBinding, cutoff: u64) !bool {
-        const entry = try enter(self, .none);
+    fn messageAfterActionLaunchHeld(lane: *Lane, binding: ActionAttemptBinding, cutoff: u64) !bool {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -2316,10 +2343,11 @@ pub const Store = struct {
     }
 
     pub fn settleActionAttemptResult(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: AttemptResult, faults: Faults) !ActionSettlement {
-        return self.queue().write(settleActionAttemptHeld, .{ self, binding, code, result, faults });
+        return self.queue().write(settleActionAttemptHeld, self.bind(), .{ binding, code, result, faults });
     }
 
-    fn settleActionAttemptHeld(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: AttemptResult, faults: Faults) !ActionSettlement {
+    fn settleActionAttemptHeld(lane: *Lane, binding: ActionAttemptBinding, code: ActionResolutionCode, result: AttemptResult, faults: Faults) !ActionSettlement {
+        const self = lane.host;
         comptime std.debug.assert(@sizeOf(content_parts.Saving) <= scratch_bytes and @alignOf(content_parts.Saving) <= scratch_align);
         const saving: *content_parts.Saving = @ptrCast(@alignCast(self.scratch(.action)));
         defer self.releaseScratch();
@@ -2329,33 +2357,33 @@ pub const Store = struct {
             .parts => &.{},
         };
         var captures: agents_md_domain.Saving = .{ .candidates = result.agents_md };
-        return transition.apply(self, action_domain.SettleAttempt, .{ .binding = binding, .code = code, .result = text, .saving = saving, .captures = &captures, .io = self.io, .claimant = result.claimant, .evidence = result.evidence }, faults);
+        return transition.apply(lane, action_domain.SettleAttempt, .{ .binding = binding, .code = code, .result = text, .saving = saving, .captures = &captures, .io = self.io, .claimant = result.claimant, .evidence = result.evidence }, faults);
     }
 
     pub fn handActionToServer(self: *Store, binding: ActionAttemptBinding, handle: action_task_domain.Handle, faults: Faults) !void {
         if (!action_task_domain.validHandle(handle)) return error.InvalidActionTask;
-        return self.queue().write(handActionToServerHeld, .{ self, binding, handle, faults });
+        return self.queue().write(handActionToServerHeld, self.bind(), .{ binding, handle, faults });
     }
 
-    fn handActionToServerHeld(self: *Store, binding: ActionAttemptBinding, handle: action_task_domain.Handle, faults: Faults) !void {
-        return transition.apply(self, action_task_domain.HandToServer, .{ .binding = binding, .handle = handle }, faults);
+    fn handActionToServerHeld(lane: *Lane, binding: ActionAttemptBinding, handle: action_task_domain.Handle, faults: Faults) !void {
+        return transition.apply(lane, action_task_domain.HandToServer, .{ .binding = binding, .handle = handle }, faults);
     }
 
     pub fn beginHistoryImport(self: *Store, session: []const u8, source: history_import_domain.Source, transcript_version: u32, faults: Faults) !history_import_domain.BeginAnswer {
         if (!source.valid() or transcript_version == 0) return error.InvalidHistoryImport;
-        return self.queue().write(beginHistoryImportHeld, .{ self, session, source, transcript_version, faults });
+        return self.queue().write(beginHistoryImportHeld, self.bind(), .{ session, source, transcript_version, faults });
     }
 
-    fn beginHistoryImportHeld(self: *Store, session: []const u8, source: history_import_domain.Source, transcript_version: u32, faults: Faults) !history_import_domain.BeginAnswer {
-        return transition.apply(self, history_import_domain.Begin, .{ .session = session, .source = source, .transcript_version = transcript_version }, faults);
+    fn beginHistoryImportHeld(lane: *Lane, session: []const u8, source: history_import_domain.Source, transcript_version: u32, faults: Faults) !history_import_domain.BeginAnswer {
+        return transition.apply(lane, history_import_domain.Begin, .{ .session = session, .source = source, .transcript_version = transcript_version }, faults);
     }
 
     pub fn sealHistoryImport(self: *Store, import_id: u64, items: u64, faults: Faults) !history_import_domain.SealAnswer {
-        return self.queue().write(sealHistoryImportHeld, .{ self, import_id, items, faults });
+        return self.queue().write(sealHistoryImportHeld, self.bind(), .{ import_id, items, faults });
     }
 
-    fn sealHistoryImportHeld(self: *Store, import_id: u64, items: u64, faults: Faults) !history_import_domain.SealAnswer {
-        const entry = try enter(self, .fromControl(faults.control_trace));
+    fn sealHistoryImportHeld(lane: *Lane, import_id: u64, items: u64, faults: Faults) !history_import_domain.SealAnswer {
+        const entry = try enter(lane, .fromControl(faults.control_trace));
         defer entry.release();
         const facts = try entry.lookup(history_import_domain.SealFacts, import_id) orelse return .import_not_found;
         var seal: history_import_domain.Seal = .{ .input = .{ .import_id = import_id, .items = items, .facts = facts } };
@@ -2363,33 +2391,34 @@ pub const Store = struct {
     }
 
     pub fn openImportedOperation(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, faults: Faults) !import_open.Answer {
-        return self.queue().write(openImportedOperationHeld, .{ self, session, step, tool_set_id, faults });
+        return self.queue().write(openImportedOperationHeld, self.bind(), .{ session, step, tool_set_id, faults });
     }
 
-    fn openImportedOperationHeld(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, faults: Faults) !import_open.Answer {
-        return transition.apply(self, import_open.OpenImported, .{ .lists = self.reportScratch(model_admission_domain.ImportLists), .session = session, .step = &step, .tool_set_id = tool_set_id }, faults);
+    fn openImportedOperationHeld(lane: *Lane, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, faults: Faults) !import_open.Answer {
+        return transition.apply(lane, import_open.OpenImported, .{ .lists = lane.reportScratch(model_admission_domain.ImportLists), .session = session, .step = &step, .tool_set_id = tool_set_id }, faults);
     }
 
     pub fn openImportedHead(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, first_kept: u64, faults: Faults) !import_open.Answer {
-        return self.queue().write(openImportedHeadHeld, .{ self, session, step, tool_set_id, first_kept, faults });
+        return self.queue().write(openImportedHeadHeld, self.bind(), .{ session, step, tool_set_id, first_kept, faults });
     }
 
-    fn openImportedHeadHeld(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, first_kept: u64, faults: Faults) !import_open.Answer {
-        return transition.apply(self, import_open.OpenImported, .{ .lists = self.reportScratch(model_admission_domain.ImportLists), .session = session, .step = &step, .tool_set_id = tool_set_id, .head = .{ .first_kept = first_kept } }, faults);
+    fn openImportedHeadHeld(lane: *Lane, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, first_kept: u64, faults: Faults) !import_open.Answer {
+        return transition.apply(lane, import_open.OpenImported, .{ .lists = lane.reportScratch(model_admission_domain.ImportLists), .session = session, .step = &step, .tool_set_id = tool_set_id, .head = .{ .first_kept = first_kept } }, faults);
     }
 
     pub fn resolveImportedCall(self: *Store, session: []const u8, step: history_import_domain.Step, call_id: []const u8, recorded: ImportedResult, faults: Faults) !import_result.Answer {
-        return self.queue().write(resolveImportedCallHeld, .{ self, session, step, call_id, recorded, faults });
+        return self.queue().write(resolveImportedCallHeld, self.bind(), .{ session, step, call_id, recorded, faults });
     }
 
-    fn resolveImportedCallHeld(self: *Store, session: []const u8, step: history_import_domain.Step, call_id: []const u8, recorded: ImportedResult, faults: Faults) !import_result.Answer {
+    fn resolveImportedCallHeld(lane: *Lane, session: []const u8, step: history_import_domain.Step, call_id: []const u8, recorded: ImportedResult, faults: Faults) !import_result.Answer {
+        const self = lane.host;
         const saving: *content_parts.Saving = @ptrCast(@alignCast(self.scratch(.action)));
         defer self.releaseScratch();
         switch (recorded) {
             .succeeded, .failed => |value| try value.save(saving),
             .lost => {},
         }
-        return transition.apply(self, import_result.ResolveImported, .{ .session = session, .step = &step, .call_id = call_id, .outcome = recorded, .saving = saving, .io = self.io }, faults);
+        return transition.apply(lane, import_result.ResolveImported, .{ .session = session, .step = &step, .call_id = call_id, .outcome = recorded, .saving = saving, .io = self.io }, faults);
     }
 
     pub fn configureImported(self: *Store, command: *const content_custody.ConfigureCommand, step: history_import_domain.Step, faults: Faults) error{OutOfMemory}!ConfigureReply {
@@ -2399,12 +2428,13 @@ pub const Store = struct {
     pub fn appendImportedMessage(self: *Store, command: *const content_custody.MessageCommand, loan: ?@import("../InputCapture.zig").Loan, step: history_import_domain.Step, faults: Faults) !MessageReply {
         var saving: ?content_parts.Saving = null;
         if (loan) |captured| saving = try content_parts.Saving.init(.{ .captured = captured });
-        return self.queue().write(appendImportedMessageHeld, .{ self, command, if (saving) |*value| value else null, step, faults });
+        return self.queue().write(appendImportedMessageHeld, self.bind(), .{ command, if (saving) |*value| value else null, step, faults });
     }
 
-    fn appendImportedMessageHeld(self: *Store, command: *const content_custody.MessageCommand, saving: ?*content_parts.Saving, step: history_import_domain.Step, faults: Faults) MessageReply {
+    fn appendImportedMessageHeld(lane: *Lane, command: *const content_custody.MessageCommand, saving: ?*content_parts.Saving, step: history_import_domain.Step, faults: Faults) MessageReply {
+        const self = lane.host;
         var reply: MessageReply = undefined;
-        transition.apply(self, command_domain.SubmitMessage, .{
+        transition.apply(lane, command_domain.SubmitMessage, .{
             .io = self.io,
             .served = self.servedSet(),
             .tools = self.hostTools(),
@@ -2423,11 +2453,11 @@ pub const Store = struct {
     }
 
     pub fn readServerTasks(self: *Store, after: u64, out: []action_task_domain.Open) !usize {
-        return self.queue().run(readServerTasksHeld, .{ self, after, out });
+        return self.queue().run(readServerTasksHeld, self.bind(), .{ after, out });
     }
 
-    fn readServerTasksHeld(self: *Store, after: u64, out: []action_task_domain.Open) !usize {
-        const entry = try enter(self, .none);
+    fn readServerTasksHeld(lane: *Lane, after: u64, out: []action_task_domain.Open) !usize {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: EdgeReadAccess = .open(&entry);
         defer access.deinit();
@@ -2443,11 +2473,11 @@ pub const Store = struct {
     }
 
     pub fn nextAppCallDue(self: *Store) !?u64 {
-        return self.queue().run(nextAppCallDueHeld, .{self});
+        return self.queue().run(nextAppCallDueHeld, self.bind(), .{});
     }
 
-    fn nextAppCallDueHeld(self: *Store) !?u64 {
-        const entry = try enter(self, .none);
+    fn nextAppCallDueHeld(lane: *Lane) !?u64 {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -2455,11 +2485,11 @@ pub const Store = struct {
     }
 
     pub fn heldAppCall(self: *Store, handle: *const [app_call_domain.handle_bytes]u8) !?app_call_steps.Claimed {
-        return self.queue().run(heldAppCallHeld, .{ self, handle });
+        return self.queue().run(heldAppCallHeld, self.bind(), .{handle});
     }
 
-    fn heldAppCallHeld(self: *Store, handle: *const [app_call_domain.handle_bytes]u8) !?app_call_steps.Claimed {
-        const entry = try enter(self, .none);
+    fn heldAppCallHeld(lane: *Lane, handle: *const [app_call_domain.handle_bytes]u8) !?app_call_steps.Claimed {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -2467,40 +2497,42 @@ pub const Store = struct {
     }
 
     pub fn expireAppCall(self: *Store, now_ms: u64, faults: Faults) !bool {
-        return self.queue().write(expireAppCallHeld, .{ self, now_ms, faults });
+        return self.queue().write(expireAppCallHeld, self.bind(), .{ now_ms, faults });
     }
 
-    fn expireAppCallHeld(self: *Store, now_ms: u64, faults: Faults) !bool {
-        return transition.apply(self, app_call_steps.ExpireOne, .{ .now_ms = now_ms }, faults);
+    fn expireAppCallHeld(lane: *Lane, now_ms: u64, faults: Faults) !bool {
+        return transition.apply(lane, app_call_steps.ExpireOne, .{ .now_ms = now_ms }, faults);
     }
 
     pub fn dispatchWork(self: *Store, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
-        return self.queue().run(dispatchWorkHeld, .{ self, paused, capacity });
+        return self.queue().run(dispatchWorkHeld, self.bind(), .{ paused, capacity });
     }
 
-    fn dispatchWorkHeld(self: *Store, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
-        defer self.identities().ready.arrive();
+    fn dispatchWorkHeld(lane: *Lane, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
+        const self = lane.host;
+        defer lane.ready.arrive();
         const survey = self.identities().survey;
         const asked: @FieldType(Survey, "asked") = if (paused) .paused else .running;
         self.identities().survey.kept = .none;
         self.identities().survey.asked = asked;
         self.identities().survey.capacity = capacity;
         if (survey.answers(asked, capacity, self.isFenced())) |work| return work;
-        const entry = try enter(self, .none);
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: store_access.Access(.survey, error{}) = .open(&entry);
         defer access.deinit();
-        const ready = &self.identities().ready;
-        const queued = self.catchUpReady(&access, false, null);
+        const ready = &lane.ready;
+        var queued = catchUpReady(lane, &access, false, null);
+        defer queued.discard();
         var oracle: readiness_domain.Oracle = .{};
         defer if (@import("builtin").is_test) oracle.deinit();
         if (@import("builtin").is_test) {
             oracle.queue(&access, self.servedSet(), paused, capacity);
-            oracle.queueChecks(&access, ready, queued);
+            oracle.queueChecks(&access, &queued);
         }
         var reads: model_admission_domain.DispatchSurvey = .{};
-        reads.queue(&access, queued == null or queued.? == .everything);
-        const work = entry.finish(Ordinary.none, self.concludeSurvey(&access, &reads, queued, &oracle, paused, capacity)) catch |err| {
+        reads.queue(&access, queued != .sessions);
+        const work = entry.finish(Ordinary.none, concludeSurvey(lane, &access, &reads, &queued, &oracle, paused, capacity)) catch |err| {
             ready.distrust();
             return err;
         };
@@ -2512,32 +2544,35 @@ pub const Store = struct {
         return work;
     }
 
-    fn concludeSurvey(self: *Store, access: anytype, survey: *model_admission_domain.DispatchSurvey, queued: ?readiness_domain.Ready.Queued, oracle: *const readiness_domain.Oracle, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
+    fn concludeSurvey(lane: *Lane, access: anytype, survey: *model_admission_domain.DispatchSurvey, queued: *readiness_domain.Ready.Queued, oracle: *const readiness_domain.Oracle, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
+        const self = lane.host;
         try model_admission_domain.DispatchSurvey.run(access);
         if (@import("builtin").is_test)
-            oracle.expectConsistent(&self.identities().ready) catch |err| std.debug.panic("the idle statements disagree with the ready set's facts: {s}", .{@errorName(err)});
-        try self.identities().ready.settle(queued, self.servedSet());
-        return survey.conclude(access, self.readyKept(paused, capacity));
+            oracle.expectConsistent(queued) catch |err| std.debug.panic("the idle statements disagree with the ready set's facts: {s}", .{@errorName(err)});
+        try lane.ready.settle(queued, self.servedSet());
+        return survey.conclude(access, readyKept(lane, paused, capacity));
     }
 
-    fn readyKept(self: *Store, paused: bool, capacity: action_domain.Capacity) model_admission_domain.Kept {
-        const ready = &self.identities().ready;
+    fn readyKept(lane: *Lane, paused: bool, capacity: action_domain.Capacity) model_admission_domain.Kept {
+        const self = lane.host;
+        const ready = &lane.ready;
         if (!ready.trusted()) return .unknown;
         return ready.answers(self.shard().slice, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), paused, capacity).kept();
     }
 
-    fn catchUpReady(self: *Store, reader: anytype, touching: bool, committed: ?*const rsql.HeadsRead) ?readiness_domain.Ready.Queued {
+    fn catchUpReady(lane: *Lane, reader: anytype, touching: bool, committed: ?*const rsql.HeadsRead) readiness_domain.Ready.Queued {
+        const self = lane.host;
         const changes = self.lockChanges();
         defer self.unlockChanges();
-        return self.identities().ready.catchUp(reader, self.servedSet(), changes, if (touching) self.touchedSessions() else null, committed);
+        return lane.ready.catchUp(&lane.reading, reader, self.servedSet(), changes, if (touching) self.touchedSessions() else null, committed);
     }
 
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
-        return self.queue().run(nextCoreWorkHeld, .{ self, capacity });
+        return self.queue().run(nextCoreWorkHeld, self.bind(), .{capacity});
     }
 
-    fn nextCoreWorkHeld(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
-        const entry = try enter(self, .none);
+    fn nextCoreWorkHeld(lane: *Lane, capacity: action_domain.Capacity) !?CoreWork {
+        const entry = try enter(lane, .none);
         defer entry.release();
         return entry.finish(Ordinary.none, readPicked(&entry, capacity, .core));
     }
@@ -2545,7 +2580,7 @@ pub const Store = struct {
     fn readPicked(entry: *const Entry, capacity: action_domain.Capacity, comptime runner: tool_record.Runner) !PickWork(runner).Result {
         const Query = PickWork(runner);
         var storage: Query.Scratch = .{};
-        var query: Query = .{ .store = entry.store, .capacity = capacity, .scratch = &storage };
+        var query: Query = .{ .lane = entry.lane, .capacity = capacity, .scratch = &storage };
         return transition.run(entry, Query, &query, .{});
     }
 
@@ -2561,23 +2596,23 @@ pub const Store = struct {
 
     pub fn postAgentMessage(self: *Store, binding: ActionAttemptBinding, target: []const u8, text: []const u8, faults: Faults) !command_domain.SendResult {
         const birth = try self.targetBirth(target);
-        return self.queue().write(sendAgentMessageHeld, .{ self, binding, target, birth, text, faults });
+        return self.queue().write(sendAgentMessageHeld, self.bind(), .{ binding, target, birth, text, faults });
     }
 
     pub fn targetBirth(self: *Store, target: []const u8) !?u64 {
-        return self.queue().run(targetBirthHeld, .{ self, target });
+        return self.queue().run(targetBirthHeld, self.bind(), .{target});
     }
 
-    fn targetBirthHeld(self: *Store, target: []const u8) !?u64 {
-        const entry = try enter(self, .none);
+    fn targetBirthHeld(lane: *Lane, target: []const u8) !?u64 {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
         return entry.finish(Ordinary.none, command_domain.targetBirth(&access, target));
     }
 
-    fn sendAgentMessageHeld(self: *Store, binding: ActionAttemptBinding, target: []const u8, birth: ?u64, text: []const u8, faults: Faults) !command_domain.SendResult {
-        return transition.apply(self, command_domain.SendAgentMessage, .{ .binding = binding, .target = target, .birth = birth, .message = text }, faults);
+    fn sendAgentMessageHeld(lane: *Lane, binding: ActionAttemptBinding, target: []const u8, birth: ?u64, text: []const u8, faults: Faults) !command_domain.SendResult {
+        return transition.apply(lane, command_domain.SendAgentMessage, .{ .binding = binding, .target = target, .birth = birth, .message = text }, faults);
     }
 
     pub fn startAgent(self: *Store, binding: ActionAttemptBinding, caller: []const u8, task: []const u8, attached: bool, configuration: *content_custody.Configuration, committed: ?MessageCommitted, faults: Faults) !AgentStart {
@@ -2591,11 +2626,11 @@ pub const Store = struct {
     pub const ModelConnectionChoice = command_domain.ModelConnectionChoice;
 
     pub fn modelConnectionChoice(self: *Store, parent: []const u8, model: []const u8) !?@import("../connection.zig").Name {
-        return self.queue().run(modelConnectionChoiceHeld, .{ self, parent, model });
+        return self.queue().run(modelConnectionChoiceHeld, self.bind(), .{ parent, model });
     }
 
-    fn modelConnectionChoiceHeld(self: *Store, parent: []const u8, model: []const u8) !?@import("../connection.zig").Name {
-        const entry = try enter(self, .none);
+    fn modelConnectionChoiceHeld(lane: *Lane, parent: []const u8, model: []const u8) !?@import("../connection.zig").Name {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: Access(.read, error{}) = .open(&entry);
         defer access.deinit();
@@ -2625,34 +2660,35 @@ pub const Store = struct {
     }
 
     pub fn findTools(self: *Store, binding: ActionAttemptBinding, arena: std.mem.Allocator, words: *const @import("../find_tools_words.zig").FindTools, refusal: ?[]const u8, faults: Faults) !bool {
-        return self.queue().write(findToolsHeld, .{ self, binding, arena, words, refusal, faults });
+        return self.queue().write(findToolsHeld, self.bind(), .{ binding, arena, words, refusal, faults });
     }
 
-    fn findToolsHeld(self: *Store, binding: ActionAttemptBinding, arena: std.mem.Allocator, words: *const @import("../find_tools_words.zig").FindTools, refusal: ?[]const u8, faults: Faults) !bool {
-        return transition.apply(self, @import("domain/find_tools.zig").FindTools, .{ .binding = binding, .arena = arena, .words = words, .refusal = refusal }, faults);
+    fn findToolsHeld(lane: *Lane, binding: ActionAttemptBinding, arena: std.mem.Allocator, words: *const @import("../find_tools_words.zig").FindTools, refusal: ?[]const u8, faults: Faults) !bool {
+        return transition.apply(lane, @import("domain/find_tools.zig").FindTools, .{ .binding = binding, .arena = arena, .words = words, .refusal = refusal }, faults);
     }
 
     pub fn settleSkillTool(self: *Store, binding: ActionAttemptBinding, allocator: std.mem.Allocator, captured: *const skills_domain.Capture, faults: Faults) !bool {
-        return self.queue().write(settleSkillToolHeld, .{ self, binding, allocator, captured, faults });
+        return self.queue().write(settleSkillToolHeld, self.bind(), .{ binding, allocator, captured, faults });
     }
 
-    fn settleSkillToolHeld(self: *Store, binding: ActionAttemptBinding, allocator: std.mem.Allocator, captured: *const skills_domain.Capture, faults: Faults) !bool {
-        return transition.apply(self, skills_domain.SettleTool, .{ .binding = binding, .allocator = allocator, .captured = captured }, faults);
+    fn settleSkillToolHeld(lane: *Lane, binding: ActionAttemptBinding, allocator: std.mem.Allocator, captured: *const skills_domain.Capture, faults: Faults) !bool {
+        return transition.apply(lane, skills_domain.SettleTool, .{ .binding = binding, .allocator = allocator, .captured = captured }, faults);
     }
 
     pub fn stopAction(self: *Store, source: ActionAttemptBinding, target: u64, faults: Faults) !@import("domain/action_stop.zig").Outcome {
-        const result = try self.queue().write(stopActionHeld, .{ self, @as(@import("domain/action_stop.zig").Source, .{ .model = .{ .binding = source, .target = target } }), faults });
+        const result = try self.queue().write(stopActionHeld, self.bind(), .{ @as(@import("domain/action_stop.zig").Source, .{ .model = .{ .binding = source, .target = target } }), faults });
         return result.model;
     }
 
     pub fn requestActionStop(self: *Store, request: *const @import("../command_input.zig").ActionStopCommand, faults: Faults) @import("domain/action_stop.zig").Reply {
-        const result = self.queue().write(stopActionHeld, .{ self, @as(@import("domain/action_stop.zig").Source, .{ .command = request }), faults }) catch return .infrastructure_failure;
+        const result = self.queue().write(stopActionHeld, self.bind(), .{ @as(@import("domain/action_stop.zig").Source, .{ .command = request }), faults }) catch return .infrastructure_failure;
         return result.command;
     }
 
-    fn stopActionHeld(self: *Store, source: @import("domain/action_stop.zig").Source, faults: Faults) !@import("domain/action_stop.zig").Stop.Result {
+    fn stopActionHeld(lane: *Lane, source: @import("domain/action_stop.zig").Source, faults: Faults) !@import("domain/action_stop.zig").Stop.Result {
+        const self = lane.host;
         const Stop = @import("domain/action_stop.zig").Stop;
-        const result = try transition.apply(self, Stop, .{ .source = source, .scratch = self.reportScratch(Stop.Scratch) }, faults);
+        const result = try transition.apply(lane, Stop, .{ .source = source, .scratch = lane.reportScratch(Stop.Scratch) }, faults);
         const selected = switch (result) {
             .model => |outcome| outcome == .selected or outcome == .pending,
             .command => |reply| reply == .accepted,
@@ -2662,23 +2698,23 @@ pub const Store = struct {
     }
 
     pub fn failCoreCall(self: *Store, binding: ActionAttemptBinding, result: []const u8, faults: Faults) !bool {
-        return self.queue().write(resolveCoreCallHeld, .{ self, binding, ActionResolutionCode.failed, result, faults });
+        return self.queue().write(resolveCoreCallHeld, self.bind(), .{ binding, ActionResolutionCode.failed, result, faults });
     }
 
     pub fn succeedCoreCall(self: *Store, binding: ActionAttemptBinding, result: []const u8, faults: Faults) !bool {
-        return self.queue().write(resolveCoreCallHeld, .{ self, binding, ActionResolutionCode.succeeded, result, faults });
+        return self.queue().write(resolveCoreCallHeld, self.bind(), .{ binding, ActionResolutionCode.succeeded, result, faults });
     }
 
-    fn resolveCoreCallHeld(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: []const u8, faults: Faults) !bool {
-        return transition.apply(self, command_domain.ResolveCoreCall, .{ .binding = binding, .code = code, .result = result }, faults);
+    fn resolveCoreCallHeld(lane: *Lane, binding: ActionAttemptBinding, code: ActionResolutionCode, result: []const u8, faults: Faults) !bool {
+        return transition.apply(lane, command_domain.ResolveCoreCall, .{ .binding = binding, .code = code, .result = result }, faults);
     }
 
     pub fn nextAction(self: *Store, comptime runner: tool_record.Runner, capacity: action_domain.Capacity) !?ReadyAction {
         if (runner != .bash and runner != .mcp and runner != .read_image and runner != .github_pr_watch and runner != .timer) @compileError("only Action runners can select Actions");
-        return self.queue().run(nextActionHeld, .{ self, runner, capacity });
+        return self.queue().run(nextActionHeld, self.bind(), .{ runner, capacity });
     }
-    fn nextActionHeld(self: *Store, runner: tool_record.Runner, capacity: action_domain.Capacity) !?ReadyAction {
-        const entry = try enter(self, .none);
+    fn nextActionHeld(lane: *Lane, runner: tool_record.Runner, capacity: action_domain.Capacity) !?ReadyAction {
+        const entry = try enter(lane, .none);
         defer entry.release();
         return entry.finish(Ordinary.none, switch (runner) {
             inline .bash, .mcp, .read_image, .github_pr_watch, .timer => |action_runner| readPicked(&entry, capacity, action_runner),
@@ -2686,15 +2722,15 @@ pub const Store = struct {
         });
     }
     pub fn resolveAction(self: *Store, selected: ReadyAction, code: ActionResolutionCode, text: []const u8, faults: Faults) !void {
-        return self.queue().write(resolveActionHeld, .{ self, selected, code, text, faults });
+        return self.queue().write(resolveActionHeld, self.bind(), .{ selected, code, text, faults });
     }
-    fn resolveActionHeld(self: *Store, selected: ReadyAction, code: ActionResolutionCode, text: []const u8, faults: Faults) !void {
+    fn resolveActionHeld(lane: *Lane, selected: ReadyAction, code: ActionResolutionCode, text: []const u8, faults: Faults) !void {
         if (text.len == 0) return error.InvalidActionResult;
-        return transition.apply(self, action_domain.ResolveSelected, .{ .selected = selected, .code = code, .text = text }, faults);
+        return transition.apply(lane, action_domain.ResolveSelected, .{ .selected = selected, .code = code, .text = text }, faults);
     }
 
     pub fn recoverOneUncertainAction(self: *Store, active: ActiveOperationFilter) !bool {
-        return self.queue().write(recoverOneUncertainActionHeld, .{ self, active });
+        return self.queue().write(recoverOneUncertainActionHeld, self.bind(), .{active});
     }
 
     pub fn appClaimant(self: *const Store, line: u32) app_call_domain.Claimant {
@@ -2702,25 +2738,27 @@ pub const Store = struct {
     }
 
     pub fn cutOffAppCall(self: *Store, open: app_call_domain.OpenLine) !bool {
-        return self.queue().write(cutOffAppCallHeld, .{ self, open });
+        return self.queue().write(cutOffAppCallHeld, self.bind(), .{open});
     }
 
-    fn cutOffAppCallHeld(self: *Store, open: app_call_domain.OpenLine) !bool {
+    fn cutOffAppCallHeld(lane: *Lane, open: app_call_domain.OpenLine) !bool {
+        const self = lane.host;
         const instance = app_call_domain.Claimant.instanceRange(self.instance);
-        return transition.apply(self, action_domain.RecoverUncertain, .{ .active = ActiveOperationFilter.empty(), .scope = .{ .closed = .{ .instance = instance, .open = open } } }, .{});
+        return transition.apply(lane, action_domain.RecoverUncertain, .{ .active = ActiveOperationFilter.empty(), .scope = .{ .closed = .{ .instance = instance, .open = open } } }, .{});
     }
 
-    fn recoverOneUncertainActionHeld(self: *Store, active: ActiveOperationFilter) !bool {
-        return transition.apply(self, action_domain.RecoverUncertain, .{ .active = active, .scope = .{ .host = app_call_domain.Claimant.instanceRange(self.instance) } }, .{});
+    fn recoverOneUncertainActionHeld(lane: *Lane, active: ActiveOperationFilter) !bool {
+        const self = lane.host;
+        return transition.apply(lane, action_domain.RecoverUncertain, .{ .active = active, .scope = .{ .host = app_call_domain.Claimant.instanceRange(self.instance) } }, .{});
     }
 
     pub fn claimAppCall(self: *Store, lane: []const u8, served: []const [32]u8, handle: *const [app_call_domain.handle_bytes]u8, now_ms: u64, faults: Faults) !?app_call_steps.Claimed {
         if (served.len == 0 or served.len > app_call_steps.max_served) return error.InvalidAppCallClaim;
-        return self.queue().write(claimAppCallHeld, .{ self, lane, served, handle, now_ms, faults });
+        return self.queue().write(claimAppCallHeld, self.bind(), .{ lane, served, handle, now_ms, faults });
     }
 
-    fn claimAppCallHeld(self: *Store, lane: []const u8, served: []const [32]u8, handle: *const [app_call_domain.handle_bytes]u8, now_ms: u64, faults: Faults) !?app_call_steps.Claimed {
-        return transition.apply(self, app_call_steps.ClaimNext, .{ .lane = lane, .served = served, .handle = handle, .now_ms = now_ms }, faults);
+    fn claimAppCallHeld(lane: *Lane, app_lane: []const u8, served: []const [32]u8, handle: *const [app_call_domain.handle_bytes]u8, now_ms: u64, faults: Faults) !?app_call_steps.Claimed {
+        return transition.apply(lane, app_call_steps.ClaimNext, .{ .lane = app_lane, .served = served, .handle = handle, .now_ms = now_ms }, faults);
     }
 
     pub fn tryAdmitNextModelRetry(
@@ -2735,23 +2773,23 @@ pub const Store = struct {
 
     pub fn admitRetries(self: *Store, active: ActiveOperationFilter, faults: Faults, scheduled: ?*?u64, out: []AttemptAdmission) !usize {
         if (out.len == 0) return 0;
-        return self.queue().write(admitRetriesHeld, .{ self, active, faults, scheduled, out });
+        return self.queue().write(admitRetriesHeld, self.bind(), .{ active, faults, scheduled, out });
     }
 
-    fn admitRetriesHeld(self: *Store, active: ActiveOperationFilter, faults: Faults, scheduled: ?*?u64, out: []AttemptAdmission) !usize {
-        const entry = try enter(self, .none);
+    fn admitRetriesHeld(lane: *Lane, active: ActiveOperationFilter, faults: Faults, scheduled: ?*?u64, out: []AttemptAdmission) !usize {
+        const entry = try enter(lane, .none);
         defer entry.release();
         return entry.finish(Ordinary.none, admitRetriesPicked(&entry, active, faults, scheduled, out));
     }
 
     fn admitRetriesPicked(entry: *const Entry, active: ActiveOperationFilter, faults: Faults, scheduled: ?*?u64, out: []AttemptAdmission) !usize {
-        const store = entry.store;
+        const store = entry.lane.host;
         const T = model_admission_domain.AdmitRetry;
         const Group = transition.Plan(T);
         const now_ms = std.math.cast(u64, try readUnixMilliseconds(store.io)) orelse return error.IntegerOutOfRange;
         var picked: [transition.cohort_max]ready_set.DueRetry = undefined;
         const width = @min(out.len, picked.len);
-        const ready = &store.identities().ready;
+        const ready = &entry.lane.ready;
         const sessions = if (ready.current(store.recordedGeneration())) ready: {
             const admitted = readiness_domain.admitted(connection_pause.Gate.of(store.servedSet(), store.connectionPauses()));
             if (scheduled) |next| next.* = ready.set.nextRetryDue(now_ms, admitted);
@@ -2788,11 +2826,11 @@ pub const Store = struct {
     }
 
     pub fn readHistoricalMessagePart(self: *Store, page: *RequestPage) !RequestPage.MessageProgress {
-        return self.queue().run(readHistoricalMessagePartHeld, .{ self, page });
+        return self.queue().run(readHistoricalMessagePartHeld, self.bind(), .{page});
     }
 
-    fn readHistoricalMessagePartHeld(self: *Store, page: *RequestPage) !RequestPage.MessageProgress {
-        const entry = try enter(self, .none);
+    fn readHistoricalMessagePartHeld(lane: *Lane, page: *RequestPage) !RequestPage.MessageProgress {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -2800,11 +2838,11 @@ pub const Store = struct {
     }
 
     pub fn readPublicParts(self: *Store, reader: *@import("domain/public_parts.zig").Reader) !@import("domain/public_parts.zig").Progress {
-        return self.queue().run(readPublicPartsHeld, .{ self, reader });
+        return self.queue().run(readPublicPartsHeld, self.bind(), .{reader});
     }
 
-    fn readPublicPartsHeld(self: *Store, reader: *@import("domain/public_parts.zig").Reader) !@import("domain/public_parts.zig").Progress {
-        const entry = try enter(self, .none);
+    fn readPublicPartsHeld(lane: *Lane, reader: *@import("domain/public_parts.zig").Reader) !@import("domain/public_parts.zig").Progress {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -2812,11 +2850,11 @@ pub const Store = struct {
     }
 
     pub fn openPublicPart(self: *Store, session: []const u8, owner: @import("../content_value.zig").Owner, part: u32, start: u64) !ContentLocation {
-        return self.queue().run(openPublicPartHeld, .{ self, session, owner, part, start });
+        return self.queue().run(openPublicPartHeld, self.bind(), .{ session, owner, part, start });
     }
 
-    fn openPublicPartHeld(self: *Store, session: []const u8, owner: @import("../content_value.zig").Owner, part: u32, start: u64) !ContentLocation {
-        const entry = try enter(self, .none);
+    fn openPublicPartHeld(lane: *Lane, session: []const u8, owner: @import("../content_value.zig").Owner, part: u32, start: u64) !ContentLocation {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -2849,14 +2887,15 @@ pub const Store = struct {
     }
 
     pub fn operationSupersededByControl(self: *Store, binding: AttemptBinding) !?SupersedingControl {
-        return self.queue().run(operationSupersededByControlHeld, .{ self, binding });
+        return self.queue().run(operationSupersededByControlHeld, self.bind(), .{binding});
     }
 
     pub fn supersededSince(self: *Store, since: u64, models: []model_settlement_domain.SupersededModel, bashes: []model_settlement_domain.SupersededBash) !u64 {
-        return self.queue().run(supersededSinceHeld, .{ self, since, models, bashes });
+        return self.queue().run(supersededSinceHeld, self.bind(), .{ since, models, bashes });
     }
 
-    fn supersededSinceHeld(self: *Store, since: u64, models: []model_settlement_domain.SupersededModel, bashes: []model_settlement_domain.SupersededBash) !u64 {
+    fn supersededSinceHeld(lane: *Lane, since: u64, models: []model_settlement_domain.SupersededModel, bashes: []model_settlement_domain.SupersededBash) !u64 {
+        const self = lane.host;
         var named: [model_settlement_domain.superseded_sessions]change_ring.Id = undefined;
         const controls = controls: {
             const changes = self.lockChanges();
@@ -2864,7 +2903,7 @@ pub const Store = struct {
             break :controls changes.controls(since, self.touchedSessions(), &named);
         };
         if (!model_settlement_domain.reached(&controls, models, bashes)) return controls.through;
-        const entry = try enter(self, .none);
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -2872,8 +2911,8 @@ pub const Store = struct {
         return controls.through;
     }
 
-    fn operationSupersededByControlHeld(self: *Store, binding: AttemptBinding) !?SupersedingControl {
-        const entry = try enter(self, .none);
+    fn operationSupersededByControlHeld(lane: *Lane, binding: AttemptBinding) !?SupersedingControl {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -2888,20 +2927,21 @@ pub const Store = struct {
         context: anytype,
         comptime handoff: anytype,
     ) !void {
-        try self.queue().callHeld(withDispatchHandoffHeld, .{ self, binding, watch, ticket });
+        try self.queue().callHeld(withDispatchHandoffHeld, self.bind(), .{ binding, watch, ticket });
         defer self.queue().release();
         try handoff(context);
     }
 
-    fn withDispatchHandoffHeld(self: *Store, binding: AttemptBinding, watch: ?attempt.Watch, ticket: Ticket) !void {
-        const entry = try enter(self, .none);
+    fn withDispatchHandoffHeld(lane: *Lane, binding: AttemptBinding, watch: ?attempt.Watch, ticket: Ticket) !void {
+        const self = lane.host;
+        const entry = try enter(lane, .none);
         defer entry.release();
         if (watch) |known| {
-            if (!self.durable(ticket)) try self.settleHeld(.model_handoff);
+            if (!self.durable(ticket)) try settleHeld(lane, .model_handoff);
             if (self.watchHolds(known, &.{.control})) return;
         }
         _ = try entry.finish(Ordinary.attempt_binding, model_settlement_domain.readAttemptKind(&entry, binding));
-        if (!self.durable(ticket)) try self.settleHeld(.model_handoff);
+        if (!self.durable(ticket)) try settleHeld(lane, .model_handoff);
     }
 
     pub fn durableTicket(self: *Store) error{StoreFenced}!Ticket {
@@ -2909,16 +2949,17 @@ pub const Store = struct {
     }
 
     pub fn durableTicketWithTiming(self: *Store, timed: bool) error{StoreFenced}!Ticket {
-        return self.queue().run(durableTicketHeld, .{ self, timed });
+        return self.queue().run(durableTicketHeld, self.bind(), .{timed});
     }
 
-    fn durableTicketHeld(self: *Store, timed: bool) error{StoreFenced}!Ticket {
+    fn durableTicketHeld(lane: *Lane, timed: bool) error{StoreFenced}!Ticket {
+        const self = lane.host;
         if (self.isFenced() or (self.redoPending() and self.queue().defers())) return error.StoreFenced;
         if (write_batch.outlived(self.shard().batch) and self.queue().defers()) {
             if (timed and self.engine == .mysql) self.engine.mysql.noteTicketAsk();
             return self.syncer().askUncommitted(self.commitGeneration());
         }
-        return self.requestDurable(.queue_observation, null) orelse error.StoreFenced;
+        return requestDurable(lane, .queue_observation, null) orelse error.StoreFenced;
     }
 
     pub fn durable(self: *Store, ticket: Ticket) bool {
@@ -2943,11 +2984,11 @@ pub const Store = struct {
 
     pub fn claimModelAuthRefreshObserved(self: *Store, binding: AttemptBinding, evidence: Evidence) !bool {
         if (!@import("domain/diagnostic.zig").validClaim(evidence)) return false;
-        return self.queue().write(claimModelAuthRefreshHeld, .{ self, binding, evidence });
+        return self.queue().write(claimModelAuthRefreshHeld, self.bind(), .{ binding, evidence });
     }
 
-    fn claimModelAuthRefreshHeld(self: *Store, binding: AttemptBinding, evidence: Evidence) !bool {
-        return transition.apply(self, model_settlement_domain.ClaimAuthRefresh, .{ .binding = binding, .evidence = evidence }, .{});
+    fn claimModelAuthRefreshHeld(lane: *Lane, binding: AttemptBinding, evidence: Evidence) !bool {
+        return transition.apply(lane, model_settlement_domain.ClaimAuthRefresh, .{ .binding = binding, .evidence = evidence }, .{});
     }
 
     pub fn settleModelAttemptFailure(
@@ -2973,11 +3014,11 @@ pub const Store = struct {
     }
 
     pub fn advanceHistoryFloor(self: *Store, work: *@import("domain/history_floor.zig").Preparation) !bool {
-        return self.queue().run(advanceHistoryFloorHeld, .{ self, work });
+        return self.queue().run(advanceHistoryFloorHeld, self.bind(), .{work});
     }
 
-    fn advanceHistoryFloorHeld(self: *Store, work: *@import("domain/history_floor.zig").Preparation) !bool {
-        const entry = try enter(self, .none);
+    fn advanceHistoryFloorHeld(lane: *Lane, work: *@import("domain/history_floor.zig").Preparation) !bool {
+        const entry = try enter(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
@@ -2992,17 +3033,18 @@ pub const Store = struct {
         faults: Faults,
         prepared: ?*const @import("domain/history_floor.zig").Prepared,
     ) !bool {
-        return self.queue().write(settleModelAttemptFailurePreparedHeld, .{ self, binding, failure, disposition, faults, prepared });
+        return self.queue().write(settleModelAttemptFailurePreparedHeld, self.bind(), .{ binding, failure, disposition, faults, prepared });
     }
 
     fn settleModelAttemptFailurePreparedHeld(
-        self: *Store,
+        lane: *Lane,
         binding: AttemptBinding,
         failure: ModelFailure,
         disposition: ModelFailureClass,
         faults: Faults,
         prepared: ?*const @import("domain/history_floor.zig").Prepared,
     ) !bool {
+        const self = lane.host;
         const code = failure.code();
         if (code.len == 0 or code.len > 96 or !std.unicode.utf8ValidateSlice(code)) {
             return error.InvalidFailureCode;
@@ -3010,9 +3052,9 @@ pub const Store = struct {
         if (failure.diagnostic()) |detail| {
             std.debug.assert(detail.len <= 512 and std.unicode.utf8ValidateSlice(detail));
         }
-        const entry = try enter(self, .fromControl(faults.control_trace));
+        const entry = try enter(lane, .fromControl(faults.control_trace));
         defer entry.release();
-        var settlement: model_settlement_domain.SettleFailure = .{ .input = .{ .entry = &entry, .floor = self.reportScratch(@import("domain/history_floor.zig").FloorSearch), .prepared = prepared, .io = self.io, .binding = binding, .failure = &failure, .disposition = &disposition } };
+        var settlement: model_settlement_domain.SettleFailure = .{ .input = .{ .entry = &entry, .floor = lane.reportScratch(@import("domain/history_floor.zig").FloorSearch), .prepared = prepared, .io = self.io, .binding = binding, .failure = &failure, .disposition = &disposition } };
         entry.finishTransaction(model_settlement_domain.SettleFailure.Ordinary, faults, transition.run(&entry, model_settlement_domain.SettleFailure, &settlement, faults)) catch |err| {
             if (err == error.FloorPreparationRequired) return false;
             return err;
@@ -3024,25 +3066,25 @@ pub const Store = struct {
         self: *Store,
         active: ActiveOperationFilter,
     ) !bool {
-        return self.queue().write(recoverOneExhaustedModelAttemptHeld, .{ self, active });
+        return self.queue().write(recoverOneExhaustedModelAttemptHeld, self.bind(), .{active});
     }
 
     fn recoverOneExhaustedModelAttemptHeld(
-        self: *Store,
+        lane: *Lane,
         active: ActiveOperationFilter,
     ) !bool {
-        return transition.apply(self, model_settlement_domain.RecoverExhausted, .{ .active = active }, .{});
+        return transition.apply(lane, model_settlement_domain.RecoverExhausted, .{ .active = active }, .{});
     }
 
     pub fn recordPrefixSeal(self: *Store, binding: AttemptBinding, session: rsql.SessionHead, seal: *const PrefixSeal) !void {
-        self.queue().write(recordPrefixSealHeld, .{ self, binding, session, seal }) catch |err| {
+        self.queue().write(recordPrefixSealHeld, self.bind(), .{ binding, session, seal }) catch |err| {
             if (err == error.StaleAttemptBinding and try self.operationSupersededByControl(binding) != null) return error.SupersededByControl;
             return err;
         };
     }
 
-    fn recordPrefixSealHeld(self: *Store, binding: AttemptBinding, session: rsql.SessionHead, seal: *const PrefixSeal) !void {
-        return transition.apply(self, historical_domain.RecordSeal, .{ .binding = binding, .session = session, .seal = seal }, .{});
+    fn recordPrefixSealHeld(lane: *Lane, binding: AttemptBinding, session: rsql.SessionHead, seal: *const PrefixSeal) !void {
+        return transition.apply(lane, historical_domain.RecordSeal, .{ .binding = binding, .session = session, .seal = seal }, .{});
     }
 
     pub fn settleModelSuccess(
@@ -3067,41 +3109,44 @@ pub const Store = struct {
 
     fn settleOutput(self: *Store, binding: AttemptBinding, output: *const ValidatedOutput, imported: ?model_settlement_domain.ImportedItem, faults: Faults, reservation: ?BashReservation) !?ActionAttemptAdmission {
         EntryTrace.fromSettlement(faults.settlement_trace).mark(.requested);
-        return self.queue().write(settleModelSuccessWatched, .{ self, binding, output, imported, faults, reservation });
+        return self.queue().write(settleModelSuccessWatched, self.bind(), .{ binding, output, imported, faults, reservation });
     }
 
-    fn bashOffer(self: *Store, reserved: BashReservation) ?action_domain.BashOffer {
-        const ready = &self.identities().ready;
+    fn bashOffer(lane: *Lane, reserved: BashReservation) ?action_domain.BashOffer {
+        const self = lane.host;
+        const ready = &lane.ready;
         if (!ready.canStartBash(self.shard().slice, self.recordedGeneration(), reserved.capacity)) return null;
         return .{ .timeout_ms = reserved.timeout_ms, .out = reserved.out, .head = reserved.head };
     }
 
     fn settleModelSuccessWatched(
-        self: *Store,
+        lane: *Lane,
         binding: AttemptBinding,
         output: *const ValidatedOutput,
         imported: ?model_settlement_domain.ImportedItem,
         faults: Faults,
         reservation: ?BashReservation,
     ) !?ActionAttemptAdmission {
-        const result = try self.settleModelSuccessHeld(binding, output, imported, faults, reservation);
+        const self = lane.host;
+        const result = try settleModelSuccessHeld(lane, binding, output, imported, faults, reservation);
         return if (reservation) |reserved| self.bashWatchedFrom(reserved.out, result) else result;
     }
 
     fn settleModelSuccessHeld(
-        self: *Store,
+        lane: *Lane,
         binding: AttemptBinding,
         output: *const ValidatedOutput,
         imported: ?model_settlement_domain.ImportedItem,
         faults: Faults,
         reservation: ?BashReservation,
     ) !?ActionAttemptAdmission {
-        const entry = try enter(self, .fromSettlement(faults.settlement_trace));
+        const self = lane.host;
+        const entry = try enter(lane, .fromSettlement(faults.settlement_trace));
         defer entry.release();
         const Settle = model_settlement_domain.SettleSuccess;
         var settlement_scratch: model_settlement_domain.SettlementScratch = undefined;
         var settlement: Settle = .{ .input = .{
-            .bash = if (reservation) |reserved| self.bashOffer(reserved) else null,
+            .bash = if (reservation) |reserved| bashOffer(lane, reserved) else null,
             .scratch = &settlement_scratch,
             .io = self.io,
             .binding = binding,
@@ -3271,10 +3316,93 @@ pub const CommitSubscriber = struct {
     has_lines: ?*const fn (context: *anyopaque) bool = null,
 };
 
-const OutOfLine = struct {
-    pump: MailState,
+pub const Lane = struct {
+    host: *Store,
+    ready: readiness_domain.Ready = .{},
+    reading: readiness_domain.Reading = .{},
+    hand_edits: readiness_domain.HandEdits = .{},
     declaration_bytes: [@import("../tool_record.zig").app_tools.arena_bytes]u8 = undefined,
     declarations: std.heap.FixedBufferAllocator = undefined,
+
+    const batch: Queue.Batch = .{ .start = startBatch, .finish = finishBatch, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .settle = settleBatch };
+
+    fn fromContext(context: *anyopaque) *Lane {
+        return @ptrCast(@alignCast(context));
+    }
+
+    fn startBatch(context: *anyopaque) void {
+        const lane = fromContext(context);
+        const self = lane.host;
+        Store.rewindLost(lane);
+        var executor: BatchExecutor = .{ .lane = lane };
+        switch (write_batch.startDecision(self.shard().batch)) {
+            .continue_open => {},
+            .start => write_batch.executeStart(&executor, self.shard().batch) catch unreachable,
+            .assertion => unreachable,
+        }
+    }
+
+    fn finishBatch(context: *anyopaque, may_hold: bool) bool {
+        const lane = fromContext(context);
+        const self = lane.host;
+        var executor: BatchExecutor = .{ .lane = lane };
+        return executor.finishGroup(if (may_hold) self.groupFacts() else null, .retry);
+    }
+
+    fn batchClosed(context: *anyopaque) bool {
+        const lane = fromContext(context);
+        const self = lane.host;
+        return write_batch.closed(self.shard().batch);
+    }
+
+    fn armRerun(context: *anyopaque, on: bool) void {
+        const lane = fromContext(context);
+        const self = lane.host;
+        if (self.engine == .mysql) self.engine.mysql.state.armed = on and !write_batch.outlived(self.shard().batch);
+    }
+
+    fn recoverRerun(context: *anyopaque) bool {
+        const lane = fromContext(context);
+        const self = lane.host;
+        if (self.engine != .mysql) return false;
+        const mysql = &self.engine.mysql;
+        if (mysql.recover()) {
+            self.shard().transaction.second = 0;
+            BatchExecutor.loadIdentities(self) catch |err| {
+                _ = @errorName(fence(self, err));
+                return false;
+            };
+            return true;
+        }
+        if (mysql.state.failure) |err| if (pass_plan.fences(err)) {
+            _ = @errorName(fence(self, err));
+        };
+        Store.rewindLost(lane);
+        return false;
+    }
+
+    fn settleBatch(context: *anyopaque, follow: ?*anyopaque) Queue.Settlement {
+        const lane = fromContext(context);
+        return Store.settleForObservation(lane, .queue_observation, @ptrCast(@alignCast(follow)));
+    }
+
+    pub fn reportScratch(lane: *Lane, comptime T: type) *T {
+        comptime std.debug.assert(@sizeOf(T) <= scratch_bytes and @alignOf(T) <= scratch_align);
+        return @ptrCast(@alignCast(lane.host.scratch(.report)));
+    }
+
+    pub fn declarationArena(lane: *Lane) std.mem.Allocator {
+        return lane.declarations.allocator();
+    }
+
+    pub fn resetDeclarations(lane: *Lane) void {
+        lane.declarations = .init(&lane.declaration_bytes);
+    }
+};
+
+const OutOfLine = struct {
+    pump: MailState,
+    lanes: [1]Lane,
     model_timings: @import("../model_timing.zig").Source,
     ring: Guarded(change_ring.Ring),
     queue: Queue,
@@ -3460,13 +3588,13 @@ const EntryTrace = union(enum) {
 pub const Entry = struct {
     const max_result_bytes = 1024;
 
-    store: *Store,
+    lane: *Lane,
     trace: EntryTrace,
     changes: i64,
     borrowed: if (@import("builtin").is_test) bool else void,
 
     pub fn runsAlone(entry: *const Entry) bool {
-        return entry.store.loss().runsAlone();
+        return entry.lane.host.loss().runsAlone();
     }
 
     pub fn lookup(self: *const Entry, comptime Query: type, input: Query.Input) !Query.Result {
@@ -3495,7 +3623,7 @@ pub const Entry = struct {
         comptime assertSmallResult(@TypeOf(result));
         return result catch |err| {
             if (Ordinary.contains(Expected, err)) return err;
-            return fence(self.store, err);
+            return fence(self.lane.host, err);
         };
     }
 
@@ -3503,9 +3631,9 @@ pub const Entry = struct {
         comptime Ordinary.produced(Expected, @TypeOf(result));
         comptime assertSmallResult(@TypeOf(result));
         return result catch |err| {
-            rollbackAfterError(self.store, faults) catch |rollback_err| return fence(self.store, rollback_err);
+            rollbackAfterError(self.lane, faults) catch |rollback_err| return fence(self.lane.host, rollback_err);
             if (Ordinary.contains(Expected, err)) return err;
-            return fence(self.store, err);
+            return fence(self.lane.host, err);
         };
     }
 
@@ -3530,12 +3658,12 @@ pub const Entry = struct {
         comptime assertSmallResult(@TypeOf(result));
         return result catch |err| {
             if (ordinary) return err;
-            return fence(self.store, err);
+            return fence(self.lane.host, err);
         };
     }
 
     pub fn release(self: Entry) void {
-        const store = self.store;
+        const store = self.lane.host;
         store.engine.releaseEntry();
         store.releaseScratch();
         const reruns = store.engine == .mysql and store.engine.mysql.defersFence();
@@ -3544,11 +3672,11 @@ pub const Entry = struct {
                 std.debug.panic("rows of Session {s} changed, but the entry point that changed them did not touch it", .{&id});
             const generation = store.commit_generation.fetchAdd(1, .release) + 1;
             store.identities().survey.kept = if (store.identities().survey.kept == .fresh) .ready else .none;
-            store.identities().ready.recorded(generation, store.touchedSessions());
+            self.lane.ready.recorded(generation, store.touchedSessions());
             store.recordCommit(generation, store.touchedSessions());
         }
         self.trace.mark(.complete);
-        if (@import("builtin").is_test) store.identities().hand_edits.left(store.engine.totalChanges());
+        if (@import("builtin").is_test) self.lane.hand_edits.left(store.engine.totalChanges());
         if (@import("builtin").is_test) if (self.borrowed) store.queue().giveBack();
     }
 
@@ -3570,7 +3698,8 @@ pub const Entry = struct {
     }
 };
 
-pub fn enter(self: *Store, trace: EntryTrace) error{StoreFenced}!Entry {
+pub fn enter(lane: *Lane, trace: EntryTrace) error{StoreFenced}!Entry {
+    const self = lane.host;
     if (self.loss().refusesEntry(self.isFenced(), write_batch.admits(self.shard().batch), self.queue().defers())) return error.StoreFenced;
     const borrowed = if (@import("builtin").is_test) borrowed: {
         const off = !self.queue().owned();
@@ -3578,12 +3707,12 @@ pub fn enter(self: *Store, trace: EntryTrace) error{StoreFenced}!Entry {
         break :borrowed off;
     } else std.debug.assert(self.queue().owned());
     self.touchedSessions().* = .{};
-    self.identities().ready.entering();
+    lane.ready.entering();
     if (@import("builtin").is_test) {
-        self.identities().hand_edits.entering(self.engine.totalChanges(), &self.identities().ready);
+        lane.hand_edits.entering(self.engine.totalChanges(), &lane.ready);
         clearTouchOracleForTesting(self);
     }
-    const entry: Entry = .{ .store = self, .trace = trace, .changes = self.engine.totalChanges(), .borrowed = borrowed };
+    const entry: Entry = .{ .lane = lane, .trace = trace, .changes = self.engine.totalChanges(), .borrowed = borrowed };
     trace.mark(.acquired);
     if (self.isFenced()) {
         entry.release();
@@ -3610,28 +3739,28 @@ pub fn PickWork(comptime runner: tool_record.Runner) type {
         pub const Scratch = struct {
             selection: action_domain.CoreSelection = .{},
             answers: Ready.Answers = undefined,
-            refresh: ?Ready.Queued = null,
+            refresh: Ready.Queued = .none,
         };
 
-        store: *Store,
+        lane: *Lane,
         capacity: action_domain.Capacity,
         scratch: *Self.Scratch,
         picks: ?action_domain.Picks = null,
         missed: action_domain.Picks.Miss = .{},
 
         pub fn failed(t: *Self) void {
-            if (t.scratch.refresh != null) t.store.identities().ready.distrust();
+            if (t.scratch.refresh != .none) {
+                t.scratch.refresh.discard();
+                t.lane.ready.distrust();
+            }
         }
 
         pub fn step(t: *Self, r: *transition.Round(Self), ran: ?rounds.At) !transition.Next(Self) {
-            const ready = &t.store.identities().ready;
+            const ready = &t.lane.ready;
             const scratch = t.scratch;
             const selection = &scratch.selection;
             switch (ran orelse return t.pick(r, .pick)) {
-                .refresh => {
-                    try ready.settle(scratch.refresh, t.store.servedSet());
-                    scratch.refresh = null;
-                },
+                .refresh => try ready.settle(&scratch.refresh, t.lane.host.servedSet()),
                 .pick, .retry, .fallback => {
                     if (t.picks) |chosen| t.missed = chosen.missed(selection.ready, selection.declined);
                     if (!t.missed.any()) return .{ .done = try selection.selected(runner) };
@@ -3648,13 +3777,13 @@ pub fn PickWork(comptime runner: tool_record.Runner) type {
                 t.missed.call = false;
                 break :session scratch.answers.call.?.session;
             } else return t.pick(r, .retry);
-            scratch.refresh = ready.queueStale(r, session);
+            scratch.refresh = ready.queueStale(&t.lane.reading, r, session);
             return .{ .round = .refresh };
         }
 
         fn pick(t: *Self, r: *transition.Round(Self), at: rounds.At) transition.Next(Self) {
-            const store = t.store;
-            const ready = &store.identities().ready;
+            const store = t.lane.host;
+            const ready = &t.lane.ready;
             const answers = ready.answers(store.shard().slice, Gate.of(store.servedSet(), store.connectionPauses()), false, t.capacity);
             t.scratch.answers = answers;
             t.missed = .{};
@@ -3671,48 +3800,48 @@ pub fn PickWork(comptime runner: tool_record.Runner) type {
 }
 
 pub const BatchExecutor = struct {
-    store: *Store,
+    lane: *Lane,
     follow: ?*Store.PreflightRead = null,
     failure: ?EngineFailure = null,
 
     pub fn apply(executor: *BatchExecutor, state: write_batch.State) void {
-        executor.store.shard().batch = state;
+        executor.lane.host.shard().batch = state;
     }
 
     pub fn verifyIdentities(executor: *BatchExecutor) void {
-        const values = &executor.store.shard().transaction;
+        const values = &executor.lane.host.shard().transaction;
         std.debug.assert(values.taken.count() == 0 and values.second == 0);
     }
 
     pub fn resetIdentities(executor: *BatchExecutor) void {
-        const values = &executor.store.shard().transaction;
+        const values = &executor.lane.host.shard().transaction;
         values.taken = .empty;
         values.second = 0;
     }
 
     pub fn control(executor: *BatchExecutor, which: write_batch.Control) !void {
         switch (which) {
-            inline else => |control_kind| try executor.store.engine.control(control_kind),
+            inline else => |control_kind| try executor.lane.host.engine.control(control_kind),
         }
     }
 
     pub fn inTransaction(executor: *BatchExecutor) bool {
-        return executor.store.engine.inTransaction();
+        return executor.lane.host.engine.inTransaction();
     }
 
     pub fn resetSecond(executor: *BatchExecutor) void {
-        executor.store.shard().transaction.second = 0;
+        executor.lane.host.shard().transaction.second = 0;
     }
 
     pub fn sendRollback(executor: *BatchExecutor, which: write_batch.Control) !bool {
-        if (executor.store.engine == .mysql) return executor.store.engine.mysql.sendRollback(which);
+        if (executor.lane.host.engine == .mysql) return executor.lane.host.engine.mysql.sendRollback(which);
         try executor.control(which);
         return false;
     }
 
     pub fn receiveRollback(executor: *BatchExecutor, which: write_batch.Control) !void {
         if (executor.failure) |err| return err;
-        try executor.store.engine.mysql.receiveRollback(which);
+        try executor.lane.host.engine.mysql.receiveRollback(which);
     }
 
     fn loadIdentities(self: *Store) !void {
@@ -3755,37 +3884,37 @@ pub const BatchExecutor = struct {
     }
 
     pub fn sendReload(executor: *BatchExecutor) !bool {
-        const store = executor.store;
+        const store = executor.lane.host;
         return sendIdentities(store, store.shard().transaction.taken);
     }
 
     pub fn receiveReload(executor: *BatchExecutor) !void {
         if (executor.failure) |err| return err;
-        const store = executor.store;
+        const store = executor.lane.host;
         try receiveIdentities(store, store.shard().transaction.taken);
     }
 
     pub fn startRollback(executor: *BatchExecutor, faults: Faults) write_batch.Undo {
-        executor.store.touchedSessions().rolledBack();
-        return .start(executor, executor.store.shard().batch, faults.rollback_failure);
+        executor.lane.host.touchedSessions().rolledBack();
+        return .start(executor, executor.lane.host.shard().batch, faults.rollback_failure);
     }
 
     pub fn answered(executor: *BatchExecutor) bool {
         if (executor.failure != null) return true;
-        return executor.store.engine.answered() catch |err| {
+        return executor.lane.host.engine.answered() catch |err| {
             executor.failure = err;
             return true;
         };
     }
 
     pub fn awaitAnswer(executor: *BatchExecutor) void {
-        executor.store.engine.awaitAnswer() catch |err| {
+        executor.lane.host.engine.awaitAnswer() catch |err| {
             executor.failure = err;
         };
     }
 
     fn finishGroup(executor: *BatchExecutor, offer: ?write_batch.Group, forced: CommitCause) bool {
-        const self = executor.store;
+        const self = executor.lane.host;
         const plan = write_batch.finish(self.shard().batch, offer);
         if (plan.result == .commit and self.engine == .mysql) self.engine.mysql.noteCommitCause(offer, forced);
         defer {
@@ -3801,15 +3930,15 @@ pub const BatchExecutor = struct {
     }
 
     pub fn finishCommit(executor: *BatchExecutor) !void {
-        const store = executor.store;
+        const store = executor.lane.host;
         if (store.engine != .mysql) return store.engine.control(.commit);
         var closing: GroupCommit = undefined;
-        try closing.start(store, executor.follow);
+        try closing.start(executor.lane, executor.follow);
         return transition.drive(EngineFailure!void, &closing);
     }
 
     pub fn finishFailure(executor: *BatchExecutor, err: anyerror) void {
-        const store = executor.store;
+        const store = executor.lane.host;
         const rolled_back = store.engine == .mysql and store.engine.mysql.rolledBackGroup();
         _ = @errorName(fence(store, err));
         if (rolled_back) return;
@@ -3817,9 +3946,9 @@ pub const BatchExecutor = struct {
     }
 
     pub fn announce(executor: *BatchExecutor) void {
-        const values = &executor.store.shard().transaction;
-        if (values.announce_control) executor.store.controlCommitted();
-        if (values.announce_peer) executor.store.peerCommitted();
+        const values = &executor.lane.host.shard().transaction;
+        if (values.announce_control) executor.lane.host.controlCommitted();
+        if (values.announce_peer) executor.lane.host.peerCommitted();
         for (values.admitted[0..values.admitted_len]) |*admission| admission.tell();
     }
 };
@@ -3829,10 +3958,11 @@ pub const GroupCommit = struct {
     survey: SurveyPass = undefined,
     delay: transition.Delay = .{},
 
-    pub fn start(closing: *GroupCommit, store: *Store, follow: ?*Store.PreflightRead) !void {
-        closing.* = .{ .executor = .{ .store = store, .follow = follow } };
+    pub fn start(closing: *GroupCommit, lane: *Lane, follow: ?*Store.PreflightRead) !void {
+        const store = lane.host;
+        closing.* = .{ .executor = .{ .lane = lane, .follow = follow } };
         try store.engine.mysql.queueCommit();
-        closing.survey.prepare(store, null, follow);
+        closing.survey.prepare(lane, null, follow);
         store.engine.sendPass() catch |err| {
             closing.executor.failure = err;
         };
@@ -3854,7 +3984,7 @@ pub const GroupCommit = struct {
 
     fn receive(closing: *GroupCommit) EngineFailure!void {
         defer closing.survey.deinit();
-        const store = closing.executor.store;
+        const store = closing.executor.lane.host;
         if (closing.executor.failure == null) store.engine.receivePass() catch |err| {
             closing.executor.failure = err;
         };
@@ -3870,14 +4000,14 @@ pub const GroupCommit = struct {
     }
 };
 
-pub fn begin(self: *Store) !void {
-    var executor: BatchExecutor = .{ .store = self };
-    try write_batch.executeBegin(&executor, self.shard().batch);
+pub fn begin(lane: *Lane) !void {
+    var executor: BatchExecutor = .{ .lane = lane };
+    try write_batch.executeBegin(&executor, lane.host.shard().batch);
 }
 
-pub fn commit(self: *Store) !void {
-    var executor: BatchExecutor = .{ .store = self };
-    try write_batch.executeCommit(&executor, self.shard().batch);
+pub fn commit(lane: *Lane) !void {
+    var executor: BatchExecutor = .{ .lane = lane };
+    try write_batch.executeCommit(&executor, lane.host.shard().batch);
 }
 
 pub fn commitsWithWrites(self: *Store, comptime why: enum { asked, committing }) bool {
@@ -3891,23 +4021,24 @@ pub fn commitsWithWrites(self: *Store, comptime why: enum { asked, committing })
 }
 
 pub const SurveyPass = struct {
-    store: *Store,
+    lane: *Lane,
     carried: enum { none, dropped, carried },
     surveyed: bool,
     reads: store_access.Access(.survey, error{}),
-    queued: ?readiness_domain.Ready.Queued,
+    queued: readiness_domain.Ready.Queued,
     oracle_fits_tail: bool,
     oracle: readiness_domain.Oracle,
 
-    pub fn prepare(pass: *SurveyPass, store: *Store, committed: ?*const rsql.HeadsRead, follow: anytype) void {
+    pub fn prepare(pass: *SurveyPass, lane: *Lane, committed: ?*const rsql.HeadsRead, follow: anytype) void {
+        const store = lane.host;
         const kept = &store.identities().survey;
         const surveyed = kept.asked != .never;
         pass.* = .{
-            .store = store,
+            .lane = lane,
             .carried = .none,
             .surveyed = surveyed,
-            .reads = .{ .store = store, .tail = true },
-            .queued = null,
+            .reads = .{ .lane = lane, .tail = true },
+            .queued = .none,
             .oracle_fits_tail = false,
             .oracle = .{},
         };
@@ -3916,12 +4047,12 @@ pub const SurveyPass = struct {
         kept.kept = .none;
         store.engine.markTail();
         if (follow) |after| after.queue(&pass.reads);
-        const ready = &store.identities().ready;
-        pass.queued = if (surveyed and ready.trusted()) store.catchUpReady(&pass.reads, true, committed) else null;
+        const ready = &lane.ready;
+        if (surveyed and ready.trusted()) pass.queued = Store.catchUpReady(lane, &pass.reads, true, committed);
         pass.oracle_fits_tail = @import("builtin").is_test and surveyed and ready.trusted() and !store.engine.batches();
         if (@import("builtin").is_test) if (pass.oracle_fits_tail) {
             pass.oracle.queue(&pass.reads, store.servedSet(), kept.asked == .paused, kept.capacity);
-            pass.oracle.queueChecks(&pass.reads, ready, pass.queued);
+            pass.oracle.queueChecks(&pass.reads, &pass.queued);
         };
         if (pass.reads.failure != null) {
             store.engine.dropTail();
@@ -3935,9 +4066,9 @@ pub const SurveyPass = struct {
 
     pub fn complete(pass: *SurveyPass, writer_failed: bool, follow: anytype) void {
         if (pass.carried != .carried) return;
-        const self = pass.store;
+        const self = pass.lane.host;
         const kept = &self.identities().survey;
-        const ready = &self.identities().ready;
+        const ready = &pass.lane.ready;
         if (writer_failed) return ready.distrust();
         if (pass.reads.failure) |err| {
             ready.distrust();
@@ -3947,12 +4078,12 @@ pub const SurveyPass = struct {
         if (follow) |after| after.followed();
         if (!pass.surveyed) return;
         if (@import("builtin").is_test) if (pass.oracle_fits_tail)
-            pass.oracle.expectConsistent(ready) catch |err| std.debug.panic("the idle statements disagree with the ready set's facts: {s}", .{@errorName(err)});
-        if (ready.trusted()) ready.settle(pass.queued, self.servedSet()) catch |err| {
+            pass.oracle.expectConsistent(&pass.queued) catch |err| std.debug.panic("the idle statements disagree with the ready set's facts: {s}", .{@errorName(err)});
+        if (ready.trusted()) ready.settle(&pass.queued, self.servedSet()) catch |err| {
             @as(anyerror!void, fence(self, err)) catch {};
             return;
         };
-        const answered = self.readyKept(kept.asked == .paused, kept.capacity);
+        const answered = Store.readyKept(pass.lane, kept.asked == .paused, kept.capacity);
         if (pass.oracle_fits_tail and ready.trusted()) {
             if (@import("builtin").is_test)
                 pass.oracle.expect(ready, answered, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), kept.capacity) catch |err| {
@@ -3975,30 +4106,9 @@ pub const SurveyPass = struct {
     pub fn deinit(pass: *SurveyPass) void {
         if (@import("builtin").is_test) pass.oracle.deinit();
         if (pass.carried != .none) pass.reads.deinit();
+        pass.queued.discard();
     }
 };
-
-fn batchClosed(context: *anyopaque) bool {
-    const self: *Store = @ptrCast(@alignCast(context));
-    return write_batch.closed(self.shard().batch);
-}
-
-fn startBatch(context: *anyopaque) void {
-    const self: *Store = @ptrCast(@alignCast(context));
-    self.rewindLost();
-    var executor: BatchExecutor = .{ .store = self };
-    switch (write_batch.startDecision(self.shard().batch)) {
-        .continue_open => {},
-        .start => write_batch.executeStart(&executor, self.shard().batch) catch unreachable,
-        .assertion => unreachable,
-    }
-}
-
-fn finishBatch(context: *anyopaque, may_hold: bool) bool {
-    const self: *Store = @ptrCast(@alignCast(context));
-    var executor: BatchExecutor = .{ .store = self };
-    return executor.finishGroup(if (may_hold) self.groupFacts() else null, .retry);
-}
 
 pub const Announcement = union(enum) {
     control,
@@ -4037,30 +4147,6 @@ pub fn announce(self: *Store, announcement: Announcement) void {
     values.admitted_len += 1;
 }
 
-fn armRerun(context: *anyopaque, on: bool) void {
-    const self: *Store = @ptrCast(@alignCast(context));
-    if (self.engine == .mysql) self.engine.mysql.state.armed = on and !write_batch.outlived(self.shard().batch);
-}
-
-fn recoverRerun(context: *anyopaque) bool {
-    const self: *Store = @ptrCast(@alignCast(context));
-    if (self.engine != .mysql) return false;
-    const mysql = &self.engine.mysql;
-    if (mysql.recover()) {
-        self.shard().transaction.second = 0;
-        BatchExecutor.loadIdentities(self) catch |err| {
-            _ = @errorName(fence(self, err));
-            return false;
-        };
-        return true;
-    }
-    if (mysql.state.failure) |err| if (pass_plan.fences(err)) {
-        _ = @errorName(fence(self, err));
-    };
-    self.rewindLost();
-    return false;
-}
-
 pub fn transactionSecond(self: *Store) error{ClockReadFailed}!i64 {
     if (self.shard().transaction.second != 0) return self.shard().transaction.second;
     const second = std.math.cast(u32, @divFloor(try readUnixMilliseconds(self.io), 1000)) orelse return error.ClockReadFailed;
@@ -4092,11 +4178,6 @@ fn clearTouchOracleForTesting(self: *Store) void {
     }
 }
 
-fn settleBatch(context: *anyopaque, follow: ?*anyopaque) Queue.Settlement {
-    const self: *Store = @ptrCast(@alignCast(context));
-    return self.settleForObservation(.queue_observation, @ptrCast(@alignCast(follow)));
-}
-
 pub fn fence(self: *Store, err: anytype) @TypeOf(err) {
     if (self.engine == .mysql and self.engine.mysql.defersFence()) return err;
     if (self.engine == .mysql and self.engine.mysql.rewinds()) {
@@ -4111,7 +4192,8 @@ pub fn fence(self: *Store, err: anytype) @TypeOf(err) {
 }
 
 pub fn deriveHeadsForTesting(self: *Store, sessions: []const change_ring.Id, heads: []?@import("../session_state.zig").State) !void {
-    const entry = try enter(self, .none);
+    const lane = self.testingLane();
+    const entry = try enter(lane, .none);
     defer entry.release();
     var a: ReadAccess = .open(&entry);
     defer a.deinit();
@@ -4123,7 +4205,8 @@ pub fn deriveHeadsForTesting(self: *Store, sessions: []const change_ring.Id, hea
 }
 
 pub fn readSessionForTesting(self: *Store, session_ref: []const u8) !?CurrentConfiguration {
-    const entry = try enter(self, .none);
+    const lane = self.testingLane();
+    const entry = try enter(lane, .none);
     defer entry.release();
     var a: ReadAccess = .open(&entry);
     defer a.deinit();
@@ -4182,8 +4265,6 @@ const HostValues = struct {
     next: std.EnumArray(Identity, u64),
     survey: Survey = .{},
     app_call_waits: std.atomic.Value(u64) = .init(1),
-    ready: readiness_domain.Ready = .{},
-    hand_edits: readiness_domain.HandEdits = .{},
 };
 
 const Survey = packed struct(u16) {
@@ -4286,8 +4367,8 @@ pub const IdentityMarks = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-pub fn rollbackAfterError(self: *Store, faults: Faults) !void {
-    var executor: BatchExecutor = .{ .store = self };
+pub fn rollbackAfterError(lane: *Lane, faults: Faults) !void {
+    var executor: BatchExecutor = .{ .lane = lane };
     var undo = executor.startRollback(faults);
     while (try undo.advance(&executor)) executor.awaitAnswer();
 }

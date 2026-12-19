@@ -1,6 +1,7 @@
 const std = @import("std");
 const core = @import("Store.zig");
 const Store = core.Store;
+const Lane = core.Lane;
 const transition = @import("transition.zig");
 const ready = @import("mail_ready.zig");
 const protocol = @import("session_mail.zig");
@@ -35,7 +36,7 @@ fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Fault
     if (self.cursor != null or self.held != null or self.generation != generation) {
         const start = self.cursor == null and self.held == null;
         if (start or self.cursor != null) {
-            const page = try db.queue().run(discoverMailHeld, .{ db, self.cursor });
+            const page = try db.queue().run(discoverMailHeld, db.bind(), .{self.cursor});
             for (page.keys[0..page.len]) |key| try self.pairs.notice(alloc, key);
             self.cursor = page.after;
         }
@@ -46,9 +47,9 @@ fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Fault
             for (page.targets[0..count]) |target| {
                 var arena = std.heap.ArenaAllocator.init(alloc);
                 defer arena.deinit();
-                const reference = if (bind != null) try db.queue().run(heldReferenceHeld, .{ db, target, arena.allocator() }) else null;
+                const reference = if (bind != null) try db.queue().run(heldReferenceHeld, db.bind(), .{ target, arena.allocator() }) else null;
                 const captured = if (reference) |ref| try bind.?(arena.allocator(), db, &target.ref, ref) else null;
-                const result = try db.queue().write(drainResultHeld, .{ db, target, if (captured) |*value| value else prepared, faults });
+                const result = try db.queue().write(drainResultHeld, db.bind(), .{ target, if (captured) |*value| value else prepared, faults });
                 if (result == .admitted) more = true;
             }
             if (more) try db.settle();
@@ -69,32 +70,34 @@ fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Fault
     return more;
 }
 
-fn discoverMailHeld(self: *Store, cursor: ?ready.Key) !mail.Discover.Result {
+fn discoverMailHeld(lane: *Lane, cursor: ?ready.Key) !mail.Discover.Result {
+    const self = lane.host;
     const empty = if (cursor == null) self.emptyMail() else null;
     if (empty) |indexes| if (indexes.contains(.pairs)) return .{};
-    const page = try transition.apply(self, mail.Discover, cursor, .{});
+    const page = try transition.apply(lane, mail.Discover, cursor, .{});
     if (empty) |indexes| if (page.len == 0) indexes.insert(.pairs);
     return page;
 }
 
-fn discoverResultsHeld(self: *Store, cursor: ?Id) !tree.DiscoverHeld.Result {
+fn discoverResultsHeld(lane: *Lane, cursor: ?Id) !tree.DiscoverHeld.Result {
+    const self = lane.host;
     const empty = if (cursor == null) self.emptyMail() else null;
     if (empty) |indexes| if (indexes.contains(.results)) return .{ .len = 0 };
-    const page = try transition.apply(self, tree.DiscoverHeld, cursor, .{});
+    const page = try transition.apply(lane, tree.DiscoverHeld, cursor, .{});
     if (empty) |indexes| if (page.len == 0) indexes.insert(.results);
     return page;
 }
 
 pub fn discoverResults(self: *Store, cursor: ?Id) !tree.DiscoverHeld.Result {
-    return self.queue().run(discoverResultsHeld, .{ self, cursor });
+    return self.queue().run(discoverResultsHeld, self.bind(), .{cursor});
 }
 
-fn drainResultHeld(self: *Store, target: protocol.Birth, captured: ?*const Capture, faults: core.Faults) !tree.Drain.Result {
-    return transition.apply(self, tree.Drain, .{ .target = target, .captured = captured }, faults);
+fn drainResultHeld(lane: *Lane, target: protocol.Birth, captured: ?*const Capture, faults: core.Faults) !tree.Drain.Result {
+    return transition.apply(lane, tree.Drain, .{ .target = target, .captured = captured }, faults);
 }
 
-fn heldReferenceHeld(self: *Store, target: protocol.Birth, arena: std.mem.Allocator) !?content.ContentReference {
-    const entry = try core.enter(self, .none);
+fn heldReferenceHeld(lane: *Lane, target: protocol.Birth, arena: std.mem.Allocator) !?content.ContentReference {
+    const entry = try core.enter(lane, .none);
     defer entry.release();
     var a: Reader = .open(&entry);
     defer a.deinit();
@@ -121,8 +124,8 @@ fn resultReference(a: *Reader, handle: content.Field.Present, arena: std.mem.All
     return if (saved.found != null) answer else null;
 }
 
-fn mailPreflightHeld(self: *Store, keys: []const ready.Key, scratch: *mail.Scratch, out: []?mail.Preview, references: []?content.ContentReference, arena: std.mem.Allocator) !void {
-    const entry = try core.enter(self, .none);
+fn mailPreflightHeld(lane: *Lane, keys: []const ready.Key, scratch: *mail.Scratch, out: []?mail.Preview, references: []?content.ContentReference, arena: std.mem.Allocator) !void {
+    const entry = try core.enter(lane, .none);
     defer entry.release();
     var a: Reader = .open(&entry);
     defer a.deinit();
@@ -148,19 +151,19 @@ fn mailPreflightHeld(self: *Store, keys: []const ready.Key, scratch: *mail.Scrat
 fn receive(db: *Store, comptime Hook: type, keys: []const ready.Key, hook: *Hook, faults: core.Faults) !mail.Results {
     const Receive = mail.Receive(Hook);
     const Job = struct {
-        fn receiveMailHeld(self: *Store, input: Receive.Input, initial: Hook, inject: core.Faults) !mail.Results {
+        fn receiveMailHeld(lane: *Lane, input: Receive.Input, initial: Hook, inject: core.Faults) !mail.Results {
             input.hook.* = initial;
-            return transition.apply(self, Receive, input, inject);
+            return transition.apply(lane, Receive, input, inject);
         }
     };
     var scratch: mail.Scratch = undefined;
-    const results = try db.queue().write(Job.receiveMailHeld, .{ db, Receive.Input{ .keys = keys, .hook = hook, .scratch = &scratch }, hook.*, faults });
+    const results = try db.queue().write(Job.receiveMailHeld, db.bind(), .{ Receive.Input{ .keys = keys, .hook = hook, .scratch = &scratch }, hook.*, faults });
     try db.settle();
     return results;
 }
 
-fn forgetMailHeld(self: *Store, tokens: []const mail.DeliveryToken) !void {
-    return transition.apply(self, mail.Forget, tokens, .{});
+fn forgetMailHeld(lane: *Lane, tokens: []const mail.DeliveryToken) !void {
+    return transition.apply(lane, mail.Forget, tokens, .{});
 }
 
 const Work = struct {
@@ -188,7 +191,7 @@ const Work = struct {
         var preview: [ready.credit]?mail.Preview = @splat(null);
         var refs: [ready.credit]?content.ContentReference = @splat(null);
         const scratch = try arena.allocator().create(mail.Scratch);
-        try db.queue().run(mailPreflightHeld, .{ db, keys, scratch, preview[0..keys.len], refs[0..keys.len], arena.allocator() });
+        try db.queue().run(mailPreflightHeld, db.bind(), .{ keys, scratch, preview[0..keys.len], refs[0..keys.len], arena.allocator() });
         var edges: ready.Cohort = .{};
         var slots: [ready.credit]usize = undefined;
         for (keys, 0..) |key, i| {
@@ -212,7 +215,7 @@ const Work = struct {
             for (slots[0..edges.len], 0..) |slot, index| self.record(slot, results[index]);
         }
         if (self.count != 0) {
-            try db.queue().write(forgetMailHeld, .{ db, self.tokens[0..self.count] });
+            try db.queue().write(forgetMailHeld, db.bind(), .{self.tokens[0..self.count]});
             try db.settle();
         }
     }
@@ -224,8 +227,9 @@ const Submission = struct {
     key: []const u8,
     digest: [32]u8,
 
-    fn selectBirthHeld(self: *Store, input: Submission) !claims.Selection {
-        const entry = try core.enter(self, .none);
+    fn selectBirthHeld(lane: *Lane, input: Submission) !claims.Selection {
+        const self = lane.host;
+        const entry = try core.enter(lane, .none);
         defer entry.release();
         var a: Reader = .open(&entry);
         defer a.deinit();
@@ -260,16 +264,16 @@ fn forHost(db: *Store, original: anytype) @TypeOf(original) {
     return value;
 }
 
-fn configureHeld(self: *Store, input: commands.Configure.Input, faults: core.Faults) !commands.Configure.Result {
-    return transition.apply(self, commands.Configure, forHost(self, input), faults);
+fn configureHeld(lane: *Lane, input: commands.Configure.Input, faults: core.Faults) !commands.Configure.Result {
+    return transition.apply(lane, commands.Configure, forHost(lane.host, input), faults);
 }
 
-fn submitMessageWithModelHeld(self: *Store, input: commands.SubmitMessage.Input, faults: core.Faults) !commands.SubmitMessage.Result {
-    return transition.apply(self, commands.SubmitMessage, forHost(self, input), faults);
+fn submitMessageWithModelHeld(lane: *Lane, input: commands.SubmitMessage.Input, faults: core.Faults) !commands.SubmitMessage.Result {
+    return transition.apply(lane, commands.SubmitMessage, forHost(lane.host, input), faults);
 }
 
-fn startAgentHeld(self: *Store, input: commands.StartAgent.Input, faults: core.Faults) !commands.StartAgent.Result {
-    return transition.apply(self, commands.StartAgent, forHost(self, input), faults);
+fn startAgentHeld(lane: *Lane, input: commands.StartAgent.Input, faults: core.Faults) !commands.StartAgent.Result {
+    return transition.apply(lane, commands.StartAgent, forHost(lane.host, input), faults);
 }
 
 fn Producer(comptime T: type) type {
@@ -277,10 +281,10 @@ fn Producer(comptime T: type) type {
         const job = if (T == commands.Configure) configureHeld else if (T == commands.SubmitMessage) submitMessageWithModelHeld else startAgentHeld;
         const Outcome = union(enum) { immediate: T.Result, joined: protocol.Address, posted: protocol.Address };
 
-        fn reserve(db: *Store, pending: Submission, input: T.Input, plan: *?commands.CreatePlan, faults: core.Faults) !Outcome {
+        fn reserve(lane: *Lane, pending: Submission, input: T.Input, plan: *?commands.CreatePlan, faults: core.Faults) !Outcome {
             if (plan.* == null) {
-                switch (try Submission.selectBirthHeld(db, pending)) {
-                    .existing_command => return .{ .immediate = try job(db, input, faults) },
+                switch (try Submission.selectBirthHeld(lane, pending)) {
+                    .existing_command => return .{ .immediate = try job(lane, input, faults) },
                     .conflict, .aborted => {
                         if (T == commands.StartAgent) return error.StaleActionAttemptBinding;
                         input.reply.* = .conflict;
@@ -292,7 +296,7 @@ fn Producer(comptime T: type) type {
             }
             var value = input;
             value.plan = &plan.*.?;
-            const immediate = try job(db, value, faults);
+            const immediate = try job(lane, value, faults);
             return if (plan.*.?.posted) |address| .{ .posted = address } else .{ .immediate = immediate };
         }
 
@@ -300,11 +304,11 @@ fn Producer(comptime T: type) type {
             const pump = db.mailState();
             var buffer: [128]u8 = undefined;
             const submission = submissionFor(T, input, &buffer);
-            const pending = submission orelse return db.queue().write(job, .{ db, input, faults });
+            const pending = submission orelse return db.queue().write(job, db.bind(), .{ input, faults });
             pump.mutex.lockUncancelable(db.io);
             defer pump.mutex.unlock(db.io);
             var plan: ?commands.CreatePlan = null;
-            const outcome = try db.queue().write(reserve, .{ db, pending, input, &plan, faults });
+            const outcome = try db.queue().write(reserve, db.bind(), .{ pending, input, &plan, faults });
             const fresh = outcome == .posted;
             const address = switch (outcome) {
                 .immediate => |answer| return answer,
@@ -354,27 +358,27 @@ pub fn measureForTesting(db: *Store, meter: anytype, pair: protocol.Pair, hook: 
     var preview: [1]?mail.Preview = .{null};
     var refs: [1]?content.ContentReference = .{null};
     meter.start();
-    _ = try db.queue().run(Submission.selectBirthHeld, .{ db, Submission{ .parent = pair.to.ref, .source = .configure, .key = "new", .digest = @splat(0) } });
+    _ = try db.queue().run(Submission.selectBirthHeld, db.bind(), .{Submission{ .parent = pair.to.ref, .source = .configure, .key = "new", .digest = @splat(0) }});
     try meter.stop(.selectBirth);
     meter.start();
-    _ = try db.queue().run(discoverMailHeld, .{ db, null });
+    _ = try db.queue().run(discoverMailHeld, db.bind(), .{null});
     try meter.stop(.discoverMail);
     meter.start();
     _ = try discoverResults(db, null);
     try meter.stop(.discoverResults);
     meter.start();
-    _ = try db.queue().run(heldReferenceHeld, .{ db, pair.to, arena.allocator() });
+    _ = try db.queue().run(heldReferenceHeld, db.bind(), .{ pair.to, arena.allocator() });
     try meter.stop(.heldReference);
     meter.start();
-    try std.testing.expectEqual(.empty, try db.queue().write(drainResultHeld, .{ db, pair.to, null, core.Faults{} }));
+    try std.testing.expectEqual(.empty, try db.queue().write(drainResultHeld, db.bind(), .{ pair.to, null, core.Faults{} }));
     try meter.stop(.drainResult);
     meter.start();
-    try db.queue().run(mailPreflightHeld, .{ db, &keys, scratch, &preview, &refs, arena.allocator() });
+    try db.queue().run(mailPreflightHeld, db.bind(), .{ &keys, scratch, &preview, &refs, arena.allocator() });
     try meter.stop(.mailPreflight);
     meter.start();
     const result = (try receive(db, @TypeOf(hook.*), &keys, hook, .{}))[0].delivered;
     try meter.stop(.receiveMail);
     meter.start();
-    try db.queue().write(forgetMailHeld, .{ db, &[_]mail.DeliveryToken{result.token} });
+    try db.queue().write(forgetMailHeld, db.bind(), .{&[_]mail.DeliveryToken{result.token}});
     try meter.stop(.forgetMail);
 }

@@ -2208,7 +2208,7 @@ pub const AdmitModel = struct {
     fn chooseFloor(entry: *const store_core.Entry, session: change_ring.Id, operation: u64, slot: *AdmissionPreparation) !ChosenFloor {
         slot.floor_operation = operation;
         slot.floor_session = session;
-        const search = entry.store.reportScratch(history_floor_domain.FloorSearch);
+        const search = entry.lane.reportScratch(history_floor_domain.FloorSearch);
         search.* = .{ .operation = operation, .prepared = if (slot.floor) |mapped| if (mapped.value.ready) &mapped.value.prepared.? else null else null };
         var reader = store_access.Access(.read, error{}).open(entry);
         defer reader.deinit();
@@ -2230,7 +2230,7 @@ pub const AdmitModel = struct {
 
     pub const FreezeOffer = struct {
         pub fn run(entry: *const store_core.Entry, offered: tool_offer.Offered, faults: Faults) !tool_offer.Stored {
-            const freeze = entry.store.reportScratch(tool_offer.Freeze);
+            const freeze = entry.lane.reportScratch(tool_offer.Freeze);
             var reader = store_access.Access(.read, error{}).open(entry);
             defer reader.deinit();
             freeze.project(&reader, offered.allowed, offered.loaded, offered.app, offered.mode);

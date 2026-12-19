@@ -34,9 +34,13 @@ const Send = struct {
     }
 };
 
+fn postHeld(lane: *@import("../Store.zig").Lane, letters: []const mail.Letter) ![ready.credit]protocol.Address {
+    return post(lane.host, letters);
+}
+
 fn post(storage: *Store, letters: []const mail.Letter) ![ready.credit]protocol.Address {
     var send: Send = .{ .letters = letters };
-    try transition.apply(storage, fixtures.TestingScript(Send), &send, .{});
+    try transition.apply(storage.testingLane(), fixtures.TestingScript(Send), &send, .{});
     return send.sent;
 }
 
@@ -96,11 +100,11 @@ const Hook = struct {
 
 fn receive(storage: *Store, hook: *Hook, keys: []const Key) !mail.Results {
     var scratch: mail.Scratch = undefined;
-    return transition.apply(storage, mail.Receive(Hook), .{ .keys = keys, .hook = hook, .scratch = &scratch }, .{});
+    return transition.apply(storage.testingLane(), mail.Receive(Hook), .{ .keys = keys, .hook = hook, .scratch = &scratch }, .{});
 }
 
 fn forget(storage: *Store, tokens: []const mail.DeliveryToken) !void {
-    try transition.apply(storage, mail.Forget, tokens, .{});
+    try transition.apply(storage.testingLane(), mail.Forget, tokens, .{});
 }
 
 test "Session mail replays a lost token and forgets only the exact address before a sparse successor" {
@@ -115,7 +119,7 @@ test "Session mail replays a lost token and forgets only the exact address befor
             const other: protocol.Pair = .{ .from = sender, .to = vacant };
             const sent = try post(&storage, &.{ letter(pair, .event), letter(other, .input), letter(pair, .stop) });
             try std.testing.expect(sent[0].id < sent[1].id and sent[1].id < sent[2].id);
-            const page = try transition.apply(&storage, mail.Discover, null, .{});
+            const page = try transition.apply(storage.testingLane(), mail.Discover, null, .{});
             try std.testing.expectEqual(2, page.len);
             const keys = [_]Key{Key.of(pair)};
             var hook: Hook = .{ .reply = true };
@@ -222,7 +226,7 @@ pub const Driver = struct {
         var cursor: ?Key = null;
         var total: usize = 0;
         while (true) {
-            const page = try transition.apply(self.storage, mail.Discover, cursor, .{});
+            const page = try transition.apply(self.storage.testingLane(), mail.Discover, cursor, .{});
             for (page.keys[0..page.len]) |key| try self.queue.notice(std.testing.allocator, key);
             total += page.len;
             cursor = page.after orelse return total;
@@ -240,14 +244,14 @@ pub const Driver = struct {
         errdefer for (keys) |key| self.queue.finish(key, .retry);
         const Receive = mail.Receive(@TypeOf(hook.*));
         const Job = struct {
-            fn commit(db: *Store, input: Receive.Input, initial: @TypeOf(hook.*), injected: @import("../Store.zig").Faults) !mail.Results {
+            fn commit(lane: *@import("../Store.zig").Lane, input: Receive.Input, initial: @TypeOf(hook.*), injected: @import("../Store.zig").Faults) !mail.Results {
                 input.hook.* = initial;
-                return transition.apply(db, Receive, input, injected);
+                return transition.apply(lane, Receive, input, injected);
             }
         };
         var scratch: mail.Scratch = undefined;
         var tentative = hook.*;
-        const results = try self.storage.queue().write(Job.commit, .{ self.storage, Receive.Input{ .keys = keys, .hook = &tentative, .scratch = &scratch }, hook.*, faults });
+        const results = try self.storage.queue().write(Job.commit, self.storage.testingLane(), .{ Receive.Input{ .keys = keys, .hook = &tentative, .scratch = &scratch }, hook.*, faults });
         hook.* = tentative;
         if (lose) {
             for (keys) |key| self.queue.finish(key, .retry);
@@ -310,7 +314,7 @@ test "Session mail survives a lost inline commit reply after empty discovery" {
             state.testing_metrics = .{};
             state.testing_drop = .after_commit;
             const letters = [_]mail.Letter{letter(.{ .from = sender, .to = vacant }, .event)};
-            _ = try storage.queue().write(post, .{ &storage, &letters });
+            _ = try storage.queue().write(postHeld, storage.bind(), .{&letters});
             try std.testing.expectEqual(1, state.testing_metrics.inline_commits);
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
             try std.testing.expect(try storage.pollCapturedForTesting(null, .{}));
@@ -388,7 +392,7 @@ test "Session mail retains private bytes and multipart handles across post, rece
             const parts = try count(&storage, "SELECT primary_content_id FROM command WHERE command_key='parts'", .{});
             const bytes: [4096]u8 = @splat('x');
             var secret: Private = .{ .bytes = &bytes, .value = .ofBytes(&bytes, true) };
-            try transition.apply(&storage, fixtures.TestingScript(Private), &secret, .{});
+            try transition.apply(storage.testingLane(), fixtures.TestingScript(Private), &secret, .{});
             const create: protocol.Pair = .{ .from = sender, .to = vacant };
             const input: protocol.Pair = .{ .from = sender, .to = target };
             _ = try post(&storage, &.{
@@ -557,22 +561,22 @@ fn sendBody(storage: *Store, binding: @import("../domain/action.zig").ActionAtte
     const send = @import("../domain/command.zig").SendAgentMessage;
     const birth = try storage.targetBirth(target);
     const Job = struct {
-        fn commit(db: *Store, args: send.Input) !send.Result {
-            return transition.apply(db, send, args, .{});
+        fn commit(lane: *@import("../Store.zig").Lane, args: send.Input) !send.Result {
+            return transition.apply(lane, send, args, .{});
         }
     };
-    const result = try storage.queue().write(Job.commit, .{ storage, send.Input{ .target = target, .birth = birth, .binding = binding, .message = text } });
+    const result = try storage.queue().write(Job.commit, storage.testingLane(), .{send.Input{ .target = target, .birth = birth, .binding = binding, .message = text }});
     return result.queued.id;
 }
 
 fn drain(storage: *Store, target: protocol.Birth, faults: @import("../Store.zig").Faults) !@import("../domain/tree_mail.zig").Drain.Result {
     const Drain = @import("../domain/tree_mail.zig").Drain;
     const Job = struct {
-        fn commit(db: *Store, input: Drain.Input, inject: @import("../Store.zig").Faults) !Drain.Result {
-            return transition.apply(db, Drain, input, inject);
+        fn commit(lane: *@import("../Store.zig").Lane, input: Drain.Input, inject: @import("../Store.zig").Faults) !Drain.Result {
+            return transition.apply(lane, Drain, input, inject);
         }
     };
-    return storage.queue().write(Job.commit, .{ storage, Drain.Input{ .target = target }, faults });
+    return storage.queue().write(Job.commit, storage.testingLane(), .{ Drain.Input{ .target = target }, faults });
 }
 
 test "Session mail claimed Message reply completes archive while the child ending stays in custody" {
@@ -806,10 +810,10 @@ test "Session mail discovery and head lookup stay flat behind ten thousand deliv
             var counter: testing.ReadWork = .{};
             try counter.begin(case, db);
             errdefer counter.cancel();
-            const page = try transition.apply(db, mail.Discover, null, .{});
+            const page = try transition.apply(db.testingLane(), mail.Discover, null, .{});
             try std.testing.expectEqual(1, page.len);
             {
-                const entry = try @import("../Store.zig").enter(db, .none);
+                const entry = try @import("../Store.zig").enter(db.testingLane(), .none);
                 defer entry.release();
                 var reader: @import("../domain/reads.zig").EdgeReadAccess = .open(&entry);
                 defer reader.deinit();

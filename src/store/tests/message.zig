@@ -1045,7 +1045,7 @@ test "INS-12 every public reader projects parts with their owner" {
             try std.testing.expect((try historical.nextMessagePart()) == null);
             try std.testing.expect(!storage.isFenced());
             {
-                const entry = try store_core.enter(&storage, .none);
+                const entry = try store_core.enter(storage.testingLane(), .none);
                 defer entry.release();
                 var reader: access.Access(.read, error{}) = .open(&entry);
                 defer reader.deinit();

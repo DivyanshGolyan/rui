@@ -451,7 +451,7 @@ const EffortCarryRead = struct {
     });
 
     fn refusalEligible(storage: *Store, operation: u64) !bool {
-        const entry = try store_core.enter(storage, .none);
+        const entry = try store_core.enter(storage.testingLane(), .none);
         defer entry.release();
         var a: store_access.Access(.read, error{}) = .open(&entry);
         defer a.deinit();
@@ -462,7 +462,7 @@ const EffortCarryRead = struct {
     }
 
     fn read(storage: *Store, args: query.Args) !?protocol.ReasoningEffort {
-        const entry = try store_core.enter(storage, .none);
+        const entry = try store_core.enter(storage.testingLane(), .none);
         defer entry.release();
         var a: store_access.Access(.read, error{}) = .open(&entry);
         defer a.deinit();
