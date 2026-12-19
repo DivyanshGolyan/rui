@@ -494,7 +494,7 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
         _ = self.takeHostRead(self.ops.host(self), null) catch |err| break :startup @as(anyerror!void, err);
         break :startup app.run(self.root.widget(), .{
             .wake = .{ .signal = &self.reader_wake, .userdata = self, .callback = appReaderWake },
-            .clipboard = .{ .currentTarget = Root.clipboardGeneration, .choices = SessionFrontend.clipboard_choices },
+            .clipboard = SessionFrontend.clipboard_options,
         });
     };
     self.stopApp();
@@ -535,9 +535,9 @@ fn appReaderWake(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
         try self.applyOpen(ctx, .{ .completed = self.confirmation.join() });
     }
     const frontend = (current orelse return).frontend orelse return;
-    const first_command = ctx.cmds.items.len;
+    const checkpoint = ctx.commandCheckpoint();
     try frontend.readerWake(ctx);
-    self.root.keepBackgroundFocus(ctx, first_command);
+    self.root.keepBackgroundFocus(ctx, checkpoint);
     try self.root.restoreSwitchFocus(ctx);
 }
 

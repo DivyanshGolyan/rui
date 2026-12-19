@@ -1467,11 +1467,15 @@ fn keyFacts(self: *Self, quote_held: bool, clear_armed: bool, row: *const MenuRo
 
 const image_limit = (@import("input_media.zig").Limits{}).max_bytes;
 
-pub const clipboard_choices: []const vxfw.clipboard.Choice = &.{
-    .{ .read = .{ .mime = .png, .max_bytes = image_limit } },
-    .{ .read = .{ .mime = .jpeg, .max_bytes = image_limit } },
-    .{ .read = .{ .mime = .text, .max_bytes = Input.capacity + 1 } },
-    .{ .delegate = .tiff },
+pub const clipboard_options: vxfw.clipboard.Options = .{
+    .currentTarget = Root.clipboardGeneration,
+    .idle_timeout = .fromSeconds(5),
+    .choices = &.{
+        .{ .read = .{ .mime = .png, .max_bytes = image_limit } },
+        .{ .read = .{ .mime = .jpeg, .max_bytes = image_limit } },
+        .{ .read = .{ .mime = .text, .max_bytes = Input.capacity + 1 } },
+        .{ .delegate = .tiff },
+    },
 };
 
 fn clipboardTarget(raw: *anyopaque) ?Input.Insertion {
