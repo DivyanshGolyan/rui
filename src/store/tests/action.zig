@@ -3472,39 +3472,67 @@ test "a cold Bash survey hands a call homed on another lane to that lane" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: Store = undefined;
-            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-            defer storage.close() catch unreachable;
-            var key: [32]u8 = undefined;
-            const session = for (0..8) |index| {
-                const candidate = try store_testing.configureTestSession(&storage, try std.fmt.bufPrint(&key, "route-{d}", .{index}));
-                const id: change_ring.Id = candidate.slice()[0..change_ring.id_bytes].*;
-                if (store_slice.home(&id, 2) == 1) break candidate;
-            } else return error.TestUnexpectedResult;
-            try submitTestMessage(&storage, &tmp, "input", "message", session.slice(), "run");
-            const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            const available = action_domain.Capacity.fromFree(1, false);
-            _ = try storage.dispatchWork(false, available);
-            var input: action_domain.ActionExecutionInput = undefined;
-            try std.testing.expect(try shared_fixtures.settleLaunchCall(&storage, &tmp, model, action_domain.Capacity.fromFree(0, false), .{}, &input, false) == null);
-            const lane = storage.testingLane();
-            lane.ready.distrust();
-            lane.count = 2;
-            defer lane.count = 1;
-            var routed: action_domain.ActionExecutionInput = undefined;
-            const outs = [_]*action_domain.ActionExecutionInput{&routed};
-            var admissions: Store.BashAdmissions = .{ .outs = &outs };
-            try storage.admitBashPassForTesting(available, 1234, .{}, &admissions);
-            try std.testing.expectEqualStrings(session.slice(), &admissions.routed.?.session);
-            try std.testing.expect((try admissions.answers[0]) == null);
-            try std.testing.expect(!storage.isFenced());
-            lane.count = 1;
-            const admission = (try storage.admitNextBash(available, 1234, .{}, &input)).?;
-            try std.testing.expectEqualDeep(admission.permit.binding, input.binding);
-            try std.testing.expectEqualStrings(session.slice(), input.session.slice());
-            try std.testing.expectEqual(@as(u64, 5678), input.timeout_ms);
+            const Winner = enum { pending, gone };
+            for (std.enums.values(Winner)) |winner| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                var key: [32]u8 = undefined;
+                const session = for (0..8) |index| {
+                    const candidate = try store_testing.configureTestSession(&storage, try std.fmt.bufPrint(&key, "route-{d}", .{index}));
+                    const id: change_ring.Id = candidate.slice()[0..change_ring.id_bytes].*;
+                    if (store_slice.home(&id, 2) == 1) break candidate;
+                } else return error.TestUnexpectedResult;
+                try submitTestMessage(&storage, &tmp, "input", "message", session.slice(), "run");
+                const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                const available = action_domain.Capacity.fromFree(1, false);
+                _ = try storage.dispatchWork(false, available);
+                var input: action_domain.ActionExecutionInput = undefined;
+                try std.testing.expect(try shared_fixtures.settleLaunchCall(&storage, &tmp, model, action_domain.Capacity.fromFree(0, false), .{}, &input, false) == null);
+                const other = try store_testing.configureTestSession(&storage, "route-other");
+                try submitTestMessage(&storage, &tmp, "other-input", "other-message", other.slice(), "run");
+                const other_model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                const other_calls = [_]TestingCall{.{ .item_id = "other-item", .name = "bash", .encoded_call_id = "other-call", .decoded_call_id = "other-call", .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":5678}", .decoded_arguments = shared_fixtures.launch_arguments }};
+                try settleCallsForTesting(&storage, &tmp, other_model, "other-calls", &other_calls);
+                const lane = storage.testingLane();
+                lane.ready.distrust();
+                lane.count = 2;
+                var routed: action_domain.ActionExecutionInput = undefined;
+                const outs = [_]*action_domain.ActionExecutionInput{&routed};
+                var admissions: Store.BashAdmissions = .{ .outs = &outs };
+                try storage.admitBashPassForTesting(available, 1234, .{}, &admissions);
+                try std.testing.expectEqualStrings(session.slice(), &admissions.routed.?.session);
+                try std.testing.expect((try admissions.answers[0]) == null);
+                try std.testing.expect(!storage.isFenced());
+                const pick = admissions.routed.?;
+                lane.count = 1;
+                switch (winner) {
+                    .pending => lane.ready.distrust(),
+                    .gone => {
+                        var stop = try completeSessionStop("foreign-stop", session.slice());
+                        try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+                    },
+                }
+                admissions.routed = null;
+                admissions.chosen = pick;
+                try storage.admitBashPassForTesting(available, 1234, .{}, &admissions);
+                admissions.chosen = null;
+                try std.testing.expect(!storage.isFenced());
+                if (winner == .gone) {
+                    try std.testing.expect((try admissions.answers[0]) == null);
+                } else {
+                    const admission = (try admissions.answers[0]).?;
+                    try std.testing.expectEqualDeep(admission.permit.binding, routed.binding);
+                    try std.testing.expectEqualStrings(session.slice(), routed.session.slice());
+                    try std.testing.expectEqual(@as(u64, 5678), routed.timeout_ms);
+                }
+                var following: action_domain.ActionExecutionInput = undefined;
+                const next = (try storage.admitNextBash(available, 1234, .{}, &following)).?;
+                try std.testing.expectEqualDeep(next.permit.binding, following.binding);
+                try std.testing.expectEqualStrings(other.slice(), following.session.slice());
+            }
         }
     }.run);
 }
