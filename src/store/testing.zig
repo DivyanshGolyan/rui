@@ -20,6 +20,7 @@ const mysql_testing = @import("mysql_testing.zig");
 const mysql_dialect_check = @import("mysql_dialect_check.zig");
 const required_engines = @import("wire/required_engines.zig");
 const Store = store_core.Store;
+pub const engineOf = store_core.Lane.engineOf;
 const command_domain = @import("domain/command.zig");
 const historical_domain = @import("domain/historical.zig");
 const replay_binding = @import("../replay_binding.zig");
@@ -294,7 +295,7 @@ fn openSqlite(storage: *Store, tmp: *std.testing.TmpDir, io: std.Io, options: Te
         else => return err,
     };
     var mismatch: @import("schema.zig").IdentityMismatch = .{};
-    return opening.openTarget(storage, io, .{ .sqlite = database }, selector, .{ .served = options.served, .host_tool_set = options.host_tool_set, .identity_mismatch = &mismatch }) catch |err| {
+    return opening.openTarget(storage, io, .{ .sqlite = database }, selector, .{ .served = options.served, .host_tool_set = options.host_tool_set, .testing_fail_after = options.fail_after, .identity_mismatch = &mismatch }) catch |err| {
         std.debug.print("testing Store open failed: {s}, selector={s}, saved={s}\n", .{ @errorName(err), selector, mismatch.saved_selector.slice() });
         return err;
     };
@@ -354,19 +355,19 @@ pub const HistoryStats = enum {
     analyzed,
 
     pub fn beforeSeed(storage: *Store) !void {
-        if (storage.engine != .mysql) return;
+        if (storage.kind() != .mysql) return;
         errdefer restore(storage);
         try mysql_testing.historyStatistics(storage, true);
         try mysql_testing.analyzeTables(storage);
     }
 
     pub fn restore(storage: *Store) void {
-        if (storage.engine == .mysql) mysql_testing.historyStatistics(storage, false) catch @panic("failed to restore table statistics defaults");
+        if (storage.kind() == .mysql) mysql_testing.historyStatistics(storage, false) catch @panic("failed to restore table statistics defaults");
     }
 
     pub fn apply(stats: HistoryStats, storage: *Store) !void {
         if (stats == .stale) return;
-        switch (storage.engine) {
+        switch (storage.kind()) {
             .sqlite => try sqlite.exec(storage.sqliteDatabase(), "ANALYZE"),
             .mysql => try mysql_testing.analyzeTables(storage),
         }
@@ -397,7 +398,7 @@ pub const ReadWork = struct {
         switch (self.engine) {
             .sqlite => sqlite.c.sqlite3_progress_handler(storage.sqliteDatabase(), 1, progress, self),
             .mysql => {
-                self.reconnects = storage.engine.mysql.state.testing_shape.reconnects;
+                self.reconnects = engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects;
                 self.before = try mysql_testing.handlerReads(storage);
             },
         }
@@ -411,7 +412,7 @@ pub const ReadWork = struct {
             },
             .mysql => blk: {
                 const reads = try mysql_testing.handlerReads(self.storage);
-                if (self.reconnects != self.storage.engine.mysql.state.testing_shape.reconnects) break :blk reads;
+                if (self.reconnects != engineOf(self.storage.testingLane()).mysql.state.testing_shape.reconnects) break :blk reads;
                 break :blk reads - self.before;
             },
         };
@@ -487,6 +488,7 @@ pub fn testingStore(case: *const Case, storage: *Store, tmp: *std.testing.TmpDir
 }
 
 pub const TestingStoreOptions = struct {
+    fail_after: ?store_core.OpenOptions.Acquisition = null,
     host_tool_set: *const tool_defs.HostToolSet = &tool_defs.built_in_tool_set,
     identity: ?[]const u8 = null,
     served: protocol.Served = protocol.servedBuiltIns(.endpoint),
@@ -505,14 +507,14 @@ pub fn openMysqlDatabase(storage: *Store, io: std.Io, name: []const u8, selector
 }
 
 pub fn openMysqlTarget(storage: *Store, io: std.Io, target: store_core.Target, selector: []const u8, options: TestingStoreOptions) !void {
-    return opening.openTarget(storage, io, target, selector, .{ .served = options.served, .host_tool_set = options.host_tool_set, .testing_oracle = mysql_testing.touchOracle() });
+    return opening.openTarget(storage, io, target, selector, .{ .served = options.served, .host_tool_set = options.host_tool_set, .testing_fail_after = options.fail_after, .testing_oracle = mysql_testing.touchOracle() });
 }
 
 pub fn testingStoreWith(case: *const Case, storage: *Store, tmp: *std.testing.TmpDir, io: std.Io, options: TestingStoreOptions) !void {
     switch (case.engine) {
         .mysql => {
             try openMysql(storage, tmp, io, options);
-            storage.engine.mysql.state.testing_drop_armed = case.rerun;
+            engineOf(storage.testingLane()).mysql.state.testing_drop_armed = case.rerun;
         },
         .sqlite => return openSqlite(storage, tmp, io, options),
     }
@@ -529,7 +531,7 @@ pub const StoreFork = struct {
                 const selector = root[0..try source_tmp.dir.realPath(std.testing.io, &root)];
                 const name = try mysql_testing.forkCurrent(source, tmp, std.testing.io);
                 try openMysqlDatabase(dest, std.testing.io, std.mem.sliceTo(&name, 0), selector, .{});
-                dest.engine.mysql.state.testing_drop_armed = case.rerun;
+                engineOf(dest.testingLane()).mysql.state.testing_drop_armed = case.rerun;
             },
         }
     }
@@ -569,7 +571,7 @@ pub const StoreFork = struct {
                 try mysql_testing.installBuiltFixture(io, name);
                 const selector = root[0..try source_tmp.dir.realPath(io, &root)];
                 try openMysqlDatabase(dest, io, name, selector, .{});
-                dest.engine.mysql.state.testing_drop_armed = case.rerun;
+                engineOf(dest.testingLane()).mysql.state.testing_drop_armed = case.rerun;
                 return fork;
             },
         }
@@ -667,12 +669,12 @@ pub fn drainPeerMail(storage: *Store) !void {
 
 pub fn exec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
     _ = fixtureText(sql);
-    if (storage.engine == .mysql) try mysql_testing.exec(storage, sql, args) else try sqliteExec(storage.sqliteDatabase(), sql, args);
+    if (storage.kind() == .mysql) try mysql_testing.exec(storage, sql, args) else try sqliteExec(storage.sqliteDatabase(), sql, args);
     if (comptime editsItems(sql)) try syncItemEntries(storage);
     if (comptime editsEffort(sql)) try forgetEffort(storage);
     if (comptime !std.mem.startsWith(u8, sql, "SELECT")) {
         storage.mailState().generation = null;
-        storage.shard().forgetEmptyMail();
+        storage.testingLane().forgetEmptyMail();
         try rederiveHeads(storage);
     }
 }
@@ -735,14 +737,14 @@ const item_entry_set = blk: {
 
 pub fn syncItemEntries(storage: *Store) !void {
     inline for (item_entry_sync) |sql| {
-        if (storage.engine == .mysql) try mysql_testing.execWithoutForeignKeys(storage, sql, .{}) else try sqliteExec(storage.sqliteDatabase(), sql, .{});
+        if (storage.kind() == .mysql) try mysql_testing.execWithoutForeignKeys(storage, sql, .{}) else try sqliteExec(storage.sqliteDatabase(), sql, .{});
     }
 }
 
 pub fn writeHeadForTesting(storage: *Store, session: []const u8, text: []const u8) !void {
     const sql = "UPDATE session_state SET detail=?1 WHERE session_ref=?2";
     const args = .{ text, session };
-    if (storage.engine == .mysql) try mysql_testing.exec(storage, sql, args) else try sqliteExec(storage.sqliteDatabase(), sql, args);
+    if (storage.kind() == .mysql) try mysql_testing.exec(storage, sql, args) else try sqliteExec(storage.sqliteDatabase(), sql, args);
 }
 
 pub fn headForTesting(storage: *Store, arena: std.mem.Allocator, session: []const u8) !?[]const u8 {
@@ -754,7 +756,7 @@ pub fn headForTesting(storage: *Store, arena: std.mem.Allocator, session: []cons
 }
 
 pub fn reloadIdentities(storage: *Store) !void {
-    try store_core.reloadIdentitiesForTesting(storage);
+    try store_core.reloadIdentitiesForTesting(storage.testingLane());
     try forgetEffort(storage);
     try rederiveHeads(storage);
 }
@@ -784,7 +786,7 @@ fn rederiveHeads(storage: *Store) !void {
     const edits = &storage.testingLane().hand_edits;
     const seen = edits.seen;
     defer edits.seen = seen;
-    edits.left(storage.engine.totalChanges());
+    edits.left(engineOf(storage.testingLane()).totalChanges());
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -860,7 +862,7 @@ fn syncStates(storage: *Store, arena: std.mem.Allocator) !void {
 }
 
 fn rawExec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
-    if (storage.engine == .mysql) try mysql_testing.exec(storage, sql, args) else try sqliteExec(storage.sqliteDatabase(), sql, args);
+    if (storage.kind() == .mysql) try mysql_testing.exec(storage, sql, args) else try sqliteExec(storage.sqliteDatabase(), sql, args);
 }
 
 pub fn setLoadedToolsForTesting(storage: *Store, session: []const u8, source: []const u8) !void {
@@ -891,7 +893,7 @@ pub fn expectActionEvidence(storage: *Store, session: []const u8, id: u64, edge:
 
 pub fn queryU64(storage: *Store, comptime sql: [:0]const u8, args: anytype) !u64 {
     _ = fixtureText(sql);
-    if (storage.engine == .mysql) return mysql_testing.queryU64(storage, sql, args);
+    if (storage.kind() == .mysql) return mysql_testing.queryU64(storage, sql, args);
     return sqliteQueryU64(storage.sqliteDatabase(), sql, args);
 }
 
@@ -932,7 +934,7 @@ pub fn zeroContent(storage: *Store, comptime ids: [:0]const u8) !void {
     const sql = "UPDATE content SET payload=zeroblob(byte_length) WHERE content_id IN (" ++ ids ++ ")";
     if (comptime rsql.fixtureTextError(sql)) |message| @compileError(message ++ ": " ++ sql);
     _ = fixtureText("UPDATE content SET head=zeroblob(length(head)) WHERE content_id IN (" ++ ids ++ ")");
-    if (storage.engine == .mysql) {
+    if (storage.kind() == .mysql) {
         try mysql_testing.exec(storage, "UPDATE content SET head=zeroblob(length(head)) WHERE content_id IN (" ++ ids ++ ")", .{});
         return mysql_testing.exec(storage, "UPDATE content_chunk SET bytes=zeroblob(length(bytes)) WHERE content_id IN (" ++ ids ++ ")", .{});
     }
@@ -940,7 +942,7 @@ pub fn zeroContent(storage: *Store, comptime ids: [:0]const u8) !void {
 }
 
 pub fn withoutForeignKeys(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
-    if (storage.engine == .mysql) {
+    if (storage.kind() == .mysql) {
         _ = fixtureText(sql);
         try mysql_testing.execWithoutForeignKeys(storage, sql, args);
         if (comptime editsItems(sql)) try syncItemEntries(storage);
@@ -952,7 +954,7 @@ pub fn withoutForeignKeys(storage: *Store, comptime sql: [:0]const u8, args: any
 }
 
 pub fn handDelete(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
-    if (storage.engine == .mysql) return mysql_testing.execWithoutForeignKeys(storage, sql, args);
+    if (storage.kind() == .mysql) return mysql_testing.execWithoutForeignKeys(storage, sql, args);
     return sqlite_only.withoutForeignKeys(storage, sql, args);
 }
 
@@ -1069,14 +1071,14 @@ pub fn failReadsExcept(storage: *Store, comptime table: []const u8, comptime col
     const hidden = table ++ "_unreadable";
     const view = "CREATE VIEW " ++ table ++ " AS SELECT " ++ (column orelse "*") ++ " FROM " ++ hidden ++
         (if (column == null) " WHERE abs(-9223372036854775808) IS NOT NULL" else "");
-    if (storage.engine == .mysql) return mysql_testing.rawExec(storage, "RENAME TABLE " ++ table ++ " TO " ++ hidden ++ ";" ++ view);
+    if (storage.kind() == .mysql) return mysql_testing.rawExec(storage, "RENAME TABLE " ++ table ++ " TO " ++ hidden ++ ";" ++ view);
     try sqlite.exec(storage.sqliteDatabase(), "ALTER TABLE " ++ table ++ " RENAME TO " ++ hidden);
     try sqlite.exec(storage.sqliteDatabase(), view);
 }
 
 pub fn restoreReadsOf(storage: *Store, comptime table: []const u8) !void {
     const sql = "DROP VIEW " ++ table ++ ";ALTER TABLE " ++ table ++ "_unreadable RENAME TO " ++ table;
-    if (storage.engine == .mysql) return mysql_testing.rawExec(storage, sql);
+    if (storage.kind() == .mysql) return mysql_testing.rawExec(storage, sql);
     try sqlite.exec(storage.sqliteDatabase(), sql);
 }
 
@@ -1092,7 +1094,7 @@ fn refuseCommit(_: ?*anyopaque) callconv(.c) c_int {
 pub const TableRows = @import("loop_plans.zig").TableRows;
 
 pub fn tableRows(storage: *Store, arena: std.mem.Allocator, table: []const u8) !TableRows {
-    if (storage.engine == .mysql) return mysql_testing.tableRows(storage, arena, table);
+    if (storage.kind() == .mysql) return mysql_testing.tableRows(storage, arena, table);
     return sqliteTableRows(storage.sqliteDatabase(), arena, table);
 }
 
@@ -1135,7 +1137,7 @@ fn sqliteField(statement: *sqlite.c.sqlite3_stmt, column: c_int, arena: std.mem.
 }
 
 pub fn samePlanState(left: *Store, right: *Store) !bool {
-    const dialect: @import("catalog.zig").Dialect = if (left.engine == .mysql) .mysql else .sqlite;
+    const dialect: @import("catalog.zig").Dialect = if (left.kind() == .mysql) .mysql else .sqlite;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     for (@import("schema.zig").tables) |table| {
@@ -1490,7 +1492,7 @@ fn sessionOrdinals(storage: *Store, arena: std.mem.Allocator) !Ordinals {
 
 fn contentPayloads(storage: *Store, arena: std.mem.Allocator) !std.AutoHashMap(i64, []const u8) {
     var payloads: std.AutoHashMap(i64, []const u8) = .init(arena);
-    if (storage.engine != .mysql) {
+    if (storage.kind() != .mysql) {
         const content = try tableRows(storage, arena, "content");
         const id_at = columnIndex(content.names, "content_id");
         const payload_at = columnIndex(content.names, "payload");

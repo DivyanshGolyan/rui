@@ -34,13 +34,13 @@ test "a warm Turn prepares no statement" {
             return 0;
         }
     };
-    var steps = Steps{ .cache = &storage.engine.sqlite.statements };
-    const prepared = storage.engine.sqlite.statements.count;
+    var steps = Steps{ .cache = &store_testing.engineOf(storage.testingLane()).sqlite.statements };
+    const prepared = store_testing.engineOf(storage.testingLane()).sqlite.statements.count;
     _ = c.sqlite3_trace_v2(storage.sqliteDatabase(), c.SQLITE_TRACE_STMT, Steps.traced, &steps);
     defer _ = c.sqlite3_trace_v2(storage.sqliteDatabase(), 0, null, null);
     try answerTestTurn(&storage, &tmp, session.slice(), "warm", &answer);
     try std.testing.expectEqual(@as(usize, 0), steps.uncached);
-    try std.testing.expectEqual(prepared, storage.engine.sqlite.statements.count);
+    try std.testing.expectEqual(prepared, store_testing.engineOf(storage.testingLane()).sqlite.statements.count);
 }
 
 test "prepared cache eviction keeps colliding probe chains reachable" {

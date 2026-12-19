@@ -184,10 +184,10 @@ const TreeAdmission = struct {
         defer serial.close() catch unreachable;
 
         var actual: [members.len]model.AttemptAdmission = undefined;
-        const reconnects = if (case.rerun) storage.engine.mysql.state.testing_shape.reconnects else 0;
+        const reconnects = if (case.rerun) store_testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects else 0;
         var count = try admit(&storage, &actual);
         if (case.rerun) {
-            try std.testing.expect(storage.engine.mysql.state.testing_shape.reconnects > reconnects);
+            try std.testing.expect(store_testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects > reconnects);
             while (count < actual.len) {
                 const more = try admit(&storage, actual[count..]);
                 try std.testing.expect(more != 0);

@@ -71,8 +71,7 @@ fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Fault
 }
 
 fn discoverMailHeld(lane: *Lane, cursor: ?ready.Key) !mail.Discover.Result {
-    const self = lane.host;
-    const empty = if (cursor == null) self.emptyMail() else null;
+    const empty = if (cursor == null) lane.emptyMail() else null;
     if (empty) |indexes| if (indexes.contains(.pairs)) return .{};
     const page = try transition.apply(lane, mail.Discover, cursor, .{});
     if (empty) |indexes| if (page.len == 0) indexes.insert(.pairs);
@@ -80,8 +79,7 @@ fn discoverMailHeld(lane: *Lane, cursor: ?ready.Key) !mail.Discover.Result {
 }
 
 fn discoverResultsHeld(lane: *Lane, cursor: ?Id) !tree.DiscoverHeld.Result {
-    const self = lane.host;
-    const empty = if (cursor == null) self.emptyMail() else null;
+    const empty = if (cursor == null) lane.emptyMail() else null;
     if (empty) |indexes| if (indexes.contains(.results)) return .{ .len = 0 };
     const page = try transition.apply(lane, tree.DiscoverHeld, cursor, .{});
     if (empty) |indexes| if (page.len == 0) indexes.insert(.results);

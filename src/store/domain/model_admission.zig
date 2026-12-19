@@ -1988,13 +1988,13 @@ pub const AdmitModel = struct {
     };
     pub const Values = struct { opening: Opening, weighed: ?pressure_oracle.Args.Row };
 
-    pub fn input(store: *Store, kind: ModelAdmissionKind, session: change_ring.Id, id: u64, preparation: ?*const AdmissionPreparation, context: *Context) Input {
+    pub fn input(lane: *store_core.Lane, kind: ModelAdmissionKind, session: change_ring.Id, id: u64, preparation: ?*const AdmissionPreparation, context: *Context) Input {
         return .{
             .id = id,
             .session = session,
             .kind = kind,
-            .gate = .of(store.servedSet(), store.connectionPauses()),
-            .heads = store.headsRead(),
+            .gate = lane.admissionGate(),
+            .heads = lane.admissionHeads(),
             .continuation = kind == .tool_continuation,
             .preparation = preparation,
             .context = context,

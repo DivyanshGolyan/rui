@@ -483,7 +483,7 @@ test "Session inspection's count reads answer main's names" {
 fn cachedWorkForTesting(storage: *Store) struct { statements: i64, steps: i64 } {
     var statements: i64 = 0;
     var steps: i64 = 0;
-    for (storage.engine.sqlite.statements.slots) |slot| if (slot.statement) |statement| {
+    for (store_testing.engineOf(storage.testingLane()).sqlite.statements.slots) |slot| if (slot.statement) |statement| {
         statements += c.sqlite3_stmt_status(statement, c.SQLITE_STMTSTATUS_RUN, 1);
         steps += c.sqlite3_stmt_status(statement, c.SQLITE_STMTSTATUS_VM_STEP, 1);
     };

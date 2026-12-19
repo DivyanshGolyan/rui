@@ -254,7 +254,7 @@ pub fn reopen(case: *const store_testing.Case, storage: *store_core.Store, tmp: 
 
 fn openHistoryDatabase(case: *const store_testing.Case, storage: *store_core.Store, io: std.Io, selector: []const u8) !void {
     try store_testing.openMysqlDatabase(storage, io, mysql_dialect_check.historyDatabase(), selector, .{});
-    storage.engine.mysql.state.testing_drop_armed = case.rerun;
+    store_testing.engineOf(storage.testingLane()).mysql.state.testing_drop_armed = case.rerun;
 }
 
 fn nextSqliteHistory(seed: *Built, format: u32) !void {

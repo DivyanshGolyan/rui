@@ -1,7 +1,7 @@
 const std = @import("std");
 const change_ring = @import("change_ring.zig");
 const connection = @import("connection.zig");
-pub const Slice = @import("store_slice.zig").Slice;
+const store_slice = @import("store_slice.zig");
 
 pub const Id = change_ring.Id;
 pub const max_providers = connection.max_served;
@@ -142,12 +142,12 @@ pub const ReadySet = struct {
         set.retries.len = 0;
     }
 
-    pub fn pickModel(set: *const ReadySet, slice: Slice, kind: ModelKind, admitted: Providers) ?Pick {
+    pub fn pickModel(set: *const ReadySet, kind: ModelKind, admitted: Providers) ?Pick {
         var picks: [1]Pick = undefined;
-        return if (set.oldestModels(slice, kind, admitted, &picks).len != 0) picks[0] else null;
+        return if (set.oldestModels(kind, admitted, &picks).len != 0) picks[0] else null;
     }
 
-    pub fn oldestModels(set: *const ReadySet, slice: Slice, kind: ModelKind, admitted: Providers, into: []Pick) []Pick {
+    pub fn oldestModels(set: *const ReadySet, kind: ModelKind, admitted: Providers, into: []Pick) []Pick {
         var used: [max_providers]usize = @splat(0);
         for (into, 0..) |*pick, n| {
             var best: ?Entry = null;
@@ -155,7 +155,6 @@ pub const ReadySet = struct {
             for (0..max_providers) |bucket| {
                 if (!admitted.isSet(bucket)) continue;
                 const items = set.models[@backingInt(kind)][bucket].slice();
-                while (used[bucket] < items.len and !set.holds(slice, items[used[bucket]])) used[bucket] += 1;
                 if (used[bucket] == items.len) continue;
                 const item = items[used[bucket]];
                 if (best == null or entryOrder(item, best.?) == .lt) {
@@ -170,26 +169,20 @@ pub const ReadySet = struct {
         return into;
     }
 
-    fn holds(set: *const ReadySet, slice: Slice, entry: Entry) bool {
-        return slice.contains(&set.slots.items[entry.slot].session);
+    pub fn pickDeclined(set: *const ReadySet) ?Pick {
+        const declined = set.declined.slice();
+        if (declined.len == 0) return null;
+        return .{ .session = set.slots.items[declined[0].slot].session, .key = declined[0].key };
     }
 
-    fn first(set: *const ReadySet, slice: Slice, items: []const Entry) ?Entry {
-        for (items) |entry| if (set.holds(slice, entry)) return entry;
-        return null;
-    }
-
-    pub fn pickDeclined(set: *const ReadySet, slice: Slice) ?Pick {
-        const found = set.first(slice, set.declined.slice()) orelse return null;
-        return .{ .session = set.slots.items[found.slot].session, .key = found.key };
-    }
-
-    pub fn pickAction(set: *const ReadySet, slice: Slice, open: Lanes) ?ActionPick {
+    pub fn pickAction(set: *const ReadySet, open: Lanes) ?ActionPick {
         var best: ?Entry = null;
         var best_lane: Lane = .core;
         for (std.enums.values(Lane)) |lane| {
             if (!open.contains(lane)) continue;
-            const head = set.first(slice, set.lanes[@backingInt(lane)].slice()) orelse continue;
+            const lane_entries = set.lanes[@backingInt(lane)].slice();
+            if (lane_entries.len == 0) continue;
+            const head = lane_entries[0];
             if (best == null or entryOrder(head, best.?) == .lt) {
                 best = head;
                 best_lane = lane;
@@ -201,12 +194,12 @@ pub const ReadySet = struct {
         return .{ .session = slot.session, .key = found.key, .lane = best_lane, .gone = action.gone };
     }
 
-    pub fn pickOldest(set: *const ReadySet, slice: Slice, lane: Lane, into: []ActionPick) []ActionPick {
+    pub fn pickOldest(set: *const ReadySet, lane: Lane, into: []ActionPick) []ActionPick {
         var taken: usize = 0;
         for (set.lanes[@backingInt(lane)].slice()) |entry| {
             if (taken == into.len) break;
             const slot = &set.slots.items[entry.slot];
-            if (slot.row.actions.get(lane).?.gone or !slice.contains(&slot.session)) continue;
+            if (slot.row.actions.get(lane).?.gone) continue;
             into[taken] = .{ .session = slot.session, .key = entry.key, .lane = lane, .gone = false };
             taken += 1;
         }
@@ -222,13 +215,13 @@ pub const ReadySet = struct {
         return false;
     }
 
-    pub fn pickDueRetries(set: *const ReadySet, slice: Slice, now_ms: u64, admitted: Providers, running: anytype, into: []DueRetry) []DueRetry {
+    pub fn pickDueRetries(set: *const ReadySet, now_ms: u64, admitted: Providers, running: anytype, into: []DueRetry) []DueRetry {
         var due: [max_due_picks]Waiting = undefined;
         const limit = @min(into.len, due.len);
         var taken: usize = 0;
         if (limit == 0) return into[0..0];
         for (set.retries.slice()) |waiting| {
-            if (waiting.due_at_ms > now_ms or !admits(admitted, waiting.provider) or running.contains(waiting.operation) or !slice.contains(&waiting.session)) continue;
+            if (waiting.due_at_ms > now_ms or !admits(admitted, waiting.provider) or running.contains(waiting.operation)) continue;
             if (taken == limit and !olderCall(waiting, due[taken - 1])) continue;
             var at = @min(taken, limit - 1);
             while (at > 0 and olderCall(waiting, due[at - 1])) : (at -= 1) due[at] = due[at - 1];
@@ -632,9 +625,9 @@ const Model = struct {
         model.rows[index] = next;
     }
 
-    fn within(model: *const Model, slice: Slice) Model {
+    fn homed(model: *const Model, count: u8, home: u8) Model {
         var view = model.*;
-        for (&view.rows, 0..) |*row, index| if (!slice.contains(&sessionId(index))) {
+        for (&view.rows, 0..) |*row, index| if (store_slice.home(&sessionId(index), count) != home) {
             row.* = null;
         };
         return view;
@@ -754,8 +747,7 @@ const Model = struct {
 };
 
 fn expectSameState(set: *const ReadySet, model: *const Model, rng: *SplitMix) !void {
-    const slices = [_]Slice{ .whole, .of(0, 2), .of(1, 2), .of(@intCast(rng.below(3)), 3) };
-    for (slices) |slice| try expectSameSlice(set, &model.within(slice), slice, rng);
+    try expectSamePicks(set, model, rng);
     try std.testing.expectEqual(model.retrying(), set.retrying());
     try std.testing.expectEqual(model.retryWaiting(), set.retryWaiting());
     try std.testing.expectEqual(model.len(), set.len());
@@ -764,14 +756,14 @@ fn expectSameState(set: *const ReadySet, model: *const Model, rng: *SplitMix) !v
     try std.testing.expectEqual(model.nextRetryDue(now_ms, admitted), set.nextRetryDue(now_ms, admitted));
 }
 
-fn expectSameSlice(set: *const ReadySet, model: *const Model, slice: Slice, rng: *SplitMix) !void {
+fn expectSamePicks(set: *const ReadySet, model: *const Model, rng: *SplitMix) !void {
     const masks = [_]Providers{ Providers.full, Providers.empty, randomProviders(rng), randomProviders(rng) };
     for (masks) |admitted| {
         for (std.enums.values(ModelKind)) |kind| {
-            try std.testing.expect(std.meta.eql(set.pickModel(slice, kind, admitted), model.pickModel(kind, admitted)));
+            try std.testing.expect(std.meta.eql(set.pickModel(kind, admitted), model.pickModel(kind, admitted)));
             var left = model.*;
             var picks: [16]Pick = undefined;
-            const oldest = set.oldestModels(slice, kind, admitted, &picks);
+            const oldest = set.oldestModels(kind, admitted, &picks);
             for (oldest) |pick| {
                 try std.testing.expect(std.meta.eql(left.pickModel(kind, admitted).?, pick));
                 for (&left.rows, 0..) |*row, i| if (row.* != null and std.mem.eql(u8, &pick.session, &sessionId(i))) {
@@ -782,16 +774,16 @@ fn expectSameSlice(set: *const ReadySet, model: *const Model, slice: Slice, rng:
             if (oldest.len < picks.len) try std.testing.expect(left.pickModel(kind, admitted) == null);
         }
     }
-    try std.testing.expect(std.meta.eql(set.pickDeclined(slice), model.pickDeclined()));
+    try std.testing.expect(std.meta.eql(set.pickDeclined(), model.pickDeclined()));
     for (0..16) |bits| {
         const open = lanesOf(bits);
-        try std.testing.expect(std.meta.eql(set.pickAction(slice, open), model.pickAction(open)));
+        try std.testing.expect(std.meta.eql(set.pickAction(open), model.pickAction(open)));
     }
     for (std.enums.values(Lane)) |lane| {
         var found: [4]ActionPick = undefined;
         var expected: [4]ActionPick = undefined;
         const width: usize = @intCast(rng.below(found.len + 1));
-        const oldest = set.pickOldest(slice, lane, found[0..width]);
+        const oldest = set.pickOldest(lane, found[0..width]);
         const modelled = model.pickOldest(lane, expected[0..width]);
         try std.testing.expectEqual(modelled.len, oldest.len);
         for (oldest, modelled) |*a, *b| try std.testing.expect(std.meta.eql(a.*, b.*));
@@ -801,7 +793,7 @@ fn expectSameSlice(set: *const ReadySet, model: *const Model, slice: Slice, rng:
     var due_found: [max_due_picks + 2]DueRetry = undefined;
     var due_expected: [max_due_picks + 2]DueRetry = undefined;
     const due_width: usize = @intCast(rng.below(due_found.len + 1));
-    const due = set.pickDueRetries(slice, now_ms, admitted, Running{}, due_found[0..due_width]);
+    const due = set.pickDueRetries(now_ms, admitted, Running{}, due_found[0..due_width]);
     const due_modelled = model.pickDueRetries(now_ms, admitted, Running{}, due_expected[0..due_width]);
     try std.testing.expectEqual(due_modelled.len, due.len);
     for (due, due_modelled) |a, b| try std.testing.expect(std.meta.eql(a, b));
@@ -872,6 +864,49 @@ test "ready_set picks match a brute-force model over random applies" {
     }
 }
 
+test "ready_set partitions by home lane pick what the whole set picks, restricted to each home" {
+    const gpa = std.testing.allocator;
+    for ([_]u8{ 1, 2, 3, 6, 16 }) |count| {
+        var rng: SplitMix = .{ .state = @as(u64, 0x5eed) +% count };
+        var whole: ReadySet = .empty;
+        defer whole.deinit(gpa);
+        var parts: [store_slice.max_count]ReadySet = @splat(ReadySet.empty);
+        defer for (parts[0..count]) |*part| part.deinit(gpa);
+        var model: Model = .{};
+        for (0..operations) |_| {
+            if (rng.chance(2)) {
+                whole.clear();
+                for (parts[0..count]) |*part| part.clear();
+                model = .{ .arrival = model.arrival };
+            } else if (rng.chance(20)) {
+                whole.arrive();
+                for (parts[0..count]) |*part| part.arrive();
+                model.arrival += 1;
+            } else {
+                const index: usize = @intCast(rng.below(session_count));
+                const row = randomRow(&rng);
+                const id = sessionId(index);
+                try whole.apply(gpa, id, row);
+                try parts[store_slice.home(&id, count)].apply(gpa, id, row);
+                model.apply(index, row);
+            }
+            try expectPartitioned(&whole, parts[0..count], &model, count, &rng);
+        }
+    }
+}
+
+fn expectPartitioned(whole: *const ReadySet, parts: []const ReadySet, model: *const Model, count: u8, rng: *SplitMix) !void {
+    var total: usize = 0;
+    for (parts, 0..) |*part, home| {
+        const homed = model.homed(count, @intCast(home));
+        try std.testing.expectEqual(homed.len(), part.len());
+        try expectSamePicks(part, &homed, rng);
+        total += part.len();
+    }
+    try std.testing.expectEqual(whole.len(), total);
+    try expectSameState(whole, model, rng);
+}
+
 test "ready_set apply leaves the picks unchanged when an allocation fails" {
     var rng: SplitMix = .{ .state = 0xfa11 };
     var set: ReadySet = .empty;
@@ -922,7 +957,7 @@ test "ready_set keeps no Slot for retry bits and gives back what a busy spell gr
     try std.testing.expect(set.models[@backingInt(ModelKind.message)][0].items.len <= 4 * 8);
     for (busy - 2..busy) |index| try set.apply(std.testing.allocator, .{ 'b', 'u', 's', 'y', @intCast(index / 256), @intCast(index % 256) }, null);
     try std.testing.expectEqual(@as(usize, 0), set.slots.items.len + set.free.items.len + set.sessions.items.len);
-    try std.testing.expect(set.pickModel(.whole, .message, Providers.full) == null);
+    try std.testing.expect(set.pickModel(.message, Providers.full) == null);
     for (0..busy) |index| try set.apply(std.testing.allocator, .{ 'b', 'u', 's', 'y', @intCast(index / 256), @intCast(index % 256) }, .{ .provider = 0, .retrying = true });
     try std.testing.expectEqual(@as(usize, 0), set.slots.items.len);
     try std.testing.expect(set.retrying() and !set.retryWaiting());
@@ -972,7 +1007,7 @@ test "ready_set admits the continuation that became ready first, whatever its op
             try set.apply(std.testing.allocator, sessionId(step.session), .{ .provider = 0, .continuation = step.continuation });
         }
         var picks: [4]Pick = undefined;
-        const oldest = set.oldestModels(.whole, .continuation, Providers.full, &picks);
+        const oldest = set.oldestModels(.continuation, Providers.full, &picks);
         try std.testing.expectEqual(case.order.len, oldest.len);
         for (case.order, oldest) |session, pick| try std.testing.expectEqualSlices(u8, &sessionId(session), &pick.session);
     }

@@ -108,7 +108,7 @@ const detail_mismatches = "SELECT count(*) FROM tool_set t WHERE t.detail IS NUL
 
 fn expectDetailsMatchMembers(storage: *Store) !void {
     try std.testing.expect(try store_testing.queryU64(storage, "SELECT count(*) FROM tool_set", .{}) >= 3);
-    const mismatches = switch (storage.engine) {
+    const mismatches = switch (storage.kind()) {
         .sqlite => try store_testing.sqliteQueryU64(storage.sqliteDatabase(), comptime std.fmt.comptimePrint("{s}", .{rsql.render(.sqlite, detail_mismatches)}), .{}),
         .mysql => try store_testing.queryU64(storage, detail_mismatches, .{}),
     };
@@ -1358,7 +1358,7 @@ test "saved host tool visitor batches small records and streams across content c
             const pages = (records.len + tool_set_domain.host_tool_record_batch - 1) / tool_set_domain.host_tool_record_batch;
             try std.testing.expectEqual(1 + 2 * pages, shape.access_passes);
             try std.testing.expectEqual(4, taken.content_rounds);
-            if (storage.engine == .mysql) {
+            if (storage.kind() == .mysql) {
                 try std.testing.expectEqual(4, shape.content_queries);
                 try std.testing.expectEqual(shape.expected(), shape.queries);
             }
@@ -1442,7 +1442,7 @@ test "a host tool whose description and schema a database team deleted reads bac
             defer storage.close() catch unreachable;
             inline for (.{ "description_content_id", "input_schema_content_id" }) |column| {
                 const content_id = try store_testing.queryU64(&storage, "SELECT " ++ column ++ " FROM tool_record WHERE name='gone_tool'", .{});
-                if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "UPDATE content SET head=NULL WHERE content_id=?1", .{content_id});
+                if (storage.kind() == .mysql) try store_testing.withoutForeignKeys(&storage, "UPDATE content SET head=NULL WHERE content_id=?1", .{content_id});
                 try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{content_id});
             }
 

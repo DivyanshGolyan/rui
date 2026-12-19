@@ -181,7 +181,7 @@ pub fn testingContentReference(storage: *Store, content_id: u64) !ContentReferen
 
 pub fn touchForTesting(storage: *Store, session: []const u8) !void {
     const workspace = try store_testing.queryU64(storage, "SELECT workspace_key FROM session WHERE session_ref=?1", .{session});
-    storage.touchedSessions().touch(session, workspace);
+    storage.testingLane().touchedForTesting().touch(session, workspace);
 }
 
 pub fn admitRetryForTesting(storage: *Store) !?AttemptAdmission {
@@ -1574,8 +1574,8 @@ pub const RoundMeter = struct {
 
         pub fn snapshot(storage: *Store) QueryShape {
             const access_passes = storage.testingAccessPasses().*;
-            if (storage.engine == .sqlite) return .{ .access_passes = access_passes };
-            const state = storage.engine.mysql.state;
+            if (storage.kind() == .sqlite) return .{ .access_passes = access_passes };
+            const state = store_testing.engineOf(storage.testingLane()).mysql.state;
             const shape = state.testing_shape;
             return .{
                 .queries = state.connection.queries,

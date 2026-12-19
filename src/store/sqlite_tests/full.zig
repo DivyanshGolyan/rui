@@ -86,12 +86,12 @@ test "Full Message projection work does not multiply Messages by stops" {
 }
 
 fn testingRuns(storage: *Store, comptime S: type) i64 {
-    const statement = storage.engine.sqlite.statements.find(S.sql.ptr) orelse return 0;
+    const statement = store_testing.engineOf(storage.testingLane()).sqlite.statements.find(S.sql.ptr) orelse return 0;
     return c.sqlite3_stmt_status(statement, c.SQLITE_STMTSTATUS_RUN, 1);
 }
 
 fn testingSteps(storage: *Store, comptime S: type) i64 {
-    const statement = storage.engine.sqlite.statements.find(S.sql.ptr) orelse return 0;
+    const statement = store_testing.engineOf(storage.testingLane()).sqlite.statements.find(S.sql.ptr) orelse return 0;
     return c.sqlite3_stmt_status(statement, c.SQLITE_STMTSTATUS_VM_STEP, 1);
 }
 

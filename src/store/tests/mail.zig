@@ -310,7 +310,7 @@ test "Session mail survives a lost inline commit reply after empty discovery" {
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
-            const state = storage.engine.mysql.state;
+            const state = storage.testingLane().engineOf().mysql.state;
             state.testing_metrics = .{};
             state.testing_drop = .after_commit;
             const letters = [_]mail.Letter{letter(.{ .from = sender, .to = vacant }, .event)};
@@ -799,7 +799,7 @@ test "Session mail discovery and head lookup stay flat behind ten thousand deliv
                 "WITH RECURSIVE digits(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM digits WHERE n<99) " ++
                 "SELECT m.sender_ref,m.sender_birth,m.target_ref,m.target_birth,m.outbox_id+1+a.n*100+b.n,m.kind,m.inline_value,1 " ++
                 "FROM session_mail m CROSS JOIN digits a CROSS JOIN digits b WHERE m.outbox_id=?1", .{first.id});
-            try @import("../Store.zig").reloadIdentitiesForTesting(&db);
+            try @import("../Store.zig").reloadIdentitiesForTesting(db.testingLane());
             const last = (try post(&db, &.{letter(pair, .event)}))[0];
             try std.testing.expect(last.id > first.id + 10_000);
             const large = try measure(case, &db, last);
