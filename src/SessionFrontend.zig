@@ -1759,7 +1759,21 @@ fn permissionFocus(self: *Self) ?vxfw.Widget {
     };
 }
 
+fn presentationCaps(self: *const Self) Caps {
+    var caps = self.viewCaps();
+    if (self.app_content.selectionHeld()) caps.measuredAt(self.screen.vx.caps.unicode);
+    return caps;
+}
+
+fn syncReaderWidth(self: *Self, ctx: *vxfw.EventContext) void {
+    const method = self.presentationCaps().measure();
+    if (self.screen.vx.caps.unicode == method) return;
+    self.screen.setWidth(method);
+    ctx.redraw = true;
+}
+
 fn updateReaderPresentation(self: *Self, ctx: *vxfw.EventContext, prefetch: feed_reads.Prefetch) !void {
+    self.syncReaderWidth(ctx);
     const updated = try self.update(prefetch);
     if (updated.changed) ctx.redraw = true;
     const held = self.upgradeHeld() or self.hostHeld();
@@ -1824,8 +1838,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
 }
 
 fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(FeedPolicy.State, "now_ns")) std.mem.Allocator.Error!vxfw.Surface {
-    var caps = self.viewCaps();
-    if (self.app_content.selectionHeld()) caps.width = self.screen.vx.caps.unicode;
+    const caps = self.presentationCaps();
     if (self.app_hooks.diagrams) |diagrams| _ = diagrams.beginFrame(now_ms);
     self.screen.setWidth(caps.measure());
     const screen = self.screen;
@@ -3652,9 +3665,7 @@ fn startQueuedCommand(self: *Self) !void {
 
 fn update(self: *Self, prefetch: feed_reads.Prefetch) !reader_policy.Progress {
     if (self.interrupted.stopped.load(.acquire)) return error.InteractiveInterrupted;
-    const method = self.viewCaps().measure();
-    var changed = !self.app_content.selectionHeld() and self.screen.vx.caps.unicode != method;
-    if (changed) self.screen.setWidth(method);
+    var changed = false;
     const phase = self.upgradePhase();
     switch (phase) {
         .quiescing => {
@@ -3686,7 +3697,7 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !reader_policy.Progress {
         .active => {},
     }
     if (phase != .active) return .{ .phase = .waiting, .changed = changed };
-    changed = try self.admit() or changed;
+    changed = try self.admit();
     if (self.prospective != null) return .{ .phase = .active, .changed = changed };
     if (self.asks.reveal == .staged) return self.resumeReveal(self.asks.reveal.staged);
     var after: ?reader_policy.Tick.Step = null;
@@ -3705,44 +3716,45 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !reader_policy.Progress {
         .hold => return .{ .phase = .waiting, .changed = changed },
         .edit => try self.startQueuedEdit(),
         .command => try self.startQueuedCommand(),
-        .read => if (try self.nextRead(prefetch)) |next| switch (next) {
-            .reveal => |key| {
-                const job = self.freeze(.fill);
-                job.request.feed_read = .fill_below;
-                job.request.reveal = key;
-                try self.launch(job, if (self.restoring_pin != null) reads.readPosition else reads.reveal);
-            },
-            .open => |request| {
-                const job = self.freeze(.tool);
-                job.request.target = request.target;
-                try self.launch(job, reads.tool);
-            },
-            .recall => |step_back| {
-                const job = self.freeze(.recall);
-                job.request.recall = step_back;
-                try self.launch(job, reads.recall);
-            },
-            .feed => |feed| page_read: {
-                if (self.screen.feed.beforeContinuation(feed.page, self.screen.vx.caps.unicode)) |refresh| {
-                    try self.launchRefresh(refresh);
-                    break :page_read;
-                }
-                const job = self.freeze(feed.read.phase());
-                switch (feed.read) {
-                    .permission => try self.launch(job, reads.permission),
-                    .hint => {
-                        job.request.hint_first = self.line.firstMessage().?;
-                        self.launch(job, reads.readTitleHint) catch self.hint.update(.unavailable);
-                    },
-                    else => {
-                        job.request.feed_read = feed.read;
-                        job.request.feed_page = feed.page;
-                        job.request.tiles = self.screen.feed.pageTiles(feed.page, job.request.tiles);
-                        try self.launch(job, feedReader(feed.page));
-                    },
-                }
-            },
-        } else if (self.rowRefresh()) |refresh| try self.launchRefresh(refresh),
+        .read => {
+            const scheduled = try self.nextRead(prefetch);
+            if (self.refreshFor(scheduled)) |refresh| {
+                try self.launchRefresh(refresh);
+            } else if (scheduled) |next| switch (next) {
+                .reveal => |key| {
+                    const job = self.freeze(.fill);
+                    job.request.feed_read = .fill_below;
+                    job.request.reveal = key;
+                    try self.launch(job, if (self.restoring_pin != null) reads.readPosition else reads.reveal);
+                },
+                .open => |request| {
+                    const job = self.freeze(.tool);
+                    job.request.target = request.target;
+                    try self.launch(job, reads.tool);
+                },
+                .recall => |step_back| {
+                    const job = self.freeze(.recall);
+                    job.request.recall = step_back;
+                    try self.launch(job, reads.recall);
+                },
+                .feed => |feed| {
+                    const job = self.freeze(feed.read.phase());
+                    switch (feed.read) {
+                        .permission => try self.launch(job, reads.permission),
+                        .hint => {
+                            job.request.hint_first = self.line.firstMessage().?;
+                            self.launch(job, reads.readTitleHint) catch self.hint.update(.unavailable);
+                        },
+                        else => {
+                            job.request.feed_read = feed.read;
+                            job.request.feed_page = feed.page;
+                            job.request.tiles = self.screen.feed.pageTiles(feed.page, job.request.tiles);
+                            try self.launch(job, feedReader(feed.page));
+                        },
+                    }
+                },
+            };
+        },
     };
     return .{ .phase = .active, .changed = changed };
 }
@@ -4166,6 +4178,12 @@ fn nextRead(self: *Self, prefetch: feed_reads.Prefetch) !?ReadSchedule.Launch {
     return next;
 }
 
+fn refreshFor(self: *Self, scheduled: ?ReadSchedule.Launch) ?feed_window.Window.RowRefresh {
+    const next = scheduled orelse return self.rowRefresh();
+    if (next != .feed) return null;
+    return self.screen.feed.beforeContinuation(next.feed.page, self.screen.vx.caps.unicode);
+}
+
 fn launchRefresh(self: *Self, refresh: feed_window.Window.RowRefresh) !void {
     const job = self.freeze(.images);
     job.request.row_refresh = refresh;
@@ -4544,15 +4562,7 @@ fn settleReader(self: *Self) !void {
         .copied => |ok| self.toPanel(.{ .save = .{ .worker_done = .{ .kind = .copy, .ok = ok } } }),
     }
     try self.settleConfigureObservations(end);
-    if (plan.retry and phase == .tool and self.asks.queued == .none) {
-        if (self.asks.reading) |pending| if (reader_policy.answerShows(pending.asked, self.pageAsked())) {
-            _ = self.asks.update(.{ .opened = pending });
-        };
-    }
-    const opened: ?Asks.Request = if (plan.settle_open) switch (self.asks.update(.{ .read_settled = if (end == .complete) self.pageAsked() else null })) {
-        .show => |shown| shown,
-        else => null,
-    } else null;
+    const opened = if (plan.settle_open) self.asks.settleTool(plan.retry, if (joined.end == .complete) self.pageAsked() else null) else null;
     if (plan.capture_failed) self.app_info.capture(.failed);
     if (plan.failure) |err| return err;
     switch (plan.then) {
@@ -4627,6 +4637,14 @@ fn installReveal(self: *Self, accepted: Asks.Acceptance) !void {
     if (self.installReadingPosition()) return;
     self.landOn(key, self.job.result.near);
     _ = self.asks.update(.{ .installed = accepted });
+}
+
+fn readUnavailable(self: *const Self) reader_policy.Unavailable {
+    const request = &self.job.request;
+    if (request.row_refresh) |refresh| {
+        if (refresh.reason == .width) return .{ .say = Say.attention("Could not refresh message text.") };
+    }
+    return reader_policy.unavailable(request.phase, self.readInspection());
 }
 
 fn readInspection(self: *const Self) reader_policy.Inspection {
@@ -5437,7 +5455,7 @@ fn applyReader(self: *Self, end: ReadEnd) !void {
                 self.observeFeed();
             }
             if (unavailable.say)
-                self.notice.update(.{ .post = if (request.row_refresh != null and request.row_refresh.?.reason == .width) Say.attention("Could not refresh message text.") else switch (reader_policy.unavailable(phase, self.readInspection())) {
+                self.notice.update(.{ .post = switch (self.readUnavailable()) {
                     .say => |said| said,
                     .copy => reader_policy.copyFailure(self.inspection.kind().copy == .file, end.failed.err),
                 } });
