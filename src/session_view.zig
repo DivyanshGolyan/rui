@@ -695,7 +695,7 @@ fn leader(sink: anytype, mark: marks.Mark, glyph: []const u8, colour: bool) !voi
 }
 
 pub fn toolHeading(presentation: protocol.ToolPresentation, sink: anytype, colour: bool) !void {
-    return toolHeadingWith(presentation, sink, colour, false, null);
+    return toolHeadingWith(presentation, sink, colour, null);
 }
 
 fn toolExplanation(failure: ?ErrorCopy) ?ErrorCopy {
@@ -711,9 +711,8 @@ fn toolExplanation(failure: ?ErrorCopy) ?ErrorCopy {
     return if (std.meta.eql(evidence, plain)) null else copy;
 }
 
-fn toolHeadingWith(presentation: protocol.ToolPresentation, sink: anytype, colour: bool, foldable: bool, failure: ?ErrorCopy) !void {
+fn toolHeadingWith(presentation: protocol.ToolPresentation, sink: anytype, colour: bool, failure: ?ErrorCopy) !void {
     const state = toolState(presentation);
-    if (foldable) try sink.feed(tool_fold.heading_marker);
     try leader(sink, state.mark, state.glyph, colour);
     try sink.feed(" ");
     var indented: Indented(@TypeOf(sink)) = .{ .sink = sink };
@@ -1581,7 +1580,7 @@ fn stream(reads: client.SessionReads, display: *const value_reads.Display, targe
 }
 
 pub fn toolResult(presentation: protocol.ToolPresentation, sink: anytype, colour: bool) !void {
-    return toolHeadingWith(presentation, sink, colour, false, null);
+    return toolHeadingWith(presentation, sink, colour, null);
 }
 
 test "SUI-125 a tool heading draws its line's words, a linked Session and the mark its sign names" {
@@ -1947,40 +1946,69 @@ test "a tool row marks itself bare without content, and with content folds where
     for (cases) |case| try std.testing.expectEqual(case.expected, case.fold.toolRow(case.has_content));
 }
 
-const FeedActivity = struct {
-    presentation: union(enum) {
-        tool: *const protocol.ToolPresentation,
-        received: *const protocol.ActivityItem.Message,
-    },
-    content: ?*const content_value.Available = null,
+const FeedActivity = union(enum) {
+    result: *const protocol.ActivityItem.ToolResult,
+    hosted: *const protocol.ToolPresentation,
+    peer: *const protocol.ActivityItem.Message,
 
     fn from(value: *const protocol.ActivityItem.Value) ?FeedActivity {
         return switch (value.*) {
-            .tool_result => |*result| .{ .presentation = .{ .tool = &result.presentation }, .content = &result.content },
-            .hosted_call => |*hosted| .{ .presentation = .{ .tool = &hosted.presentation } },
-            .received => |*message_| switch (message_.origin) {
-                .peer => .{ .presentation = .{ .received = message_ } },
-                else => null,
-            },
+            .tool_result => |*result| .{ .result = result },
+            .hosted_call => |*hosted| .{ .hosted = &hosted.presentation },
+            .received => |*received| if (received.origin == .peer) .{ .peer = received } else null,
             else => null,
         };
     }
 
+    fn tool(self: FeedActivity) ?*const protocol.ToolPresentation {
+        return switch (self) {
+            .result => |result| &result.presentation,
+            .hosted => |presentation| presentation,
+            .peer => null,
+        };
+    }
+
     fn joinsGroup(self: FeedActivity) bool {
-        return switch (self.presentation) {
-            .received => true,
-            .tool => |presentation| switch (presentation.sign) {
-                .finished, .sent, .failed, .stopped => true,
-                .needs_you, .active => false,
-            },
+        const presentation = self.tool() orelse return true;
+        return switch (presentation.sign) {
+            .finished, .sent, .failed, .stopped => true,
+            .needs_you, .active => false,
         };
     }
 
     fn tight(self: FeedActivity) bool {
-        return switch (self.presentation) {
-            .tool => |presentation| presentation.code.packs(),
-            .received => true,
+        const presentation = self.tool() orelse return true;
+        return presentation.code.packs();
+    }
+
+    fn write(self: FeedActivity, reads: client.SessionReads, scratch: std.Io.File, item: *const protocol.ActivityItem, sink: anytype, format: Format, fold: Fold, tiles: bool, failure: ?ErrorCopy) !void {
+        const row = fold.toolRow(self != .hosted);
+        if (self == .result and fold == .none) switch (self.result.content) {
+            .value => |value| {
+                const Discard = struct {
+                    pub fn feed(_: *@This(), _: []const u8) !void {}
+                };
+                var discard: Discard = .{};
+                const display = try open(reads, scratch, item.*, value, false);
+                try stream(reads, &display, &discard);
+            },
+            .unavailable => {},
         };
+        if (row.marker) try sink.feed(tool_fold.row_marker);
+        if (row.foldable) try sink.feed(tool_fold.heading_marker);
+        if (self.tool()) |presentation| {
+            try toolHeadingWith(presentation.*, sink, format.colour, failure);
+        } else {
+            try peerLine(sink, self.peer.origin.peer, self.peer.admitted_at);
+        }
+        switch (self) {
+            .hosted => {},
+            .result => |result| if (row.parts) |parts| {
+                try toolPart(reads, scratch, .{ .position = result.call, .ordinal = 0 }, item.*, .input, result.input, parts.input, false, sink);
+                try toolPart(reads, scratch, .{ .position = item.position, .ordinal = item.ordinal }, item.*, .output, result.content, parts.output, tiles, sink);
+            },
+            .peer => |received| if (fold != .closed) try renderAnswer(reads, scratch, item.*, received.content, tiles, sink, format),
+        }
     }
 };
 
@@ -2297,35 +2325,8 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
         .admission, .received, .user => |value| if (!visibleMessage(value)) return .{ .tight = false, .joins_group = false },
         else => {},
     }
-    if (projection.activity) |projected| {
-        if (projected.content) |body| if (fold == .none) switch (body.*) {
-            .value => |value| {
-                const Discard = struct {
-                    pub fn feed(_: *@This(), _: []const u8) !void {}
-                };
-                var discard: Discard = .{};
-                const display = try open(reads, scratch, item, value, false);
-                try stream(reads, &display, &discard);
-            },
-            .unavailable => {},
-        };
-        switch (projected.presentation) {
-            .tool => |presentation| {
-                const shows = fold.toolRow(projected.content != null);
-                if (shows.marker) try sink.feed(tool_fold.row_marker);
-                try toolHeadingWith(presentation.*, sink, colour, shows.foldable, row.error_copy);
-                if (shows.parts) |parts| {
-                    const result = &item.value.tool_result;
-                    try toolPart(reads, scratch, .{ .position = result.call, .ordinal = 0 }, item, .input, result.input, parts.input, false, sink);
-                    try toolPart(reads, scratch, .{ .position = item.position, .ordinal = item.ordinal }, item, .output, result.content, parts.output, tiles, sink);
-                }
-            },
-            .received => |received| {
-                if (fold != .none) try sink.feed(tool_fold.heading_marker);
-                try peerLine(sink, received.origin.peer, received.admitted_at);
-                if (fold != .closed) try renderAnswer(reads, scratch, item, received.content, tiles, sink, format);
-            },
-        }
+    if (projection.activity) |activity| {
+        try activity.write(reads, scratch, &item, sink, format, fold, tiles, row.error_copy);
         return row;
     }
     switch (item.value) {

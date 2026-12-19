@@ -3824,6 +3824,12 @@ test "peer activity joins settled work through the feed scan" {
     try host.read(&job);
     try std.testing.expectEqual(@as(usize, 0), host.contents);
     try std.testing.expectEqual(@as(usize, 3), job.result.row_count);
+    for (job.result.rows[0..3], 0..) |row, i| {
+        const bytes = host.shown[@intCast(row.offset)..][0..@intCast(row.length)];
+        const marker = if (i == 2) tool_fold.row_marker else tool_fold.heading_marker;
+        try std.testing.expect(std.mem.startsWith(u8, bytes, marker));
+        try std.testing.expectEqual(1, std.mem.count(u8, bytes, marker));
+    }
     var docs: [3]Viewport.Sized(1024, true) = .{ .{}, .{}, .{} };
     var entries: [3]feed_window.Entry = undefined;
     for (job.result.rows[0..3], &docs, &entries) |row, *doc, *entry| {
@@ -4101,6 +4107,7 @@ test "Mermaid retains the same source for user, delivered peer and assistant Mar
         if (value == .received) try tools.set(.{ .position = 1 }, .{ .open = true });
         job.request.expansions = tools.read();
         try host.read(&job);
+        try std.testing.expectEqual(value == .received, std.mem.startsWith(u8, host.shown, tool_fold.heading_marker));
         try std.testing.expectEqual(1, batch.count);
         try std.testing.expectEqualStrings("flowchart LR; Load --> Save\n", batch.items[0].bytes[0..batch.items[0].length]);
         try std.testing.expect(std.mem.indexOf(u8, host.shown, "Load --> Save") != null);
