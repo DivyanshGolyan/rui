@@ -960,7 +960,7 @@ pub const Window = struct {
         }
         var inset = layout;
         if (!leads) inset.width -|= fold.inset;
-        const source = self.document.lineRowsWithSuffix(inset, offset, self.endingSuffix(entry, offset, presentation), self.tileRows(entry, offset, inset.width, presentation));
+        const source: u16 = @intCast(self.document.lineRowsWithSuffix(inset, offset, self.endingSuffix(entry, offset, presentation), self.tileRows(entry, offset, inset.width, presentation)));
         var note: NoteLine = .{};
         return rows +| source +| if (note.init(self, entry, offset, presentation)) note.document.lineRows(layout, 0) else 0;
     }
@@ -1420,7 +1420,7 @@ pub const Window = struct {
         var screen: vaxis.Screen = .{ .width = @intCast(cells.len), .height = 1, .width_method = self.document.width_method, .buf = cells };
         const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = screen.width, .height = 1, .screen = &screen };
         const fold = self.foldFor(index, .{ .width = screen.width, .method = screen.width_method }, presentation);
-        _ = try self.drawLine(window, self.entries[index], &fold, position.offset, -@as(i17, position.row), false, .{}, .{}, presentation, arena, null);
+        _ = try self.drawLine(window, self.entries[index], &fold, position.offset, -@as(i17, @intCast(position.row)), false, .{}, .{}, presentation, arena, null);
     }
 
     fn drawLine(self: *const Window, window: vaxis.Window, entry: Stored, fold: *const Fold, offset: usize, top: i17, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator, projection: ?*viewport.Grid.Projection) !u16 {
@@ -1484,7 +1484,7 @@ pub const Window = struct {
     }
 
     fn printOwn(self: *const Window, window: vaxis.Window, entry: Stored, offset: usize, top: i17, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator, projection: ?*viewport.Grid.Projection) !u16 {
-        const height = self.document.printLineWithSuffix(window, top, offset, true, colour, plain, colours, self.endingSuffix(entry, offset, presentation), self.tileRows(entry, offset, window.width, presentation), projection);
+        const height: u16 = @intCast(self.document.printLineWithSuffix(window, top, offset, true, colour, plain, colours, self.endingSuffix(entry, offset, presentation), self.tileRows(entry, offset, window.width, presentation), projection));
         var note: NoteLine = .{};
         const note_height: u16 = if (note.init(self, entry, offset, presentation))
             try self.printHeld(@TypeOf(note.document), note.document, null, window, @intCast(top + height), colour, plain, colours, arena)

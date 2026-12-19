@@ -76,7 +76,7 @@ const Drawn = struct {
     width: u16 = 0,
     height: u16 = 0,
     line: u64 = 0,
-    row: u16 = 0,
+    row: u32 = 0,
     continuation: ?Continuation = null,
 };
 
@@ -280,7 +280,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     @memset(surface.buffer, .{ .style = self.look.style });
     var screen: vaxis.Screen = undefined;
     const window = surface.window(ctx.withWidthMethod(self.look.method), &screen);
-    const below = if (!self.more or self.size.height < 2) 0 else self.props.document.measure(shape, self.first, std.math.maxInt(u16)).rows;
+    const below = if (!self.more or self.size.height < 2) 0 else self.props.document.measure(shape, self.first, std.math.maxInt(usize)).rows;
     var text = window;
     if (below > self.size.height) text.height -= 1;
     var projection: viewport.Grid.Projection = .{ .arena = ctx.arena };
@@ -991,4 +991,36 @@ test "DocumentView semantic selection uses logical columns even across narrow la
         var copied: [32]u8 = undefined;
         try std.testing.expectEqualStrings("a\tb\nc\td", h.copies(&copied));
     }
+}
+
+test "DocumentView continues, selects and scrolls through a line taller than a terminal window" {
+    const max = std.math.maxInt(u16);
+    const text = try std.testing.allocator.alloc(u8, 2 * max + 9);
+    defer std.testing.allocator.free(text);
+    @memset(text, 'x');
+    @memcpy(text[max - 3 ..][0..8], "aébcdef");
+    @memcpy(text[text.len - 5 ..], "tail\n");
+    const h = try Harness.init(text, .{ .width = 1, .height = 4 });
+    defer h.deinit();
+    h.transcript.more = true;
+    const shape: viewport.Layout = .{ .width = 1, .method = .unicode };
+    const start = h.document.down(shape, .{}, max - 3);
+    h.document.top = start;
+    const first = try h.frame();
+    try std.testing.expectEqualStrings("a", first.readCell(0, 0).char.grapheme);
+    try std.testing.expectEqualStrings("é", first.readCell(0, 1).char.grapheme);
+    try std.testing.expectEqualStrings("b", first.readCell(0, 2).char.grapheme);
+    h.document.top = h.transcript.continuation().?;
+    const next = try h.frame();
+    try std.testing.expectEqualStrings("c", next.readCell(0, 0).char.grapheme);
+    try std.testing.expectEqual(start, h.document.up(shape, h.transcript.first, 3));
+    h.document.top = null;
+    const last = try h.frame();
+    try std.testing.expectEqual(null, h.transcript.continuation());
+    try std.testing.expectEqual(viewport.Position.end, h.transcript.next);
+    for ("tail", 0..) |_, i| try std.testing.expectEqualStrings("tail"[i..][0..1], last.readCell(0, @intCast(i)).char.grapheme);
+    try h.drag(.{ 0, 0 }, .{ 0, 3 });
+    try h.send(.release, 0, 3);
+    var copied: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("tail", h.copies(&copied));
 }
