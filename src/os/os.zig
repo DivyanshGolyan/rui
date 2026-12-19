@@ -65,6 +65,9 @@ pub const read_only_directory = current.read_only_directory orelse @compileError
 /// malloc_trim returns them. Other C libraries have no malloc_trim.
 pub const glibc_malloc = current.glibc_possible and builtin.link_libc and builtin.target.isGnuLibC();
 
+// glibc: static TLS is carved out of a thread's requested stack, so the request must count it.
+pub const glibc_static_tls = current.glibc_possible and builtin.link_libc;
+
 pub const proc_memory = current.proc_memory;
 
 pub const memory_rollup_path = "/proc/self/smaps_rollup";
