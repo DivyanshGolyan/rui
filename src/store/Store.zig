@@ -980,7 +980,7 @@ pub const Store = struct {
     }
 
     fn invalidateReadiness(lane: *Lane) void {
-        lane.host.identities().survey.kept = .none;
+        lane.survey.kept = .none;
         lane.shard.forgetEmptyMail();
         lane.ready.distrust();
     }
@@ -2594,13 +2594,19 @@ pub const Store = struct {
     }
 
     fn dispatchWorkHeld(lane: *Lane, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
+        var work = DispatchWork{ .core = false, .mcp = false, .bash = false, .message = false, .tool_continuation = false, .retry = false, .retry_waiting = false };
+        for (lane.host.lanes()) |*each| work = work.merge(try surveyLane(each, paused, capacity));
+        return work;
+    }
+
+    fn surveyLane(lane: *Lane, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
         const self = lane.host;
         defer lane.ready.arrive();
-        const survey = self.identities().survey;
+        const survey = lane.survey;
         const asked: @FieldType(Survey, "asked") = if (paused) .paused else .running;
-        self.identities().survey.kept = .none;
-        self.identities().survey.asked = asked;
-        self.identities().survey.capacity = capacity;
+        lane.survey.kept = .none;
+        lane.survey.asked = asked;
+        lane.survey.capacity = capacity;
         if (survey.answers(asked, capacity, self.isFenced())) |work| return work;
         const entry = try enter(lane, .none);
         defer entry.release();
@@ -3540,6 +3546,7 @@ pub const Lane = struct {
     recorded: u64 = 0,
     loss: LaneLoss = .{},
     outbox: change_ring.Outbox = .{},
+    survey: Survey = .{},
     staged: u64 = 0,
     const batch: Queue.Batch = .{ .start = startBatch, .finish = finishBatch, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .settle = settleBatch };
 
@@ -4050,7 +4057,7 @@ pub const Entry = struct {
             self.lane.staged += 1;
             self.lane.outbox.stage(&self.lane.shard.touched, self.lane.staged);
             if (metrics_enabled and self.lane.engine == .mysql) self.lane.engine.mysql.noteHomes(&self.lane.shard.touched);
-            store.identities().survey.kept = if (store.identities().survey.kept == .fresh) .ready else .none;
+            self.lane.survey.kept = if (self.lane.survey.kept == .fresh) .ready else .none;
             if (!self.lane.ready.acceptLocal(&self.lane.shard.touched)) self.lane.ready.hold();
             if (write_batch.confirmed(self.lane.shard.batch)) self.lane.publish();
         }
@@ -4367,7 +4374,6 @@ pub const GroupCommit = struct {
     fn receive(closing: *GroupCommit) EngineFailure!void {
         defer closing.survey.deinit();
         const lane = closing.executor.lane;
-        const store = lane.host;
         if (closing.executor.failure == null) lane.engine.receivePass() catch |err| {
             closing.executor.failure = err;
         };
@@ -4379,7 +4385,7 @@ pub const GroupCommit = struct {
         };
         closing.survey.complete(closing.executor.failure != null, closing.executor.follow);
         if (closing.executor.failure) |err| return err;
-        if (store.identities().survey.kept == .fresh) store.identities().survey.kept = .ready;
+        if (lane.survey.kept == .fresh) lane.survey.kept = .ready;
     }
 };
 
@@ -4414,7 +4420,7 @@ pub const SurveyPass = struct {
 
     pub fn prepare(pass: *SurveyPass, lane: *Lane, committed: ?*const rsql.HeadsRead, follow: anytype) void {
         const store = lane.host;
-        const kept = &store.identities().survey;
+        const kept = &lane.survey;
         const surveyed = kept.asked != .never;
         pass.* = .{
             .lane = lane,
@@ -4450,7 +4456,7 @@ pub const SurveyPass = struct {
     pub fn complete(pass: *SurveyPass, writer_failed: bool, follow: anytype) void {
         if (pass.carried != .carried) return;
         const self = pass.lane.host;
-        const kept = &self.identities().survey;
+        const kept = &pass.lane.survey;
         const ready = &pass.lane.ready;
         if (writer_failed) return ready.distrust();
         if (pass.reads.failure) |err| {
@@ -4638,7 +4644,6 @@ pub const HostTools = struct {
 
 const HostValues = struct {
     next: std.EnumArray(Identity, u64),
-    survey: Survey = .{},
     app_call_waits: std.atomic.Value(u64) = .init(1),
 };
 
