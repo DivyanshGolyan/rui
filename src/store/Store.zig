@@ -871,7 +871,7 @@ pub const Store = struct {
 
     fn requestDurable(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) ?Ticket {
         const self = lane.host;
-        closeGroupHeld(lane, cause, follow) catch if (self.isFenced()) return null;
+        closeGroupHeld(lane, cause, follow) catch if (self.isFenced() or lane.engine.batches()) return null;
         const serial = lane.syncer.request(&lane.engine, self.commitGeneration()) orelse return null;
         return ticketOf(lane, serial);
     }
@@ -3431,8 +3431,8 @@ pub const Lane = struct {
         if (lane.engine == .mysql) lane.engine.mysql.noteCohort(name, members, trips_before);
     }
 
-    fn landGroupTickets(lane: *Lane) void {
-        lane.syncer.landGroup(if (lane.engine == .mysql) lane.engine.mysql.ticketGroup() else null);
+    fn landGroupTickets(lane: *Lane, cut: Syncer.Cut) void {
+        lane.syncer.landGroup(cut, if (lane.engine == .mysql) lane.engine.mysql.ticketGroup() else null);
         if (lane.host.commitWake().load(.acquire)) |wake| wake.set(lane.host.io);
     }
 
@@ -4016,12 +4016,13 @@ pub const BatchExecutor = struct {
         const lane = executor.lane;
         const plan = write_batch.finish(lane.shard.batch, offer);
         if (plan.result == .commit and lane.engine == .mysql) lane.engine.mysql.noteCommitCause(offer, forced);
+        const sealed: ?Syncer.Cut = if (plan.result == .commit and lane.engine.batches()) lane.syncer.capture() else null;
         defer {
             if (plan.result != .hold) executor.endTransaction();
             lane.releaseBulkMemory(.batch_finished);
         }
         const ok = write_batch.executeFinish(executor, plan);
-        if (ok and plan.result == .commit and lane.engine.batches()) lane.landGroupTickets();
+        if (sealed) |cut| if (ok) lane.landGroupTickets(cut);
         return ok;
     }
 
