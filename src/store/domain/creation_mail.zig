@@ -244,7 +244,7 @@ const State = struct {
             const claim = self.claim orelse return error.CorruptStore;
             if (claim.parent_operation_id.get() != action.parent_operation_id or claim.turn_id.get() != action.turn_id) return error.CorruptStore;
             if (self.choice) |choice| choice.apply(r, claim.session, self.previous);
-            try actions.queueLocalResolution(r, .{ .action_id = action.action_id, .parent_operation_id = action.parent_operation_id, .turn_id = action.turn_id }, claim.session, .{
+            try actions.queueLocalResolution(r, .{ .session = claim.session.ref, .action_id = action.action_id, .parent_operation_id = action.parent_operation_id, .turn_id = action.turn_id }, claim.session, .{
                 .code = if (success) .succeeded else .failed,
                 .content_id = try content.singleChunk(r, &self.outcome, self.text),
                 .sized = self.outcome.sized(),

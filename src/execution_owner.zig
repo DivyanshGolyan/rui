@@ -99,7 +99,7 @@ test "EXR-98 facts count held custody, not an in-flight admission reservation, b
     var owner: Execution = undefined;
     owner.init(&records, null, &lifecycle, &scratch_used, null);
     const cleanup = owner.custody.reserve().?;
-    var permit = store_module.DispatchPermit{ .binding = .{ .turn_id = 1, .operation_id = 1, .attempt_ordinal = 1 } };
+    var permit = store_module.DispatchPermit{ .binding = .{ .session = "abcdef".*, .turn_id = 1, .operation_id = 1, .attempt_ordinal = 1 } };
     _ = try owner.custody.attach(cleanup, &permit);
     try owner.custody.detach(cleanup);
     const probe = owner.custody.reserve().?;

@@ -279,7 +279,7 @@ test "failed response export copies the selected record" {
     const raw = "response\x00body";
     const source = try testCapture(tmp.dir, "capture", raw);
     defer source.close(io);
-    const binding: attempt.AttemptBinding = .{ .turn_id = 11, .operation_id = 22, .attempt_ordinal = 3 };
+    const binding: attempt.AttemptBinding = .{ .session = "abcdef".*, .turn_id = 11, .operation_id = 22, .attempt_ordinal = 3 };
     _ = try retain(io, dir, .{}, .{ .file = source, .length = raw.len, .transfer = .complete }, .{ .binding = binding, .code = "provider_http_400" });
     const Sink = struct {
         bytes: std.ArrayList(u8) = .empty,
@@ -291,7 +291,7 @@ test "failed response export copies the selected record" {
     defer sink.bytes.deinit(testing.allocator);
     try exportRecord(io, tmp.dir, binding, .body, &sink);
     try testing.expectEqualSlices(u8, raw, sink.bytes.items);
-    try testing.expectError(error.InvalidFailedResponseRecord, exportRecord(io, tmp.dir, .{ .turn_id = 12, .operation_id = 22, .attempt_ordinal = 3 }, .body, &sink));
+    try testing.expectError(error.InvalidFailedResponseRecord, exportRecord(io, tmp.dir, .{ .session = "abcdef".*, .turn_id = 12, .operation_id = 22, .attempt_ordinal = 3 }, .body, &sink));
 }
 
 test "failed response records keep exact bytes, signal partial and omitted captures, and stay private" {
@@ -306,7 +306,7 @@ test "failed response records keep exact bytes, signal partial and omitted captu
     for (&raw, 0..) |*byte, index| byte.* = @truncate(index *% 7 +% 3);
     const source = try testCapture(tmp.dir, "capture", &raw);
     defer source.close(io);
-    const binding: attempt.AttemptBinding = .{ .turn_id = 11, .operation_id = 22, .attempt_ordinal = 3 };
+    const binding: attempt.AttemptBinding = .{ .session = "abcdef".*, .turn_id = 11, .operation_id = 22, .attempt_ordinal = 3 };
     const diagnostic = "{\"reason\":\"IncompleteProviderOutput\",\"stage\":\"response\",\"byte_offset\":\"900\",\"output_index\":null}";
     const complete = try retain(io, dir, .{}, .{ .file = source, .length = raw.len, .transfer = .complete }, .{
         .binding = binding,
@@ -388,7 +388,7 @@ test "failed response retention evicts oldest records only and fails closed on u
     const limits: Limits = .{ .capture_bytes = 4096, .total_bytes = 3 * 4096 + 3 * max_metadata_bytes, .records = 3 };
     for (1..6) |operation| {
         const retained = try retain(io, dir, limits, .{ .file = source, .length = bytes.len, .transfer = .complete }, .{
-            .binding = .{ .turn_id = 1, .operation_id = operation, .attempt_ordinal = 1 },
+            .binding = .{ .session = "abcdef".*, .turn_id = 1, .operation_id = operation, .attempt_ordinal = 1 },
             .code = "provider_http_400",
         });
         try testing.expectEqual(@as(u64, operation), retained.sequence);
@@ -410,7 +410,7 @@ test "failed response retention evicts oldest records only and fails closed on u
     _ = try tmp.dir.statFile(io, "diagnostics/host-1.jsonl", .{});
 
     _ = try retain(io, dir, .{ .capture_bytes = 4096, .total_bytes = 2 * 4096 + 2 * max_metadata_bytes, .records = 10 }, .{ .file = source, .length = bytes.len, .transfer = .complete }, .{
-        .binding = .{ .turn_id = 1, .operation_id = 6, .attempt_ordinal = 1 },
+        .binding = .{ .session = "abcdef".*, .turn_id = 1, .operation_id = 6, .attempt_ordinal = 1 },
         .code = "provider_http_400",
     });
     try testing.expectError(error.FileNotFound, dir.statFile(io, "response-3-3-1.body", .{}));
@@ -419,7 +419,7 @@ test "failed response retention evicts oldest records only and fails closed on u
 
     try dir.createDir(io, "response-7-7-1.json.tmp", .fromMode(0o700));
     if (retain(io, dir, limits, .{ .file = source, .length = bytes.len, .transfer = .complete }, .{
-        .binding = .{ .turn_id = 1, .operation_id = 8, .attempt_ordinal = 1 },
+        .binding = .{ .session = "abcdef".*, .turn_id = 1, .operation_id = 8, .attempt_ordinal = 1 },
         .code = "provider_http_400",
     })) |_| return error.TestUnexpectedResult else |_| {}
     try testing.expectError(error.FileNotFound, dir.statFile(io, "response-7-8-1.json", .{}));

@@ -309,8 +309,6 @@ const Commands = @import("command_queue.zig").Queue(Job, 11 + view.max_requests,
     .sign_out = .{ .class = .mutation, .saves = true },
 });
 
-const background_wait_ms = 200;
-
 const Line = @import("first_line_answer.zig");
 
 const Confirmation = struct {
@@ -773,10 +771,6 @@ pub fn takeSearchTarget(self: *Self) ?overview_search.Destination {
 
 pub fn acceptSearchPage(self: *Self, asked: overview_search.Work, page: overview_search.Page) bool {
     return self.search.step(.{ .answered = .{ .work = asked, .answer = .{ .ready = page } } }).accepted;
-}
-
-pub fn retrySearch(self: *Self) void {
-    _ = self.search.step(.retry);
 }
 
 pub fn failSearch(self: *Self, asked: overview_search.Work) bool {
@@ -1914,7 +1908,6 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     return boxed;
 }
 
-const app_empty: vxfw.Text = .{ .text = "" };
 const list_top_space: vxfw.Text = .{ .text = " " };
 
 fn failed(self: *const Self, err: anyerror, session: ?view.Reference) anyerror {
@@ -3299,10 +3292,6 @@ const Shown = struct {
             try out.appendSlice(self.arena.allocator(), try self.line(@intCast(row)));
         }
         return out.items;
-    }
-
-    fn expectLines(self: *Shown, first: u16, expected: []const []const u8) !void {
-        for (expected, first..) |want, row| try std.testing.expectEqualStrings(want, try self.line(@intCast(row)));
     }
 
     fn cursor(self: *const Shown) ?vaxis.Screen.Cursor {

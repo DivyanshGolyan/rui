@@ -397,7 +397,6 @@ pub const ListSessions = session_list.ListSessions;
 
 pub const ListDelta = session_list.ListDelta;
 
-pub const ProposalField = tool_proposal.Field;
 pub const ProposalFieldReference = activity_read.ProposalFieldReference;
 pub const ProposalRejection = tool_proposal.Rejection;
 pub const ProposalMetadata = activity_read.ProposalMetadata;
@@ -409,8 +408,6 @@ pub const ActivitySearchFacts = activity_facts.Search;
 
 pub const ToolPresentation = tool_presentation.ToolPresentation;
 pub const ToolLine = tool_presentation.Line;
-pub const ToolCompletion = tool_presentation.Completion;
-
 pub const ToolLineJson = struct {
     value: ToolLine,
 
@@ -1556,18 +1553,6 @@ fn ParserOf(comptime Custody: type) type {
             if (seen.contains(.text) and out.text.state != .value) return error.InvalidMessage;
         }
 
-        fn parseAddress(self: *Parser, out: *Address) !void {
-            const Field = enum { store, session };
-            try self.expectByte('{');
-            var members: Members = .{};
-            var seen: std.enums.EnumSet(Field) = .empty;
-            while (try self.nextField(Field, &members, &seen)) |field| switch (field) {
-                .store => try self.readSmallString(&out.store),
-                .session => try self.readSmallString(&out.session),
-            };
-            try require(Field, seen, &.{ .store, .session });
-        }
-
         fn parseSessionStop(self: *Parser, out: *SessionStopCommand, members: *Members) !void {
             const Field = enum { key, session };
             var seen: std.enums.EnumSet(Field) = .empty;
@@ -2222,14 +2207,6 @@ fn ParserOf(comptime Custody: type) type {
             try self.expectByte('"');
             var decoder = StringDecoder{};
             while (!try decoder.feed(try self.source.readByte(), sink)) {}
-        }
-
-        fn expectKey(self: *Parser, key: []const u8) !void {
-            try self.skipWhitespace();
-            try self.expectByte('"');
-            for (key) |expected| if (try self.source.readByte() != expected) return error.UnexpectedField;
-            if (try self.source.readByte() != '"') return error.UnexpectedField;
-            try self.expectByte(':');
         }
 
         fn expectByte(self: *Parser, expected: u8) !void {
@@ -2912,11 +2889,9 @@ pub const message_request = struct {
 pub const max_session_stop_request_bytes = command_spec.spec(.session_stop).Request.maxBytes(Protocol).?;
 pub const max_session_archive_request_bytes = command_spec.spec(.session_archive).Request.maxBytes(Protocol).?;
 pub const max_session_pin_request_bytes = command_spec.spec(.session_pin).Request.maxBytes(Protocol).?;
-pub const max_session_retry_request_bytes = command_spec.spec(.session_retry).Request.maxBytes(Protocol).?;
 pub const max_model_interruption_request_bytes = command_spec.spec(.model_interruption).Request.maxBytes(Protocol).?;
 pub const max_permission_decision_request_bytes = command_spec.spec(.permission_decision).Request.maxBytes(Protocol).?;
 pub const max_action_background_request_bytes = command_spec.spec(.action_background).Request.maxBytes(Protocol).?;
-pub const max_action_stop_request_bytes = command_spec.spec(.action_stop).Request.maxBytes(Protocol).?;
 pub const max_control_request_bytes = blk: {
     var bytes: usize = 0;
     for (std.meta.tags(CommandKind)) |kind| {
@@ -2935,7 +2910,6 @@ pub const max_tools_status_request_bytes = shapeBytes(tools_status_request);
 pub const max_read_result_request_bytes = shapeBytes(read_result_request);
 pub const max_inspect_session_request_bytes = inspect_session_request.max_bytes;
 pub const max_list_sessions_request_bytes = shapeBytes(list_sessions_request.all);
-pub const max_read_action_request_bytes = shapeBytes(read_action_request.all);
 pub const max_read_action_arguments_request_bytes = shapeBytes(read_action_arguments_request);
 pub const max_read_action_call_id_request_bytes = shapeBytes(read_action_call_id_request);
 pub const max_activity_page_request_bytes = shapeBytes(activity_page_request.all);

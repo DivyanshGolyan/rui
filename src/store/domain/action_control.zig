@@ -24,14 +24,15 @@ const target = rsql.Read(.{
 const facts = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",action.parent_operation_id,operation.turn_id," ++
-        "action.background_position,action.acceptance_position," ++ action_domain.coreCallSql(2) ++ " AS core_tool," ++
+        "action.session_ref=?2 AS matches,action.background_position,action.acceptance_position," ++ action_domain.coreCallSql(3) ++ " AS core_tool," ++
         rules.render(action_domain.actionStopped("action", "operation")) ++ " AS stopped " ++
         "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE action.action_id=?1",
-    .Args = action_domain.CoreNames.Args(struct { action_id: u64 }),
+    .Args = action_domain.CoreNames.Args(struct { action_id: u64, session: []const u8 }),
     .Row = struct {
         session: rsql.SessionHead,
         parent_operation_id: rsql.Positive,
         turn_id: rsql.Positive,
+        matches: bool,
         background_position: ?rsql.Positive,
         acceptance_position: ?rsql.Positive,
         core_tool: bool,
@@ -80,12 +81,15 @@ pub const Control = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .replay = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
-    pub fn owner(_: *const Control) transition.Owner {
-        return .chosen;
+    pub fn owner(t: *const Control) transition.Owner {
+        return switch (t.input.source) {
+            .command => |command| transition.ownerOf(command.session.slice()),
+            .live_action => |live| .{ .session = live.session },
+        };
     }
     pub const begin: ?rounds.At = .facts;
     pub const Scratch = struct { receipt: action_receipt.Bytes, automatic: command_input.ActionBackgroundCommand };
-    pub const Source = union(enum) { command: *const command_input.ActionBackgroundCommand, live_action: u64 };
+    pub const Source = union(enum) { command: *const command_input.ActionBackgroundCommand, live_action: struct { session: [session_id.bytes]u8, action_id: u64 } };
     pub const Input = struct { source: Source, scratch: *Scratch };
     pub const Result = control.Reply;
     pub const Ordinary = store_core.Ordinary.none;
@@ -113,7 +117,7 @@ pub const Control = struct {
     pub fn step(t: *Control, r: *transition.Round(Control), ran: ?rounds.At) !transition.Next(Control) {
         if (ran == null) if (t.input.source == .live_action) {
             const automatic = &t.input.scratch.automatic;
-            automatic.* = .{ .action_id = t.input.source.live_action };
+            automatic.* = .{ .action_id = t.input.source.live_action.action_id, .session = try .from(&t.input.source.live_action.session) };
             const key = try std.fmt.bufPrint(&automatic.key.bytes, "rui.core/action-threshold/{d}", .{automatic.action_id});
             automatic.key.len = key.len;
         };
@@ -121,9 +125,9 @@ pub const Control = struct {
         const at = ran orelse {
             r.resetDeclarations();
             try command_domain.lookupMutation(r, request.key.slice(), &t.saved);
-            if (session_id.valid(request.session.slice())) r.read(target, .{ .session = request.session.slice() }, &t.receiver);
+            if (t.input.source == .command and session_id.valid(request.session.slice())) r.read(target, .{ .session = request.session.slice() }, &t.receiver);
             if (validId(request.action_id)) {
-                r.read(facts, action_domain.CoreNames.of().args(.{ .action_id = request.action_id }), &t.action);
+                r.read(facts, action_domain.CoreNames.of().args(.{ .action_id = request.action_id, .session = request.session.slice() }), &t.action);
                 t.text = action_receipt.format(request.action_id, &t.input.scratch.receipt);
                 t.content = .ofBytes(t.text, false);
                 content_domain.lookup(r, &t.content);
@@ -136,7 +140,7 @@ pub const Control = struct {
         }
         if (t.input.source == .live_action) {
             const found = t.action orelse return error.ActionSelectionChanged;
-            try t.input.scratch.automatic.session.set(&found.session.ref);
+            if (!found.matches) return error.ActionSelectionChanged;
             t.receiver = .{ .session = found.session };
         }
         t.digest = request.semanticDigest();
@@ -149,10 +153,9 @@ pub const Control = struct {
             },
             .rejected => |code| return .{ .done = .{ .rejected = .{ .replayed = true, .code = code } } },
         }
-        const rejection: ?control.Rejection = if (!session_id.valid(request.session.slice())) .invalid_session_reference else if (!validId(request.action_id)) .invalid_target else if (t.receiver == null) .unknown_session else if (t.action == null) .unknown_action else if (!std.mem.eql(u8, &t.action.?.session.ref, request.session.slice())) .target_mismatch else null;
+        const rejection: ?control.Rejection = if (!session_id.valid(request.session.slice())) .invalid_session_reference else if (!validId(request.action_id)) .invalid_target else if (t.receiver == null) .unknown_session else if (t.action == null) .unknown_action else if (!t.action.?.matches) .target_mismatch else null;
         if (rejection) |code| return t.refuse(r, code);
         const found = t.action.?;
-        r.own(&found.session.ref);
         const choice = control.choose(found.selected());
         if (choice == .refused) return t.refuse(r, choice.refused);
         const selection: control.Selection = switch (choice) {

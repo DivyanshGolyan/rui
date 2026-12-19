@@ -31,12 +31,6 @@ pub fn nextAttempt(facts: AttemptFacts) enum { wait, start, replace_oldest, fail
     return if (facts.in_flight < max_attempts) .start else .replace_oldest;
 }
 
-fn with(base: anytype, comptime field: []const u8, value: anytype) @TypeOf(base) {
-    var facts = base;
-    @field(facts, field) = value;
-    return facts;
-}
-
 test "any 2xx opens the tunnel; 407 and 403 are their own causes" {
     for ([_]u16{ 200, 204, 299 }) |status| try std.testing.expectEqual(@as(?Cause, null), tunnelRefusal(status));
     try std.testing.expectEqual(@as(?Cause, .proxy_auth_required), tunnelRefusal(407));

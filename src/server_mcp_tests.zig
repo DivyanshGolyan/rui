@@ -201,7 +201,7 @@ fn run(case: Case) !void {
         if (case != .down) {
             const input = try allocator.create(store.ActionExecutionInput);
             defer allocator.destroy(input);
-            try storage.readActionExecutionInput(.mcp, .{ .action_id = work.mcp.action_id, .parent_operation_id = binding.operation_id, .turn_id = binding.turn_id }, input);
+            try storage.readActionExecutionInput(.mcp, .{ .session = binding.session, .action_id = work.mcp.action_id, .parent_operation_id = binding.operation_id, .turn_id = binding.turn_id }, input);
             try std.testing.expectEqual(servers[0].timeout_ms, input.timeout_ms);
         }
         if (case == .two_calls and ordinal == 0) try std.testing.expectEqual(work.mcp.action_id + 1, (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.mcp.action_id);

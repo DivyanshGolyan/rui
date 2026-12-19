@@ -8,7 +8,6 @@ const provider_name = @import("../provider_name.zig");
 const rsql = @import("rsql.zig");
 const sqlite_cell = @import("sqlite_cell.zig");
 const session_state = @import("../session_state.zig");
-const store_schema = @import("schema.zig");
 const change_ring = @import("../change_ring.zig");
 pub const c = @import("sqlite");
 
@@ -226,12 +225,6 @@ pub fn bindText(statement: *c.sqlite3_stmt, index: c_int, value: []const u8) !vo
     if (c.sqlite3_bind_text64(statement, index, value.ptr, value.len, null, c.SQLITE_UTF8) != c.SQLITE_OK) {
         return error.BindFailed;
     }
-}
-
-pub fn bindOptionalText(statement: *c.sqlite3_stmt, index: c_int, value: []const u8) !void {
-    if (value.len == 0) {
-        if (c.sqlite3_bind_null(statement, index) != c.SQLITE_OK) return error.BindFailed;
-    } else try bindText(statement, index, value);
 }
 
 pub fn bindBlob(statement: *c.sqlite3_stmt, index: c_int, value: []const u8) !void {

@@ -17,7 +17,6 @@ const output_retention = @import("output_retention.zig");
 const platform = @import("platform.zig");
 const product_defaults = @import("product_defaults.zig");
 const provider = @import("provider.zig");
-const providers_module = @import("providers.zig");
 const protocol = @import("protocol.zig");
 const settings_handoff = @import("host_settings_handoff.zig");
 const wire_request = @import("wire_request.zig");
@@ -1239,7 +1238,7 @@ test "CM-54 allowance diagnostic delivers bounded typed records and reports loss
     const output: Sink = .{ .fd = fds[1] };
     var diagnostic: AllowanceDiagnostic = .{};
     const sparse: provider.AllowanceObservation = .{
-        .binding = .{ .turn_id = 1, .operation_id = 2, .attempt_ordinal = 3 },
+        .binding = .{ .session = "abcdef".*, .turn_id = 1, .operation_id = 2, .attempt_ordinal = 3 },
         .provider = connection.Name.parse("codex").?,
         .status = 200,
         .observed_at = 123,
@@ -1251,7 +1250,7 @@ test "CM-54 allowance diagnostic delivers bounded typed records and reports loss
     try std.testing.expect(count > 0);
     try std.testing.expectEqualStrings("rui: allowance source_account=unconfirmed provider=codex turn=1 operation=2 attempt=3 status=200 observed_at=123 delivery=completion prior_loss=false primary_used=9.5e0 primary_minutes=missing primary_reset_at=invalid secondary_used=missing secondary_minutes=missing secondary_reset_at=missing\n", buffer[0..@intCast(count)]);
     const extreme: provider.AllowanceObservation = .{
-        .binding = .{ .turn_id = std.math.maxInt(u64), .operation_id = std.math.maxInt(u64), .attempt_ordinal = std.math.maxInt(u64) },
+        .binding = .{ .session = "abcdef".*, .turn_id = std.math.maxInt(u64), .operation_id = std.math.maxInt(u64), .attempt_ordinal = std.math.maxInt(u64) },
         .provider = connection.Name.parse("chatgpt").?,
         .status = 599,
         .observed_at = std.math.maxInt(i64),
@@ -1378,7 +1377,7 @@ test "required Bash observations publish while optional stderr custody is held" 
             if (std.mem.eql(u8, phase, "inspection_captured") or std.mem.eql(u8, phase, "control_store_complete")) {
                 probes.traceSubject(phase, "command_key", "required");
             } else {
-                probes.traceAction(phase, .{ .turn_id = 1, .parent_operation_id = 2, .action_id = 3 });
+                probes.traceAction(phase, .{ .session = "abcdef".*, .turn_id = 1, .parent_operation_id = 2, .action_id = 3 });
             }
             const selected = if (plan == .bash_cleanup)
                 std.mem.startsWith(u8, phase, "cleanup_") or std.mem.eql(u8, phase, "inspection_captured")
@@ -1513,7 +1512,7 @@ fn unconfiguredRetryCase(probes: *Probes, read_fd: c_int, dir: std.Io.Dir) anyer
 }
 
 fn unconfiguredBashCase(probes: *Probes, read_fd: c_int, dir: std.Io.Dir) anyerror!void {
-    const binding: store_module.ActionAttemptBinding = .{ .turn_id = 1, .parent_operation_id = 2, .action_id = 3 };
+    const binding: store_module.ActionAttemptBinding = .{ .session = "abcdef".*, .turn_id = 1, .parent_operation_id = 2, .action_id = 3 };
     try dir.writeFile(std.testing.io, .{ .sub_path = "bash-gate", .data = "" });
     defer dir.deleteFile(std.testing.io, "bash-gate") catch {};
     try std.testing.expect(!probes.bashReclaimHeld(binding, true));
@@ -1522,7 +1521,7 @@ fn unconfiguredBashCase(probes: *Probes, read_fd: c_int, dir: std.Io.Dir) anyerr
 }
 
 fn bashCase(probes: *Probes, read_fd: c_int, dir: std.Io.Dir) anyerror!void {
-    const binding: store_module.ActionAttemptBinding = .{ .turn_id = 1, .parent_operation_id = 2, .action_id = 3 };
+    const binding: store_module.ActionAttemptBinding = .{ .session = "abcdef".*, .turn_id = 1, .parent_operation_id = 2, .action_id = 3 };
     try dir.writeFile(std.testing.io, .{ .sub_path = "bash-gate", .data = "" });
     try std.testing.expect(probes.bashReclaimHeld(binding, false));
     try std.testing.expect(probes.bashReclaimHeld(binding, true));
@@ -1545,8 +1544,8 @@ test "SH-128 each configured test hold traces once then asks for its delay, unco
     hold_vtable.sleep = HoldSleep.sleep;
     var hold_io = std.testing.io;
     hold_io.vtable = &hold_vtable;
-    const action: store_module.ActionAttemptBinding = .{ .turn_id = 1, .parent_operation_id = 2, .action_id = 3 };
-    const model: store_module.AttemptBinding = .{ .turn_id = 4, .operation_id = 5, .attempt_ordinal = 6 };
+    const action: store_module.ActionAttemptBinding = .{ .session = "abcdef".*, .turn_id = 1, .parent_operation_id = 2, .action_id = 3 };
+    const model: store_module.AttemptBinding = .{ .session = "abcdef".*, .turn_id = 4, .operation_id = 5, .attempt_ordinal = 6 };
     for ([_]i64{ 0, 7 }) |delay_ms| {
         for ([_]HoldRow{
             .{ .point = .{ .action_launch = action }, .delay_ms = delay_ms, .phase = "prepared_before_handoff" },

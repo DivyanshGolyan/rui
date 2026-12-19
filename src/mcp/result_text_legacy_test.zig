@@ -100,29 +100,7 @@ const Prefix = struct {
     }
 };
 
-const TextSink = struct {
-    out: *std.Io.Writer,
-
-    fn image(self: *TextSink, _: anytype, raw: []const u8) !void {
-        try self.out.writeAll(raw);
-    }
-
-    fn badImage(self: *TextSink, _: anytype, raw: []const u8) !void {
-        try self.out.writeAll(raw);
-    }
-};
-
 fn render(out: *std.Io.Writer, ended: Ended) !Code {
-    var sink: TextSink = .{ .out = out };
-    return renderSink(&sink, ended, true);
-}
-
-pub fn renderParts(sink: anytype, ended: Ended) !Code {
-    return renderSink(sink, ended, false);
-}
-
-fn renderSink(sink: anytype, ended: Ended, comptime legacy: bool) !Code {
-    const out = sink.out;
     const name = ended.server_name;
     const code = classify(ended.ended);
     switch (ended.ended) {
@@ -132,23 +110,16 @@ fn renderSink(sink: anytype, ended: Ended, comptime legacy: bool) !Code {
                 if (result.is_error) try out.writeAll("The tool reported an error:\n");
                 var items = document.Items.init(result.content);
                 var any = false;
-                var previous_image = false;
                 while (items.next()) |block| {
                     const part = result_parts.classify(block);
-                    const is_image = part == .image;
-                    if (any and (legacy or (!previous_image and !is_image))) try out.writeByte('\n');
+                    if (any) try out.writeByte('\n');
                     any = true;
-                    previous_image = is_image;
                     switch (part) {
                         .text => |text| try document.writeDecoded(out, text),
                         .other => |raw| try out.writeAll(raw),
-                        .image => |image| {
+                        .image, .bad_image => {
                             try out.flush();
-                            try sink.image(image, block);
-                        },
-                        .bad_image => |reason| {
-                            try out.flush();
-                            try sink.badImage(reason, block);
+                            try out.writeAll(block);
                         },
                     }
                 }

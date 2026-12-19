@@ -3,7 +3,6 @@ import contextlib
 import errno
 import functools
 import hashlib
-import http.server
 import itertools
 import json
 import os

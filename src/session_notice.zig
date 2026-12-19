@@ -150,7 +150,6 @@ pub const Busy = struct {
 
 pub const host_not_ready: Say = .attention("Host not ready.");
 pub const switch_rejection = "Input ignored while opening chat.";
-pub const switch_input: Say = .attention(switch_rejection);
 pub const opening_not_ready: Say = .attention("Chat still opening.");
 pub const saving_not_ready: Say = .attention("Chat info still saving.");
 

@@ -829,7 +829,7 @@ test "state counts match a walk of the records through every transition" {
                     try pool.releaseUnused(token);
                     tokens[index] = null;
                 } else {
-                    var permit = attempt.DispatchPermit{ .binding = .{ .turn_id = 1, .operation_id = operation, .attempt_ordinal = 1 } };
+                    var permit = attempt.DispatchPermit{ .binding = .{ .session = "abcdef".*, .turn_id = 1, .operation_id = operation, .attempt_ordinal = 1 } };
                     operation += 1;
                     _ = try pool.attach(token, &permit);
                 },
@@ -860,6 +860,7 @@ test "custody remains occupied through detachment and rejects late delivery afte
     var pool = CustodyPool.initialize(&records);
     const first = pool.reserve().?;
     var first_permit = attempt.DispatchPermit{ .binding = .{
+        .session = "abcdef".*,
         .turn_id = 1,
         .operation_id = 1,
         .attempt_ordinal = 1,
@@ -868,11 +869,11 @@ test "custody remains occupied through detachment and rejects late delivery afte
     try pool.checkAttached(first, .{ .model = first_binding });
     try std.testing.expectError(
         error.ForeignLaunchAuthority,
-        pool.checkAttached(first, .{ .model = .{ .turn_id = 1, .operation_id = 2, .attempt_ordinal = 1 } }),
+        pool.checkAttached(first, .{ .model = .{ .session = "abcdef".*, .turn_id = 1, .operation_id = 2, .attempt_ordinal = 1 } }),
     );
     try std.testing.expectError(
         error.ForeignLaunchAuthority,
-        pool.consumeLaunchAuthority(first, .{ .model = .{ .turn_id = 1, .operation_id = 2, .attempt_ordinal = 1 } }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null),
+        pool.consumeLaunchAuthority(first, .{ .model = .{ .session = "abcdef".*, .turn_id = 1, .operation_id = 2, .attempt_ordinal = 1 } }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null),
     );
     try pool.checkAttached(first, .{ .model = first_binding });
     try pool.consumeLaunchAuthority(first, .{ .model = first_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null);
@@ -897,12 +898,13 @@ test "custody remains occupied through detachment and rejects late delivery afte
     try std.testing.expectEqual(first.index, second.index);
     try std.testing.expect(first.generation != second.generation);
     var second_permit = attempt.DispatchPermit{ .binding = .{
+        .session = "abcdef".*,
         .turn_id = 2,
         .operation_id = 2,
         .attempt_ordinal = 1,
     } };
     _ = try pool.attach(second, &second_permit);
-    try pool.checkAttached(second, .{ .model = .{ .turn_id = 2, .operation_id = 2, .attempt_ordinal = 1 } });
+    try pool.checkAttached(second, .{ .model = .{ .session = "abcdef".*, .turn_id = 2, .operation_id = 2, .attempt_ordinal = 1 } });
     try std.testing.expect(!pool.claimTerminalDelivery(first));
     try std.testing.expectError(error.StaleCustody, pool.binding(first));
     try std.testing.expectError(error.StaleCustody, pool.checkAttached(first, .{ .model = first_binding }));
@@ -922,6 +924,7 @@ test "custody attach consumes one permit only after validating its reservation" 
     try std.testing.expect(pool.reserve() == null);
     try std.testing.expectEqual(@as(usize, 2), pool.occupied());
     var permit = attempt.DispatchPermit{ .binding = .{
+        .session = "abcdef".*,
         .turn_id = 1,
         .operation_id = 1,
         .attempt_ordinal = 1,
@@ -932,6 +935,7 @@ test "custody attach consumes one permit only after validating its reservation" 
     try pool.checkReserved(second);
     try std.testing.expect(!permit.available);
     var fresh = attempt.DispatchPermit{ .binding = .{
+        .session = "abcdef".*,
         .turn_id = 9,
         .operation_id = 9,
         .attempt_ordinal = 9,
@@ -943,6 +947,7 @@ test "custody attach consumes one permit only after validating its reservation" 
     try pool.checkFree(second);
 
     var next_permit = attempt.DispatchPermit{ .binding = .{
+        .session = "abcdef".*,
         .turn_id = 2,
         .operation_id = 2,
         .attempt_ordinal = 1,
@@ -973,6 +978,7 @@ test "unused reservation returns without an Attempt binding" {
     const token = pool.reserve().?;
     try pool.checkReserved(token);
     try std.testing.expectError(error.InvalidCustodyTransition, pool.checkAttached(token, .{ .model = .{
+        .session = "abcdef".*,
         .turn_id = 1,
         .operation_id = 1,
         .attempt_ordinal = 1,
@@ -991,6 +997,7 @@ test "model and Action Attempt bindings cannot cross custody paths" {
     var pool = CustodyPool.initialize(&records);
     const model_token = pool.reserve().?;
     var model_permit = attempt.DispatchPermit{ .binding = .{
+        .session = "abcdef".*,
         .turn_id = 1,
         .operation_id = 2,
         .attempt_ordinal = 3,
@@ -1001,6 +1008,7 @@ test "model and Action Attempt bindings cannot cross custody paths" {
     try std.testing.expectError(
         error.CustodyDetached,
         pool.checkAttached(model_token, .{ .action = .{
+            .session = "abcdef".*,
             .turn_id = 1,
             .parent_operation_id = 2,
             .action_id = 4,
@@ -1009,6 +1017,7 @@ test "model and Action Attempt bindings cannot cross custody paths" {
 
     const action_token = pool.reserve().?;
     var action_permit = attempt.ActionDispatchPermit{ .binding = .{
+        .session = "abcdef".*,
         .turn_id = 1,
         .parent_operation_id = 2,
         .action_id = 4,
@@ -1052,6 +1061,7 @@ test "model launch authority requires every identity field" {
     var pool = CustodyPool.initialize(&records);
     const token = pool.reserve().?;
     var permit = attempt.DispatchPermit{ .binding = .{
+        .session = "abcdef".*,
         .turn_id = 7,
         .operation_id = 8,
         .attempt_ordinal = 9,
@@ -1059,9 +1069,10 @@ test "model launch authority requires every identity field" {
     const binding = try pool.attach(token, &permit);
 
     const variants = [_]attempt.AttemptBinding{
-        .{ .turn_id = 70, .operation_id = 8, .attempt_ordinal = 9 },
-        .{ .turn_id = 7, .operation_id = 80, .attempt_ordinal = 9 },
-        .{ .turn_id = 7, .operation_id = 8, .attempt_ordinal = 90 },
+        .{ .session = "bcdefg".*, .turn_id = 7, .operation_id = 8, .attempt_ordinal = 9 },
+        .{ .session = "abcdef".*, .turn_id = 70, .operation_id = 8, .attempt_ordinal = 9 },
+        .{ .session = "abcdef".*, .turn_id = 7, .operation_id = 80, .attempt_ordinal = 9 },
+        .{ .session = "abcdef".*, .turn_id = 7, .operation_id = 8, .attempt_ordinal = 90 },
     };
     for (variants) |mismatch| {
         try std.testing.expectError(error.ForeignLaunchAuthority, pool.consumeLaunchAuthority(token, .{ .model = mismatch }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null));
@@ -1080,6 +1091,7 @@ test "action launch authority requires every identity field including turn" {
     var pool = CustodyPool.initialize(&records);
     const token = pool.reserve().?;
     var permit = attempt.ActionDispatchPermit{ .binding = .{
+        .session = "abcdef".*,
         .turn_id = 7,
         .parent_operation_id = 8,
         .action_id = 9,
@@ -1087,9 +1099,10 @@ test "action launch authority requires every identity field including turn" {
     const binding = try pool.attach(token, &permit);
 
     const variants = [_]attempt.ActionAttemptBinding{
-        .{ .turn_id = 70, .parent_operation_id = 8, .action_id = 9 },
-        .{ .turn_id = 7, .parent_operation_id = 80, .action_id = 9 },
-        .{ .turn_id = 7, .parent_operation_id = 8, .action_id = 90 },
+        .{ .session = "bcdefg".*, .turn_id = 7, .parent_operation_id = 8, .action_id = 9 },
+        .{ .session = "abcdef".*, .turn_id = 70, .parent_operation_id = 8, .action_id = 9 },
+        .{ .session = "abcdef".*, .turn_id = 7, .parent_operation_id = 80, .action_id = 9 },
+        .{ .session = "abcdef".*, .turn_id = 7, .parent_operation_id = 8, .action_id = 90 },
     };
     for (variants) |mismatch| {
         try std.testing.expectError(error.ForeignLaunchAuthority, pool.consumeLaunchAuthority(token, .{ .action = mismatch }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null));
@@ -1105,6 +1118,7 @@ test "action launch authority requires every identity field including turn" {
     try std.testing.expectError(
         error.ForeignLaunchAuthority,
         pool.checkDetached(token, .{ .action = .{
+            .session = "abcdef".*,
             .turn_id = 7,
             .parent_operation_id = 8,
             .action_id = 90,
@@ -1112,7 +1126,7 @@ test "action launch authority requires every identity field including turn" {
     );
     try std.testing.expectError(
         error.CustodyDetached,
-        pool.checkDetached(token, .{ .model = .{ .turn_id = 7, .operation_id = 8, .attempt_ordinal = 10 } }),
+        pool.checkDetached(token, .{ .model = .{ .session = "abcdef".*, .turn_id = 7, .operation_id = 8, .attempt_ordinal = 10 } }),
     );
     try pool.checkDetached(token, .{ .action = binding });
     try pool.cleanupComplete(token);
@@ -1123,6 +1137,7 @@ test "detached custody rejects reuse until cleanup completes" {
     var pool = CustodyPool.initialize(&records);
     const token = pool.reserve().?;
     var permit = attempt.DispatchPermit{ .binding = .{
+        .session = "abcdef".*,
         .turn_id = 1,
         .operation_id = 1,
         .attempt_ordinal = 1,
@@ -1133,6 +1148,7 @@ test "detached custody rejects reuse until cleanup completes" {
     try std.testing.expectEqual(@as(usize, 1), pool.occupied());
     try std.testing.expect(pool.reserve() == null);
     var late_permit = attempt.DispatchPermit{ .binding = .{
+        .session = "abcdef".*,
         .turn_id = 2,
         .operation_id = 2,
         .attempt_ordinal = 2,
@@ -1155,7 +1171,7 @@ test "bounded custody sequences preserve invariants after every operation" {
         var pool = CustodyPool.initialize(&records);
         const token = pool.reserve().?;
         try pool.checkReserved(token);
-        var permit = attempt.DispatchPermit{ .binding = .{ .turn_id = 1, .operation_id = 1, .attempt_ordinal = 1 } };
+        var permit = attempt.DispatchPermit{ .binding = .{ .session = "abcdef".*, .turn_id = 1, .operation_id = 1, .attempt_ordinal = 1 } };
         const binding = try pool.attach(token, &permit);
         try pool.checkAttached(token, .{ .model = binding });
         try std.testing.expect(pool.canClaimTerminalDelivery(token));
@@ -1177,7 +1193,7 @@ test "bounded custody sequences preserve invariants after every operation" {
         try pool.checkReserved(token);
         try pool.releaseUnused(token);
         try pool.checkFree(token);
-        var permit = attempt.DispatchPermit{ .binding = .{ .turn_id = 2, .operation_id = 2, .attempt_ordinal = 2 } };
+        var permit = attempt.DispatchPermit{ .binding = .{ .session = "abcdef".*, .turn_id = 2, .operation_id = 2, .attempt_ordinal = 2 } };
         try std.testing.expectError(error.InvalidCustodyTransition, pool.attach(token, &permit));
         try std.testing.expect(permit.available);
         try pool.checkFree(token);
@@ -1186,7 +1202,7 @@ test "bounded custody sequences preserve invariants after every operation" {
         var records: [1]CustodyRecord = @splat(.{});
         var pool = CustodyPool.initialize(&records);
         const first = pool.reserve().?;
-        var first_permit = attempt.DispatchPermit{ .binding = .{ .turn_id = 3, .operation_id = 3, .attempt_ordinal = 3 } };
+        var first_permit = attempt.DispatchPermit{ .binding = .{ .session = "abcdef".*, .turn_id = 3, .operation_id = 3, .attempt_ordinal = 3 } };
         const first_binding = try pool.attach(first, &first_permit);
         try pool.consumeLaunchAuthority(first, .{ .model = first_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null);
         try std.testing.expectError(error.DispatchPermitConsumed, pool.consumeLaunchAuthority(first, .{ .model = first_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null));
@@ -1199,7 +1215,7 @@ test "bounded custody sequences preserve invariants after every operation" {
         try std.testing.expectEqual(first.index, second.index);
         try std.testing.expectError(error.StaleCustody, pool.attach(first, &first_permit));
         try pool.checkReserved(second);
-        var second_permit = attempt.DispatchPermit{ .binding = .{ .turn_id = 4, .operation_id = 4, .attempt_ordinal = 4 } };
+        var second_permit = attempt.DispatchPermit{ .binding = .{ .session = "abcdef".*, .turn_id = 4, .operation_id = 4, .attempt_ordinal = 4 } };
         const second_binding = try pool.attach(second, &second_permit);
         try pool.checkAttached(second, .{ .model = second_binding });
         try pool.detach(second);
@@ -1210,11 +1226,11 @@ test "bounded custody sequences preserve invariants after every operation" {
         var pool = CustodyPool.initialize(&records);
         const first = pool.reserve().?;
         const second = pool.reserve().?;
-        var first_permit = attempt.DispatchPermit{ .binding = .{ .turn_id = 5, .operation_id = 5, .attempt_ordinal = 5 } };
+        var first_permit = attempt.DispatchPermit{ .binding = .{ .session = "abcdef".*, .turn_id = 5, .operation_id = 5, .attempt_ordinal = 5 } };
         const first_binding = try pool.attach(first, &first_permit);
         try std.testing.expectError(error.DispatchPermitConsumed, pool.attach(second, &first_permit));
         try pool.checkReserved(second);
-        var second_permit = attempt.DispatchPermit{ .binding = .{ .turn_id = 6, .operation_id = 6, .attempt_ordinal = 6 } };
+        var second_permit = attempt.DispatchPermit{ .binding = .{ .session = "abcdef".*, .turn_id = 6, .operation_id = 6, .attempt_ordinal = 6 } };
         const second_binding = try pool.attach(second, &second_permit);
         try pool.checkAttached(first, .{ .model = first_binding });
         try pool.checkAttached(second, .{ .model = second_binding });
@@ -1236,6 +1252,7 @@ test "stale tokens after reuse leave the new owner unchanged" {
     var pool = CustodyPool.initialize(&records);
     const first = pool.reserve().?;
     var first_permit = attempt.DispatchPermit{ .binding = .{
+        .session = "abcdef".*,
         .turn_id = 1,
         .operation_id = 1,
         .attempt_ordinal = 1,
@@ -1250,6 +1267,7 @@ test "stale tokens after reuse leave the new owner unchanged" {
     try std.testing.expectEqual(first.index, second.index);
     try std.testing.expect(first.generation != second.generation);
     var second_permit = attempt.DispatchPermit{ .binding = .{
+        .session = "abcdef".*,
         .turn_id = 2,
         .operation_id = 2,
         .attempt_ordinal = 2,
@@ -1281,6 +1299,7 @@ test "failed reclamation keeps custody occupied until the same owner succeeds" {
     var pool = CustodyPool.initialize(&records);
     const token = pool.reserve().?;
     var permit = attempt.DispatchPermit{ .binding = .{
+        .session = "abcdef".*,
         .turn_id = 1,
         .operation_id = 1,
         .attempt_ordinal = 1,
@@ -1363,7 +1382,7 @@ test "model prepared routes preserve one shot handoff across rejection and reuse
             var records: [1]CustodyRecord = @splat(.{});
             var pool = CustodyPool.initialize(&records);
             const token = pool.reserve().?;
-            var permit = attempt.DispatchPermit{ .binding = .{ .turn_id = 7, .operation_id = 19, .attempt_ordinal = 3 } };
+            var permit = attempt.DispatchPermit{ .binding = .{ .session = "abcdef".*, .turn_id = 7, .operation_id = 19, .attempt_ordinal = 3 } };
             const binding = try pool.attach(token, &permit);
             try std.testing.expectEqual(if (authenticated) ModelDecision.authenticate else .launch, modelDecision(.{ .prepared = .{
                 .authentication_required = authenticated,
@@ -1395,7 +1414,7 @@ test "background promotion keeps its credit and new foreground work waits until 
     var records: [1]CustodyRecord = @splat(.{});
     var pool = CustodyPool.initialize(&records);
     const token = pool.reserve().?;
-    var permit: attempt.ActionDispatchPermit = .{ .binding = .{ .turn_id = 1, .parent_operation_id = 2, .action_id = 3 } };
+    var permit: attempt.ActionDispatchPermit = .{ .binding = .{ .session = "abcdef".*, .turn_id = 1, .parent_operation_id = 2, .action_id = 3 } };
     const binding = try pool.attach(token, &permit);
     try std.testing.expectEqual(@as(usize, 1), pool.held());
     try pool.checkAttached(token, .{ .action = binding });
@@ -1413,7 +1432,7 @@ test "background custody capacity one consumes launch authority once" {
     var pool = CustodyPool.initialize(&records);
     try std.testing.expectEqual(@as(usize, 0), pool.occupied());
     const finite = pool.reserve().?;
-    var permit = attempt.ActionDispatchPermit{ .binding = .{ .turn_id = 1, .parent_operation_id = 2, .action_id = 3 } };
+    var permit = attempt.ActionDispatchPermit{ .binding = .{ .session = "abcdef".*, .turn_id = 1, .parent_operation_id = 2, .action_id = 3 } };
     const binding = try pool.attach(finite, &permit);
     try pool.consumeLaunchAuthority(finite, .{ .action = binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null);
     try std.testing.expectError(error.DispatchPermitConsumed, pool.consumeLaunchAuthority(finite, .{ .action = binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null));
@@ -1431,7 +1450,7 @@ test "dispatch capacity reflects shared custody through detached cleanup" {
     const token = pool.reserve().?;
     try std.testing.expect(!pool.dispatchCapacity(true).hasCredit());
     try std.testing.expect(!pool.dispatchCapacity(true).includesMcp());
-    var permit = attempt.DispatchPermit{ .binding = .{ .turn_id = 1, .operation_id = 2, .attempt_ordinal = 1 } };
+    var permit = attempt.DispatchPermit{ .binding = .{ .session = "abcdef".*, .turn_id = 1, .operation_id = 2, .attempt_ordinal = 1 } };
     _ = try pool.attach(token, &permit);
     try pool.detach(token);
     try std.testing.expect(!pool.dispatchCapacity(true).hasCredit());
@@ -1460,9 +1479,9 @@ test "automatic background threshold covers launch timing terminal custody and r
         var records: [2]CustodyRecord = @splat(.{});
         var pool = CustodyPool.initialize(&records);
         const token = pool.reserve().?;
-        const action: attempt.ActionAttemptBinding = .{ .turn_id = 1, .parent_operation_id = 2, .action_id = 3 };
+        const action: attempt.ActionAttemptBinding = .{ .session = "abcdef".*, .turn_id = 1, .parent_operation_id = 2, .action_id = 3 };
         if (state == .model) {
-            var permit: attempt.DispatchPermit = .{ .binding = .{ .turn_id = 1, .operation_id = 2, .attempt_ordinal = 1 } };
+            var permit: attempt.DispatchPermit = .{ .binding = .{ .session = "abcdef".*, .turn_id = 1, .operation_id = 2, .attempt_ordinal = 1 } };
             _ = try pool.attach(token, &permit);
             try pool.consumeLaunchAuthority(token, .{ .model = permit.binding }, start, 30_000);
         } else {
@@ -1494,7 +1513,7 @@ test "background checks come due in due order, whatever the launch order, record
     var tokens: [5]CustodyToken = undefined;
     for (&tokens, 0..) |*token, i| {
         token.* = pool.reserve().?;
-        var permit: attempt.ActionDispatchPermit = .{ .binding = .{ .turn_id = 1, .parent_operation_id = 2, .action_id = i } };
+        var permit: attempt.ActionDispatchPermit = .{ .binding = .{ .session = "abcdef".*, .turn_id = 1, .parent_operation_id = 2, .action_id = i } };
         _ = try pool.attach(token.*, &permit);
     }
     const at = struct {
@@ -1504,7 +1523,7 @@ test "background checks come due in due order, whatever the launch order, record
     }.ms;
     const launches = [_]struct { index: usize, after: ?u64 }{ .{ .index = 3, .after = 100 }, .{ .index = 1, .after = 100 }, .{ .index = 4, .after = null }, .{ .index = 0, .after = 20 }, .{ .index = 2, .after = 100 } };
     for (launches, 0..) |launch, order| {
-        try pool.consumeLaunchAuthority(tokens[launch.index], .{ .action = .{ .turn_id = 1, .parent_operation_id = 2, .action_id = launch.index } }, at(@intCast(order * 10)), launch.after);
+        try pool.consumeLaunchAuthority(tokens[launch.index], .{ .action = .{ .session = "abcdef".*, .turn_id = 1, .parent_operation_id = 2, .action_id = launch.index } }, at(@intCast(order * 10)), launch.after);
     }
     try std.testing.expect(pool.claimTerminalDelivery(tokens[1]));
     try std.testing.expect(pool.nextBackgroundDue(at(49)) == null);
@@ -1522,7 +1541,7 @@ test "interrupt regression: Message watches cover every running Action once per 
     var tokens: [3]CustodyToken = undefined;
     for (&tokens, 0..) |*token, i| {
         token.* = pool.reserve().?;
-        var permit: attempt.ActionDispatchPermit = .{ .binding = .{ .turn_id = 1, .parent_operation_id = 2, .action_id = i + 1 } };
+        var permit: attempt.ActionDispatchPermit = .{ .binding = .{ .session = "abcdef".*, .turn_id = 1, .parent_operation_id = 2, .action_id = i + 1 } };
         _ = try pool.attach(token.*, &permit);
         if (i < 2) try pool.watchMessages(token.*, .{ .cutoff = 7, .session = "abcdef".*, .generation = 4 });
     }

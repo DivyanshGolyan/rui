@@ -14,7 +14,6 @@ const output_decode = @import("../output_decode.zig");
 const retry_policy = @import("../retry_policy.zig");
 const change_ring = @import("../change_ring.zig");
 const store_core = @import("Store.zig");
-const store_access = @import("access.zig");
 const transition = @import("transition.zig");
 const rsql = @import("rsql.zig");
 const Store = store_core.Store;
@@ -23,13 +22,9 @@ const command_domain = @import("domain/command.zig");
 const configuration_domain = @import("domain/configuration.zig");
 const content_domain = @import("domain/content.zig");
 const historical_domain = @import("domain/historical.zig");
-const history_floor_domain = @import("domain/history_floor.zig");
 const model_admission_domain = @import("domain/model_admission.zig");
 const model_settlement_domain = @import("domain/model_settlement.zig");
-const reads_domain = @import("domain/reads.zig");
 const report_domain = @import("domain/report.zig");
-const session_list_read_domain = @import("domain/session_list_read.zig");
-const session_report_read_domain = @import("domain/session_report_read.zig");
 const session_list_reply = @import("../session_list_reply.zig");
 const store_schema = @import("schema.zig");
 const sqlite = @import("sqlite.zig");
@@ -152,8 +147,6 @@ const testing_digests = blk: {
 pub const testing_tool_set: tool_defs.HostToolSet = .{ .records = &testing_records, .digests = &testing_digests };
 
 const testingStoreToolSet = store_testing.testingStoreToolSet;
-const testingStore = store_testing.testingSqliteStore;
-
 pub fn createMaximumCanonicalStore(tmp: *std.testing.TmpDir, path_buffer: []u8) ![]const u8 {
     var root_buffer: [protocol.max_store_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];

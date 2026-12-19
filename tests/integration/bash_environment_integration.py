@@ -3,7 +3,6 @@ import http.server
 from contextlib import ExitStack
 import json
 import os
-import pathlib
 import re
 import shutil
 import os_semantics

@@ -8,7 +8,7 @@ import textwrap
 import unittest
 
 from release_numbers import (BASELINE, STEPS, STEPS_OWNER, check_clause_lint, check_clause_message, exact_stack_base,
-                             format_source, git,
+                             format_source,
                              main_base, migration_steps, stack_bases, quoted_check_needles, released_tag, schema_version,
                              touches_mysql_migration)
 

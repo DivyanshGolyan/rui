@@ -15,22 +15,31 @@ pub const Unit = struct {
     };
 
     pub const Event = union(enum) {
-        own: *const Id,
-        cohort: Cohort,
-        fixture,
+        created: *const Id,
+        discovered: *const Id,
         reset,
     };
 
+    pub fn init(owner: Owner) Unit {
+        return switch (owner) {
+            .session => |ref| first: {
+                var unit: Unit = .{ .count = 1 };
+                unit.owned[0] = ref;
+                break :first unit;
+            },
+            .host => .{},
+            .fixture => .{ .fixture = true },
+        };
+    }
+
     pub fn on(unit: *Unit, event: Event) void {
         switch (event) {
-            .own => |ref| {
+            .created, .discovered => |ref| {
                 for (unit.owned[0..unit.count]) |*known| if (std.mem.eql(u8, known, ref)) return;
                 if (unit.count == max_owned) @panic("a unit owns at most max_owned Sessions");
                 unit.owned[unit.count] = ref.*;
                 unit.count += 1;
             },
-            .cohort => |cohort| unit.cohort = cohort,
-            .fixture => unit.fixture = true,
             .reset => unit.* = .{},
         }
     }
@@ -49,7 +58,6 @@ pub const Unit = struct {
 pub const Owner = union(enum) {
     host,
     session: Id,
-    chosen,
     fixture,
 };
 
@@ -59,8 +67,8 @@ test "a unit admits the Sessions it owns and those held by its cohort" {
     const c: Id = "cccccc".*;
     var unit: Unit = .{};
     try std.testing.expect(!unit.admits(&a));
-    unit.on(.{ .own = &a });
-    unit.on(.{ .own = &a });
+    unit = .init(.{ .session = a });
+    unit.on(.{ .created = &a });
     try std.testing.expectEqual(1, unit.count);
     try std.testing.expect(unit.admits(&a) and !unit.admits(&b));
     const Members = struct {
@@ -68,7 +76,9 @@ test "a unit admits the Sessions it owns and those held by its cohort" {
             return ref[0] == 'b';
         }
     };
-    unit.on(.{ .cohort = .{ .context = &unit, .holds = Members.holds } });
+    unit.on(.{ .discovered = &b });
+    try std.testing.expect(unit.admits(&b) and !unit.admits(&c));
+    unit = .{ .cohort = .{ .context = &unit, .holds = Members.holds } };
     try std.testing.expect(unit.admits(&b) and !unit.admits(&c));
     unit.on(.reset);
     try std.testing.expect(!unit.admits(&a));

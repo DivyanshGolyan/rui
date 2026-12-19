@@ -26,8 +26,6 @@ const testingContent = shared_fixtures.testingContent;
 const testingHostToolRecords = shared_fixtures.testingHostToolRecords;
 const testingSessionReport = shared_fixtures.testingSessionReport;
 
-const served_builtins = @import("../../protocol.zig").servedBuiltIns(.endpoint);
-
 test "Store admits a wire configuration with schema and app tools between other content ranges" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

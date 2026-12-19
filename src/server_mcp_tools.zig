@@ -87,7 +87,7 @@ fn CallsFor(comptime Manager: type) type {
         }
 
         pub fn admit(self: *Self, parts: action_attempt.Parts, allocator: std.mem.Allocator, io: std.Io, manager: ?*Manager, input: *const store.CoreActionInput) Admission {
-            const call: store.ReadyAction = .{ .action_id = input.binding.action_id, .runner = .core };
+            const call: store.ReadyAction = .{ .session = input.binding.session, .action_id = input.binding.action_id, .runner = .core };
             const service_manager = manager orelse return refuse(parts, call, "MCP management is unavailable on this Host.");
             if (input.arguments.reference.length > settings.max_document_bytes) return refuse(parts, call, "MCP arguments exceed the settings document size limit.");
             const job = allocator.create(Job) catch return .retry_later;
@@ -211,7 +211,7 @@ test "MCP server actions list without approval, require ask for changes and reco
             const input = (try storage.nextCoreWork(capacity)).?.action;
             try std.testing.expectEqual(list, input.tool == .list_mcp_servers);
             if (!list and !ask) {
-                _ = (try storage.admitActionAttempt(.{ .action_id = input.binding.action_id, .runner = .core }, 300_000, .{})).?;
+                _ = (try storage.admitActionAttempt(.{ .session = input.binding.session, .action_id = input.binding.action_id, .runner = .core }, 300_000, .{})).?;
                 try std.testing.expect(try storage.recoverOneUncertainAction(.empty()));
                 try std.testing.expect((try storage.nextCoreWork(capacity)) == null);
                 try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='indeterminate'", .{}));

@@ -436,8 +436,8 @@ pub const SettleTool = struct {
     });
     pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
-    pub fn owner(_: *const SettleTool) transition.Owner {
-        return .chosen;
+    pub fn owner(t: *const SettleTool) transition.Owner {
+        return .{ .session = t.input.binding.session };
     }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct {
@@ -459,15 +459,13 @@ pub const SettleTool = struct {
 
     pub fn step(t: *SettleTool, r: *transition.Round(SettleTool), ran: ?rounds.At) !transition.Next(SettleTool) {
         const at = ran orelse {
-            const binding = t.input.binding;
             const names: action_domain.CoreNames = .of();
-            r.read(action_domain.core_facts, names.args(.{ .action_id = binding.action_id, .parent_operation_id = binding.parent_operation_id, .turn_id = binding.turn_id }), &t.facts);
+            r.read(action_domain.core_facts, names.call(&t.input.binding), &t.facts);
             return .{ .round = .facts };
         };
         switch (at) {
             .facts => {
                 const found = t.facts orelse return error.StaleActionAttemptBinding;
-                r.own(&found.session.ref);
                 if (found.stopped) return .{ .done = false };
                 switch (t.input.captured.*) {
                     .invocation => |bytes| return t.lookupOutcome(r, bytes, true),

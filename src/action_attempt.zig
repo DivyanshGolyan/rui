@@ -213,7 +213,7 @@ pub const Attempt = struct {
     }
 
     pub fn publisher(self: *const Attempt, sender_handle: []const u8) action_publication.Publisher {
-        return .{ .store = self.parts.store, .lifecycle = self.parts.lifecycle, .handle = sender_handle };
+        return .{ .store = self.parts.store, .lifecycle = self.parts.lifecycle, .session = self.binding.session, .handle = sender_handle };
     }
 
     pub fn settle(self: *Attempt, resolution: Resolution) Delivered {

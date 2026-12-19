@@ -4,7 +4,6 @@ const protocol = @import("../../protocol.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const command_domain = @import("../domain/command.zig");
-const historical_domain = @import("../domain/historical.zig");
 const store_testing = @import("../testing.zig");
 const TestingPage = store_testing.TestingPage;
 const ModelInterruptionReply = command_domain.ModelInterruptionReply;

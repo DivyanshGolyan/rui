@@ -903,10 +903,6 @@ pub fn actionToolFromCapture(observed: *const protocol_reply.Current, io: std.Io
     return selection.selected;
 }
 
-pub fn actionTool(requests: client.Requests, store: []const u8, session: []const u8, action: u64, scratch: std.Io.File) !?ActionTool {
-    return actionToolWith(client.SessionReads.selected(requests, store, session), action, scratch);
-}
-
 fn actionToolWith(reads: client.SessionReads, action: u64, scratch: std.Io.File) !?ActionTool {
     const observed = try currentWith(reads, scratch);
     return actionToolFromCapture(&observed, reads.io(), scratch, action);
@@ -920,10 +916,6 @@ pub fn permissionWith(reads: client.SessionReads, action: u64, scratch: std.Io.F
     const tool = try actionToolWith(reads, action, scratch) orelse return false;
     try permissionForToolWith(reads, action, scratch, sink, colour, unicode_script, &tool, workspace);
     return true;
-}
-
-pub fn permissionForTool(requests: client.Requests, store: []const u8, session: []const u8, action: u64, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, tool: *const ActionTool, workspace: []const u8) !void {
-    return permissionForToolWith(client.SessionReads.selected(requests, store, session), action, scratch, sink, colour, unicode_script, tool, workspace);
 }
 
 fn permissionForToolWith(reads: client.SessionReads, action: u64, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, tool: *const ActionTool, workspace: []const u8) !void {
