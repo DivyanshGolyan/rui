@@ -4678,7 +4678,7 @@ fn advancePendingFailure(run: *Run) bool {
         return true;
     }
     if (!pending.floor.ready) {
-        _ = run.shared.store.advanceHistoryFloor(&pending.floor) catch |err| {
+        _ = run.shared.store.advanceHistoryFloorFor(&owner.binding.session, &pending.floor) catch |err| {
             if (err != error.SupersededByControl) run.shared.lifecycle.fenceDispatch("overflow floor preparation", err);
             active.deinit();
             finishCustodyNow(run, slot);

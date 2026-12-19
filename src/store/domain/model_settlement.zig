@@ -179,7 +179,7 @@ pub const ValidatedOutput = struct {
 };
 
 pub fn checkAttempt(self: *Store, binding: AttemptBinding) !ModelOperationKind {
-    return self.queue().run(checkAttemptHeld, self.bind(), .{binding});
+    return self.queue().run(checkAttemptHeld, self.bindTo(&binding.session), .{binding});
 }
 
 fn checkAttemptHeld(lane: *store_core.Lane, binding: AttemptBinding) !ModelOperationKind {
