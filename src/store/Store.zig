@@ -177,6 +177,11 @@ pub const Store = struct {
         return &lanes[store_slice.home(session, lanes.len)];
     }
 
+    pub fn bindToRef(self: *const Store, session: []const u8) *Lane {
+        if (session.len != change_ring.id_bytes) return self.bind();
+        return self.bindTo(session[0..change_ring.id_bytes]);
+    }
+
     pub fn testingLane(self: *Store) *Lane {
         comptime std.debug.assert(@import("builtin").is_test);
         return self.bind();
@@ -2362,7 +2367,7 @@ pub const Store = struct {
 
     pub fn beginHistoryImport(self: *Store, session: []const u8, source: history_import_domain.Source, transcript_version: u32, faults: Faults) !history_import_domain.BeginAnswer {
         if (!source.valid() or transcript_version == 0) return error.InvalidHistoryImport;
-        return self.queue().write(beginHistoryImportHeld, self.bind(), .{ session, source, transcript_version, faults });
+        return self.queue().write(beginHistoryImportHeld, self.bindToRef(session), .{ session, source, transcript_version, faults });
     }
 
     fn beginHistoryImportHeld(lane: *Lane, session: []const u8, source: history_import_domain.Source, transcript_version: u32, faults: Faults) !history_import_domain.BeginAnswer {
@@ -2382,7 +2387,7 @@ pub const Store = struct {
     }
 
     pub fn openImportedOperation(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, faults: Faults) !import_open.Answer {
-        return self.queue().write(openImportedOperationHeld, self.bind(), .{ session, step, tool_set_id, faults });
+        return self.queue().write(openImportedOperationHeld, self.bindToRef(session), .{ session, step, tool_set_id, faults });
     }
 
     fn openImportedOperationHeld(lane: *Lane, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, faults: Faults) !import_open.Answer {
@@ -2391,7 +2396,7 @@ pub const Store = struct {
     }
 
     pub fn openImportedHead(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, first_kept: u64, faults: Faults) !import_open.Answer {
-        return self.queue().write(openImportedHeadHeld, self.bind(), .{ session, step, tool_set_id, first_kept, faults });
+        return self.queue().write(openImportedHeadHeld, self.bindToRef(session), .{ session, step, tool_set_id, first_kept, faults });
     }
 
     fn openImportedHeadHeld(lane: *Lane, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, first_kept: u64, faults: Faults) !import_open.Answer {
@@ -2400,7 +2405,7 @@ pub const Store = struct {
     }
 
     pub fn resolveImportedCall(self: *Store, session: []const u8, step: history_import_domain.Step, call_id: []const u8, recorded: ImportedResult, faults: Faults) !import_result.Answer {
-        return self.queue().write(resolveImportedCallHeld, self.bind(), .{ session, step, call_id, recorded, faults });
+        return self.queue().write(resolveImportedCallHeld, self.bindToRef(session), .{ session, step, call_id, recorded, faults });
     }
 
     fn resolveImportedCallHeld(lane: *Lane, session: []const u8, step: history_import_domain.Step, call_id: []const u8, recorded: ImportedResult, faults: Faults) !import_result.Answer {
