@@ -184,7 +184,7 @@ def composer_ready(screen, x, y):
 
 def composer_empty(screen, y):
     box = composer_box(screen)
-    return box is not None and box.row(y) in ("", PLACEHOLDER)
+    return box is not None and box.row(y) is not None and (not any(box.rows) or box.rows == (PLACEHOLDER,))
 
 
 def chat_footer_row(screen):
