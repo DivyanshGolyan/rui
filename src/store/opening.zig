@@ -4,6 +4,7 @@ const tool_record = @import("../tool_record.zig");
 const tool_set_domain = @import("domain/tool_set.zig");
 const transition = @import("transition.zig");
 const change_ring = @import("../change_ring.zig");
+const rsql = @import("rsql.zig");
 const action = @import("domain/action.zig");
 const head_derivation = @import("domain/head_derivation.zig");
 
@@ -39,6 +40,7 @@ fn retireOneHeld(lane: *store_core.Lane, input: action.RetireOne.Input) !transit
 }
 
 pub fn deriveHeads(self: *Store) !void {
+    if (self.lanes().len > 1) return deriveHeadsByHome(self);
     var derived: head_derivation.CheckHeads.Scratch = undefined;
     var after: change_ring.Id = undefined;
     var checked: []const u8 = "";
@@ -46,6 +48,38 @@ pub fn deriveHeads(self: *Store) !void {
         after = last;
         checked = &after;
     }
+}
+
+fn deriveHeadsByHome(self: *Store) !void {
+    const lanes = self.lanes();
+    var derived: head_derivation.CheckHeads.Scratch = undefined;
+    var page: head_derivation.Page = .{};
+    var selected: [head_derivation.Page.capacity]rsql.SessionHead = undefined;
+    var after: change_ring.Id = undefined;
+    var checked: []const u8 = "";
+    while (true) {
+        try self.queue().write(readPageHeld, self.bind(), .{ checked, &page });
+        if (page.count == 0) return;
+        for (lanes) |*lane| {
+            const heads = page.selectHome(lane.index, @intCast(lanes.len), &selected);
+            if (heads.len == 0) continue;
+            try self.queue().write(deriveSelectedHeld, lane, .{ heads, &derived });
+        }
+        after = page.after() orelse return;
+        checked = &after;
+    }
+}
+
+fn readPageHeld(lane: *store_core.Lane, after: []const u8, page: *head_derivation.Page) !void {
+    const entry = try store_core.enter(lane, .none);
+    defer entry.release();
+    var read: head_derivation.ReadPage = .{ .input = .{ .after = after, .page = page } };
+    return entry.finish(store_core.Ordinary.none, transition.run(&entry, head_derivation.ReadPage, &read, .{}));
+}
+
+fn deriveSelectedHeld(lane: *store_core.Lane, selected: []const rsql.SessionHead, derived: *head_derivation.CheckHeads.Scratch) !void {
+    for (selected) |*head| if (!lane.homes(&head.ref)) return error.SessionOutsideLane;
+    return transition.apply(lane, head_derivation.RepairPage, .{ .selected = selected, .derived = derived }, .{});
 }
 
 fn deriveHeadsHeld(lane: *store_core.Lane, after: []const u8, derived: *head_derivation.CheckHeads.Scratch) !?change_ring.Id {
