@@ -271,8 +271,14 @@ pub fn Receive(comptime Hook: type) type {
         input: Input,
         results: Results = @splat(.empty),
 
-        pub fn owner(_: *const Self) transition.Owner {
-            return .chosen;
+        pub fn cohort(self: *const Self) transition.Cohort {
+            return .{ .context = self, .holds = holds };
+        }
+
+        fn holds(context: *const anyopaque, ref: *const Id) bool {
+            const self: *const Self = @ptrCast(@alignCast(context));
+            for (self.input.keys) |*key| if (std.mem.eql(u8, &key.target, ref)) return true;
+            return false;
         }
 
         pub fn step(self: *Self, r: *transition.Round(Self), ran: ?rounds.At) !transition.Next(Self) {
@@ -285,7 +291,6 @@ pub fn Receive(comptime Hook: type) type {
                 for (keys, 0..) |key, slot| {
                     if (!session_id.valid(&key.sender) or !session_id.valid(&key.target)) return error.CorruptStore;
                     for (keys[0..slot]) |prior| if (std.mem.eql(u8, &key.target, &prior.target)) return error.CorruptStore;
-                    r.own(&key.target);
                     work.keys.add(.{ .slot = slot, .sender = refOf(key.sender), .session = key.target });
                 }
                 r.read(heads, work.keys.args(), &work.rows);
@@ -389,8 +394,14 @@ pub const Forget = struct {
 
     input: Input,
 
-    pub fn owner(_: *const Forget) transition.Owner {
-        return .chosen;
+    pub fn cohort(self: *const Forget) transition.Cohort {
+        return .{ .context = self, .holds = holds };
+    }
+
+    fn holds(context: *const anyopaque, ref: *const Id) bool {
+        const self: *const Forget = @ptrCast(@alignCast(context));
+        for (self.input) |*token| if (std.mem.eql(u8, &token.address.pair.from.ref, ref)) return true;
+        return false;
     }
 
     pub fn step(self: *Forget, r: *transition.Round(Forget), _: ?rounds.At) !transition.Next(Forget) {
@@ -401,7 +412,6 @@ pub const Forget = struct {
         rows.* = .{};
         for (self.input) |*token| {
             const address = &token.address;
-            r.own(&address.pair.from.ref);
             rows.add(.{ .session = address.pair.from.ref, .birth = address.pair.from.id, .target = refOf(address.pair.to.ref), .target_birth = address.pair.to.id, .id = address.id });
         }
         r.write(mark_delivered, rows.args());
@@ -410,3 +420,20 @@ pub const Forget = struct {
 
     pub fn committed(_: *const Forget) void {}
 };
+
+test "mail cohorts admit targets for receipt and senders for cleanup before the first round" {
+    const Unit = @import("../unit.zig").Unit;
+    const a: mail.Birth = .{ .ref = "aaaaaa".*, .id = 1 };
+    const b: mail.Birth = .{ .ref = "bbbbbb".*, .id = 2 };
+    const c: mail.Birth = .{ .ref = "cccccc".*, .id = 3 };
+    const ab: mail.Pair = .{ .from = a, .to = b };
+    const bc: mail.Pair = .{ .from = b, .to = c };
+    var scratch: Scratch = undefined;
+    var hook: void = {};
+    const receive: Receive(void) = .{ .input = .{ .keys = &.{ .of(ab), .of(bc) }, .hook = &hook, .scratch = &scratch } };
+    const forget: Forget = .{ .input = &.{ .{ .address = .{ .pair = ab, .id = 4 } }, .{ .address = .{ .pair = bc, .id = 5 } } } };
+    const targets: Unit = .{ .cohort = receive.cohort() };
+    const senders: Unit = .{ .cohort = forget.cohort() };
+    try std.testing.expect(!targets.admits(&a.ref) and targets.admits(&b.ref) and targets.admits(&c.ref));
+    try std.testing.expect(senders.admits(&a.ref) and senders.admits(&b.ref) and !senders.admits(&c.ref));
+}

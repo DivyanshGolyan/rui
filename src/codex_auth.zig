@@ -11,7 +11,6 @@ const http = @import("http");
 
 pub const issuer = wire.issuer;
 pub const client_id = wire.client_id;
-pub const upstream_pin = "968835997714baaff199cfed5f89a2c65d8ca77d";
 pub const fixture_access_token = policy.fixture_access_token;
 pub const fixture_id_token = policy.fixture_id_token;
 pub const fixture_account_id = policy.fixture_account_id;

@@ -649,7 +649,7 @@ fn runWatch(arena: std.mem.Allocator, case: Case) !Finished {
     try std.testing.expect(calls.any() and calls.contains(selected.action_id));
     try std.testing.expectEqual(@as(usize, 1), parts.custody.occupied());
 
-    if (case.background) try std.testing.expect(storage.backgroundAction(.{ .live_action = selected.action_id }, .{}) == .accepted);
+    if (case.background) try std.testing.expect(storage.backgroundAction(.{ .live_action = .{ .session = selected.session, .action_id = selected.action_id } }, .{}) == .accepted);
     try std.testing.expectEqual(Admission.retry_later, calls.admit(parts, results, selected));
     try std.testing.expectEqual(@as(usize, 1), parts.custody.occupied());
 

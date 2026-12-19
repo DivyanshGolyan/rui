@@ -3,7 +3,6 @@ const tests = @import("../tests.zig");
 const std = @import("std");
 const protocol = @import("../../protocol.zig");
 const store_core = @import("../Store.zig");
-const store_access = @import("../access.zig");
 const Store = store_core.Store;
 const sqlite = @import("../sqlite.zig");
 const store_testing = @import("../testing.zig");

@@ -2,7 +2,6 @@ const std = @import("std");
 const Caps = @import("terminal.zig").Caps;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
-const view = @import("overview_view.zig");
 const widget_style = @import("widget_style.zig");
 const Rule = @import("widgets/Rule.zig");
 const card_box = @import("card_box.zig");

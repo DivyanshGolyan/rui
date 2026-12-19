@@ -24,8 +24,6 @@ const completeMessage = store_testing.completeMessage;
 const settleItemsForTesting = store_testing.settleItemsForTesting;
 const submitTestMessage = store_testing.submitTestMessage;
 
-const served_builtins = @import("../../protocol.zig").servedBuiltIns(.endpoint);
-
 test "explicit null effort resets mixed updates while omitted legacy null remains invalid on a listed model" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

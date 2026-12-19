@@ -2352,7 +2352,7 @@ test "yielded Bash preparation leaves checkpoints free while retaining its descr
         }});
         const location = try database.openActivityContent(&request);
         var input: ActionExecutionInput = .{
-            .binding = .{ .action_id = 11, .parent_operation_id = 1, .turn_id = 1 },
+            .binding = .{ .session = "abcdef".*, .action_id = 11, .parent_operation_id = 1, .turn_id = 1 },
             .session = request.session,
             .sender_handle = .{},
             .runner = .{ .bash = .{ .workspace = .{}, .arguments = .{ .content_id = @intCast(location.content_id), .reference = location.reference } } },

@@ -365,7 +365,7 @@ fn testReadImage(cases: []const TestCase) !void {
                 var stop = try store.testingCompleteSessionStop("image-stop", session.slice());
                 try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             }
-            if (case == .background) try std.testing.expect(storage.backgroundAction(.{ .live_action = selected.action_id }, .{}) == .accepted);
+            if (case == .background) try std.testing.expect(storage.backgroundAction(.{ .live_action = .{ .session = selected.session, .action_id = selected.action_id } }, .{}) == .accepted);
             if (case == .publication) parts.probes.arm(.result_before_commit);
             if (case == .source_io) {
                 var source_io = std.testing.io;

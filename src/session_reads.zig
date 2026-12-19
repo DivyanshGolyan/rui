@@ -385,20 +385,6 @@ fn resultOf(reads: client.SessionReads, call: Key) !?Key {
     return null;
 }
 
-const ContentStaging = struct {
-    io: std.Io,
-    file: std.Io.File,
-    offset: u64 = 0,
-    newlines: u64 = 0,
-    last: u8 = '\n',
-    pub fn feed(self: *@This(), bytes: []const u8) !void {
-        try self.file.writePositionalAll(self.io, bytes, self.offset);
-        self.offset += bytes.len;
-        self.newlines += std.mem.count(u8, bytes, "\n");
-        if (bytes.len != 0) self.last = bytes[bytes.len - 1];
-    }
-};
-
 pub fn scan(raw: *anyopaque, task: *Task) !void {
     return scanWorker(raw, task, false);
 }

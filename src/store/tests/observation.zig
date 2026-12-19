@@ -28,7 +28,7 @@ test "Message request state has one Host precedence rule" {
     try std.testing.expectEqual(protocol.MessageRequestState.queued, observed.requestState().?);
     observed.kind.message.?.work.?.state = .{ .approval = .{ .since = 2 } };
     try std.testing.expectEqual(protocol.MessageRequestState.waiting_for_permission, observed.requestState().?);
-    const binding: AttemptBinding = .{ .turn_id = 3, .operation_id = 4, .attempt_ordinal = 1 };
+    const binding: AttemptBinding = .{ .session = "abcdef".*, .turn_id = 3, .operation_id = 4, .attempt_ordinal = 1 };
     observed.kind.message.?.queue.?.state = .{ .processing = binding };
     try std.testing.expectEqual(protocol.MessageRequestState.waiting_for_permission, observed.requestState().?);
     observed.kind.message.?.work.?.state = .{ .working = .{ .since = 3 } };

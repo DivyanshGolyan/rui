@@ -688,6 +688,11 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             a.resumable = entry.lane.engine.batches();
         }
 
+        pub fn initUnit(a: *Self, entry: *const store_core.Entry, unit: Unit) void {
+            a.initResumable(entry);
+            a.unit = unit;
+        }
+
         pub fn reserveWidePass(a: *Self) void {
             comptime std.debug.assert(mode == .settlement);
             if (a.resumable) a.expand(wide_capacity);
@@ -860,15 +865,8 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         pub fn created(a: *Self, head: rsql.SessionHead, state: session_state.State) void {
             comptime std.debug.assert(!reads_only and mode != .single);
+            a.unit.on(.{ .created = &head.ref });
             a.heads_read.?.created(&head.ref, state);
-        }
-
-        pub fn own(a: *Self, ref: *const change_ring.Id) void {
-            a.unit.on(.{ .own = ref });
-        }
-
-        pub fn ownCohort(a: *Self, cohort: Unit.Cohort) void {
-            a.unit.on(.{ .cohort = cohort });
         }
 
         fn sessionsOf(value: anytype) [sessionCount(@TypeOf(value.*))]*const change_ring.Id {
@@ -1892,9 +1890,9 @@ test "SH-205 the set head write and record_state save the same Session claim" {
             const lane = self.testingLane();
             const entry = try store_core.enter(lane, .none);
             defer entry.release();
-            var writer: Access(.single, error{SetCountMiss}) = .open(&entry);
+            var writer: Access(.single, error{SetCountMiss}) = undefined;
+            writer.initUnit(&entry, .init(.{ .session = claim.head.ref }));
             defer writer.deinit();
-            writer.own(&claim.head.ref);
             var list: S.Args.Buffer = .{};
             if (change) |row| {
                 var heads: rsql.HeadsRead = .{};
@@ -1938,7 +1936,7 @@ test "a write names its Session outside the unit unless the decision owns it, it
     };
     const Row = struct { session: change_ring.Id, ordinal: u64 };
     try std.testing.expectEqualSlices(u8, "aaaaaa", &a.outsider(&pair).?);
-    a.own(&pair.session.ref);
+    a.unit = .init(.{ .session = pair.session.ref });
     try std.testing.expectEqualSlices(u8, "pppppp", &a.outsider(&pair).?);
     try std.testing.expectEqualSlices(u8, "bbbbbb", &a.outsider(&Row{ .session = "bbbbbb".*, .ordinal = 1 }).?);
     var rows: rsql.RowList(Row).Buffer = .{};

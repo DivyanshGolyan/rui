@@ -164,7 +164,7 @@ SELECTOR = "tests/ci/select_tests.py"
 
 
 def module_table(source):
-    constants, table = {}, {}
+    constants = {}
     for node in ast.parse(source).body:
         if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
             value = _Constants(constants).visit(node.value)

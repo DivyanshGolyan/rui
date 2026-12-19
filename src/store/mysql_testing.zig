@@ -306,12 +306,6 @@ fn unlockRoot() void {
     mutex.unlock(std.testing.io);
 }
 
-pub fn storeRawExec(storage: *Store, sql: []const u8) !void {
-    const source = &engineOf(storage.testingLane()).mysql.state.connection;
-    try source.query(sql);
-    try drain(source, null);
-}
-
 pub fn checkMailUpgradeGuards() !void {
     const upgrade = @import("mail_upgrade.zig");
     const sql = upgrade.conversion.mysql;
@@ -456,14 +450,6 @@ fn readField(arena: std.mem.Allocator, len: u32) ![]const u8 {
         else => return error.ProtocolViolation,
     };
     return bytes;
-}
-
-pub fn rawQueryU64(storage: *Store, sql: []const u8) !u64 {
-    mutex.lockUncancelable(std.testing.io);
-    defer mutex.unlock(std.testing.io);
-    try use(storage);
-    try root.query(sql);
-    return readU64(&root);
 }
 
 pub fn plan(storage: *Store, comptime sql: []const u8, args: anytype, out: []u8) ![]const u8 {

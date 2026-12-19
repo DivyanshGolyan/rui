@@ -46,7 +46,6 @@ const sourced_input = @import("sourced_input.zig");
 const skills_domain = @import("skills.zig");
 const skill_reference = @import("../../skill_reference.zig");
 const report_domain = @import("report.zig");
-const session_list_domain = @import("session_list_read.zig");
 const store_schema = @import("../schema.zig");
 const rsql = @import("../rsql.zig");
 const store_access = @import("../access.zig");

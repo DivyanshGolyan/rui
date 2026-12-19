@@ -41,7 +41,6 @@ const store_schema = @import("../schema.zig");
 const rules = @import("../rules/rule.zig");
 const action_domain = @import("action.zig");
 const app_call_domain = @import("app_call.zig");
-const command_domain = @import("command.zig");
 const operation_effort = @import("operation_effort.zig");
 const configuration_domain = @import("configuration.zig");
 const content_domain = @import("content.zig");
@@ -193,7 +192,7 @@ pub noinline fn readAttemptKind(entry: *const store_core.Entry, binding: Attempt
     var a: store_access.Access(.read, error{}) = .open(entry);
     defer a.deinit();
     var found: attempt_standing.Result = undefined;
-    queueAttemptKind(&a, binding, &found);
+    queueAttemptKind(&a, &binding, &found);
     try runOperationRead(&a);
     return attemptKindOf(found, binding);
 }
@@ -201,21 +200,21 @@ pub noinline fn readAttemptKind(entry: *const store_core.Entry, binding: Attempt
 pub const standing_columns = "o.turn_id,o.attempt_ordinal,o.resolution_code IS NOT NULL AS resolved,o.interrupted_by_command_key IS NOT NULL AS interrupted";
 
 pub const attempt_standing = rsql.Read(.{
-    .sql = "SELECT " ++ standing_columns ++ ",o.purpose AS compaction FROM model_call o WHERE o.operation_id=?1",
-    .Args = struct { operation_id: u64 },
+    .sql = "SELECT " ++ standing_columns ++ ",o.purpose AS compaction FROM model_call o WHERE o.operation_id=?1 AND o.session_ref=?2",
+    .Args = struct { operation_id: u64, session: []const u8 },
     .Row = struct { turn_id: i64, attempt_ordinal: i64, resolved: bool, interrupted: bool, compaction: bool },
     .cardinality = .optional,
 });
 
 pub fn attemptKind(a: anytype, binding: AttemptBinding) !ModelOperationKind {
     var found: attempt_standing.Result = undefined;
-    queueAttemptKind(a, binding, &found);
+    queueAttemptKind(a, &binding, &found);
     try runOperationRead(a);
     return attemptKindOf(found, binding);
 }
 
-pub fn queueAttemptKind(a: anytype, binding: AttemptBinding, found: *attempt_standing.Result) void {
-    a.read(attempt_standing, .{ .operation_id = binding.operation_id }, found);
+pub fn queueAttemptKind(a: anytype, binding: *const AttemptBinding, found: *attempt_standing.Result) void {
+    a.read(attempt_standing, .{ .operation_id = binding.operation_id, .session = &binding.session }, found);
 }
 
 pub fn attemptKindOf(found: attempt_standing.Result, binding: AttemptBinding) error{ StaleAttemptBinding, SupersededByControl }!ModelOperationKind {
@@ -245,8 +244,8 @@ const attempt_facts = rsql.Read(.{
         "CASE WHEN ?2 THEN " ++ open_call_sql ++ " ELSE 0 END AS turn_open," ++
         "s.created_seq,s.birth_id,CASE WHEN ?3 THEN " ++ child_domain.Children.countSql("s.session_ref", "s.birth_id") ++ " ELSE 0 END AS child_count," ++
         "CASE WHEN ?4 AND " ++ operation_effort.refusalEligibleSql("o") ++ " THEN o.effort_source_revision END AS refusable_revision " ++
-        "FROM model_call o JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1",
-    .Args = struct { operation_id: u64, closes: bool, context_full: bool = false, refusal: bool = false },
+        "FROM model_call o JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1 AND o.session_ref=?5",
+    .Args = struct { operation_id: u64, closes: bool, context_full: bool = false, refusal: bool = false, session: []const u8 },
     .Row = struct {
         turn_id: i64,
         attempt_ordinal: i64,
@@ -275,8 +274,8 @@ fn currentAttempt(facts: *const attempt_facts.Result, binding: AttemptBinding) e
 const attempt_session = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT " ++ standing_columns ++ "," ++ rsql.session_head_columns ++ " " ++
-        "FROM model_call o JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1",
-    .Args = struct { operation_id: u64 },
+        "FROM model_call o JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1 AND o.session_ref=?2",
+    .Args = struct { operation_id: u64, session: []const u8 },
     .Row = struct { turn_id: i64, attempt_ordinal: i64, resolved: bool, interrupted: bool, session: rsql.SessionHead },
     .cardinality = .optional,
 });
@@ -284,8 +283,8 @@ const attempt_session = rsql.Read(.{
 pub const AttemptSession = struct {
     found: attempt_session.Result = undefined,
 
-    pub fn queue(read: *AttemptSession, r: anytype, binding: AttemptBinding) void {
-        r.read(attempt_session, .{ .operation_id = binding.operation_id }, &read.found);
+    pub fn queue(read: *AttemptSession, r: anytype, binding: *const AttemptBinding) void {
+        r.read(attempt_session, .{ .operation_id = binding.operation_id, .session = &binding.session }, &read.found);
     }
 
     pub fn session(read: *const AttemptSession, binding: AttemptBinding) !rsql.SessionHead {
@@ -296,9 +295,9 @@ pub const AttemptSession = struct {
 };
 
 pub const SupersedingControls = rsql.Read(.{
-    .sql = "SELECT k.id,o.turn_id,o.attempt_ordinal,o.interrupted_by_command_key FROM @rows(?1) k JOIN model_call o ON o.operation_id=k.operation_id " ++
+    .sql = "SELECT k.id,o.turn_id,o.attempt_ordinal,o.interrupted_by_command_key FROM @rows(?1) k JOIN model_call o ON o.operation_id=k.operation_id AND o.session_ref=k.session " ++
         "WHERE o.interrupted_by_command_key IS NOT NULL",
-    .Args = rsql.RowListOf(struct { id: u64, operation_id: u64 }, @import("action.zig").superseded_keys),
+    .Args = rsql.RowListOf(struct { id: u64, operation_id: u64, session: change_ring.Id }, @import("action.zig").superseded_keys),
     .Row = struct { id: u64, turn_id: i64, attempt_ordinal: i64, interrupted_by_command_key: Bounded(idempotency_key.max_bytes) },
     .cardinality = .each,
 });
@@ -310,7 +309,7 @@ pub fn supersededAttempt(row: *const SupersedingControls.Row, binding: AttemptBi
 
 pub fn operationSupersededByControl(a: anytype, binding: AttemptBinding) !?SupersedingControl {
     var keys: SupersedingControls.Args.Buffer = .{};
-    keys.add(.{ .id = 0, .operation_id = binding.operation_id });
+    keys.add(.{ .id = 0, .session = binding.session, .operation_id = binding.operation_id });
     var model = [_]SupersededModel{.{ .binding = binding, .session = null }};
     var found: Found(SupersedingControls.Row, SupersededModel) = .{ .candidates = &model };
     a.readEach(SupersedingControls, keys.args(), 1, &found);
@@ -333,8 +332,8 @@ pub const ClaimAuthRefresh = struct {
     pub const rounds = transition.rounds(.{ .facts = .{ .always, error.OperationReadFailed } });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
-    pub fn owner(_: *const ClaimAuthRefresh) transition.Owner {
-        return .chosen;
+    pub fn owner(t: *const ClaimAuthRefresh) transition.Owner {
+        return .{ .session = t.input.binding.session };
     }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { binding: AttemptBinding, evidence: Evidence };
@@ -349,11 +348,10 @@ pub const ClaimAuthRefresh = struct {
     pub fn step(t: *ClaimAuthRefresh, r: *transition.Round(ClaimAuthRefresh), ran: ?rounds.At) !transition.Next(ClaimAuthRefresh) {
         const binding = t.input.binding;
         if (ran == null) {
-            r.read(attempt_facts, .{ .operation_id = binding.operation_id, .closes = false }, &t.facts);
+            r.read(attempt_facts, .{ .operation_id = binding.operation_id, .session = &t.input.binding.session, .closes = false }, &t.facts);
             return .{ .round = .facts };
         }
         const row = try currentAttempt(&t.facts, binding);
-        r.own(&row.session.ref);
         if (row.retry_waiting or row.refresh_claimed or retry_policy.isFinal(binding.attempt_ordinal)) return .{ .done = false };
         r.write(claim_auth_refresh, .{ .operation_id = binding.operation_id, .attempt_ordinal = binding.attempt_ordinal, .session = row.session });
         facts_writer.queueModel(r, row.session, row.created_seq.get(), binding, .claim, t.input.evidence, null);
@@ -451,8 +449,8 @@ pub const SettleFailure = struct {
     });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
-    pub fn owner(_: *const SettleFailure) transition.Owner {
-        return .chosen;
+    pub fn owner(t: *const SettleFailure) transition.Owner {
+        return .{ .session = t.input.binding.session };
     }
     pub const begin: ?rounds.At = .refusal;
     pub const Input = struct {
@@ -483,7 +481,7 @@ pub const SettleFailure = struct {
         const binding = t.input.binding;
         const at = ran orelse {
             if (t.input.disposition.* != .effort_change_refused) return t.queueFacts(r);
-            r.read(attempt_facts, .{ .operation_id = binding.operation_id, .closes = false, .refusal = true }, &t.facts);
+            r.read(attempt_facts, .{ .operation_id = binding.operation_id, .session = &t.input.binding.session, .closes = false, .refusal = true }, &t.facts);
             return .{ .round = .refusal };
         };
         switch (at) {
@@ -518,7 +516,7 @@ pub const SettleFailure = struct {
         const reading = t.settling().reading(binding.attempt_ordinal, t.input.failure.code());
         if (reading.draws_random) t.input.io.random(std.mem.asBytes(&t.retry_random));
         if (reading.closes) t.content = .of(t.input.failure);
-        r.read(attempt_facts, .{ .operation_id = binding.operation_id, .closes = reading.closes, .context_full = reading.counts_children }, &t.facts);
+        r.read(attempt_facts, .{ .operation_id = binding.operation_id, .session = &t.input.binding.session, .closes = reading.closes, .context_full = reading.counts_children }, &t.facts);
         t.content.lookup(r);
         return .{ .round = .facts };
     }
@@ -530,7 +528,6 @@ pub const SettleFailure = struct {
         const code = failure.code();
         const row = try currentAttempt(&t.facts, binding);
         const session = row.session;
-        r.own(&session.ref);
         if (row.retry_waiting) return error.StaleAttemptBinding;
         var retry_due_ms: ?u64 = null;
         switch (try t.settling().settle(code, .{
@@ -627,9 +624,7 @@ pub const RecoverExhausted = struct {
     pub const rounds = transition.rounds(.{ .scan = .{ .always, error.RetryRecoveryFailed } });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
-    pub fn owner(_: *const RecoverExhausted) transition.Owner {
-        return .chosen;
-    }
+    pub const scans_sessions = true;
     pub const begin: ?rounds.At = null;
     pub const Input = struct { active: ActiveOperationFilter };
     pub const Result = bool;
@@ -647,10 +642,11 @@ pub const RecoverExhausted = struct {
             return .{ .round = .scan };
         }
         const chosen = t.choice.chosen orelse return .{ .done = false };
-        r.own(&chosen.session.ref);
+        r.discovered(&chosen.session.ref);
         if (!chosen.turn_open) return error.SelectionChanged;
         try resolve_exhausted.queue(r, .{ .operation_id = chosen.operation_id.get(), .session = chosen.session });
         facts_writer.queueModel(r, chosen.session, chosen.created_seq.get(), .{
+            .session = chosen.session.ref,
             .turn_id = chosen.turn_id.get(),
             .operation_id = chosen.operation_id.get(),
             .attempt_ordinal = retry_policy.maximum_attempts,
@@ -787,8 +783,8 @@ fn SettleFacts(comptime offered: bool) type {
             "s_state.history_entry_bytes,s_state.history_entry_parts,s_state.history_item_bytes,s_state.history_result_bytes,s_state.history_result_parts " ++
             "FROM model_call o LEFT JOIN session_revision r ON r.session_ref=o.session_ref AND r.revision=o.settings_revision " ++
             "LEFT JOIN tool_set offered ON offered.tool_set_id=o.tool_set_id " ++
-            "JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1",
-        .Args = struct { operation_id: u64 },
+            "JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1 AND o.session_ref=?2",
+        .Args = struct { operation_id: u64, session: []const u8 },
         .Row = SettleFactsRow,
         .cardinality = .optional,
     });
@@ -1546,8 +1542,8 @@ pub const SettleSuccess = struct {
     });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
-    pub fn owner(_: *const SettleSuccess) transition.Owner {
-        return .chosen;
+    pub fn owner(t: *const SettleSuccess) transition.Owner {
+        return .{ .session = t.input.binding.session };
     }
     pub const pass: transition.Pass = .wide;
     pub const begin: ?rounds.At = .facts;
@@ -1604,8 +1600,8 @@ pub const SettleSuccess = struct {
         t.facts = batch.settleFacts(&t.input.scratch.workspace);
         if (t.input.bashOffer()) |offer| {
             t.facts.workspace = offer.workspace();
-            r.readInto(settle_facts_offered, .{ .operation_id = operation_id }, &t.facts, &t.found);
-        } else r.readInto(settle_facts, .{ .operation_id = operation_id }, &t.facts, &t.found);
+            r.readInto(settle_facts_offered, .{ .operation_id = operation_id, .session = &t.input.binding.session }, &t.facts, &t.found);
+        } else r.readInto(settle_facts, .{ .operation_id = operation_id, .session = &t.input.binding.session }, &t.facts, &t.found);
         if (t.input.imported) |item| item.step.queueNext(r, item.session, &t.import_next);
         if (t.input.faults.settlement_trace) |trace| if (r.transactionOpen()) trace.mark(.transaction_active);
         if (t.input.output.call_count != 0) {
@@ -1622,7 +1618,6 @@ pub const SettleSuccess = struct {
         const binding = t.input.binding;
         if (!t.found.get()) return error.StaleAttemptBinding;
         try attemptStanding(&t.facts, binding);
-        r.own(&t.facts.session.ref);
         const row = &t.facts;
         const batch = t.input.batch;
         batch.offered_names = try offeredNames(row.tool_detail.bytes[0..row.tool_detail.len]);
@@ -2047,6 +2042,7 @@ const Settlement = struct {
         if (offer) |bash| {
             const arguments = FieldCertificate.read(&call.field_metadata, @backingInt(tool_proposal.Field.arguments));
             const launch = try action_domain.BashLaunch.of(.{
+                .session = s.binding.session,
                 .turn_id = s.binding.turn_id,
                 .parent_operation_id = s.binding.operation_id,
                 .action_id = action_id,
@@ -2684,14 +2680,14 @@ pub fn scan(a: anytype, controls: *const change_ring.Controls, models: []Superse
         var model_found: Found(SupersedingControls.Row, SupersededModel) = .{ .candidates = models };
         model_next = gather(controls, models, model_next, &model_keys, struct {
             fn key(id: usize, model: *const SupersededModel) SupersedingControls.Args.Row {
-                return .{ .id = id, .operation_id = model.binding.operation_id };
+                return .{ .id = id, .session = model.binding.session, .operation_id = model.binding.operation_id };
             }
         }.key);
         var bash_keys: action_domain.SupersedingStops.Args.Buffer = .{};
         var bash_found: Found(action_domain.SupersedingStops.Row, SupersededBash) = .{ .candidates = bashes };
         bash_next = gather(controls, bashes, bash_next, &bash_keys, struct {
             fn key(id: usize, bash: *const SupersededBash) action_domain.SupersedingStops.Args.Row {
-                return .{ .id = id, .action_id = bash.binding.action_id, .parent_operation_id = bash.binding.parent_operation_id };
+                return .{ .id = id, .session = bash.binding.session, .action_id = bash.binding.action_id, .parent_operation_id = bash.binding.parent_operation_id };
             }
         }.key);
         if (model_keys.count != 0) a.readEach(SupersedingControls, model_keys.args(), model_keys.count, &model_found);

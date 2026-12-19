@@ -1,9 +1,8 @@
 import ast
-import io
 import json
 import re
 import os
-from contextlib import ExitStack, redirect_stderr
+from contextlib import ExitStack
 from pathlib import Path
 import signal
 import shutil
@@ -21,8 +20,8 @@ import fixture_reach
 from dependency_replay import sqlite_bump, with_entry
 from select_tests import (ACCEPTANCE_INPUTS, BOOTSTRAP_INPUTS, BUILD_HUB, BUILD_MODULES, CACHE_POLICY, CHECK_COVERS, CI_RUNNABLE, CONTENT_RULES, DEPENDENCY_MANIFEST, DIAGNOSTIC_INTEGRATIONS, FIXTURES, ci_policy, documentation, PR_UNIT_ROOTS, changed_dependencies, dependency_entries, LIVE_POSTGRES_TARGETS, LIVE_RULES,
                           POLICY_SELF_CHECKS, RENDERER_HARNESSES, ROOT, RULES, SCREEN_TARGETS, SETUP_PARTS, TEST_CODE, UNIT_ROOTS, Graph, covers, execution_batches, matches, select,
-                          setup_requirements, tree_graph, uses_live_mysql, live_mysql_suites, mysql_provisioning, normalize, tooling)
-from select_tests import BROAD, DIRECT, EXTRA_OWN_FILES, GRAPH, attribute, covers, tree_fixture_literals
+                          setup_requirements, tree_graph, uses_live_mysql, live_mysql_suites, mysql_provisioning, tooling)
+from select_tests import BROAD, DIRECT, GRAPH, attribute, tree_fixture_literals
 from qualification import LONG_GATES, NATIVE, SHARDS_BESIDE_LONG_GATE, qualification, shards
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))

@@ -630,13 +630,6 @@ pub const content_field = rsql.Read(.{
     .cardinality = .optional,
 });
 
-pub fn HashedWindow(comptime window_bytes: usize) type {
-    return struct {
-        hash: @TypeOf(content_string.hasher()),
-        window: [window_bytes]u8 = undefined,
-    };
-}
-
 pub const ContentCopy = struct {
     const chunk = @import("../schema.zig").content_chunk_bytes;
     const Input = union(enum) {

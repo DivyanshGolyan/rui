@@ -42,7 +42,6 @@ const model_attempt = @import("model_attempt.zig");
 const reads_domain = @import("reads.zig");
 const tool_offer = @import("tool_offer.zig");
 const store_schema = @import("../schema.zig");
-const turn_domain = @import("turn.zig");
 const history_import_domain = @import("history_import.zig");
 const admission_rule = @import("../../admission_rule.zig");
 const history_totals = @import("../../history_totals.zig");
@@ -1851,7 +1850,7 @@ fn queueOpen(r: *OpeningWrites, opening: *const Opening, positions: *store_acces
         },
     }
     positions.operationOpened(turn_id, operation_id, !values.compaction, values.effort);
-    return .{ .binding = .{ .turn_id = turn_id, .operation_id = operation_id, .attempt_ordinal = 1 }, .position = position };
+    return .{ .binding = .{ .session = session, .turn_id = turn_id, .operation_id = operation_id, .attempt_ordinal = 1 }, .position = position };
 }
 
 const SurveyKey = struct { session: Bounded(change_ring.id_bytes) };
@@ -2498,7 +2497,7 @@ pub const AdmitRetry = struct {
                 .payload = facts_writer.interrupted.encode(),
             } else null,
             .change = store_access.HeadChange.of(&positions) catch |err| return .{ .failed = err },
-            .admission = .{ .session = input.session, .permit = .{ .binding = .{ .turn_id = turn, .operation_id = operation, .attempt_ordinal = ordinal + 1 } } },
+            .admission = .{ .session = input.session, .permit = .{ .binding = .{ .session = input.session, .turn_id = turn, .operation_id = operation, .attempt_ordinal = ordinal + 1 } } },
         } };
     }
 

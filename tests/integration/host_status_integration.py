@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 
-import http.server
 import json
 import os
 import pathlib
@@ -8,14 +7,13 @@ import re
 import secrets
 import socket
 import subprocess
-import sys
 import tempfile
 import threading
 import time
 from urllib.parse import quote
 
 import host_process
-from host_process import HeldReplies, HostDiagnostics, TestHTTPServer, canonical_fixture_root, claimed_endpoint, dispose_all, is_peer_disconnect, start_ready_process, stop_process, store_endpoint, wait_for
+from host_process import HostDiagnostics, canonical_fixture_root, claimed_endpoint, dispose_all, is_peer_disconnect, start_ready_process, stop_process, store_endpoint, wait_for
 import os_semantics
 import live_engines
 import settings_fixture as frame_host

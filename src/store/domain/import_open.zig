@@ -110,6 +110,7 @@ pub const OpenImported = struct {
         if (found.unresolved) |operation| return .{ .done = .{ .opened = .{
             .turn_id = (found.unresolved_turn orelse return error.CorruptStore).get(),
             .operation_id = operation.get(),
+            .session = found.session.ref,
             .attempt_ordinal = (found.unresolved_attempt orelse return error.CorruptStore).get(),
         } } };
         const purpose: model_admission.ImportedPurpose = if (t.input.head == null) .assistant else .{ .head = headCompaction(&t.kept, found.session.next_position.get()) };

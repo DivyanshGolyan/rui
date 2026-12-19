@@ -9,7 +9,6 @@ const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const command_domain = @import("../domain/command.zig");
 const content_domain = @import("../domain/content.zig");
-const historical_domain = @import("../domain/historical.zig");
 const model_settlement_domain = @import("../domain/model_settlement.zig");
 const store_testing = @import("../testing.zig");
 const AttemptBinding = store_core.AttemptBinding;

@@ -5,8 +5,6 @@ const Peer = @import("testing/Peer.zig");
 const Faults = @import("testing/Faults.zig");
 const Engine = @import("Engine.zig");
 const policy = @import("policy.zig");
-const Record = @import("Stream.zig");
-
 const default_seeds = 300;
 const max_requests = 12;
 const capacity = 16;

@@ -25,6 +25,7 @@ const retry_policy = @import("../retry_policy.zig");
 const change_ring = @import("../change_ring.zig");
 const Guarded = @import("../guarded.zig").Guarded;
 const action_domain = @import("domain/action.zig");
+const action_value = @import("domain/action_value.zig");
 const action_task_domain = @import("domain/action_task.zig");
 const history_import_domain = @import("domain/history_import.zig");
 const import_open = @import("domain/import_open.zig");
@@ -248,7 +249,7 @@ pub const Store = struct {
 
     fn readAttemptHead(access: *ReadAccess, binding: AttemptBinding) !rsql.SessionHead {
         var standing: model_settlement_domain.AttemptSession = .{};
-        standing.queue(access, binding);
+        standing.queue(access, &binding);
         try access.run();
         return standing.session(binding);
     }
@@ -1403,16 +1404,27 @@ pub const Store = struct {
         return self.noteControl(transition.apply(lane, command_domain.DecidePermission, input, faults) catch .infrastructure_failure);
     }
 
-    pub fn publishActionValue(self: *Store, handle: []const u8, key: []const u8, payload: []const u8) !@import("domain/action_value.zig").Result {
-        return self.queue().write(publishActionValueHeld, self.bind(), .{ handle, key, payload, Faults{} });
+    pub fn publishActionValue(self: *Store, handle: []const u8, key: []const u8, payload: []const u8) !action_value.Result {
+        return self.publishActionValueFrom(null, handle, key, payload, .{});
     }
 
-    pub fn publishActionValueForTesting(self: *Store, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !@import("domain/action_value.zig").Result {
-        return self.queue().write(publishActionValueHeld, self.bind(), .{ handle, key, payload, faults });
+    pub fn publishActionValueForTesting(self: *Store, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !action_value.Result {
+        return self.publishActionValueFrom(null, handle, key, payload, faults);
     }
 
-    fn publishActionValueHeld(lane: *Lane, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !@import("domain/action_value.zig").Result {
-        return transition.apply(lane, @import("domain/action_value.zig").Publish, .{ .handle = handle, .key = key, .bytes = payload }, faults);
+    pub fn publishActionValueFrom(self: *Store, session: ?change_ring.Id, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !action_value.Result {
+        return self.queue().write(publishActionValueHeld, self.bind(), .{ session, handle, key, payload, faults });
+    }
+
+    fn publishActionValueHeld(lane: *Lane, session: ?change_ring.Id, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !action_value.Result {
+        const entry = try enter(lane, .fromControl(faults.control_trace));
+        defer entry.release();
+        const publication = try entry.lookup(action_value.Publication, .{ .known = session, .handle = handle, .key = key, .bytes = payload });
+        var publish: action_value.Publish = .{ .input = switch (publication) {
+            .answered => |result| return result,
+            .publish => |input| input,
+        } };
+        return entry.finishTransaction(action_value.Publish.Ordinary, faults, transition.run(&entry, action_value.Publish, &publish, faults));
     }
 
     pub fn backgroundAction(self: *Store, source: action_control_domain.Control.Source, faults: Faults) @import("../action_control.zig").Reply {
@@ -2308,7 +2320,11 @@ pub const Store = struct {
     }
 
     fn sealHistoryImportHeld(lane: *Lane, import_id: u64, items: u64, faults: Faults) !history_import_domain.SealAnswer {
-        return transition.apply(lane, history_import_domain.Seal, .{ .import_id = import_id, .items = items }, faults);
+        const entry = try enter(lane, .fromControl(faults.control_trace));
+        defer entry.release();
+        const facts = try entry.lookup(history_import_domain.SealFacts, import_id) orelse return .import_not_found;
+        var seal: history_import_domain.Seal = .{ .input = .{ .import_id = import_id, .items = items, .facts = facts } };
+        return entry.finishTransaction(history_import_domain.Seal.Ordinary, faults, transition.run(&entry, history_import_domain.Seal, &seal, faults));
     }
 
     pub fn openImportedOperation(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, faults: Faults) !import_open.Answer {
@@ -3640,6 +3656,27 @@ pub const Entry = struct {
 
     pub fn runsAlone(entry: *const Entry) bool {
         return entry.lane.host.loss().runsAlone();
+    }
+
+    pub fn lookup(self: *const Entry, comptime Query: type, input: Query.Input) !Query.Result {
+        const Read = struct {
+            pub const path: transition.Path = Query.path;
+            pub const rounds = transition.rounds(.{ .lookup = .{.always} });
+            pub const round_budget = 1;
+            pub const commit: transition.Commit = .none;
+            pub const begin: ?rounds.At = null;
+            pub const Result = Query.Result;
+
+            query: Query,
+
+            pub fn step(t: *@This(), r: *transition.Round(@This()), ran: ?rounds.At) !transition.Next(@This()) {
+                if (ran != null) return .{ .done = try t.query.result() };
+                t.query.queue(r);
+                return .{ .round = .lookup };
+            }
+        };
+        var read: Read = .{ .query = .{ .input = input } };
+        return self.finish(Ordinary.none, transition.run(self, Read, &read, .{}));
     }
 
     pub fn finish(self: Entry, comptime Expected: type, result: anytype) @TypeOf(result) {

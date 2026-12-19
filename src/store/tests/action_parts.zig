@@ -238,7 +238,7 @@ test "compound Action Resolution background final yields and certifies maximum p
                 _ = try propose(&storage, &tmp, .bash);
                 const selected = (try storage.nextAction(.bash, .fromFree(2, true))).?;
                 const binding = (try storage.admitActionAttempt(selected, 30_000, .{})).?.permit.binding;
-                try std.testing.expect(storage.backgroundAction(.{ .live_action = selected.action_id }, .{}) == .accepted);
+                try std.testing.expect(storage.backgroundAction(.{ .live_action = .{ .session = selected.session, .action_id = selected.action_id } }, .{}) == .accepted);
                 const parts: [@import("../../input_parts.zig").max_parts]testing.MessagePart = @splat(.{ .bytes = "x" });
                 try testing.settleTestActionParts(&storage, &tmp, binding, &parts);
                 const current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;

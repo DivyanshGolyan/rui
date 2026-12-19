@@ -178,11 +178,6 @@ pub fn releaseEntry(self: *Sqlite) void {
     if (@import("builtin").is_test) self.statements.assertIdle();
 }
 
-pub fn forgetStatements(self: *Sqlite) void {
-    self.statements.deinit();
-    self.statements = .{};
-}
-
 pub fn releaseUnusedMemory(self: *Sqlite, comptime statements: anytype) void {
     inline for (statements) |S| self.statements.remove(S.sql);
     _ = c.sqlite3_db_release_memory(self.database);

@@ -97,8 +97,6 @@ pub fn compactionPolicy(model: []const u8, compacts: bool, trigger_override: ?u6
     };
 }
 
-const provider_count = @typeInfo(provider_name.Provider).@"enum".field_names.len;
-
 pub const Capabilities = struct {
     items: [connection.max_served]provider_selection.Capability = undefined,
     len: usize = 0,
