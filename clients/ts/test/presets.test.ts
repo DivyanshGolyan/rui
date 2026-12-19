@@ -15,6 +15,16 @@ async function inspect(rui: Rui, id: string) {
 	return JSON.parse((await rui.call("/v1/inspect-session", body)).toString("utf8")).session;
 }
 
+async function refusedPresetUpdate(rui: Rui, session: string) {
+	const body = JSON.stringify({
+		version: WIRE_VERSION, kind: "configure", store: rui.hostInfo?.store,
+		key: "preset:update", session, configuration: {}, preset: "review",
+	});
+	const reply = JSON.parse((await rui.call("/v1/configure", body)).toString("utf8"));
+	assert.equal(reply.answer.code, "preset_on_update");
+	return reply.answer.replayed;
+}
+
 test("connect presets seed creation, overrides win and edited presets replay by resolved spec", { skip }, async () => {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-")));
 	const spec: AgentSpec = {
@@ -62,14 +72,12 @@ test("connect presets seed creation, overrides win and edited presets replay by 
 			(error: unknown) => error instanceof RuiRequestError && error.code === "unknown_preset");
 		await assert.rejects(rui.sessions.create({ preset: "missing" }, { idempotencyKey: "preset:override" }),
 			(error: unknown) => error instanceof RuiRequestError && error.code === "idempotency_key_conflict");
-		await assert.rejects(base.update({ preset: "review" } as never, { idempotencyKey: "preset:update" }),
-			(error: unknown) => error instanceof RuiRequestError && error.code === "preset_on_update");
+		assert.equal(await refusedPresetUpdate(rui, base.id), false);
 		await rui.close();
 		rui = await Rui.connect({ ...options, presets: { review: { ...spec, model: "gpt-6-sol" }, missing: spec } }, { binary: binary ?? "rui" });
 		await assert.rejects(rui.sessions.create({ preset: "missing" }, { idempotencyKey: "preset:missing" }),
 			(error: unknown) => error instanceof RuiRequestError && error.code === "unknown_preset");
-		await assert.rejects(rui.getSession(base.id).update({ preset: "review" } as never, { idempotencyKey: "preset:update" }),
-			(error: unknown) => error instanceof RuiRequestError && error.code === "preset_on_update");
+		assert.equal(await refusedPresetUpdate(rui, base.id), true);
 		assert.equal((await rui.sessions.list()).length, 2);
 		assert.equal((await rui.sessions.create(overrides, { idempotencyKey: "preset:override" })).id, child.id);
 		await assert.rejects(rui.sessions.create({ preset: "review" }, { idempotencyKey: "preset:base" }),

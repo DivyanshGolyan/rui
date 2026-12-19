@@ -878,7 +878,7 @@ class SelectionTest(unittest.TestCase):
                 self.assertEqual({target for target in consumers if not covers(target, targets)}, set())
 
     def test_generated_ts_files_select_their_staleness_test(self):
-        for path in ("clients/ts/src/rejections.ts", "clients/ts/src/host-environment.ts", "clients/ts/src/turn-endings.ts"):
+        for path in ("clients/ts/src/rejections.ts", "clients/ts/src/host-environment.ts", "clients/ts/src/turn-endings.ts", "clients/ts/src/session-update.ts"):
             with self.subTest(path=path):
                 result = select([path], "review", AVAILABLE)
                 self.assertIn("test", result["targets"])

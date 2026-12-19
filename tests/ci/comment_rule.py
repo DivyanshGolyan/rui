@@ -24,6 +24,7 @@ GENERATED = (
     "clients/ts/src/settings-kinds.ts",
     "clients/ts/src/rejections.ts",
     "clients/ts/src/host-environment.ts",
+    "clients/ts/src/session-update.ts",
     "clients/ts/src/turn-endings.ts",
     "src/tool_digests_generated.zig",
     "src/store/rsql_table.zig",
