@@ -161,7 +161,7 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
         }
 
         pub fn noteAppCallWaits(r: *Self) void {
-            r.get().writer.lane.host.noteAppCallWaits();
+            r.get().writer.lane.noteAppCallWaits();
         }
 
         pub fn obligationsChanged(r: *Self, head: rsql.SessionHead) void {

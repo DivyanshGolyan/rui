@@ -3777,7 +3777,7 @@ test "model admission returns exactly the healthy sibling saved by the final run
                         try std.testing.expectEqual(first[1 - bad].operation_id, binding.operation_id);
                     } else {
                         try ModelOracle.checkBinding(&storage, answer);
-                        try std.testing.expectEqual(storage.recordedGeneration(), answer.watch.?.generation);
+                        try std.testing.expect(answer.watch.?.generation <= storage.recordedGeneration() and answer.watch.?.staged != 0);
                     }
                 }
             };

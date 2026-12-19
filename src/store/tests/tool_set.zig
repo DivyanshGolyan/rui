@@ -2120,6 +2120,22 @@ test "SH-170 an app call waits as a row until its wait limit, then resolves once
     }.run);
 }
 
+test "L1 S3e an app call's wait reaches the Host when its write publishes" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var buffer: [128]u8 = undefined;
+            const waits_before = storage.appCallWaits();
+            _ = try appCall(&storage, &tmp, "l1s3e", "bypass", two_app_tools, &buffer);
+            try std.testing.expect(storage.appCallWaits() > waits_before);
+        }
+    }.run);
+}
+
 test "SH-190 an app call's wait is its frozen record's: a declared wait sets the limit and the text" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

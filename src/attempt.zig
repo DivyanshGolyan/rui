@@ -15,15 +15,17 @@ pub const MessageCutoff = struct {
     cutoff: u64,
     session: [@import("change_ring.zig").id_bytes]u8,
     generation: u64 = 0,
+    staged: u64 = 0,
 
     pub fn watch(cutoff: MessageCutoff) Watch {
-        return .{ .session = cutoff.session, .generation = cutoff.generation };
+        return .{ .session = cutoff.session, .generation = cutoff.generation, .staged = cutoff.staged };
     }
 };
 
 pub const Watch = struct {
     session: [@import("change_ring.zig").id_bytes]u8,
     generation: u64 = 0,
+    staged: u64 = 0,
 };
 
 pub const AttemptBinding = struct {

@@ -761,12 +761,12 @@ pub const Store = struct {
         self.changes.unlock(self.io);
     }
 
-    fn recordCommit(lane: *Lane, touched: *const change_ring.Touched) Recorded {
+    fn recordCommit(lane: *Lane, touched: anytype, marked_at: ?[]const u64) Recorded {
         const self = lane.host;
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         const changes = self.lockChanges();
         const generation = self.commit_generation.fetchAdd(1, .release) + 1;
-        changes.record(generation, touched);
+        changes.record(generation, touched, marked_at);
         lane.proof.written = @max(lane.proof.written, generation);
         const previous = lane.recorded;
         var stamps: [owned.lanes.len]u64 = undefined;
@@ -976,7 +976,7 @@ pub const Store = struct {
         };
         lane.syncer.giveUpAsked();
         lane.outbox.discard();
-        _ = Store.recordCommit(lane, &.{ .everything = true });
+        _ = Store.recordCommit(lane, &change_ring.Touched{ .everything = true }, null);
     }
 
     fn invalidateReadiness(lane: *Lane) void {
@@ -1371,10 +1371,9 @@ pub const Store = struct {
         command: *const command_input.SessionStopCommand,
         faults: Faults,
     ) SessionStopReply {
-        const self = lane.host;
         var cancel_batch: command_domain.CancellationBatch = undefined;
         const result = transition.apply(lane, command_domain.StopSession, .ofStop(command, &cancel_batch), faults) catch return .infrastructure_failure;
-        return self.noteControl(result);
+        return noteControl(lane, result);
     }
 
     pub fn retrySession(self: *Store, command: *const command_input.SessionRetryCommand, faults: Faults) SessionRetryReply {
@@ -1399,9 +1398,8 @@ pub const Store = struct {
     }
 
     fn archiveSessionHeld(lane: *Lane, command: *const command_input.SessionArchiveCommand, faults: Faults) SessionArchiveReply {
-        const self = lane.host;
         var cancel_batch: command_domain.CancellationBatch = undefined;
-        return self.noteControl(transition.apply(lane, command_domain.ArchiveSession, .{ .command = command, .scratch = &cancel_batch }, faults) catch .infrastructure_failure);
+        return noteControl(lane, transition.apply(lane, command_domain.ArchiveSession, .{ .command = command, .scratch = &cancel_batch }, faults) catch .infrastructure_failure);
     }
 
     pub fn interruptModel(
@@ -1418,8 +1416,7 @@ pub const Store = struct {
         command: *const command_input.ModelInterruptionCommand,
         faults: Faults,
     ) ModelInterruptionReply {
-        const self = lane.host;
-        return self.noteControl(transition.apply(lane, command_domain.InterruptModel, .{ .command = command }, faults) catch .infrastructure_failure);
+        return noteControl(lane, transition.apply(lane, command_domain.InterruptModel, .{ .command = command }, faults) catch .infrastructure_failure);
     }
 
     pub fn decidePermission(
@@ -1458,8 +1455,7 @@ pub const Store = struct {
     }
 
     fn decidePermissionHeld(lane: *Lane, input: command_domain.DecidePermission.Input, faults: Faults) PermissionDecisionReply {
-        const self = lane.host;
-        return self.noteControl(transition.apply(lane, command_domain.DecidePermission, input, faults) catch .infrastructure_failure);
+        return noteControl(lane, transition.apply(lane, command_domain.DecidePermission, input, faults) catch .infrastructure_failure);
     }
 
     pub fn publishActionValue(self: *Store, handle: []const u8, key: []const u8, payload: []const u8) !action_value.Result {
@@ -1504,13 +1500,12 @@ pub const Store = struct {
     }
 
     fn backgroundActionHeld(lane: *Lane, source: action_control_domain.Control.Source, faults: Faults) @import("../action_control.zig").Reply {
-        const self = lane.host;
         const entry = enter(lane, .fromControl(faults.control_trace)) catch return .infrastructure_failure;
         defer entry.release();
         const Control = action_control_domain.Control;
         var control: Control = .{ .input = .{ .source = source, .scratch = lane.reportScratch(Control.Scratch) } };
         const result = entry.finishTransaction(Control.Ordinary, faults, transition.run(&entry, Control, &control, faults)) catch @import("../action_control.zig").Reply.infrastructure_failure;
-        return self.noteControl(result);
+        return noteControl(lane, result);
     }
 
     fn unchangedSession(self: *const Store, since: ?change_ring.SessionToken) ?change_ring.SessionToken {
@@ -1523,7 +1518,7 @@ pub const Store = struct {
         if (!std.mem.eql(u8, &token.instance, &self.instance) or token.generation > generation) return null;
         const changes = self.lockChanges();
         defer self.unlockChanges();
-        return if (changes.mayHave(&token.session, token.generation, generation, .change, null)) null else token.at(generation);
+        return if (changes.mayHave(&token.session, token.generation, generation, .change, null, 0)) null else token.at(generation);
     }
 
     fn sessionSince(session: []const u8, since: ?change_ring.SessionToken) ?change_ring.SessionToken {
@@ -1799,7 +1794,7 @@ pub const Store = struct {
         var crossings: session_list_read.RetryCrossings = .{};
         const next = try entry.finish(Ordinary.none, session_list_read.retryCrossings(&access, from, now, &crossings));
         if (crossings.touchedSessions()) |touched| {
-            _ = Store.recordCommit(lane, &touched);
+            _ = Store.recordCommit(lane, &touched, null);
         }
         return .{ .generation = self.commitGeneration(), .next = next };
     }
@@ -1963,7 +1958,7 @@ pub const Store = struct {
         };
         discardAdmissions(batch, start);
         defer for (batch.items()) |*answer| {
-            answer.* = self.watchedFrom(answer.*).?;
+            answer.* = watchedFrom(lane, answer.*).?;
         };
         const pass = try admitModelsHeld(lane, admission_kind, faults, start, preparation, batch, work);
         if (pass == .next) return pass;
@@ -1971,9 +1966,17 @@ pub const Store = struct {
         return pass;
     }
 
-    pub fn watchedFrom(self: *Store, result: ?AttemptAdmission) ?AttemptAdmission {
+    fn stampWatch(lane: *Lane, session: *const change_ring.Id) struct { generation: u64, staged: u64 } {
+        return .{ .generation = lane.host.recordedGeneration(), .staged = if (lane.homes(session)) lane.staged else 0 };
+    }
+
+    pub fn watchedFrom(lane: *Lane, result: ?AttemptAdmission) ?AttemptAdmission {
         var admission = result orelse return null;
-        if (admission.watch) |*watch| watch.generation = self.recordedGeneration();
+        if (admission.watch) |*watch| {
+            const stamp = stampWatch(lane, &watch.session);
+            watch.generation = stamp.generation;
+            watch.staged = stamp.staged;
+        }
         return admission;
     }
 
@@ -2140,21 +2143,22 @@ pub const Store = struct {
     }
 
     fn admitBashWatched(lane: *Lane, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
-        const self = lane.host;
         for (admissions.answers[0..admissions.outs.len]) |*answer| answer.* = null;
         try action_domain.validateTimeout(timeout_ms);
         if (@import("builtin").is_test) if (admissions.testing) |hook| if (hook.beforePick) |before| try before(hook.context);
         const held = admitBashHeld(lane, capacity, timeout_ms, faults, admissions);
         for (admissions.answers[0..admissions.outs.len], admissions.outs) |*answer, out| {
             const result = answer.* catch continue;
-            answer.* = self.bashWatchedFrom(out, result);
+            answer.* = bashWatchedFrom(lane, out, result);
         }
         return held;
     }
 
-    fn bashWatchedFrom(self: *Store, out: *ActionExecutionInput, result: ?ActionAttemptAdmission) ?ActionAttemptAdmission {
+    fn bashWatchedFrom(lane: *Lane, out: *ActionExecutionInput, result: ?ActionAttemptAdmission) ?ActionAttemptAdmission {
         if (result != null) if (out.runner.bash.watch) |*watch| {
-            watch.generation = self.recordedGeneration();
+            const stamp = stampWatch(lane, &watch.session);
+            watch.generation = stamp.generation;
+            watch.staged = stamp.staged;
         };
         return result;
     }
@@ -2331,7 +2335,6 @@ pub const Store = struct {
     }
 
     fn withActionDispatchHandoffHeld(lane: *Lane, binding: ActionAttemptBinding, ticket: ?Ticket, watch: ?attempt.MessageCutoff) !attempt.MessageCutoff {
-        const self = lane.host;
         const entry = try enter(lane, .none);
         defer entry.release();
         if (watch) |known| {
@@ -2340,8 +2343,9 @@ pub const Store = struct {
         }
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        const generation = self.recordedGeneration();
-        const facts = try entry.finish(Ordinary.action_dispatch, action_domain.validateActionDispatch(&access, binding, generation));
+        const stamp = stampWatch(lane, &binding.session);
+        var facts = try entry.finish(Ordinary.action_dispatch, action_domain.validateActionDispatch(&access, binding, stamp.generation));
+        facts.staged = stamp.staged;
         try handoffDurable(lane, ticket, .action_handoff);
         return facts;
     }
@@ -2352,10 +2356,10 @@ pub const Store = struct {
         return changes.newest;
     }
 
-    pub fn sessionMessaged(self: *Store, session: *const change_ring.Id, since: u64, through: u64) bool {
+    pub fn sessionMessaged(self: *Store, session: *const change_ring.Id, since: u64, through: u64, staged_after: u64) bool {
         const changes = self.lockChanges();
         defer self.unlockChanges();
-        return changes.mayHave(session, since, through, .message, null);
+        return changes.mayHave(session, since, through, .message, null, staged_after);
     }
 
     pub fn messageAfterActionLaunch(self: *Store, binding: ActionAttemptBinding, cutoff: u64) !bool {
@@ -2769,14 +2773,13 @@ pub const Store = struct {
 
     fn stopActionHeld(lane: *Lane, source: @import("domain/action_stop.zig").Source, faults: Faults) !@import("domain/action_stop.zig").Stop.Result {
         defer lane.releaseScratch();
-        const self = lane.host;
         const Stop = @import("domain/action_stop.zig").Stop;
         const result = try transition.apply(lane, Stop, .{ .source = source, .scratch = lane.reportScratch(Stop.Scratch) }, faults);
         const selected = switch (result) {
             .model => |outcome| outcome == .selected or outcome == .pending,
             .command => |reply| reply == .accepted,
         };
-        if (selected) self.controlCommitted();
+        if (selected) announce(lane, .control);
         return result;
     }
 
@@ -2968,7 +2971,7 @@ pub const Store = struct {
         });
         var failure: ?@FieldType(@FieldType(Group.Answer, "verdict"), "failed") = null;
         for (selected.slice()) |index| switch (answers[index].verdict) {
-            .committed => |admission| batch.add(store.watchedFrom(admission).?),
+            .committed => |admission| batch.add(watchedFrom(entry.lane, admission).?),
             .declined, .gone => {},
             .deferred => unreachable,
             .failed => |err| if (err != error.SetCountMiss and failure == null) {
@@ -3039,8 +3042,8 @@ pub const Store = struct {
         _ = @as(*OutOfLine, @fieldParentPtr("ring", self.changes)).control_generation.fetchAdd(1, .release);
     }
 
-    fn noteControl(self: *Store, reply: anytype) @TypeOf(reply) {
-        if (reply == .accepted) self.controlCommitted();
+    fn noteControl(lane: *Lane, reply: anytype) @TypeOf(reply) {
+        if (reply == .accepted) announce(lane, .control);
         return reply;
     }
 
@@ -3291,9 +3294,8 @@ pub const Store = struct {
         faults: Faults,
         reservation: ?BashReservation,
     ) !?ActionAttemptAdmission {
-        const self = lane.host;
         const result = try settleModelSuccessHeld(lane, binding, output, imported, faults, reservation);
-        return if (reservation) |reserved| self.bashWatchedFrom(reserved.out, result) else result;
+        return if (reservation) |reserved| bashWatchedFrom(lane, reserved.out, result) else result;
     }
 
     fn settleModelSuccessHeld(
@@ -3511,7 +3513,7 @@ fn provenPrefix(newest: u64, proofs: []const Proof) u64 {
     return prefix;
 }
 
-fn advanceRecorded(stamps: []u64, origin: usize, touched: *const change_ring.Touched, generation: u64) void {
+fn advanceRecorded(stamps: []u64, origin: usize, touched: anytype, generation: u64) void {
     if (touched.everything) {
         @memset(stamps, generation);
         return;
@@ -3538,6 +3540,7 @@ pub const Lane = struct {
     recorded: u64 = 0,
     loss: LaneLoss = .{},
     outbox: change_ring.Outbox = .{},
+    staged: u64 = 0,
     const batch: Queue.Batch = .{ .start = startBatch, .finish = finishBatch, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .settle = settleBatch };
 
     pub fn current(lane: *const Lane) bool {
@@ -3558,9 +3561,21 @@ pub const Lane = struct {
         return .local(&lane.ready, lane.home());
     }
 
+    pub fn noteAppCallWaits(lane: *Lane) void {
+        lane.outbox.app_waits = true;
+    }
+
     pub fn publish(lane: *Lane) void {
-        if (!lane.outbox.dirty) return;
-        const marked = Store.recordCommit(lane, &lane.outbox.touched);
+        if (!lane.outbox.dirty) {
+            lane.outbox.app_waits = false;
+            return;
+        }
+        var at: [change_ring.outbox_max]u64 = undefined;
+        for (lane.outbox.touched.listed(), 0..) |entry, i| {
+            at[i] = if (lane.homes(&entry.session)) lane.outbox.marked_at[i] else std.math.maxInt(u64);
+        }
+        const marked = Store.recordCommit(lane, &lane.outbox.touched, at[0..lane.outbox.touched.count]);
+        if (lane.outbox.app_waits) lane.host.noteAppCallWaits();
         lane.outbox.discard();
         lane.ready.published(marked.previous, marked.generation);
     }
@@ -3731,7 +3746,10 @@ pub const Lane = struct {
     fn watchHolds(lane: *Lane, watch: attempt.Watch, hints: []const change_ring.Hint) bool {
         const changes = lane.host.lockChanges();
         defer lane.host.unlockChanges();
-        for (hints) |hint| if (changes.mayHave(&watch.session, watch.generation, changes.newest, hint, &lane.shard.touched)) return false;
+        for (hints) |hint| {
+            if (lane.outbox.mayHave(&watch.session, hint, watch.staged)) return false;
+            if (changes.mayHave(&watch.session, watch.generation, changes.newest, hint, &lane.shard.touched, watch.staged)) return false;
+        }
         return true;
     }
 
@@ -4032,7 +4050,8 @@ pub const Entry = struct {
         if (self.lane.engine.totalChanges() != self.changes and !reruns) {
             if (@import("builtin").is_test) if (untouchedForTesting(self.lane)) |id|
                 std.debug.panic("rows of Session {s} changed, but the entry point that changed them did not touch it", .{&id});
-            self.lane.outbox.stage(&self.lane.shard.touched);
+            self.lane.staged += 1;
+            self.lane.outbox.stage(&self.lane.shard.touched, self.lane.staged);
             if (metrics_enabled and self.lane.engine == .mysql) self.lane.engine.mysql.noteHomes(&self.lane.shard.touched);
             store.identities().survey.kept = if (store.identities().survey.kept == .fresh) .ready else .none;
             if (!self.lane.ready.acceptLocal(&self.lane.shard.touched)) self.lane.ready.hold();

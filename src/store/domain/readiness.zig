@@ -417,13 +417,13 @@ pub const Ready = struct {
         return if (filter) |home| home.owns(id) else true;
     }
 
-    fn addTouched(sessions: *Collector, commit: *const change_ring.Touched, filter: ?Home) bool {
+    fn addTouched(sessions: *Collector, commit: anytype, filter: ?Home) bool {
         if (commit.everything) return false;
         for (commit.listed()) |*entry| if (entry.moved and admits(filter, &entry.session) and !sessions.add(&entry.session, entry.actions, .newest)) return false;
         return true;
     }
 
-    fn scope(since: u64, reading: *Reading, changes: *const change_ring.Ring, filter: ?Home, touched: ?*const change_ring.Touched, held: ?*const change_ring.Touched) ?[]const change_ring.Id {
+    fn scope(since: u64, reading: *Reading, changes: *const change_ring.Ring, filter: ?Home, touched: ?*const change_ring.Touched, held: ?*const change_ring.TouchedOf(change_ring.outbox_max)) ?[]const change_ring.Id {
         var newer = switch (changes.walk(since)) {
             .forgotten => return null,
             .entries => |entries| entries,
@@ -576,7 +576,7 @@ pub const Ready = struct {
             for (homes.readies[0..homes.len]) |ready| ready.distrust();
         }
 
-        pub fn catchUp(homes: Homes, reading: *Reading, reader: anytype, served: *const provider_route.Served, changes: *const change_ring.Ring, touched: ?*const change_ring.Touched, held: ?*const change_ring.Touched, committed: ?*const rsql.HeadsRead, targets: Targets) Queued {
+        pub fn catchUp(homes: Homes, reading: *Reading, reader: anytype, served: *const provider_route.Served, changes: *const change_ring.Ring, touched: ?*const change_ring.Touched, held: ?*const change_ring.TouchedOf(change_ring.outbox_max), committed: ?*const rsql.HeadsRead, targets: Targets) Queued {
             var issued = targets;
             for (homes.readies[0..homes.len], issued.bases[0..homes.len]) |ready, *base| base.* = ready.through;
             reading.use(true);
@@ -918,11 +918,11 @@ test "a batch reads only Sessions a write moved, and their Actions unless every 
     earlier.add(.{ .session = "000004".*, .workspace = 1, .moved = true });
     earlier.add(.{ .session = "000005".*, .workspace = 1 });
     earlier.mark(&"000004".*, .{ .actions = true });
-    ring.record(1, &earlier);
+    ring.record(1, &earlier, null);
     var later: change_ring.Touched = .{};
     later.add(.{ .session = "000004".*, .workspace = 1, .moved = true });
     later.mark(&"000004".*, .{ .actions = false });
-    ring.record(2, &later);
+    ring.record(2, &later, null);
     var touched: change_ring.Touched = .{};
     touched.add(.{ .session = "000001".*, .workspace = 1, .moved = true });
     touched.add(.{ .session = "000003".*, .workspace = 1, .moved = true });
@@ -1212,7 +1212,7 @@ test "interleaved readiness reads keep their own heads and Actions when settled 
     var ring: change_ring.Ring = .{};
     var touched: change_ring.Touched = .{};
     touched.add(.{ .session = one, .workspace = 1, .moved = true });
-    ring.record(1, &touched);
+    ring.record(1, &touched, null);
     var catch_up = onlyHome(&first).catchUp(&a, &left, &served, &ring, null, null, null, onlyTarget(ring.newest));
     var stale = onlyHome(&second).queueStale(&b, &right, two);
     try left.head(one, 11);
@@ -1241,10 +1241,10 @@ test "a catch-up over two homes walks from the oldest home and moves each home t
     var ring: change_ring.Ring = .{};
     var touched: change_ring.Touched = .{};
     touched.add(.{ .session = one, .workspace = 1, .moved = true });
-    ring.record(3, &touched);
+    ring.record(3, &touched, null);
     touched = .{};
     touched.add(.{ .session = two, .workspace = 1, .moved = true });
-    ring.record(6, &touched);
+    ring.record(6, &touched, null);
     var targets: Ready.Targets = .{ .len = 2 };
     targets.stamps[0] = 4;
     targets.stamps[1] = 6;
@@ -1282,10 +1282,10 @@ test "a catch-up reply leaves a home whose coverage moved while it was read unto
     var ring: change_ring.Ring = .{};
     var touched: change_ring.Touched = .{};
     touched.add(.{ .session = one, .workspace = 1, .moved = true });
-    ring.record(3, &touched);
+    ring.record(3, &touched, null);
     touched = .{};
     touched.add(.{ .session = two, .workspace = 1, .moved = true });
-    ring.record(6, &touched);
+    ring.record(6, &touched, null);
     var targets: Ready.Targets = .{ .len = 2 };
     targets.stamps[0] = 4;
     targets.stamps[1] = 6;
@@ -1392,10 +1392,10 @@ test "L1 S2a a local catch-up reads only the ring visits its home owns" {
     var ring: change_ring.Ring = .{};
     var touched: change_ring.Touched = .{};
     touched.add(.{ .session = foreign, .workspace = 1, .moved = true });
-    ring.record(3, &touched);
+    ring.record(3, &touched, null);
     touched = .{};
     touched.add(.{ .session = owned, .workspace = 1, .moved = true });
-    ring.record(5, &touched);
+    ring.record(5, &touched, null);
     const local = Ready.Homes.local(&ready, .{ .index = 1, .count = 2 });
     var catch_up = local.catchUp(&reading, &rows, &served, &ring, null, null, null, onlyTarget(ring.newest));
     const read = catch_up.sessions;
@@ -1417,7 +1417,7 @@ test "L1 S2a a local catch-up over only foreign changes reads nothing and moves 
     var ring: change_ring.Ring = .{};
     var touched: change_ring.Touched = .{};
     touched.add(.{ .session = "000001".*, .workspace = 1, .moved = true });
-    ring.record(3, &touched);
+    ring.record(3, &touched, null);
     const local = Ready.Homes.local(&ready, .{ .index = 1, .count = 2 });
     var catch_up = local.catchUp(&reading, &rows, &served, &ring, null, null, null, onlyTarget(ring.newest));
     try std.testing.expectEqual(@as(usize, 0), catch_up.sessions.len);
@@ -1465,10 +1465,10 @@ test "L1 S2a singleton catch-ups over different homes keep their own heads and A
     var ring: change_ring.Ring = .{};
     var touched: change_ring.Touched = .{};
     touched.add(.{ .session = one, .workspace = 1, .moved = true });
-    ring.record(1, &touched);
+    ring.record(1, &touched, null);
     touched = .{};
     touched.add(.{ .session = two, .workspace = 1, .moved = true });
-    ring.record(2, &touched);
+    ring.record(2, &touched, null);
     const home_zero = Ready.Homes.local(&first, .{ .index = 0, .count = 2 });
     const home_one = Ready.Homes.local(&second, .{ .index = 1, .count = 2 });
     var catch_up = home_zero.catchUp(&a, &left, &served, &ring, null, null, null, onlyTarget(ring.newest));
