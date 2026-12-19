@@ -17,6 +17,8 @@ OBSERVED = {
     'pull_request_review': ('submitted dismissed edited', 'review.id review.user.login review.state review.body'),
     'pull_request_review_thread': ('resolved unresolved', ''),
     'pull_request_review_comment': ('created edited deleted', COMMENT),
+    'discussion': ('edited locked unlocked answered unanswered category_changed closed', 'discussion.number discussion.title discussion.state discussion.locked discussion.answer_html_url discussion.body discussion.category.name'),
+    'discussion_comment': ('created edited deleted', 'comment.id comment.body comment.user.login comment.parent_id'),
     'issue_comment': ('created edited deleted', COMMENT),
     'issues': ('opened closed edited assigned unassigned', 'issue.number issue.state issue.title'),
     'commit_comment': ('created', COMMENT),

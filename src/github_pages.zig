@@ -18,6 +18,15 @@ pub fn decode(comptime T: type, arena: Allocator, response: transport.Response) 
     };
 }
 
+pub fn graphql(arena: Allocator, client: anytype, request: transport.GraphqlRequest) !std.json.Value {
+    var response = try client.graphql(arena, request);
+    defer response.deinit(arena);
+    const root = try decode(std.json.Value, arena, response);
+    if (@import("github_observation.zig").graphqlRateLimited(root)) return error.RateLimited;
+    if (root != .object or root.object.contains("errors")) return invalid;
+    return root;
+}
+
 pub const Pages = struct {
     arena: Allocator,
     path: Text,

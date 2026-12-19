@@ -9509,7 +9509,7 @@
     },
     {
       "name": "drag-to-archive",
-      "note": "A chat pressed and dragged onto Archived: the tab is shaded and the tabs line says drop here; L1 SGR press and drag",
+      "note": "Dragging a chat to Archived highlights the tab and marks its leading cell",
       "open": "Sidebar drag control",
       "sizes": [
         "140x40"
@@ -9541,8 +9541,7 @@
         }
       ],
       "expect": [
-        "Archived",
-        "drop here",
+        ">Archived",
         "Archive this chat",
         "Keep this conversation on screen."
       ],
@@ -9626,7 +9625,7 @@
         "Keep this conversation on screen."
       ],
       "absent": [
-        "drop here",
+        ">Archived",
         "Finished work to archive."
       ]
     },
