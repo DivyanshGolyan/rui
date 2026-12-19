@@ -94,7 +94,7 @@ tickets: ticket_ledger.Ledger = .{},
 
 main_presentation: ?MainPresentation = null,
 presentation_hold: ?struct { context: *anyopaque, held: *const fn (*anyopaque, u16) bool } = null,
-pointer_free: ?struct { context: *anyopaque, free: *const fn (*anyopaque, *vxfw.EventContext) anyerror!bool } = null,
+pointer_free: ?struct { context: *anyopaque, free: *const fn (*anyopaque, *vxfw.EventContext, bool) bool } = null,
 frame_drawn: ?struct { context: *anyopaque, drawn: *const fn (*anyopaque, ?chat_open.Visit) void } = null,
 list_entered: ?struct { context: *anyopaque, entered: *const fn (*anyopaque, bool) anyerror!void } = null,
 settle: ?struct { state: tui_settle.State = .{}, context: *anyopaque, report: *const fn (*anyopaque, u16) anyerror!void, explain: *const fn (*anyopaque, tui_settle.Explanation) anyerror!void } = null,
@@ -686,8 +686,8 @@ fn routeInput(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !voi
         else => .other,
     };
     if (interrupt) if (self.pointer_free) |hook| {
-        const cancelled_carry = try hook.free(hook.context, ctx);
-        if (cancelled_carry and input == .key and input.key.intent == .escape) return ctx.consumeAndRedraw();
+        const escape = input == .key and input.key.intent == .escape;
+        if (hook.free(hook.context, ctx, escape)) return ctx.consumeAndRedraw();
     };
     const key = if (routed == .key_press) routed.key_press else null;
     var input_facts = self.facts(key);
@@ -745,7 +745,7 @@ fn captureSelection(self: *Self, ctx: *vxfw.EventContext, mouse: vaxis.Mouse) !b
     try self.session.?.captureEvent(ctx, .{ .mouse = captured });
     if (!ctx.consume_event) return false;
     if (mouse.type == .release) if (self.pointer_free) |hook| {
-        _ = try hook.free(hook.context, ctx);
+        _ = hook.free(hook.context, ctx, false);
     };
     return true;
 }
@@ -761,7 +761,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 try self.apply(ctx, app_input.step(&self.input, self.facts(null), .{ .mouse = .list_click }), input);
             }
             if (mouse.type == .release) if (self.pointer_free) |hook| {
-                _ = try hook.free(hook.context, ctx);
+                _ = hook.free(hook.context, ctx, false);
             };
         },
         .init => {
@@ -1742,7 +1742,7 @@ test "SUI-142 Root routes captured selection through divider and footer with one
             ctx.consumeEvent();
         }
 
-        fn free(raw: *anyopaque, _: *vxfw.EventContext) !bool {
+        fn free(raw: *anyopaque, _: *vxfw.EventContext, _: bool) bool {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.releases += 1;
             return false;

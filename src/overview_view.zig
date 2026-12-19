@@ -517,7 +517,7 @@ pub const Unconfirmed = struct { reference: Reference, recovery: submission.Reco
 
 pub const Pointer = struct {
     over: ?Click,
-    phase: enum { held, released, free },
+    phase: enum { held, released },
     opening: enum { select, defer_selection, retarget } = .select,
 };
 
@@ -2981,9 +2981,8 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
     switch (event) {
         .input => |input| {
             if (!input.pasted and input.key != .ignored) {
-                const cancel = state.carrying() and input.key == .action and input.key.action == .clear;
-                endCarry(gpa, state);
-                if (cancel) return effects;
+                const escape = input.key == .action and input.key.action == .clear;
+                if (interruptCarry(gpa, state, escape)) return effects;
             }
             if (input.list_origin and !input.pasted and !input.under and input.key != .ignored) {
                 cancelRestore(state);
@@ -4775,9 +4774,8 @@ fn carryPointer(gpa: Allocator, state: *State, pointer: Pointer, effects: *Effec
         if (!std.meta.eql(before, state.carry)) state.presentation_revision +%= 1;
         return;
     }
-    const released = pointer.phase == .released;
-    const activate = released and matches and state.carry.motion == .still;
-    const drop = if (released) dropTarget(state) else null;
+    const activate = matches and state.carry.motion == .still;
+    const drop = dropTarget(state);
     defer endCarry(gpa, state);
     if (activate) {
         switch (pressed) {
@@ -4794,6 +4792,12 @@ fn carryPointer(gpa: Allocator, state: *State, pointer: Pointer, effects: *Effec
         .sessions => restoreSession(state, pressed.open, effects),
         else => unreachable,
     }
+}
+
+pub fn interruptCarry(gpa: Allocator, state: *State, escape: bool) bool {
+    if (!state.carrying()) return false;
+    endCarry(gpa, state);
+    return escape;
 }
 
 fn endCarry(gpa: Allocator, state: *State) void {
@@ -9388,7 +9392,7 @@ test "only a complete click opens a pressed row when a carry ends without a drop
         if (moved) _ = try step(&state, .{ .pointer = .{ .over = .archived, .phase = .held } });
         try std.testing.expectEqual(ending != .no_press and moved, state.carry.dragging());
         switch (ending) {
-            .free => try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .over = .archived, .phase = .free } })),
+            .free => try std.testing.expect(!interruptCarry(std.testing.allocator, &state, false)),
             .key => _ = try step(&state, .{ .input = .{ .key = .{ .action = .select_next } } }),
             .click => _ = try step(&state, .{ .clicked = .{ .target = .new_session } }),
             .released_elsewhere => try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .over = .{ .open = b.reference }, .phase = .released } })),
@@ -9429,7 +9433,7 @@ test "the destination tab and its cue share a hit region without moving adjacent
         const other = try styleOf(tabs, if (archived_row) "Archived" else "Chats");
         try std.testing.expectEqual(Background.ground, other.background);
         for (tabs) |segment| if (segment.style.background != .ground) try std.testing.expectEqualStrings(if (archived_row) "Chats" else "Archived", segment.text);
-        _ = try step(&state, .{ .pointer = .{ .over = null, .phase = .free } });
+        try std.testing.expect(!interruptCarry(std.testing.allocator, &state, false));
         const cleared = try controls(arena.allocator(), &state, true, width, caps);
         const after = try segmentText(arena.allocator(), cleared.segments);
         try std.testing.expectEqualStrings(text[0..cue], after[0..cue]);
@@ -15040,6 +15044,26 @@ test "archive scope follows marked roots and folded visual ancestry across keys 
         try std.testing.expectEqual(via == .unmarked, state.marked(pin.reference));
         try std.testing.expect(!state.marked(root.reference));
     };
+}
+
+test "Escape preserves marks only while interrupting a pressed or dragged row" {
+    const row = session("a1b2c3", .{ .finished = ago(3) }, .{});
+    const Phase = enum { idle, pressed, dragging };
+    for (std.enums.values(Phase)) |phase| {
+        var state = try opened(&.{row});
+        defer testRelease(&state);
+        state.cursor.selected = .{ .session = row.reference };
+        _ = try press(&state, .toggle_row);
+        try std.testing.expect(state.marked(row.reference));
+        switch (phase) {
+            .idle => {},
+            .pressed => _ = try step(&state, .{ .clicked = .{ .target = .{ .open = row.reference } } }),
+            .dragging => try holdRow(&state, row.reference, .archived),
+        }
+        _ = try press(&state, .clear);
+        try std.testing.expect(!state.carrying());
+        try std.testing.expectEqual(phase != .idle, state.marked(row.reference));
+    }
 }
 
 test "archive drag revalidates scope and admission and Escape leaves marks intact" {
