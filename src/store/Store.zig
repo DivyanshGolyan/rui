@@ -2619,8 +2619,9 @@ pub const Store = struct {
         const changes = self.lockChanges();
         defer self.unlockChanges();
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        var targets: readiness_domain.Ready.Targets = .{ .len = @intCast(owned.lanes.len) };
-        for (&owned.lanes, 0..) |*owned_lane, i| targets.stamps[i] = owned_lane.recorded;
+        var stamps: [owned.lanes.len]u64 = undefined;
+        for (&owned.lanes, &stamps) |*owned_lane, *stamp| stamp.* = owned_lane.recorded;
+        const targets: readiness_domain.Ready.Targets = .of(&stamps);
         return self.homes().catchUp(&lane.reading, reader, self.servedSet(), changes, if (touching) &lane.shard.touched else null, committed, targets);
     }
 
