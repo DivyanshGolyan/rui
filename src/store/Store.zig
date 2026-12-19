@@ -3536,6 +3536,7 @@ pub const Lane = struct {
     proof: Proof = .{},
     recorded: u64 = 0,
     loss: LaneLoss = .{},
+    outbox: change_ring.Outbox = .{},
     const batch: Queue.Batch = .{ .start = startBatch, .finish = finishBatch, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .settle = settleBatch };
 
     pub fn current(lane: *const Lane) bool {

@@ -44,9 +44,36 @@ pub const Touched = struct {
         return true;
     }
 
+    pub fn merge(dst: *Touched, src: *const Touched) void {
+        if (src.everything) dst.everything = true;
+        dst.controlled_all = dst.controlled_all or src.controlled_all;
+        for (src.entries[0..src.count], 0..) |entry, from| {
+            if (dst.indexOf(&entry.session)) |to| {
+                dst.entries[to].moved = dst.entries[to].moved or entry.moved;
+                dst.entries[to].actions = entry.actions;
+                if (src.messaged.isSet(from)) dst.messaged.set(to);
+                if (src.controlled.isSet(from)) dst.controlled.set(to);
+            } else if (dst.everything) {
+                continue;
+            } else if (dst.count < max) {
+                if (src.messaged.isSet(from)) dst.messaged.set(dst.count);
+                if (src.controlled.isSet(from)) dst.controlled.set(dst.count);
+                dst.add(entry);
+            } else {
+                dst.everything = true;
+                dst.controlled_all = true;
+            }
+        }
+    }
+
     fn contains(self: *const Touched, id: []const u8) bool {
         for (self.entries[0..self.count]) |*entry| if (std.mem.eql(u8, &entry.session, id)) return true;
         return false;
+    }
+
+    fn indexOf(self: *const Touched, id: []const u8) ?usize {
+        for (self.entries[0..self.count], 0..) |*entry, index| if (std.mem.eql(u8, &entry.session, id)) return index;
+        return null;
     }
 
     pub fn rolledBack(self: *Touched) void {
@@ -83,6 +110,21 @@ pub const Touched = struct {
     pub fn actionsOf(self: *const Touched, id: *const Id) Actions {
         for (self.entries[0..self.count]) |*entry| if (std.mem.eql(u8, &entry.session, id)) return entry.actions;
         return .unknown;
+    }
+};
+
+pub const Outbox = struct {
+    dirty: bool = false,
+    touched: Touched = .{},
+    app_waits: bool = false,
+
+    pub fn stage(self: *Outbox, t: *const Touched) void {
+        self.dirty = true;
+        self.touched.merge(t);
+    }
+
+    pub fn discard(self: *Outbox) void {
+        self.* = .{};
     }
 };
 
@@ -750,4 +792,123 @@ test "controls since a generation name each controlled Session once, and reach e
     var out: [4]Id = undefined;
     try std.testing.expect(unnamed_ring.controls(0, null, &out).every);
     try std.testing.expect(!unnamed_ring.controls(1, null, &out).every);
+}
+
+fn outboxId(i: usize) Id {
+    return [_]u8{ 'a', 0, 0, 0, 0, @intCast(i) };
+}
+
+fn touchIds(touched: *Touched, from: usize, to: usize) void {
+    for (from..to) |i| {
+        const id = outboxId(i);
+        touched.touch(&id, 1);
+    }
+}
+
+test "L1 S3a a Session staged twice in reversed order appears once with its first workspace" {
+    const one = outboxId(1);
+    const two = outboxId(2);
+    var outbox: Outbox = .{};
+    var first: Touched = .{};
+    first.touch(&two, 5);
+    first.touch(&one, 5);
+    var second: Touched = .{};
+    second.touch(&one, 9);
+    second.mark(&one, .{ .moved = true });
+    second.touch(&two, 9);
+    outbox.stage(&first);
+    outbox.stage(&second);
+    try std.testing.expectEqual(@as(u8, 2), outbox.touched.count);
+    try std.testing.expectEqual(@as(u64, 5), outbox.touched.entries[0].workspace);
+    try std.testing.expectEqual(@as(u64, 5), outbox.touched.entries[1].workspace);
+    try std.testing.expect(!outbox.touched.entries[0].moved);
+    try std.testing.expect(outbox.touched.entries[1].moved);
+}
+
+test "L1 S3a messaged and controlled marks from separate stages both survive" {
+    const one = outboxId(1);
+    var outbox: Outbox = .{};
+    var messaged: Touched = .{};
+    messaged.touch(&one, 1);
+    messaged.mark(&one, .{ .messaged = true });
+    var controlled: Touched = .{};
+    controlled.touch(&one, 1);
+    controlled.mark(&one, .{ .controlled = true });
+    outbox.stage(&messaged);
+    outbox.stage(&controlled);
+    try std.testing.expect(outbox.touched.messaged.isSet(0));
+    try std.testing.expect(outbox.touched.controlled.isSet(0));
+}
+
+test "L1 S3a unknown actions after known ones become unknown, and known after unknown become known" {
+    const one = outboxId(1);
+    var outbox: Outbox = .{};
+    var known: Touched = .{};
+    known.touch(&one, 1);
+    known.mark(&one, .{ .actions = true });
+    var unknown: Touched = .{};
+    unknown.touch(&one, 1);
+    outbox.stage(&known);
+    try std.testing.expectEqual(Actions.some, outbox.touched.actionsOf(&one));
+    outbox.stage(&unknown);
+    try std.testing.expectEqual(Actions.unknown, outbox.touched.actionsOf(&one));
+    var later: Touched = .{};
+    later.touch(&one, 1);
+    later.mark(&one, .{ .actions = true });
+    outbox.stage(&later);
+    try std.testing.expectEqual(Actions.some, outbox.touched.actionsOf(&one));
+}
+
+test "L1 S3a an empty write stages the outbox with no Sessions" {
+    var outbox: Outbox = .{};
+    const empty: Touched = .{};
+    outbox.stage(&empty);
+    try std.testing.expect(outbox.dirty);
+    try std.testing.expectEqual(@as(u8, 0), outbox.touched.count);
+    try std.testing.expect(!outbox.touched.everything);
+}
+
+test "L1 S3a seventeen Sessions across stages overflow the outbox into everything and controlled_all" {
+    var outbox: Outbox = .{};
+    var first: Touched = .{};
+    touchIds(&first, 0, 10);
+    var second: Touched = .{};
+    touchIds(&second, 10, 17);
+    outbox.stage(&first);
+    try std.testing.expect(!outbox.touched.everything);
+    outbox.stage(&second);
+    try std.testing.expect(outbox.touched.everything);
+    try std.testing.expect(outbox.touched.controlled_all);
+}
+
+test "L1 S3a everything from a stage propagates to the outbox" {
+    var outbox: Outbox = .{};
+    const every: Touched = .{ .everything = true };
+    outbox.stage(&every);
+    try std.testing.expect(outbox.touched.everything);
+}
+
+test "L1 S3a controlled_all from a stage propagates to the outbox" {
+    var outbox: Outbox = .{};
+    var controls: Touched = .{};
+    controls.mark(null, .{ .controlled = true });
+    outbox.stage(&controls);
+    try std.testing.expect(outbox.touched.controlled_all);
+    try std.testing.expect(!outbox.touched.everything);
+}
+
+test "L1 S3a discard clears everything and the outbox stages again" {
+    var outbox: Outbox = .{};
+    const every: Touched = .{ .everything = true };
+    outbox.stage(&every);
+    outbox.discard();
+    try std.testing.expect(!outbox.dirty);
+    try std.testing.expect(!outbox.touched.everything);
+    const one = outboxId(1);
+    var touched: Touched = .{};
+    touched.touch(&one, 3);
+    outbox.stage(&touched);
+    try std.testing.expect(outbox.dirty);
+    try std.testing.expectEqual(@as(u8, 1), outbox.touched.count);
+    try std.testing.expect(!outbox.touched.everything);
 }
