@@ -871,7 +871,7 @@ pub const Store = struct {
 
     fn requestDurable(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) ?Ticket {
         const self = lane.host;
-        closeGroupHeld(lane, cause, follow) catch if (self.isFenced()) return null;
+        closeGroupHeld(lane, cause, follow) catch if (self.isFenced() or lane.engine.batches()) return null;
         const serial = lane.syncer.request(&lane.engine, self.commitGeneration()) orelse return null;
         return ticketOf(lane, serial);
     }
@@ -3436,8 +3436,8 @@ pub const Lane = struct {
         if (lane.engine == .mysql) lane.engine.mysql.noteCohort(name, members, trips_before);
     }
 
-    fn landGroupTickets(lane: *Lane) void {
-        lane.syncer.landGroup(if (lane.engine == .mysql) lane.engine.mysql.ticketGroup() else null);
+    fn landGroupTickets(lane: *Lane, cut: Syncer.Cut) void {
+        lane.syncer.landGroup(cut, if (lane.engine == .mysql) lane.engine.mysql.ticketGroup() else null);
         if (lane.host.commitWake().load(.acquire)) |wake| wake.set(lane.host.io);
     }
 
@@ -4025,12 +4025,13 @@ pub const BatchExecutor = struct {
         const lane = executor.lane;
         const plan = write_batch.finish(lane.shard.batch, offer);
         if (plan.result == .commit and lane.engine == .mysql) lane.engine.mysql.noteCommitCause(offer, forced);
+        const sealed: ?Syncer.Cut = if (plan.result == .commit and lane.engine.batches()) lane.syncer.capture() else null;
         defer {
             if (plan.result != .hold) executor.endTransaction();
             lane.releaseBulkMemory(.batch_finished);
         }
         const ok = write_batch.executeFinish(executor, plan);
-        if (ok and plan.result == .commit and lane.engine.batches()) lane.landGroupTickets();
+        if (sealed) |cut| if (ok) lane.landGroupTickets(cut);
         return ok;
     }
 
@@ -4424,7 +4425,7 @@ test "a ticket is decided by its own lane's syncer, so equal serials on two lane
         var syncers = [_]*Syncer{ &first, &second };
         try std.testing.expectEqual(@as(Serial, 1), first.askUncommitted(1));
         try std.testing.expectEqual(@as(Serial, 1), second.askUncommitted(1));
-        first.landAsked();
+        first.landGroup(first.capture(), null);
         try std.testing.expectEqual(TicketState.durable, ticketStateIn(&syncers, first_ticket, false, null));
         try std.testing.expectEqual(TicketState.pending, ticketStateIn(&syncers, second_ticket, false, null));
         try std.testing.expectEqual(TicketState.lost, ticketStateIn(&syncers, second_ticket, true, null));
@@ -4436,7 +4437,7 @@ test "a ticket is decided by its own lane's syncer, so equal serials on two lane
         var syncers = [_]*Syncer{ &first, &second };
         try std.testing.expectEqual(@as(Serial, 1), first.askUncommitted(1));
         try std.testing.expectEqual(@as(Serial, 1), second.askUncommitted(1));
-        second.landAsked();
+        second.landGroup(second.capture(), null);
         try std.testing.expectEqual(TicketState.pending, ticketStateIn(&syncers, first_ticket, false, null));
         try std.testing.expectEqual(TicketState.durable, ticketStateIn(&syncers, second_ticket, false, null));
     }
@@ -4450,7 +4451,7 @@ test "a ticket is decided by its own lane's syncer, so equal serials on two lane
         try std.testing.expectEqual(TicketState.redone, ticketStateIn(&syncers, second_ticket, false, null));
         try std.testing.expectEqual(TicketState.redone, ticketStateIn(&syncers, second_ticket, true, null));
         try std.testing.expectEqual(TicketState.pending, ticketStateIn(&syncers, first_ticket, false, null));
-        first.landAsked();
+        first.landGroup(first.capture(), null);
         try std.testing.expectEqual(TicketState.durable, ticketStateIn(&syncers, first_ticket, false, null));
         try std.testing.expectEqual(TicketState.redone, ticketStateIn(&syncers, second_ticket, false, null));
     }
