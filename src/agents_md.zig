@@ -24,6 +24,12 @@ pub const Limits = struct {
     bytes: usize = std.math.maxInt(usize),
     deadline: ?std.Io.Clock.Timestamp = null,
 
+    fn charge(limits: Limits, used: *usize, size: usize) bool {
+        if (used.* != 0 and size > limits.bytes -| used.*) return false;
+        used.* += size;
+        return true;
+    }
+
     fn reached(limits: Limits, io: std.Io, bytes: usize) bool {
         if (bytes >= limits.bytes) return true;
         const deadline = limits.deadline orelse return false;
@@ -52,7 +58,7 @@ pub fn changed(arena: Allocator, scratch_allocator: Allocator, io: std.Io, datab
         _ = scratch.reset(.retain_capacity);
         const text = try reread(scratch.allocator(), io, capture.directory) orelse continue;
         if (capture.holds(text)) continue;
-        bytes += text.len;
+        if (!limits.charge(&bytes, text.len)) break;
         try found.append(arena, .{ .directory = capture.directory, .text = try arena.dupe(u8, text) });
     }
     return found.items;
@@ -143,7 +149,7 @@ fn read(arena: Allocator, io: std.Io, directories: []const []const u8, limits: L
         if (found.items.len > 0 and limits.reached(io, bytes)) break;
         const file = try governing(arena, io, directory) orelse continue;
         const text = try render(arena, file);
-        bytes += text.len;
+        if (!limits.charge(&bytes, text.len)) break;
         try found.append(arena, .{ .directory = file.directory, .text = text });
     }
     return found.items;
@@ -716,4 +722,60 @@ test "agents md changed holds one file at a time and charges only changed files 
     for (0..8) |index| try writeFixture(tmp.dir, try std.fmt.allocPrint(arena, "d{d}/AGENTS.md", .{index}), body);
     const edits = (try changed(arena, std.testing.allocator, io, &database, session.slice())).?;
     try std.testing.expect(edits.len > 1 and edits.len < 8);
+}
+
+test "agents md rendered byte boundary on touch and reload" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try writeFixture(tmp.dir, ".git/HEAD", "ref: refs/heads/main\n");
+    const paths = [_][]const u8{ "AGENTS.md", "a/AGENTS.md", "a/b/AGENTS.md", "a/b/c/AGENTS.md", "a/b/c/d/AGENTS.md" };
+    for (paths) |path| try writeFixture(tmp.dir, path, "");
+    const workspace = try std.fs.path.join(arena, &.{ try skills.fixturePath(arena, tmp.dir), "a/b/c/d" });
+    var database: store.Store = undefined;
+    try store.testingStoreWith(&.{ .engine = .sqlite }, &database, &tmp, io, .{});
+    defer database.close() catch unreachable;
+    var create = try store.testingCompleteConfiguration("budget", "", workspace, "model-a");
+    const session = (try database.configure(&create, .{})).accepted.session;
+    const places = &[_][]const u8{workspace};
+    const empty = (try unshown(arena, io, &database, session.slice(), null, .{})).?;
+    try std.testing.expectEqual(paths.len, empty.len);
+    const body = try arena.alloc(u8, max_file_bytes);
+    @memset(body, 'a');
+    const limits: Limits = .{ .bytes = bashLimits(io).bytes };
+    const last = paths.len - 1;
+    const tail = limits.bytes - 4 * 60 * 1024 - empty[last].text.len;
+    for (paths[0..last], empty[0..last]) |path, entry| try writeFixture(tmp.dir, path, body[0 .. 60 * 1024 - entry.text.len]);
+    try writeFixture(tmp.dir, paths[last], body[0..tail]);
+    const exact = (try unshown(arena, io, &database, session.slice(), places, limits)).?;
+    try std.testing.expectEqual(paths.len, exact.len);
+    try writeFixture(tmp.dir, paths[last], body[0 .. tail + 1]);
+    const touch = (try unshown(arena, io, &database, session.slice(), places, limits)).?;
+    try std.testing.expectEqual(last, touch.len);
+    const message = (try unshown(arena, io, &database, session.slice(), null, .{})).?;
+    try std.testing.expectEqual(paths.len, message.len);
+    try store.testing.submitTestMessageBound(&database, &tmp, "budget-text", "budget-message", session.slice(), "hello", .{ .agents_md = touch });
+    const deferred = (try unshown(arena, io, &database, session.slice(), places, limits)).?;
+    try std.testing.expectEqual(@as(usize, 1), deferred.len);
+    try std.testing.expectEqualStrings(message[last].text, deferred[0].text);
+    try store.testing.submitTestMessageBound(&database, &tmp, "tail-text", "tail-message", session.slice(), "again", .{ .agents_md = deferred });
+
+    @memset(body, 'b');
+    for (paths[0..last], empty[0..last]) |path, entry| try writeFixture(tmp.dir, path, body[0 .. 60 * 1024 - entry.text.len]);
+    try writeFixture(tmp.dir, paths[last], body[0..tail]);
+    try std.testing.expectEqual(paths.len, (try changed(arena, std.testing.allocator, io, &database, session.slice())).?.len);
+    try writeFixture(tmp.dir, paths[last], body[0 .. tail + 1]);
+    const edits = (try changed(arena, std.testing.allocator, io, &database, session.slice())).?;
+    try std.testing.expectEqual(last, edits.len);
+    var reload: @import("wire_request.zig").ConfigureCommand = .{ .session = session, .reload_skills = true };
+    try reload.key.set("budget-reload");
+    const capture: store.CapturedSkill = .{ .reload = .{ .catalog = .{ .entries = &.{} }, .agents_md = edits } };
+    try std.testing.expect(try database.configureWithCapturedSkills(&reload, null, null, &capture, std.testing.allocator, .{}) == .accepted);
+    const retry = (try changed(arena, std.testing.allocator, io, &database, session.slice())).?;
+    try std.testing.expectEqual(@as(usize, 1), retry.len);
+    try std.testing.expectEqualStrings(workspace, retry[0].directory);
+    try std.testing.expectEqual(message[last].text.len, retry[0].text.len);
 }
