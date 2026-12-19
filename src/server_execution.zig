@@ -1286,14 +1286,13 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp
             .timers = timers,
             .images = &workspace.image_calls,
             .attempts = attempts,
-            .fenced = false,
         };
         run.shared.lifecycle.resetDispatchWake();
         run.shared.store.passAlone(run.slots.occupied <= 1);
         run.shared.store.notePass(reactor);
         const outcome = execution_turn.run(&workspace.turn_state, &native);
         const drain_wait_ms = if (watchDrain(run, &drain, workspace, &native, outcome)) |wait| wait else break;
-        const corpus_pending = index_corpus and !native.fenced and outcome != .terminate and
+        const corpus_pending = index_corpus and outcome != .terminate and
             catchUpCorpus(run.shared.store, &corpus_through);
         switch (outcome) {
             .continue_immediately => heap_release.worked = true,
@@ -1307,7 +1306,6 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp
             },
             .terminate => break,
         }
-        if (native.fenced) break;
     }
     traceStop(run, &measurement);
 }
@@ -1322,6 +1320,7 @@ const WaitEnd = enum { waited, again, stop };
 
 fn waitForWork(run: *Run, reactor: ?*provider.Reactor, mcp_calls: *server_mcp.Calls, kind: @FieldType(execution_turn.Outcome, "wait"), drain_wait_ms: u64, corpus_pending: bool, heap_release: *HeapRelease, measurement: *lifecycle_measurement.Measurement) WaitEnd {
     run.shared.store.requestSyncForLines() catch |err| {
+        if (run.shared.store.redoPending()) return .again;
         run.shared.lifecycle.fenceDispatch("live line settlement", err);
         return .stop;
     };
@@ -1378,7 +1377,6 @@ const NativeTurn = struct {
     timers: ?*server_timer.Calls = null,
     images: ?*server_read_image.Calls = null,
     attempts: action_attempt.Parts,
-    fenced: bool,
     scheduled_retry: execution_turn.ScheduledRetry = .unknown,
 
     pub fn now(self: *NativeTurn) std.Io.Clock.Timestamp {
@@ -1414,7 +1412,6 @@ const NativeTurn = struct {
     pub fn publishRetryCrossings(self: *NativeTurn, from: u64, now_ms: u64) error{Fence}!execution_turn.DeadlineRead {
         const read = self.run.shared.store.publishRetryCrossings(from, now_ms) catch |err| {
             self.run.shared.lifecycle.fenceDispatch("retry deadline read", err);
-            self.fenced = true;
             return error.Fence;
         };
         return .{ .generation = read.generation, .next = read.next };
@@ -1488,7 +1485,6 @@ const NativeTurn = struct {
         releaseSlots(self.run, self.workspace, .redo);
         self.workspace.turn_state = .{ .capacity_was_full = self.run.custody.capacity() == 0 };
         self.run.shared.store.finishRedo() catch |err| {
-            self.fenced = true;
             self.run.shared.lifecycle.fenceDispatch("lost Store connection", err);
             return false;
         };
@@ -1502,7 +1498,6 @@ const NativeTurn = struct {
     pub fn closePass(self: *NativeTurn, reason: execution_turn.PassEnd) bool {
         self.run.shared.store.closePass(reason) catch |err| {
             if (self.run.shared.store.redoPending()) return true;
-            self.fenced = true;
             self.run.shared.lifecycle.fenceDispatch("pass group commit", err);
             return false;
         };
@@ -1560,7 +1555,6 @@ const NativeTurn = struct {
 
     fn deliveryFailure(self: *NativeTurn, err: anyerror) error{Fence} {
         self.run.shared.lifecycle.fenceDispatch("Session delivery", err);
-        self.fenced = true;
         return error.Fence;
     }
 
@@ -1573,7 +1567,6 @@ const NativeTurn = struct {
         };
         return self.run.shared.store.recoverOneUncertainAction(active_actions) catch |err| {
             self.run.shared.lifecycle.fenceDispatch("uncertain Action recovery", err);
-            self.fenced = true;
             return error.Fence;
         };
     }
@@ -1588,7 +1581,6 @@ const NativeTurn = struct {
         };
         const recovered = self.run.shared.store.recoverOneExhaustedModelAttempt(active_filter) catch |err| {
             self.run.shared.lifecycle.fenceDispatch("exhausted retry recovery", err);
-            self.fenced = true;
             return error.Fence;
         };
         if (recovered) self.run.shared.probes.retryRecovered();
@@ -1628,7 +1620,6 @@ const NativeTurn = struct {
     pub noinline fn scanWork(self: *NativeTurn, paused: bool, capacity: DispatchCapacity) error{Fence}!execution_turn.Work {
         const found = self.run.shared.store.dispatchWork(paused, capacity) catch |err| {
             self.run.shared.lifecycle.fenceDispatch("dispatch work read", err);
-            self.fenced = true;
             return error.Fence;
         };
         return .{ .core = found.core, .mcp = found.mcp, .bash = found.bash, .message = found.message, .tool_continuation = found.tool_continuation, .retry = found.retry, .retry_waiting = found.retry_waiting };
@@ -1641,7 +1632,6 @@ const NativeTurn = struct {
     pub noinline fn nextAppCallDue(self: *NativeTurn) error{Fence}!?u64 {
         return self.run.shared.store.nextAppCallDue() catch |err| {
             self.run.shared.lifecycle.fenceDispatch("app call deadline read", err);
-            self.fenced = true;
             return error.Fence;
         };
     }
@@ -1655,7 +1645,6 @@ const NativeTurn = struct {
         const lines = self.run.shared.open_lines orelse return false;
         return self.run.shared.store.cutOffAppCall(lines.openLine()) catch |err| {
             self.run.shared.lifecycle.fenceDispatch("app call cut-off", err);
-            self.fenced = true;
             return error.Fence;
         };
     }
@@ -1663,7 +1652,6 @@ const NativeTurn = struct {
     pub noinline fn expireAppCall(self: *NativeTurn, now_ms: u64) error{Fence}!bool {
         return self.run.shared.store.expireAppCall(now_ms, self.run.shared.probes.storeFaults(.action_result)) catch |err| {
             self.run.shared.lifecycle.fenceDispatch("app call expiry", err);
-            self.fenced = true;
             return error.Fence;
         };
     }
@@ -1711,7 +1699,6 @@ const NativeTurn = struct {
         }
         return self.run.shared.store.advanceModelAdmissionReads(preparation) catch |err| {
             self.run.shared.lifecycle.fenceDispatch("Attempt admission preflight", err);
-            self.fenced = true;
             return true;
         };
     }
@@ -1733,8 +1720,7 @@ const NativeTurn = struct {
 
     pub fn driveTransport(self: *NativeTurn) error{Fence}!void {
         if (self.reactor.?.failed()) |err| {
-            self.run.shared.lifecycle.fenceDispatch("transport reactor", err);
-            self.fenced = true;
+            self.run.shared.lifecycle.stopDispatch("transport reactor", err);
             return error.Fence;
         }
         self.run.shared.probes.observeUnprocessedCompletions(self.reactor.?);
@@ -1927,11 +1913,11 @@ const callAdvanceRetainedCleanup = advanceRetainedCleanup;
 fn serviceOneCompletion(run: *Run, reactor: ?*provider.Reactor, workspace: *Workspace) bool {
     const active_reactor = reactor orelse return false;
     const completion = active_reactor.nextCompletion(run.shared.probes.fails(.response_seal)) catch |err| {
-        run.shared.lifecycle.fenceDispatch("transport completion", err);
+        run.shared.lifecycle.stopDispatch("transport completion", err);
         return false;
     } orelse return false;
     const slot = slotOfTransfer(&run.slots, completion.transfer) orelse {
-        run.shared.lifecycle.fenceDispatch("transport completion", error.UnknownTransportCompletion);
+        run.shared.lifecycle.stopDispatch("transport completion", error.UnknownTransportCompletion);
         return false;
     };
     completeTransfer(run, workspace, slot, completion);
@@ -6199,7 +6185,6 @@ test "compound admission preflight releases transient custody and cancels its re
             .measurement = &measurement,
             .mcp = &mcp,
             .attempts = .{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 },
-            .fenced = false,
         };
         const generation = storage.commitGeneration();
         try std.testing.expectEqual(execution_turn.Admission.progress, native.admitNewModel(false));
@@ -6383,7 +6368,7 @@ test "message_agent live delivery drains the older pair head and the pump resume
     var parts: TestParts = undefined;
     parts.attach(&host, undefined);
     var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .custody = undefined };
-    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .mcp = undefined, .attempts = undefined, .fenced = false };
+    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .mcp = undefined, .attempts = undefined };
     _ = try storage.sendAgentMessage(first, target.slice(), .{});
     const second = (try storage.nextCoreWork(.fromFree(1, true))).?.action;
     try std.testing.expectEqual(.admitted, runMessageAgent(&dispatch, &second));
@@ -6449,7 +6434,7 @@ test "Session mail reconciles a committed Stop after a later bind fails and the 
     defer work.value.model_admission.deinit();
     var measurement: lifecycle_measurement.Measurement = .{};
     var mcp: server_mcp.Calls = .{};
-    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = work.value, .measurement = &measurement, .mcp = &mcp, .attempts = owner.attempts(&storage, host.probes, null), .fenced = false };
+    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = work.value, .measurement = &measurement, .mcp = &mcp, .attempts = owner.attempts(&storage, host.probes, null) };
     var state: execution_turn.State = .{};
     const stop = try store_module.testingCompleteSessionStop("stop", parent.slice());
     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
@@ -6494,9 +6479,8 @@ fn expectDeliveryFence(storage: *store_module.Store) !void {
     var parts: TestParts = undefined;
     parts.attach(&host, undefined);
     var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .custody = undefined };
-    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .mcp = undefined, .attempts = undefined, .fenced = false };
+    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .mcp = undefined, .attempts = undefined };
     try std.testing.expectError(error.Fence, native.pollMail());
-    try std.testing.expect(native.fenced);
     try std.testing.expect(!host.lifecycle.launchAllowed());
 }
 
@@ -7821,7 +7805,6 @@ test "Host resolves MCP calls without Bash admission and continues the Turn" {
         .workspace = undefined,
         .measurement = undefined,
         .attempts = .{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 },
-        .fenced = false,
     };
     try std.testing.expect(native.runCoreAction() == .admitted);
     try std.testing.expect(native.runCoreAction() == .no_work);
@@ -8751,4 +8734,57 @@ test "list_models accepts one selector and a refresh flag" {
         "{\"refresh\":\"yes\"}",
         "{\"unknown\":true}",
     }) |input| try std.testing.expect((try ListModels.parse(arena, input)) == null);
+}
+
+test "dispatch recovers deferred MySQL loss and delivers each Message once" {
+    const testing = store_module.testing;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    try testing.openLiveMysql(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    const target = try testing.configureTestSession(&storage, "message-target");
+    const caller = try store_module.testingConfigurePeerSender(&storage, "pump-sender");
+    const first = try store_module.testingProposeMessageAgentCalls(&storage, &tmp, caller.slice(), &.{
+        .{ .id = target.slice(), .text = "first" },
+        .{ .id = target.slice(), .text = "second" },
+    });
+    _ = try storage.sendAgentMessage(first, target.slice(), .{});
+    _ = try storage.sendAgentMessage((try storage.nextCoreWork(.fromFree(1, true))).?.action.binding, target.slice(), .{});
+    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage };
+    var parts: TestParts = undefined;
+    parts.attach(&host, undefined);
+    var records: [1]execution.CustodyRecord = @splat(.{});
+    var owner: execution_owner.Execution = undefined;
+    owner.init(&records, null, host.lifecycle, &host.scratch_used, null);
+    var entries: [1]SlotTable.Entry = undefined;
+    var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &owner, .custody = &owner.custody, .slots = testSlots(&entries, &.{}) };
+    const work = try pages.Mapped(Workspace).map();
+    defer work.unmap();
+    work.value.model_admission.init();
+    defer work.value.model_admission.deinit();
+    var measurement: lifecycle_measurement.Measurement = .{};
+    var mcp: server_mcp.Calls = .{};
+    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = work.value, .measurement = &measurement, .mcp = &mcp, .attempts = owner.attempts(&storage, host.probes, null) };
+    host.lifecycle.store_redo = storage.redoFlag();
+    host.lifecycle.turns_paused.store(true, .release);
+    work.value.turn_state = .{};
+    _ = execution_turn.serviceLifecycle(&work.value.turn_state, &native);
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    const before = testing.mysqlReconnects(&storage);
+    try testing.interruptMysqlGroup(&storage);
+    defer if (storage.redoPending()) storage.finishRedo() catch unreachable;
+    const outcome = execution_turn.run(&work.value.turn_state, &native);
+    try std.testing.expect(storage.redoPending());
+    try std.testing.expect(outcome == .continue_immediately);
+    for (0..6) |_| {
+        try std.testing.expect(execution_turn.run(&work.value.turn_state, &native) != .terminate);
+        try std.testing.expect(!storage.redoPending());
+    }
+    try storage.closeGroup();
+    try std.testing.expectEqual(before + 1, testing.mysqlReconnects(&storage));
+    try std.testing.expect(host.lifecycle.launchAllowed());
+    try std.testing.expectEqual(2, try testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE sender_session_ref=?1", .{caller.slice()}));
+    try std.testing.expectEqual(2, try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='succeeded'", .{}));
 }
