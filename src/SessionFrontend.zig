@@ -6853,22 +6853,27 @@ test "Ctrl-R while an Action waits recovers nothing and keeps the draft" {
     try std.testing.expectEqual(@as(?u64, 0xa), held.self.app_consent.request);
 }
 
-test "every way out of the conversation ends consent, from the card, and keeps the hidden draft" {
-    for ([_][]const u8{ "\x03", "\x04", "\x1b[99;5u", "\x1b[100;5u" }) |key| {
-        errdefer std.debug.print("key={x}\n", .{key});
+test "Ctrl-D on the consent card detaches only with an empty draft while Ctrl-C always detaches" {
+    const Case = struct { keys: []const []const u8, empty_only: bool };
+    for ([_]Case{
+        .{ .keys = &.{ "\x03", "\x1b[99;5u" }, .empty_only = false },
+        .{ .keys = &.{ "\x04", "\x1b[100;5u" }, .empty_only = true },
+    }) |case| for (case.keys) |key| for ([_][]const u8{ "", "kept" }) |draft| {
+        errdefer std.debug.print("key={x} draft={s}\n", .{ key, draft });
         const held = try HeldFrontend.create();
         defer held.destroy();
-        _ = held.self.input.append("kept");
+        if (draft.len != 0) _ = held.self.input.append(draft);
         held.self.input.editor().setCursor(0);
         const file = try held.adopt(3);
         defer file.close(std.testing.io);
         try std.testing.expect(held.self.app_consent.asking());
         try stepKeys(held, key);
-        try std.testing.expectEqual(departure.Presence{ .leaving = .detached }, held.self.presence);
-        try std.testing.expectEqual(@as(?Outcome, .detached), held.left);
-        try std.testing.expect(!held.self.app_consent.asking());
-        try std.testing.expectEqualStrings("kept", held.self.input.composition().bytes);
-    }
+        const stays = case.empty_only and draft.len != 0;
+        try std.testing.expectEqual(if (stays) departure.Presence.here else departure.Presence{ .leaving = .detached }, held.self.presence);
+        try std.testing.expectEqual(@as(?Outcome, if (stays) null else .detached), held.left);
+        try std.testing.expectEqual(stays, held.self.app_consent.asking());
+        try std.testing.expectEqualStrings(draft, held.self.input.composition().bytes);
+    };
 }
 
 test "MCP panel opens from /mcp without submitting a message" {
