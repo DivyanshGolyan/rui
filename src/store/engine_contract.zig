@@ -2642,6 +2642,15 @@ fn plainTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repl
     meter.start();
     try submitTestMessage(storage, tmp, "budget-plain-input", "budget-plain-key", session.slice(), "hello");
     try meter.stop(.submitMessageWithModel);
+    var head_page: @import("domain/head_derivation.zig").Page = .{};
+    meter.start();
+    try opening.readPage(storage, "", &head_page);
+    try meter.stop(.readPage);
+    try std.testing.expect(head_page.count != 0);
+    var derived: @import("domain/head_derivation.zig").CheckHeads.Scratch = undefined;
+    meter.start();
+    try opening.deriveSelected(storage, storage.bind(), head_page.heads(), &derived);
+    try meter.stop(.deriveSelected);
     meter.start();
     const catching_up = try storage.catchUpCorpus();
     try meter.stop(.catchUpCorpus);

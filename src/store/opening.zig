@@ -58,16 +58,24 @@ fn deriveHeadsByHome(self: *Store) !void {
     var after: change_ring.Id = undefined;
     var checked: []const u8 = "";
     while (true) {
-        try self.queue().write(readPageHeld, self.bind(), .{ checked, &page });
+        try readPage(self, checked, &page);
         if (page.count == 0) return;
         for (lanes) |*lane| {
             const heads = page.selectHome(lane.index, @intCast(lanes.len), &selected);
             if (heads.len == 0) continue;
-            try self.queue().write(deriveSelectedHeld, lane, .{ heads, &derived });
+            try deriveSelected(self, lane, heads, &derived);
         }
         after = page.after() orelse return;
         checked = &after;
     }
+}
+
+pub fn readPage(self: *Store, after: []const u8, page: *head_derivation.Page) !void {
+    return self.queue().write(readPageHeld, self.bind(), .{ after, page });
+}
+
+pub fn deriveSelected(self: *Store, lane: *store_core.Lane, selected: []const rsql.SessionHead, derived: *head_derivation.CheckHeads.Scratch) !void {
+    return self.queue().write(deriveSelectedHeld, lane, .{ selected, derived });
 }
 
 fn readPageHeld(lane: *store_core.Lane, after: []const u8, page: *head_derivation.Page) !void {
