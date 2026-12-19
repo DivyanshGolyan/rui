@@ -2607,7 +2607,7 @@ pub const Store = struct {
         var oracle: readiness_domain.Oracle = .{};
         defer if (@import("builtin").is_test) oracle.deinit();
         if (@import("builtin").is_test) {
-            oracle.queue(&access, self.servedSet(), paused, capacity);
+            oracle.queue(&access, self.servedSet(), paused, capacity, lane.home());
             oracle.queueChecks(&access, &queued);
         }
         var reads: model_admission_domain.DispatchSurvey = .{};
@@ -3548,8 +3548,12 @@ pub const Lane = struct {
         return store_slice.home(ref, lane.count) == lane.index;
     }
 
+    pub fn home(lane: *const Lane) readiness_domain.Ready.Home {
+        return .{ .index = lane.index, .count = lane.count };
+    }
+
     pub fn destination(lane: *Lane) readiness_domain.Ready.Homes {
-        return .local(&lane.ready, .{ .index = lane.index, .count = lane.count });
+        return .local(&lane.ready, lane.home());
     }
 
     fn fromContext(context: *anyopaque) *Lane {
@@ -4398,7 +4402,7 @@ pub const SurveyPass = struct {
         if (surveyed and ready.trusted()) pass.queued = Store.catchUpReady(lane, &pass.reads, true, committed);
         pass.oracle_fits_tail = @import("builtin").is_test and surveyed and ready.trusted() and !lane.engine.batches();
         if (@import("builtin").is_test) if (pass.oracle_fits_tail) {
-            pass.oracle.queue(&pass.reads, store.servedSet(), kept.asked == .paused, kept.capacity);
+            pass.oracle.queue(&pass.reads, store.servedSet(), kept.asked == .paused, kept.capacity, lane.home());
             pass.oracle.queueChecks(&pass.reads, &pass.queued);
         };
         if (pass.reads.failure != null) {

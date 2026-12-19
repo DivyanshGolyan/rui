@@ -743,12 +743,14 @@ pub const Oracle = if (@import("builtin").is_test) struct {
     calls: action_domain.CoreSelection = .{},
     retry: retrying_attempt.Result = null,
     checks: [scope_room]model_admission.ScopedIdleCheck = undefined,
+    home: Ready.Home = .{ .index = 0, .count = 1 },
 
-    pub fn queue(oracle: *Oracle, reader: anytype, served: *const provider_route.Served, paused: bool, capacity: action_domain.Capacity) void {
+    pub fn queue(oracle: *Oracle, reader: anytype, served: *const provider_route.Served, paused: bool, capacity: action_domain.Capacity, home: Ready.Home) void {
         oracle.paused = paused;
+        oracle.home = home;
         oracle.calls.queue(reader, capacity, null);
         if (paused) reader.read(model_admission.open_turn_selection, .{}, &oracle.message) else reader.read(model_admission.runnable_selection, .{}, &oracle.message);
-        oracle.filling = .{ .homes = Ready.Homes.from(&.{&oracle.fresh}), .served = served };
+        oracle.filling = .{ .homes = Ready.Homes.local(&oracle.fresh, home), .served = served };
         readOpen(reader, &oracle.filling);
         reader.read(model_admission.tool_continuation_selection, .{}, &oracle.continuation);
         reader.read(retrying_attempt, .{}, &oracle.retry);
@@ -771,22 +773,36 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         }
     }
 
+    fn expectLocal(oracle: *const Oracle, local: ?*const change_ring.Id, global: ?*const change_ring.Id) !void {
+        if (oracle.home.count == 1) {
+            try std.testing.expectEqual(global != null, local != null);
+            if (global) |id| try std.testing.expectEqualSlices(u8, id, local.?);
+            return;
+        }
+        const id = global orelse return std.testing.expect(local == null);
+        if (oracle.home.owns(id)) try std.testing.expect(local != null);
+    }
+
     fn expectRetry(oracle: *const Oracle, retry: bool, retry_waiting: bool) !void {
-        try std.testing.expectEqual(oracle.retry != null, retry);
-        try std.testing.expectEqual(if (oracle.retry) |found| found.waiting else false, retry_waiting);
+        if (oracle.home.count == 1) {
+            try std.testing.expectEqual(oracle.retry != null, retry);
+            try std.testing.expectEqual(if (oracle.retry) |found| found.waiting else false, retry_waiting);
+        } else if (oracle.retry == null) try std.testing.expect(!retry);
         try std.testing.expectEqual(oracle.fresh.set.retrying(), retry);
     }
 
     fn expectMessage(oracle: *const Oracle, kept: *const ready_set.ReadySet, providers: ready_set.Providers, answered: bool) !void {
         const kind: ready_set.ModelKind = if (oracle.paused) .open_turn_message else .message;
-        try expectPick(oracle.fresh.set.pickModel(kind, providers), if (oracle.message) |found| .{ found.session.ref, found.first_admission.get() } else null);
+        const pick = oracle.fresh.set.pickModel(kind, providers);
+        if (oracle.home.count == 1) {
+            try expectPick(pick, if (oracle.message) |found| .{ found.session.ref, found.first_admission.get() } else null);
+        } else try oracle.expectLocal(if (pick) |*found| &found.session else null, if (oracle.message) |*found| &found.session.ref else null);
         try std.testing.expectEqual(kept.pickModel(kind, providers) != null, answered);
     }
 
     fn expectContinuation(oracle: *const Oracle, kept: *const ready_set.ReadySet, providers: ready_set.Providers, answered: bool) !void {
         const fresh = oracle.fresh.set.pickModel(.continuation, providers);
-        try std.testing.expectEqual(oracle.continuation != null, fresh != null);
-        if (oracle.continuation) |found| try std.testing.expectEqualSlices(u8, &found.session.ref, &fresh.?.session);
+        try oracle.expectLocal(if (fresh) |*found| &found.session else null, if (oracle.continuation) |*found| &found.session.ref else null);
         try std.testing.expectEqual(kept.pickModel(.continuation, providers) != null, answered);
     }
 
@@ -801,14 +817,15 @@ pub const Oracle = if (@import("builtin").is_test) struct {
     fn expectCalls(oracle: *const Oracle, ready: *const Ready, gate: connection_pause.Gate, paused: bool, capacity: action_domain.Capacity, answered: model_admission.Kept) !void {
         const fresh = &oracle.fresh.set;
         const picked = fresh.pickAction(openLanes(capacity));
-        try std.testing.expectEqual(oracle.calls.ready != null, picked != null);
-        if (oracle.calls.ready) |found| {
-            try std.testing.expectEqual(found.action_id.get(), picked.?.key);
-            try std.testing.expectEqualSlices(u8, &found.session.ref, &picked.?.session);
-            try std.testing.expectEqual(found.arguments_gone, picked.?.gone);
-        }
-        try std.testing.expectEqual(oracle.calls.declined != null, fresh.pickDeclined() != null);
-        if (oracle.calls.declined) |found| try std.testing.expectEqual(found.action_id.get(), fresh.pickDeclined().?.key);
+        try oracle.expectLocal(if (picked) |*found| &found.session else null, if (oracle.calls.ready) |*found| &found.session.ref else null);
+        if (oracle.home.count == 1) {
+            if (oracle.calls.ready) |found| {
+                try std.testing.expectEqual(found.action_id.get(), picked.?.key);
+                try std.testing.expectEqual(found.arguments_gone, picked.?.gone);
+            }
+            try std.testing.expectEqual(oracle.calls.declined != null, fresh.pickDeclined() != null);
+            if (oracle.calls.declined) |found| try std.testing.expectEqual(found.action_id.get(), fresh.pickDeclined().?.key);
+        } else if (oracle.calls.declined == null) try std.testing.expect(fresh.pickDeclined() == null);
         const kept = ready.answers(gate, paused, capacity).kept();
         try std.testing.expectEqual(kept.core_call, answered.core_call);
         try std.testing.expectEqual(kept.mcp, answered.mcp);
@@ -848,7 +865,7 @@ pub const Oracle = if (@import("builtin").is_test) struct {
     pub fn report(oracle: *const Oracle, ready: *const Ready, gate: connection_pause.Gate, capacity: action_domain.Capacity) void {
         const print = std.debug.print;
         const work = capacity.workInput();
-        print("ready set disagreement: paused={} credit={s} mcp_open={} bash_open={}\n", .{ oracle.paused, @tagName(work.free_credit), work.mcp_open, work.bash_open });
+        print("ready set disagreement: home={d}/{d} paused={} credit={s} mcp_open={} bash_open={}\n", .{ oracle.home.index, oracle.home.count, oracle.paused, @tagName(work.free_credit), work.mcp_open, work.bash_open });
         if (oracle.calls.ready) |found| {
             print("  read call: action {d} session {s} runner {s} gone={}\n", .{ found.action_id.get(), &found.session.ref, @tagName(found.runner), found.arguments_gone });
         } else print("  read call: none\n", .{});
@@ -1457,4 +1474,38 @@ test "L1 S2b a refresh for a session another home owns neither reads nor inserts
     feed.row = try messageRow("aaaaaa".*);
     try local.refreshModel(&feed, "aaaaaa".*, false, &served);
     try std.testing.expectEqual(@as(usize, 1), ready.modelsReady());
+}
+
+test "L1 S2c a split-home oracle certifies a global winner only when its home owns the winner" {
+    const owned = "aaaaaa".*;
+    const foreign = "000001".*;
+    var oracle: Oracle = .{ .home = .{ .index = 1, .count = 2 } };
+    defer oracle.deinit();
+    try oracle.expectLocal(null, null);
+    try oracle.expectLocal(&owned, &foreign);
+    try oracle.expectLocal(&owned, &owned);
+    try std.testing.expectError(error.TestUnexpectedResult, oracle.expectLocal(null, &owned));
+    try std.testing.expectError(error.TestUnexpectedResult, oracle.expectLocal(&owned, null));
+}
+
+test "L1 S2c a single-home oracle keeps the exact winner key" {
+    const winner = "000001".*;
+    const other = "aaaaaa".*;
+    var oracle: Oracle = .{};
+    defer oracle.deinit();
+    try oracle.expectLocal(&winner, &winner);
+    try std.testing.expectError(error.TestExpectedEqual, oracle.expectLocal(null, &winner));
+    try std.testing.expectError(error.TestExpectedEqual, oracle.expectLocal(&other, &winner));
+}
+
+test "L1 S2c a split-home oracle does not certify retries from a global LIMIT 1" {
+    var split: Oracle = .{ .home = .{ .index = 0, .count = 2 } };
+    defer split.deinit();
+    try split.expectRetry(false, false);
+    try std.testing.expectError(error.TestUnexpectedResult, split.expectRetry(true, false));
+    split.retry = .{ .retrying = 1, .waiting = false };
+    try split.expectRetry(false, false);
+    var single: Oracle = .{};
+    defer single.deinit();
+    try std.testing.expectError(error.TestExpectedEqual, single.expectRetry(true, false));
 }
