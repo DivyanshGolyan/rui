@@ -5,7 +5,6 @@ const Bounded = @import("bounded.zig").Bounded;
 const utf8_validation = @import("utf8_validation.zig");
 const first_line = @import("first_line.zig");
 const model_capability = @import("model_capability.zig");
-const unicode = @import("terminal_unicode");
 const gwidth = @import("terminal_width");
 const protocol = @import("protocol.zig");
 const connection = @import("connection.zig");
@@ -131,16 +130,18 @@ pub fn cells(bytes: []const u8, method: Method) usize {
 }
 
 pub fn fit(bytes: []const u8, limit: usize, method: Method) struct { len: usize, cells: usize } {
-    var used: usize = 0;
-    var end: usize = 0;
-    var clusters = unicode.graphemeIterator(bytes);
-    while (clusters.next()) |cluster| {
-        const taken = cells(cluster.bytes(bytes), method);
-        if (used + taken > limit) break;
-        used += taken;
-        end = cluster.start + cluster.len;
+    const prefix = gwidth.truncate(bytes, limit, method);
+    return .{ .len = prefix.text.len, .cells = prefix.width };
+}
+
+test "single-line fitting counts cells and keeps whole graphemes at the boundary" {
+    const accent = "a\u{301}";
+    const text = accent ++ "界b";
+    for ([_]usize{ 0, accent.len, accent.len, accent.len + "界".len, text.len }, 0..) |len, limit| {
+        const prefix = fit(text, limit, .unicode);
+        try std.testing.expectEqual(len, prefix.len);
+        try std.testing.expectEqual(@as(usize, if (limit == 2) 1 else limit), prefix.cells);
     }
-    return .{ .len = end, .cells = used };
 }
 
 pub const Moment = struct { revision: u64, end: u64 };
