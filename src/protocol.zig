@@ -265,6 +265,21 @@ pub const PermissionDecision = mutation_answer.PermissionDecision;
 pub const ConfigurationRejection = configuration_admission.Rejection;
 pub const MessageRejection = message_admission.Rejection;
 pub const CommandKind = cli_value.CommandKind;
+
+pub fn CommandField(comptime kind: CommandKind) type {
+    return switch (kind) {
+        .configure => enum { key, session, configuration, preset, require_model, reload_skills },
+        .message => enum { key, session, configuration, text, parts, require_model },
+        .session_stop => enum { key, session },
+        .session_archive => enum { key, session, archived },
+        .session_pin => enum { key, session, pinned },
+        .session_retry => enum { key, session, retry_offer },
+        .model_interruption => enum { key, target },
+        .permission_decision => enum { key, session, action, decision },
+        .action_background, .action_stop => enum { key, session, action },
+    };
+}
+
 pub const CommandObservationStatus = message_observation.CommandObservationStatus;
 pub const SessionStopCompletion = mutation_answer.SessionStopCompletion;
 pub const SessionArchiveState = @import("session_archive.zig").State;
@@ -1422,7 +1437,7 @@ fn ParserOf(comptime Custody: type) type {
         }
 
         fn parseConfigure(self: *Parser, out: *ConfigureCommand, members: *Members) !void {
-            const Field = enum { key, session, configuration, preset, require_model, reload_skills };
+            const Field = CommandField(.configure);
             var seen: std.enums.EnumSet(Field) = .empty;
             while (try self.nextCommandField(Field, members, &seen)) |field| switch (field) {
                 .key => try self.readCommandKey(&out.key),
@@ -1533,7 +1548,7 @@ fn ParserOf(comptime Custody: type) type {
         }
 
         fn parseMessage(self: *Parser, out: *MessageCommand, members: *Members) !void {
-            const Field = enum { key, session, configuration, text, parts, require_model };
+            const Field = CommandField(.message);
             var seen: std.enums.EnumSet(Field) = .empty;
             while (try self.nextCommandField(Field, members, &seen)) |field| switch (field) {
                 .key => try self.readCommandKey(&out.key),
@@ -1554,7 +1569,7 @@ fn ParserOf(comptime Custody: type) type {
         }
 
         fn parseSessionStop(self: *Parser, out: *SessionStopCommand, members: *Members) !void {
-            const Field = enum { key, session };
+            const Field = CommandField(.session_stop);
             var seen: std.enums.EnumSet(Field) = .empty;
             while (try self.nextCommandField(Field, members, &seen)) |field| switch (field) {
                 .key => try self.readCommandKey(&out.key),
@@ -1564,7 +1579,7 @@ fn ParserOf(comptime Custody: type) type {
         }
 
         fn parseSessionArchive(self: *Parser, out: *SessionArchiveCommand, members: *Members) !void {
-            const Field = enum { key, session, archived };
+            const Field = CommandField(.session_archive);
             var seen: std.enums.EnumSet(Field) = .empty;
             while (try self.nextCommandField(Field, members, &seen)) |field| switch (field) {
                 .key => try self.readCommandKey(&out.key),
@@ -1575,7 +1590,7 @@ fn ParserOf(comptime Custody: type) type {
         }
 
         fn parseSessionPin(self: *Parser, out: *SessionPinCommand, members: *Members) !void {
-            const Field = enum { key, session, pinned };
+            const Field = CommandField(.session_pin);
             var seen: std.enums.EnumSet(Field) = .empty;
             while (try self.nextCommandField(Field, members, &seen)) |field| switch (field) {
                 .key => try self.readCommandKey(&out.key),
@@ -1585,7 +1600,7 @@ fn ParserOf(comptime Custody: type) type {
             try require(Field, seen, &.{ .key, .session, .pinned });
         }
         fn parseSessionRetry(self: *Parser, out: *SessionRetryCommand, members: *Members) !void {
-            const Field = enum { key, session, retry_offer };
+            const Field = CommandField(.session_retry);
             var seen: std.enums.EnumSet(Field) = .empty;
             while (try self.nextCommandField(Field, members, &seen)) |field| switch (field) {
                 .key => try self.readCommandKey(&out.key),
@@ -1597,7 +1612,7 @@ fn ParserOf(comptime Custody: type) type {
         }
 
         fn parseModelInterruption(self: *Parser, out: *ModelInterruptionCommand, members: *Members) !void {
-            const Field = enum { key, target };
+            const Field = CommandField(.model_interruption);
             var seen: std.enums.EnumSet(Field) = .empty;
             while (try self.nextCommandField(Field, members, &seen)) |field| switch (field) {
                 .key => try self.readCommandKey(&out.key),
@@ -1618,7 +1633,7 @@ fn ParserOf(comptime Custody: type) type {
         }
 
         fn parsePermissionDecision(self: *Parser, out: *PermissionDecisionCommand, members: *Members) !void {
-            const Field = enum { key, session, action, decision };
+            const Field = CommandField(.permission_decision);
             var seen: std.enums.EnumSet(Field) = .empty;
             while (try self.nextCommandField(Field, members, &seen)) |field| switch (field) {
                 .key => try self.readCommandKey(&out.key),
@@ -1639,7 +1654,7 @@ fn ParserOf(comptime Custody: type) type {
         }
 
         fn parseActionBackground(self: *Parser, out: *command_input.ActionBackgroundCommand, members: *Members) !void {
-            const Field = enum { key, session, action };
+            const Field = CommandField(.action_background);
             var seen: std.enums.EnumSet(Field) = .empty;
             while (try self.nextCommandField(Field, members, &seen)) |field| switch (field) {
                 .key => try self.readCommandKey(&out.key),
@@ -1650,7 +1665,7 @@ fn ParserOf(comptime Custody: type) type {
         }
 
         fn parseActionStop(self: *Parser, out: *command_input.ActionStopCommand, members: *Members) !void {
-            const Field = enum { key, session, action };
+            const Field = CommandField(.action_stop);
             var seen: std.enums.EnumSet(Field) = .empty;
             while (try self.nextCommandField(Field, members, &seen)) |field| switch (field) {
                 .key => try self.readCommandKey(&out.key),
