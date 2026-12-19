@@ -165,6 +165,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     product.configureTerminalEditor(b, terminal_notice);
+    product.addHostIdentity(b, terminal_notice.root_module);
     product.configureSettingsImports(b, terminal_notice.root_module);
 
     const production_safe = product.addRui(b, target, .ReleaseSafe, "rui-release-safe-check", pinned_transport);
