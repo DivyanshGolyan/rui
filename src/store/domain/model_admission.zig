@@ -1211,6 +1211,10 @@ pub const PartsPressure = struct {
                 .pending => self.ready = true,
             };
         }
+
+        pub fn owner(read: *const Read) *const change_ring.Id {
+            return &read.session;
+        }
     };
 };
 

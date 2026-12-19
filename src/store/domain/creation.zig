@@ -83,7 +83,6 @@ pub fn newReference(io: std.Io, reference: *[session_id.bytes]u8) !void {
     for (reference) |*byte| byte.* = session_id.alphabet[byte.* & 31];
 }
 
-/// Draws references until one homes on `index` of `count` lanes.
 pub fn newHomedReference(io: std.Io, out: *[session_id.bytes]u8, index: u8, count: u8) !void {
     std.debug.assert(index < count);
     while (true) {

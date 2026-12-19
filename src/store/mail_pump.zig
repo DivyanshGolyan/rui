@@ -344,9 +344,6 @@ fn Producer(comptime T: type) type {
             return if (plan.*.?.posted) |address| .{ .posted = address } else .{ .immediate = immediate };
         }
 
-        /// The lane that owns this command: a StartAgent by its caller, a pending
-        /// creation by its parent, a message to an existing Session by that Session,
-        /// and a root creation by a hash of its command key. Anything else stays on lane 0.
         fn destination(db: *Store, input: T.Input, pending: ?Submission) !*Lane {
             if (T == commands.StartAgent) return db.bindTo(&input.binding.session);
             if (pending) |value| return db.bindTo(&value.parent);

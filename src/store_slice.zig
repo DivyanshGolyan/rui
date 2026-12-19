@@ -7,8 +7,6 @@ pub fn home(ref: *const Id, count: u8) u8 {
     return homeOfKey(ref, count);
 }
 
-/// FNV-1a over the whole key, mod count. Sessions and command keys share it,
-/// so a replayed command key always lands on the same lane.
 pub fn homeOfKey(key: []const u8, count: u8) u8 {
     if (count == 1) return 0;
     var hash: u64 = 0xcbf29ce484222325;

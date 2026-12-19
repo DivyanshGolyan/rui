@@ -1949,7 +1949,7 @@ pub const Store = struct {
     }
 
     pub fn advancePartsPressure(self: *Store, read: *model_admission_domain.PartsPressure.Read) !bool {
-        return self.queue().run(advancePartsPressureHeld, self.bindTo(&read.session), .{read});
+        return self.queue().run(advancePartsPressureHeld, self.bindTo(read.owner()), .{read});
     }
 
     fn advancePartsPressureHeld(lane: *Lane, read: *model_admission_domain.PartsPressure.Read) !bool {

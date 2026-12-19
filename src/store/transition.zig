@@ -143,7 +143,6 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             if (scan == .routed) return null;
         }
 
-        /// A new root Session reference that homes on this writer's lane.
         pub fn rootReference(r: *Self, io: std.Io, out: *store_access.Id) !void {
             writes("draws no root reference");
             const lane = r.get().writer.lane;
