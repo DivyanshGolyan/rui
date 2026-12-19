@@ -361,11 +361,44 @@ fn read(
     const grammar = &storage.grammar;
     grammar.begin(codec, metadata, operation, rejection, provider_failure, &validated.evidence);
     const stream = &storage.stream;
-    codecs.begin(stream, codec, switch (operation) {
+    const kind: codec_abi.Operation = switch (operation) {
         .assistant_response => .assistant_response,
         .compaction => .compaction,
-    });
+    };
+    codecs.begin(stream, codec, kind);
     var sse: SseEvents = .{ .scratch = &storage.scratch, .stream = stream, .grammar = grammar, .event_data = event_data, .events = events };
+    consume(&sse, capture, rejection) catch |err| {
+        if (err != error.InvalidProviderIndex or !codecs.supportsIndexed(codec)) return err;
+        try retryIndexed(&sse, capture, kind, rejection);
+    };
+    try event_data.seal();
+    validated.source_length = event_data.length;
+    validated.item_count = grammar.item_count;
+    validated.call_count = grammar.call_count;
+    validated.answer_item_ordinal = grammar.answer.ordinal;
+    validated.answer_length = grammar.answer.length;
+    validated.answer_digest = grammar.answer.digest;
+}
+
+noinline fn retryIndexed(first: *SseEvents, capture: []const u8, kind: codec_abi.Operation, rejection: *Rejection) !void {
+    var plan: IndexedPlan = .{};
+    const grammar = first.grammar;
+    const stream = first.stream;
+    var sse: SseEvents = .{ .scratch = first.scratch, .stream = stream, .grammar = grammar, .event_data = first.event_data, .events = first.events, .plan = &plan };
+    codecs.begin(stream, grammar.codec, kind);
+    var ignored: Rejection = .{};
+    consume(&sse, capture, &ignored) catch return error.InvalidProviderIndex;
+    if (plan.count == 0) return error.InvalidProviderIndex;
+    try grammar.metadata.discard();
+    try sse.event_data.truncate(0);
+    grammar.begin(grammar.codec, grammar.metadata, grammar.operation, rejection, grammar.provider_failure, grammar.evidence);
+    codecs.begin(stream, grammar.codec, kind);
+    plan.planning = false;
+    try consume(&sse, capture, rejection);
+    if (plan.group != plan.count) return error.IncompleteProviderOutput;
+}
+
+fn consume(sse: *SseEvents, capture: []const u8, rejection: *Rejection) !void {
     var lines: SseLines = .init(capture);
     while (lines.next()) |line| {
         rejection.* = .{ .byte_offset = line.start };
@@ -376,15 +409,9 @@ fn read(
         }
     }
     if (sse.lines != 0) return error.IncompleteSseEvent;
-    if (codecs.finish(stream)) |reason| return reasonError(reason);
-    if (sse.whole_start != event_data.length) return error.IncompleteSseEvent;
-    try event_data.seal();
-    validated.source_length = event_data.length;
-    validated.item_count = grammar.item_count;
-    validated.call_count = grammar.call_count;
-    validated.answer_item_ordinal = grammar.answer.ordinal;
-    validated.answer_length = grammar.answer.length;
-    validated.answer_digest = grammar.answer.digest;
+    if (codecs.finish(sse.stream)) |reason| return reasonError(reason);
+    if (sse.plan) |plan| if (plan.planning) return;
+    if (sse.whole_start != sse.event_data.length) return error.IncompleteSseEvent;
 }
 
 const SseLines = struct {
@@ -447,7 +474,113 @@ test "server-sent event lines: a byte order mark, every line ending, data with a
     }
 }
 
+const IndexedPlan = struct {
+    const capacity = 64;
+    const Candidate = struct {
+        index: u64,
+        id: [32]u8,
+        name: [32]u8,
+        length: u64 = 0,
+        overlap: bool = false,
+    };
+    const Item = struct {
+        length: u64,
+        start: u64 = 0,
+        cursor: u64 = 0,
+        limit: u64 = 0,
+        end: u64 = 0,
+        raw: u64 = 0,
+    };
+    candidates: [capacity]Candidate = undefined,
+    active: usize = 0,
+    next_index: u64 = 0,
+    indices: [capacity]u64 = undefined,
+    items: [capacity]Item = undefined,
+    count: usize = 0,
+    group: usize = 0,
+    opened: usize = 0,
+    planning: bool = true,
+
+    fn retire(self: *IndexedPlan, n: usize) !void {
+        for (self.candidates[0..n]) |call| {
+            if (!call.overlap) continue;
+            if (self.count == self.items.len) return error.InvalidProviderIndex;
+            self.indices[self.count] = call.index;
+            self.items[self.count] = .{ .length = call.length };
+            self.count += 1;
+        }
+        self.active -= n;
+        std.mem.copyForwards(Candidate, self.candidates[0..self.active], self.candidates[n..][0..self.active]);
+    }
+
+    fn measure(self: *IndexedPlan, source: []const u8, entry: codec_abi.Indexed) !void {
+        const size = if (entry.arguments) |range| range.length else 0;
+        if (entry.index >= self.next_index) {
+            const id = entry.id orelse return error.MissingProviderField;
+            const name = entry.name orelse return error.MissingProviderField;
+            if (id.length == 0 or name.length == 0) return error.EmptyProviderIdentity;
+            const identity = Decoded.of(source, id, null, null).digest;
+            for (self.candidates[0..self.active]) |call| if (std.mem.eql(u8, &call.id, &identity)) return error.ContradictoryProviderOutput;
+            if (self.active == capacity) try self.retire(1);
+            self.candidates[self.active] = .{ .index = entry.index, .id = identity, .name = Decoded.of(source, name, null, null).digest, .length = size };
+            self.active += 1;
+            self.next_index = entry.index + 1;
+            return;
+        }
+        for (self.candidates[0..self.active], 0..) |*call, at| {
+            if (entry.index != call.index) continue;
+            if (entry.id) |id| if (!std.mem.eql(u8, &Decoded.of(source, id, null, null).digest, &call.id)) return error.ContradictoryProviderOutput;
+            if (entry.name) |name| if (!std.mem.eql(u8, &Decoded.of(source, name, null, null).digest, &call.name)) return error.ContradictoryProviderOutput;
+            if (at + 1 < self.active) {
+                if (size == 0) return error.InvalidProviderIndex;
+                for (self.candidates[at..self.active]) |*overlap| overlap.overlap = true;
+            }
+            call.length += size;
+            return;
+        }
+        return error.InvalidProviderIndex;
+    }
+
+    fn place(self: *IndexedPlan, sse: *SseEvents, source: []const u8, normalized: *const codec_abi.Normalized) !void {
+        const entry = normalized.indexed.?;
+        const at = std.mem.indexOfScalar(u64, self.indices[0..self.count], entry.index) orelse return error.InvalidProviderIndex;
+        if (at < self.group or at > self.opened) return error.InvalidProviderIndex;
+        const item = &self.items[at];
+        const file = sse.event_data;
+        if (at == self.opened) {
+            item.start = file.length;
+            item.raw = sse.raw_start;
+            try appendFragments(file, sse.events.len, source, normalized);
+            item.cursor = file.length;
+            const ending = if (item.length == 0) entry.empty_ending else entry.ending;
+            if (item.length + ending.len > sse.events.len - file.length) return error.EventDataScratchExhausted;
+            try file.charge(item.length);
+            file.length += item.length;
+            item.limit = file.length;
+            try file.append(false, ending);
+            item.end = file.length;
+            self.opened += 1;
+        }
+        if (entry.arguments) |range| {
+            if (range.length > item.limit - item.cursor) return error.ContradictoryProviderOutput;
+            file.file.writePositionalAll(file.io, bytesOf(source, range), item.cursor) catch return error.EventDataWriteFailed;
+            item.cursor += range.length;
+        }
+    }
+
+    fn boundary(self: *IndexedPlan, sse: *SseEvents) !void {
+        if (self.planning) return self.retire(self.active);
+        for (self.items[self.group..self.opened]) |item| if (item.cursor != item.limit) return error.IncompleteProviderOutput;
+        for (self.items[self.group..self.opened]) |item| {
+            _ = try sse.grammar.event(sse.stream, sse.scratch, sse.events[@intCast(item.start)..@intCast(item.end)], item.start, item.raw);
+            sse.whole_start = item.end;
+        }
+        self.group = self.opened;
+    }
+};
+
 const SseEvents = struct {
+    plan: ?*IndexedPlan = null,
     scratch: *codecs.InterpretScratch,
     stream: *codecs.Stream,
     grammar: *Grammar,
@@ -460,6 +593,7 @@ const SseEvents = struct {
     whole_start: u64 = 0,
 
     fn data(self: *SseEvents, payload: []const u8, start: u64) !void {
+        if (self.plan != null and self.lines != 0) return error.UnsupportedNormalizedLayout;
         if (self.lines == 0) {
             self.first_line = payload;
             self.raw_start = start;
@@ -480,7 +614,17 @@ const SseEvents = struct {
         const source = if (staged) self.events[@intCast(self.staged_start)..@intCast(self.event_data.length)] else self.first_line;
         while (true) {
             var normalized: codec_abi.Normalized = .{};
-            codecs.normalize(self.stream, self.scratch, source, &normalized);
+            if (self.plan) |plan| {
+                codecs.normalizeIndexed(self.stream, self.scratch, source, &normalized, if (plan.planning) &.{} else plan.indices[0..plan.count]);
+                if (normalized.invalid) return error.InvalidProviderIndex;
+                if (normalized.indexed) |entry| {
+                    if (plan.planning) try plan.measure(source, entry) else try plan.place(self, source, &normalized);
+                } else if (normalized.whole or normalized.len != 0) try plan.boundary(self);
+                if (plan.planning or normalized.indexed != null) {
+                    if (normalized.again) continue;
+                    break;
+                }
+            } else codecs.normalize(self.stream, self.scratch, source, &normalized);
             const event: sse_staging.Event = .{
                 .staged = staged,
                 .source_length = source.len,
@@ -2646,6 +2790,166 @@ test "openai-chat-completions/1 interprets the recorded stream to its items, cal
     try std.testing.expectEqual(@as(u64, 6), usage.cache_read);
     try std.testing.expectEqual(@as(u64, 0), usage.cache_write);
     try std.testing.expectEqual(@as(u64, 9), usage.output);
+}
+
+const ChatCalls = struct {
+    const a = chatChunk("{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\"}}]}", "null");
+    const b = chatChunk("{\"tool_calls\":[{\"index\":1,\"id\":\"b\",\"type\":\"function\",\"function\":{\"name\":\"g\",\"arguments\":\"{\"}}]}", "null");
+    const left = chatChunk("{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"}\"}}]}", "null");
+    const right = chatChunk("{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"}\"}}]}", "null");
+    const text = chatChunk("{\"content\":\"x\"}", "null");
+    const end = chatChunk("{}", "\"tool_calls\"") ++ "data: [DONE]\n\n";
+};
+
+test "openai-chat-completions/1 preserves exact calls, text, usage and metadata across interleaving" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const c = ChatCalls;
+    const field = comptime chatChunk("{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"q\\\":\"}}]}", "null");
+    const value = comptime chatChunk("{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"f\",\"arguments\":\"1}\"}}]}", "null");
+    const both = comptime chatChunk("{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"}\"}},{\"index\":0,\"function\":{\"arguments\":\"1}\"}}]}", "null");
+    const tail = comptime c.text ++ chatChunk("{}", "\"tool_calls\"") ++ "data: {\"id\":\"chatcmpl-1\",\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n";
+    const ordered = try validateTestingWire(&tmp, chat_codec, c.text ++ c.a ++ field ++ value ++ c.b ++ c.right ++ tail, 65536, .assistant_response);
+    try std.testing.expectEqual(@as(u64, 2), ordered.output.call_count);
+    for ([_][]const u8{
+        c.text ++ c.a ++ c.b ++ field ++ value ++ c.right ++ tail,
+        c.text ++ c.a ++ field ++ c.b ++ c.right ++ value ++ tail,
+        c.text ++ c.a ++ c.b ++ field ++ both ++ tail,
+    }) |wire| {
+        const result = try validateTestingWire(&tmp, chat_codec, wire, ordered.metadata_bytes, .assistant_response);
+        try std.testing.expectEqualStrings(ordered.items(), result.items());
+        try std.testing.expectEqual(ordered.metadata_bytes, result.metadata_bytes);
+        try std.testing.expectEqual(ordered.output.item_count, result.output.item_count);
+        try std.testing.expectEqual(ordered.output.call_count, result.output.call_count);
+        try std.testing.expectEqual(ordered.output.answer_digest, result.output.answer_digest);
+        try std.testing.expectEqual(ordered.usage.?, result.usage.?);
+    }
+}
+
+test "openai-chat-completions/1 rejects ambiguous identities, gap fills and returns across boundaries" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const c = ChatCalls;
+    const third = comptime chatChunk("{\"tool_calls\":[{\"index\":2,\"id\":\"c\",\"function\":{\"name\":\"h\",\"arguments\":\"{}\"}}]}", "null");
+    const wrong_type = comptime chatChunk("{\"tool_calls\":[{\"index\":0,\"type\":\"other\",\"function\":{\"arguments\":\"}\"}}]}", "null");
+    const repeated_function = comptime chatChunk("{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"f\"},\"function\":{\"arguments\":\"}\"}}]}", "null");
+    const wrong_id = comptime chatChunk("{\"tool_calls\":[{\"index\":0,\"id\":\"x\",\"function\":{\"arguments\":\"}\"}}]}", "null");
+    const wrong_name = comptime chatChunk("{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"g\",\"arguments\":\"}\"}}]}", "null");
+    const duplicate = comptime chatChunk("{\"tool_calls\":[{\"index\":1,\"id\":\"a\",\"function\":{\"name\":\"g\"}}]}", "null");
+    const refusal = comptime chatChunk("{\"refusal\":\"no\"}", "null");
+    for ([_][]const u8{
+        c.b ++ c.a ++ c.left ++ c.right ++ c.end,
+        c.a ++ third ++ c.b ++ c.left ++ c.right ++ c.end,
+        c.a ++ c.b ++ wrong_type ++ c.right ++ c.end,
+        c.a ++ c.b ++ repeated_function ++ c.right ++ c.end,
+        c.a ++ c.b ++ wrong_id ++ c.right ++ c.end,
+        c.a ++ c.b ++ wrong_name ++ c.right ++ c.end,
+        c.a ++ duplicate ++ c.left ++ c.end,
+        c.a ++ c.b ++ c.text ++ c.left ++ c.right ++ c.end,
+        c.a ++ c.b ++ refusal ++ c.left ++ c.right ++ c.end,
+        c.a ++ c.b ++ c.left ++ c.right ++ c.text ++ c.a ++ c.end,
+        c.a ++ c.b ++ c.left,
+    }) |wire| try std.testing.expectError(error.InvalidProviderIndex, validateTestingWire(&tmp, chat_codec, wire, 65536, .assistant_response));
+    try std.testing.expectError(error.ProviderConnectionClosed, validateTestingWire(&tmp, chat_codec, c.a ++ c.b, 65536, .assistant_response));
+    const gap = try validateTestingWire(&tmp, chat_codec, c.a ++ third ++ c.left ++ c.end, 65536, .assistant_response);
+    try std.testing.expectEqual(@as(u64, 2), gap.output.call_count);
+}
+
+test "openai-chat-completions/1 reuses charged scratch and clears pending metadata on retry" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const c = ChatCalls;
+    const raw = c.a ++ c.b ++ c.left ++ c.right ++ c.end;
+    const sequential = try validateTestingWire(&tmp, chat_codec, c.a ++ c.left ++ c.b ++ c.right ++ c.end, 65536, .assistant_response);
+    const source = try testingObject(&tmp, raw);
+    defer source.file.close(std.testing.io);
+    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    for ([_]u64{ 0, 1 }) |shortfall| {
+        var used: std.atomic.Value(u64) = .init(raw.len);
+        const limit = raw.len + sequential.metadata_bytes + sequential.output.source_length - shortfall;
+        const budget = ScratchBudget{ .used = &used, .limit = limit };
+        var retained: ?named_scratch.Owner = null;
+        {
+            var metadata = try output_format.OutputMetadataWriter.init(std.testing.io, root, "metadata", budget, .{}, &retained);
+            defer metadata.deinit();
+            var data: EventData = undefined;
+            try data.init(std.testing.io, root, "response-9-1.tmp", budget, false, &retained);
+            defer data.deinit();
+            const result = validate(source.file, raw.len, &metadata, &data, chat_codec, .assistant_response);
+            if (shortfall == 0) {
+                try std.testing.expectEqual(sequential.output.source_length, (try result).source_length);
+                try std.testing.expectEqual(limit, used.load(.acquire));
+            } else try std.testing.expectError(error.EventDataScratchExhausted, result);
+        }
+        try std.testing.expectEqual(@as(u64, raw.len), used.load(.acquire));
+    }
+}
+
+test "openai-chat-completions/1 tiny fragments preserve sequential capacity and exact argument bytes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const c = ChatCalls;
+    const x = comptime chatChunk("{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\" \"}}]}", "null");
+    const y = comptime chatChunk("{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\" \"}}]}", "null");
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(std.testing.allocator);
+    for ([_]usize{ 1800, 8192 }) |count| {
+        var ordered: TestingValidation = undefined;
+        for ([_]bool{ false, true }) |alternating| {
+            wire.clearRetainingCapacity();
+            try wire.appendSlice(std.testing.allocator, if (alternating) c.a ++ c.b else c.a);
+            for (0..count) |_| try wire.appendSlice(std.testing.allocator, if (alternating) x ++ y else x);
+            try wire.appendSlice(std.testing.allocator, c.left);
+            if (!alternating) {
+                try wire.appendSlice(std.testing.allocator, c.b);
+                for (0..count) |_| try wire.appendSlice(std.testing.allocator, y);
+            }
+            try wire.appendSlice(std.testing.allocator, c.right ++ c.end);
+            const result = try validateTestingWire(&tmp, chat_codec, wire.items, 65536, .assistant_response);
+            if (!alternating) {
+                ordered = result;
+                continue;
+            }
+            try std.testing.expectEqual(ordered.first_item.content_digest, result.first_item.content_digest);
+            try std.testing.expectEqual(ordered.output.source_length, result.output.source_length);
+            try std.testing.expectEqual(@as(u64, 2), result.output.call_count);
+            if (count == 1800) {
+                try std.testing.expect(ordered.items().len > 3600);
+                try std.testing.expectEqualStrings(ordered.items(), result.items());
+            }
+        }
+    }
+}
+
+fn chatTestGroup(wire: *std.ArrayList(u8), start: usize, count: usize, overlap: bool) !void {
+    for (start..start + count) |i| {
+        try wire.print(std.testing.allocator, "data: {{\"id\":\"c\",\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"c{d}\",\"function\":{{\"name\":\"f\",\"arguments\":\"{s}\"}}}}]}}}}]}}\n\n", .{ i, i, if (i == start and overlap) "{" else "{}" });
+    }
+    if (overlap) try wire.print(std.testing.allocator, "data: {{\"id\":\"c\",\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"function\":{{\"arguments\":\"}}\"}}}}]}}}}]}}\n\n", .{start});
+}
+
+test "openai-chat-completions/1 counts overlapping calls across groups and excludes sequential prefixes and suffixes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(std.testing.allocator);
+    for ([_]usize{ 0, 2, 63, 64, 65 }) |count| {
+        for ([_]usize{ 0, 32 }) |split| {
+            if (split > count) continue;
+            wire.clearRetainingCapacity();
+            try chatTestGroup(&wire, 0, 128, false);
+            if (split != 0) {
+                try chatTestGroup(&wire, 128, split, true);
+                try wire.appendSlice(std.testing.allocator, ChatCalls.text);
+            }
+            if (count != 0) try chatTestGroup(&wire, 128 + split, count - split, true);
+            try chatTestGroup(&wire, 128 + count, 128, false);
+            try wire.appendSlice(std.testing.allocator, ChatCalls.end);
+            const result = validateTestingWire(&tmp, chat_codec, wire.items, 1024 * 1024, .assistant_response);
+            if (count == 65) try std.testing.expectError(error.InvalidProviderIndex, result) else try std.testing.expectEqual(count + 256, (try result).output.call_count);
+        }
+    }
 }
 
 test "openai-chat-completions/1 names each ended or failed stream by its outcome" {
