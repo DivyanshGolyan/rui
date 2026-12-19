@@ -340,6 +340,9 @@ fi
                                                 digest='sha256:' + hashlib.sha256(download).hexdigest()))
         destination = self.root / 'extracted'
         destination.mkdir()
+        with self.assertRaisesRegex(ValueError, 'Invalid native release artifact ID'):
+            build_artifact.fetch_native_release('', 'darwin-arm64', '0.80.0', destination)
+        self.assertEqual(list(destination.iterdir()), [])
         actor = build_artifact.fetch_native_release('345', 'darwin-arm64', None, destination)
         binaries = build_artifact.roots()['binaries']
         build_artifact.install_release_actor(actor, binaries, linux=False)
