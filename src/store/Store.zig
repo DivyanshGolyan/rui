@@ -2093,6 +2093,8 @@ pub const Store = struct {
             afterRead: ?*const fn (*anyopaque, []const action_domain.AdmitNextBash.Input) anyerror!void = null,
         } else void = if (@import("builtin").is_test) null else {},
         answers: [transition.cohort_max]Answer = undefined,
+        chosen: ?ready_set.ActionPick = null,
+        routed: ?ready_set.ActionPick = null,
 
         pub fn answered(admissions: *const BashAdmissions) []const Answer {
             return admissions.answers[0..admissions.outs.len];
@@ -2112,6 +2114,18 @@ pub const Store = struct {
 
     pub fn admitBash(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
         std.debug.assert(admissions.outs.len != 0 and admissions.outs.len <= transition.cohort_max);
+        defer admissions.chosen = null;
+        while (true) {
+            admissions.routed = null;
+            const lane = if (admissions.chosen) |pick| self.bindTo(&pick.session) else self.bind();
+            try self.queue().write(admitBashWatched, lane, .{ capacity, timeout_ms, faults, admissions });
+            const next = admissions.routed orelse return;
+            admissions.chosen = next;
+        }
+    }
+
+    pub fn admitBashPassForTesting(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
+        comptime std.debug.assert(@import("builtin").is_test);
         return self.queue().write(admitBashWatched, self.bind(), .{ capacity, timeout_ms, faults, admissions });
     }
 
@@ -2152,8 +2166,19 @@ pub const Store = struct {
         var refreshed = false;
         while (free_len != 0) {
             var picks: [transition.cohort_max]ready_set.ActionPick = undefined;
-            const surveyed = !entry.lane.current();
-            const run = if (surveyed) try oldestBash(entry, capacity, &picks) else ready.oldestBash(capacity, picks[0..free_len]);
+            const cold = !entry.lane.current();
+            const surveyed = cold or admissions.chosen != null;
+            const run = if (admissions.chosen) |pick| chosen_run: {
+                picks[0] = pick;
+                break :chosen_run picks[0..1];
+            } else if (cold) cold_run: {
+                const found = try oldestBash(entry, capacity, &picks);
+                if (found.len == 1 and !entry.lane.homes(&found[0].session)) {
+                    admissions.routed = found[0];
+                    return;
+                }
+                break :cold_run found;
+            } else ready.oldestBash(capacity, picks[0..free_len]);
             if (run.len == 0) return;
             var inputs: [transition.cohort_max]T.Input = undefined;
             var answers: [transition.cohort_max]Group.Answer = undefined;
