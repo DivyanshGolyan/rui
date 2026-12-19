@@ -3506,6 +3506,55 @@ test "an uncertain-action recovery that picks a call homed on another lane hands
     }.run);
 }
 
+test "a published action value reaches a call homed on another lane through that lane and writes nothing on the way" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var key: [32]u8 = undefined;
+            const session = for (0..64) |index| {
+                const candidate = try shared_fixtures.configureTestSessionWithMode(&storage, try std.fmt.bufPrint(&key, "publish-route-{d}", .{index}), "bypass");
+                if (@import("../../store_slice.zig").home(candidate.slice()[0..@import("../../session_id.zig").bytes], 2) == 1) break candidate;
+            } else return error.TestUnexpectedResult;
+            const session_id = session.slice()[0..@import("../../session_id.zig").bytes].*;
+            const other = try store_testing.configureTestSession(&storage, "publish-other");
+            const other_id = other.slice()[0..@import("../../session_id.zig").bytes].*;
+            _ = try NativePromotion.propose(&storage, &tmp, session.slice());
+            var input: action_domain.ActionExecutionInput = undefined;
+            const action = (try storage.admitNextBash(.fromFree(1, true), 1000, .{}, &input)).?.permit.binding;
+            const handle = input.sender_handle.slice();
+            const lane = storage.testingLane();
+            lane.count = 2;
+            defer lane.count = 1;
+            const values = "SELECT count(*) FROM action_value WHERE action_id=?1";
+
+            const foreign = try storage.publishActionValuePassForTesting(handle, "value", "routed", .{});
+            try std.testing.expect(foreign == .routed);
+            try std.testing.expect(std.mem.eql(u8, &foreign.routed, &session_id));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, values, .{action.action_id}));
+
+            try std.testing.expectError(error.SessionOutsideLane, storage.publishActionValue(handle, "value", "routed"));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, values, .{action.action_id}));
+            lane.count = 1;
+
+            const accepted = try storage.publishActionValue(handle, "value", "routed");
+            try std.testing.expect(accepted == .accepted and !accepted.accepted.replayed);
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, values, .{action.action_id}));
+            try std.testing.expect((try storage.publishActionValue(handle, "value", "routed")).accepted.replayed);
+            try std.testing.expect((try storage.publishActionValueFrom(session_id, handle, "value", "routed", .{})).accepted.replayed);
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, values, .{action.action_id}));
+
+            try std.testing.expectEqual(.unknown_handle, (try storage.publishActionValueFrom(other_id, handle, "value", "routed", .{})).refused);
+            try std.testing.expectEqual(.unknown_handle, (try storage.publishActionValue("missing-handle", "value", "routed")).refused);
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, values, .{action.action_id}));
+        }
+    }.run);
+}
+
 test "a cold Bash survey hands a call homed on another lane to that lane" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
