@@ -5554,14 +5554,30 @@ pub const Edge = enum { above, below };
 
 pub const Overflow = enum { none, counted, directional };
 
+const Continuation = struct {
+    above: bool = false,
+    below: bool = false,
+    partial: bool = false,
+
+    fn of(state: *const State) Continuation {
+        if (state.searchPresentation()) |search| return .{
+            .below = search.more_below,
+            .partial = search.limited or search.status != .ready or search.catching_up,
+        };
+        if (state.order.items.len == 0) return .{};
+        if (state.showsArchived()) return .{
+            .above = !state.archived.at_head,
+            .below = state.archived.more_below,
+            .partial = state.order.items.len > archived_page_rows,
+        };
+        return .{ .above = state.newer, .below = state.older };
+    }
+};
+
 pub fn edgeOverflow(state: *const State, side: Edge, hidden: u32) Overflow {
-    const local: Overflow = if (hidden == 0) .none else .counted;
-    if (state.searchPresentation() != null or state.order.items.len == 0) return local;
-    const archive = state.showsArchived();
-    const above = if (archive) !state.archived.at_head else state.newer;
-    const below = if (archive) state.archived.more_below else state.older;
-    if (hidden == 0 and !(if (side == .above) above else below)) return .none;
-    if (above or below or (archive and state.order.items.len > archived_page_rows)) return .directional;
+    const more = Continuation.of(state);
+    if (hidden == 0 and !(if (side == .above) more.above else more.below)) return .none;
+    if (more.above or more.below or more.partial) return .directional;
     return .counted;
 }
 
@@ -14065,7 +14081,8 @@ test "an open search hides the provider band, so its box sits directly above its
     defer arena.deinit();
     try std.testing.expect((try headerSegments(arena.allocator(), &state, 80, .{})).len != 0);
     state.size = .{ .width = 80, .height = 24 };
-    var search: @import("overview_search.zig").Search = .{};
+    var search: @import("overview_search.zig").Search = .{ .allocator = std.testing.allocator };
+    defer search.deinit();
     state.search = &search;
     const shut = layout(&state);
     _ = search.step(.{ .open = false });
@@ -14080,7 +14097,8 @@ test "overview redraw ignores roster animation while search results are visible"
     var state = try opened(&.{session("aaaaaa", .{ .working = ago(0) }, .{ .label = "Working" })});
     defer testRelease(&state);
     const search_module = @import("overview_search.zig");
-    var search: search_module.Search = .{};
+    var search: search_module.Search = .{ .allocator = std.testing.allocator };
+    defer search.deinit();
     state.search = &search;
     _ = search.step(.{ .open = false });
     _ = search.step(.{ .typed = .{ .text = "match", .cursor = 5 } });
@@ -14088,6 +14106,41 @@ test "overview redraw ignores roster animation while search results are visible"
     const row: search_module.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = try search_module.Label.from("Example"), .snippet = try search_module.Snippet.from("matching excerpt"), .archived = false };
     _ = search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{row}, .next = null, .catching_up = true } } } });
     try std.testing.expectEqual(@as(?u64, null), nextRedrawAt(&state, .{ .end = Lines.count(&state) }, .{}, 1000));
+}
+
+test "overview search edges include continuation, exclude notice lines and stop at the final duplicate" {
+    var state = try opened(&.{session("bbbbbb", .{ .finished = ago(1) }, .{})});
+    state.older = true;
+    state.newer = true;
+    defer testRelease(&state);
+    const search_module = @import("overview_search.zig");
+    var search: search_module.Search = .{ .allocator = std.testing.allocator };
+    defer search.deinit();
+    state.search = &search;
+    _ = search.step(.{ .open = false });
+    _ = search.step(.{ .typed = .{ .text = "match", .cursor = 5 } });
+    const row: search_module.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = null, .snippet = .{}, .archived = false };
+    const cursor = try search_module.Cursor.from("next");
+    for ([_]?search_module.Cursor{ cursor, null }) |next| {
+        const work = search.step(.take_work).work.?;
+        _ = search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{row}, .next = next, .catching_up = true } } } });
+        try std.testing.expectEqual(@as(usize, 1), Lines.sessionsFrom(&state, 0));
+        try std.testing.expectEqual(@as(usize, 1), Lines.sessionsFrom(&state, 1));
+        try std.testing.expectEqual(Overflow.none, edgeOverflow(&state, .above, 0));
+        try std.testing.expectEqual(if (next != null) Overflow.directional else Overflow.none, edgeOverflow(&state, .below, 0));
+        for (std.enums.values(Edge)) |side| try std.testing.expectEqual(Overflow.directional, edgeOverflow(&state, side, 1));
+        _ = search.step(.{ .remaining = 0 });
+    }
+    _ = search.step(.{ .key = .refresh });
+    const work = search.step(.take_work).work.?;
+    _ = search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{}, .next = cursor, .catching_up = false } } } });
+    for (std.enums.values(Edge)) |side| try std.testing.expectEqual(Overflow.none, edgeOverflow(&state, side, 0));
+    const continuation = search.step(.take_work).work.?;
+    _ = search.step(.{ .answered = .{ .work = continuation, .answer = .{ .ready = .{ .rows = &.{row}, .next = null, .catching_up = false } } } });
+    for (std.enums.values(Edge)) |side| {
+        try std.testing.expectEqual(Overflow.none, edgeOverflow(&state, side, 0));
+        try std.testing.expectEqual(Overflow.counted, edgeOverflow(&state, side, 1));
+    }
 }
 
 test "overview search renders result lines and search control" {
@@ -14105,7 +14158,8 @@ test "overview search renders result lines and search control" {
     try std.testing.expect(found);
     try std.testing.expectEqual(@as(?SearchField, null), searchField(&state));
     const search_module = @import("overview_search.zig");
-    var search: search_module.Search = .{};
+    var search: search_module.Search = .{ .allocator = std.testing.allocator };
+    defer search.deinit();
     state.search = &search;
     _ = search.step(.{ .open = false });
     _ = search.step(.{ .typed = .{ .text = "match", .cursor = 5 } });
@@ -14180,7 +14234,8 @@ test "a search result centers its matches in the available cells and bolds only 
         defer testRelease(&state);
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
-        var search: search_module.Search = .{};
+        var search: search_module.Search = .{ .allocator = std.testing.allocator };
+        defer search.deinit();
         state.search = &search;
         _ = search.step(.{ .open = false });
         _ = search.step(.{ .typed = .{ .text = case.query, .cursor = case.query.len } });

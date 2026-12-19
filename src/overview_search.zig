@@ -7,7 +7,6 @@ pub const placeholder = "Search chat names, messages and tools";
 pub const Cursor = Bounded(512);
 pub const Label = Bounded(@import("tool_presentation.zig").max_label_bytes);
 pub const Snippet = Bounded(160);
-pub const capacity = 64;
 pub const session_limit = 1024;
 
 pub const Activity = struct { position: u64, ordinal: u64 };
@@ -76,6 +75,7 @@ pub const Presentation = struct {
     status: Status,
     catching_up: bool,
     limited: bool,
+    more_below: bool,
 };
 
 pub const Action = enum { previous, next, enter, refresh };
@@ -113,10 +113,8 @@ pub const Search = struct {
     query: Query = .{},
     cursor: usize = 0,
     generation: u64 = 0,
-    rows: [capacity]Row = undefined,
-    count: usize = 0,
-    seen: [session_limit]Reference = undefined,
-    seen_count: usize = 0,
+    allocator: std.mem.Allocator,
+    rows: std.ArrayList(Row) = .empty,
     limited: bool = false,
     selected: ?usize = null,
     next: ?Cursor = null,
@@ -128,18 +126,22 @@ pub const Search = struct {
     activation: Activation = .none,
     retry_at: u64 = 0,
 
+    pub fn deinit(self: *Search) void {
+        self.rows.deinit(self.allocator);
+    }
+
     pub fn presentation(self: *const Search) ?Presentation {
         if (!self.opened) return null;
         return .{
             .generation = self.rows_generation,
             .query = self.query.slice(),
             .cursor = self.cursor,
-            .rows = self.rows[0..self.count],
+            .rows = self.rows.items,
             .selected = self.selected,
             .status = switch (self.phase) {
                 .idle => .idle,
                 .loading => .loading,
-                .paging => if (self.count == 0) .loading else .ready,
+                .paging => if (self.rows.items.len == 0) .loading else .ready,
                 .ready => .ready,
                 .building => .building,
                 .failed => .failed,
@@ -147,6 +149,7 @@ pub const Search = struct {
             },
             .catching_up = self.catching_up,
             .limited = self.limited,
+            .more_below = self.next != null and self.rows.items.len != 0,
         };
     }
 
@@ -182,10 +185,12 @@ pub const Search = struct {
                 if (!self.opened) return effect;
                 switch (key) {
                     .previous, .next => {
-                        if (self.count != 0) {
-                            const index = self.selected orelse 0;
-                            self.selected = if (key == .previous) (if (index == 0) self.count - 1 else index - 1) else (index + 1) % self.count;
-                            if (self.selected.? + 4 >= self.count) self.phase = self.more();
+                        if (self.selected) |index| {
+                            const last = self.rows.items.len - 1;
+                            self.selected = if (key == .previous)
+                                (if (index == 0 and self.next == null) last else index -| 1)
+                            else if (index == last and self.next == null) 0 else @min(last, index + 1);
+                            self.phase = self.nearEnd(last - self.selected.?);
                         }
                         effect.follow = true;
                     },
@@ -201,7 +206,7 @@ pub const Search = struct {
                 }
             },
             .choose => |choice| if (self.opened and choice.generation == self.generation and choice.generation == self.rows_generation) {
-                for (self.rows[0..self.count], 0..) |row, index| {
+                for (self.rows.items, 0..) |row, index| {
                     if (std.meta.eql(row.target, choice.target)) {
                         self.selected = index;
                         self.activation = self.selection();
@@ -210,8 +215,8 @@ pub const Search = struct {
                     }
                 }
             },
-            .remaining => |count| if (self.opened and count <= 4) {
-                self.phase = self.more();
+            .remaining => |count| if (self.opened) {
+                self.phase = self.nearEnd(count);
             },
             .answered => |answered| {
                 if (answered.upgrading) return self.step(.interrupted);
@@ -221,16 +226,20 @@ pub const Search = struct {
                 switch (answered.answer) {
                     .restart => _ = self.step(.interrupted),
                     .ready => |page| {
-                        const before = self.count;
-                        self.add(page);
-                        self.phase = .ready;
-                        if (self.count == before) self.phase = self.more();
+                        const before = self.rows.items.len;
+                        if (self.add(page)) {
+                            self.phase = .ready;
+                            if (self.rows.items.len == before) self.phase = self.more();
+                        } else |_| self.phase = .failed;
                     },
                     .building => {
                         self.phase = .building;
                         self.retry_at = answered.at_ms + 1000;
                     },
-                    .unsupported => self.phase = .unsupported,
+                    .unsupported => {
+                        self.next = null;
+                        self.phase = .unsupported;
+                    },
                     .failed => self.phase = .failed,
                 }
                 if (self.activation == .waiting) self.activation = self.selection();
@@ -287,7 +296,7 @@ pub const Search = struct {
 
     fn selection(self: *const Search) Activation {
         if (self.rows_generation == self.generation) {
-            if (self.selected) |index| return .{ .ready = self.rows[index].destination() };
+            if (self.selected) |index| return .{ .ready = self.rows.items[index].destination() };
         }
         return if (self.inFlight() or self.phase == .building) .waiting else .none;
     }
@@ -298,8 +307,7 @@ pub const Search = struct {
 
     fn reset(self: *Search) void {
         self.rows_generation = self.generation;
-        self.count = 0;
-        self.seen_count = 0;
+        self.rows.clearAndFree(self.allocator);
         self.limited = false;
         self.selected = null;
         self.next = null;
@@ -315,21 +323,18 @@ pub const Search = struct {
             self.work = null;
             return .idle;
         }
-        if (self.count == 0) self.reset();
+        if (self.rows.items.len == 0) self.reset();
         self.work = .{ .generation = self.generation, .request = .{ .start = self.query } };
         return .loading;
     }
 
+    fn nearEnd(self: *Search, remaining: usize) Phase {
+        return if (remaining <= 4) self.more() else self.phase;
+    }
+
     fn more(self: *Search) Phase {
-        if (self.inFlight() or self.work != null) return self.phase;
+        if ((self.phase != .ready and self.phase != .failed) or self.work != null) return self.phase;
         const cursor = self.next orelse return self.phase;
-        if (capacity - self.count < 16) {
-            const selected = self.selected orelse return self.phase;
-            if (selected < 16) return self.phase;
-            std.mem.copyForwards(Row, self.rows[0 .. self.count - 16], self.rows[16..self.count]);
-            self.count -= 16;
-            self.selected = selected - 16;
-        }
         self.work = .{ .generation = self.generation, .request = .{ .next = cursor } };
         return .paging;
     }
@@ -340,28 +345,25 @@ pub const Search = struct {
         return .loading;
     }
 
-    fn add(self: *Search, page: Page) void {
+    fn add(self: *Search, page: Page) error{OutOfMemory}!void {
+        const needed = @min(session_limit, self.rows.items.len + page.rows.len);
+        if (needed > self.rows.capacity) {
+            try self.rows.ensureTotalCapacityPrecise(self.allocator, @min(session_limit, @max(needed, self.rows.capacity * 2)));
+        }
         self.catching_up = page.catching_up;
-        for (page.rows) |row| {
-            var duplicate = false;
-            for (self.seen[0..self.seen_count]) |prior| if (std.mem.eql(u8, &prior, &row.target.session)) {
-                duplicate = true;
-                break;
-            };
-            if (duplicate) continue;
-            if (self.count == capacity) break;
-            if (self.seen_count == session_limit) {
+        incoming: for (page.rows) |row| {
+            for (self.rows.items) |*prior| {
+                if (std.mem.eql(u8, &prior.target.session, &row.target.session)) continue :incoming;
+            }
+            if (self.rows.items.len == session_limit) {
                 self.limited = true;
                 break;
             }
-            self.seen[self.seen_count] = row.target.session;
-            self.seen_count += 1;
-            self.rows[self.count] = row;
-            self.count += 1;
+            self.rows.appendAssumeCapacity(row);
         }
-        self.limited = self.limited or (self.seen_count == session_limit and page.next != null);
+        self.limited = self.limited or (self.rows.items.len == session_limit and page.next != null);
         self.next = if (self.limited) null else page.next;
-        if (self.selected == null and self.count != 0) self.selected = 0;
+        if (self.selected == null and self.rows.items.len != 0) self.selected = 0;
     }
 };
 
@@ -433,7 +435,8 @@ test "overview search says searching until the Host has nothing more, for every 
         .{ .rows = &.{row}, .more = true, .status = .ready, .shown = 1, .asks = false },
         .{ .rows = &.{row}, .more = false, .status = .ready, .shown = 1, .asks = false },
     }) |case| {
-        var search: Search = .{};
+        var search: Search = .{ .allocator = std.testing.allocator };
+        defer search.deinit();
         _ = search.step(.{ .open = false });
         _ = search.step(typedAll("match"));
         const work = search.step(.take_work).work.?;
@@ -468,7 +471,8 @@ test "typing keeps the last query's rows on screen until the new query's first a
         .{ .typed = "chief o", .answer = .unsupported, .status = .unsupported, .shown = &.{} },
         .{ .typed = " ", .answer = null, .status = .idle, .shown = &.{} },
     }) |case| {
-        var search: Search = .{};
+        var search: Search = .{ .allocator = std.testing.allocator };
+        defer search.deinit();
         _ = search.step(.{ .open = false });
         _ = search.step(typedAll("chief"));
         const first = search.step(.take_work).work.?;
@@ -494,7 +498,8 @@ test "each worker answer settles a search only while its work is current, and an
     const settled = [_]Status{ .ready, .building, .unsupported, .failed, .loading };
     const When = enum { in_flight, stale, settled_already, closed, upgrading };
     for (answers, settled) |answer, status| for (std.enums.values(When)) |arrival| {
-        var search: Search = .{};
+        var search: Search = .{ .allocator = std.testing.allocator };
+        defer search.deinit();
         _ = search.step(.{ .open = false });
         _ = search.step(typedAll("q"));
         var work = search.step(.take_work).work.?;
@@ -520,7 +525,8 @@ test "each worker answer settles a search only while its work is current, and an
 }
 
 test "overview search invalidates stale work and refreshes indexing snapshot" {
-    var search: Search = .{};
+    var search: Search = .{ .allocator = std.testing.allocator };
+    defer search.deinit();
     _ = search.step(.{ .open = true });
     _ = search.step(typedAll("old"));
     const old = search.step(.take_work).work.?;
@@ -540,12 +546,13 @@ test "overview search invalidates stale work and refreshes indexing snapshot" {
     try std.testing.expect(!search.step(.{ .answered = .{ .work = refreshed, .answer = .{ .ready = .{ .rows = &.{}, .next = null, .catching_up = false } } } }).accepted);
 }
 
-test "overview search keeps distinct sessions across evicted pages and caps results" {
-    var search: Search = .{};
+test "overview search keeps distinct sessions across pages and caps results" {
+    var search: Search = .{ .allocator = std.testing.allocator };
+    defer search.deinit();
     _ = search.step(.{ .open = false });
     _ = search.step(typedAll("match"));
     var work = search.step(.take_work).work.?;
-    var rows: [16]Row = undefined;
+    var rows: [@import("session_search.zig").max_hits]Row = undefined;
     var first: Row = undefined;
     for (0..session_limit / rows.len) |page| {
         for (&rows, 0..) |*row, index| {
@@ -554,22 +561,31 @@ test "overview search keeps distinct sessions across evicted pages and caps resu
         }
         if (page == 0) first = rows[0];
         try std.testing.expect(search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &rows, .next = try Cursor.from("next"), .catching_up = false } } } }).accepted);
+        const shown = search.presentation().?;
+        try std.testing.expectEqual((page + 1) * rows.len, shown.rows.len);
+        try std.testing.expectEqual(first.target, shown.rows[shown.selected.?].target);
+        _ = search.step(.{ .remaining = 0 });
+        if (page + 1 == session_limit / rows.len) break;
+        work = search.step(.take_work).work.?;
         if (page == 3) {
-            _ = search.step(.{ .choose = .{ .generation = work.generation, .target = rows[15].target } });
-            _ = search.step(.{ .remaining = 0 });
-            work = search.step(.take_work).work.?;
             try std.testing.expect(search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{first}, .next = try Cursor.from("next"), .catching_up = false } } } }).accepted);
-            try std.testing.expectEqual(@as(usize, 48), search.presentation().?.rows.len);
-            work = search.step(.take_work).work.?;
-        } else if (page + 1 < session_limit / rows.len) {
-            _ = search.step(.{ .choose = .{ .generation = work.generation, .target = rows[15].target } });
-            _ = search.step(.{ .remaining = 0 });
+            try std.testing.expectEqual((page + 1) * rows.len, search.presentation().?.rows.len);
             work = search.step(.take_work).work.?;
         }
     }
     try std.testing.expect(search.presentation().?.limited);
-    _ = search.step(.{ .remaining = 0 });
+    try std.testing.expect(!search.presentation().?.more_below);
     try std.testing.expect(search.step(.take_work).work == null);
+    for ([_]Action{ .next, .previous }) |direction| {
+        for (1..session_limit) |step_index| {
+            _ = search.step(.{ .key = direction });
+            const shown = search.presentation().?;
+            const position = if (direction == .next) step_index + 1 else session_limit - step_index;
+            try std.testing.expectEqual(position, shown.rows[shown.selected.?].target.position);
+        }
+    }
+    _ = search.step(.{ .key = .enter });
+    try std.testing.expectEqual(first.destination(), search.step(.take_target).target.?);
     _ = search.step(.{ .key = .refresh });
     try std.testing.expect(search.presentation().?.limited);
     const refreshed = search.step(.take_work).work.?;
@@ -579,7 +595,8 @@ test "overview search keeps distinct sessions across evicted pages and caps resu
 }
 
 test "overview search edits unicode and retries a failed continuation" {
-    var search: Search = .{};
+    var search: Search = .{ .allocator = std.testing.allocator };
+    defer search.deinit();
     _ = search.step(.{ .open = false });
     _ = search.step(typedAll("aéz"));
     _ = search.step(.{ .typed = .{ .text = "az", .cursor = 1 } });
@@ -596,7 +613,8 @@ test "overview search edits unicode and retries a failed continuation" {
 }
 
 test "overview search supersedes queued worker work" {
-    var search: Search = .{};
+    var search: Search = .{ .allocator = std.testing.allocator };
+    defer search.deinit();
     _ = search.step(.{ .open = false });
     _ = search.step(typedAll("old"));
     try std.testing.expect(search.step(.{ .poll = .{ .busy = true, .upgrading = false, .at_ms = 0 } }).cancel);
@@ -605,27 +623,42 @@ test "overview search supersedes queued worker work" {
     try std.testing.expectEqualStrings("new old", next.request.start.slice());
 }
 
-test "overview search keeps the selected target when paging evicts rows" {
-    var search: Search = .{};
+test "overview search holds at a continued boundary and retries a failed page without losing the target" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1, .resize_fail_index = 0 });
+    var search: Search = .{ .allocator = failing.allocator() };
+    defer search.deinit();
     _ = search.step(.{ .open = false });
     _ = search.step(typedAll("match"));
     const work = search.step(.take_work).work.?;
-    var rows: [capacity]Row = undefined;
-    for (&rows, 0..) |*row, index| {
-        row.* = .{ .target = .{ .session = std.fmt.bytesToHex([_]u8{ @intCast(index), 0, 0 }, .lower), .position = index + 1, .ordinal = 0 }, .label = null, .snippet = try Snippet.from("match"), .archived = false };
-    }
-    try std.testing.expect(search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &rows, .next = try Cursor.from("next"), .catching_up = true } } } }).accepted);
-    _ = search.step(.{ .remaining = 0 });
-    try std.testing.expect(search.step(.take_work).work == null);
-    _ = search.step(.{ .choose = .{ .generation = work.generation, .target = rows[63].target } });
-    try std.testing.expectEqual(rows[63].destination(), search.step(.take_target).target.?);
+    const first: Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = null, .snippet = .{}, .archived = false };
+    var second = first;
+    second.target.session = "bbbbbb".*;
+    _ = search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{ first, second }, .next = try Cursor.from("next"), .catching_up = false } } } });
     _ = search.step(.{ .remaining = 5 });
     try std.testing.expect(search.step(.take_work).work == null);
+    _ = search.step(.{ .key = .next });
+    const continuation = search.step(.take_work).work.?;
+    _ = search.step(.{ .key = .next });
+    try std.testing.expect(search.step(.take_work).work == null);
+    try std.testing.expectEqual(@as(?usize, 1), search.presentation().?.selected);
+    var third = first;
+    third.target.session = "cccccc".*;
+    const answer: Answer = .{ .ready = .{ .rows = &.{third}, .next = null, .catching_up = false } };
+    _ = search.step(.{ .answered = .{ .work = continuation, .answer = answer } });
+    try std.testing.expectEqual(Status.failed, search.presentation().?.status);
+    try std.testing.expect(search.presentation().?.more_below);
+    failing.fail_index = std.math.maxInt(usize);
     _ = search.step(.{ .remaining = 4 });
-    try std.testing.expect(search.step(.take_work).work != null);
-    const shown = search.presentation().?;
-    try std.testing.expectEqual(@as(usize, 48), shown.rows.len);
-    try std.testing.expectEqual(rows[63].target, shown.rows[shown.selected.?].target);
+    const retry = search.step(.take_work).work.?;
+    try std.testing.expectEqualStrings("next", retry.request.next.slice());
+    _ = search.step(.{ .answered = .{ .work = retry, .answer = answer } });
+    try std.testing.expect(!search.presentation().?.more_below);
+    try std.testing.expectEqual(@as(usize, 3), search.presentation().?.rows.len);
+    _ = search.step(.{ .key = .enter });
+    try std.testing.expectEqual(second.destination(), search.step(.take_target).target.?);
+    _ = search.step(.close);
+    _ = search.step(.{ .open = false });
+    try std.testing.expectEqual(@as(usize, 0), search.presentation().?.rows.len);
 }
 
 test "search Enter waits for the first match of this query only, even across empty pages" {
@@ -633,7 +666,8 @@ test "search Enter waits for the first match of this query only, even across emp
     const fresh: Row = .{ .target = .{ .session = "bbbbbb".*, .position = 2, .ordinal = 1 }, .label = null, .snippet = try Snippet.from("red kite"), .archived = false };
     const Outcome = enum { match, empty, more, edit, close, refresh, failed, unsupported, restart, building, superseded };
     for ([_]bool{ false, true }) |retained| for (std.enums.values(Outcome)) |outcome| {
-        var search: Search = .{};
+        var search: Search = .{ .allocator = std.testing.allocator };
+        defer search.deinit();
         _ = search.step(.{ .open = false });
         if (retained) {
             _ = search.step(typedAll("red"));
@@ -686,7 +720,8 @@ test "search Enter waits for the first match of this query only, even across emp
 }
 
 test "a click drawn during refinement cannot open a retained row even if it also matches the new query" {
-    var search: Search = .{};
+    var search: Search = .{ .allocator = std.testing.allocator };
+    defer search.deinit();
     _ = search.step(.{ .open = false });
     _ = search.step(typedAll("red"));
     const first = search.step(.take_work).work.?;
@@ -704,7 +739,8 @@ test "a click drawn during refinement cannot open a retained row even if it also
 }
 
 test "overview search rejects an obsolete drawn result rather than opening a newer witness" {
-    var search: Search = .{};
+    var search: Search = .{ .allocator = std.testing.allocator };
+    defer search.deinit();
     _ = search.step(.{ .open = false });
     _ = search.step(typedAll("match"));
     const first = search.step(.take_work).work.?;
@@ -728,7 +764,8 @@ test "overview search arrows only move the highlight; Enter or a click names the
     }
     const Open = enum { none, enter, click };
     for ([_]Action{ .previous, .next }) |direction| for (1..5) |moves| for (std.enums.values(Open)) |open| {
-        var search: Search = .{};
+        var search: Search = .{ .allocator = std.testing.allocator };
+        defer search.deinit();
         _ = search.step(.{ .open = false });
         _ = search.step(typedAll("match"));
         const work = search.step(.take_work).work.?;

@@ -354,7 +354,7 @@ ops: Operations,
 state: view.State,
 storage: *view.Storage,
 models_menu: model_picker.Menu = .{},
-search: overview_search.Search = .{},
+search: overview_search.Search,
 search_editor: @import("DraftEditor.zig") = .init(&.{}),
 search_bytes: [@typeInfo(@FieldType(overview_search.Query, "bytes")).array.len]u8 = undefined,
 search_worker: ?SearchWorker = null,
@@ -1966,6 +1966,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
     const storage: *view.Storage = try .create(init.gpa);
     errdefer storage.destroy(init.gpa);
     self.* = .{
+        .search = .{ .allocator = init.gpa },
         .init = init,
         .memory_override = process_memory.testOverride(init.environ_map.get("RUI_TEST_MEMORY_BYTES")),
         .options = options,
@@ -2198,6 +2199,7 @@ fn destroy(self: *Self) void {
     self.root.endSwitch();
     std.debug.assert(self.confirmation.task.thread == null);
     if (self.search_worker) |*search_worker| search_worker.deinit();
+    self.search.deinit();
     self.root.closeSettingsReference();
     self.connection_failures.deinit(self.init.gpa);
     self.sign_in.deinit();
