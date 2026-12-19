@@ -1324,8 +1324,13 @@ fn waitForWork(run: *Run, reactor: ?*provider.Reactor, mcp_calls: *server_mcp.Ca
         run.shared.lifecycle.fenceDispatch("live line settlement", err);
         return .stop;
     };
+    const listing = if (reactor) |active| active.listingPending() else false;
+    if (heap_release.due(&run.slots, listing, corpus_pending)) {
+        process.releaseFreeHeap();
+        heap_release.releases +|= @intFromBool(@import("os").glibc_malloc);
+    }
+    run.shared.lifecycle.publishDispatch(.{ .occupied = @intCast(run.slots.occupied), .listing = listing, .indexing = corpus_pending, .releases = heap_release.releases });
     if (corpus_pending) return .again;
-    if (heap_release.due(&run.slots, if (reactor) |active| active.listingPending() else false)) process.releaseFreeHeap();
     const wait_started = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
     const kind_ms: u32 = switch (kind) {
         .transport => if (mcp_calls.any()) 25 else transportWaitMs(&run.slots),
@@ -1934,10 +1939,11 @@ fn slotOfTransfer(slots: *SlotTable, transfer: *provider.Transfer) ?*ExecutionSl
 }
 
 const HeapRelease = struct {
+    releases: u32 = 0,
     worked: bool = false,
 
-    fn due(self: *HeapRelease, slots: *const SlotTable, listing_pending: bool) bool {
-        if (listing_pending or !self.worked or slots.occupied != 0) return false;
+    fn due(self: *HeapRelease, slots: *const SlotTable, listing_pending: bool, indexing: bool) bool {
+        if (indexing or listing_pending or !self.worked or slots.occupied != 0) return false;
         self.worked = false;
         return true;
     }
@@ -2004,21 +2010,22 @@ test "heap release is due once per return to all slots free" {
     var entries: [2]SlotTable.Entry = undefined;
     var slots = testSlots(&entries, &.{});
     var release: HeapRelease = .{};
-    try std.testing.expect(!release.due(&slots, false));
+    try std.testing.expect(!release.due(&slots, false, false));
     release.worked = true;
     slots.set(slots.at(0), .{ .provider = .{ .owner = .{} } });
     for (0..3) |_| {
-        try std.testing.expect(!release.due(&slots, false));
+        try std.testing.expect(!release.due(&slots, false, false));
         release.worked = true;
     }
     slots.set(slots.at(0), .free);
-    try std.testing.expect(release.due(&slots, false));
-    try std.testing.expect(!release.due(&slots, false));
-    try std.testing.expect(!release.due(&slots, false));
+    try std.testing.expect(release.due(&slots, false, false));
+    try std.testing.expect(!release.due(&slots, false, false));
+    try std.testing.expect(!release.due(&slots, false, false));
     release.worked = true;
-    try std.testing.expect(!release.due(&slots, true));
-    try std.testing.expect(release.due(&slots, false));
-    try std.testing.expect(!release.due(&slots, false));
+    try std.testing.expect(!release.due(&slots, true, false));
+    try std.testing.expect(!release.due(&slots, false, true));
+    try std.testing.expect(release.due(&slots, false, false));
+    try std.testing.expect(!release.due(&slots, false, false));
 }
 
 fn serviceRelist(run: *Run) bool {

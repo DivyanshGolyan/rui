@@ -840,8 +840,9 @@ fn writeDefaultsJson(io: std.Io, facts: *const defaults_report.Facts) !void {
 }
 
 const profile_usage =
-    \\Usage: rui profile status | enable [--limit-mib N] | disable | read [--last N] | clear
+    \\Usage: rui profile status | enable [--limit-mib N | --memory] | disable | read [--last N] | memory [--last N] | clear
     \\       rui profile record (local SDK timing stream on stdin)
+    \\Add --memory to record terminal and available Host samples in a separate 1 MiB history.
     \\Record local client timings and available Host timings until disabled.
     \\Enable before starting Rui or use Settings > Profiling in an open client.
     \\The oldest records expire first. Limit: 1-4096 MiB (default 256).
@@ -877,6 +878,8 @@ fn profileCommand(io: std.Io, home: []const u8, allocator: std.mem.Allocator, re
         .help, .invalid => unreachable,
         .status => {},
         .enable => |limit| try profile.enable(io, home, limit),
+        .enable_memory => try profile.enableMemory(io, home),
+        .memory => |count| return profile.writeMemory(io, home, allocator, count, writer),
         .disable => try profile.disable(io, home),
         .clear => try profile.clear(io, home),
         .record => {
@@ -5348,7 +5351,7 @@ const usage_text =
 ++ "    Resources: " ++ resource_list ++ ".\n" ++
     \\  rui RESOURCE COMMAND --help
     \\    Installed operation help owns exact options. Help needs no Host or credentials.
-    \\  rui profile status | enable [--limit-mib N] | disable | read [--last N] | clear
+    \\  rui profile status | enable [--limit-mib N | --memory] | disable | read [--last N] | memory [--last N] | clear
     \\  rui upgrade [--check] [--store PATH]
     \\    Check/install published stable; restart every eligible running same-user Host.
     \\  rui --version

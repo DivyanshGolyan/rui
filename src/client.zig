@@ -82,6 +82,8 @@ pub const Attempt = struct {
     start: u64,
     id: u64,
     timing: ?profile_header.Timing = null,
+    memory: bool = false,
+    sample: ?@import("profile_memory.zig").HostSample = null,
 
     pub fn begin(io: std.Io) Attempt {
         const start = recorder.begin();
@@ -93,8 +95,15 @@ pub const Attempt = struct {
         return .{ .start = start, .id = id };
     }
 
+    fn beginSampled(io: std.Io) Attempt {
+        var attempt = begin(io);
+        attempt.memory = recorder.requestMemory(attempt.start);
+        return attempt;
+    }
+
     pub fn finish(self: Attempt) void {
         if (self.id == 0) return;
+        if (self.memory) recorder.recordMemory(self.start, self.id, self.sample);
         recorder.recordAttempt(self.start, recorder.begin() -| self.start, self.id, self.timing);
     }
 };
@@ -3512,13 +3521,13 @@ const Read = struct {
 };
 
 fn openRead(requests: Requests, paths: *const platform.Paths, comptime route: []const u8, body: []const u8, until: ?i128) !Read {
-    const attempt = Attempt.begin(requests.io);
+    const attempt = Attempt.beginSampled(requests.io);
     errdefer attempt.finish();
     const address = try std.Io.net.UnixAddress.init(paths.socket.slice());
     const fd = try connectRequest(requests, address, until);
     errdefer closeSocket(requests.io, fd);
     var header_buffer: [512]u8 = undefined;
-    const header = try requestHead(&header_buffer, .{ .attempt = attempt.id, .route = route, .length = body.len, .environment_bytes = null, .instance = null, .drop_reply = null });
+    const header = try requestHead(&header_buffer, .{ .attempt = attempt.id, .memory = attempt.memory, .route = route, .length = body.len, .environment_bytes = null, .instance = null, .drop_reply = null });
     try writeAllRequest(requests, fd, header, until);
     try writeAllRequest(requests, fd, body, until);
     return .{ .fd = fd, .attempt = attempt };
@@ -3607,7 +3616,7 @@ fn sendSource(
     reply_buffer: anytype,
     until: ?i128,
 ) Stepped(SendError, protocol_reply.CommandReply) {
-    var attempt = Attempt.begin(requests.io);
+    var attempt = Attempt.beginSampled(requests.io);
     defer attempt.finish();
     const address = std.Io.net.UnixAddress.init(paths.socket.slice()) catch |err| return .fail(.endpoint, err);
     const fd = connectRequest(requests, address, until) catch |err| return .fail(.connect, err);
@@ -3618,6 +3627,7 @@ fn sendSource(
 }
 
 const RequestHeadFields = struct {
+    memory: bool = false,
     attempt: u64 = 0,
     route: []const u8,
     length: u64,
@@ -3631,6 +3641,7 @@ fn requestHead(buffer: []u8, fields: RequestHeadFields) error{NoSpaceLeft}![]con
     const environment_bytes = fields.environment_bytes orelse 0;
     out.print("POST {s} HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n", .{ fields.route, environment_bytes + fields.length }) catch return error.NoSpaceLeft;
     if (fields.attempt != 0) out.print(profile_header.name ++ ": {d}\r\n", .{fields.attempt}) catch return error.NoSpaceLeft;
+    if (fields.memory) out.writeAll(@import("profile_memory.zig").header ++ ": 1\r\n") catch return error.NoSpaceLeft;
     if (fields.environment_bytes) |bytes| out.print("X-Rui-Environment-Bytes: {d}\r\n", .{bytes}) catch return error.NoSpaceLeft;
     if (fields.instance) |id| out.print("X-Rui-Host-Instance: {s}\r\n", .{std.fmt.bytesToHex(id.*, .lower)}) catch return error.NoSpaceLeft;
     if (fields.drop_reply) |drop| out.print("X-Rui-Test-Drop-Reply: {s}\r\n", .{drop}) catch return error.NoSpaceLeft;
@@ -3678,6 +3689,7 @@ fn uploadRequest(
         .instance = instance,
         .drop_reply = requests.drop_reply,
         .attempt = if (requests.attempt) |a| a.id else 0,
+        .memory = if (requests.attempt) |a| a.memory else false,
     });
     try writeAllRequest(requests, fd, head, until);
     var buffer: [protocol.content_window_bytes]u8 = undefined;
@@ -3882,7 +3894,10 @@ fn readResponseEnvelopeUntil(
         used += count;
     } else return error.ResponseHeaderTooLarge;
     const result = try parse(header_buffer[0..used]);
-    if (requests.attempt) |a| a.timing = profile_header.Timing.parse(header_buffer[0..used], a.id);
+    if (requests.attempt) |a| {
+        a.timing = profile_header.Timing.parse(header_buffer[0..used], a.id);
+        if (a.memory and a.timing != null) a.sample = @import("profile_memory.zig").HostSample.parse(header_buffer[0..used], a.id);
+    }
     return result;
 }
 

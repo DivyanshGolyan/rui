@@ -2,7 +2,7 @@ const std = @import("std");
 
 pub const name = "X-Rui-Profile";
 
-fn decimal(value: []const u8) ?u64 {
+pub fn decimal(value: []const u8) ?u64 {
     if (value.len == 0 or value.len > 20) return null;
     for (value) |c| if (!std.ascii.isDigit(c)) return null;
     return std.fmt.parseInt(u64, value, 10) catch null;
@@ -10,6 +10,7 @@ fn decimal(value: []const u8) ?u64 {
 
 pub const Request = struct {
     id: ?u64 = null,
+    memory: bool = false,
 
     pub fn receive(self: *Request, value: []const u8) void {
         self.id = if (self.id != null) 0 else decimal(value) orelse 0;

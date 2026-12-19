@@ -197,9 +197,20 @@ pub const Reply = struct {
     }
 
     pub fn addTiming(self: *Reply, id: u64, timing: @import("profile_header.zig").Timing) void {
-        if (self.header_length < 4 or self.header_sent != 0) return;
         var buffer: [112]u8 = undefined;
         const field = std.fmt.bufPrint(&buffer, @import("profile_header.zig").name ++ ": {d},{d},{d},{d}\r\n\r\n", .{ id, timing.queue_ns, timing.handler_ns, timing.store_ns }) catch unreachable;
+        self.addProfileField(field);
+    }
+
+    pub fn addMemory(self: *Reply, id: u64, sample: @import("profile_memory.zig").HostSample) void {
+        var buffer: [192]u8 = undefined;
+        const r = sample.reading;
+        const field = std.fmt.bufPrint(&buffer, @import("profile_memory.zig").header ++ ": {d},{d},{d},{d},{d},{d},{d},{d}\r\n\r\n", .{ id, sample.lifetime, r.at_ns, r.cost_ns, r.footprint, r.swap, r.dirty, sample.dispatch }) catch unreachable;
+        self.addProfileField(field);
+    }
+
+    fn addProfileField(self: *Reply, field: []const u8) void {
+        if (self.header_length < 4 or self.header_sent != 0) return;
         const offset = self.header_length - 2;
         if (field.len > self.header.len - offset) return;
         @memcpy(self.header[offset..][0..field.len], field);

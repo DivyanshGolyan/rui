@@ -341,15 +341,18 @@ int rui_process_retired(int pid, unsigned long long started, int *retired) {
 }
 
 #if defined(__linux__)
-static void status_field(const char *line, const char *field, unsigned long long *total) {
+static int status_field(const char *line, const char *field, unsigned long long *total) {
     size_t length = strlen(field);
-    if (strncmp(line, field, length) != 0 || line[length] != ':') return;
+    if (strncmp(line, field, length) != 0 || line[length] != ':') return 0;
     unsigned long long kb = 0;
-    if (sscanf(line + length + 1, "%llu kB", &kb) == 1) *total += kb * 1024;
+    if (sscanf(line + length + 1, "%llu kB", &kb) != 1) return 0;
+    *total += kb * 1024;
+    return 1;
 }
 #endif
 
-int rui_process_footprint(int pid, unsigned long long *bytes) {
+static int footprint(int pid, unsigned long long *bytes, unsigned long long *swap) {
+    (void)swap;
     if (!bytes) return EINVAL;
     *bytes = 0;
     if (pid <= 0) return EINVAL;
@@ -365,18 +368,43 @@ int rui_process_footprint(int pid, unsigned long long *bytes) {
     FILE *file = fopen(path, "re");
     if (!file) return errno;
     char line[256];
-    unsigned long long total = 0;
+    unsigned long long total = 0, swapped = 0;
+    int fields = 0;
     while (fgets(line, sizeof(line), file)) {
-        status_field(line, "RssAnon", &total);
-        status_field(line, "RssShmem", &total);
-        status_field(line, "VmSwap", &total);
+        fields += status_field(line, "RssAnon", &total);
+        fields += status_field(line, "RssShmem", &total);
+        fields += status_field(line, "VmSwap", &swapped);
     }
     int error = ferror(file) ? EIO : 0;
     fclose(file);
-    if (!error) *bytes = total;
+    if (swap && fields != 3) return EIO;
+    if (swap) *swap = swapped;
+    if (!error) *bytes = total + swapped;
     return error;
 #else
     return ENOTSUP;
+#endif
+}
+
+int rui_process_footprint(int pid, unsigned long long *bytes) {
+    return footprint(pid, bytes, NULL);
+}
+
+void rui_profile_memory(unsigned long long *bytes, unsigned long long *swap, unsigned long long *dirty) {
+    *bytes = *swap = *dirty = ULLONG_MAX;
+    if (footprint(getpid(), bytes, swap)) *bytes = *swap = ULLONG_MAX;
+#if defined(__linux__)
+    FILE *file = fopen("/proc/self/smaps_rollup", "re");
+    if (!file) return;
+    char line[256];
+    unsigned long long value = 0;
+    while (fgets(line, sizeof(line), file)) {
+        if (status_field(line, "Private_Dirty", &value)) {
+            *dirty = value;
+            break;
+        }
+    }
+    fclose(file);
 #endif
 }
 
