@@ -120,6 +120,7 @@ pub const Action = enum {
     previous,
     next,
     toggle_row,
+    restore,
     bulk_archive,
     bulk_pin,
     bulk_stop,
@@ -489,6 +490,7 @@ pub const HostSeen = struct {
 pub const Click = union(enum) {
     mark: struct { reference: Reference, range: bool },
     bulk: Action,
+    restore: Reference,
     open: Reference,
     fold: Fold,
     pin: PinRequest,
@@ -503,7 +505,7 @@ pub const Click = union(enum) {
 
     pub fn takesListFocus(self: Click) bool {
         return switch (self) {
-            .mark, .bulk, .sessions, .archived, .search_result => true,
+            .mark, .bulk, .restore, .sessions, .archived, .search_result => true,
             .open, .fold, .pin, .new_session, .search, .settings, .update, .next_question => false,
         };
     }
@@ -523,28 +525,31 @@ pub const Carry = struct {
     pressed: ?Press = null,
     motion: enum { still, crossed, dragging } = .still,
     over: ?Click = null,
+    source: ?ArchiveState = null,
 
     const Press = union(enum) { open: Reference, fold: Fold };
 
     pub fn dragging(self: Carry) bool {
         return self.motion == .dragging;
     }
-
-    pub fn dropTarget(self: Carry, state: *const State) ?Click {
-        if (!self.dragging()) return null;
-        const row = state.find(self.pressed.?.open) orelse return null;
-        return switch (row.archive_state) {
-            .active => .archived,
-            .archived => .sessions,
-            .archiving => null,
-        };
-    }
-
-    fn dropping(self: Carry, state: *const State) bool {
-        const target = self.dropTarget(state) orelse return false;
-        return self.over != null and std.meta.eql(self.over.?, target);
-    }
 };
+
+fn dropTarget(state: *const State) ?Click {
+    const carry = state.carry;
+    if (!carry.dragging()) return null;
+    const ref = carry.pressed.?.open;
+    const row = state.find(ref) orelse return null;
+    const at = position(state, ref) orelse return null;
+    if (!std.meta.eql(state.ordered_refs.items[at], ref) or carry.source != row.archive_state or state.searchPresentation() != null) return null;
+    switch (row.archive_state) {
+        .active => {
+            if (state.multi.busy() or batchBlock(state, &state.multi.preview) != null) return null;
+            return .archived;
+        },
+        .archived => return if (archiveBlock(state, ref, row.archive_state, false) == null) .sessions else null,
+        .archiving => return null,
+    }
+}
 
 pub const max_unconfirmed_line_bytes = 80;
 
@@ -1708,19 +1713,55 @@ const Multi = struct {
     staged: std.ArrayList(struct { ref: Reference, member: Member }) = .empty,
     marked: std.AutoHashMapUnmanaged(Reference, Marked) = .empty,
     anchor: ?Reference = null,
-    targets: std.ArrayList(TargetRow) = .empty,
-    operation: Operation = .archive,
-    remaining: usize = 0,
-    pending: bool = false,
-    failed: bool = false,
-    retryable: bool = false,
-    retrying: bool = false,
+    selection: Batch = .{},
+    dragged: Batch = .{},
+    preview: Batch = .{},
+
+    const Batch = struct {
+        root: ?Reference = null,
+        targets: std.ArrayList(TargetRow) = .empty,
+        operation: Operation = .archive,
+        remaining: usize = 0,
+        pending: bool = false,
+        failed: bool = false,
+        retryable: bool = false,
+        retrying: bool = false,
+
+        fn sameScope(self: *const Batch, gpa: Allocator, other: *const Batch) !bool {
+            if (!std.meta.eql(self.root, other.root) or self.retrying != other.retrying or self.targets.items.len != other.targets.items.len) return false;
+            var shown: std.AutoHashMapUnmanaged(Reference, usize) = .empty;
+            defer shown.deinit(gpa);
+            for (self.targets.items, 0..) |target, i| try shown.put(gpa, target.ref, i);
+            for (other.targets.items) |target| {
+                const original = self.targets.items[shown.get(target.ref) orelse return false];
+                if (original.member.pinned != target.member.pinned or original.retry != target.retry) return false;
+                const before: ?Reference = if (original.parent) |i| self.targets.items[i].ref else null;
+                const after: ?Reference = if (target.parent) |i| other.targets.items[i].ref else null;
+                if (!std.meta.eql(before, after)) return false;
+            }
+            return true;
+        }
+    };
+
+    fn batchFor(self: *Multi, root: ?Reference) *Batch {
+        return if (root == null) &self.selection else &self.dragged;
+    }
+
+    fn busy(self: *const Multi) bool {
+        return self.selection.remaining != 0 or self.dragged.remaining != 0;
+    }
+
+    fn current(self: *Multi) *Batch {
+        return if (self.dragged.remaining != 0) &self.dragged else &self.selection;
+    }
 
     fn deinit(self: *Multi, gpa: Allocator) void {
         self.roster.deinit(gpa);
         self.staged.deinit(gpa);
         self.marked.deinit(gpa);
-        self.targets.deinit(gpa);
+        self.selection.targets.deinit(gpa);
+        self.dragged.targets.deinit(gpa);
+        self.preview.targets.deinit(gpa);
     }
 
     fn stage(self: *Multi, gpa: Allocator, row: *const Row, changes: bool) !void {
@@ -1729,7 +1770,7 @@ const Multi = struct {
     }
 
     fn clear(self: *Multi) void {
-        self.retryable = false;
+        self.selection.retryable = false;
         self.marked.clearRetainingCapacity();
         self.anchor = null;
     }
@@ -1740,14 +1781,15 @@ const Multi = struct {
     }
 
     fn finish(self: *Multi, success: bool) void {
-        self.remaining -= 1;
-        const target = &self.targets.items[self.remaining];
-        self.pending = false;
+        const batch = self.current();
+        batch.remaining -= 1;
+        const target = &batch.targets.items[batch.remaining];
+        batch.pending = false;
         target.retry = !success;
         if (!success or target.child_failed) {
-            self.failed = true;
-            if (target.parent) |parent| self.targets.items[parent].child_failed = true;
-        } else if (target.parent == null) {
+            batch.failed = true;
+            if (target.parent) |parent| batch.targets.items[parent].child_failed = true;
+        } else if (batch.root == null and target.parent == null) {
             if (self.marked.get(target.ref)) |marking| if (marking.batch) self.remove(target.ref);
         }
     }
@@ -1793,61 +1835,90 @@ fn pruneMarks(gpa: Allocator, state: *const State, which: union(enum) { unlisted
         };
         if (drop) try removed.append(gpa, ref);
     }
-    if (removed.items.len != 0) state.multi.retryable = false;
+    if (removed.items.len != 0) state.multi.selection.retryable = false;
     for (removed.items) |ref| state.multi.remove(ref);
 }
 
 fn beginBulk(gpa: Allocator, state: *State, action: Action, effects: *Effects) !void {
-    if (state.multi.remaining != 0) return state.say(.attention, "Selection action in progress.", .{});
-    if (!admitHostRequest(state)) return;
-    state.notice = null;
     const operation: Multi.Operation = switch (action) {
         .bulk_archive => .archive,
         .bulk_pin => if (state.allPinned()) .unpin else .pin,
         .bulk_stop => .stop,
         else => unreachable,
     };
-    if (state.multi.retryable and state.multi.failed and state.multi.operation == operation) {
-        state.multi.retrying = true;
-        for (state.multi.targets.items) |*target| {
-            target.child_failed = false;
-            if (!target.retry) continue;
-            var root = target;
-            while (root.parent) |parent| root = &state.multi.targets.items[parent];
-            if (!state.multi.marked.contains(root.ref) or (target.parent != null and (!isFolded(state, root.ref) or !isDisplayedDescendant(state, target.ref, root.ref)))) target.retry = false;
-        }
-        state.multi.remaining = state.multi.targets.items.len;
-        state.multi.failed = false;
-        drainBulk(state, effects);
-        return;
+    try runBatch(gpa, state, operation, null, null, effects);
+}
+
+fn batchBlock(state: *const State, batch: *const Multi.Batch) ?ArchiveBlock {
+    for (batch.targets.items) |target| {
+        if (batch.retrying and !target.retry) continue;
+        const member = state.selectionMember(target.ref) orelse return .changed;
+        if (archiveBlock(state, target.ref, member.archive, true)) |reason| return reason;
     }
-    state.multi.retrying = false;
-    state.multi.operation = operation;
-    state.multi.targets.clearRetainingCapacity();
-    if (state.multi.operation == .pin) try pruneMarks(gpa, state, .pinned);
-    var it = state.multi.marked.iterator();
-    while (it.next()) |entry| {
-        const ref = entry.key_ptr.*;
-        const member = state.selectionMember(ref) orelse continue;
-        entry.value_ptr.batch = true;
-        try state.multi.targets.append(gpa, .{ .ref = ref, .member = member });
+    return if (batch.targets.items.len == 0) .changed else null;
+}
+
+fn runBatch(gpa: Allocator, state: *State, operation: Multi.Operation, root: ?Reference, preview: ?*const Multi.Batch, effects: *Effects) !void {
+    if (state.multi.busy()) return state.say(.attention, "Selection action in progress.", .{});
+    if (operation != .archive and !admitHostRequest(state)) return;
+    var plan = try resolveBatch(gpa, state, operation, root);
+    defer plan.targets.deinit(gpa);
+    if (preview) |shown| {
+        if (!try shown.sameScope(gpa, &plan)) return state.say(.attention, "Chats changed. Drag again.", .{});
     }
-    if (state.multi.operation == .stop or state.multi.operation == .archive) {
-        try includeDescendants(gpa, state);
-    }
-    state.multi.remaining = state.multi.targets.items.len;
-    state.multi.failed = false;
-    state.multi.retryable = true;
+    if (operation == .archive) if (batchBlock(state, &plan)) |reason| return reason.report(state);
+    if (operation == .pin) try pruneMarks(gpa, state, .pinned);
+    if (root == null) for (plan.targets.items) |target| {
+        if (target.parent != null) continue;
+        if (state.multi.marked.getPtr(target.ref)) |mark| mark.batch = true;
+    };
+    state.notice = null;
+    const batch = state.multi.batchFor(root);
+    std.mem.swap(Multi.Batch, batch, &plan);
+    batch.remaining = batch.targets.items.len;
     drainBulk(state, effects);
 }
 
-fn includeDescendants(gpa: Allocator, state: *const State) !void {
+fn resolveBatch(gpa: Allocator, state: *const State, operation: Multi.Operation, root: ?Reference) !Multi.Batch {
+    const previous = state.multi.batchFor(root);
+    var plan: Multi.Batch = .{ .operation = operation, .root = root, .retryable = true };
+    errdefer plan.targets.deinit(gpa);
+    if (previous.retryable and previous.failed and previous.operation == operation and std.meta.eql(previous.root, root)) {
+        plan.retrying = true;
+        try plan.targets.appendSlice(gpa, previous.targets.items);
+        for (plan.targets.items) |*target| {
+            target.child_failed = false;
+            if (!target.retry) continue;
+            var ancestor = target;
+            while (ancestor.parent) |parent| ancestor = &plan.targets.items[parent];
+            if ((root == null and !state.marked(ancestor.ref)) or (target.parent != null and (!isFolded(state, ancestor.ref) or !isDisplayedDescendant(state, target.ref, ancestor.ref)))) target.retry = false;
+        }
+        return plan;
+    }
+    if (root) |ref| {
+        if (state.selectionMember(ref)) |member| try plan.targets.append(gpa, .{ .ref = ref, .member = member });
+    } else {
+        var it = state.multi.marked.keyIterator();
+        while (it.next()) |ref| {
+            const member = state.selectionMember(ref.*) orelse continue;
+            if (operation == .pin and member.pinned) continue;
+            try plan.targets.append(gpa, .{ .ref = ref.*, .member = member });
+        }
+    }
+    if (operation == .stop or operation == .archive) try includeDescendants(gpa, state, &plan.targets);
+    return plan;
+}
+
+fn includeDescendants(gpa: Allocator, state: *const State, targets: *std.ArrayList(Multi.TargetRow)) !void {
     var linked: std.AutoHashMapUnmanaged(Reference, ?usize) = .empty;
     defer linked.deinit(gpa);
-    for (state.multi.targets.items, 0..) |target, index| if (isFolded(state, target.ref)) {
-        try linked.put(gpa, target.ref, index);
-    };
-    if (linked.count() == 0) return;
+    var folded = false;
+    for (targets.items, 0..) |target, index| {
+        const expand = isFolded(state, target.ref);
+        folded = folded or expand;
+        try linked.put(gpa, target.ref, if (expand) index else null);
+    }
+    if (!folded) return;
     var path: std.ArrayList(Reference) = .empty;
     defer path.deinit(gpa);
     var rows = state.multi.roster.keyIterator();
@@ -1858,15 +1929,14 @@ fn includeDescendants(gpa: Allocator, state: *const State) !void {
             const visit = try linked.getOrPut(gpa, cursor);
             if (visit.found_existing) break visit.value_ptr.*;
             visit.value_ptr.* = null;
-            if (state.multi.marked.contains(cursor)) break null;
             const parent = visualParent(state, cursor) orelse break null;
             try path.append(gpa, cursor);
             cursor = parent;
         };
         var parent = root orelse continue;
         while (path.pop()) |child| {
-            const index = state.multi.targets.items.len;
-            try state.multi.targets.append(gpa, .{ .ref = child, .parent = parent, .member = state.selectionMember(child).? });
+            const index = targets.items.len;
+            try targets.append(gpa, .{ .ref = child, .parent = parent, .member = state.selectionMember(child).? });
             linked.getPtr(child).?.* = index;
             parent = index;
         }
@@ -1874,35 +1944,43 @@ fn includeDescendants(gpa: Allocator, state: *const State) !void {
 }
 
 fn drainBulk(state: *State, effects: *Effects) void {
-    while (state.multi.remaining > 0) {
+    const batch = state.multi.current();
+    while (batch.remaining > 0) {
         if (state.left or state.holdsHost()) return;
-        const target = &state.multi.targets.items[state.multi.remaining - 1];
-        if (!target.retry and state.multi.retrying) {
+        const target = &batch.targets.items[batch.remaining - 1];
+        if (!target.retry and batch.retrying) {
             state.multi.finish(true);
             continue;
         }
-        if (state.multi.operation == .archive and target.child_failed) {
+        if (batch.operation == .archive and target.child_failed) {
             state.multi.finish(false);
             continue;
         }
-        if (state.multi.operation == .stop and !target.member.can_stop) {
+        if (batch.operation == .stop and !target.member.can_stop) {
             state.multi.finish(true);
             continue;
         }
         const before = effects.len;
         const notice = state.notice;
-        switch (state.multi.operation) {
-            .archive => _ = archiveSession(state, .{ .reference = target.ref }, effects),
-            .pin, .unpin => pinIntent(state, .{ .reference = target.ref, .pinned = state.multi.operation == .pin }, effects),
+        switch (batch.operation) {
+            .archive => {
+                const member = state.selectionMember(target.ref) orelse {
+                    ArchiveBlock.report(.changed, state);
+                    state.multi.finish(false);
+                    continue;
+                };
+                _ = archiveSession(state, .{ .reference = target.ref }, member.archive, effects);
+            },
+            .pin, .unpin => pinIntent(state, .{ .reference = target.ref, .pinned = batch.operation == .pin }, effects),
             .stop => stopKey(state, .{ .reference = target.ref, .can_stop = true, .work = target.member.work }, effects),
         }
         if (effects.len == before) {
             state.multi.finish(false);
             continue;
         }
-        if (state.multi.failed) state.notice = notice;
+        if (batch.failed) state.notice = notice;
         state.requests[state.request_count - 1].bulk = true;
-        state.multi.pending = true;
+        batch.pending = true;
         return;
     }
 }
@@ -1911,7 +1989,7 @@ fn markRow(gpa: Allocator, state: *State, ref: Reference, range: bool, from: Sel
     if (!state.markable()) return;
     const to = position(state, ref) orelse return;
     if (!std.meta.eql(state.ordered_refs.items[to], ref)) return;
-    state.multi.retryable = false;
+    state.multi.selection.retryable = false;
     if (range) {
         const anchor = state.multi.anchor orelse if (from == .session) from.session else ref;
         const start = position(state, anchor) orelse to;
@@ -2902,7 +2980,11 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
     var effects: Effects = .{};
     switch (event) {
         .input => |input| {
-            if (!input.pasted and input.key != .ignored) endCarry(state);
+            if (!input.pasted and input.key != .ignored) {
+                const cancel = state.carrying() and input.key == .action and input.key.action == .clear;
+                endCarry(gpa, state);
+                if (cancel) return effects;
+            }
             if (input.list_origin and !input.pasted and !input.under and input.key != .ignored) {
                 cancelRestore(state);
                 const was_held = holding(state);
@@ -2944,11 +3026,15 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
         .clicked => |input| {
             cancelRestore(state);
             state.started(.engaged);
-            endCarry(state);
+            endCarry(gpa, state);
             switch (input.target) {
                 .bulk => |action| if (state.hasMarks()) try beginBulk(gpa, state, action, &effects),
                 .mark => |choice| try markRow(gpa, state, choice.reference, choice.range, state.cursor.selected),
-                .open => |reference| state.carry.pressed = .{ .open = reference },
+                .restore => |reference| if (std.meta.eql(restoreTarget(state), @as(?Reference, reference))) restoreSession(state, reference, &effects),
+                .open => |reference| {
+                    state.carry.pressed = .{ .open = reference };
+                    if (state.find(reference)) |row| state.carry.source = row.archive_state;
+                },
                 .fold => |request| state.carry.pressed = .{ .fold = request },
                 .search, .search_result => {},
                 .pin => |request| pinIntent(state, request, &effects),
@@ -2975,8 +3061,8 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
                 .chat_read => |read| state.linked(if (read.read) .{ .read_done = read.ticket } else .{ .read_failed = read.ticket }, &effects),
                 .stop => |can_stop| stopKey(state, .{ .reference = input.reference, .work = input.work, .can_stop = can_stop }, &effects),
                 .stop_action => |action| stopAction(state, .{ .reference = input.reference, .action = action }, &effects),
-                .archive => |archive| archiveIntent(state, .{ .ask = .{ .reference = input.reference, .work = input.work, .archive = archive } }, &effects),
-                .unarchive => archiveIntent(state, .{ .restore = input.reference }, &effects),
+                .archive => |archive| effects.intent_admission = archiveSession(state, .{ .reference = input.reference }, archive, &effects),
+                .unarchive => restoreSession(state, input.reference, &effects),
                 .pin => |pinned| pinIntent(state, .{ .reference = input.reference, .pinned = pinned }, &effects),
                 .configure => |configure_event| switch (configure_event) {
                     .reserve => |intent| {
@@ -3103,7 +3189,10 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
             state.held_origin = frame.held_origin;
             state.publishing_chat = frame.publishing_chat;
             state.list_focused = frame.list_focused;
-            if ((state.sidebar == null) != (frame.sidebar == null)) state.multi.retryable = false;
+            if ((state.sidebar == null) != (frame.sidebar == null)) {
+                state.multi.selection.retryable = false;
+                state.multi.dragged.retryable = false;
+            }
             if (!std.meta.eql(state.sidebar, frame.sidebar)) {
                 state.sidebar = frame.sidebar;
                 try arrange(state);
@@ -3229,7 +3318,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
         .release => |release| state.upgrade.release = release,
         .start_upgrade => startUpgrade(state),
     }
-    if (!state.multi.pending and state.multi.remaining != 0) drainBulk(state, &effects);
+    if (state.multi.busy() and !state.multi.current().pending) drainBulk(state, &effects);
     try archivedReads(state, &effects);
     rosterPages(state, &effects);
     for (effects.slice()) |effect| switch (effect) {
@@ -3245,7 +3334,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
 }
 
 pub fn writeDeparture(state: *const State, _: ?ReasoningEffort, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-    const batch = state.multi;
+    const batch = state.multi.current();
     var unsent: usize = 0;
     for (batch.targets.items[0 .. batch.remaining - @intFromBool(batch.pending)]) |target| {
         if (batch.retrying and !target.retry) continue;
@@ -4222,7 +4311,7 @@ fn arrange(state: *State) error{OutOfMemory}!void {
             if (nodes[index].hidden) nodes[index].representative = nodes[parent].representative orelse parent;
         }
         if (nodes[index].hidden) {
-            if (state.marked(rows[index].reference)) state.multi.retryable = false;
+            if (state.marked(rows[index].reference)) state.multi.selection.retryable = false;
             state.multi.remove(rows[index].reference);
             continue;
         }
@@ -4308,7 +4397,10 @@ fn foldRow(gpa: Allocator, state: *State, request: Fold) error{OutOfMemory}!void
     const reference = request.reference;
     const folded = request.folded;
     if (!foldable(state, reference)) return;
-    if (isFolded(state, reference) != folded) state.multi.retryable = false;
+    if (isFolded(state, reference) != folded) {
+        state.multi.selection.retryable = false;
+        if (std.meta.eql(state.multi.dragged.root, @as(?Reference, reference))) state.multi.dragged.retryable = false;
+    }
     for (state.folded.items) |*known| {
         if (!std.mem.eql(u8, &known.reference, &reference)) continue;
         if (known.folded == folded) return;
@@ -4535,6 +4627,9 @@ fn listInput(gpa: Allocator, state: *State, delivery: InputDelivery, effects: *E
             .stop => if (!state.opening.visible()) stopKey(state, null, effects),
             .next_question => try nextQuestion(state, effects),
             .toggle_row => if (delivery.list_origin and state.cursor.selected == .session) try markRow(gpa, state, state.cursor.selected.session, false, state.cursor.selected),
+            .restore => if (delivery.list_origin) {
+                if (restoreTarget(state)) |ref| restoreSession(state, ref, effects);
+            },
             .bulk_archive, .bulk_pin, .bulk_stop => if (delivery.list_origin and state.hasMarks()) try beginBulk(gpa, state, action, effects),
             .select_previous, .select_next => {
                 const before = state.cursor.selected;
@@ -4634,32 +4729,22 @@ fn compose(state: *const State, binding: ?Default, effects: *Effects) void {
     effects.add(if (state.prospect_kept) .compose_kept else .{ .compose = binding });
 }
 
-const ArchiveIntent = union(enum) {
-    selected_restore,
-    ask: struct { reference: Reference, work: Kind, archive: ArchiveState },
-    restore: Reference,
-};
-
-fn archiveIntent(state: *State, intent: ArchiveIntent, effects: *Effects) void {
-    if (!admitHostRequest(state)) return;
-    state.notice = null;
-    effects.intent_admission = switch (intent) {
-        .selected_restore => blk: {
-            const row = state.selectedRow() orelse {
-                state.say(.attention, no_selection, .{});
-                break :blk .refused;
-            };
-            break :blk archiveSession(state, .{ .reference = row.reference, .archived = false }, effects);
-        },
-        .ask => |target| askArchive(state, target.reference, target.work, target.archive, effects),
-        .restore => |ref| archiveSession(state, .{ .reference = ref, .archived = false }, effects),
-    };
+pub fn restoreTarget(state: *const State) ?Reference {
+    if (state.archive != .archived or state.searchPresentation() != null or state.publishing_chat) return null;
+    const row = state.selectedRow() orelse return null;
+    return if (archiveBlock(state, row.reference, row.archive_state, false) == null) row.reference else null;
 }
 
-fn askArchive(state: *State, ref: Reference, work: Kind, archive: ArchiveState, effects: *Effects) IntentAdmission {
-    _ = work;
-    if (archive != .active) return .refused;
-    return archiveSession(state, .{ .reference = ref }, effects);
+pub fn showsActions(state: *const State) bool {
+    return state.showsMarks() or restoreTarget(state) != null;
+}
+
+fn restoreSession(state: *State, ref: Reference, effects: *Effects) void {
+    effects.intent_admission = archiveSession(state, .{ .reference = ref, .archived = false }, .archived, effects);
+}
+
+fn dragRoot(state: *const State, ref: Reference) ?Reference {
+    return if (state.marked(ref)) null else ref;
 }
 
 fn carryPointer(gpa: Allocator, state: *State, pointer: Pointer, effects: *Effects) error{OutOfMemory}!void {
@@ -4672,7 +4757,7 @@ fn carryPointer(gpa: Allocator, state: *State, pointer: Pointer, effects: *Effec
     if (pointer.phase == .held) {
         if (!state.carry.dragging() and matches) return;
         if (pressed == .fold) {
-            endCarry(state);
+            endCarry(gpa, state);
             return;
         }
         const before = state.carry;
@@ -4681,6 +4766,9 @@ fn carryPointer(gpa: Allocator, state: *State, pointer: Pointer, effects: *Effec
         {
             state.carry.motion = .crossed;
         } else {
+            if (!state.carry.dragging() and state.carry.source == .active) {
+                state.multi.preview = try resolveBatch(gpa, state, .archive, dragRoot(state, pressed.open));
+            }
             state.carry.motion = .dragging;
             state.carry.over = pointer.over;
         }
@@ -4689,8 +4777,8 @@ fn carryPointer(gpa: Allocator, state: *State, pointer: Pointer, effects: *Effec
     }
     const released = pointer.phase == .released;
     const activate = released and matches and state.carry.motion == .still;
-    const drop = if (released) state.carry.dropTarget(state) else null;
-    endCarry(state);
+    const drop = if (released) dropTarget(state) else null;
+    defer endCarry(gpa, state);
     if (activate) {
         switch (pressed) {
             .open => |reference| try clickOpen(state, reference, pointer.opening, effects),
@@ -4702,43 +4790,76 @@ fn carryPointer(gpa: Allocator, state: *State, pointer: Pointer, effects: *Effec
     }
     if (drop == null or !std.meta.eql(drop, pointer.over)) return;
     switch (drop.?) {
-        .archived => {
-            const row = state.find(pressed.open).?;
-            archiveIntent(state, .{ .ask = .{ .reference = pressed.open, .work = (&row.state).asOf(state.now_ms), .archive = row.archive_state } }, effects);
-        },
-        .sessions => archiveIntent(state, .{ .restore = pressed.open }, effects),
+        .archived => try runBatch(gpa, state, .archive, dragRoot(state, pressed.open), &state.multi.preview, effects),
+        .sessions => restoreSession(state, pressed.open, effects),
         else => unreachable,
     }
 }
 
-fn endCarry(state: *State) void {
+fn endCarry(gpa: Allocator, state: *State) void {
+    state.multi.preview.targets.deinit(gpa);
+    state.multi.preview = .{};
     if (state.carry.dragging()) state.presentation_revision +%= 1;
     state.carry = .{};
 }
 
-fn organizationHeld(state: *State, reference: Reference) bool {
+const OrganizationHold = struct {
+    reference: Reference,
+    status: RequestStatus,
+
+    fn report(self: OrganizationHold, state: *State) void {
+        state.say(.attention, "{s} organization request {s}; details on exit.", .{ &self.reference, if (self.status == .pending) "pending" else "unsure" });
+    }
+};
+
+fn organizationHold(state: *const State, reference: Reference) ?OrganizationHold {
     for (state.requests[0..state.request_count]) |held| {
         if (held.kind != .archive and held.kind != .unarchive and held.kind != .pin and held.kind != .unpin) continue;
         if (held.status != .pending and held.status != .unknown) continue;
-        if (std.mem.eql(u8, &held.session.?, &reference)) {
-            state.say(.attention, "{s} organization request {s}; details on exit.", .{ &reference, if (held.status == .pending) "pending" else "unsure" });
-            return true;
+        if (std.mem.eql(u8, &held.session.?, &reference)) return .{ .reference = reference, .status = held.status };
+    }
+    return null;
+}
+
+const ArchiveBlock = union(enum) {
+    changed,
+    upgrade,
+    busy,
+    held: OrganizationHold,
+
+    fn report(self: ArchiveBlock, state: *State) void {
+        switch (self) {
+            .changed => state.say(.attention, "Chat no longer available for this action.", .{}),
+            .upgrade => state.say(.attention, upgrade_recovery, .{}),
+            .busy => state.say(.attention, "Busy; try again shortly.", .{}),
+            .held => |held| held.report(state),
         }
     }
-    return false;
+};
+
+fn archiveBlock(state: *const State, ref: Reference, source: ArchiveState, archive: bool) ?ArchiveBlock {
+    if (state.holdsHost()) return .upgrade;
+    if (source != (if (archive) ArchiveState.active else .archived)) return .changed;
+    if (organizationHold(state, ref)) |held| return .{ .held = held };
+    if (state.request_count == max_requests) return .busy;
+    return null;
 }
 
 fn pinIntent(state: *State, request: PinRequest, effects: *Effects) void {
     if (!admitHostRequest(state)) return;
-    if (organizationHeld(state, request.reference)) return;
+    if (organizationHold(state, request.reference)) |held| return held.report(state);
     if (state.request(if (request.pinned) .pin else .unpin, request.reference)) {
         effects.add(.{ .pin = request });
         effects.intent_admission = .admitted;
     }
 }
 
-fn archiveSession(state: *State, request: ArchiveRequest, effects: *Effects) IntentAdmission {
-    if (organizationHeld(state, request.reference)) return .refused;
+fn archiveSession(state: *State, request: ArchiveRequest, source: ArchiveState, effects: *Effects) IntentAdmission {
+    state.notice = null;
+    if (archiveBlock(state, request.reference, source, request.archived)) |reason| {
+        if (reason != .changed) reason.report(state);
+        return .refused;
+    }
     if (state.request(if (request.archived) .archive else .unarchive, request.reference)) {
         effects.add(.{ .archive = request });
         return .admitted;
@@ -4833,7 +4954,7 @@ pub fn layout(state: *const State) Layout {
     if (height == 0 or state.size.width == 0) return .{};
     const settings = if (state.card) height - 1 else @import("draft_layout.zig").fixedBottom(height, 0, .overview).rule orelse height;
     const top: u16 = @intCast(@min(topRows(state), settings));
-    const footer_rows: u16 = @as(u16, @intFromBool(footerShown(state))) + @as(u16, @intFromBool(state.showsMarks()));
+    const footer_rows: u16 = @as(u16, @intFromBool(footerShown(state))) + @as(u16, @intFromBool(showsActions(state)));
     const input = @max(top, settings -| (statusRows(state) + footer_rows));
     const host = @max(top, input -| @intFromBool(state.host_line));
     return .{ .top = top, .list = .{ .start = top, .end = host }, .settings = .{ .start = settings, .end = height }, .host = .{ .start = host, .end = input }, .input = input };
@@ -5433,14 +5554,30 @@ pub const Edge = enum { above, below };
 
 pub const Overflow = enum { none, counted, directional };
 
+const Continuation = struct {
+    above: bool = false,
+    below: bool = false,
+    partial: bool = false,
+
+    fn of(state: *const State) Continuation {
+        if (state.searchPresentation()) |search| return .{
+            .below = search.more_below,
+            .partial = search.limited or search.status != .ready or search.catching_up,
+        };
+        if (state.order.items.len == 0) return .{};
+        if (state.showsArchived()) return .{
+            .above = !state.archived.at_head,
+            .below = state.archived.more_below,
+            .partial = state.order.items.len > archived_page_rows,
+        };
+        return .{ .above = state.newer, .below = state.older };
+    }
+};
+
 pub fn edgeOverflow(state: *const State, side: Edge, hidden: u32) Overflow {
-    const local: Overflow = if (hidden == 0) .none else .counted;
-    if (state.searchPresentation() != null or state.order.items.len == 0) return local;
-    const archive = state.showsArchived();
-    const above = if (archive) !state.archived.at_head else state.newer;
-    const below = if (archive) state.archived.more_below else state.older;
-    if (hidden == 0 and !(if (side == .above) above else below)) return .none;
-    if (above or below or (archive and state.order.items.len > archived_page_rows)) return .directional;
+    const more = Continuation.of(state);
+    if (hidden == 0 and !(if (side == .above) more.above else more.below)) return .none;
+    if (more.above or more.below or more.partial) return .directional;
     return .counted;
 }
 
@@ -5677,14 +5814,17 @@ pub fn controls(arena: Allocator, state: *const State, keys_in_list: bool, width
     built.begin();
     var regions: [4]Region = undefined;
     var region_count: usize = 0;
-    const drop = state.carry.dropTarget(state);
-    const dropping = state.carry.dropping(state);
+    const drop = dropTarget(state);
+    const dropping = drop != null and std.meta.eql(drop, state.carry.over);
     inline for (.{ .{ "Chats", Selection.sessions, ArchiveFilter.active, Click.sessions }, .{ "Archived", Selection.archived, ArchiveFilter.archived, Click.archived } }, 0..) |tab, index| {
         const start = text_column + index * ("Chats".len + 2);
         const active = state.archive == tab[2];
         const target = drop != null and std.meta.eql(drop.?, tab[3]);
         const look = lit.control(.{ .cursor = lit.cursor(state.cursor.selected == tab[1], keys_in_list), .active = active, .drop = if (!target) .none else if (dropping) .armed else .near });
-        try built.pad(start, .{});
+        const cue = target and width > start + 1;
+        const hit_start = start - @as(usize, @intFromBool(cue));
+        try built.pad(hit_start, .{});
+        if (cue) _ = try built.put(hit_start, ">", 1, .{ .colour = if (dropping) .strong else .quiet, .bold = dropping });
         const cells = try built.put(start, tab[0], width -| 1 -| start, .{
             .colour = if (look.emphasis) .strong else .quiet,
             .bold = look.emphasis,
@@ -5696,16 +5836,12 @@ pub fn controls(arena: Allocator, state: *const State, keys_in_list: bool, width
             },
         });
         if (cells > 0) {
-            regions[region_count] = .{ .start = @intCast(start), .end = @intCast(start + cells), .target = tab[3] };
+            regions[region_count] = .{ .start = @intCast(hit_start), .end = @intCast(start + cells), .target = tab[3] };
             region_count += 1;
         }
     }
     const gap = 2;
-    const hint_at = text_column + "Chats".len + gap + "Archived".len + gap;
-    var taken: usize = hint_at - gap;
-    if (drop != null) {
-        taken = hint_at + try built.put(hint_at, glyph_set.text(caps.unicode, "· drop here"), width -| hint_at, .{ .colour = if (dropping) .strong else .quiet });
-    }
+    const taken = text_column + "Chats".len + gap + "Archived".len;
     const open = state.searchPresentation() != null;
     const search: Button = .{ .icon = if (open) (if (caps.unicode) "✕" else "x") else if (caps.unicode) "⌕" else "S", .word = if (open) "Close" else "Search", .room = "Search".len };
     const new: Button = .{ .icon = if (caps.unicode) new_icon else "+", .word = "New", .room = "New".len };
@@ -5727,6 +5863,14 @@ pub fn controls(arena: Allocator, state: *const State, keys_in_list: bool, width
 pub fn selectionControls(arena: Allocator, state: *const State, width: u16, caps: Caps) error{OutOfMemory}!Line {
     var built: Spans = .of(arena, caps, width);
     built.begin();
+    if (restoreTarget(state)) |ref| {
+        const button: Button = .{ .icon = "R", .word = "Restore", .room = "Restore".len };
+        const worded = width >= button.cells(true);
+        const at = @min(text_column, width -| button.cells(worded));
+        if (width == 0) return .{ .segments = &.{} };
+        const region = try button.put(&built, at, worded, false, .{ .restore = ref });
+        return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .regions = try arena.dupe(Region, &.{region}) };
+    }
     const pin: []const u8 = if (state.allPinned()) "Unpin" else "Pin";
     const buttons = [_]Button{
         .{ .icon = "A", .word = "Archive", .room = "Archive".len },
@@ -9176,7 +9320,7 @@ test "a pressed chat dropped on the other tab archives or restores it, and no ot
         try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .over = .{ .open = a.reference }, .phase = .held } }));
         try std.testing.expect(state.carry.dragging());
         const target: Click = if (archived_row) .sessions else .archived;
-        try std.testing.expectEqual(target, state.carry.dropTarget(&state).?);
+        try std.testing.expectEqual(target, dropTarget(&state).?);
         const takes = over != null and std.meta.eql(over.?, target);
         const effects = try step(&state, .{ .pointer = .{ .over = over, .phase = .released } });
         if (takes)
@@ -9196,7 +9340,7 @@ test "a chat already being archived takes no drop, as the archive action refuses
     try std.testing.expectEqual(ArchiveState.archiving, state.find(archiving.reference).?.archive_state);
     _ = try step(&state, .{ .clicked = .{ .target = .{ .open = archiving.reference } } });
     _ = try step(&state, .{ .pointer = .{ .over = .archived, .phase = .held } });
-    try std.testing.expect(state.carry.dragging() and state.carry.dropTarget(&state) == null);
+    try std.testing.expect(state.carry.dragging() and dropTarget(&state) == null);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     for ((try controls(arena.allocator(), &state, true, 38, .{})).segments) |segment| try std.testing.expectEqual(Background.ground, segment.style.background);
@@ -9258,9 +9402,9 @@ test "only a complete click opens a pressed row when a carry ends without a drop
     }
 }
 
-test "the tab that takes a carried chat is shaded, strongly while the pointer holds it there, and the tabs line says so" {
+test "the destination tab and its cue share a hit region without moving adjacent controls" {
     const a = session("aaaaaa", .{ .finished = ago(1) }, .{ .label = "first" });
-    for ([_]bool{ false, true }) |archived_row| for ([_]bool{ false, true }) |over_target| for ([_]bool{ false, true }) |unicode_caps| {
+    for ([_]bool{ false, true }) |archived_row| for ([_]bool{ false, true }) |over_target| for ([_]bool{ false, true }) |unicode_caps| for ([_]u16{ 25, 34, 38, 78 }) |width| {
         var state = try opened(&.{a});
         defer testRelease(&state);
         if (archived_row) state.rows.items[0].archive_state = .archived;
@@ -9270,9 +9414,14 @@ test "the tab that takes a carried chat is shaded, strongly while the pointer ho
         _ = try step(&state, .{ .clicked = .{ .target = .{ .open = a.reference } } });
         const target: Click = if (archived_row) .sessions else .archived;
         _ = try step(&state, .{ .pointer = .{ .over = if (over_target) target else null, .phase = .held } });
-        const tabs = (try controls(arena.allocator(), &state, true, 38, caps)).segments;
+        const line = try controls(arena.allocator(), &state, true, width, caps);
+        const tabs = line.segments;
         const text = try segmentText(arena.allocator(), tabs);
-        try std.testing.expect(std.mem.indexOf(u8, text, if (unicode_caps) "Archived  · drop here" else "Archived  - drop here") != null);
+        const cue = std.mem.indexOf(u8, text, if (archived_row) ">Chats" else ">Archived").?;
+        const region = line.regions[@intFromBool(!archived_row)];
+        try std.testing.expectEqual(target, region.target);
+        try std.testing.expectEqual(cue, region.start);
+        try std.testing.expectEqual(cue + 1 + @as(usize, if (archived_row) 5 else 8), region.end);
         const shaded = try styleOf(tabs, if (archived_row) "Chats" else "Archived");
         try std.testing.expectEqual(if (over_target) Background.selection else Background.hover, shaded.background);
         const shaded_is_open = state.archive == (if (archived_row) ArchiveFilter.active else ArchiveFilter.archived);
@@ -9281,8 +9430,12 @@ test "the tab that takes a carried chat is shaded, strongly while the pointer ho
         try std.testing.expectEqual(Background.ground, other.background);
         for (tabs) |segment| if (segment.style.background != .ground) try std.testing.expectEqualStrings(if (archived_row) "Chats" else "Archived", segment.text);
         _ = try step(&state, .{ .pointer = .{ .over = null, .phase = .free } });
-        const after = try segmentText(arena.allocator(), (try controls(arena.allocator(), &state, true, 38, caps)).segments);
-        try std.testing.expect(std.mem.indexOf(u8, after, "drop here") == null);
+        const cleared = try controls(arena.allocator(), &state, true, width, caps);
+        const after = try segmentText(arena.allocator(), cleared.segments);
+        try std.testing.expectEqualStrings(text[0..cue], after[0..cue]);
+        try std.testing.expectEqual(@as(u8, ' '), after[cue]);
+        try std.testing.expectEqualStrings(text[cue + 1 ..], after[cue + 1 ..]);
+        try std.testing.expectEqualSlices(Region, line.regions[2..], cleared.regions[2..]);
     };
 }
 
@@ -11645,7 +11798,7 @@ test "semantic list admission owns covered Settings paste and Upgrade precedence
                 try std.testing.expectEqual(before_requests, state.request_count);
                 switch (action) {
                     .exit, .search, .new_session => unreachable,
-                    .toggle_row, .bulk_archive, .bulk_pin, .bulk_stop, .open_session, .collapse_tree, .expand_tree => {
+                    .toggle_row, .restore, .bulk_archive, .bulk_pin, .bulk_stop, .open_session, .collapse_tree, .expand_tree => {
                         try std.testing.expect(std.meta.eql(before_notice, state.notice));
                         try std.testing.expectEqual(Selection.new_session, state.cursor.selected);
                     },
@@ -13929,6 +14082,7 @@ test "an open search hides the provider band, so its box sits directly above its
     try std.testing.expect((try headerSegments(arena.allocator(), &state, 80, .{})).len != 0);
     state.size = .{ .width = 80, .height = 24 };
     var search: @import("overview_search.zig").Search = .{};
+    defer search.deinit(std.testing.allocator);
     state.search = &search;
     const shut = layout(&state);
     _ = search.step(.{ .open = false });
@@ -13944,6 +14098,7 @@ test "overview redraw ignores roster animation while search results are visible"
     defer testRelease(&state);
     const search_module = @import("overview_search.zig");
     var search: search_module.Search = .{};
+    defer search.deinit(std.testing.allocator);
     state.search = &search;
     _ = search.step(.{ .open = false });
     _ = search.step(.{ .typed = .{ .text = "match", .cursor = 5 } });
@@ -13951,6 +14106,41 @@ test "overview redraw ignores roster animation while search results are visible"
     const row: search_module.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = try search_module.Label.from("Example"), .snippet = try search_module.Snippet.from("matching excerpt"), .archived = false };
     _ = search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{row}, .next = null, .catching_up = true } } } });
     try std.testing.expectEqual(@as(?u64, null), nextRedrawAt(&state, .{ .end = Lines.count(&state) }, .{}, 1000));
+}
+
+test "overview search edges include continuation, exclude notice lines and stop at the final duplicate" {
+    var state = try opened(&.{session("bbbbbb", .{ .finished = ago(1) }, .{})});
+    state.older = true;
+    state.newer = true;
+    defer testRelease(&state);
+    const search_module = @import("overview_search.zig");
+    var search: search_module.Search = .{};
+    defer search.deinit(std.testing.allocator);
+    state.search = &search;
+    _ = search.step(.{ .open = false });
+    _ = search.step(.{ .typed = .{ .text = "match", .cursor = 5 } });
+    const row: search_module.Row = .{ .target = .{ .session = "aaaaaa".*, .position = 1, .ordinal = 0 }, .label = null, .snippet = .{}, .archived = false };
+    const cursor = try search_module.Cursor.from("next");
+    for ([_]?search_module.Cursor{ cursor, null }) |next| {
+        const work = search.step(.take_work).work.?;
+        _ = search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{row}, .next = next, .catching_up = true } } } });
+        try std.testing.expectEqual(@as(usize, 1), Lines.sessionsFrom(&state, 0));
+        try std.testing.expectEqual(@as(usize, 1), Lines.sessionsFrom(&state, 1));
+        try std.testing.expectEqual(Overflow.none, edgeOverflow(&state, .above, 0));
+        try std.testing.expectEqual(if (next != null) Overflow.directional else Overflow.none, edgeOverflow(&state, .below, 0));
+        for (std.enums.values(Edge)) |side| try std.testing.expectEqual(Overflow.directional, edgeOverflow(&state, side, 1));
+        _ = search.step(.{ .remaining = 0 });
+    }
+    _ = search.step(.{ .key = .refresh });
+    const work = search.step(.take_work).work.?;
+    _ = search.step(.{ .answered = .{ .work = work, .answer = .{ .ready = .{ .rows = &.{}, .next = cursor, .catching_up = false } } } });
+    for (std.enums.values(Edge)) |side| try std.testing.expectEqual(Overflow.none, edgeOverflow(&state, side, 0));
+    const continuation = search.step(.take_work).work.?;
+    _ = search.step(.{ .answered = .{ .work = continuation, .answer = .{ .ready = .{ .rows = &.{row}, .next = null, .catching_up = false } } } });
+    for (std.enums.values(Edge)) |side| {
+        try std.testing.expectEqual(Overflow.none, edgeOverflow(&state, side, 0));
+        try std.testing.expectEqual(Overflow.counted, edgeOverflow(&state, side, 1));
+    }
 }
 
 test "overview search renders result lines and search control" {
@@ -13969,6 +14159,7 @@ test "overview search renders result lines and search control" {
     try std.testing.expectEqual(@as(?SearchField, null), searchField(&state));
     const search_module = @import("overview_search.zig");
     var search: search_module.Search = .{};
+    defer search.deinit(std.testing.allocator);
     state.search = &search;
     _ = search.step(.{ .open = false });
     _ = search.step(.{ .typed = .{ .text = "match", .cursor = 5 } });
@@ -14044,6 +14235,7 @@ test "a search result centers its matches in the available cells and bolds only 
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var search: search_module.Search = .{};
+        defer search.deinit(std.testing.allocator);
         state.search = &search;
         _ = search.step(.{ .open = false });
         _ = search.step(.{ .typed = .{ .text = case.query, .cursor = case.query.len } });
@@ -14793,6 +14985,158 @@ test "multi-select mixed pin skips pinned rows and a rejected request keeps only
     _ = try step(&state, .{ .pin = .{ .request = second, .outcome = .accepted } });
     try std.testing.expect(state.marked(first.reference) and !state.marked(second.reference) and !state.marked(rows[0].reference));
     try std.testing.expect(state.noticeShown() != null);
+}
+
+fn holdRow(state: *State, ref: Reference, over: Click) !void {
+    _ = try step(state, .{ .clicked = .{ .target = .{ .open = ref } } });
+    _ = try step(state, .{ .pointer = .{ .phase = .held, .over = over } });
+}
+
+fn dropOn(state: *State, over: Click) !Effects {
+    return step(state, .{ .pointer = .{ .phase = .released, .over = over } });
+}
+
+test "archive scope follows marked roots and folded visual ancestry across keys footer and drag" {
+    const root = session("a1b2c3", .{ .working = ago(3) }, .{ .descendant_count = 3 });
+    const child = session("b2c3d4", .{ .working = ago(2) }, .{ .creator = root.reference, .descendant_count = 1 });
+    const leaf = session("c3d4e5", .{ .working = ago(1) }, .{ .creator = child.reference });
+    const pin = session("d4e5f6", .{ .finished = ago(1) }, .{ .creator = root.reference, .pin_order = 3 });
+    const Via = enum { key, footer, marked, unmarked };
+    for (std.enums.values(Via)) |via| for ([_]bool{ true, false }) |folded| {
+        var state = try opened(&.{ root, child, leaf, pin });
+        defer testRelease(&state);
+        state.cursor.selected = .{ .session = pin.reference };
+        _ = try press(&state, .toggle_row);
+        state.cursor.selected = .{ .session = root.reference };
+        if (folded) _ = try press(&state, .collapse_tree);
+        if (via != .unmarked) _ = try press(&state, .toggle_row);
+        var effects = switch (via) {
+            .key => try press(&state, .bulk_archive),
+            .footer => try step(&state, .{ .clicked = .{ .target = .{ .bulk = .bulk_archive } } }),
+            .marked, .unmarked => blk: {
+                try holdRow(&state, root.reference, .archived);
+                break :blk try dropOn(&state, .archived);
+            },
+        };
+        var expected = [_]Reference{ leaf.reference, child.reference, root.reference };
+        var path = expected[if (folded) @as(usize, 0) else 2..];
+        var want_pin = via != .unmarked;
+        while (true) {
+            const request = for (effects.slice()) |effect| {
+                if (effect == .archive) break effect.archive;
+            } else break;
+            try std.testing.expect(request.archived);
+            if (std.meta.eql(pin.reference, request.reference)) {
+                try std.testing.expect(want_pin);
+                want_pin = false;
+            } else {
+                try std.testing.expect(path.len != 0);
+                try std.testing.expectEqual(path[0], request.reference);
+                path = path[1..];
+            }
+            effects = try step(&state, .{ .archive = .{ .request = request, .outcome = .{ .requested = .completed } } });
+        }
+        try std.testing.expect(!want_pin and path.len == 0);
+        try std.testing.expectEqual(via == .unmarked, state.marked(pin.reference));
+        try std.testing.expect(!state.marked(root.reference));
+    };
+}
+
+test "archive drag revalidates scope and admission and Escape leaves marks intact" {
+    const root = session("a1b2c3", .{ .working = ago(3) }, .{ .descendant_count = 1 });
+    const child = session("b2c3d4", .{ .working = ago(2) }, .{ .creator = root.reference });
+    const late = session("c3d4e5", .{ .working = ago(1) }, .{ .creator = root.reference });
+    const Change = enum { escape, new_child, pin, held, unknown, archiving, upgrade, capacity };
+    for (std.enums.values(Change)) |change| {
+        var state = try opened(&.{ root, child });
+        defer testRelease(&state);
+        state.cursor.selected = .{ .session = root.reference };
+        _ = try press(&state, .collapse_tree);
+        _ = try press(&state, .toggle_row);
+        try holdRow(&state, root.reference, .archived);
+        try std.testing.expectEqual(Click.archived, dropTarget(&state).?);
+        switch (change) {
+            .escape => _ = try press(&state, .clear),
+            .new_child => _ = try refresh(&state, .changed, testToken(2), &.{late}),
+            .pin, .archiving => {
+                var changed = child;
+                if (change == .pin) changed.pin_order = 3 else changed.archive_state = .archiving;
+                _ = try refresh(&state, .changed, testToken(2), &.{changed});
+            },
+            .held, .unknown => {
+                try std.testing.expect(state.request(.pin, child.reference));
+                if (change == .unknown) state.answer(0, .unknown, "handle");
+            },
+            .capacity => while (state.request_count < max_requests) {
+                try std.testing.expect(state.request(.stop, late.reference));
+            },
+            .upgrade => _ = try step(&state, .start_upgrade),
+        }
+        if (change != .new_child and change != .pin) try std.testing.expect(dropTarget(&state) == null);
+        const effects = try dropOn(&state, .archived);
+        for (effects.slice()) |effect| try std.testing.expect(effect != .archive and effect != .open);
+        try std.testing.expect(state.marked(root.reference));
+        if (change == .escape) {
+            _ = try press(&state, .clear);
+            try std.testing.expect(!state.hasMarks());
+        }
+    }
+}
+
+test "archive drag failure retries only its original branch without consuming a different marked retry" {
+    const root = session("a1b2c3", .{ .working = ago(3) }, .{ .descendant_count = 1 });
+    const child = session("b2c3d4", .{ .working = ago(2) }, .{ .creator = root.reference });
+    const marked = session("c3d4e5", .{ .working = ago(1) }, .{});
+    const late = session("d4e5f6", .{ .working = ago(0) }, .{ .creator = root.reference });
+    var state = try opened(&.{ root, child, marked });
+    defer testRelease(&state);
+    state.cursor.selected = .{ .session = root.reference };
+    _ = try press(&state, .collapse_tree);
+    state.cursor.selected = .{ .session = marked.reference };
+    _ = try press(&state, .toggle_row);
+    const selected = (try press(&state, .bulk_archive)).slice()[0].archive;
+    _ = try step(&state, .{ .archive = .{ .request = selected, .outcome = .{ .failed = "busy" } } });
+    try holdRow(&state, root.reference, .archived);
+    const first = (try dropOn(&state, .archived)).slice()[0].archive;
+    try std.testing.expectEqual(child.reference, first.reference);
+    const failed = try step(&state, .{ .archive = .{ .request = first, .outcome = .{ .failed = "busy" } } });
+    for (failed.slice()) |effect| try std.testing.expect(effect != .archive);
+    _ = try refresh(&state, .changed, testToken(2), &.{late});
+    try holdRow(&state, root.reference, .archived);
+    var retry = try dropOn(&state, .archived);
+    for ([_]Reference{ child.reference, root.reference }) |ref| {
+        const request = for (retry.slice()) |effect| {
+            if (effect == .archive) break effect.archive;
+        } else return error.MissingArchive;
+        try std.testing.expectEqual(ref, request.reference);
+        retry = try step(&state, .{ .archive = .{ .request = request, .outcome = .{ .requested = .completed } } });
+    }
+    for (retry.slice()) |effect| try std.testing.expect(effect != .archive);
+    try std.testing.expect(state.marked(marked.reference));
+    try std.testing.expectEqual(selected, (try press(&state, .bulk_archive)).slice()[0].archive);
+}
+
+test "restore key and drawn button target one archived chat and reject stale targets" {
+    const a = session("aaaaaa", .{ .finished = ago(1) }, .{ .archive_state = .archived, .archive_seq = 2 });
+    const b = session("bbbbbb", .{ .finished = ago(2) }, .{ .archive_state = .archived, .archive_seq = 1 });
+    for ([_]bool{ true, false }) |keyboard| {
+        var state = try opened(&.{});
+        defer testRelease(&state);
+        try serveWindow(&state, &.{ a, b }, try step(&state, .{ .clicked = .{ .target = .archived } }));
+        state.cursor.selected = .{ .session = a.reference };
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const line = try selectionControls(arena.allocator(), &state, 30, .{});
+        try std.testing.expect(std.mem.indexOf(u8, try segmentText(arena.allocator(), line.segments), "R Restore") != null);
+        const click: Event = .{ .clicked = .{ .target = line.regions[0].target } };
+        state.cursor.selected = .{ .session = b.reference };
+        try expectEffects(&.{}, try step(&state, click));
+        state.cursor.selected = .{ .session = a.reference };
+        const restored = if (keyboard) try press(&state, .restore) else try step(&state, click);
+        try expectEffects(&.{.{ .archive = .{ .reference = a.reference, .archived = false } }}, restored);
+        try std.testing.expect(restoreTarget(&state) == null);
+        try expectEffects(&.{}, try step(&state, click));
+    }
 }
 
 test "multi-select folded archive includes unloaded descendants and excludes separate pins" {

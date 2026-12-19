@@ -94,7 +94,7 @@ tickets: ticket_ledger.Ledger = .{},
 
 main_presentation: ?MainPresentation = null,
 presentation_hold: ?struct { context: *anyopaque, held: *const fn (*anyopaque, u16) bool } = null,
-pointer_free: ?struct { context: *anyopaque, free: *const fn (*anyopaque, *vxfw.EventContext) anyerror!void } = null,
+pointer_free: ?struct { context: *anyopaque, free: *const fn (*anyopaque, *vxfw.EventContext) anyerror!bool } = null,
 frame_drawn: ?struct { context: *anyopaque, drawn: *const fn (*anyopaque, ?chat_open.Visit) void } = null,
 list_entered: ?struct { context: *anyopaque, entered: *const fn (*anyopaque, bool) anyerror!void } = null,
 settle: ?struct { state: tui_settle.State = .{}, context: *anyopaque, report: *const fn (*anyopaque, u16) anyerror!void, explain: *const fn (*anyopaque, tui_settle.Explanation) anyerror!void } = null,
@@ -676,7 +676,6 @@ fn routeInput(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !voi
         .focus_out, .paste_start => true,
         else => false,
     };
-    if (interrupt) if (self.pointer_free) |hook| try hook.free(hook.context, ctx);
     var input: app_input.Input = switch (routed) {
         .key_press => |key| .{ .key = .{ .intent = @import("tui_keys.zig").intentOf(@import("keypress.zig").named(key)), .enter = @import("keypress.zig").isEnter(key), .printable = @import("keypress.zig").classify(key) == .text } },
         .paste_start => .paste_start,
@@ -685,6 +684,10 @@ fn routeInput(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !voi
         .key_release => .key_release,
         .color_report, .color_scheme => .colors,
         else => .other,
+    };
+    if (interrupt) if (self.pointer_free) |hook| {
+        const cancelled_carry = try hook.free(hook.context, ctx);
+        if (cancelled_carry and input == .key and input.key.intent == .escape) return ctx.consumeAndRedraw();
     };
     const key = if (routed == .key_press) routed.key_press else null;
     var input_facts = self.facts(key);
@@ -741,7 +744,9 @@ fn captureSelection(self: *Self, ctx: *vxfw.EventContext, mouse: vaxis.Mouse) !b
     const captured = self.sidebar.geometry().mouseFor(.rhs, mouse);
     try self.session.?.captureEvent(ctx, .{ .mouse = captured });
     if (!ctx.consume_event) return false;
-    if (mouse.type == .release) if (self.pointer_free) |hook| try hook.free(hook.context, ctx);
+    if (mouse.type == .release) if (self.pointer_free) |hook| {
+        _ = try hook.free(hook.context, ctx);
+    };
     return true;
 }
 
@@ -755,7 +760,9 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             if (self.switching == null and mouse.type == .press and listPanePress(self.mouseInput(mouse), self.pointerTarget(mouse))) {
                 try self.apply(ctx, app_input.step(&self.input, self.facts(null), .{ .mouse = .list_click }), input);
             }
-            if (mouse.type == .release) if (self.pointer_free) |hook| try hook.free(hook.context, ctx);
+            if (mouse.type == .release) if (self.pointer_free) |hook| {
+                _ = try hook.free(hook.context, ctx);
+            };
         },
         .init => {
             try ctx.requestFocus(self.overview);
@@ -1735,9 +1742,10 @@ test "SUI-142 Root routes captured selection through divider and footer with one
             ctx.consumeEvent();
         }
 
-        fn free(raw: *anyopaque, _: *vxfw.EventContext) !void {
+        fn free(raw: *anyopaque, _: *vxfw.EventContext) !bool {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.releases += 1;
+            return false;
         }
 
         fn widget(self: *@This()) vxfw.Widget {
@@ -1962,6 +1970,7 @@ test "Root delivers sidebar typing once to the visible chat draft unless search 
         defer arena.deinit();
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         var search: @import("overview_search.zig").Search = .{};
+        defer search.deinit(std.testing.allocator);
         if (searching) _ = search.step(.{ .open = open });
         var overview: Receiver = .{};
         var session: Receiver = .{};
@@ -2409,6 +2418,7 @@ test "navigation waits for a matching successful draw and temporarily routes onl
     try std.testing.expect(root.committed == .chat);
 
     var search: @import("overview_search.zig").Search = .{};
+    defer search.deinit(std.testing.allocator);
     _ = search.step(.{ .open = true });
     root.search = &search;
     root.switching = .{ .handoff = chat_open.Handoff.start(.chat, false, "aaaaaa".*, 0).?, .arena = .init(std.testing.allocator) };

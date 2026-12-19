@@ -154,6 +154,7 @@ pub const Request = struct {
             .max_scale = if (self.inline_cell_height) |height| @as(f64, @floatFromInt(height)) / 20 else null,
             .now_ms = self.gantt_day_ms,
             .monospace = true,
+            .readable_labels = true,
             .colors = .{
                 .background = paper,
                 .series = diagramSeries(mode),
@@ -523,6 +524,25 @@ test "Mermaid retention replaces a streaming row without evicting a neighbor and
     try t.expectEqual(0, diagrams.retainedBlocks().len);
 }
 
+test "Mermaid wraps a styled box like an explicit break in the feed and viewer" {
+    const pele = @import("pele");
+    if (!@hasDecl(pele, "renderPng")) return error.SkipZigTest;
+    const t = std.testing;
+    const profile: Profile = .{ .renderer = "test", .backend = "test", .options = "", .fonts = "", .metrics = "" };
+    const prefix = "flowchart TD\nA[Remote access available] --> B[Security agent";
+    const suffix = "verifies health]\nstyle B fill:#252943,stroke:#e9b741,color:#e9b741";
+    const preview: Request = .{ .source = prefix ++ " " ++ suffix, .pixels = .{ .width = 968, .height = 4096 }, .inline_cell_height = 48 };
+    for ([_]Request{ preview, preview.expanded(.{}, 0, .{ .width = 1980, .height = 1920 }) }) |request| {
+        const automatic = try request.png(pele, profile, t.allocator, t.allocator, .{});
+        defer t.allocator.free(automatic);
+        var manual = request;
+        manual.source = prefix ++ "<br/>" ++ suffix;
+        const expected = try manual.png(pele, profile, t.allocator, t.allocator, .{});
+        defer t.allocator.free(expected);
+        try t.expectEqualSlices(u8, expected, automatic);
+    }
+}
+
 test "Mermaid pixels follow feed width, terminal type size and the open viewer on resize" {
     const pele = @import("pele");
     if (!@hasDecl(pele, "renderPng")) return error.SkipZigTest;
@@ -547,7 +567,8 @@ test "Mermaid pixels follow feed width, terminal type size and the open viewer o
     const request = block.request(cell, 90, .{}, 0);
     const wide = try render(request);
     const narrow = try render(block.request(cell, 40, .{}, 0));
-    try t.expect(wide.width > 800 and wide.width > narrow.width and wide.height > narrow.height);
+    try t.expect(wide.width > 800 and wide.width > narrow.width);
+    try t.expect(@as(u32, narrow.height) * wide.width > @as(u32, wide.height) * narrow.width);
     const smaller = try render(block.request(.{ .width = 11, .height = 24 }, 180, .{}, 0));
     try t.expect(smaller.width < wide.width);
     const view = Viewing.init(@splat(1), cell, .{ .width = 220, .height = 100 }).?;

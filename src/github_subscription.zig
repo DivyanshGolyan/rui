@@ -30,6 +30,7 @@ const Batch = struct {
 fn streamsComments(target: Target, event: Text) bool {
     return switch (target.subject) {
         .pull_request => std.mem.eql(u8, event, "issue_comment") or std.mem.eql(u8, event, "pull_request_review_comment"),
+        .discussion => std.mem.eql(u8, event, "discussion_comment"),
         .issue => std.mem.eql(u8, event, "issue_comment"),
         else => false,
     };
@@ -40,7 +41,10 @@ fn read(arena: Allocator, client: *Client, target: Target, source: *const source
     try journal.history.begin(index);
     if (streamsComments(target, source.name)) {
         var sink = try comment_stream.Sink.init(arena, subscription, &journal.history, index, source.checkpoint != null, journal.events);
-        try @import("github_social.zig").streamComments(arena, client, target, source.name, null, &sink);
+        if (target.subject == .discussion)
+            try @import("github_forum.zig").comments(arena, client, target, &sink)
+        else
+            try @import("github_social.zig").streamComments(arena, client, target, source.name, null, &sink);
         return .{ .staged = try sink.finish() };
     }
     const previous = try source.previous(arena, &journal.history);

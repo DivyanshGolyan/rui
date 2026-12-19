@@ -4,6 +4,7 @@ pub const Subject = union(enum) {
     repository,
     pull_request: u64,
     issue: u64,
+    discussion: u31,
     comment: struct { number: u64, id: u64, is_pr: bool },
     review_comment: struct { number: u64, id: u64 },
     workflow: []const u8,
@@ -56,6 +57,7 @@ fn parseSubject(parts: *Parts) Invalid!Subject {
     const value = parts.next() orelse return invalid;
     if (std.mem.eql(u8, route, "pull")) return discussion(parts, value, true);
     if (std.mem.eql(u8, route, "issues")) return discussion(parts, value, false);
+    if (std.mem.eql(u8, route, "discussions")) return .{ .discussion = std.math.cast(u31, try positiveId(value)) orelse return invalid };
     if (std.mem.eql(u8, route, "actions")) {
         const item = parts.next() orelse return invalid;
         if (std.mem.eql(u8, value, "workflows")) {
@@ -131,6 +133,7 @@ test "GitHub target preserves repository and subject identity" {
         .{ base, .repository },
         .{ base ++ "/", .repository },
         .{ base ++ "/pull/42", .{ .pull_request = 42 } },
+        .{ base ++ "/discussions/434", .{ .discussion = 434 } },
         .{ base ++ "/issues/18446744073709551615", .{ .issue = std.math.maxInt(u64) } },
         .{ base ++ "/pull/42#issuecomment-55", .{ .comment = .{ .number = 42, .id = 55, .is_pr = true } } },
         .{ base ++ "/issues/12#issuecomment-56", .{ .comment = .{ .number = 12, .id = 56, .is_pr = false } } },
@@ -180,6 +183,11 @@ test "GitHub target never falls back to a parent for unsupported children or amb
         "pull/01",
         "pull/+2",
         "pull/1_2",
+        "discussions/0",
+        "discussions/01",
+        "discussions/2147483648",
+        "discussions/434#discussioncomment-17",
+        "discussions/434/replies",
         "issues/18446744073709551616",
         "pull/1/",
         "pull/1?q=x",

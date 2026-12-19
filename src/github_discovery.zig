@@ -51,6 +51,7 @@ fn summary(target: catalog.Target) Text {
     return switch (target) {
         .repository => "New pull requests and issues",
         .pull_request => "Commits, reviews, comments and CI",
+        .discussion => "Discussion updates, comments and replies",
         .issue => "Issue updates and comments",
         .comment => "Comment changes and reactions",
         .review_comment => "Review replies, thread updates and reactions",
@@ -66,7 +67,7 @@ fn summary(target: catalog.Target) Text {
 fn terminal(target: catalog.Target) ?Text {
     return switch (target) {
         .pull_request => "closed or merged",
-        .issue => "closed",
+        .issue, .discussion => "closed",
         .comment, .review_comment, .branch => "deleted",
         .workflow_run, .check_run, .job => "completed",
         .workflow, .commit, .repository => null,
@@ -100,6 +101,11 @@ test "GitHub discovery needs no URL or account and returns compact summaries" {
         \\{"describe":{"target":"repository"}}
     ));
     try std.testing.expect(repository.object.get("terminal").? == .null);
+    const discussion = try describe(a, try parse(a,
+        \\{"describe":{"target":"discussion"}}
+    ));
+    try std.testing.expectEqualStrings("closed", discussion.object.get("terminal").?.string);
+    try std.testing.expectEqualStrings("discussion_comment", discussion.object.get("events").?.array.items[1].string);
     const issue = try describe(a, try parse(a,
         \\{"describe":{"target":"issue"}}
     ));

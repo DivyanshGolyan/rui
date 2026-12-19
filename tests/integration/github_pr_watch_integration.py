@@ -18,6 +18,7 @@ QUEUE_ID = "fixture-private-queue-id"
 COMMENT_ID = 123
 PRIVATE = "fixture-unselected-field-must-stay-private"
 URL = "https://github.com/org/repo/pull/42"
+DISCUSSION_URL = "https://github.com/org/repo/discussions/434"
 PULL_PATH = "/repos/org/repo/pulls/42"
 COMMENTS_PATH = "/repos/org/repo/issues/42/comments"
 CHECKS_PATH = f"/repos/org/repo/commits/{FIRST_HEAD}/check-runs"
@@ -71,6 +72,27 @@ def comment(number, body):
             "user": {"login": "bob", "type": "User"}}
 
 
+def discussion_page(nodes):
+    return {"totalCount": len(nodes), "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}
+
+
+def discussion_comments(stage):
+    def node(number, body):
+        return {"id": f"DC_{number}", "databaseId": number, "url": f"{DISCUSSION_URL}#discussioncomment-{number}",
+                "author": {"login": "bob"}, "body": body}
+
+    roots = [{**node(1, "existing"), "replies": discussion_page([])}]
+    if stage != "empty":
+        replies = []
+        if stage != "root":
+            body = "reply" if stage == "reply" else "edited reply"
+            replies.append({**node(3, body), "replyTo": {"databaseId": 2}})
+        if stage == "closed":
+            replies.append({**node(4, "final reply"), "replyTo": {"databaseId": 2}})
+        roots.append({**node(2, "root"), "replies": discussion_page(replies)})
+    return discussion_page(roots)
+
+
 class GitHub(TestHTTPServer):
     def __init__(self):
         super().__init__(("127.0.0.1", 0), Handler)
@@ -80,6 +102,7 @@ class GitHub(TestHTTPServer):
         self.merged = False
         self.queue_state = None
         self.discussion_state = "empty"
+        self.closed_observed = False
         self.requests = []
         self.lock = threading.Lock()
         self.thread = threading.Thread(target=self.serve_forever, daemon=True)
@@ -137,11 +160,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
             observed = {"path": self.path, "authorized": authorized}
             if "mergeQueueEntry" in query:
                 observed["queue_state"] = state
+            if "DiscussionState" in query or "DiscussionComments" in query:
+                stage = self.server.discussion_state
+                if "DiscussionState" in query:
+                    self.server.closed_observed = stage == "closed"
+                elif stage == "closed" and not self.server.closed_observed:
+                    stage = "edited"
+                observed.update(operation="DiscussionState" if "DiscussionState" in query else "DiscussionComments",
+                                stage=stage)
             self.server.requests.append(observed)
         if not authorized:
             return self.reply(401, {})
         if self.path != "/graphql":
             return self.reply(400, {})
+        if "operation" in observed:
+            variables = {"owner": "org", "repo": "repo", "number": 434}
+            discussion = {"id": "D_434", "number": 434, "url": DISCUSSION_URL}
+            if observed["operation"] == "DiscussionState":
+                discussion.update(closed=stage == "closed", locked=False, title="Question", body="Details",
+                                  category={"name": "General"}, answer=None)
+            else:
+                variables["after"] = None
+                discussion["comments"] = discussion_comments(stage)
+            if request.get("variables") != variables:
+                return self.reply(400, {})
+            return self.reply(200, {"data": {"repository": {"discussion": discussion}}})
         if "PullRequestWorkflowRollup" in query:
             if request.get("variables") != {"owner": "org", "repo": "repo", "number": 42, "first": 100, "after": None}:
                 return self.reply(400, {})
@@ -274,6 +317,8 @@ def watch_arguments(mode):
     if mode == "check":
         return {"url": CHECK_URL, "account": "alice",
                 "only": [{"event": "check_run", "match": {"check_run": {"conclusion": "failure"}}}]}
+    if mode == "standalone":
+        return {"url": DISCUSSION_URL, "account": "alice"}
     events = {"queue": ["pull_request"], "discussion": ["issue_comment"],
               "workflow": ["check_run", "workflow_run"]}.get(mode, ["check_run"])
     url = f"https://github.com/org/repo/commit/{FIRST_HEAD}" if mode == "restart" else URL
@@ -336,6 +381,9 @@ def prove_watch(state, mode):
             wait(lambda: github.count("/graphql", queue_state=None) >= 2, "queue baseline")
         elif mode == "discussion":
             wait(lambda: github.count(COMMENTS_PATH) >= 2, "discussion baseline")
+        elif mode == "standalone":
+            for operation in ("DiscussionState", "DiscussionComments"):
+                wait(lambda: github.count("/graphql", operation=operation, stage="empty") >= 2, operation + " baseline")
         elif mode == "workflow":
             wait(lambda: github.count(RUNS_PATH) >= 2, "workflow baseline")
         else:
@@ -410,15 +458,39 @@ def prove_watch(state, mode):
                     gap("issue_comment", github.set_discussion_state, "hidden", state)
                     assert github.count(COMMENTS_PATH, discussion="hidden", continuation=True)
             expected.append({"event": "issue_comment", "action": "edited", "comment": comment(1, "final edit")})
+        elif mode == "standalone":
+            def discussion_event(number, body, parent, verb="created"):
+                return {"event": "discussion_comment", "action": verb, "comment": {
+                    "id": number, "body": body, "parent_id": parent, "user": {"login": "bob"},
+                    "html_url": f"{DISCUSSION_URL}#discussioncomment-{number}",
+                }}
+
+            github.set_discussion_state("root")
+            receive(discussion_event(2, "root", None))
+            github.set_discussion_state("reply")
+            receive(discussion_event(3, "reply", 2))
+            github.set_discussion_state("edited")
+            receive(discussion_event(3, "edited reply", 2, "edited"))
+            wait(lambda: github.count("/graphql", operation="DiscussionComments", stage="edited") >= 2,
+                 "unchanged Discussion poll")
+            expected.append(discussion_event(4, "final reply", 2))
         elif mode != "stop":
             github.complete_rerun()
             receive(CHECK)
             running = fixture.command("action", "read", "--store", store, "--session", session, "--action", action)
             assert running["state"] == "attempted" and running["final"] is None, running
 
-        if mode in ("change", "queue", "discussion", "workflow"):
-            github.merge()
-            wait(lambda: fixture.completed_observation(store, final_key), "merge ends the watch")
+        if mode in ("change", "queue", "discussion", "workflow", "standalone"):
+            if mode == "standalone":
+                github.set_discussion_state("closed")
+                result = {**TERMINAL, "event": "discussion", "action": "closed", "discussion": {
+                    "number": 434, "html_url": DISCUSSION_URL, "state": "closed", "locked": False,
+                    "title": "Question", "body": "Details", "category": {"name": "General"}, "answer_html_url": None,
+                }}
+            else:
+                github.merge()
+                result = {**TERMINAL, "event": "pull_request", "action": "closed", "pull_request": {**PULL, "merged": True}}
+            wait(lambda: fixture.completed_observation(store, final_key), "closure ends the watch")
             assert fixture.read_result(store, final_key) == b"watch result received"
             final = fixture.command("action", "read", "--store", store, "--session", session, "--action", action)
             assert final["state"] == "resolved" and final["final"]["code"] == "succeeded", final
@@ -434,9 +506,9 @@ def prove_watch(state, mode):
             if mode == "queue":
                 assert github.count("/graphql", queue_state="rate_limited") == 1
             assert values == expected, values
-            assert json.loads(deliveries[terminal]) == {
-                **TERMINAL, "event": "pull_request", "action": "closed", "pull_request": {**PULL, "merged": True},
-            }, deliveries
+            assert json.loads(deliveries[terminal]) == result, deliveries
+            if mode == "standalone":
+                assert all(r["path"] == "/user" or "operation" in r for r in github.requests), github.requests
         elif mode == "stop":
             stopped = fixture.command("action", "stop", "--store", store, "--session", session, "--action", action,
                                       "--key", "stop", "--record", case / "stop.json")
@@ -506,5 +578,5 @@ def watch_deliveries(provider, envelopes):
 
 
 def prove_watches(state):
-    modes = ("describe", "check", "change", "stop", "restart", "queue", "discussion", "workflow")
+    modes = ("describe", "check", "change", "stop", "restart", "queue", "discussion", "workflow", "standalone")
     return [prove_watch(state, mode) for mode in modes]
