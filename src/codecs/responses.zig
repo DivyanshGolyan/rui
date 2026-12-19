@@ -1321,10 +1321,10 @@ const Judge = struct {
 
 const EventType = enum { added, done, completed, error_event, failed, incomplete, unsupported, other };
 
-const Key = enum { type, output_index, item, response, code, @"error", message, detail, status, id, model, output, usage, incomplete_details, reason, input_tokens, output_tokens, input_tokens_details, cached_tokens, cache_write_tokens, phase, name, call_id, arguments, element, other };
+const Key = enum { type, output_index, item, response, code, @"error", message, detail, resets_at, status, id, model, output, usage, incomplete_details, reason, input_tokens, output_tokens, input_tokens_details, cached_tokens, cache_write_tokens, phase, name, call_id, arguments, element, other };
 
-const EventKey = enum { type, output_index, item, response, code, @"error", message, detail };
-const ReportKey = enum { code, type, message, detail };
+const EventKey = enum { type, output_index, item, response, code, @"error", message, detail, resets_at };
+const ReportKey = enum { code, type, message, detail, resets_at };
 const ResponseKey = enum { status, id, model, output, usage, @"error", incomplete_details };
 const UsageKey = enum { input_tokens, output_tokens, input_tokens_details };
 const DetailKey = enum { cached_tokens, cache_write_tokens };
@@ -1785,6 +1785,8 @@ fn streamError(scratch: *InterpretScratch, data: []const u8, reported: ?*const N
     const word = refusalWord(code_authority, kind_authority) orelse return error.ReportedProviderFailure;
     if (std.mem.eql(u8, word, "context_length_exceeded")) return error.ContextOverflow;
     failed.refusal = refusalOf(word);
+    const reset = if (nested) |members| members.getPtrConst(.resets_at) else scratch.outer.getPtrConst(.resets_at);
+    if (reset.count == 1 and reset.shape == .number) failed.resets_at = reset.integer;
     return error.ReportedProviderFailure;
 }
 

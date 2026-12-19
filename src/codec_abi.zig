@@ -410,6 +410,7 @@ pub const Completed = struct {
 };
 
 pub const Failed = struct {
+    resets_at: ?u64 = null,
     reason: Reason,
     refusal: ?Refusal,
     report: struct { code: ?ReportRange, message: ?ReportRange },

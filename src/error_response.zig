@@ -24,7 +24,7 @@ pub fn judge(body: Body) Verdict {
         .refusal = if (response == .refusal) response.refusal else found.refusal,
     };
     if (body.effort_change_refused) return .{ .response = .effort_change_refused, .refusal = found.refusal };
-    if (body.status == 429) if (found.refusal) |refusal| if (transport_policy.Quota.admits(refusal))
+    if (body.status == 429 or (found.resets_at != null and !found.context_overflow)) if (found.refusal) |refusal| if (transport_policy.Quota.admits(refusal))
         return .{ .response = .{ .quota = .{ .refusal = refusal, .resets_at = found.resets_at } }, .refusal = refusal };
     if (found.context_overflow) return .{ .response = .context_overflow, .refusal = found.refusal };
     const refusal = found.refusal orelse return .{ .response = .ordinary, .refusal = null };
@@ -68,6 +68,7 @@ test "an error response is a configured rule, then a refused effort change, a 42
         .{ .status = 429, .found = .{ .refusal = .plan, .overflow = true }, .response = .{ .quota = .{ .refusal = .plan } }, .refusal = .plan },
         .{ .status = 429, .found = .{ .refusal = .policy }, .response = .{ .refusal = .policy }, .refusal = .policy },
         .{ .status = 429, .response = .ordinary, .refusal = null },
+        .{ .status = 403, .found = .{ .refusal = .quota, .overflow = true, .resets_at = 9 }, .response = .context_overflow, .refusal = .quota },
         .{ .status = 403, .found = .{ .refusal = .quota }, .response = .{ .refusal = .quota }, .refusal = .quota },
         .{ .status = 503, .found = .{ .refusal = .plan }, .response = .{ .refusal = .plan }, .refusal = .plan },
         .{ .status = 428, .found = .{ .refusal = .quota }, .response = .{ .refusal = .quota }, .refusal = .quota },

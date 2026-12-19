@@ -67,7 +67,7 @@ pub fn interpretErrorResponse(decode: *output_decode.Decode, codec: protocol.Cod
 
 var testing_decode: output_decode.Decode = undefined;
 
-test "HTTP 429 quota codes are permanent rather than retryable rate limits" {
+test "quota reset survives permanent HTTP refusals despite retry hints" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const cases = [_]struct { []const u8, []const u8 }{
@@ -84,18 +84,21 @@ test "HTTP 429 quota codes are permanent rather than retryable rate limits" {
         const file = try tmp.dir.createFile(std.testing.io, "quota", .{ .read = true });
         defer file.close(std.testing.io);
         try file.writeStreamingAll(std.testing.io, bytes);
-        const response = interpretErrorResponse(&testing_decode, .@"openai-responses/1", std.testing.io, file, bytes.len, 429, &.{}, output_decode.testingProviderFailure());
-        const decision = execution.transferDecision(.{ .transport_finished = .{
-            .disposition = .temporary_http,
-            .http_status = 429,
-            .retry_after_ms = 9_000,
-        } }, response);
-        try std.testing.expectEqual(execution.FailureKind.permanent, decision.fail.kind);
-        var actual: [96]u8 = undefined;
-        try std.testing.expectEqualStrings(saved, decision.fail.codeText(&actual));
-        try std.testing.expectEqual(@as(?u64, 1_800_000_123), decision.fail.quota.?.resets_at);
-        try std.testing.expect(decision.fail.answered);
-        try std.testing.expect(decision.fail.retry_after_ms == null);
+        for ([_]u16{ 429, 403 }) |status| {
+            const response = interpretErrorResponse(&testing_decode, .@"openai-responses/1", std.testing.io, file, bytes.len, status, &.{}, output_decode.testingProviderFailure());
+            const decision = execution.transferDecision(.{ .transport_finished = .{
+                .disposition = if (status == 429) .temporary_http else .permanent_http,
+                .http_status = status,
+                .retry_after_ms = 9_000,
+            } }, response);
+            try std.testing.expectEqual(execution.FailureKind.permanent, decision.fail.kind);
+            var actual: [96]u8 = undefined;
+            try std.testing.expectEqualStrings(saved, decision.fail.codeText(&actual));
+            var detail: [512]u8 = undefined;
+            try std.testing.expectEqual(@as(?u64, 1_800_000_123), @import("session_work.zig").quotaResetsAt(saved, execution.quotaDetail(decision, &detail)));
+            try std.testing.expect(decision.fail.answered);
+            try std.testing.expect(decision.fail.retry_after_ms == null);
+        }
     }
 }
 
@@ -409,6 +412,10 @@ test "provider interpretation closes failure variants without granting settlemen
 }
 
 fn expectStreamFailure(bytes: []const u8, kind: execution.FailureKind, code: []const u8) !void {
+    try expectStreamReset(bytes, kind, code, null);
+}
+
+fn expectStreamReset(bytes: []const u8, kind: execution.FailureKind, code: []const u8, reset: ?u64) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const source = try tmp.dir.createFile(std.testing.io, "response", .{ .read = true });
@@ -428,6 +435,17 @@ fn expectStreamFailure(bytes: []const u8, kind: execution.FailureKind, code: []c
     try std.testing.expect(result == .rejected);
     try std.testing.expectEqual(kind, result.rejected.kind);
     try std.testing.expectEqualStrings(code, result.rejected.code);
+    var detail: [512]u8 = undefined;
+    try std.testing.expectEqual(reset, @import("session_work.zig").quotaResetsAt(code, result.rejected.format(&detail)));
+}
+
+test "quota reset requires a unique unsigned timestamp in the refusing stream object" {
+    inline for (.{ .{ "1800000123", @as(?u64, 1800000123) }, .{ "-1", null }, .{ "1.5", null }, .{ "\"1\"", null }, .{ "1,\"resets_at\":2", null } }) |case| {
+        const fields = "\"code\":\"usage_limit_reached\",\"resets_at\":" ++ case[0];
+        try expectStreamReset("data: {\"type\":\"error\",\"resets_at\":5,\"error\":{" ++ fields ++ "}}\n\n", .permanent, "provider_quota", case[1]);
+        try expectStreamReset("data: {\"type\":\"error\"," ++ fields ++ "}\n\n", .permanent, "provider_quota", case[1]);
+        try expectStreamReset("data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{" ++ fields ++ "}}}\n\n", .permanent, "provider_quota", case[1]);
+    }
 }
 
 test "provider interpretation retries overloaded stream errors" {
