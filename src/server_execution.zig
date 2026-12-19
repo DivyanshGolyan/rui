@@ -685,12 +685,42 @@ const ModelAuthenticatingSlot = struct {
     cancelled: bool = false,
 };
 
+const RefreshReport = struct {
+    const Part = struct { text: protocol.Bounded(failure_report.max_part_bytes) = .{}, cut: bool = false };
+    code: Part = .{},
+    message: Part = .{},
+
+    fn init(report: *const failure_report.Report) RefreshReport {
+        var saved: RefreshReport = .{};
+        inline for (.{ "code", "message" }) |field| {
+            const part = &@field(report, field);
+            @field(saved, field).text.set(part.text.slice()) catch unreachable;
+            @field(saved, field).cut = part.cut;
+        }
+        return saved;
+    }
+
+    fn restore(self: *const RefreshReport) failure_report.Report {
+        return failure_report.Report.restore(
+            if (self.code.text.len == 0) null else self.code.text.slice(),
+            self.code.cut,
+            if (self.message.text.len == 0) null else self.message.text.slice(),
+            self.message.cut,
+        ) catch unreachable;
+    }
+};
+
 const ModelRefreshingSlot = struct {
-    owner: AttemptOwner,
+    owner: struct {
+        token: execution.CustodyToken,
+        binding: store_module.AttemptBinding,
+        watch: ?store_module.Watch = null,
+    },
     name: ?connection.Name = null,
     refresh: providers.Credential.Refresh,
     evidence: diagnostics.Evidence = .{},
     request_id: protocol.Bounded(256),
+    report: RefreshReport = .{},
     requested: bool = false,
     cancelled: bool = false,
 };
@@ -3662,12 +3692,21 @@ fn advanceRefresh(run: *Run, reactor: *provider.Reactor, claim: RefreshClaim) bo
     const result = takeAuthentication(run.auth_worker.?, reactor, claim.active.name) orelse return false;
     const active = claim.active.*;
     if (!active.cancelled) {
-        const rejected: store_module.ModelFailure = .{ .correlated = .{ .code = "provider_http_401", .request_id = active.request_id, .report = .empty } };
-        switch (result) {
-            .refreshed => |refreshed| settleFailure(run, active.owner.token, active.owner.binding, rejected.withEvidence(afterRefresh(active.evidence, refreshed.evidence)), if (refreshed.changed) .refreshed else .ordinary),
-            .failed => |failure| settleFailure(run, active.owner.token, active.owner.binding, (store_module.ModelFailure{ .uncorrelated = providers.leaseFailureCode(failure.err) }).withEvidence(afterRefresh(active.evidence, failure.evidence)), .ordinary),
-            .ready => unreachable,
-        }
+        const rejected: store_module.ModelFailure = .{ .correlated = .{
+            .code = switch (result) {
+                .refreshed => "provider_http_401",
+                .failed => |failure| providers.leaseFailureCode(failure.err),
+                .ready => unreachable,
+            },
+            .request_id = active.request_id,
+            .report = active.report.restore(),
+            .evidence = afterRefresh(active.evidence, switch (result) {
+                .refreshed => |refreshed| refreshed.evidence,
+                .failed => |failure| failure.evidence,
+                .ready => unreachable,
+            }),
+        } };
+        settleFailure(run, active.owner.token, active.owner.binding, rejected, if (result == .refreshed and result.refreshed.changed) .refreshed else .ordinary);
     }
     finishCustodyNow(run, claim.slot);
     return true;
@@ -3696,7 +3735,7 @@ fn retireAnsweredResponse(response: *?provider.SealedResponse) void {
     response.* = null;
 }
 
-fn beginForcedRefresh(run: *Run, slot: *ExecutionSlot, answered: *const AnsweredAttempt, refresh: providers.Credential.Refresh, response: *?provider.SealedResponse, evidence: diagnostics.Evidence) bool {
+fn beginForcedRefresh(run: *Run, slot: *ExecutionSlot, answered: *const AnsweredAttempt, report: failure_report.Report, refresh: providers.Credential.Refresh, response: *?provider.SealedResponse, evidence: diagnostics.Evidence) bool {
     const owner = answered.owner;
     var claim = evidence;
     if (claim.renewal != null) {
@@ -3715,11 +3754,12 @@ fn beginForcedRefresh(run: *Run, slot: *ExecutionSlot, answered: *const Answered
     slot.provider.transfer.deinit();
     retireAnsweredResponse(response);
     moveSlot(run, slot, .model_refreshing, .{
-        .owner = owner,
+        .owner = .{ .token = owner.token, .binding = owner.binding, .watch = owner.watch },
         .name = name,
         .refresh = refresh,
         .evidence = claim,
         .request_id = answered.request_id,
+        .report = .init(&report),
     });
     return true;
 }
@@ -4063,8 +4103,8 @@ fn settleAnswered(
     const active = &slot.provider;
     const owner = active.owner;
     const answered: AnsweredAttempt = .init(run, owner, &active.transfer);
-    if (plan.refresh_first and beginForcedRefresh(run, slot, &answered, active.rejection.refresh_once, answered_response, evidence)) return .moved_on;
     const report = workspace.provider_failure.report;
+    if (plan.refresh_first and beginForcedRefresh(run, slot, &answered, report, active.rejection.refresh_once, answered_response, evidence)) return .moved_on;
     const record: store_module.ModelFailure = if (plan.rejected)
         answered.rejection(code, diagnostic.?, report)
     else
@@ -4951,7 +4991,7 @@ test "definite signed-out model authentication and refresh clear usage even afte
                 const binding = try execution_state.custody.attach(token, &admitted.permit);
                 var entries: [1]SlotTable.Entry = undefined;
                 run.slots = testSlots(&entries, &.{if (refreshing) .{ .model_refreshing = .{
-                    .owner = .{ .token = token, .binding = binding, .purpose = .assistant_response },
+                    .owner = .{ .token = token, .binding = binding },
                     .refresh = .{ .source = .{ .path = "/unused", .wire = .codex_device, .refresh = .synthetic }, .generation = 1 },
                     .evidence = .{ .primary = provider_facts.answered(401), .capture = .empty },
                     .request_id = .{},
@@ -5445,7 +5485,7 @@ test "HTTP error capture retires before execution custody" {
 }
 
 test "forced refresh captures retire before custody publication across Store claims" {
-    const Case = enum { superseded, unreadable_store, declined, accepted, issuer_unavailable };
+    const Case = enum { superseded, unreadable_store, declined, changed, unchanged, accepted, issuer_unavailable };
     const Scene = struct {
         tmp: std.testing.TmpDir,
         storage: store_module.Store,
@@ -5499,7 +5539,7 @@ test "forced refresh captures retire before custody publication across Store cla
     vtable.now = Boundary.now;
     const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
     for (std.enums.values(Case)) |kind| {
-        const claimed = kind == .accepted or kind == .issuer_unavailable;
+        const claimed = kind == .changed or kind == .unchanged or kind == .accepted or kind == .issuer_unavailable;
         const mapped = try pages.Mapped(Scene).map();
         defer mapped.unmap();
         const fixture = mapped.value;
@@ -5583,7 +5623,12 @@ test "forced refresh captures retire before custody publication across Store cla
             slot.provider.transfer.deinit();
             finishCustodyNow(&fixture.run, slot);
         };
-        const body = "{\"error\":{\"code\":\"invalid_api_key\"}}";
+        const body = "{\"error\":{\"code\":\"invalid_api_key\",\"message\":\"" ++ &@as([failure_report.max_part_bytes + 1]u8, @splat('x')) ++ "\"}}";
+        try std.testing.expectEqual(http.Verdict.accept, fixture.reactor.observe(&slot.provider.transfer.stream, .{ .head = .{
+            .kind = .final,
+            .status = 401,
+            .fields = &.{.{ .name = "x-request-id", .value = "refused-request" }},
+        } }));
         const response = &slot.provider.transfer.response;
         try std.testing.expectEqual(@as(usize, @sizeOf(PendingFailure)), response.workspace.len);
         try std.testing.expectEqual(http.Verdict.accept, fixture.reactor.observe(&slot.provider.transfer.stream, .{ .body = body.len }));
@@ -5600,7 +5645,7 @@ test "forced refresh captures retire before custody publication across Store cla
             },
             .unreadable_store => try store_module.testingFailReadsOf(&fixture.storage, "model_call"),
             .declined => try std.testing.expect(try fixture.storage.claimModelAuthRefresh(binding)),
-            .accepted, .issuer_unavailable => {},
+            .changed, .unchanged, .accepted, .issuer_unavailable => {},
         }
         Boundary.slot = slot;
         Boundary.custody = &fixture.execution.custody;
@@ -5640,10 +5685,17 @@ test "forced refresh captures retire before custody publication across Store cla
                 .evidence = .{ .renewal = renewal },
             };
             var worker: AuthWorker = .{ .io = io, .state = .{ .failed = failure } };
+            if (kind == .changed or kind == .unchanged) worker.state = .{ .refreshed = .{ .changed = kind == .changed } };
+            fixture.workspace.provider_failure.report = .ofMessage("later failure");
             fixture.run.auth_worker = &worker;
             try std.testing.expect(advanceRefresh(&fixture.run, &fixture.reactor, .{ .slot = slot, .active = &slot.model_refreshing }));
             if (kind == .accepted) try std.testing.expectEqualDeep(ConnectionUsage.Fact{}, fixture.host.usage.fact(selected));
-            try expectSavedEvidence(&fixture.storage, session.slice(), binding, .{ .primary = provider_facts.answered(401), .capture = .disabled, .renewal = renewal, .dropped = 1 });
+            if (kind == .changed) {
+                try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code IS NULL AND retry_due_at_ms!=0 AND last_failure_code='provider_http_401'", .{binding.operation_id}));
+            } else {
+                try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call m JOIN turn t ON t.turn_id=m.turn_id WHERE m.operation_id=?1 AND m.request_id='refused-request' AND t.outcome_report_code='invalid_api_key' AND @octets(t.outcome_report_message)=?2 AND t.outcome_report_message_cut=1", .{ binding.operation_id, @as(u64, failure_report.max_part_bytes) }));
+            }
+            if (kind == .accepted or kind == .issuer_unavailable) try expectSavedEvidence(&fixture.storage, session.slice(), binding, .{ .primary = provider_facts.answered(401), .capture = .disabled, .renewal = renewal, .dropped = 1 });
         } else {
             try std.testing.expect(slot.* == .free);
             if (kind == .declined) try expectSavedEvidence(&fixture.storage, session.slice(), binding, .{ .primary = provider_facts.answered(401), .capture = .disabled, .renewal = proactive });
