@@ -585,16 +585,10 @@ const Intake = struct {
     fn deinit(self: *Intake) void {
         self.stopWorkers();
         self.lines.deinit();
-        for (self.exchanges.items) |exchange| exchange.apply(.retire);
-        while (self.exchanges.items.len != 0) {
-            var retained: usize = 0;
-            for (self.exchanges.items) |exchange| {
-                if (exchange.destroy()) continue;
-                self.exchanges.items[retained] = exchange;
-                retained += 1;
-            }
-            self.exchanges.shrinkRetainingCapacity(retained);
-            if (retained != 0) self.facts.io.sleep(.fromMilliseconds(execution_turn.retained_cleanup_retry_ms), .awake) catch {};
+        while (true) {
+            self.retireExchanges(.workers_joined);
+            if (self.exchanges.items.len == 0) break;
+            self.facts.io.sleep(.fromMilliseconds(execution_turn.retained_cleanup_retry_ms), .awake) catch {};
         }
         self.exchanges.deinit(self.facts.allocator);
         self.polls.deinit(self.facts.allocator);
@@ -689,7 +683,7 @@ const Intake = struct {
             if (count < 0 and std.posix.errno(count) != .INTR) return error.IntakePollFailed;
             self.lines.service(self.polls.items[plan.lines_base..plan.lines_end], nowNs(self.facts.io) / std.time.ns_per_ms);
             self.serviceReady();
-            self.retireExchanges();
+            self.retireExchanges(.serving);
             self.lines.reap(nowNs(self.facts.io) / std.time.ns_per_ms);
             if (self.lines.takeCloses()) self.lifecycle.wakeDispatch();
             switch (intake_wait.Wait.after(.{
@@ -831,19 +825,23 @@ const Intake = struct {
         }
     }
 
-    fn retireExchanges(self: *Intake) void {
-        var index: usize = 0;
-        while (index < self.exchanges.items.len) {
-            const exchange = self.exchanges.items[index];
-            if (exchange.state == .retired) exchange.finishRetirement();
-            if (exchange.state != .closed) {
-                index += 1;
-                continue;
+    fn retireExchanges(self: *Intake, phase: enum { serving, workers_joined }) void {
+        var retained: usize = 0;
+        for (self.exchanges.items) |exchange| {
+            switch (phase) {
+                .serving => {
+                    if (exchange.state == .retired) exchange.finishRetirement();
+                    if (exchange.state == .closed and exchange.destroy()) continue;
+                },
+                .workers_joined => {
+                    exchange.apply(.retire);
+                    if (exchange.destroy()) continue;
+                },
             }
-            if (exchange.destroy()) {
-                _ = self.exchanges.orderedRemove(index);
-            } else index += 1;
+            self.exchanges.items[retained] = exchange;
+            retained += 1;
         }
+        self.exchanges.shrinkRetainingCapacity(retained);
     }
 
     fn acceptSocket(self: *Intake, listener: std.posix.fd_t) !std.posix.fd_t {
@@ -2958,7 +2956,7 @@ test "file-free retirement releases intake places before acceptance with occupie
             while (!try peer.reply.?.advance(peer.fd)) {}
             peer.state = .retired;
             if (service_workers) intake.serviceWorkers();
-            intake.retireExchanges();
+            intake.retireExchanges(.serving);
             try std.testing.expectEqual(@as(usize, 0), intake.exchanges.items.len);
             var byte: [1024]u8 = undefined;
             while (try std.posix.read(sockets[1], &byte) != 0) {}
@@ -3087,7 +3085,7 @@ test "retired ordinary capture still consumes its intake classification and reso
         try writeAll(host.io, sockets[1], "POST /v1/message HTTP/1.1\r\n");
         try std.testing.expectError(error.ClientCapacity, successor.read());
         intake.serviceWorkers();
-        intake.retireExchanges();
+        intake.retireExchanges(.serving);
         try std.testing.expectEqual(host.intake_capacity + 1, intake.exchanges.items.len);
         try std.testing.expectEqual(.retired, retained.state);
         try std.testing.expectEqual(@as(u64, 3), host.scratch_used.load(.acquire));
