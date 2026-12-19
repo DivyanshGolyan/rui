@@ -109,6 +109,7 @@ test {
     _ = @import("tui_stall.zig");
     _ = @import("stall_log.zig");
     _ = @import("profile.zig");
+    _ = @import("profile_memory.zig");
     _ = @import("signal_stack.zig");
     _ = @import("profile_storage.zig");
     _ = @import("Installation.zig");

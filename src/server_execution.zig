@@ -1325,8 +1325,13 @@ fn waitForWork(run: *Run, reactor: ?*provider.Reactor, mcp_calls: *server_mcp.Ca
         run.shared.lifecycle.fenceDispatch("live line settlement", err);
         return .stop;
     };
+    const listing = if (reactor) |active| active.listingPending() else false;
+    if (!corpus_pending and heap_release.due(&run.slots, listing)) {
+        process.releaseFreeHeap();
+        if (@import("os").glibc_malloc) heap_release.releases +|= 1;
+    }
+    run.shared.lifecycle.memory_profile.publish(.{ .occupied = @intCast(run.slots.occupied), .listing = listing, .indexing = corpus_pending, .releases = heap_release.releases });
     if (corpus_pending) return .again;
-    if (heap_release.due(&run.slots, if (reactor) |active| active.listingPending() else false)) process.releaseFreeHeap();
     const wait_started = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
     const kind_ms: u32 = switch (kind) {
         .transport => if (mcp_calls.any()) 25 else transportWaitMs(&run.slots),
@@ -1948,6 +1953,7 @@ fn slotOfTransfer(slots: *SlotTable, transfer: *provider.Transfer) ?*ExecutionSl
 }
 
 const HeapRelease = struct {
+    releases: u32 = 0,
     worked: bool = false,
 
     fn due(self: *HeapRelease, slots: *const SlotTable, listing_pending: bool) bool {

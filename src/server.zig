@@ -536,6 +536,9 @@ const Intake = struct {
                 },
                 .prepare => blk: {
                     try self.prepare();
+                    if (self.profile_id != 0 and self.header.profile_request.memory) {
+                        if (self.owner.lifecycle.memory_profile.sample(self.owner.facts.io)) |sample| self.reply.?.addMemory(self.profile_id, sample);
+                    }
                     break :blk .worked;
                 },
                 .fill => blk: {
@@ -1897,6 +1900,8 @@ const HeaderReader = struct {
                 instance = try protocol.parseInstanceId(value);
             } else if (std.ascii.eqlIgnoreCase(name, profile_header.name)) {
                 profile_request.receive(value);
+            } else if (std.ascii.eqlIgnoreCase(name, @import("profile_memory.zig").header)) {
+                profile_request.memory = std.mem.eql(u8, value, "1");
             } else if (std.ascii.eqlIgnoreCase(name, "X-Rui-Test-Drop-Reply")) {
                 drop = if (std.mem.eql(u8, value, "before-admission"))
                     .before_admission

@@ -298,6 +298,7 @@ test "a Host that was asked to stop ends cleanly unless intake failed, and a fen
 }
 
 pub const Lifecycle = struct {
+    memory_profile: @import("profile_memory.zig").Host = .{},
     io: std.Io,
     lease: *platform.StoreLease,
     phase: std.atomic.Value(Phase) = .init(.open),

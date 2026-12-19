@@ -1,5 +1,6 @@
 const std = @import("std");
 const storage = @import("profile_storage.zig");
+const memory = @import("profile_memory.zig");
 const schema = @import("profile_record.zig");
 const Record = schema.Record;
 pub const Phase = schema.Phase;
@@ -10,6 +11,9 @@ const capacity = 4096;
 const Batch = struct {
     records: [capacity]Record = undefined,
     len: usize = 0,
+    sampled_attempt: u64 = 0,
+    sampled_start: u64 = 0,
+    sample: memory.HostSample = .{},
 };
 
 var active: Atomic(bool) = .init(false);
@@ -20,8 +24,30 @@ var participant: u64 = 0;
 var since: Atomic(u64) = .init(0);
 var writing_generation: Atomic(u64) = .init(0);
 
-fn now() u64 {
-    return @intCast(@max(1, Io.Clock.awake.now(Io.Threaded.global_single_threaded.io()).nanoseconds));
+const now = memory.now;
+var sampling: Atomic(bool) = .init(false);
+var last_request: Atomic(u64) = .init(0);
+var memory_losses: Atomic(u64) = .init(0);
+
+pub fn requestMemory(started: u64) bool {
+    if (started == 0 or !sampling.load(.acquire)) return false;
+    const last = last_request.load(.monotonic);
+    if (last != 0 and started -| last < memory.interval_ns) return false;
+    return last_request.cmpxchgStrong(last, started, .monotonic, .monotonic) == null;
+}
+
+pub fn recordMemory(started: u64, id: u64, sample: ?memory.HostSample) void {
+    if (!sampling.load(.acquire) or started < since.load(.acquire)) return;
+    if (busy.swap(true, .acquire)) {
+        _ = memory_losses.fetchAdd(1, .monotonic);
+        return;
+    }
+    defer busy.store(false, .release);
+    if (!enabled() or started < since.load(.acquire)) return;
+    if (pending.sampled_attempt != 0) _ = memory_losses.fetchAdd(1, .monotonic);
+    pending.sampled_start = started;
+    pending.sampled_attempt = id;
+    pending.sample = sample orelse .{};
 }
 
 pub fn begin() u64 {
@@ -90,6 +116,12 @@ fn enqueue(phase: Phase, attempt: u64, started: u64, ns: u64) void {
 fn take(batch: *Batch) u64 {
     while (busy.swap(true, .acquire)) std.atomic.spinLoopHint();
     defer busy.store(false, .release);
+    batch.sampled_start = pending.sampled_start;
+    pending.sampled_start = 0;
+    batch.sampled_attempt = pending.sampled_attempt;
+    batch.sample = pending.sample;
+    pending.sampled_attempt = 0;
+    pending.sample = .{};
     batch.len = pending.len;
     @memcpy(batch.records[0..batch.len], pending.records[0..pending.len]);
     pending.len = 0;
@@ -170,6 +202,8 @@ pub const Status = struct {
     path: []const u8,
     local_writer: enum { unknown, inactive, recording, failed },
     unpersisted_drops: ?u64,
+    unpersisted_memory_drops: ?u64 = null,
+    memory_profile: storage.Status = .{ .limit_bytes = storage.min_bytes },
 };
 
 fn filePath(home: []const u8, buffer: []u8) ![]const u8 {
@@ -184,6 +218,8 @@ pub fn status(io: Io, home: []const u8, allocator: std.mem.Allocator) !Status {
     const local = terminal_path != null and std.mem.eql(u8, terminal_path.?, path);
     return .{
         .enabled = s.enabled,
+        .unpersisted_memory_drops = if (local) memory_losses.load(.acquire) else null,
+        .memory_profile = (try storage.memory(io, path, allocator, 0)).status,
         .local_writer = if (!local) .unknown else if (writerFailed()) .failed else if (enabled()) .recording else .inactive,
         .unpersisted_drops = if (local) unresolved.load(.acquire) else null,
         .limit_bytes = s.limit_bytes,
@@ -210,6 +246,15 @@ pub fn writeRecent(io: Io, home: []const u8, allocator: std.mem.Allocator, max_r
     }
 }
 
+pub fn writeMemory(io: Io, home: []const u8, allocator: std.mem.Allocator, max_records: usize, writer: *Io.Writer) !void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const snapshot = try storage.memory(io, try filePath(home, &buf), allocator, max_records);
+    defer allocator.free(snapshot.records);
+    try std.json.Stringify.value(.{ .memory_status = snapshot.status }, .{}, writer);
+    try writer.writeByte('\n');
+    for (snapshot.records) |r| try r.write(writer);
+}
+
 pub fn advice(err: anyerror) []const u8 {
     return switch (err) {
         error.ProfileClearRequired => "Changing the limit requires empty history. To discard it, run rui profile disable and rui profile clear first.",
@@ -222,6 +267,10 @@ pub fn advice(err: anyerror) []const u8 {
 
 pub fn enable(io: Io, home: []const u8, limit: ?u64) !void {
     try configure(io, home, .{ .enable = limit });
+}
+
+pub fn enableMemory(io: Io, home: []const u8) !void {
+    try configure(io, home, .memory);
 }
 
 pub fn disable(io: Io, home: []const u8) !void {
@@ -268,6 +317,14 @@ fn startWithPolicy(io: Io, home: []const u8, recording: Recording) !void {
     if (current.enabled) try startWriter(io, terminal_path.?, current.generation, recording);
 }
 
+fn startSampling(io: Io, path: []const u8, generation: u64, recording: Recording) !void {
+    last_request.store(0, .monotonic);
+    memory_losses.store(0, .monotonic);
+    if (recording == .pinned) return;
+    const status_memory = (try storage.memory(io, path, std.heap.page_allocator, 0)).status;
+    sampling.store(status_memory.enabled and status_memory.generation == generation, .release);
+}
+
 fn startWriter(io: Io, path: []const u8, generation: u64, recording: Recording) !void {
     stopping.store(false, .release);
     unresolved.store(0, .release);
@@ -275,6 +332,7 @@ fn startWriter(io: Io, path: []const u8, generation: u64, recording: Recording) 
     since.store(if (recording == .pinned) 0 else now(), .release);
     writing_generation.store(generation, .release);
     io.random(std.mem.asBytes(&participant));
+    try startSampling(io, path, generation, recording);
     worker = try @import("signal_stack.zig").spawn(.{}, run, .{ path, generation, recording });
     active.store(true, .release);
 }
@@ -283,7 +341,7 @@ var degraded: Atomic(bool) = .init(false);
 var unresolved: Atomic(u64) = .init(0);
 
 pub fn writerFailed() bool {
-    return degraded.load(.acquire);
+    return degraded.load(.acquire) or memory_losses.load(.acquire) != 0;
 }
 
 fn reportFailure() void {
@@ -301,6 +359,7 @@ fn stopWriter() bool {
     if (worker) |thread| thread.join();
     active.store(false, .release);
     worker = null;
+    sampling.store(false, .release);
     return !writerFailed();
 }
 
@@ -337,6 +396,10 @@ fn run(path: []const u8, initial: u64, recording: Recording) void {
 
 fn flush(io: Io, path: []const u8, generation: u64, batch: *Batch) bool {
     const gaps = unresolved.load(.acquire) +| take(batch);
+    if (sampling.load(.acquire)) flushMemory(io, path, generation, batch) catch |err| {
+        if (err == error.ProfileChanged) sampling.store(false, .release);
+        if (err != error.ProfileChanged and err != error.ProfileBatchDropped and (batch.len > 0 or batch.sampled_attempt != 0)) _ = memory_losses.fetchAdd(1, .monotonic);
+    };
     if (batch.len == 0 and gaps == 0) return false;
     storage.append(io, path, generation, batch.records[0..batch.len], gaps) catch |err| {
         if (err == error.ProfileChanged) return true;
@@ -346,6 +409,34 @@ fn flush(io: Io, path: []const u8, generation: u64, batch: *Batch) bool {
     unresolved.store(0, .release);
     degraded.store(false, .release);
     return false;
+}
+
+fn flushMemory(io: Io, path: []const u8, generation: u64, batch: *const Batch) !void {
+    const losses = memory_losses.load(.monotonic);
+    var saved = false;
+    defer if (saved) {
+        _ = memory_losses.fetchSub(losses, .monotonic);
+    };
+    if (batch.len == 0 and batch.sampled_attempt == 0) {
+        if (losses != 0) try storage.appendMemory(io, path, generation, &.{}, losses);
+        saved = true;
+        return;
+    }
+    var phase: Phase = .client_attempt;
+    var started: u64 = batch.sampled_start;
+    for (batch.records[0..batch.len]) |r| {
+        if (r.start_ns == 0) continue;
+        if (started == 0 or r.phase == .input_route or r.phase == .switch_published or r.phase == .switch_published_input_rejected) {
+            phase = r.phase;
+            started = r.start_ns;
+        }
+    }
+    const record: memory.Record = .{ .unix_ms = Io.Clock.real.now(io).toMilliseconds(), .participant = participant, .phase = phase, .trigger_ns = started, .events = batch.len, .terminal = memory.Reading.capture(), .attempt = batch.sampled_attempt, .host = batch.sample };
+    storage.appendMemory(io, path, generation, &.{record}, losses) catch |err| {
+        saved = err == error.ProfileBatchDropped;
+        return err;
+    };
+    saved = true;
 }
 
 fn poll(io: Io, path: []const u8, generation: *u64, batch: *Batch, recording: Recording) void {
@@ -359,9 +450,17 @@ fn poll(io: Io, path: []const u8, generation: *u64, batch: *Batch, recording: Re
         _ = take(batch);
         unresolved.store(0, .release);
         if (recording == .pinned) return;
+        sampling.store(false, .release);
+        memory_losses.store(0, .monotonic);
         generation.* = state.generation;
         writing_generation.store(state.generation, .release);
         since.store(now(), .release);
+    }
+    if (recording == .follow and state.enabled and !sampling.load(.acquire)) {
+        startSampling(io, path, state.generation, recording) catch {
+            failed(unresolved.load(.acquire));
+            return;
+        };
     }
     active.store(state.enabled and !stopping.load(.acquire), .release);
 }
@@ -480,4 +579,43 @@ test "profile live enable, flush on shutdown, private snapshot and restart" {
     const info = try status(t.io, home, t.allocator);
     defer t.allocator.free(info.path);
     try t.expectEqual(0, info.records);
+}
+
+test "memory profile coalesces Host requests and separates terminal bytes from timing history" {
+    const t = std.testing;
+    if (!@import("os").supported) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    try enableMemory(t.io, home);
+    var host: memory.Host = .{};
+    host.publish(.{ .occupied = 3, .releases = 4 });
+    const sample = host.sample(t.io).?;
+    try t.expect(sample.lifetime != 0);
+    try t.expect(sample.reading.footprint > 0 and sample.reading.footprint != std.math.maxInt(u64));
+    if (@import("os").proc_memory) try t.expect(sample.reading.dirty != std.math.maxInt(u64));
+    host.sampling.store(true, .release);
+    try t.expect(host.sample(t.io) == null);
+    host.sampling.store(false, .release);
+    {
+        try start(t.io, home);
+        defer stop();
+        const ts = begin();
+        try t.expect(requestMemory(ts));
+        try t.expect(!requestMemory(ts + 1));
+        recordMemory(ts, 42, sample);
+        recordAttempt(ts, 200, 42, .{ .handler_ns = 12, .store_ns = 5, .queue_ns = 1 });
+        end(ts, .switch_published, 0);
+    }
+    var bytes: Io.Writer.Allocating = .init(t.allocator);
+    defer bytes.deinit();
+    try writeMemory(t.io, home, t.allocator, 10, &bytes.writer);
+    for ([_][]const u8{ "\"occupied\":3", "\"heap_releases\":4", "switch_published", "\"attempt\":\"2a\"" }) |text| try t.expect(std.mem.indexOf(u8, bytes.written(), text) != null);
+    for ([_][]const u8{ home, "duration_ns", "pid" }) |text| try t.expect(std.mem.indexOf(u8, bytes.written(), text) == null);
+    var timings: Io.Writer.Allocating = .init(t.allocator);
+    defer timings.deinit();
+    try writeRecent(t.io, home, t.allocator, 10, &timings.writer);
+    try t.expect(std.mem.indexOf(u8, timings.written(), "duration_ns") != null);
+    try t.expect(std.mem.indexOf(u8, timings.written(), "footprint") == null);
 }

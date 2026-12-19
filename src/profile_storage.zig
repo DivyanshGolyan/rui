@@ -17,84 +17,11 @@ pub const Status = struct {
     newest_ms: ?i64 = null,
     host: Host = .pending,
 };
-pub const Snapshot = struct { status: Status, records: []Record };
-pub const Action = union(enum) { enable: ?u64, disable, clear };
+pub const Snapshot = Timing.Contents;
+pub const Action = union(enum) { enable: ?u64, memory, disable, clear };
 
 const private_file = @import("private_file.zig");
 const c = @import("posix");
-const magic = "RUIprof1".*;
-const stride = @sizeOf(Record);
-const Header = extern struct {
-    signature: [8]u8 = magic,
-    generation: u64 = 0,
-    enabled: u64 = 0,
-    limit: u64 = default_bytes,
-    first: u64 = 0,
-    count: u64 = 0,
-    evicted: u64 = 0,
-    dropped: u64 = 0,
-    host: u64 = 0,
-    checksum: u64 = 0,
-
-    fn digest(h: *const Header) u64 {
-        return std.hash.Wyhash.hash(0, std.mem.asBytes(h)[0..@offsetOf(Header, "checksum")]);
-    }
-
-    fn capacity(h: Header) u64 {
-        return (h.limit - @sizeOf(Header)) / stride;
-    }
-
-    fn offset(index: u64) u64 {
-        return @sizeOf(Header) + index * stride;
-    }
-
-    fn indexAt(h: Header, position: u64) u64 {
-        return (h.first + position) % h.capacity();
-    }
-
-    fn load(io: Io, file: Io.File) !Header {
-        var h: Header = undefined;
-        const n = try file.readPositionalAll(io, std.mem.asBytes(&h), 0);
-        if (n == 0) return .{};
-        if (n != @sizeOf(Header) or !std.mem.eql(u8, &h.signature, &magic) or h.digest() != h.checksum or
-            !validLimit(h.limit) or h.first >= h.capacity() or h.count > h.capacity() or h.enabled > 1 or
-            std.enums.fromInt(Host, h.host) == null) return error.InvalidProfile;
-        return h;
-    }
-
-    fn commit(h: *Header, io: Io, file: Io.File) !void {
-        h.checksum = h.digest();
-        try file.writePositionalAll(io, std.mem.asBytes(h), 0);
-    }
-
-    fn describe(h: Header, io: Io, file: Io.File) !Status {
-        var stat: c.struct_stat = undefined;
-        if (c.fstat(file.handle, &stat) != 0) return error.StatFailed;
-        var result: Status = .{
-            .generation = h.generation,
-            .enabled = h.enabled == 1,
-            .limit_bytes = h.limit,
-            .used_bytes = @as(u64, @intCast(stat.st_blocks)) * 512,
-            .records = h.count,
-            .evicted = h.evicted,
-            .dropped = h.dropped,
-            .host = @fromBackingInt(@intCast(h.host)),
-        };
-        if (h.count > 0) {
-            var one: [1]Record = undefined;
-            try readAt(io, file, h.first, &one);
-            result.oldest_ms = one[0].unix_ms;
-            try readAt(io, file, h.indexAt(h.count - 1), &one);
-            result.newest_ms = one[0].unix_ms;
-        }
-        return result;
-    }
-};
-
-fn validLimit(limit: u64) bool {
-    return limit >= min_bytes and limit <= max_bytes and limit % min_bytes == 0;
-}
-
 fn open(io: Io, path: []const u8, mode: enum { inspect, write, create }) !Io.File {
     if (!std.fs.path.isAbsolute(path) or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidProfilePath;
     if (mode == .create) {
@@ -124,28 +51,229 @@ fn open(io: Io, path: []const u8, mode: enum { inspect, write, create }) !Io.Fil
     return file;
 }
 
+pub threadlocal var test_fault: enum { none, reserve, payload, finalize } = .none;
+const Timing = Ring(Record, "RUIprof1".*);
+const MemoryRecord = @import("profile_memory.zig").Record;
+const Memory = Ring(MemoryRecord, "RUImem01".*);
+
+fn Ring(comptime Item: type, comptime magic: [8]u8) type {
+    return struct {
+        const Contents = struct { status: Status, records: []Item };
+
+        const stride = @sizeOf(Item);
+        const Header = extern struct {
+            signature: [8]u8 = magic,
+            generation: u64 = 0,
+            enabled: u64 = 0,
+            limit: u64 = default_bytes,
+            first: u64 = 0,
+            count: u64 = 0,
+            evicted: u64 = 0,
+            dropped: u64 = 0,
+            host: u64 = 0,
+            checksum: u64 = 0,
+
+            fn digest(h: *const Header) u64 {
+                return std.hash.Wyhash.hash(0, std.mem.asBytes(h)[0..@offsetOf(Header, "checksum")]);
+            }
+
+            fn capacity(h: Header) u64 {
+                return (h.limit - @sizeOf(Header)) / stride;
+            }
+
+            fn offset(index: u64) u64 {
+                return @sizeOf(Header) + index * stride;
+            }
+
+            fn indexAt(h: Header, position: u64) u64 {
+                return (h.first + position) % h.capacity();
+            }
+
+            fn load(io: Io, file: Io.File) !Header {
+                var h: Header = undefined;
+                const n = try file.readPositionalAll(io, std.mem.asBytes(&h), 0);
+                if (n == 0) return .{};
+                if (n != @sizeOf(Header) or !std.mem.eql(u8, &h.signature, &magic) or h.digest() != h.checksum or
+                    !validLimit(h.limit) or (Item == MemoryRecord and h.limit != min_bytes) or h.first >= h.capacity() or h.count > h.capacity() or h.enabled > 1 or
+                    std.enums.fromInt(Host, h.host) == null) return error.InvalidProfile;
+                return h;
+            }
+
+            fn commit(h: *Header, io: Io, file: Io.File) !void {
+                h.checksum = h.digest();
+                try file.writePositionalAll(io, std.mem.asBytes(h), 0);
+            }
+
+            fn describe(h: Header, io: Io, file: Io.File) !Status {
+                var stat: c.struct_stat = undefined;
+                if (c.fstat(file.handle, &stat) != 0) return error.StatFailed;
+                var result: Status = .{
+                    .generation = h.generation,
+                    .enabled = h.enabled == 1,
+                    .limit_bytes = h.limit,
+                    .used_bytes = @as(u64, @intCast(stat.st_blocks)) * 512,
+                    .records = h.count,
+                    .evicted = h.evicted,
+                    .dropped = h.dropped,
+                    .host = @fromBackingInt(@intCast(h.host)),
+                };
+                if (h.count > 0) {
+                    var one: [1]Item = undefined;
+                    try readAt(io, file, h.first, &one);
+                    result.oldest_ms = one[0].unix_ms;
+                    try readAt(io, file, h.indexAt(h.count - 1), &one);
+                    result.newest_ms = one[0].unix_ms;
+                }
+                return result;
+            }
+        };
+
+        fn validLimit(limit: u64) bool {
+            return limit >= min_bytes and limit <= max_bytes and limit % min_bytes == 0;
+        }
+
+        pub fn save(io: Io, path: []const u8, generation: u64, records: []const Item, dropped: u64) !void {
+            const file = try open(io, path, .write);
+            defer file.close(io);
+            var h = try Header.load(io, file);
+            if (h.enabled == 0 or generation != h.generation) return error.ProfileChanged;
+            if (records.len == 0 and dropped == 0) return;
+            const overflow = (h.count + records.len) -| h.capacity();
+            const removed = @min(h.count, overflow);
+            const batch = records[overflow - removed ..];
+            h.first = h.indexAt(removed);
+            h.count -= removed;
+            h.evicted +|= overflow;
+            const previous_losses = h.dropped +| dropped;
+            h.dropped = previous_losses +| batch.len;
+            if (@import("builtin").is_test and test_fault == .reserve) return error.InputOutput;
+            try h.commit(io, file);
+            if (batch.len == 0) return;
+            publishBatch(io, file, &h, batch, previous_losses) catch return error.ProfileBatchDropped;
+        }
+
+        fn publishBatch(io: Io, file: Io.File, h: *Header, batch: []const Item, previous_losses: u64) !void {
+            if (@import("builtin").is_test and test_fault == .payload) return error.InputOutput;
+            const start = h.indexAt(h.count);
+            const split = @min(h.capacity() - start, batch.len);
+            try file.writePositionalAll(io, std.mem.sliceAsBytes(batch[0..split]), Header.offset(start));
+            if (split < batch.len) try file.writePositionalAll(io, std.mem.sliceAsBytes(batch[split..]), Header.offset(0));
+            if (Item == Record) for (batch) |r| switch (r.phase) {
+                .host_handler => h.host |= @backingInt(Host.observed),
+                .host_unavailable => h.host |= @backingInt(Host.partial),
+                else => {},
+            };
+            if (Item == MemoryRecord) for (batch) |r| {
+                if (r.attempt != 0) h.host |= @backingInt(if (r.host.lifetime != 0) Host.observed else Host.partial);
+            };
+            h.count += batch.len;
+            h.dropped = previous_losses;
+            if (@import("builtin").is_test and test_fault == .finalize) return error.InputOutput;
+            try h.commit(io, file);
+        }
+
+        fn readAt(io: Io, file: Io.File, index: u64, out: []Item) !void {
+            const bytes = std.mem.sliceAsBytes(out);
+            if (try file.readPositionalAll(io, bytes, Header.offset(index)) != bytes.len) return error.InvalidProfile;
+            for (out) |*record| {
+                const tag = std.mem.asBytes(record)[@offsetOf(Item, "phase")..][0..8];
+                if (std.enums.fromInt(@FieldType(Item, "phase"), std.mem.bytesToValue(u64, tag)) == null) return error.InvalidProfile;
+            }
+        }
+
+        pub fn snapshot(io: Io, path: []const u8, gpa: std.mem.Allocator, max_records: usize) !Contents {
+            const file = open(io, path, .inspect) catch |err| switch (err) {
+                error.FileNotFound => return .{ .status = .{}, .records = &.{} },
+                else => return err,
+            };
+            defer file.close(io);
+            const h = try Header.load(io, file);
+            const info = try h.describe(io, file);
+            const records = try gpa.alloc(Item, @min(h.count, max_records));
+            errdefer gpa.free(records);
+            const start = h.indexAt(h.count - records.len);
+            const split = @min(h.capacity() - start, records.len);
+            if (split > 0) try readAt(io, file, start, records[0..split]);
+            if (split < records.len) try readAt(io, file, 0, records[split..]);
+            return .{ .status = info, .records = records };
+        }
+    };
+}
+
+pub const append = Timing.save;
+pub const read = Timing.snapshot;
+fn sidePath(path: []const u8, buf: []u8) ![]const u8 {
+    return std.fmt.bufPrint(buf, "{s}/memory.bin", .{std.fs.path.dirname(path) orelse return error.InvalidProfilePath});
+}
+
+fn memoryConfig(io: Io, path: []const u8, old: Timing.Header, next: Timing.Header, action: Action) !void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const file = open(io, try sidePath(path, &buf), if (action == .memory) .create else .write) catch |err| switch (err) {
+        error.FileNotFound => if (action != .memory) return else return err,
+        else => return err,
+    };
+    defer file.close(io);
+    var h = Memory.Header.load(io, file) catch |err| if (err == error.InvalidProfile and action == .clear) Memory.Header{} else return err;
+    if (h.generation != old.generation) h = .{};
+    const recording = action == .memory or (old.enabled == 1 and h.enabled == 1 and action != .disable);
+    if (action == .clear) h = .{};
+    if (recording and h.enabled == 0) h.host = 0;
+    h.generation = next.generation;
+    h.enabled = @intFromBool(recording);
+    h.limit = min_bytes;
+    try h.commit(io, file);
+    if (h.count == 0) try file.setLength(io, @sizeOf(Memory.Header));
+}
+
+pub fn memory(io: Io, path: []const u8, gpa: std.mem.Allocator, count: usize) !Memory.Contents {
+    const empty: Memory.Contents = .{ .status = .{ .limit_bytes = min_bytes }, .records = &.{} };
+    const file = open(io, path, .inspect) catch |err| switch (err) {
+        error.FileNotFound => return empty,
+        else => return err,
+    };
+    defer file.close(io);
+    const h = try Timing.Header.load(io, file);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const snapshot = try Memory.snapshot(io, try sidePath(path, &buf), gpa, count);
+    if (snapshot.status.generation != h.generation or snapshot.status.limit_bytes != min_bytes) {
+        gpa.free(snapshot.records);
+        return empty;
+    }
+    return snapshot;
+}
+
+pub fn appendMemory(io: Io, path: []const u8, generation: u64, records: []const MemoryRecord, dropped: u64) !void {
+    const file = try open(io, path, .inspect);
+    defer file.close(io);
+    const h = try Timing.Header.load(io, file);
+    if (h.enabled == 0 or generation != h.generation) return error.ProfileChanged;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    try Memory.save(io, try sidePath(path, &buf), generation, records, dropped);
+}
+
 pub fn status(io: Io, path: []const u8) !Status {
     const file = open(io, path, .inspect) catch |err| switch (err) {
         error.FileNotFound => return .{},
         else => return err,
     };
     defer file.close(io);
-    return (try Header.load(io, file)).describe(io, file);
+    return (try Timing.Header.load(io, file)).describe(io, file);
 }
 
 pub fn configure(io: Io, path: []const u8, action: Action) !Status {
     if (action == .enable) if (action.enable) |limit| {
-        if (!validLimit(limit)) return error.InvalidProfileLimit;
+        if (!Timing.validLimit(limit)) return error.InvalidProfileLimit;
     };
-    const file = open(io, path, if (action == .enable) .create else .write) catch |err| switch (err) {
-        error.FileNotFound => if (action == .enable) return err else return .{},
+    const file = open(io, path, if (action == .enable or action == .memory) .create else .write) catch |err| switch (err) {
+        error.FileNotFound => if (action == .enable or action == .memory) return err else return .{},
         else => return err,
     };
     defer file.close(io);
-    var h = Header.load(io, file) catch |err| switch (err) {
-        error.InvalidProfile => if (action == .clear) Header{} else return err,
+    var h = Timing.Header.load(io, file) catch |err| switch (err) {
+        error.InvalidProfile => if (action == .clear) Timing.Header{} else return err,
         else => return err,
     };
+    const old = h;
     const previously_enabled = h.enabled;
     switch (action) {
         .enable => |requested| {
@@ -154,80 +282,22 @@ pub fn configure(io: Io, path: []const u8, action: Action) !Status {
             h.limit = limit;
             h.enabled = 1;
         },
+        .memory => h.enabled = 1,
         .disable => h.enabled = 0,
         .clear => h = .{ .limit = h.limit, .enabled = h.enabled },
     }
     if (action == .clear or previously_enabled != h.enabled) io.random(std.mem.asBytes(&h.generation));
     if (h.count == 0) h.first = 0;
-    if (action == .enable and previously_enabled == 0) h.host = 0;
-    try h.commit(io, file);
-    if (h.count == 0) try file.setLength(io, @sizeOf(Header));
-    return h.describe(io, file);
-}
-
-pub fn append(io: Io, path: []const u8, generation: u64, records: []const Record, dropped: u64) !void {
-    const file = try open(io, path, .write);
-    defer file.close(io);
-    var h = try Header.load(io, file);
-    if (h.enabled == 0 or generation != h.generation) return error.ProfileChanged;
-    if (records.len == 0 and dropped == 0) return;
-    const overflow = (h.count + records.len) -| h.capacity();
-    const removed = @min(h.count, overflow);
-    const batch = records[overflow - removed ..];
-    h.first = h.indexAt(removed);
-    h.count -= removed;
-    h.evicted +|= overflow;
-    const previous_losses = h.dropped +| dropped;
-    h.dropped = previous_losses +| batch.len;
-    if (@import("builtin").is_test and test_fault == .reserve) return error.InputOutput;
-    try h.commit(io, file);
-    if (batch.len == 0) return;
-    publishBatch(io, file, &h, batch, previous_losses) catch return error.ProfileBatchDropped;
-}
-
-pub threadlocal var test_fault: enum { none, reserve, payload, finalize } = .none;
-
-fn publishBatch(io: Io, file: Io.File, h: *Header, batch: []const Record, previous_losses: u64) !void {
-    if (@import("builtin").is_test and test_fault == .payload) return error.InputOutput;
-    const start = h.indexAt(h.count);
-    const split = @min(h.capacity() - start, batch.len);
-    try file.writePositionalAll(io, std.mem.sliceAsBytes(batch[0..split]), Header.offset(start));
-    if (split < batch.len) try file.writePositionalAll(io, std.mem.sliceAsBytes(batch[split..]), Header.offset(0));
-    for (batch) |r| switch (r.phase) {
-        .host_handler => h.host |= @backingInt(Host.observed),
-        .host_unavailable => h.host |= @backingInt(Host.partial),
-        else => {},
-    };
-    h.count += batch.len;
-    h.dropped = previous_losses;
-    if (@import("builtin").is_test and test_fault == .finalize) return error.InputOutput;
-    try h.commit(io, file);
-}
-
-fn readAt(io: Io, file: Io.File, index: u64, out: []Record) !void {
-    const bytes = std.mem.sliceAsBytes(out);
-    if (try file.readPositionalAll(io, bytes, Header.offset(index)) != bytes.len) return error.InvalidProfile;
-    for (out) |*record| {
-        const tag = std.mem.asBytes(record)[@offsetOf(Record, "phase")..][0..8];
-        if (std.enums.fromInt(@FieldType(Record, "phase"), std.mem.bytesToValue(u64, tag)) == null) return error.InvalidProfile;
+    if (h.enabled == 1 and previously_enabled == 0) h.host = 0;
+    if (action == .memory or action == .clear or previously_enabled != h.enabled) {
+        memoryConfig(io, path, old, h, action) catch |err| {
+            if (action == .disable) try h.commit(io, file);
+            return err;
+        };
     }
-}
-
-pub fn read(io: Io, path: []const u8, gpa: std.mem.Allocator, max_records: usize) !Snapshot {
-    const file = open(io, path, .inspect) catch |err| switch (err) {
-        error.FileNotFound => return .{ .status = .{}, .records = &.{} },
-        else => return err,
-    };
-    defer file.close(io);
-    const h = try Header.load(io, file);
-    const info = try h.describe(io, file);
-    const records = try gpa.alloc(Record, @min(h.count, max_records));
-    errdefer gpa.free(records);
-    const start = h.indexAt(h.count - records.len);
-    const split = @min(h.capacity() - start, records.len);
-    if (split > 0) try readAt(io, file, start, records[0..split]);
-    if (split < records.len) try readAt(io, file, 0, records[split..]);
-    return .{ .status = info, .records = records };
+    try h.commit(io, file);
+    if (h.count == 0) try file.setLength(io, @sizeOf(Timing.Header));
+    return h.describe(io, file);
 }
 
 const testing = std.testing;
@@ -249,7 +319,7 @@ test "profile storage pools clients and keeps the newest complete records across
     try testing.expectEqual(Status{}, try status(io, path));
     try testing.expectError(error.InvalidProfileLimit, configure(io, path, .{ .enable = 1 }));
     const on = try configure(io, path, .{ .enable = min_bytes });
-    const n = (Header{ .limit = min_bytes }).capacity();
+    const n = (Timing.Header{ .limit = min_bytes }).capacity();
     const batch = try testing.allocator.alloc(Record, n + 1);
     defer testing.allocator.free(batch);
     for (batch, 0..) |*r, i| {
@@ -321,7 +391,7 @@ test "profile storage live readers see whole batches and invalid phase tags fail
     try testing.expectEqual(40, (try status(io, path)).records);
     const file = try tmp.dir.openFile(io, ".rui-profile/profile.bin", .{ .mode = .write_only });
     defer file.close(io);
-    try file.writePositionalAll(io, &@as([8]u8, @splat(0xff)), Header.offset(2) + @offsetOf(Record, "phase"));
+    try file.writePositionalAll(io, &@as([8]u8, @splat(0xff)), Timing.Header.offset(2) + @offsetOf(Record, "phase"));
     try testing.expectError(error.InvalidProfile, read(io, path, testing.allocator, 40));
     try file.setLength(io, 3);
     try testing.expectError(error.InvalidProfile, status(io, path));
@@ -346,4 +416,57 @@ test "profile storage refuses hard links and permissive directories" {
     try tmp.dir.hardLink("other", dir, "profile.bin", io, .{});
     try testing.expectError(error.InsecureProfile, configure(io, path, .{ .enable = null }));
     try testing.expectEqual(0, (try other.stat(io)).size);
+}
+
+test "memory profile stays bounded independently and old timing writers invalidate prior consent" {
+    if (!@import("os").supported) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try testPath(tmp.dir, &buf);
+    _ = try configure(io, path, .{ .enable = min_bytes });
+    try testing.expect(!(try memory(io, path, testing.allocator, 1)).status.enabled);
+    const on = try configure(io, path, .memory);
+    const n = (Memory.Header{ .limit = min_bytes }).capacity();
+    const batch = try testing.allocator.alloc(MemoryRecord, n + 1);
+    defer testing.allocator.free(batch);
+    @memset(batch, .{ .unix_ms = 1, .participant = 2, .phase = .paint, .trigger_ns = 3, .events = 4, .terminal = .{}, .attempt = 0, .host = .{} });
+    batch[n].unix_ms = 7;
+    try appendMemory(io, path, on.generation, batch, 2);
+    try append(io, path, on.generation, &.{sample}, 0);
+    const stored = try memory(io, path, testing.allocator, 1);
+    defer testing.allocator.free(stored.records);
+    try testing.expectEqual(7, stored.records[0].unix_ms);
+    try testing.expectEqual(n, stored.status.records);
+    try testing.expectEqual(1, stored.status.evicted);
+    try testing.expectEqual(2, stored.status.dropped);
+    try testing.expectEqual(1, (try status(io, path)).records);
+    const off = try configure(io, path, .disable);
+    try testing.expectError(error.ProfileChanged, appendMemory(io, path, on.generation, batch, 0));
+    const retained = try memory(io, path, testing.allocator, 0);
+    try testing.expect(!retained.status.enabled);
+    try testing.expectEqual(n, retained.status.records);
+    _ = try configure(io, path, .{ .enable = null });
+    try testing.expect(!(try memory(io, path, testing.allocator, 0)).status.enabled);
+    const again = try configure(io, path, .memory);
+    try testing.expect(off.generation != again.generation);
+    {
+        const file = try open(io, path, .write);
+        defer file.close(io);
+        var old = try Timing.Header.load(io, file);
+        old.generation +%= 1;
+        old.enabled = 0;
+        try old.commit(io, file);
+    }
+    _ = try configure(io, path, .{ .enable = null });
+    const stale = try memory(io, path, testing.allocator, 0);
+    try testing.expect(!stale.status.enabled);
+    try testing.expectEqual(0, stale.status.records);
+    _ = try configure(io, path, .memory);
+    const cleared = try configure(io, path, .clear);
+    const empty = try memory(io, path, testing.allocator, 0);
+    try testing.expect(empty.status.enabled);
+    try testing.expectEqual(0, empty.status.records);
+    try testing.expectEqual(cleared.generation, empty.status.generation);
 }
