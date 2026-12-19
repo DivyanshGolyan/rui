@@ -89,10 +89,10 @@ pub const ExpireOne = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
-    pub const scans_sessions = true;
+    pub const scans_sessions: transition.Scan = .routed;
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct { now_ms: u64 };
-    pub const Result = bool;
+    pub const Result = transition.Routed(bool);
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{ActionSelectionChanged};
     pub const Declined = error{};
@@ -114,15 +114,15 @@ pub const ExpireOne = struct {
             r.read(oldest_waiting, .{ .now_ms = t.input.now_ms }, &t.waiting);
             return .{ .round = .facts };
         };
-        const due = t.due orelse return .{ .done = false };
+        const due = t.due orelse return .{ .done = .{ .done = false } };
         const waiting = t.waiting orelse {
-            r.discovered(&due.session.ref);
+            if (r.discovered(&due.session.ref)) |away| return .{ .done = .{ .routed = away } };
             app_call.endWait(r, due.action_id.get(), due.session);
             t.ended = true;
             return .commit;
         };
         const action_id = waiting.action_id.get();
-        r.discovered(&waiting.session.ref);
+        if (r.discovered(&waiting.session.ref)) |away| return .{ .done = .{ .routed = away } };
         if (at == .facts) {
             t.text = if (waiting.claimed and waiting.direct_stop) action.stopped_text else expiredText(if (waiting.claimed) .claimed else .unclaimed, waiting.wait_ms, &t.text_bytes);
             t.content = .ofBytes(t.text, false);
@@ -154,7 +154,7 @@ pub const ExpireOne = struct {
     }
 
     pub fn committed(t: *const ExpireOne) Result {
-        return t.ended;
+        return .{ .done = t.ended };
     }
 };
 
@@ -261,10 +261,10 @@ pub const ClaimNext = struct {
     pub const rounds = transition.rounds(.{ .scan = .{.always}, .facts = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
-    pub const scans_sessions = true;
+    pub const scans_sessions: transition.Scan = .routed;
     pub const begin: ?rounds.At = .scan;
     pub const Input = struct { lane: []const u8, served: []const [32]u8, handle: *const [app_call.handle_bytes]u8, now_ms: u64 };
-    pub const Result = ?Claimed;
+    pub const Result = transition.Routed(?Claimed);
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{ActionSelectionChanged};
     pub const Declined = error{};
@@ -285,16 +285,16 @@ pub const ClaimNext = struct {
         };
         if (t.held) |found| {
             t.claimed = try claimedOf(found);
-            return .{ .done = t.claimed };
+            return .{ .done = .{ .done = t.claimed } };
         }
         if (t.choice.corrupt) return error.CorruptStore;
-        const chosen = t.choice.chosen orelse return .{ .done = null };
+        const chosen = t.choice.chosen orelse return .{ .done = .{ .done = null } };
         if (at == .scan) {
             r.read(claim_facts, .{ .action_id = chosen.action_id }, &t.facts);
             return .{ .round = .facts };
         }
         const found = t.facts orelse return error.ActionSelectionChanged;
-        r.discovered(&found.session.ref);
+        if (r.discovered(&found.session.ref)) |away| return .{ .done = .{ .routed = away } };
         try action.queueAttempt(r, .{ .action_id = chosen.action_id, .sender_handle = t.input.handle, .session = found.session, .timeout_ms = chosen.wait_ms });
         t.claimed = .{
             .binding = .{ .session = found.session.ref, .action_id = chosen.action_id, .parent_operation_id = found.parent_operation_id.get(), .turn_id = found.turn_id.get() },
@@ -305,6 +305,6 @@ pub const ClaimNext = struct {
     }
 
     pub fn committed(t: *const ClaimNext) Result {
-        return t.claimed;
+        return .{ .done = t.claimed };
     }
 };

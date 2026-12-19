@@ -624,10 +624,10 @@ pub const RecoverExhausted = struct {
     pub const rounds = transition.rounds(.{ .scan = .{ .always, error.RetryRecoveryFailed } });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
-    pub const scans_sessions = true;
+    pub const scans_sessions: transition.Scan = .routed;
     pub const begin: ?rounds.At = null;
     pub const Input = struct { active: ActiveOperationFilter };
-    pub const Result = bool;
+    pub const Result = transition.Routed(bool);
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{SelectionChanged};
     pub const Declined = error{};
@@ -641,8 +641,8 @@ pub const RecoverExhausted = struct {
             r.readEach(exhausted_attempts, .{}, try std.math.add(u64, t.input.active.maximum_exclusions, 1), &t.choice);
             return .{ .round = .scan };
         }
-        const chosen = t.choice.chosen orelse return .{ .done = false };
-        r.discovered(&chosen.session.ref);
+        const chosen = t.choice.chosen orelse return .{ .done = .{ .done = false } };
+        if (r.discovered(&chosen.session.ref)) |away| return .{ .done = .{ .routed = away } };
         if (!chosen.turn_open) return error.SelectionChanged;
         try resolve_exhausted.queue(r, .{ .operation_id = chosen.operation_id.get(), .session = chosen.session });
         facts_writer.queueModel(r, chosen.session, chosen.created_seq.get(), .{
@@ -656,7 +656,7 @@ pub const RecoverExhausted = struct {
     }
 
     pub fn committed(_: *const RecoverExhausted) Result {
-        return true;
+        return .{ .done = true };
     }
 };
 
