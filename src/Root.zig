@@ -1970,6 +1970,7 @@ test "Root delivers sidebar typing once to the visible chat draft unless search 
         defer arena.deinit();
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         var search: @import("overview_search.zig").Search = .{};
+        defer search.deinit(std.testing.allocator);
         if (searching) _ = search.step(.{ .open = open });
         var overview: Receiver = .{};
         var session: Receiver = .{};
@@ -2417,6 +2418,7 @@ test "navigation waits for a matching successful draw and temporarily routes onl
     try std.testing.expect(root.committed == .chat);
 
     var search: @import("overview_search.zig").Search = .{};
+    defer search.deinit(std.testing.allocator);
     _ = search.step(.{ .open = true });
     root.search = &search;
     root.switching = .{ .handoff = chat_open.Handoff.start(.chat, false, "aaaaaa".*, 0).?, .arena = .init(std.testing.allocator) };
