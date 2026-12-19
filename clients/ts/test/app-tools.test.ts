@@ -1,3 +1,4 @@
+import { configured } from "./mutation-reply.ts";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
@@ -29,7 +30,7 @@ test("TS-16 app_tools_request_shape sends appTools in the configure request with
 			assert.equal(path, "/v1/configure");
 			const request = JSON.parse(build("/store"));
 			bodies.push({ configuration: request.configuration, session: request.session });
-			return Buffer.from(JSON.stringify({ answer: { status: "accepted", session: "abc123" } }));
+			return Buffer.from(JSON.stringify(configured(request.session)));
 		},
 	};
 	await new Sessions(link).create({ workspace: "/caller", model: "gpt-6.1-sol", appTools: [alpha, beta] }, { idempotencyKey: "app-tools:create" });

@@ -1,5 +1,5 @@
 import { isUtf8 } from "node:buffer";
-import { RuiRequestError } from "./errors.ts";
+import { decimal, invalid, record } from "./reply.ts";
 import { SESSION_ID } from "./follow.ts";
 import type { Link } from "./sessions.ts";
 import { WIRE_VERSION } from "./transport.ts";
@@ -73,21 +73,6 @@ export const maxSnippetBytes = 160;
 export const maxHighlightsPerSnippet = 8;
 export const maxSessionLabelBytes = 100;
 export const maxCursorBytes = 512;
-
-function invalid(): never {
-	throw new RuiRequestError("invocation_error", "invalid_response");
-}
-
-function record(value: unknown): Record<string, unknown> {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) invalid();
-	return value as Record<string, unknown>;
-}
-
-function decimal(value: unknown): string {
-	if (typeof value !== "string" || !/^(0|[1-9][0-9]{0,19})$/u.test(value) ||
-		(value.length === 20 && value > "18446744073709551615")) invalid();
-	return value;
-}
 
 function boundedText(value: unknown, max: number): value is string {
 	return typeof value === "string" && Buffer.byteLength(value) <= max && !/[\uD800-\uDFFF]/u.test(value);
