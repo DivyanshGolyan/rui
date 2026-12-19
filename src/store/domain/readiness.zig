@@ -336,10 +336,15 @@ pub const Ready = struct {
 
     const allocator = if (@import("builtin").is_test) std.testing.allocator else std.heap.smp_allocator;
 
+    pub const Targets = struct {
+        stamps: [store_slice.max_count]u64 = undefined,
+        len: u8 = 0,
+    };
+
     pub const Queued = union(enum) {
         none,
-        sessions: struct { reading: *Reading, len: usize, through: u64, covers: ?change_ring.Touched = null },
-        everything: struct { reading: *Reading, through: u64 },
+        sessions: struct { reading: *Reading, len: usize, targets: ?Targets, covers: ?change_ring.Touched = null },
+        everything: struct { reading: *Reading, targets: Targets },
 
         pub fn discard(queued: *Queued) void {
             switch (queued.*) {
@@ -390,8 +395,7 @@ pub const Ready = struct {
         if (ready.through == previous and covered.same(touched)) ready.through = generation;
     }
 
-    fn scope(ready: *const Ready, reading: *Reading, changes: *const change_ring.Ring, touched: ?*const change_ring.Touched) ?[]const change_ring.Id {
-        const since = ready.through orelse return null;
+    fn scope(since: u64, reading: *Reading, changes: *const change_ring.Ring, touched: ?*const change_ring.Touched) ?[]const change_ring.Id {
         var newer = switch (changes.walk(since)) {
             .forgotten => return null,
             .entries => |entries| entries,
@@ -425,7 +429,7 @@ pub const Ready = struct {
         }
     };
 
-    fn queue(reading: *Reading, reader: anytype, scope_sessions: []const change_ring.Id, through: u64, committed: ?*const rsql.HeadsRead) Queued {
+    fn queue(reading: *Reading, reader: anytype, scope_sessions: []const change_ring.Id, targets: ?Targets, committed: ?*const rsql.HeadsRead) Queued {
         std.debug.assert(scope_sessions.len <= scope_room and (scope_sessions.len == 0 or scope_sessions.ptr == &reading.sessions));
         const known = if (committed) |heads| reading.takeCommitted(scope_sessions.len, heads) else 0;
         if (@import("builtin").is_test) reading.checkCommitted(reader, known);
@@ -444,14 +448,14 @@ pub const Ready = struct {
             into.* = .{ .sessions = reading.sessions[start..end], .found = reading.found[start..end] };
             queueBatch(reader, into, false, true);
         }
-        return .{ .sessions = .{ .reading = reading, .len = scope_sessions.len, .through = through } };
+        return .{ .sessions = .{ .reading = reading, .len = scope_sessions.len, .targets = targets } };
     }
 
-    pub fn queueStale(ready: *const Ready, reading: *Reading, reader: anytype, session: change_ring.Id) Queued {
+    pub fn queueStale(reading: *Reading, reader: anytype, session: change_ring.Id) Queued {
         reading.use(true);
         reading.sessions[0] = session;
         reading.actions[0] = .unknown;
-        return queue(reading, reader, reading.sessions[0..1], ready.through.?, null);
+        return queue(reading, reader, reading.sessions[0..1], null, null);
     }
 
     pub fn canStartBash(ready: *const Ready, caught_up: bool, capacity: action_domain.Capacity) bool {
@@ -515,8 +519,10 @@ pub const Ready = struct {
             return homes;
         }
 
-        fn driver(homes: Homes) *Ready {
-            return homes.readies[0];
+        fn since(homes: Homes) ?u64 {
+            var oldest: u64 = std.math.maxInt(u64);
+            for (homes.readies[0..homes.len]) |ready| oldest = @min(oldest, ready.through orelse return null);
+            return oldest;
         }
 
         fn homeOf(homes: Homes, ref: *const change_ring.Id) *Ready {
@@ -527,19 +533,21 @@ pub const Ready = struct {
             for (homes.readies[0..homes.len]) |ready| ready.distrust();
         }
 
-        pub fn catchUp(homes: Homes, reading: *Reading, reader: anytype, served: *const provider_route.Served, changes: *const change_ring.Ring, touched: ?*const change_ring.Touched, committed: ?*const rsql.HeadsRead) Queued {
+        pub fn catchUp(homes: Homes, reading: *Reading, reader: anytype, served: *const provider_route.Served, changes: *const change_ring.Ring, touched: ?*const change_ring.Touched, committed: ?*const rsql.HeadsRead, targets: Targets) Queued {
             reading.use(true);
-            if (homes.driver().scope(reading, changes, touched)) |sessions| {
-                var queued = queue(reading, reader, sessions, changes.newest, committed);
-                queued.sessions.covers = if (touched) |commit| commit.* else null;
-                return queued;
+            if (homes.since()) |oldest| {
+                if (scope(oldest, reading, changes, touched)) |sessions| {
+                    var queued = queue(reading, reader, sessions, targets, committed);
+                    queued.sessions.covers = if (touched) |commit| commit.* else null;
+                    return queued;
+                }
             }
             if (touched != null) {
                 homes.distrust();
                 reading.use(false);
                 return .none;
             }
-            return homes.queueRebuild(reading, reader, served, changes.newest);
+            return homes.queueRebuild(reading, reader, served, targets);
         }
 
         pub fn refreshModel(homes: Homes, reader: anytype, session: change_ring.Id, stopped: bool, served: *const provider_route.Served) !void {
@@ -555,14 +563,14 @@ pub const Ready = struct {
             homes.homeOf(&session).set.apply(allocator, session, next) catch homes.distrust();
         }
 
-        fn queueRebuild(homes: Homes, reading: *Reading, reader: anytype, served: *const provider_route.Served, through: u64) Queued {
+        fn queueRebuild(homes: Homes, reading: *Reading, reader: anytype, served: *const provider_route.Served, targets: Targets) Queued {
             for (homes.readies[0..homes.len]) |ready| {
                 ready.set.clear();
                 ready.through = null;
             }
             reading.filling = .{ .homes = homes, .served = served };
             readOpen(reader, &reading.filling);
-            return .{ .everything = .{ .reading = reading, .through = through } };
+            return .{ .everything = .{ .reading = reading, .targets = targets } };
         }
 
         pub fn settle(homes: Homes, queued: *Queued, served: *const provider_route.Served) error{CorruptStore}!void {
@@ -579,16 +587,20 @@ pub const Ready = struct {
                     for (reading.sessions[0..read.len], reading.found[0..read.len]) |id, *found| {
                         homes.homeOf(&id).set.apply(allocator, id, found.readiness(served)) catch return homes.distrust();
                     }
-                    for (homes.readies[0..homes.len]) |ready| {
-                        ready.through = read.through;
+                    for (homes.readies[0..homes.len], 0..) |ready, i| {
+                        if (read.targets) |targets| {
+                            std.debug.assert(targets.len == homes.len);
+                            ready.through = targets.stamps[i];
+                        }
                         ready.covered = read.covers;
                     }
                 },
                 .everything => |read| {
                     for (homes.readies[0..homes.len]) |ready| ready.covered = null;
                     if (read.reading.filling.failed) return;
-                    for (homes.readies[0..homes.len]) |ready| {
-                        ready.through = read.through;
+                    std.debug.assert(read.targets.len == homes.len);
+                    for (homes.readies[0..homes.len], 0..) |ready, i| {
+                        ready.through = read.targets.stamps[i];
                         ready.rebuilds += 1;
                     }
                 },
@@ -828,9 +840,8 @@ test "a batch reads only Sessions a write moved, and their Actions unless every 
     touched.add(.{ .session = "000006".*, .workspace = 1 });
     touched.mark(&"000001".*, .{ .actions = false });
     touched.mark(&"000003".*, .{ .actions = false });
-    var ready: Ready = .{ .through = 0 };
     var reading: Reading = .{};
-    const sessions = ready.scope(&reading, &ring, &touched).?;
+    const sessions = Ready.scope(0, &reading, &ring, &touched).?;
     try std.testing.expectEqual(@as(usize, 4), sessions.len);
     const known = reading.actions[0..sessions.len];
     const expected = [_]struct { id: change_ring.Id, actions: change_ring.Actions }{
@@ -928,7 +939,7 @@ test "a catch-up reads heads only for Sessions its commit did not hand over, and
         }
         var probe: QueueProbe = .{ .reading = &reading, .committed = &committed };
         reading.use(true);
-        var queued = Ready.queue(&reading, &probe, reading.sessions[0..cases.len], 7, &committed);
+        var queued = Ready.queue(&reading, &probe, reading.sessions[0..cases.len], onlyTarget(7), &committed);
         defer queued.discard();
         try std.testing.expectEqual(@as(usize, cases.len), queued.sessions.len);
         reading.expectCommitted();
@@ -975,7 +986,7 @@ test "a catch-up takes the Actions a commit bound from the commit and reads Acti
         committed.rows_moved = case.rows_moved;
         var probe: QueueProbe = .{ .reading = &reading, .committed = &committed };
         reading.use(true);
-        var queued = Ready.queue(&reading, &probe, reading.sessions[0..case.handed.len], 7, &committed);
+        var queued = Ready.queue(&reading, &probe, reading.sessions[0..case.handed.len], onlyTarget(7), &committed);
         defer queued.discard();
         try std.testing.expectEqual(case.action_batches, probe.action_batches);
         for (reading.sessions[0..case.handed.len], reading.found[0..case.handed.len], reading.actions[0..case.handed.len]) |*id, found, actions| {
@@ -1068,6 +1079,12 @@ fn onlyHome(ready: *Ready) Ready.Homes {
     return Ready.Homes.from(&.{ready});
 }
 
+fn onlyTarget(stamp: u64) Ready.Targets {
+    var targets: Ready.Targets = .{ .len = 1 };
+    targets.stamps[0] = stamp;
+    return targets;
+}
+
 test "interleaved readiness reads keep their own heads and Actions when settled in reverse" {
     const served = provider_route.builtIns(.endpoint);
     var first: Ready = .{ .through = 0 };
@@ -1084,8 +1101,8 @@ test "interleaved readiness reads keep their own heads and Actions when settled 
     var touched: change_ring.Touched = .{};
     touched.add(.{ .session = one, .workspace = 1, .moved = true });
     ring.record(1, &touched);
-    var catch_up = onlyHome(&first).catchUp(&a, &left, &served, &ring, null, null);
-    var stale = second.queueStale(&b, &right, two);
+    var catch_up = onlyHome(&first).catchUp(&a, &left, &served, &ring, null, null, onlyTarget(ring.newest));
+    var stale = Ready.queueStale(&b, &right, two);
     try left.head(one, 11);
     try right.head(two, 22);
     try left.action(one, 33);
@@ -1096,6 +1113,45 @@ test "interleaved readiness reads keep their own heads and Actions when settled 
     try std.testing.expect(first.current(1) and second.current(7));
     try PendingRows.expectPicks(&first, one, 11, 33);
     try PendingRows.expectPicks(&second, two, 22, 44);
+}
+
+test "a catch-up over two homes walks from the oldest home and moves each home to its own stamp" {
+    const served = provider_route.builtIns(.endpoint);
+    var first: Ready = .{ .through = 2 };
+    defer first.deinit();
+    var second: Ready = .{ .through = 5 };
+    defer second.deinit();
+    const homes = Ready.Homes.from(&.{ &first, &second });
+    var reading: Reading = .{};
+    var rows: PendingRows = .{};
+    const one = "s00001".*;
+    const two = "s00002".*;
+    var ring: change_ring.Ring = .{};
+    var touched: change_ring.Touched = .{};
+    touched.add(.{ .session = one, .workspace = 1, .moved = true });
+    ring.record(3, &touched);
+    touched = .{};
+    touched.add(.{ .session = two, .workspace = 1, .moved = true });
+    ring.record(6, &touched);
+    var targets: Ready.Targets = .{ .len = 2 };
+    targets.stamps[0] = 4;
+    targets.stamps[1] = 6;
+    var catch_up = homes.catchUp(&reading, &rows, &served, &ring, null, null, targets);
+    const read = catch_up.sessions;
+    try std.testing.expectEqual(@as(usize, 2), read.len);
+    var seen: [2]bool = .{ false, false };
+    for (read.reading.sessions[0..read.len]) |*id| {
+        if (std.mem.eql(u8, id, &one)) seen[0] = true;
+        if (std.mem.eql(u8, id, &two)) seen[1] = true;
+    }
+    try std.testing.expect(seen[0] and seen[1]);
+    try rows.head(one, 11);
+    try rows.head(two, 22);
+    try rows.action(one, 33);
+    try rows.action(two, 44);
+    try homes.settle(&catch_up, &served);
+    try std.testing.expectEqual(@as(?u64, 4), first.through);
+    try std.testing.expectEqual(@as(?u64, 6), second.through);
 }
 
 test "only a settled catch-up covers its commit's changes and a failed or discarded read leaves its destinations reusable" {
@@ -1110,7 +1166,7 @@ test "only a settled catch-up covers its commit's changes and a failed or discar
         var reading: Reading = .{};
         var rows: PendingRows = .{};
         ready.entering();
-        var queued = onlyHome(&ready).catchUp(&reading, &rows, &served, &ring, &touched, null);
+        var queued = onlyHome(&ready).catchUp(&reading, &rows, &served, &ring, &touched, null, onlyTarget(ring.newest));
         try rows.head("s00001".*, if (shape == .damaged) null else 1);
         try rows.action("s00001".*, 2);
         switch (shape) {
@@ -1125,10 +1181,10 @@ test "only a settled catch-up covers its commit's changes and a failed or discar
             .unsettled => 7,
         }), ready.through);
         if (shape == .damaged) {
-            var rebuild = onlyHome(&ready).catchUp(&reading, &rows, &served, &ring, null, null);
+            var rebuild = onlyHome(&ready).catchUp(&reading, &rows, &served, &ring, null, null, onlyTarget(ring.newest));
             try onlyHome(&ready).settle(&rebuild, &served);
         }
-        var next = ready.queueStale(&reading, &rows, "s00001".*);
+        var next = Ready.queueStale(&reading, &rows, "s00001".*);
         try rows.head("s00001".*, 3);
         try rows.action("s00001".*, 4);
         try onlyHome(&ready).settle(&next, &served);
