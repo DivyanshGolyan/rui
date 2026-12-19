@@ -751,11 +751,15 @@ pub const Store = struct {
         self.changes.unlock(self.io);
     }
 
-    fn recordCommit(self: *Store, generation: u64, touched: *const change_ring.Touched) void {
+    fn recordCommit(lane: *Lane, touched: *const change_ring.Touched) u64 {
+        const self = lane.host;
         const changes = self.lockChanges();
+        const generation = self.commit_generation.fetchAdd(1, .release) + 1;
         changes.record(generation, touched);
+        lane.written = @max(lane.written, generation);
         self.unlockChanges();
         if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
+        return generation;
     }
 
     pub fn settledGeneration(self: *const Store) u64 {
@@ -899,11 +903,14 @@ pub const Store = struct {
     }
 
     fn landedDurable(context: *anyopaque, generation: u64) void {
-        const self = Lane.fromContext(context).host;
+        const lane = Lane.fromContext(context);
+        const self = lane.host;
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        _ = self.lockChanges();
-        const moved = generation > owned.settled_generation.raw;
-        if (moved) owned.settled_generation.store(generation, .release);
+        const changes = self.lockChanges();
+        lane.covered = @max(lane.covered, generation);
+        const prefix = provenPrefix(changes.newest, &owned.lanes);
+        const moved = prefix > owned.settled_generation.raw;
+        if (moved) owned.settled_generation.store(prefix, .release);
         self.unlockChanges();
         if (!moved) return;
         if (self.commitSubscriber().load(.acquire)) |subscriber| subscriber.notify(subscriber.context);
@@ -951,8 +958,7 @@ pub const Store = struct {
             return;
         };
         lane.syncer.giveUpAsked();
-        const generation = self.commit_generation.fetchAdd(1, .release) + 1;
-        self.recordCommit(generation, &.{ .everything = true });
+        _ = Store.recordCommit(lane, &.{ .everything = true });
     }
 
     fn loss(self: *Store) *Loss {
@@ -1756,8 +1762,7 @@ pub const Store = struct {
         var crossings: session_list_read.RetryCrossings = .{};
         const next = try entry.finish(Ordinary.none, session_list_read.retryCrossings(&access, from, now, &crossings));
         if (crossings.touchedSessions()) |touched| {
-            const generation = self.commit_generation.fetchAdd(1, .release) + 1;
-            self.recordCommit(generation, &touched);
+            _ = Store.recordCommit(lane, &touched);
         }
         return .{ .generation = self.commitGeneration(), .next = next };
     }
@@ -3297,6 +3302,14 @@ pub const CommitSubscriber = struct {
     has_lines: ?*const fn (context: *anyopaque) bool = null,
 };
 
+fn provenPrefix(newest: u64, lanes: []const Lane) u64 {
+    var prefix = newest;
+    for (lanes) |candidate| {
+        if (candidate.written > candidate.covered) prefix = @min(prefix, candidate.covered);
+    }
+    return prefix;
+}
+
 pub const Lane = struct {
     host: *Store,
     index: u8,
@@ -3306,6 +3319,10 @@ pub const Lane = struct {
     ready: readiness_domain.Ready = .{},
     reading: readiness_domain.Reading = .{},
     hand_edits: readiness_domain.HandEdits = .{},
+    /// Latest Host commit generation this lane's writer recorded.
+    written: u64 = 0,
+    /// Greatest Host commit generation this lane's syncer has proven durable.
+    covered: u64 = 0,
     const batch: Queue.Batch = .{ .start = startBatch, .finish = finishBatch, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .settle = settleBatch };
 
     fn fromContext(context: *anyopaque) *Lane {
@@ -3770,10 +3787,9 @@ pub const Entry = struct {
         if (self.lane.engine.totalChanges() != self.changes and !reruns) {
             if (@import("builtin").is_test) if (untouchedForTesting(self.lane)) |id|
                 std.debug.panic("rows of Session {s} changed, but the entry point that changed them did not touch it", .{&id});
-            const generation = store.commit_generation.fetchAdd(1, .release) + 1;
+            const generation = Store.recordCommit(self.lane, &self.lane.shard.touched);
             store.identities().survey.kept = if (store.identities().survey.kept == .fresh) .ready else .none;
             self.lane.ready.recorded(generation, &self.lane.shard.touched);
-            store.recordCommit(generation, &self.lane.shard.touched);
         }
         self.trace.mark(.complete);
         if (@import("builtin").is_test) self.lane.hand_edits.left(self.lane.engine.totalChanges());
@@ -4400,6 +4416,31 @@ test "only the failed lane's connection can defer fencing or request a rewind" {
     const local: Entry = .{ .lane = storage.testingLane(), .trace = .none, .changes = 0, .borrowed = false };
     try std.testing.expectError(error.StoreConnectionLost, local.finish(Ordinary.none, lost));
     try std.testing.expect(storage.isFenced() and !storage.redoPending());
+}
+
+test "the published prefix stops at the oldest unproven lane write" {
+    const lane = struct {
+        fn at(index: u8, written: u64, covered: u64) Lane {
+            return .{ .host = undefined, .index = index, .engine = undefined, .syncer = undefined, .written = written, .covered = covered };
+        }
+    }.at;
+    const untouched = [_]Lane{lane(0, 0, 0)};
+    const proven_one = [_]Lane{lane(0, 5, 5)};
+    const behind_one = [_]Lane{lane(0, 6, 5)};
+    const a3_0_b5_5 = [_]Lane{ lane(0, 3, 0), lane(1, 5, 5) };
+    const a3_3_b5_5 = [_]Lane{ lane(0, 3, 3), lane(1, 5, 5) };
+    const a3_3_b5_4 = [_]Lane{ lane(0, 3, 3), lane(1, 5, 4) };
+    const a0_b4_2 = [_]Lane{ lane(0, 0, 0), lane(1, 4, 2) };
+    const cases = [_]struct { newest: u64, lanes: []const Lane, want: u64 }{
+        .{ .newest = 7, .lanes = &untouched, .want = 7 },
+        .{ .newest = 5, .lanes = &proven_one, .want = 5 },
+        .{ .newest = 6, .lanes = &behind_one, .want = 5 },
+        .{ .newest = 5, .lanes = &a3_0_b5_5, .want = 0 },
+        .{ .newest = 5, .lanes = &a3_3_b5_5, .want = 5 },
+        .{ .newest = 5, .lanes = &a3_3_b5_4, .want = 4 },
+        .{ .newest = 4, .lanes = &a0_b4_2, .want = 2 },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.want, provenPrefix(case.newest, case.lanes));
 }
 
 test "a ticket is decided by its own lane's syncer, so equal serials on two lanes never answer for each other" {
