@@ -861,7 +861,7 @@ test "child ending Message includes bounded provider report done answer and quie
                     try settleItemsForTesting(&storage, &tmp, model, &.{"{\"type\":\"message\",\"id\":\"answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"saved answer\"}]}"}, "saved answer");
                     if (ending == .deleted) {
                         const answer = try store_testing.queryU64(&storage, "SELECT outcome_content_id FROM turn WHERE turn_id=?1", .{model.turn_id});
-                        if (storage.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "UPDATE content SET head=NULL WHERE content_id=?1", .{answer});
+                        if (storage.kind() == .mysql) try store_testing.withoutForeignKeys(&storage, "UPDATE content SET head=NULL WHERE content_id=?1", .{answer});
                         try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{answer});
                         try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_mail WHERE kind='ending' AND delivered IS NULL", .{}));
                     }
@@ -1055,7 +1055,7 @@ test "configure parent inherits binding without a task, uses the create round bu
             try child.configuration.parent.value.set(parent.slice());
             var meter: RoundMeter = .{ .storage = &storage };
             if (!case.rerun) meter.start();
-            const reconnects_before = if (case.rerun) storage.engine.mysql.state.testing_shape.reconnects else 0;
+            const reconnects_before = if (case.rerun) store_testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects else 0;
             const result = try storage.configure(&child, .{});
             try std.testing.expect(result == .accepted);
             if (!case.rerun) {
@@ -1064,7 +1064,7 @@ test "configure parent inherits binding without a task, uses the create round bu
                 try std.testing.expectEqual(@as(u32, 16), measured.rounds);
                 if (case.engine == .mysql) try std.testing.expectEqual(measured.shape.expected(), measured.shape.queries);
             } else {
-                try std.testing.expect(storage.engine.mysql.state.testing_shape.reconnects > reconnects_before);
+                try std.testing.expect(store_testing.engineOf(storage.testingLane()).mysql.state.testing_shape.reconnects > reconnects_before);
             }
             const session = result.accepted.session;
             const configured = try storage.inspectSessionForTesting(session.slice());

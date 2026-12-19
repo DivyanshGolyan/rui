@@ -38,7 +38,7 @@ test "an engine OutOfMemory under configure, a skills reload or a catalog read a
             try settleCallsForTesting(&storage, &tmp, model, "engine-oom-calls", &calls);
             break :binding (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action.binding;
         } else undefined;
-        const cache = &storage.engine.sqlite.statements;
+        const cache = &store_testing.engineOf(storage.testingLane()).sqlite.statements;
         var cached: [512][*:0]const u8 = undefined;
         var count: usize = 0;
         for (cache.slots) |slot| if (slot.sql) |sql| if (std.mem.indexOf(u8, std.mem.span(sql), "temp.") == null) {

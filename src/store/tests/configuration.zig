@@ -1830,8 +1830,8 @@ test "configuration enforces selected connection model policy and replays its an
 test "Store failure diagnostics retain stage and error without changing replies or cleanup" {
     const FailedBatch = struct {
         fn run(lane: *store_core.Lane, accepted: configuration_domain.AcceptedConfiguration) configuration_domain.ConfigureReply {
-            const storage = lane.host;
-            storage.shard().batch = .lost;
+            var executor: store_core.BatchExecutor = .{ .lane = lane };
+            executor.apply(.lost);
             return .{ .accepted = accepted };
         }
     };
@@ -1862,10 +1862,10 @@ test "Store failure diagnostics retain stage and error without changing replies 
             };
             try std.testing.expect(reply == .infrastructure_failure);
             try std.testing.expect(storage.isFenced());
-            try std.testing.expect(storage.shard().batch == .none);
-            try std.testing.expectEqual(@as(usize, 0), storage.shard().transaction.admitted_len);
-            try std.testing.expectEqual(@as(u64, 0), storage.shard().transaction.second);
-            try std.testing.expect(!storage.engine.inTransaction());
+            try std.testing.expect(storage.testingLane().shard.batch == .none);
+            try std.testing.expectEqual(@as(usize, 0), storage.testingLane().shard.transaction.admitted_len);
+            try std.testing.expectEqual(@as(u64, 0), storage.testingLane().shard.transaction.second);
+            try std.testing.expect(!store_testing.engineOf(storage.testingLane()).inTransaction());
             var bytes: [256]u8 = undefined;
             const count = try output.readPositional(std.testing.io, &.{&bytes}, 0);
             const expected = if (suppressed) "" else switch (stage) {

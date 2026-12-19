@@ -25,7 +25,7 @@ test "runtime catalog read failures never fall back and fence only engine failur
             try std.testing.expectEqual(@as(usize, 1), selected.len);
             try std.testing.expectEqualStrings("read-kept", selected[0].id);
         } else try std.testing.expect(selected.ptr == @import("../../model_catalog.zig").shipped.ptr);
-        const cache = &storage.engine.sqlite.statements;
+        const cache = &store_testing.engineOf(storage.testingLane()).sqlite.statements;
         const selected_sql = for (cache.slots) |slot| {
             if (slot.sql) |sql| if (std.mem.indexOf(u8, std.mem.span(sql), "LEFT JOIN model_fact") != null) break sql;
         } else return error.TestUnexpectedResult;
