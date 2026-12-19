@@ -998,21 +998,26 @@ test "a commit whose catch-up covered its own changes moves the ready set past t
     controlled.mark(&"s00001".*, .{ .controlled = true });
     var controlled_all = covered;
     controlled_all.mark(null, .{ .controlled = true });
-    const Case = struct { through: ?u64, covered: ?change_ring.Touched, generation: u64, recorded: *const change_ring.Touched, after: ?u64 };
+    const Case = struct { through: ?u64, covered: ?change_ring.Touched, generation: u64, previous: u64, recorded: *const change_ring.Touched, after: ?u64 };
     const cases = [_]Case{
-        .{ .through = 7, .covered = covered, .generation = 8, .recorded = &covered, .after = 8 },
-        .{ .through = 7, .covered = covered, .generation = 9, .recorded = &covered, .after = 7 },
-        .{ .through = 7, .covered = covered, .generation = 8, .recorded = &other, .after = 7 },
-        .{ .through = 7, .covered = covered, .generation = 8, .recorded = &grown, .after = 7 },
-        .{ .through = 7, .covered = covered, .generation = 8, .recorded = &messaged, .after = 7 },
-        .{ .through = 7, .covered = covered, .generation = 8, .recorded = &controlled, .after = 7 },
-        .{ .through = 7, .covered = covered, .generation = 8, .recorded = &controlled_all, .after = 7 },
-        .{ .through = 7, .covered = null, .generation = 8, .recorded = &covered, .after = 7 },
-        .{ .through = null, .covered = covered, .generation = 8, .recorded = &covered, .after = null },
+        .{ .through = 7, .covered = covered, .generation = 8, .previous = 7, .recorded = &covered, .after = 8 },
+        .{ .through = 7, .covered = covered, .generation = 9, .previous = 8, .recorded = &covered, .after = 7 },
+        .{ .through = 7, .covered = covered, .generation = 8, .previous = 7, .recorded = &other, .after = 7 },
+        .{ .through = 7, .covered = covered, .generation = 8, .previous = 7, .recorded = &grown, .after = 7 },
+        .{ .through = 7, .covered = covered, .generation = 8, .previous = 7, .recorded = &messaged, .after = 7 },
+        .{ .through = 7, .covered = covered, .generation = 8, .previous = 7, .recorded = &controlled, .after = 7 },
+        .{ .through = 7, .covered = covered, .generation = 8, .previous = 7, .recorded = &controlled_all, .after = 7 },
+        .{ .through = 7, .covered = null, .generation = 8, .previous = 7, .recorded = &covered, .after = 7 },
+        .{ .through = null, .covered = covered, .generation = 8, .previous = 7, .recorded = &covered, .after = null },
+        .{ .through = 7, .covered = covered, .generation = 12, .previous = 7, .recorded = &covered, .after = 12 },
+        .{ .through = 5, .covered = covered, .generation = 12, .previous = 7, .recorded = &covered, .after = 5 },
+        .{ .through = 7, .covered = covered, .generation = 12, .previous = 7, .recorded = &other, .after = 7 },
+        .{ .through = 7, .covered = null, .generation = 12, .previous = 7, .recorded = &covered, .after = 7 },
+        .{ .through = null, .covered = covered, .generation = 12, .previous = 7, .recorded = &covered, .after = null },
     };
     for (cases) |case| {
         var ready: Ready = .{ .through = case.through, .covered = case.covered };
-        ready.recorded(case.generation - 1, case.generation, case.recorded);
+        ready.recorded(case.previous, case.generation, case.recorded);
         try std.testing.expectEqual(case.after, ready.through);
         try std.testing.expectEqual(@as(?change_ring.Touched, null), ready.covered);
     }
