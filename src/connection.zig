@@ -384,7 +384,15 @@ pub const Resolved = struct {
 };
 
 pub fn resolve(c: *const Connection, model: ModelFacts, buffer: []u8) error{ AmbiguousFormat, NoSpaceLeft, InvalidBaseUrl }!Resolved {
-    const endpoint = choose(c, model) orelse return error.AmbiguousFormat;
+    return resolveEndpoint(c, choose(c, model), buffer);
+}
+
+pub fn resolveOnly(c: *const Connection, buffer: []u8) error{ AmbiguousFormat, NoSpaceLeft, InvalidBaseUrl }!Resolved {
+    return resolveEndpoint(c, c.only(), buffer);
+}
+
+fn resolveEndpoint(c: *const Connection, selected: ?Endpoint, buffer: []u8) error{ AmbiguousFormat, NoSpaceLeft, InvalidBaseUrl }!Resolved {
+    const endpoint = selected orelse return error.AmbiguousFormat;
     return .{
         .family = endpoint.family,
         .codec = endpoint.dialect,
@@ -405,8 +413,7 @@ fn choose(c: *const Connection, model: ModelFacts) ?Endpoint {
     if (model.native_family) |native| {
         if (c.endpointFor(native)) |endpoint| return endpoint;
     }
-    if (c.formats.len == 1) return c.formats[0];
-    return null;
+    return c.only();
 }
 
 fn covers(models: Match, model: ModelFacts, family: Family) bool {
@@ -1234,6 +1241,26 @@ test "resolve uses the model's own family when this connection speaks it" {
     const gpt = try resolve(&connection, .{ .id = "gpt-5.1", .native_family = .responses }, &buffer);
     try std.testing.expectEqual(Family.responses, gpt.family);
     try std.testing.expectEqual(Codec.@"openai-responses/2", gpt.codec);
+}
+
+test "resolveOnly preserves a custom messages path and refuses model-dependent routing" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var connection = try testOk(arena.allocator(), base_document);
+    const responses = connection.formats[0];
+    const messages: Endpoint = .{ .family = .messages, .dialect = .@"anthropic-messages/1", .path = "/custom/messages", .web_search = false };
+    connection.formats = &.{messages};
+    var buffer: [256]u8 = undefined;
+    const served = try resolveOnly(&connection, &buffer);
+    try std.testing.expectEqual(Family.messages, served.family);
+    try std.testing.expectEqual(messages.dialect, served.codec);
+    try std.testing.expectEqualStrings("https://gateway.example/v1/custom/messages", served.url);
+    try std.testing.expectError(error.NoSpaceLeft, resolveOnly(&connection, buffer[0..1]));
+
+    connection.formats = &.{ messages, responses };
+    try std.testing.expectError(error.AmbiguousFormat, resolveOnly(&connection, &buffer));
+    const routed = try resolve(&connection, .{ .id = "example", .native_family = .responses }, &buffer);
+    try std.testing.expectEqual(Family.responses, routed.family);
 }
 
 test "resolve uses the only family a connection speaks, for any model" {
