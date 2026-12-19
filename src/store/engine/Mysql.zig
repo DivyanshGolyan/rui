@@ -21,6 +21,7 @@ const Failure = engine.Failure;
 const allocator = std.heap.page_allocator;
 const is_test = @import("builtin").is_test;
 const track_groups = metrics.enabled or is_test;
+const hold_groups = @import("build_options").store_hold_groups;
 
 pub const QueryShape = struct {
     controls: u64 = 0,
@@ -940,7 +941,7 @@ pub fn queueCommit(self: *Mysql) Failure!void {
 }
 
 pub inline fn noteCommitCause(self: *Mysql, offer: ?write_batch.Group, forced: write_batch.CommitCause) void {
-    if (track_groups) self.state.group.cause = if (offer) |facts| write_batch.barrier(facts).? else forced;
+    if (track_groups) self.state.group.cause = if (offer) |facts| write_batch.barrier(facts) orelse (if (hold_groups) unreachable else .standalone) else forced;
 }
 
 pub fn commitArmed(self: *const Mysql) bool {
