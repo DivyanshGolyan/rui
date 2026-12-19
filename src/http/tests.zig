@@ -1293,6 +1293,33 @@ test "EXR-121 an HTTP/1.1 response reaches the receiver under every framing, and
     }
 }
 
+test "HTTP/1.1 response completion requires full framing or a clean end for a close-delimited body" {
+    const Row = struct { body: []const u8, clean: http.Cause, abrupt: http.Cause };
+    const rows = [_]Row{
+        .{ .body = "\r\nok", .clean = .complete, .abrupt = .connection_lost },
+        .{ .body = "Content-Length: 2\r\n\r\nok", .clean = .complete, .abrupt = .complete },
+        .{ .body = "Content-Length: 3\r\n\r\nok", .clean = .connection_lost, .abrupt = .connection_lost },
+        .{ .body = "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n", .clean = .complete, .abrupt = .complete },
+        .{ .body = "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n", .clean = .connection_lost, .abrupt = .connection_lost },
+    };
+    for (rows) |row| {
+        const reply = try std.mem.concat(std.testing.allocator, u8, &.{ "HTTP/1.1 200 OK\r\nConnection: close\r\n", row.body });
+        defer std.testing.allocator.free(reply);
+        for ([_]bool{ false, true }) |abrupt| {
+            const harness = try Harness.create(.{ .peer = .{ .tls = .http1, .http1_reply = reply, .omit_close_notify = abrupt } });
+            defer harness.destroy();
+            var stream: http.Stream = .idle;
+            var sink: [8]u8 = undefined;
+            try harness.launch(&stream, bytesRequest(harness.endpoint, "1", &sink));
+            try harness.runUntilFinished(1);
+            const end = try harness.collect(&stream);
+            defer stream.deinit();
+            try std.testing.expectEqualStrings("ok", sink[0..@intCast(stream.responseLength())]);
+            try std.testing.expectEqual(http.End{ .cause = if (abrupt) row.abrupt else row.clean, .request_sent = true }, end);
+        }
+    }
+}
+
 test "EXR-122 a cancelled HTTP/1.1 exchange closes its connection" {
     const partial_replies = [_][]const u8{
         "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf",

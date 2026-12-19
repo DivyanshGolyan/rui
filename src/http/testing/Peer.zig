@@ -30,6 +30,7 @@ pub const Options = struct {
     untrusted_issuer: bool = false,
     url_host: []const u8 = "127.0.0.1",
     max_concurrent_streams: u32 = 100,
+    omit_close_notify: bool = false,
     http1_reply: ?[]const u8 = null,
     ignore_ping: bool = false,
     data_chunk_bytes: usize = 0,
@@ -344,7 +345,12 @@ fn serveHttp1(self: *Peer, connection: *Connection, bytes: []const u8) void {
         connection.inbox.shrinkRetainingCapacity(rest.len);
         if (!is_preface) self.seen.requests += 1;
         if (!self.sendAll(connection, reply)) return;
-        if (replyCloses(reply)) return self.closeConnection(connection);
+        if (replyCloses(reply)) {
+            if (!self.options.omit_close_notify) {
+                if (connection.ssl) |ssl| _ = openssl.SSL_shutdown(ssl);
+            }
+            return self.closeConnection(connection);
+        }
     }
 }
 

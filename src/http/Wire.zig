@@ -13,7 +13,7 @@ serial: u64,
 faults: if (builtin.is_test) ?*Faults else void,
 received: u64 = 0,
 
-pub const Transfer = union(enum) { bytes: usize, again, closed };
+pub const Transfer = union(enum) { bytes: usize, again, closed: tls.Closure };
 
 pub const closed_wire: Wire = .{ .socket = -1, .ssl = null, .wants_write = false, .serial = 0, .faults = if (builtin.is_test) null else {} };
 
@@ -42,7 +42,7 @@ fn withFaults(self: *Wire, comptime direction: Faults.Direction, bytes: anytype,
     const allowed = switch (faults.admit(self.serial, direction, bytes.len, self.ssl != null)) {
         .pass => |count| count,
         .again => return .again,
-        .closed => return .closed,
+        .closed => return .{ .closed = .failed },
     };
     const result = transfer(self, bytes[0..allowed]);
     if (result == .bytes) faults.moved(self.serial, direction, result.bytes);
@@ -56,17 +56,17 @@ fn readSocket(self: *Wire, buffer: []u8) Transfer {
         return switch (status) {
             .bytes => |count| .{ .bytes = count },
             .want_read, .want_write => .again,
-            .closed => .closed,
+            .closed => |reason| .{ .closed = reason },
         };
     }
     while (true) {
         const read = std.c.recv(self.socket, buffer.ptr, buffer.len, 0);
         if (read > 0) return .{ .bytes = @intCast(read) };
-        if (read == 0) return .closed;
+        if (read == 0) return .{ .closed = .eof };
         switch (std.posix.errno(read)) {
             .AGAIN => return .again,
             .INTR => continue,
-            else => return .closed,
+            else => return .{ .closed = .failed },
         }
     }
 }
@@ -75,7 +75,7 @@ fn writeSocket(self: *Wire, bytes: []const u8) Transfer {
     if (self.ssl) |ssl| return switch (tls.write(ssl, bytes)) {
         .bytes => |count| .{ .bytes = count },
         .want_read, .want_write => .again,
-        .closed => .closed,
+        .closed => |reason| .{ .closed = reason },
     };
     while (true) {
         const sent = std.c.send(self.socket, bytes.ptr, bytes.len, socket_os.send_flags);
@@ -83,7 +83,20 @@ fn writeSocket(self: *Wire, bytes: []const u8) Transfer {
         switch (std.posix.errno(sent)) {
             .AGAIN => return .again,
             .INTR => continue,
-            else => return .closed,
+            else => return .{ .closed = .failed },
         }
     }
+}
+
+test "cleartext reads distinguish peer EOF from socket failure" {
+    var sockets: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sockets));
+    defer _ = std.c.close(sockets[0]);
+    _ = std.c.close(sockets[1]);
+
+    var wire = closed_wire;
+    var buffer: [1]u8 = undefined;
+    try std.testing.expectEqual(Transfer{ .closed = .failed }, wire.readSome(&buffer));
+    wire.socket = sockets[0];
+    try std.testing.expectEqual(Transfer{ .closed = .eof }, wire.readSome(&buffer));
 }
