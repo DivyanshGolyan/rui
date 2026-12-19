@@ -3598,8 +3598,9 @@ test "retry admission takes the same due calls from the ready set and from the s
                 var storage: Store = undefined;
                 try store_testing.testingStore(store_case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
-                const sessions = ready_set.max_due_picks + 4;
                 const displaced = 2;
+                const after_active = displaced + 1 + model_admission_domain.retry_admission_page_rows;
+                const sessions = after_active + ready_set.max_due_picks;
                 var operations: [sessions]u64 = undefined;
                 for (&operations, 0..) |*operation, index| {
                     var key_buffer: [32]u8 = undefined;
@@ -3616,12 +3617,14 @@ test "retry admission takes the same due calls from the ready set and from the s
                 const future = std.math.maxInt(i63);
                 for (operations, 0..) |operation, index| {
                     const due: u64 = switch (index) {
-                        0, 1 => future,
+                        0 => future - 1,
+                        1 => future,
                         displaced => 0,
                         else => 1 + (sessions - index),
                     };
                     try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=?2,attempt_at=CASE WHEN ?2=0 THEN 1 END,retry_scheduled_at=CASE WHEN ?2>0 THEN 1 END WHERE operation_id=?1", .{ operation, due });
                 }
+                try store_testing.exec(&storage, "UPDATE model_call SET attempt_ordinal=?1 WHERE operation_id=?2", .{ retry_policy.maximum_attempts, operations[0] });
                 storage.testingLane().ready.distrust();
                 if (!cold) _ = try storage.dispatchWork(false, .fromFree(1, true));
                 const Running = struct {
@@ -3637,33 +3640,32 @@ test "retry admission takes the same due calls from the ready set and from the s
                     }
                 };
                 var held: Running = .{};
-                held.add(operations[3]);
-                var running: ActiveOperationFilter = .{ .context = &held, .containsFn = Running.contains, .maximum_exclusions = 1 };
+                held.add(operations[1]);
+                for (operations[displaced + 1 .. after_active]) |id| held.add(id);
+                var running: ActiveOperationFilter = .{ .context = &held, .containsFn = Running.contains, .maximum_exclusions = held.len };
                 var out: [ready_set.max_due_picks + 2]model_admission_domain.AttemptAdmission = undefined;
                 var scheduled: ?u64 = null;
+                try std.testing.expectEqual(!cold, storage.testingLane().current());
                 const first = try storage.admitRetries(running, .{}, &scheduled, out[0..ready_set.max_due_picks]);
                 try std.testing.expectEqual(@as(usize, ready_set.max_due_picks), first);
                 try std.testing.expectEqual(@as(?u64, future), scheduled);
-                var admitted: [sessions]bool = @splat(false);
-                for (out[0..first]) |admission| {
-                    const index = std.mem.indexOfScalar(u64, &operations, admission.permit.binding.operation_id).?;
-                    try std.testing.expect(!admitted[index]);
-                    admitted[index] = true;
+                for (out[0..first], 0..) |admission, i| {
+                    const index = if (i == 0) displaced else after_active + i - 1;
+                    try std.testing.expectEqual(operations[index], admission.permit.binding.operation_id);
                     try std.testing.expectEqual(@as(u64, 2), admission.permit.binding.attempt_ordinal);
                 }
-                try std.testing.expectEqual(operations[displaced], out[0].permit.binding.operation_id);
                 for (out[0..first]) |admission| held.add(admission.permit.binding.operation_id);
                 running.maximum_exclusions = held.len;
-                try std.testing.expect(!admitted[0] and !admitted[1] and !admitted[3]);
                 if (cold) storage.testingLane().ready.distrust();
                 const second = try storage.admitRetries(running, .{}, null, &out);
                 try std.testing.expectEqual(@as(usize, 1), second);
-                const last = std.mem.indexOfScalar(u64, &operations, out[0].permit.binding.operation_id).?;
-                try std.testing.expect(!admitted[last] and last > 3);
+                try std.testing.expectEqual(operations[sessions - 1], out[0].permit.binding.operation_id);
                 held.add(out[0].permit.binding.operation_id);
                 running.maximum_exclusions = held.len;
                 if (cold) storage.testingLane().ready.distrust();
-                try std.testing.expectEqual(@as(usize, 0), try storage.admitRetries(running, .{}, null, &out));
+                scheduled = null;
+                try std.testing.expectEqual(@as(usize, 0), try storage.admitRetries(running, .{}, &scheduled, &out));
+                try std.testing.expectEqual(@as(?u64, future), scheduled);
             }
         }
     }.run);
