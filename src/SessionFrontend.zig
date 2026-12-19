@@ -2274,10 +2274,7 @@ test "App Session approval routing gives the draft editor first refusal for sing
         } else {
             try std.testing.expectEqualStrings(draft.text, self.input.composition().bytes);
             try std.testing.expectEqual(draft.cursor, self.input.composition().cursor);
-            if (case.key == .delete_next) {
-                try std.testing.expectEqual(@as(?Outcome, .detached), held.left);
-                continue;
-            }
+            try std.testing.expectEqual(@as(?Outcome, null), held.left);
             const highlight: ConsentPolicy.Choice = if (case.key == .right) .deny else .allow_once;
             try std.testing.expectEqual(highlight, self.app_consent.highlight);
         }
