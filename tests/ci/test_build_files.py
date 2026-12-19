@@ -122,6 +122,17 @@ class UnitRootRegistryTest(unittest.TestCase):
         self.assertIn(("test-store", "all"), changed["unit-store-store_tests"])
         self.assertIn(("test", "all"), changed["unit-native-tests"])
 
+    def test_probe_moves_with_its_source_and_gate_without_becoming_a_test_runner(self):
+        from select_tests import unit_gate_sources
+        runners = build_files.unit_roots(self.root)
+        self.change("build/unit.zig", "src/signal_stack_probe.zig", "src/new_probe.zig")
+        self.change("build/unit.zig", ".native, .filtered, .signal_probe,", ".native, .filtered,")
+        self.change("build/unit.zig", ".store, .filtered }", ".store, .filtered, .signal_probe }")
+        gates = unit_gate_sources(self.root)
+        self.assertEqual([gate for gate, sources in gates.items() if "src/new_probe.zig" in sources], ["test-store"])
+        self.assertFalse(any("src/signal_stack_probe.zig" in sources for sources in gates.values()))
+        self.assertEqual(build_files.unit_roots(self.root), runners)
+
     def test_unknown_composition_and_group_syntax_is_refused(self):
         path = self.root / "build/unit.zig"
         original = path.read_text()

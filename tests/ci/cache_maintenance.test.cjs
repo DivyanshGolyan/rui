@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const {createHash} = require('node:crypto');
 const {execFileSync} = require('node:child_process');
 const {existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} = require('node:fs');
 const {tmpdir} = require('node:os');
@@ -925,6 +926,10 @@ test('selected checks only restore the Actionlint cache published by main', () =
   assert.match(restore, /uses: actions\/cache\/restore@/);
   assert.match(save, /uses: actions\/cache\/save@/);
   const key = restore.match(/key: (.+)/)[1];
+  const script = '.github/scripts/install-actionlint.sh';
+  const pin = readFileSync(`${__dirname}/../../${script}`, 'utf8');
+  const cacheKey = source => key.replace(`\${{ hashFiles('${script}') }}`, createHash('sha256').update(source).digest('hex'));
+  assert.notEqual(cacheKey(pin), cacheKey(pin.replace(/[0-9a-f]{64}/, '0'.repeat(64))), 'changing the verified digest must rotate the key');
   for (const name of ['policy', 'pr_linux']) {
     const steps = linter(check[name]);
     assert.equal(steps.length, 1, name);

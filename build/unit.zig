@@ -13,7 +13,7 @@ pub const UnitRoot = struct {
     filter: ?[]const u8 = null,
     filtered_only: bool = false,
 
-    pub const Id = enum { native, store, filtered, deadline, logic, parser_seed, parser_llvm, http, pg, mysql, native_pair };
+    pub const Id = enum { native, store, filtered, deadline, logic, parser_seed, parser_llvm, http, pg, mysql, native_pair, signal_probe, renderer_probe };
 };
 
 pub const roots = [_]UnitRoot{
@@ -29,6 +29,17 @@ pub const roots = [_]UnitRoot{
     .{ .id = .mysql, .name = "rui-mysql-wire-test", .source = "tests/integration/mysql_wire_test.zig", .target = "mysql-wire-integration" },
 };
 
+pub const Probe = struct { id: UnitRoot.Id, source: []const u8 };
+pub const probes = [_]Probe{
+    .{ .id = .signal_probe, .source = "src/signal_stack_probe.zig" },
+    .{ .id = .renderer_probe, .source = "tests/integration/answer_renderer_allocation.zig" },
+};
+
+fn probeSource(comptime id: UnitRoot.Id) []const u8 {
+    inline for (probes) |probe| if (probe.id == id) return probe.source;
+    @compileError("Unregistered unit probe");
+}
+
 pub const UnitGroup = struct { id: UnitRoot.Id, roots: []const UnitRoot.Id, filtered: UnitRoot.Id };
 pub const groups = [_]UnitGroup{
     .{ .id = .native_pair, .roots = &.{ .native, .store }, .filtered = .filtered },
@@ -37,11 +48,11 @@ pub const groups = [_]UnitGroup{
 pub const Part = enum { all, execution, callers };
 pub const Composition = struct { gate: []const u8, items: []const UnitRoot.Id, parts: []const Part };
 pub const compositions = [_]Composition{
-    .{ .gate = "test-native", .items = &.{ .native, .filtered }, .parts = &.{.all} },
+    .{ .gate = "test-native", .items = &.{ .native, .filtered, .signal_probe, .renderer_probe }, .parts = &.{.all} },
     .{ .gate = "test-store", .items = &.{ .store, .filtered }, .parts = &.{.all} },
-    .{ .gate = "test", .items = &.{.native_pair}, .parts = &.{.all} },
+    .{ .gate = "test", .items = &.{ .native_pair, .signal_probe, .renderer_probe }, .parts = &.{.all} },
     .{ .gate = "test-full", .items = &.{.deadline}, .parts = &.{.all} },
-    .{ .gate = "test-logic", .items = &.{ .logic, .parser_seed }, .parts = &.{.all} },
+    .{ .gate = "test-logic", .items = &.{ .logic, .parser_seed, .renderer_probe }, .parts = &.{.all} },
     .{ .gate = "test-logic-only", .items = &.{.logic}, .parts = &.{.all} },
     .{ .gate = "fuzz-parsers", .items = &.{.parser_llvm}, .parts = &.{.all} },
     .{ .gate = "test-http", .items = &.{.http}, .parts = &.{.all} },
@@ -320,7 +331,7 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
         .name = "rui-answer-renderer-allocation-test",
         .use_llvm = test_actor_llvm,
         .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/integration/answer_renderer_allocation.zig"),
+            .root_source_file = b.path(probeSource(.renderer_probe)),
             .target = target,
             .optimize = .ReleaseSafe,
         }),
@@ -336,12 +347,10 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
     answer_renderer.addImport("terminal_unicode", terminal.module("unicode"));
     renderer_allocation.root_module.addImport("AnswerRenderer", answer_renderer);
     const run_renderer_allocation = ci.run(renderer_allocation);
-    logic_test_step.dependOn(&run_renderer_allocation.step);
-    test_step.dependOn(&run_renderer_allocation.step);
-    native_step.dependOn(&run_renderer_allocation.step);
+    runs.set(.renderer_probe, &run_renderer_allocation.step);
 
     const signal_stack_probe_root = b.createModule(.{
-        .root_source_file = b.path("src/signal_stack_probe.zig"),
+        .root_source_file = b.path(probeSource(.signal_probe)),
         .target = target,
         .optimize = .ReleaseSafe,
     });
@@ -352,8 +361,7 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
         .root_module = signal_stack_probe_root,
     }));
     signal_stack_probe.has_side_effects = true;
-    test_step.dependOn(&signal_stack_probe.step);
-    native_step.dependOn(&signal_stack_probe.step);
+    runs.set(.signal_probe, &signal_stack_probe.step);
 
     const run_os_tests = ci.run(b.addTest(.{
         .name = "unit-os",

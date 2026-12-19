@@ -3466,6 +3466,46 @@ test "direct and deferred Bash admissions preserve the same input and never rela
     }.run);
 }
 
+test "an uncertain-action recovery that picks a call homed on another lane hands it to that lane and writes nothing" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            var opened = true;
+            defer if (opened) storage.close() catch unreachable;
+            const session = try store_testing.configureTestSessionHomedOn(&storage, 1, 2, "route");
+            try submitTestMessage(&storage, &tmp, "input", "message", session.slice(), "run");
+            const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const available = action_domain.Capacity.fromFree(1, false);
+            _ = try storage.dispatchWork(false, available);
+            var input: action_domain.ActionExecutionInput = undefined;
+            const admission = (try shared_fixtures.settleLaunchCall(&storage, &tmp, model, available, .{}, &input, false)) orelse return error.TestUnexpectedResult;
+            try std.testing.expect(try storage.nextAction(.bash, available) == null);
+            try storage.close();
+            opened = false;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            opened = true;
+            const lane = storage.testingLane();
+            lane.count = 2;
+            defer lane.count = 1;
+            const pass = try storage.recoverUncertainPassForTesting(.empty());
+            try std.testing.expect(pass == .routed);
+            try std.testing.expect(std.mem.eql(u8, &pass.routed, session.slice()[0..6]));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NULL", .{admission.permit.binding.action_id}));
+            try std.testing.expectError(error.SessionOutsideLane, storage.recoverOneUncertainAction(.empty()));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NULL", .{admission.permit.binding.action_id}));
+            try std.testing.expect(!storage.isFenced());
+            lane.count = 1;
+            try std.testing.expect(try storage.recoverOneUncertainAction(.empty()));
+            try std.testing.expect(!try storage.recoverOneUncertainAction(.empty()));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND attempt_ordinal=1 AND resolution_code='indeterminate'", .{admission.permit.binding.action_id}));
+        }
+    }.run);
+}
+
 test "a cold Bash survey hands a call homed on another lane to that lane" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

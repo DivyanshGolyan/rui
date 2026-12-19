@@ -39,6 +39,7 @@ Its start-only `configuration` member reports the resolved provider, model and e
 Without a compatible saved override, the client prefers its product effort, then the model's lowest catalog effort, or null when the listed model has no efforts.
 An unlisted model keeps a saved effort or the product effort; any explicit effort word is passed through for the provider to accept or refuse.
 `persistent` is the exception: it lets one turn reason for up to 24 hours, and Rui accepts it only for the models it has reviewed for persistent reasoning (gpt-6.3-astra) on an `openai` or `codex` connection, refusing it elsewhere with `unsupported_reasoning_effort`.
+Select `persistent` when creating the Session. Switching to or from it returns `effort_requires_new_session`, even before the first Message. Other efforts remain adjustable.
 An ID is exactly six random lowercase Crockford base32 characters (`0123456789abcdefghjkmnpqrstvwxyz`), such as `k7m2qx`.
 For an ordinary new Session, omitted creation settings come from the current directory and your saved defaults.
 

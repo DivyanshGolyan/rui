@@ -35,6 +35,10 @@ pub const CheckState = union(enum) { check_run: RunState, commit_status: CommitS
 pub const observation_page_size = @import("github_rest_link.zig").page_size;
 pub const observation_page_limit = 10;
 
+pub fn validatePage(page: u8) !void {
+    if (page == 0 or page > observation_page_limit) return error.InvalidPage;
+}
+
 pub const Check = struct {
     id: u64,
     state: CheckState,

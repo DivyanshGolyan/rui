@@ -1,4 +1,5 @@
 const std = @import("std");
+const grant = @import("oauth/grant.zig");
 const provider_name = @import("provider_name.zig");
 const endpoint_value = @import("endpoint_value.zig");
 const url = @import("url");
@@ -289,7 +290,7 @@ pub fn validate(c: *const Connection, host_field: HostField) ?Refusal {
         .@"openai-device", .key, .none => {},
     }
     switch (c.credential) {
-        .oauth => |oauth| if (!scopeListed(oauth.scopes, oauth.required_scope)) return refusal(.scope_not_granted, "required_scope"),
+        .oauth => |oauth| if (!grant.contains(oauth.scopes, oauth.required_scope)) return refusal(.scope_not_granted, "required_scope"),
         .@"openai-device", .key, .none => {},
     }
     if (c.credential.audience()) |audience| {
@@ -319,14 +320,6 @@ pub fn validate(c: *const Connection, host_field: HostField) ?Refusal {
         }
     }
     return null;
-}
-
-fn scopeListed(scopes: []const u8, required: []const u8) bool {
-    var words = std.mem.tokenizeScalar(u8, scopes, ' ');
-    while (words.next()) |word| {
-        if (std.mem.eql(u8, word, required)) return true;
-    }
-    return false;
 }
 
 fn credentialHeader(credential: Credential) ?[]const u8 {
@@ -391,7 +384,15 @@ pub const Resolved = struct {
 };
 
 pub fn resolve(c: *const Connection, model: ModelFacts, buffer: []u8) error{ AmbiguousFormat, NoSpaceLeft, InvalidBaseUrl }!Resolved {
-    const endpoint = choose(c, model) orelse return error.AmbiguousFormat;
+    return resolveEndpoint(c, choose(c, model), buffer);
+}
+
+pub fn resolveOnly(c: *const Connection, buffer: []u8) error{ AmbiguousFormat, NoSpaceLeft, InvalidBaseUrl }!Resolved {
+    return resolveEndpoint(c, c.only(), buffer);
+}
+
+fn resolveEndpoint(c: *const Connection, selected: ?Endpoint, buffer: []u8) error{ AmbiguousFormat, NoSpaceLeft, InvalidBaseUrl }!Resolved {
+    const endpoint = selected orelse return error.AmbiguousFormat;
     return .{
         .family = endpoint.family,
         .codec = endpoint.dialect,
@@ -412,8 +413,7 @@ fn choose(c: *const Connection, model: ModelFacts) ?Endpoint {
     if (model.native_family) |native| {
         if (c.endpointFor(native)) |endpoint| return endpoint;
     }
-    if (c.formats.len == 1) return c.formats[0];
-    return null;
+    return c.only();
 }
 
 fn covers(models: Match, model: ModelFacts, family: Family) bool {
@@ -1115,6 +1115,9 @@ test "validate refuses a claim header on a credential with no token, and a requi
     };
 
     const scope_cases = [_]struct { scopes: []const u8, required: []const u8, refused: bool }{
+        .{ .scopes = "  read   write  ", .required = "write", .refused = false },
+        .{ .scopes = "read\twrite", .required = "write", .refused = true },
+        .{ .scopes = "Write", .required = "write", .refused = true },
         .{ .scopes = "openid chatgpt.tokens.use.direct", .required = "chatgpt.tokens.use.direct", .refused = false },
         .{ .scopes = "chatgpt.tokens.use.direct openid", .required = "chatgpt.tokens.use.direct", .refused = false },
         .{ .scopes = "openid", .required = "chatgpt.tokens.use.direct", .refused = true },
@@ -1238,6 +1241,26 @@ test "resolve uses the model's own family when this connection speaks it" {
     const gpt = try resolve(&connection, .{ .id = "gpt-5.1", .native_family = .responses }, &buffer);
     try std.testing.expectEqual(Family.responses, gpt.family);
     try std.testing.expectEqual(Codec.@"openai-responses/2", gpt.codec);
+}
+
+test "resolveOnly preserves a custom messages path and refuses model-dependent routing" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var connection = try testOk(arena.allocator(), base_document);
+    const responses = connection.formats[0];
+    const messages: Endpoint = .{ .family = .messages, .dialect = .@"anthropic-messages/1", .path = "/custom/messages", .web_search = false };
+    connection.formats = &.{messages};
+    var buffer: [256]u8 = undefined;
+    const served = try resolveOnly(&connection, &buffer);
+    try std.testing.expectEqual(Family.messages, served.family);
+    try std.testing.expectEqual(messages.dialect, served.codec);
+    try std.testing.expectEqualStrings("https://gateway.example/v1/custom/messages", served.url);
+    try std.testing.expectError(error.NoSpaceLeft, resolveOnly(&connection, buffer[0..1]));
+
+    connection.formats = &.{ messages, responses };
+    try std.testing.expectError(error.AmbiguousFormat, resolveOnly(&connection, &buffer));
+    const routed = try resolve(&connection, .{ .id = "example", .native_family = .responses }, &buffer);
+    try std.testing.expectEqual(Family.responses, routed.family);
 }
 
 test "resolve uses the only family a connection speaks, for any model" {

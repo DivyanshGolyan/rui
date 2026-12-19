@@ -42,6 +42,23 @@ pub const Digits = enum {
     }
 };
 
+pub fn plainCount(digits: Digits, integer: ?u64) ?u64 {
+    if (digits != .plain) return null;
+    const value = integer orelse return null;
+    return if (value > std.math.maxInt(i64)) null else value;
+}
+
+test "token counts accept only plain integers through the signed storage limit" {
+    const limit = std.math.maxInt(i64);
+    try std.testing.expectEqual(@as(?u64, 0), plainCount(.plain, 0));
+    try std.testing.expectEqual(@as(?u64, limit), plainCount(.plain, limit));
+    try std.testing.expect(plainCount(.plain, limit + 1) == null);
+    try std.testing.expect(plainCount(.plain, null) == null);
+    for ([_]Digits{ .negative, .fractional, .overflow }) |digits| {
+        try std.testing.expect(plainCount(digits, 0) == null);
+    }
+}
+
 pub const Literal = enum { true_value, false_value, null_value };
 
 pub fn decodeString(bytes: []const u8, start: usize, sink: anytype) Error!usize {

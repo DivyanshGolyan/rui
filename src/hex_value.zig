@@ -14,6 +14,20 @@ pub fn decodeInto(buffer: []u8, encoded: []const u8, letter_case: Case) error{In
     return std.fmt.hexToBytes(buffer[0 .. encoded.len / 2], encoded) catch error.InvalidHexIdentity;
 }
 
+pub fn decodeLowerExact(comptime size: usize, encoded: []const u8) error{InvalidHexIdentity}![size]u8 {
+    if (encoded.len != size * 2) return error.InvalidHexIdentity;
+    var bytes: [size]u8 = undefined;
+    _ = try decodeInto(&bytes, encoded, .lower);
+    return bytes;
+}
+
+test "fixed lowercase hex requires both digits for every byte" {
+    try std.testing.expectEqual([_]u8{ 0, 0xaf }, try decodeLowerExact(2, "00af"));
+    for ([_][]const u8{ "", "af", "0af", "00af00", "00Af", "00ag" }) |bad| {
+        try std.testing.expectError(error.InvalidHexIdentity, decodeLowerExact(2, bad));
+    }
+}
+
 pub fn decodeIdentity(allocator: std.mem.Allocator, encoded: []const u8, limit: usize) error{ InvalidHexIdentity, OutOfMemory }![]u8 {
     if (encoded.len == 0 or encoded.len % 2 != 0 or encoded.len / 2 > limit) return error.InvalidHexIdentity;
     const bytes = try allocator.alloc(u8, encoded.len / 2);

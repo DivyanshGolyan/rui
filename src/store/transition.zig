@@ -72,6 +72,12 @@ pub fn rounds(comptime spec: anytype) type {
     };
 }
 
+pub const Scan = enum { routed, opening };
+
+pub fn Routed(comptime Result: type) type {
+    return union(enum) { done: Result, routed: store_access.Id };
+}
+
 pub fn Next(comptime T: type) type {
     return NextOf(T.rounds.At, T.commit, T.Result);
 }
@@ -85,10 +91,10 @@ fn NextOf(comptime At: type, comptime commit: Commit, comptime Result: type) typ
 }
 
 pub fn Round(comptime T: type) type {
-    return RoundOf(T.rounds, T.commit, GuardsOf(T), beginIndex(T), passOf(T), pathOf(T), @hasDecl(T, "scans_sessions"));
+    return RoundOf(T.rounds, T.commit, GuardsOf(T), beginIndex(T), passOf(T), pathOf(T), if (@hasDecl(T, "scans_sessions")) T.scans_sessions else null);
 }
 
-fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, comptime begin: ?u8, comptime pass: Pass, comptime path: store_access.Path, comptime scans_sessions: bool) type {
+fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, comptime begin: ?u8, comptime pass: Pass, comptime path: store_access.Path, comptime scan: ?Scan) type {
     return struct {
         const Self = @This();
         core: *anyopaque,
@@ -125,9 +131,15 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             if (core.inside()) core.writer.readEachFrom(S, args, limit, visitor) else core.reader.readEachFrom(S, args, limit, visitor);
         }
 
-        pub fn discovered(r: *Self, ref: *const store_access.Id) void {
-            if (!scans_sessions) @compileError("only a Session scan discovers members");
-            r.get().writer.unit.on(.{ .discovered = ref });
+        pub fn discovered(r: *Self, ref: *const store_access.Id) if (scan == .routed) ?store_access.Id else void {
+            if (scan == null) @compileError("only a Session scan discovers members");
+            const core = r.get();
+            if (scan == .routed and !core.writer.lane.homes(ref)) {
+                if (core.writer.queued != 0) @panic("a Session scan routes a Session before it writes");
+                return ref.*;
+            }
+            core.writer.unit.on(.{ .discovered = ref });
+            if (scan == .routed) return null;
         }
 
         pub fn write(r: *Self, comptime S: type, args: S.Args) void {
@@ -417,7 +429,8 @@ fn ErrorsOf(comptime f: anytype) type {
 
 fn unitFor(comptime T: type, t: *const T) store_access.Unit {
     if (@hasDecl(T, "scans_sessions")) {
-        if (!T.scans_sessions or @hasDecl(T, "owner") or @hasDecl(T, "cohort")) @compileError(@typeName(T) ++ " cannot combine a Session scan with a static owner");
+        if (@hasDecl(T, "owner") or @hasDecl(T, "cohort")) @compileError(@typeName(T) ++ " cannot combine a Session scan with a static owner");
+        if (T.scans_sessions == .routed and !(@typeInfo(T.Result) == .@"union" and @hasField(T.Result, "routed"))) @compileError(@typeName(T) ++ " routes Sessions and must answer transition.Routed(...)");
         return .{};
     }
     if (@hasDecl(T, "cohort")) {

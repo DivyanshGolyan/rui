@@ -1593,14 +1593,24 @@ const NativeTurn = struct {
         return error.Fence;
     }
 
-    pub noinline fn recoverUncertainAction(self: *NativeTurn) error{Fence}!bool {
-        const active_slots = ActiveSlots{ .slots = &self.run.slots, .mcp = self.mcp, .mcp_tools = self.run.mcp_tools, .images = self.images, .watches = self.watches, .timers = self.timers };
-        const active_actions = store_module.ActiveOperationFilter{
-            .context = &active_slots,
+    fn activeOperations(self: *const NativeTurn) store_module.ActiveOperationFilter {
+        return .{
+            .context = self,
+            .containsFn = activeOperationContains,
+            .maximum_exclusions = self.run.slots.entries().len,
+        };
+    }
+
+    fn activeActions(self: *const NativeTurn) store_module.ActiveOperationFilter {
+        return .{
+            .context = self,
             .containsFn = activeActionContains,
             .maximum_exclusions = self.run.custody.capacity(),
         };
-        return self.run.shared.store.recoverOneUncertainAction(active_actions) catch |err| {
+    }
+
+    pub noinline fn recoverUncertainAction(self: *NativeTurn) error{Fence}!bool {
+        return self.run.shared.store.recoverOneUncertainAction(self.activeActions()) catch |err| {
             self.run.shared.lifecycle.fenceDispatch("uncertain Action recovery", err);
             return error.Fence;
         };
@@ -1608,12 +1618,7 @@ const NativeTurn = struct {
 
     pub noinline fn recoverExhaustedRetry(self: *NativeTurn) error{Fence}!bool {
         if (self.run.shared.probes.releaseRetryRecovery()) return false;
-        const active_slots = ActiveSlots{ .slots = &self.run.slots };
-        const active_filter = store_module.ActiveOperationFilter{
-            .context = &active_slots,
-            .containsFn = activeOperationContains,
-            .maximum_exclusions = self.run.slots.entries().len,
-        };
+        const active_filter = self.activeOperations();
         const recovered = self.run.shared.store.recoverOneExhaustedModelAttempt(active_filter) catch |err| {
             self.run.shared.lifecycle.fenceDispatch("exhausted retry recovery", err);
             return error.Fence;
@@ -1632,12 +1637,7 @@ const NativeTurn = struct {
 
     pub noinline fn admitRetry(self: *NativeTurn) execution_turn.Admission {
         if (self.workspace.model_admission.pending()) return .no_work;
-        const active_slots = ActiveSlots{ .slots = &self.run.slots };
-        const active_filter = store_module.ActiveOperationFilter{
-            .context = &active_slots,
-            .containsFn = activeOperationContains,
-            .maximum_exclusions = self.run.slots.entries().len,
-        };
+        const active_filter = self.activeOperations();
         self.scheduled_retry = .unknown;
         var scanned = false;
         var due_ms: ?u64 = null;
@@ -2278,33 +2278,8 @@ fn reconcileControlsSince(run: *Run, workspace: *Workspace) void {
 }
 
 fn cancelSupersededTransfer(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, control: *const store_module.SupersedingControl) void {
-    switch (slot.*) {
-        .model_preparing => |active| {
-            run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), active.binding);
-            if (!active.queued) workspace.model_preparation.cancel();
-            finishCustodyNow(run, slot);
-        },
-        .model_authenticating => |*active| {
-            run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), active.owner.binding);
-            active.cancelled = true;
-        },
-        .model_refreshing => |*active| {
-            run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), active.owner.binding);
-            active.cancelled = true;
-        },
-        .model_failure_preparing => |*active| {
-            run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), active.owner.binding);
-            active.deinit();
-            finishCustodyNow(run, slot);
-        },
-        .provider => |*active| {
-            const owner = active.owner;
-            run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), owner.binding);
-            active.transfer.deinit();
-            finishCustodyNow(run, slot);
-        },
-        else => unreachable,
-    }
+    run.shared.probes.traceOperationControl("effect_stop_requested", control.command_key.slice(), slotBinding(slot).?.model);
+    releaseSlot(run, workspace, slot, .superseded);
 }
 
 fn stopSupersededBash(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, control: *const store_module.SupersedingControl) void {
@@ -2370,33 +2345,24 @@ test "zeroed pages are free slots and empty Turn and history memo entries" {
     try std.testing.expectEqual(@as(usize, 0), (try mapZeroed(ExecutionSlot, 0)).len);
 }
 
-const ActiveSlots = struct {
-    mcp_tools: McpToolCalls = .{},
-    slots: *SlotTable,
-    mcp: ?*const server_mcp.Calls = null,
-    images: ?*const server_read_image.Calls = null,
-    watches: ?*const server_github_pr_watch.Calls = null,
-    timers: ?*const server_timer.Calls = null,
-};
-
 fn activeOperationContains(context: *const anyopaque, operation_id: u64) bool {
-    const active: *const ActiveSlots = @ptrCast(@alignCast(context));
+    const active: *const NativeTurn = @ptrCast(@alignCast(context));
     inline for (.{ .provider, .model_preparing, .model_authenticating, .model_refreshing, .model_failure_preparing }) |kind| {
-        var walk = active.slots.each(kind);
+        var walk = active.run.slots.each(kind);
         while (walk.next()) |slot| if (slotBinding(slot).?.model.operation_id == operation_id) return true;
     }
     return false;
 }
 
 fn activeActionContains(context: *const anyopaque, action_id: u64) bool {
-    const active: *const ActiveSlots = @ptrCast(@alignCast(context));
-    if (active.mcp_tools.contains(action_id)) return true;
-    if (active.mcp) |mcp| if (mcp.contains(action_id)) return true;
+    const active: *const NativeTurn = @ptrCast(@alignCast(context));
+    if (active.run.mcp_tools.contains(action_id)) return true;
+    if (active.mcp.contains(action_id)) return true;
     if (active.images) |images| if (images.contains(action_id)) return true;
     if (active.watches) |watches| if (watches.contains(action_id)) return true;
     if (active.timers) |timers| if (timers.contains(action_id)) return true;
     inline for (.{ .bash_preparing, .bash }) |kind| {
-        var walk = active.slots.each(kind);
+        var walk = active.run.slots.each(kind);
         while (walk.next()) |slot| if (slotBinding(slot).?.action.action_id == action_id) return true;
     }
     return false;
@@ -4428,7 +4394,7 @@ fn advanceRetainedCleanup(
     return made_progress;
 }
 
-const Release = enum { shutdown, redo };
+const Release = enum { shutdown, redo, superseded };
 
 const SlotRelease = enum { keep, cancel_preparation, flag_cancelled, drop_auth_request, finish, drop_failure, drop_transfer, discard_bash, stop_bash };
 
@@ -4436,16 +4402,20 @@ fn slotRelease(kind: std.meta.Tag(ExecutionSlot), why: Release, awaiting_sync: b
     return switch (kind) {
         .free, .bash_prepared_cleanup, .named_scratch => .keep,
         .model_preparing => .cancel_preparation,
-        .model_authenticating => if (why == .redo) .flag_cancelled else .drop_auth_request,
-        .model_refreshing => if (why == .redo) .flag_cancelled else .finish,
+        .model_authenticating => if (why == .shutdown) .drop_auth_request else .flag_cancelled,
+        .model_refreshing => if (why == .shutdown) .finish else .flag_cancelled,
         .model_failure_preparing => .drop_failure,
-        .provider => if (why == .shutdown or awaiting_sync) .drop_transfer else .keep,
+        .provider => if (why != .redo or awaiting_sync) .drop_transfer else .keep,
         .bash_preparing => .discard_bash,
         .bash => if (why == .shutdown) .stop_bash else .keep,
     };
 }
 
 test "a redo lets go only of work not yet launched, and a shutdown of everything" {
+    try std.testing.expectEqual(SlotRelease.drop_transfer, slotRelease(.provider, .superseded, false));
+    try std.testing.expectEqual(SlotRelease.drop_transfer, slotRelease(.provider, .superseded, true));
+    try std.testing.expectEqual(SlotRelease.flag_cancelled, slotRelease(.model_authenticating, .superseded, false));
+    try std.testing.expectEqual(SlotRelease.flag_cancelled, slotRelease(.model_refreshing, .superseded, false));
     try std.testing.expectEqual(SlotRelease.keep, slotRelease(.bash, .redo, false));
     try std.testing.expectEqual(SlotRelease.stop_bash, slotRelease(.bash, .shutdown, false));
     try std.testing.expectEqual(SlotRelease.keep, slotRelease(.provider, .redo, false));
@@ -4458,41 +4428,45 @@ test "a redo lets go only of work not yet launched, and a shutdown of everything
     try std.testing.expectEqual(SlotRelease.discard_bash, slotRelease(.bash_preparing, .redo, false));
 }
 
-fn releaseSlots(run: *Run, workspace: *Workspace, why: Release) void {
+fn releaseSlots(run: *Run, workspace: *Workspace, why: enum { shutdown, redo }) void {
     workspace.model_admission.deinit();
-    for (run.slots.entries()) |*entry| {
-        const slot = &entry.slot;
-        const awaiting_sync = switch (slot.*) {
-            .provider => |*active| active.awaiting_sync != null,
-            else => false,
-        };
-        switch (slotRelease(std.meta.activeTag(slot.*), why, awaiting_sync)) {
-            .keep => {},
-            .cancel_preparation => {
-                if (!slot.model_preparing.queued) workspace.model_preparation.cancel();
-                finishCustodyNow(run, slot);
-            },
-            .flag_cancelled => switch (slot.*) {
-                .model_authenticating => |*active| active.cancelled = true,
-                .model_refreshing => |*active| active.cancelled = true,
-                else => unreachable,
-            },
-            .drop_auth_request => {
-                workspace.model_preparation.request.deinit(run.shared.io, run.scratch_budget.?);
-                finishCustodyNow(run, slot);
-            },
-            .finish => finishCustodyNow(run, slot),
-            .drop_failure => {
-                slot.model_failure_preparing.deinit();
-                finishCustodyNow(run, slot);
-            },
-            .drop_transfer => {
-                slot.provider.transfer.deinit();
-                finishCustodyNow(run, slot);
-            },
-            .discard_bash => discardBashResources(run, slot, takeBashPreparing(slot, workspace)),
-            .stop_bash => slot.bash.execution.requestInfrastructureShutdown(.now(run.shared.io, .awake)),
-        }
+    for (run.slots.entries()) |*entry| releaseSlot(run, workspace, &entry.slot, switch (why) {
+        .shutdown => .shutdown,
+        .redo => .redo,
+    });
+}
+
+fn releaseSlot(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, why: Release) void {
+    const awaiting_sync = switch (slot.*) {
+        .provider => |*active| active.awaiting_sync != null,
+        else => false,
+    };
+    switch (slotRelease(std.meta.activeTag(slot.*), why, awaiting_sync)) {
+        .keep => {},
+        .cancel_preparation => {
+            if (!slot.model_preparing.queued) workspace.model_preparation.cancel();
+            finishCustodyNow(run, slot);
+        },
+        .flag_cancelled => switch (slot.*) {
+            .model_authenticating => |*active| active.cancelled = true,
+            .model_refreshing => |*active| active.cancelled = true,
+            else => unreachable,
+        },
+        .drop_auth_request => {
+            workspace.model_preparation.request.deinit(run.shared.io, run.scratch_budget.?);
+            finishCustodyNow(run, slot);
+        },
+        .finish => finishCustodyNow(run, slot),
+        .drop_failure => {
+            slot.model_failure_preparing.deinit();
+            finishCustodyNow(run, slot);
+        },
+        .drop_transfer => {
+            slot.provider.transfer.deinit();
+            finishCustodyNow(run, slot);
+        },
+        .discard_bash => discardBashResources(run, slot, takeBashPreparing(slot, workspace)),
+        .stop_bash => slot.bash.execution.requestInfrastructureShutdown(.now(run.shared.io, .awake)),
     }
 }
 
@@ -8488,6 +8462,27 @@ test "a find_tools reload under heap exhaustion retries later without fencing, a
     try std.testing.expect(!storage.isFenced());
 }
 
+test "recovery separates live Actions from model operations and sees backend removal" {
+    var records: [3]execution.CustodyRecord = @splat(.{});
+    var custody = execution.CustodyPool.initialize(&records);
+    var entries: [1]SlotTable.Entry = undefined;
+    var run: Run = .{ .shared = undefined, .settings = undefined, .execution = undefined, .custody = &custody };
+    run.slots = testSlots(&entries, &.{.{ .provider = .{ .owner = .{ .token = custody.reserve().?, .binding = .{ .session = "abcdef".*, .turn_id = 1, .operation_id = 2, .attempt_ordinal = 1 } } } }});
+    var active: server_mcp.Active = .{ .attempt = .{ .parts = undefined, .token = custody.reserve().?, .labels = undefined, .background_after_ms = null, .binding = .{ .session = "abcdef".*, .turn_id = 3, .parent_operation_id = 4, .action_id = 5 } } };
+    var mcp: server_mcp.Calls = .{};
+    defer mcp.entries.deinit(std.testing.allocator);
+    var turn: NativeTurn = .{ .run = &run, .reactor = null, .workspace = undefined, .measurement = undefined, .mcp = &mcp, .attempts = undefined };
+    const actions = turn.activeActions();
+    const models = turn.activeOperations();
+    try std.testing.expectEqual(records.len, actions.maximum_exclusions);
+    try std.testing.expectEqual(entries.len, models.maximum_exclusions);
+    try mcp.entries.append(std.testing.allocator, &active);
+    try std.testing.expect(actions.contains(5) and !models.contains(5));
+    try std.testing.expect(models.contains(2) and !actions.contains(2));
+    _ = mcp.entries.pop();
+    try std.testing.expect(!actions.contains(5));
+}
+
 test "aggregate custody reconciles MCP and slots and rejects tokens shared across populations" {
     var records: [3]execution.CustodyRecord = @splat(.{});
     var custody = execution.CustodyPool.initialize(&records);
@@ -8684,7 +8679,7 @@ test "pending compound overflow advances round robin while another completion se
 }
 
 test "pending compound overflow cancellation fence and shutdown release partial floor owners" {
-    for ([_]enum { stop_cursor, stop_ready, fence, shutdown }{ .stop_cursor, .stop_ready, .fence, .shutdown }) |mode| {
+    for ([_]enum { stop_cursor, stop_ready, fence, redo, shutdown }{ .stop_cursor, .stop_ready, .fence, .redo, .shutdown }) |mode| {
         const mapped = try pages.Mapped(PendingOverflowFixture).map();
         defer mapped.unmap();
         const fixture = mapped.value;
@@ -8712,8 +8707,13 @@ test "pending compound overflow cancellation fence and shutdown release partial 
                 _ = fixture.host.lifecycle.advance(.fenced);
                 try std.testing.expect(advancePendingFailure(&fixture.run));
             },
+            .redo => releaseSlots(&fixture.run, fixture.work.value, .redo),
             .shutdown => shutdownExecution(&fixture.run, fixture.work.value),
         }
+        try fixture.expectReleased();
+        const changes = fixture.run.slot_changes;
+        releaseSlots(&fixture.run, fixture.work.value, .shutdown);
+        try std.testing.expectEqual(changes, fixture.run.slot_changes);
         try fixture.expectReleased();
         try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND last_failure_code IS NULL", .{owner.binding.operation_id}));
     }

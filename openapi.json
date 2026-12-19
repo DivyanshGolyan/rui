@@ -1543,12 +1543,28 @@
         },
         "responses": {
           "200": {
-            "description": "The content bytes, from the requested offset.",
+            "description": "A window of the part from the requested offset, or the remainder when streaming.",
             "content": {
               "application/octet-stream": {
                 "schema": {
                   "type": "string",
                   "format": "binary"
+                }
+              }
+            },
+            "headers": {
+              "X-Rui-Content-Bytes": {
+                "description": "Total byte length of the content.",
+                "required": true,
+                "schema": {
+                  "$ref": "#/components/schemas/Decimal"
+                }
+              },
+              "X-Rui-Next-Offset": {
+                "description": "Exclusive byte offset after this response. Equals X-Rui-Content-Bytes at the end.",
+                "required": true,
+                "schema": {
+                  "$ref": "#/components/schemas/Decimal"
                 }
               }
             }
@@ -1682,12 +1698,28 @@
         },
         "responses": {
           "200": {
-            "description": "The content bytes, from the requested offset.",
+            "description": "The complete activity content. Stored content includes both headers. Tool set exports omit both.",
             "content": {
               "application/octet-stream": {
                 "schema": {
                   "type": "string",
                   "format": "binary"
+                }
+              }
+            },
+            "headers": {
+              "X-Rui-Content-Bytes": {
+                "description": "Total byte length of the content.",
+                "required": false,
+                "schema": {
+                  "$ref": "#/components/schemas/Decimal"
+                }
+              },
+              "X-Rui-Next-Offset": {
+                "description": "Exclusive byte offset after this response. Equals X-Rui-Content-Bytes at the end.",
+                "required": false,
+                "schema": {
+                  "$ref": "#/components/schemas/Decimal"
                 }
               }
             }
@@ -5425,6 +5457,7 @@
                       "compact_at_too_large",
                       "invalid_output_reservation",
                       "unsupported_reasoning_effort",
+                      "effort_requires_new_session",
                       "unknown_tool",
                       "mcp_server_unavailable",
                       "provider_tool_missing",
@@ -10274,6 +10307,7 @@
                       "compact_at_too_large",
                       "invalid_output_reservation",
                       "unsupported_reasoning_effort",
+                      "effort_requires_new_session",
                       "unknown_tool",
                       "mcp_server_unavailable",
                       "provider_tool_missing",
@@ -10437,6 +10471,7 @@
                       "compact_at_too_large",
                       "invalid_output_reservation",
                       "unsupported_reasoning_effort",
+                      "effort_requires_new_session",
                       "unknown_tool",
                       "mcp_server_unavailable",
                       "provider_tool_missing",

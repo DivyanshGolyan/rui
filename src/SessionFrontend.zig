@@ -1756,7 +1756,21 @@ fn permissionFocus(self: *Self) ?vxfw.Widget {
     };
 }
 
+fn presentationCaps(self: *const Self) Caps {
+    var caps = self.viewCaps();
+    if (self.app_content.selectionHeld()) caps.measuredAt(self.screen.vx.caps.unicode);
+    return caps;
+}
+
+fn syncReaderWidth(self: *Self, ctx: *vxfw.EventContext) void {
+    const method = self.presentationCaps().measure();
+    if (self.screen.vx.caps.unicode == method) return;
+    self.screen.setWidth(method);
+    ctx.redraw = true;
+}
+
 fn updateReaderPresentation(self: *Self, ctx: *vxfw.EventContext, prefetch: feed_reads.Prefetch) !void {
+    self.syncReaderWidth(ctx);
     const updated = try self.update(prefetch);
     if (updated.changed) ctx.redraw = true;
     const held = self.upgradeHeld() or self.hostHeld();
@@ -1821,7 +1835,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
 }
 
 fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(FeedPolicy.State, "now_ns")) std.mem.Allocator.Error!vxfw.Surface {
-    const caps = self.viewCaps();
+    const caps = self.presentationCaps();
     if (self.app_hooks.diagrams) |diagrams| _ = diagrams.beginFrame(now_ms);
     self.screen.setWidth(caps.measure());
     const screen = self.screen;
@@ -2665,20 +2679,20 @@ test "late image support makes room for a growing partial prefix or waits for sp
         const row = &self.job.result.rows[0];
         row.* = .{ .key = key, .pieces = 3, .length = payload.len, .offset = 0, .tight = false };
         row.images.add(.{ .owner = .{ .message = 1 }, .ordinal = 0, .reference = .{ .digest = @splat(1), .length = 1 }, .media = .{ .format = .png, .width = 4, .height = 3 } });
-        try self.showImages(self.imageRefresh().?);
+        try self.showRefreshedRows(self.rowRefresh().?);
         if (!reclaimable) {
             try std.testing.expectEqual(4, window.count);
             try std.testing.expectEqualStrings("[Image 1]\ncaption\n", window.text(key).bytes);
             try std.testing.expectEqual(1, held.screen.anchor.anchor.at.line);
-            try std.testing.expect(self.imageRefresh() == null);
+            try std.testing.expect(self.rowRefresh() == null);
             window.trim(1, 0);
-            try self.showImages(self.imageRefresh().?);
+            try self.showRefreshedRows(self.rowRefresh().?);
         }
         try std.testing.expectEqual(3, window.count);
         try std.testing.expectEqual(1, window.entries[2].images.count);
         try std.testing.expectEqual(key, held.screen.anchor.anchor.at.key);
         try std.testing.expectEqual(0, held.screen.anchor.anchor.at.line);
-        try std.testing.expect(self.imageRefresh() == null);
+        try std.testing.expect(self.rowRefresh() == null);
     }
 }
 
@@ -2696,9 +2710,9 @@ test "late image support replaces resident pieces together without moving the an
         .{ .key = .{ .position = 3 }, .text = .{ .bytes = "later\n" } },
     });
     held.screen.anchor.apply(.{ .pin = .{ .key = second } });
-    try std.testing.expect(self.imageRefresh() == null);
+    try std.testing.expect(self.rowRefresh() == null);
     held.caps.images = true;
-    const refresh = self.imageRefresh().?;
+    const refresh = self.rowRefresh().?;
     try std.testing.expectEqual(key, refresh.key);
     const payload = TerminalText.tiles_on ++ "caption\n";
     self.files.inspection = try held.tmp.dir.createFile(std.testing.io, "image", .{ .read = true });
@@ -2710,24 +2724,24 @@ test "late image support replaces resident pieces together without moving the an
     const row = &self.job.result.rows[0];
     row.* = .{ .key = key, .pieces = 2, .length = payload.len, .offset = 0, .tight = false };
     row.images.add(.{ .owner = .{ .message = 1 }, .ordinal = 0, .reference = .{ .digest = @splat(1), .length = 1 }, .media = .{ .format = .png, .width = 4, .height = 3 } });
-    try self.showImages(refresh);
+    try self.showRefreshedRows(refresh);
     try std.testing.expectEqual(4, window.count);
     try std.testing.expectEqualStrings("caption\n", window.text(key).bytes);
     try std.testing.expectEqualStrings("end\n", window.text(second).bytes);
     try std.testing.expectEqual(1, window.entries[1].images.count);
     try std.testing.expectEqual(key, held.screen.anchor.anchor.at.key);
     try std.testing.expectEqual(0, held.screen.anchor.anchor.at.line);
-    try std.testing.expect(self.imageRefresh() == null);
+    try std.testing.expect(self.rowRefresh() == null);
     window.trim(0, 3);
     try window.append(&.{.{ .key = key, .text = .{ .bytes = "new row\n" }, .images = .{ .mode = .labelled } }});
     const revision = window.revision;
-    try self.showImages(refresh);
+    try self.showRefreshedRows(refresh);
     try std.testing.expectEqual(revision, window.revision);
     try std.testing.expectEqualStrings("new row\n", window.text(key).bytes);
-    const retry = self.imageRefresh().?;
+    const retry = self.rowRefresh().?;
     self.job.result.row_count = 0;
-    try self.showImages(retry);
-    try std.testing.expect(self.imageRefresh() == null);
+    try self.showRefreshedRows(retry);
+    try std.testing.expect(self.rowRefresh() == null);
 }
 
 test "a frame releases vanished feed images at once and preserves the open viewer and draft" {
@@ -3699,43 +3713,44 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !reader_policy.Progress {
         .hold => return .{ .phase = .waiting, .changed = changed },
         .edit => try self.startQueuedEdit(),
         .command => try self.startQueuedCommand(),
-        .read => if (try self.nextRead(prefetch)) |next| switch (next) {
-            .reveal => |key| {
-                const job = self.freeze(.fill);
-                job.request.feed_read = .fill_below;
-                job.request.reveal = key;
-                try self.launch(job, if (self.restoring_pin != null) reads.readPosition else reads.reveal);
-            },
-            .open => |request| {
-                const job = self.freeze(.tool);
-                job.request.target = request.target;
-                try self.launch(job, reads.tool);
-            },
-            .recall => |step_back| {
-                const job = self.freeze(.recall);
-                job.request.recall = step_back;
-                try self.launch(job, reads.recall);
-            },
-            .feed => |feed| {
-                const job = self.freeze(feed.read.phase());
-                switch (feed.read) {
-                    .permission => try self.launch(job, reads.permission),
-                    .hint => {
-                        job.request.hint_first = self.line.firstMessage().?;
-                        self.launch(job, reads.readTitleHint) catch self.hint.update(.unavailable);
-                    },
-                    else => {
-                        job.request.feed_read = feed.read;
-                        job.request.feed_page = feed.page;
-                        job.request.tiles = self.screen.feed.pageTiles(feed.page, job.request.tiles);
-                        try self.launch(job, feedReader(feed.page));
-                    },
-                }
-            },
-        } else if (self.imageRefresh()) |refresh| {
-            const job = self.freeze(.images);
-            job.request.image_refresh = refresh;
-            try self.launch(job, reads.refreshImages);
+        .read => {
+            const scheduled = try self.nextRead(prefetch);
+            if (self.refreshFor(scheduled)) |refresh| {
+                try self.launchRefresh(refresh);
+            } else if (scheduled) |next| switch (next) {
+                .reveal => |key| {
+                    const job = self.freeze(.fill);
+                    job.request.feed_read = .fill_below;
+                    job.request.reveal = key;
+                    try self.launch(job, if (self.restoring_pin != null) reads.readPosition else reads.reveal);
+                },
+                .open => |request| {
+                    const job = self.freeze(.tool);
+                    job.request.target = request.target;
+                    try self.launch(job, reads.tool);
+                },
+                .recall => |step_back| {
+                    const job = self.freeze(.recall);
+                    job.request.recall = step_back;
+                    try self.launch(job, reads.recall);
+                },
+                .feed => |feed| {
+                    const job = self.freeze(feed.read.phase());
+                    switch (feed.read) {
+                        .permission => try self.launch(job, reads.permission),
+                        .hint => {
+                            job.request.hint_first = self.line.firstMessage().?;
+                            self.launch(job, reads.readTitleHint) catch self.hint.update(.unavailable);
+                        },
+                        else => {
+                            job.request.feed_read = feed.read;
+                            job.request.feed_page = feed.page;
+                            job.request.tiles = self.screen.feed.pageTiles(feed.page, job.request.tiles);
+                            try self.launch(job, feedReader(feed.page));
+                        },
+                    }
+                },
+            };
         },
     };
     return .{ .phase = .active, .changed = changed };
@@ -3750,6 +3765,7 @@ fn menuSource(self: *Self) slash_menu.Source {
     const context: slash_commands_shared.Context = .{
         .model = if (self.line.moment() != null) self.line.route().model else null,
         .effort = if (self.line.moment() != null) self.line.route().effort else null,
+        .provider = if (self.line.connectionName()) |name| name.* else null,
         .archive_state = self.commandArchiveState(),
     };
     const draft = self.input.composition();
@@ -4160,9 +4176,21 @@ fn nextRead(self: *Self, prefetch: feed_reads.Prefetch) !?ReadSchedule.Launch {
     return next;
 }
 
-fn imageRefresh(self: *Self) ?feed_window.Window.ImageRefresh {
-    if (!self.viewCaps().placesImages() or self.screen.view != .feed or self.app_content.selectionHeld()) return null;
-    return self.screen.feed.nextImageRefresh();
+fn refreshFor(self: *Self, scheduled: ?ReadSchedule.Launch) ?feed_window.Window.RowRefresh {
+    const next = scheduled orelse return self.rowRefresh();
+    if (next != .feed) return null;
+    return self.screen.feed.beforeContinuation(next.feed.page, self.screen.vx.caps.unicode);
+}
+
+fn launchRefresh(self: *Self, refresh: feed_window.Window.RowRefresh) !void {
+    const job = self.freeze(.images);
+    job.request.row_refresh = refresh;
+    try self.launch(job, reads.refreshRows);
+}
+
+fn rowRefresh(self: *Self) ?feed_window.Window.RowRefresh {
+    if (self.screen.view != .feed or self.app_content.selectionHeld()) return null;
+    return self.screen.feed.nextRowRefresh(self.screen.vx.caps.unicode, self.viewCaps().placesImages());
 }
 
 fn dropOpenRequest(self: *Self) void {
@@ -4491,6 +4519,7 @@ fn answerChatRead(self: *Self, joined: Joined, end: ReadEnd) !void {
 
 fn watchValid(self: *const Self, end: ReadEnd) bool {
     const request = &self.job.request;
+    if (end == .complete and request.width_method != self.screen.vx.caps.unicode and (request.feed_page != null or request.phase == .images or request.phase == .tool)) return false;
     return end != .complete or self.reading.opening.accepts(request.phase, request.feed_read, request.feed_page, std.meta.eql(request.local_message_key, self.watchedMessageKey()));
 }
 
@@ -4521,7 +4550,7 @@ fn settleReader(self: *Self) !void {
         .inspection_queued = self.inspectionQueued(),
     });
     const end = plan.end;
-    self.screen.feed.settleImageFailure(request.image_refresh, end == .failed);
+    self.screen.feed.settleRefreshFailure(request.row_refresh, end == .failed);
     try self.answerChatRead(joined, end);
     if (plan.lose_host) _ = self.hostFailure();
     if (plan.abandon_recall) self.input.abandonStep();
@@ -4531,16 +4560,13 @@ fn settleReader(self: *Self) !void {
         .copied => |ok| self.toPanel(.{ .save = .{ .worker_done = .{ .kind = .copy, .ok = ok } } }),
     }
     try self.settleConfigureObservations(end);
-    const opened: ?Asks.Request = if (plan.settle_open) switch (self.asks.update(.{ .read_settled = if (end == .complete) self.pageAsked() else null })) {
-        .show => |shown| shown,
-        else => null,
-    } else null;
+    const opened = if (plan.settle_open) self.asks.settleTool(plan.retry, if (joined.end == .complete) self.pageAsked() else null) else null;
     if (plan.capture_failed) self.app_info.capture(.failed);
     if (plan.failure) |err| return err;
     switch (plan.then) {
         .lost, .reveal => {
             if (joined.reveal) |read| switch (self.asks.settleReveal(read, .{
-                .restoring = self.restoring_pin != null,
+                .restoring = self.restoring_pin != null and request.width_method == self.screen.vx.caps.unicode,
                 .lost = plan.lose_host,
                 .retry = plan.retry,
                 .complete = end == .complete,
@@ -4550,7 +4576,7 @@ fn settleReader(self: *Self) !void {
             })) {
                 .none => {},
                 .discard_pin => self.cancelReadingPosition(),
-                .retry => |key| self.revealActivity(key),
+                .retry => |key| _ = self.asks.update(.{ .reveal = key }),
                 .unavailable => self.notice.update(.{ .post = Say.attention("Activity target unavailable.") }),
                 .install => |accepted| _ = try self.resumeReveal(accepted),
             };
@@ -4566,7 +4592,7 @@ fn settleReader(self: *Self) !void {
                 .tool => if (opened) |shown| try self.showTool(shown.target.tool.key, shown.target.tool.open, shown.target.tool.parts),
                 .recalled => try self.showRecalled(),
                 .staged => try self.showStaged(),
-                .images => try self.showImages(request.image_refresh.?),
+                .images => try self.showRefreshedRows(request.row_refresh.?),
                 .copy => try self.showCopy(if (plan.panel == .copied) .panel_copy else .other),
                 .page => try self.showInspection(),
             }
@@ -4594,8 +4620,9 @@ fn installReveal(self: *Self, accepted: Asks.Acceptance) !void {
     const request = &self.job.request;
     if (!std.meta.eql(accepted.read.key, request.reveal.?)) return self.failReveal(accepted);
     if (!self.watchValid(.complete)) {
-        if (self.restoring_pin != null) return self.cancelReadingPosition();
-        return self.revealActivity(accepted.read.key);
+        if (self.restoring_pin != null and request.width_method == self.screen.vx.caps.unicode) return self.cancelReadingPosition();
+        _ = self.asks.update(.{ .reveal = accepted.read.key });
+        return;
     }
     if (!reader_policy.answerShows(accepted.read.request, self.pageAsked())) return self.failReveal(accepted);
     const key = self.job.result.landed.?;
@@ -4608,6 +4635,14 @@ fn installReveal(self: *Self, accepted: Asks.Acceptance) !void {
     if (self.installReadingPosition()) return;
     self.landOn(key, self.job.result.near);
     _ = self.asks.update(.{ .installed = accepted });
+}
+
+fn readUnavailable(self: *const Self) reader_policy.Unavailable {
+    const request = &self.job.request;
+    if (request.row_refresh) |refresh| {
+        if (refresh.reason == .width) return .{ .say = Say.attention("Could not refresh message text.") };
+    }
+    return reader_policy.unavailable(request.phase, self.readInspection());
 }
 
 fn readInspection(self: *const Self) reader_policy.Inspection {
@@ -4772,14 +4807,14 @@ fn rowTargets(row: *const reads.RenderedRow, document: *const viewport.Document,
     return feed_window.markTargets(document, row.collapsed_targets[0..row.collapsed_count], targets);
 }
 
-fn showImages(self: *Self, refresh: feed_window.Window.ImageRefresh) !void {
-    if (!self.viewCaps().placesImages() or self.app_content.selectionHeld()) return;
+fn showRefreshedRows(self: *Self, refresh: feed_window.Window.RowRefresh) !void {
+    if (self.app_content.selectionHeld() or (refresh.reason == .images and !self.viewCaps().placesImages())) return;
     const window = &self.screen.feed;
-    var index = window.imageRefreshIndex(refresh) orelse return;
+    var index = window.rowRefreshIndex(refresh) orelse return;
     const rows = self.job.result.shownRows();
-    if (rows.len == 0 or rows[0].key.order(refresh.key) != .eq or rows.len != refresh.replacementCount(rows[0].pieces)) return window.stopImageRefresh(index, .failed);
-    if (rows[0].images.count == 0) {
-        window.stopImageRefresh(index, .failed);
+    if (rows.len == 0 or rows[0].key.item().order(refresh.key.item()) != .eq or rows[0].key.piece != refresh.firstPiece(rows[0].pieces) or rows.len != refresh.replacementCount(rows[0].pieces)) return window.stopRowRefresh(index, refresh, .failed);
+    if (refresh.reason == .images and rows[0].images.count == 0) {
+        window.stopRowRefresh(index, refresh, .failed);
         return self.showImageFailure(&rows[0]);
     }
     var arena = std.heap.ArenaAllocator.init(self.init.gpa);
@@ -4797,13 +4832,13 @@ fn showImages(self: *Self, refresh: feed_window.Window.ImageRefresh) !void {
     }
     while (true) {
         window.refreshRows(index, refresh, entries, &self.screen.anchor, self.screen.textLayout(), self.app_content.presentation()) catch {
-            if (!self.makeFeedRoom(.{ .replace = refresh.key })) return window.stopImageRefresh(index, .full);
+            if (!self.makeFeedRoom(.{ .replace = refresh.key.item() })) return window.stopRowRefresh(index, refresh, .full);
             index = window.indexOf(refresh.key).?;
             continue;
         };
         break;
     }
-    if (self.app_hooks.diagrams) |diagrams| diagrams.install(window, refresh.key);
+    if (self.app_hooks.diagrams) |diagrams| diagrams.install(window, refresh.key.item());
     self.showImageFailure(&rows[0]);
 }
 
@@ -4873,7 +4908,7 @@ test "upgrade reading position handles an older page, missing target and input d
     const Worker = struct {
         fn complete(_: *anyopaque, _: *Task) !void {}
     };
-    const Case = enum { found, missing, scroll };
+    const Case = enum { found, missing, scroll, width };
     for (std.enums.values(Case)) |case| {
         const held = try HeldFrontend.createWithDrafts("k7m2qx", null);
         defer held.destroy();
@@ -4895,11 +4930,20 @@ test "upgrade reading position handles an older page, missing target and input d
         if (case != .missing) self.job.result.landed = key;
         try self.launch(&self.job, Worker.complete);
         if (case == .scroll) try self.scroll(true, 1);
+        if (case == .width) {
+            held.caps.width = .unicode;
+            _ = try held.draw();
+            try self.settleReader();
+            try std.testing.expectEqual(key, self.restoring_pin.?.key);
+            try std.testing.expectEqual(key, (try self.nextRead(.allow_margin)).?.reveal);
+            self.job.request.width_method = .unicode;
+            try self.launch(&self.job, Worker.complete);
+        }
         try self.settleReader();
         try std.testing.expectEqual(Landing.ready, landing(self, null));
         try std.testing.expect(self.restoring_pin == null);
         try std.testing.expect(self.app_content.selectedSpot() == null);
-        if (case == .found) {
+        if (case == .found or case == .width) {
             try std.testing.expectEqualDeep(feed_window.Feed.Pin{ .key = key, .line = 1 }, held.screen.anchor.anchor.at);
         } else try std.testing.expect(held.screen.feed.indexOf(.{ .position = 1 }) != null);
     }
@@ -5409,7 +5453,7 @@ fn applyReader(self: *Self, end: ReadEnd) !void {
                 self.observeFeed();
             }
             if (unavailable.say)
-                self.notice.update(.{ .post = switch (reader_policy.unavailable(phase, self.readInspection())) {
+                self.notice.update(.{ .post = switch (self.readUnavailable()) {
                     .say => |said| said,
                     .copy => reader_policy.copyFailure(self.inspection.kind().copy == .file, end.failed.err),
                 } });
@@ -14628,12 +14672,12 @@ test "late image support preserves a mixed Mermaid answer and defers replacement
     const before = previews.retainedBlocks()[0].request(cell, held.size.size().width, .{}, 0).digest(previews.profile);
     held.screen.anchor.apply(.{ .pin = .{ .key = key } });
     const anchor = held.screen.anchor.anchor;
-    const refresh = self.imageRefresh().?;
+    const refresh = self.rowRefresh().?;
     const point: feed_window.Point = .{ .key = key, .offset = 1 };
     self.app_content.selection = .{ .press = .{ .row = 0, .col = 0 }, .pointer = .{ .row = 0, .col = 1 }, .size = held.size.size(), .anchor = .{ .start = point, .end = point }, .head = .{ .start = point, .end = point }, .phase = .dragging };
-    try self.showImages(refresh);
+    try self.showRefreshedRows(refresh);
     try std.testing.expect(self.app_content.selectionHeld());
-    try std.testing.expect(self.imageRefresh() == null);
+    try std.testing.expect(self.rowRefresh() == null);
     try std.testing.expectEqualStrings(original, window.text(key).bytes);
     self.app_content.selection = null;
     previews.beginRead().add(key, 0, code);
@@ -14646,7 +14690,7 @@ test "late image support preserves a mixed Mermaid answer and defers replacement
     const row = &self.job.result.rows[0];
     row.* = .{ .key = key, .length = payload.len, .offset = 0, .tight = false };
     row.images.add(.{ .owner = .{ .message = 1 }, .ordinal = 0, .reference = .{ .digest = @splat(1), .length = 1 }, .media = .{ .format = .png, .width = 4, .height = 3 } });
-    try self.showImages(refresh);
+    try self.showRefreshedRows(refresh);
     try std.testing.expectEqualStrings(code, window.text(key).bytes);
     try std.testing.expectEqualDeep(anchor, held.screen.anchor.anchor);
     try std.testing.expectEqual(1, window.entries[0].images.count);
@@ -14657,9 +14701,9 @@ test "late image support preserves a mixed Mermaid answer and defers replacement
     const after = block.request(cell, held.size.size().width, .{}, 0);
     try std.testing.expectEqual(before, after.digest(previews.profile));
     _ = previews.beginRead();
-    try self.showImages(refresh);
+    try self.showRefreshedRows(refresh);
     try std.testing.expectEqual(1, previews.retainedBlocks().len);
-    try std.testing.expect(self.imageRefresh() == null);
+    try std.testing.expect(self.rowRefresh() == null);
 }
 
 test "Mermaid tile opens the history viewer and Escape restores the same feed anchor" {
@@ -15016,4 +15060,100 @@ test "error copy refusal owns its details page and one Escape restores the draft
         try std.testing.expect(self.presence == .here and held.left == null);
         try std.testing.expectEqualDeep(before, self.input.snapshot());
     };
+}
+
+test "late width answer restages retained text, links and diagrams as a fresh draw after selection" {
+    const diagram = @import("diagram_feed.zig");
+    const NoImage = struct {
+        fn start(_: *anyopaque, _: diagram.Diagrams.Ticket, _: diagram.Request) void {}
+        fn cancel(_: *anyopaque, _: diagram.Diagrams.Ticket) void {}
+    };
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    const window = &held.screen.feed;
+    var previews: diagram.Diagrams = .{ .context = held, .start = NoImage.start, .cancel = NoImage.cancel, .profile = .{ .renderer = "test", .backend = "test", .options = "", .fonts = "", .metrics = "" } };
+    self.app_hooks.diagrams = &previews;
+    const key: feed_window.Key = .{ .position = 1 };
+    const tail: feed_window.Key = .{ .position = 2 };
+    const code = "flowchart LR\nA-->B\n";
+    const cluster = "🧑‍🧑‍🧑‍🧑‍🧑";
+    const source = TerminalText.user_message_on ++ cluster ++ " 👩‍💻 " ++ TerminalText.link_open ++ "https://r.dev" ++ TerminalText.link_end ++ "LINK" ++ TerminalText.link_close ++ "\n" ++ TerminalText.user_message_off ++ code;
+    try seedFeed(held.screen, source);
+    try seedFeed(held.screen, "FOLLOW\n");
+    try window.tools.set(key, .{ .open = true, .parts = .{ .output = true } });
+    self.files.inspection = try held.tmp.dir.createFile(std.testing.io, "rows", .{ .read = true });
+    defer self.files.inspection.close(std.testing.io);
+    try self.files.inspection.writePositionalAll(std.testing.io, source ++ "FOLLOW\n", 0);
+    held.screen.anchor.apply(.{ .pin = .{ .key = key } });
+    _ = try held.draw();
+    try std.testing.expect(self.rowRefresh() == null);
+    for ([_]vaxis.gwidth.Method{ .unicode, .wcwidth, .unicode }) |method| {
+        const previous = held.caps.width;
+        held.caps.width = method;
+        _ = try held.draw();
+        self.job = .{ .request = .{ .phase = .images, .width_method = previous } };
+        try std.testing.expect(!self.watchValid(.complete));
+        const refresh = self.rowRefresh().?;
+        try std.testing.expectEqual(key, refresh.key);
+        const point: feed_window.Point = .{ .key = key, .offset = 0 };
+        self.app_content.selection = .{ .press = .{ .row = 0, .col = 0 }, .pointer = .{ .row = 0, .col = 1 }, .size = held.size.size(), .anchor = .{ .start = point, .end = point }, .head = .{ .start = point, .end = point }, .phase = .dragging };
+        const revision = window.revision;
+        try self.showRefreshedRows(refresh);
+        try std.testing.expectEqual(revision, window.revision);
+        try std.testing.expect(self.rowRefresh() == null);
+        self.app_content.selection = null;
+        self.job.request.width_method = method;
+        self.job.result.row_count = 1;
+        previews.beginRead().add(key, 1, code);
+        self.job.result.rows[0] = .{ .key = key, .offset = 0, .length = source.len, .tight = false };
+        try self.showRefreshedRows(refresh);
+        const next = self.rowRefresh().?;
+        try std.testing.expectEqual(tail, next.key);
+        self.job.result.rows[0] = .{ .key = tail, .offset = source.len, .length = "FOLLOW\n".len, .tight = false };
+        try self.showRefreshedRows(next);
+        const cold = try HeldFrontend.create();
+        defer cold.destroy();
+        cold.caps.width = method;
+        _ = try cold.draw();
+        try seedFeed(cold.screen, source);
+        try seedFeed(cold.screen, "FOLLOW\n");
+        try std.testing.expectEqualStrings(cold.screen.feed.document.text(), window.document.text());
+        try std.testing.expectEqual(cold.screen.feed.retained(tail).?.offset, window.retained(tail).?.offset);
+        try std.testing.expectEqual(key, held.screen.anchor.anchor.at.key);
+        try std.testing.expect(window.expansions().shown(key).parts.output);
+        const block = previews.retainedBlocks()[0];
+        try std.testing.expectEqualStrings(code, window.document.text()[block.start..block.end]);
+        const frame = try held.renderScreen(try held.draw());
+        var links: usize = 0;
+        var wide = false;
+        for (frame.buf) |cell| {
+            links += @intFromBool(std.mem.eql(u8, cell.link.uri, "https://r.dev"));
+            wide = wide or std.mem.eql(u8, cell.char.grapheme, cluster);
+        }
+        try std.testing.expectEqual(4, links);
+        try std.testing.expectEqual(method == .unicode, wide);
+        try std.testing.expect(self.rowRefresh() == null);
+    }
+}
+
+test "late width rejects a pending tool read and retries only the current expansion" {
+    for ([_]bool{ false, true }) |superseded| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        const self = &held.self;
+        const key: feed_window.Key = .{ .position = 1 };
+        try seedFeed(held.screen, "Tool\n");
+        _ = try held.draw();
+        const request: Asks.Request = .{ .target = .{ .tool = .{ .key = key, .open = true } }, .asked = self.pageAsked() };
+        self.asks.reading = request;
+        self.job = .{ .request = .{ .phase = .tool, .target = request.target, .width_method = .wcwidth } };
+        try startReader(held, RowWorkers.ok);
+        if (superseded) _ = self.asks.update(.{ .opened = .{ .target = .{ .tool = .{ .key = key, .open = false } }, .asked = self.pageAsked() } });
+        held.caps.width = .unicode;
+        _ = try held.draw();
+        try self.settleReader();
+        try std.testing.expect(!held.screen.feed.tools.isOpen(key));
+        try std.testing.expectEqual(!superseded, (try self.nextRead(.allow_margin)).?.open.target.tool.open);
+    }
 }

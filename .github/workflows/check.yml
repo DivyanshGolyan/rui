@@ -515,7 +515,7 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/actionlint
-          key: rui-actionlint-1.7.7-linux-amd64
+          key: rui-actionlint-${{ hashFiles('.github/scripts/install-actionlint.sh') }}
       - name: Install the pinned workflow linter
         env:
           GH_TOKEN: ${{ github.token }}
@@ -605,7 +605,7 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/actionlint
-          key: rui-actionlint-1.7.7-linux-amd64
+          key: rui-actionlint-${{ hashFiles('.github/scripts/install-actionlint.sh') }}
       - name: Install the pinned workflow linter
         env:
           GH_TOKEN: ${{ github.token }}

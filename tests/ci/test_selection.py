@@ -2022,8 +2022,7 @@ fi
         self.assertTrue(cache(".github/workflows/check.yml", check, edited))
         self.assertIn("\n  cache_execution:\n", check)
         self.assertFalse(cache(".github/workflows/check.yml", check, check.replace("\n  cache_execution:\n", "\n  cache_execution:\n    # Note.\n", 1)))
-        actionlint = "key: rui-actionlint-1.7.7-linux-amd64"
-        self.assertIn(actionlint, check)
+        actionlint = re.search(r"key: rui-actionlint-.*", check)[0]
         self.assertFalse(cache(".github/workflows/check.yml", check, check.replace(actionlint, actionlint + "-2")))
         self.assertFalse(cache("build/new.zig", None, 'const std = @import("std");\n'))
         self.assertIn('rui-build-v2-macOS-ARM64-*) PREFIX="rui-build-v3-${PREFIX#rui-build-v2-}" ;;', caches)

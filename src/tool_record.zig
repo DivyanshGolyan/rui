@@ -50,6 +50,14 @@ pub const start_agent_schema = "{\"type\":\"object\",\"properties\":{" ++
     "},\"additionalProperties\":false}" ++
     "},\"required\":[\"task\",\"attached\"],\"additionalProperties\":false}";
 
+pub const AgentEffort = enum { none, low, medium, high, xhigh, max };
+
+const agent_effort_values = blk: {
+    var values: []const u8 = "";
+    for (std.meta.fieldNames(AgentEffort)) |word| values = values ++ (if (values.len == 0) "" else ",") ++ "\"" ++ word ++ "\"";
+    break :blk values;
+};
+
 const agent_spec_properties = blk: {
     var properties: []const u8 = "";
     for (@import("session_settings.zig").entries) |entry| {
@@ -64,7 +72,7 @@ const agent_spec_properties = blk: {
         const extra = switch (entry.kind) {
             .tools => ",\"items\":{\"type\":\"string\"},\"uniqueItems\":true",
             else => if (std.mem.eql(u8, entry.field, "reasoning_effort"))
-                ",\"enum\":[null,\"none\",\"low\",\"medium\",\"high\",\"xhigh\",\"max\"]"
+                ",\"enum\":[null," ++ agent_effort_values ++ "]"
             else if (std.mem.eql(u8, entry.field, "permission_mode"))
                 ",\"enum\":[\"ask\",\"bypass\"]"
             else if (std.mem.eql(u8, entry.field, "output_schema"))
@@ -74,7 +82,7 @@ const agent_spec_properties = blk: {
         };
         properties = properties ++ (if (properties.len == 0) "" else ",") ++ "\"" ++ entry.spec ++ "\":{\"type\":" ++ json_type ++ extra ++ "}";
     }
-    break :blk properties ++ ",\"preferences\":{\"type\":\"object\",\"properties\":{\"reasoning_effort\":{\"type\":\"string\",\"enum\":[\"none\",\"low\",\"medium\",\"high\",\"xhigh\",\"max\"]},\"permission_mode\":{\"type\":\"string\",\"enum\":[\"ask\",\"bypass\"]}},\"additionalProperties\":false}";
+    break :blk properties ++ ",\"preferences\":{\"type\":\"object\",\"properties\":{\"reasoning_effort\":{\"type\":\"string\",\"enum\":[" ++ agent_effort_values ++ "]},\"permission_mode\":{\"type\":\"string\",\"enum\":[\"ask\",\"bypass\"]}},\"additionalProperties\":false}";
 };
 
 pub const skill_description = "Invoke an advertised skill by name to read its complete raw SKILL.md and absolute path. Reload rescans this Session's repository and Host-home .agents/skills roots, appending only changed catalog entries. Skills are ordinary conversation content, grant no tools or permissions, and execute nothing on load.";
