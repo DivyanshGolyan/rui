@@ -28,7 +28,6 @@ PLATFORM = os_semantics.native_release_target()
 
 
 KEPT = "Saved work and sign-in were kept."
-HOST = "Rui's background Host (the process that runs your Sessions)"
 NEXT = "Next: run rui in your project directory. It signs you in first (setup steps: https://github.com/DivyanshGolyan/rui#start-a-conversation)."
 ADDED = "Added ~/.local/bin to your PATH in ~/.zshrc. Open a new terminal to use it."
 PATH_LINE = 'export PATH="$HOME/.local/bin:$PATH"'
@@ -44,18 +43,6 @@ def unopenable(saved, supported=40, minimum=None):
             f"{minimum or supported} through {supported}. Installing did not change the Store. "
             "Use a compatible build or follow the Store recovery guidance.")
 
-def ready_host(controller, verb="host stop"):
-    return (f"For the defaults-selected Store ~/.local/share/rui/store, {HOST} is ready. "
-            "Its running build was not identified; installation did not restart it. "
-            f"When its work finishes, pause it with: {controller} {verb} --store ~/.local/share/rui/store")
-
-def retained_controller(controller, verb="host stop"):
-    return ("For the defaults-selected Store ~/.local/share/rui/store, the selected command reported an "
-            "incompatible Host; the retained command can reach a ready Host. Its running build was not identified; "
-            "installation did not restart it. When its work finishes, pause it with: "
-            f"{controller} {verb} --store ~/.local/share/rui/store")
-
-PAUSE_SINCE = 41
 
 FAKE_ZIG = '''#!/usr/bin/env python3
 import json, os, pathlib, re, sys
@@ -157,7 +144,7 @@ shutil.copyfile(source, args[args.index("-o") + 1])
         stage = self.root / "stage" / version / name
         minor = version.split(".")[1]
         (stage / "bin").mkdir(parents=True)
-        (stage / "bin/rui").write_text(installer_command(f"rui {reported or version} (abc123)", minor, version, pause=int(minor) >= PAUSE_SINCE))
+        (stage / "bin/rui").write_text(installer_command(f"rui {reported or version} (abc123)", minor, version))
         (stage / "bin/rui").chmod(0o755)
         (stage / "THIRD_PARTY_NOTICES.md").write_text("notices")
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -176,9 +163,6 @@ shutil.copyfile(source, args[args.index("-o") + 1])
     def report(self, result):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.split("\n\n", 1)[1].splitlines()
-
-    def command(self):
-        return "~/" + str(Path(os.readlink(self.bin / "rui")).relative_to(self.home))
 
     def start_over(self):
         shutil.rmtree(self.home)
@@ -311,7 +295,7 @@ shutil.copyfile(source, args[args.index("-o") + 1])
     def test_equal_release_does_not_assume_running_host_identity(self):
         self.report(self.install("0.40.0"))
         self.assertEqual(self.report(self.install("0.40.0", TEST_HOST="40")), [
-            "Rui 0.40.0 is already selected. No installation changed.", ready_host(self.command())])
+            "Rui 0.40.0 is already selected. No installation changed."])
 
     def test_release_install_refuses_unmanaged_command(self):
         (self.bin / "rui").write_text("#!/bin/sh\necho usage\n")
@@ -459,62 +443,33 @@ shutil.copyfile(source, args[args.index("-o") + 1])
         self.assertEqual(result.stderr, "")
         self.assertEqual((self.bin / "rui").resolve(), selected)
 
-    def test_host_states(self):
-        incompatible = ("For the defaults-selected Store ~/.local/share/rui/store, the selected command reports "
-                        "an incompatible Host; its running build was not identified. Installation did not restart it. "
-                        "Use a compatible Rui command to inspect and pause it manually. Retained builds stay in ~/.local/lib/rui.")
-        cases = {
-            "ready after an update": (None, "40", [
-                f"Updated Rui from 0.40.0 to 0.40.1. {KEPT}", ready_host("SELECTED")]),
-            "ready at a first install": ("first", "40", [
-                "Installed Rui 0.40.1 at ~/.local/bin/rui.", ready_host("SELECTED"), NEXT]),
-            "different wire not identified": (None, "36", [
-                f"Updated Rui from 0.40.0 to 0.40.1. {KEPT}", incompatible]),
-            "future wire not called older": (None, "99", [
-                f"Updated Rui from 0.40.0 to 0.40.1. {KEPT}", incompatible]),
-            "ownership without readiness": (None, "busy", [
-                f"Updated Rui from 0.40.0 to 0.40.1. {KEPT}",
-                "For the defaults-selected Store ~/.local/share/rui/store, Host ownership was reported, but "
-                "readiness was not confirmed. Its running build was not identified; installation did not restart it. "
-                "Inspect it with: ~/.local/bin/rui host status --store ~/.local/share/rui/store"]),
-        }
-        for case, (first, host, expected) in cases.items():
-            with self.subTest(case=case):
+    def test_host_states_leave_activation_to_restart_all(self):
+        for host in ("40", "36", "99", "busy"):
+            with self.subTest(host=host):
                 self.start_over()
-                if not first:
-                    self.report(self.install("0.40.0"))
-                result = self.install("0.40.1", TEST_HOST=host)
-                self.assertEqual(self.report(result), [line.replace("SELECTED", self.command()) for line in expected])
+                self.report(self.install("0.40.0"))
+                result = self.install("0.40.1", TEST_HOST=host, TEST_RESTART_OUTPUT="restart receipt")
+                self.assertEqual(self.report(result), [f"Updated Rui from 0.40.0 to 0.40.1. {KEPT}", "restart receipt"])
+                self.assertEqual(result.stderr, "")
 
     def test_reported_upgrade_from_0_37_5(self):
         self.report(self.install("0.37.5"))
-        previous = self.command()
         fake_rui.saved_work(self.home, 37)
-        result = self.install("0.40.0", TEST_HOST="37")
+        result = self.install("0.40.0", TEST_HOST="37", TEST_RESTART_OUTPUT="unsupported Host")
         self.assertEqual(self.report(result), [
-            f"Updated Rui from 0.37.5 to 0.40.0. {KEPT}", unopenable(37),
-            retained_controller(previous)])
+            f"Updated Rui from 0.37.5 to 0.40.0. {KEPT}", unopenable(37), "unsupported Host"])
         self.assertEqual(result.stderr, "")
 
-    def test_an_unreachable_host_is_paused_with_its_own_builds_word(self):
-        self.report(self.install("0.41.0"))
-        previous = self.command()
-        fake_rui.saved_work(self.home, 41)
-        result = self.install("0.42.0", TEST_HOST="41")
-        self.assertEqual(self.report(result)[-1], retained_controller(previous, "host pause"))
+    def test_first_install_with_ready_host_keeps_next_step_and_receipt(self):
+        result = self.install("0.40.0", TEST_HOST="40", TEST_RESTART_OUTPUT="already current")
+        self.assertEqual(self.report(result), ["Installed Rui 0.40.0 at ~/.local/bin/rui.", NEXT, "already current"])
 
-    def test_retained_controller_probe_names_the_observed_defaults_store(self):
+    def test_restart_does_not_probe_the_retained_controller(self):
         self.report(self.install("0.37.5"))
-        previous = (self.bin / "rui").resolve()
-        previous.write_text(previous.read_text().replace('store="$HOME/.local/share/rui/store"',
-                                                       'store="$HOME/another-default-store"'))
         log = self.root / "status.log"
-        result = self.install("0.40.0", TEST_HOST="37", TEST_STATUS_LOG=str(log))
-        self.assertEqual(log.read_text().splitlines(), [
-            f"host status --store {self.home}/.local/share/rui/store"])
-        self.assertEqual(self.report(result)[-1], retained_controller(
-            "~/" + str(previous.relative_to(self.home))))
-        self.assertNotIn("another-default-store", result.stdout)
+        result = self.install("0.40.0", TEST_HOST="37", TEST_STATUS_LOG=str(log), TEST_RESTART_OUTPUT="restarted")
+        self.assertFalse(log.exists())
+        self.assertEqual(self.report(result), [f"Updated Rui from 0.37.5 to 0.40.0. {KEPT}", "restarted"])
 
     def test_path_advice_failure_does_not_fail_or_undo_publication(self):
         result = self.install("0.40.0", TEST_PATH_FAULT="1")
@@ -528,8 +483,7 @@ shutil.copyfile(source, args[args.index("-o") + 1])
         database.write_bytes(b"abc")
         result = self.install("0.40.1", TEST_REPORT_FAULT="1")
         self.assertEqual(self.report(result), [f"Updated Rui from 0.40.0 to 0.40.1. {KEPT}"])
-        self.assertEqual(result.stderr, "Could not inspect the Host for the defaults-selected Store. Its identity and status "
-                         "are unknown; installation did not restart it. The installation succeeded.\n")
+        self.assertEqual(result.stderr, "")
         self.assertEqual(subprocess.check_output([self.bin / "rui"], text=True), "0.40.1\n")
         self.assertEqual(list(self.bin.glob(".rui-install.*")), [])
 
@@ -689,10 +643,12 @@ shutil.copyfile(source, args[args.index("-o") + 1])
         self.assertIn("restart receipt", result.stdout)
         self.assertIn("some Hosts could not be restarted", result.stderr)
         log.unlink()
-        result = self.install("0.40.2", TEST_RESTART_LOG=str(log), TEST_RESTART_OUTPUT="restarted receipt")
+        result = self.install("0.40.2", TEST_RESTART_LOG=str(log), TEST_HOST="40", TEST_RESTART_OUTPUT="restarted receipt")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(log.read_text().splitlines(), [f"{self.bin / 'rui'}:host restart --all"])
         self.assertIn("restarted receipt", result.stdout)
+        self.assertNotIn("pause it", result.stdout)
+        self.assertNotIn("did not restart", result.stdout + result.stderr)
         self.assertNotIn("some Hosts could not be restarted", result.stderr)
 
     def test_help_is_read_only_and_bad_arguments_fail(self):
@@ -838,10 +794,12 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"fixture archive")
         self.assertIn("restart receipt", result.stdout)
         self.assertIn("some Hosts could not be restarted", result.stderr)
         log.unlink()
-        result = self.install(TEST_RESTART_LOG=str(log), TEST_RESTART_OUTPUT="restarted receipt")
+        result = self.install(TEST_RESTART_LOG=str(log), TEST_HOST="40", TEST_RESTART_OUTPUT="restarted receipt")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(log.read_text().splitlines(), [f"{self.bin / 'rui'}:host restart --all"])
         self.assertIn("restarted receipt", result.stdout)
+        self.assertNotIn("pause it", result.stdout)
+        self.assertNotIn("did not restart", result.stdout + result.stderr)
         self.assertNotIn("some Hosts could not be restarted", result.stderr)
 
     def test_help_is_read_only_and_bad_arguments_fail(self):

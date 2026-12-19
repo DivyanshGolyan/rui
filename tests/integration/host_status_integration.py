@@ -27,7 +27,7 @@ def installer_view(home):
     result = subprocess.run(["sh", "-c", '. "$1"; _rui_selected "$2"', "sh", PUBLISH, RUI],
         env={**os.environ, "HOME": str(home)}, capture_output=True, text=True, timeout=10)
     assert result.returncode == 0 and result.stderr == "", result
-    return result.stdout.splitlines()
+    return result.stdout
 
 
 def cli_status(home, *args):
@@ -481,7 +481,7 @@ def main():
         store = pathlib.Path(root) / "store"
         home = pathlib.Path(root) / "home"
         home.mkdir(mode=0o700)
-        assert installer_view(home) == [f"{home}/.local/share/rui/store", "store_unavailable"]
+        assert installer_view(home) == f"{home}/.local/share/rui/store"
         assert status(store) == "unavailable"
         assert cli_status(home, "--store", store)["status"] == "unavailable"
         assert not store.exists(), "observation created a Store"
@@ -654,7 +654,7 @@ def main():
                 env={**os.environ, "HOME": str(home)}, capture_output=True, text=True, timeout=10))
             assert setup.returncode == 0, setup.stderr
             view = exchange("host_info", lambda: installer_view(home))
-            assert view == [str(store.resolve()), "ready"], view
+            assert view == str(store.resolve()), view
             selected = exchange("host_info", lambda: cli_status(home))
             assert selected == {
                 "version": host_process.WIRE_VERSION, "type": "host_status", "status": "ready", "store": str(store.resolve()),
