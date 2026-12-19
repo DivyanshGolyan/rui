@@ -321,7 +321,18 @@ pub const summary_without_calls = "Write the summary as text. Do not call any to
 
 pub const max_fragments = 6;
 
+pub const Indexed = struct {
+    index: u64,
+    id: ?Range,
+    name: ?Range,
+    arguments: ?Range,
+    ending: []const u8,
+    empty_ending: []const u8,
+};
+
 pub const Normalized = struct {
+    indexed: ?Indexed = null,
+    invalid: bool = false,
     len: u8 = 0,
     items: [max_fragments]Fragment = undefined,
     whole: bool = false,

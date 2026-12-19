@@ -326,7 +326,7 @@ const Call = struct {
     arguments: ?Range,
 };
 
-const ChunkStep = union(enum) { text: Range, refusal: Range, call: Call, finish: Finish };
+const ChunkStep = union(enum) { text: Range, refusal: Range, call: Call, indexed: codec_abi.Indexed, finish: Finish };
 
 const Meta = struct { id: ?Range, model: ?Range, usage: ?Counts };
 
@@ -363,6 +363,7 @@ const Ending = enum { quote, empty_arguments };
 const Emit = union(enum) {
     nothing,
     open: Opening,
+    indexed: codec_abi.Indexed,
     append: ?Range,
     close: Ending,
     complete,
@@ -371,7 +372,7 @@ const Emit = union(enum) {
 
     fn whole(self: Emit) bool {
         return switch (self) {
-            .nothing, .open, .append => false,
+            .nothing, .open, .append, .indexed => false,
             .close, .complete, .pass_error, .invalid => true,
         };
     }
@@ -410,7 +411,7 @@ const Progress = struct {
                 move.again = true;
                 move.record = event.chunk.meta;
             },
-            .nothing, .open, .append => {
+            .nothing, .open, .append, .indexed => {
                 move.record = event.chunk.meta;
                 const answered = event.chunk.step orelse return move;
                 switch (emit) {
@@ -418,7 +419,7 @@ const Progress = struct {
                     else => {},
                 }
                 switch (answered.what) {
-                    .text, .refusal => {},
+                    .text, .refusal, .indexed => {},
                     .call => |entry| {
                         after.call_index = entry.index;
                         after.next_call = entry.index + 1;
@@ -451,6 +452,7 @@ const Progress = struct {
             .text => |range| self.item(.{ .text = range }),
             .refusal => |range| self.item(.{ .refusal = range }),
             .call => |entry| self.call(entry),
+            .indexed => |entry| if (self.open != .none) .{ .close = self.ending() } else .{ .indexed = entry },
             .finish => if (self.open != .none) .{ .close = self.ending() } else .nothing,
         };
     }
@@ -539,13 +541,15 @@ fn pathOf(slot: Slot) []const []const u8 {
     };
 }
 
-const CallSlot = enum { index, id, name, arguments };
+const CallSlot = enum { index, id, type, function, name, arguments };
 
 const call_entry = [_][]const u8{ "choices", element, "delta", "tool_calls", element };
 
 fn callPathOf(slot: CallSlot) []const []const u8 {
     return switch (slot) {
         .index => &.{"index"},
+        .type => &.{"type"},
+        .function => &.{"function"},
         .id => &.{"id"},
         .name => &.{ "function", "name" },
         .arguments => &.{ "function", "arguments" },
@@ -762,7 +766,7 @@ const Steps = struct {
         return @as(u64, @intFromBool(self.content != null)) + @intFromBool(self.refusal != null) + self.calls + @intFromBool(self.finish != null);
     }
 
-    fn at(self: Steps, scan: *const Scan, ordinal: u64) anyerror!ChunkStep {
+    fn at(self: Steps, scan: *const Scan, ordinal: u64, indices: ?[]const u64) anyerror!ChunkStep {
         var rest = ordinal;
         if (self.content) |range| {
             if (rest == 0) return .{ .text = range };
@@ -772,17 +776,30 @@ const Steps = struct {
             if (rest == 0) return .{ .refusal = range };
             rest -= 1;
         }
-        if (rest < self.calls) return .{ .call = try callAt(scan, rest) };
+        if (rest < self.calls) return callAt(scan, rest, indices);
         return .{ .finish = self.finish.? };
     }
 };
 
-fn callAt(scan: *const Scan, ordinal: u64) anyerror!Call {
+fn callAt(scan: *const Scan, ordinal: u64, indices: ?[]const u64) anyerror!ChunkStep {
     const index_member = (try scan.call(ordinal, .index).once()) orelse return reasonError(.missing_provider_field);
     const index = index_member.plainCount() orelse return reasonError(.invalid_provider_index);
     const arguments = try scan.call(ordinal, .arguments).nonEmpty();
-    const named = namedAt(scan, ordinal) catch |err| return .{ .index = index, .identity = .{ .refused = reasonOf(err) }, .arguments = arguments };
-    return .{ .index = index, .identity = .{ .named = named }, .arguments = arguments };
+    if (indices) |selected| {
+        const kind = scan.call(ordinal, .type);
+        if (try kind.optionalString() != null and !std.mem.eql(u8, kind.decoded() orelse "", "function")) return reasonError(.unsupported_provider_output);
+        if (try scan.call(ordinal, .function).once()) |function| if (function.kind != .object) return reasonError(.malformed_provider_output);
+        if (selected.len == 0 or std.mem.indexOfScalar(u64, selected, index) != null) return .{ .indexed = .{
+            .index = index,
+            .id = try scan.call(ordinal, .id).optionalString(),
+            .name = try scan.call(ordinal, .name).optionalString(),
+            .arguments = arguments,
+            .ending = endingText(.quote),
+            .empty_ending = endingText(.empty_arguments),
+        } };
+    }
+    const named = namedAt(scan, ordinal) catch |err| return .{ .call = .{ .index = index, .identity = .{ .refused = reasonOf(err) }, .arguments = arguments } };
+    return .{ .call = .{ .index = index, .identity = .{ .named = named }, .arguments = arguments } };
 }
 
 fn namedAt(scan: *const Scan, ordinal: u64) anyerror!Named {
@@ -800,13 +817,17 @@ fn finishOf(member: *const Member) anyerror!?Finish {
 }
 
 pub fn normalize(stream: *Stream, scratch: *InterpretScratch, data: []const u8, out: *codec_abi.Normalized) void {
-    const event = eventOf(stream.progress.step, scratch, data) catch |err| StreamEvent{ .invalid = reasonOf(err) };
+    normalizeIndexed(stream, scratch, data, out, null);
+}
+
+pub fn normalizeIndexed(stream: *Stream, scratch: *InterpretScratch, data: []const u8, out: *codec_abi.Normalized, indices: ?[]const u64) void {
+    const event = eventOf(stream.progress.step, scratch, data, indices) catch |err| StreamEvent{ .invalid = reasonOf(err) };
     const move = stream.progress.next(event);
     stream.apply(move, data);
     render(move, stream, &scratch.tail, data, out);
 }
 
-fn eventOf(ordinal: u64, scratch: *InterpretScratch, data: []const u8) anyerror!StreamEvent {
+fn eventOf(ordinal: u64, scratch: *InterpretScratch, data: []const u8, indices: ?[]const u64) anyerror!StreamEvent {
     if (std.mem.eql(u8, data, "[DONE]")) return .done;
     scratch.scan = .{ .first_call = ordinal -| (window - 1) };
     try scratch.reader.read(data, &scratch.scan);
@@ -816,7 +837,7 @@ fn eventOf(ordinal: u64, scratch: *InterpretScratch, data: []const u8) anyerror!
     const steps = try Steps.of(scan);
     const total = steps.total();
     if (total == 0) return .{ .chunk = .{ .meta = meta, .step = null } };
-    return .{ .chunk = .{ .meta = meta, .step = .{ .what = try steps.at(scan, ordinal), .last = ordinal + 1 == total } } };
+    return .{ .chunk = .{ .meta = meta, .step = .{ .what = try steps.at(scan, ordinal, indices), .last = ordinal + 1 == total } } };
 }
 
 fn metaOf(scan: *const Scan) anyerror!Meta {
@@ -840,7 +861,7 @@ fn metaOf(scan: *const Scan) anyerror!Meta {
 }
 
 fn render(move: Move, stream: *const Stream, tail: *[max_completed_bytes]u8, data: []const u8, out: *codec_abi.Normalized) void {
-    out.* = .{ .whole = move.emit.whole(), .discard = move.discard, .again = move.again };
+    out.* = .{ .invalid = move.emit == .invalid, .whole = move.emit.whole(), .discard = move.discard, .again = move.again };
     switch (move.emit) {
         .nothing => {},
         .open => |opening| switch (opening) {
@@ -853,19 +874,16 @@ fn render(move: Move, stream: *const Stream, tail: *[max_completed_bytes]u8, dat
                 out.copy(range);
             },
             .call => |call| {
-                out.literal("{\"type\":\"function_call\",\"id\":\"");
-                out.copy(call.id);
-                out.literal("\",\"name\":\"");
-                out.copy(call.name);
-                out.literal("\",\"arguments\":\"");
+                callHeader(out, call.id, call.name);
                 if (call.arguments) |range| out.copy(range);
             },
         },
         .append => |range| if (range) |bytes| out.copy(bytes),
-        .close => |ending| out.literal(switch (ending) {
-            .quote => "\"}",
-            .empty_arguments => "{}\"}",
-        }),
+        .indexed => |entry| {
+            out.indexed = entry;
+            if (entry.id != null and entry.name != null) callHeader(out, entry.id.?, entry.name.?);
+        },
+        .close => |ending| out.literal(endingText(ending)),
         .complete => {
             var writer: std.Io.Writer = .fixed(tail);
             writeCompleted(stream, &writer) catch unreachable;
@@ -874,6 +892,21 @@ fn render(move: Move, stream: *const Stream, tail: *[max_completed_bytes]u8, dat
         .pass_error => out.copy(.{ .start = 0, .length = data.len }),
         .invalid => |reason| out.literal(invalidText(reason)),
     }
+}
+
+fn callHeader(out: *codec_abi.Normalized, id: Range, name: Range) void {
+    out.literal("{\"type\":\"function_call\",\"id\":\"");
+    out.copy(id);
+    out.literal("\",\"name\":\"");
+    out.copy(name);
+    out.literal("\",\"arguments\":\"");
+}
+
+fn endingText(ending: Ending) []const u8 {
+    return switch (ending) {
+        .quote => "\"}",
+        .empty_arguments => "{}\"}",
+    };
 }
 
 fn writeCompleted(stream: *const Stream, writer: *std.Io.Writer) std.Io.Writer.Error!void {
