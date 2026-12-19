@@ -46,6 +46,8 @@ import re
 import sys
 from pathlib import Path
 
+from import_architecture import production_imports
+
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = "src/store/tests.zig"
 ENGINE_CONTRACT = "src/store/engine_contract.zig"
@@ -476,13 +478,17 @@ def conformance_sources(root=ROOT):
         (path.relative_to(root).as_posix(), path.read_text()) for path in sorted(directory.rglob("*.zig"))]
 
 
-SQLITE_MODULE_IMPORT = re.compile(r'@import\("(?:\.\./)*(?:sqlite(?:_tests)?\.zig|sqlite_tests/[^"\n]+\.zig)"\)')
+SQLITE_MODULE = re.compile(r'(?:\.\./)*(?:sqlite(?:_tests)?\.zig|sqlite_tests/[^"\n]+\.zig)')
 
 
 def check(sources):
     destination = "the SQLite test files under src/store/sqlite_tests/"
     for name, source in sources:
-        if SQLITE_MODULE_IMPORT.search(source):
+        try:
+            imports = production_imports(source, tests=True)
+        except ValueError as error:
+            return f"{name}: {error}"
+        if any(SQLITE_MODULE.fullmatch(path) for path in imports):
             return f"{name} imports a SQLite module; SQLite-only tests belong in {destination}"
         for number, line in enumerate(code_only(source).split("\n"), 1):
             match = SQLITE_CODE.search(line)
