@@ -3306,9 +3306,7 @@ pub const CommitSubscriber = struct {
 };
 
 const Proof = struct {
-    /// Latest Host commit generation this lane's writer recorded.
     written: u64 = 0,
-    /// Greatest Host commit generation this lane's syncer has proven durable.
     covered: u64 = 0,
 };
 
