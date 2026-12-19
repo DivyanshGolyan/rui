@@ -525,7 +525,7 @@ RULES = (
      ("transport-h2-integration", "codex-h2-integration"),
      ("transport-h2-integration", "codex-h2-integration"), "Transport build and managed TLS/H2 bootstrap"),
     (("release/publish.sh",), ("host-status-integration",), ("host-status-integration",),
-     "Installer report reads the CLI's defaults and Host status JSON"),
+     "Installer report reads the selected Store from the CLI's defaults JSON"),
     (("src/tool_digest_generator.zig", "src/tool_digests_generated.zig"), ("test-logic",), ("test-logic",),
      "Tool digest generator and its table: the logic root checks the digests"),
 )

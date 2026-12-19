@@ -15,7 +15,7 @@ rui_publish() {
         set +eu
         _rui_after=$(_rui_target "$_rui_link")
         if [ -n "$_rui_after" ]; then
-            _rui_observe "$1" "${_rui_after%/bin/rui}"
+            _rui_observe "${_rui_after%/bin/rui}"
             _rui_render "$1"
             _rui_path "$1" "$2" "${3:-intentional-source}"
         else
@@ -113,11 +113,7 @@ _rui_selected() {
         *) _rui_s= ;;
     esac
     case $_rui_s in *\\*) _rui_s= ;; esac
-    case $_rui_j in
-        *'"host":{"status":"'*) _rui_h=${_rui_j#*'"host":{"status":"'}; _rui_h=${_rui_h%%\"*} ;;
-        *) _rui_h=unknown ;;
-    esac
-    printf '%s\n%s\n' "$_rui_s" "$_rui_h"
+    printf '%s' "$_rui_s"
 }
 
 _rui_wal_clear() {
@@ -145,31 +141,15 @@ _rui_saved_format() {
     if [ "$_rui_n" = 0 ]; then printf '%s' "$_rui_fallback"; else printf '%s' "$_rui_n"; fi
 }
 
-_rui_ready() {
-    case $("$1" host status --store "$2" </dev/null 2>/dev/null) in *'"status":"ready"'*) return 0 ;; esac
-    return 1
-}
-
-_rui_pause() {
-    if "$1" host pause --help </dev/null >/dev/null 2>&1; then printf 'host pause'; else printf 'host stop'; fi
-}
-
 _rui_show() {
     case $1 in
         "$HOME"/*) [ -n "$HOME" ] && printf '~/%s' "${1#"$HOME"/}" && return 0 ;;
     esac
     printf '%s' "$1"
 }
-_rui_word() {
-    case $1 in
-        "$HOME"/*) [ -n "$HOME" ] && printf '~/%s' "${1#"$HOME"/}" && return 0 ;;
-    esac
-    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
-}
 
 _rui_observe() {
-    _rui_new_bin=$2/bin/rui
-    _rui_new=$(_rui_label "$_rui_new_bin" "$2")
+    _rui_new=$(_rui_label "$1/bin/rui" "$1")
     if [ "$_rui_publication" = unchanged ]; then
         _rui_kind=current
     elif [ "$_rui_had" = 0 ]; then
@@ -179,15 +159,11 @@ _rui_observe() {
     else
         _rui_kind=update
     fi
-    _rui_facts=$("$2/bin/rui" --installation-facts </dev/null 2>/dev/null) || _rui_facts=
+    _rui_facts=$("$1/bin/rui" --installation-facts </dev/null 2>/dev/null) || _rui_facts=
     _rui_minimum=$(printf '%s' "$_rui_facts" | sed -n 's/.*"minimum_schema_version":\([0-9][0-9]*\).*/\1/p')
     _rui_target_format=$(printf '%s' "$_rui_facts" | sed -n 's/.*"schema_version":\([0-9][0-9]*\).*/\1/p')
     _rui_compat=unknown
-    _rui_sel=$(_rui_selected "$2/bin/rui")
-    _rui_store=${_rui_sel%%"
-"*}
-    _rui_status=${_rui_sel#*"
-"}
+    _rui_store=$(_rui_selected "$1/bin/rui")
     _rui_saved=$(_rui_saved_format "$_rui_store" unknown)
     case $_rui_saved:$_rui_minimum:$_rui_target_format in
         *[!0-9:]*|:*|*:|*::*) ;;
@@ -198,29 +174,9 @@ _rui_observe() {
             else _rui_compat=unsupported
             fi ;;
     esac
-    _rui_controller=
-    _rui_pause_words=
-    case $_rui_status in
-        unavailable|store_unavailable) _rui_host=none ;;
-        ready) _rui_host=ready; _rui_controller=$_rui_new_bin ;;
-        owned_unavailable) _rui_host=busy ;;
-        incompatible)
-            if [ -n "$_rui_store" ] && [ -n "$_rui_old_bin" ] && _rui_ready "$_rui_old_bin" "$_rui_store"; then
-                _rui_host=retained_compatible
-                _rui_controller=$_rui_old_bin
-            else
-                _rui_host=incompatible
-            fi ;;
-        *) _rui_host=unknown ;;
-    esac
-    if [ "$_rui_host" != none ] && [ -z "$_rui_store" ]; then _rui_host=unknown; fi
-    if [ -n "$_rui_controller" ]; then _rui_pause_words=$(_rui_pause "$_rui_controller"); fi
 }
 
 _rui_render() {
-    _rui_cmd=$(_rui_word "$1/bin/rui")
-    _rui_builds=$(_rui_show "$1/lib/rui")
-    _rui_host_is="Rui's background Host (the process that runs your Sessions)"
     printf '\n'
     case $_rui_kind in
         current) printf 'Rui %s is already selected. No installation changed.\n' "$_rui_new" ;;
@@ -242,22 +198,6 @@ _rui_render() {
             if [ -n "$_rui_saved" ]; then
                 printf 'Could not establish compatibility for the defaults-selected Store. Host startup performs the authoritative check; installing did not migrate or reset saved work. MySQL schema changes remain operator-owned.\n'
             fi ;;
-    esac
-    case $_rui_host in
-        ready)
-            printf 'For the defaults-selected Store %s, %s is ready. Its running build was not identified; installation did not restart it. When its work finishes, pause it with: %s %s --store %s\n' \
-                "$(_rui_show "$_rui_store")" "$_rui_host_is" "$(_rui_word "$_rui_controller")" "$_rui_pause_words" "$(_rui_word "$_rui_store")" ;;
-        retained_compatible)
-            printf 'For the defaults-selected Store %s, the selected command reported an incompatible Host; the retained command can reach a ready Host. Its running build was not identified; installation did not restart it. When its work finishes, pause it with: %s %s --store %s\n' \
-                "$(_rui_show "$_rui_store")" "$(_rui_word "$_rui_controller")" "$_rui_pause_words" "$(_rui_word "$_rui_store")" ;;
-        incompatible)
-            printf 'For the defaults-selected Store %s, the selected command reports an incompatible Host; its running build was not identified. Installation did not restart it. Use a compatible Rui command to inspect and pause it manually. Retained builds stay in %s.\n' \
-                "$(_rui_show "$_rui_store")" "$_rui_builds" ;;
-        busy)
-            printf 'For the defaults-selected Store %s, Host ownership was reported, but readiness was not confirmed. Its running build was not identified; installation did not restart it. Inspect it with: %s host status --store %s\n' \
-                "$(_rui_show "$_rui_store")" "$_rui_cmd" "$(_rui_word "$_rui_store")" ;;
-        unknown)
-            printf 'Could not inspect the Host for the defaults-selected Store. Its identity and status are unknown; installation did not restart it. The installation succeeded.\n' >&2 ;;
     esac
     if [ "$_rui_kind" = first ]; then
         printf 'Next: run rui in your project directory. It signs you in first (setup steps: https://github.com/DivyanshGolyan/rui#start-a-conversation).\n'

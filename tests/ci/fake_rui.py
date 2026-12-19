@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 
 
-def script(version_line, wire, answer, pause=False):
+def script(version_line, wire, answer):
     return f'''#!/bin/sh
 store="$HOME/.local/share/rui/store"
 state() {{
@@ -37,7 +37,6 @@ case "$*" in
         [ -z "${{TEST_REPORT_FAULT-}}" ] || exit 1
         printf '{{"version":"1","type":"host_status","status":"%s"}}\\n' "$(state)"
         [ "$(state)" != incompatible ] ;;
-    "host pause --help") {'exit 0' if pause else 'exit 1'} ;;
     *) echo '{answer}' ;;
 esac
 '''
