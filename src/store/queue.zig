@@ -54,6 +54,15 @@ pub const Queue = struct {
         settle: *const fn (*anyopaque, ?*anyopaque) Settlement,
     };
 
+    pub const Completion = union(enum) {
+        rejected,
+        accepted: ?Settlement,
+
+        fn lost(self: Completion) bool {
+            return self == .rejected or self.accepted == .failed;
+        }
+    };
+
     pub const Job = struct {
         next: ?*Job = null,
         context: ?*anyopaque = null,
@@ -62,7 +71,7 @@ pub const Queue = struct {
         own: bool,
         defers: bool = false,
         handed: bool = false,
-        lost: bool = false,
+        completion: Completion = .rejected,
 
         fn call(job: *const Job, comptime body: anytype, args: anytype) Answer(body) {
             const context: Context(body) = @ptrCast(@alignCast(job.context.?));
@@ -95,6 +104,10 @@ pub const Queue = struct {
     }
 
     pub noinline fn write(self: *Queue, comptime body: anytype, context: Context(body), args: anytype) Answer(body) {
+        return self.writeWithCompletion(body, context, args, null);
+    }
+
+    pub noinline fn writeWithCompletion(self: *Queue, comptime body: anytype, context: Context(body), args: anytype, completion: ?*Completion) Answer(body) {
         const began = Measurement.begin(self.io);
         defer Measurement.end(self.io, began);
         const Request = Write(body, @TypeOf(args));
@@ -102,11 +115,9 @@ pub const Queue = struct {
             .job = .{ .context = context, .run = Request.run, .own = false, .defers = self.defers() },
             .args = args,
         };
-        if (self.take(&request.job)) {
-            const committed = self.drain(&request.job);
-            return if (committed) request.answer else lostAnswer(Answer(body), request.answer);
-        }
-        return if (request.job.lost) lostAnswer(Answer(body), request.answer) else request.answer;
+        if (self.take(&request.job)) self.drain(&request.job);
+        if (completion) |dest| dest.* = request.job.completion;
+        return if (request.job.completion.lost()) lostAnswer(Answer(body), request.answer) else request.answer;
     }
 
     pub noinline fn callHeld(self: *Queue, comptime body: anytype, context: Context(body), args: anytype) Answer(body) {
@@ -137,13 +148,11 @@ pub const Queue = struct {
     }
 
     pub fn release(self: *Queue) void {
-        _ = self.drain(null);
+        self.drain(null);
     }
 
-    noinline fn drain(self: *Queue, own: ?*Job) bool {
+    noinline fn drain(self: *Queue, own: ?*Job) void {
         const owner_only = self.ownerOnly();
-        var first = true;
-        var committed = true;
         var ran: u32 = 0;
         var batched: ?*Job = null;
         owner_only.observed = false;
@@ -185,11 +194,9 @@ pub const Queue = struct {
                     while (at) |job| : (at = job.next) job.run.?(job);
                     ok = self.batch.finish(active, false);
                 }
-                if (ok and owner_only.observed) ok = self.batch.settle(active, null) != .failed;
+                const completion: Completion = if (!ok) .rejected else .{ .accepted = if (owner_only.observed) self.batch.settle(active, null) else null };
                 owner_only.observed = false;
-                if (first and own != null) committed = ok;
-                first = false;
-                answerBatch(self.io, batched, ok);
+                answerBatch(self.io, batched, completion);
                 batched = null;
                 continue;
             }
@@ -197,14 +204,14 @@ pub const Queue = struct {
                 self.held = false;
                 self.owner.store(0, .monotonic);
                 self.mutex.unlock(self.io);
-                return committed;
+                return;
             };
             self.pop();
             self.mutex.unlock(self.io);
             self.owner.store(0, .monotonic);
             job.handed = true;
             job.done.set(self.io);
-            return committed;
+            return;
         }
     }
 
@@ -225,11 +232,11 @@ pub const Queue = struct {
         if (self.head == null) self.tail = null;
     }
 
-    fn answerBatch(io: std.Io, batched: ?*Job, committed: bool) void {
+    fn answerBatch(io: std.Io, batched: ?*Job, completion: Completion) void {
         var at = batched;
         while (at) |job| {
             at = job.next;
-            job.lost = !committed;
+            job.completion = completion;
             job.done.set(io);
         }
     }
@@ -690,4 +697,33 @@ test "a drain finishes each context before the next and retries only the lost pa
     try std.testing.expectEqual('B', try queue.runFollowed(Trace.body, &b, .{'5'}, &b));
     try std.testing.expectEqualStrings("A[A+A1A?A2A?A]A-ArA[A1A2A!As" ++
         "B[B+B3B?B]B-BrBs" ++ "A[A+A4A?A]A-ArAs" ++ "BfB5", log.items);
+}
+
+test "a batch completion reaches the drain owner and queued writer after the final run" {
+    const Case = struct {
+        outcome: Queue.Completion = .rejected,
+        result: error{ Refused, StoreFenced }!void = undefined,
+
+        fn submit(c: *@This(), queue: *Queue, probe: *Probe, mark: u8) void {
+            c.result = queue.writeWithCompletion(Probe.note, probe, .{mark}, &c.outcome);
+        }
+    };
+    for ([_]bool{ false, true }) |waiter| for ([_]bool{ false, true }) |reject| for ([_]u8{ 'x', 'a' }) |mark| {
+        var queue: Queue = .init(std.testing.io, Batches.hooks);
+        queue.opened();
+        var probe: Probe = .{ .batches = .{ .rerun = 1, .fail = reject, .settlement = .failed } };
+        var c: Case = .{};
+        if (waiter) {
+            queue.borrow();
+            const writer = try std.Thread.spawn(.{}, Case.submit, .{ &c, &queue, &probe, mark });
+            waitQueued(&queue, 1);
+            queue.giveBack();
+            writer.join();
+        } else c.submit(&queue, &probe, mark);
+        try std.testing.expectEqual(2, probe.batches.finished);
+        try std.testing.expectEqual(@intFromBool(!reject), probe.batches.settles);
+        try std.testing.expectEqual(reject, c.outcome == .rejected);
+        if (!reject) try std.testing.expect(c.outcome.accepted == .failed);
+        try std.testing.expectError(if (mark == 'x') error.Refused else error.StoreFenced, c.result);
+    };
 }

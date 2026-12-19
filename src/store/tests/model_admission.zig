@@ -3674,3 +3674,66 @@ test "retry admission takes the same due calls from the ready set and from the s
         }
     }.run);
 }
+
+test "model admission returns exactly the healthy sibling saved by the final run in either order" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ false, true }) |retry| for (0..2) |bad| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                var peers: [2]Session = undefined;
+                var first: [2]AttemptBinding = undefined;
+                try ModelOracle.seed(&storage, &tmp, &peers, &first);
+                for (first, 0..) |binding, i| {
+                    if (retry) {
+                        try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "retry" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
+                    } else {
+                        try shared_fixtures.settleMessagesForTesting(&storage, &tmp, binding, 1, false, null);
+                        try ModelOracle.submit(&storage, &tmp, peers[i], "next", i);
+                    }
+                }
+                if (retry) try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
+                storage.testingLane().ready.distrust();
+                _ = try storage.dispatchWork(false, .fromFree(2, true));
+                try store_testing.handDelete(&storage, "UPDATE session_state SET detail='invalid' WHERE session_ref=?1", .{peers[bad].slice()});
+                storage.testingLane().hand_edits.left(store_testing.engineOf(storage.testingLane()).totalChanges());
+                const mapped = try @import("../../os/pages.zig").Mapped(ModelOracle.Preparation).map();
+                defer mapped.unmap();
+                mapped.value.init();
+                defer mapped.value.deinit();
+                var out: [2]ModelOracle.Admission = undefined;
+                var batch: Store.ModelAdmissions = .{ .out = &out };
+                var view: TestingPage = undefined;
+                view.page = .{ .binding = undefined, .active = false };
+                var settings: HistoricalSettings = undefined;
+                const start: historical_domain.RequestStart = .{ .view = view.pageFor(&storage), .settings = &settings };
+                const result = if (retry) storage.admitRetryBatch(.empty(), .{}, null, &batch) else storage.admitModelBatch(.message, .{}, start, mapped.value, &batch);
+                defer if (view.page.isActive()) view.close();
+                const healthy = peers[1 - bad].slice();
+                const ordinal = try store_testing.queryU64(&storage, "SELECT coalesce(max(attempt_ordinal),0) FROM model_call WHERE session_ref=?1 AND resolution_code IS NULL", .{healthy});
+                if (!case.rerun or retry) try std.testing.expectEqual(if (retry) @as(u64, 2) else 1, ordinal);
+                if (result) |count| {
+                    try std.testing.expect(case.rerun and !retry);
+                    try std.testing.expectEqual(1, count);
+                } else |err| try std.testing.expectEqual(error.CorruptStore, err);
+                try std.testing.expectEqual(@intFromBool(ordinal != 0), batch.items().len);
+                try std.testing.expectEqual(batch.len == 1 and out[0].request_started, view.page.isActive());
+                for (batch.items()) |answer| {
+                    const binding = answer.permit.binding;
+                    try std.testing.expectEqualStrings(healthy, &binding.session);
+                    try std.testing.expectEqual(ordinal, binding.attempt_ordinal);
+                    if (answer.request_started) try std.testing.expectEqualDeep(binding, view.page.binding);
+                    if (retry) {
+                        try std.testing.expectEqual(first[1 - bad].operation_id, binding.operation_id);
+                    } else {
+                        try ModelOracle.checkBinding(&storage, answer);
+                        try std.testing.expectEqual(storage.recordedGeneration(), answer.watch.?.generation);
+                    }
+                }
+            };
+        }
+    }.run);
+}

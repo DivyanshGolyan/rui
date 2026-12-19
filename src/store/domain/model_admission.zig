@@ -285,6 +285,20 @@ const retry_admission_select_text = std.fmt.comptimePrint(
 );
 pub const DispatchPermit = attempt.DispatchPermit;
 
+pub const Admissions = struct {
+    out: []AttemptAdmission,
+    len: usize = 0,
+
+    pub fn add(self: *Admissions, admission: AttemptAdmission) void {
+        self.out[self.len] = admission;
+        self.len += 1;
+    }
+
+    pub fn items(self: Admissions) []AttemptAdmission {
+        return self.out[0..self.len];
+    }
+};
+
 pub const AttemptAdmission = struct {
     permit: DispatchPermit,
     session: change_ring.Id,
@@ -2275,7 +2289,7 @@ pub const AdmitModel = struct {
         stopped: std.StaticBitSet(rsql.HeadsRead.capacity) = .empty,
     };
 
-    pub fn admit(entry: *const store_core.Entry, inputs: []Input, slot: *AdmissionPreparation, faults: Faults, out: []Result, stale: *Stale) !Pass {
+    pub fn admit(entry: *const store_core.Entry, inputs: []Input, slot: *AdmissionPreparation, faults: Faults, batch: *Admissions, stale: *Stale) !Pass {
         var answers: [rsql.HeadsRead.capacity]Group.Answer = undefined;
         var options: Group.Options = .{ .faults = faults, .before_commit = if (faults.attempt_before_commit) error.InjectedAttemptCommitFailure else null };
         const oldest = &inputs[0];
@@ -2300,16 +2314,14 @@ pub const AdmitModel = struct {
                     }
                     continue;
                 },
-                .failed => |err| return err,
                 else => {},
             };
-            var n: usize = 0;
+            var failure: ?@FieldType(@FieldType(Group.Answer, "verdict"), "failed") = null;
             for (selected.slice()) |i| switch (answers[i].verdict) {
-                .committed => |admission| {
-                    out[n] = admission;
-                    n += 1;
+                .committed => |admission| batch.add(admission),
+                .failed => |err| if (failure == null) {
+                    failure = err;
                 },
-                .failed => |err| return err,
                 .gone, .declined => {
                     stale.indices.indices[stale.indices.len] = i;
                     stale.indices.len += 1;
@@ -2317,7 +2329,8 @@ pub const AdmitModel = struct {
                 },
                 .deferred => {},
             };
-            return .{ .done = n };
+            if (failure) |err| return err;
+            return .{ .done = batch.len };
         }
     }
 };
