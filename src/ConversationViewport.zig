@@ -712,7 +712,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             return .plain;
         }
 
-        fn shownCells(self: *const Self, from: usize, end: usize, wrap: @FieldType(vaxis.PrintOptions, "wrap")) usize {
+        pub fn shownCells(self: *const Self, from: usize, end: usize, wrap: @FieldType(vaxis.PrintOptions, "wrap")) usize {
             const text_bytes = self.bytes[from..end];
             var cells: usize = 0;
             var clusters = unicode.graphemeIterator(text_bytes);
@@ -1320,16 +1320,6 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         fn seal(self: *Self, width_method: gwidth.Method) void {
             self.width_method = width_method;
             self.settle();
-        }
-
-        pub fn cellsBetween(self: *const Self, start: usize, end: usize) usize {
-            const text_bytes = self.bytes[start..end];
-            var cells: usize = 0;
-            var clusters = unicode.graphemeIterator(text_bytes);
-            while (clusters.next()) |cluster| {
-                if (!self.textRun().hidden(start + cluster.start)) cells += gwidth.gwidth(cluster.bytes(text_bytes), self.width_method);
-            }
-            return cells;
         }
     };
 }
