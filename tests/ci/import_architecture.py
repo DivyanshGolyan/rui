@@ -35,9 +35,13 @@ WRITER_SCAN_TEST = SOURCE_SCAN_TESTS[0]
 TOKEN = re.compile(r'//[^\n]*|\\\\[^\n]*|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|@[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|[^\s]')
 
 
+def zig_tokens(source):
+    return [m.group() for m in TOKEN.finditer(source)
+            if not m.group().startswith(("//", "\\\\"))]
+
+
 def scoped_imports(source):
-    tokens = [m.group() for m in TOKEN.finditer(source)
-              if not m.group().startswith(("//", "\\\\"))]
+    tokens = zig_tokens(source)
     depth = 0
     test_depth = None
     has_tests = False
