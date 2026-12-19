@@ -6,6 +6,7 @@ const connection = @import("../../connection.zig");
 const connection_pause = @import("../../connection_pause.zig");
 const provider_route = @import("../../provider_route.zig");
 const ready_set = @import("../../ready_set.zig");
+const store_slice = @import("../../store_slice.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 const session_id = @import("../../session_id.zig");
 const model_admission = @import("model_admission.zig");
@@ -389,21 +390,6 @@ pub const Ready = struct {
         if (ready.through == generation - 1 and covered.same(touched)) ready.through = generation;
     }
 
-    pub fn catchUp(ready: *Ready, reading: *Reading, reader: anytype, served: *const provider_route.Served, changes: *const change_ring.Ring, touched: ?*const change_ring.Touched, committed: ?*const rsql.HeadsRead) Queued {
-        reading.use(true);
-        if (ready.scope(reading, changes, touched)) |sessions| {
-            var queued = queue(reading, reader, sessions, changes.newest, committed);
-            queued.sessions.covers = if (touched) |commit| commit.* else null;
-            return queued;
-        }
-        if (touched != null) {
-            ready.distrust();
-            reading.use(false);
-            return .none;
-        }
-        return ready.queueRebuild(reading, reader, served, changes.newest);
-    }
-
     fn scope(ready: *const Ready, reading: *Reading, changes: *const change_ring.Ring, touched: ?*const change_ring.Touched) ?[]const change_ring.Id {
         const since = ready.through orelse return null;
         var newer = switch (changes.walk(since)) {
@@ -461,19 +447,6 @@ pub const Ready = struct {
         return .{ .sessions = .{ .reading = reading, .len = scope_sessions.len, .through = through } };
     }
 
-    pub fn refreshModel(ready: *Ready, reader: anytype, session: change_ring.Id, stopped: bool, served: *const provider_route.Served) !void {
-        var observed: StatementRow = .{ .session = session };
-        reader.readEach(readiness, .{ .from = &session, .every = true, .limit = 1 }, 1, &observed);
-        try reader.run();
-        var next = if (observed.row) |*row| readinessOf(row, served) else ready_set.Readiness{ .provider = null };
-        if (stopped) {
-            next.message = null;
-            next.open_turn_message = null;
-            next.continuation = null;
-        }
-        ready.set.apply(allocator, session, next) catch ready.distrust();
-    }
-
     pub fn queueStale(ready: *const Ready, reading: *Reading, reader: anytype, session: change_ring.Id) Queued {
         reading.use(true);
         reading.sessions[0] = session;
@@ -481,28 +454,28 @@ pub const Ready = struct {
         return queue(reading, reader, reading.sessions[0..1], ready.through.?, null);
     }
 
-    pub fn canStartBash(ready: *const Ready, slice: ready_set.Slice, generation: u64, capacity: action_domain.Capacity) bool {
-        return ready.current(generation) and capacity.workInput().bash_open and ready.set.pickAction(slice, openLanes(capacity)) == null;
+    pub fn canStartBash(ready: *const Ready, generation: u64, capacity: action_domain.Capacity) bool {
+        return ready.current(generation) and capacity.workInput().bash_open and ready.set.pickAction(openLanes(capacity)) == null;
     }
 
-    pub fn oldestModels(ready: *const Ready, slice: ready_set.Slice, gate: connection_pause.Gate, kind: model_admission.ModelAdmissionKind, into: []ready_set.Pick) []ready_set.Pick {
-        return ready.set.oldestModels(slice, switch (kind) {
+    pub fn oldestModels(ready: *const Ready, gate: connection_pause.Gate, kind: model_admission.ModelAdmissionKind, into: []ready_set.Pick) []ready_set.Pick {
+        return ready.set.oldestModels(switch (kind) {
             .message => .message,
             .open_turn_message => .open_turn_message,
             .tool_continuation => .continuation,
         }, admitted(gate), into);
     }
 
-    pub fn oldestBash(ready: *const Ready, slice: ready_set.Slice, capacity: action_domain.Capacity, into: []ready_set.ActionPick) []ready_set.ActionPick {
-        return if (openLanes(capacity).contains(.bash)) ready.set.pickOldest(slice, .bash, into) else into[0..0];
+    pub fn oldestBash(ready: *const Ready, capacity: action_domain.Capacity, into: []ready_set.ActionPick) []ready_set.ActionPick {
+        return if (openLanes(capacity).contains(.bash)) ready.set.pickOldest(.bash, into) else into[0..0];
     }
 
-    pub fn answers(ready: *const Ready, slice: ready_set.Slice, gate: connection_pause.Gate, paused: bool, capacity: ?action_domain.Capacity) Answers {
+    pub fn answers(ready: *const Ready, gate: connection_pause.Gate, paused: bool, capacity: ?action_domain.Capacity) Answers {
         return .{
-            .call = if (capacity) |open| ready.set.pickAction(slice, openLanes(open)) else null,
-            .declined = ready.set.pickDeclined(slice),
-            .message = if (ready.set.pickModel(slice, if (paused) .open_turn_message else .message, admitted(gate))) |pick| pick.session else null,
-            .continuation = if (ready.set.pickModel(slice, .continuation, admitted(gate))) |pick| pick.session else null,
+            .call = if (capacity) |open| ready.set.pickAction(openLanes(open)) else null,
+            .declined = ready.set.pickDeclined(),
+            .message = if (ready.set.pickModel(if (paused) .open_turn_message else .message, admitted(gate))) |pick| pick.session else null,
+            .continuation = if (ready.set.pickModel(.continuation, admitted(gate))) |pick| pick.session else null,
             .retry = ready.set.retrying(),
             .retry_waiting = ready.set.retryWaiting(),
         };
@@ -531,54 +504,113 @@ pub const Ready = struct {
         }
     };
 
-    fn queueRebuild(ready: *Ready, reading: *Reading, reader: anytype, served: *const provider_route.Served, through: u64) Queued {
-        ready.set.clear();
-        ready.through = null;
-        reading.filling = .{ .set = &ready.set, .served = served };
-        readOpen(reader, &reading.filling);
-        return .{ .everything = .{ .reading = reading, .through = through } };
-    }
+    pub const Homes = struct {
+        readies: [store_slice.max_count]*Ready = undefined,
+        len: u8 = 0,
 
-    pub fn settle(ready: *Ready, queued: *Queued, served: *const provider_route.Served) error{CorruptStore}!void {
-        defer queued.discard();
-        switch (queued.*) {
-            .none => return,
-            .sessions => |*read| {
-                const reading = read.reading;
-                if (@import("builtin").is_test) reading.expectCommitted();
-                for (reading.found[0..read.len]) |*found| if (!found.consistent()) {
-                    ready.distrust();
-                    return error.CorruptStore;
-                };
-                for (reading.sessions[0..read.len], reading.found[0..read.len]) |id, *found| {
-                    ready.set.apply(allocator, id, found.readiness(served)) catch return ready.distrust();
-                }
-                ready.through = read.through;
-                ready.covered = read.covers;
-            },
-            .everything => |read| {
-                ready.covered = null;
-                if (read.reading.filling.failed) return;
-                ready.through = read.through;
-                ready.rebuilds += 1;
-            },
+        pub fn from(readies: []const *Ready) Homes {
+            std.debug.assert(readies.len != 0 and readies.len <= store_slice.max_count);
+            var homes: Homes = .{ .len = @intCast(readies.len) };
+            for (readies, homes.readies[0..readies.len]) |ready, *slot| slot.* = ready;
+            return homes;
         }
-    }
+
+        fn driver(homes: Homes) *Ready {
+            return homes.readies[0];
+        }
+
+        fn homeOf(homes: Homes, ref: *const change_ring.Id) *Ready {
+            return homes.readies[store_slice.home(ref, homes.len)];
+        }
+
+        pub fn distrust(homes: Homes) void {
+            for (homes.readies[0..homes.len]) |ready| ready.distrust();
+        }
+
+        pub fn catchUp(homes: Homes, reading: *Reading, reader: anytype, served: *const provider_route.Served, changes: *const change_ring.Ring, touched: ?*const change_ring.Touched, committed: ?*const rsql.HeadsRead) Queued {
+            reading.use(true);
+            if (homes.driver().scope(reading, changes, touched)) |sessions| {
+                var queued = queue(reading, reader, sessions, changes.newest, committed);
+                queued.sessions.covers = if (touched) |commit| commit.* else null;
+                return queued;
+            }
+            if (touched != null) {
+                homes.distrust();
+                reading.use(false);
+                return .none;
+            }
+            return homes.queueRebuild(reading, reader, served, changes.newest);
+        }
+
+        pub fn refreshModel(homes: Homes, reader: anytype, session: change_ring.Id, stopped: bool, served: *const provider_route.Served) !void {
+            var observed: StatementRow = .{ .session = session };
+            reader.readEach(readiness, .{ .from = &session, .every = true, .limit = 1 }, 1, &observed);
+            try reader.run();
+            var next = if (observed.row) |*row| readinessOf(row, served) else ready_set.Readiness{ .provider = null };
+            if (stopped) {
+                next.message = null;
+                next.open_turn_message = null;
+                next.continuation = null;
+            }
+            homes.homeOf(&session).set.apply(allocator, session, next) catch homes.distrust();
+        }
+
+        fn queueRebuild(homes: Homes, reading: *Reading, reader: anytype, served: *const provider_route.Served, through: u64) Queued {
+            for (homes.readies[0..homes.len]) |ready| {
+                ready.set.clear();
+                ready.through = null;
+            }
+            reading.filling = .{ .homes = homes, .served = served };
+            readOpen(reader, &reading.filling);
+            return .{ .everything = .{ .reading = reading, .through = through } };
+        }
+
+        pub fn settle(homes: Homes, queued: *Queued, served: *const provider_route.Served) error{CorruptStore}!void {
+            defer queued.discard();
+            switch (queued.*) {
+                .none => return,
+                .sessions => |*read| {
+                    const reading = read.reading;
+                    if (@import("builtin").is_test) reading.expectCommitted();
+                    for (reading.found[0..read.len]) |*found| if (!found.consistent()) {
+                        homes.distrust();
+                        return error.CorruptStore;
+                    };
+                    for (reading.sessions[0..read.len], reading.found[0..read.len]) |id, *found| {
+                        homes.homeOf(&id).set.apply(allocator, id, found.readiness(served)) catch return homes.distrust();
+                    }
+                    for (homes.readies[0..homes.len]) |ready| {
+                        ready.through = read.through;
+                        ready.covered = read.covers;
+                    }
+                },
+                .everything => |read| {
+                    for (homes.readies[0..homes.len]) |ready| ready.covered = null;
+                    if (read.reading.filling.failed) return;
+                    for (homes.readies[0..homes.len]) |ready| {
+                        ready.through = read.through;
+                        ready.rebuilds += 1;
+                    }
+                },
+            }
+        }
+    };
 
     const Filling = struct {
-        set: *ready_set.ReadySet,
+        homes: Homes,
         served: *const provider_route.Served,
         failed: bool = false,
 
         pub fn visit(filling: *Filling, row: *const Row) bool {
             const id = idOf(row) orelse return true;
-            filling.set.apply(allocator, id, readinessOf(row, filling.served)) catch {
+            filling.homes.homeOf(&id).set.apply(allocator, id, readinessOf(row, filling.served)) catch {
                 filling.failed = true;
                 return false;
             };
             return true;
         }
     };
+
 };
 
 const StatementRow = struct {
@@ -639,7 +671,7 @@ pub const HandEdits = if (@import("builtin").is_test) struct {
 } else struct {};
 
 pub const Oracle = if (@import("builtin").is_test) struct {
-    fresh: ready_set.ReadySet = .empty,
+    fresh: Ready = .{},
     filling: Ready.Filling = undefined,
     continuation: model_admission.tool_continuation_selection.Result = null,
     message: model_admission.runnable_selection.Result = null,
@@ -652,7 +684,7 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         oracle.paused = paused;
         oracle.calls.queue(reader, capacity, null);
         if (paused) reader.read(model_admission.open_turn_selection, .{}, &oracle.message) else reader.read(model_admission.runnable_selection, .{}, &oracle.message);
-        oracle.filling = .{ .set = &oracle.fresh, .served = served };
+        oracle.filling = .{ .homes = Ready.Homes.from(&.{&oracle.fresh}), .served = served };
         readOpen(reader, &oracle.filling);
         reader.read(model_admission.tool_continuation_selection, .{}, &oracle.continuation);
         reader.read(retrying_attempt, .{}, &oracle.retry);
@@ -678,42 +710,42 @@ pub const Oracle = if (@import("builtin").is_test) struct {
     fn expectRetry(oracle: *const Oracle, retry: bool, retry_waiting: bool) !void {
         try std.testing.expectEqual(oracle.retry != null, retry);
         try std.testing.expectEqual(if (oracle.retry) |found| found.waiting else false, retry_waiting);
-        try std.testing.expectEqual(oracle.fresh.retrying(), retry);
+        try std.testing.expectEqual(oracle.fresh.set.retrying(), retry);
     }
 
     fn expectMessage(oracle: *const Oracle, kept: *const ready_set.ReadySet, providers: ready_set.Providers, answered: bool) !void {
         const kind: ready_set.ModelKind = if (oracle.paused) .open_turn_message else .message;
-        try expectPick(oracle.fresh.pickModel(.whole, kind, providers), if (oracle.message) |found| .{ found.session.ref, found.first_admission.get() } else null);
-        try std.testing.expectEqual(kept.pickModel(.whole, kind, providers) != null, answered);
+        try expectPick(oracle.fresh.set.pickModel(kind, providers), if (oracle.message) |found| .{ found.session.ref, found.first_admission.get() } else null);
+        try std.testing.expectEqual(kept.pickModel(kind, providers) != null, answered);
     }
 
     fn expectContinuation(oracle: *const Oracle, kept: *const ready_set.ReadySet, providers: ready_set.Providers, answered: bool) !void {
-        const fresh = oracle.fresh.pickModel(.whole, .continuation, providers);
+        const fresh = oracle.fresh.set.pickModel(.continuation, providers);
         try std.testing.expectEqual(oracle.continuation != null, fresh != null);
         if (oracle.continuation) |found| try std.testing.expectEqualSlices(u8, &found.session.ref, &fresh.?.session);
-        try std.testing.expectEqual(kept.pickModel(.whole, .continuation, providers) != null, answered);
+        try std.testing.expectEqual(kept.pickModel(.continuation, providers) != null, answered);
     }
 
     fn expectKept(oracle: *const Oracle, kept: *const ready_set.ReadySet) !void {
-        try std.testing.expect(kept.matches(&oracle.fresh));
+        try std.testing.expect(kept.matches(&oracle.fresh.set));
     }
 
     pub fn deinit(oracle: *Oracle) void {
-        oracle.fresh.deinit(Ready.allocator);
+        oracle.fresh.deinit();
     }
 
     fn expectCalls(oracle: *const Oracle, ready: *const Ready, gate: connection_pause.Gate, paused: bool, capacity: action_domain.Capacity, answered: model_admission.Kept) !void {
-        const fresh = &oracle.fresh;
-        const picked = fresh.pickAction(.whole, openLanes(capacity));
+        const fresh = &oracle.fresh.set;
+        const picked = fresh.pickAction(openLanes(capacity));
         try std.testing.expectEqual(oracle.calls.ready != null, picked != null);
         if (oracle.calls.ready) |found| {
             try std.testing.expectEqual(found.action_id.get(), picked.?.key);
             try std.testing.expectEqualSlices(u8, &found.session.ref, &picked.?.session);
             try std.testing.expectEqual(found.arguments_gone, picked.?.gone);
         }
-        try std.testing.expectEqual(oracle.calls.declined != null, fresh.pickDeclined(.whole) != null);
-        if (oracle.calls.declined) |found| try std.testing.expectEqual(found.action_id.get(), fresh.pickDeclined(.whole).?.key);
-        const kept = ready.answers(.whole, gate, paused, capacity).kept();
+        try std.testing.expectEqual(oracle.calls.declined != null, fresh.pickDeclined() != null);
+        if (oracle.calls.declined) |found| try std.testing.expectEqual(found.action_id.get(), fresh.pickDeclined().?.key);
+        const kept = ready.answers(gate, paused, capacity).kept();
         try std.testing.expectEqual(kept.core_call, answered.core_call);
         try std.testing.expectEqual(kept.mcp, answered.mcp);
         try std.testing.expectEqual(kept.bash, answered.bash);
@@ -734,7 +766,7 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         const providers = admitted(gate);
         try oracle.expectMessage(&ready.set, providers, work.message);
         try oracle.expectContinuation(&ready.set, providers, work.tool_continuation);
-        const kept = ready.answers(.whole, gate, oracle.paused, capacity).kept();
+        const kept = ready.answers(gate, oracle.paused, capacity).kept();
         try oracle.expectCalls(ready, gate, oracle.paused, capacity, .{
             .message = kept.message,
             .continuation = kept.continuation,
@@ -759,13 +791,13 @@ pub const Oracle = if (@import("builtin").is_test) struct {
         if (oracle.message) |found| print("  read message: session {s} admission {d}\n", .{ &found.session.ref, found.first_admission.get() }) else print("  read message: none\n", .{});
         if (oracle.continuation) |found| print("  read continuation: session {s}\n", .{&found.session.ref}) else print("  read continuation: none\n", .{});
         print("  read retry: {}\n", .{oracle.retry != null});
-        for ([_]struct { []const u8, *const ready_set.ReadySet }{ .{ "fresh", &oracle.fresh }, .{ "kept", &ready.set } }) |side| {
+        for ([_]struct { []const u8, *const ready_set.ReadySet }{ .{ "fresh", &oracle.fresh.set }, .{ "kept", &ready.set } }) |side| {
             for (std.enums.values(ready_set.Lane)) |lane| {
-                if (side[1].pickAction(.whole, .initOne(lane))) |pick| print("  {s} {s} lane: action {d} session {s} gone={}\n", .{ side[0], @tagName(lane), pick.key, &pick.session, pick.gone });
+                if (side[1].pickAction(.initOne(lane))) |pick| print("  {s} {s} lane: action {d} session {s} gone={}\n", .{ side[0], @tagName(lane), pick.key, &pick.session, pick.gone });
             }
-            if (side[1].pickAction(.whole, openLanes(capacity))) |pick| print("  {s} pick: action {d} session {s} lane {s}\n", .{ side[0], pick.key, &pick.session, @tagName(pick.lane) }) else print("  {s} pick: none\n", .{side[0]});
+            if (side[1].pickAction(openLanes(capacity))) |pick| print("  {s} pick: action {d} session {s} lane {s}\n", .{ side[0], pick.key, &pick.session, @tagName(pick.lane) }) else print("  {s} pick: none\n", .{side[0]});
             const kind: ready_set.ModelKind = if (oracle.paused) .open_turn_message else .message;
-            if (side[1].pickModel(.whole, kind, admitted(gate))) |pick| print("  {s} message: session {s} key {d}\n", .{ side[0], &pick.session, pick.key }) else print("  {s} message: none\n", .{side[0]});
+            if (side[1].pickModel(kind, admitted(gate))) |pick| print("  {s} message: session {s} key {d}\n", .{ side[0], &pick.session, pick.key }) else print("  {s} message: none\n", .{side[0]});
             print("  {s} sessions {d} retrying={} waiting={}\n", .{ side[0], side[1].len(), side[1].retrying(), side[1].retryWaiting() });
         }
     }
@@ -1023,10 +1055,14 @@ const PendingRows = struct {
     }
 
     fn expectPicks(ready: *const Ready, id: change_ring.Id, message: u64, action_id: u64) !void {
-        try std.testing.expectEqual(ready_set.Pick{ .session = id, .key = message }, ready.set.pickModel(.whole, .message, .full).?);
-        try std.testing.expectEqual(ready_set.ActionPick{ .session = id, .key = action_id, .lane = .bash, .gone = false }, ready.set.pickAction(.whole, .initOne(.bash)).?);
+        try std.testing.expectEqual(ready_set.Pick{ .session = id, .key = message }, ready.set.pickModel(.message, .full).?);
+        try std.testing.expectEqual(ready_set.ActionPick{ .session = id, .key = action_id, .lane = .bash, .gone = false }, ready.set.pickAction(.initOne(.bash)).?);
     }
 };
+
+fn onlyHome(ready: *Ready) Ready.Homes {
+    return Ready.Homes.from(&.{ready});
+}
 
 test "interleaved readiness reads keep their own heads and Actions when settled in reverse" {
     const served = provider_route.builtIns(.endpoint);
@@ -1044,15 +1080,15 @@ test "interleaved readiness reads keep their own heads and Actions when settled 
     var touched: change_ring.Touched = .{};
     touched.add(.{ .session = one, .workspace = 1, .moved = true });
     ring.record(1, &touched);
-    var catch_up = first.catchUp(&a, &left, &served, &ring, null, null);
+    var catch_up = onlyHome(&first).catchUp(&a, &left, &served, &ring, null, null);
     var stale = second.queueStale(&b, &right, two);
     try left.head(one, 11);
     try right.head(two, 22);
     try left.action(one, 33);
     try right.action(two, 44);
-    try second.settle(&stale, &served);
+    try onlyHome(&second).settle(&stale, &served);
     try std.testing.expect(first.current(0));
-    try first.settle(&catch_up, &served);
+    try onlyHome(&first).settle(&catch_up, &served);
     try std.testing.expect(first.current(1) and second.current(7));
     try PendingRows.expectPicks(&first, one, 11, 33);
     try PendingRows.expectPicks(&second, two, 22, 44);
@@ -1070,12 +1106,12 @@ test "only a settled catch-up covers its commit's changes and a failed or discar
         var reading: Reading = .{};
         var rows: PendingRows = .{};
         ready.entering();
-        var queued = ready.catchUp(&reading, &rows, &served, &ring, &touched, null);
+        var queued = onlyHome(&ready).catchUp(&reading, &rows, &served, &ring, &touched, null);
         try rows.head("s00001".*, if (shape == .damaged) null else 1);
         try rows.action("s00001".*, 2);
         switch (shape) {
-            .settled => try ready.settle(&queued, &served),
-            .damaged => try std.testing.expectError(error.CorruptStore, ready.settle(&queued, &served)),
+            .settled => try onlyHome(&ready).settle(&queued, &served),
+            .damaged => try std.testing.expectError(error.CorruptStore, onlyHome(&ready).settle(&queued, &served)),
             .unsettled => queued.discard(),
         }
         ready.recorded(8, &touched);
@@ -1085,13 +1121,13 @@ test "only a settled catch-up covers its commit's changes and a failed or discar
             .unsettled => 7,
         }), ready.through);
         if (shape == .damaged) {
-            var rebuild = ready.catchUp(&reading, &rows, &served, &ring, null, null);
-            try ready.settle(&rebuild, &served);
+            var rebuild = onlyHome(&ready).catchUp(&reading, &rows, &served, &ring, null, null);
+            try onlyHome(&ready).settle(&rebuild, &served);
         }
         var next = ready.queueStale(&reading, &rows, "s00001".*);
         try rows.head("s00001".*, 3);
         try rows.action("s00001".*, 4);
-        try ready.settle(&next, &served);
+        try onlyHome(&ready).settle(&next, &served);
         try PendingRows.expectPicks(&ready, "s00001".*, 3, 4);
     }
 }
