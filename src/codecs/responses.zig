@@ -1393,8 +1393,8 @@ const Named = struct {
 
     fn tokens(self: ?*const Named) ?u64 {
         const member = self orelse return null;
-        if (member.shape != .number or member.digits != .plain) return null;
-        return if (member.integer.? > std.math.maxInt(i64)) null else member.integer.?;
+        if (member.shape != .number) return null;
+        return json.plainCount(member.digits, member.integer);
     }
 
     fn walked(self: *Named, data: []const u8, start: usize, value: json.Value) void {
