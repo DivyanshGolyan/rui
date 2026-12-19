@@ -11,6 +11,7 @@ pub const Width = enum { model_completion, model_admission, bash_admission };
 pub const width_buckets = 18;
 pub const transition_slots = 64;
 pub const name_bytes = 56;
+pub const hold_buckets = 32;
 
 pub const Transition = extern struct {
     name: [name_bytes]u8 = @splat(0),
@@ -19,6 +20,12 @@ pub const Transition = extern struct {
     in_pass: u64 = 0,
     passes: [width_buckets]u64 = @splat(0),
     cohorts: [width_buckets]u64 = @splat(0),
+    wait_ns: u64 = 0,
+};
+
+pub const Sample = struct {
+    trips: u64 = 0,
+    wait_ns: u64 = 0,
 };
 
 pub const Homes = extern struct {
@@ -68,7 +75,7 @@ pub fn homeSpread(touched: *const change_ring.Touched) Homes {
 }
 
 pub const Counters = extern struct {
-    version: u64 = 6,
+    version: u64 = 7,
     round_trips: u64 = 0,
     sql_bytes: u64 = 0,
     commits: u64 = 0,
@@ -83,31 +90,45 @@ pub const Counters = extern struct {
     widths: [std.enums.values(Width).len][width_buckets]u64 = @splat(@splat(0)),
     transitions: [transition_slots]Transition = @splat(.{}),
     homes: Homes = .{},
+    lane: u64 = 0,
+    lanes: u64 = 1,
+    wait_ns: u64 = 0,
+    holds: [hold_buckets]u64 = @splat(0),
 
-    pub fn ran(self: *Counters, name: []const u8, trips: u64) void {
+    pub fn ran(self: *Counters, name: []const u8, trips: u64, wait_ns: u64) void {
         const slot = self.slotOf(name);
         slot.runs += 1;
         slot.trips += trips;
         slot.in_pass += 1;
+        slot.wait_ns += wait_ns;
     }
 
-    pub fn ranCohort(self: *Counters, name: []const u8, members: usize, trips: u64) void {
+    pub fn ranCohort(self: *Counters, name: []const u8, members: usize, trips: u64, wait_ns: u64) void {
         const slot = self.slotOf(name);
         slot.runs += members;
         slot.trips += trips;
         slot.in_pass += members;
         slot.cohorts[bucket(members)] += 1;
+        slot.wait_ns += wait_ns;
+    }
+
+    pub fn held(self: *Counters, ns: u64) void {
+        self.holds[@min(hold_buckets - 1, std.math.log2_int(u64, 1 + ns / 1000))] += 1;
+    }
+
+    pub fn sample(self: *const Counters) Sample {
+        return .{ .trips = self.round_trips, .wait_ns = self.wait_ns };
     }
 
     fn slotOf(self: *Counters, name: []const u8) *Transition {
         const kept = name[0..@min(name.len, name_bytes)];
         return for (&self.transitions) |*slot| {
-            const held = std.mem.sliceTo(&slot.name, 0);
-            if (held.len == 0) {
+            const current = std.mem.sliceTo(&slot.name, 0);
+            if (current.len == 0) {
                 @memcpy(slot.name[0..kept.len], kept);
                 break slot;
             }
-            if (std.mem.eql(u8, held, kept)) break slot;
+            if (std.mem.eql(u8, current, kept)) break slot;
         } else &self.transitions[transition_slots - 1];
     }
 
@@ -125,15 +146,15 @@ pub const Counters = extern struct {
         return @min(count, width_buckets - 1);
     }
 
-    pub fn create(io: std.Io) !*Counters {
+    pub fn create(io: std.Io, lane: u8, lanes: u8) !*Counters {
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const path = try std.fmt.bufPrint(&buffer, "{s}{d}.mysql", .{ prefix, std.c.getpid() });
+        const path = try std.fmt.bufPrint(&buffer, "{s}{d}.{d}.mysql", .{ prefix, std.c.getpid(), lane });
         const file = try std.Io.Dir.createFileAbsolute(io, path, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
         defer file.close(io);
         try file.setLength(io, @sizeOf(Counters));
         const bytes = try pages.mapWritable(io, file, @sizeOf(Counters));
         const counters: *Counters = @ptrCast(bytes.ptr);
-        counters.* = .{};
+        counters.* = .{ .lane = lane, .lanes = lanes };
         return counters;
     }
 
@@ -147,6 +168,7 @@ pub const Group = struct {
     calls: usize = 0,
     saved: usize = 0,
     with_writes: bool = false,
+    begun_ns: u64 = 0,
 
     pub fn control(self: *Group, which: @import("../write_batch.zig").Control) void {
         switch (which) {
@@ -167,7 +189,8 @@ pub const Group = struct {
         self.with_writes = delivery == .with_writes;
     }
 
-    pub fn committed(self: *Group, counters: *Counters) void {
+    pub fn committed(self: *Group, counters: *Counters, now_ns: u64) void {
+        if (self.begun_ns != 0) counters.held(now_ns -| self.begun_ns);
         counters.commits += 1;
         counters.causes[@backingInt(self.cause)] += 1;
         counters.inline_commits += @intFromBool(self.with_writes);
@@ -229,10 +252,10 @@ test "MySQL metrics classify a commit by the lane homes its Sessions span" {
 test "MySQL metrics count a cohort's members as runs, its trips once, and its size" {
     var counters: Counters = .{};
     const widths: std.enums.EnumArray(Width, usize) = .init(.{ .model_completion = 0, .model_admission = 0, .bash_admission = 5 });
-    counters.ranCohort("AdmitNextBash", 5, 2);
-    counters.ranCohort("AdmitNextBash", 1, 2);
+    counters.ranCohort("AdmitNextBash", 5, 2, 0);
+    counters.ranCohort("AdmitNextBash", 1, 2, 0);
     counters.passed(widths);
-    counters.ranCohort("AdmitNextBash", 16, 3);
+    counters.ranCohort("AdmitNextBash", 16, 3, 0);
     counters.passed(widths);
     const admit = counters.transitions[0];
     try std.testing.expectEqual(22, admit.runs);
@@ -247,12 +270,12 @@ test "MySQL metrics count a cohort's members as runs, its trips once, and its si
 test "MySQL metrics count runs and trips per transition and how many of each ran in one pass" {
     var counters: Counters = .{};
     const widths: std.enums.EnumArray(Width, usize) = .init(.{ .model_completion = 0, .model_admission = 3, .bash_admission = 40 });
-    counters.ran("SettleAttempt", 2);
-    counters.ran("SettleAttempt", 2);
-    counters.ran("Admit", 1);
+    counters.ran("SettleAttempt", 2, 0);
+    counters.ran("SettleAttempt", 2, 0);
+    counters.ran("Admit", 1, 0);
     counters.passed(widths);
     counters.passed(widths);
-    counters.ran("SettleAttempt", 3);
+    counters.ran("SettleAttempt", 3, 0);
     counters.passed(widths);
     const settle = counters.transitions[0];
     try std.testing.expectEqualStrings("SettleAttempt", std.mem.sliceTo(&settle.name, 0));
@@ -271,12 +294,12 @@ test "MySQL metrics count runs and trips per transition and how many of each ran
 test "MySQL metrics fold transitions past the last slot into it and cut long names" {
     var counters: Counters = .{};
     var name: [8]u8 = undefined;
-    for (0..transition_slots + 2) |at| counters.ran(std.fmt.bufPrint(&name, "T{d}", .{at}) catch unreachable, 1);
+    for (0..transition_slots + 2) |at| counters.ran(std.fmt.bufPrint(&name, "T{d}", .{at}) catch unreachable, 1, 0);
     try std.testing.expectEqual(3, counters.transitions[transition_slots - 1].runs);
     const long: [name_bytes + 9]u8 = @splat('L');
     var fresh: Counters = .{};
-    fresh.ran(&long, 1);
-    fresh.ran(&long, 1);
+    fresh.ran(&long, 1, 0);
+    fresh.ran(&long, 1, 0);
     try std.testing.expectEqual(2, fresh.transitions[0].runs);
     try std.testing.expectEqual(name_bytes, std.mem.sliceTo(&fresh.transitions[0].name, 0).len);
 }
@@ -288,7 +311,7 @@ test "MySQL metrics include zero-call groups and distinguish overflow from a ful
         group.control(.begin);
         for (0..calls) |_| group.bind("INSERT INTO model_call(operation_id) VALUES(?1)", 1);
         group.sending(if (calls == 1) .with_writes else .separate);
-        group.committed(&counters);
+        group.committed(&counters, 0);
     }
     try std.testing.expectEqual(5, counters.commits);
     try std.testing.expectEqual(1, counters.inline_commits);
@@ -304,7 +327,7 @@ test "MySQL metrics count every model call a set insert adds" {
     group.control(.begin);
     group.bind("INSERT INTO model_call(operation_id) SELECT k.id FROM @rows(?1) k", 16);
     group.bind("INSERT INTO model_call_output(operation_id) SELECT k.id FROM @rows(?1) k", 16);
-    group.committed(&counters);
+    group.committed(&counters, 0);
     try std.testing.expectEqual(16, counters.calls);
     try std.testing.expectEqual(1, counters.groups[16]);
 }
@@ -320,7 +343,7 @@ test "MySQL metrics count only surviving model calls at confirmation across roll
                 group.bind("INSERT INTO model_call_output(operation_id) VALUES(?1)", 1);
                 group.bind("UPDATE model_call SET attempt_ordinal=2", 1);
                 group.sending(delivery);
-                group.committed(&counters);
+                group.committed(&counters, 0);
                 if (retry) {
                     group.control(.begin);
                     group.bind(call, 1);
@@ -338,7 +361,7 @@ test "MySQL metrics count only surviving model calls at confirmation across roll
                 group.sending(delivery);
                 try std.testing.expectEqual(1, counters.commits);
                 try std.testing.expectEqual(0, counters.calls);
-                group.committed(&counters);
+                group.committed(&counters, 0);
                 const calls: usize = if (rollback) 2 else 3;
                 try std.testing.expectEqual(2, counters.commits);
                 try std.testing.expectEqual(calls, counters.calls);
@@ -358,10 +381,53 @@ test "MySQL metrics count one cause per confirmation independently of inline del
             group.control(.begin);
             group.cause = cause;
             group.sending(delivery);
-            group.committed(&counters);
+            group.committed(&counters, 0);
         }
         try std.testing.expectEqual(2, counters.causes[@backingInt(cause)]);
     }
     try std.testing.expectEqual(counters.causes.len, counters.inline_commits);
     try std.testing.expectEqual(2 * counters.causes.len, counters.commits);
+}
+
+test "MySQL metrics bucket a hold by its microseconds and saturate the last bucket" {
+    var counters: Counters = .{};
+    for ([_]u64{ 0, 999, 1000, 2999, 3000 }) |ns| counters.held(ns);
+    try std.testing.expectEqual(2, counters.holds[0]);
+    try std.testing.expectEqual(2, counters.holds[1]);
+    try std.testing.expectEqual(1, counters.holds[2]);
+    counters.held(std.math.maxInt(u64));
+    try std.testing.expectEqual(1, counters.holds[hold_buckets - 1]);
+}
+
+test "MySQL metrics hold a commit group from its BEGIN to its commit" {
+    var counters: Counters = .{};
+    var group: Group = .{};
+    group.control(.begin);
+    group.begun_ns = 1_000;
+    group.committed(&counters, 1_000 + 3_000);
+    group.committed(&counters, 5);
+    try std.testing.expectEqual(2, counters.commits);
+    try std.testing.expectEqual(1, counters.holds[2]);
+    var total: u64 = 0;
+    for (counters.holds) |count| total += count;
+    try std.testing.expectEqual(1, total);
+}
+
+test "MySQL metrics add the wait a transition spends on the wire to its slot and sample the lane" {
+    var counters: Counters = .{};
+    counters.ran("Admit", 1, 40);
+    counters.ranCohort("Admit", 2, 1, 60);
+    try std.testing.expectEqual(100, counters.transitions[0].wait_ns);
+    counters.round_trips = 3;
+    counters.wait_ns = 7;
+    const sampled = counters.sample();
+    try std.testing.expectEqual(3, sampled.trips);
+    try std.testing.expectEqual(7, sampled.wait_ns);
+}
+
+test "MySQL metrics lay out version 7 as the counted words of its fields" {
+    const transition_words = name_bytes / 8 + 3 + 2 * width_buckets + 1;
+    const words = 7 + 66 + std.enums.values(Cause).len + 3 + std.enums.values(Width).len * width_buckets + transition_slots * transition_words + 7 + 3 + hold_buckets;
+    try std.testing.expectEqual(transition_words * 8, @sizeOf(Transition));
+    try std.testing.expectEqual(words * 8, @sizeOf(Counters));
 }
