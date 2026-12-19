@@ -1,0 +1,28 @@
+[
+  {
+    "name": "chatfeed-night-blank-line",
+    "size": "140x40",
+    "files": {
+      "png": "chatfeed-night-blank-line@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "0d7bf69cad699fcd2250d9174b64514ea8846970",
+    "note": "One sent multiline Message retains its interior blank row inside one user bubble that hugs its text, tinted only under the bubble, with time in the sidenote gutter",
+    "cells_sha256": "75cfc90260a2c9c9ccfb54c06dec142e71a6742026ed691c7e05fb59b6a39471"
+  },
+  {
+    "name": "chatfeed-night-blank-line",
+    "size": "46x30",
+    "files": {
+      "png": "chatfeed-night-blank-line@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "0d7bf69cad699fcd2250d9174b64514ea8846970",
+    "note": "One sent multiline Message retains its interior blank row inside one user bubble that hugs its text, tinted only under the bubble, with time in the sidenote gutter",
+    "cells_sha256": "28b3d0586550aa7d40f9b222e2c7fa0d34cce78928f037b86efc38fe60326e65"
+  }
+]
