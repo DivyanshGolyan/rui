@@ -269,19 +269,9 @@ pub const Images = struct {
     pub fn uploadEncoded(self: Images, encoded: []const u8, width: u16, height: u16) !vaxis.Image {
         if (!self.vx.caps.kitty_graphics) return error.NoGraphicsCapability;
         if (self.output) |output| try output.start();
-        const image = try self.transmit(encoded, width, height);
+        const image = try self.vx.transmitPreEncodedImage(self.out, encoded, width, height, .png);
         if (self.output) |output| output.transfer.imageQueued();
         return image;
-    }
-
-    fn transmit(self: Images, encoded: []const u8, width: u16, height: u16) !vaxis.Image {
-        const full_kitty_chunk = 4096;
-        if (encoded.len != full_kitty_chunk) return self.vx.transmitPreEncodedImage(self.out, encoded, width, height, .png);
-        const id = self.vx.next_img_id;
-        self.vx.next_img_id += 1;
-        try self.out.print("\x1b_Gf=100,s={d},v={d},i={d};{s}\x1b\\", .{ width, height, id, encoded });
-        try self.out.flush();
-        return .init(id, width, height);
     }
 
     pub fn forget(self: Images, id: u32) void {
