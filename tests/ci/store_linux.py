@@ -145,6 +145,16 @@ def metric_directories(socket, sides):
     return metrics
 
 
+RDS_2_VCPU_8_GIB_SIZING = ('--innodb-buffer-pool-size=6G', '--innodb-redo-log-capacity=1G',
+                           '--innodb-buffer-pool-instances=1', '--innodb-page-cleaners=1', '--innodb-read-io-threads=4')
+PRODUCTION_BUFFER_POOL_BYTES = 6 * 2**30
+
+
+def check_buffer_pool(value):
+    if value.split() != [str(PRODUCTION_BUFFER_POOL_BYTES)]:
+        raise ValueError('expected the 6 GiB production InnoDB buffer pool')
+
+
 def benchmark(trees, results, name, socket, password, settings, workload='bench', agents=None):
     metrics = metric_directories(socket, trees) if settings else {}
     docker_args = []
@@ -159,7 +169,8 @@ def benchmark(trees, results, name, socket, password, settings, workload='bench'
         subprocess.run(build, cwd=tree, check=True)
     port, ca = mysql_server.start_tls(name, socket, password, *docker_args, '--env', 'MYSQL_ROOT_HOST=%',
                                       command=('--require-secure-transport=ON', '--sync-binlog=1',
-                                               '--innodb-flush-log-at-trx-commit=1', '--performance-schema-digests-size=30000'))
+                                               '--innodb-flush-log-at-trx-commit=1', '--performance-schema-digests-size=30000',
+                                               *RDS_2_VCPU_8_GIB_SIZING))
     if settings:
         configure_mysql(name, settings)
     url = f'mysql://root:{password}@127.0.0.1:{port}/?ssl-ca={ca}'
@@ -168,6 +179,7 @@ def benchmark(trees, results, name, socket, password, settings, workload='bench'
     durability = server.sql('SELECT @@sync_binlog,@@innodb_flush_log_at_trx_commit,@@log_bin,@@performance_schema')
     if durability.split() != ['1'] * 4:
         raise ValueError('expected durable MySQL with Performance Schema')
+    check_buffer_pool(server.sql('SELECT @@innodb_buffer_pool_size'))
     failures = []
     engines = ('mysql',) if settings else ('sqlite', 'mysql')
     for engine in engines:
