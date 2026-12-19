@@ -1369,13 +1369,28 @@ class ReleaseFlowTest(unittest.TestCase):
                     self.assertEqual(ran.returncode, 0, ran.stderr)
                     self.assertEqual(output.read(), f'scheduled={expected}\n')
 
+    def test_native_release_gates_require_their_producer_only_for_release_runs(self):
+        check = CHECK.read_text()
+        for gate in ('upgrade', 'renderer'):
+            self.assertIn('release-artifact: ${{ needs.linux_archive.outputs.artifact }}', job(check, gate))
+        for body, sha in ((UPGRADE.read_text(), 'candidate-ref'), (RENDERER.read_text(), 'ref'),
+                          (job(check, 'memory'), 'promotion-head')):
+            step = body.split('id: release\n', 1)[1].split('\n      - ', 1)[0]
+            self.assertIn("if: ${{ inputs.release-version != '' }}", step)
+            self.assertIn('VERSION: ${{ inputs.release-version }}', step)
+            self.assertIn('SHA: ${{ inputs.' + sha + ' }}', step)
+            if sha != 'promotion-head':
+                self.assertIn('ARTIFACT_ID: ${{ inputs.release-artifact }}', step)
+            self.assertIn('run: python3 -B tests/ci/native_release_gate.py', step)
+            self.assertIn('RUI_UNDER_TEST: ${{ steps.release.outputs.rui }}', body)
+
     def test_memory_gates_the_release_archive_and_never_skips(self):
         memory = job(CHECK.read_text(), 'memory')
         self.assertEqual(job_needs(memory), ['linux_archive'])
         self.assertIn("inputs.release-version == '' || needs.linux_archive.result == 'success'", memory)
         self.assertIn('ref: ${{ inputs.promotion-head }}', memory)
         self.assertIn('targets: \'["host-memory"]\'', memory)
-        self.assertIn('python3 -B tests/ci/release_under_test.py "$VERSION" "$SHA"', memory)
+        self.assertIn('ARTIFACT_ID: ${{ needs.linux_archive.outputs.artifact }}', memory)
         self.assertIn('VERSION: ${{ inputs.release-version }}', memory)
         self.assertIn('RUI_HOST_MEMORY_NOTES: ${{ runner.temp }}/host-memory.md', memory)
         self.assertIn('python3 -B tests/ci/steps.py --output-root "$RUNNER_TEMP/memory"', memory)

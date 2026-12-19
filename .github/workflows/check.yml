@@ -136,6 +136,7 @@ jobs:
       candidate-ref: ${{ inputs.promotion-head }}
       batch-base: ${{ inputs.base }}
       release-version: ${{ inputs.release-version }}
+      release-artifact: ${{ needs.linux_archive.outputs.artifact }}
       platform: linux
   macos_upgrade:
     name: upgrade
@@ -163,6 +164,7 @@ jobs:
       ref: ${{ inputs.promotion-head }}
       batch-base: ${{ inputs.base }}
       release-version: ${{ inputs.release-version }}
+      release-artifact: ${{ needs.linux_archive.outputs.artifact }}
   memory:
     needs: [linux_archive]
     if: ${{ !cancelled() && inputs.promotion-head != '' && (inputs.release-version == '' || needs.linux_archive.result == 'success') }}
@@ -188,11 +190,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.release-version }}
           SHA: ${{ inputs.promotion-head }}
-        run: |
-          set -euo pipefail
-          # A standalone assignment, so a failed fetch fails this step instead of leaving rui empty.
-          rui=$(python3 -B tests/ci/release_under_test.py "$VERSION" "$SHA" "$RUNNER_TEMP/release-under-test")
-          echo "rui=$rui" >> "$GITHUB_OUTPUT"
+          ARTIFACT_ID: ${{ needs.linux_archive.outputs.artifact }}
+        run: python3 -B tests/ci/native_release_gate.py
       - name: Gate the per-agent Host memory budget and write its release table
         id: memory
         env:

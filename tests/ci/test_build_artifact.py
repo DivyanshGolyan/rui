@@ -16,6 +16,7 @@ import zipfile
 
 import build_artifact
 import build_files
+import native_release_gate
 import run_selected
 
 
@@ -35,7 +36,7 @@ class HandoffTest(unittest.TestCase):
             PATH=str(self.root) + os.pathsep + os.environ['PATH'])))
         self.inputs = dict(format=5, pr_ci=False, tree='same-tree', targets=['test'], system='Linux', machine='x86_64',
                            compiler='b' * 64)
-        self.enterContext(patch.object(build_artifact, 'git', return_value='source'))
+        self.git = self.enterContext(patch.object(build_artifact, 'git', return_value='source'))
         def identity(_, part, external_release=False):
             inputs = dict(copy.deepcopy(self.inputs), part=part)
             if external_release and part != 'unit':
@@ -101,8 +102,12 @@ else:
         self.real_run = subprocess.run
         self.enterContext(patch.object(build_artifact.subprocess, 'run', side_effect=self.download_or_run))
         self.enterContext(patch.object(build_artifact, 'api',
-                                       side_effect=lambda path: self.downloads[path.split('/')[-1]][1]))
+                                       side_effect=self.artifact_metadata))
         self.refresh_download()
+
+    def artifact_metadata(self, path):
+        artifact_id = path.split('/')[-1]
+        return {'id': int(artifact_id), **self.downloads[artifact_id][1]}
 
     def refresh_download(self):
         output = io.BytesIO()
@@ -253,7 +258,7 @@ fi
         self.assertFalse((self.root / 'compiled').exists())
         self.assertEqual((self.root / 'zig-pkg/pinned-source').read_text(), 'downloaded source')
 
-    def test_exact_linux_release_is_used_even_if_the_fixture_bundle_needs_rebuilding(self):
+    def linux_release(self):
         if sys.platform != 'linux' or not (shutil.which('cc') and shutil.which('objcopy')):
             self.skipTest('Linux release fixture needs the native compiler and objcopy')
         version = '0.80.0'
@@ -274,6 +279,38 @@ fi
         download = output.getvalue()
         self.downloads['345'] = (download, dict(name='rui-linux-x86_64', expired=False, workflow_run=dict(id=123),
                                                 digest='sha256:' + hashlib.sha256(download).hexdigest()))
+        return version, release, debug
+
+    def test_gate_outputs_only_the_verified_release(self):
+        version, release, debug = self.linux_release()
+        if build_artifact.platform.machine() != 'x86_64':
+            self.skipTest('Linux release gate needs an x86_64 runner')
+        output = self.root / 'output'
+        download, metadata = self.downloads['345']
+        for description, env, changes in (
+                ('missing ID', {'ARTIFACT_ID': ''}, {}), ('wrong ID', {}, {'id': 346}),
+                ('wrong run', {}, {'workflow_run': {'id': 124}}), ('expired', {}, {'expired': True}),
+                ('wrong platform', {}, {'name': 'rui-linux-arm64'}), ('wrong digest', {}, {'digest': 'sha256:' + '0' * 64}),
+                ('wrong version', {'VERSION': '0.81.0'}, {}), ('wrong checkout', {'SHA': 'other'}, {}),
+                ('wrong executable revision', {'SHA': 'other'}, {}), ('success', {}, {})):
+            with self.subTest(description), tempfile.TemporaryDirectory() as temporary:
+                self.downloads['345'] = (download, dict(metadata, **changes))
+                head = 'other' if description == 'wrong executable revision' else 'source'
+                inputs = dict(ARTIFACT_ID='345', VERSION=version, SHA='source', RUNNER_TEMP=temporary,
+                              GITHUB_OUTPUT=str(output))
+                os.environ.update(inputs, **env)
+                self.git.return_value = head
+                if description != 'success':
+                    with self.assertRaises((ValueError, SystemExit)):
+                        native_release_gate.main()
+                    self.assertFalse(output.exists())
+                    continue
+                native_release_gate.main()
+                actor = Path(output.read_text().strip().removeprefix('rui='))
+                self.assertEqual(actor.read_bytes(), release.read_bytes())
+                self.assertEqual(actor.with_name('rui.debug').read_bytes(), debug.read_bytes())
+    def test_exact_linux_release_is_used_even_if_the_fixture_bundle_needs_rebuilding(self):
+        version, release, debug = self.linux_release()
         destination = self.root / 'extracted'
         destination.mkdir()
         actor = build_artifact.fetch_native_release('345', 'linux-x86_64', version, destination)

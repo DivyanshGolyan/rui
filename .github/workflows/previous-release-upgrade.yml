@@ -85,24 +85,7 @@ jobs:
           VERSION: ${{ inputs.release-version }}
           SHA: ${{ inputs.candidate-ref }}
           ARTIFACT_ID: ${{ inputs.release-artifact }}
-        run: |
-          set -euo pipefail
-          if [ -n "$ARTIFACT_ID" ]; then
-            PYTHONPATH=tests/ci python3 -B - <<'PY'
-          import os
-          from pathlib import Path
-          from build_artifact import fetch_native_release
-
-          destination = Path(os.environ['RUNNER_TEMP']) / 'release-under-test'
-          destination.mkdir()
-          actor = fetch_native_release(os.environ['ARTIFACT_ID'], 'darwin-arm64', os.environ['VERSION'], destination)
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              print(f'rui={actor}', file=output)
-          PY
-          else
-            rui=$(python3 -B tests/ci/release_under_test.py "$VERSION" "$SHA" "$RUNNER_TEMP/release-under-test")
-            echo "rui=$rui" >> "$GITHUB_OUTPUT"
-          fi
+        run: python3 -B tests/ci/native_release_gate.py
       - name: Restore the installed historical source build
         id: historical
         env:
