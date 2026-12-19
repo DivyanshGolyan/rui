@@ -611,7 +611,7 @@ test "memory profile coalesces Host requests and separates terminal bytes from t
     var bytes: Io.Writer.Allocating = .init(t.allocator);
     defer bytes.deinit();
     try writeMemory(t.io, home, t.allocator, 10, &bytes.writer);
-    for ([_][]const u8{ "\"occupied\":3", "\"heap_releases\":4", "switch_published", "\"attempt\":\"2a\"" }) |text| try t.expect(std.mem.indexOf(u8, bytes.written(), text) != null);
+    for ([_][]const u8{ "\"occupied\":3", "\"heap_release_attempts\":4", "switch_published", "\"attempt\":\"2a\"" }) |text| try t.expect(std.mem.indexOf(u8, bytes.written(), text) != null);
     for ([_][]const u8{ home, "duration_ns", "pid" }) |text| try t.expect(std.mem.indexOf(u8, bytes.written(), text) == null);
     var timings: Io.Writer.Allocating = .init(t.allocator);
     defer timings.deinit();
