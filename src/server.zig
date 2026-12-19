@@ -433,7 +433,7 @@ const Intake = struct {
                 consumed = try self.receiveEnvironment(bytes);
                 if (consumed == bytes.len) return;
             }
-            if (self.route == .configure or self.route == .message or self.route == .mcp_manage) {
+            if (self.route == .configure or self.route == .message or self.route == .mcp_manage or protocol.carriesValue(self.route.?.kind())) {
                 try self.input.appendSlice(self.owner.facts.allocator, bytes[consumed..]);
                 self.handOver(.receive);
             } else self.apply(try self.receive(bytes[consumed..]));
@@ -585,10 +585,16 @@ const Intake = struct {
     fn deinit(self: *Intake) void {
         self.stopWorkers();
         self.lines.deinit();
-        for (self.exchanges.items) |exchange| {
-            exchange.apply(.retire);
-            while (!exchange.destroy())
-                self.facts.io.sleep(.fromMilliseconds(execution_turn.retained_cleanup_retry_ms), .awake) catch {};
+        for (self.exchanges.items) |exchange| exchange.apply(.retire);
+        while (self.exchanges.items.len != 0) {
+            var retained: usize = 0;
+            for (self.exchanges.items) |exchange| {
+                if (exchange.destroy()) continue;
+                self.exchanges.items[retained] = exchange;
+                retained += 1;
+            }
+            self.exchanges.shrinkRetainingCapacity(retained);
+            if (retained != 0) self.facts.io.sleep(.fromMilliseconds(execution_turn.retained_cleanup_retry_ms), .awake) catch {};
         }
         self.exchanges.deinit(self.facts.allocator);
         self.polls.deinit(self.facts.allocator);
@@ -2960,6 +2966,53 @@ test "file-free retirement releases intake places before acceptance with occupie
     }
 }
 
+test "intake teardown releases healthy peers before retrying retained scratch" {
+    const Probe = struct {
+        var failed: *Intake.Exchange = undefined;
+        var peer_fd: c_int = undefined;
+        var released = false;
+
+        fn sleep(_: ?*anyopaque, _: std.Io.Timeout) std.Io.Cancelable!void {
+            released = std.c.fcntl(peer_fd, std.c.F.GETFL) == -1;
+            failed.retained_scratch.?.resources.?.removal = .native;
+            failed.cleanup_retry_at = 0;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [platform.max_scratch_path_bytes]u8 = undefined;
+    var lease: platform.StoreLease = undefined;
+    lease.paths = .{};
+    try lease.paths.scratch.set(root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)]);
+    var vtable = std.testing.io.vtable.*;
+    vtable.sleep = Probe.sleep;
+    var host = Fixture{ .io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable }, .allocator = std.testing.allocator, .lease = &lease, .store = undefined };
+    var host_parts: TestParts = undefined;
+    host_parts.attach(&host, &lease);
+    var execution_state: execution_owner.Execution = undefined;
+    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
+    var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
+    var intake = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), null, &replies);
+    intake.wake = try Intake.openIntakeWake();
+    {
+        defer intake.deinit();
+        for (0..2) |_| {
+            var sockets: [2]c_int = undefined;
+            try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sockets));
+            defer _ = std.c.close(sockets[1]);
+            try intake.accept(sockets[0]);
+        }
+        Probe.failed = intake.exchanges.items[0];
+        Probe.peer_fd = intake.exchanges.items[1].fd;
+        const file = try tmp.dir.createFile(host.io, "retained", .{ .read = true });
+        const budget: ScratchBudget = .{ .used = &host.scratch_used, .limit = 3 };
+        try std.testing.expect(budget.charge(3));
+        Probe.failed.retained_scratch = named_scratch.Owner.init(host.io, file, null, "retained", budget, 3, .injected_failure);
+    }
+    try std.testing.expect(Probe.released);
+    try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
+}
+
 test "retired ordinary capture still consumes its intake classification and resource place" {
     for (std.enums.values(enum { ingress, retained_scratch, report })) |custody| {
         var tmp = std.testing.tmpDir(.{});
@@ -3285,7 +3338,7 @@ test "Host settings fields decide fenced MySQL shutdown once at the return bound
 
 test "blocked ingress file work leaves controls discovery and shutdown responsive with per-request profile timing" {
     const Probe = struct {
-        const Phase = enum { write, cleanup };
+        const Phase = enum { write, cleanup, action_publish, app_call_result, history_import_item };
         var entered = std.atomic.Value(bool).init(false);
         var released = std.atomic.Value(bool).init(false);
         var phase: Phase = .write;
@@ -3297,7 +3350,7 @@ test "blocked ingress file work leaves controls discovery and shutdown responsiv
         }
 
         fn operate(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
-            if (phase == .write and operation == .file_write_streaming) hold();
+            if (phase != .cleanup and operation == .file_write_streaming) hold();
             return std.testing.io.vtable.operate(userdata, operation);
         }
 
@@ -3452,7 +3505,15 @@ test "blocked ingress file work leaves controls discovery and shutdown responsiv
         };
         const upload = try address.connect(std.testing.io);
         defer upload.socket.close(std.testing.io);
-        try Probe.send(upload.socket.handle, "/v1/message", message, false);
+        const value = ",\"value\":\"" ++ @as([4097]u8, @splat('x')) ++ "\"}";
+        const prefix = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"store\":\"s\",\"kind\":\"";
+        const handle = "\",\"handle\":\"00000000000000000000000000000000\"";
+        switch (phase) {
+            .write, .cleanup => try Probe.send(upload.socket.handle, "/v1/message", message, false),
+            .action_publish => try Probe.send(upload.socket.handle, "/v1/action-publish", prefix ++ "action_publish" ++ handle ++ ",\"key\":\"publish\"" ++ value, false),
+            .app_call_result => try Probe.send(upload.socket.handle, "/v1/app-call-result", prefix ++ "app_call_result" ++ handle ++ ",\"outcome\":\"failed\"" ++ value, false),
+            .history_import_item => try Probe.send(upload.socket.handle, "/v1/history-import-item", prefix ++ "history_import_item\",\"session\":\"peer\",\"import_id\":\"1\",\"ordinal\":\"1\"" ++ value, false),
+        }
         const deadline = test_poll.after(std.testing.io, .fromSeconds(3));
         try test_poll.waitUntil(std.testing.io, deadline, &Probe.entered, test_poll.isSet);
         const sibling = try address.connect(std.testing.io);
