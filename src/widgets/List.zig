@@ -292,19 +292,34 @@ pub fn List(comptime Target: type) type {
         const Building = struct {
             owner: *const Self,
             arena: std.mem.Allocator,
-            built: std.ArrayList(*Lazy) = .empty,
+            built: std.AutoHashMapUnmanaged(u32, *Lazy) = .empty,
 
             fn at(self: *Building, index: u32) std.mem.Allocator.Error!*Lazy {
-                for (self.built.items) |row| if (row.index == index) return row;
+                const entry = try self.built.getOrPut(self.arena, index);
+                if (entry.found_existing) return entry.value_ptr.*;
                 const row = try self.arena.create(Lazy);
                 row.* = .{ .owner = self.owner, .index = index };
                 try row.load(self.arena);
-                try self.built.append(self.arena, row);
+                entry.value_ptr.* = row;
                 return row;
             }
 
             fn height(self: *Building, index: u32) std.mem.Allocator.Error!u16 {
                 return (try self.at(index)).height();
+            }
+
+            fn tailStart(self: *Building, window: Window, available: u16) std.mem.Allocator.Error!u32 {
+                const marker_lines = std.enums.values(Edge).len;
+                var room = available -| window.height -| marker_lines;
+                var first = window.first;
+                while (first > 0 and room > 0) {
+                    const gap = (try self.at(first)).gap(first - 1);
+                    const cost = @as(u32, gap) + try self.height(first - 1);
+                    if (cost > room) break;
+                    room -= @intCast(cost);
+                    first -= 1;
+                }
+                return @min(first, window.first - 1);
             }
 
             fn fit(self: *Building, first: u32, room: u16) std.mem.Allocator.Error!Window {
@@ -477,7 +492,8 @@ pub fn List(comptime Target: type) type {
                 window = best;
             }
             while (window.end == self.rows.count and window.first > 0) {
-                const previous = try self.measure(&building, window.first - 1, size.height, keep_selected);
+                const start = try building.tailStart(window, size.height);
+                const previous = try self.measure(&building, start, size.height, keep_selected);
                 if (previous.first == window.first or previous.end != self.rows.count) break;
                 window = previous;
             }
@@ -1581,6 +1597,41 @@ test "List counts hidden chats across group gaps and keeps an anchored chat visi
     _ = try list.widget().draw(ctx);
     try std.testing.expect(list.shown.first <= 4 and list.shown.end > 4);
     try std.testing.expectEqual(1, list.shown_at[0].row);
+}
+
+test "List tail fill consults edges only at the boundary and keeps the last selection visible" {
+    const Edges = struct {
+        above_calls: usize = 0,
+
+        fn line(raw: *const anyopaque, side: TestList.Edge, _: TestList.Range, counts: TestList.Counts, arena: std.mem.Allocator) std.mem.Allocator.Error!?TestList.Marker {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            if (side == .below) return null;
+            self.above_calls += 1;
+            if (counts.above == 0) return null;
+            return .{ .line = try Testing.below(counts.above, arena) };
+        }
+    };
+    for ([_]TestRow{ Testing.mixed[4], Testing.mixed[1] }) |row| for ([_]u16{ 24, 48, 96, 192 }) |height| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const data: [512]TestRow = @splat(row);
+        const rows: []const TestRow = &data;
+        var edges: Edges = .{};
+        var list: TestList = .{
+            .looks = Testing.looks,
+            .rows = .of(&rows),
+            .selected = data.len - 1,
+            .edges = .{ .userdata = &edges, .lineFn = Edges.line },
+        };
+        const surface = try list.widget().draw(Testing.context(arena.allocator(), height));
+        const visible = (height - 1) / row.lines.len;
+        try std.testing.expectEqual(data.len - visible, list.shown.first);
+        try std.testing.expectEqual(data.len, list.shown.end);
+        const children = Testing.content(surface).children;
+        try std.testing.expectEqual(visible, children.len);
+        try std.testing.expectEqual(Testing.looks.cursor.bg, children[visible - 1].surface.readCell(0, 0).style.bg);
+        try std.testing.expect(edges.above_calls <= 5);
+    };
 }
 
 test "List backfills the largest whole suffix at the end with or without a pointer anchor" {
