@@ -409,7 +409,7 @@ opening_notice: ?@import("marks.zig").Say = null,
 started: ?view.Reference = null,
 initial_next: ?Next = null,
 initial_chat: ?WindowView.Chat = null,
-departure_focus: ?app_input.WindowFocus = null,
+prepared_relaunch: ?Relaunch = null,
 
 const WindowView = @import("relaunch_window.zig");
 
@@ -542,7 +542,6 @@ fn appReaderWake(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
 }
 
 fn stopApp(self: *Self) void {
-    self.departure_focus = self.root.windowFocus();
     self.cancelOpen();
     self.root.closePresentations();
     self.sign_in.cancel();
@@ -1462,16 +1461,25 @@ fn appUpgrade(self: *Self, ctx: *vxfw.EventContext) !void {
     }
     if (done) {
         const installed = job.relaunchBuild() != null;
-        try self.keepUpgrade();
+        self.keepUpgrade() catch |err| {
+            if (!installed) return err;
+            return self.relaunchFailed(ctx, err);
+        };
         if (installed) self.leaveForUpgrade(ctx, stands.ended.outcome);
     }
 }
 
 fn leaveForUpgrade(self: *Self, ctx: *vxfw.EventContext, outcome: session_upgrade.Outcome) void {
     if (self.kept.build == null) return;
-    if (session_upgrade.relaunch(outcome, self.kept.guidance or self.pendingDepartureGuidance())) {
-        ctx.quit = true;
-    } else self.kept.forget(self.init.gpa);
+    const guidance = self.kept.guidance or self.connection_failures.any() or self.pendingDepartureGuidance();
+    if (!session_upgrade.relaunch(outcome, guidance)) return self.kept.forget(self.init.gpa);
+    self.prepared_relaunch = self.makeRelaunch(self.app_session, guidance) catch |err| return self.relaunchFailed(ctx, err);
+    ctx.quit = true;
+}
+
+fn relaunchFailed(self: *Self, ctx: *vxfw.EventContext, err: anyerror) void {
+    self.state.relaunchFailed(err);
+    ctx.redraw = true;
 }
 
 noinline fn pendingDepartureGuidance(self: *const Self) bool {
@@ -1492,8 +1500,8 @@ fn conversationSettled(self: *const Self) bool {
 fn keepUpgrade(self: *Self) !void {
     const job = &self.upgrade_job;
     if (!job.life.started()) return;
+    defer job.deinit();
     try self.kept.keep(self.init.gpa, job, if (self.caps.drawsUnicode()) .unicode else .ascii);
-    job.deinit();
 }
 
 fn disposeSession(self: *Self, left: Left) void {
@@ -1566,13 +1574,16 @@ noinline fn finishDeparture(self: *Self, ended: anyerror!void, answered: anyerro
     const has_failure = std.meta.isError(overviewEnd(ended, answered, saved, kept, sign_in_ended));
     const guidance = has_failure or self.kept.guidance or self.connection_failures.any() or text.buffered().len != 0 or
         (if (departure) |value| value.has_guidance else left != null);
-    const outcome: session_upgrade.Outcome = if (self.state.upgradeRun()) |stands| if (stands == .ended) stands.ended.outcome else .unchanged else .unchanged;
-    if (session_upgrade.relaunch(outcome, guidance) and self.kept.build != null) {
-        if (self.makeRelaunch(left, guidance)) |made| {
-            if (guidance) self.departGuided(ended, answered, saved, kept, sign_in_ended, left, departure, text.buffered()) catch |err|
+    if (self.prepared_relaunch) |prepared| {
+        self.prepared_relaunch = null;
+        var request = prepared;
+        if (guidance or request.fallback == null) {
+            if (request.fallback) |fallback| self.init.gpa.free(fallback.receipt);
+            request.fallback = null;
+            self.departGuided(ended, answered, saved, kept, sign_in_ended, left, departure, text.buffered()) catch |err|
                 stderr.diagnostic("rui: leaving this window: {s}\n", .{@errorName(err)});
-            return made;
-        } else |_| {}
+        }
+        return request;
     }
     try self.departGuided(ended, answered, saved, kept, sign_in_ended, left, departure, text.buffered());
     return null;
@@ -1665,7 +1676,7 @@ fn saveWindow(self: *Self, temporary: std.mem.Allocator, left: ?Left) handoff.Wi
         .width = self.root.preferredWidth(),
         .overview = view.saveView(&self.state, self.app_sessions.shown.first),
         .chat = if (left) |held| .{
-            .focus = self.departure_focus orelse self.root.windowFocus(),
+            .focus = self.root.windowFocus(),
             .reading = if (held.frontend) |frontend| frontend.readingPosition() else null,
         } else null,
     };
@@ -7765,6 +7776,15 @@ test "relaunch departure matrix preserves every screen and all unsent drafts" {
                     }
                     var ctx = rig.context();
                     defer ctx.cmds.deinit(gpa);
+                    if (drafted and session_upgrade.relaunch(outcome, guidance)) {
+                        var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
+                        overview.init.gpa = failing.allocator();
+                        overview.leaveForUpgrade(&ctx, outcome);
+                        overview.init.gpa = gpa;
+                        try std.testing.expect(!ctx.quit);
+                        try std.testing.expect(std.mem.indexOf(u8, overview.state.noticeShown().?.text(), "OutOfMemory") != null);
+                        if (overview.app_session) |held| try std.testing.expectEqualStrings("open α", held.frontend.?.input.snapshot().bytes);
+                    }
                     overview.leaveForUpgrade(&ctx, outcome);
                     try std.testing.expectEqual(session_upgrade.relaunch(outcome, guidance), ctx.quit);
                     const request = try overview.finishApp({});
@@ -7870,7 +7890,18 @@ test "draft images cross a relaunch in the handed-over store, and a paste sweeps
         try keepImage(old.overview, image, png);
         try old.overview.session_drafts.putDraft(gpa, "aaaaaa", .{ .bytes = "look", .cursor = 4 }, &.{image});
         old.overview.kept.build = try gpa.dupe(u8, "/build");
-        const request = try old.overview.makeRelaunch(null, false);
+        var ctx = old.context();
+        defer ctx.cmds.deinit(gpa);
+        var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
+        old.overview.init.gpa = failing.allocator();
+        old.overview.leaveForUpgrade(&ctx, .compatible);
+        old.overview.init.gpa = gpa;
+        try std.testing.expect(!ctx.quit);
+        try std.testing.expect(!old.overview.images.handed);
+        old.overview.leaveForUpgrade(&ctx, .compatible);
+        try std.testing.expect(ctx.quit);
+        const request = (try old.overview.finishApp(error.WriteFailed)).?;
+        try std.testing.expect(request.fallback == null);
         defer request.deinit(gpa);
         break :parsed try handoff.decode(gpa, request.handoff, "/store");
     };

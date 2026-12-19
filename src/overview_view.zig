@@ -2438,6 +2438,10 @@ pub const State = struct {
         return self.carry.pressed != null;
     }
 
+    pub fn relaunchFailed(self: *State, err: anyerror) void {
+        self.say(.attention, "Couldn't restart Rui ({s}). Copy unsent drafts before closing.", .{@errorName(err)});
+    }
+
     pub fn noticeShown(self: *const State) ?Notice {
         return self.notice;
     }
