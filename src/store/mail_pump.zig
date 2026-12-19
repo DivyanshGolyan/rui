@@ -15,6 +15,7 @@ const content = @import("domain/content.zig");
 const Capture = @import("domain/skills.zig").MessageCapture;
 const Reader = @import("domain/reads.zig").EdgeReadAccess;
 const Id = @import("../change_ring.zig").Id;
+const store_slice = @import("../store_slice.zig");
 const alloc = std.heap.c_allocator;
 const Binder = Store.Binder;
 
@@ -300,15 +301,30 @@ fn Producer(comptime T: type) type {
             return if (plan.*.?.posted) |address| .{ .posted = address } else .{ .immediate = immediate };
         }
 
+        /// The lane that owns this command: a StartAgent by its caller, a pending
+        /// creation by its parent, a message to an existing Session by that Session,
+        /// and a root creation by a hash of its command key. Anything else stays on lane 0.
+        fn destination(db: *Store, input: T.Input, pending: ?Submission) !*Lane {
+            if (T == commands.StartAgent) return db.bindTo(&input.binding.session);
+            if (pending) |value| return db.bindTo(&value.parent);
+            const command = input.command;
+            if (command.session.len != 0) return db.bindToRef(command.session.slice());
+            const configuration = if (T == commands.Configure) &command.configuration else &(command.configuration orelse return db.bind());
+            if (configuration.parent.state == .value or command.key.len == 0) return db.bind();
+            const lanes = db.lanes();
+            return &lanes[store_slice.homeOfKey(command.key.slice(), @intCast(lanes.len))];
+        }
+
         fn submit(db: *Store, input: T.Input, faults: core.Faults) !T.Result {
             const pump = db.mailState();
             var buffer: [128]u8 = undefined;
             const submission = submissionFor(T, input, &buffer);
-            const pending = submission orelse return db.queue().write(job, db.bind(), .{ input, faults });
+            const lane = try destination(db, input, submission);
+            const pending = submission orelse return db.queue().write(job, lane, .{ input, faults });
             pump.mutex.lockUncancelable(db.io);
             defer pump.mutex.unlock(db.io);
             var plan: ?commands.CreatePlan = null;
-            const outcome = try db.queue().write(reserve, db.bind(), .{ pending, input, &plan, faults });
+            const outcome = try db.queue().write(reserve, lane, .{ pending, input, &plan, faults });
             const fresh = outcome == .posted;
             const address = switch (outcome) {
                 .immediate => |answer| return answer,
