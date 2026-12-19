@@ -404,6 +404,7 @@ test {
     _ = Record;
     _ = Engine;
     _ = @import("H1Session.zig");
+    _ = @import("Wire.zig");
     _ = @import("Resolver.zig");
     _ = @import("Origin.zig");
     _ = @import("job_state.zig");
