@@ -62,9 +62,30 @@ fn release(stack: Stack) void {
     std.posix.munmap(stack);
 }
 
-test "signal_stack spawn adds glibc static TLS to the requested stack" {
+test "signal_stack spawn gives the thread its requested stack beside glibc static TLS" {
     if (comptime !os.glibc_static_tls) return error.SkipZigTest;
-    const tls = staticTlsBytes();
-    try std.testing.expect(tls > 0);
-    try std.testing.expectEqual((1 << 20) + tls, stackSizeFor(1 << 20, tls));
+    try std.testing.expect(staticTlsBytes() > 0);
+    var probe: Probe = .{};
+    const thread = try spawn(.{ .stack_size = Probe.requested }, Probe.run, .{&probe});
+    thread.join();
+    try std.testing.expect(probe.done);
 }
+
+const Probe = struct {
+    const requested = 512 << 10;
+
+    done: bool = false,
+
+    fn run(self: *Probe) void {
+        self.touch();
+    }
+
+    noinline fn touch(self: *Probe) void {
+        var frame: [requested - (64 << 10)]u8 = undefined;
+        const first: *volatile u8 = &frame[0];
+        const last: *volatile u8 = &frame[frame.len - 1];
+        first.* = 1;
+        last.* = 2;
+        self.done = true;
+    }
+};
