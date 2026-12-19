@@ -2590,8 +2590,11 @@ noinline fn runMessageDecline(run: *Run, action_id: u64, session: []const u8) ex
     }
 }
 
-fn bindMail(arena: std.mem.Allocator, store: *store_module.Store, target: []const u8, reference: store_module.ContentReference) !?store_module.MessageCapture {
-    return session_skills.bindTo(arena, store.io, store, target, .{ .stored = .{ .store = store, .reference = reference } });
+fn bindMail(arena: std.mem.Allocator, store: *store_module.Store, target: []const u8, binding: store_module.Store.MailBinding) !?store_module.MessageCapture {
+    return session_skills.bindTo(arena, store.io, store, target, switch (binding) {
+        .workspace_only => .{ .bytes = "" },
+        .stored => |reference| .{ .stored = .{ .store = store, .reference = reference } },
+    });
 }
 
 noinline fn runMessageAgent(run: *Run, input: *const store_module.CoreActionInput) execution_turn.Admission {
@@ -6518,6 +6521,27 @@ fn configureSkillTarget(storage: *store_module.Store, tmp: *std.testing.TmpDir) 
     return (try storage.configureWithInitialSkills(&config, null, initial, .{})).accepted.session;
 }
 
+test "failed child mail captures the parent's new Workspace instructions once" {
+    const testing = store_module.testing;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    try testing.testingSqliteStore(&storage, &tmp, io);
+    defer storage.close() catch unreachable;
+    const parent = try configureSkillTarget(&storage, &tmp);
+    const child = try testing.configureTestSession(&storage, "failed-child");
+    try testing.attach(&storage, parent.slice(), child.slice());
+    try testing.submitTestMessage(&storage, &tmp, "child-task", "child-task", child.slice(), "work");
+    const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try tmp.dir.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "Check the new instructions." });
+    try storage.settleModelAttemptFailure(model, .{ .correlated = .{ .code = "provider_http_400", .request_id = .{}, .report = .ofMessage("Failed at /demo") } }, .ordinary, .{});
+    while (try storage.pollMail(bindMail, .{})) {}
+    try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
+    try std.testing.expectEqual(0, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='skill'", .{parent.slice()}));
+    try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='agents_md'", .{parent.slice()}));
+}
+
 test "message_agent live delivery drains the older pair head and the pump resumes across both boundaries" {
     const testing = store_module.testing;
     const io = std.testing.io;
@@ -6566,7 +6590,7 @@ test "message_agent live delivery drains the older pair head and the pump resume
 test "Session mail reconciles a committed Stop after a later bind fails and the receipt replays" {
     const testing = store_module.testing;
     const failBind = struct {
-        fn bind(_: std.mem.Allocator, _: *store_module.Store, _: []const u8, _: store_module.ContentReference) !?store_module.MessageCapture {
+        fn bind(_: std.mem.Allocator, _: *store_module.Store, _: []const u8, _: store_module.Store.MailBinding) !?store_module.MessageCapture {
             return error.OutOfMemory;
         }
     }.bind;

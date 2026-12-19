@@ -47,8 +47,8 @@ fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Fault
             for (page.targets[0..count]) |target| {
                 var arena = std.heap.ArenaAllocator.init(alloc);
                 defer arena.deinit();
-                const reference = if (bind != null) try db.queue().run(heldReferenceHeld, db.bind(), .{ target, arena.allocator() }) else null;
-                const captured = if (reference) |ref| try bind.?(arena.allocator(), db, &target.ref, ref) else null;
+                const binding = if (bind != null) try db.queue().run(heldBindingHeld, db.bind(), .{ target, arena.allocator() }) else null;
+                const captured = if (binding) |value| try bind.?(arena.allocator(), db, &target.ref, value) else null;
                 const result = try db.queue().write(drainResultHeld, db.bind(), .{ target, if (captured) |*value| value else prepared, faults });
                 if (result == .admitted) more = true;
             }
@@ -94,7 +94,7 @@ fn drainResultHeld(lane: *Lane, target: protocol.Birth, captured: ?*const Captur
     return transition.apply(lane, tree.Drain, .{ .target = target, .captured = captured }, faults);
 }
 
-fn heldReferenceHeld(lane: *Lane, target: protocol.Birth, arena: std.mem.Allocator) !?content.ContentReference {
+fn heldBindingHeld(lane: *Lane, target: protocol.Birth, arena: std.mem.Allocator) !?Store.MailBinding {
     const entry = try core.enter(lane, .none);
     defer entry.release();
     var a: Reader = .open(&entry);
@@ -105,41 +105,43 @@ fn heldReferenceHeld(lane: *Lane, target: protocol.Birth, arena: std.mem.Allocat
     const found = row orelse return null;
     const field = (try content.Field.maybe(found, "c")) orelse return error.CorruptStore;
     if (field != .present) return error.CorruptStore;
-    return entry.finish(error{}, resultReference(&a, field.present, arena));
+    return entry.finish(error{}, resultBinding(&a, field.present, arena));
 }
 
-fn resultReference(a: *Reader, handle: content.Field.Present, arena: std.mem.Allocator) !?content.ContentReference {
+fn resultBinding(a: *Reader, handle: content.Field.Present, arena: std.mem.Allocator) !?Store.MailBinding {
     const meta = handle.metadata;
     if (!meta.private or meta.form != 0 or meta.byte_length == 0 or meta.byte_length > 2048) return error.CorruptStore;
     const bytes = try arena.alloc(u8, meta.byte_length);
     try a.readRaw(handle.content_id, 0, bytes);
     if (!std.mem.eql(u8, &@import("../content_string.zig").digest(bytes), &meta.digest)) return error.CorruptStore;
     const frame = try codec.decode(arena, bytes, commands.FrozenResult);
-    const answer = (try commands.endingPayload(&frame.facts)).answer orelse return null;
+    const payload = try commands.endingPayload(&frame.facts);
+    if (!payload.wakes) return null;
+    const answer = payload.answer orelse return .workspace_only;
     var saved: content.Import = .{ .length = answer.length, .digest = answer.digest, .private = false };
     content.lookup(a, &saved);
     try a.run();
-    return if (saved.found != null) answer else null;
+    return if (saved.found != null) .{ .stored = answer } else .workspace_only;
 }
 
-fn mailPreflightHeld(lane: *Lane, keys: []const ready.Key, scratch: *mail.Scratch, out: []?mail.Preview, references: []?content.ContentReference, arena: std.mem.Allocator) !void {
+fn mailPreflightHeld(lane: *Lane, keys: []const ready.Key, scratch: *mail.Scratch, out: []?mail.Preview, bindings: []?Store.MailBinding, arena: std.mem.Allocator) !void {
     const entry = try core.enter(lane, .none);
     defer entry.release();
     var a: Reader = .open(&entry);
     defer a.deinit();
     try entry.finish(error{}, mail.preview(&a, keys, scratch, out));
-    for (out, references) |maybe, *reference| {
+    for (out, bindings) |maybe, *binding| {
         const item = maybe orelse continue;
         if (!item.fresh) continue;
         switch (item.kind) {
             .message => {
                 if (item.value != .small or item.value.small != .bytes) return error.CorruptStore;
                 const request = try codec.decode(arena, item.value.small.bytes, commands.MessagePost);
-                reference.* = .{ .length = request.length, .digest = request.digest };
+                binding.* = .{ .stored = .{ .length = request.length, .digest = request.digest } };
             },
             .ending, .input => {
                 if (item.value != .retained) return error.CorruptStore;
-                reference.* = try entry.finish(error{}, resultReference(&a, item.value.retained, arena));
+                binding.* = try entry.finish(error{}, resultBinding(&a, item.value.retained, arena));
             },
             else => {},
         }
@@ -187,9 +189,9 @@ const Work = struct {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         var preview: [ready.credit]?mail.Preview = @splat(null);
-        var refs: [ready.credit]?content.ContentReference = @splat(null);
+        var bindings: [ready.credit]?Store.MailBinding = @splat(null);
         const scratch = try arena.allocator().create(mail.Scratch);
-        try db.queue().run(mailPreflightHeld, db.bind(), .{ keys, scratch, preview[0..keys.len], refs[0..keys.len], arena.allocator() });
+        try db.queue().run(mailPreflightHeld, db.bind(), .{ keys, scratch, preview[0..keys.len], bindings[0..keys.len], arena.allocator() });
         var edges: ready.Cohort = .{};
         var slots: [ready.credit]usize = undefined;
         for (keys, 0..) |key, i| {
@@ -202,7 +204,7 @@ const Work = struct {
             } else if (head.kind == .create or (head.kind == .reply and head.value == .small and head.value.small == .bytes and !commands.MessageDelivery.isReply(head.value.small.bytes))) {
                 self.record(i, (try receive(db, creation.Hook, one, &self.create, faults))[0]);
             } else {
-                const captured = if (bind != null and refs[i] != null) try bind.?(arena.allocator(), db, &key.target, refs[i].?) else null;
+                const captured = if (bind != null and bindings[i] != null) try bind.?(arena.allocator(), db, &key.target, bindings[i].?) else null;
                 var hook: tree.Hook = .{ .served = db.servedSet(), .captured = if (captured) |*value| value else self.captured };
                 self.record(i, (try receive(db, tree.Hook, one, &hook, faults))[0]);
             }
@@ -354,7 +356,7 @@ pub fn measureForTesting(db: *Store, meter: anytype, pair: protocol.Pair, hook: 
     const keys = [_]ready.Key{ready.Key.of(pair)};
     const scratch = try arena.allocator().create(mail.Scratch);
     var preview: [1]?mail.Preview = .{null};
-    var refs: [1]?content.ContentReference = .{null};
+    var bindings: [1]?Store.MailBinding = .{null};
     meter.start();
     _ = try db.queue().run(Submission.selectBirthHeld, db.bind(), .{Submission{ .parent = pair.to.ref, .source = .configure, .key = "new", .digest = @splat(0) }});
     try meter.stop(.selectBirth);
@@ -365,13 +367,13 @@ pub fn measureForTesting(db: *Store, meter: anytype, pair: protocol.Pair, hook: 
     _ = try discoverResults(db, null);
     try meter.stop(.discoverResults);
     meter.start();
-    _ = try db.queue().run(heldReferenceHeld, db.bind(), .{ pair.to, arena.allocator() });
-    try meter.stop(.heldReference);
+    _ = try db.queue().run(heldBindingHeld, db.bind(), .{ pair.to, arena.allocator() });
+    try meter.stop(.heldBinding);
     meter.start();
     try std.testing.expectEqual(.empty, try db.queue().write(drainResultHeld, db.bind(), .{ pair.to, null, core.Faults{} }));
     try meter.stop(.drainResult);
     meter.start();
-    try db.queue().run(mailPreflightHeld, db.bind(), .{ &keys, scratch, &preview, &refs, arena.allocator() });
+    try db.queue().run(mailPreflightHeld, db.bind(), .{ &keys, scratch, &preview, &bindings, arena.allocator() });
     try meter.stop(.mailPreflight);
     meter.start();
     const result = (try receive(db, @TypeOf(hook.*), &keys, hook, .{}))[0].delivered;
