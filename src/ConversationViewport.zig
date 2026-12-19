@@ -755,7 +755,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         }
 
         pub fn printLine(self: *const Self, window: vaxis.Window, row: i32, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours) RowCount {
-            return self.printLineWithSuffix(window, row, offset, commit, colour, base, colours, "", self.labelRows(offset), null);
+            return self.printLineWithSuffix(window, row, offset, commit, colour, base, colours, "", self.labelRows(offset), null, false);
         }
 
         fn skipSidenote(self: *const Self, offset: usize) usize {
@@ -770,12 +770,12 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             return if (self.textRun().mark(start) != null) start else null;
         }
 
-        pub fn printLineWithSuffix(self: *const Self, window: vaxis.Window, row: i32, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours, suffix: []const u8, tile_rows: u16, projection: ?*Grid.Projection) RowCount {
+        pub fn printLineWithSuffix(self: *const Self, window: vaxis.Window, row: i32, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours, suffix: []const u8, tile_rows: u16, projection: ?*Grid.Projection, open_heading: bool) RowCount {
             const content = self.contentBand(offset, window.width, tile_rows);
             const top = content.top - tile_rows;
             const body_row = row + content.top;
             const can_colour = colour and !colours.no_depth;
-            const used = self.printBody(window, body_row, offset, commit, can_colour, base, colours, content.box, suffix, projection);
+            const used = self.printBody(window, body_row, offset, commit, can_colour, base, colours, content.box, suffix, projection, open_heading);
             if (commit and content.sent) {
                 if (top != 0) paintCap(window, row, top, content.box.band, can_colour, base, colours);
                 if (tile_rows != 0) paintCap(window, row + top, tile_rows, content.box.band, can_colour, base, colours);
@@ -815,17 +815,17 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             window.child(.{ .x_off = band.x, .y_off = @intCast(from_row), .width = band.width, .height = @intCast(to_row - from_row) }).fill(.{ .style = style });
         }
 
-        fn printBody(self: *const Self, window: vaxis.Window, row: i32, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours, geometry: Box, suffix: []const u8, projection: ?*Grid.Projection) RowCount {
+        fn printBody(self: *const Self, window: vaxis.Window, row: i32, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours, geometry: Box, suffix: []const u8, projection: ?*Grid.Projection, open_heading: bool) RowCount {
             const end = self.lineEnd(offset);
             const mark = self.lineMarker(offset);
             const content_start = if (mark) |value| value.end else self.skipSidenote(offset);
-            const kind = self.lineKind(offset, mark);
+            const kind: Line = if (open_heading) .selected else self.lineKind(offset, mark);
             const output = kind == .output;
             const plain = kind.style(colour, base, colours);
             if (commit and kind.paintsBand(colour)) {
                 var measuring = window;
                 measuring.height = std.math.maxInt(u16);
-                const used = self.printBody(measuring, 0, offset, false, colour, base, colours, geometry, suffix, null);
+                const used = self.printBody(measuring, 0, offset, false, colour, base, colours, geometry, suffix, null, open_heading);
                 const first_row: i32 = @max(row, 0);
                 const last_row: i32 = @min(row + @as(i32, @intCast(used)), window.height);
                 if (last_row > first_row) window.child(.{ .x_off = geometry.band.x, .y_off = @intCast(first_row), .width = geometry.band.width, .height = @intCast(last_row - first_row) }).fill(.{ .style = plain });
@@ -1044,7 +1044,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         pub fn lineRowsWithSuffix(self: *const Self, layout: Layout, offset: usize, suffix: []const u8, tile_rows: u16) RowCount {
             if (@import("builtin").is_test) measured_lines += 1;
             var screen: vaxis.Screen = undefined;
-            return self.printLineWithSuffix(layout.measuring(&screen), 0, offset, false, false, .{}, .{}, suffix, tile_rows, null);
+            return self.printLineWithSuffix(layout.measuring(&screen), 0, offset, false, false, .{}, .{}, suffix, tile_rows, null, false);
         }
 
         const Drawn = struct { rows: usize, next: Position };
@@ -1064,7 +1064,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             while (line) |offset| : (line = self.nextLine(offset)) {
                 if (row >= height) return .{ .rows = height, .next = .{ .offset = offset } };
                 const used: i32 = @intCast(if (commit)
-                    self.printLineWithSuffix(window, row, offset, true, colour, plain, colours, "", self.labelRows(offset), projection)
+                    self.printLineWithSuffix(window, row, offset, true, colour, plain, colours, "", self.labelRows(offset), projection, false)
                 else
                     self.lineRows(.{ .width = window.width, .method = window.screen.width_method }, offset));
                 if (row + used > height) return .{ .rows = height, .next = .{ .offset = offset, .row = @intCast(@as(i64, @intCast(height)) - row) } };
@@ -1290,11 +1290,6 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             }
             self.placePlain(tail);
             self.placePlain(&.{"\n"});
-            if (source.toolIsOpen(offset)) {
-                const next = source.nextLine(offset).?;
-                self.place(source, next, source.lineMarker(next).?.end);
-                self.placePlain(&.{"\n"});
-            }
             self.seal(source.width_method);
             return at;
         }

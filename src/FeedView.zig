@@ -1931,6 +1931,60 @@ test "FeedView open tool heading keeps its selection background under the pointe
     }
 }
 
+test "FeedView peer heading retains its open band on hover with and without a group" {
+    const Actions = struct {
+        fn tool(_: *anyopaque, _: *vxfw.EventContext, _: Action) !void {}
+    };
+    const T = @import("TerminalText.zig");
+    const heading = @import("tool_fold.zig").heading_marker ++ View.Mark.summary ++ View.peer_prefix ++ T.link_open ++ T.session_link ++ "9f8e7d" ++ T.link_end ++ "Rui" ++ T.link_close ++ View.Mark.reset ++ "\n";
+    const key: resident.Key = .{ .position = 1 };
+    const selection: vaxis.Color = .{ .rgb = .{ 0x30, 0x37, 0x4f } };
+    const hover: vaxis.Color = .{ .rgb = .{ 0x2a, 0x31, 0x4a } };
+    var closed: viewport.Sized(256, true) = .{};
+    try closed.append(heading);
+    try closed.prepare();
+    var expanded: viewport.Sized(256, true) = .{};
+    try expanded.append(heading ++ T.body_on ++ "\x1b[1mHello\x1b[0m world\n" ++ T.body_off);
+    try expanded.prepare();
+    for ([_]bool{ false, true }) |grouped| {
+        const window = try testWindow();
+        defer std.testing.allocator.destroy(window);
+        defer window.deinit();
+        try window.append(&.{.{ .key = key, .text = resident.Text.fromDocument(&closed), .tight = true, .joins_group = true }});
+        if (grouped) {
+            try window.append(&.{.{ .key = .{ .position = 2 }, .text = .{ .bytes = "Other\n" }, .tight = true, .joins_group = true }});
+            try window.toggleGroup(key);
+        }
+        var anchor: Feed = .{};
+        var unused: u8 = 0;
+        var view: Self = .{
+            .window = window,
+            .anchor = &anchor,
+            .handler = .{ .userdata = &unused, .on_action = Actions.tool, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
+        };
+        view.present(.{ .caps = .{ .width = .unicode } });
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        for ([_]bool{ true, false }) |open| {
+            _ = try window.showTool(key, open, .{}, if (open) resident.Text.fromDocument(&expanded) else resident.Text.fromDocument(&closed), .{}, &.{}, 1);
+            const height: u16 = (if (grouped) @as(u16, 3) else 1) + @as(u16, @intFromBool(open));
+            const row: u16 = @intFromBool(grouped);
+            const initial = try testFrame(&view, ctx.alloc, 48, height);
+            if (grouped) try std.testing.expectEqualStrings(if (open) "▾" else "›", testCell(initial, row, 2));
+            if (open) try std.testing.expectEqualStrings("H", testCell(initial, row + 1, if (grouped) 4 else 0));
+            try view.widget().handleEvent(&ctx, .mouse_enter);
+            try view.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(row), .col = 6, .button = .none, .mods = .{}, .type = .motion } });
+            const hovered = try testFrame(&view, ctx.alloc, 48, height);
+            for (0..48) |col| {
+                if (open) try std.testing.expectEqual(selection, initial.readCell(@intCast(col), row).style.bg);
+                try std.testing.expectEqual(if (open) selection else hover, hovered.readCell(@intCast(col), row).style.bg);
+            }
+            try view.widget().handleEvent(&ctx, .mouse_leave);
+        }
+    }
+}
+
 test "FeedView open grouped step row keeps its selection background under the pointer, as an open heading does" {
     const Actions = struct {
         fn tool(_: *anyopaque, _: *vxfw.EventContext, _: Action) !void {}
