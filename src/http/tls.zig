@@ -78,11 +78,13 @@ pub fn negotiated(ssl: *c.SSL) policy.Protocol {
     return .http1;
 }
 
+pub const Closure = enum { eof, failed };
+
 pub const Transfer = union(enum) {
     bytes: usize,
     want_read,
     want_write,
-    closed,
+    closed: Closure,
 };
 
 pub fn read(ssl: *c.SSL, buffer: []u8) Transfer {
@@ -103,7 +105,8 @@ fn status(ssl: *c.SSL) Transfer {
     return switch (c.SSL_get_error(ssl, 0)) {
         c.SSL_ERROR_WANT_READ => .want_read,
         c.SSL_ERROR_WANT_WRITE => .want_write,
-        else => .closed,
+        c.SSL_ERROR_ZERO_RETURN => .{ .closed = .eof },
+        else => .{ .closed = .failed },
     };
 }
 

@@ -96,7 +96,10 @@ pub fn receive(self: *H1Session, wire: *Wire) Env.Report {
         const count = switch (wire.readSome(room)) {
             .bytes => |bytes| bytes,
             .again => return self.finish(.drained, null),
-            .closed => return self.peerClosed(),
+            .closed => |reason| return switch (reason) {
+                .eof => self.peerClosed(),
+                .failed => self.finish(.drained, .connection_lost),
+            },
         };
         total += count;
         if (self.cancelled) continue;
