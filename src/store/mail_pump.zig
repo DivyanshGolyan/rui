@@ -203,7 +203,7 @@ const Work = struct {
                 self.record(i, (try receive(db, creation.Hook, one, &self.create, faults))[0]);
             } else {
                 const captured = if (bind != null and refs[i] != null) try bind.?(arena.allocator(), db, &key.target, refs[i].?) else null;
-                var hook: tree.Hook = .{ .captured = if (captured) |*value| value else self.captured };
+                var hook: tree.Hook = .{ .served = db.servedSet(), .captured = if (captured) |*value| value else self.captured };
                 self.record(i, (try receive(db, tree.Hook, one, &hook, faults))[0]);
             }
         }
