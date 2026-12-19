@@ -2570,7 +2570,7 @@ pub const Store = struct {
         return @FieldType(@typeInfo(@typeInfo(@TypeOf(held)).@"fn".return_type.?).error_union.payload, "done");
     }
 
-    fn routeScan(self: *Store, comptime held: anytype, args: anytype) !ScanAnswer(held) {
+    pub fn routeScan(self: *Store, comptime held: anytype, args: anytype) !ScanAnswer(held) {
         var lane = self.bind();
         while (true) switch (try self.queue().write(held, lane, args)) {
             .done => |answer| return answer,

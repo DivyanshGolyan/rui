@@ -31,10 +31,10 @@ pub fn openTarget(self: *Store, io: std.Io, target: Target, selector: []const u8
 }
 
 pub fn retireOne(self: *Store, input: action.RetireOne.Input) !?u64 {
-    return self.queue().write(retireOneHeld, self.bind(), .{input});
+    return self.routeScan(retireOneHeld, .{input});
 }
 
-fn retireOneHeld(lane: *store_core.Lane, input: action.RetireOne.Input) !?u64 {
+fn retireOneHeld(lane: *store_core.Lane, input: action.RetireOne.Input) !transition.Routed(?u64) {
     return transition.apply(lane, action.RetireOne, input, .{});
 }
 
