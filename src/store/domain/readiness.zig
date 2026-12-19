@@ -338,6 +338,7 @@ pub const Ready = struct {
 
     pub const Targets = struct {
         stamps: [store_slice.max_count]u64 = undefined,
+        bases: [store_slice.max_count]?u64 = undefined,
         len: u8 = 0,
     };
 
@@ -525,8 +526,12 @@ pub const Ready = struct {
             return oldest;
         }
 
+        fn homeIndex(homes: Homes, ref: *const change_ring.Id) usize {
+            return store_slice.home(ref, homes.len);
+        }
+
         fn homeOf(homes: Homes, ref: *const change_ring.Id) *Ready {
-            return homes.readies[store_slice.home(ref, homes.len)];
+            return homes.readies[homes.homeIndex(ref)];
         }
 
         pub fn distrust(homes: Homes) void {
@@ -534,10 +539,12 @@ pub const Ready = struct {
         }
 
         pub fn catchUp(homes: Homes, reading: *Reading, reader: anytype, served: *const provider_route.Served, changes: *const change_ring.Ring, touched: ?*const change_ring.Touched, committed: ?*const rsql.HeadsRead, targets: Targets) Queued {
+            var issued = targets;
+            for (homes.readies[0..homes.len], issued.bases[0..homes.len]) |ready, *base| base.* = ready.through;
             reading.use(true);
             if (homes.since()) |oldest| {
                 if (scope(oldest, reading, changes, touched)) |sessions| {
-                    var queued = queue(reading, reader, sessions, targets, committed);
+                    var queued = queue(reading, reader, sessions, issued, committed);
                     queued.sessions.covers = if (touched) |commit| commit.* else null;
                     return queued;
                 }
@@ -547,7 +554,7 @@ pub const Ready = struct {
                 reading.use(false);
                 return .none;
             }
-            return homes.queueRebuild(reading, reader, served, targets);
+            return homes.queueRebuild(reading, reader, served, issued);
         }
 
         pub fn refreshModel(homes: Homes, reader: anytype, session: change_ring.Id, stopped: bool, served: *const provider_route.Served) !void {
@@ -573,6 +580,15 @@ pub const Ready = struct {
             return .{ .everything = .{ .reading = reading, .targets = targets } };
         }
 
+        fn staleAt(homes: Homes, targets: ?Targets) [store_slice.max_count]bool {
+            var stale: [store_slice.max_count]bool = @splat(false);
+            if (targets) |read| {
+                std.debug.assert(read.len == homes.len);
+                for (homes.readies[0..homes.len], read.bases[0..homes.len], stale[0..homes.len]) |ready, base, *out| out.* = ready.through != base;
+            }
+            return stale;
+        }
+
         pub fn settle(homes: Homes, queued: *Queued, served: *const provider_route.Served) error{CorruptStore}!void {
             defer queued.discard();
             switch (queued.*) {
@@ -584,14 +600,18 @@ pub const Ready = struct {
                         homes.distrust();
                         return error.CorruptStore;
                     };
+                    const stale = homes.staleAt(read.targets);
                     for (reading.sessions[0..read.len], reading.found[0..read.len]) |id, *found| {
-                        homes.homeOf(&id).set.apply(allocator, id, found.readiness(served)) catch return homes.distrust();
+                        const i = homes.homeIndex(&id);
+                        if (stale[i]) continue;
+                        homes.readies[i].set.apply(allocator, id, found.readiness(served)) catch return homes.distrust();
                     }
                     for (homes.readies[0..homes.len], 0..) |ready, i| {
-                        if (read.targets) |targets| {
-                            std.debug.assert(targets.len == homes.len);
-                            ready.through = targets.stamps[i];
+                        if (stale[i]) {
+                            ready.distrust();
+                            continue;
                         }
+                        if (read.targets) |targets| ready.through = targets.stamps[i];
                         ready.covered = read.covers;
                     }
                 },
@@ -1152,6 +1172,43 @@ test "a catch-up over two homes walks from the oldest home and moves each home t
     try homes.settle(&catch_up, &served);
     try std.testing.expectEqual(@as(?u64, 4), first.through);
     try std.testing.expectEqual(@as(?u64, 6), second.through);
+}
+
+test "a catch-up reply leaves a home whose coverage moved while it was read untouched, and distrusts it" {
+    const served = provider_route.builtIns(.endpoint);
+    var first: Ready = .{ .through = 2 };
+    defer first.deinit();
+    var second: Ready = .{ .through = 5 };
+    defer second.deinit();
+    const homes = Ready.Homes.from(&.{ &first, &second });
+    var reading: Reading = .{};
+    var rows: PendingRows = .{};
+    const one = "000001".*;
+    const two = "aaaaaa".*;
+    try std.testing.expectEqual(@as(u8, 0), store_slice.home(&one, 2));
+    try std.testing.expectEqual(@as(u8, 1), store_slice.home(&two, 2));
+    var ring: change_ring.Ring = .{};
+    var touched: change_ring.Touched = .{};
+    touched.add(.{ .session = one, .workspace = 1, .moved = true });
+    ring.record(3, &touched);
+    touched = .{};
+    touched.add(.{ .session = two, .workspace = 1, .moved = true });
+    ring.record(6, &touched);
+    var targets: Ready.Targets = .{ .len = 2 };
+    targets.stamps[0] = 4;
+    targets.stamps[1] = 6;
+    var catch_up = homes.catchUp(&reading, &rows, &served, &ring, null, null, targets);
+    try rows.head(one, 11);
+    try rows.head(two, 22);
+    try rows.action(one, 33);
+    try rows.action(two, 44);
+    second.through = 3;
+    try homes.settle(&catch_up, &served);
+    try std.testing.expectEqual(@as(?u64, 4), first.through);
+    try PendingRows.expectPicks(&first, one, 11, 33);
+    try std.testing.expect(!second.trusted());
+    try std.testing.expect(second.set.pickModel(.message, .full) == null);
+    try std.testing.expect(second.set.pickAction(.initOne(.bash)) == null);
 }
 
 test "only a settled catch-up covers its commit's changes and a failed or discarded read leaves its destinations reusable" {
