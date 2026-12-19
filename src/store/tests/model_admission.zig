@@ -3675,6 +3675,64 @@ test "retry admission takes the same due calls from the ready set and from the s
     }.run);
 }
 
+test "a cold retry survey writes this lane's due calls and hands the others to their home lane" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var key: [32]u8 = undefined;
+            var message: [32]u8 = undefined;
+            var filled: [2]bool = @splat(false);
+            var ids: [2]change_ring.Id = undefined;
+            var operations: [2]u64 = undefined;
+            for (0..8) |index| {
+                const candidate = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "route-{d}", .{index}));
+                const id: change_ring.Id = candidate.slice()[0..change_ring.id_bytes].*;
+                const side = store_slice.home(&id, 2);
+                if (filled[side]) continue;
+                filled[side] = true;
+                ids[side] = id;
+                const text = try std.fmt.bufPrint(&message, "route-retry-{d}", .{index});
+                try submitTestMessage(&storage, &tmp, text, text, candidate.slice(), "r");
+                const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                operations[side] = binding.operation_id;
+                try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "route-retry" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
+                if (filled[0] and filled[1]) break;
+            } else return error.TestUnexpectedResult;
+            try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
+            const lane = storage.testingLane();
+            lane.ready.distrust();
+            lane.count = 2;
+            defer lane.count = 1;
+            var out: [2]model_admission_domain.AttemptAdmission = undefined;
+            var routed: [2]ready_set.DueRetry = undefined;
+            const pass = try storage.admitRetryPassForTesting(ActiveOperationFilter.empty(), &out, &routed);
+            try std.testing.expectEqual(@as(usize, 1), pass.admitted);
+            try std.testing.expectEqual(operations[0], out[0].permit.binding.operation_id);
+            try std.testing.expectEqual(@as(usize, 1), pass.routed);
+            try std.testing.expectEqualSlices(u8, &ids[1], &routed[0].session);
+            try std.testing.expect(!storage.isFenced());
+            const Held = struct {
+                id: u64,
+                fn contains(context: *const anyopaque, id: u64) bool {
+                    const self: *const @This() = @ptrCast(@alignCast(context));
+                    return self.id == id;
+                }
+            };
+            var held: Held = .{ .id = operations[0] };
+            const running: ActiveOperationFilter = .{ .context = &held, .containsFn = Held.contains, .maximum_exclusions = 1 };
+            lane.count = 1;
+            lane.ready.distrust();
+            try std.testing.expectEqual(@as(usize, 1), try storage.admitRetries(running, .{}, null, &out));
+            try std.testing.expectEqual(operations[1], out[0].permit.binding.operation_id);
+        }
+    }.run);
+}
+
 test "model admission returns exactly the healthy sibling saved by the final run in either order" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

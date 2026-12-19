@@ -2835,41 +2835,100 @@ pub const Store = struct {
         return self.admitRetryBatch(active, faults, scheduled, &batch);
     }
 
+    const RetryRoute = struct {
+        base: usize = 0,
+        chosen: [transition.cohort_max]ready_set.DueRetry = undefined,
+        chosen_len: usize = 0,
+        routed: [transition.cohort_max]ready_set.DueRetry = undefined,
+        routed_len: usize = 0,
+    };
+
     pub fn admitRetryBatch(self: *Store, active: ActiveOperationFilter, faults: Faults, scheduled: ?*?u64, batch: *ModelAdmissions) !usize {
         batch.len = 0;
+        var route: RetryRoute = .{};
         var completion: Queue.Completion = .rejected;
         errdefer if (completion == .rejected) {
-            batch.len = 0;
+            batch.len = route.base;
         };
         if (batch.out.len == 0) return 0;
-        return self.queue().writeWithCompletion(admitRetriesHeld, self.bind(), .{ active, faults, scheduled, batch }, &completion);
+        var pending: [transition.cohort_max]ready_set.DueRetry = undefined;
+        var pending_len: usize = 0;
+        var lane = self.bind();
+        var next_scheduled = scheduled;
+        while (true) {
+            route.base = batch.len;
+            completion = .rejected;
+            _ = try self.queue().writeWithCompletion(admitRetriesHeld, lane, .{ active, faults, next_scheduled, batch, &route }, &completion);
+            next_scheduled = null;
+            for (route.routed[0..route.routed_len]) |due| {
+                pending[pending_len] = due;
+                pending_len += 1;
+            }
+            if (pending_len == 0 or batch.len == batch.out.len) return batch.len;
+            const home = self.bindTo(&pending[0].session);
+            route.chosen_len = 0;
+            var kept: usize = 0;
+            for (pending[0..pending_len]) |due| {
+                if (route.chosen_len < batch.out.len - batch.len and self.bindTo(&due.session) == home) {
+                    route.chosen[route.chosen_len] = due;
+                    route.chosen_len += 1;
+                } else {
+                    pending[kept] = due;
+                    kept += 1;
+                }
+            }
+            pending_len = kept;
+            lane = home;
+        }
     }
 
-    fn admitRetriesHeld(lane: *Lane, active: ActiveOperationFilter, faults: Faults, scheduled: ?*?u64, batch: *ModelAdmissions) !usize {
-        batch.len = 0;
+    pub fn admitRetryPassForTesting(self: *Store, active: ActiveOperationFilter, out: []AttemptAdmission, routed: []ready_set.DueRetry) !struct { admitted: usize, routed: usize } {
+        comptime std.debug.assert(@import("builtin").is_test);
+        var batch: ModelAdmissions = .{ .out = out };
+        var route: RetryRoute = .{};
+        const admitted = try self.queue().write(admitRetriesHeld, self.bind(), .{ active, Faults{}, null, &batch, &route });
+        @memcpy(routed[0..route.routed_len], route.routed[0..route.routed_len]);
+        return .{ .admitted = admitted, .routed = route.routed_len };
+    }
+
+    fn admitRetriesHeld(lane: *Lane, active: ActiveOperationFilter, faults: Faults, scheduled: ?*?u64, batch: *ModelAdmissions, route: *RetryRoute) !usize {
+        batch.len = route.base;
+        route.routed_len = 0;
         const entry = try enter(lane, .none);
         defer entry.release();
-        return entry.finish(Ordinary.none, admitRetriesPicked(&entry, active, faults, scheduled, batch));
+        return entry.finish(Ordinary.none, admitRetriesPicked(&entry, active, faults, scheduled, batch, route));
     }
 
-    fn admitRetriesPicked(entry: *const Entry, active: ActiveOperationFilter, faults: Faults, scheduled: ?*?u64, batch: *ModelAdmissions) !usize {
+    fn admitRetriesPicked(entry: *const Entry, active: ActiveOperationFilter, faults: Faults, scheduled: ?*?u64, batch: *ModelAdmissions, route: *RetryRoute) !usize {
         const store = entry.lane.host;
         const T = model_admission_domain.AdmitRetry;
         const Group = transition.Plan(T);
         const now_ms = std.math.cast(u64, try readUnixMilliseconds(store.io)) orelse return error.IntegerOutOfRange;
         var picked: [transition.cohort_max]ready_set.DueRetry = undefined;
-        const width = @min(batch.out.len, picked.len);
+        const width = @min(batch.out.len - batch.len, picked.len);
+        if (width == 0) return batch.len;
         const ready = &entry.lane.ready;
-        const sessions = if (entry.lane.current()) ready: {
+        const sessions = if (route.chosen_len != 0) route.chosen[0..route.chosen_len] else if (entry.lane.current()) ready: {
             const admitted = readiness_domain.admitted(entry.lane.admissionGate());
             if (scheduled) |next| next.* = ready.set.nextRetryDue(now_ms, admitted);
             break :ready ready.set.pickDueRetries(now_ms, admitted, active, picked[0..width]);
         } else surveyed: {
             var access: ReadAccess = .open(entry);
             defer access.deinit();
-            break :surveyed try model_admission_domain.surveyDueRetries(&access, active, now_ms, scheduled, picked[0..width]);
+            const found = try model_admission_domain.surveyDueRetries(&access, active, now_ms, scheduled, picked[0..width]);
+            var kept: usize = 0;
+            for (found) |due| {
+                if (entry.lane.homes(&due.session)) {
+                    picked[kept] = due;
+                    kept += 1;
+                } else {
+                    route.routed[route.routed_len] = due;
+                    route.routed_len += 1;
+                }
+            }
+            break :surveyed picked[0..kept];
         };
-        if (sessions.len == 0) return 0;
+        if (sessions.len == 0) return batch.len;
         var inputs: [transition.cohort_max]T.Input = undefined;
         for (sessions, inputs[0..sessions.len]) |due, *input| input.* = .{ .id = due.operation, .session = due.session, .now_ms = now_ms };
         var answers: [transition.cohort_max]Group.Answer = undefined;
