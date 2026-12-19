@@ -14,6 +14,7 @@ const Footer = @import("widgets/Footer.zig");
 const status = @import("status_page.zig");
 const catalog = @import("model_catalog.zig");
 const capability = @import("model_capability.zig");
+const model_effort = @import("model_effort.zig");
 const tools = @import("built_in_tool.zig");
 const session_line = @import("session_line.zig");
 const setting_words = @import("setting_words.zig");
@@ -241,7 +242,7 @@ fn draftChoice(self: *const Self) ?DraftChoice {
 fn shownEffort(self: *const Self) ?catalog.ReasoningEffort {
     if (self.draftChoice()) |choice| return choice.effort;
     const session = &self.read.session;
-    if (self.rows.standalone != null or session.effort_override or catalog.effortScope(session.model.slice(), session.effort) == .session_fixed) return session.effort;
+    if (self.rows.standalone != null or session.effort_override or model_effort.Selection.of(session.model.slice(), session.effort) == .session_fixed) return session.effort;
     return null;
 }
 
@@ -309,7 +310,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize) !void {
         0 => {
             const model = if (draft) |choice| choice.model else self.read.session.model.slice();
             const provider = if (draft) |choice| choice.connection else self.read.session.provider;
-            const saved = if (draft == null) capability.EffortSelection.of(model, self.read.session.effort) else null;
+            const saved = if (draft == null) model_effort.Selection.of(model, self.read.session.effort) else null;
             self.effort_choices = .of(self.shownEffort(), model, provider, saved);
             self.panel.openChoice(self.effort_choices.slice(), self.effort_choices.current);
         },
@@ -378,13 +379,12 @@ const tool_labels: [std.enums.values(tools.BuiltInTool).len][]const u8 = labels:
 fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize, choice: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     switch (row) {
-        0 => {
-            if (self.effort_choices.blocked.isSet(choice)) {
+        0 => switch (self.effort_choices.pick(choice)) {
+            .choose => |effort| try self.save(ctx, row, .{ .effort = effort }),
+            .new_session => {
                 self.note(row, " · start a new conversation to change effort");
                 ctx.redraw = true;
-                return;
-            }
-            try self.save(ctx, row, .{ .effort = self.effort_choices.effortAt(choice) });
+            },
         },
         1 => try self.save(ctx, row, .{ .permission = setting_words.permissionAt(choice) }),
         account_row => self.saveDraft(ctx, row, .{ .connection = self.account_choices.slice()[choice] }),

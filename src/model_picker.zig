@@ -6,6 +6,7 @@ const connection_names = @import("connection_names.zig");
 const catalog = @import("model_catalog.zig");
 const product_defaults = @import("product_defaults.zig");
 const model_capability = @import("model_capability.zig");
+const model_effort = @import("model_effort.zig");
 const model_list = @import("model_list.zig");
 const connection = @import("connection.zig");
 const provider_name = @import("provider_name.zig");
@@ -134,7 +135,7 @@ pub const Query = struct {
         } else for (entry.providers.slice()) |one| {
             break one;
         } else unreachable;
-        const efforts = model_capability.offeredEfforts(entry.id, provider);
+        const efforts = model_effort.offered(entry.id, provider);
         var marked: fuzzy.Marked = .empty;
         var score: i32 = 0;
         var each = std.mem.tokenizeScalar(u8, self.words, ' ');

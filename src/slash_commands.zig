@@ -4,6 +4,7 @@ const model_catalog = @import("model_catalog.zig");
 const cli_args = @import("cli_args.zig");
 const skill_suggestions = @import("skill_suggestions.zig");
 const model_capability = @import("model_capability.zig");
+const model_effort = @import("model_effort.zig");
 const TerminalText = @import("TerminalText.zig");
 const Say = @import("marks.zig").Say;
 const say_text = @import("testing/say_text.zig");
@@ -360,13 +361,13 @@ pub const List = struct {
 
     fn offerEfforts(self: *List, context: Context) void {
         const model = context.model orelse return;
-        const current = model_capability.EffortSelection.of(model, context.effort);
-        const offered = model_capability.offeredEfforts(model, context.provider);
+        const current = model_effort.Selection.of(model, context.effort);
+        const offered = model_effort.offered(model, context.provider);
         var choices = offered.iterator();
         while (choices.next()) |effort| {
             if (current.canChangeTo(.of(model, effort))) self.offer(@tagName(effort), @tagName(effort));
         }
-        if (current.scope == .adjustable) self.offer("default", "default");
+        if (current == .adjustable) self.offer("default", "default");
     }
 
     fn offerValues(self: *List, shape: []const u8) void {

@@ -5,6 +5,7 @@ const Connection = @import("connection.zig").Name;
 const session_line = @import("session_line.zig");
 const NameSet = @import("connection_names.zig").NameSet;
 const model_capability = @import("model_capability.zig");
+const model_effort = @import("model_effort.zig");
 const model_catalog = @import("model_catalog.zig");
 
 pub const Choice = @import("chat_choice.zig").Choice;
@@ -90,7 +91,7 @@ pub const FirstCreation = struct {
         if (!pending and !self.ready(served)) return null;
         if (self.route.effort) |explicit| return explicit;
         const saved = self.preferences.reasoning_effort orelse return null;
-        return if (model_capability.offeredEfforts(self.route.model.slice(), self.route.connection).contains(saved)) saved else null;
+        return if (model_effort.offered(self.route.model.slice(), self.route.connection).contains(saved)) saved else null;
     }
 
     pub fn footer(self: *const FirstCreation, served: ?*const NameSet, pending: bool) session_line.Line.Draft {

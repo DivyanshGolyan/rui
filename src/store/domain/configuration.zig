@@ -24,6 +24,7 @@ const content_custody = @import("../../content_custody.zig");
 const model_catalog = @import("../../model_catalog.zig");
 const model_facts = @import("model_facts.zig");
 const model_capability = @import("../../model_capability.zig");
+const model_effort = @import("../../model_effort.zig");
 const product_defaults = @import("../../product_defaults.zig");
 const tool_defs = @import("../../tool_record.zig");
 const store_core = @import("../Store.zig");
@@ -151,7 +152,7 @@ pub fn configurationBeforeWorkspace(
     };
     if (!model_capability.admitsReasoningEffort(selected_facts, codec, model, effort)) return .unsupported_reasoning_effort;
     if (current) |existing| {
-        const saved = model_capability.EffortSelection.of(existing.model.slice(), retained_effort);
+        const saved = model_effort.Selection.of(existing.model.slice(), retained_effort);
         if (!saved.canChangeTo(.of(model, effort))) return .effort_requires_new_session;
     }
     if (requested.reasoning_effort.state == .explicit_null and retained_effort != null) return .unsupported_reasoning_effort;
