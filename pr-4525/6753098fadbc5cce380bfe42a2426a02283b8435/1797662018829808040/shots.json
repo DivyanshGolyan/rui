@@ -1,0 +1,145 @@
+[
+  {
+    "name": "archived-view",
+    "size": "140x40",
+    "files": {
+      "png": "archived-view@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6753098fadbc5cce380bfe42a2426a02283b8435",
+    "note": "Enter on Archived opens the existing archived view: plain names, no archived marker",
+    "cells_sha256": "5ea88c39ab497bde02da314154aee91696f999e5e83ef60606ae49b6fab48918"
+  },
+  {
+    "name": "archived-view",
+    "size": "46x30",
+    "files": {
+      "png": "archived-view@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6753098fadbc5cce380bfe42a2426a02283b8435",
+    "note": "Enter on Archived opens the existing archived view: plain names, no archived marker",
+    "cells_sha256": "64f95797b03e44e835be9c45e186bb910a4809e37f483376b19129c23f2cc071"
+  },
+  {
+    "name": "search-lands-message",
+    "size": "140x40",
+    "files": {
+      "png": "search-lands-message@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6753098fadbc5cce380bfe42a2426a02283b8435",
+    "note": "Opening a message match highlights the matching reply with the composer focused.",
+    "cells_sha256": "14afa1bdfa861a2162cb63fbf89872b41fbae52747e76e74b55adb542355aeea"
+  },
+  {
+    "name": "search-open",
+    "size": "140x40",
+    "files": {
+      "png": "search-open@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6753098fadbc5cce380bfe42a2426a02283b8435",
+    "note": "Search opened from its button: the box holds the only hint, the results area is empty, and the terminal cursor sits in the box.",
+    "cells_sha256": "1244b76fef3fbd284d7100ebf3c913ea5c49e3569a0c304eead481a456ddb03a"
+  },
+  {
+    "name": "search-open",
+    "size": "46x30",
+    "files": {
+      "png": "search-open@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6753098fadbc5cce380bfe42a2426a02283b8435",
+    "note": "Search opened from its button: the box holds the only hint, the results area is empty, and the terminal cursor sits in the box.",
+    "cells_sha256": "45b9d227276bd575423c7d3177443e3353d67335292fb7221e1ac7f72f894c74"
+  },
+  {
+    "name": "search-typed",
+    "size": "140x40",
+    "files": {
+      "png": "search-typed@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6753098fadbc5cce380bfe42a2426a02283b8435",
+    "note": "Typed query with the caret moved back a word by Option-Left: the chat box's editor and the terminal cursor.",
+    "cells_sha256": "2db2bd62a54e76fc5e9b06aed2cd88226ea29adb5286a0aca6da167d6dfd201b"
+  },
+  {
+    "name": "search-typed",
+    "size": "46x30",
+    "files": {
+      "png": "search-typed@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6753098fadbc5cce380bfe42a2426a02283b8435",
+    "note": "Typed query with the caret moved back a word by Option-Left: the chat box's editor and the terminal cursor.",
+    "cells_sha256": "2323e09aff82e51e50c12dae94dec9599b846879918b0ef92b89b7f3e9c3279c"
+  },
+  {
+    "name": "search-names",
+    "size": "140x40",
+    "files": {
+      "png": "search-names@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6753098fadbc5cce380bfe42a2426a02283b8435",
+    "note": "A chat found by its name occupies one row with each matched word bold.",
+    "cells_sha256": "00c682e7669b1d8095079136d6ff0fd76110268d83ac26a93e5f2a65d855ea80"
+  },
+  {
+    "name": "search-names",
+    "size": "46x30",
+    "files": {
+      "png": "search-names@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6753098fadbc5cce380bfe42a2426a02283b8435",
+    "note": "A chat found by its name occupies one row with each matched word bold.",
+    "cells_sha256": "9c85265b789758cd2d944d03a5626d3f7feb4aad38027d023758fc65ef0bbf17"
+  },
+  {
+    "name": "many-sessions-middle",
+    "size": "46x30",
+    "files": {
+      "png": "many-sessions-middle@46x30.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6753098fadbc5cce380bfe42a2426a02283b8435",
+    "note": "51a-many-sessions-middle",
+    "cells_sha256": "9180a8dd99eb3c70d5ee9ebb0342b2ae4bcc5fe68270da43a1a1d640210d17d5"
+  },
+  {
+    "name": "many-sessions-middle",
+    "size": "140x40",
+    "files": {
+      "png": "many-sessions-middle@140x40.png"
+    },
+    "status": "ok",
+    "ok": true,
+    "reason": null,
+    "sha": "6753098fadbc5cce380bfe42a2426a02283b8435",
+    "note": "51a-many-sessions-middle",
+    "cells_sha256": "2f09d1b30067385d7cffa4a36f2068b9a55b1e298bf9d7cb9fbf528cbeffb715"
+  }
+]
