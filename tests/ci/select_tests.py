@@ -21,7 +21,7 @@ from typing import NamedTuple
 
 import build_files
 import fixture_reach
-from import_architecture import scoped_imports
+from import_architecture import production_imports, scoped_imports, zig_tokens
 from platform_boundary import mac_path
 from strict_paths import strict
 from release_numbers import STEPS_OWNER, SCHEMA_SOURCES, code_changed, touches_mysql_migration
@@ -56,15 +56,23 @@ MODULES = {
 PACKAGES = {"std", "builtin", "pele", "vaxis", "terminal_width", "terminal_unicode", "h2_c", "openssl_c", "posix",
             "transport_options", "build_options", "yaml", "sqlite", "unit_test_options", "unit_test_partition"}
 
-UNIT_ROOTS = {
-    "test-native": ("src/tests.zig", "src/unit_test_partition.zig", "src/signal_stack_probe.zig",
-                    "tests/integration/answer_renderer_allocation.zig"),
-    "test-store": ("src/store_tests.zig", "src/unit_test_partition.zig"),
-    "test-logic": (FUNCTIONAL_CORES, "tests/integration/answer_renderer_allocation.zig"),
-    "test-http": ("src/http/http.zig",),
-    "test-pg": ("src/store/wire/pg.zig",),
-    "mysql-wire-integration": ("tests/integration/mysql_wire_test.zig",),
-}
+PR_UNIT_ROOTS = frozenset({"test-native", "test-store", "test-logic", "test-http", "test-pg"})
+
+
+def unit_gate_sources():
+    rows = build_files.unit_root_rows()
+    companions = {
+        "test-native": ("src/unit_test_partition.zig", "src/signal_stack_probe.zig",
+                        "tests/integration/answer_renderer_allocation.zig"),
+        "test-store": ("src/unit_test_partition.zig",),
+        "test-logic": ("tests/integration/answer_renderer_allocation.zig",),
+    }
+    return {gate: tuple(row["source"] for row in rows
+                        if (gate, "all") in row["owners"] and not row.get("filtered_only")) + companions.get(gate, ())
+            for gate in sorted(PR_UNIT_ROOTS | {"mysql-wire-integration"})}
+
+
+UNIT_ROOTS = unit_gate_sources()
 
 I = "tests/integration/"
 DISPATCH_RETENTION_INPUTS = ("src/retry_policy.zig", "src/failed_responses.zig", I + "model_fixture.py", I + "dispatch_integration.py")
@@ -232,7 +240,7 @@ class Graph:
         conformance = [name for name in self.reached["test-native"]
                        if name.startswith("src/") and not name.startswith("src/store/")
                        and name.endswith(".zig") and name in names
-                       and re.search(r'\b\w+\.forEachEngine\s*\(', read(name))]
+                       and calls_engine_fixture(read(name))]
         self.live_conformance = self.closure(self.every, conformance)
         self.driven, self.owners, self.live_mysql = {}, {}, set()
         for target, (scripts, executables, owners) in FIXTURES.items():
@@ -517,8 +525,6 @@ RULES = (
      ("transport-h2-integration", "codex-h2-integration"), "Transport build and managed TLS/H2 bootstrap"),
     (("release/publish.sh",), ("host-status-integration",), ("host-status-integration",),
      "Installer report reads the CLI's defaults and Host status JSON"),
-    (("src/parser_fuzz_tests.zig",), ("test-logic",), ("test-logic",),
-     "Parser fuzz seed corpus: the logic root runs its seeds"),
     (("src/tool_digest_generator.zig", "src/tool_digests_generated.zig"), ("test-logic",), ("test-logic",),
      "Tool digest generator and its table: the logic root checks the digests"),
 )
@@ -777,7 +783,6 @@ def normalize(targets: set) -> set:
 
 
 WHOLE_SUITE_GATES = frozenset({"check", "check-full", "test", "test-full"})
-PR_UNIT_ROOTS = frozenset({"test-native", "test-store", "test-logic", "test-http", "test-pg"})
 
 CI_RUNNABLE = frozenset(PR_UNIT_ROOTS | CHECK_COVERS | {covered for cases in FIXTURE_COVERS.values() for covered in cases}
                         | set(FIXTURE_COVERS) | {"test-vaxis-clipboard"})
@@ -1142,7 +1147,18 @@ def revision_text(commit, path):
     return shown.stdout if shown.returncode == 0 else None
 
 
-MYSQL_LEG = re.compile(r"\bforEachEngine(?:With)?\(|@import\(\"(?:[./]*store/)?mysql_testing\.zig\"\)")
+def calls_engine_fixture(source):
+    if "forEachEngine" not in source:
+        return False
+    tokens = zig_tokens(source)
+    return any(token in ("forEachEngine", "forEachEngineWith") and (i == 0 or tokens[i - 1] != "fn")
+               and tokens[i + 1:i + 2] == ["("] for i, token in enumerate(tokens))
+
+
+def has_mysql_leg(source):
+    return calls_engine_fixture(source) or any(
+        re.fullmatch(r"(?:\.\.?/)*(?:store/)?mysql_testing\.zig", path)
+        for path in production_imports(source, tests=True))
 
 
 MYSQL_ALWAYS = ("store.archive_tests.", "store.mysql_dialect_check.", "store.tests.session.")
@@ -1164,7 +1180,7 @@ def mysql_test_modules(paths, root=ROOT):
 def mysql_leg_tests(paths, contents):
     return sorted(path for path in paths
                   if path.startswith("src/") and path.endswith(".zig")
-                  and MYSQL_LEG.search((contents or {}).get(path, ("", ""))[1] or ""))
+                  and has_mysql_leg((contents or {}).get(path, ("", ""))[1] or ""))
 
 
 def revision_contents(paths, base, head):

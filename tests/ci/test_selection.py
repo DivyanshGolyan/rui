@@ -676,6 +676,32 @@ class SelectionTest(unittest.TestCase):
         for suite in graph.live_mysql:
             self.assertTrue(shards([suite], mysql_suites=graph.live_mysql)["include"][0]["live_mysql"])
 
+    def test_parser_seed_and_its_own_imports_select_logic(self):
+        files = {"src/logic_tests.zig": "const cores = .{\n};\n",
+                 "src/parser_fuzz_tests.zig": 'const seed = @import("seed.zig");', "src/seed.zig": ""}
+        graph = Graph(files, files.__getitem__)
+        for path in ("src/parser_fuzz_tests.zig", "src/seed.zig"):
+            with self.subTest(path=path):
+                result = select([path], "review", AVAILABLE, graph)
+                self.assertEqual(set(result["fast_targets"]) & PR_UNIT_ROOTS, {"test-logic"})
+                self.assertIn("test-logic", result["native_targets"])
+                self.assertTrue(any(reason.startswith("Import graph:") for reason in result["reasons"]))
+
+    def test_native_engine_calls_select_live_mysql_for_their_imports(self):
+        files = {"src/logic_tests.zig": "const cores = .{\n};\n", "src/helper.zig": "",
+                 "src/tests.zig": 'test { _ = @import("example.zig"); }'}
+        for source, live in (('try t.forEachEngine (run);', True),
+                             ('try t.forEachEngineWith // args\n (.{}, run);', True),
+                             ('pub fn forEachEngine(run: anytype) void {}', False),
+                             ('// t.forEachEngine(run);', False),
+                             ('const s = "t.forEachEngine(run)";', False)):
+            with self.subTest(source=source):
+                files["src/example.zig"] = 'const h = @import("helper.zig");\n' + source
+                graph = Graph(files, files.__getitem__)
+                result = select(["src/helper.zig"], "review", AVAILABLE, graph)
+                self.assertEqual("test" in result["server_targets"], live)
+                self.assertIn("test" if live else "test-native", result["targets"])
+
     def test_native_conformance_dependencies_keep_live_mysql(self):
         graph = tree_graph()
         for path in ("src/find_tools.zig", "src/find_tools_tests.zig", "src/read_transcript.zig",
