@@ -26,7 +26,7 @@ const Owner = struct {
         switch (result.outcome) {
             .failure => self.failures += 1,
             .text => |bytes| self.got_text = std.mem.eql(u8, bytes, "x"),
-            .image => return error.UnexpectedClipboardImage,
+            .binary => return error.UnexpectedClipboardImage,
             .delegated => return error.UnexpectedLocalClipboard,
         }
     }
