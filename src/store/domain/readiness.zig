@@ -384,10 +384,10 @@ pub const Ready = struct {
         ready.covered = null;
     }
 
-    pub fn recorded(ready: *Ready, generation: u64, touched: *const change_ring.Touched) void {
+    pub fn recorded(ready: *Ready, previous: u64, generation: u64, touched: *const change_ring.Touched) void {
         const covered = ready.covered orelse return;
         ready.covered = null;
-        if (ready.through == generation - 1 and covered.same(touched)) ready.through = generation;
+        if (ready.through == previous and covered.same(touched)) ready.through = generation;
     }
 
     fn scope(ready: *const Ready, reading: *Reading, changes: *const change_ring.Ring, touched: ?*const change_ring.Touched) ?[]const change_ring.Id {
@@ -454,8 +454,8 @@ pub const Ready = struct {
         return queue(reading, reader, reading.sessions[0..1], ready.through.?, null);
     }
 
-    pub fn canStartBash(ready: *const Ready, generation: u64, capacity: action_domain.Capacity) bool {
-        return ready.current(generation) and capacity.workInput().bash_open and ready.set.pickAction(openLanes(capacity)) == null;
+    pub fn canStartBash(ready: *const Ready, caught_up: bool, capacity: action_domain.Capacity) bool {
+        return caught_up and capacity.workInput().bash_open and ready.set.pickAction(openLanes(capacity)) == null;
     }
 
     pub fn oldestModels(ready: *const Ready, gate: connection_pause.Gate, kind: model_admission.ModelAdmissionKind, into: []ready_set.Pick) []ready_set.Pick {
@@ -1012,7 +1012,7 @@ test "a commit whose catch-up covered its own changes moves the ready set past t
     };
     for (cases) |case| {
         var ready: Ready = .{ .through = case.through, .covered = case.covered };
-        ready.recorded(case.generation, case.recorded);
+        ready.recorded(case.generation - 1, case.generation, case.recorded);
         try std.testing.expectEqual(case.after, ready.through);
         try std.testing.expectEqual(@as(?change_ring.Touched, null), ready.covered);
     }
@@ -1113,7 +1113,7 @@ test "only a settled catch-up covers its commit's changes and a failed or discar
             .damaged => try std.testing.expectError(error.CorruptStore, onlyHome(&ready).settle(&queued, &served)),
             .unsettled => queued.discard(),
         }
-        ready.recorded(8, &touched);
+        ready.recorded(7, 8, &touched);
         try std.testing.expectEqual(@as(?u64, switch (shape) {
             .settled => 8,
             .damaged => null,

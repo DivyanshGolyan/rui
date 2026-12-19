@@ -751,15 +751,21 @@ pub const Store = struct {
         self.changes.unlock(self.io);
     }
 
-    fn recordCommit(lane: *Lane, touched: *const change_ring.Touched) u64 {
+    fn recordCommit(lane: *Lane, touched: *const change_ring.Touched) Recorded {
         const self = lane.host;
+        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         const changes = self.lockChanges();
         const generation = self.commit_generation.fetchAdd(1, .release) + 1;
         changes.record(generation, touched);
         lane.proof.written = @max(lane.proof.written, generation);
+        const previous = lane.recorded;
+        var stamps: [owned.lanes.len]u64 = undefined;
+        for (&owned.lanes, &stamps) |*candidate, *stamp| stamp.* = candidate.recorded;
+        advanceRecorded(&stamps, lane.index, touched, generation);
+        for (&owned.lanes, stamps) |*candidate, stamp| candidate.recorded = stamp;
         self.unlockChanges();
         if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
-        return generation;
+        return .{ .generation = generation, .previous = previous };
     }
 
     pub fn settledGeneration(self: *const Store) u64 {
@@ -1953,7 +1959,7 @@ pub const Store = struct {
         }
         const store = entry.lane.host;
         const ready = &entry.lane.ready;
-        if (work.select.skip != null and out.len > 1 and !ready.current(store.recordedGeneration())) {
+        if (work.select.skip != null and out.len > 1 and !entry.lane.current()) {
             var reader = ReadAccess.open(entry);
             defer reader.deinit();
             errdefer ready.distrust();
@@ -1967,7 +1973,7 @@ pub const Store = struct {
         var picks: [inputs.len]ready_set.Pick = undefined;
         var refreshed = false;
         while (true) {
-            const cold = !ready.current(store.recordedGeneration());
+            const cold = !entry.lane.current();
             const width = if (work.select.target != null or cold) width: {
                 const session = work.select.target orelse try T.survey(entry, admission_kind) orelse return .{ .done = 0 };
                 if (work.select.skip) |owner| if (std.mem.eql(u8, &session, &owner)) return .{ .done = 0 };
@@ -2054,9 +2060,8 @@ pub const Store = struct {
     }
 
     fn bashDemandHeld(lane: *Lane, capacity: action_domain.Capacity, most: usize) error{}!usize {
-        const self = lane.host;
         const ready = &lane.ready;
-        if (!ready.current(self.recordedGeneration())) return @min(most, 1);
+        if (!lane.current()) return @min(most, 1);
         var picks: [transition.cohort_max]ready_set.ActionPick = undefined;
         return ready.oldestBash(capacity, picks[0..@min(most, picks.len)]).len;
     }
@@ -2103,7 +2108,7 @@ pub const Store = struct {
         var refreshed = false;
         while (free_len != 0) {
             var picks: [transition.cohort_max]ready_set.ActionPick = undefined;
-            const surveyed = !ready.current(store.recordedGeneration());
+            const surveyed = !entry.lane.current();
             const run = if (surveyed) try oldestBash(entry, capacity, &picks) else ready.oldestBash(capacity, picks[0..free_len]);
             if (run.len == 0) return;
             var inputs: [transition.cohort_max]T.Input = undefined;
@@ -2771,7 +2776,7 @@ pub const Store = struct {
         var picked: [transition.cohort_max]ready_set.DueRetry = undefined;
         const width = @min(out.len, picked.len);
         const ready = &entry.lane.ready;
-        const sessions = if (ready.current(store.recordedGeneration())) ready: {
+        const sessions = if (entry.lane.current()) ready: {
             const admitted = readiness_domain.admitted(entry.lane.admissionGate());
             if (scheduled) |next| next.* = ready.set.nextRetryDue(now_ms, admitted);
             break :ready ready.set.pickDueRetries(now_ms, admitted, active, picked[0..width]);
@@ -3092,9 +3097,8 @@ pub const Store = struct {
     }
 
     fn bashOffer(lane: *Lane, reserved: BashReservation) ?action_domain.BashOffer {
-        const self = lane.host;
         const ready = &lane.ready;
-        if (!ready.canStartBash(self.recordedGeneration(), reserved.capacity)) return null;
+        if (!ready.canStartBash(lane.current(), reserved.capacity)) return null;
         return .{ .timeout_ms = reserved.timeout_ms, .out = reserved.out, .head = reserved.head };
     }
 
@@ -3316,12 +3320,23 @@ const Proof = struct {
     covered: u64 = 0,
 };
 
+const Recorded = struct { generation: u64, previous: u64 };
+
 fn provenPrefix(newest: u64, proofs: []const Proof) u64 {
     var prefix = newest;
     for (proofs) |candidate| {
         if (candidate.written > candidate.covered) prefix = @min(prefix, candidate.covered);
     }
     return prefix;
+}
+
+fn advanceRecorded(stamps: []u64, origin: usize, touched: *const change_ring.Touched, generation: u64) void {
+    if (touched.everything) {
+        @memset(stamps, generation);
+        return;
+    }
+    stamps[origin] = generation;
+    for (touched.listed()) |*entry| stamps[store_slice.home(&entry.session, @intCast(stamps.len))] = generation;
 }
 
 fn reloadedNext(current: u64, read: u64, lanes: usize) u64 {
@@ -3338,7 +3353,14 @@ pub const Lane = struct {
     reading: readiness_domain.Reading = .{},
     hand_edits: readiness_domain.HandEdits = .{},
     proof: Proof = .{},
+    recorded: u64 = 0,
     const batch: Queue.Batch = .{ .start = startBatch, .finish = finishBatch, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .settle = settleBatch };
+
+    pub fn current(lane: *const Lane) bool {
+        _ = lane.host.lockChanges();
+        defer lane.host.unlockChanges();
+        return lane.ready.current(lane.recorded);
+    }
 
     fn fromContext(context: *anyopaque) *Lane {
         return @ptrCast(@alignCast(context));
@@ -3806,9 +3828,9 @@ pub const Entry = struct {
         if (self.lane.engine.totalChanges() != self.changes and !reruns) {
             if (@import("builtin").is_test) if (untouchedForTesting(self.lane)) |id|
                 std.debug.panic("rows of Session {s} changed, but the entry point that changed them did not touch it", .{&id});
-            const generation = Store.recordCommit(self.lane, &self.lane.shard.touched);
+            const marked = Store.recordCommit(self.lane, &self.lane.shard.touched);
             store.identities().survey.kept = if (store.identities().survey.kept == .fresh) .ready else .none;
-            self.lane.ready.recorded(generation, &self.lane.shard.touched);
+            self.lane.ready.recorded(marked.previous, marked.generation, &self.lane.shard.touched);
         }
         self.trace.mark(.complete);
         if (@import("builtin").is_test) self.lane.hand_edits.left(self.lane.engine.totalChanges());
@@ -3922,7 +3944,7 @@ pub fn PickWork(comptime runner: tool_record.Runner) type {
             const answers = ready.answers(Gate.of(store.servedSet(), store.connectionPauses()), false, t.capacity);
             t.scratch.answers = answers;
             t.missed = .{};
-            t.picks = if (ready.current(store.recordedGeneration())) .{
+            t.picks = if (t.lane.current()) .{
                 .call = if (answers.call) |pick_key| pick_key.key else null,
                 .declined = if (runner == .core and answers.declined != null) answers.declined.?.key else null,
             } else null;
@@ -4468,6 +4490,22 @@ test "an identity reload restores the exact mark on one lane and never lowers it
         .{ .current = 0, .read = 1, .lanes = 3, .want = 1 },
     };
     for (cases) |case| try std.testing.expectEqual(case.want, reloadedNext(case.current, case.read, case.lanes));
+}
+
+test "a commit advances only the lanes whose chats it touched" {
+    var stamps = [_]u64{ 0, 0, 0 };
+    var empty: change_ring.Touched = .{};
+    advanceRecorded(&stamps, 1, &empty, 5);
+    try std.testing.expectEqualSlices(u64, &.{ 0, 5, 0 }, &stamps);
+    var everything: change_ring.Touched = .{ .everything = true };
+    advanceRecorded(&stamps, 1, &everything, 6);
+    try std.testing.expectEqualSlices(u64, &.{ 6, 6, 6 }, &stamps);
+    const id: change_ring.Id = "k7m2qx".*;
+    const home = store_slice.home(&id, 3);
+    var one: change_ring.Touched = .{};
+    one.touch(&id, 1);
+    advanceRecorded(&stamps, 0, &one, 7);
+    for (stamps, 0..) |stamp, i| try std.testing.expectEqual(if (i == 0 or i == home) @as(u64, 7) else 6, stamp);
 }
 
 test "a ticket is decided by its own lane's syncer, so equal serials on two lanes never answer for each other" {
