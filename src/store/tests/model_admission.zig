@@ -10,7 +10,6 @@ const model_admission_domain = @import("../domain/model_admission.zig");
 const model_settlement_domain = @import("../domain/model_settlement.zig");
 const store_testing = @import("../testing.zig");
 const change_ring = @import("../../change_ring.zig");
-const store_slice = @import("../../store_slice.zig");
 const ready_set = @import("../../ready_set.zig");
 const retry_policy = @import("../../retry_policy.zig");
 const tool_defs = @import("../../tools.zig");
@@ -1689,12 +1688,7 @@ test "a cold model survey hands a Session homed on another lane back as a target
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var key: [32]u8 = undefined;
-            const session = for (0..8) |index| {
-                const candidate = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "route-{d}", .{index}));
-                const id: change_ring.Id = candidate.slice()[0..change_ring.id_bytes].*;
-                if (store_slice.home(&id, 2) == 1) break candidate;
-            } else return error.TestUnexpectedResult;
+            const session = try store_testing.configureTestSessionHomedOn(&storage, 1, 2, "route");
             try submitTestMessage(&storage, &tmp, "one", "one", session.slice(), "one");
             const mapped = try @import("../../os/pages.zig").Mapped(model_admission_domain.AdmissionPreparation).map();
             defer mapped.unmap();
@@ -3684,25 +3678,18 @@ test "a cold retry survey writes this lane's due calls and hands the others to t
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var key: [32]u8 = undefined;
             var message: [32]u8 = undefined;
-            var filled: [2]bool = @splat(false);
             var ids: [2]change_ring.Id = undefined;
             var operations: [2]u64 = undefined;
-            for (0..8) |index| {
-                const candidate = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "route-{d}", .{index}));
-                const id: change_ring.Id = candidate.slice()[0..change_ring.id_bytes].*;
-                const side = store_slice.home(&id, 2);
-                if (filled[side]) continue;
-                filled[side] = true;
-                ids[side] = id;
-                const text = try std.fmt.bufPrint(&message, "route-retry-{d}", .{index});
+            for (0..2) |side| {
+                const candidate = try store_testing.configureTestSessionHomedOn(&storage, @intCast(side), 2, if (side == 0) "route-a" else "route-b");
+                ids[side] = candidate.slice()[0..change_ring.id_bytes].*;
+                const text = try std.fmt.bufPrint(&message, "route-retry-{d}", .{side});
                 try submitTestMessage(&storage, &tmp, text, text, candidate.slice(), "r");
                 const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 operations[side] = binding.operation_id;
                 try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "route-retry" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
-                if (filled[0] and filled[1]) break;
-            } else return error.TestUnexpectedResult;
+            }
             try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
             const lane = storage.testingLane();
             lane.ready.distrust();

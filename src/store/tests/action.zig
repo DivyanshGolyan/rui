@@ -9,8 +9,6 @@ const MessageCutoff = @import("../../attempt.zig").MessageCutoff;
 const action_domain = @import("../domain/action.zig");
 const content_domain = @import("../domain/content.zig");
 const store_testing = @import("../testing.zig");
-const change_ring = @import("../../change_ring.zig");
-const store_slice = @import("../../store_slice.zig");
 const ActionSettlement = action_domain.ActionSettlement;
 const ActiveOperationFilter = action_domain.ActiveOperationFilter;
 const ContentReader = content_domain.ContentReader;
@@ -3479,12 +3477,7 @@ test "a cold Bash survey hands a call homed on another lane to that lane" {
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
-                var key: [32]u8 = undefined;
-                const session = for (0..8) |index| {
-                    const candidate = try store_testing.configureTestSession(&storage, try std.fmt.bufPrint(&key, "route-{d}", .{index}));
-                    const id: change_ring.Id = candidate.slice()[0..change_ring.id_bytes].*;
-                    if (store_slice.home(&id, 2) == 1) break candidate;
-                } else return error.TestUnexpectedResult;
+                const session = try store_testing.configureTestSessionHomedOn(&storage, 1, 2, "route");
                 try submitTestMessage(&storage, &tmp, "input", "message", session.slice(), "run");
                 const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 const available = action_domain.Capacity.fromFree(1, false);
