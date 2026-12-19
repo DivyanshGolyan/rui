@@ -1,4 +1,5 @@
 const std = @import("std");
+const golden_json = @import("testing/golden_json.zig");
 const store = @import("store.zig");
 const protocol = @import("protocol.zig");
 const activity_facts = @import("activity_facts.zig");
@@ -38,7 +39,7 @@ fn run(case: *store.testing.Case, comptime scenario: Scenario) !void {
     try store.testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     var root: [protocol.max_store_bytes]u8 = undefined;
-    const workspace = root[0..try tmp.dir.realPath(std.testing.io, &root)];
+    const workspace = try golden_json.workspacePath(tmp.dir, &root);
     var command = try store.testingCompleteConfiguration("golden-activity-config", "", workspace, "model-a");
     command.configuration.permission_mode.state = .value;
     try command.configuration.permission_mode.value.set("ask");
@@ -109,10 +110,10 @@ fn expectPage(storage: *store.Store, request: *const protocol.ActivityPage, sess
     defer allocator.free(normalized);
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, out.written(), .{});
     defer parsed.deinit();
-    if (parsed.value.object.get("since")) |since| if (since == .string) try replaceField(&normalized, "since", since.string, "<token>");
-    if (parsed.value.object.get("work")) |work| try replaceField(&normalized, "read_version", work.object.get("read_version").?.string, "<read_version>");
-    try replaceField(&normalized, "session", session, "<session>");
-    try replaceField(&normalized, "workspace", workspace, "<workspace>");
+    if (parsed.value.object.get("since")) |since| if (since == .string) try golden_json.replaceField(&normalized, "since", since.string, "<token>");
+    if (parsed.value.object.get("work")) |work| try golden_json.replaceField(&normalized, "read_version", work.object.get("read_version").?.string, "<read_version>");
+    try golden_json.replaceField(&normalized, "session", session, "<session>");
+    try golden_json.replaceField(&normalized, "workspace", workspace, "<workspace>");
     try normalizeTimes(&normalized, parsed.value);
     try std.testing.expectEqualStrings(expected, normalized);
 }
@@ -138,26 +139,15 @@ fn normalizeTimes(bytes: *[]u8, value: std.json.Value) !void {
                 if (child == .string and (std.mem.eql(u8, key, "at") or std.mem.eql(u8, key, "admitted_at") or
                     (std.mem.eql(u8, key, "since") and object.get("kind") != null)))
                 {
-                    try replaceField(bytes, key, child.string, "<time>");
+                    try golden_json.replaceField(bytes, key, child.string, "<time>");
                 } else if (std.mem.eql(u8, key, "tools") and child == .object) {
-                    try replaceField(bytes, "sha256", child.object.get("sha256").?.string, "<tools>");
+                    try golden_json.replaceAfter(bytes, "\"tools\":{", "sha256", child.object.get("sha256").?.string, "<tools>");
                 } else try normalizeTimes(bytes, child);
             }
         },
         .array => |items| for (items.items) |item| try normalizeTimes(bytes, item),
         else => {},
     }
-}
-
-fn replaceField(bytes: *[]u8, key: []const u8, value: []const u8, replacement: []const u8) !void {
-    const a = std.testing.allocator;
-    const needle = try std.fmt.allocPrint(a, "\"{s}\":\"{s}\"", .{ key, value });
-    defer a.free(needle);
-    const replacement_field = try std.fmt.allocPrint(a, "\"{s}\":\"{s}\"", .{ key, replacement });
-    defer a.free(replacement_field);
-    const result = try std.mem.replaceOwned(u8, a, bytes.*, needle, replacement_field);
-    a.free(bytes.*);
-    bytes.* = result;
 }
 
 test "activity golden mixed pages" {
@@ -245,4 +235,18 @@ fn renderEveryKind(all: []const protocol.ActivityItem.Value, first: usize, golde
     defer out.deinit();
     try host_reply.renderActivityPage(.{ .writer = &out.writer }, facts);
     try std.testing.expectEqualStrings(golden, out.written());
+}
+
+test "activity golden normalization keeps the top token and unrelated matching digests" {
+    const raw =
+        \\{"since":"01010101010101010101010101010101.1","work":{"kind":"idle","since":"42"},"at":"42","tools":{"sha256":"abababababababababababababababababababababababababababababababab","count":"1"},"content":{"sha256":"abababababababababababababababababababababababababababababababab"}}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, raw, .{});
+    defer parsed.deinit();
+    var bytes = try std.testing.allocator.dupe(u8, raw);
+    defer std.testing.allocator.free(bytes);
+    try normalizeTimes(&bytes, parsed.value);
+    try std.testing.expectEqualStrings(
+        \\{"since":"01010101010101010101010101010101.1","work":{"kind":"idle","since":"<time>"},"at":"<time>","tools":{"sha256":"<tools>","count":"1"},"content":{"sha256":"abababababababababababababababababababababababababababababababab"}}
+    , bytes);
 }

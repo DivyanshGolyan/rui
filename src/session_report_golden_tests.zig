@@ -1,4 +1,5 @@
 const std = @import("std");
+const golden_json = @import("testing/golden_json.zig");
 const store = @import("store.zig");
 const protocol = @import("protocol.zig");
 const tools = @import("tools.zig");
@@ -51,7 +52,7 @@ fn run(case: *store.testing.Case, comptime scenario: Scenario) !void {
     try store.testingStoreWith(case, &storage, &tmp, std.testing.io, if (scenario == .current_mcp) .{ .host_tool_set = &host_tool_set } else .{});
     defer storage.close() catch unreachable;
     var root: [protocol.max_store_bytes]u8 = undefined;
-    const workspace = root[0..try tmp.dir.realPath(std.testing.io, &root)];
+    const workspace = try golden_json.workspacePath(tmp.dir, &root);
     var session: protocol.Bounded(protocol.max_session_bytes) = .{};
     if (scenario == .missing) {
         try session.set("aaaaaa");
@@ -141,8 +142,8 @@ fn run(case: *store.testing.Case, comptime scenario: Scenario) !void {
     var normalized = try std.testing.allocator.dupe(u8, bytes);
     defer std.testing.allocator.free(normalized);
     if (scenario != .missing) {
-        try replaceField(&normalized, "reference", session.slice(), "<session>");
-        try replaceField(&normalized, "workspace", workspace, "<workspace>");
+        try golden_json.replaceField(&normalized, "reference", session.slice(), "<session>");
+        try golden_json.replaceField(&normalized, "workspace", workspace, "<workspace>");
     }
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
     defer parsed.deinit();
@@ -158,24 +159,13 @@ fn normalizeTimes(bytes: *[]u8, value: std.json.Value) !void {
                 const key = entry.key_ptr.*;
                 const child = entry.value_ptr.*;
                 if (child == .string and (std.mem.eql(u8, key, "created_at") or std.mem.eql(u8, key, "since") or std.mem.eql(u8, key, "from_person_at") or std.mem.eql(u8, key, "admitted_at"))) {
-                    try replaceField(bytes, key, child.string, "<time>");
+                    try golden_json.replaceField(bytes, key, child.string, "<time>");
                 } else try normalizeTimes(bytes, child);
             }
         },
         .array => |items| for (items.items) |item| try normalizeTimes(bytes, item),
         else => {},
     }
-}
-
-fn replaceField(bytes: *[]u8, key: []const u8, value: []const u8, replacement: []const u8) !void {
-    const a = std.testing.allocator;
-    const needle = try std.fmt.allocPrint(a, "\"{s}\":\"{s}\"", .{ key, value });
-    defer a.free(needle);
-    const replacement_field = try std.fmt.allocPrint(a, "\"{s}\":\"{s}\"", .{ key, replacement });
-    defer a.free(replacement_field);
-    const result = try std.mem.replaceOwned(u8, a, bytes.*, needle, replacement_field);
-    a.free(bytes.*);
-    bytes.* = result;
 }
 
 test "session report golden missing Session" {
