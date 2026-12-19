@@ -3975,7 +3975,7 @@ test "survey tails keep their handed heads and declarations when the second lane
             const tail = self.pass.tail().?;
             try std.testing.expect(tail.step(tail.context));
             self.pass.complete(false, @as(?*store_access.Unfollowed, null));
-            const pick = self.entry.lane.ready.set.pickModel(.whole, .message, .full);
+            const pick = self.entry.lane.ready.set.pickModel(.message, .full);
             try std.testing.expectEqual(message, pick != null);
             if (pick) |found| try std.testing.expectEqual(self.id, found.session);
         }

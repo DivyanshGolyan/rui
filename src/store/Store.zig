@@ -159,6 +159,13 @@ pub const Store = struct {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).model_timings;
     }
 
+    pub fn homes(self: *Store) readiness_domain.Ready.Homes {
+        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
+        var readies: [store_slice.max_count]*readiness_domain.Ready = undefined;
+        for (&owned.lanes, 0..) |*lane, index| readies[index] = &lane.ready;
+        return .from(readies[0..owned.lanes.len]);
+    }
+
     pub fn bind(self: *const Store) *Lane {
         const lanes: *[1]Lane = &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).lanes;
         return &lanes[0];
@@ -1919,7 +1926,7 @@ pub const Store = struct {
             var queued = catchUpReady(entry.lane, &reader, false, null);
             defer queued.discard();
             try reader.run();
-            try ready.settle(&queued, store.servedSet());
+            try store.homes().settle(&queued, store.servedSet());
         }
         var inputs: [transition.cohort_max]T.Input = undefined;
         var contexts: [inputs.len]T.Context = undefined;
@@ -1935,7 +1942,7 @@ pub const Store = struct {
                 break :width 1;
             } else width: {
                 const gate = entry.lane.admissionGate();
-                const run = ready.oldestModels(entry.lane.shard.slice, gate, admission_kind, picks[0..@min(out.len, picks.len)]);
+                const run = ready.oldestModels(gate, admission_kind, picks[0..@min(out.len, picks.len)]);
                 var count: usize = 0;
                 for (run) |pick| {
                     if (work.select.skip) |owner| if (std.mem.eql(u8, &pick.session, &owner)) continue;
@@ -1953,7 +1960,7 @@ pub const Store = struct {
                 var reader = ReadAccess.open(entry);
                 defer reader.deinit();
                 errdefer ready.distrust();
-                for (stale.indices.slice()) |i| try ready.refreshModel(&reader, inputs[i].session, stale.stopped.isSet(i), store.servedSet());
+                for (stale.indices.slice()) |i| try store.homes().refreshModel(&reader, inputs[i].session, stale.stopped.isSet(i), store.servedSet());
             }
             if (pass == .next or pass.done != 0 or preparation.pending() or cold or work.select.target != null) return pass;
             if (refreshed) ready.distrust();
@@ -1972,7 +1979,7 @@ pub const Store = struct {
             ready.distrust();
             return err;
         };
-        try ready.settle(&queued, store.servedSet());
+        try store.homes().settle(&queued, store.servedSet());
     }
 
     pub fn admitNextActionAttempt(
@@ -2017,7 +2024,7 @@ pub const Store = struct {
         const ready = &lane.ready;
         if (!ready.current(self.recordedGeneration())) return @min(most, 1);
         var picks: [transition.cohort_max]ready_set.ActionPick = undefined;
-        return ready.oldestBash(lane.shard.slice, capacity, picks[0..@min(most, picks.len)]).len;
+        return ready.oldestBash(capacity, picks[0..@min(most, picks.len)]).len;
     }
 
     pub fn admitBash(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
@@ -2063,7 +2070,7 @@ pub const Store = struct {
         while (free_len != 0) {
             var picks: [transition.cohort_max]ready_set.ActionPick = undefined;
             const surveyed = !ready.current(store.recordedGeneration());
-            const run = if (surveyed) try oldestBash(entry, capacity, &picks) else ready.oldestBash(entry.lane.shard.slice, capacity, picks[0..free_len]);
+            const run = if (surveyed) try oldestBash(entry, capacity, &picks) else ready.oldestBash(capacity, picks[0..free_len]);
             if (run.len == 0) return;
             var inputs: [transition.cohort_max]T.Input = undefined;
             var answers: [transition.cohort_max]Group.Answer = undefined;
@@ -2488,7 +2495,7 @@ pub const Store = struct {
         try model_admission_domain.DispatchSurvey.run(access);
         if (@import("builtin").is_test)
             oracle.expectConsistent(queued) catch |err| std.debug.panic("the idle statements disagree with the ready set's facts: {s}", .{@errorName(err)});
-        try lane.ready.settle(queued, self.servedSet());
+        try self.homes().settle(queued, self.servedSet());
         return survey.conclude(access, readyKept(lane, paused, capacity));
     }
 
@@ -2496,14 +2503,14 @@ pub const Store = struct {
         const self = lane.host;
         const ready = &lane.ready;
         if (!ready.trusted()) return .unknown;
-        return ready.answers(lane.shard.slice, connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), paused, capacity).kept();
+        return ready.answers(connection_pause.Gate.of(self.servedSet(), self.connectionPauses()), paused, capacity).kept();
     }
 
     fn catchUpReady(lane: *Lane, reader: anytype, touching: bool, committed: ?*const rsql.HeadsRead) readiness_domain.Ready.Queued {
         const self = lane.host;
         const changes = self.lockChanges();
         defer self.unlockChanges();
-        return lane.ready.catchUp(&lane.reading, reader, self.servedSet(), changes, if (touching) &lane.shard.touched else null, committed);
+        return self.homes().catchUp(&lane.reading, reader, self.servedSet(), changes, if (touching) &lane.shard.touched else null, committed);
     }
 
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
@@ -2733,7 +2740,7 @@ pub const Store = struct {
         const sessions = if (ready.current(store.recordedGeneration())) ready: {
             const admitted = readiness_domain.admitted(entry.lane.admissionGate());
             if (scheduled) |next| next.* = ready.set.nextRetryDue(now_ms, admitted);
-            break :ready ready.set.pickDueRetries(entry.lane.shard.slice, now_ms, admitted, active, picked[0..width]);
+            break :ready ready.set.pickDueRetries(now_ms, admitted, active, picked[0..width]);
         } else surveyed: {
             var access: ReadAccess = .open(entry);
             defer access.deinit();
@@ -3055,7 +3062,7 @@ pub const Store = struct {
     fn bashOffer(lane: *Lane, reserved: BashReservation) ?action_domain.BashOffer {
         const self = lane.host;
         const ready = &lane.ready;
-        if (!ready.canStartBash(lane.shard.slice, self.recordedGeneration(), reserved.capacity)) return null;
+        if (!ready.canStartBash(self.recordedGeneration(), reserved.capacity)) return null;
         return .{ .timeout_ms = reserved.timeout_ms, .out = reserved.out, .head = reserved.head };
     }
 
@@ -3825,7 +3832,7 @@ pub fn PickWork(comptime runner: tool_record.Runner) type {
             const scratch = t.scratch;
             const selection = &scratch.selection;
             switch (ran orelse return t.pick(r, .pick)) {
-                .refresh => try ready.settle(&scratch.refresh, t.lane.host.servedSet()),
+                .refresh => try t.lane.host.homes().settle(&scratch.refresh, t.lane.host.servedSet()),
                 .pick, .retry, .fallback => {
                     if (t.picks) |chosen| t.missed = chosen.missed(selection.ready, selection.declined);
                     if (!t.missed.any()) return .{ .done = try selection.selected(runner) };
@@ -3849,7 +3856,7 @@ pub fn PickWork(comptime runner: tool_record.Runner) type {
         fn pick(t: *Self, r: *transition.Round(Self), at: rounds.At) transition.Next(Self) {
             const store = t.lane.host;
             const ready = &t.lane.ready;
-            const answers = ready.answers(t.lane.shard.slice, Gate.of(store.servedSet(), store.connectionPauses()), false, t.capacity);
+            const answers = ready.answers(Gate.of(store.servedSet(), store.connectionPauses()), false, t.capacity);
             t.scratch.answers = answers;
             t.missed = .{};
             t.picks = if (ready.current(store.recordedGeneration())) .{
@@ -4144,7 +4151,7 @@ pub const SurveyPass = struct {
         if (!pass.surveyed) return;
         if (@import("builtin").is_test) if (pass.oracle_fits_tail)
             pass.oracle.expectConsistent(&pass.queued) catch |err| std.debug.panic("the idle statements disagree with the ready set's facts: {s}", .{@errorName(err)});
-        if (ready.trusted()) ready.settle(&pass.queued, self.servedSet()) catch |err| {
+        if (ready.trusted()) self.homes().settle(&pass.queued, self.servedSet()) catch |err| {
             @as(anyerror!void, pass.lane.classify(err)) catch {};
             return;
         };
