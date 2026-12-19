@@ -1,3 +1,4 @@
+import { configured } from "./mutation-reply.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
@@ -694,7 +695,7 @@ test("presets and configure encode one spec including loaded tools and output re
 	let configuration: unknown;
 	const sessions = new Sessions({ async exchange(_path, build) {
 		configuration = JSON.parse(build("/s")).configuration;
-		return Buffer.from(JSON.stringify({ answer: { status: "accepted", session: "k7m2qx" } }));
+		return Buffer.from(JSON.stringify(configured("", "k7m2qx")));
 	} });
 	await sessions.create(spec, { idempotencyKey: "one-spec" });
 	const preset = documentFor(options).presets.review;

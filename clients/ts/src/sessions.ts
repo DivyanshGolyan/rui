@@ -2,8 +2,9 @@ import { readDiagnostics, type DiagnosticSelector, type DiagnosticPage } from ".
 import { searchSessions, type SessionSearchRequest, type SessionSearchPage } from "./session-search.ts";
 import { randomUUID } from "node:crypto";
 
+import { mutate } from "./mutation.ts";
 import type { Follows } from "./follow.ts";
-import { RuiRequestError, RuiWaitTimeoutError, type RequestAnswer } from "./errors.ts";
+import { RuiRequestError, RuiWaitTimeoutError } from "./errors.ts";
 import { servedWork, listActivity, watchActivity, searchActivity, type ActivitySearchEntry, type SearchActivityOptions, readContent, readContentBytes, type ContentOptions, type FeedEntry, type ListActivityOptions, type WatchOptions } from "./feed.ts";
 import { readPartBytes, type AvailableContent } from "./parts.ts";
 import { WIRE_VERSION, type ReplyLimits } from "./transport.ts";
@@ -218,20 +219,15 @@ export function agentSpec(spec: Partial<SessionSpec>): Schemas["Configuration"] 
 	};
 }
 
-function configureBody(key: string, session: string, spec: Partial<SessionSpec> & { preset?: string; parent?: string }): (store: string) => string {
+function configureRequest(key: string, session: string, spec: Partial<SessionSpec> & { preset?: string; parent?: string }) {
 	const { parent, preset } = spec;
 	const configuration: Schemas["Configuration"] = JSON.parse(JSON.stringify({
 		...agentSpec(spec), ...(parent === undefined ? {} : { parent }),
 	}));
-	return (store) => JSON.stringify({
-		version: WIRE_VERSION,
-		kind: "configure",
-		store,
-		key,
-		session,
-		configuration,
+	return {
+		kind: "configure", key, session, configuration,
 		...(preset === undefined ? {} : { preset }),
-	} satisfies Schemas["ConfigureRequest"]);
+	} satisfies Omit<Schemas["ConfigureRequest"], "version" | "store">;
 }
 
 function key(options: WriteOptions | undefined): string {
@@ -240,12 +236,6 @@ function key(options: WriteOptions | undefined): string {
 
 function parse<T>(reply: Buffer): T {
 	return JSON.parse(reply.toString("utf8")) as T;
-}
-
-function accepted<A extends RequestAnswer>(answer: A): Extract<A, { status: "accepted" }> {
-	if (answer.status !== "accepted")
-		throw new RuiRequestError(answer.status, answer.code, "message" in answer ? answer.message : undefined, "missing" in answer ? answer.missing : undefined);
-	return answer as Extract<A, { status: "accepted" }>;
 }
 
 export function environmentBytes(env: Record<string, string> | undefined): Buffer {
@@ -343,41 +333,19 @@ export class Session {
 
 	/** Sends a Message. The receipt is its admission number; the answer arrives in the feed (D8). */
 	async send(text: string, { idempotencyKey, env }: SendOptions): Promise<{ messageId: string }> {
-		const body = (store: string) =>
-			JSON.stringify({
-				version: WIRE_VERSION,
-				kind: "message",
-				store,
-				key: idempotencyKey,
-				session: this.id,
-				text: { state: "value", value: text },
-			} satisfies Schemas["MessageRequest"]);
-		const reply = parse<Schemas["MessageReply"]>(await this.#link.exchange("/v1/message", body, environmentBytes(env)));
-		const messageId = accepted(reply.answer).admission;
-		return { messageId };
+		return mutate(this.#link, {
+			kind: "message", key: idempotencyKey, session: this.id, text: { state: "value", value: text },
+		}, environmentBytes(env));
 	}
 
 	/** Changes settings. Omitted fields stay as they are. Resolves once the Host accepted the change (D7). */
 	async update(fields: SessionUpdate, options?: WriteOptions): Promise<void> {
-		const idempotencyKey = key(options);
-		const reply = parse<Schemas["ConfigureReply"]>(
-			await this.#link.exchange("/v1/configure", configureBody(idempotencyKey, this.id, fields)),
-		);
-		accepted(reply.answer);
+		await mutate(this.#link, configureRequest(key(options), this.id, fields));
 	}
 
 	/** Stops the current and queued work. The Session stays usable (D14). */
 	async stop(options?: WriteOptions): Promise<void> {
-		const idempotencyKey = key(options);
-		const body = (store: string) =>
-			JSON.stringify({
-				version: WIRE_VERSION,
-				kind: "session_stop",
-				store,
-				key: idempotencyKey,
-				session: this.id,
-			} satisfies Schemas["SessionStopRequest"]);
-		accepted(parse<Schemas["SessionStopReply"]>(await this.#link.exchange("/v1/control/session-stop", body)).answer);
+		return mutate(this.#link, { kind: "session_stop", key: key(options), session: this.id });
 	}
 
 	/** Stops work and archives after real settlement, using one durable intent. */
@@ -391,22 +359,7 @@ export class Session {
 	}
 
 	async #setArchived(archived: boolean, options?: WriteOptions): Promise<SessionArchiveResult> {
-		const idempotencyKey = key(options);
-		const reply = parse<Schemas["SessionArchiveReply"]>(await this.#link.exchange(
-			"/v1/control/session-archive",
-			(store) => JSON.stringify({
-				version: WIRE_VERSION,
-				kind: "session_archive",
-				store,
-				key: idempotencyKey,
-				session: this.id,
-				archived,
-			} satisfies Schemas["SessionArchiveRequest"]),
-		));
-		const answer = accepted(reply.answer);
-		const completion = reply.completion.status;
-		if (completion === "unavailable") throw new RuiRequestError("invocation_error", "invalid_response");
-		return { archived: answer.archived, completion };
+		return mutate(this.#link, { kind: "session_archive", key: key(options), session: this.id, archived });
 	}
 
 	/** Pins this Session without starting or interrupting work. Repeated pins preserve its position. */
@@ -420,48 +373,17 @@ export class Session {
 	}
 
 	async #setPinned(pinned: boolean, options?: WriteOptions): Promise<SessionPinResult> {
-		const idempotencyKey = key(options);
-		const reply = parse<Schemas["SessionPinReply"]>(await this.#link.exchange(
-			"/v1/control/session-pin",
-			(store) => JSON.stringify({
-				version: WIRE_VERSION,
-				kind: "session_pin",
-				store,
-				key: idempotencyKey,
-				session: this.id,
-				pinned,
-			} satisfies Schemas["SessionPinRequest"]),
-		));
-		const answer = accepted(reply.answer);
-		return { pinned: answer.pinned };
+		return mutate(this.#link, { kind: "session_pin", key: key(options), session: this.id, pinned });
 	}
 
 	/** Releases the original call with an immutable receipt. Poll `readAction` for the sole final result. */
 	async backgroundAction(action: string, options?: WriteOptions): Promise<ActionSelection> {
-		const idempotencyKey = key(options);
-		const reply = parse<Schemas["ActionBackgroundReply"]>(await this.#link.exchange(
-			"/v1/control/action-background",
-			(store) => JSON.stringify({
-				version: WIRE_VERSION, kind: "action_background", store,
-				key: idempotencyKey, session: this.id, action,
-			} satisfies Schemas["ActionBackgroundRequest"]),
-		));
-		const answer = accepted(reply.answer);
-		return answer.action_selection;
+		return mutate(this.#link, { kind: "action_background", key: key(options), session: this.id, action });
 	}
 
 	/** Selects an owned Action for stop. Reuse the key to recover a lost reply. */
 	async stopAction(action: string, options?: WriteOptions): Promise<string | null> {
-		const idempotencyKey = key(options);
-		const reply = parse<Schemas["ActionStopReply"]>(await this.#link.exchange(
-			"/v1/control/action-stop",
-			(store) => JSON.stringify({
-				version: WIRE_VERSION, kind: "action_stop", store,
-				key: idempotencyKey, session: this.id, action,
-			} satisfies Schemas["ActionStopRequest"]),
-		));
-		const answer = accepted(reply.answer);
-		return answer.resolution_position;
+		return mutate(this.#link, { kind: "action_stop", key: key(options), session: this.id, action });
 	}
 
 	/** Reads an owned Action. Acceptance and attempted state do not assert a running process. */
@@ -484,12 +406,10 @@ export class Session {
 		if (target === null) return;
 		const { turn, operation } = target;
 		const idempotencyKey = key(explicit ? options : targetOrOptions);
-		const body = (store: string) => JSON.stringify({
-			version: WIRE_VERSION, kind: "model_interruption", store,
-			key: idempotencyKey, target: { session: this.id, turn, operation },
-		} satisfies Schemas["ModelInterruptionRequest"]);
 		try {
-			accepted(parse<Schemas["ModelInterruptionReply"]>(await this.#link.exchange("/v1/control/model-interruption", body)).answer);
+			await mutate(this.#link, {
+				kind: "model_interruption", key: idempotencyKey, target: { session: this.id, turn, operation },
+			});
 		} catch (error) {
 			const gone = error instanceof RuiRequestError && (error.code === "operation_resolved" || error.code === "target_mismatch");
 			if (!gone) throw error;
@@ -498,19 +418,10 @@ export class Session {
 
 	/** Answers an approval. `requestId` is the Action id of the `approval_requested` entry (D15). */
 	async decide(requestId: string, decision: "allow" | "deny", options?: WriteOptions): Promise<void> {
-		const idempotencyKey = key(options);
-		const wire = decision === "allow" ? "allow_once" : "deny";
-		const body = (store: string) =>
-			JSON.stringify({
-				version: WIRE_VERSION,
-				kind: "permission_decision",
-				store,
-				key: idempotencyKey,
-				session: this.id,
-				action: requestId,
-				decision: wire,
-			} satisfies Schemas["PermissionDecisionRequest"]);
-		accepted(parse<Schemas["PermissionDecisionReply"]>(await this.#link.exchange("/v1/control/permission-decision", body)).answer);
+		return mutate(this.#link, {
+			kind: "permission_decision", key: key(options), session: this.id, action: requestId,
+			decision: decision === "allow" ? "allow_once" : "deny",
+		});
 	}
 }
 
@@ -523,10 +434,8 @@ export class Sessions {
 
 	/** Creates a Session. The key is required: a repeat returns the same Session (D7, D17). */
 	async create(spec: SessionCreate, options: { idempotencyKey: string }): Promise<Session> {
-		const reply = parse<Schemas["ConfigureReply"]>(
-			await this.#link.exchange("/v1/configure", configureBody(options.idempotencyKey, "", spec)),
-		);
-		return new Session(this.#link, accepted(reply.answer).session);
+		const id = await mutate(this.#link, configureRequest(options.idempotencyKey, "", spec));
+		return new Session(this.#link, id);
 	}
 
 	/** Find one page of public Activity across this Store's Sessions. */

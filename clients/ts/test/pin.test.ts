@@ -17,7 +17,7 @@ test("pin and unpin capture desired state and preserve keys across transport rec
 				failReply = false;
 				throw new Error("lost reply");
 			}
-			return Buffer.from(JSON.stringify({ answer: {
+			return Buffer.from(JSON.stringify({ version: WIRE_VERSION, type: "session_pin_reply", answer: {
 				status: "accepted", replayed: bodies.length === 2, session: 'session"\n', pinned: body.pinned,
 			} }));
 		},

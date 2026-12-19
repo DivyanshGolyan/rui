@@ -1,3 +1,4 @@
+import { configured } from "./mutation-reply.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -28,7 +29,7 @@ async function checkCreationCombinations() {
 					version: WIRE_VERSION, kind: "configure", store: "/store", key: idempotencyKey,
 					session: "", configuration: expected,
 				}, `chosen fields mask ${mask}`);
-				return Buffer.from(JSON.stringify({ answer: { status: "accepted", session: "abc123" } }));
+				return Buffer.from(JSON.stringify(configured("")));
 			},
 		};
 		assert.equal((await new Sessions(link).create(spec, { idempotencyKey })).id, "abc123");
@@ -48,7 +49,7 @@ async function checkEmptyAndNull() {
 		async exchange(path, build) {
 			assert.equal(path, "/v1/configure");
 			assert.deepEqual(JSON.parse(build("/store")).configuration, spec);
-			return Buffer.from(JSON.stringify({ answer: { status: "accepted", session: "abc123" } }));
+			return Buffer.from(JSON.stringify(configured("")));
 		},
 	});
 	await sessions.create(spec, { idempotencyKey: "chosen:empty" });
@@ -63,7 +64,7 @@ async function checkPresetOverrides() {
 				version: WIRE_VERSION, kind: "configure", store: "/store", key: "chosen:preset", session: "",
 				preset: "review", configuration: { permissionMode: "bypass", effort: null, tools: [] },
 			});
-			return Buffer.from(JSON.stringify({ answer: { status: "accepted", session: "abc123" } }));
+			return Buffer.from(JSON.stringify(configured("")));
 		},
 	});
 	await sessions.create(spec, { idempotencyKey: "chosen:preset" });
@@ -88,7 +89,7 @@ async function checkParent() {
 				const request = JSON.parse(build("/store"));
 				assert.deepEqual(request.configuration, { parent: "p4rent", ...("model" in spec ? { model: spec.model } : {}) });
 				assert.equal(request.preset, "preset" in spec ? spec.preset : undefined);
-				return Buffer.from(JSON.stringify({ answer: { status: "accepted", session: "abc123" } }));
+				return Buffer.from(JSON.stringify(configured("")));
 			},
 		});
 		await sessions.create(spec, { idempotencyKey: "chosen:parent" });
@@ -100,7 +101,7 @@ async function checkEmptyPreferences() {
 	const sessions = new Sessions({
 		async exchange(_path, build) {
 			assert.deepEqual(JSON.parse(build("/store")).configuration, { workspace: "/caller", model: "gpt-6.1-sol", preferences: {} });
-			return Buffer.from(JSON.stringify({ answer: { status: "accepted", session: "abc123" } }));
+			return Buffer.from(JSON.stringify(configured("")));
 		},
 	});
 	await sessions.create({ workspace: "/caller", model: "gpt-6.1-sol", preferences: {} }, { idempotencyKey: "chosen:preferences" });
@@ -122,7 +123,7 @@ test("Session creation and updates accept persistent reasoning outside start_age
 			assert.deepEqual(configuration, session ? { effort: "persistent" } : {
 				workspace: "/caller", model: "custom-model", effort: "persistent", preferences: { reasoning_effort: "persistent" },
 			});
-			return Buffer.from(JSON.stringify({ answer: { status: "accepted", session: "abc123" } }));
+			return Buffer.from(JSON.stringify(configured(session)));
 		},
 	});
 	const session = await sessions.create({
