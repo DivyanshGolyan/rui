@@ -2013,7 +2013,7 @@ pub const Store = struct {
         const ready = &entry.lane.ready;
         var access: ReadAccess = .open(entry);
         defer access.deinit();
-        var queued = ready.queueStale(&entry.lane.reading, &access, session);
+        var queued = readiness_domain.Ready.queueStale(&entry.lane.reading, &access, session);
         defer queued.discard();
         store_access.runNamed(&access, .{}, error.TurnReadFailed) catch |err| {
             ready.distrust();
@@ -2549,7 +2549,10 @@ pub const Store = struct {
         const self = lane.host;
         const changes = self.lockChanges();
         defer self.unlockChanges();
-        return self.homes().catchUp(&lane.reading, reader, self.servedSet(), changes, if (touching) &lane.shard.touched else null, committed);
+        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
+        var targets: readiness_domain.Ready.Targets = .{ .len = @intCast(owned.lanes.len) };
+        for (&owned.lanes, 0..) |*owned_lane, i| targets.stamps[i] = owned_lane.recorded;
+        return self.homes().catchUp(&lane.reading, reader, self.servedSet(), changes, if (touching) &lane.shard.touched else null, committed, targets);
     }
 
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
@@ -3934,7 +3937,7 @@ pub fn PickWork(comptime runner: tool_record.Runner) type {
                 t.missed.call = false;
                 break :session scratch.answers.call.?.session;
             } else return t.pick(r, .retry);
-            scratch.refresh = ready.queueStale(&t.lane.reading, r, session);
+            scratch.refresh = readiness_domain.Ready.queueStale(&t.lane.reading, r, session);
             return .{ .round = .refresh };
         }
 
