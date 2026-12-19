@@ -579,7 +579,7 @@ test "session message writer covers message_agent start_agent and ending with wa
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, owner, "a.identity(.admission_id)"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, callers, "INSERT INTO admission"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, callers, "sourced_input.queue("));
-    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, callers, "try admitFromSession("));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, callers, "try admitFromSession("));
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const Source = enum { message_agent, start_agent, ending };

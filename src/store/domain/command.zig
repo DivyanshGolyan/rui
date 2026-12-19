@@ -1294,8 +1294,7 @@ const ResultAdmission = struct {
         if (r.faults().content_import) return error.InjectedContentImportFailure;
         const content_id = if (payload.content_id) |id| try content_parts.Saving.saveRetained(&t.message, id, r.faults()) else try content_parts.Saving.saveBytes(r, &t.message, payload.text.slice(), r.faults());
         const digest = sentDigest("rui/core/child_ending/v1", &t.message.digest);
-        const admission_id = try admitFromSession(r, sender, &parent.session, key, content_id, &digest, null, &.{ .accepted = true }, skillTotals(captured), t.message.sized());
-        t.skills = .of(admission_id, &parent.session, boundOf(captured));
+        t.skills = try admitAgentMessage(r, sender, &parent.session, key, content_id, &digest, captured, t.message.sized());
     }
 };
 
