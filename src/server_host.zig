@@ -318,6 +318,14 @@ pub const Lifecycle = struct {
         return .{ .io = io, .lease = lease, .turns_paused = .init(paused), .intake_wake = intake_wake, .store_redo = store_redo };
     }
 
+    pub fn sampleMemory(self: *Lifecycle) ?@import("profile_memory.zig").HostSample {
+        return self.memory_profile.sample(self.io);
+    }
+
+    pub fn publishDispatch(self: *Lifecycle, state: @import("profile_memory.zig").Dispatch) void {
+        self.memory_profile.publish(state);
+    }
+
     pub fn launchAllowed(self: *const Lifecycle) bool {
         return self.phase.load(.acquire) == .open and !self.redoing();
     }

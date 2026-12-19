@@ -537,7 +537,7 @@ const Intake = struct {
                 .prepare => blk: {
                     try self.prepare();
                     if (self.profile_id != 0 and self.header.profile_request.memory) {
-                        if (self.owner.lifecycle.memory_profile.sample(self.owner.facts.io)) |sample| self.reply.?.addMemory(self.profile_id, sample);
+                        if (self.owner.lifecycle.sampleMemory()) |sample| self.reply.?.addMemory(self.profile_id, sample);
                     }
                     break :blk .worked;
                 },

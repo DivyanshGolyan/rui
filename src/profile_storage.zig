@@ -260,21 +260,8 @@ pub fn status(io: Io, path: []const u8) !Status {
     return (try Timing.Header.load(io, file)).describe(io, file);
 }
 
-pub fn configure(io: Io, path: []const u8, action: Action) !Status {
-    if (action == .enable) if (action.enable) |limit| {
-        if (!Timing.validLimit(limit)) return error.InvalidProfileLimit;
-    };
-    const file = open(io, path, if (action == .enable or action == .memory) .create else .write) catch |err| switch (err) {
-        error.FileNotFound => if (action == .enable or action == .memory) return err else return .{},
-        else => return err,
-    };
-    defer file.close(io);
-    var h = Timing.Header.load(io, file) catch |err| switch (err) {
-        error.InvalidProfile => if (action == .clear) Timing.Header{} else return err,
-        else => return err,
-    };
-    const old = h;
-    const previously_enabled = h.enabled;
+fn configured(old: Timing.Header, action: Action) !Timing.Header {
+    var h = old;
     switch (action) {
         .enable => |requested| {
             const limit = requested orelse h.limit;
@@ -286,10 +273,28 @@ pub fn configure(io: Io, path: []const u8, action: Action) !Status {
         .disable => h.enabled = 0,
         .clear => h = .{ .limit = h.limit, .enabled = h.enabled },
     }
-    if (action == .clear or previously_enabled != h.enabled) io.random(std.mem.asBytes(&h.generation));
     if (h.count == 0) h.first = 0;
-    if (h.enabled == 1 and previously_enabled == 0) h.host = 0;
-    if (action == .memory or action == .clear or previously_enabled != h.enabled) {
+    if (h.enabled == 1 and old.enabled == 0) h.host = 0;
+    return h;
+}
+
+pub fn configure(io: Io, path: []const u8, action: Action) !Status {
+    if (action == .enable) if (action.enable) |limit| {
+        if (!Timing.validLimit(limit)) return error.InvalidProfileLimit;
+    };
+    const file = open(io, path, if (action == .enable or action == .memory) .create else .write) catch |err| switch (err) {
+        error.FileNotFound => if (action == .enable or action == .memory) return err else return .{},
+        else => return err,
+    };
+    defer file.close(io);
+    const old = Timing.Header.load(io, file) catch |err| switch (err) {
+        error.InvalidProfile => if (action == .clear) Timing.Header{} else return err,
+        else => return err,
+    };
+    var h = try configured(old, action);
+    const rotate = action == .clear or old.enabled != h.enabled;
+    if (rotate) io.random(std.mem.asBytes(&h.generation));
+    if (action == .memory or rotate) {
         memoryConfig(io, path, old, h, action) catch |err| {
             if (action == .disable) try h.commit(io, file);
             return err;
