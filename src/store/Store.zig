@@ -975,6 +975,7 @@ pub const Store = struct {
             return;
         };
         lane.syncer.giveUpAsked();
+        lane.outbox.discard();
         _ = Store.recordCommit(lane, &.{ .everything = true });
     }
 
@@ -2645,7 +2646,7 @@ pub const Store = struct {
         const changes = self.lockChanges();
         defer self.unlockChanges();
         const targets: readiness_domain.Ready.Targets = .of(&.{lane.recorded});
-        return lane.destination().catchUp(&lane.reading, reader, self.servedSet(), changes, if (touching) &lane.shard.touched else null, committed, targets);
+        return lane.destination().catchUp(&lane.reading, reader, self.servedSet(), changes, if (touching) &lane.shard.touched else null, if (lane.ready.held) &lane.outbox.touched else null, committed, targets);
     }
 
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
@@ -3557,6 +3558,13 @@ pub const Lane = struct {
         return .local(&lane.ready, lane.home());
     }
 
+    pub fn publish(lane: *Lane) void {
+        if (!lane.outbox.dirty) return;
+        const marked = Store.recordCommit(lane, &lane.outbox.touched);
+        lane.outbox.discard();
+        lane.ready.published(marked.previous, marked.generation);
+    }
+
     fn fromContext(context: *anyopaque) *Lane {
         return @ptrCast(@alignCast(context));
     }
@@ -4024,10 +4032,11 @@ pub const Entry = struct {
         if (self.lane.engine.totalChanges() != self.changes and !reruns) {
             if (@import("builtin").is_test) if (untouchedForTesting(self.lane)) |id|
                 std.debug.panic("rows of Session {s} changed, but the entry point that changed them did not touch it", .{&id});
-            const marked = Store.recordCommit(self.lane, &self.lane.shard.touched);
+            self.lane.outbox.stage(&self.lane.shard.touched);
             if (metrics_enabled and self.lane.engine == .mysql) self.lane.engine.mysql.noteHomes(&self.lane.shard.touched);
             store.identities().survey.kept = if (store.identities().survey.kept == .fresh) .ready else .none;
-            self.lane.ready.recorded(marked.previous, marked.generation, &self.lane.shard.touched);
+            if (!self.lane.ready.acceptLocal(&self.lane.shard.touched)) self.lane.ready.hold();
+            if (write_batch.confirmed(self.lane.shard.batch)) self.lane.publish();
         }
         self.trace.mark(.complete);
         if (@import("builtin").is_test) self.lane.hand_edits.left(self.lane.engine.totalChanges());
@@ -4303,6 +4312,7 @@ pub const BatchExecutor = struct {
     }
 
     pub fn announce(executor: *BatchExecutor) void {
+        executor.lane.publish();
         const values = &executor.lane.shard.transaction;
         if (values.announce_control) executor.lane.host.controlCommitted();
         if (values.announce_peer) executor.lane.host.peerCommitted();

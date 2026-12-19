@@ -333,6 +333,7 @@ pub const Ready = struct {
     through: ?u64 = null,
     rebuilds: u64 = 0,
     covered: ?change_ring.Touched = null,
+    held: bool = false,
 
     const allocator = if (@import("builtin").is_test) std.testing.allocator else std.heap.smp_allocator;
 
@@ -380,7 +381,7 @@ pub const Ready = struct {
     }
 
     pub fn current(ready: *const Ready, generation: u64) bool {
-        return ready.through == generation;
+        return ready.through == generation and !ready.held;
     }
 
     pub fn arrive(ready: *Ready) void {
@@ -390,33 +391,47 @@ pub const Ready = struct {
     pub fn distrust(ready: *Ready) void {
         ready.through = null;
         ready.covered = null;
+        ready.held = false;
     }
 
     pub fn entering(ready: *Ready) void {
         ready.covered = null;
     }
 
-    pub fn recorded(ready: *Ready, previous: u64, generation: u64, touched: *const change_ring.Touched) void {
-        const covered = ready.covered orelse return;
+    pub fn acceptLocal(ready: *Ready, touched: *const change_ring.Touched) bool {
+        const covered = ready.covered orelse return false;
         ready.covered = null;
-        if (ready.through == previous and covered.same(touched)) ready.through = generation;
+        return covered.same(touched);
+    }
+
+    pub fn hold(ready: *Ready) void {
+        ready.held = true;
+    }
+
+    pub fn published(ready: *Ready, previous: u64, generation: u64) void {
+        if (!ready.held and ready.through == previous) ready.through = generation;
+        ready.held = false;
     }
 
     fn admits(filter: ?Home, id: *const change_ring.Id) bool {
         return if (filter) |home| home.owns(id) else true;
     }
 
-    fn scope(since: u64, reading: *Reading, changes: *const change_ring.Ring, filter: ?Home, touched: ?*const change_ring.Touched) ?[]const change_ring.Id {
+    fn addTouched(sessions: *Collector, commit: *const change_ring.Touched, filter: ?Home) bool {
+        if (commit.everything) return false;
+        for (commit.listed()) |*entry| if (entry.moved and admits(filter, &entry.session) and !sessions.add(&entry.session, entry.actions, .newest)) return false;
+        return true;
+    }
+
+    fn scope(since: u64, reading: *Reading, changes: *const change_ring.Ring, filter: ?Home, touched: ?*const change_ring.Touched, held: ?*const change_ring.Touched) ?[]const change_ring.Id {
         var newer = switch (changes.walk(since)) {
             .forgotten => return null,
             .entries => |entries| entries,
         };
         var sessions: Collector = .{ .room = &reading.sessions, .actions = &reading.actions };
         while (newer.next()) |visit| if (visit.moved and admits(filter, &visit.session) and !sessions.add(&visit.session, visit.actions, .older)) return null;
-        if (touched) |commit| {
-            if (commit.everything) return null;
-            for (commit.listed()) |*entry| if (entry.moved and admits(filter, &entry.session) and !sessions.add(&entry.session, entry.actions, .newest)) return null;
-        }
+        if (touched) |commit| if (!addTouched(&sessions, commit, filter)) return null;
+        if (held) |pending| if (!addTouched(&sessions, pending, filter)) return null;
         return sessions.room[0..sessions.len];
     }
 
@@ -561,12 +576,12 @@ pub const Ready = struct {
             for (homes.readies[0..homes.len]) |ready| ready.distrust();
         }
 
-        pub fn catchUp(homes: Homes, reading: *Reading, reader: anytype, served: *const provider_route.Served, changes: *const change_ring.Ring, touched: ?*const change_ring.Touched, committed: ?*const rsql.HeadsRead, targets: Targets) Queued {
+        pub fn catchUp(homes: Homes, reading: *Reading, reader: anytype, served: *const provider_route.Served, changes: *const change_ring.Ring, touched: ?*const change_ring.Touched, held: ?*const change_ring.Touched, committed: ?*const rsql.HeadsRead, targets: Targets) Queued {
             var issued = targets;
             for (homes.readies[0..homes.len], issued.bases[0..homes.len]) |ready, *base| base.* = ready.through;
             reading.use(true);
             if (homes.since()) |oldest| {
-                if (scope(oldest, reading, changes, homes.filter, touched)) |sessions| {
+                if (scope(oldest, reading, changes, homes.filter, touched, held)) |sessions| {
                     var queued = queue(reading, reader, sessions, issued, committed);
                     queued.sessions.covers = if (touched) |commit| commit.* else null;
                     return queued;
@@ -643,7 +658,10 @@ pub const Ready = struct {
                             ready.distrust();
                             continue;
                         }
-                        if (read.targets) |targets| ready.through = targets.stamps[i];
+                        if (read.targets) |targets| {
+                            ready.through = targets.stamps[i];
+                            ready.held = false;
+                        }
                         ready.covered = read.covers;
                     }
                 },
@@ -653,6 +671,7 @@ pub const Ready = struct {
                     std.debug.assert(read.targets.len == homes.len);
                     for (homes.readies[0..homes.len], 0..) |ready, i| {
                         ready.through = read.targets.stamps[i];
+                        ready.held = false;
                         ready.rebuilds += 1;
                     }
                 },
@@ -911,7 +930,7 @@ test "a batch reads only Sessions a write moved, and their Actions unless every 
     touched.mark(&"000001".*, .{ .actions = false });
     touched.mark(&"000003".*, .{ .actions = false });
     var reading: Reading = .{};
-    const sessions = Ready.scope(0, &reading, &ring, null, &touched).?;
+    const sessions = Ready.scope(0, &reading, &ring, null, &touched, null).?;
     try std.testing.expectEqual(@as(usize, 4), sessions.len);
     const known = reading.actions[0..sessions.len];
     const expected = [_]struct { id: change_ring.Id, actions: change_ring.Actions }{
@@ -1098,10 +1117,33 @@ test "a commit whose catch-up covered its own changes moves the ready set past t
     };
     for (cases) |case| {
         var ready: Ready = .{ .through = case.through, .covered = case.covered };
-        ready.recorded(case.previous, case.generation, case.recorded);
+        if (!ready.acceptLocal(case.recorded)) ready.hold();
+        ready.published(case.previous, case.generation);
         try std.testing.expectEqual(case.after, ready.through);
         try std.testing.expectEqual(@as(?change_ring.Touched, null), ready.covered);
     }
+}
+
+test "L1 S3c a held entry the ready set did not cover keeps it not current until a catch-up reads it" {
+    var touched: change_ring.Touched = .{};
+    touched.add(.{ .session = "s00001".*, .workspace = 1, .moved = true });
+    var ready: Ready = .{ .through = 7 };
+    if (!ready.acceptLocal(&touched)) ready.hold();
+    try std.testing.expect(!ready.current(7));
+    ready.published(7, 8);
+    try std.testing.expectEqual(@as(?u64, 7), ready.through);
+    try std.testing.expect(!ready.held);
+    try std.testing.expect(!ready.current(8));
+}
+
+test "L1 S3c a covered held entry stays current at the last published stamp and moves with the publish" {
+    var touched: change_ring.Touched = .{};
+    touched.add(.{ .session = "s00001".*, .workspace = 1, .moved = true });
+    var ready: Ready = .{ .through = 7, .covered = touched };
+    if (!ready.acceptLocal(&touched)) ready.hold();
+    try std.testing.expect(ready.current(7));
+    ready.published(7, 8);
+    try std.testing.expect(ready.current(8));
 }
 
 const PendingRows = struct {
@@ -1171,7 +1213,7 @@ test "interleaved readiness reads keep their own heads and Actions when settled 
     var touched: change_ring.Touched = .{};
     touched.add(.{ .session = one, .workspace = 1, .moved = true });
     ring.record(1, &touched);
-    var catch_up = onlyHome(&first).catchUp(&a, &left, &served, &ring, null, null, onlyTarget(ring.newest));
+    var catch_up = onlyHome(&first).catchUp(&a, &left, &served, &ring, null, null, null, onlyTarget(ring.newest));
     var stale = onlyHome(&second).queueStale(&b, &right, two);
     try left.head(one, 11);
     try right.head(two, 22);
@@ -1206,7 +1248,7 @@ test "a catch-up over two homes walks from the oldest home and moves each home t
     var targets: Ready.Targets = .{ .len = 2 };
     targets.stamps[0] = 4;
     targets.stamps[1] = 6;
-    var catch_up = homes.catchUp(&reading, &rows, &served, &ring, null, null, targets);
+    var catch_up = homes.catchUp(&reading, &rows, &served, &ring, null, null, null, targets);
     const read = catch_up.sessions;
     try std.testing.expectEqual(@as(usize, 2), read.len);
     var seen: [2]bool = .{ false, false };
@@ -1247,7 +1289,7 @@ test "a catch-up reply leaves a home whose coverage moved while it was read unto
     var targets: Ready.Targets = .{ .len = 2 };
     targets.stamps[0] = 4;
     targets.stamps[1] = 6;
-    var catch_up = homes.catchUp(&reading, &rows, &served, &ring, null, null, targets);
+    var catch_up = homes.catchUp(&reading, &rows, &served, &ring, null, null, null, targets);
     try rows.head(one, 11);
     try rows.head(two, 22);
     try rows.action(one, 33);
@@ -1273,7 +1315,7 @@ test "only a settled catch-up covers its commit's changes and a failed or discar
         var reading: Reading = .{};
         var rows: PendingRows = .{};
         ready.entering();
-        var queued = onlyHome(&ready).catchUp(&reading, &rows, &served, &ring, &touched, null, onlyTarget(ring.newest));
+        var queued = onlyHome(&ready).catchUp(&reading, &rows, &served, &ring, &touched, null, null, onlyTarget(ring.newest));
         try rows.head("s00001".*, if (shape == .damaged) null else 1);
         try rows.action("s00001".*, 2);
         switch (shape) {
@@ -1281,14 +1323,15 @@ test "only a settled catch-up covers its commit's changes and a failed or discar
             .damaged => try std.testing.expectError(error.CorruptStore, onlyHome(&ready).settle(&queued, &served)),
             .unsettled => queued.discard(),
         }
-        ready.recorded(7, 8, &touched);
+        if (!ready.acceptLocal(&touched)) ready.hold();
+        ready.published(7, 8);
         try std.testing.expectEqual(@as(?u64, switch (shape) {
             .settled => 8,
             .damaged => null,
             .unsettled => 7,
         }), ready.through);
         if (shape == .damaged) {
-            var rebuild = onlyHome(&ready).catchUp(&reading, &rows, &served, &ring, null, null, onlyTarget(ring.newest));
+            var rebuild = onlyHome(&ready).catchUp(&reading, &rows, &served, &ring, null, null, null, onlyTarget(ring.newest));
             try onlyHome(&ready).settle(&rebuild, &served);
         }
         var next = onlyHome(&ready).queueStale(&reading, &rows, "s00001".*);
@@ -1354,7 +1397,7 @@ test "L1 S2a a local catch-up reads only the ring visits its home owns" {
     touched.add(.{ .session = owned, .workspace = 1, .moved = true });
     ring.record(5, &touched);
     const local = Ready.Homes.local(&ready, .{ .index = 1, .count = 2 });
-    var catch_up = local.catchUp(&reading, &rows, &served, &ring, null, null, onlyTarget(ring.newest));
+    var catch_up = local.catchUp(&reading, &rows, &served, &ring, null, null, null, onlyTarget(ring.newest));
     const read = catch_up.sessions;
     try std.testing.expectEqual(@as(usize, 1), read.len);
     try std.testing.expectEqualSlices(u8, &owned, &reading.sessions[0]);
@@ -1376,7 +1419,7 @@ test "L1 S2a a local catch-up over only foreign changes reads nothing and moves 
     touched.add(.{ .session = "000001".*, .workspace = 1, .moved = true });
     ring.record(3, &touched);
     const local = Ready.Homes.local(&ready, .{ .index = 1, .count = 2 });
-    var catch_up = local.catchUp(&reading, &rows, &served, &ring, null, null, onlyTarget(ring.newest));
+    var catch_up = local.catchUp(&reading, &rows, &served, &ring, null, null, null, onlyTarget(ring.newest));
     try std.testing.expectEqual(@as(usize, 0), catch_up.sessions.len);
     try local.settle(&catch_up, &served);
     try std.testing.expectEqual(@as(?u64, 3), ready.through);
@@ -1397,7 +1440,7 @@ test "L1 S2a a commit's pending touches admit only the sessions its home owns" {
     touched.add(.{ .session = owned, .workspace = 1, .moved = true });
     ready.entering();
     const local = Ready.Homes.local(&ready, .{ .index = 1, .count = 2 });
-    var queued = local.catchUp(&reading, &rows, &served, &ring, &touched, null, onlyTarget(ring.newest));
+    var queued = local.catchUp(&reading, &rows, &served, &ring, &touched, null, null, onlyTarget(ring.newest));
     const read = queued.sessions;
     try std.testing.expectEqual(@as(usize, 1), read.len);
     try std.testing.expectEqualSlices(u8, &owned, &reading.sessions[0]);
@@ -1428,8 +1471,8 @@ test "L1 S2a singleton catch-ups over different homes keep their own heads and A
     ring.record(2, &touched);
     const home_zero = Ready.Homes.local(&first, .{ .index = 0, .count = 2 });
     const home_one = Ready.Homes.local(&second, .{ .index = 1, .count = 2 });
-    var catch_up = home_zero.catchUp(&a, &left, &served, &ring, null, null, onlyTarget(ring.newest));
-    var other = home_one.catchUp(&b, &right, &served, &ring, null, null, onlyTarget(ring.newest));
+    var catch_up = home_zero.catchUp(&a, &left, &served, &ring, null, null, null, onlyTarget(ring.newest));
+    var other = home_one.catchUp(&b, &right, &served, &ring, null, null, null, onlyTarget(ring.newest));
     try left.head(one, 11);
     try right.head(two, 22);
     try left.action(one, 33);
