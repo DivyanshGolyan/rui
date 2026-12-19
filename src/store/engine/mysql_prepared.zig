@@ -2,6 +2,7 @@ const std = @import("std");
 const rsql = @import("../rsql.zig");
 const literal = @import("../mysql_literal.zig");
 const schema = @import("../schema.zig");
+const store_slice = @import("../../store_slice.zig");
 const Connection = @import("../wire/mysql_connection.zig").Connection;
 
 // MySQL: parsing and optimizing a statement costs about its text length, and a small read gains nothing
@@ -13,7 +14,7 @@ pub fn eligible(comptime S: type) bool {
 }
 
 pub const Node = struct {
-    generation: u64 = 0,
+    generations: [store_slice.max_count]u64 = @splat(0),
     next: ?*Node = null,
     statement: ?*const Statement = null,
 };
@@ -45,8 +46,8 @@ pub const Buffered = struct {
         while (self.len != 0 and self.entries[self.len - 1] >= entry) self.len -= 1;
     }
 
-    pub fn sent(self: *Buffered, reading: *Buffered, generation: u64) void {
-        for (self.nodes[0..self.len]) |node| node.generation = generation;
+    pub fn sent(self: *Buffered, reading: *Buffered, lane: usize, generation: u64) void {
+        for (self.nodes[0..self.len]) |node| node.generations[lane] = generation;
         reading.* = self.*;
         self.len = 0;
     }
@@ -73,8 +74,8 @@ pub fn For(comptime S: type) type {
         const statement: Statement = .{ .name = name, .prepare = prepare };
         threadlocal var node: Node = .{};
 
-        pub fn preparing(generation: u64, building: *const Buffered) bool {
-            return node.generation != generation and !building.holds(&node);
+        pub fn preparing(lane: usize, generation: u64, building: *const Buffered) bool {
+            return node.generations[lane] != generation and !building.holds(&node);
         }
 
         fn buffer(building: *Buffered, entry: u8) void {
@@ -127,7 +128,7 @@ pub fn write(comptime S: type, args: *const S.Args, bound: literal.Bound, connec
     try w.writeByte(';');
 }
 
-pub fn prepareTail(connection: *Connection, tail: []const u8, generation: u64) void {
+pub fn prepareTail(connection: *Connection, tail: []const u8, lane: usize, generation: u64) void {
     var at = registry;
     while (at) |node| : (at = node.next) {
         var executes: [64]u8 = undefined;
@@ -135,7 +136,7 @@ pub fn prepareTail(connection: *Connection, tail: []const u8, generation: u64) v
         const needle = std.fmt.bufPrint(&executes, "EXECUTE {s}", .{listed.name}) catch unreachable;
         if (std.mem.indexOf(u8, tail, needle) == null) continue;
         @memcpy(connection.quietStatement(listed.prepare.len), listed.prepare);
-        node.generation = generation;
+        node.generations[lane] = generation;
     }
 }
 
@@ -238,22 +239,45 @@ test "a prepared read keeps each literal's meaning in its placeholder, quotes it
     try std.testing.expectEqual(17, P.name.len);
     var building: Buffered = .{};
     var reading: Buffered = .{};
-    try std.testing.expect(P.preparing(1, &building));
+    try std.testing.expect(P.preparing(0, 1, &building));
     P.buffer(&building, 3);
-    try std.testing.expect(!P.preparing(1, &building));
+    try std.testing.expect(!P.preparing(0, 1, &building));
     building.dropFrom(3);
-    try std.testing.expect(P.preparing(1, &building));
+    try std.testing.expect(P.preparing(0, 1, &building));
     P.buffer(&building, 2);
     building.clear();
-    try std.testing.expect(P.preparing(1, &building));
+    try std.testing.expect(P.preparing(0, 1, &building));
     P.buffer(&building, 2);
     building.dropFrom(5);
-    building.sent(&reading, 1);
-    try std.testing.expect(!P.preparing(1, &building) and P.preparing(2, &building));
+    building.sent(&reading, 0, 1);
+    try std.testing.expect(!P.preparing(0, 1, &building) and P.preparing(0, 2, &building));
     try std.testing.expect(reading.leads(2) and !reading.leads(3) and building.len == 0);
     const tail_execute = "EXECUTE " ++ P.name ++ " USING @r3;";
     try std.testing.expectEqual(P.prepare.len, tailPrepareLength("DO 1;" ++ tail_execute));
     try std.testing.expectEqual(0, tailPrepareLength("DO 1;"));
+}
+
+test "B7 a prepared statement keeps a generation per lane, so alternating lanes re-prepare only the lane whose generation changed" {
+    const filler = "/*" ++ &@as([min_text_bytes]u8, @splat('x')) ++ "*/";
+    const S = struct {
+        pub const kind: rsql.StatementKind = .read;
+        pub const Args = struct {};
+        pub const mysql: rsql.Template = .{ .parts = &.{"SELECT 1 " ++ filler}, .slots = &.{} };
+    };
+    const P = For(S);
+    var building: Buffered = .{};
+    var reading: Buffered = .{};
+    try std.testing.expect(P.preparing(0, 1, &building) and P.preparing(1, 2, &building));
+    P.buffer(&building, 1);
+    building.sent(&reading, 0, 1);
+    try std.testing.expect(!P.preparing(0, 1, &building) and P.preparing(1, 2, &building));
+    P.buffer(&building, 2);
+    building.sent(&reading, 1, 2);
+    try std.testing.expect(!P.preparing(0, 1, &building) and !P.preparing(1, 2, &building));
+    try std.testing.expect(P.preparing(1, 3, &building) and !P.preparing(0, 1, &building));
+    P.buffer(&building, 2);
+    building.sent(&reading, 1, 3);
+    try std.testing.expect(!P.preparing(1, 3, &building) and !P.preparing(0, 1, &building));
 }
 
 test "a connection opened on one thread and reconnected on another never reuses its generation" {

@@ -3294,6 +3294,7 @@ const TestingContentWork = struct {
 comptime {
     if (@sizeOf(TestingContentWork) != 24) @compileError("TestingContentWork grew past 24 bytes; the test-build Store has no room");
     if (@sizeOf(Store) > 712) @compileError(std.fmt.comptimePrint("Store is {d} bytes; keep large state out of line", .{@sizeOf(Store)}));
+    if (@sizeOf(Lane) > 128 * 1024) @compileError(std.fmt.comptimePrint("Lane is {d} bytes; Lanes are set by struct literals, which write every undefined byte in safe builds, so keep big buffers in OutOfLine", .{@sizeOf(Lane)}));
 }
 
 pub const CommitSubscriber = struct {
@@ -3509,13 +3510,18 @@ pub const Lane = struct {
     }
 
     pub fn resetDeclarations(lane: *Lane) void {
-        lane.shard.declarations = .init(&lane.shard.declaration_bytes);
+        const owned: *OutOfLine = @fieldParentPtr("ring", lane.host.changes);
+        const index = for (&owned.lanes, 0..) |*candidate, at| {
+            if (candidate == lane) break at;
+        } else unreachable;
+        lane.shard.declarations = .init(&owned.declaration_bytes[index]);
     }
 };
 
 const OutOfLine = struct {
     pump: MailState,
     lanes: [1]Lane,
+    declaration_bytes: [1][@import("../tool_record.zig").app_tools.arena_bytes]u8,
     model_timings: @import("../model_timing.zig").Source,
     ring: Guarded(change_ring.Ring),
     queue: Queue,
@@ -3567,7 +3573,6 @@ pub const Shard = struct {
     scratch_use: ScratchUse = .none,
     scratch: Scratch align(scratch_align) = undefined,
 
-    declaration_bytes: [@import("../tool_record.zig").app_tools.arena_bytes]u8 = undefined,
     declarations: std.heap.FixedBufferAllocator = undefined,
 
     const Transaction = struct {

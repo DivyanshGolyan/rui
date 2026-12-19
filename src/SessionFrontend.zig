@@ -1465,13 +1465,18 @@ fn keyFacts(self: *Self, quote_held: bool, clear_armed: bool, row: *const MenuRo
     };
 }
 
-const image_limit = (@import("input_media.zig").Limits{}).max_bytes;
+const input_media = @import("input_media.zig");
+const image_limit = (input_media.Limits{}).max_bytes;
 
-pub const clipboard_choices: []const vxfw.clipboard.Choice = &.{
-    .{ .read = .{ .mime = .png, .max_bytes = image_limit } },
-    .{ .read = .{ .mime = .jpeg, .max_bytes = image_limit } },
-    .{ .read = .{ .mime = .text, .max_bytes = Input.capacity + 1 } },
-    .{ .delegate = .tiff },
+pub const clipboard_options: vxfw.clipboard.Options = .{
+    .currentTarget = Root.clipboardGeneration,
+    .idle_timeout = .fromSeconds(5),
+    .choices = &.{
+        .{ .read = .{ .mime = input_media.Format.png.mime(), .max_bytes = image_limit } },
+        .{ .read = .{ .mime = input_media.Format.jpeg.mime(), .max_bytes = image_limit } },
+        .{ .read = .{ .mime = "text/plain", .max_bytes = Input.capacity + 1 } },
+        .{ .delegate = "image/tiff" },
+    },
 };
 
 fn clipboardTarget(raw: *anyopaque) ?Input.Insertion {
@@ -1487,11 +1492,11 @@ fn pasteClipboard(raw: *anyopaque, ctx: *vxfw.EventContext, result: *vxfw.clipbo
     self.notice.update(.withdraw);
     _ = self.app_content.cancelQuote();
     switch (result.outcome) {
-        .image => try self.attachImage(result.takeImage().?),
+        .binary => try self.attachImage(result.takeBinary().?),
         .delegated => try self.pasteLocalImage(),
         .failure => |reason| self.notice.update(.{ .post = switch (reason) {
             .text_too_long => refusedNotice(.paste_overflow),
-            .image_too_large => .attention("Clipboard image exceeds the " ++ comptime @import("byte_size.zig").comptimeText(image_limit) ++ " a message carries"),
+            .binary_too_large => .attention("Clipboard image exceeds the " ++ comptime @import("byte_size.zig").comptimeText(image_limit) ++ " a message carries"),
             .invalid => .attention("Clipboard paste is invalid"),
             .unavailable => .attention("Could not read the clipboard"),
             .timed_out => .attention("Clipboard read timed out"),
@@ -2470,9 +2475,9 @@ test "SUI-113 clipboard paste stays in its originating composer until Enter" {
     for ([_]bool{ true, false }) |change_draft| {
         var result: vxfw.clipboard.Result = .{
             .generation = Root.clipboardGeneration(root) orelse return error.TestExpectedClipboardDestination,
-            .outcome = .{ .image = .{ .mime = .png, .bytes = try std.heap.page_allocator.dupe(u8, png) } },
+            .outcome = .{ .binary = .{ .mime = input_media.Format.png.mime(), .bytes = try std.heap.page_allocator.dupe(u8, png) } },
         };
-        defer if (result.takeImage()) |bytes| std.heap.page_allocator.free(bytes);
+        defer if (result.takeBinary()) |bytes| std.heap.page_allocator.free(bytes);
         if (change_draft) try held.keys("!");
         try root.handleEvent(&ctx, .{ .clipboard_read = &result });
         try std.testing.expectEqual(@intFromBool(!change_draft), held.self.input.images().len);

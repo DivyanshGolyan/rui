@@ -424,11 +424,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         }
 
         pub fn cellOffset(self: *const Self, cell: vaxis.Cell) ?usize {
-            const text_bytes = self.text();
-            const at = @intFromPtr(cell.char.source(text_bytes).ptr);
-            const base = @intFromPtr(&self.bytes);
-            if (cell.char.grapheme.len == 0 or at < base or at >= base + text_bytes.len) return null;
-            return at - base;
+            return cell.char.sourceOffset(self.text());
         }
 
         pub fn fitDisplayCells(self: *const Self, cells: []vaxis.Cell, available: u16) void {

@@ -244,9 +244,9 @@ pub fn closePresentations(self: *Self) void {
     self.settings_page.cancelChoice();
 }
 
-pub fn keepBackgroundFocus(self: *const Self, ctx: *vxfw.EventContext, first_command: usize) void {
+pub fn keepBackgroundFocus(self: *const Self, ctx: *vxfw.EventContext, checkpoint: vxfw.EventContext.CommandCheckpoint) void {
     if (self.input.onMain() and self.input.mainFocused()) return;
-    ctx.discardFocusRequestsSince(first_command);
+    ctx.discardFocusRequestsSince(checkpoint);
 }
 
 pub fn openSession(self: *Self, ctx: *vxfw.EventContext, child: Attachment) !void {
@@ -256,10 +256,10 @@ pub fn openSession(self: *Self, ctx: *vxfw.EventContext, child: Attachment) !voi
     self.session = child.widget;
     self.session_keys = child.keys;
     self.session_readiness = child.readiness;
-    const first_command = ctx.cmds.items.len;
+    const checkpoint = ctx.commandCheckpoint();
     if (self.switching == null or self.input.onMain()) try self.showMain(ctx);
     try child.widget.handleEvent(ctx, .init);
-    self.keepBackgroundFocus(ctx, first_command);
+    self.keepBackgroundFocus(ctx, checkpoint);
     ctx.redraw = true;
 }
 
@@ -770,12 +770,12 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 return;
             }
             const drawn = !ctx.redraw;
-            const first_command = ctx.cmds.items.len;
+            const checkpoint = ctx.commandCheckpoint();
             try self.overview.handleEvent(ctx, .tick);
             if (ctx.quit) return;
             if (self.session) |session| try session.handleEvent(ctx, .tick);
             if (ctx.quit) return;
-            self.keepBackgroundFocus(ctx, first_command);
+            self.keepBackgroundFocus(ctx, checkpoint);
             try self.restoreSwitchFocus(ctx);
             try self.settings_page.widget().handleEvent(ctx, .tick);
             if (ctx.quit) return;
@@ -783,7 +783,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             if (ctx.quit) return;
             if (self.settle) |*settle| if (settle.state.step(.{
                 .drawn = drawn,
-                .changed = ctx.redraw or ctx.cmds.items.len != first_command,
+                .changed = ctx.redraw or ctx.commandCheckpoint() != checkpoint,
                 .running = @import("ClientTask.zig").running.load(.monotonic),
             })) |fence| try settle.report(settle.context, fence);
             try ctx.tick(16, self.widget());
