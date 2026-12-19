@@ -499,9 +499,8 @@ const Member = struct {
     }
 
     fn plainCount(self: *const Member) ?u64 {
-        if (self.count != 1 or self.kind != .number or self.digits != .plain) return null;
-        const value = self.integer orelse return null;
-        return if (value > std.math.maxInt(i64)) null else value;
+        if (self.count != 1 or self.kind != .number) return null;
+        return json.plainCount(self.digits, self.integer);
     }
 };
 
