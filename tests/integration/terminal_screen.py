@@ -373,10 +373,13 @@ def _color_scheme(terminal, userdata, scheme):
     return True
 
 
-SETTLED_PREFIX = b"\x1b]7777;rui-settled;"
-SETTLED = re.compile(re.escape(SETTLED_PREFIX) + rb"(\d+)\x1b\\")
+REPORT_PREFIX = b"\x1b]7777;rui-"
+SETTLED_PREFIX = REPORT_PREFIX + b"settled;"
+HELD_PREFIX = REPORT_PREFIX + b"held;"
+REPORT = re.compile(re.escape(REPORT_PREFIX) + rb"(?:settled;(\d+)|held;([^\x1b]*))\x1b\\")
 FENCE_BASE = 0xF0000
 FENCES = 0xFFFE
+PROBE_KEY = f"\x1b[{0x100000}u".encode()
 
 
 # Terminals: a bare ESC byte followed by another key reads as Alt with that key.
@@ -474,6 +477,8 @@ class ScreenCapture:
         self.settle_pending = b""
         self.settled = None
         self.settled_frame = None
+        self.held = None
+        self.held_reports = 0
         self.graphics = KittyGraphics()
         self.graphics_pending = b""
 
@@ -639,16 +644,19 @@ class ScreenCapture:
 
     def feed_frames(self, data):
         self.settle_pending += data
-        while (match := SETTLED.search(self.settle_pending)) is not None:
+        while (match := REPORT.search(self.settle_pending)) is not None:
             yield from self._feed_frames(self.settle_pending[:match.start()])
-            self.settled, self.settled_frame = int(match[1]), self.completed
+            if match[1] is not None:
+                self.settled, self.settled_frame = int(match[1]), self.completed
+            else:
+                self.held, self.held_reports = match[2].decode(), self.held_reports + 1
             self.settle_pending = self.settle_pending[match.end():]
         pending = self.settle_pending
-        cut = pending.rfind(SETTLED_PREFIX)
+        cut = pending.rfind(REPORT_PREFIX)
         if cut < 0:
-            cut = next((len(pending) - length for length in range(min(len(SETTLED_PREFIX) - 1, len(pending)), 0, -1)
-                        if pending.endswith(SETTLED_PREFIX[:length])), len(pending))
-        assert len(self.settle_pending) - cut < LIMIT, "unbounded settled report"
+            cut = next((len(pending) - length for length in range(min(len(REPORT_PREFIX) - 1, len(pending)), 0, -1)
+                        if pending.endswith(REPORT_PREFIX[:length])), len(pending))
+        assert len(self.settle_pending) - cut < LIMIT, "unbounded settle report"
         ready, self.settle_pending = self.settle_pending[:cut], self.settle_pending[cut:]
         yield from self._feed_frames(ready)
 

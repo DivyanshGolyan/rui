@@ -5,6 +5,7 @@ const stall = @import("tui_stall.zig");
 const vaxis = @import("vaxis");
 const terminal = @import("terminal.zig");
 const alert = @import("attention.zig");
+const tui_settle = @import("tui_settle.zig");
 const session_id = @import("session_id.zig");
 const stop_signals = @import("stop_signals.zig");
 const Self = @This();
@@ -168,6 +169,11 @@ const Output = struct {
     }
 };
 
+fn optionalNumber(value: ?u16, buf: *[5]u8) []const u8 {
+    const number = value orelse return "none";
+    return std.fmt.bufPrint(buf, "{d}", .{number}) catch unreachable;
+}
+
 pub const Attention = struct {
     vx: *vaxis.Vaxis,
     out: *std.Io.Writer,
@@ -209,6 +215,18 @@ pub const Attention = struct {
     pub fn settled(self: *Attention, fence: u16) !void {
         const settle = @import("tui_settle.zig");
         try self.out.print(settle.report_prefix ++ "{d}" ++ settle.report_suffix, .{fence});
+        try self.out.flush();
+    }
+
+    pub fn held(self: *Attention, explanation: tui_settle.Explanation) !void {
+        var fence_text: [5]u8 = undefined;
+        var reported_text: [5]u8 = undefined;
+        try self.out.print(tui_settle.held_prefix ++ "fence={s};reported={s};held={s};running={d}" ++ tui_settle.report_suffix, .{
+            optionalNumber(explanation.fence, &fence_text),
+            optionalNumber(explanation.reported, &reported_text),
+            @tagName(explanation.held),
+            explanation.running,
+        });
         try self.out.flush();
     }
 

@@ -415,6 +415,20 @@ class TerminalProcessTest(unittest.TestCase):
             self.assertIn("AFTER", capture.completed)
             self.assertNotIn("7777", capture.plain)
 
+    def test_held_report_explains_the_withheld_state_in_any_split(self):
+        from terminal_screen import HELD_PREFIX
+        explanation = b"fence=3;reported=2;held=running;running=1"
+        stream = (b"\x1b[?2026h\x1b[H\x1b[2JBEFORE\x1b[?2026l" + HELD_PREFIX + explanation + b"\x1b\\"
+                  + b"\x1b[?2026h\x1b[H\x1b[2JAFTER\x1b[?2026l")
+        for split in range(len(stream) + 1):
+            capture = ScreenCapture(8, 2)
+            capture.feed(stream[:split])
+            capture.feed(stream[split:])
+            self.assertEqual(capture.held, explanation.decode())
+            self.assertIn("AFTER", capture.completed)
+            self.assertNotIn("7777", capture.plain)
+            self.assertNotIn("fence=3", capture.plain)
+
     def test_committed_style_resolves_native_palette_and_blank_backgrounds(self):
         from terminal_screen import Cell
         self.assertEqual(Cell("X", None, False), Cell("X", None, False, False))
