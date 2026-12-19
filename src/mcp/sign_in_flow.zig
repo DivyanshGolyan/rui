@@ -1,4 +1,5 @@
 const std = @import("std");
+const grant_http = @import("grant_http.zig");
 const http = @import("http");
 const os = @import("os");
 const Bounded = @import("../bounded.zig").Bounded;
@@ -213,7 +214,7 @@ pub fn finish(io: std.Io, pending: *Pending, received: []const u8, path: []const
     room.previous = if (auth_file.read(path, &room.file) catch null) |previous| previous.* else .{ .generation = 0 };
     const form = grant.exchange(pending.client(), code, &pending.verifier, pending.port, pending.resource.slice(), &room.form, &room.authorization) catch return error.TooLong;
     var fields: [2]http.Field = undefined;
-    const answer = send(io, .{ .url = pending.token_endpoint.slice(), .fields = formFields(form, &fields), .body = form.body }, net, room) orelse return error.Unanswered;
+    const answer = send(io, .{ .url = pending.token_endpoint.slice(), .fields = grant_http.formFields(form, &fields), .body = form.body }, net, room) orelse return error.Unanswered;
     var arena: std.heap.FixedBufferAllocator = .init(&room.arena);
     const tokens = try grant.readTokens(arena.allocator(), answer.status, answer.body);
     auth_record.signedIn(pending.registration(), tokens, now_seconds, &room.record) catch return error.InvalidAnswer;
@@ -343,15 +344,8 @@ pub const SignOutError = error{
 fn revoke(io: std.Io, revocation: auth_record.Revocation, net: Net, room: *Room) bool {
     const form = grant.revoke(revocation.client, revocation.token, &room.form, &room.authorization) catch return false;
     var fields: [2]http.Field = undefined;
-    const answer = send(io, .{ .url = revocation.endpoint, .fields = formFields(form, &fields), .body = form.body }, net, room) orelse return false;
+    const answer = send(io, .{ .url = revocation.endpoint, .fields = grant_http.formFields(form, &fields), .body = form.body }, net, room) orelse return false;
     return answer.status == 200;
-}
-
-fn formFields(form: grant.Form, buffer: *[2]http.Field) []const http.Field {
-    buffer[0] = .{ .name = "content-type", .value = grant.content_type };
-    const value = form.authorization orelse return buffer[0..1];
-    buffer[1] = .{ .name = "authorization", .value = value };
-    return buffer[0..2];
 }
 
 fn fill(field: anytype, value: []const u8) error{TooLong}!void {
