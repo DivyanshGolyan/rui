@@ -699,7 +699,7 @@ fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settin
         _ = list.array.orderedRemove(index.?);
     } else if (change == .anthropic) {
         var entry = try parse(gpa, anthropic_preset, failure);
-        try put(gpa, &entry, "name", .{ .string = name });
+        try put(gpa, &entry, "name", .{ .string = try gpa.dupe(u8, name) });
         try put(gpa, &entry, "credential.source", try pastedKeySource(gpa, change.anthropic, key_path, failure));
         try list.array.append(entry);
         key = .{ .pasted = change.anthropic };
@@ -5140,6 +5140,27 @@ test "a failed handover is unconfirmed only where the old Host may still be runn
         try std.testing.expectEqual(row.err, result.outcome.failed.cause.err);
         try std.testing.expect(result.outcome.failed.detail == .handover);
     }
+}
+
+test "Anthropic preset plan owns the connection name after the intent expires" {
+    const gpa = std.testing.allocator;
+    const settings = try gpa.create(hs.Settings);
+    defer gpa.destroy(settings);
+    settings.* = .{};
+    defer settings.deinit();
+    const storage = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(storage);
+    var scratch = std.heap.FixedBufferAllocator.init(storage);
+    var document: std.json.Value = .{ .object = .{} };
+    var failure: start_report.Failure = undefined;
+    const plan = try planNamedConnection(scratch.allocator(), &document, settings, .{
+        .name = served_connection.Name.parse("anthropic-2").?,
+        .action = .{ .change = .{ .anthropic = "synthetic-key" } },
+    }, null, &failure);
+    const entry = plan.write.document.object.get("connections").?.array.items[0];
+    const name = entry.object.get("name").?.string;
+    try std.testing.expect(scratch.ownsSlice(@constCast(name)));
+    try std.testing.expectEqualStrings("anthropic-2", name);
 }
 
 test "Anthropic preset keeps the key private and preserves other accounts" {
