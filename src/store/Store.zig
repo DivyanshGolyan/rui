@@ -950,10 +950,7 @@ pub const Store = struct {
         var executor: BatchExecutor = .{ .lane = lane };
         executor.apply(.none);
         executor.endTransaction();
-        const values = self.identities();
-        lane.shard.forgetEmptyMail();
-        values.survey.kept = .none;
-        lane.ready.distrust();
+        self.invalidateReadiness();
         BatchExecutor.loadIdentities(lane) catch |err| {
             stderr.print("rui: Store identities not reloaded after a reconnect: {s}\n", .{@errorName(err)});
             self.loss().fence(&self.fenced);
@@ -961,6 +958,15 @@ pub const Store = struct {
         };
         lane.syncer.giveUpAsked();
         _ = Store.recordCommit(lane, &.{ .everything = true });
+    }
+
+    fn invalidateReadiness(self: *Store) void {
+        self.identities().survey.kept = .none;
+        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
+        for (&owned.lanes) |*lane| {
+            lane.shard.forgetEmptyMail();
+            lane.ready.distrust();
+        }
     }
 
     fn loss(self: *Store) *Loss {
@@ -3318,6 +3324,10 @@ fn provenPrefix(newest: u64, proofs: []const Proof) u64 {
     return prefix;
 }
 
+fn reloadedNext(current: u64, read: u64, lanes: usize) u64 {
+    return if (lanes == 1) read else @max(current, read);
+}
+
 pub const Lane = struct {
     host: *Store,
     index: u8,
@@ -4000,7 +4010,9 @@ pub const BatchExecutor = struct {
             var row: Ceiling.Row = undefined;
             try lane.engine.decodeRow(Ceiling.Row, statement, &row, null);
             const reserved = if (column == .birth_id) row.reserved else 0;
-            lane.host.identities().next.set(column, @max(row.mark orelse return error.IdentityReadFailed, row.ceiling, reserved) + 1);
+            const read = @max(row.mark orelse return error.IdentityReadFailed, row.ceiling, reserved) + 1;
+            const next = &lane.host.identities().next;
+            next.set(column, reloadedNext(next.get(column), read, @typeInfo(@FieldType(OutOfLine, "lanes")).array.len));
         };
         try lane.engine.finishPass();
         lane.shard.transaction.clearTaken();
@@ -4445,6 +4457,17 @@ test "the published prefix stops at the oldest unproven lane write" {
         .{ .newest = 4, .proofs = &a0_b4_2, .want = 2 },
     };
     for (cases) |case| try std.testing.expectEqual(case.want, provenPrefix(case.newest, case.proofs));
+}
+
+test "an identity reload restores the exact mark on one lane and never lowers it across lanes" {
+    const cases = [_]struct { current: u64, read: u64, lanes: usize, want: u64 }{
+        .{ .current = 10, .read = 7, .lanes = 1, .want = 7 },
+        .{ .current = 10, .read = 12, .lanes = 1, .want = 12 },
+        .{ .current = 10, .read = 7, .lanes = 2, .want = 10 },
+        .{ .current = 10, .read = 12, .lanes = 2, .want = 12 },
+        .{ .current = 0, .read = 1, .lanes = 3, .want = 1 },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.want, reloadedNext(case.current, case.read, case.lanes));
 }
 
 test "a ticket is decided by its own lane's syncer, so equal serials on two lanes never answer for each other" {
