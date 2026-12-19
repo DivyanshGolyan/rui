@@ -1335,7 +1335,7 @@ pub const Document = struct {
                     try d.schemas.put(d.arena, reply_name, try schema(d));
                     try responses.put(d.arena, "200", try d.response("The reply.", "application/json", try d.ref(reply_name)));
                 },
-                .bytes => try responses.put(d.arena, "200", try d.response("The content bytes, from the requested offset.", "application/octet-stream", try d.binary())),
+                .bytes => try responses.put(d.arena, "200", try d.contentResponse(route.kind == .public_part_content)),
                 .text => try responses.put(d.arena, "200", try d.response("The content, as text.", "text/plain", try d.object(.{ .type = Value{ .string = "string" } }))),
                 .report => {
                     var content: ObjectMap = .empty;
@@ -1398,6 +1398,27 @@ pub const Document = struct {
 
     fn binary(d: *Document) !Value {
         return d.object(.{ .type = Value{ .string = "string" }, .format = Value{ .string = "binary" } });
+    }
+
+    fn contentResponse(d: *Document, part: bool) !Value {
+        const text = if (part)
+            "A window of the part from the requested offset, or the remainder when streaming."
+        else
+            "The complete activity content. Stored content includes both headers. Tool set exports omit both.";
+        var reply = try d.response(text, "application/octet-stream", try d.binary());
+        try reply.object.put(d.arena, "headers", try d.object(.{
+            .@"X-Rui-Content-Bytes" = try d.contentHeader("Total byte length of the content.", part),
+            .@"X-Rui-Next-Offset" = try d.contentHeader("Exclusive byte offset after this response. Equals X-Rui-Content-Bytes at the end.", part),
+        }));
+        return reply;
+    }
+
+    fn contentHeader(d: *Document, text: []const u8, required: bool) !Value {
+        return d.object(.{
+            .description = Value{ .string = text },
+            .required = Value{ .bool = required },
+            .schema = try d.decimal(),
+        });
     }
 
     fn response(d: *Document, text: []const u8, media: []const u8, schema: Value) !Value {
@@ -2601,6 +2622,22 @@ fn publishedResponseRoutes() !void {
     for (media) |each| {
         const responses = paths.get(each.path).?.object.get("post").?.object.get("responses").?.object;
         try std.testing.expect(responses.get("200").?.object.get("content").?.object.contains(each.type));
+    }
+    for ([_]struct { path: []const u8, required: ?bool }{
+        .{ .path = "/v1/public-part-content", .required = true },
+        .{ .path = "/v1/activity-content", .required = false },
+        .{ .path = "/v1/inspect-session", .required = null },
+    }) |case| {
+        const response = paths.get(case.path).?.object.get("post").?.object.get("responses").?.object.get("200").?.object;
+        const headers = response.get("headers");
+        for ([_][]const u8{ "X-Rui-Content-Bytes", "X-Rui-Next-Offset" }) |name| {
+            const header = if (headers) |fields| fields.object.get(name) else null;
+            try std.testing.expectEqual(case.required != null, header != null);
+            if (header) |value| {
+                try std.testing.expectEqual(case.required.?, value.object.get("required").?.bool);
+                try std.testing.expectEqualStrings("#/components/schemas/Decimal", value.object.get("schema").?.object.get("$ref").?.string);
+            }
+        }
     }
     const stop = paths.get("/v1/control/host-stop").?.object.get("post").?.object.get("parameters").?.array;
     var required = false;

@@ -7,18 +7,30 @@ _V2_CAUSES = (
 )
 _PASS_CAUSES = ('pass_idle', 'pass_cap', 'pass_ending', 'pass_redo')
 _V3_CAUSES = tuple('pass_idle' if name == 'pass_end' else name for name in _V2_CAUSES) + _PASS_CAUSES[1:]
-_CAUSES_BY_VERSION = {1: (), 2: _V2_CAUSES, 3: _V3_CAUSES, 4: _V3_CAUSES, 5: _V3_CAUSES, 6: _V3_CAUSES}
+_LANE_VERSION = 7
+_CAUSES_BY_VERSION = {1: (), 2: _V2_CAUSES, 3: _V3_CAUSES, 4: _V3_CAUSES, 5: _V3_CAUSES, 6: _V3_CAUSES,
+                      _LANE_VERSION: _V3_CAUSES}
 WIDTHS = ('model_completion', 'model_admission', 'bash_admission')
 _BUCKETS = 18
+_HOLD_BUCKETS = 32
 _SLOTS = 64
 _NAME_WORDS = 7
 _SLOT_WORDS_BY_VERSION = {4: _NAME_WORDS + 3 + _BUCKETS, 5: _NAME_WORDS + 3 + 2 * _BUCKETS,
-                          6: _NAME_WORDS + 3 + 2 * _BUCKETS}
+                          6: _NAME_WORDS + 3 + 2 * _BUCKETS, _LANE_VERSION: _NAME_WORDS + 3 + 2 * _BUCKETS + 1}
+_WAIT_WORDS_BY_VERSION = {_LANE_VERSION: 1}
 _PASS_WORDS_BY_VERSION = {version: 3 + len(WIDTHS) * _BUCKETS + _SLOTS * words for version, words in _SLOT_WORDS_BY_VERSION.items()}
 _HOMES = ('changed', 'everything', 'no_session', 'one_session', 'many_one_home2', 'span_home2', 'span_home4')
-_HOMES_WORDS_BY_VERSION = {6: len(_HOMES)}
-_HOMES_SIZES = {72 + len(_V3_CAUSES) + _PASS_WORDS_BY_VERSION[version] + words
-                for version, words in _HOMES_WORDS_BY_VERSION.items()}
+_HOMES_WORDS_BY_VERSION = {6: len(_HOMES), _LANE_VERSION: len(_HOMES)}
+_TRAILER_WORDS = 3 + _HOLD_BUCKETS
+_TRAILER_WORDS_BY_VERSION = {_LANE_VERSION: _TRAILER_WORDS}
+
+
+def _record_words(version):
+    return (73 + len(_CAUSES_BY_VERSION[version]) + _PASS_WORDS_BY_VERSION.get(version, 0)
+            + _HOMES_WORDS_BY_VERSION.get(version, 0) + _TRAILER_WORDS_BY_VERSION.get(version, 0))
+
+
+_VERSION_BY_WORDS = {_record_words(version) - 1: version for version in _CAUSES_BY_VERSION}
 _PARSE_OPTIMIZE = {
     'stage/sql/starting', 'stage/sql/optimizing', 'stage/sql/statistics', 'stage/sql/preparing',
 }
@@ -99,34 +111,77 @@ def delta(before, after):
     return protocol | {key: ps / 1_000_000_000 for key, ps in stages.items()}
 
 
-def read_wire(directory, pid):
-    data = (directory / f'{pid}.mysql').read_bytes()
+def _unpack(data):
     if len(data) < 8:
         raise ValueError('Unexpected size of MySQL connection counters')
     version, = struct.unpack_from('=Q', data)
     if version not in _CAUSES_BY_VERSION:
         raise ValueError('Unsupported MySQL counter version')
-    words = (73 + len(_CAUSES_BY_VERSION[version]) + _PASS_WORDS_BY_VERSION.get(version, 0)
-             + _HOMES_WORDS_BY_VERSION.get(version, 0))
-    record = struct.Struct(f'={words}Q')
+    record = struct.Struct(f'={_record_words(version)}Q')
     if len(data) != record.size:
         raise ValueError('Unexpected size of MySQL connection counters')
-    return record.unpack(data)[1:]
+    return version, record.unpack(data)[1:]
+
+
+def read_wire(directory, pid):
+    path = directory / f'{pid}.mysql'
+    if path.exists():
+        version, words = _unpack(path.read_bytes())
+        if version == _LANE_VERSION:
+            raise ValueError('MySQL lane counters must be read from per-lane files')
+        return words
+    files = {}
+    for path in directory.glob(f'{pid}.*.mysql'):
+        lane = path.name.removeprefix(f'{pid}.').removesuffix('.mysql')
+        if not lane.isdecimal():
+            raise ValueError('Unexpected MySQL lane counter file name')
+        files[int(lane)] = path
+    if not files:
+        raise FileNotFoundError(f'No MySQL connection counters for {pid}')
+    lanes = len(files)
+    if sorted(files) != list(range(lanes)):
+        raise ValueError('MySQL lane counters are missing a lane')
+    wire = []
+    for lane in range(lanes):
+        version, words = _unpack(files[lane].read_bytes())
+        lane_id, lane_count, *_ = words[-_TRAILER_WORDS:]
+        if version != _LANE_VERSION or lane_id != lane or lane_count != lanes:
+            raise ValueError('Unexpected MySQL lane counters')
+        wire.append(words)
+    return wire
+
+
+def _lanes(wire):
+    return list(wire) if isinstance(wire[0], tuple) else [wire]
+
+
+def _total(wire, index):
+    return sum(lane[index] for lane in _lanes(wire))
 
 
 def window_intervals(first, second, calls):
     if calls <= 0:
         raise ValueError('Empty steady window')
     wall_ms = (second['at'] - first['at']) * 1000
-    query_ms = (second['wire'][5] - first['wire'][5]) / 1_000_000
     mysql_ms = second['wait_ms'] - first['wait_ms']
-    if not 0 < mysql_ms <= query_ms <= wall_ms:
-        raise ValueError(f'Steady window intervals do not nest: mysql {mysql_ms} ms, query {query_ms} ms, wall {wall_ms} ms')
+    round_trips = (_total(second['wire'], 0) - _total(first['wire'], 0)) / calls
     stages = delta(first['stages'], second['stages'])
-    result = {'wall_ms_per_call': wall_ms / calls, 'in_mysql_ms_per_call': mysql_ms / calls,
-              'in_query_outside_mysql_ms_per_call': (query_ms - mysql_ms) / calls,
-              'between_queries_ms_per_call': (wall_ms - query_ms) / calls,
-              'round_trips_per_call': (second['wire'][0] - first['wire'][0]) / calls}
+    if len(_lanes(second['wire'])) == 1:
+        query_ms = (_total(second['wire'], 5) - _total(first['wire'], 5)) / 1_000_000
+        if not 0 < mysql_ms <= query_ms <= wall_ms:
+            raise ValueError(f'Steady window intervals do not nest: mysql {mysql_ms} ms, query {query_ms} ms, wall {wall_ms} ms')
+        result = {'wall_ms_per_call': wall_ms / calls, 'in_mysql_ms_per_call': mysql_ms / calls,
+                  'in_query_outside_mysql_ms_per_call': (query_ms - mysql_ms) / calls,
+                  'between_queries_ms_per_call': (wall_ms - query_ms) / calls,
+                  'round_trips_per_call': round_trips}
+    else:
+        lane_ms = [(end[5] - start[5]) / 1_000_000 for start, end in zip(_lanes(first['wire']), _lanes(second['wire']), strict=True)]
+        for index, ms in enumerate(lane_ms):
+            if not 0 <= ms <= wall_ms:
+                raise ValueError(f'Steady window lane query time outside its wall time: lane {index} {ms} ms, wall {wall_ms} ms')
+        result = {'wall_ms_per_call': wall_ms / calls, 'in_mysql_ms_per_call': mysql_ms / calls,
+                  'lane_query_ms_per_call': sum(lane_ms) / calls, 'busiest_lane_query_ms_per_call': max(lane_ms) / calls,
+                  'round_trips_per_call': round_trips}
     return {f'window_{key}': round(value, 4) for key, value in result.items()} | {
         f'window_{key}_per_call': round(value / calls, 4) for key, value in stages.items() if key.startswith('stage_')}
 
@@ -135,11 +190,9 @@ def _slot_name(words):
     return struct.pack(f'={_NAME_WORDS}Q', *words).rstrip(b'\0').decode(errors='replace')
 
 
-def _pass_delta(before, after, round_trips):
-    slot_words = next((words for version, words in _SLOT_WORDS_BY_VERSION.items()
-                       if len(after) == _PASS_WORDS_BY_VERSION[version]), None)
-    if slot_words is None or len(before) != len(after):
-        raise ValueError('Unexpected size of MySQL pass counters')
+def _pass_delta(before, after, round_trips, version):
+    slot_words = _SLOT_WORDS_BY_VERSION[version]
+    waits = _WAIT_WORDS_BY_VERSION.get(version, 0)
     numbers = [end - start for start, end in zip(before[:3], after[:3], strict=True)]
     start = 3 + len(WIDTHS) * _BUCKETS
     widths = [end - begin for begin, end in zip(before[3:start], after[3:start], strict=True)]
@@ -157,12 +210,16 @@ def _pass_delta(before, after, round_trips):
             continue
         if any(old[:_NAME_WORDS]) and old[:_NAME_WORDS] != new[:_NAME_WORDS]:
             raise ValueError('MySQL transition slots changed during benchmark')
+        counted = slot_words - waits
         runs, trips = new[7] - old[7], new[8] - old[8]
-        counts = [end - begin for begin, end in zip(old[10:], new[10:], strict=True)]
-        if min(runs, trips, *counts) < 0:
+        counts = [end - begin for begin, end in zip(old[10:counted], new[10:counted], strict=True)]
+        wait_ns = new[-1] - old[-1] if waits else 0
+        if min(runs, trips, wait_ns, *counts) < 0:
             raise ValueError('MySQL transition counters reset during benchmark')
         if runs:
             transitions[name] = {'runs': runs, 'trips': trips, 'runs_per_pass': counts[:_BUCKETS]}
+            if waits:
+                transitions[name]['wait_ms'] = wait_ns / 1_000_000
             if len(counts) > _BUCKETS:
                 transitions[name]['members_per_cohort'] = counts[_BUCKETS:]
     if sum(t['trips'] for t in transitions.values()) > round_trips:
@@ -182,41 +239,94 @@ def _homes_delta(values):
     return homes
 
 
-def wire_delta(before, after, calls, commits):
-    homes = None
-    if len(after) in _HOMES_SIZES:
-        cut = len(after) - len(_HOMES)
-        homes = _homes_delta([end - start for start, end in zip(before[cut:], after[cut:], strict=True)])
-        before, after = before[:cut], after[:cut]
-    passes = None
-    pass_words = next((words for words in _PASS_WORDS_BY_VERSION.values() if len(after) == 72 + len(_V3_CAUSES) + words), 0)
-    if pass_words:
-        cut = len(after) - pass_words
-        passes = before[cut:], after[cut:]
-        before, after = before[:cut], after[:cut]
-    changes = [end - start for start, end in zip(before, after, strict=True)]
+def _trailer_delta(before, after):
+    _, _, wait_before, *holds_before = before
+    _, _, wait_after, *holds_after = after
+    holds = [end - start for start, end in zip(holds_before, holds_after, strict=True)]
+    if wait_after < wait_before or min(holds) < 0:
+        raise ValueError('MySQL wait counters reset during benchmark')
+    return {'wait_ms': (wait_after - wait_before) / 1_000_000, 'holds': holds}
+
+
+def _blocks(words, version):
+    passes = _PASS_WORDS_BY_VERSION.get(version, 0)
+    homes = _HOMES_WORDS_BY_VERSION.get(version, 0)
+    trailer = _TRAILER_WORDS_BY_VERSION.get(version, 0)
+    end = len(words) - trailer
+    return words[:end - homes - passes], words[end - homes - passes:end - homes], words[end - homes:end], words[end:]
+
+
+def _lane_delta(before, after):
+    version = _VERSION_BY_WORDS.get(len(after))
+    if version is None or len(before) != len(after):
+        raise ValueError('Unexpected size of MySQL connection counters')
+    (head_before, head_after), (passes_before, passes_after), (homes_before, homes_after), (trailer_before, trailer_after) = (
+        zip(_blocks(before, version), _blocks(after, version)))
+    changes = [end - start for start, end in zip(head_before, head_after, strict=True)]
     rounds, sql_bytes, confirmed, inline, opened, query_ns, *groups = changes[:72]
     causes = changes[72:]
-    names = next((keys for keys in _CAUSES_BY_VERSION.values() if len(keys) == len(causes)), None)
-    if names is None or (causes and sum(causes) != confirmed):
-        raise ValueError('MySQL commit causes do not reconcile with confirmed commits')
-    if len(groups) != 66 or min(changes) < 0 or min(rounds, sql_bytes, confirmed, query_ns) == 0:
-        raise ValueError('Missing or reset MySQL counters')
+    if min(changes) < 0:
+        raise ValueError('MySQL counters reset during benchmark')
     if groups[-1]:
         raise ValueError('More than 64 calls in a single committed group')
-    if sum(groups) != confirmed or confirmed != commits or inline > confirmed:
-        raise ValueError(f'MySQL commit counts disagree: groups={sum(groups)}, confirmed={confirmed}, digests={commits}')
-    if sum(size * count for size, count in enumerate(groups)) != opened or opened != calls:
-        raise ValueError(f'MySQL opened {opened} calls for {calls} model responses')
-    result = {'query_ms': query_ns / 1_000_000, 'round_trips': rounds, 'sql_bytes': sql_bytes, 'inline_commits': inline,
-              'calls_per_committed_group': groups[:-1]}
+    if sum(groups) != confirmed:
+        raise ValueError(f'MySQL commit groups do not reconcile with confirmed commits: groups={sum(groups)}, confirmed={confirmed}')
+    if inline > confirmed:
+        raise ValueError('MySQL inline commits exceed confirmed commits')
+    if causes and sum(causes) != confirmed:
+        raise ValueError('MySQL commit causes do not reconcile with confirmed commits')
+    if sum(size * count for size, count in enumerate(groups)) != opened:
+        raise ValueError(f'MySQL opened {opened} calls in committed groups')
+    result = {'calls': opened, 'commits': confirmed, 'query_ms': query_ns / 1_000_000, 'round_trips': rounds,
+              'sql_bytes': sql_bytes, 'inline_commits': inline, 'calls_per_committed_group': groups[:-1]}
     if causes:
-        result['commit_causes'] = dict(zip(names, causes, strict=True))
-    if passes:
-        result |= _pass_delta(*passes, rounds)
-    if homes:
-        result['homes'] = homes
+        result['commit_causes'] = dict(zip(_CAUSES_BY_VERSION[version], causes, strict=True))
+    if passes_after:
+        result |= _pass_delta(passes_before, passes_after, rounds, version)
+    if homes_after:
+        result['homes'] = _homes_delta([end - start for start, end in zip(homes_before, homes_after, strict=True)])
+    if trailer_after:
+        result |= _trailer_delta(trailer_before, trailer_after)
     return result
+
+
+def _add(left, right):
+    if isinstance(left, dict):
+        return {key: _add(left[key], right[key]) if key in left and key in right else left.get(key, right.get(key))
+                for key in left.keys() | right.keys()}
+    if isinstance(left, list):
+        return [_add(a, b) for a, b in zip(left, right, strict=True)]
+    return left + right
+
+
+def _sum_counts(values):
+    total = values[0]
+    for value in values[1:]:
+        total = _add(total, value)
+    return total
+
+
+def _hold_us(holds, percent):
+    return 2 ** (percentile(holds, percent) + 1) - 1
+
+
+def wire_delta(before, after, calls, commits):
+    before_lanes, after_lanes = _lanes(before), _lanes(after)
+    if len(before_lanes) != len(after_lanes):
+        raise ValueError('MySQL lanes changed during benchmark')
+    lanes = [_lane_delta(start, end) for start, end in zip(before_lanes, after_lanes, strict=True)]
+    total = dict(_sum_counts(lanes))
+    if min(total['round_trips'], total['sql_bytes'], total['commits'], total['query_ms']) == 0:
+        raise ValueError('Missing or reset MySQL counters')
+    if total['commits'] != commits:
+        raise ValueError(f"MySQL commit counts disagree: confirmed={total['commits']}, digests={commits}")
+    if total['calls'] != calls:
+        raise ValueError(f"MySQL opened {total['calls']} calls for {calls} model responses")
+    if sum(total.get('holds', ())):
+        total |= {'hold_p50_us': _hold_us(total['holds'], 50), 'hold_p95_us': _hold_us(total['holds'], 95)}
+    if isinstance(after[0], tuple):
+        total['lanes'] = lanes
+    return total
 
 
 def percentile(groups, percent):
@@ -265,6 +375,27 @@ def _homes(cost, calls):
     return {f'homes_{name}_per_call': round(value / calls, 4) for name, value in cost.get('homes', {}).items()}
 
 
+def _waits(cost, calls):
+    if 'wait_ms' not in cost:
+        return {}
+    row = {'wait_ms_per_call': round(cost['wait_ms'] / calls, 3)}
+    for name, counts in cost['transitions'].items():
+        if counts['runs'] / calls >= 0.01 and cost['wait_ms']:
+            row[f'wait_{name}_share'] = round(counts['wait_ms'] / cost['wait_ms'], 3)
+    for key in ('hold_p50_us', 'hold_p95_us'):
+        if key in cost:
+            row[key] = cost[key]
+    return row
+
+
+def _lanes_per_call(cost, calls):
+    row = {}
+    for index, lane in enumerate(cost.get('lanes', ())):
+        row[f'lane_{index}_commits_per_call'] = round(lane['commits'] / calls, 3)
+        row[f'lane_{index}_round_trips_per_call'] = round(lane['round_trips'] / calls, 3)
+    return row
+
+
 def per_call(cost, calls):
     groups = cost['calls_per_committed_group']
     causes = cost.get('commit_causes', {})
@@ -282,4 +413,6 @@ def per_call(cost, calls):
            if key.startswith(('stage_', 'protocol_'))},
         **_passes(cost, calls),
         **_homes(cost, calls),
+        **_waits(cost, calls),
+        **_lanes_per_call(cost, calls),
     }

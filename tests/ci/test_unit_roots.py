@@ -234,8 +234,10 @@ class BuildWiringTest(unittest.TestCase):
         for partition in ("native", "store"):
             self.assertIn((f"test-{partition}", "all"), partitions[partition]["owners"])
             self.assertNotIn((f"test-{'store' if partition == 'native' else 'native'}", "all"), partitions[partition]["owners"])
-        for dependency in ('run_renderer_allocation', 'signal_stack_probe'):
-            self.assertIn(f'native_step.dependOn(&{dependency}.step)', build)
+        owners = {row["source"]: set(row["owners"]) for row in build_files.unit_root_rows(include_probes=True)}
+        native = {("test-native", "all"), ("test", "all")}
+        self.assertEqual(owners["src/signal_stack_probe.zig"], native)
+        self.assertEqual(owners["tests/integration/answer_renderer_allocation.zig"], native | {("test-logic", "all")})
 
     def test_ci_classifies_all_unit_compiles_and_filters_track_sources(self):
         build = build_files.source()

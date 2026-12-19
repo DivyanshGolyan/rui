@@ -90,6 +90,7 @@ pub const Meter = struct {
     round_trips: *u64,
     sql_bytes: *u64,
     query_ns: *u64,
+    wait_ns: ?*u64 = null,
     io: std.Io,
     started: ?std.Io.Timestamp = null,
 
@@ -564,6 +565,19 @@ pub const Connection = struct {
     }
 
     fn wait(self: *Connection, events: i16) Error!void {
+        if (comptime metered) {
+            if (self.meter) |*meter| {
+                if (meter.wait_ns) |wait_ns| {
+                    const started = std.Io.Clock.awake.now(meter.io);
+                    defer wait_ns.* += @intCast(started.durationTo(std.Io.Clock.awake.now(meter.io)).toNanoseconds());
+                    return self.pollReady(events);
+                }
+            }
+        }
+        return self.pollReady(events);
+    }
+
+    fn pollReady(self: *Connection, events: i16) Error!void {
         var fds = [_]std.c.pollfd{.{ .fd = self.fd, .events = events, .revents = 0 }};
         while (true) {
             const ready = std.c.poll(&fds, 1, @intCast(@min(self.deadline_ms, std.math.maxInt(c_int))));

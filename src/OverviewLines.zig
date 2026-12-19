@@ -60,7 +60,7 @@ pub const SessionControls = struct {
 
     fn event(raw: *anyopaque, ctx: *vxfw.EventContext, value: vxfw.Event) !void {
         const self: *SessionControls = @ptrCast(@alignCast(raw));
-        if (value == .mouse and (value.mouse.button == .wheel_up or value.mouse.button == .wheel_down)) return;
+        if (value == .mouse and @import("widgets/pointer.zig").wheelDown(value.mouse.button) != null) return;
         try self.row.widget().handleEvent(ctx, value);
     }
 

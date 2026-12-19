@@ -85,7 +85,7 @@ test "explicit null effort resets mixed updates while omitted legacy null remain
     }.run);
 }
 
-test "persistent reasoning is a Session's effort only on a reviewed model, and gives way to another effort" {
+test "session-fixed effort can only be selected at creation and survives unrelated edits" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -102,18 +102,47 @@ test "persistent reasoning is a Session's effort only on a reviewed model, and g
             try std.testing.expect(result == .rejected);
             try std.testing.expectEqual(protocol.ConfigurationRejection.unsupported_reasoning_effort, result.rejected.code);
 
-            var create = try completeConfiguration("persistent-create", "", workspace, "gpt-6.3-astra");
-            create.configuration.reasoning_effort.state = .value;
-            try create.configuration.reasoning_effort.value.set("persistent");
-            const session = (try storage.configure(&create, .{})).accepted.session;
-            try std.testing.expectEqual(@as(?protocol.ReasoningEffort, .persistent), (try storage.inspectSessionForTesting(session.slice())).reasoning_effort);
-            var update: wire_request.ConfigureCommand = .{ .session = session };
-            for ([_]protocol.ReasoningEffort{ .high, .persistent }) |effort| {
-                try update.key.set(@tagName(effort));
+            for ([_]protocol.ReasoningEffort{ .high, .persistent }) |initial| {
+                var create = try completeConfiguration(@tagName(initial), "", workspace, "gpt-6.3-astra");
+                create.configuration.reasoning_effort.state = .value;
+                try create.configuration.reasoning_effort.value.set(@tagName(initial));
+                const session = (try storage.configure(&create, .{})).accepted.session;
+                const before = try storage.inspectSessionForTesting(session.slice());
+                try std.testing.expectEqual(initial, before.reasoning_effort.?);
+                var update: wire_request.ConfigureCommand = .{ .session = session };
                 update.configuration.reasoning_effort.state = .value;
-                try update.configuration.reasoning_effort.value.set(@tagName(effort));
+                try update.configuration.reasoning_effort.value.set(if (initial == .high) "persistent" else "high");
+                update.configuration.label.state = .value;
+                try update.configuration.label.value.set("edited");
+                try update.key.set(if (initial == .high) "enter" else "leave");
+                for ([_]bool{ false, true }) |switch_connection| {
+                    if (switch_connection) {
+                        try update.key.set(if (initial == .high) "enter-switch" else "leave-switch");
+                        update.configuration.provider.state = .value;
+                        try update.configuration.provider.value.set("openai");
+                    }
+                    const change = try storage.configure(&update, .{});
+                    try std.testing.expectEqual(protocol.ConfigurationRejection.effort_requires_new_session, change.rejected.code);
+                    const after = try storage.inspectSessionForTesting(session.slice());
+                    try std.testing.expectEqual(before.revision, after.revision);
+                    try std.testing.expectEqual(initial, after.reasoning_effort.?);
+                }
+                if (initial == .persistent) {
+                    try update.key.set("leave-with-model");
+                    update.configuration.model.state = .value;
+                    try update.configuration.model.value.set("gpt-5.5");
+                    try std.testing.expectEqual(protocol.ConfigurationRejection.effort_requires_new_session, (try storage.configure(&update, .{})).rejected.code);
+                    update.configuration.model.state = .omitted;
+                    try update.key.set("reset");
+                    update.configuration.reasoning_effort.state = .explicit_null;
+                    try std.testing.expectEqual(protocol.ConfigurationRejection.effort_requires_new_session, (try storage.configure(&update, .{})).rejected.code);
+                    update.configuration.reasoning_effort.state = .value;
+                }
+                try update.key.set(if (initial == .high) "adjust" else "retain");
+                const allowed: protocol.ReasoningEffort = if (initial == .high) .max else .persistent;
+                try update.configuration.reasoning_effort.value.set(@tagName(allowed));
                 try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
-                try std.testing.expectEqual(@as(?protocol.ReasoningEffort, effort), (try storage.inspectSessionForTesting(session.slice())).reasoning_effort);
+                try std.testing.expectEqual(allowed, (try storage.inspectSessionForTesting(session.slice())).reasoning_effort.?);
             }
         }
     }.run);

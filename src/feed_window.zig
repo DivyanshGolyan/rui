@@ -328,17 +328,70 @@ pub fn endingCell(cell: vaxis.Cell) ?enum { separator, hint, copy } {
     return null;
 }
 
+const Document = viewport.Sized(byte_capacity, true);
 const FoldDoc = viewport.Sized(512, true);
 const step_heading_limit = 200;
 const fold_pad: [256]u8 = @splat(' ');
 const marker_cells = 4;
 
+fn foldDoc(source: *const Document) FoldDoc {
+    return .{ .quotes = source.quotes };
+}
+
+const ActivityHeading = struct {
+    source: *const Document,
+    offset: usize,
+    disclosure: Disclosure,
+    suffix: []const u8,
+
+    fn grouped(self: ActivityHeading, layout: viewport.Layout, presentation: Presentation, elapsed: ?u64) ?FoldLine {
+        const source = self.source;
+        const start = source.activityTextStart(self.offset) orelse self.offset;
+        const end = source.lineEnd(self.offset);
+        if (end < start or end - start > step_heading_limit) return null;
+        const marker = self.disclosure.gutter(presentation.unicode);
+        var doc = foldDoc(source);
+        const at = copied: {
+            if (elapsed) |seconds| {
+                var buffer: [duration_text.max_one_bytes]u8 = undefined;
+                const duration = duration_text.one(&buffer, seconds);
+                const used = marker_cells + source.shownCells(start, end, .word) + vaxis.gwidth.gwidth(self.suffix, layout.method) + duration.len;
+                const pad = @as(usize, layout.width) -| used;
+                if (pad >= 1 and pad <= fold_pad.len) {
+                    const timed = doc.copyActivity(source, self.offset, marker, &.{ self.suffix, fold_pad[0..pad], duration });
+                    if (doc.lineRows(layout, 0) == 1) break :copied timed;
+                }
+            }
+            break :copied doc.copyActivity(source, self.offset, marker, &.{self.suffix});
+        };
+        return .{ .doc = doc, .copied = .{ .disclosure = self.disclosure, .at = at, .source = start, .len = end - start, .suffix = self.suffix } };
+    }
+};
+
+const Disclosure = enum {
+    none,
+    closed,
+    open,
+
+    fn gutter(self: Disclosure, symbols: bool) []const u8 {
+        return switch (self) {
+            .none => "    ",
+            .closed => if (symbols) "  › " else "  > ",
+            .open => if (symbols) "  ▾ " else "  v ",
+        };
+    }
+};
+
 const Copied = struct {
-    open: bool,
+    disclosure: Disclosure,
     at: usize,
     source: usize,
     len: usize,
     suffix: []const u8,
+
+    fn disclosureOf(copy: ?Copied) Disclosure {
+        return if (copy) |step| step.disclosure else .none;
+    }
 
     fn suffixAt(copy: ?Copied, index: usize) ?[]const u8 {
         const span = copy orelse return null;
@@ -390,7 +443,6 @@ const Fold = struct {
 
 pub const Window = struct {
     const Checked = struct { revision: u64, method: viewport.Method, tiles: bool };
-    const Document = viewport.Sized(byte_capacity, true);
     const Target = struct { point: Point, target: View.Collapsed };
     pub const Stored = struct {
         key: Key,
@@ -1514,7 +1566,7 @@ pub const Window = struct {
     fn printHeld(self: *const Window, comptime Doc: type, doc: Doc, copied: ?Copied, window: vaxis.Window, top: i17, colour: bool, plain: vaxis.Style, colours: viewport.Colours, arena: ?std.mem.Allocator) !u16 {
         const held = try arena.?.create(Doc);
         held.* = doc;
-        const rows = held.printLineWithSuffix(window, top, 0, true, colour, plain, colours, "", 0, null, if (copied) |step| step.open else false);
+        const rows = held.printLineWithSuffix(window, top, 0, true, colour, plain, colours, "", 0, null, Copied.disclosureOf(copied) == .open);
         if (copied != null or std.mem.indexOfScalar(u8, held.text(), '\t') != null) self.adopt(window, top, rows, held, copied);
         return rows;
     }
@@ -1539,7 +1591,8 @@ pub const Window = struct {
     }
 
     fn printOwn(self: *const Window, window: vaxis.Window, entry: Stored, offset: usize, top: i17, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator, projection: ?*viewport.Grid.Projection) !u16 {
-        const height: u16 = @intCast(self.document.printLineWithSuffix(window, top, offset, true, colour, plain, colours, self.endingSuffix(entry, offset, presentation), self.tileRows(entry, offset, window.width, presentation), projection, self.headingOpen(entry, offset)));
+        const line = self.activityHeading(entry, offset, presentation);
+        const height: u16 = @intCast(line.source.printLineWithSuffix(window, top, line.offset, true, colour, plain, colours, line.suffix, self.tileRows(entry, offset, window.width, presentation), projection, line.disclosure == .open));
         var note: NoteLine = .{};
         const note_height: u16 = if (note.init(self, entry, offset, presentation))
             try self.printHeld(@TypeOf(note.document), note.document, null, window, @intCast(top + height), colour, plain, colours, arena)
@@ -1624,7 +1677,7 @@ pub const Window = struct {
             .hidden => .{ .shown_end = entry.offset },
             .piece => |piece| piece: {
                 const head = end;
-                const step = if (piece.in_run and entry.head != 0 and self.document.toolHeading(head)) self.stepAt(index, head, layout, presentation, false) else null;
+                const step = if (piece.in_run and entry.head != 0 and self.document.toolHeading(head)) self.activityHeading(entry, head, presentation).grouped(layout, presentation, null) else null;
                 break :piece .{ .shown_end = end, .gap = gap, .inset = if (piece.in_run) marker_cells else 0, .first = step, .lead = if (step != null) head else null };
             },
             .member => member: {
@@ -1654,12 +1707,8 @@ pub const Window = struct {
         return self.buildHeader(presentation, group, open, false);
     }
 
-    fn foldDoc(self: *const Window) FoldDoc {
-        return .{ .quotes = self.document.quotes };
-    }
-
     fn buildHeader(self: *const Window, presentation: Presentation, group: tool_fold.Group, open: bool, timed: bool) FoldDoc {
-        var doc = self.foldDoc();
+        var doc = foldDoc(&self.document);
         var seconds: [duration_text.max_one_bytes]u8 = undefined;
         const glyph: []const u8 = if (presentation.unicode) (if (open) "▾" else "✓") else (if (open) "v" else "+");
         appendFmt(&doc, "\x1b[90m{s} {d} steps", .{ glyph, group.count });
@@ -1669,44 +1718,20 @@ pub const Window = struct {
         return doc;
     }
 
+    fn disclosure(self: *const Window, entry: Stored, offset: usize) Disclosure {
+        if (!self.document.toolHeading(offset)) return .none;
+        if (self.leadLine(entry) == offset and self.tools.isOpen(entry.key.item())) return .open;
+        return if (self.document.toolIsOpen(offset)) .open else .closed;
+    }
+
+    fn activityHeading(self: *const Window, entry: Stored, offset: usize, presentation: Presentation) ActivityHeading {
+        return .{ .source = &self.document, .offset = offset, .disclosure = self.disclosure(entry, offset), .suffix = self.endingSuffix(entry, offset, presentation) };
+    }
+
     fn stepDoc(self: *const Window, index: usize, layout: viewport.Layout, presentation: Presentation) ?FoldLine {
-        return self.stepAt(index, self.entries[index].offset, layout, presentation, true);
-    }
-
-    fn headingOpen(self: *const Window, entry: Stored, offset: usize) bool {
-        if (self.leadLine(entry) == offset and self.document.toolHeading(offset) and self.tools.isOpen(entry.key.item())) return true;
-        return self.document.toolIsOpen(offset);
-    }
-
-    fn stepAt(self: *const Window, index: usize, line: usize, layout: viewport.Layout, presentation: Presentation, timed_row: bool) ?FoldLine {
         const entry = self.entries[index];
-        const start = self.document.activityTextStart(line) orelse line;
-        const end = self.document.lineEnd(line);
-        if (end < start or end - start > step_heading_limit) return null;
-        const open = self.headingOpen(entry, line);
-        const marker: []const u8 = if (!self.document.toolHeading(line))
-            "    "
-        else if (presentation.unicode)
-            if (open) "  ▾ " else "  › "
-        else if (open) "  v " else "  > ";
-        const suffix = self.endingSuffix(entry, line, presentation);
-        if (timed_row) {
-            const timed = self.stepLine(index, line, start, end, marker, suffix, layout, open, true);
-            if (timed.doc.lineRows(layout, 0) == 1) return timed;
-        }
-        return self.stepLine(index, line, start, end, marker, suffix, layout, open, false);
-    }
-
-    fn stepLine(self: *const Window, index: usize, line: usize, start: usize, end: usize, marker: []const u8, suffix: []const u8, layout: viewport.Layout, open: bool, timed: bool) FoldLine {
-        var doc = self.foldDoc();
-        var seconds: [duration_text.max_one_bytes]u8 = undefined;
-        const duration: []const u8 = if (timed) duration_text.one(&seconds, tool_fold.stepSeconds(self.foldRows(), index)) else "";
-        const used = marker_cells + self.document.shownCells(start, end, .word) + vaxis.gwidth.gwidth(suffix, layout.method) + duration.len;
-        const pad = @as(usize, layout.width) -| used;
-        const fits = timed and pad >= 1 and pad <= fold_pad.len;
-        const tail: []const []const u8 = if (fits) &.{ suffix, fold_pad[0..pad], duration } else &.{suffix};
-        const at = doc.copyActivity(&self.document, line, marker, tail);
-        return .{ .doc = doc, .copied = .{ .open = open, .at = at, .source = start, .len = end - start, .suffix = suffix } };
+        const heading = self.activityHeading(entry, entry.offset, presentation);
+        return heading.grouped(layout, presentation, tool_fold.stepSeconds(self.foldRows(), index));
     }
 
     pub fn toolOpenAt(self: *const Window, position: viewport.Position, layout: viewport.Layout, presentation: Presentation) bool {
@@ -1717,16 +1742,16 @@ pub const Window = struct {
             var rows: u16 = 0;
             if (fold.prefix) |*prefix| rows = prefix.lineRows(layout, 0);
             if (position.row < rows) return false;
-            if (fold.first) |*first| return if (first.copied) |step| step.open else false;
+            if (fold.first) |*first| return Copied.disclosureOf(first.copied) == .open;
         }
-        return self.headingOpen(self.entries[index], position.offset);
+        return self.disclosure(self.entries[index], position.offset) == .open;
     }
 
     pub fn foldAt(self: *const Window, position: viewport.Position, presentation: Presentation, layout: viewport.Layout) ?FoldHit {
         for (self.entries[0..self.count], 0..) |entry, i| {
             if (entry.offset != position.offset) continue;
             const fold = self.foldFor(i, layout, presentation);
-            const expandable = fold.first != null and self.document.toolHeading(entry.offset);
+            const expandable = if (fold.first) |*line| Copied.disclosureOf(line.copied) != .none else false;
             switch (self.roleOf(i)) {
                 .first => |head| {
                     if (!head.open) return .{ .group = self.entries[head.group.first].key };
@@ -3353,6 +3378,40 @@ test "feed_window steps fold matrix: rows agree at every width and open level, a
             }
         };
     }
+}
+
+test "feed_window hosted Activity keeps its label without disclosure beside a peer or alone" {
+    var hosted: viewport.Sized(256, true) = .{};
+    try hosted.append(tool_fold.row_marker ++ "× Search failed\n");
+    try hosted.prepare();
+    var peer: viewport.Sized(256, true) = .{};
+    try peer.append(tool_fold.heading_marker ++ View.peer_prefix ++ "Rui\n");
+    try peer.prepare();
+    const layout: viewport.Layout = .{ .width = 40, .method = .unicode };
+    for ([_]bool{ false, true }) |grouped| for ([_]bool{ false, true }) |symbols| {
+        var window: Window = .{};
+        defer window.deinit();
+        const presentation: Presentation = .{ .unicode = symbols };
+        const first: Key = .{ .position = 1 };
+        if (grouped) try window.append(&.{.{ .key = first, .text = Text.fromDocument(&peer), .joins_group = true, .at = 100 }});
+        try window.append(&.{.{ .key = .{ .position = 2 }, .text = Text.fromDocument(&hosted), .joins_group = true, .at = 117 }});
+        if (grouped) try window.toggleGroup(first);
+        _ = window.heightsWith(layout, presentation);
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var screen: TestScreen = .{};
+        try window.drawWith(.{ .first = 0 }, screen.window(40, 5), false, .{}, .{}, presentation, arena.allocator());
+        var storage: [128]u8 = undefined;
+        const shown = screen.row(if (grouped) 2 else 0, &storage);
+        const position: viewport.Position = .{ .offset = window.entries[@intFromBool(grouped)].offset, .row = 0 };
+        try testing.expect(window.foldAt(position, presentation, layout) == null);
+        try testing.expect(!window.toolOpenAt(position, layout, presentation));
+        if (grouped) {
+            try testing.expect(std.mem.startsWith(u8, shown, "    × Search failed"));
+            try testing.expect(std.mem.endsWith(u8, shown, "17s"));
+            try testing.expectEqual(first, window.foldAt(.{ .offset = 0, .row = 1 }, presentation, layout).?.step);
+        } else try testing.expectEqualStrings("× Search failed", shown);
+    };
 }
 
 test "feed_window grouped durations fit the visible heading and share the last column" {

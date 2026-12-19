@@ -2878,7 +2878,6 @@ fn configure(init: std.process.Init, requester: client.Requests, parsed: *const 
     if (input.model.present) try admitModel(input.model.value);
     if (parsed.get("label")) |text| input.label = try labelArgument(text);
     var binding: new_session_selection.Binding = .{};
-    var saved_effort: ?model_capability.ReasoningEffort = null;
     var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
     if (input.creation()) |creation| {
         const intent: new_session_selection.Intent = .{ .provider = creation.provider, .model = creation.model };
@@ -2886,7 +2885,6 @@ fn configure(init: std.process.Init, requester: client.Requests, parsed: *const 
             const home = init.environ_map.get("HOME") orelse return homeRequired("fresh configuration with omitted defaults reads saved preferences");
             break :blk preferences.load(home) catch |err| return preferenceFailure(err);
         } else .{} };
-        saved_effort = creation.savedEffort(snapshot.defaults.reasoning_effort);
         if (creation.binding) {
             var store_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const store = try selectedStore(init, if (live) |address| address.store else parsed.get("store"), &store_buffer);
@@ -2894,7 +2892,7 @@ fn configure(init: std.process.Init, requester: client.Requests, parsed: *const 
             binding = try snapshot.resolveUnprompted(&usable);
             input.bind(binding.provider.slice(), binding.model.slice());
         }
-        input.applySavedCreation(saved_effort, snapshot.defaults.permission_mode);
+        input.applySavedCreation(creation.savedEffort(snapshot.defaults.reasoning_effort), snapshot.defaults.permission_mode);
         if (creation.workspace_from_cwd) {
             var cwd = try std.Io.Dir.cwd().openDir(io, ".", .{});
             defer cwd.close(io);
@@ -2903,10 +2901,7 @@ fn configure(init: std.process.Init, requester: client.Requests, parsed: *const 
         }
     }
     if (start) {
-        try message(init, parsed, .{
-            .input = input,
-            .receipt = StartConfiguration.resolve(input, parsed.has("reasoning-effort"), saved_effort),
-        });
+        try message(init, parsed, input);
         return false;
     }
     var step: ?client.Step = .store;
@@ -2956,23 +2951,18 @@ fn reportConfigurationFailure(report: configure_outcome.FailureReport) void {
     stderr.diagnostic("{f}", .{report});
 }
 
-const StartMessage = struct {
-    input: configure_input.ConfigureInput,
-    receipt: StartConfiguration,
-};
-
-fn message(init: std.process.Init, parsed: *const cli_args.Parsed, configuration: ?StartMessage) !void {
+fn message(init: std.process.Init, parsed: *const cli_args.Parsed, configuration: ?configure_input.ConfigureInput) !void {
     var step: ?client.Step = .input_parse;
     return messageWithStep(init, parsed, configuration, &step) catch |err| {
         return if (step == .store) storeFailure(err) else err;
     };
 }
 
-fn messageWithStep(init: std.process.Init, parsed: *const cli_args.Parsed, configuration: ?StartMessage, step: *?client.Step) !void {
+fn messageWithStep(init: std.process.Init, parsed: *const cli_args.Parsed, configuration: ?configure_input.ConfigureInput, step: *?client.Step) !void {
     const io = init.io;
     const destination = if (configuration != null) "" else parsed.get("session").?;
     const input_operands = try @import("message_operands.zig").ofOptions(init.arena.allocator(), parsed);
-    var input = client.MessageInput{ .store = "", .session = destination, .text_path = "-", .configuration = if (configuration) |value| value.input else null, .operands = input_operands };
+    var input = client.MessageInput{ .store = "", .session = destination, .text_path = "-", .configuration = configuration, .operands = input_operands };
 
     step.* = .store;
     var selected_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -2988,11 +2978,7 @@ fn messageWithStep(init: std.process.Init, parsed: *const cli_args.Parsed, confi
     const reply = try takeReply(step, sender.sendCaptured(&captured, .{ .map = init.environ_map }, &reply_buffer), &captured);
     if (!reply.isAccepted()) return writeMutationReply(io, reply, .json, captured.replay);
     const admitted = (try reply.answer).result.accepted.message.configuration orelse return error.InvalidResponse;
-    const receipt = configuration.?.receipt.observed(
-        admitted.connection.slice(),
-        admitted.model.slice(),
-        if (admitted.reasoning_effort) |effort| @tagName(effort) else null,
-    );
+    const receipt = StartConfiguration.observed(configuration.?, &admitted);
     var output: JsonOutput = undefined;
     const writer = output.init(io, .stdout);
     writeMutationJson(writer, reply, receipt) catch |err| return output.failure(err);
@@ -4502,27 +4488,16 @@ const StartConfiguration = struct {
     model: []const u8,
     reasoning_effort: ?[]const u8,
     effort_source: enum { flag, saved, model_default },
-    saved_effort: ?model_capability.ReasoningEffort = null,
 
-    fn resolve(input: configure_input.ConfigureInput, effort_flag: bool, saved_effort: ?model_capability.ReasoningEffort) StartConfiguration {
-        const model = input.model.value;
+    fn observed(input: configure_input.ConfigureInput, admitted: *const @import("creation_receipt.zig").Configuration) StartConfiguration {
+        const effort = admitted.reasoning_effort;
         return .{
-            .provider = if (input.parent.present) null else input.provider.value,
+            .provider = if (input.parent.present) null else admitted.connection.slice(),
             .parent = if (input.parent.present) input.parent.value else null,
-            .model = model,
-            .reasoning_effort = input.reasoning_effort.value,
-            .effort_source = if (effort_flag) .flag else .model_default,
-            .saved_effort = saved_effort,
+            .model = admitted.model.slice(),
+            .reasoning_effort = if (effort) |value| @tagName(value) else null,
+            .effort_source = if (input.reasoning_effort.present) .flag else if (effort != null and input.preferences.reasoning_effort == effort) .saved else .model_default,
         };
-    }
-
-    fn observed(self: StartConfiguration, provider: []const u8, model: []const u8, effort: ?[]const u8) StartConfiguration {
-        var result = self;
-        result.provider = if (self.parent == null) provider else null;
-        result.model = model;
-        result.reasoning_effort = effort;
-        if (self.effort_source != .flag) result.effort_source = if (self.saved_effort != null and effort != null and std.mem.eql(u8, @tagName(self.saved_effort.?), effort.?)) .saved else .model_default;
-        return result;
     }
 };
 
@@ -4643,85 +4618,20 @@ fn writeMutationJson(writer: *std.Io.Writer, reply: protocol_reply.MutationReply
     try writer.writeByte('}');
 }
 
-fn checkStartEffortSources() !void {
-    const Case = struct {
-        model: []const u8 = "gpt-6.1-sol",
-        override: ?[]const u8 = "low",
-        present: bool = true,
-        flag: bool = false,
-        saved: ?model_capability.ReasoningEffort = null,
-        effort: ?[]const u8 = "low",
-        source: @FieldType(StartConfiguration, "effort_source") = .model_default,
-    };
-    for ([_]Case{
-        .{},
-        .{ .model = "unlisted-model" },
-        .{ .model = "openai/whisper-1", .override = null, .effort = null },
-        .{ .override = "high", .present = true, .saved = .high, .source = .saved, .effort = "high" },
-        .{ .override = "low", .present = true },
-        .{ .override = "low", .present = true, .saved = .low, .source = .saved },
-        .{ .model = "gpt-5.5", .override = "medium", .present = true, .saved = .max, .effort = "medium" },
-        .{ .model = "unlisted-model", .override = "high", .saved = .high, .source = .saved, .effort = "high" },
-        .{ .override = "low", .present = true, .flag = true, .saved = .high, .source = .flag },
-        .{ .override = "xhigh", .present = true, .flag = true, .source = .flag, .effort = "xhigh" },
-        .{ .model = "openai/whisper-1", .override = null, .flag = true, .source = .flag, .effort = null },
-        .{ .model = "unlisted-model", .flag = true, .source = .flag },
-    }) |case| {
-        const value = StartConfiguration.resolve(.{
-            .store = "/store",
-            .session = .create,
-            .provider = .{ .present = true, .value = "openai" },
-            .model = .{ .present = true, .value = case.model },
-            .reasoning_effort = .{ .present = case.present, .value = case.override },
-        }, case.flag, case.saved);
-        try std.testing.expectEqualStrings("openai", value.provider.?);
-        try std.testing.expectEqualStrings(case.model, value.model);
-        const observed = value.observed("openai", case.model, case.effort);
-        try std.testing.expectEqual(case.source, observed.effort_source);
-        if (case.effort) |effort| {
-            try std.testing.expect(value.reasoning_effort != null);
-            try std.testing.expectEqualStrings(effort, value.reasoning_effort.?);
-        } else try std.testing.expectEqual(@as(?[]const u8, null), value.reasoning_effort);
-    }
-}
-
-fn checkStartHostSettings() !void {
-    const requested = StartConfiguration.resolve(.{
-        .store = "/store",
-        .session = .create,
-        .provider = .{ .present = true, .value = "openai" },
-        .model = .{ .present = true, .value = "model-requested" },
-    }, false, null);
-    try std.testing.expect(requested.reasoning_effort == null);
-    const report = requested.observed("codex", "model-served", "high");
-    try std.testing.expectEqualStrings("codex", report.provider.?);
-    try std.testing.expectEqualStrings("model-served", report.model);
-    try std.testing.expectEqualStrings("high", report.reasoning_effort.?);
-    try std.testing.expectEqual(requested.effort_source, report.effort_source);
-    var saved = requested;
-    saved.saved_effort = .max;
-    try std.testing.expectEqual(.model_default, saved.observed("codex", "model-served", "high").effort_source);
-    try std.testing.expectEqual(.saved, saved.observed("codex", "model-served", "max").effort_source);
-    saved.effort_source = .flag;
-    try std.testing.expectEqual(.flag, saved.observed("codex", "model-served", "high").effort_source);
-    try std.testing.expect(report.observed("codex", "no-effort", null).reasoning_effort == null);
-    var attached = requested;
-    attached.parent = "k7m2qx";
-    const attached_report = attached.observed("codex", "model-served", "high");
-    try std.testing.expect(attached_report.provider == null);
-    try std.testing.expectEqualStrings("k7m2qx", attached_report.parent.?);
-}
-
 test "CLI-6 start_receipt_configuration" {
-    try checkStartEffortSources();
-    try checkStartHostSettings();
-
     const config = ",\"configuration\":{\"connection\":\"codex\",\"model\":\"gpt-5.5\",\"reasoning_effort\":\"high\",\"workspace\":\"/workspace\",\"tools\":[\"bash\"],\"loaded_tools\":[\"bash\"],\"permission_mode\":\"ask\",\"compaction_trigger\":\"100\"}";
     const body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"message_reply\",\"answer\":{\"status\":\"accepted\",\"replayed\":true,\"session\":\"k7m2qx\",\"admission\":\"7\"" ++ config ++ "},\"input\":{\"type\":\"text\",\"bytes\":\"3\",\"sha256\":\"" ++ @as([64]u8, @splat('0')) ++ "\"},\"queue\":{\"status\":\"queued\",\"admission\":\"7\"},\"execution\":{\"status\":\"queued\"}}";
     const target: protocol_reply.MutationTarget = .{ .message = .{ .bytes = 3, .digest = @splat(0), .creates_session = true } };
     const reply = protocol_reply.decodeMutationReply(.{ .status = 200, .body = body }, "", target);
-    const requested = StartConfiguration.resolve(.{ .store = "/store", .session = .create }, false, .high);
-    const observed = requested.observed("codex", "gpt-5.5", "high");
+    const admitted = (try reply.answer).result.accepted.message.configuration.?;
+    const input: configure_input.ConfigureInput = .{
+        .store = "/store",
+        .session = .create,
+        .provider = .{ .present = true, .value = "openai" },
+        .model = .{ .present = true, .value = "model-requested" },
+        .preferences = .{ .reasoning_effort = .high },
+    };
+    const observed = StartConfiguration.observed(input, &admitted);
     var bytes: [4096]u8 = undefined;
     var writer = std.Io.Writer.fixed(&bytes);
     try writeMutationJson(&writer, reply, observed);
@@ -4732,6 +4642,49 @@ test "CLI-6 start_receipt_configuration" {
     try std.testing.expectEqualStrings("gpt-5.5", receipt.get("model").?.string);
     try std.testing.expectEqualStrings("high", receipt.get("reasoning_effort").?.string);
     try std.testing.expectEqualStrings("saved", receipt.get("effort_source").?.string);
+    try std.testing.expect(!receipt.contains("parent"));
+    try std.testing.expect(parsed.value.object.get("answer").?.object.get("replayed").?.bool);
+
+    var attached = input;
+    attached.parent = .{ .present = true, .value = "k7m2qx" };
+    const child = StartConfiguration.observed(attached, &admitted);
+    try std.testing.expect(child.provider == null);
+    try std.testing.expectEqualStrings("k7m2qx", child.parent.?);
+
+    const Effort = model_capability.ReasoningEffort;
+    const Case = struct {
+        model: []const u8 = "gpt-6.1-sol",
+        flag: ?[]const u8 = null,
+        saved: ?Effort = null,
+        effective: ?Effort,
+        source: @FieldType(StartConfiguration, "effort_source"),
+    };
+    for ([_]Case{
+        .{ .model = "openai/whisper-1", .effective = null, .source = .model_default },
+        .{ .effective = .low, .source = .model_default },
+        .{ .model = "gpt-5.5", .saved = .max, .effective = .medium, .source = .model_default },
+        .{ .model = "unlisted-model", .saved = .high, .effective = .high, .source = .saved },
+        .{ .model = "openai/whisper-1", .saved = .high, .effective = null, .source = .model_default },
+        .{ .saved = .low, .effective = .low, .source = .saved },
+        .{ .model = "gpt-6.3-astra", .saved = .persistent, .effective = .persistent, .source = .saved },
+        .{ .flag = "high", .effective = .high, .source = .flag },
+        .{ .model = "gpt-6.3-astra", .flag = "persistent", .effective = .persistent, .source = .flag },
+        .{ .flag = "default", .effective = .low, .source = .flag },
+        .{ .model = "openai/whisper-1", .flag = "default", .effective = null, .source = .flag },
+    }) |case| {
+        var request = input;
+        request.reasoning_effort = if (case.flag) |flag| configure_input.policy(flag) else .{};
+        request.preferences.reasoning_effort = case.saved;
+        var accepted = admitted;
+        try accepted.model.set(case.model);
+        accepted.reasoning_effort = case.effective;
+        const report = StartConfiguration.observed(request, &accepted);
+        try std.testing.expectEqualStrings(case.model, report.model);
+        try std.testing.expectEqual(case.source, report.effort_source);
+        if (case.effective) |effort| {
+            try std.testing.expectEqualStrings(@tagName(effort), report.reasoning_effort.?);
+        } else try std.testing.expect(report.reasoning_effort == null);
+    }
 }
 
 test "ADM-30 Message mutation JSON renders accepted parts with their owner and rejected receipts without one" {

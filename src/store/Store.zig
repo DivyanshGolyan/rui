@@ -119,7 +119,8 @@ pub const TicketState = enum {
 };
 
 pub const Observed = command_reply.Observed;
-pub const metrics_enabled = @import("engine/mysql_metrics.zig").enabled;
+const mysql_metrics = @import("engine/mysql_metrics.zig");
+pub const metrics_enabled = mysql_metrics.enabled;
 
 pub const MailState = struct {
     mutex: std.Io.Mutex = .init,
@@ -3676,16 +3677,16 @@ pub const Lane = struct {
         return lane.host.loss().loop_alone.load(.acquire) or lane.loss.redo_alone;
     }
 
-    pub fn metricTrips(lane: *const Lane) u64 {
-        return if (lane.engine == .mysql) lane.engine.mysql.roundTrips() else 0;
+    pub fn metricSample(lane: *const Lane) mysql_metrics.Sample {
+        return if (lane.engine == .mysql) lane.engine.mysql.metricSample() else .{};
     }
 
-    pub fn noteTransition(lane: *Lane, name: []const u8, trips_before: u64) void {
-        if (lane.engine == .mysql) lane.engine.mysql.noteTransition(name, trips_before);
+    pub fn noteTransition(lane: *Lane, name: []const u8, before: mysql_metrics.Sample) void {
+        if (lane.engine == .mysql) lane.engine.mysql.noteTransition(name, before);
     }
 
-    pub fn noteCohort(lane: *Lane, name: []const u8, members: usize, trips_before: u64) void {
-        if (lane.engine == .mysql) lane.engine.mysql.noteCohort(name, members, trips_before);
+    pub fn noteCohort(lane: *Lane, name: []const u8, members: usize, before: mysql_metrics.Sample) void {
+        if (lane.engine == .mysql) lane.engine.mysql.noteCohort(name, members, before);
     }
 
     fn landGroupTickets(lane: *Lane, cut: Syncer.Cut) void {

@@ -89,7 +89,7 @@ MUTATIONS = (
     (COHORT, "BreakRedoAlone", "Cohort.cfg", "a temporal property"),
     (LANES, "BreakLaneEpoch", "Lanes.cfg", "OnlyLatestOwnerWrites"),
     (LANES, "BreakLaneLock", "Lanes.cfg", "RedoOnlyUnsaved"),
-    (LANES, "BreakQuiesce", "Lanes.cfg", "NoIdTwice"),
+    (LANES, "BreakMonotone", "Lanes.cfg", "NoIdTwice"),
 )
 
 

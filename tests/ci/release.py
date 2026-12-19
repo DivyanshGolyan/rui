@@ -20,7 +20,7 @@ from release_numbers import format_source, migration_steps, schema_version
 
 TAG = re.compile(r"v0\.([0-9]+)\.([0-9]+)")
 PUBLISH = re.compile(r"^@PUBLISH@\n", re.MULTILINE)
-PLATFORMS = ("darwin-arm64", "linux-x86_64", "linux-arm64")
+PLATFORMS = tuple(publication.PLATFORMS)
 
 
 def contains(sha, ancestor):
@@ -198,7 +198,29 @@ def download_policy(source):
     return DownloadPolicy(connect, total, codes)
 
 
-def installer(template, version, digests, publish, policy):
+def fill_platforms(text, targets):
+    if text.count("@PLATFORM_DIGESTS@") != 1 or text.count("    @PLATFORM_CASES@) ;;") != 1:
+        raise SystemExit("incomplete installer platform placeholders")
+    if not targets or set(targets) != set(PLATFORMS):
+        raise SystemExit("installer platforms differ from the release archives")
+    bindings, cases, seen = [], [], set()
+    for platform, target in targets.items():
+        names = target["uname"]
+        if not names or not re.fullmatch(r"[a-z0-9]+-[a-z0-9_]+", platform):
+            raise SystemExit("invalid release platform")
+        for name in names:
+            if not re.fullmatch(r"[A-Za-z]+/[a-z0-9_]+", name) or name in seen:
+                raise SystemExit(f"invalid or ambiguous release machine: {name}")
+            seen.add(name)
+        key = platform.replace("-", "_")
+        bindings.append(f"digest_{key}='@SHA256_{key.upper()}@'")
+        cases.append(f"    {'|'.join(names)}) platform={platform}; expected=$digest_{key} ;;")
+    text = text.replace("@PLATFORM_DIGESTS@", "\n".join(bindings))
+    text = text.replace("    @PLATFORM_CASES@) ;;", "\n".join(cases))
+    return text
+
+
+def installer(template, version, digests, publish, policy, *, targets=publication.PLATFORMS):
     if re.search(r"@[A-Z0-9_]+@", publish):
         raise SystemExit("release/publish.sh must not contain placeholders")
     placeholders = [f"@{field}@" in template for field in POLICY_FIELDS]
@@ -210,6 +232,8 @@ def installer(template, version, digests, publish, policy):
     if count != 1:
         raise SystemExit("installer template must contain @PUBLISH@ exactly once")
     text = text.replace("@VERSION@", version)
+    if "@PLATFORM_CASES@" in text or "@PLATFORM_DIGESTS@" in text:
+        text = fill_platforms(text, targets)
     for platform in PLATFORMS:
         digest = digests[platform]
         if not re.fullmatch(r"[0-9a-f]{64}", digest):
@@ -269,7 +293,8 @@ def main(argv=None):
     fragment = (root / "release/publish.sh").read_text()
     policy = download_policy((root / "src/download_policy.zig").read_text()) if any(
         f"@{field}@" in template for field in POLICY_FIELDS) else None
-    args.output.write_text(installer(template, args.version, digests, fragment, policy))
+    targets = json.loads((root / "release/platforms.json").read_text()) if "@PLATFORM_CASES@" in template else None
+    args.output.write_text(installer(template, args.version, digests, fragment, policy, targets=targets))
     args.output.chmod(0o755)
 
 

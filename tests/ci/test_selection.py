@@ -877,6 +877,10 @@ class SelectionTest(unittest.TestCase):
                 targets = set(select([path], "review", AVAILABLE)["targets"])
                 self.assertEqual({target for target in consumers if not covers(target, targets)}, set())
 
+    def test_platform_inventory_selects_both_distribution_paths(self):
+        targets = select(["release/platforms.json"], "review", AVAILABLE)["targets"]
+        self.assertLessEqual({"ts-client", "installer-integration", "upgrade-integration"}, set(targets))
+
     def test_generated_ts_files_select_their_staleness_test(self):
         for path in ("clients/ts/src/rejections.ts", "clients/ts/src/host-environment.ts", "clients/ts/src/turn-endings.ts", "clients/ts/src/session-update.ts"):
             with self.subTest(path=path):

@@ -46,12 +46,13 @@ jobs:
             sleep "$delay"
           done
           executables=()
-          for platform in linux-x86_64 linux-arm64 darwin-arm64; do
+          platforms=$(node --input-type=module -e 'import { PLATFORMS } from "./clients/ts/scripts/pack.mjs"; console.log(Object.keys(PLATFORMS).join("\n"))')
+          while IFS= read -r platform; do
             name="rui-$VERSION-$platform"
             mkdir -p "$RUNNER_TEMP/unpacked"
             tar -xzf "$(find "$RUNNER_TEMP/artifacts" -name "$name.tar.gz")" -C "$RUNNER_TEMP/unpacked"
             executables+=("$platform=$RUNNER_TEMP/unpacked/$name/bin/rui")
-          done
+          done <<< "$platforms"
           cd clients/ts
           npm ci --ignore-scripts --no-audit --no-fund
           node scripts/pack.mjs "$VERSION" "$RUNNER_TEMP/npm" "${executables[@]}"

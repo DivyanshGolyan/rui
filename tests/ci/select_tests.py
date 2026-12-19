@@ -60,17 +60,17 @@ PACKAGES = {"std", "builtin", "pele", "vaxis", "terminal_width", "terminal_unico
 PR_UNIT_ROOTS = frozenset({"test-native", "test-store", "test-logic", "test-http", "test-pg"})
 
 
-def unit_gate_sources():
-    rows = build_files.unit_root_rows()
-    companions = {
-        "test-native": ("src/unit_test_partition.zig", "src/signal_stack_probe.zig",
-                        "tests/integration/answer_renderer_allocation.zig"),
-        "test-store": ("src/unit_test_partition.zig",),
-        "test-logic": ("tests/integration/answer_renderer_allocation.zig",),
-    }
-    return {gate: tuple(row["source"] for row in rows
-                        if (gate, "all") in row["owners"] and not row.get("filtered_only")) + companions.get(gate, ())
-            for gate in sorted(PR_UNIT_ROOTS | {"mysql-wire-integration"})}
+def unit_gate_sources(root=ROOT):
+    gates = {gate: [] for gate in sorted(PR_UNIT_ROOTS | {"mysql-wire-integration"})}
+    for row in build_files.unit_root_rows(root, include_probes=True):
+        if row.get("filtered_only"):
+            continue
+        for gate, part in row["owners"]:
+            if gate in gates and part == "all":
+                gates[gate].append(row["source"])
+                if "partition" in row:
+                    gates[gate].append(build_files.PARTITION_SOURCE)
+    return {gate: tuple(sources) for gate, sources in gates.items()}
 
 
 UNIT_ROOTS = unit_gate_sources()
@@ -455,7 +455,7 @@ RULES = (
     (RENDERER_HARNESSES, (), (), "Renderer harnesses: only the promotion renderer contracts run them"),
     (("src/openapi*.zig", "openapi.json", "clients/ts/src/rejections.ts", "clients/ts/src/host-environment.ts", "clients/ts/src/turn-endings.ts", "clients/ts/src/session-update.ts"), ("test",), ("test",),
      "WIR-4 published request schemas, generated wire contract and the TS rejection sentences, Turn ending signs, update fields and transport variables generated beside it"),
-    (("clients/ts/*",), ("ts-client",), ("ts-client",), "The TypeScript client and its launch of a real Host"),
+    (("clients/ts/*", "release/platforms.json"), ("ts-client",), ("ts-client",), "The TypeScript client and its launch of a real Host"),
     (("clients/ts/test/fixtures/*",),
      ("settings-integration",), ("settings-integration",),
      "Three-client creation parity uses the TypeScript helper against both Store engines"),

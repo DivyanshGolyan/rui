@@ -467,6 +467,7 @@ class InstallerTemplateTest(unittest.TestCase):
             (target / "release").mkdir(parents=True)
             (target / "src").mkdir()
             (target / "release/install.sh").write_text(TEMPLATE)
+            shutil.copyfile(ROOT / "release/platforms.json", target / "release/platforms.json")
             (target / "release/publish.sh").write_text(PUBLISH)
             (target / "src/download_policy.zig").write_text(mutated)
             sums = root / "SHA256SUMS"
@@ -555,6 +556,17 @@ exit "$TEST_CODE"
                 else:
                     self.assertEqual(result.returncode, 99, (system, machine, result.stderr))
                     self.assertTrue(url.read_text().strip().endswith(f"/rui-0.35.2-{platform}.tar.gz"))
+
+    def test_installer_uses_only_unambiguous_machine_names_for_published_archives(self):
+        targets = json.loads((ROOT / "release/platforms.json").read_text())
+        digests = {platform: "a" * 64 for platform in targets}
+        for invalid in ("Linux/x86_64", "Linux/*", "Linux/arm64)", "Linux/arm64"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(SystemExit, "release machine"):
+                arm = {**targets["linux-arm64"], "uname": ["Linux/arm64", invalid]}
+                release.installer(TEMPLATE, "0.35.2", digests, PUBLISH, POLICY, targets={**targets, "linux-arm64": arm})
+        for invalid in ({**targets, "extra": {}}, {"linux-arm64": targets["linux-arm64"]}):
+            with self.assertRaisesRegex(SystemExit, "release archives"):
+                release.installer(TEMPLATE, "0.35.2", digests, PUBLISH, POLICY, targets=invalid)
 
     def test_fills_every_placeholder_with_checked_digests(self):
         digests = {"darwin-arm64": "a" * 64, "linux-x86_64": "b" * 64, "linux-arm64": "c" * 64}

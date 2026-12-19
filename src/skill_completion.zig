@@ -219,7 +219,9 @@ pub const Reads = struct {
 
     pub fn shown(self: *const Reads, rows: *Rows, draft: []const u8, caret: usize, revision: u64, context: slash_commands.Context, previous: ?slash_commands.Shown) ?slash_commands.Shown {
         const word = skillWordAt(draft, caret) orelse {
-            const source = if (context.model) |model| std.hash.Wyhash.hash(0, model) else 0;
+            var source = if (context.model) |model| std.hash.Wyhash.hash(0, model) else 0;
+            if (context.provider) |provider| source = std.hash.Wyhash.hash(source, provider.slice());
+            if (context.effort) |effort| source = std.hash.Wyhash.hash(source, @tagName(effort));
             return slash_commands.Shown.nextOf(previous, revision, source, slash_commands.conversation.suggest(draft, context));
         };
         const typed = word.name(draft);

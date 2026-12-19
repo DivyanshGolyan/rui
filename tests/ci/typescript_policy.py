@@ -14,7 +14,7 @@ import git_command
 
 PUBLISH_STEP = "Publish freshly verified TypeScript policy results"
 RESULT = "typescript-result.json"
-INPUTS = ("clients/ts", "openapi.json", "README.md", "docs/integrating-rui.md", ".npmrc", "clients/.npmrc",
+INPUTS = ("clients/ts", "release/platforms.json", "openapi.json", "README.md", "docs/integrating-rui.md", ".npmrc", "clients/.npmrc",
           ".github/actions/policy", ".github/actions/setup/action.yml", ".github/actions/setup/fixtures",
           ".github/workflows/check.yml", ".github/workflows/qualification-tier.yml", policy_evidence.WORKFLOW,
           "tests/ci/typescript_policy.py", "tests/ci/policy_evidence.py", "tests/ci/build_artifact.py",

@@ -201,8 +201,8 @@ fn drawInput(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     const tail_width: u16 = @intCast(@min(ctx.stringWidth(tail), size.width));
     const edit_width = size.width - tail_width;
     const edit = cell_line.viewport(ctx, bytes, cursor, edit_width, .grapheme);
-    paint(ctx, surface, edit.text, 0, 0, edit_width, self.props.ground);
-    paint(ctx, surface, tail, 0, edit_width, size.width, self.props.quiet);
+    _ = cell_line.paint(ctx, surface, edit.text, 0, 0, self.props.ground, edit_width);
+    _ = cell_line.paint(ctx, surface, tail, edit_width, 0, self.props.quiet, size.width);
     self.filter_drawn = edit_width > 0;
     if (edit_width > 0 and self.state.focus == .filter) surface.cursor = .{ .row = 0, .col = edit.caret };
     return surface;
@@ -254,18 +254,15 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     if (input == .key_press and !self.pasting and !takesKey(input.key_press)) return;
     if (input == .mouse) {
         const mouse = input.mouse;
-        switch (mouse.button) {
-            .wheel_up => self.move(false),
-            .wheel_down => self.move(true),
-            .left => {
-                if (mouse.type != .press or mouse.row < 0) return;
-                const at: usize = @intCast(mouse.row);
-                if (at >= self.hits.len or !self.hover.targets[at].contains(mouse.col, mouse.row)) return;
-                _ = self.state.update(.{ .click = self.hits[at] });
-                try self.pick(ctx);
-            },
-            else => return,
-        }
+        if (@import("widgets/pointer.zig").wheelDown(mouse.button)) |down| {
+            self.move(down);
+        } else if (mouse.button == .left) {
+            if (mouse.type != .press or mouse.row < 0) return;
+            const at: usize = @intCast(mouse.row);
+            if (at >= self.hits.len or !self.hover.targets[at].contains(mouse.col, mouse.row)) return;
+            _ = self.state.update(.{ .click = self.hits[at] });
+            try self.pick(ctx);
+        } else return;
         ctx.consumeAndRedraw();
         return;
     }
@@ -376,8 +373,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         const refusal = std.mem.eql(u8, note orelse "", picker.refused_note);
         const reserve: usize = if (refusal and room >= ctx.stringWidth(entry.id) + gap + short.len) gap + short.len else 0;
         const line = try picker_view.modelLine(ctx.arena, entry, widest, room - reserve, self.props.unicode);
-        paint(ctx, surface, lit.mark(facts, self.props.unicode), @intCast(y), mark_col, inset.end, Panel.quietOn(self.props.quiet, style));
-        paint(ctx, surface, line.text, @intCast(y), text_col, inset.end, style);
+        _ = cell_line.paint(ctx, surface, lit.mark(facts, self.props.unicode), mark_col, @intCast(y), Panel.quietOn(self.props.quiet, style), inset.end);
+        _ = cell_line.paint(ctx, surface, line.text, text_col, @intCast(y), style, inset.end);
         var marked = style;
         marked.bold = true;
         var spans = (fuzzy.Hit{ .score = 0, .marked = picked.marked }).spans();
@@ -385,7 +382,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             const stop = @min(span.start + span.len, line.id_shown);
             if (span.start >= stop) break;
             const column = @as(usize, text_col) + ctx.stringWidth(entry.id[0..span.start]);
-            if (column < inset.end) paint(ctx, surface, entry.id[span.start..stop], @intCast(y), @intCast(column), inset.end, marked);
+            if (column < inset.end) _ = cell_line.paint(ctx, surface, entry.id[span.start..stop], @intCast(column), @intCast(y), marked, inset.end);
         }
         if (note) |text| {
             var dim = style;
@@ -394,27 +391,14 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             const available = inset.end -| start;
             if (refusal and available < short.len) continue;
             const label = if (refusal and available < text.len) short else text;
-            if (start < inset.end) paint(ctx, surface, label, @intCast(y), @intCast(start), inset.end, dim);
+            if (start < inset.end) _ = cell_line.paint(ctx, surface, label, @intCast(start), @intCast(y), dim, inset.end);
         }
     }
     if (self.props.show_more and range.end < indices.items.len and size.height > 1) {
         const more = try std.fmt.allocPrint(ctx.arena, "{s} {d} more", .{ if (self.props.unicode) "↓" else "v", indices.items.len - range.end });
-        paint(ctx, surface, more, size.height - 1, @min(3, size.width), size.width, self.props.quiet);
+        _ = cell_line.paint(ctx, surface, more, @min(3, size.width), size.height - 1, self.props.quiet, size.width);
     }
     return surface;
-}
-
-fn paint(ctx: vxfw.DrawContext, surface: vxfw.Surface, text: []const u8, y: u16, start: u16, end: u16, style: vaxis.Style) void {
-    var x = start;
-    var iter = ctx.graphemeIterator(text);
-    while (iter.next()) |part| {
-        const bytes = part.bytes(text);
-        const width = ctx.stringWidth(bytes);
-        if (width > end - x) break;
-        if (width == 0) continue;
-        surface.writeCell(x, y, .{ .char = .{ .grapheme = bytes, .width = @intCast(width) }, .style = style });
-        x += @intCast(width);
-    }
 }
 
 const Fixture = struct {

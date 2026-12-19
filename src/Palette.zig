@@ -67,11 +67,10 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 }
             }
         },
-        .wheel_up, .wheel_down => {
-            shown.move(input.mouse.button == .wheel_down);
+        else => if (@import("widgets/pointer.zig").wheelDown(input.mouse.button)) |down| {
+            shown.move(down);
             ctx.redraw = true;
         },
-        else => {},
     }
 }
 
