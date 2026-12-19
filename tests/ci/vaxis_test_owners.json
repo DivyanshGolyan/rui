@@ -1,14 +1,14 @@
 {
-  "revision": "8c87094c9c068681311ba4dee4c01b3f3d18eac2",
+  "revision": "64680c79c0cad20d1ada5cbd0fc6f03091109699",
   "sources": {
     "Parser.zig": {
-      "sha256": "85a81e11039b547f106be9390efbff02862a6b8e820b43cdfe22358afca536a7",
+      "sha256": "c881663dad458d12ac1448c36643c71fbde11e10d20aa277c32544c2a4abcbd7",
       "tests": [
         "SUI-127 OSC 5522 transport accepts bounded frames and resumes ordinary input"
       ]
     },
     "vxfw/App.zig": {
-      "sha256": "02d136167909fa0aec8efa785b7f246961bbe5d7550bc9a6ff51daa1742d5b46",
+      "sha256": "6af03d270d107584226e555e0990e43e6e70e6b348d2870918e41c4478d6b105",
       "tests": [
         "SUI-128 OSC 5522 transport delivers copied frames only to the current App root"
       ]
@@ -20,7 +20,7 @@
       ]
     },
     "vxfw/clipboard/Read.zig": {
-      "sha256": "62708411f1e6aaf65dc8a6032ed25305ed426c1da35b135b02132d1387ada870",
+      "sha256": "72570b6b4a47a1feba10ff1942fbcff70c31f1fc0ed75cceacb4d6a837725077",
       "tests": [
         "SUI-117 OSC 5522 clipboard reads settle only the live transaction",
         "SUI-118 OSC 5522 clipboard reads keep data within their byte bounds",
