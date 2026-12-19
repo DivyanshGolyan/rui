@@ -340,6 +340,12 @@ pub const Ready = struct {
         stamps: [store_slice.max_count]u64 = undefined,
         bases: [store_slice.max_count]?u64 = undefined,
         len: u8 = 0,
+
+        pub fn of(stamps: []const u64) Targets {
+            var targets: Targets = .{ .len = @intCast(stamps.len) };
+            @memcpy(targets.stamps[0..stamps.len], stamps);
+            return targets;
+        }
     };
 
     pub const Queued = union(enum) {
