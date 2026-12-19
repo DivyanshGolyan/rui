@@ -24,6 +24,23 @@ pub fn fields(event: []const u8) ?[]const Field {
         .{ .path = "comment.user.type", .kind = .string, .values = &.{ "Bot", "Organization", "User" } },
         .{ .path = "comment.body", .kind = .string, .required = true },
     };
+    if (std.mem.eql(u8, event, "discussion")) return &.{
+        .{ .path = "action", .kind = .string, .required = true, .values = &.{ "answered", "category_changed", "closed", "edited", "locked", "unanswered", "unlocked" } },
+        .{ .path = "discussion.number", .kind = .integer, .required = true },
+        .{ .path = "discussion.title", .kind = .string, .required = true },
+        .{ .path = "discussion.state", .kind = .string, .required = true, .values = &.{ "closed", "converting", "locked", "open", "transferring" } },
+        .{ .path = "discussion.locked", .kind = .boolean, .required = true },
+        .{ .path = "discussion.answer_html_url", .kind = .string, .nullable = true, .required = true },
+        .{ .path = "discussion.body", .kind = .string, .required = true },
+        .{ .path = "discussion.category.name", .kind = .string, .required = true },
+    };
+    if (std.mem.eql(u8, event, "discussion_comment")) return &.{
+        .{ .path = "action", .kind = .string, .required = true, .values = &.{ "created", "deleted", "edited" } },
+        .{ .path = "comment.id", .kind = .integer, .required = true },
+        .{ .path = "comment.body", .kind = .string, .required = true },
+        .{ .path = "comment.user.login", .kind = .string },
+        .{ .path = "comment.parent_id", .kind = .integer, .nullable = true, .required = true },
+    };
     if (std.mem.eql(u8, event, "issue_comment")) return &.{
         .{ .path = "action", .kind = .string, .required = true, .values = &.{ "created", "deleted", "edited" } },
         .{ .path = "comment.id", .kind = .integer, .required = true },

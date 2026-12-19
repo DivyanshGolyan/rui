@@ -323,12 +323,16 @@ The timer holds one Active Capacity credit while it runs. If all credits are occ
 
 ### Watch GitHub activity
 
-Use `watch_github` with a GitHub.com URL to follow a pull request, issue, comment, workflow, run, job, check, commit, branch or repository.
+Use `watch_github` with a GitHub.com URL to follow a pull request, issue, Discussion, comment, workflow, run, job, check, commit, branch or repository.
 For example, to follow CI on the latest head of a pull request, pass this tool input.
 
 ```json
 {"url":"https://github.com/owner/repo/pull/42","only":["ci"]}
 ```
+
+For a standalone Discussion, use `{"url":"https://github.com/owner/repo/discussions/434"}`.
+The default watch reports changes to the Discussion, including its answer, category and lock, and new, edited or deleted comments and replies. Closing the Discussion ends the watch.
+Use `"only":["discussion_comment"]` to follow just the conversation. `comment.parent_id` is null for a top-level comment and the parent comment’s ID for a reply.
 
 The first observation establishes a baseline. An execution that has already completed returns its outcome immediately.
 In the foreground the first matching change ends the call. In the background changes arrive as Session input.

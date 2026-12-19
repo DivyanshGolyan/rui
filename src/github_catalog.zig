@@ -27,6 +27,7 @@ pub fn events(target: Target) []const Text {
     return switch (target) {
         .repository => &.{ "pull_request", "issues" },
         .pull_request => &.{ "pull_request", "pull_request_review", "pull_request_review_comment", "pull_request_review_thread", "issue_comment", "reaction", "check_run", "status", "workflow_run", "workflow_job" },
+        .discussion => &.{ "discussion", "discussion_comment" },
         .issue => &.{ "issues", "issue_comment", "reaction" },
         .comment => &.{ "issue_comment", "reaction" },
         .review_comment => &.{ "pull_request_review_comment", "pull_request_review_thread", "reaction" },
@@ -96,6 +97,9 @@ pub fn defaults(target: Target) Text {
         \\{"event":"pull_request_review_comment","match":{"action":"created"}},
         \\"pull_request_review_thread",
         ++ new_comment ++ "," ++ commit_ci ++ "]",
+        .discussion =>
+        \\["discussion","discussion_comment"]
+        ,
         .issue =>
         \\[{"event":"issues","match":{"action":["assigned","unassigned","edited","closed"]}},
         ++ new_comment ++ "]",

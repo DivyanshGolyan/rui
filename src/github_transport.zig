@@ -314,7 +314,38 @@ test "GitHub review thread pages send cursors as variables" {
     try std.testing.expectError(error.InvalidCursor, request.body(a));
 }
 
+const Forum = union(enum) {
+    state: Coordinates,
+    comments: struct { discussion: Coordinates, after: ?[]const u8 },
+    replies: struct { id: []const u8, after: []const u8 },
+
+    const Coordinates = struct { owner: []const u8, repo: []const u8, number: u31 };
+    const discussion = "($owner:String!, $repo:String!, $number:Int!";
+    const root = ") { repository(owner:$owner, name:$repo) { discussion(number:$number) { id number url ";
+    const page = "totalCount pageInfo { hasNextPage endCursor } nodes { id databaseId url body author { login } ";
+    const replies_page = page ++ "replyTo { databaseId } }";
+
+    fn body(self: Forum, allocator: std.mem.Allocator) ![]u8 {
+        return switch (self) {
+            .state => |key| std.json.Stringify.valueAlloc(allocator, .{
+                .query = "query DiscussionState" ++ discussion ++ root ++ "closed locked title body category { name } answer { url } } } }",
+                .variables = key,
+            }, .{}),
+            .comments => |request| std.json.Stringify.valueAlloc(allocator, .{
+                .query = "query DiscussionComments" ++ discussion ++ ", $after:String" ++ root ++
+                    "comments(first:25, after:$after) { " ++ page ++ "replies(first:3) { " ++ replies_page ++ " } } } } } }",
+                .variables = .{ .owner = request.discussion.owner, .repo = request.discussion.repo, .number = request.discussion.number, .after = request.after },
+            }, .{}),
+            .replies => |request| std.json.Stringify.valueAlloc(allocator, .{
+                .query = "query DiscussionReplies($id:ID!, $after:String!) { node(id:$id) { ... on DiscussionComment { id databaseId discussion { id } replies(first:25, after:$after) { " ++ replies_page ++ " } } } }",
+                .variables = request,
+            }, .{}),
+        };
+    }
+};
+
 pub const GraphqlRequest = union(enum) {
+    forum: Forum,
     review_threads: ReviewThreads,
     merge_queue: watch.PrKey,
     discussion: @import("github_discussion_request.zig").Request,
@@ -336,12 +367,13 @@ fn readGraphqlAt(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret
     try check(io, deadline, cancel);
     const body = switch (request) {
         .review_threads => |query| try query.body(allocator),
+        .forum => |query| try query.body(allocator),
         .merge_queue => |pr| try mergeQueueBody(allocator, pr),
         .discussion => |query| try query.body(allocator),
         .workflow_rollup => |query| try query.rollup.body(allocator, query.pr),
     };
     defer secrets.wipeAndFree(allocator, body, .fromByteUnits(1), @returnAddress());
-    if ((request == .workflow_rollup or request == .review_threads) and secret.bytes.len != 0 and std.mem.indexOf(u8, body, secret.bytes) != null) return error.InvalidResponse;
+    if ((request == .workflow_rollup or request == .review_threads or request == .forum) and secret.bytes.len != 0 and std.mem.indexOf(u8, body, secret.bytes) != null) return error.InvalidResponse;
     return send(allocator, io, secret, origin, "/graphql", .{ .graphql = body }, deadline, cancel, proxy);
 }
 
