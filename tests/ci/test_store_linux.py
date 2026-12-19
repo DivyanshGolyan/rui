@@ -150,3 +150,10 @@ class StoreLinuxTest(unittest.TestCase):
             for directory in dirs.values():
                 self.assertTrue(Path(directory).is_absolute() and directory.endswith('/'))
                 self.assertEqual(Path(directory).stat().st_mode & 0o777, 0o700)
+
+    def test_bench_refuses_a_server_not_sized_like_production(self):
+        self.assertIn('--innodb-buffer-pool-size=6G', linux.RDS_2_VCPU_8_GIB_SIZING)
+        linux.check_buffer_pool('6442450944\n')
+        for value in ('134217728', '100663296', '', '6442450944 6442450944'):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, '6 GiB'):
+                linux.check_buffer_pool(value)
