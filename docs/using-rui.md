@@ -74,6 +74,25 @@ Compare `start_ns` and `duration_ns` to see which intervals overlap. A switch ca
 
 The default limit is 256 MiB across participants. Oldest records go first. To choose another limit on empty history, run `rui profile enable --limit-mib 512` (1 to 4096 MiB). To keep existing history, choose **Off** or run `rui profile disable`. To erase history, disable recording and then run `rui profile clear`.
 
+### Record memory during terminal activity
+
+Use `rui profile enable --memory` before starting the terminal. This enables timings and adds a **separate 1 MiB limit** for memory history in `~/.rui-profile/memory.bin`, shared by participating terminals. The timing limit stays unchanged. Ordinary `enable` and Settings › On start timings alone when recording is off. The SDK recorder only records timings.
+
+```sh
+rui profile enable --memory
+rui profile status
+rui profile memory --last 100
+rui profile disable
+```
+
+`status` includes `memory_profile`. `profile memory` prints a `memory_status` line followed by memory records, newest batch last. `profile read` still prints only timings. `disable` stops both recordings and keeps their histories. `clear` clears both and preserves enabled modes. Use this version to disable or clear. Older binaries can read timings but cannot erase the memory file. An older disable or clear invalidates the memory recording. Its samples become inaccessible, and ordinary enable cannot resume it. Run this version’s `clear` to remove leftover history.
+
+Each memory row represents one active terminal writer batch. `trigger` names a timing in that batch, with priority for input and chat switches. `timing_records` counts the grouped timings. Use `participant` and `trigger_ns` to find the interaction in the timing history. An `attempt` links the Host reading to its own request, which may differ from the trigger. A random `host.lifetime` changes when the Host restarts. These labels contain no process or Session IDs.
+
+- On Linux, `linux_display_bytes` includes anonymous resident memory, resident shared memory and swap. `linux_swap_bytes` is already included. `linux_private_dirty_bytes` is a separate resident-page measure. On macOS, use `macos_phys_footprint_bytes`. An unavailable measurement is `null`.
+- The terminal samples itself on the existing writer after activity. The Host samples itself for verified local requests on intake workers. Discovery and protected controls skip sampling. A fresh reading delays that reply. In a Linux test with 60 fresh list requests, capture took 0.33 ms at the median and 0.54 ms at the 95th percentile. Costs vary with the machine and workload. Host samples can be reused for 250 ms across clients. `occupied`, `listing`, `indexing` and the cumulative `heap_release_attempts` count describe the last published execution wait boundary. A release counts a glibc trim call regardless of how many pages it returned.
+- Check `sampled_ns` and `sample_cost_ns` for time skew. The two processes are sampled separately. A brief peak can fall between readings, and an idle interval may have no samples. A missing `attempt` means no Host sample was requested in that batch. An attempt with `host` set to `null` means a request lacked a usable sample, for example from an older Host. Check `dropped` and `evicted` for additional gaps. These observations cannot identify which allocator owns a page.
+
 ## Chat info
 
 Click a conversation’s Session footer line to open the info panel above the input.

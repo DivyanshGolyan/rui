@@ -178,6 +178,8 @@ pub const Profile = union(enum) {
     disable,
     clear,
     read: usize,
+    memory: usize,
+    enable_memory,
     record,
 };
 
@@ -190,14 +192,17 @@ fn profile(args: []const []const u8) Profile {
         if (eql(u8, args[0], "enable")) return .{ .enable = null };
         if (eql(u8, args[0], "disable")) return .disable;
         if (eql(u8, args[0], "clear")) return .clear;
+        if (eql(u8, args[0], "memory")) return .{ .memory = 100 };
         if (eql(u8, args[0], "read")) return .{ .read = 100 };
     }
+    if (args.len == 2 and eql(u8, args[0], "enable") and eql(u8, args[1], "--memory")) return .enable_memory;
     if (args.len != 3) return .invalid;
     for (args[2]) |c| if (!std.ascii.isDigit(c)) return .invalid;
     const count = std.fmt.parseInt(usize, args[2], 10) catch return .invalid;
     if (count == 0) return .invalid;
     if (eql(u8, args[0], "enable") and eql(u8, args[1], "--limit-mib") and count <= 4096)
         return .{ .enable = @as(u64, count) * 1024 * 1024 };
+    if (eql(u8, args[0], "memory") and eql(u8, args[1], "--last") and count <= 100000) return .{ .memory = count };
     if (eql(u8, args[0], "read") and eql(u8, args[1], "--last") and count <= 100000)
         return .{ .read = count };
     return .invalid;
@@ -216,6 +221,10 @@ test "rui profile accepts only complete local operations with bounded sizes" {
         .{ .args = &.{"enable"}, .want = .{ .enable = null } },
         .{ .args = &.{ "enable", "--limit-mib", "1" }, .want = .{ .enable = 1048576 } },
         .{ .args = &.{ "enable", "--limit-mib", "4096" }, .want = .{ .enable = 4294967296 } },
+        .{ .args = &.{ "enable", "--memory" }, .want = .enable_memory },
+        .{ .args = &.{"memory"}, .want = .{ .memory = 100 } },
+        .{ .args = &.{ "memory", "--last", "100000" }, .want = .{ .memory = 100000 } },
+        .{ .args = &.{ "memory", "--last", "100001" }, .want = .invalid },
         .{ .args = &.{"read"}, .want = .{ .read = 100 } },
         .{ .args = &.{ "read", "--last", "100000" }, .want = .{ .read = 100000 } },
         .{ .args = &.{}, .want = .invalid },

@@ -917,10 +917,23 @@ pub const MessageRefusal = enum {
     skill_file_too_large,
     skill_text_invalid,
     model_not_allowed,
+};
 
-    fn needsDiagnostic(code: MessageRefusal) bool {
+const model_denial = "Rui could not send this Message: the recipient’s connection does not allow its selected model.";
+
+const StoredRefusal = enum(u8) {
+    unknown_session = 0,
+    session_archiving = 1,
+    session_importing = 2,
+    command_key_taken = 3,
+    diagnostic = 4,
+    skill_file_too_large = 5,
+    skill_text_invalid = 6,
+    pending_model_denial = 7,
+
+    fn needsDiagnostic(code: StoredRefusal) bool {
         return switch (code) {
-            .skill_file_unavailable, .skill_file_too_large, .skill_text_invalid => true,
+            .diagnostic, .skill_file_too_large, .skill_text_invalid => true,
             else => false,
         };
     }
@@ -932,9 +945,9 @@ fn messageOutcome(buffer: []u8, target: []const u8, reply: *const MessageAnswer)
         .unknown_session => unknownSession(buffer, target),
         .session_archiving => "Rui could not send this Message: the Session is archiving. Nothing was sent.",
         .session_importing => "Rui could not send this Message: the Session is importing an earlier conversation. Nothing was sent.",
-        .model_not_allowed => "Rui could not send this Message: the recipient’s connection does not allow its selected model. Nothing was sent.",
+        .pending_model_denial => model_denial ++ " Nothing was sent.",
         .command_key_taken => "Rui could not send this Message: its command key is already taken. Nothing was sent.",
-        .skill_file_unavailable, .skill_file_too_large, .skill_text_invalid => std.fmt.bufPrint(buffer, "{s} Nothing was sent.", .{reply.diagnostic.?}),
+        .diagnostic, .skill_file_too_large, .skill_text_invalid => std.fmt.bufPrint(buffer, "{s} Nothing was sent.", .{reply.diagnostic.?}),
     };
 }
 
@@ -969,8 +982,23 @@ const MessageAnswer = struct {
     pub const wire_tag = 2;
     request_id: u64,
     binding: MessageAction,
-    refusal: ?MessageRefusal,
-    diagnostic: ?[]const u8,
+    refusal: ?StoredRefusal = null,
+    diagnostic: ?[]const u8 = null,
+
+    fn init(binding: MessageAction, id: u64, refusal: ?MessageRefusal, captured: ?*const skills_domain.MessageCapture) MessageAnswer {
+        var answer: MessageAnswer = .{ .binding = binding, .request_id = id };
+        const reason = refusal orelse return answer;
+        answer.refusal = switch (reason) {
+            .model_not_allowed, .skill_file_unavailable => .diagnostic,
+            inline else => |code| @field(StoredRefusal, @tagName(code)),
+        };
+        answer.diagnostic = switch (reason) {
+            .model_not_allowed => model_denial,
+            .skill_file_unavailable, .skill_file_too_large, .skill_text_invalid => @import("../../excerpt.zig").bytePrefix(failedSkill(captured).?.bytes, 120),
+            else => null,
+        };
+        return answer;
+    }
 
     pub fn validate(self: MessageAnswer) !void {
         if (!validId(self.request_id) or !self.binding.valid()) return error.CorruptStore;
@@ -979,6 +1007,28 @@ const MessageAnswer = struct {
         if (self.diagnostic) |bytes| if (bytes.len > 120) return error.CorruptStore;
     }
 };
+
+test "format 177 Message replies carry model refusals as literal diagnostics and still read pending tag 7" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const binding: MessageAction = .{ .turn_id = 1, .parent_operation_id = 1, .action_id = 1 };
+    const one = "\x01" ++ (@as([7]u8, @splat(0)));
+    const prefix = "\x02" ++ one ++ one ++ one ++ one ++ "\x01";
+    const reason = MessageAnswer.init(binding, 1, .model_not_allowed, null);
+    const bytes = try codec.encode(arena.allocator(), &reason);
+    const literal = prefix ++ "\x04\x01" ++ [_]u8{ model_denial.len, 0, 0, 0 } ++ model_denial;
+    try std.testing.expectEqualSlices(u8, literal, bytes);
+    for ([_][]const u8{ bytes, prefix ++ "\x07\x00" }) |frame| {
+        const answer = try codec.decode(arena.allocator(), frame, MessageAnswer);
+        var buffer: [160]u8 = undefined;
+        try std.testing.expectEqualStrings(model_denial ++ " Nothing was sent.", try messageOutcome(&buffer, "aaaaaa", &answer));
+    }
+    inline for (.{ MessageRefusal.skill_file_unavailable, MessageRefusal.skill_file_too_large, MessageRefusal.skill_text_invalid }, 4..) |code, tag| {
+        const capture: skills_domain.MessageCapture = .{ .failed = .{ .skill = .{ .code = @field(@FieldType(skills_domain.MessageFailure, "code"), @tagName(code)), .bytes = "why" } } };
+        const skill_answer = MessageAnswer.init(binding, 1, code, &capture);
+        try std.testing.expectEqualSlices(u8, prefix ++ [_]u8{ tag, 1, 3, 0, 0, 0 } ++ "why", try codec.encode(arena.allocator(), &skill_answer));
+    }
+}
 
 fn admitAgentMessage(
     r: anytype,
@@ -1069,7 +1119,7 @@ pub const MessageDelivery = struct {
     }
 
     fn reply(self: *MessageDelivery, r: anytype, batch: transport.Batch, id: u64, refusal: ?MessageRefusal, captured: ?*const skills_domain.MessageCapture) !transport.Stage {
-        const value: MessageAnswer = .{ .binding = self.request.binding, .request_id = id, .refusal = refusal, .diagnostic = if (refusal != null and refusal.?.needsDiagnostic()) @import("../../excerpt.zig").bytePrefix(failedSkill(captured).?.bytes, 120) else null };
+        const value = MessageAnswer.init(self.request.binding, id, refusal, captured);
         try batch.reply(r, 0, .{ .small = .{ .bytes = try codec.encode(r.declarationArena(), &value) } });
         return .done;
     }

@@ -433,7 +433,7 @@ const Intake = struct {
                 consumed = try self.receiveEnvironment(bytes);
                 if (consumed == bytes.len) return;
             }
-            if (self.route == .configure or self.route == .message or self.route == .mcp_manage) {
+            if (self.route == .configure or self.route == .message or self.route == .mcp_manage or protocol.carriesValue(self.route.?.kind())) {
                 try self.input.appendSlice(self.owner.facts.allocator, bytes[consumed..]);
                 self.handOver(.receive);
             } else self.apply(try self.receive(bytes[consumed..]));
@@ -536,6 +536,9 @@ const Intake = struct {
                 },
                 .prepare => blk: {
                     try self.prepare();
+                    if (self.profile_id != 0 and self.header.profile_request.memory) {
+                        if (self.owner.lifecycle.sampleMemory()) |sample| self.reply.?.addMemory(self.profile_id, sample);
+                    }
                     break :blk .worked;
                 },
                 .fill => blk: {
@@ -585,10 +588,10 @@ const Intake = struct {
     fn deinit(self: *Intake) void {
         self.stopWorkers();
         self.lines.deinit();
-        for (self.exchanges.items) |exchange| {
-            exchange.apply(.retire);
-            while (!exchange.destroy())
-                self.facts.io.sleep(.fromMilliseconds(execution_turn.retained_cleanup_retry_ms), .awake) catch {};
+        while (true) {
+            self.retireExchanges(.workers_joined);
+            if (self.exchanges.items.len == 0) break;
+            self.facts.io.sleep(.fromMilliseconds(execution_turn.retained_cleanup_retry_ms), .awake) catch {};
         }
         self.exchanges.deinit(self.facts.allocator);
         self.polls.deinit(self.facts.allocator);
@@ -683,7 +686,7 @@ const Intake = struct {
             if (count < 0 and std.posix.errno(count) != .INTR) return error.IntakePollFailed;
             self.lines.service(self.polls.items[plan.lines_base..plan.lines_end], nowNs(self.facts.io) / std.time.ns_per_ms);
             self.serviceReady();
-            self.retireExchanges();
+            self.retireExchanges(.serving);
             self.lines.reap(nowNs(self.facts.io) / std.time.ns_per_ms);
             if (self.lines.takeCloses()) self.lifecycle.wakeDispatch();
             switch (intake_wait.Wait.after(.{
@@ -825,19 +828,23 @@ const Intake = struct {
         }
     }
 
-    fn retireExchanges(self: *Intake) void {
-        var index: usize = 0;
-        while (index < self.exchanges.items.len) {
-            const exchange = self.exchanges.items[index];
-            if (exchange.state == .retired) exchange.finishRetirement();
-            if (exchange.state != .closed) {
-                index += 1;
-                continue;
+    fn retireExchanges(self: *Intake, phase: enum { serving, workers_joined }) void {
+        var retained: usize = 0;
+        for (self.exchanges.items) |exchange| {
+            switch (phase) {
+                .serving => {
+                    if (exchange.state == .retired) exchange.finishRetirement();
+                    if (exchange.state == .closed and exchange.destroy()) continue;
+                },
+                .workers_joined => {
+                    exchange.apply(.retire);
+                    if (exchange.destroy()) continue;
+                },
             }
-            if (exchange.destroy()) {
-                _ = self.exchanges.orderedRemove(index);
-            } else index += 1;
+            self.exchanges.items[retained] = exchange;
+            retained += 1;
         }
+        self.exchanges.shrinkRetainingCapacity(retained);
     }
 
     fn acceptSocket(self: *Intake, listener: std.posix.fd_t) !std.posix.fd_t {
@@ -1060,6 +1067,7 @@ pub noinline fn serve(
     const endpoint = &serving.endpoint;
     try acquireLease(io, lease, endpoint, settings, mysql_url != null, socket_path);
     defer lease.release();
+    defer endpoint.releaseClaim();
     if (tuning.admitted_directory) |directory|
         try lease.paths.host_directory.set(directory)
     else
@@ -1087,7 +1095,7 @@ pub noinline fn serve(
     mcp_relist.catalog_storage = .{ .io = io, .directory = lease.paths.scratch.slice(), .action = 1, .catalog = true, .budget = .{ .used = &scratch_charge, .limit = scratch_limit_bytes } };
     defer mcp_relist.deinit();
     const storage = &serving.storage;
-    openStore(io, storage, lease, endpoint, served, &limits, mcp_servers.len != 0, mysql_url, instance, if (diagnostics) |*writer| writer else null) catch |err| {
+    openStoreForHost(io, storage, lease, served, &limits, mcp_servers.len != 0, mysql_url, instance, if (diagnostics) |*writer| writer else null) catch |err| {
         if (err == error.StoreIdentityMismatch) startup_failure = "store_identity_mismatch";
         return err;
     };
@@ -1136,30 +1144,12 @@ noinline fn acquireLease(
 ) !void {
     if (mysql) {
         endpoint.* = try claimEndpoint(io, settings.interface.dir.slice());
-        errdefer endpoint.retire() catch {};
+        errdefer endpoint.releaseClaim();
         return lease.acquireMysql(io, settings.interface.dir.slice(), socket_path);
     }
     lease.* = try platform.StoreLease.acquire(io, settings.store.sqlite.dir.slice());
     errdefer lease.release();
     if (!settings.interface.dir.anchored) try lease.paths.socket.set(socket_path);
-}
-
-noinline fn openStore(
-    io: std.Io,
-    storage: *store_module.Store,
-    lease: *platform.StoreLease,
-    endpoint: *host_endpoint.Endpoint,
-    served: *const providers.Providers,
-    limits: *const Limits,
-    has_mcp: bool,
-    mysql_url: ?*MysqlUrl,
-    instance: protocol.InstanceId,
-    diagnostics: ?*HostDiagnostics,
-) !void {
-    errdefer if (mysql_url != null) endpoint.retire() catch {};
-    try openStoreForHost(io, storage, lease, served, limits, has_mcp, mysql_url, instance, diagnostics);
-    if (mysql_url != null) return;
-    errdefer storage.close() catch {};
     endpoint.* = try claimEndpoint(io, std.fs.path.dirname(lease.paths.socket.slice()).?);
 }
 
@@ -1486,6 +1476,82 @@ const StartupMigration = struct {
 
 const TestParts = if (@import("builtin").is_test) @import("server_host_testing.zig").TestParts else void;
 const Fixture = if (@import("builtin").is_test) @import("server_host_testing.zig").Fixture else void;
+
+fn attemptStartup(root: []const u8, interface: ?[]const u8, kind: platform.Kind, tuning: Tuning) !void {
+    const settings = try std.testing.allocator.create(host_settings.Settings);
+    defer std.testing.allocator.destroy(settings);
+    settings.* = .{};
+    defer settings.deinit();
+    if (interface) |directory| {
+        settings.interface.dir.anchored = false;
+        try settings.interface.dir.text.set(directory);
+    }
+    if (kind == .mysql) {
+        settings.store = .{ .mysql = .{} };
+        var buffer: [256]u8 = undefined;
+        const url = try std.fmt.bufPrint(&buffer, "mysql://u:p@{s}/fixture.sock/db", .{root});
+        try settings.store.mysql.url.bytes.set(std.testing.allocator, url);
+    }
+    settings.providers.entries = .{ .codex = null, .chatgpt = null, .openai = null };
+    try host_settings.anchor(settings, root);
+    var reason: start_report.Failure = undefined;
+    const prepared = try host_settings.seal(settings, &reason);
+    var failure: ?start_report.Failure = null;
+    var lifetime: StartupLifetime = .{};
+    const connected: providers.Connected = .{};
+    try serve(std.testing.io, std.testing.allocator, root, prepared, &connected, tuning, &failure, &lifetime);
+}
+
+test "startup endpoint contention leaves SQLite unopened and its Store lease free" {
+    const io = std.testing.io;
+    for ([_]bool{ false, true }) |derived| {
+        var tmp = try @import("socket_fixture.zig").Directory.init();
+        defer tmp.cleanup();
+        const root = tmp.root[0..tmp.root_len];
+        var buffer: [platform.max_interface_directory_bytes]u8 = undefined;
+        const interface = if (derived) try platform.interfaceFor(root, &buffer) else root;
+        var holder = try claimEndpoint(io, interface);
+        defer holder.retire() catch unreachable;
+        var listener = try holder.listen(.{ .kernel_backlog = 1 });
+        defer listener.deinit(io);
+        try std.testing.expectError(error.RuntimeDirectoryInUse, attemptStartup(root, if (derived) null else interface, .sqlite, .{}));
+        var lease = try platform.StoreLease.acquire(io, root);
+        defer lease.release();
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "rui.sqlite3", .{}));
+    }
+}
+
+test "startup endpoint is reclaimable after MySQL refusal before Store open" {
+    const io = std.testing.io;
+    var tmp = try @import("socket_fixture.zig").Directory.init();
+    defer tmp.cleanup();
+    const root = tmp.root[0..tmp.root_len];
+    const too_long: [protocol.max_store_bytes + 1]u8 = @splat('x');
+    try std.testing.expectError(error.SettingsInvalid, attemptStartup(root, root, .mysql, .{ .admitted_directory = &too_long }));
+    try std.testing.expectEqual(host_endpoint.Occupancy.free, host_endpoint.occupancy(io, root));
+    var next = try claimEndpoint(io, root);
+    defer next.retire() catch unreachable;
+    var listener = try next.listen(.{ .kernel_backlog = 1 });
+    defer listener.deinit(io);
+    try std.testing.expectError(error.RuntimeDirectoryInUse, attemptStartup(root, root, .mysql, .{}));
+    try std.testing.expectEqual(host_endpoint.Occupancy.held, host_endpoint.occupancy(io, root));
+    try std.testing.expectEqual(std.Io.File.Kind.unix_domain_socket, (try tmp.dir.statFile(io, host_settings.socket_name, .{})).kind);
+}
+
+test "startup endpoint refusal on invalid SQLite database preserves the stale socket" {
+    const io = std.testing.io;
+    var tmp = try @import("socket_fixture.zig").Directory.init();
+    defer tmp.cleanup();
+    const root = tmp.root[0..tmp.root_len];
+    try tmp.dir.createDir(io, "rui.sqlite3", .fromMode(0o700));
+    var buffer: [std.Io.net.UnixAddress.max_len]u8 = undefined;
+    const address = try tmp.address(host_settings.socket_name, &buffer);
+    var listener = try address.listen(io, .{});
+    listener.deinit(io);
+    try std.testing.expectError(error.InvalidStoreDatabase, attemptStartup(root, root, .sqlite, .{}));
+    try std.testing.expectEqual(host_endpoint.Occupancy.free, host_endpoint.occupancy(io, root));
+    try std.testing.expectEqual(std.Io.File.Kind.unix_domain_socket, (try tmp.dir.statFile(io, host_settings.socket_name, .{})).kind);
+}
 
 test "migration notices reach the launcher while serve holds stderr custody" {
     var pipe: [2]c_int = undefined;
@@ -1897,6 +1963,8 @@ const HeaderReader = struct {
                 instance = try protocol.parseInstanceId(value);
             } else if (std.ascii.eqlIgnoreCase(name, profile_header.name)) {
                 profile_request.receive(value);
+            } else if (std.ascii.eqlIgnoreCase(name, @import("profile_memory.zig").header)) {
+                profile_request.memory = std.mem.eql(u8, value, "1");
             } else if (std.ascii.eqlIgnoreCase(name, "X-Rui-Test-Drop-Reply")) {
                 drop = if (std.mem.eql(u8, value, "before-admission"))
                     .before_admission
@@ -2952,12 +3020,59 @@ test "file-free retirement releases intake places before acceptance with occupie
             while (!try peer.reply.?.advance(peer.fd)) {}
             peer.state = .retired;
             if (service_workers) intake.serviceWorkers();
-            intake.retireExchanges();
+            intake.retireExchanges(.serving);
             try std.testing.expectEqual(@as(usize, 0), intake.exchanges.items.len);
             var byte: [1024]u8 = undefined;
             while (try std.posix.read(sockets[1], &byte) != 0) {}
         }
     }
+}
+
+test "intake teardown releases healthy peers before retrying retained scratch" {
+    const Probe = struct {
+        var failed: *Intake.Exchange = undefined;
+        var peer_fd: c_int = undefined;
+        var released = false;
+
+        fn sleep(_: ?*anyopaque, _: std.Io.Timeout) std.Io.Cancelable!void {
+            released = std.c.fcntl(peer_fd, std.c.F.GETFL) == -1;
+            failed.retained_scratch.?.resources.?.removal = .native;
+            failed.cleanup_retry_at = 0;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [platform.max_scratch_path_bytes]u8 = undefined;
+    var lease: platform.StoreLease = undefined;
+    lease.paths = .{};
+    try lease.paths.scratch.set(root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)]);
+    var vtable = std.testing.io.vtable.*;
+    vtable.sleep = Probe.sleep;
+    var host = Fixture{ .io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable }, .allocator = std.testing.allocator, .lease = &lease, .store = undefined };
+    var host_parts: TestParts = undefined;
+    host_parts.attach(&host, &lease);
+    var execution_state: execution_owner.Execution = undefined;
+    execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
+    var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
+    var intake = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), null, &replies);
+    intake.wake = try Intake.openIntakeWake();
+    {
+        defer intake.deinit();
+        for (0..2) |_| {
+            var sockets: [2]c_int = undefined;
+            try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sockets));
+            defer _ = std.c.close(sockets[1]);
+            try intake.accept(sockets[0]);
+        }
+        Probe.failed = intake.exchanges.items[0];
+        Probe.peer_fd = intake.exchanges.items[1].fd;
+        const file = try tmp.dir.createFile(host.io, "retained", .{ .read = true });
+        const budget: ScratchBudget = .{ .used = &host.scratch_used, .limit = 3 };
+        try std.testing.expect(budget.charge(3));
+        Probe.failed.retained_scratch = named_scratch.Owner.init(host.io, file, null, "retained", budget, 3, .injected_failure);
+    }
+    try std.testing.expect(Probe.released);
+    try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
 }
 
 test "retired ordinary capture still consumes its intake classification and resource place" {
@@ -3034,7 +3149,7 @@ test "retired ordinary capture still consumes its intake classification and reso
         try writeAll(host.io, sockets[1], "POST /v1/message HTTP/1.1\r\n");
         try std.testing.expectError(error.ClientCapacity, successor.read());
         intake.serviceWorkers();
-        intake.retireExchanges();
+        intake.retireExchanges(.serving);
         try std.testing.expectEqual(host.intake_capacity + 1, intake.exchanges.items.len);
         try std.testing.expectEqual(.retired, retained.state);
         try std.testing.expectEqual(@as(u64, 3), host.scratch_used.load(.acquire));
@@ -3285,7 +3400,7 @@ test "Host settings fields decide fenced MySQL shutdown once at the return bound
 
 test "blocked ingress file work leaves controls discovery and shutdown responsive with per-request profile timing" {
     const Probe = struct {
-        const Phase = enum { write, cleanup };
+        const Phase = enum { write, cleanup, action_publish, app_call_result, history_import_item };
         var entered = std.atomic.Value(bool).init(false);
         var released = std.atomic.Value(bool).init(false);
         var phase: Phase = .write;
@@ -3297,7 +3412,7 @@ test "blocked ingress file work leaves controls discovery and shutdown responsiv
         }
 
         fn operate(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
-            if (phase == .write and operation == .file_write_streaming) hold();
+            if (phase != .cleanup and operation == .file_write_streaming) hold();
             return std.testing.io.vtable.operate(userdata, operation);
         }
 
@@ -3452,7 +3567,15 @@ test "blocked ingress file work leaves controls discovery and shutdown responsiv
         };
         const upload = try address.connect(std.testing.io);
         defer upload.socket.close(std.testing.io);
-        try Probe.send(upload.socket.handle, "/v1/message", message, false);
+        const value = ",\"value\":\"" ++ @as([4097]u8, @splat('x')) ++ "\"}";
+        const prefix = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"store\":\"s\",\"kind\":\"";
+        const handle = "\",\"handle\":\"00000000000000000000000000000000\"";
+        switch (phase) {
+            .write, .cleanup => try Probe.send(upload.socket.handle, "/v1/message", message, false),
+            .action_publish => try Probe.send(upload.socket.handle, "/v1/action-publish", prefix ++ "action_publish" ++ handle ++ ",\"key\":\"publish\"" ++ value, false),
+            .app_call_result => try Probe.send(upload.socket.handle, "/v1/app-call-result", prefix ++ "app_call_result" ++ handle ++ ",\"outcome\":\"failed\"" ++ value, false),
+            .history_import_item => try Probe.send(upload.socket.handle, "/v1/history-import-item", prefix ++ "history_import_item\",\"session\":\"peer\",\"import_id\":\"1\",\"ordinal\":\"1\"" ++ value, false),
+        }
         const deadline = test_poll.after(std.testing.io, .fromSeconds(3));
         try test_poll.waitUntil(std.testing.io, deadline, &Probe.entered, test_poll.isSet);
         const sibling = try address.connect(std.testing.io);

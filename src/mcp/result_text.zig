@@ -124,6 +124,8 @@ pub fn render(sink: anytype, ended: Ended) !Code {
             if (code == .indeterminate) try out.writeAll("Outcome unknown: ");
             if (ended.ended == .oversized) {
                 try out.writeAll("Rui could not keep the complete answer from the MCP server. The retained prefix follows.");
+            } else if (answer.interruption) |cause| {
+                try out.print("HTTP {d} from MCP server {s} ended before the answer was complete ({s}). The retained prefix follows.", .{ answer.status, name, @errorName(cause) });
             } else {
                 try out.writeAll("The MCP connection closed before the answer was complete; the retained prefix follows.");
             }
@@ -202,6 +204,7 @@ test "an MCP call that is not run names its server, why, and the code for each r
 test "result_text classification covers every ending and certainty boundary" {
     const Case = struct { ending: Ending, code: Code, contains: []const u8 };
     const cases = [_]Case{
+        .{ .ending = .{ .truncated = .{ .bytes = "part", .id = 7, .status = 403, .extent = .cut, .interruption = error.ProtocolError } }, .code = .failed, .contains = "(ProtocolError). The retained prefix follows.\npart" },
         .{ .ending = .{ .not_sent = error.ConnectFailed }, .code = .spawn_failed, .contains = "Failed, not run" },
         .{ .ending = .{ .lost = error.NoAnswer }, .code = .indeterminate, .contains = "not retried" },
         .{ .ending = .{ .lost = error.TruncatedResponse }, .code = .indeterminate, .contains = "Outcome unknown" },

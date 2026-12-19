@@ -214,6 +214,11 @@ pub const Endpoint = struct {
         if (self.held) |*held| try held.clearSocket(self.io);
     }
 
+    pub fn releaseClaim(self: *Endpoint) void {
+        if (self.held) |*held| held.release(self.io);
+        self.held = null;
+    }
+
     pub fn retire(self: *Endpoint) !void {
         var held = self.held orelse return;
         self.held = null;

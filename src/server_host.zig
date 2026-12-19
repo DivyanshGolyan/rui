@@ -298,6 +298,7 @@ test "a Host that was asked to stop ends cleanly unless intake failed, and a fen
 }
 
 pub const Lifecycle = struct {
+    memory_profile: @import("profile_memory.zig").Host = .{},
     io: std.Io,
     lease: *platform.StoreLease,
     phase: std.atomic.Value(Phase) = .init(.open),
@@ -315,6 +316,14 @@ pub const Lifecycle = struct {
 
     pub fn init(io: std.Io, lease: *platform.StoreLease, paused: bool, intake_wake: ?std.posix.fd_t, store_redo: ?*const std.atomic.Value(bool)) Lifecycle {
         return .{ .io = io, .lease = lease, .turns_paused = .init(paused), .intake_wake = intake_wake, .store_redo = store_redo };
+    }
+
+    pub fn sampleMemory(self: *Lifecycle) ?@import("profile_memory.zig").HostSample {
+        return self.memory_profile.sample(self.io);
+    }
+
+    pub fn publishDispatch(self: *Lifecycle, state: @import("profile_memory.zig").Dispatch) void {
+        self.memory_profile.publish(state);
     }
 
     pub fn launchAllowed(self: *const Lifecycle) bool {

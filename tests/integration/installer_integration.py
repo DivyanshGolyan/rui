@@ -356,6 +356,36 @@ shutil.copyfile(source, args[args.index("-o") + 1])
         fake_rui.saved_work(self.home, 40)
         self.assertEqual(self.report(self.install("0.40.0")), [f"Updated Rui from 0.37.5 to 0.40.0. {KEPT}"])
 
+    def test_committed_wal_makes_the_old_header_inconclusive(self):
+        fake_rui.saved_work(self.home, 37)
+        database = fake_rui.saved_work(self.home, 40, unwritten=True)
+        self.addCleanup(database.close)
+        self.assertEqual(database.execute("PRAGMA user_version").fetchone(), (40,))
+        store = self.home / ".local/share/rui/store"
+        wal = store / "rui.sqlite3-wal"
+        self.assertGreater(wal.stat().st_size, 0)
+        before = {path: path.read_bytes() for path in store.iterdir()}
+        self.assertEqual(self.report(self.install("0.40.0"))[1:], [UNKNOWN_COMPATIBILITY, NEXT])
+        self.assertEqual({path: path.read_bytes() for path in store.iterdir()}, before)
+        self.assertEqual(database.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone(), (0, 0, 0))
+        self.assertEqual(wal.stat().st_size, 0)
+        self.assertEqual(self.report(self.install("0.40.0"))[1:], [])
+
+    def test_unreadable_store_files_make_compatibility_unknown(self):
+        fake_rui.saved_work(self.home, 37)
+        store = self.home / ".local/share/rui/store"
+        wal = store / "rui.sqlite3-wal"
+        wal.touch()
+        for path in (wal, store / "rui.sqlite3"):
+            with self.subTest(path=path.name):
+                path.chmod(0)
+                try:
+                    if os.access(path, os.R_OK):
+                        self.skipTest("this user can read mode 000 files")
+                    self.assertIn(UNKNOWN_COMPATIBILITY, self.report(self.install("0.40.0")))
+                finally:
+                    path.chmod(0o600)
+
     def test_unwritten_header_is_unknown_not_version_punctuation(self):
         self.report(self.install("0.37.5"))
         database = fake_rui.saved_work(self.home, 37, unwritten=True)

@@ -120,14 +120,24 @@ _rui_selected() {
     printf '%s\n%s\n' "$_rui_s" "$_rui_h"
 }
 
+_rui_wal_clear() {
+    [ ! -L "$1" ] || return 1
+    [ -e "$1" ] || return 0
+    [ -f "$1" ] && [ -r "$1" ] && [ ! -s "$1" ]
+}
+
 _rui_saved_format() {
     [ -n "$1" ] && [ -f "$1/rui.sqlite3" ] || return 0
     _rui_fallback=${2:-unknown}
-    if [ ! -s "$1/rui.sqlite3" ]; then printf '%s' "$_rui_fallback"; return 0; fi
+    _rui_wal=$1/rui.sqlite3-wal
+    if [ ! -s "$1/rui.sqlite3" ] || ! _rui_wal_clear "$_rui_wal"; then
+        printf '%s' "$_rui_fallback"
+        return 0
+    fi
     set -f
     set -- $(od -v -An -tu1 -N64 "$1/rui.sqlite3" 2>/dev/null)
     set +f
-    if [ $# != 64 ] || [ "$1 $2 $3 $4 $5 $6" != "83 81 76 105 116 101" ]; then
+    if ! _rui_wal_clear "$_rui_wal" || [ $# != 64 ] || [ "$1 $2 $3 $4 $5 $6" != "83 81 76 105 116 101" ]; then
         printf unknown
         return 0
     fi
