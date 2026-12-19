@@ -1641,7 +1641,7 @@ pub const Window = struct {
         var doc = self.foldDoc();
         var seconds: [duration_text.max_one_bytes]u8 = undefined;
         const duration: []const u8 = if (timed) duration_text.one(&seconds, tool_fold.stepSeconds(self.foldRows(), index)) else "";
-        const used = marker_cells + self.document.cellsBetween(start, end) + vaxis.gwidth.gwidth(suffix, layout.method) + duration.len;
+        const used = marker_cells + self.document.shownCells(start, end, .word) + vaxis.gwidth.gwidth(suffix, layout.method) + duration.len;
         const pad = @as(usize, layout.width) -| used;
         const fits = timed and pad >= 1 and pad <= fold_pad.len;
         const tail: []const []const u8 = if (fits) &.{ suffix, fold_pad[0..pad], duration } else &.{suffix};
@@ -3293,6 +3293,40 @@ test "feed_window steps fold matrix: rows agree at every width and open level, a
             }
         };
     }
+}
+
+test "feed_window grouped durations fit the visible heading and share the last column" {
+    const T = @import("TerminalText.zig");
+    var peer: viewport.Sized(256, true) = .{};
+    try peer.append(tool_fold.heading_marker ++ View.Mark.summary ++ View.peer_prefix ++ T.link_open ++ T.session_link ++ "9f8e7d" ++ T.link_end ++ "\x1b[4mRui" ++ T.link_close ++ View.Mark.reset ++ View.Mark.summary ++ View.Mark.sidenote ++ "08:00" ++ View.Mark.reset ++ "\n");
+    try peer.prepare();
+    var tool: viewport.Sized(256, true) = .{};
+    try tool.append(tool_fold.heading_marker ++ "Read\tfile\n");
+    try tool.prepare();
+    var window: Window = .{};
+    defer window.deinit();
+    try window.append(&.{
+        .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 },
+        .{ .key = .{ .position = 20 }, .text = Text.fromDocument(&peer), .tight = true, .at = 118, .joins_group = true },
+        .{ .key = .{ .position = 30 }, .text = Text.fromDocument(&tool), .tight = true, .at = 142, .joins_group = true },
+    });
+    try window.toggleGroup(.{ .position = 20 });
+    for ([_]u16{ 40, 35, 34 }) |width| for ([_]bool{ true, false }) |symbols| {
+        const presentation: Presentation = .{ .unicode = symbols };
+        _ = window.heightsWith(.{ .width = width, .method = .unicode }, presentation);
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var screen: TestScreen = .{};
+        try window.drawWith(.{ .first = 0 }, screen.window(width, 6), false, .{}, .{}, presentation, arena.allocator());
+        var storage: [128]u8 = undefined;
+        const received = screen.row(2, &storage);
+        try testing.expect(std.mem.endsWith(u8, received, if (width == 34) "Rui" else "18s"));
+        const sender = window.document.cellOffset(screen.screen.readCell(28, 2).?).?;
+        try testing.expectEqualStrings("9f8e7d", window.document.sessionAt(sender).?);
+        if (width >= 35) try testing.expectEqualStrings("s", screen.screen.readCell(width - 1, 2).?.char.grapheme);
+        try testing.expect(std.mem.endsWith(u8, screen.row(3, &storage), "24s"));
+        try testing.expectEqualStrings("s", screen.screen.readCell(width - 1, 3).?.char.grapheme);
+    };
 }
 
 test "feed_window grouped step rows lie in the feed column: durations end at its right edge and an open step draws the open heading band" {
