@@ -12,19 +12,20 @@ pub const StopSignals = struct {
     var writing: std.atomic.Value(u32) = .init(0);
 
     var previous: [signals.len]std.posix.Sigaction = undefined;
+    var previous_mask: std.posix.sigset_t = undefined;
 
     pub noinline fn install() void {
         var blocked = std.posix.sigemptyset();
         inline for (signals) |signal| std.posix.sigaddset(&blocked, signal);
-        var previous_mask: std.posix.sigset_t = undefined;
         std.posix.sigprocmask(std.posix.SIG.BLOCK, &blocked, &previous_mask);
-        defer std.posix.sigprocmask(std.posix.SIG.SETMASK, &previous_mask, null);
+        defer std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &blocked, null);
         asked.store(false, .release);
         const action: std.posix.Sigaction = .{ .handler = .{ .handler = handle }, .mask = std.posix.sigemptyset(), .flags = 0 };
         inline for (signals, 0..) |signal, i| std.posix.sigaction(signal, &action, &previous[i]);
     }
 
     pub noinline fn restore() void {
+        std.posix.sigprocmask(std.posix.SIG.SETMASK, &previous_mask, null);
         inline for (signals, 0..) |signal, i| std.posix.sigaction(signal, &previous[i], null);
     }
 
@@ -128,6 +129,35 @@ test "stdin lifetime arms one deadline across repeated stop requests" {
         lifetime.armShutdownDeadline();
         const remaining = std.c.alarm(0);
         if (remaining == 0 or remaining > 3) std.c._exit(3);
+        std.c._exit(0);
+    }
+    var status: c_int = 0;
+    try std.testing.expectEqual(pid, std.c.waitpid(pid, &status, 0));
+    try std.testing.expectEqual(@as(c_int, 0), status);
+}
+
+test "Host stop signals reach the handler despite an inherited signal mask and restore it on exit" {
+    const pid = std.c.fork();
+    try std.testing.expect(pid >= 0);
+    if (pid == 0) {
+        var inherited = std.posix.sigemptyset();
+        std.posix.sigaddset(&inherited, .USR1);
+        inline for (StopSignals.signals) |signal| std.posix.sigaddset(&inherited, signal);
+        std.posix.sigprocmask(std.posix.SIG.BLOCK, &inherited, null);
+
+        StopSignals.install();
+        inline for (StopSignals.signals) |signal| {
+            std.posix.raise(signal) catch std.c._exit(1);
+            if (!StopSignals.asked.swap(false, .acq_rel)) std.c._exit(2);
+        }
+        var mask: std.posix.sigset_t = undefined;
+        std.posix.sigprocmask(std.posix.SIG.BLOCK, null, &mask);
+        if (!std.posix.sigismember(&mask, .USR1)) std.c._exit(3);
+        StopSignals.restore();
+        std.posix.sigprocmask(std.posix.SIG.BLOCK, null, &mask);
+        inline for (StopSignals.signals) |signal| {
+            if (!std.posix.sigismember(&mask, signal)) std.c._exit(4);
+        }
         std.c._exit(0);
     }
     var status: c_int = 0;
