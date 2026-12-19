@@ -215,8 +215,11 @@ rui session unpin --session SESSION_REF
 
 ### Archive Sessions
 
-Archive a Session by entering `/archive` inside its chat, picking **Archive** in Chat info, or dragging the chat to **Archived**.
-Select **Archived** on the **+ New Session** row to find archived Sessions.
+Drag a chat row to **Archived**. The destination tab lights up and shows `>` when you start dragging. Dragging a selected row archives the selection. Dragging an unselected row leaves other selections alone. Both include the chats inside collapsed groups, just like **A**. Expand a group first to archive only its parent. Separately pinned branches stay separate.
+
+Press Esc to cancel a drag and keep your selection. If the group changes during the drag, check its contents and drag again. To archive just the open chat, use `/archive` or **Archive** in Chat info.
+
+Select **Archived** on the **+ New Session** row to find archived Sessions. Highlight one and press **R**, click **R Restore**, or drag it to **Chats**. Each restores only that chat.
 
 Archive keeps history, saved results, settings, and files.
 Opening an archived Session does not restore it.

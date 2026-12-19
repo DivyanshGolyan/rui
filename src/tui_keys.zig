@@ -35,8 +35,10 @@ pub const overview: keymap.Keymap(overview_view.Action) = .init(.{
 });
 
 pub fn selectionKey(state: *const overview_view.State, press: keymap.Press) ?overview_view.Action {
-    if (press != .text or press.text.len != 1 or state.archive != .active or overview_view.searchOpen(state)) return null;
+    if (press != .text or press.text.len != 1) return null;
     const key = std.ascii.toLower(press.text[0]);
+    if (state.archive == .archived) return if (key == 'r' and overview_view.restoreTarget(state) != null) .restore else null;
+    if (!state.markable()) return null;
     if (key == ' ' and state.selection() == .session) return .toggle_row;
     if (!state.hasMarks()) return null;
     return switch (key) {

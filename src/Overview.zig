@@ -992,9 +992,11 @@ fn appPointer(raw: *anyopaque, ctx: *vxfw.EventContext, held: GroupedList.Held) 
     } });
 }
 
-fn appPointerFree(raw: *anyopaque, ctx: *vxfw.EventContext) anyerror!void {
+fn appPointerFree(raw: *anyopaque, ctx: *vxfw.EventContext) anyerror!bool {
     const self: *Self = @ptrCast(@alignCast(raw));
+    const carrying = self.state.carrying();
     try self.carryPointer(ctx, .{ .over = null, .phase = .free });
+    return carrying;
 }
 
 fn carryPointer(self: *Self, ctx: *vxfw.EventContext, value: view.Pointer) !void {
@@ -1793,7 +1795,7 @@ fn drawBottom(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
         children[count] = footer.widget();
         count += 1;
     }
-    if (self.state.showsMarks()) {
+    if (view.showsActions(&self.state)) {
         const width = @import("widgets/RowInset.zig").contentWidth(ctx.max.width.?);
         const line = try view.selectionControls(ctx.arena, &self.state, width, self.caps);
         const rows = try ctx.arena.create([]const GroupedList.Row);
@@ -1877,7 +1879,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
         .caps = self.caps,
         .edge = card,
     });
-    self.app_screen.input = if (part == .whole or self.state.showsMarks()) self.bottomWidget() else self.settingsWidget();
+    self.app_screen.input = if (part == .whole or view.showsActions(&self.state)) self.bottomWidget() else self.settingsWidget();
     self.app_header.caps = self.caps;
     self.app_new_session.present(self.caps, card, scene.search_lit, !scene.chat_in_front);
     const header = try ctx.arena.create(vxfw.BoundedColumn);
@@ -6564,7 +6566,7 @@ test "a chat row pressed in the list and released on the Archived tab archives i
             }
         }
     };
-    const Release = enum { tab, outside };
+    const Release = enum { tab, outside, escape };
     for (std.enums.values(Release)) |released| {
         const on_tab = released == .tab;
         const rig = try openListed();
@@ -6575,6 +6577,7 @@ test "a chat row pressed in the list and released on the Archived tab archives i
         defer ctx.cmds.deinit(std.testing.allocator);
         const carried = shownRow(rig, 1);
         const other = shownRow(rig, 3);
+        if (released == .escape) try appClick(rig.overview, &ctx, .{ .mark = .{ .reference = carried, .range = false } });
         const press = try Find.cell(rig, arena.allocator(), 140, .{ .row = carried });
         try app_events.mouse(&ctx, press.frame, .{ .col = @intCast(press.col), .row = @intCast(press.row), .button = .left, .type = .press, .mods = .{} });
         try std.testing.expectEqualStrings(&carried, &rig.overview.state.carry.pressed.?.open);
@@ -6582,7 +6585,7 @@ test "a chat row pressed in the list and released on the Archived tab archives i
         try app_events.mouse(&ctx, away.frame, .{ .col = @intCast(away.col), .row = @intCast(away.row), .button = .left, .type = .drag, .mods = .{} });
         try std.testing.expect(rig.overview.state.carry.dragging());
         var release = switch (released) {
-            .tab => try Find.cell(rig, arena.allocator(), 140, .archived),
+            .tab, .escape => try Find.cell(rig, arena.allocator(), 140, .archived),
             .outside => try Find.cell(rig, arena.allocator(), 140, .{ .row = other }),
         };
         if (released == .outside) {
@@ -6596,6 +6599,11 @@ test "a chat row pressed in the list and released on the Archived tab archives i
             };
         }
         try app_events.mouse(&ctx, release.frame, .{ .col = @intCast(release.col), .row = @intCast(release.row), .button = .left, .type = .drag, .mods = .{} });
+        if (released == .escape) {
+            _ = try rig.press("\x1b[27u");
+            try std.testing.expect(rig.overview.state.marked(carried));
+            try std.testing.expect(!rig.overview.state.carrying());
+        }
         try app_events.mouse(&ctx, release.frame, .{ .col = @intCast(release.col), .row = @intCast(release.row), .button = .left, .type = .release, .mods = .{} });
         try std.testing.expect(!rig.overview.state.carry.dragging());
         try std.testing.expect(rig.overview.state.carry.pressed == null);

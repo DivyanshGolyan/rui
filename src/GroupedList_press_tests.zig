@@ -9,6 +9,7 @@ const widget_style = @import("widget_style.zig");
 const targets = [_]Target{
     .{ .mark = .{ .reference = "k7m2qx".*, .range = false } },
     .{ .mark = .{ .reference = "rhvzwc".*, .range = true } },
+    .{ .restore = "k7m2qx".* },
     .{ .bulk = .bulk_archive },
     .{ .bulk = .bulk_pin },
     .{ .bulk = .bulk_stop },
