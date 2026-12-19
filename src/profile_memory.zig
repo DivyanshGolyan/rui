@@ -75,7 +75,8 @@ pub const Host = struct {
     cached: HostSample = .{},
 
     pub fn publish(self: *Host, state: Dispatch) void {
-        self.dispatch.store(@bitCast(state), .monotonic);
+        const next: u64 = @bitCast(state);
+        if (self.dispatch.load(.monotonic) != next) self.dispatch.store(next, .monotonic);
     }
 
     pub fn sample(self: *Host, io: std.Io) ?HostSample {
@@ -117,7 +118,7 @@ pub const Record = extern struct {
             .timing_records = self.events,
             .terminal = self.terminal.fields(linux),
             .attempt = if (self.attempt != 0) try std.fmt.bufPrint(&attempt_buf, "{x}", .{self.attempt}) else null,
-            .host = if (self.host.lifetime != 0) .{ .lifetime = try std.fmt.bufPrint(&host_buf, "{x}", .{self.host.lifetime}), .memory = self.host.reading.fields(linux), .occupied = context.occupied, .listing = context.listing, .indexing = context.indexing, .heap_releases = context.releases } else null,
+            .host = if (self.host.lifetime != 0) .{ .lifetime = try std.fmt.bufPrint(&host_buf, "{x}", .{self.host.lifetime}), .memory = self.host.reading.fields(linux), .occupied = context.occupied, .listing = context.listing, .indexing = context.indexing, .heap_release_attempts = context.releases } else null,
         }, .{}, writer);
         try writer.writeByte('\n');
     }
