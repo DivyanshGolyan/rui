@@ -663,13 +663,15 @@ test "Running interrupted HTTP answers preserve deadline refusal and short frami
     defer freeTransport(transport);
     const body = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[]}}";
     for ([_]bool{ true, false }) |deadline| {
-        var script: Script = .{ .reply = if (deadline) "HTTP/1.1 403 Forbidden\r\nContent-Length: 99\r\n\r\n" else "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: 99\r\n\r\n" ++ body, .hold_reply = deadline };
+        var script: Script = .{ .reply = if (deadline) "HTTP/1.1 403 Forbidden\r\nContent-Length: 99\r\n\r\n" else "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: 99\r\n\r\n" ++ body, .gate_request = if (deadline) 1 else 0 };
         try script.start();
         defer script.stop();
         var running: Running = undefined;
         try running.start(std.testing.allocator, testInput(transport, script.port), 0);
         defer running.deinit();
         if (deadline) {
+            try waitForSend(&running, &script);
+            try std.testing.expect(script.sendGated(script.reply));
             for (0..1000) |_| {
                 try std.testing.expectEqual(null, running.poll(1));
                 if (running.channel.http.current.received != 0) break;

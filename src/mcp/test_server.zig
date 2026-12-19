@@ -146,7 +146,6 @@ fn serve(self: *Script, reply: []const u8) bool {
     }
     _ = self.requests.fetchAdd(1, .acq_rel);
     if (self.hold_reply) {
-        _ = sendAll(fd_, reply);
         var fds = [_]std.posix.pollfd{.{ .fd = fd_, .events = std.posix.POLL.IN, .revents = 0 }};
         if ((std.posix.poll(&fds, 10_000) catch 0) > 0) {
             var byte: [1]u8 = undefined;
