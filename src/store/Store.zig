@@ -130,7 +130,8 @@ pub const MailState = struct {
 };
 
 pub const Store = struct {
-    pub const Binder = *const fn (std.mem.Allocator, *Store, []const u8, ContentReference) anyerror!?skills_domain.MessageCapture;
+    pub const MailBinding = union(enum) { workspace_only, stored: ContentReference };
+    pub const Binder = *const fn (std.mem.Allocator, *Store, []const u8, MailBinding) anyerror!?skills_domain.MessageCapture;
     mail: struct {
         configure: *const fn (*Store, command_domain.Configure.Input, Faults) anyerror!void,
         submit_message: *const fn (*Store, command_domain.SubmitMessage.Input, Faults) anyerror!void,
