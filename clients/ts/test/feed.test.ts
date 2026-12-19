@@ -1,3 +1,4 @@
+import { WIRE_VERSION } from "../src/transport.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -296,7 +297,7 @@ test("interrupt remembers the last feed page target on its own handle", async ()
 			work: { actions: { stop: false, decide: null, interrupt: target } },
 		}));
 		assert.deepEqual(JSON.parse(build("store")).target, { session: "s", turn: "8", operation: "21" });
-		return Buffer.from(JSON.stringify({ answer: { status: "accepted" } }));
+		return Buffer.from(JSON.stringify({ version: WIRE_VERSION, type: "model_interruption_reply", answer: { status: "accepted", replayed: false, target: JSON.parse(build("store")).target } }));
 	} }, "s");
 	for await (const _entry of session.listActivity()) { }
 	await session.interrupt({ key: "feed-key" });

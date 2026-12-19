@@ -1,3 +1,4 @@
+import { contentDigest, field } from "./digest.ts";
 import { createHash } from "node:crypto";
 import { addAbortListener } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
@@ -261,19 +262,4 @@ export function recordDigest(spec: AppToolSpec): string {
 	field(hash, Buffer.of(restartLimit));
 	field(hash, wait);
 	return hash.digest("hex");
-}
-
-function contentDigest(value: string): Buffer {
-	const hash = createHash("sha256");
-	field(hash, "rui/content/v1");
-	hash.update(value, "utf8");
-	return hash.digest();
-}
-
-function field(hash: ReturnType<typeof createHash>, value: string | Buffer): void {
-	const bytes = typeof value === "string" ? Buffer.from(value, "utf8") : value;
-	const length = Buffer.alloc(8);
-	length.writeBigUInt64BE(BigInt(bytes.length));
-	hash.update(length);
-	hash.update(bytes);
 }

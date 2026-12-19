@@ -14,7 +14,7 @@ test("archive and unarchive use one durable intent route", async () => {
 			const body = JSON.parse(build("/store"));
 			bodies.push(body);
 			return Buffer.from(JSON.stringify({
-				answer: { status: "accepted", replayed: false, session: "k7m2qx", archived: body.archived },
+				version: WIRE_VERSION, type: "session_archive_reply", answer: { status: "accepted", replayed: false, session: "k7m2qx", archived: body.archived },
 				completion: { status: body.archived ? "pending" : "completed" },
 			}));
 		},
@@ -70,7 +70,7 @@ test("archival reaches an idle watcher only through the Host's nudge, and submit
 	const line = gatedPages(t.signal, async (path) => {
 		assert.equal(path, "/v1/control/session-archive");
 		archiveRequests++;
-		return Buffer.from(JSON.stringify({ answer: { status: "accepted", archived: true }, completion: { status: "completed" } }));
+		return Buffer.from(JSON.stringify({ version: WIRE_VERSION, type: "session_archive_reply", answer: { status: "accepted", replayed: false, session: "k7m2qx", archived: true }, completion: { status: "completed" } }));
 	});
 	const session = new Session(line.link, "k7m2qx");
 	const watch = session.watch({ signal: controller.signal });
@@ -99,7 +99,7 @@ test("archival reaches an idle watcher only through the Host's nudge, and submit
 
 test("an accepted archive reply still needs an available settlement status", async () => {
 	const session = new Session({ exchange: async () => Buffer.from(JSON.stringify({
-		answer: { status: "accepted", archived: true }, completion: { status: "unavailable" },
+		version: WIRE_VERSION, type: "session_archive_reply", answer: { status: "accepted", replayed: false, session: "k7m2qx", archived: true }, completion: { status: "unavailable" },
 	})) }, "k7m2qx");
 	await assert.rejects(session.archive(), (error: unknown) => error instanceof RuiRequestError && error.code === "invalid_response");
 });

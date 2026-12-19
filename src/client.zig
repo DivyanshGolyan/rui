@@ -2991,6 +2991,21 @@ const Capture = struct {
     published: bool = false,
     routing_published: bool = false,
 
+    fn removeOrphan(io: std.Io, parent: std.Io.Dir, candidate: []const u8) !void {
+        _ = parent.statFile(io, candidate, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        var buffer: [std.Io.Dir.max_name_bytes]u8 = undefined;
+        const companion = CaptureRouting.name(candidate, &buffer) catch |err| switch (err) {
+            error.NoSpaceLeft => return parent.deleteFile(io, candidate),
+        };
+        if (parent.statFile(io, companion, .{ .follow_symlinks = false })) |_| return error.RecordAlreadyExists else |err| switch (err) {
+            error.FileNotFound, error.NameTooLong => try parent.deleteFile(io, candidate),
+            else => return err,
+        }
+    }
+
     fn open(io: std.Io, record_path: []const u8, buffer: []u8) !Capture {
         const parent_path = std.fs.path.dirname(record_path) orelse ".";
         const final_name = std.fs.path.basename(record_path);
@@ -3022,10 +3037,7 @@ const Capture = struct {
         }
         var temporary_buffer: [std.Io.Dir.max_name_bytes]u8 = undefined;
         const temporary = try std.fmt.bufPrint(&temporary_buffer, ".{s}.capture.tmp", .{final_name});
-        parent.deleteFile(io, temporary) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        };
+        try removeOrphan(io, parent, temporary);
         const file = try parent.createFile(io, temporary, .{
             .read = true,
             .exclusive = true,
@@ -3061,12 +3073,10 @@ const Capture = struct {
         const name = try CaptureRouting.name(self.final_name.slice(), &name_buffer);
         var temporary_buffer: [std.Io.Dir.max_name_bytes]u8 = undefined;
         const temporary = try std.fmt.bufPrint(&temporary_buffer, ".{s}.routing.tmp", .{self.final_name.slice()});
-        for ([_][]const u8{ temporary, name }) |orphan| self.parent.deleteFile(self.io, orphan) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        };
+        try removeOrphan(self.io, self.parent, temporary);
+        try removeOrphan(self.io, self.parent, name);
         const file = try self.parent.createFile(self.io, temporary, .{ .exclusive = true, .permissions = .fromMode(0o600) });
-        defer self.parent.deleteFile(self.io, temporary) catch |err| switch (err) {
+        errdefer if (!self.routing_published) self.parent.deleteFile(self.io, temporary) catch |err| switch (err) {
             error.FileNotFound => {},
             else => @import("stderr.zig").diagnostic("rui: retained caller routing temporary after cleanup failure: {s}\n", .{@errorName(err)}),
         };
@@ -7618,6 +7628,50 @@ test "capture routing metadata rejects invalid, missing and public companions" {
     try tmp.dir.deleteFile(io, name);
     try std.testing.expectError(error.InvalidRequestRecord, openCaptured(io, .{ .generated = .{ .directory = root, .handle = key.slice() } }));
     try std.testing.expectError(error.InvalidRequestRecord, inspectCapturedRequest(io, root, key.slice()));
+}
+
+test "capture routing reclaims orphans at the capture lock name limit" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = try @import("socket_fixture.zig").Directory.init();
+    defer tmp.cleanup();
+    const root = tmp.root[0..tmp.root_len];
+    const name = "" ++ @as([255 - "..capture.lock".len]u8, @splat('x'));
+    const path = try std.fs.path.join(gpa, &.{ root, name });
+    defer gpa.free(path);
+    for ([_][]const u8{ "." ++ name ++ ".capture.tmp", "." ++ name ++ ".routing.tmp", name ++ ".routing" }) |orphan| {
+        try tmp.dir.writeFile(io, .{ .sub_path = orphan, .data = "orphan" });
+    }
+    var saved = try captureSessionStop(io, .{ .store = root, .session = "k7m2qx" }, .{ .explicit = .{ .record = path, .key = "stable" } });
+    saved.close(io);
+    var recovered = try openCaptured(io, .{ .explicit = .{ .store = root, .record = path, .kind = .session_stop } });
+    defer recovered.close(io);
+    try std.testing.expectEqualStrings(root, (try recovered.resolvePaths(io)).selector());
+}
+
+test "capture routing collisions preserve other explicit recovery records" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "job.routing", ".job.capture.tmp", ".job.routing.tmp" }) |name| {
+        var tmp = try @import("socket_fixture.zig").Directory.init();
+        defer tmp.cleanup();
+        const root = tmp.root[0..tmp.root_len];
+        const first = try std.fs.path.join(gpa, &.{ root, name });
+        defer gpa.free(first);
+        const second = try std.fs.path.join(gpa, &.{ root, "job" });
+        defer gpa.free(second);
+        var saved = try captureSessionStop(io, .{ .store = root, .session = "k7m2qx" }, .{ .explicit = .{ .record = first, .key = "stable" } });
+        saved.close(io);
+        const before = try tmp.dir.readFileAlloc(io, name, gpa, .limited(4096));
+        defer gpa.free(before);
+        try std.testing.expectError(error.RecordAlreadyExists, captureSessionStop(io, .{ .store = root, .session = "09azvw" }, .{ .explicit = .{ .record = second, .key = "different" } }));
+        const after = try tmp.dir.readFileAlloc(io, name, gpa, .limited(4096));
+        defer gpa.free(after);
+        try std.testing.expectEqualStrings(before, after);
+        var recovered = try openCaptured(io, .{ .explicit = .{ .store = root, .record = first, .kind = .session_stop } });
+        defer recovered.close(io);
+        try std.testing.expectEqualStrings(root, (try recovered.resolvePaths(io)).selector());
+    }
 }
 
 test "capture routing publication faults preserve request custody and never replace an existing pair" {

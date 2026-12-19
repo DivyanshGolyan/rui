@@ -68,7 +68,6 @@ belowFn: ?*const fn (u32, std.mem.Allocator) std.mem.Allocator.Error!List.Line =
 list: *vxfw.ListView = undefined,
 shown: List.Range = .{},
 shown_at: []const List.Span = &.{},
-shown_markable: bool = false,
 anchor: ?struct { target: Target, index: u32, row: i17 } = null,
 anchor_after_scroll: ?i16 = null,
 pointer_row: ?i16 = null,
@@ -158,11 +157,6 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 if (mouse.row >= span.row and mouse.row < span.row + span.height) {
                     if (span.target) |target| {
                         self.anchor = .{ .target = target, .index = self.shown.first + @as(u32, @intCast(offset)), .row = span.row };
-                        if (self.shown_markable and target == .open and mouse.type == .press and mouse.button == .left and !mouse.mods.alt and (mouse.mods.ctrl or mouse.mods.shift)) {
-                            const press = self.inner.on_press orelse return;
-                            ctx.consume_event = true;
-                            return press.pressed(press.userdata, ctx, .{ .mark = .{ .reference = target.open, .range = mouse.mods.shift } });
-                        }
                     }
                     break;
                 }
@@ -171,6 +165,11 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         else => {},
     }
     try self.inner.widget().handleEvent(ctx, input);
+}
+
+fn markTarget(target: Target, mouse: vaxis.Mouse) ?Target {
+    if (target != .open or !(mouse.mods.ctrl or mouse.mods.shift)) return null;
+    return .{ .mark = .{ .reference = target.open, .range = mouse.mods.shift } };
 }
 
 pub fn scrollReport(self: *Self) ?List.Scroll {
@@ -223,6 +222,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     self.inner.selected = self.props.selected;
     self.inner.kept = self.props.kept;
     self.inner.on_press = self.props.on_press;
+    self.inner.modifiedTargetFn = if (self.props.markable) markTarget else null;
     self.inner.on_pointer = self.props.on_pointer;
     self.inner.base_style = widget_style.of(self.props.caps, .{});
     const marked = widget_style.marked(self.props.caps, false);
@@ -258,7 +258,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     surface.widget = self.widget();
     self.shown = self.inner.shown;
     self.shown_at = self.inner.shown_at;
-    self.shown_markable = self.props.markable;
     if (self.shown.first < self.shown.end) if (self.props.restore_state) |state| overview_view.rememberTop(state, self.shown.first);
     if (self.anchor_after_scroll) |pointer_row| {
         self.anchor_after_scroll = null;
@@ -1089,4 +1088,65 @@ test "upgrade list draws the saved origin while the highlight stays offscreen" {
         try std.testing.expectEqual(numbered(0), state.selection().session);
         try std.testing.expectEqual(numbered(6), view.saveView(&state, 0).top.?.reference);
     }
+}
+
+test "GroupedList rendered presses preserve row gestures across markers and pinned tails" {
+    const Gesture = enum { ctrl, shift, plain, alt, right };
+    const Source = struct {
+        fn count(_: *const anyopaque, first: u32) u32 {
+            return 20 -| first;
+        }
+        fn marker(_: u32, _: std.mem.Allocator) std.mem.Allocator.Error!List.Line {
+            return &.{.{ .text = "more" }};
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = alloc, .cmds = .empty };
+    const tail: vxfw.Text = .{ .text = "Settings" };
+    const fold: Target = .{ .fold = .{ .reference = numbered(0), .folded = true } };
+    var data: [20]Row = undefined;
+    for (&data, 0..) |*row, i| row.* = .{ .segments = &.{.{ .text = "row", .style = .{} }}, .date = i % 2 == 0, .target = .{ .open = numbered(i) }, .alternate_target = .settings, .regions = &.{.{ .start = 0, .end = 2, .target = fold }} };
+    const rows: []const Row = &data;
+    var source: Rows = .of(&rows);
+    source.countFromFn = Source.count;
+    const layouts = [_]struct { selected: u32, above: bool, below: bool }{
+        .{ .selected = 0, .above = false, .below = false },
+        .{ .selected = 10, .above = true, .below = true },
+        .{ .selected = 19, .above = true, .below = false },
+        .{ .selected = 0, .above = false, .below = true },
+    };
+    for ([_]bool{ false, true }) |pinned| for (layouts) |layout| {
+        var presses: Pressed = .{};
+        var list: Self = .{ .props = .{ .rows = source, .selected = layout.selected, .markable = true, .on_press = presses.press(), .tail = if (pinned) .{ .widget = tail.widget(), .rows = 1 } else null }, .aboveFn = Source.marker, .belowFn = Source.marker };
+        const height: u16 = if (layout.above or layout.below) 8 else 32;
+        const frame = try list.widget().draw(.{ .arena = alloc, .cell_arena = alloc, .min = .{}, .max = .{ .width = 12, .height = height + @as(u16, @intFromBool(pinned)) }, .cell_size = .{} });
+        try std.testing.expectEqual(layout.above, list.shown.first > 0);
+        try std.testing.expectEqual(layout.below, list.shown.end < rows.len);
+        for (0..height) |y| for ([_]i16{ 5, 2, 12 }) |x| for (std.enums.values(Gesture)) |gesture| {
+            var mouse = leftPress(x, @intCast(y)).mouse;
+            mouse.mods.ctrl = gesture == .ctrl;
+            mouse.mods.shift = gesture == .shift;
+            mouse.mods.alt = gesture == .alt;
+            if (gesture == .right) mouse.button = .right;
+            const expected: ?Target = for (list.shown_at) |span| {
+                if (span.row != y or x >= 12) continue;
+                const target = span.target.?;
+                break switch (gesture) {
+                    .ctrl, .shift => .{ .mark = .{ .reference = target.open, .range = gesture == .shift } },
+                    .plain => if (x == 2) fold else target,
+                    .alt, .right => .settings,
+                };
+            } else null;
+            presses.count = 0;
+            events.consume_event = false;
+            try @import("testing/app_events.zig").mouse(&events, frame, mouse);
+            try std.testing.expectEqual(expected != null, events.consume_event);
+            mouse.type = .release;
+            try @import("testing/app_events.zig").mouse(&events, frame, mouse);
+            try std.testing.expectEqual(@as(usize, @intFromBool(expected != null)), presses.count);
+            if (expected) |target| try std.testing.expectEqualDeep(target, presses.targets[0]);
+        };
+    };
 }
