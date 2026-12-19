@@ -368,7 +368,7 @@ pub fn measureForTesting(db: *Store, meter: anytype, pair: protocol.Pair, hook: 
     try meter.stop(.discoverResults);
     meter.start();
     _ = try db.queue().run(heldBindingHeld, db.bind(), .{ pair.to, arena.allocator() });
-    try meter.stop(.heldReference);
+    try meter.stop(.heldBinding);
     meter.start();
     try std.testing.expectEqual(.empty, try db.queue().write(drainResultHeld, db.bind(), .{ pair.to, null, core.Faults{} }));
     try meter.stop(.drainResult);
