@@ -3328,6 +3328,10 @@ pub const Lane = struct {
         return Store.settleForObservation(lane, .queue_observation, @ptrCast(@alignCast(follow)));
     }
 
+    pub fn forgetEmptyMail(lane: *Lane) void {
+        lane.shard.forgetEmptyMail();
+    }
+
     pub fn emptyMail(lane: *Lane) ?*std.EnumSet(Shard.MailIndex) {
         const self = lane.host;
         std.debug.assert(self.queue().owned());

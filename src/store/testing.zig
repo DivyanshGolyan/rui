@@ -674,7 +674,7 @@ pub fn exec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
     if (comptime editsEffort(sql)) try forgetEffort(storage);
     if (comptime !std.mem.startsWith(u8, sql, "SELECT")) {
         storage.mailState().generation = null;
-        storage.testingLane().shard.forgetEmptyMail();
+        storage.testingLane().forgetEmptyMail();
         try rederiveHeads(storage);
     }
 }
