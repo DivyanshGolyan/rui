@@ -1,6 +1,7 @@
 //! Zig: the segfault handler always asks for the alternate stack, and Zig's own `signal_stack_size`
 //! keeps one in static TLS, which glibc zeroes for every thread.
 const std = @import("std");
+const os = @import("os");
 
 const size: usize = if (std.options.enable_segfault_handler) 1 << 18 else 0;
 
@@ -25,7 +26,22 @@ pub fn spawn(config: std.Thread.SpawnConfig, comptime function: anytype, args: a
         else => error.Unexpected,
     };
     errdefer if (stack.len != 0) std.posix.munmap(stack);
-    return std.Thread.spawn(config, Entry.run, .{ stack, args });
+    var sized = config;
+    sized.stack_size = stackSizeFor(config.stack_size, staticTlsBytes());
+    return std.Thread.spawn(sized, Entry.run, .{ stack, args });
+}
+
+// glibc: static TLS is carved out of the requested thread stack, so the request must include it.
+fn stackSizeFor(requested: usize, tls: usize) usize {
+    return requested + tls;
+}
+
+fn staticTlsBytes() usize {
+    if (comptime !os.glibc_static_tls) return 0;
+    for (std.posix.getSelfPhdrs()) |phdr| {
+        if (phdr.type == .TLS) return std.mem.alignForward(usize, @intCast(phdr.memsz), std.heap.pageSize()) + @as(usize, @intCast(phdr.@"align"));
+    }
+    return 0;
 }
 
 fn map() std.posix.MMapError!Stack {
@@ -45,3 +61,31 @@ fn release(stack: Stack) void {
         std.debug.panic("sigaltstack release failed: {t} (size {d})", .{ err, stack.len });
     std.posix.munmap(stack);
 }
+
+test "signal_stack spawn gives the thread its requested stack beside glibc static TLS" {
+    if (comptime !os.glibc_static_tls) return error.SkipZigTest;
+    try std.testing.expect(staticTlsBytes() > 0);
+    var probe: Probe = .{};
+    const thread = try spawn(.{ .stack_size = Probe.requested }, Probe.run, .{&probe});
+    thread.join();
+    try std.testing.expect(probe.done);
+}
+
+const Probe = struct {
+    const requested = 512 << 10;
+
+    done: bool = false,
+
+    fn run(self: *Probe) void {
+        self.touch();
+    }
+
+    noinline fn touch(self: *Probe) void {
+        var frame: [requested - (64 << 10)]u8 = undefined;
+        const first: *volatile u8 = &frame[0];
+        const last: *volatile u8 = &frame[frame.len - 1];
+        first.* = 1;
+        last.* = 2;
+        self.done = true;
+    }
+};

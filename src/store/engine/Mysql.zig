@@ -428,7 +428,7 @@ pub fn fits(self: *Mysql, comptime S: type, args: *const S.Args, now: i64, may_s
     const room = self.state.connection.batchRoom() -| if (self.state.begin == .pending) begin_sql.len else 0;
     if (comptime prepared.eligible(S)) {
         const s = self.state;
-        const preparing = prepared.For(S).preparing(s.generation, &s.prepares_building);
+        const preparing = prepared.For(S).preparing(s.lane, s.generation, &s.prepares_building);
         if (!(preparing and cannotPrepare(s)) and try prepared.length(S, args, bound, &s.connection, preparing) <= room) return true;
     }
     return (may_stream and self.state.connection.batchLen() == 0) or n + 1 <= room;
@@ -531,7 +531,7 @@ pub fn bind(self: *Mysql, comptime S: type, args: *const S.Args, now: i64) Failu
     const s = self.state;
     const entry = s.entries_bound;
     if (comptime prepared.eligible(S)) {
-        const preparing = prepared.For(S).preparing(s.generation, &s.prepares_building);
+        const preparing = prepared.For(S).preparing(s.lane, s.generation, &s.prepares_building);
         if (!(preparing and cannotPrepare(s)) and
             try prepared.length(S, args, bound, &s.connection, preparing) <= s.connection.batchRoom())
         {
@@ -642,7 +642,7 @@ fn sendMessage(self: *Mysql) Failure!void {
         self.state.countGroupBytes(self.state.connection.batchLen());
         if (metrics.enabled and self.state.commit_result != 0) self.state.ticket_probe.mark(self.state.io, .commit_sent_ns);
         self.state.connection.sendBatch() catch return self.lost();
-        self.state.prepares_building.sent(&self.state.prepares_reading, self.state.generation);
+        self.state.prepares_building.sent(&self.state.prepares_reading, self.state.lane, self.state.generation);
         if (self.state.inline_commit == .buffered) self.state.inline_commit = .sent;
         if (is_test and self.state.inline_commit == .sent and self.state.testing_drop == .after_commit) {
             self.state.testing_drop = .none;
@@ -1061,7 +1061,7 @@ fn sendAgain(self: *Mysql, reads: ?[]const u8, assignments: ?[]const u8) Failure
     const set = assignments orelse return self.lost();
     if (set.len + prepared.tailPrepareLength(text) + text.len > s.connection.batchRoom()) return self.lost();
     if (set.len != 0) @memcpy(s.connection.quietStatement(set.len), set);
-    prepared.prepareTail(&s.connection, text, s.generation);
+    prepared.prepareTail(&s.connection, text, s.lane, s.generation);
     s.prepare_due = s.prepares_reading.leads(s.entries_ended);
     s.connection.batch().writeAll(text) catch return self.lost();
     s.connection.sendBatch() catch return self.lost();

@@ -21,9 +21,9 @@ pub fn init(self: *Self, io: std.Io, environ: *std.process.Environ.Map) !*Attent
     errdefer stop_signals.restore(&self.previous, .all);
     self.app = try .init(io, std.heap.page_allocator, environ, &self.output.buffer);
     if (!@import("builtin").is_test) {
-        self.output.tty = &self.app.tty.tty_writer;
+        self.output.attach(io, &self.app.tty.output);
         if (environ.get("HOME")) |home| timing.start(io, home) catch @import("stderr.zig").diagnosticBytes("rui: performance recording unavailable. Check rui profile status.\n");
-        stall.start(environ, self.output.tty);
+        stall.start(environ);
     }
     self.attention = .{ .vx = &self.app.vx, .out = self.app.tty.writer(), .output = if (@import("builtin").is_test) null else &self.output };
     return &self.attention;
@@ -40,11 +40,7 @@ pub fn deinit(self: *Self, ended: anyerror!void) anyerror!void {
 
 fn finishOutput(self: *Self, ended: anyerror!void) anyerror!void {
     self.output.stop();
-    const failure = self.output.failure orelse return ended;
-    self.output.tty.err = failure;
-    const classified = self.app.terminalWriteError(error.WriteFailed);
-    try ended;
-    if (!self.app.terminal_disconnected) return classified;
+    return self.app.finishOutput(ended, self.output.failure);
 }
 
 pub fn run(self: *Self, root: vaxis.vxfw.Widget, options: vaxis.vxfw.App.Options) !void {
@@ -65,8 +61,8 @@ pub fn detached(store: []const u8, opened: ?[]const u8, action: ?u64) void {
 const Output = struct {
     const capacity = 1024 * 1024;
     buffer: [4096]u8 = undefined,
-    tty: *std.Io.File.Writer = undefined,
-    original: *const std.Io.Writer.VTable = undefined,
+    io: std.Io = undefined,
+    tty: *vaxis.TerminalOutput = undefined,
     storage: []u8 = &.{},
     queue: std.Io.Queue(u8) = undefined,
     thread: ?std.Thread = null,
@@ -74,6 +70,12 @@ const Output = struct {
     failure: ?std.Io.File.Writer.Error = null,
     transfer: terminal.ImageTransfer = .{},
     mutex: std.Io.Mutex = .init,
+
+    fn attach(self: *Output, io: std.Io, tty: *vaxis.TerminalOutput) void {
+        self.io = io;
+        self.tty = tty;
+        tty.route(null, stall.beginWrite);
+    }
 
     fn watch(self: *Output, options: *vaxis.vxfw.App.Options) void {
         self.wake = options.wake;
@@ -86,9 +88,9 @@ const Output = struct {
     fn onWake(raw: *anyopaque, ctx: *vaxis.vxfw.EventContext) !void {
         const self: *Output = @ptrCast(@alignCast(raw));
         if (self.thread != null) {
-            self.mutex.lockUncancelable(self.tty.io);
+            self.mutex.lockUncancelable(self.io);
             const failed = self.failure != null;
-            self.mutex.unlock(self.tty.io);
+            self.mutex.unlock(self.io);
             if (failed) {
                 ctx.quit = true;
                 return;
@@ -104,17 +106,16 @@ const Output = struct {
         errdefer std.heap.page_allocator.free(self.storage);
         self.queue = .init(self.storage);
         self.thread = try @import("signal_stack.zig").spawn(.{}, pump, .{self});
-        self.original = self.tty.interface.vtable;
-        self.tty.interface.vtable = &.{ .drain = drain };
+        self.tty.route(.{ .context = self, .enqueue = send }, stall.beginWrite);
     }
 
     fn stop(self: *Output) void {
         const thread = self.thread orelse return;
         const prior = stall.mark(.write);
         defer _ = stall.mark(prior);
-        self.queue.close(self.tty.io);
+        self.queue.close(self.io);
         thread.join();
-        self.tty.interface.vtable = self.original;
+        self.tty.route(null, stall.beginWrite);
         self.thread = null;
         std.heap.page_allocator.free(self.storage);
     }
@@ -122,50 +123,34 @@ const Output = struct {
     fn pump(self: *Output) void {
         var chunk: [16384]u8 = undefined;
         while (true) {
-            const n = self.queue.getUncancelable(self.tty.io, &chunk, 1) catch return;
+            const n = self.queue.getUncancelable(self.io, &chunk, 1) catch return;
             const writing = timing.begin();
-            self.tty.file.writeStreamingAll(self.tty.io, chunk[0..n]) catch |err| {
-                self.mutex.lockUncancelable(self.tty.io);
+            self.tty.writeAll(chunk[0..n]) catch |err| {
+                self.mutex.lockUncancelable(self.io);
                 self.failure = err;
-                self.mutex.unlock(self.tty.io);
-                self.queue.close(self.tty.io);
-                if (self.wake) |wake| wake.signal.notify(self.tty.io);
+                self.mutex.unlock(self.io);
+                self.queue.close(self.io);
+                if (self.wake) |wake| wake.signal.notify(self.io);
                 return;
             };
-            self.mutex.lockUncancelable(self.tty.io);
+            self.mutex.lockUncancelable(self.io);
             const frame = self.transfer.sent(n);
-            self.mutex.unlock(self.tty.io);
+            self.mutex.unlock(self.io);
             frames.wrote(writing, frame);
         }
     }
 
-    fn send(self: *Output, bytes: []const u8) std.Io.Writer.Error!void {
-        if (bytes.len == 0) return;
+    fn send(raw: *anyopaque, bytes: []const u8) std.Io.File.Writer.Error!void {
+        const self: *Output = @ptrCast(@alignCast(raw));
         const frame = frames.take();
         if (frame.pending()) {
-            self.mutex.lockUncancelable(self.tty.io);
+            self.mutex.lockUncancelable(self.io);
             if (!self.transfer.track(frame)) timing.drop(1);
-            self.mutex.unlock(self.tty.io);
+            self.mutex.unlock(self.io);
         }
-        const n = self.queue.putUncancelable(self.tty.io, bytes, bytes.len) catch 0;
-        if (n != bytes.len) {
-            self.tty.err = self.failure;
-            return error.WriteFailed;
-        }
+        const n = self.queue.putUncancelable(self.io, bytes, bytes.len) catch 0;
+        if (n != bytes.len) return self.failure.?;
         self.transfer.queued(n);
-    }
-
-    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-        const prior = stall.mark(.write);
-        defer _ = stall.mark(prior);
-        const buffer: *[4096]u8 = w.buffer[0..4096];
-        const self: *Output = @alignCast(@fieldParentPtr("buffer", buffer));
-        try self.send(w.buffered());
-        w.end = 0;
-        for (data[0 .. data.len - 1]) |bytes| try self.send(bytes);
-        const pattern = data[data.len - 1];
-        if (pattern.len != 0) for (0..splat) |_| try self.send(pattern);
-        return std.Io.Writer.countSplat(data, splat);
     }
 };
 
@@ -261,27 +246,17 @@ pub const Images = struct {
 
     pub fn uploading(self: Images) bool {
         const output = self.output orelse return false;
-        output.mutex.lockUncancelable(output.tty.io);
-        defer output.mutex.unlock(output.tty.io);
+        output.mutex.lockUncancelable(output.io);
+        defer output.mutex.unlock(output.io);
         return output.failure == null and output.transfer.pending();
     }
 
     pub fn uploadEncoded(self: Images, encoded: []const u8, width: u16, height: u16) !vaxis.Image {
         if (!self.vx.caps.kitty_graphics) return error.NoGraphicsCapability;
         if (self.output) |output| try output.start();
-        const image = try self.transmit(encoded, width, height);
+        const image = try self.vx.transmitPreEncodedImage(self.out, encoded, width, height, .png);
         if (self.output) |output| output.transfer.imageQueued();
         return image;
-    }
-
-    fn transmit(self: Images, encoded: []const u8, width: u16, height: u16) !vaxis.Image {
-        const full_kitty_chunk = 4096;
-        if (encoded.len != full_kitty_chunk) return self.vx.transmitPreEncodedImage(self.out, encoded, width, height, .png);
-        const id = self.vx.next_img_id;
-        self.vx.next_img_id += 1;
-        try self.out.print("\x1b_Gf=100,s={d},v={d},i={d};{s}\x1b\\", .{ width, height, id, encoded });
-        try self.out.flush();
-        return .init(id, width, height);
     }
 
     pub fn forget(self: Images, id: u32) void {
@@ -520,16 +495,16 @@ test "Mermaid terminal upload drains before redraw, deletion and terminal reset"
     const file = try tmp.dir.createFile(t.io, "terminal", .{ .read = true });
     defer file.close(t.io);
     var output: Output = .{};
-    var tty = file.writerStreaming(t.io, &output.buffer);
-    output.tty = &tty;
-    const w = &tty.interface;
+    var tty = vaxis.TerminalOutput.init(file, t.io, &output.buffer);
+    output.attach(t.io, &tty);
+    const w = tty.writer();
     var environment: std.process.Environ.Map = .init(t.allocator);
     defer environment.deinit();
     var vx = try vaxis.init(t.io, t.allocator, &environment, .{});
     defer vx.deinit(t.allocator, w);
     vx.caps.kitty_graphics = true;
     const images: Images = .{ .vx = &vx, .out = w, .output = &output };
-    const payload = try t.allocator.alloc(u8, 350000);
+    const payload = try t.allocator.alloc(u8, Output.capacity + 4);
     defer t.allocator.free(payload);
     @memset(payload, 'A');
     try w.writeAll("before");
@@ -542,7 +517,7 @@ test "Mermaid terminal upload drains before redraw, deletion and terminal reset"
     output.stop();
     try w.writeAll("reset");
     try w.flush();
-    const bytes = try t.allocator.alloc(u8, payload.len + 4096);
+    const bytes = try t.allocator.alloc(u8, payload.len + 8192);
     defer t.allocator.free(bytes);
     const sent = bytes[0..try file.readPositionalAll(t.io, bytes, 0)];
     try t.expect(std.mem.startsWith(u8, sent, "before\x1b_Gf=100,"));
@@ -575,26 +550,30 @@ test "Mermaid terminal writer wakes an idle app and reports a failed final frame
     for (std.enums.values(Observation)) |observed| {
         Sink.fail.reset();
         var app: Self = .{};
-        app.app.terminal_disconnected = false;
+        var env: std.process.Environ.Map = .init(t.allocator);
+        defer env.deinit();
+        var buffer: [4096]u8 = undefined;
+        app.app = try .init(t.io, t.allocator, &env, &buffer);
+        defer app.app.deinit();
         var wake: vaxis.vxfw.App.Wake = .{};
-        var tty = std.Io.File.stdout().writerStreaming(io, &app.output.buffer);
-        app.output.tty = &tty;
+        var tty = vaxis.TerminalOutput.init(.stdout(), io, &app.output.buffer);
+        app.output.attach(io, &tty);
         var options: vaxis.vxfw.App.Options = .{ .wake = .{ .signal = &wake, .userdata = &app, .callback = Sink.notified } };
         app.output.watch(&options);
         const listener = options.wake.?;
         try app.output.start();
         defer app.output.stop();
         defer Sink.fail.set(t.io);
-        try tty.interface.writeAll("last frame");
-        try tty.interface.flush();
+        try tty.writer().writeAll("last frame");
+        try tty.writer().flush();
         try t.expect(!wake.activity.isSet());
         Sink.fail.set(t.io);
         if (observed == .idle or observed == .producer) {
             try wake.activity.waitTimeout(t.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
             if (observed == .producer) {
-                try tty.interface.writeAll("next frame");
-                try t.expectError(error.WriteFailed, tty.interface.flush());
-                try t.expect(tty.err != null and tty.err.? == error.InputOutput);
+                try tty.writer().writeAll("next frame");
+                try t.expectError(error.WriteFailed, tty.writer().flush());
+                try t.expectEqual(error.InputOutput, app.output.failure.?);
             } else {
                 var ctx: vaxis.vxfw.EventContext = undefined;
                 ctx.quit = false;
@@ -607,7 +586,7 @@ test "Mermaid terminal writer wakes an idle app and reports a failed final frame
         } else {
             try t.expectError(error.WriteFailed, app.finishOutput({}));
         }
-        try t.expect(tty.err != null and tty.err.? == error.InputOutput);
+        try t.expectEqual(error.InputOutput, app.output.failure.?);
     }
 }
 
@@ -618,11 +597,11 @@ test "TUI profile observes direct and pumped writes without a hang observer" {
     const file = try tmp.dir.createFile(t.io, "terminal", .{});
     defer file.close(t.io);
     var output: Output = .{};
-    var tty = file.writerStreaming(t.io, &output.buffer);
-    output.tty = &tty;
+    var tty = vaxis.TerminalOutput.init(file, t.io, &output.buffer);
+    output.attach(t.io, &tty);
     var environment: std.process.Environ.Map = .init(t.allocator);
     defer environment.deinit();
-    stall.start(&environment, &tty);
+    stall.start(&environment);
     defer stall.stop();
     timing.testStart();
     defer timing.testStop();
@@ -633,8 +612,8 @@ test "TUI profile observes direct and pumped writes without a hang observer" {
         defer output.stop();
         frames.routed(timing.begin(), true);
         frames.drew(timing.begin());
-        try tty.interface.writeAll("redraw");
-        try tty.interface.flush();
+        try tty.writer().writeAll("redraw");
+        try tty.writer().flush();
         output.stop();
         try t.expectEqual(count, timing.testCount(.input_to_write));
     }

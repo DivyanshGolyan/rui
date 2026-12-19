@@ -43,8 +43,7 @@ const Observer = struct {
 
 threadlocal var active: ?*Observer = null;
 
-pub fn start(environ: *std.process.Environ.Map, tty: *std.Io.File.Writer) void {
-    tty.interface.vtable = &.{ .drain = drain, .sendFile = std.Io.File.Writer.sendFile };
+pub fn start(environ: *std.process.Environ.Map) void {
     const home = environ.get("HOME") orelse return;
     if (!std.fs.path.isAbsolute(home) or active != null) return;
     const observer = std.heap.page_allocator.create(Observer) catch return;
@@ -73,15 +72,19 @@ pub fn mark(phase: Phase) Phase {
     return previous.phase;
 }
 
-fn drain(writer: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-    const prior = mark(.write);
-    defer _ = mark(prior);
-    const writing = timing.begin();
-    const buffered = writer.end;
-    const n = try std.Io.File.Writer.drain(writer, data, splat);
-    if (n != 0 or writer.end < buffered) frames.wrote(writing, frames.take());
-    return n;
+pub fn beginWrite(queued: bool) Write {
+    return .{ .prior = mark(.write), .writing = if (queued) 0 else timing.begin() };
 }
+
+const Write = struct {
+    prior: Phase,
+    writing: u64,
+
+    pub fn finish(self: Write, wrote: bool) void {
+        defer _ = mark(self.prior);
+        if (wrote) frames.wrote(self.writing, frames.take());
+    }
+};
 
 const Detector = struct {
     last: Progress = .{ .phase = .idle },
