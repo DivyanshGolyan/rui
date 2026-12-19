@@ -84,6 +84,7 @@ pub fn answerPrefix(self: *const Call) reply.Answer {
 pub fn advance(self: *Call) Error!?reply.Answer {
     return switch (try self.current.advance()) {
         .waiting => null,
+        .interrupted => |answer| answer,
         .failed, .answered => self.current.answerEvidence(.complete),
     };
 }

@@ -84,7 +84,11 @@ fn outcomeEvidence(ending: result_text.Ending, code: result_text.Code) @import("
         .not_sent => .{ .primary = .{ .cause = .{ .tool = .disconnected }, .effect = .excluded } },
         .lost => .{ .primary = .{ .cause = .{ .tool = .disconnected }, .effect = .possible } },
         .timed_out => |timeout| .{ .primary = .{ .cause = .{ .transport = .timeout }, .effect = if (timeout.sent) .possible else .excluded } },
-        .outcome, .truncated, .oversized => .{
+        .truncated => |answer| .{
+            .primary = .{ .cause = if (answer.interruption) |cause| .{ .transport = if (cause == error.Timeout) .timeout else .connection } else .unknown, .effect = if (code == .indeterminate) .possible else .answered },
+            .capture = .partial,
+        },
+        .outcome, .oversized => .{
             .primary = .{ .cause = if (code == .cancelled) .interrupted else .unknown, .effect = if (code == .indeterminate) .possible else .answered },
             .capture = if (ending == .outcome) .unknown else .partial,
         },
@@ -92,6 +96,10 @@ fn outcomeEvidence(ending: result_text.Ending, code: result_text.Code) @import("
 }
 
 test "Action diagnostics distinguish unsent MCP calls from lost replies" {
+    const partial = outcomeEvidence(.{ .truncated = .{ .bytes = "", .id = 7, .status = 403, .extent = .cut, .interruption = error.Timeout } }, .failed);
+    try std.testing.expectEqual(.answered, partial.primary.effect);
+    try std.testing.expectEqual(.timeout, partial.primary.cause.transport);
+    try std.testing.expectEqual(.partial, partial.capture);
     const before = outcomeEvidence(.{ .not_sent = error.ConnectFailed }, .spawn_failed);
     try std.testing.expectEqual(.excluded, before.primary.effect);
     const after = outcomeEvidence(.{ .lost = error.ConnectionResetByPeer }, .indeterminate);

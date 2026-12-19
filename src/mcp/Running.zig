@@ -214,6 +214,10 @@ pub fn step(self: *Running, now_ms: u64, trigger: Trigger) Step {
     const cause: Cause = if (trigger == .stop) .stop else if (now_ms >= self.deadline_ms) .timeout else .arrival;
     switch (self.channel) {
         .http => |*http| {
+            if (cause == .timeout and self.task == null) {
+                const prefix = http.current.interrupted(error.Timeout) catch return self.finishReply(http.answerPrefix(), .oversized);
+                if (prefix) |evidence| return self.finishReply(evidence, .truncated);
+            }
             if (cause != .arrival) return self.deliveryLoss(cause, http.requestSent(), error.ConnectionLost);
             const may_send = trigger == .write or self.task != null;
             if (!may_send and !http.launched()) return .waiting;
@@ -221,7 +225,12 @@ pub fn step(self: *Running, now_ms: u64, trigger: Trigger) Step {
                 self.finishReply(http.answerPrefix(), .oversized)
             else
                 self.deliveryLoss(.arrival, http.requestSent(), err);
-            return if (answer) |evidence| self.finishReply(evidence, .complete) else .waiting;
+            const evidence = answer orelse return .waiting;
+            if (evidence.interruption) |err| {
+                if (self.task != null) return self.deliveryLoss(.arrival, http.requestSent(), err);
+                return self.finishReply(evidence, .truncated);
+            }
+            return self.finishReply(evidence, .complete);
         },
         .stdio => |stream| {
             if (stream.connection.take(stream.id)) |completion| return self.stdioCompletion(completion, if (cause == .stop) .stop else .arrival);
@@ -633,4 +642,51 @@ test "MCP large HTTP requests cannot overdraw shared scratch and return it on sh
         try std.testing.expectEqual(arguments.len, used.load(.acquire));
     }
     try std.testing.expectEqual(0, used.load(.acquire));
+}
+
+test "Running keeps interrupted HTTP task polls retryable" {
+    const transport = try testTransport();
+    defer freeTransport(transport);
+    var script: Script = .{ .reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 99\r\n\r\n{}" };
+    try script.start();
+    defer script.stop();
+    var input = testInput(transport, script.port);
+    input.request = .{ .task = .{ .method = .get, .task_id = "t-1" } };
+    var running: Running = undefined;
+    try running.start(std.testing.allocator, input, 0);
+    defer running.deinit();
+    try std.testing.expect((try drive(&running)).ended == .lost);
+}
+
+test "Running interrupted HTTP answers preserve deadline refusal and short framing" {
+    const transport = try testTransport();
+    defer freeTransport(transport);
+    const body = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[]}}";
+    for ([_]bool{ true, false }) |deadline| {
+        var script: Script = .{ .reply = if (deadline) "HTTP/1.1 403 Forbidden\r\nContent-Length: 99\r\n\r\n" else "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: 99\r\n\r\n" ++ body, .hold_reply = deadline };
+        try script.start();
+        defer script.stop();
+        var running: Running = undefined;
+        try running.start(std.testing.allocator, testInput(transport, script.port), 0);
+        defer running.deinit();
+        if (deadline) {
+            for (0..1000) |_| {
+                try std.testing.expectEqual(null, running.poll(1));
+                if (running.channel.http.current.received != 0) break;
+                transport.wait(10);
+            } else return error.NoHead;
+            const ended = running.poll(running.deadlineMs()).?.ended;
+            try std.testing.expectEqual(result_text.Code.failed, result_text.classify(ended));
+            try std.testing.expectEqual(403, ended.truncated.status);
+            try std.testing.expectEqual(error.Timeout, ended.truncated.interruption.?);
+        } else {
+            const ended = (try drive(&running)).ended;
+            try std.testing.expect(ended == .truncated);
+            try std.testing.expect(ended.truncated.interruption != null);
+            try std.testing.expectEqual(502, ended.truncated.status);
+            try std.testing.expectEqualStrings(body, ended.truncated.bytes);
+            try std.testing.expectEqual(.cut, ended.truncated.extent);
+            try std.testing.expectEqual(result_text.Code.succeeded, result_text.classify(ended));
+        }
+    }
 }

@@ -20,6 +20,7 @@ pub const Outcome = union(enum) {
     waiting,
     answered: reply.Message,
     failed: Failed,
+    interrupted: reply.Answer,
 };
 
 pub const Failed = struct {
@@ -76,6 +77,15 @@ pub fn answerEvidence(self: *const Request, extent: reply.Extent) reply.Answer {
     };
 }
 
+pub fn interrupted(self: *Request, cause: anyerror) error{AnswerTooLarge}!?reply.Answer {
+    if (self.exchange.takeHead()) |head| self.takeHead(head);
+    if (self.reading == .head) return null;
+    try self.seal();
+    var answer = self.answerEvidence(.cut);
+    answer.interruption = cause;
+    return answer;
+}
+
 pub fn advance(self: *Request) Error!Outcome {
     return self.advanceInner() catch |err| {
         self.seal() catch return error.AnswerTooLarge;
@@ -115,7 +125,11 @@ fn advanceInner(self: *Request) Error!Outcome {
     while (self.pending == null) {
         const next = self.exchange.advance();
         if (self.pending != null) break;
-        switch (try next) {
+        const event = next catch |err| {
+            if (err == error.AnswerTooLarge) return err;
+            return .{ .interrupted = try self.interrupted(err) orelse return err };
+        };
+        switch (event) {
             .waiting => return .waiting,
             .head => |head| self.takeHead(head),
             .body => unreachable,
@@ -132,7 +146,7 @@ fn evidence(self: *const Request) []const u8 {
     return capture.progress().prefix;
 }
 
-fn seal(self: *Request) Error!void {
+fn seal(self: *Request) error{AnswerTooLarge}!void {
     const capture = self.capture orelse return;
     _ = capture.finish() catch return error.AnswerTooLarge;
 }

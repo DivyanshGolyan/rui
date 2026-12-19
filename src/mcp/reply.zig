@@ -371,6 +371,7 @@ pub const Answer = struct {
     status: u16 = 200,
     format: ?Body = .json,
     extent: Extent = .complete,
+    interruption: ?anyerror = null,
 };
 
 pub fn classify(outcome: CallOutcome) Code {
