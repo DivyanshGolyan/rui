@@ -14,6 +14,7 @@ from host_process import WaitTimeout, dispose_all, screen_fixture_root, stop_pro
 from human_cli_fixture import (
     chat_content_row,
     draining,
+    explain_unsettled,
     footer_click,
     conversation_text,
     keyed_frame,
@@ -95,7 +96,10 @@ class Chrome:
 
     def await_release(self, master):
         capture = terminal_capture(master)
-        fixture.wait_for(draining(master, lambda: capture.settled == self.fence), "chat settled after held read")
+        try:
+            fixture.wait_for(draining(master, lambda: capture.settled == self.fence), "chat settled after held read")
+        except WaitTimeout as error:
+            raise AssertionError(f"{error}; held report: {explain_unsettled(master, capture, self.fence)}") from error
 
     def session(self, permission="bypass", model="gpt-6-sol"):
         flags = ("--reasoning-effort", "high") if model == "gpt-6.1-terra" else ()
