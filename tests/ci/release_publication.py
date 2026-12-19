@@ -9,6 +9,8 @@ from urllib.parse import quote
 
 from git_command import git
 
+PLATFORMS = json.loads((Path(__file__).resolve().parents[2] / "release/platforms.json").read_text())
+
 
 def gh(*args, input=None, output=None):
     command = ["gh", *map(str, args)]
@@ -46,12 +48,10 @@ def expected_assets(version):
     if not re.fullmatch(r"0\.[0-9]+\.[0-9]+", version):
         raise SystemExit(f"invalid release version: {version}")
     return {
-        *(f"rui-{version}-{platform}.tar.gz"
-          for platform in ("linux-x86_64", "linux-arm64", "darwin-arm64")),
-        *(f"rui-{version}-linux-{arch}-debug.tar.gz" for arch in ("x86_64", "arm64")),
+        *(f"rui-{version}-{platform}.tar.gz" for platform in PLATFORMS),
+        *(f"rui-{version}-{platform}-debug.tar.gz" for platform, target in PLATFORMS.items() if target["os"] == "linux"),
         f"rui-{version}.tgz",
-        *(f"rui-{platform}-{version}.tgz"
-          for platform in ("linux-x64", "linux-arm64", "darwin-arm64")),
+        *(f"rui-{target['os']}-{target['cpu']}-{version}.tgz" for target in PLATFORMS.values()),
         "SHA256SUMS", "install.sh",
     }
 

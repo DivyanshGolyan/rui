@@ -1,0 +1,5 @@
+{
+  "linux-x86_64": {"os": "linux", "cpu": "x64", "uname": ["Linux/x86_64"]},
+  "linux-arm64": {"os": "linux", "cpu": "arm64", "uname": ["Linux/aarch64", "Linux/arm64"]},
+  "darwin-arm64": {"os": "darwin", "cpu": "arm64", "uname": ["Darwin/arm64"]}
+}
