@@ -280,6 +280,22 @@ class TerminalProcessTest(unittest.TestCase):
                     self.assertFalse(composer_empty(screen, 1))
         self.assertFalse(composer_empty("   + New chat\n     Settings", 0))
 
+    def test_empty_composer_checks_the_whole_wrapped_command(self):
+        from terminal_screen import composer_drawing, composer_empty, composer_text, shown
+
+        leaf = "t" * 52 + 'xgws80mk/spaced store"'
+        command = '/setup --store "/tmp/rui-human-cli.' + leaf
+        rows = ['/setup --store', '"/tmp/rui-human-cli.', leaf, '']
+        for prefix in ("", "Chats".ljust(40) + "│ "):
+            with self.subTest(prefix=prefix):
+                screen = "\n".join(prefix + row for row in composer_drawing(78, rows))
+                self.assertTrue(shown(command, composer_text(screen)))
+                self.assertFalse(shown(command + "x", composer_text(screen)))
+                self.assertFalse(composer_empty(screen, 4))
+                self.assertFalse(composer_empty(screen, 5))
+                empty = "\n".join(prefix + row for row in composer_drawing(78, [""]))
+                self.assertTrue(composer_empty(empty, 1))
+
     def test_command_frame_waits_past_placeholder_for_typed_command_and_reply(self):
         from human_cli_fixture import command_frame
         from types import SimpleNamespace
