@@ -108,7 +108,8 @@ const SupersedingControl = action_domain.SupersedingControl;
 const ValidatedOutput = model_settlement_domain.ValidatedOutput;
 const Queue = @import("queue.zig").Queue;
 const Syncer = @import("syncer.zig").Syncer;
-pub const Ticket = @import("syncer.zig").Ticket;
+const Serial = @import("syncer.zig").Serial;
+pub const Ticket = struct { lane: u8, serial: Serial };
 pub const TicketTiming = @import("ticket_timing.zig").Publication;
 pub const TicketState = enum {
     durable,
@@ -179,10 +180,11 @@ pub const Store = struct {
     pub fn initKindForTesting(self: *Store, io: std.Io, tag: Kind) !void {
         comptime std.debug.assert(@import("builtin").is_test);
         self.* = .{ .mail = undefined, .io = io, .selector = .{}, .changes = try createRing() };
-        self.testingLane().* = .{ .host = self, .engine = switch (tag) {
+        const lane = self.testingLane();
+        lane.* = .{ .host = self, .engine = switch (tag) {
             .mysql => .{ .mysql = undefined },
             .sqlite => .{ .sqlite = undefined },
-        } };
+        }, .syncer = laneSyncer(lane, io) };
     }
 
     pub fn deinitKindForTesting(self: *Store) void {
@@ -294,7 +296,7 @@ pub const Store = struct {
             try stored_selector.set(opened.publicSelector(selector));
             self.* = .{ .mail = mail, .io = io, .selector = stored_selector, .changes = try createRing() };
             const first = self.bind();
-            first.* = .{ .host = self, .engine = opened };
+            first.* = .{ .host = self, .engine = opened, .syncer = laneSyncer(first, io) };
             break :transfer first;
         };
         errdefer destroyRing(self.changes);
@@ -305,8 +307,7 @@ pub const Store = struct {
         owned.ids = .{ .next = undefined };
         owned.served = options.served;
         self.queue().* = .init(io, Lane.batch);
-        owned.syncer = .init(io, .{ .context = self, .durable = landedDurable, .failed = landedFailed, .woken = landedWoken });
-        errdefer owned.syncer.stop();
+        errdefer lane.syncer.stop();
         try options.acquired(.syncer);
         owned.pauses = .{};
         owned.gate = .of(&owned.served, &owned.pauses);
@@ -716,8 +717,8 @@ pub const Store = struct {
         const group = if (self.isFenced()) {} else self.closeGroup();
         self.queue().closing();
         const lost_group = self.loss().lost_group;
-        self.syncer().stop();
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
+        for (&owned.lanes) |*lane| lane.syncer.stop();
         for (&owned.lanes) |*lane| lane.close() catch |err| {
             if (failure == null) failure = err;
         };
@@ -783,13 +784,20 @@ pub const Store = struct {
         if (settleForObservation(lane, cause, null) != .durable) return error.StoreFenced;
     }
 
+    fn handoffDurable(lane: *Lane, ticket: ?Ticket, cause: CommitCause) error{StoreFenced}!void {
+        const known = ticket orelse return settleHeld(lane, cause);
+        const self = lane.host;
+        if (self.ticketState(known) == .pending) try settleHeld(lane, cause);
+        if (self.ticketState(known) != .durable) return error.StoreFenced;
+    }
+
     fn settleForObservation(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) Queue.Settlement {
         const self = lane.host;
         rewindLost(lane);
         if (self.redoPending() and self.queue().defers()) return .failed;
         if (self.isFenced()) return if (lane.engine == .mysql) .committed_but_fenced else .failed;
         const ticket = requestDurable(lane, cause, follow) orelse return .failed;
-        return if (self.syncer().wait(ticket)) .durable else .failed;
+        return if (lane.syncer.wait(ticket.serial)) .durable else .failed;
     }
 
     pub fn redoPending(self: *const Store) bool {
@@ -864,21 +872,38 @@ pub const Store = struct {
     fn requestDurable(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) ?Ticket {
         const self = lane.host;
         closeGroupHeld(lane, cause, follow) catch if (self.isFenced()) return null;
-        return self.syncer().request(&lane.engine, self.commitGeneration());
+        const serial = lane.syncer.request(&lane.engine, self.commitGeneration()) orelse return null;
+        return ticketOf(lane, serial);
     }
 
     pub fn syncerForTesting(self: *Store) *Syncer {
         if (!@import("builtin").is_test) @compileError("test-only Store fixture");
-        return self.syncer();
+        return &self.bind().syncer;
     }
 
-    fn syncer(self: *Store) *Syncer {
+    fn ticketLane(self: *Store, ticket: Ticket) *Lane {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        return &owned.syncer;
+        return &owned.lanes[ticket.lane];
+    }
+
+    fn syncerOf(self: *Store, ticket: Ticket) *Syncer {
+        return &self.ticketLane(ticket).syncer;
+    }
+
+    fn laneSyncer(lane: *Lane, io: std.Io) Syncer {
+        return .init(io, .{ .context = lane, .durable = landedDurable, .failed = landedFailed, .woken = landedWoken });
+    }
+
+    fn ticketOf(lane: *Lane, serial: Serial) Ticket {
+        const owned: *OutOfLine = @fieldParentPtr("ring", lane.host.changes);
+        for (&owned.lanes, 0..) |*candidate, index| {
+            if (candidate == lane) return .{ .lane = @intCast(index), .serial = serial };
+        }
+        unreachable;
     }
 
     fn landedDurable(context: *anyopaque, generation: u64) void {
-        const self: *Store = @ptrCast(@alignCast(context));
+        const self = Lane.fromContext(context).host;
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         _ = self.lockChanges();
         const moved = generation > owned.settled_generation.raw;
@@ -889,12 +914,12 @@ pub const Store = struct {
     }
 
     fn landedWoken(context: *anyopaque) void {
-        const self: *Store = @ptrCast(@alignCast(context));
+        const self = Lane.fromContext(context).host;
         if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
     }
 
     fn landedFailed(context: *anyopaque, err: anyerror) void {
-        syncFailed(@ptrCast(@alignCast(context)), err);
+        syncFailed(Lane.fromContext(context).host, err);
     }
 
     fn syncFailed(self: *Store, err: anyerror) void {
@@ -929,7 +954,7 @@ pub const Store = struct {
             self.loss().fence(&self.fenced);
             return;
         };
-        self.syncer().giveUpAsked();
+        lane.syncer.giveUpAsked();
         const generation = self.commit_generation.fetchAdd(1, .release) + 1;
         self.recordCommit(generation, &.{ .everything = true });
     }
@@ -2217,14 +2242,14 @@ pub const Store = struct {
         const entry = try enter(lane, .none);
         defer entry.release();
         if (watch) |known| {
-            if (ticket == null or !self.durable(ticket.?)) try settleHeld(lane, .action_handoff);
+            try handoffDurable(lane, ticket, .action_handoff);
             if (lane.watchHolds(known.watch(), &.{ .control, .message })) return known;
         }
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
         const generation = self.recordedGeneration();
         const facts = try entry.finish(Ordinary.action_dispatch, action_domain.validateActionDispatch(&access, binding, generation));
-        if (ticket == null or !self.durable(ticket.?)) try settleHeld(lane, .action_handoff);
+        try handoffDurable(lane, ticket, .action_handoff);
         return facts;
     }
 
@@ -2880,15 +2905,14 @@ pub const Store = struct {
     }
 
     fn withDispatchHandoffHeld(lane: *Lane, binding: AttemptBinding, watch: ?attempt.Watch, ticket: Ticket) !void {
-        const self = lane.host;
         const entry = try enter(lane, .none);
         defer entry.release();
         if (watch) |known| {
-            if (!self.durable(ticket)) try settleHeld(lane, .model_handoff);
+            try handoffDurable(lane, ticket, .model_handoff);
             if (lane.watchHolds(known, &.{.control})) return;
         }
         _ = try entry.finish(Ordinary.attempt_binding, model_settlement_domain.readAttemptKind(&entry, binding));
-        if (!self.durable(ticket)) try settleHeld(lane, .model_handoff);
+        try handoffDurable(lane, ticket, .model_handoff);
     }
 
     pub fn durableTicket(self: *Store) error{StoreFenced}!Ticket {
@@ -2904,13 +2928,13 @@ pub const Store = struct {
         if (self.isFenced() or (self.redoPending() and self.queue().defers())) return error.StoreFenced;
         if (write_batch.outlived(lane.shard.batch) and self.queue().defers()) {
             if (timed and lane.engine == .mysql) lane.engine.mysql.noteTicketAsk();
-            return self.syncer().askUncommitted(self.commitGeneration());
+            return ticketOf(lane, lane.syncer.askUncommitted(self.commitGeneration()));
         }
         return requestDurable(lane, .queue_observation, null) orelse error.StoreFenced;
     }
 
     pub fn durable(self: *Store, ticket: Ticket) bool {
-        return self.syncer().durable(ticket);
+        return self.syncerOf(ticket).durable(ticket.serial);
     }
 
     pub fn ticketState(self: *Store, ticket: Ticket) TicketState {
@@ -2918,7 +2942,7 @@ pub const Store = struct {
     }
 
     pub fn ticketStateWithTiming(self: *Store, ticket: Ticket, publication: ?*?TicketTiming) TicketState {
-        return switch (self.syncer().stateWithTiming(ticket, publication)) {
+        return switch (self.syncerOf(ticket).stateWithTiming(ticket.serial, publication)) {
             .given_up => .redone,
             .durable => .durable,
             .pending => if (self.isFenced()) .lost else .pending,
@@ -3273,6 +3297,7 @@ pub const CommitSubscriber = struct {
 pub const Lane = struct {
     host: *Store,
     engine: Engine,
+    syncer: Syncer,
     shard: Shard = .{},
     ready: readiness_domain.Ready = .{},
     reading: readiness_domain.Reading = .{},
@@ -3407,7 +3432,7 @@ pub const Lane = struct {
     }
 
     fn landGroupTickets(lane: *Lane) void {
-        lane.host.syncer().landGroup(if (lane.engine == .mysql) lane.engine.mysql.ticketGroup() else null);
+        lane.syncer.landGroup(if (lane.engine == .mysql) lane.engine.mysql.ticketGroup() else null);
         if (lane.host.commitWake().load(.acquire)) |wake| wake.set(lane.host.io);
     }
 
@@ -3478,7 +3503,6 @@ const OutOfLine = struct {
     control_generation: std.atomic.Value(u64),
     commit_wake: std.atomic.Value(?*std.Io.Event),
     commit_subscriber: std.atomic.Value(?*const CommitSubscriber),
-    syncer: Syncer,
     settled_generation: std.atomic.Value(u64),
     loss: Loss,
     testing_access_passes: if (@import("builtin").is_test) u64 else void,
@@ -4360,7 +4384,7 @@ test "only the failed lane's connection can defer fencing or request a rewind" {
     state.* = .{ .connection = undefined, .login = .{ .address = .unix_socket, .deadline_ms = 1 }, .armed = true, .rerunnable = true, .failure = error.StoreConnectionLost };
     const other = try std.testing.allocator.create(Lane);
     defer std.testing.allocator.destroy(other);
-    other.* = .{ .host = &storage, .engine = .{ .mysql = .{ .state = state } } };
+    other.* = .{ .host = &storage, .engine = .{ .mysql = .{ .state = state } }, .syncer = Store.laneSyncer(other, std.testing.io) };
     const entry: Entry = .{ .lane = other, .trace = .none, .changes = 0, .borrowed = false };
     const lost: EngineFailure!void = error.StoreConnectionLost;
     try std.testing.expectError(error.StoreConnectionLost, entry.finish(Ordinary.none, lost));
@@ -4390,7 +4414,7 @@ test "a savepoint rollback leaves another executor's second, identities, touched
     const first = storage.testingLane();
     const second = try std.testing.allocator.create(Lane);
     defer std.testing.allocator.destroy(second);
-    second.* = .{ .host = &storage, .engine = undefined };
+    second.* = .{ .host = &storage, .engine = undefined, .syncer = Store.laneSyncer(second, std.testing.io) };
     var a: BatchExecutor = .{ .lane = first };
     var b: BatchExecutor = .{ .lane = second };
     try write_batch.executeStart(&a, .none);

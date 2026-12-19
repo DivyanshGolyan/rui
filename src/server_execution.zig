@@ -504,7 +504,7 @@ const ProviderSlot = struct {
     rejection: providers.Credential.Rejection = .settle,
     refusals: []const connection.RefusalRule = &.{},
     transfer: provider.Transfer = undefined,
-    awaiting_sync: store_module.Ticket = 0,
+    awaiting_sync: ?store_module.Ticket = null,
 };
 
 fn transferFailureCode(rejection: providers.Credential.Rejection, failure: execution.TransferFailure, buffer: *[96]u8) []const u8 {
@@ -544,7 +544,7 @@ const BashPreparingSlot = struct {
     attempt: action_attempt.Attempt,
     lane: u8 = 0,
     stage: BashStage = .queued,
-    awaiting_sync: store_module.Ticket = 0,
+    awaiting_sync: ?store_module.Ticket = null,
     admitted: ?store_module.MessageCutoff = null,
 };
 
@@ -2909,7 +2909,7 @@ fn advanceBashLane(run: *Run, workspace: *Workspace, slot: *ExecutionSlot) bool 
     switch (active.stage) {
         .queued => return false,
         .parked => {
-            const ticket = active.awaiting_sync;
+            const ticket = active.awaiting_sync orelse unreachable;
             switch (bashLaunchStep(run, slot, ticket)) {
                 .wait => return false,
                 .launch => startDurableBash(run, slot, prepared, ticket),
@@ -3010,7 +3010,7 @@ fn bashLaunchStep(run: *Run, slot: *ExecutionSlot, ticket: store_module.Ticket) 
     const probes = run.shared.probes;
     const step = parkedLaunch(run, ticket, "Bash dispatch handoff", if (probes.hooks.observation_plan == .mixed_timing) &ready else null);
     if (ready) |at| {
-        if (slot.bash_preparing.awaiting_sync != 0) probes.traceTicketReady(slot.bash_preparing.attempt.binding, at);
+        if (slot.bash_preparing.awaiting_sync != null) probes.traceTicketReady(slot.bash_preparing.attempt.binding, at);
     }
     return step;
 }
@@ -3796,11 +3796,10 @@ fn advanceDurableLaunches(run: *Run, reactor: ?*provider.Reactor) bool {
     var moved = false;
     var walk = run.slots.each(.provider);
     while (walk.next()) |slot| {
-        const ticket = slot.provider.awaiting_sync;
-        if (ticket == 0) continue;
+        const ticket = slot.provider.awaiting_sync orelse continue;
         const next = parkedLaunch(run, ticket, "dispatch handoff", null);
         if (next == .wait) continue;
-        slot.provider.awaiting_sync = 0;
+        slot.provider.awaiting_sync = null;
         moved = true;
         if (next == .launch) {
             handOffRequest(run, reactor.?, slot, ticket);
@@ -4347,7 +4346,7 @@ fn releaseSlots(run: *Run, workspace: *Workspace, why: Release) void {
     for (run.slots.entries()) |*entry| {
         const slot = &entry.slot;
         const awaiting_sync = switch (slot.*) {
-            .provider => |*active| active.awaiting_sync != 0,
+            .provider => |*active| active.awaiting_sync != null,
             else => false,
         };
         switch (slotRelease(std.meta.activeTag(slot.*), why, awaiting_sync)) {

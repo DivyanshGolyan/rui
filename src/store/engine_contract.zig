@@ -4325,7 +4325,7 @@ fn sh201_a_pass_of_accesses_shares_one_transaction(case: *store_testing.Case) !v
                     if (batches) try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketState(ticket));
                     if (batches) try expectGroupCommit(engineOf(storage.testingLane()).mysql.state, null);
                     try storage.closeGroup();
-                    if (!batches) try std.testing.expect(storage.syncerForTesting().wait(ticket));
+                    if (!batches) try std.testing.expect(storage.syncerForTesting().wait(ticket.serial));
                     try std.testing.expectEqual(store_core.TicketState.durable, storage.ticketState(ticket));
                     break :blk .explicit_close;
                 },
