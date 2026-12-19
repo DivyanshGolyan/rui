@@ -713,7 +713,7 @@ fn awakeNs(io: std.Io) u64 {
 fn committed(self: *Mysql) void {
     const s = self.state;
     s.committing = false;
-    if (track_groups) s.group.committed(if (is_test) &s.testing_metrics else s.counters, awakeNs(s.io));
+    if (track_groups) s.group.committed(if (is_test) &s.testing_metrics else s.counters, if (metrics.enabled) awakeNs(s.io) else 0);
     s.commit_stood = true;
     s.endTransaction();
     s.commit_seq += 1;
@@ -885,7 +885,7 @@ pub fn control(self: *Mysql, comptime which: engine.Control) Failure!void {
     try self.check();
     if (track_groups) {
         self.state.group.control(which);
-        if (which == .begin) self.state.group.begun_ns = awakeNs(self.state.io);
+        if (metrics.enabled and which == .begin) self.state.group.begun_ns = awakeNs(self.state.io);
     }
     switch (which) {
         .begin => {

@@ -282,14 +282,55 @@ class WindowIntervalsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Empty'):
             mysql_cost.window_intervals(first, self.sample(101.0, 1, 900_000_000, 500, 0), 0)
 
-    def test_window_round_trips_and_query_time_are_summed_over_lane_wires(self):
-        first = self.sample(100.0, 0, 0, 0, 0)
-        second = self.sample(101.0, 0, 700_000_000, 500, 0)
-        first['wire'] = [(0, 0, 0, 0, 0, 0), (0, 0, 0, 0, 0, 0)]
-        second['wire'] = [(300, 0, 0, 0, 0, 400_000_000), (200, 0, 0, 0, 0, 300_000_000)]
+    @staticmethod
+    def lanes(at, query_ns_per_lane, round_trips_per_lane=(0, 0), wait_ms=0):
+        sample = WindowIntervalsTest.sample(at, 0, 0, wait_ms, 0)
+        sample['wire'] = [(trips, 0, 0, 0, 0, query_ns) for trips, query_ns in zip(round_trips_per_lane, query_ns_per_lane, strict=True)]
+        return sample
+
+    def test_window_round_trips_are_summed_and_lane_query_time_is_reported_per_lane(self):
+        first = self.lanes(100.0, (0, 0), (0, 0))
+        second = self.lanes(101.0, (400_000_000, 300_000_000), (300, 200), wait_ms=500)
         row = mysql_cost.window_intervals(first, second, 20)
         self.assertEqual(row['window_round_trips_per_call'], 25)
-        self.assertEqual(row['window_in_query_outside_mysql_ms_per_call'], 10)
+        self.assertEqual(row['window_lane_query_ms_per_call'], 35)
+        self.assertEqual(row['window_busiest_lane_query_ms_per_call'], 20)
+        self.assertNotIn('window_in_query_outside_mysql_ms_per_call', row)
+        self.assertNotIn('window_between_queries_ms_per_call', row)
+
+    def test_overlapping_lanes_are_accepted_and_their_time_sums_past_the_wall_time(self):
+        first = self.lanes(100.0, (0, 0))
+        second = self.lanes(101.0, (800_000_000, 800_000_000), wait_ms=500)
+        row = mysql_cost.window_intervals(first, second, 1)
+        self.assertEqual(row['window_wall_ms_per_call'], 1000)
+        self.assertEqual(row['window_lane_query_ms_per_call'], 1600)
+        self.assertEqual(row['window_busiest_lane_query_ms_per_call'], 800)
+
+    def test_lanes_that_do_not_overlap_are_accepted_with_their_summed_time(self):
+        first = self.lanes(100.0, (0, 0))
+        second = self.lanes(101.0, (300_000_000, 400_000_000), wait_ms=500)
+        row = mysql_cost.window_intervals(first, second, 1)
+        self.assertEqual(row['window_lane_query_ms_per_call'], 700)
+        self.assertEqual(row['window_busiest_lane_query_ms_per_call'], 400)
+
+    def test_one_lane_whose_query_time_exceeds_wall_time_is_refused(self):
+        first = self.lanes(100.0, (0, 0))
+        second = self.lanes(101.0, (1_100_000_000, 100_000_000), wait_ms=500)
+        with self.assertRaisesRegex(ValueError, 'lane 0'):
+            mysql_cost.window_intervals(first, second, 1)
+
+    def test_a_single_lane_list_keeps_the_flat_tuple_nest_check_and_report(self):
+        first = self.sample(100.0, 1000, 5_000_000_000, 2_000, 0)
+        second = self.sample(101.0, 1300, 5_800_000_000, 2_500, 200_000_000_000)
+        flat = mysql_cost.window_intervals(first, second, 20)
+        first['wire'] = [first['wire']]
+        second['wire'] = [second['wire']]
+        self.assertEqual(mysql_cost.window_intervals(first, second, 20), flat)
+        self.assertEqual(flat['window_in_query_outside_mysql_ms_per_call'], 15)
+        third = self.sample(101.0, 1, 900_000_000, 950, 0)
+        third['wire'] = [third['wire']]
+        with self.assertRaisesRegex(ValueError, 'nest'):
+            mysql_cost.window_intervals(first, third, 1)
 
 
 class LaneWireCostTest(unittest.TestCase):
