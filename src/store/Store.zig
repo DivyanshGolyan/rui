@@ -731,7 +731,8 @@ pub const Store = struct {
         var failure: ?error{ StoreFenced, StoreCloseFailed } = null;
         const group = if (self.isFenced()) {} else self.closeGroup();
         self.queue().closing();
-        const lost_group = self.loss().lost_group;
+        var lost_group = false;
+        for (self.lanes()) |*lane| lost_group = lost_group or lane.loss.lost_group;
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         for (&owned.lanes) |*lane| lane.syncer.stop();
         for (&owned.lanes) |*lane| lane.close() catch |err| {
@@ -839,9 +840,9 @@ pub const Store = struct {
 
     fn finishRedoHeld(lane: *Lane) error{StoreFenced}!void {
         const self = lane.host;
-        rewindLost(lane);
+        for (self.lanes()) |*each| rewindLost(each);
         if (self.isFenced()) return error.StoreFenced;
-        self.loss().lost_group = false;
+        for (self.lanes()) |*each| each.loss.lost_group = false;
         self.loss().redo.store(false, .release);
     }
 
@@ -880,7 +881,9 @@ pub const Store = struct {
             .ending => .pass_ending,
             .redo => .pass_redo,
         }, null);
-        if (!self.redoPending()) self.loss().redo_alone = false;
+        if (!self.redoPending()) {
+            for (self.lanes()) |*each| each.loss.redo_alone = false;
+        }
     }
 
     fn closeGroupHeld(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) error{StoreFenced}!void {
@@ -955,9 +958,9 @@ pub const Store = struct {
 
     fn rewindLost(lane: *Lane) void {
         const self = lane.host;
-        if (!self.loss().rewind_pending) return;
+        if (!lane.loss.rewind_pending) return;
         std.debug.assert(self.queue().owned());
-        self.loss().rewind_pending = false;
+        lane.loss.rewind_pending = false;
         const rolled_back = lane.engine.mysql.rolledBackGroup();
         if (!lane.engine.mysql.rewind()) {
             stderr.print("rui: Store connection lost and not regained: {s}\n", .{@errorName(lane.engine.mysql.state.failure orelse error.StoreConnectionLost)});
@@ -971,7 +974,7 @@ pub const Store = struct {
         var executor: BatchExecutor = .{ .lane = lane };
         executor.apply(.none);
         executor.endTransaction();
-        self.invalidateReadiness();
+        invalidateReadiness(lane);
         BatchExecutor.loadIdentities(lane) catch |err| {
             stderr.print("rui: Store identities not reloaded after a reconnect: {s}\n", .{@errorName(err)});
             self.loss().fence(&self.fenced);
@@ -981,21 +984,18 @@ pub const Store = struct {
         _ = Store.recordCommit(lane, &.{ .everything = true });
     }
 
-    fn invalidateReadiness(self: *Store) void {
-        self.identities().survey.kept = .none;
-        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        for (&owned.lanes) |*lane| {
-            lane.shard.forgetEmptyMail();
-            lane.ready.distrust();
-        }
+    fn invalidateReadiness(lane: *Lane) void {
+        lane.host.identities().survey.kept = .none;
+        lane.shard.forgetEmptyMail();
+        lane.ready.distrust();
     }
 
-    fn loss(self: *Store) *Loss {
+    fn loss(self: *Store) *HostLoss {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         return &owned.loss;
     }
 
-    fn lossOf(self: *const Store) *const Loss {
+    fn lossOf(self: *const Store) *const HostLoss {
         const owned: *const OutOfLine = @fieldParentPtr("ring", self.changes);
         return &owned.loss;
     }
@@ -3544,6 +3544,7 @@ pub const Lane = struct {
     hand_edits: readiness_domain.HandEdits = .{},
     proof: Proof = .{},
     recorded: u64 = 0,
+    loss: LaneLoss = .{},
     const batch: Queue.Batch = .{ .start = startBatch, .finish = finishBatch, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .settle = settleBatch };
 
     pub fn current(lane: *const Lane) bool {
@@ -3667,8 +3668,12 @@ pub const Lane = struct {
             .fenced = lane.host.isFenced(),
             .bytes = lane.engine.groupBytes(),
             .announcements = lane.shard.transaction.admitted_len + @as(u8, @intFromBool(lane.shard.transaction.announce_peer)) + @as(u8, @intFromBool(lane.shard.transaction.announce_control)),
-            .alone = lane.host.loss().runsAlone(),
+            .alone = lane.runsAlone(),
         };
+    }
+
+    fn runsAlone(lane: *const Lane) bool {
+        return lane.host.loss().loop_alone.load(.acquire) or lane.loss.redo_alone;
     }
 
     pub fn metricTrips(lane: *const Lane) u64 {
@@ -3720,11 +3725,10 @@ pub const Lane = struct {
     fn classify(lane: *Lane, err: anytype) @TypeOf(err) {
         if (lane.engine == .mysql and lane.engine.mysql.defersFence()) return err;
         if (lane.engine == .mysql and lane.engine.mysql.rewinds()) {
-            const loss = lane.host.loss();
-            if (lane.engine.mysql.rolledBackGroup()) loss.redo_alone = true;
-            if (write_batch.outlived(lane.shard.batch)) loss.lost_group = true;
-            loss.rewind_pending = true;
-            loss.redo.store(true, .release);
+            if (lane.engine.mysql.rolledBackGroup()) lane.loss.redo_alone = true;
+            if (write_batch.outlived(lane.shard.batch)) lane.loss.lost_group = true;
+            lane.loss.rewind_pending = true;
+            lane.host.loss().redo.store(true, .release);
             return err;
         }
         return fence(lane.host, err);
@@ -3761,33 +3765,27 @@ const OutOfLine = struct {
     commit_wake: std.atomic.Value(?*std.Io.Event),
     commit_subscriber: std.atomic.Value(?*const CommitSubscriber),
     settled_generation: std.atomic.Value(u64),
-    loss: Loss,
+    loss: HostLoss,
     testing_access_passes: if (@import("builtin").is_test) u64 else void,
     served: provider_route.Served,
     pauses: connection_pause.Pauses,
     gate: connection_pause.Gate,
 };
 
-const Loss = struct {
+const HostLoss = struct {
     loop_alone: std.atomic.Value(bool) = .init(false),
-    redo_alone: bool = false,
-    rewind_pending: bool = false,
-    lost_group: bool = false,
     redo: std.atomic.Value(bool) = .init(false),
 
-    fn runsAlone(loss: *const Loss) bool {
-        return loss.loop_alone.load(.acquire) or loss.redo_alone;
-    }
-
-    fn refusesEntry(loss: *const Loss, fenced: bool, admits: bool, loop_entry: bool) bool {
-        if (fenced or !admits) return true;
-        return loss.rewind_pending or (loop_entry and loss.redo.load(.acquire));
-    }
-
-    fn fence(loss: *Loss, fenced: *std.atomic.Value(bool)) void {
+    fn fence(loss: *HostLoss, fenced: *std.atomic.Value(bool)) void {
         loss.redo.store(false, .release);
         fenced.store(true, .release);
     }
+};
+
+const LaneLoss = struct {
+    redo_alone: bool = false,
+    rewind_pending: bool = false,
+    lost_group: bool = false,
 };
 
 pub const Shard = struct {
@@ -3945,7 +3943,7 @@ pub const Entry = struct {
     borrowed: if (@import("builtin").is_test) bool else void,
 
     pub fn runsAlone(entry: *const Entry) bool {
-        return entry.lane.host.loss().runsAlone();
+        return entry.lane.runsAlone();
     }
 
     pub fn lookup(self: *const Entry, comptime Query: type, input: Query.Input) !Query.Result {
@@ -4051,7 +4049,7 @@ pub const Entry = struct {
 
 pub fn enter(lane: *Lane, trace: EntryTrace) error{StoreFenced}!Entry {
     const self = lane.host;
-    if (self.loss().refusesEntry(self.isFenced(), write_batch.admits(lane.shard.batch), self.queue().defers())) return error.StoreFenced;
+    if (self.isFenced() or !write_batch.admits(lane.shard.batch) or lane.loss.rewind_pending or (self.queue().defers() and self.redoPending())) return error.StoreFenced;
     const borrowed = if (@import("builtin").is_test) borrowed: {
         const off = !self.queue().owned();
         if (off) self.queue().borrow();
