@@ -3274,7 +3274,6 @@ fn admitNewAttempt(
     const lanes: AdmissionLanes = .reserve(run);
     if (lanes.width == 0) return lanes.idle(run);
     const width = lanes.width;
-    const tokens = &lanes.tokens;
     var timing: store_module.Faults.AdmissionTiming = undefined;
     var faults = run.shared.probes.storeFaults(.attempt_admission);
     if (run.shared.probes.hooks.phase_trace) faults.admission_timing = &timing;
@@ -3282,16 +3281,16 @@ fn admitNewAttempt(
     startOldestModel(run, preparation);
     const start = run.requestStart(preparation) orelse if (!engaged and startedModel(run) != null) openedStart(run, preparation) else null;
     var admissions: [store_module.cohort_max]store_module.AttemptAdmission = undefined;
-    const admitted = run.shared.store.admitModels(kind, faults, start, pending, admissions[0..width]) catch |err| {
-        for (tokens[0..width]) |token| run.custody.releaseUnused(token) catch unreachable;
+    var batch: store_module.Store.ModelAdmissions = .{ .out = admissions[0..width] };
+    const admitted = run.shared.store.admitModelBatch(kind, faults, start, pending, &batch) catch |err| {
         pending.deinit();
         run.shared.lifecycle.fenceDispatch("Attempt admission", err);
+        lanes.settle(run, batch.items(), preparation, .retire);
         return .retry_later;
     };
-    for (tokens[admitted..width]) |token| run.custody.releaseUnused(token) catch unreachable;
-    if (admitted == 0) return if (pending.pending()) .progress else .no_work;
     if (faults.admission_timing) |sample| for (admissions[0..admitted]) |*admission| run.shared.probes.traceAdmission(admission.permit.binding, sample.*);
-    for (admissions[0..admitted], tokens[0..admitted]) |*admission, token| _ = beginAdmittedAttempt(run, token, admission, preparation);
+    lanes.settle(run, batch.items(), preparation, .prepare);
+    if (admitted == 0) return if (pending.pending()) .progress else .no_work;
     return .admitted;
 }
 
@@ -3307,6 +3306,13 @@ const AdmissionLanes = struct {
             lanes.tokens[lanes.width] = run.custody.reserve() orelse break;
         }
         return lanes;
+    }
+
+    const Disposition = enum { prepare, retire };
+
+    fn settle(lanes: *const AdmissionLanes, run: *Run, admissions: []store_module.AttemptAdmission, preparation: *model_adapter.Preparation, disposition: Disposition) void {
+        for (lanes.tokens[admissions.len..lanes.width]) |token| run.custody.releaseUnused(token) catch unreachable;
+        for (admissions, lanes.tokens[0..admissions.len]) |*admission, token| _ = beginAdmittedAttempt(run, token, admission, preparation, disposition);
     }
 
     fn idle(lanes: *const AdmissionLanes, run: *Run) execution_turn.Admission {
@@ -3334,17 +3340,16 @@ fn admitRetryAttempt(
     const lanes: AdmissionLanes = .reserve(run);
     if (lanes.width == 0) return lanes.idle(run);
     const width = lanes.width;
-    const tokens = &lanes.tokens;
     var admissions: [store_module.cohort_max]store_module.AttemptAdmission = undefined;
-    const admitted = run.shared.store.admitRetries(active, run.shared.probes.storeFaults(.attempt_admission), due_ms, admissions[0..width]) catch |err| {
-        for (tokens[0..width]) |token| run.custody.releaseUnused(token) catch unreachable;
+    var batch: store_module.Store.ModelAdmissions = .{ .out = admissions[0..width] };
+    const admitted = run.shared.store.admitRetryBatch(active, run.shared.probes.storeFaults(.attempt_admission), due_ms, &batch) catch |err| {
         run.shared.lifecycle.fenceDispatch("retry Attempt admission", err);
+        lanes.settle(run, batch.items(), preparation, .retire);
         return .retry_later;
     };
-    for (tokens[admitted..width]) |token| run.custody.releaseUnused(token) catch unreachable;
     scanned.* = admitted == 0;
+    lanes.settle(run, batch.items(), preparation, .prepare);
     if (admitted == 0) return .no_work;
-    for (admissions[0..admitted], tokens[0..admitted]) |*admission, token| _ = beginAdmittedAttempt(run, token, admission, preparation);
     return .admitted;
 }
 
@@ -3353,6 +3358,7 @@ fn beginAdmittedAttempt(
     token: execution.CustodyToken,
     admission: *store_module.AttemptAdmission,
     preparation: *model_adapter.Preparation,
+    disposition: AdmissionLanes.Disposition,
 ) execution_turn.Admission {
     const slot = run.slots.at(token.index);
     const started = admission.request_started;
@@ -3362,6 +3368,11 @@ fn beginAdmittedAttempt(
         run.shared.lifecycle.fenceDispatch("custody attachment", err);
         return .admitted;
     };
+    if (disposition == .retire or !run.shared.lifecycle.launchAllowed()) {
+        if (started) preparation.page.close();
+        finishCustodyNow(run, slot);
+        return .admitted;
+    }
     slot.model_preparing.watch = admission.watch;
     if (!started) {
         slot.model_preparing.queued = true;
@@ -6255,6 +6266,36 @@ test "compound admission preflight releases transient custody and cancels its re
             try std.testing.expect(run.slots.at(0).* == .free);
             try std.testing.expectEqual(generation, storage.commitGeneration());
         }
+    }
+}
+
+test "model admission retires each saved permit and releases unused credit even if attachment fails" {
+    for ([_]bool{ false, true }) |failed_attachment| {
+        var records: [3]execution.CustodyRecord = @splat(.{});
+        var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = undefined };
+        var parts: TestParts = undefined;
+        parts.attach(&host, undefined);
+        var state: execution_owner.Execution = undefined;
+        state.init(&records, null, &parts.lifecycle, &host.scratch_used, null);
+        var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &state, .custody = &state.custody };
+        var entries: [3]SlotTable.Entry = undefined;
+        run.slots = testSlots(&entries, &.{ .free, .free, .free });
+        var lanes: AdmissionLanes = .{ .open = 3, .width = 3 };
+        for (lanes.tokens[0..3]) |*token| token.* = state.custody.reserve().?;
+        var admissions: [2]store_module.AttemptAdmission = undefined;
+        for (&admissions, 0..) |*answer, i| {
+            const session = if (i == 0) "abcdef".* else "uvwxyz".*;
+            answer.* = .{ .session = session, .permit = .{ .binding = .{ .session = session, .turn_id = i + 1, .operation_id = i + 1, .attempt_ordinal = 1 } } };
+        }
+        var preparation: model_adapter.Preparation = undefined;
+        preparation.page.open(admissions[0].permit.binding);
+        admissions[0].request_started = true;
+        if (failed_attachment) _ = try admissions[0].permit.consume();
+        lanes.settle(&run, &admissions, &preparation, .retire);
+        for (&admissions) |*answer| try std.testing.expectError(error.DispatchPermitConsumed, answer.permit.consume());
+        try std.testing.expect(!preparation.page.isActive());
+        try std.testing.expectEqual(0, state.custody.occupied());
+        try std.testing.expectEqual(0, run.slots.occupied);
     }
 }
 
