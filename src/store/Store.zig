@@ -172,6 +172,16 @@ pub const Store = struct {
         return &lanes[0];
     }
 
+    pub fn bindTo(self: *const Store, session: *const change_ring.Id) *Lane {
+        const lanes: *[1]Lane = &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).lanes;
+        return &lanes[store_slice.home(session, lanes.len)];
+    }
+
+    pub fn bindToRef(self: *const Store, session: []const u8) *Lane {
+        if (session.len != change_ring.id_bytes) return self.bind();
+        return self.bindTo(session[0..change_ring.id_bytes]);
+    }
+
     pub fn testingLane(self: *Store) *Lane {
         comptime std.debug.assert(@import("builtin").is_test);
         return self.bind();
@@ -1353,7 +1363,7 @@ pub const Store = struct {
         faults: Faults,
     ) SessionStopReply {
         EntryTrace.fromControl(faults.control_trace).mark(.requested);
-        return self.queue().write(stopSessionHeld, self.bind(), .{ command, faults });
+        return self.queue().write(stopSessionHeld, self.bindTo(command.session.bytes[0..session_id.bytes]), .{ command, faults });
     }
 
     fn stopSessionHeld(
@@ -1368,7 +1378,7 @@ pub const Store = struct {
     }
 
     pub fn retrySession(self: *Store, command: *const command_input.SessionRetryCommand, faults: Faults) SessionRetryReply {
-        return self.queue().write(retrySessionHeld, self.bind(), .{ command, faults });
+        return self.queue().write(retrySessionHeld, self.bindTo(command.session.bytes[0..session_id.bytes]), .{ command, faults });
     }
 
     fn retrySessionHeld(lane: *Lane, command: *const command_input.SessionRetryCommand, faults: Faults) SessionRetryReply {
@@ -1376,7 +1386,7 @@ pub const Store = struct {
     }
 
     pub fn pinSession(self: *Store, command: *const command_input.SessionPinCommand, faults: Faults) SessionPinReply {
-        return self.queue().write(pinSessionHeld, self.bind(), .{ command, faults });
+        return self.queue().write(pinSessionHeld, self.bindTo(command.session.bytes[0..session_id.bytes]), .{ command, faults });
     }
 
     fn pinSessionHeld(lane: *Lane, command: *const command_input.SessionPinCommand, faults: Faults) SessionPinReply {
@@ -1385,7 +1395,7 @@ pub const Store = struct {
 
     pub fn archiveSession(self: *Store, command: *const command_input.SessionArchiveCommand, faults: Faults) SessionArchiveReply {
         EntryTrace.fromControl(faults.control_trace).mark(.requested);
-        return self.queue().write(archiveSessionHeld, self.bind(), .{ command, faults });
+        return self.queue().write(archiveSessionHeld, self.bindTo(command.session.bytes[0..session_id.bytes]), .{ command, faults });
     }
 
     fn archiveSessionHeld(lane: *Lane, command: *const command_input.SessionArchiveCommand, faults: Faults) SessionArchiveReply {
@@ -1400,7 +1410,7 @@ pub const Store = struct {
         faults: Faults,
     ) ModelInterruptionReply {
         EntryTrace.fromControl(faults.control_trace).mark(.requested);
-        return self.queue().write(interruptModelHeld, self.bind(), .{ command, faults });
+        return self.queue().write(interruptModelHeld, self.bindTo(command.session.bytes[0..session_id.bytes]), .{ command, faults });
     }
 
     fn interruptModelHeld(
@@ -1431,7 +1441,7 @@ pub const Store = struct {
             .target = self.permissionTarget(command) catch return .infrastructure_failure,
             .denial_reason = reason,
         };
-        return self.queue().write(decidePermissionHeld, self.bind(), .{ input, faults });
+        return self.queue().write(decidePermissionHeld, self.bindToRef(command_domain.DecidePermission.Input.ownerRef(&input)), .{ input, faults });
     }
 
     pub fn permissionTarget(self: *Store, command: *const command_input.PermissionDecisionCommand) !command_domain.PermissionTarget {
@@ -1461,7 +1471,7 @@ pub const Store = struct {
     }
 
     pub fn publishActionValueFrom(self: *Store, session: ?change_ring.Id, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !action_value.Result {
-        return self.queue().write(publishActionValueHeld, self.bind(), .{ session, handle, key, payload, faults });
+        return self.queue().write(publishActionValueHeld, if (session) |*id| self.bindTo(id) else self.bind(), .{ session, handle, key, payload, faults });
     }
 
     fn publishActionValueHeld(lane: *Lane, session: ?change_ring.Id, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !action_value.Result {
@@ -1477,7 +1487,10 @@ pub const Store = struct {
 
     pub fn backgroundAction(self: *Store, source: action_control_domain.Control.Source, faults: Faults) @import("../action_control.zig").Reply {
         EntryTrace.fromControl(faults.control_trace).mark(.requested);
-        return self.queue().write(backgroundActionHeld, self.bind(), .{ source, faults });
+        return self.queue().write(backgroundActionHeld, switch (source) {
+            .command => |command| self.bindTo(command.session.bytes[0..session_id.bytes]),
+            .live_action => |*live| self.bindTo(&live.session),
+        }, .{ source, faults });
     }
 
     fn backgroundActionHeld(lane: *Lane, source: action_control_domain.Control.Source, faults: Faults) @import("../action_control.zig").Reply {
@@ -2198,7 +2211,7 @@ pub const Store = struct {
     }
 
     pub fn admitActionAttempt(self: *Store, selected: ReadyAction, timeout_ms: u64, faults: Faults) !?ActionAttemptAdmission {
-        return self.queue().write(admitActionAttemptHeld, self.bind(), .{ selected, timeout_ms, faults });
+        return self.queue().write(admitActionAttemptHeld, self.bindTo(&selected.session), .{ selected, timeout_ms, faults });
     }
     fn admitActionAttemptHeld(lane: *Lane, selected: ReadyAction, timeout_ms: u64, faults: Faults) !?ActionAttemptAdmission {
         const self = lane.host;
@@ -2233,7 +2246,7 @@ pub const Store = struct {
     }
 
     pub fn revokeActionSender(self: *Store, binding: ActionAttemptBinding) !void {
-        return self.queue().write(revokeActionSenderHeld, self.bind(), .{binding});
+        return self.queue().write(revokeActionSenderHeld, self.bindTo(&binding.session), .{binding});
     }
 
     fn revokeActionSenderHeld(lane: *Lane, binding: ActionAttemptBinding) !void {
@@ -2344,7 +2357,7 @@ pub const Store = struct {
     }
 
     pub fn settleActionAttemptResult(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: AttemptResult, faults: Faults) !ActionSettlement {
-        return self.queue().write(settleActionAttemptHeld, self.bind(), .{ binding, code, result, faults });
+        return self.queue().write(settleActionAttemptHeld, self.bindTo(&binding.session), .{ binding, code, result, faults });
     }
 
     fn settleActionAttemptHeld(lane: *Lane, binding: ActionAttemptBinding, code: ActionResolutionCode, result: AttemptResult, faults: Faults) !ActionSettlement {
@@ -2363,7 +2376,7 @@ pub const Store = struct {
 
     pub fn handActionToServer(self: *Store, binding: ActionAttemptBinding, handle: action_task_domain.Handle, faults: Faults) !void {
         if (!action_task_domain.validHandle(handle)) return error.InvalidActionTask;
-        return self.queue().write(handActionToServerHeld, self.bind(), .{ binding, handle, faults });
+        return self.queue().write(handActionToServerHeld, self.bindTo(&binding.session), .{ binding, handle, faults });
     }
 
     fn handActionToServerHeld(lane: *Lane, binding: ActionAttemptBinding, handle: action_task_domain.Handle, faults: Faults) !void {
@@ -2372,7 +2385,7 @@ pub const Store = struct {
 
     pub fn beginHistoryImport(self: *Store, session: []const u8, source: history_import_domain.Source, transcript_version: u32, faults: Faults) !history_import_domain.BeginAnswer {
         if (!source.valid() or transcript_version == 0) return error.InvalidHistoryImport;
-        return self.queue().write(beginHistoryImportHeld, self.bind(), .{ session, source, transcript_version, faults });
+        return self.queue().write(beginHistoryImportHeld, self.bindToRef(session), .{ session, source, transcript_version, faults });
     }
 
     fn beginHistoryImportHeld(lane: *Lane, session: []const u8, source: history_import_domain.Source, transcript_version: u32, faults: Faults) !history_import_domain.BeginAnswer {
@@ -2392,7 +2405,7 @@ pub const Store = struct {
     }
 
     pub fn openImportedOperation(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, faults: Faults) !import_open.Answer {
-        return self.queue().write(openImportedOperationHeld, self.bind(), .{ session, step, tool_set_id, faults });
+        return self.queue().write(openImportedOperationHeld, self.bindToRef(session), .{ session, step, tool_set_id, faults });
     }
 
     fn openImportedOperationHeld(lane: *Lane, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, faults: Faults) !import_open.Answer {
@@ -2401,7 +2414,7 @@ pub const Store = struct {
     }
 
     pub fn openImportedHead(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, first_kept: u64, faults: Faults) !import_open.Answer {
-        return self.queue().write(openImportedHeadHeld, self.bind(), .{ session, step, tool_set_id, first_kept, faults });
+        return self.queue().write(openImportedHeadHeld, self.bindToRef(session), .{ session, step, tool_set_id, first_kept, faults });
     }
 
     fn openImportedHeadHeld(lane: *Lane, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, first_kept: u64, faults: Faults) !import_open.Answer {
@@ -2410,7 +2423,7 @@ pub const Store = struct {
     }
 
     pub fn resolveImportedCall(self: *Store, session: []const u8, step: history_import_domain.Step, call_id: []const u8, recorded: ImportedResult, faults: Faults) !import_result.Answer {
-        return self.queue().write(resolveImportedCallHeld, self.bind(), .{ session, step, call_id, recorded, faults });
+        return self.queue().write(resolveImportedCallHeld, self.bindToRef(session), .{ session, step, call_id, recorded, faults });
     }
 
     fn resolveImportedCallHeld(lane: *Lane, session: []const u8, step: history_import_domain.Step, call_id: []const u8, recorded: ImportedResult, faults: Faults) !import_result.Answer {
@@ -2431,7 +2444,7 @@ pub const Store = struct {
     pub fn appendImportedMessage(self: *Store, command: *const content_custody.MessageCommand, loan: ?@import("../InputCapture.zig").Loan, step: history_import_domain.Step, faults: Faults) !MessageReply {
         var saving: ?content_parts.Saving = null;
         if (loan) |captured| saving = try content_parts.Saving.init(.{ .captured = captured });
-        return self.queue().write(appendImportedMessageHeld, self.bind(), .{ command, if (saving) |*value| value else null, step, faults });
+        return self.queue().write(appendImportedMessageHeld, self.bindTo(command.session.bytes[0..session_id.bytes]), .{ command, if (saving) |*value| value else null, step, faults });
     }
 
     fn appendImportedMessageHeld(lane: *Lane, command: *const content_custody.MessageCommand, saving: ?*content_parts.Saving, step: history_import_domain.Step, faults: Faults) MessageReply {
@@ -2602,7 +2615,7 @@ pub const Store = struct {
 
     pub fn postAgentMessage(self: *Store, binding: ActionAttemptBinding, target: []const u8, text: []const u8, faults: Faults) !command_domain.SendResult {
         const birth = try self.targetBirth(target);
-        return self.queue().write(sendAgentMessageHeld, self.bind(), .{ binding, target, birth, text, faults });
+        return self.queue().write(sendAgentMessageHeld, self.bindTo(&binding.session), .{ binding, target, birth, text, faults });
     }
 
     pub fn targetBirth(self: *Store, target: []const u8) !?u64 {
@@ -2666,7 +2679,7 @@ pub const Store = struct {
     }
 
     pub fn findTools(self: *Store, binding: ActionAttemptBinding, arena: std.mem.Allocator, words: *const @import("../find_tools_words.zig").FindTools, refusal: ?[]const u8, faults: Faults) !bool {
-        return self.queue().write(findToolsHeld, self.bind(), .{ binding, arena, words, refusal, faults });
+        return self.queue().write(findToolsHeld, self.bindTo(&binding.session), .{ binding, arena, words, refusal, faults });
     }
 
     fn findToolsHeld(lane: *Lane, binding: ActionAttemptBinding, arena: std.mem.Allocator, words: *const @import("../find_tools_words.zig").FindTools, refusal: ?[]const u8, faults: Faults) !bool {
@@ -2674,7 +2687,7 @@ pub const Store = struct {
     }
 
     pub fn settleSkillTool(self: *Store, binding: ActionAttemptBinding, allocator: std.mem.Allocator, captured: *const skills_domain.Capture, faults: Faults) !bool {
-        return self.queue().write(settleSkillToolHeld, self.bind(), .{ binding, allocator, captured, faults });
+        return self.queue().write(settleSkillToolHeld, self.bindTo(&binding.session), .{ binding, allocator, captured, faults });
     }
 
     fn settleSkillToolHeld(lane: *Lane, binding: ActionAttemptBinding, allocator: std.mem.Allocator, captured: *const skills_domain.Capture, faults: Faults) !bool {
@@ -2682,12 +2695,12 @@ pub const Store = struct {
     }
 
     pub fn stopAction(self: *Store, source: ActionAttemptBinding, target: u64, faults: Faults) !@import("domain/action_stop.zig").Outcome {
-        const result = try self.queue().write(stopActionHeld, self.bind(), .{ @as(@import("domain/action_stop.zig").Source, .{ .model = .{ .binding = source, .target = target } }), faults });
+        const result = try self.queue().write(stopActionHeld, self.bindTo(&source.session), .{ @as(@import("domain/action_stop.zig").Source, .{ .model = .{ .binding = source, .target = target } }), faults });
         return result.model;
     }
 
     pub fn requestActionStop(self: *Store, request: *const @import("../command_input.zig").ActionStopCommand, faults: Faults) @import("domain/action_stop.zig").Reply {
-        const result = self.queue().write(stopActionHeld, self.bind(), .{ @as(@import("domain/action_stop.zig").Source, .{ .command = request }), faults }) catch return .infrastructure_failure;
+        const result = self.queue().write(stopActionHeld, self.bindTo(request.session.bytes[0..session_id.bytes]), .{ @as(@import("domain/action_stop.zig").Source, .{ .command = request }), faults }) catch return .infrastructure_failure;
         return result.command;
     }
 
@@ -2705,11 +2718,11 @@ pub const Store = struct {
     }
 
     pub fn failCoreCall(self: *Store, binding: ActionAttemptBinding, result: []const u8, faults: Faults) !bool {
-        return self.queue().write(resolveCoreCallHeld, self.bind(), .{ binding, ActionResolutionCode.failed, result, faults });
+        return self.queue().write(resolveCoreCallHeld, self.bindTo(&binding.session), .{ binding, ActionResolutionCode.failed, result, faults });
     }
 
     pub fn succeedCoreCall(self: *Store, binding: ActionAttemptBinding, result: []const u8, faults: Faults) !bool {
-        return self.queue().write(resolveCoreCallHeld, self.bind(), .{ binding, ActionResolutionCode.succeeded, result, faults });
+        return self.queue().write(resolveCoreCallHeld, self.bindTo(&binding.session), .{ binding, ActionResolutionCode.succeeded, result, faults });
     }
 
     fn resolveCoreCallHeld(lane: *Lane, binding: ActionAttemptBinding, code: ActionResolutionCode, result: []const u8, faults: Faults) !bool {
@@ -2729,7 +2742,7 @@ pub const Store = struct {
         });
     }
     pub fn resolveAction(self: *Store, selected: ReadyAction, code: ActionResolutionCode, text: []const u8, faults: Faults) !void {
-        return self.queue().write(resolveActionHeld, self.bind(), .{ selected, code, text, faults });
+        return self.queue().write(resolveActionHeld, self.bindTo(&selected.session), .{ selected, code, text, faults });
     }
     fn resolveActionHeld(lane: *Lane, selected: ReadyAction, code: ActionResolutionCode, text: []const u8, faults: Faults) !void {
         if (text.len == 0) return error.InvalidActionResult;
@@ -3000,7 +3013,7 @@ pub const Store = struct {
 
     pub fn claimModelAuthRefreshObserved(self: *Store, binding: AttemptBinding, evidence: Evidence) !bool {
         if (!@import("domain/diagnostic.zig").validClaim(evidence)) return false;
-        return self.queue().write(claimModelAuthRefreshHeld, self.bind(), .{ binding, evidence });
+        return self.queue().write(claimModelAuthRefreshHeld, self.bindTo(&binding.session), .{ binding, evidence });
     }
 
     fn claimModelAuthRefreshHeld(lane: *Lane, binding: AttemptBinding, evidence: Evidence) !bool {
@@ -3049,7 +3062,7 @@ pub const Store = struct {
         faults: Faults,
         prepared: ?*const @import("domain/history_floor.zig").Prepared,
     ) !bool {
-        return self.queue().write(settleModelAttemptFailurePreparedHeld, self.bind(), .{ binding, failure, disposition, faults, prepared });
+        return self.queue().write(settleModelAttemptFailurePreparedHeld, self.bindTo(&binding.session), .{ binding, failure, disposition, faults, prepared });
     }
 
     fn settleModelAttemptFailurePreparedHeld(
@@ -3093,7 +3106,7 @@ pub const Store = struct {
     }
 
     pub fn recordPrefixSeal(self: *Store, binding: AttemptBinding, session: rsql.SessionHead, seal: *const PrefixSeal) !void {
-        self.queue().write(recordPrefixSealHeld, self.bind(), .{ binding, session, seal }) catch |err| {
+        self.queue().write(recordPrefixSealHeld, self.bindTo(&binding.session), .{ binding, session, seal }) catch |err| {
             if (err == error.StaleAttemptBinding and try self.operationSupersededByControl(binding) != null) return error.SupersededByControl;
             return err;
         };
@@ -3125,7 +3138,7 @@ pub const Store = struct {
 
     fn settleOutput(self: *Store, binding: AttemptBinding, output: *const ValidatedOutput, imported: ?model_settlement_domain.ImportedItem, faults: Faults, reservation: ?BashReservation) !?ActionAttemptAdmission {
         EntryTrace.fromSettlement(faults.settlement_trace).mark(.requested);
-        return self.queue().write(settleModelSuccessWatched, self.bind(), .{ binding, output, imported, faults, reservation });
+        return self.queue().write(settleModelSuccessWatched, self.bindTo(&binding.session), .{ binding, output, imported, faults, reservation });
     }
 
     fn bashOffer(lane: *Lane, reserved: BashReservation) ?action_domain.BashOffer {
