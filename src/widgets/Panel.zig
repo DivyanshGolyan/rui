@@ -2,6 +2,7 @@ const std = @import("std");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const Self = @This();
+const Chord = @import("Chord.zig");
 const Hover = @import("Hover.zig");
 const key_list_step = @import("key_list_step.zig");
 const panel_cursor = @import("panel_cursor.zig");
@@ -1158,9 +1159,9 @@ pub const KeyList = struct {
                     self.apply(.{ .step = -1 });
                 } else if (key.matches(vaxis.Key.down, .{})) {
                     self.apply(.{ .step = 1 });
-                } else if (key.matches(vaxis.Key.page_up, .{})) {
+                } else if (Chord.matchesAny(key, Chord.page_up)) {
                     self.apply(.{ .page = -1 });
-                } else if (key.matches(vaxis.Key.page_down, .{})) {
+                } else if (Chord.matchesAny(key, Chord.page_down)) {
                     self.apply(.{ .page = 1 });
                 } else return;
             },
