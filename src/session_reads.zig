@@ -547,20 +547,22 @@ fn renderExact(job: *Job, task: *Task, key: Key) !void {
     try scan(job, task);
 }
 
-pub fn refreshImages(raw: *anyopaque, task: *Task) !void {
+pub fn refreshRows(raw: *anyopaque, task: *Task) !void {
     const job: *Job = @ptrCast(@alignCast(raw));
-    const refresh = job.request.image_refresh.?;
-    try renderExact(job, task, refresh.key);
+    const refresh = job.request.row_refresh.?;
+    try renderExact(job, task, refresh.key.item());
     if (job.result.row_count != 1) return;
     const row = &job.result.rows[0];
-    if (row.key.order(refresh.key) != .eq or row.pieces <= 1) return;
+    if (row.key.order(refresh.key.item()) != .eq or row.pieces <= 1) return;
     const count = refresh.replacementCount(row.pieces);
     if (count > job.result.rows.len) return error.WindowFull;
     const room = job.env.pieces.?;
-    var offset = row.length;
-    for (1..count) |piece| {
+    const first = refresh.firstPiece(row.pieces);
+    const keep = first == 0;
+    var offset: u64 = if (keep) row.length else 0;
+    for (@intFromBool(keep)..count) |piece| {
         try task.requests().check();
-        const next = try room.cache.copy(task.io, room.file, @intCast(piece), job.env.files.inspection, offset);
+        const next = try room.cache.copy(task.io, room.file, first + @as(u32, @intCast(piece)), job.env.files.inspection, offset);
         job.result.rows[piece] = next;
         offset += next.length;
     }
@@ -2297,15 +2299,15 @@ test "late image support rereads only the labelled message and leaves bytes alon
     try std.testing.expect(!store.has(io, imageDigestOf(ImageMessage.second)));
     const original = job.result.rows[0];
     try std.testing.expect(original.residentImages().mode == .labelled);
-    job.request = .{ .phase = .images, .tiles = true, .image_refresh = .{ .key = original.key, .inserted = 0 } };
+    job.request = .{ .phase = .images, .tiles = true, .row_refresh = .{ .key = original.key, .inserted = 0 } };
     job.result = .{};
-    try host.readWith(&job, refreshImages);
+    try host.readWith(&job, refreshRows);
     try std.testing.expectEqual(0, job.result.rows[0].images.count);
     try std.testing.expectEqual(1, parts_host.part_reads);
     try std.testing.expect(std.mem.indexOf(u8, host.shown, TerminalText.tiles_on) == null);
     job.request.expansions = tools.read();
     job.result = .{};
-    try host.readWith(&job, refreshImages);
+    try host.readWith(&job, refreshRows);
     try std.testing.expectEqual(1, job.result.row_count);
     const refreshed = job.result.rows[0];
     try std.testing.expectEqual(original.key, refreshed.key);
@@ -2418,12 +2420,12 @@ test "late image support refreshes all tool pieces in one read" {
     try tools.set(edge.item(), .{ .open = true, .parts = .{ .output = true } });
     var job: Job = .{
         .env = .{ .images = store, .init = imageInit(io), .pieces = .{ .file = file, .cache = &cache } },
-        .request = .{ .tiles = true, .expansions = tools.read(), .image_refresh = .{ .key = edge.item(), .inserted = 0, .resident = 2, .pieces = 2 } },
+        .request = .{ .tiles = true, .expansions = tools.read(), .row_refresh = .{ .key = edge.item(), .inserted = 0, .resident = 2, .pieces = 2 } },
     };
     const output = try std.testing.allocator.alloc(u8, feed_window.row_capacity * 4);
     defer std.testing.allocator.free(output);
     host.large_output = output;
-    try host.readWith(&job, refreshImages);
+    try host.readWith(&job, refreshRows);
     try std.testing.expectEqual(1, host.pages);
     const rows = job.result.shownRows();
     try std.testing.expect(rows.len > 1);
@@ -2460,6 +2462,18 @@ test "late image support refreshes all tool pieces in one read" {
         }
     }
     try std.testing.expectEqual(caption.len / 64, line);
+    const final = rows[rows.len - 1];
+    const suffix = try std.testing.allocator.dupe(u8, host.shown[@intCast(final.offset)..]);
+    defer std.testing.allocator.free(suffix);
+    job.result = .{};
+    job.request.width_method = .unicode;
+    job.request.row_refresh = .{ .key = final.key, .inserted = 0, .resident = 1, .pieces = final.pieces, .reason = .width };
+    try host.readWith(&job, refreshRows);
+    try std.testing.expectEqual(2, host.pages);
+    try std.testing.expectEqual(1, job.result.row_count);
+    try std.testing.expectEqual(final.key, job.result.rows[0].key);
+    try std.testing.expectEqual(.unicode, cache.drawn.?.width_method);
+    try std.testing.expectEqualStrings(suffix, host.shown);
 }
 
 test "session_reads with tiles on fills an opened tool result's image rows with its action owner and no image labels" {
