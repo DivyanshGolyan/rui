@@ -225,3 +225,36 @@ test "Keys page headings and spacers are the only rows that are not selectable, 
         try std.testing.expect(fields[picks.selected].selectable);
     };
 }
+
+test "Settings reference paging accepts exactly the named aliases for rows and oversized blocks" {
+    const Events = @import("testing/app_events.zig").Events;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const blocks = [_]Panel.Block{ .{ .first = 0, .end = 5 }, .{ .first = 5, .end = 9 } };
+    for ([_]bool{ false, true }) |connections| {
+        var page: @import("app_settings.zig") = .{ .shown = .{ .open = if (connections) .connections else .keys } };
+        page.reference_list = .{ .total_rows = 9, .viewport_height = 4, .blocks = if (connections) &blocks else &.{} };
+        for ([_][]const u8{ "\x1b[6~\x1b[5~", "\x1b[6;2~\x1b[5;2~" }) |bytes| {
+            page.reference_list.row_offset = 0;
+            var keys: Events = .init(bytes);
+            for ([_]bool{ true, false }) |down| {
+                const key = keys.next().?.key_press;
+                try std.testing.expect(page.inputFacts(key).takes_key);
+                var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty, .redraw = false };
+                try page.widget().handleEvent(&ctx, .{ .key_press = key });
+                try std.testing.expect(ctx.consume_event and ctx.redraw);
+                try std.testing.expectEqual(@as(usize, @intFromBool(connections and down)), page.reference_list.picked.selected);
+                const offset: usize = if (connections) (if (down) 5 else 1) else if (down) 4 else 0;
+                try std.testing.expectEqual(offset, page.reference_list.row_offset);
+            }
+        }
+        for ([_][]const u8{ "\x1b[5;3~", "\x1b[6;5~" }) |bytes| {
+            var keys: Events = .init(bytes);
+            const key = keys.next().?.key_press;
+            try std.testing.expect(!page.inputFacts(key).takes_key);
+            var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty, .redraw = false };
+            try page.widget().handleEvent(&ctx, .{ .key_press = key });
+            try std.testing.expect(!ctx.consume_event and !ctx.redraw);
+        }
+    }
+}

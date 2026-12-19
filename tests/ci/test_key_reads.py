@@ -18,7 +18,7 @@ KEY_MATCHERS = {
     "src/chat_info.zig": 6,
     "src/model_choice.zig": 7,
     "src/widgets/Layer.zig": 1,
-    "src/widgets/Panel.zig": 11,
+    "src/widgets/Panel.zig": 9,
 }
 
 TOKEN = re.compile(

@@ -30,19 +30,19 @@ const chords = std.enums.EnumArray(Key, []const Chord).init(.{
     .shift_down = &.{.{ .code = vaxis.Key.down, .mods = .{ .shift = true } }},
     .alt_left = &.{.{ .code = vaxis.Key.left, .mods = .{ .alt = true } }},
     .alt_right = &.{.{ .code = vaxis.Key.right, .mods = .{ .alt = true } }},
-    .page_up = &.{ .{ .code = vaxis.Key.page_up }, .{ .code = vaxis.Key.page_up, .mods = .{ .shift = true } } },
-    .page_down = &.{ .{ .code = vaxis.Key.page_down }, .{ .code = vaxis.Key.page_down, .mods = .{ .shift = true } } },
+    .page_up = Chord.page_up,
+    .page_down = Chord.page_down,
     .home = &.{.{ .code = vaxis.Key.home }},
     .end = &.{.{ .code = vaxis.Key.end }},
     .ctrl_end = &.{.{ .code = vaxis.Key.end, .mods = .{ .ctrl = true } }},
     .tab = &.{.{ .code = vaxis.Key.tab }},
     .shift_tab = &.{.{ .code = vaxis.Key.tab, .mods = .{ .shift = true } }},
 });
-const Chord = struct { code: u21, mods: vaxis.Key.Modifiers = .{} };
+const Chord = @import("widgets/Chord.zig");
 
 pub fn named(value: vaxis.Key) ?Key {
     for (std.enums.values(Key)) |candidate| {
-        for (chords.get(candidate)) |chord| if (value.matchExact(chord.code, chord.mods)) return candidate;
+        if (Chord.matchesAny(value, chords.get(candidate))) return candidate;
     }
     return null;
 }
