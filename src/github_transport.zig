@@ -163,22 +163,20 @@ pub const Endpoint = union(enum) {
     pub const PathBuffer = [256]u8;
 
     pub fn path(endpoint: Endpoint, buffer: *PathBuffer) ![]const u8 {
-        if (endpoint == .identity) return "/user";
-        if (endpoint == .resource) return resourcePath(endpoint.resource);
-        const pr: watch.PrKey = switch (endpoint) {
-            .identity, .resource => unreachable,
-            .pr => |p| p,
-            .reviews => |v| v.pr,
-            .check_runs => |v| v.pr,
-            .status => |v| v.pr,
+        const pr: watch.PrKey, const page: ?u8 = switch (endpoint) {
+            .identity => return "/user",
+            .resource => |path_value| return resourcePath(path_value),
+            .pr => |p| .{ p, null },
+            inline .reviews, .check_runs, .status => |v| .{ v.pr, v.page },
         };
         try workflow_requests.validatePr(pr);
+        if (page) |number| try watch.validatePage(number);
         return switch (endpoint) {
             .identity, .resource => unreachable,
             .pr => std.fmt.bufPrint(buffer, "/repos/{s}/{s}/pulls/{d}", .{ pr.owner, pr.repo, pr.number }),
-            .reviews => |v| if (v.page == 0 or v.page > watch.observation_page_limit) error.InvalidPage else std.fmt.bufPrint(buffer, "/repos/{s}/{s}/pulls/{d}/reviews?per_page={d}&page={d}", .{ pr.owner, pr.repo, pr.number, watch.observation_page_size, v.page }),
-            .check_runs => |v| if (v.page == 0 or v.page > watch.observation_page_limit) error.InvalidPage else std.fmt.bufPrint(buffer, "/repos/{s}/{s}/commits/{s}/check-runs?per_page={d}&page={d}&filter=all", .{ pr.owner, pr.repo, std.fmt.bytesToHex(v.head, .lower), watch.observation_page_size, v.page }),
-            .status => |v| if (v.page == 0 or v.page > watch.observation_page_limit) error.InvalidPage else std.fmt.bufPrint(buffer, "/repos/{s}/{s}/commits/{s}/status?per_page={d}&page={d}", .{ pr.owner, pr.repo, std.fmt.bytesToHex(v.head, .lower), watch.observation_page_size, v.page }),
+            .reviews => |v| std.fmt.bufPrint(buffer, "/repos/{s}/{s}/pulls/{d}/reviews?per_page={d}&page={d}", .{ pr.owner, pr.repo, pr.number, watch.observation_page_size, v.page }),
+            .check_runs => |v| std.fmt.bufPrint(buffer, "/repos/{s}/{s}/commits/{s}/check-runs?per_page={d}&page={d}&filter=all", .{ pr.owner, pr.repo, std.fmt.bytesToHex(v.head, .lower), watch.observation_page_size, v.page }),
+            .status => |v| std.fmt.bufPrint(buffer, "/repos/{s}/{s}/commits/{s}/status?per_page={d}&page={d}", .{ pr.owner, pr.repo, std.fmt.bytesToHex(v.head, .lower), watch.observation_page_size, v.page }),
         };
     }
 };
@@ -531,7 +529,11 @@ test "PRW-9 paths are fixed and reject unvalidated targets" {
     const target = try (Endpoint{ .reviews = .{ .pr = pr, .page = 2 } }).path(&buffer);
     try std.testing.expectEqualStrings("/repos/org/repo/pulls/42/reviews?per_page=100&page=2", target);
     try std.testing.expectError(error.InvalidTarget, (Endpoint{ .pr = .{ .owner = "org/other", .repo = "repo", .number = 1 } }).path(&buffer));
-    try std.testing.expectError(error.InvalidPage, (Endpoint{ .reviews = .{ .pr = pr, .page = 0 } }).path(&buffer));
+    for ([_]u8{ 0, 11, 255 }) |page| {
+        try std.testing.expectError(error.InvalidPage, (Endpoint{ .reviews = .{ .pr = pr, .page = page } }).path(&buffer));
+        try std.testing.expectError(error.InvalidPage, (Endpoint{ .check_runs = .{ .pr = pr, .head = @splat(0xab), .page = page } }).path(&buffer));
+        try std.testing.expectError(error.InvalidPage, (Endpoint{ .status = .{ .pr = pr, .head = @splat(0xab), .page = page } }).path(&buffer));
+    }
     const status_path = try (Endpoint{ .status = .{ .pr = pr, .head = @splat(0xab), .page = 1 } }).path(&buffer);
     try std.testing.expectEqualStrings("/repos/org/repo/commits/abababababababababababababababababababab/status?per_page=100&page=1", status_path);
     const checks_path = try (Endpoint{ .check_runs = .{ .pr = pr, .head = @splat(0xab), .page = 2 } }).path(&buffer);
