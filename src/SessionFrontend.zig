@@ -1593,13 +1593,10 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
             try self.advanceViews(ctx, @intCast(@max(std.Io.Clock.awake.now(ctx.io).toMilliseconds(), 0)));
         },
         .key_press, .paste_start, .paste_end => return appKey(raw, ctx, event, .{ .under = .main, .pasted = false }),
-        .mouse => |mouse| switch (mouse.button) {
-            .wheel_up, .wheel_down => {
-                try self.scroll(mouse.button == .wheel_down, 1);
-                ctx.consumeEvent();
-                ctx.redraw = true;
-            },
-            else => {},
+        .mouse => |mouse| if (@import("widgets/pointer.zig").wheelDown(mouse.button)) |down| {
+            try self.scroll(down, 1);
+            ctx.consumeEvent();
+            ctx.redraw = true;
         },
         else => {},
     }

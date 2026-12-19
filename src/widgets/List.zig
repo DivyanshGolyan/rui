@@ -186,7 +186,7 @@ pub fn List(comptime Target: type) type {
                 }
             }
             try self.list.handleEvent(ctx, input);
-            if (mouse.button == .wheel_up or mouse.button == .wheel_down) self.wheel_row = mouse.row;
+            if (@import("pointer.zig").wheelDown(mouse.button) != null) self.wheel_row = mouse.row;
         }
 
         fn spanAt(self: *const Self, mouse: vaxis.Mouse) ?Span {
