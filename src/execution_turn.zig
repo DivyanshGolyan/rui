@@ -294,7 +294,8 @@ pub fn run(state: *State, context: anytype) Outcome {
         return outcome;
     }
     state.held_passes = 0;
-    if (!context.closePass(end.?)) return .terminate;
+    if (!context.closePass(end.?) or context.executionEnding()) return .terminate;
+    if (outcome != .terminate and context.redoPending()) return .continue_immediately;
     return outcome;
 }
 
@@ -329,9 +330,10 @@ test "a group spans passes while each makes progress, up to the cap, and closes 
 fn pass(state: *State, context: anytype) Outcome {
     var made_progress = serviceLifecycle(state, context);
     if (context.advanceModelAdmission()) made_progress = true;
+    if (context.redoPending() or context.executionEnding()) return .continue_immediately;
     const now = context.now();
     if (!context.dispatchFenced()) {
-        const admitted = admitWork(state, context, now) catch return .terminate;
+        const admitted = admitWork(state, context, now) catch return if (context.redoPending()) .continue_immediately else .terminate;
         if (admitted) made_progress = true;
     }
     if (serviceLifecycle(state, context)) made_progress = true;
@@ -350,6 +352,8 @@ fn pass(state: *State, context: anytype) Outcome {
 }
 
 const Phase = enum {
+    preflight,
+    close,
     lifecycle,
     deliver_peer,
     recover_action,
@@ -375,6 +379,8 @@ fn timestamp(ns: i96) std.Io.Clock.Timestamp {
 const SlotFacts = struct { free: usize, bash_open: bool, model_open: bool };
 
 const Recording = struct {
+    lose_at: ?Phase = null,
+    stop_on_loss: bool = false,
     redo_pending: bool = false,
     redo_fence: bool = false,
     close_fence: bool = false,
@@ -461,7 +467,14 @@ const Recording = struct {
     lifecycle_now: [64]i96 = undefined,
     live_bash_now: [64]i96 = undefined,
 
+    fn loseStore(self: *Recording, phase: Phase) void {
+        if (self.lose_at != phase) return;
+        self.redo_pending = true;
+        self.ending = self.stop_on_loss;
+    }
+
     fn record(self: *Recording, phase: Phase) void {
+        self.loseStore(phase);
         self.order[self.order_len] = phase;
         self.order_len += 1;
     }
@@ -554,6 +567,7 @@ const Recording = struct {
     }
 
     fn closePass(self: *Recording, _: PassEnd) bool {
+        self.loseStore(.close);
         self.closes += 1;
         return !self.close_fence;
     }
@@ -718,6 +732,7 @@ const Recording = struct {
     }
 
     fn advanceModelAdmission(self: *Recording) bool {
+        self.loseStore(.preflight);
         if (self.pending_model_admission == null) return false;
         self.admission_read_steps += 1;
         return self.admission_read_progress;
@@ -1638,5 +1653,46 @@ test "app call deadlines are read once per wait change and each passed wait ends
         for (0..case.passes) |_| _ = run(&state, &context);
         try std.testing.expectEqual(case.expiries, context.app_expiries);
         try std.testing.expectEqual(case.reads, context.app_due_reads);
+    }
+}
+
+test "dispatch redoes a lost Store pass once, unless stop or transport ends execution" {
+    for (std.enums.values(enum { mail, recovery, preflight, close, transport, stop })) |loss| {
+        var context = idle();
+        var state: State = .{};
+        switch (loss) {
+            .mail, .stop => {
+                context.lose_at = .deliver_peer;
+                context.deliver_peer_fence = true;
+            },
+            .recovery => {
+                context.lose_at = .recover_action;
+                context.recover_action_fence = true;
+            },
+            .preflight => context.lose_at = .preflight,
+            .close => context.lose_at = .close,
+            .transport => {
+                context.transport = true;
+                context.drive_fence = true;
+                context.lose_at = .drive;
+            },
+        }
+        context.stop_on_loss = loss == .stop;
+        const outcome = run(&state, &context);
+        try std.testing.expect(context.redo_pending);
+        try std.testing.expectEqual(1, context.closes);
+        if (loss == .transport or loss == .stop) {
+            try std.testing.expect(outcome == .terminate);
+            continue;
+        }
+        try std.testing.expect(outcome == .continue_immediately);
+        context.lose_at = null;
+        context.deliver_peer_fence = false;
+        context.recover_action_fence = false;
+        context.peer_mail = 1;
+        try std.testing.expect(run(&state, &context) == .continue_immediately);
+        try std.testing.expectEqual(0, context.peer_mail);
+        try std.testing.expect(run(&state, &context) == .wait);
+        try std.testing.expectEqual(1, context.redos);
     }
 }

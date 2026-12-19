@@ -444,6 +444,10 @@ pub const Lifecycle = struct {
 
     pub fn fenceDispatch(self: *Lifecycle, phase: []const u8, err: anyerror) void {
         if (self.redoing()) return;
+        self.stopDispatch(phase, err);
+    }
+
+    pub fn stopDispatch(self: *Lifecycle, phase: []const u8, err: anyerror) void {
         const line = self.fence(.stopping, phase, err);
         if (line == .none) return;
         stderr.print("rui: dispatch fenced after {s} failure: {s}\nHost cannot safely continue; wait for shutdown before restarting this Store. Use saved request handles; do not resubmit uncertain work.\n", .{ phase, @errorName(err) });
@@ -1788,4 +1792,20 @@ test "CM-55 allowance observer Host tuning is default off and explicitly enabled
     const enabled = try serve_grammar.definition.parseSyntax(&.{"--observe-allowance"}, std.testing.allocator, &refusal);
     try std.testing.expect(!(try Tuning.fromOptions(&absent)).hooks.observe_allowance);
     try std.testing.expect((try Tuning.fromOptions(&enabled)).hooks.observe_allowance);
+}
+
+test "fatal transport stops dispatch and wakes intake during Store redo" {
+    var fds: [2]c_int = undefined;
+    try std.testing.expectEqual(0, std.c.pipe(&fds));
+    defer _ = std.c.close(fds[0]);
+    var redo = std.atomic.Value(bool).init(true);
+    var lifecycle = Lifecycle.init(std.testing.io, undefined, false, fds[1], &redo);
+    lifecycle.fenceDispatch("Session delivery", error.StoreFenced);
+    const recovering = !lifecycle.executionEnding();
+    lifecycle.stopDispatch("transport reactor", error.TransportFailed);
+    _ = std.c.close(fds[1]);
+    try std.testing.expect(recovering);
+    try std.testing.expect(lifecycle.stopping());
+    var bytes: [2]u8 = undefined;
+    try std.testing.expectEqual(1, std.c.read(fds[0], &bytes, bytes.len));
 }
