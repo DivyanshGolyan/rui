@@ -515,7 +515,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
             if (!self.model_choice.isActive()) self.failures.set(.model, " · models unavailable");
         },
         .effort => {
-            self.effort_choices = .forModel(self.choiceEffort(), self.model());
+            self.effort_choices = .of(self.choiceEffort(), self.model(), self.provider(), null);
             self.panel.openChoice(self.effort_choices.slice(), self.effort_choices.current);
         },
         .permissions => self.panel.openChoice(&setting_words.permission_labels, setting_words.permissionChoice(self.permissionMode())),
@@ -534,7 +534,7 @@ fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, field: usize, choice: usize) !
     }
     try self.save(ctx, row, switch (row) {
         .effort => .{
-            .reasoning_effort = if (self.effort_choices.effortAt(choice)) |effort| .{ .set = effort } else .clear,
+            .reasoning_effort = if (self.effort_choices.pick(choice).choose) |effort| .{ .set = effort } else .clear,
         },
         .permissions => .{ .permission_mode = .{ .set = setting_words.permissionAt(choice) } },
         .model, .notifications, .version, .memory, .profiling, .keys, .connections, .mcp => unreachable,
@@ -1490,7 +1490,7 @@ test "App settings choices submit typed edits and show saved values after the ba
     try std.testing.expectEqualStrings("model default", page.effort_choices.slice()[0]);
     for (page.effort_choices.slice()[1..]) |text| try std.testing.expect(capability.admitsReasoningEffort(catalog.shipped, null, page.model(), std.meta.stringToEnum(catalog.ReasoningEffort, text).?));
     try std.testing.expect(page.effort_choices.slice().len > 1);
-    const chosen_effort = page.effort_choices.effortAt(1).?;
+    const chosen_effort = page.effort_choices.pick(1).choose.?;
     page.panel.cursor.point(1);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(chosen_effort, fixture.last_edit.?.reasoning_effort.set);

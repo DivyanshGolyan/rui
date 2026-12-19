@@ -4509,10 +4509,10 @@ fn advanceHistoryForTesting(setup: *PreparationTestSetup, session: protocol.Boun
 }
 
 fn configureMemoSessionForTesting(setup: *PreparationTestSetup) !protocol.Bounded(protocol.max_session_bytes) {
-    return configureMemoSessionModelForTesting(setup, "model-a");
+    return configureMemoSessionModelForTesting(setup, "model-a", null);
 }
 
-fn configureMemoSessionModelForTesting(setup: *PreparationTestSetup, model: []const u8) !protocol.Bounded(protocol.max_session_bytes) {
+fn configureMemoSessionModelForTesting(setup: *PreparationTestSetup, model: []const u8, initial: ?protocol.ReasoningEffort) !protocol.Bounded(protocol.max_session_bytes) {
     var command: wire_request.ConfigureCommand = .{};
     try command.key.set("memo-config");
     command.configuration.workspace.state = .value;
@@ -4525,7 +4525,8 @@ fn configureMemoSessionModelForTesting(setup: *PreparationTestSetup, model: []co
     command.configuration.tools = try .of(&.{"bash"});
     command.configuration.permission_mode.state = .value;
     try command.configuration.permission_mode.value.set("ask");
-    if (if (@import("model_capability.zig").supportsModel(model_catalog.shipped, model)) @import("configuration_defaults.zig").startEffort(model_catalog.shipped, model) else null) |effort| {
+    const default = if (@import("model_capability.zig").supportsModel(model_catalog.shipped, model)) @import("configuration_defaults.zig").startEffort(model_catalog.shipped, model) else null;
+    if (initial orelse default) |effort| {
         command.configuration.reasoning_effort.state = .value;
         try command.configuration.reasoning_effort.value.set(@tagName(effort));
     } else command.configuration.reasoning_effort.state = .explicit_null;
@@ -4645,7 +4646,7 @@ test "a legacy null Session continues with its earlier Operation effort" {
         if (storage_open) setup.storage.close() catch unreachable;
         setup.tmp.cleanup();
     }
-    const session = try configureMemoSessionModelForTesting(&setup, "gpt-5.5");
+    const session = try configureMemoSessionModelForTesting(&setup, "gpt-5.5", null);
     var update: wire_request.ConfigureCommand = .{};
     try update.key.set("legacy-medium");
     update.session = session;
@@ -4790,31 +4791,19 @@ test "Operation effort emission and refused restoration agree after a compaction
     }
 }
 
-test "a persistent Session asks the Codex backend for persistent reasoning with one configuration item, and leaving it names the next effort" {
+test "a persistent Session keeps one clock configuration across turns and cold replay" {
     const on = "{\"type\":\"configuration_update\",\"reasoning\":{\"experimental\":{\"persistent\":{\"deadline\":\"24h\"}}},\"tools\":{\"add\":[{\"definition\":{\"type\":\"clock\"}}]}}";
-    const off = "{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"high\"},\"tools\":{\"remove\":[{\"type\":\"clock\"}]}}";
     var setup: PreparationTestSetup = undefined;
     try setup.init();
     defer setup.close();
-    const session = try configureMemoSessionModelForTesting(&setup, "gpt-6.3-astra");
+    const session = try configureMemoSessionModelForTesting(&setup, "gpt-6.3-astra", .persistent);
     var memo_entries: [2]history_memo.Table.Entry = @splat(.{});
     var memos = history_memo.Table.of(&memo_entries, setup.root);
     defer memos.deinit(std.testing.io);
     var previous: ?[]u8 = null;
     defer if (previous) |bytes| std.testing.allocator.free(bytes);
-    const turns = [_]struct { effort: []const u8, on: usize, off: usize }{
-        .{ .effort = "persistent", .on = 1, .off = 0 },
-        .{ .effort = "high", .on = 1, .off = 1 },
-        .{ .effort = "persistent", .on = 2, .off = 1 },
-    };
-    for (turns, 0..) |turn, index| {
+    for (0..3) |index| {
         var key: [32]u8 = undefined;
-        var change: wire_request.ConfigureCommand = .{};
-        change.session = session;
-        try change.key.set(try std.fmt.bufPrint(&key, "persistent-effort-{d}", .{index}));
-        change.configuration.reasoning_effort.state = .value;
-        try change.configuration.reasoning_effort.value.set(turn.effort);
-        try std.testing.expect(try setup.storage.configure(&change, .{}) == .accepted);
         try setup.submit(try std.fmt.bufPrint(&key, "persistent-message-{d}", .{index}), try std.fmt.bufPrint(&key, "persistent-message-{d}", .{index}), session.slice(), "think as long as it takes");
         const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
         _ = try expectMemoRebuildEqual(&setup, binding, &memos, .{});
@@ -4823,9 +4812,8 @@ test "a persistent Session asks the Codex backend for persistent reasoning with 
         const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, request.bytes, .{});
         defer parsed.deinit();
         try std.testing.expect(!parsed.value.object.contains("reasoning"));
-        try std.testing.expectEqual(turn.on, std.mem.count(u8, request.bytes, on));
-        try std.testing.expectEqual(turn.off, std.mem.count(u8, request.bytes, off));
-        try std.testing.expectEqual(turn.on + turn.off, std.mem.count(u8, request.bytes, "configuration_update"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, request.bytes, on));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, request.bytes, "configuration_update"));
         for (parsed.value.object.get("tools").?.array.items) |tool| try std.testing.expect(!std.mem.eql(u8, "clock", tool.object.get("type").?.string));
         if (previous) |bytes| try std.testing.expectStringStartsWith(request.bytes, bytes);
         const input_end = std.mem.indexOf(u8, request.bytes, "],\"tools\":[").?;
@@ -4979,7 +4967,7 @@ test "an effort change keeps each request's input a prefix of the next" {
     var setup: PreparationTestSetup = undefined;
     try setup.init();
     defer setup.close();
-    const session = try configureMemoSessionModelForTesting(&setup, "gpt-5.5");
+    const session = try configureMemoSessionModelForTesting(&setup, "gpt-5.5", null);
     var initial: wire_request.ConfigureCommand = .{};
     try initial.key.set("effort-initial-medium");
     initial.session = session;

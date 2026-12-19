@@ -3768,6 +3768,7 @@ fn menuSource(self: *Self) slash_menu.Source {
     const context: slash_commands_shared.Context = .{
         .model = if (self.line.moment() != null) self.line.route().model else null,
         .effort = if (self.line.moment() != null) self.line.route().effort else null,
+        .provider = if (self.line.connectionName()) |name| name.* else null,
         .archive_state = self.commandArchiveState(),
     };
     const draft = self.input.composition();

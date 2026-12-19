@@ -4,6 +4,7 @@ const model_catalog = @import("model_catalog.zig");
 const cli_args = @import("cli_args.zig");
 const skill_suggestions = @import("skill_suggestions.zig");
 const model_capability = @import("model_capability.zig");
+const model_effort = @import("model_effort.zig");
 const TerminalText = @import("TerminalText.zig");
 const Say = @import("marks.zig").Say;
 const say_text = @import("testing/say_text.zig");
@@ -47,6 +48,7 @@ pub const Options = struct {
 pub const Context = struct {
     model: ?[]const u8 = null,
     effort: ?ReasoningEffort = null,
+    provider: ?@import("connection.zig").Name = null,
     archive_state: ?ArchiveState = null,
 };
 
@@ -359,10 +361,13 @@ pub const List = struct {
 
     fn offerEfforts(self: *List, context: Context) void {
         const model = context.model orelse return;
-        for (std.enums.values(ReasoningEffort)) |effort| if (model_capability.admitsReasoningEffort(model_catalog.shipped, null, model, effort)) {
-            self.offer(@tagName(effort), @tagName(effort));
-        };
-        self.offer("default", "default");
+        const current = model_effort.Selection.of(model, context.effort);
+        const offered = model_effort.offered(model, context.provider);
+        var choices = offered.iterator();
+        while (choices.next()) |effort| {
+            if (current.canChangeTo(.of(model, effort))) self.offer(@tagName(effort), @tagName(effort));
+        }
+        if (current == .adjustable) self.offer("default", "default");
     }
 
     fn offerValues(self: *List, shape: []const u8) void {
@@ -710,6 +715,16 @@ test "a command's list names the choices its word starts, and Tab puts the highl
         for (case.shown.?, list.shown()) |expected, entry| try std.testing.expectEqualStrings(expected, entry.word);
         if (case.first) |first| try std.testing.expectEqualStrings(first, list.completion(0));
     }
+}
+
+test "/effort never offers switching into or out of a session-fixed effort" {
+    const model = "gpt-6.3-astra";
+    const fixed = conversation.suggest("/effort ", .{ .model = model, .effort = .persistent }).?;
+    try std.testing.expectEqual(@as(usize, 1), fixed.count);
+    try std.testing.expectEqualStrings("persistent", fixed.shown()[0].word);
+    const adjustable = conversation.suggest("/effort ", .{ .model = model, .effort = .high }).?;
+    for (adjustable.shown()) |entry| try std.testing.expect(!std.mem.eql(u8, entry.word, "persistent"));
+    try std.testing.expectEqualStrings("default", adjustable.shown()[adjustable.count - 1].word);
 }
 
 test "/effort offers every grammar value for an unlisted model" {
