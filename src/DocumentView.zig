@@ -204,8 +204,10 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse, now_ms: u64) 
             self.selection = null;
             ctx.consumeAndRedraw();
             const anchor = switch (selection.drag.release(at)) {
-                .copy => {
-                    const selected = selecting.selection(self.props.document, selection.drag.anchor, selection.drag.head) orelse return;
+                .copy => |sample| {
+                    if (!selecting.valid(self.props.document, selection.drag.head)) return;
+                    const head = if (sample) |cell| try self.spotAt(ctx.alloc, cell) else selection.drag.head;
+                    const selected = selecting.selection(self.props.document, selection.drag.anchor, head) orelse return;
                     return self.copy(ctx, handler, try selecting.extract(ctx.alloc, self.props.document, selected, .clipboard, &.{}));
                 },
                 .none => return,
@@ -313,8 +315,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         const height = text.height;
         selection.drag.drawn(self.first, switch (selection.drag.behind(self.first)) {
             .none => null,
-            .up => if (selecting.gridRow(self.drawn.grid, 0)) |grid| selecting.gridSpot(grid, selection.drag.column) else self.rowAt(surface.buffer[0..width], self.first, 0).spot(0),
-            .down => if (selecting.gridRow(self.drawn.grid, height - 1)) |grid| selecting.gridSpot(grid, selection.drag.column) else self.rowAt(surface.buffer[(height - 1) * width ..][0..width], self.first, height - 1).spot(width),
+            .up => if (selecting.gridRow(self.drawn.grid, 0)) |grid| selecting.gridSpot(grid, selection.drag.pointer.col) else self.rowAt(surface.buffer[0..width], self.first, 0).spot(0),
+            .down => if (selecting.gridRow(self.drawn.grid, height - 1)) |grid| selecting.gridSpot(grid, selection.drag.pointer.col) else self.rowAt(surface.buffer[(height - 1) * width ..][0..width], self.first, height - 1).spot(width),
         });
         const selected = selecting.selection(self.props.document, selection.drag.anchor, selection.drag.head) orelse {
             self.selection = null;
@@ -660,6 +662,43 @@ test "DocumentView continuation click never follows the link in the last text ro
     try std.testing.expectEqual(null, h.transcript.continuation());
 }
 
+test "DocumentView drag release follows a moved pointer without opening a click target" {
+    const sender = TerminalText.link_open ++ TerminalText.session_link ++ "k7m2qx" ++ TerminalText.link_end ++ "abcde" ++ TerminalText.link_close;
+    const h = try Harness.init("top\n" ++ sender ++ "漢字\nbottom\n", .{ .width = 10, .height = 3 });
+    defer h.deinit();
+    var copied: [32]u8 = undefined;
+    for ([_]struct { start: i16, via: i16, end: i16, text: []const u8 }{
+        .{ .start = 0, .via = 1, .end = 3, .text = "abcd" },
+        .{ .start = 4, .via = 3, .end = 1, .text = "bcde" },
+        .{ .start = 2, .via = 4, .end = 2, .text = "c" },
+        .{ .start = 3, .via = 4, .end = 6, .text = "de漢" },
+    }) |case| {
+        try h.drag(.{ case.start, 1 }, .{ case.via, 1 });
+        try h.send(.release, case.end, 1);
+        try std.testing.expectEqualStrings(case.text, h.copies(&copied));
+    }
+    try std.testing.expectEqual(@as(usize, 0), h.opened.items.len);
+}
+
+test "DocumentView drag release retires the edge deadline before a new drag" {
+    const h = try Harness.init("one\ntwo\nthree\nfour\nfive\nsix\n", .{ .width = 10, .height = 3 });
+    defer h.deinit();
+    h.document.top = .{ .offset = 4 };
+    _ = try h.frame();
+    try h.drag(.{ 0, 1 }, .{ 0, 0 });
+    try h.elapsed(10);
+    try h.send(.release, 0, 0);
+    h.clearCommands();
+    try h.elapsed(10);
+    try h.drag(.{ 0, 1 }, .{ 0, 2 });
+    for ([_]u64{ 30, 19, 1, 0, 50 }, [_]i32{ 0, 0, 1, 1, 2 }) |delta, count| {
+        try h.elapsed(delta);
+        try std.testing.expectEqual(count, h.scrolls);
+        try std.testing.expectEqual(@as(usize, 0), h.ctx.cmds.items.len);
+        _ = try h.frame();
+    }
+}
+
 test "a drag held at an edge scrolls one row a tick and selects the rows it brings in" {
     var text: [10 * 7]u8 = undefined;
     for (0..10) |index| _ = std.fmt.bufPrint(text[index * 7 ..][0..7], "line {d}\n", .{index}) catch unreachable;
@@ -989,6 +1028,9 @@ test "DocumentView semantic selection uses logical columns even across narrow la
         for (0..7) |i| try std.testing.expectEqualStrings(if (i == 3 or i == 5) ".#####.#####." else ".............", Harness.reversed(wide, @intCast(i), &mask));
         try h.send(.release, end[0], end[1]);
         var copied: [32]u8 = undefined;
+        try std.testing.expectEqualStrings("a\tb\nc\td", h.copies(&copied));
+        try h.drag(.{ 1, 3 }, .{ 1, 5 });
+        try h.send(.release, 8, 5);
         try std.testing.expectEqualStrings("a\tb\nc\td", h.copies(&copied));
     }
 }

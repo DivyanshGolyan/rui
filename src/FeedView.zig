@@ -932,11 +932,11 @@ fn releaseAt(self: *Self, ctx: *vxfw.EventContext, handler: Handler, value: vaxi
     self.selection = null;
     ctx.consumeAndRedraw();
     if (finished == .none) return;
-    if (finished == .copy and !std.meta.eql(held.pointer, at)) {
+    if (finished == .copy) if (text_drag.releaseSample(held.pointer, at)) |cell| {
         const previous = self.resolved(held.head) orelse return;
         if (!selecting.valid(&self.window.document, previous)) return;
-        held.follow(try self.spotAt(ctx.alloc, at) orelse return);
-    }
+        held.follow(try self.spotAt(ctx.alloc, cell) orelse return);
+    };
     const anchor = self.resolved(held.anchor) orelse {
         self.reveal.interrupt();
         return;
@@ -4619,6 +4619,33 @@ test "FeedView a table above a backfilled pin keeps its drawn selection coordina
         .draft = "> | bb |\n> | dd |\n",
         .highlight = &.{ "", "", "........######", "", "........######", "", "", "", "" },
     });
+}
+
+test "FeedView drag release keeps the highlighted endpoint across a live append until the pointer moves" {
+    for ([_]bool{ false, true }) |append| for ([_]bool{ false, true }) |moved| {
+        const window = try testWindow();
+        defer std.testing.allocator.destroy(window);
+        defer window.deinit();
+        try window.append(&.{.{ .key = .{ .position = 1 }, .text = .{ .bytes = "first\nsecond\nabcde\n12345\nlast\n" }, .tight = true }});
+        var anchor: Feed = .{ .anchor = .end };
+        var fixture: RetryClicks = .{};
+        var view: Self = .{ .window = window, .anchor = &anchor, .handler = fixture.handler() };
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        _ = try testFrame(&view, ctx.alloc, 10, 5);
+        try quoteReport(&view, &ctx, "\x1b[<0;1;3M");
+        try quoteReport(&view, &ctx, "\x1b[<32;2;3M");
+        if (append) try window.append(&.{.{ .key = .{ .position = 2 }, .text = .{ .bytes = "new\n" }, .tight = true }});
+        const held = try testFrame(&view, ctx.alloc, 10, 5);
+        const row: usize = if (append) 1 else 2;
+        try std.testing.expectEqualStrings("a", testCell(held, row, 0));
+        for (held.buffer, 0..) |cell, index| try std.testing.expectEqual(index / 10 == row and index % 10 < 2, cell.style.reverse);
+        try quoteReport(&view, &ctx, if (moved) "\x1b[<0;4;3m" else "\x1b[<0;2;3m");
+        try std.testing.expectEqual(@as(usize, 1), clipboardCommands(&ctx));
+        const expected = if (!moved) "ab" else if (append) "abcde\n1234" else "abcd";
+        for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) try std.testing.expectEqualStrings(expected, command.copy_to_clipboard);
+    };
 }
 
 test "FeedView semantic selection follows a column through scrolling and prepend, and cancels changed tables" {

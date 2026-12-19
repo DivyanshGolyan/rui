@@ -37,8 +37,12 @@ pub const Cell = struct { row: i32, col: i32 };
 
 pub const Edge = enum { none, up, down };
 
+pub fn releaseSample(pointer: Cell, at: Cell) ?Cell {
+    return if (std.meta.eql(pointer, at)) null else at;
+}
+
 pub const Release = union(enum) {
-    copy: Range,
+    copy: ?Cell,
     click: Spot,
     none,
 };
@@ -68,22 +72,21 @@ pub fn Drag(comptime View: type) type {
     return struct {
         const Self = @This();
 
-        press: Cell,
+        pointer: Cell,
         anchor: Spot,
         head: Spot,
         dragging: bool = false,
-        column: i32 = 0,
         edge_scroll: EdgeScroll = .{},
         view: View = .{},
 
         pub fn begin(at: Cell, spot: Spot) Self {
-            return .{ .press = at, .anchor = spot, .head = spot };
+            return .{ .pointer = at, .anchor = spot, .head = spot };
         }
 
         pub fn moved(self: *Self, at: Cell, spot: Spot, view: View, height: u16, now_ms: u64) bool {
-            if (!self.dragging and at.row == self.press.row and at.col == self.press.col) return false;
+            if (!self.dragging and std.meta.eql(at, self.pointer)) return false;
             self.dragging = true;
-            self.column = at.col;
+            self.pointer = at;
             self.head = spot;
             self.view = view;
             self.edge_scroll.held(at.row, height, now_ms);
@@ -100,13 +103,10 @@ pub fn Drag(comptime View: type) type {
             self.view = view;
         }
 
-        pub fn covered(self: Self) Range {
-            return .of(self.anchor, self.head);
-        }
-
         pub fn release(self: Self, at: Cell) Release {
-            if (self.dragging) return .{ .copy = self.covered() };
-            if (at.row == self.press.row and at.col == self.press.col) return .{ .click = self.anchor };
+            const sample = releaseSample(self.pointer, at);
+            if (self.dragging) return .{ .copy = sample };
+            if (sample == null) return .{ .click = self.anchor };
             return .none;
         }
     };
@@ -132,12 +132,13 @@ test "a drag over text decides edges, scrolls and what a release means" {
         .{ .name = "click", .to = null, .moved = false, .ends = .{ .click = start } },
         .{ .name = "release elsewhere without a drag", .to = null, .moved = false, .release = .{ .row = 2, .col = 4 }, .ends = .none },
         .{ .name = "jitter on the press cell", .to = at, .moved = false, .ends = .{ .click = start } },
-        .{ .name = "drag inside the pane", .to = .{ .row = 3, .col = 0 }, .ends = .{ .copy = .{ .from = 10, .to = 20 } } },
-        .{ .name = "drag to the top edge", .to = .{ .row = 0, .col = 0 }, .clock_ms = 7, .edge = .up, .scroll_at = 7 + edge_scroll_ms, .ends = .{ .copy = .{ .from = 10, .to = 20 } } },
-        .{ .name = "drag above the pane", .to = .{ .row = -1, .col = 0 }, .clock_ms = 7, .edge = .up, .scroll_at = 7 + edge_scroll_ms, .ends = .{ .copy = .{ .from = 10, .to = 20 } } },
-        .{ .name = "drag to the bottom edge", .to = .{ .row = 4, .col = 0 }, .clock_ms = 7, .edge = .down, .scroll_at = 7 + edge_scroll_ms, .ends = .{ .copy = .{ .from = 10, .to = 20 } } },
-        .{ .name = "staying at an edge keeps the cadence", .to = .{ .row = 4, .col = 1 }, .clock_ms = 30, .held_edge = 12, .edge = .down, .scroll_at = 12, .ends = .{ .copy = .{ .from = 10, .to = 20 } } },
-        .{ .name = "leaving the edge stops scrolling", .to = .{ .row = 2, .col = 0 }, .held_edge = 12, .ends = .{ .copy = .{ .from = 10, .to = 20 } } },
+        .{ .name = "release on the last drag cell", .to = .{ .row = 3, .col = 0 }, .release = .{ .row = 3, .col = 0 }, .ends = .{ .copy = null } },
+        .{ .name = "drag inside the pane", .to = .{ .row = 3, .col = 0 }, .ends = .{ .copy = at } },
+        .{ .name = "drag to the top edge", .to = .{ .row = 0, .col = 0 }, .clock_ms = 7, .edge = .up, .scroll_at = 7 + edge_scroll_ms, .ends = .{ .copy = at } },
+        .{ .name = "drag above the pane", .to = .{ .row = -1, .col = 0 }, .clock_ms = 7, .edge = .up, .scroll_at = 7 + edge_scroll_ms, .ends = .{ .copy = at } },
+        .{ .name = "drag to the bottom edge", .to = .{ .row = 4, .col = 0 }, .clock_ms = 7, .edge = .down, .scroll_at = 7 + edge_scroll_ms, .ends = .{ .copy = at } },
+        .{ .name = "staying at an edge keeps the cadence", .to = .{ .row = 4, .col = 1 }, .clock_ms = 30, .held_edge = 12, .edge = .down, .scroll_at = 12, .ends = .{ .copy = at } },
+        .{ .name = "leaving the edge stops scrolling", .to = .{ .row = 2, .col = 0 }, .held_edge = 12, .ends = .{ .copy = at } },
     };
     for (cases) |case| {
         var gesture: Gesture = .begin(at, start);
