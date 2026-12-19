@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 
 ROOT = Path(__file__).resolve().parents[2]
+PARTITION_SOURCE = "src/unit_test_partition.zig"
 STEP = re.compile(r'(?:b\.step\(\s*|\.step\s*=\s*)"([a-z0-9-]+)"')
 
 
@@ -42,7 +43,7 @@ def _registry_ids(text, path):
     return result
 
 
-def unit_root_rows(root=ROOT):
+def unit_root_rows(root=ROOT, *, include_probes=False):
     path = root / "build/unit.zig"
     text = path.read_text()
     rows = {}
@@ -81,6 +82,12 @@ def unit_root_rows(root=ROOT):
         if filtered not in rows or not rows[filtered].get("filtered_only"):
             raise ValueError(f"{path}: unit group lacks a filtered aggregate")
         groups[identifier] = [*items, filtered]
+    roots = list(rows.values())
+    for line in _registry_rows(text, "probes", "Probe", path):
+        probe = re.fullmatch(r'\.\{ \.id = \.([a-z0-9_]+), \.source = ("[^"\\]+") \},', line)
+        if not probe or probe[1] in rows or probe[1] in groups:
+            raise ValueError(f"{path}: invalid unit probe: {line}")
+        rows[probe[1]] = dict(source=json.loads(probe[2]), owners=[])
     gates = set()
     for line in _registry_rows(text, "compositions", "Composition", path):
         composition = re.fullmatch(r'\.\{ \.gate = ("[a-z0-9-]+"), \.items = &\.\{([^{}]+)\}'
@@ -101,12 +108,12 @@ def unit_root_rows(root=ROOT):
                 if member not in rows:
                     raise ValueError(f"{path}: unknown unit composition item {item}")
                 rows[member]["owners"].extend((gate, part) for part in parts)
-    return list(rows.values())
+    return list(rows.values()) if include_probes else roots
 
 
 def unit_roots(root=ROOT):
     rows = unit_root_rows(root)
-    partition_path = root / "src/unit_test_partition.zig"
+    partition_path = root / PARTITION_SOURCE
     partition_source = partition_path.read_text()
     owner = re.search(r'pub fn owner\(name: \[\]const u8\) Root \{\s*'
                       r'return if \(std\.mem\.startsWith\(u8, name, ("(?:[^"\\]|\\.)*")\)\) '
