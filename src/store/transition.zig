@@ -1204,7 +1204,7 @@ pub fn Plan(comptime T: type) type {
                 r.writer.initUnit(entry, .{ .cohort = .{ .context = r.plan, .holds = Self.holds } });
                 r.opened = true;
                 r.follow = .{};
-                for (r.plan.inputs) |*input| if (!entry.lane.shard.slice.contains(&input.session)) return r.failed(error.SessionOutsideSlice);
+                for (r.plan.inputs) |*input| if (!entry.lane.homes(&input.session)) return r.failed(error.SessionOutsideLane);
                 r.plan.queueRead(r);
                 if (r.reading) r.hold(.read);
                 return null;

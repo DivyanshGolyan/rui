@@ -909,20 +909,19 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         fn checkOwners(a: *Self, comptime S: type, value: anytype) void {
-            const slice = a.lane.shard.slice;
-            if (slice.count > 1) {
-                for (sessionsOf(value)) |ref| a.checkSlice(slice, ref);
+            if (a.lane.count > 1) {
+                for (sessionsOf(value)) |ref| a.checkHome(ref);
                 if (comptime @hasDecl(@TypeOf(value.*), "Sessions")) {
                     var rows = value.sessions();
-                    while (rows.next()) |ref| a.checkSlice(slice, &ref);
+                    while (rows.next()) |ref| a.checkHome(&ref);
                 }
             }
             if (comptime !@import("builtin").is_test) return;
             if (a.outsider(value)) |owner| std.debug.panic("a write names Session {s} outside its unit: {s}", .{ &owner, S.sql });
         }
 
-        fn checkSlice(a: *Self, slice: anytype, ref: *const change_ring.Id) void {
-            if (!slice.contains(ref)) a.failure = a.failure orelse error.SessionOutsideSlice;
+        fn checkHome(a: *Self, ref: *const change_ring.Id) void {
+            if (!a.lane.homes(ref)) a.failure = a.failure orelse error.SessionOutsideLane;
         }
 
         pub fn write(a: *Self, comptime S: type, args: S.Args) void {

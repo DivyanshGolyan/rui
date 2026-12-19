@@ -3349,6 +3349,7 @@ fn reloadedNext(current: u64, read: u64, lanes: usize) u64 {
 pub const Lane = struct {
     host: *Store,
     index: u8,
+    count: u8 = 1,
     engine: Engine,
     syncer: Syncer,
     shard: Shard = .{},
@@ -3363,6 +3364,10 @@ pub const Lane = struct {
         _ = lane.host.lockChanges();
         defer lane.host.unlockChanges();
         return lane.ready.current(lane.recorded);
+    }
+
+    pub fn homes(lane: *const Lane, ref: *const change_ring.Id) bool {
+        return store_slice.home(ref, lane.count) == lane.index;
     }
 
     fn fromContext(context: *anyopaque) *Lane {
@@ -3429,7 +3434,7 @@ pub const Lane = struct {
         const self = lane.host;
         std.debug.assert(self.queue().owned());
         const shard = &lane.shard;
-        if (shard.slice.count != 1 or shard.batch != .none or self.isFenced() or self.redoPending()) return null;
+        if (lane.count != 1 or shard.batch != .none or self.isFenced() or self.redoPending()) return null;
         return &shard.empty_mail;
     }
 
@@ -3603,7 +3608,6 @@ pub const Shard = struct {
     const MailIndex = enum { pairs, results };
 
     empty_mail: std.EnumSet(MailIndex) = .empty,
-    slice: store_slice.Slice = .whole,
     batch: write_batch.State = .none,
     transaction: Transaction = .{},
     touched: change_ring.Touched = .{},
@@ -4578,7 +4582,7 @@ test "a savepoint rollback leaves another executor's second, identities, touched
     const first = storage.testingLane();
     const second = try std.testing.allocator.create(Lane);
     defer std.testing.allocator.destroy(second);
-    second.* = .{ .host = &storage, .index = 1, .engine = undefined, .syncer = Store.laneSyncer(second, std.testing.io) };
+    second.* = .{ .host = &storage, .index = 1, .count = 2, .engine = undefined, .syncer = Store.laneSyncer(second, std.testing.io) };
     var a: BatchExecutor = .{ .lane = first };
     var b: BatchExecutor = .{ .lane = second };
     try write_batch.executeStart(&a, .none);

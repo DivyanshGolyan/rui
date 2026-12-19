@@ -264,7 +264,7 @@ test "opening derives every damaged head once, across empty, full and partial pa
     }.run);
 }
 
-test "a Store slice fences rather than write a Session homed on another slice, and saves nothing for it" {
+test "a Lane fences rather than write a Session homed on another lane, and saves nothing for it" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
@@ -275,10 +275,11 @@ test "a Store slice fences rather than write a Session homed on another slice, a
             defer storage.close() catch unreachable;
             const session = try store_testing.configureTestSession(&storage, "slice-owner");
             const current = (try store_core.readSessionForTesting(&storage, session.slice())).?;
-            storage.testingLane().shard.slice = .of(1, 2);
-            defer storage.testingLane().shard.slice = .whole;
-            try writeSessionForTesting(&storage, &current, "k7m2qz", .commit);
-            try std.testing.expectError(error.SessionOutsideSlice, writeSessionForTesting(&storage, &current, "k7m2qy", .commit));
+            const lane = storage.testingLane();
+            lane.count = 2;
+            defer lane.count = 1;
+            try writeSessionForTesting(&storage, &current, "k7m2qy", .commit);
+            try std.testing.expectError(error.SessionOutsideLane, writeSessionForTesting(&storage, &current, "k7m2qz", .commit));
             try std.testing.expect(storage.isFenced());
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
@@ -290,7 +291,7 @@ test "a Store slice fences rather than write a Session homed on another slice, a
             for (rows.rows) |row| for ([_][]const u8{ "k7m2qy", "k7m2qz" }, &saved) |ref, *seen| {
                 if (std.mem.eql(u8, row[column].?, ref)) seen.* = true;
             };
-            try std.testing.expectEqual([2]bool{ false, true }, saved);
+            try std.testing.expectEqual([2]bool{ true, false }, saved);
         }
     }.run);
 }
