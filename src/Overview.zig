@@ -996,11 +996,12 @@ fn appPointer(raw: *anyopaque, ctx: *vxfw.EventContext, held: GroupedList.Held) 
     } });
 }
 
-fn appPointerFree(raw: *anyopaque, ctx: *vxfw.EventContext) anyerror!bool {
+fn appPointerFree(raw: *anyopaque, ctx: *vxfw.EventContext, escape: bool) bool {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const carrying = self.state.carrying();
-    try self.carryPointer(ctx, .{ .over = null, .phase = .free });
-    return carrying;
+    const revision = self.state.revision();
+    const consumed = view.interruptCarry(self.init.gpa, &self.state, escape);
+    ctx.redraw = ctx.redraw or self.state.revision() != revision;
+    return consumed;
 }
 
 fn carryPointer(self: *Self, ctx: *vxfw.EventContext, value: view.Pointer) !void {
@@ -6571,7 +6572,7 @@ test "a chat row pressed in the list and released on the Archived tab archives i
             }
         }
     };
-    const Release = enum { tab, outside, escape };
+    const Release = enum { tab, outside, escape, escape_pressed, escape_idle };
     for (std.enums.values(Release)) |released| {
         const on_tab = released == .tab;
         const rig = try openListed();
@@ -6582,14 +6583,26 @@ test "a chat row pressed in the list and released on the Archived tab archives i
         defer ctx.cmds.deinit(std.testing.allocator);
         const carried = shownRow(rig, 1);
         const other = shownRow(rig, 3);
-        if (released == .escape) try appClick(rig.overview, &ctx, .{ .mark = .{ .reference = carried, .range = false } });
+        if (released != .tab and released != .outside) try appClick(rig.overview, &ctx, .{ .mark = .{ .reference = carried, .range = false } });
+        if (released == .escape_idle) {
+            _ = try rig.press("\x1b[27u");
+            try std.testing.expect(!rig.overview.state.marked(carried));
+            continue;
+        }
         const press = try Find.cell(rig, arena.allocator(), 140, .{ .row = carried });
         try app_events.mouse(&ctx, press.frame, .{ .col = @intCast(press.col), .row = @intCast(press.row), .button = .left, .type = .press, .mods = .{} });
         try std.testing.expectEqualStrings(&carried, &rig.overview.state.carry.pressed.?.open);
+        if (released == .escape_pressed) {
+            _ = try rig.press("\x1b[27u");
+            try std.testing.expect(rig.overview.state.marked(carried));
+            try std.testing.expect(!rig.overview.state.carrying());
+            continue;
+        }
         const away = try Find.cell(rig, arena.allocator(), 140, .{ .row = other });
         try app_events.mouse(&ctx, away.frame, .{ .col = @intCast(away.col), .row = @intCast(away.row), .button = .left, .type = .drag, .mods = .{} });
         try std.testing.expect(rig.overview.state.carry.dragging());
         var release = switch (released) {
+            .escape_pressed, .escape_idle => unreachable,
             .tab, .escape => try Find.cell(rig, arena.allocator(), 140, .archived),
             .outside => try Find.cell(rig, arena.allocator(), 140, .{ .row = other }),
         };
