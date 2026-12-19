@@ -3069,14 +3069,18 @@ pub const DecidePermission = struct {
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(t: *const DecidePermission) transition.Owner {
-        if (t.input.target) |target| if (target.action_session) |ref| return transition.ownerOf(ref.slice());
-        return transition.ownerOf(t.input.command.session.slice());
+        return transition.ownerOf(Input.ownerRef(&t.input));
     }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct {
         command: *const command_input.PermissionDecisionCommand,
         target: PermissionTarget,
         denial_reason: ?[]const u8,
+
+        pub fn ownerRef(input: *const Input) []const u8 {
+            if (input.target) |*target| if (target.action_session) |*ref| return ref.slice();
+            return input.command.session.slice();
+        }
     };
     pub const Result = PermissionDecisionReply;
     pub const Ordinary = store_core.Ordinary.none;

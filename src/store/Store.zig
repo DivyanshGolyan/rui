@@ -1441,7 +1441,7 @@ pub const Store = struct {
             .target = self.permissionTarget(command) catch return .infrastructure_failure,
             .denial_reason = reason,
         };
-        return self.queue().write(decidePermissionHeld, self.bind(), .{ input, faults });
+        return self.queue().write(decidePermissionHeld, self.bindToRef(command_domain.DecidePermission.Input.ownerRef(&input)), .{ input, faults });
     }
 
     pub fn permissionTarget(self: *Store, command: *const command_input.PermissionDecisionCommand) !command_domain.PermissionTarget {
