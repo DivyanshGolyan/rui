@@ -3077,7 +3077,7 @@ fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared)
         discardBashResources(run, slot, prepared.takeCleanup());
         return;
     };
-    const ticket = launchTicket(run, "Bash dispatch handoff", run.shared.probes.hooks.observation_plan == .mixed_timing) orelse {
+    const ticket = launchTicket(run, &action_binding.session, "Bash dispatch handoff", run.shared.probes.hooks.observation_plan == .mixed_timing) orelse {
         discardBashResources(run, slot, prepared.takeCleanup());
         return;
     };
@@ -3092,8 +3092,8 @@ fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared)
     }
 }
 
-fn launchTicket(run: *Run, phase: []const u8, timed: bool) ?store_module.Ticket {
-    return run.shared.store.durableTicketWithTiming(timed) catch |err| {
+fn launchTicket(run: *Run, session: *const change_ring.Id, phase: []const u8, timed: bool) ?store_module.Ticket {
+    return run.shared.store.durableTicketFor(session, timed) catch |err| {
         run.shared.lifecycle.fenceDispatch(phase, err);
         return null;
     };
@@ -3891,7 +3891,7 @@ fn launchPreparedRequest(
         finishCustodyNow(run, slot);
         return;
     };
-    const ticket = launchTicket(run, "dispatch handoff", false) orelse {
+    const ticket = launchTicket(run, &binding.session, "dispatch handoff", false) orelse {
         active.transfer.deinit();
         finishCustodyNow(run, slot);
         return;

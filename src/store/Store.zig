@@ -2263,8 +2263,8 @@ pub const Store = struct {
     }
     pub fn readActionExecutionInput(self: *Store, comptime runner: tool_record.Runner, binding: ActionAttemptBinding, out: *ActionExecutionInput) !void {
         return switch (runner) {
-            .read_image, .github_pr_watch, .timer => self.queue().run(readLocalExecutionInputHeld, self.bind(), .{ runner, binding, out }),
-            .mcp => self.queue().run(readMcpExecutionInputHeld, self.bind(), .{ binding, out }),
+            .read_image, .github_pr_watch, .timer => self.queue().run(readLocalExecutionInputHeld, self.bindTo(&binding.session), .{ runner, binding, out }),
+            .mcp => self.queue().run(readMcpExecutionInputHeld, self.bindTo(&binding.session), .{ binding, out }),
             .bash, .core, .provider, .app, .imported => @compileError("Bash reads its execution input with its admission (admitNextBash); only other Action runners read it here"),
         };
     }
@@ -2297,7 +2297,7 @@ pub const Store = struct {
     }
 
     pub fn actionSupersededByStop(self: *Store, binding: ActionAttemptBinding) !?SupersedingControl {
-        return self.queue().run(actionSupersededByStopHeld, self.bind(), .{binding});
+        return self.queue().run(actionSupersededByStopHeld, self.bindTo(&binding.session), .{binding});
     }
 
     fn actionSupersededByStopHeld(lane: *Lane, binding: ActionAttemptBinding) !?SupersedingControl {
@@ -2314,13 +2314,13 @@ pub const Store = struct {
         context: anytype,
         comptime handoff: anytype,
     ) !void {
-        _ = try self.queue().callHeld(withActionDispatchHandoffHeld, self.bind(), .{ binding, null, null });
+        _ = try self.queue().callHeld(withActionDispatchHandoffHeld, self.bindTo(&binding.session), .{ binding, null, null });
         defer self.queue().release();
         try handoff(context);
     }
 
     pub fn withActionLaunchHandoff(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket, admission: ?attempt.MessageCutoff, context: anytype, comptime handoff: anytype) !void {
-        const watch = try self.queue().callHeld(withActionDispatchHandoffHeld, self.bind(), .{ binding, ticket, admission });
+        const watch = try self.queue().callHeld(withActionDispatchHandoffHeld, self.bindTo(&binding.session), .{ binding, ticket, admission });
         defer self.queue().release();
         try handoff(context, watch);
     }
@@ -2354,7 +2354,7 @@ pub const Store = struct {
     }
 
     pub fn messageAfterActionLaunch(self: *Store, binding: ActionAttemptBinding, cutoff: u64) !bool {
-        return self.queue().run(messageAfterActionLaunchHeld, self.bind(), .{ binding, cutoff });
+        return self.queue().run(messageAfterActionLaunchHeld, self.bindTo(&binding.session), .{ binding, cutoff });
     }
 
     fn messageAfterActionLaunchHeld(lane: *Lane, binding: ActionAttemptBinding, cutoff: u64) !bool {
@@ -3042,7 +3042,7 @@ pub const Store = struct {
     }
 
     pub fn operationSupersededByControl(self: *Store, binding: AttemptBinding) !?SupersedingControl {
-        return self.queue().run(operationSupersededByControlHeld, self.bind(), .{binding});
+        return self.queue().run(operationSupersededByControlHeld, self.bindTo(&binding.session), .{binding});
     }
 
     pub fn supersededSince(self: *Store, since: u64, models: []model_settlement_domain.SupersededModel, bashes: []model_settlement_domain.SupersededBash) !u64 {
@@ -3082,7 +3082,7 @@ pub const Store = struct {
         context: anytype,
         comptime handoff: anytype,
     ) !void {
-        try self.queue().callHeld(withDispatchHandoffHeld, self.bind(), .{ binding, watch, ticket });
+        try self.queue().callHeld(withDispatchHandoffHeld, self.bindTo(&binding.session), .{ binding, watch, ticket });
         defer self.queue().release();
         try handoff(context);
     }
@@ -3104,6 +3104,10 @@ pub const Store = struct {
 
     pub fn durableTicketWithTiming(self: *Store, timed: bool) error{StoreFenced}!Ticket {
         return self.queue().run(durableTicketHeld, self.bind(), .{timed});
+    }
+
+    pub fn durableTicketFor(self: *Store, session: *const change_ring.Id, timed: bool) error{StoreFenced}!Ticket {
+        return self.queue().run(durableTicketHeld, self.bindTo(session), .{timed});
     }
 
     fn durableTicketHeld(lane: *Lane, timed: bool) error{StoreFenced}!Ticket {
