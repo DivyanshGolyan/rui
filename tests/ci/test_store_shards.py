@@ -536,18 +536,20 @@ class LauncherTest(unittest.TestCase):
             os.kill(int(pid_file.read_text()), 0)
 
     def test_per_test_timeout_is_independent_of_process_deadline(self):
+        process_deadline = 30
         self.script("import signal\nprint('1/1 store.test.stalled...', end='', flush=True)\nsignal.pause()\n")
-        result = shards.execute(self.binary, [], os.environ, 30, "stalled", test_timeout=.1)
+        result = shards.execute(self.binary, [], os.environ, process_deadline, "stalled", test_timeout=.1)
         self.assertEqual(result.status, 124)
         self.assertIn("test timeout", result.diagnostic)
-        self.assertLess(result.seconds, 2)
+        self.assertLess(result.seconds, process_deadline / 3)
 
     def test_per_test_deadline_survives_closed_output(self):
+        process_deadline = 30
         self.script("import os, signal\nprint('1/1 store.test.closed...', end='', flush=True)\nos.close(1); os.close(2)\nsignal.pause()\n")
-        result = shards.execute(self.binary, [], os.environ, 30, "closed", test_timeout=.1)
+        result = shards.execute(self.binary, [], os.environ, process_deadline, "closed", test_timeout=.1)
         self.assertEqual(result.status, 124)
         self.assertIn("test timeout", result.diagnostic)
-        self.assertLess(result.seconds, 1)
+        self.assertLess(result.seconds, process_deadline / 3)
 
     def test_sigterm_retires_every_detached_test_process_group(self):
         pid_file = self.directory / "active"

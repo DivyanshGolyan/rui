@@ -6,6 +6,7 @@ test {
     _ = @import("github_client.zig");
     _ = @import("github_comment_stream.zig");
     _ = @import("github_delivery.zig");
+    _ = @import("github_forum.zig");
     _ = @import("github_observation_fetch.zig");
     _ = @import("effort_facts.zig");
     _ = @import("github_pages.zig");

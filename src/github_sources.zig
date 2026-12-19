@@ -47,6 +47,7 @@ fn essential(target: catalog.Target, name: Text) bool {
     const event: Text = switch (target) {
         .repository, .workflow, .commit => return false,
         .pull_request => "pull_request",
+        .discussion => "discussion",
         .issue => "issues",
         .comment => "issue_comment",
         .review_comment => "pull_request_review_comment",
@@ -79,6 +80,7 @@ pub fn observe(arena: Allocator, client: anytype, target: Target, event: Text, p
 fn collect(arena: Allocator, client: anytype, target: Target, event: Text, previous: ?[]const Observation, previous_runs: ?[]const Observation, progress: *ci.Progress) ![]const Observation {
     const jobs = std.mem.eql(u8, event, "workflow_job");
     switch (target.subject) {
+        .discussion => return @import("github_forum.zig").observe(arena, client, target),
         .workflow, .workflow_run, .job, .check_run => return ci.observe(arena, client, target, jobs, if (jobs) previous_runs else previous, progress),
         .pull_request, .commit => {
             if (std.mem.eql(u8, event, "merge_queue")) return @import("github_pull.zig").queue(arena, client, target, previous);

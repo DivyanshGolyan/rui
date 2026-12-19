@@ -215,8 +215,11 @@ rui session unpin --session SESSION_REF
 
 ### Archive Sessions
 
-Archive a Session by entering `/archive` inside its chat, picking **Archive** in Chat info, or dragging the chat to **Archived**.
-Select **Archived** on the **+ New Session** row to find archived Sessions.
+Drag a chat row to **Archived**. The destination tab lights up and shows `>` when you start dragging. Dragging a selected row archives the selection. Dragging an unselected row leaves other selections alone. Both include the chats inside collapsed groups, just like **A**. Expand a group first to archive only its parent. Separately pinned branches stay separate.
+
+Press Esc to cancel a drag and keep your selection. If the group changes during the drag, check its contents and drag again. To archive just the open chat, use `/archive` or **Archive** in Chat info.
+
+Select **Archived** on the **+ New Session** row to find archived Sessions. Highlight one and press **R**, click **R Restore**, or drag it to **Chats**. Each restores only that chat.
 
 Archive keeps history, saved results, settings, and files.
 Opening an archived Session does not restore it.
@@ -320,12 +323,16 @@ The timer holds one Active Capacity credit while it runs. If all credits are occ
 
 ### Watch GitHub activity
 
-Use `watch_github` with a GitHub.com URL to follow a pull request, issue, comment, workflow, run, job, check, commit, branch or repository.
+Use `watch_github` with a GitHub.com URL to follow a pull request, issue, Discussion, comment, workflow, run, job, check, commit, branch or repository.
 For example, to follow CI on the latest head of a pull request, pass this tool input.
 
 ```json
 {"url":"https://github.com/owner/repo/pull/42","only":["ci"]}
 ```
+
+For a standalone Discussion, use `{"url":"https://github.com/owner/repo/discussions/434"}`.
+The default watch reports changes to the Discussion, including its answer, category and lock, and new, edited or deleted comments and replies. Closing the Discussion ends the watch.
+Use `"only":["discussion_comment"]` to follow just the conversation. `comment.parent_id` is null for a top-level comment and the parent comment’s ID for a reply.
 
 The first observation establishes a baseline. An execution that has already completed returns its outcome immediately.
 In the foreground the first matching change ends the call. In the background changes arrive as Session input.
