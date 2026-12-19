@@ -2763,8 +2763,8 @@ noinline fn runStartAgent(run: *Run, input: *const store_module.CoreActionInput)
     else if (configured) |name|
         .{ .explicit = name }
     else lookup: {
-        const saved = run.shared.store.modelConnectionChoice(input.session.slice(), model) catch return .retry_later;
-        const facts = run.shared.store.readModelCatalog(arena) catch return .retry_later;
+        const saved = run.shared.store.modelConnectionChoice(input.session.slice(), model) catch |err| return startAgentReadFailure(run.shared.lifecycle, err);
+        const facts = run.shared.store.readModelCatalog(arena) catch |err| return startAgentReadFailure(run.shared.lifecycle, err);
         break :lookup .{ .lookup = .{
             .saved = saved,
             .candidates = run.shared.model_lists.observeModel(facts, run.shared.usage, model, &buffer),
@@ -2789,7 +2789,7 @@ noinline fn runStartAgent(run: *Run, input: *const store_module.CoreActionInput)
     var inheritance = child_environment.Inheritance.init(run.shared.environments, input.session.slice(), run.shared.allocator, arena) catch return .retry_later;
     defer inheritance.deinit(run.shared.allocator);
     const committed = inheritance.messageCallback();
-    const parent_skills = run.shared.store.readSkills(arena, input.session.slice()) catch return .retry_later;
+    const parent_skills = run.shared.store.readSkills(arena, input.session.slice()) catch |err| return startAgentReadFailure(run.shared.lifecycle, err);
     const prepared = session_skills.prepareCreation(arena, run.shared.allocator, run.shared.io, parent_skills.workspace.slice(), run.settings.bash_facts.home, .{ .bytes = start.task }) catch return .retry_later;
     _ = run.shared.store.startAgentWithChoice(input.binding, input.session.slice(), start.task, start.attached, &start.configuration, committed, prepared.initial, if (prepared.captured) |*value| value else null, choice, run.shared.probes.storeFaults(.action_result)) catch |err| switch (err) {
         error.StaleActionAttemptBinding => return .admitted,
@@ -2799,6 +2799,76 @@ noinline fn runStartAgent(run: *Run, input: *const store_module.CoreActionInput)
         },
     };
     return .admitted;
+}
+
+fn startAgentReadFailure(lifecycle: *server_host.Lifecycle, err: anyerror) execution_turn.Admission {
+    switch (err) {
+        error.OutOfMemory, error.SessionNotFound => {},
+        else => lifecycle.fenceDispatch("start_agent input", err),
+    }
+    return .retry_later;
+}
+
+test "start_agent retries allocation failure and missing parent without fencing dispatch" {
+    var parts: TestParts = undefined;
+    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = undefined };
+    parts.attach(&host, undefined);
+    for ([_]anyerror{ error.OutOfMemory, error.SessionNotFound }) |err| {
+        try std.testing.expectEqual(.retry_later, startAgentReadFailure(host.lifecycle, err));
+        try std.testing.expect(host.lifecycle.launchAllowed());
+    }
+}
+
+test "start_agent preserves the first canonical read fault" {
+    const testing = store_module.testing;
+    const HostDiagnostics = @import("HostDiagnostics.zig");
+    const Read = enum { skills, choice, catalog };
+    const io = std.testing.io;
+    inline for (std.enums.values(Read)) |read| {
+        errdefer std.debug.print("failed read: {s}\n", .{@tagName(read)});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: store_module.Store = undefined;
+        try testing.testingSqliteStore(&storage, &tmp, io);
+        defer storage.close() catch unreachable;
+        var workspace: [protocol.max_workspace_bytes]u8 = undefined;
+        var config = try store_module.testingCompleteConfiguration("parent", "", workspace[0..try tmp.dir.realPath(io, &workspace)], "model-a");
+        config.configuration.tools = try .of(&.{"start_agent"});
+        const parent = (try storage.configure(&config, .{})).accepted.session;
+        try testing.submitTestMessage(&storage, &tmp, "task", "task", parent.slice(), "delegate");
+        const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        const arguments = if (read == .skills) "{\"task\":\"read\",\"attached\":true}" else "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"model-b\"}}";
+        const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
+        defer std.testing.allocator.free(encoded);
+        try store_module.settleCallsForTesting(&storage, &tmp, model, "call", &.{.{
+            .item_id = "item",
+            .name = "start_agent",
+            .encoded_call_id = "call",
+            .decoded_call_id = "call",
+            .encoded_arguments = encoded[1 .. encoded.len - 1],
+            .decoded_arguments = arguments,
+        }});
+        const action = (try storage.nextCoreWork(.fromFree(1, true))).?.action;
+        switch (read) {
+            .skills => try testing.failReadsOf(&storage, "conversation_entry"),
+            .choice => try testing.failReadsExcept(&storage, "session_model_choice", "model"),
+            .catalog => try testing.failReadsExcept(&storage, "model_fact", "model_id"),
+        }
+        var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage };
+        var parts: TestParts = undefined;
+        parts.attach(&host, undefined);
+        var writer = try HostDiagnostics.open(io, tmp.dir, HostDiagnostics.default_cap_bytes);
+        defer writer.close();
+        host.lifecycle.attachDiagnostics(&writer);
+        var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .custody = undefined };
+        try std.testing.expectEqual(.retry_later, runStartAgent(&dispatch, &action));
+        try std.testing.expect(storage.isFenced());
+        try std.testing.expect(host.lifecycle.stopping());
+        var buffer: [4096]u8 = undefined;
+        const line = try tmp.dir.readFile(io, "diagnostics/host-1.jsonl", &buffer);
+        const expected = if (read == .skills) error.StatementFailed else error.StatementPrepareFailed;
+        try std.testing.expect(std.mem.indexOf(u8, line, "\"detail\":\"" ++ @errorName(expected) ++ "\"") != null);
+    }
 }
 
 fn failStartAgent(run: *Run, input: *const store_module.CoreActionInput, arena: std.mem.Allocator, reason: []const u8) execution_turn.Admission {
