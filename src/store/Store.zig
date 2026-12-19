@@ -1915,7 +1915,7 @@ pub const Store = struct {
         }
         errdefer preparation.deinit();
         if (faults.admission_timing) |timing| timing.requested_ns = Faults.AdmissionTiming.now(self.io);
-        while (true) switch (try self.queue().writeWithCompletion(admitModelsWatched, self.bind(), .{ admission_kind, faults, start, preparation, batch, work }, &completion)) {
+        while (true) switch (try self.queue().writeWithCompletion(admitModelsWatched, self.modelLane(work), .{ admission_kind, faults, start, preparation, batch, work }, &completion)) {
             .done => |n| {
                 if (n != 0 or batch.out.len == 1 or work.select.skip != null or !preparation.pending()) return n;
                 work = .{ .select = .{ .skip = preparation.owner() } };
@@ -1925,6 +1925,12 @@ pub const Store = struct {
                 work = next;
             },
         };
+    }
+
+    fn modelLane(self: *Store, work: model_admission_domain.AdmitModel.Work) *Lane {
+        if (work == .freeze) return self.bindTo(&work.freeze.session);
+        if (work.select.target) |target| return self.bindTo(&target);
+        return self.bind();
     }
 
     pub fn advancePartsPressure(self: *Store, read: *model_admission_domain.PartsPressure.Read) !bool {
@@ -1959,6 +1965,12 @@ pub const Store = struct {
         var admission = result orelse return null;
         if (admission.watch) |*watch| watch.generation = self.recordedGeneration();
         return admission;
+    }
+
+    pub fn admitModelPassForTesting(self: *Store, admission_kind: ModelAdmissionKind, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
+        comptime std.debug.assert(@import("builtin").is_test);
+        var batch: ModelAdmissions = .{ .out = out };
+        return self.queue().write(admitModelsWatched, self.modelLane(work), .{ admission_kind, Faults{}, null, preparation, &batch, work });
     }
 
     fn admitModelsHeld(lane: *Lane, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, batch: *ModelAdmissions, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
@@ -2008,6 +2020,7 @@ pub const Store = struct {
             const width = if (work.select.target != null or cold) width: {
                 const session = work.select.target orelse try T.survey(entry, admission_kind) orelse return .{ .done = 0 };
                 if (work.select.skip) |owner| if (std.mem.eql(u8, &session, &owner)) return .{ .done = 0 };
+                if (work.select.target == null and !entry.lane.homes(&session)) return .{ .next = .{ .select = .{ .target = session, .skip = work.select.skip } } };
                 inputs[0] = T.input(entry.lane, admission_kind, session, 0, if (work.select.skip == null) preparation else null, &contexts[0]);
                 inputs[0].offer = work.select.offer;
                 break :width 1;

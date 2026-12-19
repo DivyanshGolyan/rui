@@ -10,6 +10,7 @@ const model_admission_domain = @import("../domain/model_admission.zig");
 const model_settlement_domain = @import("../domain/model_settlement.zig");
 const store_testing = @import("../testing.zig");
 const change_ring = @import("../../change_ring.zig");
+const store_slice = @import("../../store_slice.zig");
 const ready_set = @import("../../ready_set.zig");
 const retry_policy = @import("../../retry_policy.zig");
 const tool_defs = @import("../../tools.zig");
@@ -1675,6 +1676,44 @@ test "a member admitted earlier and opened just before an admission reads its se
                 const carried = writes and store_testing.engineOf(storage.testingLane()).batches();
                 try std.testing.expectEqual(carried, before == storage.testing_content_work.rounds);
             }
+        }
+    }.run);
+}
+
+test "a cold model survey hands a Session homed on another lane back as a target instead of writing it" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var key: [32]u8 = undefined;
+            const session = for (0..8) |index| {
+                const candidate = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "route-{d}", .{index}));
+                const id: change_ring.Id = candidate.slice()[0..change_ring.id_bytes].*;
+                if (store_slice.home(&id, 2) == 1) break candidate;
+            } else return error.TestUnexpectedResult;
+            try submitTestMessage(&storage, &tmp, "one", "one", session.slice(), "one");
+            const mapped = try @import("../../os/pages.zig").Mapped(model_admission_domain.AdmissionPreparation).map();
+            defer mapped.unmap();
+            mapped.value.init();
+            defer mapped.value.deinit();
+            var out: [1]model_admission_domain.AttemptAdmission = undefined;
+            const lane = storage.testingLane();
+            lane.ready.distrust();
+            lane.count = 2;
+            defer lane.count = 1;
+            const next = switch (try storage.admitModelPassForTesting(.message, mapped.value, &out, .{ .select = .{} })) {
+                .next => |work| work,
+                .done => return error.TestUnexpectedResult,
+            };
+            try std.testing.expect(next == .select);
+            try std.testing.expectEqualStrings(session.slice(), &next.select.target.?);
+            try std.testing.expect(!storage.isFenced());
+            lane.count = 1;
+            try std.testing.expectEqual(1, try storage.admitModels(.message, .{}, null, mapped.value, &out));
         }
     }.run);
 }
