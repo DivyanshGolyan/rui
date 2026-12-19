@@ -756,7 +756,7 @@ pub const Store = struct {
         const changes = self.lockChanges();
         const generation = self.commit_generation.fetchAdd(1, .release) + 1;
         changes.record(generation, touched);
-        lane.written = @max(lane.written, generation);
+        lane.proof.written = @max(lane.proof.written, generation);
         self.unlockChanges();
         if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
         return generation;
@@ -907,8 +907,10 @@ pub const Store = struct {
         const self = lane.host;
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         const changes = self.lockChanges();
-        lane.covered = @max(lane.covered, generation);
-        const prefix = provenPrefix(changes.newest, &owned.lanes);
+        lane.proof.covered = @max(lane.proof.covered, generation);
+        var proofs: [owned.lanes.len]Proof = undefined;
+        for (&owned.lanes, &proofs) |*candidate, *proof| proof.* = candidate.proof;
+        const prefix = provenPrefix(changes.newest, &proofs);
         const moved = prefix > owned.settled_generation.raw;
         if (moved) owned.settled_generation.store(prefix, .release);
         self.unlockChanges();
@@ -3303,9 +3305,16 @@ pub const CommitSubscriber = struct {
     has_lines: ?*const fn (context: *anyopaque) bool = null,
 };
 
-fn provenPrefix(newest: u64, lanes: []const Lane) u64 {
+const Proof = struct {
+    /// Latest Host commit generation this lane's writer recorded.
+    written: u64 = 0,
+    /// Greatest Host commit generation this lane's syncer has proven durable.
+    covered: u64 = 0,
+};
+
+fn provenPrefix(newest: u64, proofs: []const Proof) u64 {
     var prefix = newest;
-    for (lanes) |candidate| {
+    for (proofs) |candidate| {
         if (candidate.written > candidate.covered) prefix = @min(prefix, candidate.covered);
     }
     return prefix;
@@ -3320,10 +3329,7 @@ pub const Lane = struct {
     ready: readiness_domain.Ready = .{},
     reading: readiness_domain.Reading = .{},
     hand_edits: readiness_domain.HandEdits = .{},
-    /// Latest Host commit generation this lane's writer recorded.
-    written: u64 = 0,
-    /// Greatest Host commit generation this lane's syncer has proven durable.
-    covered: u64 = 0,
+    proof: Proof = .{},
     const batch: Queue.Batch = .{ .start = startBatch, .finish = finishBatch, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .settle = settleBatch };
 
     fn fromContext(context: *anyopaque) *Lane {
@@ -4424,28 +4430,23 @@ test "only the failed lane's connection can defer fencing or request a rewind" {
 }
 
 test "the published prefix stops at the oldest unproven lane write" {
-    const lane = struct {
-        fn at(index: u8, written: u64, covered: u64) Lane {
-            return .{ .host = undefined, .index = index, .engine = undefined, .syncer = undefined, .written = written, .covered = covered };
-        }
-    }.at;
-    const untouched = [_]Lane{lane(0, 0, 0)};
-    const proven_one = [_]Lane{lane(0, 5, 5)};
-    const behind_one = [_]Lane{lane(0, 6, 5)};
-    const a3_0_b5_5 = [_]Lane{ lane(0, 3, 0), lane(1, 5, 5) };
-    const a3_3_b5_5 = [_]Lane{ lane(0, 3, 3), lane(1, 5, 5) };
-    const a3_3_b5_4 = [_]Lane{ lane(0, 3, 3), lane(1, 5, 4) };
-    const a0_b4_2 = [_]Lane{ lane(0, 0, 0), lane(1, 4, 2) };
-    const cases = [_]struct { newest: u64, lanes: []const Lane, want: u64 }{
-        .{ .newest = 7, .lanes = &untouched, .want = 7 },
-        .{ .newest = 5, .lanes = &proven_one, .want = 5 },
-        .{ .newest = 6, .lanes = &behind_one, .want = 5 },
-        .{ .newest = 5, .lanes = &a3_0_b5_5, .want = 0 },
-        .{ .newest = 5, .lanes = &a3_3_b5_5, .want = 5 },
-        .{ .newest = 5, .lanes = &a3_3_b5_4, .want = 4 },
-        .{ .newest = 4, .lanes = &a0_b4_2, .want = 2 },
+    const untouched = [_]Proof{.{ .written = 0, .covered = 0 }};
+    const proven_one = [_]Proof{.{ .written = 5, .covered = 5 }};
+    const behind_one = [_]Proof{.{ .written = 6, .covered = 5 }};
+    const a3_0_b5_5 = [_]Proof{ .{ .written = 3, .covered = 0 }, .{ .written = 5, .covered = 5 } };
+    const a3_3_b5_5 = [_]Proof{ .{ .written = 3, .covered = 3 }, .{ .written = 5, .covered = 5 } };
+    const a3_3_b5_4 = [_]Proof{ .{ .written = 3, .covered = 3 }, .{ .written = 5, .covered = 4 } };
+    const a0_b4_2 = [_]Proof{ .{ .written = 0, .covered = 0 }, .{ .written = 4, .covered = 2 } };
+    const cases = [_]struct { newest: u64, proofs: []const Proof, want: u64 }{
+        .{ .newest = 7, .proofs = &untouched, .want = 7 },
+        .{ .newest = 5, .proofs = &proven_one, .want = 5 },
+        .{ .newest = 6, .proofs = &behind_one, .want = 5 },
+        .{ .newest = 5, .proofs = &a3_0_b5_5, .want = 0 },
+        .{ .newest = 5, .proofs = &a3_3_b5_5, .want = 5 },
+        .{ .newest = 5, .proofs = &a3_3_b5_4, .want = 4 },
+        .{ .newest = 4, .proofs = &a0_b4_2, .want = 2 },
     };
-    for (cases) |case| try std.testing.expectEqual(case.want, provenPrefix(case.newest, case.lanes));
+    for (cases) |case| try std.testing.expectEqual(case.want, provenPrefix(case.newest, case.proofs));
 }
 
 test "a ticket is decided by its own lane's syncer, so equal serials on two lanes never answer for each other" {
