@@ -1,6 +1,10 @@
 # ruicode (TypeScript client for Rui)
 
-Starts a Rui Host as a child of your process and talks to it over its local socket.
+Run 1,000 agents from your app in 13 MB.
+Work picks up where it left off when Rui restarts after a crash.
+[What that number measures](https://github.com/DivyanshGolyan/rui/blob/main/docs/memory.md).
+
+`ruicode` starts a Rui Host as a child of your process and talks to it over its local socket.
 
 ```ts
 import { Rui } from "ruicode";

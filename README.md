@@ -1,6 +1,6 @@
 # Rui
 
-Run 1,000 agents from your app in 8.5 MB.
+Run 1,000 agents from your app in 13 MB.
 Work picks up where it left off when Rui restarts after a crash.
 
 [What that number measures](docs/memory.md).
@@ -41,7 +41,8 @@ The [TypeScript guide](docs/integrating-rui.md) covers tools, MCP servers and My
 ## How Rui differs
 
 pi, the Codex SDK and the Claude Agent SDK run each agent inside your application or start a process per agent.
-Rui runs every agent in one shared process and saves each step, so each waiting agent costs a few kilobytes and a crash loses no work.
+Rui runs every agent in one shared process and saves each step, so each agent costs a few kilobytes and a crash loses no work.
+One process on SQLite kept 2,000 agents on schedule in 16 MB; [the memory page](docs/memory.md#past-1000-agents) has the run, and the same one on MySQL.
 If Rui stops in the middle of a command, it reports that the command may have run and never runs it again by itself.
 
 ## Use it in your terminal

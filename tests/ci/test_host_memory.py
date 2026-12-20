@@ -10,15 +10,16 @@ import unittest
 
 from host_memory import (COMPARABLE, FIXTURE_DESCRIPTORS, HEADLINE_AGENTS, HEADLINE_BUDGET,
                          MIN_RAMP_RUNS, MIXED_ROW, PER_AGENT_BUDGET, RAMP_FROM, RAMP_RUNS, RAMP_TO, RUNS, Ramp, Readings,
-                         SCENARIOS, raise_descriptor_limit, ramp_runs, restored_process_state, summary, verdict)
+                         SCENARIOS, WAITING_BUDGET, raise_descriptor_limit, ramp_runs, restored_process_state, summary,
+                         verdict)
 
 MACHINE = {"image": "ubuntu24 20261101.1", "cpu": "Example CPU @ 2.10GHz", "kernel": "6.8.0", "glibc": "glibc 2.39"}
 BUDGET_KIB = (RAMP_TO - RAMP_FROM) * PER_AGENT_BUDGET // 1024
 BASE = 3_000
-HEADLINE_KIB = HEADLINE_BUDGET // 1024
-TEST_BUSY_BUDGET = 12_000_000
-BUSY_KIB = TEST_BUSY_BUDGET // 1024
-BUSY_WITHIN = [10_000] * RUNS
+WAITING_KIB = WAITING_BUDGET // 1024
+TEST_HEADLINE_BUDGET = 12_000_000
+HEADLINE_KIB = TEST_HEADLINE_BUDGET // 1024
+HEADLINE_WITHIN = [10_000] * RUNS
 
 HOST_REFUSAL = ("rui: Host cannot start: descriptor soft limit 64 is below the minimum intake requirement 4,311 "
                 "(10 ordinary clients). Rui already tried raising it.")
@@ -101,34 +102,34 @@ class PerAgentVerdictTest(unittest.TestCase):
              False, 4097, "4,097 bytes"),
             ("a not-measured reason fails and is quoted", "the model listing never held", False, None,
              "per-agent cost not measured: the model listing never held"),
-            ("total exactly at the headline budget", [Ramp(HEADLINE_KIB - 3000, HEADLINE_KIB)] * 5, True,
-             3000 * 1024 // 900, "within the 8,500,000-byte headline budget"),
-            ("total 1 KiB over the headline budget fails though per agent is within",
-             [Ramp(HEADLINE_KIB - 2999, HEADLINE_KIB + 1)] * 5, False, 3000 * 1024 // 900,
-             "past the 8,500,000-byte headline budget"),
-            ("one low run cannot pull an over-headline median under", [Ramp(4000, HEADLINE_KIB + 1)] * 4 +
-             [Ramp(1000, 4000)], False, (HEADLINE_KIB + 1 - 4000) * 1024 // 900, "past the 8,500,000-byte headline budget"),
+            ("total exactly at the waiting budget", [Ramp(WAITING_KIB - 3000, WAITING_KIB)] * 5, True,
+             3000 * 1024 // 900, "within the 8,500,000-byte waiting budget"),
+            ("total 1 KiB over the waiting budget fails though per agent is within",
+             [Ramp(WAITING_KIB - 2999, WAITING_KIB + 1)] * 5, False, 3000 * 1024 // 900,
+             "past the 8,500,000-byte waiting budget"),
+            ("one low run cannot pull an over-waiting median under", [Ramp(4000, WAITING_KIB + 1)] * 4 +
+             [Ramp(1000, 4000)], False, (WAITING_KIB + 1 - 4000) * 1024 // 900, "past the 8,500,000-byte waiting budget"),
         )
         for name, ramps, passes, per_agent, fragment in cases:
             with self.subTest(case=name):
-                judged = verdict(ramps, BUSY_WITHIN)
+                judged = verdict(ramps, HEADLINE_WITHIN)
                 self.assertEqual(judged.within, passes)
                 self.assertEqual(judged.per_agent, per_agent)
                 self.assertIn(fragment, judged.line)
                 self.assertTrue(judged.line.startswith("Host memory gate " + ("passed" if passes else "failed")), judged.line)
 
 
-class BusyVerdictTest(unittest.TestCase):
-    def test_ci_95_busy_verdict_over_its_whole_domain(self):
+class HeadlineVerdictTest(unittest.TestCase):
+    def test_ci_95_headline_verdict_over_its_whole_domain(self):
         good = runs(3000, 3000, 3000, 3000, 3000)
         peak = f"At {HEADLINE_AGENTS:,} agents on the mixed workload, the Host's peak private memory is "
         cases = (
             ("peak well within budget", good, [10_000] * RUNS, True,
-             f"{peak}10,240,000 bytes, within the 12,000,000-byte busy budget."),
-            ("peak exactly at budget", good, [BUSY_KIB] * RUNS, True,
-             f"{peak}11,999,232 bytes, within the 12,000,000-byte busy budget."),
-            ("peak 1 KiB over budget fails though the waiting agents pass", good, [BUSY_KIB + 1] * RUNS, False,
-             f"{peak}12,000,256 bytes, past the 12,000,000-byte busy budget."),
+             f"{peak}10,240,000 bytes, within the 12,000,000-byte headline budget."),
+            ("peak exactly at budget", good, [HEADLINE_KIB] * RUNS, True,
+             f"{peak}11,999,232 bytes, within the 12,000,000-byte headline budget."),
+            ("peak 1 KiB over budget fails though the waiting agents pass", good, [HEADLINE_KIB + 1] * RUNS, False,
+             f"{peak}12,000,256 bytes, past the 12,000,000-byte headline budget."),
             ("one high peak cannot fail a within median", good, [10_000] * 4 + [12_000] * 3, True,
              f"{peak}10,240,000 bytes, within"),
             ("one low peak cannot pass an over-budget median", good, [12_000] * 4 + [1_000] * 3, False,
@@ -137,19 +138,19 @@ class BusyVerdictTest(unittest.TestCase):
              "The peak private memory on the mixed workload was not measured: the descriptor limit is 64."),
             ("mixed row absent fails", good, "not run", False,
              "The peak private memory on the mixed workload was not measured: not run."),
-            ("failed per-agent measure fails whatever busy reads", "the model listing never held", [10_000] * RUNS,
+            ("failed per-agent measure fails whatever the headline reads", "the model listing never held", [10_000] * RUNS,
              False, "per-agent cost not measured: the model listing never held"),
-            ("too few ramp runs fails whatever busy reads", runs(3000), [10_000] * RUNS, False,
+            ("too few ramp runs fails whatever the headline reads", runs(3000), [10_000] * RUNS, False,
              "1 of 5 ramp runs completed"),
         )
-        for name, ramps, busy_runs, passes, fragment in cases:
+        for name, ramps, headline_runs, passes, fragment in cases:
             with self.subTest(case=name):
-                judged = verdict(ramps, busy_runs, busy_budget=TEST_BUSY_BUDGET)
+                judged = verdict(ramps, headline_runs, headline_budget=TEST_HEADLINE_BUDGET)
                 self.assertEqual(judged.within, passes)
                 self.assertIn(fragment, judged.line)
                 self.assertTrue(judged.line.startswith("Host memory gate " + ("passed" if passes else "failed")), judged.line)
 
-        with self.subTest(case="a measured busy row keeps the per-agent figure in the line"):
+        with self.subTest(case="a measured mixed row keeps the per-agent figure in the line"):
             judged = verdict(good, "not run")
             self.assertIsNotNone(judged.per_agent)
             self.assertIn(f"an agent waiting on the model costs {judged.per_agent:,} bytes", judged.line)
@@ -195,7 +196,7 @@ class CleanRampTest(unittest.TestCase):
                     self.assertIsNone(judged.per_agent)
                     self.assertIn(f"{counted} of {RAMP_RUNS} ramp runs completed", judged.line)
                 else:
-                    self.assertTrue(verdict(result, BUSY_WITHIN, budget=10**9).within)
+                    self.assertTrue(verdict(result, HEADLINE_WITHIN, budget=10**9).within)
 
         shortfall_cases = (
             (FIXTURE_DESCRIPTORS, None),
@@ -257,7 +258,7 @@ class MemoryTableTest(unittest.TestCase):
     def test_ci_92_memory_table_and_exit_status_over_its_rows(self):
         version = "rui 0.70.0 (abc123)"
         ramps = runs(3000, 3000, 3000, 3000, 3000)
-        judged = verdict(ramps, BUSY_WITHIN)
+        judged = verdict(ramps, HEADLINE_WITHIN)
 
         with self.subTest(case="measured ramp with every publish-only row measured"):
             readings = Readings({"Empty Host": [2188, 2184, 2192], "Model listing held at start": [10, 20],
@@ -288,7 +289,7 @@ class MemoryTableTest(unittest.TestCase):
             self.assertTrue(judged.within)
             self.assertTrue(text.endswith(judged.line))
 
-        with self.subTest(case="busy row follows the 1,000 agent row"):
+        with self.subTest(case="mixed row follows the 1,000 agent row"):
             self.assertEqual(SCENARIOS[1].name, MIXED_ROW)
             readings = Readings({}, ramps)
             text = summary(version, MACHINE, readings, judged)

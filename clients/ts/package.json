@@ -2,7 +2,7 @@
   "name": "ruicode",
   "version": "0.0.0",
   "private": true,
-  "description": "Start a Rui Host as a child process and talk to it over its local socket.",
+  "description": "Run hundreds of agents from your app in one small process. Work survives crashes. The TypeScript client for Rui.",
   "type": "module",
   "engines": {
     "node": ">=22.6"
