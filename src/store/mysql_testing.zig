@@ -1114,7 +1114,7 @@ test "L1 L16 a lost COMMIT answer on a two-lane store is settled from the saved 
     try commitLostAfterAnswer(&primary, 9000601);
     try std.testing.expect(primary.state.tail == .lost);
     try primary.finishPass();
-    try std.testing.expect(primary.tailDropped());
+    try std.testing.expect(primary.state.tail == .dropped);
     try std.testing.expect(primary.state.failure == null);
     try std.testing.expectEqual(@as(u64, 1), primary.state.testing_shape.reconnects);
     try root.query("SELECT commit_seq FROM store_lane WHERE lane=0");
@@ -1128,7 +1128,7 @@ test "L1 L16 a lost COMMIT answer on a two-lane store is settled from the saved 
     try primary.bind(live_count, &.{ .id = 9000602 }, 0);
     try primary.startPass();
     try std.testing.expectEqual(recovered + 1, primary.state.commit_seq);
-    try std.testing.expect(!primary.tailDropped());
+    try std.testing.expect(primary.state.tail != .dropped);
     try std.testing.expectEqual(@as(u64, 1), try countLane(&primary));
     try primary.close();
 }
@@ -1161,7 +1161,7 @@ test "L1 L17 a lost COMMIT answer whose owner row moved is OwnershipLost without
     try setLaneSeq(0, primary.state.commit_seq + 1);
     try std.testing.expectError(error.OwnershipLost, primary.finishPass());
     try std.testing.expectEqual(@as(u64, 1), primary.state.testing_shape.reconnects);
-    try std.testing.expect(!primary.tailDropped());
+    try std.testing.expect(primary.state.tail != .dropped);
     primary.close() catch {};
 }
 

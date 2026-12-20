@@ -275,10 +275,10 @@ pub const Engine = union(Kind) {
         }
     }
 
-    pub inline fn tailDropped(e: *const Engine) bool {
+    pub inline fn excusesFailure(e: *const Engine, failure: anyerror) bool {
         return switch (e.*) {
             .sqlite => false,
-            .mysql => |*s| s.tailDropped(),
+            .mysql => |*s| s.excusesFailure(failure),
         };
     }
 

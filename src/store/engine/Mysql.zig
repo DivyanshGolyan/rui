@@ -1032,8 +1032,8 @@ pub fn commitKeptOut(self: *const Mysql) bool {
     return self.state.commit_out;
 }
 
-pub fn tailDropped(self: *const Mysql) bool {
-    return self.state.tail == .dropped;
+pub fn excusesFailure(self: *const Mysql, failure: anyerror) bool {
+    return self.state.tail.excuses(failure);
 }
 
 fn settleLostTail(self: *Mysql) Failure!void {

@@ -4782,7 +4782,7 @@ pub const SurveyPass = struct {
         if (writer_failed) return ready.distrust();
         if (pass.reads.failure) |err| {
             ready.distrust();
-            if (pass.lane.engine.tailDropped()) return;
+            if (pass.lane.engine.excusesFailure(err)) return;
             @as(anyerror!void, pass.lane.classify(err)) catch {};
             return;
         }

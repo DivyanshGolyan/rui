@@ -64,6 +64,10 @@ pub const Tail = enum {
             .proved => if (tail == .lost) .dropped else tail,
         };
     }
+
+    pub fn excuses(tail: Tail, failure: anyerror) bool {
+        return tail == .dropped and failure == error.FailedAfterCommit;
+    }
 };
 
 pub fn tailRecovers(lanes: u8) bool {
@@ -206,5 +210,13 @@ test "SH-204 a lost tail is recovered only when another lane shares the store" {
             const proved: Tail = if (tail == .lost) .dropped else tail;
             try std.testing.expectEqual(proved, tail.on(.proved, lanes));
         }
+    }
+}
+
+test "SH-205 a dropped tail excuses only the recovered loss" {
+    const failures = [_]anyerror{ error.FailedAfterCommit, error.CorruptStore, error.StoreConnectionLost };
+    const expected = [3][3]bool{ .{ false, false, false }, .{ false, false, false }, .{ true, false, false } };
+    for ([_]Tail{ .whole, .lost, .dropped }, expected) |tail, row| {
+        for (failures, row) |failure, want| try std.testing.expectEqual(want, tail.excuses(failure));
     }
 }
