@@ -1090,6 +1090,88 @@ test "L1 L15 a MySQL Store opens every compiled lane and closes them" {
     try reopened.close();
 }
 
+fn rootU64(comptime fmt: []const u8, args: anytype) !u64 {
+    var text: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer text.deinit();
+    try text.writer.print(fmt, args);
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    try root.query(text.written());
+    return readU64(&root);
+}
+
+const lane_digest_columns = blk: {
+    var columns: []const u8 = "commit_seq";
+    for (schema.issued_identities) |issued| columns = columns ++ "," ++ issued.mark();
+    break :blk columns;
+};
+
+fn storeEpoch(name: []const u8) !u64 {
+    return rootU64("SELECT epoch FROM {s}.store WHERE slot=1", .{name});
+}
+
+fn laneSeq(name: []const u8, lane: u8) !u64 {
+    return rootU64("SELECT commit_seq FROM {s}.store_lane WHERE lane={d}", .{ name, lane });
+}
+
+fn laneDigest(name: []const u8, lane: u8) !u64 {
+    return rootU64("SELECT CRC32(CONCAT_WS(',',{s})) FROM {s}.store_lane WHERE lane={d}", .{ lane_digest_columns, name, lane });
+}
+
+fn expectOpened(storage: *Store, name: []const u8, store_id: *const [2 * schema.store_id_bytes]u8, epoch: u64, lanes: usize) !void {
+    const state = engineOf(storage.testingLane()).mysql.state;
+    try std.testing.expectEqualStrings(store_id, &state.store_id);
+    try std.testing.expectEqual(epoch, try storeEpoch(name));
+    try std.testing.expectEqual(epoch, state.epoch);
+    const active_lanes = storage.lanes();
+    try std.testing.expectEqual(lanes, active_lanes.len);
+    var ids: [store_core.compiled_lanes]u64 = undefined;
+    for (active_lanes, 0..) |*lane, index| {
+        ids[index] = engineOf(lane).mysql.state.connection_id;
+        for (ids[0..index]) |earlier| try std.testing.expect(earlier != ids[index]);
+    }
+}
+
+fn laneLifetime(count: u8) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = count });
+    const name_buffer = engineOf(storage.testingLane()).mysql.state.testing_database;
+    const name = std.mem.sliceTo(&name_buffer, 0);
+    var selector_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const selector = selector_buffer[0..try tmp.dir.realPath(std.testing.io, &selector_buffer)];
+    const store_id = engineOf(storage.testingLane()).mysql.state.store_id;
+    var epoch = try storeEpoch(name);
+    try expectOpened(&storage, name, &store_id, epoch, count);
+    const follower_seq = try laneSeq(name, 1);
+    _ = try testing.configureTestSessionHomedOn(&storage, 1, count, "t04b");
+    try std.testing.expect(try laneSeq(name, 1) > follower_seq);
+    try storage.close();
+    const digest = try laneDigest(name, 1);
+
+    var one: Store = undefined;
+    try testing.openMysqlDatabase(&one, std.testing.io, name, selector, .{ .lanes = 1 });
+    epoch += 1;
+    try expectOpened(&one, name, &store_id, epoch, 1);
+    try std.testing.expectEqual(digest, try laneDigest(name, 1));
+    try one.close();
+
+    var again: Store = undefined;
+    try testing.openMysqlDatabase(&again, std.testing.io, name, selector, .{ .lanes = count });
+    epoch += 1;
+    try expectOpened(&again, name, &store_id, epoch, count);
+    const follower = &again.lanes()[1];
+    try std.testing.expectEqual(try laneSeq(name, 1), engineOf(follower).mysql.state.commit_seq);
+    try again.close();
+}
+
+test "L1 T04b a Store reopens with K, then one, then K lanes" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    if (!try available()) return error.SkipZigTest;
+    try laneLifetime(store_core.compiled_lanes);
+}
+
 test "store.mysql live admission checks the index plan domain without pinning unforced key names" {
     const Alter = struct {
         fn index(name: []const u8, comptime table: []const u8, comptime alteration: []const u8) !void {

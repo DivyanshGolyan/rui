@@ -141,7 +141,7 @@ fn resultBinding(a: *Reader, handle: content.Field.Present, arena: std.mem.Alloc
     if (!payload.wakes) return null;
     const answer = payload.answer orelse return .workspace_only;
     var saved: content.Import = .{ .length = answer.length, .digest = answer.digest, .private = false };
-    content.lookup(a, &saved);
+    content.lookupAnyLane(a, &saved);
     try a.run();
     return if (saved.found != null) .{ .stored = answer } else .workspace_only;
 }
