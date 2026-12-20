@@ -2044,7 +2044,7 @@ pub const Store = struct {
             width: usize = 0,
             n: usize = 0,
             credited: bool = false,
-            flag: enum { none, cold, empty, deferred, stale } = .none,
+            fallback: bool = false,
             result: anyerror!usize = 0,
 
             fn slotOf(item: *Queue.SetItem) *@This() {
@@ -2058,7 +2058,7 @@ pub const Store = struct {
                 const lane = Lane.fromContext(item.context);
                 slot.n = 0;
                 slot.width = 0;
-                slot.flag = .none;
+                slot.fallback = false;
                 slot.result = 0;
                 slot.credited = false;
                 slot.entry = enter(lane, .none) catch |err| {
@@ -2066,7 +2066,7 @@ pub const Store = struct {
                     return false;
                 };
                 if (!lane.current()) {
-                    slot.flag = .cold;
+                    slot.fallback = true;
                     slot.entry.release();
                     return false;
                 }
@@ -2080,7 +2080,6 @@ pub const Store = struct {
                 }
                 const run = lane.oldestAdmissionPicks(shared.kind, shared.skip, slot.picks[0..most]);
                 if (run.len == 0) {
-                    if (slot.index == 0 and shared.skip == null and shared.preparation.pending()) slot.flag = .empty;
                     slot.entry.release();
                     return false;
                 }
@@ -2111,7 +2110,7 @@ pub const Store = struct {
                 var stale: T.Stale = .{};
                 var result: anyerror!usize = 0;
                 if (slot.resumable.outcome) |selected| {
-                    if (T.oldestDeferred(slot.answers[0..slot.width], selected)) slot.flag = .deferred;
+                    if (T.oldestDeferred(slot.answers[0..slot.width], selected) and slot.shared.skip == null) slot.fallback = true;
                     result = T.gather(slot.answers[0..slot.width], selected, &admissions, &stale);
                 } else |err| {
                     result = err;
@@ -2127,7 +2126,7 @@ pub const Store = struct {
                         reader.deinit();
                     }
                     if (result) |_| {
-                        if (admissions.len == 0 and stale.indices.len != 0 and slot.flag == .none) slot.flag = .stale;
+                        if (admissions.len == 0) slot.fallback = true;
                     } else |_| {}
                 } else |_| {}
                 slot.result = slot.entry.finish(error{}, result);
@@ -2168,6 +2167,7 @@ pub const Store = struct {
             .done => return 0,
             .work => |work| work,
         };
+        errdefer preparation.deinit();
         if (selected.select.target != null) return self.admitModelsFrom(null, admission_kind, faults, start, preparation, batch, selected, &completion);
         var order: TurnOrder = .{};
         if (self.lanes().len == 1) {
@@ -2176,7 +2176,7 @@ pub const Store = struct {
         } else {
             order = try self.queue().run(turnOrderHeld, self.bind(), .{TurnRequest.model});
         }
-        if (order.len == 0) return self.admitModelsFrom(null, admission_kind, faults, start, preparation, batch, selected, &completion);
+        if (order.len == 0) return 0;
         std.debug.assert(start == null or self.lanes().len == 1);
         if (faults.admission_timing) |timing| timing.requested_ns = Faults.AdmissionTiming.now(self.io);
         var shared: Shared = .{
@@ -2197,7 +2197,7 @@ pub const Store = struct {
             slot.shared = &shared;
             slot.index = n;
             slot.n = 0;
-            slot.flag = .none;
+            slot.fallback = false;
             slot.result = 0;
             const member: engine_api.Member = .of(Group.Resumable, &slot.resumable, &lane.engine);
             set[n] = .{
@@ -2219,30 +2219,30 @@ pub const Store = struct {
         var failure: ?anyerror = null;
         var flagged: ?*Lane = null;
         for (slots[0..count], set[0..count]) |*slot, done| {
-            if (done.completion.lost()) {
+            if (done.completion == .rejected) {
                 var lost: ModelAdmissions = .{ .out = slot.admitted[0..slot.n], .len = slot.n };
                 discardAdmissions(&lost, start);
                 failure = failure orelse error.StoreFenced;
                 continue;
             }
             for (slot.admitted[0..slot.n]) |admission| batch.add(admission);
+            if (done.completion.lost()) failure = failure orelse error.StoreFenced;
             if (slot.result) |_| {} else |err| failure = failure orelse err;
-            if (slot.flag != .none and flagged == null) flagged = Lane.fromContext(done.context);
+            if (slot.fallback and flagged == null) flagged = Lane.fromContext(done.context);
         }
-        if (failure) |err| {
-            preparation.deinit();
-            return err;
-        }
+        if (failure) |err| return err;
         if (flagged) |lane| if (batch.len < batch.out.len) {
+            std.debug.assert(start == null or batch.len == 0);
             var rest: ModelAdmissions = .{ .out = batch.out[batch.len..] };
-            defer batch.len += rest.len;
-            _ = try self.admitModelsFrom(lane, admission_kind, faults, start, preparation, &rest, .{ .select = .{ .skip = shared.skip } }, &completion);
-            return batch.len + rest.len;
+            var fallback: Queue.Completion = .rejected;
+            _ = self.admitModelsFrom(lane, admission_kind, faults, start, preparation, &rest, .{ .select = .{ .skip = shared.skip } }, &fallback) catch |err| {
+                if (fallback == .rejected) discardAdmissions(&rest, start);
+                batch.len += rest.len;
+                return err;
+            };
+            batch.len += rest.len;
+            return batch.len;
         };
-        if (shared.skip == null and preparation.pendingReady()) preparation.deinit();
-        if (batch.len == 0 and shared.skip == null and batch.out.len != 1 and preparation.pending()) {
-            return self.admitModelsFrom(null, admission_kind, faults, start, preparation, batch, .{ .select = .{ .skip = preparation.owner() } }, &completion);
-        }
         return batch.len;
     }
 
