@@ -9793,12 +9793,98 @@ test "dispatch recovers deferred MySQL loss and delivers each Message once" {
     try std.testing.expectEqual(2, try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='succeeded'", .{}));
 }
 
-test "settle batch flushes before a lane already in the batch" {
+test "settle conflicts name the same lane and lane zero" {
     try std.testing.expect(!settleConflicts(.empty, 3));
     try std.testing.expect(settleConflicts(.{ .mask = 1 << 3 }, 3));
     try std.testing.expect(!settleConflicts(.{ .mask = 1 << 2 }, 3));
     try std.testing.expect(settleConflicts(.{ .mask = 1 << lane_zero }, 3));
     try std.testing.expect(settleConflicts(.{ .mask = 1 << lane_zero }, lane_zero));
+}
+
+test "settle batch flushes a lane conflict and settles each completion on its own binding" {
+    var phase: []const u8 = "admit two attempts on lane zero";
+    errdefer std.debug.print("settle batch phase {s}\n", .{phase});
+    const Bodies = struct {
+        first: []const u8,
+        second: []const u8,
+    };
+    const settleBody = struct {
+        fn body(comptime text: []const u8, comptime id: []const u8) []const u8 {
+            const item = "{\"type\":\"message\",\"id\":\"" ++ id ++ "\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" ++ text ++ "\"}]}";
+            return "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ item ++ "}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"" ++ id ++ "-response\",\"status\":\"completed\",\"output\":[" ++ item ++ "]}}\n\n";
+        }
+    }.body;
+    var bodies: Bodies = .{ .first = settleBody("first completed", "first-answer"), .second = settleBody("second completed", "second-answer") };
+    const mapped = try pages.Mapped(PendingOverflowFixture).map();
+    defer mapped.unmap();
+    const fixture = mapped.value;
+    fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    const first = try fixture.admit(0, "settle-first", false);
+    const second = try fixture.admit(1, "settle-second", false);
+    const peer = try http.testing.Peer.start(std.testing.allocator, .{
+        .context = &bodies,
+        .on_request = struct {
+            fn received(peer: *http.testing.Peer, stream: *http.testing.Peer.Stream) void {
+                const chosen: *const Bodies = @ptrCast(@alignCast(peer.options.context.?));
+                const body = if (std.mem.indexOf(u8, stream.body.items, "second") != null) chosen.second else chosen.first;
+                peer.respondHeaders(stream, 200, body, &.{.{ .name = "content-type", .value = "text/event-stream" }});
+            }
+        }.received,
+    });
+    defer peer.stop();
+    var credentials: provider.Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    defer credentials.deinit();
+    var reactor: provider.Reactor = undefined;
+    try reactor.initForTesting(std.testing.allocator, std.testing.io, .{ .credentials = &credentials, .endpoints = provider.builtInEndpoints(.{ .codex = peer.url(), .openai = null, .chatgpt = null }), .capacity = 2, .inactivity_seconds = 5, .scratch_path = fixture.path(), .budget = fixture.budget() });
+    defer reactor.deinit();
+    const launch = struct {
+        fn start(fix: *PendingOverflowFixture, transport: *provider.Reactor, index: usize, owner: AttemptOwner, content: []const u8, response_bytes: usize) !void {
+            var name: [32]u8 = undefined;
+            const file = try fix.tmp.dir.createFile(std.testing.io, try std.fmt.bufPrint(&name, "settle-request-{d}", .{index}), .{ .read = true });
+            try file.writeStreamingAll(std.testing.io, content);
+            try file.sync(std.testing.io);
+            try std.testing.expect(fix.budget().allocate(content.len));
+            const request: provider.PreparedRequest = .{ .file = file, .length = content.len, .charged = content.len, .structured_output = false, .provider = provider_route.nameOf(.codex), .codec = .@"openai-responses/2", .headers = .{ .count = 0 } };
+            var retained: ?named_scratch.Owner = null;
+            var transfer: provider.Transfer = undefined;
+            try transfer.start(transport, &request, owner.binding, .{ .response_workspace_bytes = response_bytes }, &retained);
+            moveSlot(&fix.run, fix.run.slots.at(index), .provider, .{ .owner = owner, .transfer = transfer });
+            transport.launch(&fix.run.slots.at(index).provider.transfer);
+        }
+    }.start;
+    const response_bytes = @max(bodies.first.len, bodies.second.len);
+    phase = "launch both transfers";
+    try launch(fixture, &reactor, 0, first, "{\"marker\":\"first\"}", response_bytes);
+    try launch(fixture, &reactor, 1, second, "{\"marker\":\"second\"}", response_bytes);
+    phase = "both transfers finished before one completion call";
+    try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(5)), .{
+        .peer = peer,
+        .reactor = &reactor,
+    }, struct {
+        fn finished(context: anytype) !bool {
+            try context.reactor.client.drive(context.reactor);
+            try context.peer.pump();
+            try context.reactor.client.drive(context.reactor);
+            return context.reactor.finishedCount() == 2;
+        }
+    }.finished);
+    phase = "one completion call takes both completions";
+    try std.testing.expect(serviceOneCompletion(&fixture.run, &reactor, fixture.work.value));
+    phase = "both slots and custody released";
+    try std.testing.expect(fixture.run.slots.at(0).* == .free);
+    try std.testing.expect(fixture.run.slots.at(1).* == .free);
+    try std.testing.expectEqual(@as(usize, 0), fixture.run.slots.occupied);
+    try checkSlotCustodyAgreement(fixture.run.slots.entries(), fixture.run.custody, null);
+    try std.testing.expectEqual(@as(usize, 0), fixture.run.custody.occupied());
+    try std.testing.expect(!fixture.storage.isFenced());
+    phase = "each answer settled on its own binding";
+    for ([_]struct { owner: AttemptOwner, text: []const u8 }{ .{ .owner = first, .text = "first completed" }, .{ .owner = second, .text = "second completed" } }) |case| {
+        const digest = protocol.contentDigest(case.text);
+        try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code='answer' AND output_item_count=1", .{case.owner.binding.operation_id}));
+        try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_output_item i JOIN content c ON c.content_id=i.message_content_id WHERE i.operation_id=?1 AND c.digest=?2 AND c.byte_length=?3", .{ case.owner.binding.operation_id, store_module.testing.Blob{ .bytes = &digest }, case.text.len }));
+    }
 }
 
 test "settle batch offers bash only to its first offer" {
