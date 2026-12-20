@@ -220,7 +220,7 @@ class CleanRampTest(unittest.TestCase):
         @contextlib.contextmanager
         def refused(binary, root, store):
             raise RuntimeError(f"Host exited before ready; stdout=b''; stderr_tail=b'{HOST_REFUSAL}'")
-            yield  # pragma: no cover
+            yield
 
         result = quietly(lambda: ramp_runs(Path("rui"), Path("root"), raise_limit=lambda: FIXTURE_DESCRIPTORS, open_ramp=refused))
         self.assertIsInstance(result, str)

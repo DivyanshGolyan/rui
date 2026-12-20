@@ -9,8 +9,7 @@ verified() {
 }
 if [ ! -f "$tarball" ] || ! verified; then
   rm -f "$tarball"
-  # Through the API: anonymous release downloads fail under GitHub's load shedding.
-  # The official release avoids rebuilding the Go CLI on every plan.
+  # GitHub: anonymous release downloads fail under load shedding; API downloads do not.
   gh release download "v$version" --repo rhysd/actionlint --pattern "$asset" --dir "$dir"
   verified || { echo "actionlint release digest mismatch" >&2; exit 1; }
 fi

@@ -14,7 +14,6 @@ const NodeId = Sources.NodeId;
 
 pub const most_decisions = 40;
 
-/// Zig: these `std` namespaces reach the operating system.
 const system = [_][]const u8{ "std.posix", "std.os", "std.c", "std.process", "std.Thread", "std.net", "std.time", "std.fs", "std.Io" };
 
 const values = [_][]const u8{

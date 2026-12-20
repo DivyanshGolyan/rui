@@ -122,8 +122,7 @@ def statements(text):
 
 
 def plumbing(statement):
-    # MySQL: a PREPARE runs once per connection and a parameter SET carries an EXECUTE's values; neither is
-    # an operation's own statement.
+    # MySQL: a text-protocol EXECUTE takes its parameters from user variables that a SET assigns.
     words = " ".join(statement.upper().split())
     return words.startswith("PREPARE ") or words.startswith("SET @")
 

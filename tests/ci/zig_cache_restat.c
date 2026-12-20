@@ -1,11 +1,6 @@
-// Zig 0.17.x's Cache.Manifest.checkInputPath hashes a file whose stat changed
-// into the manifest's own digest and then compares it with the unpopulated
-// input digest, so identical bytes at a new inode or mtime always miss. A
-// restored cache on a fresh checkout therefore never hits. For every manifest
-// input whose current bytes hash to the recorded digest, record the current
-// size, inode and mtime; anything else is left to miss as before.
-// Upstream fixed this on master (ziglang/zig#37238), after 0.17.1; delete this
-// tool with the move to a release whose Cache.zig carries that fix.
+// Zig 0.17.1 (ziglang/zig#37238): Cache.Manifest.checkInputPath compares a
+// restat file's hash with the unpopulated input digest, so identical bytes at
+// a new inode or mtime always miss. Fixed on master after 0.17.1.
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <fcntl.h>
@@ -32,7 +27,7 @@ static void round1(uint64_t v[4]) {
     v[2] += v[1]; v[1] = ROTL(v[1], 17); v[1] ^= v[2]; v[2] = ROTL(v[2], 32);
 }
 
-// SipHash128(1, 3) with std.Build.Cache.hasher_init's key.
+// Zig 0.17.1: std.Build.Cache hashes with SipHash128(1, 3) under hasher_init's key.
 static void siphash(const uint8_t *in, size_t len, uint8_t out[16]) {
     static const uint8_t key[16] = {0x02, 0xe9, 0xfa, 0xfe, 0xe0, 0x95, 0x81, 0x55,
                                     0xf5, 0x5a, 0x15, 0xcb, 0x4a, 0xf4, 0x00, 0x09};

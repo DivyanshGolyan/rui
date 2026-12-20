@@ -193,7 +193,6 @@ def process_executable(pid):
     return pathlib.Path(os.fsdecode(buffer.value))
 
 
-# procfs: Linux keeps one record per process here; Darwin has none.
 PROCESS_RECORDS = pathlib.Path("/proc")
 
 
@@ -292,7 +291,6 @@ def process_commands(pids):
     return candidates
 
 
-# flock: release on process exit differs across kernels.
 def try_lock(file, *, shared=False):
     try:
         fcntl.flock(file, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)

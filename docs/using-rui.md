@@ -261,7 +261,18 @@ rui session unarchive --session SESSION_REF
 
 Copy an image and use your terminal's usual paste shortcut, such as Cmd+V on macOS. Rui detects support for terminal clipboard paste events automatically. If no image appears, press Ctrl+V in the composer, or Alt+V where the terminal keeps Ctrl+V for its own paste, as Windows Terminal does. The fallback uses the macOS clipboard, `wl-paste` or `xclip` on a local Linux desktop, or the Windows clipboard through `powershell.exe` under WSL, where a copied image file also works.
 
-Each pasted image shows above the draft, as a thumbnail where the terminal can draw images and as `[Image N]` where it cannot. Press Enter to send them with any text you typed. To remove an image, click the ✕ beside it, or move the caret to the start of the draft and press Backspace. With the caret on the draft's first line, press Up to select the last image: Left and Right choose another, Enter opens it, Backspace or Delete removes it, and Down or Esc returns to the draft. Rui accepts PNG and JPEG images, up to 1,499 images and 384 MB in one message. While you write, Rui keeps pasted images in a private folder in your home directory and deletes them once no draft holds them.
+Each pasted image appears above the draft as a thumbnail or a label such as `[Image 1]`. Press Enter in the draft to send the images with any text you typed.
+
+Click a thumbnail to open the viewer. When the composer shows thumbnails, press Up from the first line of the draft to select the last visible attachment. Use Left and Right to choose an attachment, then press Enter to open it. An attachment without a preview shows its label and has no zoom controls.
+
+- At Fit, use Left and Right to browse draft images.
+- When the terminal displays the image, press `+` or `-` to zoom around the center. Scroll over a detail to zoom around the pointer.
+- While zoomed in, drag the image or press the arrow keys to pan. Press Esc to fit the whole image again.
+- At Fit, press Esc to close the viewer. You can also click the controls at the bottom of the viewer.
+
+To remove an attachment, close the viewer and click the ✕ beside the image in the composer. With an attachment selected, press Backspace or Delete to remove it, or Down or Esc to return to the draft. Backspace at the start of the draft removes the last attachment even when only labels appear.
+
+Rui accepts PNG and JPEG images, up to 1,499 images and 384 MB in one message. While you write, Rui keeps pasted images in a private folder in your home directory and deletes them once no draft holds them.
 
 ## Models
 
