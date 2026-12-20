@@ -104,6 +104,7 @@ pub const ModelInterruptionTarget = command_domain.ModelInterruptionTarget;
 pub const check_run = @import("store/check_run.zig");
 pub const OpenOptions = store_core.OpenOptions;
 pub const Target = store_core.Target;
+pub const compiled_lanes = store_core.compiled_lanes;
 pub const Kind = @import("store_target.zig").Kind;
 pub const Diagnostic = store_core.Diagnostic;
 pub const AdmissionDiagnostic = store_core.AdmissionDiagnostic;

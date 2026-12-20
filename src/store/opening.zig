@@ -28,7 +28,7 @@ pub fn openTarget(self: *Store, io: std.Io, target: Target, selector: []const u8
         var after: u64 = 0;
         while (try retireOne(self, .{ .after = after, .authorized = authorized })) |id| after = id;
     }
-    try self.queue().run(store_core.Lane.releaseOpeningMemory, self.bind(), .{});
+    for (self.lanes()) |*lane| try self.queue().run(store_core.Lane.releaseOpeningMemory, lane, .{});
 }
 
 pub fn retireOne(self: *Store, input: action.RetireOne.Input) !?u64 {

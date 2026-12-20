@@ -3,6 +3,7 @@ const K = @import("build_options").store_lanes;
 comptime {
     std.debug.assert(K >= 1 and K <= store_slice.max_count);
 }
+pub const compiled_lanes: u8 = K;
 const lane_turns = @import("lane_turns.zig");
 const std = @import("std");
 const mail_ready = @import("mail_ready.zig");
@@ -206,7 +207,7 @@ pub const Store = struct {
 
     pub fn initKindForTesting(self: *Store, io: std.Io, tag: Kind) !void {
         comptime std.debug.assert(@import("builtin").is_test);
-        self.* = .{ .mail = undefined, .io = io, .selector = .{}, .changes = try createRing() };
+        self.* = .{ .mail = undefined, .io = io, .selector = .{}, .changes = try createRing(1) };
         const lane = self.testingLane();
         lane.* = .{ .host = self, .index = 0, .engine = switch (tag) {
             .mysql => .{ .mysql = undefined },
@@ -312,16 +313,23 @@ pub const Store = struct {
         mail: @FieldType(Store, "mail"),
     ) !void {
         errdefer self.* = undefined;
+        const count = options.lanes;
+        defer if (count > 1) switch (target) {
+            .sqlite => {},
+            .mysql => |connection| if (connection.password_to_wipe) |bytes| std.crypto.secureZero(u8, bytes),
+        };
+        if (count == 0 or count > K) return error.UnsupportedStoreLanes;
+        if (count > 1 and std.meta.activeTag(target) == .sqlite) return error.UnsupportedStoreLanes;
         const opened_engine = transfer: {
             var opened: Engine = switch (target) {
                 .sqlite => |path| .{ .sqlite = try Sqlite.open(io, path, selector, options) },
-                .mysql => |connection| .{ .mysql = try Mysql.open(io, connection, selector, options) },
+                .mysql => |connection| .{ .mysql = try Mysql.openLane(io, if (count > 1) initialLogin(connection) else connection, selector, options, .{ .index = 0, .count = count }) },
             };
             errdefer opened.close() catch {};
             try options.acquired(.engine);
             var stored_selector: Bounded(store_path.max_bytes) = .{};
             try stored_selector.set(opened.publicSelector(selector));
-            self.* = .{ .mail = mail, .io = io, .selector = stored_selector, .changes = try createRing() };
+            self.* = .{ .mail = mail, .io = io, .selector = stored_selector, .changes = try createRing(count) };
             break :transfer opened;
         };
         errdefer destroyRing(self.changes);
@@ -332,7 +340,20 @@ pub const Store = struct {
         owned.pauses = .{};
         owned.gate = .of(&owned.served, &owned.pauses);
         if (options.instance) |instance| self.instance = instance else io.random(&self.instance);
-        try self.initLane(0, 1, opened_engine, options);
+        var completed: u8 = 0;
+        errdefer stopAndClose(owned.lanes[0..completed]) catch {};
+        try self.initLane(0, count, opened_engine, options);
+        completed = 1;
+        while (completed < count) : (completed += 1) {
+            const primary = owned.lanes[0].engine.mysql.state;
+            try self.initLane(completed, count, .{ .mysql = try Mysql.openLane(io, initialLogin(target.mysql), selector, options, .{ .index = completed, .count = count, .primary = primary }) }, options);
+        }
+    }
+
+    fn initialLogin(options: mysql_connection.Options) mysql_connection.Options {
+        var copy = options;
+        copy.password_to_wipe = null;
+        return copy;
     }
 
     fn initLane(self: *Store, index: u8, count: u8, engine: Engine, options: OpenOptions) !void {
@@ -3647,6 +3668,7 @@ pub const OpenOptions = struct {
     testing_fail_after: if (@import("builtin").is_test) ?Acquisition else void = if (@import("builtin").is_test) null else {},
 
     served: provider_route.Served = provider_route.builtIns(.endpoint),
+    lanes: u8 = 1,
     instance: ?[16]u8 = null,
     cache_spill: bool = true,
     cache_kib: u32 = 1024,
@@ -4098,11 +4120,11 @@ comptime {
     if (@sizeOf(model_settlement_domain.Batch) - 4888 > accepted_settlement_growth) @compileError("the settlement batch outgrew what the owner accepted");
 }
 
-fn createRing() error{OutOfMemory}!*Guarded(change_ring.Ring) {
+fn createRing(count: u8) error{OutOfMemory}!*Guarded(change_ring.Ring) {
     const bytes = std.heap.page_allocator.rawAlloc(@sizeOf(OutOfLine), .of(OutOfLine), @returnAddress()) orelse return error.OutOfMemory;
     const owned: *OutOfLine = @ptrCast(@alignCast(bytes));
-    owned.active = 1;
-    owned.pump = .{ .pairs = .init(owned.active) };
+    owned.active = count;
+    owned.pump = .{ .pairs = .init(count) };
     owned.model_timings = .{};
     owned.control_generation = .init(0);
     owned.staged_writes = .init(0);
@@ -5142,6 +5164,36 @@ test "L1 W2a at one lane turnLane is always the bound lane whatever the ready se
             storage.turnServed(lane);
         }
     }
+}
+
+test "L1 L13b a SQLite Store refuses more than one lane and creates no database file" {
+    const opening = @import("opening.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var root_buffer: [store_path.max_bytes]u8 = undefined;
+    const root_length = try tmp.dir.realPath(io, &root_buffer);
+    const root = root_buffer[0..root_length];
+    var database_buffer: [store_path.max_bytes + 32]u8 = undefined;
+    const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root});
+    var storage: Store = undefined;
+    try std.testing.expectError(error.UnsupportedStoreLanes, opening.openTarget(&storage, io, .{ .sqlite = database }, root, .{ .lanes = 2 }));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "store.sqlite3", .{}));
+}
+
+test "L1 L13b zero lanes is refused before a SQLite Store opens or creates its database file" {
+    const opening = @import("opening.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var root_buffer: [store_path.max_bytes]u8 = undefined;
+    const root_length = try tmp.dir.realPath(io, &root_buffer);
+    const root = root_buffer[0..root_length];
+    var database_buffer: [store_path.max_bytes + 32]u8 = undefined;
+    const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root});
+    var storage: Store = undefined;
+    try std.testing.expectError(error.UnsupportedStoreLanes, opening.openTarget(&storage, io, .{ .sqlite = database }, root, .{ .lanes = 0 }));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "store.sqlite3", .{}));
 }
 
 test "a savepoint rollback leaves another executor's second, identities, touched Sessions and announcements intact" {
