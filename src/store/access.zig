@@ -462,6 +462,11 @@ fn failureClass(err: ?anyerror) pass_plan.Class {
     return if (pass_plan.fences(failure)) .fencing else .ordinary;
 }
 
+fn hostWide(comptime S: type) bool {
+    const owner = rsql.schema.ownerOf(S.target);
+    return (owner == .config or owner == .store) and !std.mem.eql(u8, S.target, "store_lane") and !std.mem.eql(u8, S.target, "session_publication");
+}
+
 fn identityMarks(took: bool, issued: anytype, fence_saves_marks: bool) ?store_core.IdentityMarks.Args {
     if (fence_saves_marks or !took) return null;
     var marks: store_core.IdentityMarks.Args = undefined;
@@ -924,6 +929,10 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             if (!a.lane.homes(ref)) a.failure = a.failure orelse error.SessionOutsideLane;
         }
 
+        fn checkHostLane(a: *Self) void {
+            if (a.lane.index != 0) a.failure = a.failure orelse error.HostOutsideLane;
+        }
+
         pub fn write(a: *Self, comptime S: type, args: S.Args) void {
             if (S.expect == .counted) @compileError("rsql: a .counted write states its rows through writeCount: " ++ S.sql);
             a.queueWrite(S, &args, .{ .none = {} }, .unnamed);
@@ -999,6 +1008,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 if (S != session_obligation.set_since) a.touch(@field(args, field), moves);
                 a.lane.shard.touched.mark(&@field(args, field).ref, .{ .moved = comptime session_facts.movesReadiness(S.sql), .controlled = controls });
             }
+            if (comptime hostWide(S)) a.checkHostLane();
             _ = a.queueStatement(S, args, runWrite(S, .host), target);
         }
 

@@ -34,6 +34,7 @@ pub const Failure = error{
     CanonicalRollbackFailed,
     CorruptStore,
     SessionOutsideLane,
+    HostOutsideLane,
     ContentWriteFailed,
     ContentReadFailed,
     ContentNotFound,
