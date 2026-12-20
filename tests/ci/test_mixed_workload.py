@@ -5,12 +5,17 @@ import unittest
 from itertools import islice
 from pathlib import Path
 
-from mixed_workload import NS, SECONDS, WARMUP, Window, action_kind, outcomes, plan, reduce, schedule, write_plan
+from mixed_workload import (DRAIN_S, NS, REPLY_LINE, SECONDS, TIMED, TURN_TIMEOUT_S, WARMUP, Window, action_kind,
+                            outcomes, plan, reduce, schedule, user_text, write_plan)
 
 
 def rows_of(agents, profile):
     header, rows = plan(agents, profile)
     return header, list(rows)
+
+
+def agents_of(profile):
+    return 1 if profile == 'isolated-trace' else 3
 
 
 def ms(value):
@@ -28,10 +33,17 @@ class PlanTest(unittest.TestCase):
         header, _ = rows_of(3, 'mixed')
         self.assertEqual(header, {'version': 1, 'profile': 'mixed', 'agents': 3, 'mode': 'timed',
                                   'warmup_ns': WARMUP * NS, 'window_ns': SECONDS * NS,
-                                  'turn_timeout_ns': 600 * NS, 'drain_ns': 120 * NS,
+                                  'turn_timeout_ns': TURN_TIMEOUT_S * NS, 'drain_ns': DRAIN_S * NS,
                                   'cutoff_reply_bytes': 128,
-                                  'reply_line': header['reply_line']})
+                                  'reply_line': REPLY_LINE})
         self.assertTrue(header['reply_line'].endswith(' '))
+
+    def test_header_constants_hold_for_every_timed_profile(self):
+        for profile in TIMED:
+            header, _ = rows_of(agents_of(profile), profile)
+            self.assertEqual(header['reply_line'], REPLY_LINE, profile)
+            self.assertEqual(header['drain_ns'], DRAIN_S * NS, profile)
+            self.assertEqual(header['turn_timeout_ns'], TURN_TIMEOUT_S * NS, profile)
 
     def test_rows_are_grouped_by_agent_with_contiguous_turns_and_calls(self):
         _, rows = rows_of(3, 'mixed')
@@ -45,14 +57,17 @@ class PlanTest(unittest.TestCase):
                 calls = [r['call'] for r in mine if r['turn'] == turn_no]
                 self.assertEqual(calls, list(range(len(calls))))
 
-    def test_prompt_is_on_call_zero_only_and_names_the_turn(self):
-        _, rows = rows_of(2, 'mixed')
-        for r in rows:
-            if r['call'] == 0:
-                self.assertEqual(r['prompt'], f"Turn {r['turn']}: re-run the affected tests for agent-{r['agent']} "
-                                              "and summarize any failures along with the modules they belong to.")
-            else:
-                self.assertNotIn('prompt', r)
+    def test_prompt_is_on_call_zero_only_and_is_the_user_text_of_its_turn(self):
+        for profile in TIMED:
+            _, rows = rows_of(agents_of(profile), profile)
+            turns_seen = set()
+            for r in rows:
+                if r['call'] == 0:
+                    self.assertEqual(r['prompt'], user_text(r['agent'], r['turn']), profile)
+                    turns_seen.add(r['turn'])
+                else:
+                    self.assertNotIn('prompt', r)
+            self.assertGreater(len(turns_seen), 1, profile)
 
     def test_offset_is_on_each_agents_first_row_only(self):
         _, rows = rows_of(3, 'mixed')

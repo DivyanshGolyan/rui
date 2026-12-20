@@ -16,6 +16,13 @@ TIMED = (*PACE, ISOLATED)
 NS = 10 ** 9
 CUTOFF_REPLY_BYTES = 128
 REPLY_LINE = 'Reviewed the module and updated the failing case; the assertion now covers the boundary path. '
+DRAIN_S = 120
+TURN_TIMEOUT_S = 600
+
+
+def user_text(agent, turn):
+    return (f"Turn {turn}: re-run the affected tests for agent-{agent} and summarize any failures "
+            f"along with the modules they belong to.")
 
 
 def agents_for(profile):
@@ -110,7 +117,8 @@ def plan(agents, profile):
     else:
         raise ValueError(f'unknown timed profile {profile!r}')
     header = {'version': 1, 'profile': profile, 'agents': agents, 'mode': 'timed',
-              'warmup_ns': WARMUP * NS, 'window_ns': SECONDS * NS, 'turn_timeout_ns': 600 * NS, 'drain_ns': 120 * NS,
+              'warmup_ns': WARMUP * NS, 'window_ns': SECONDS * NS, 'turn_timeout_ns': TURN_TIMEOUT_S * NS,
+              'drain_ns': DRAIN_S * NS,
               'cutoff_reply_bytes': CUTOFF_REPLY_BYTES, 'reply_line': REPLY_LINE}
     horizon = (WARMUP + SECONDS) * NS
     rows = (row for agent, source in enumerate(sources) for row in agent_rows(agent, source, horizon))
@@ -135,7 +143,7 @@ def agent_rows(agent, source, horizon):
             if turn_no == 0 and call_no == 0:
                 row['offset_ns'] = offset_ns
             if call_no == 0:
-                row['prompt'] = f'Turn {turn_no}: re-run the affected tests for agent-{agent} and summarize any failures along with the modules they belong to.'
+                row['prompt'] = user_text(agent, turn_no)
             action = action_of(call)
             row.update(first_ns=round(call.first_s * NS), finish_ns=round(call.duration_s * NS),
                        reply_bytes=call.reply_bytes, action=action)
