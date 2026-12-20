@@ -253,7 +253,7 @@ def mixed(binary, root, index):
     if shortfall:
         raise RuntimeError(shortfall)
     result = loop_cost.measure(binary, "sqlite", HEADLINE_AGENTS, 1, loop_cost.cpu_halves(), scratch=root,
-                               profile="mixed")
+                               profile="mixed", timing_claim=False)
     return [result["host_private_dirty_kib"]["peak"]]
 
 
