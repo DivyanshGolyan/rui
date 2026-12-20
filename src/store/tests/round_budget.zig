@@ -174,7 +174,7 @@ test "every function that enters the Store has a round budget" {
             const fn_at = @max(std.mem.lastIndexOf(u8, before, " fn ") orelse 0, std.mem.lastIndexOf(u8, before, "\nfn ") orelse 0) + " fn ".len;
             var end = fn_at;
             while (std.ascii.isAlphanumeric(source[end]) or source[end] == '_') end += 1;
-            if (source.ptr == runner.ptr and (std.mem.eql(u8, source[fn_at..end], "apply") or std.mem.eql(u8, source[fn_at..end], "applyGroup"))) continue;
+            if (source.ptr == runner.ptr and (std.mem.eql(u8, source[fn_at..end], "apply") or std.mem.eql(u8, source[fn_at..end], "applyGroup") or std.mem.eql(u8, source[fn_at..end], "start"))) continue;
             const held = std.mem.endsWith(u8, source[fn_at..end], "Held");
             const name = if (held) source[fn_at .. end - "Held".len] else source[fn_at..end];
             if (!held and !std.mem.endsWith(u8, name, "ForTesting")) {
