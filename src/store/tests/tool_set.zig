@@ -15,6 +15,8 @@ const command_domain = @import("../domain/command.zig");
 const historical_domain = @import("../domain/historical.zig");
 const store_testing = @import("../testing.zig");
 const rsql = @import("../rsql.zig");
+const change_ring = @import("../../change_ring.zig");
+const store_slice = @import("../../store_slice.zig");
 const TestingReader = store_testing.TestingReader;
 const TestingPage = store_testing.TestingPage;
 const canonicalCwd = store_testing.canonicalCwd;
@@ -2151,20 +2153,38 @@ test "SH-171 a detached child shares its lane's app tools, as an attached child 
 
 const app_wait_text = "No app claimed this call within 15 minutes.";
 
-fn appCall(storage: *Store, tmp: *std.testing.TmpDir, key: []const u8, mode: []const u8, declaration: []const u8, buffer: []u8) !struct { root: []const u8, operation: AttemptBinding, action_id: u64 } {
+const Home = struct { index: u8, count: u8 };
+
+const AppCall = struct { root: []const u8, operation: AttemptBinding, action_id: u64 };
+
+fn appCall(storage: *Store, tmp: *std.testing.TmpDir, key: []const u8, mode: []const u8, declaration: []const u8, buffer: []u8) !AppCall {
+    return appCallOn(storage, tmp, null, key, mode, declaration, buffer);
+}
+
+fn appCallOn(storage: *Store, tmp: *std.testing.TmpDir, home: ?Home, key: []const u8, mode: []const u8, declaration: []const u8, buffer: []u8) !AppCall {
     var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+    var name_buffer: [64]u8 = undefined;
     var key_buffer: [64]u8 = undefined;
-    var create = try completeConfiguration(try std.fmt.bufPrint(&key_buffer, "{s}-root", .{key}), "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
-    create.configuration.tools = .{};
-    try create.configuration.permission_mode.value.set(mode);
-    declareAppTools(&create.configuration, declaration);
-    const reply = try storage.configure(&create, .{});
-    try std.testing.expect(reply == .accepted);
-    const root = copyRef(buffer, reply.accepted.session.slice());
-    const operation = try admitMessage(storage, tmp, try std.fmt.bufPrint(&key_buffer, "{s}-message", .{key}), root);
-    var calls = [_]TestingCall{.{ .item_id = "app-item", .name = "ask", .encoded_call_id = "app-call", .decoded_call_id = "app-call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
-    try settleCallsForTesting(storage, tmp, operation, try std.fmt.bufPrint(&key_buffer, "{s}-calls", .{key}), &calls);
-    return .{ .root = root, .operation = operation, .action_id = try store_testing.queryU64(storage, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1", .{operation.operation_id}) };
+    const draws: usize = if (home) |fixed| store_testing.homeDraws(fixed.count) else 1;
+    for (0..draws) |index| {
+        const name = if (home) |_| try std.fmt.bufPrint(&name_buffer, "{s}-{d}", .{ key, index }) else key;
+        var create = try completeConfiguration(try std.fmt.bufPrint(&key_buffer, "{s}-root", .{name}), "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+        create.configuration.tools = .{};
+        try create.configuration.permission_mode.value.set(mode);
+        declareAppTools(&create.configuration, declaration);
+        const reply = try storage.configure(&create, .{});
+        try std.testing.expect(reply == .accepted);
+        if (home) |fixed| {
+            const id: change_ring.Id = reply.accepted.session.slice()[0..change_ring.id_bytes].*;
+            if (store_slice.home(&id, fixed.count) != fixed.index) continue;
+        }
+        const root = copyRef(buffer, reply.accepted.session.slice());
+        const operation = try admitMessage(storage, tmp, try std.fmt.bufPrint(&key_buffer, "{s}-message", .{name}), root);
+        var calls = [_]TestingCall{.{ .item_id = "app-item", .name = "ask", .encoded_call_id = "app-call", .decoded_call_id = "app-call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
+        try settleCallsForTesting(storage, tmp, operation, try std.fmt.bufPrint(&key_buffer, "{s}-calls", .{name}), &calls);
+        return .{ .root = root, .operation = operation, .action_id = try store_testing.queryU64(storage, "SELECT action_id FROM action_operation WHERE parent_operation_id=?1", .{operation.operation_id}) };
+    }
+    return error.TestUnexpectedResult;
 }
 
 fn waitUntil(storage: *Store, action_id: u64) !?u64 {
@@ -2248,6 +2268,69 @@ test "SH-170 an app call waits as a row until its wait limit, then resolves once
             try std.testing.expectEqual(@as(?u64, null), try waitUntil(&storage, call.action_id));
             try std.testing.expectEqual(@as(?u64, null), try storage.nextAppCallDue());
             try std.testing.expect(!try storage.expireAppCall(due + 1, .{}));
+        }
+    }.run);
+}
+
+test "L1 T02b app call waits on every home expire once each through their home lane" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            try appHomes(case);
+        }
+    }.run);
+}
+
+fn appHomes(case: *store_testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const count: u8 = @intCast(storage.lanes().len);
+    var buffers: [store_core.compiled_lanes][128]u8 = undefined;
+    var actions: [store_core.compiled_lanes]u64 = undefined;
+    var latest: u64 = 0;
+    for (0..count) |home| {
+        var key_buffer: [32]u8 = undefined;
+        const call = try appCallOn(&storage, &tmp, .{ .index = @intCast(home), .count = count }, try std.fmt.bufPrint(&key_buffer, "t02b-homes-{d}", .{home}), "bypass", two_app_tools, &buffers[home]);
+        actions[home] = call.action_id;
+        latest = @max(latest, (try waitUntil(&storage, call.action_id)).?);
+    }
+    var expired: u8 = 0;
+    while (try storage.expireAppCall(latest, .{})) expired += 1;
+    try std.testing.expectEqual(count, expired);
+    for (actions[0..count]) |action_id| {
+        try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='failed'", .{action_id}));
+    }
+    try std.testing.expect(!try storage.expireAppCall(latest + 1, .{}));
+}
+
+test "L1 T02b an app call claim for a chat on the last home is taken once" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const count: u8 = @intCast(storage.lanes().len);
+            var first_buffer: [128]u8 = undefined;
+            var last_buffer: [128]u8 = undefined;
+            const first = try appCallOn(&storage, &tmp, .{ .index = 0, .count = count }, "t02b-first", "bypass", two_app_tools, &first_buffer);
+            const last = try appCallOn(&storage, &tmp, .{ .index = count - 1, .count = count }, "t02b-last", "bypass", two_app_tools, &last_buffer);
+            const now = @min((try waitUntil(&storage, first.action_id)).?, (try waitUntil(&storage, last.action_id)).?) - 1;
+            const claimant: app_call_domain.Claimant = .{ .instance = hostId(1), .line = 1 };
+            const one = claimant.handle(1);
+            const two = claimant.handle(2);
+            const three = claimant.handle(3);
+            try std.testing.expectEqual(first.action_id, (try storage.claimAppCall(first.root, &.{askDigest()}, &one, now, .{})).?.binding.action_id);
+            try std.testing.expectEqual(last.action_id, (try storage.claimAppCall(last.root, &.{askDigest()}, &two, now, .{})).?.binding.action_id);
+            try std.testing.expectEqual(@as(?app_call_steps.Claimed, null), try storage.claimAppCall(first.root, &.{askDigest()}, &three, now, .{}));
+            try std.testing.expectEqual(@as(?app_call_steps.Claimed, null), try storage.claimAppCall(last.root, &.{askDigest()}, &three, now, .{}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, claimed_text, .{ first.action_id, @as([]const u8, &one) }));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, claimed_text, .{ last.action_id, @as([]const u8, &two) }));
         }
     }.run);
 }
