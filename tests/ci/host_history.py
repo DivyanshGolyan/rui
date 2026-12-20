@@ -15,7 +15,7 @@ class Checkpoints:
         if echo != 1 or not lifetime or (self.lifetime and lifetime != self.lifetime) or stamp <= self.sampled_ns:
             raise ValueError("missing, repeated or restarted Host profile")
         if dispatch & 0xFFFFFFFF != occupied or (occupied and dispatch >> 32):
-            raise ValueError("wrong occupancy, background activity or heap release")
+            raise ValueError(f"wrong occupancy, background activity or heap release: dispatch={dispatch}, expected={occupied}")
         if swap or display != dirty or dirty <= 0 or dirty % 1024:
             raise ValueError("swapped or inconsistent Host profile")
         if abs(proc_kib - dirty // 1024) > 128:
@@ -42,6 +42,7 @@ def metrics(row):
         "After tools and clients": row["warm"],
         "Changed catalog, sampled peak": row["transfer"],
         "After catalog revalidation": row["refreshed"],
+        "After 60 rotating senders": row["rotated"],
         "After first repeated batch": row["round0"],
         "After second repeated batch": row["round1"],
         "After third repeated batch": row["round2"],

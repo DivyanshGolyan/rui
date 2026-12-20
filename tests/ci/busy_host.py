@@ -16,8 +16,9 @@ from pathlib import Path
 import host_memory as memory
 from host_history import HELD, Checkpoints, plateau, transfer_peak
 
-SESSIONS = 29
 WORKERS = 4
+SENDERS = 60
+SESSIONS = HELD + WORKERS + SENDERS + WORKERS
 TOOLS = (
     "bash",
     "skill",
@@ -63,10 +64,14 @@ def transfer(pid, refresh):
     return transfer_peak(readings)
 
 
+def model_id(i):
+    return "gpt-6-sol" if i == 0 else f"synthetic-{i:04d}".ljust(15 + i % 25, "m")
+
+
 def catalog(generation):
     groups = {"openai": {"models": {}}, "synthetic": {"models": {}}}
     for i in range(4339):
-        name = "gpt-6-sol" if i == 0 else f"synthetic-{i:04d}".ljust(15 + i % 25, "m")
+        name = model_id(i)
         groups["openai" if i < 41 else "synthetic"]["models"][name] = {
             "limit": {"context": 1000000 + (generation if i % 25 == 1 else 0), "output": 32768},
             "name": "p" * 1380,
@@ -93,6 +98,7 @@ def terminal(binary, work, store, session):
             stderr=subprocess.DEVNULL,
         )
         try:
+
             def receive(marker):
                 output = bytearray()
 
@@ -198,6 +204,19 @@ def exercise(binary, root, host_env=None):
 
             memory.host_process.wait_for(seen, "catalog " + status, timeout=20, interval=0.25)
 
+        ticket = ask("model_list", mode="refresh", connection="codex")
+        assert ticket["status"] == "accepted" and ticket["connections"] == []
+        result = ask(
+            "model_list",
+            mode="observe",
+            connection="codex",
+            instance=ticket["instance"],
+            generation=ticket["generation"],
+        )
+        assert result["status"] == "unlisted"
+        models = [{"id": name, "known": True, "refused": []} for name in sorted(map(model_id, range(41)))]
+        assert result["connections"] == [{"connection": "codex", "source": "catalog", "models": models}]
+
     def read(i):
         session = sessions[HELD + i % WORKERS]
         assert json.loads(cli("session", "inspect", "--session", session))["session"]
@@ -213,17 +232,19 @@ def exercise(binary, root, host_env=None):
 
     def steady(occupied=HELD):
         values = []
-        started = time.monotonic()
 
         def observe():
-            if time.monotonic() - started < (0.31 if occupied else 1):
-                return False
             profile = []
             ask("inspect_session", session=sessions[0], profile=profile)
+            dispatch = profile[-1]
+            if not values and (dispatch & 0xFFFFFFFF != occupied or profile[2] == checkpoints.sampled_ns):
+                return dispatch, 0
             values.append(checkpoints.observe(profile, sample(host.pid), occupied))
-            return len(values) == 3
+            return dispatch, len(values)
 
-        memory.host_process.wait_for(observe, "three fresh Host readings", interval=0.31)
+        memory.host_process.wait_for(
+            observe, "three fresh Host readings", interval=0.31, ready=lambda state: state[1] == 3
+        )
         return plateau(values)
 
     start_pressure = pressure()
@@ -237,11 +258,12 @@ def exercise(binary, root, host_env=None):
             loadedTools=[t for t in TOOLS if t != "read_transcript"],
         )
         for i in range(SESSIONS):
-            answer = ask("configure", session="", key=f"c{i}", configuration=config)["answer"]
+            settings = config if i < HELD + WORKERS else dict(config, loadedTools=TOOLS)
+            answer = ask("configure", session="", key=f"c{i}", configuration=settings)["answer"]
             assert answer["status"] == "accepted"
             sessions.append(answer["session"])
-        for i in range(HELD):
-            send(i, f"hold{i}", f"hold{i}")
+            if i < HELD:
+                send(i, f"hold{i}", f"hold{i}")
         memory.held_exactly(endpoint, HELD)
         assert endpoint.held.wait(30) and len(endpoint.held_prefixes) == HELD
         endpoint.sse = False
@@ -260,8 +282,12 @@ def exercise(binary, root, host_env=None):
             endpoint.catalog_etag = '"version-2"'
         rows["transfer"] = transfer(host.pid, lambda: refresh(True))
         rows["refreshed"] = steady()
+        repeat = ("bash", "skill", "read_transcript", "list_models", "search_sessions")
+        for first in range(HELD + WORKERS, HELD + WORKERS + SENDERS, WORKERS * len(repeat)):
+            turns.batch(repeat, first=first)
+        rows["rotated"] = steady()
         for i in range(3):
-            turns.batch(("bash", "skill", "read_transcript", "list_models", "search_sessions"))
+            turns.batch(repeat)
             refresh(False)
             clients()
             rows[f"round{i}"] = steady()
@@ -270,6 +296,7 @@ def exercise(binary, root, host_env=None):
             result(f"hold{i}", f"answer-hold{i}")
         rows["drain"] = steady(0)
         echoed = [h[b"x-codex-turn-state"] for h in endpoint.request_headers if b"x-codex-turn-state" in h]
+        assert turns.count == WORKERS * len(TOOLS) + 2 * SENDERS
         assert echoed == [STATE.encode()] * turns.count and not endpoint.resets
         assert len(endpoint.streams) == HELD + 2 * turns.count + 2 * WORKERS
     if pressure() != start_pressure:
@@ -326,14 +353,15 @@ class Turns:
         assert indicator.lower() in str(output).lower(), self.tool
         return model.sse_answer("a" + key, "r" + key, "m" + key, self.answers[key], encrypted_content="e" * 4096)[0]
 
-    def batch(self, tools):
-        for tool in tools:
+    def batch(self, tools, first=None):
+        for wave, tool in enumerate(tools):
+            base = HELD if first is None else first + wave * WORKERS
             self.tool = tool
             self.answers = {
                 f"w{self.count}-{i}": f"synthetic-{self.count}-{i}".ljust(1024, "z") for i in range(WORKERS)
             }
             for i, key in enumerate(self.answers):
-                self.send(HELD + i, key, (key + " ").ljust(2048, "u"))
+                self.send(base + i, key, (key + " ").ljust(2048, "u"))
             for key, answer in self.answers.items():
                 self.result(key, answer)
             if tool in ("start_agent", "message_agent"):
