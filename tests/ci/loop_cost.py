@@ -271,7 +271,6 @@ def per_call(run: dict) -> dict:
 
 
 def server_delta(before: dict, after: dict) -> dict:
-    # MySQL: performance_schema digest totals are cumulative since the server started.
     return {k: after[k] - before[k] for k in ("statements", "cpu_ms", "wait_ms")}
 
 

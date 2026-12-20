@@ -5,9 +5,7 @@ const socket_os = @import("os").socket;
 pub const mysql = @import("mysql.zig");
 pub const tls = @import("tls.zig");
 
-/// How long one wait on the socket may last. Above InnoDB's default lock
-/// wait (50 s), so a statement waiting on a lock ends with the server's
-/// error rather than a lost connection.
+// InnoDB: innodb_lock_wait_timeout defaults to 50 s.
 pub const round_deadline_ms: u32 = 60_000;
 
 pub const batch_bytes = 4 * 1024 * 1024;
@@ -653,7 +651,7 @@ pub const Connection = struct {
         var rest = plain;
         while (rest.len > 0) {
             var wire: tls.Wire = .{ .in = &.{}, .out = &self.cipher_out };
-            // A retry after want_write passes the same bytes, as OpenSSL requires.
+            // OpenSSL: a write retried after SSL_ERROR_WANT_WRITE must pass the same bytes.
             const transfer = self.session.?.write(&wire, rest);
             try self.sendRaw(wire.out[0..wire.out_used]);
             switch (transfer) {
@@ -777,8 +775,7 @@ const Peer = struct {
         close,
     };
 
-    // std's listen leaves an ample backlog: Darwin refuses a connect beyond
-    // a full backlog, where Linux queues it.
+    // Darwin: a connect beyond a full listen backlog is refused, where Linux queues it.
     fn unix(path: [:0]const u8, steps: []const Step) !Peer {
         const server = try (try std.Io.net.UnixAddress.init(path)).listen(std.testing.io, .{});
         return .{ .listener = server.socket.handle, .steps = steps };

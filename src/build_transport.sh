@@ -149,8 +149,7 @@ fi
     CC="$cc" AR="$zig ar" RANLIB="$zig ranlib" PKG_CONFIG="$no_packages" \
     sh "$nghttp2_source/configure" --host="$host" \
         --prefix="$prefix" --enable-lib-only --disable-shared --enable-static || exit "$?"
-    # Autotools: the pinned release includes generated Autotools files. Archive extraction
-    # can reorder mtimes and spuriously request a local aclocal/automake.
+    # Autotools: archive extraction can reorder mtimes and spuriously request a local aclocal/automake.
     make -j4 ACLOCAL=true AUTOMAKE=true AUTOCONF=true AUTOHEADER=true || exit "$?"
     make install ACLOCAL=true AUTOMAKE=true AUTOCONF=true AUTOHEADER=true || exit "$?"
 ) >>"$log" 2>&1 || transport_report_failure "$?" "$log"

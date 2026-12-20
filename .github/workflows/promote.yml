@@ -32,8 +32,6 @@ permissions:
   contents: read
 
 concurrency:
-  # One promotion at a time; a second dispatch waits for the first to finish. A manual bisect
-  # (bisect-step) has its own group, so it never waits on, or holds up, a promotion.
   group: ${{ inputs.bisect-step != '' && 'promote-bisect' || 'promote' }}
   cancel-in-progress: false
 
@@ -43,7 +41,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
-      # The release plan sees draft reservations only with push access; it never writes.
+      # GitHub: draft releases are visible only with push access.
       contents: write
       actions: read
       statuses: read

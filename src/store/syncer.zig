@@ -323,7 +323,7 @@ test "a failed sync fails every waiter and lands nothing after it" {
     var fds: [2]std.posix.fd_t = undefined;
     try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
     defer _ = std.c.close(fds[1]);
-    // A pipe cannot be synced, so the first sync fails.
+    // POSIX: fsync on a pipe fails with EINVAL.
     try syncer.start(fds[0]);
     defer syncer.stop();
     const first = syncer.ask(0, 1);
