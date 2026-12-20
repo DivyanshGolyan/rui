@@ -16,6 +16,7 @@ pub const ModelCatalogSource = @import("store/domain/model_facts.zig").Source;
 pub const Store = store_core.Store;
 pub const QueueMeasurement = @import("store/queue.zig").Measurement;
 pub const Ticket = store_core.Ticket;
+pub const TicketSet = store_core.TicketSet;
 pub const TicketTiming = store_core.TicketTiming;
 pub const TicketState = store_core.TicketState;
 pub const opening = @import("store/opening.zig");

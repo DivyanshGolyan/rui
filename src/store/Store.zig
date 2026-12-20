@@ -111,6 +111,14 @@ const Queue = @import("queue.zig").Queue;
 const Syncer = @import("syncer.zig").Syncer;
 const Serial = @import("syncer.zig").Serial;
 pub const Ticket = struct { lane: u8, serial: Serial };
+pub const TicketSet = struct {
+    items: [store_slice.max_count]Ticket = undefined,
+    len: u8 = 0,
+
+    pub fn slice(set: *const TicketSet) []const Ticket {
+        return set.items[0..set.len];
+    }
+};
 pub const TicketTiming = @import("ticket_timing.zig").Publication;
 pub const TicketState = enum {
     durable,
@@ -793,12 +801,24 @@ pub const Store = struct {
     }
 
     pub fn settle(self: *Store) error{StoreFenced}!void {
-        if (!self.queue().owned()) return self.queue().run(settleHeld, self.bind(), .{CommitCause.settle});
-        return settleHeld(self.bind(), .settle);
+        if (!self.queue().owned()) return self.queue().run(settleAllHeld, self.bind(), .{CommitCause.settle});
+        return settleAllHeld(self.bind(), .settle);
     }
 
     fn settleDeferred(lane: *Lane) error{StoreFenced}!void {
         if (lane.host.queue().defers()) try settleHeld(lane, .settle);
+    }
+
+    fn settleAllHeld(first: *Lane, cause: CommitCause) error{StoreFenced}!void {
+        const self = first.host;
+        var failure: ?error{StoreFenced} = null;
+        for (self.lanes()) |*lane| {
+            settleHeld(lane, cause) catch |err| {
+                if (failure == null) failure = err;
+                if (self.isFenced()) break;
+            };
+        }
+        if (failure) |err| return err;
     }
 
     fn settleHeld(lane: *Lane, cause: CommitCause) error{StoreFenced}!void {
@@ -807,6 +827,7 @@ pub const Store = struct {
 
     fn handoffDurable(lane: *Lane, ticket: ?Ticket, cause: CommitCause) error{StoreFenced}!void {
         const known = ticket orelse return settleHeld(lane, cause);
+        if (known.lane != lane.index) return error.StoreFenced;
         const self = lane.host;
         if (self.ticketState(known) == .pending) try settleHeld(lane, cause);
         if (self.ticketState(known) != .durable) return error.StoreFenced;
@@ -864,7 +885,7 @@ pub const Store = struct {
     }
 
     pub fn closeGroup(self: *Store) error{StoreFenced}!void {
-        return self.queue().run(closeGroupHeld, self.bind(), .{ CommitCause.explicit_close, null });
+        return self.queue().run(closeAllHeld, self.bind(), .{CommitCause.explicit_close});
     }
 
     pub fn closePass(self: *Store, reason: @import("../pass_end.zig").Reason) error{StoreFenced}!void {
@@ -873,15 +894,27 @@ pub const Store = struct {
 
     fn closePassHeld(lane: *Lane, reason: @import("../pass_end.zig").Reason) error{StoreFenced}!void {
         const self = lane.host;
-        try closeGroupHeld(lane, switch (reason) {
+        try closeAllHeld(lane, switch (reason) {
             .idle => .pass_idle,
             .cap => .pass_cap,
             .ending => .pass_ending,
             .redo => .pass_redo,
-        }, null);
+        });
         if (!self.redoPending()) {
             for (self.lanes()) |*each| each.loss.redo_alone = false;
         }
+    }
+
+    fn closeAllHeld(first: *Lane, cause: CommitCause) error{StoreFenced}!void {
+        const self = first.host;
+        var failure: ?error{StoreFenced} = null;
+        for (self.lanes()) |*lane| {
+            closeGroupHeld(lane, cause, null) catch |err| {
+                if (failure == null) failure = err;
+                if (self.isFenced()) break;
+            };
+        }
+        if (failure) |err| return err;
     }
 
     fn closeGroupHeld(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) error{StoreFenced}!void {
@@ -3196,12 +3229,27 @@ pub const Store = struct {
         try handoffDurable(lane, ticket, .model_handoff);
     }
 
-    pub fn durableTicket(self: *Store) error{StoreFenced}!Ticket {
+    pub fn durableTicket(self: *Store) error{StoreFenced}!TicketSet {
         return self.durableTicketWithTiming(false);
     }
 
-    pub fn durableTicketWithTiming(self: *Store, timed: bool) error{StoreFenced}!Ticket {
-        return self.queue().run(durableTicketHeld, self.bind(), .{timed});
+    pub fn durableTicketWithTiming(self: *Store, timed: bool) error{StoreFenced}!TicketSet {
+        return self.queue().run(ticketsHeld, self.bind(), .{timed});
+    }
+
+    fn ticketsHeld(first: *Lane, timed: bool) error{StoreFenced}!TicketSet {
+        var set: TicketSet = .{};
+        for (first.host.lanes()) |*lane| {
+            set.items[set.len] = try durableTicketHeld(lane, timed);
+            set.len += 1;
+        }
+        return set;
+    }
+
+    pub fn ticketSetState(self: *Store, set: *const TicketSet) TicketState {
+        var state: TicketState = .durable;
+        for (set.slice()) |item| state = foldTicketState(state, self.ticketState(item));
+        return state;
     }
 
     pub fn durableTicketFor(self: *Store, session: *const change_ring.Id, timed: bool) error{StoreFenced}!Ticket {
@@ -3458,6 +3506,20 @@ pub const Store = struct {
         }
     }
 };
+
+fn foldTicketState(acc: TicketState, next: TicketState) TicketState {
+    const rank = struct {
+        fn of(state: TicketState) u2 {
+            return switch (state) {
+                .durable => 0,
+                .pending => 1,
+                .redone => 2,
+                .lost => 3,
+            };
+        }
+    };
+    return if (rank.of(next) > rank.of(acc)) next else acc;
+}
 
 fn ticketStateIn(syncers: []const *Syncer, ticket: Ticket, fenced: bool, publication: ?*?TicketTiming) TicketState {
     return switch (syncers[ticket.lane].stateWithTiming(ticket.serial, publication)) {
@@ -4917,6 +4979,12 @@ fn turnRow(kind: ?ready_set.Lane) ready_set.Readiness {
     var actions: std.enums.EnumArray(ready_set.Lane, ?ready_set.Action) = .initFill(null);
     if (kind) |lane| actions.set(lane, .{ .key = 1, .gone = false });
     return .{ .provider = 0, .actions = actions };
+}
+
+test "L1 S7a a ticket set is lost over redone over pending over durable" {
+    const order = [_]TicketState{ .durable, .pending, .redone, .lost };
+    for (order, 0..) |acc, a| for (order, 0..) |next, b|
+        try std.testing.expectEqual(order[@max(a, b)], foldTicketState(acc, next));
 }
 
 test "L1 W2a eligible answers each request from a trusted and current lane's ready set" {

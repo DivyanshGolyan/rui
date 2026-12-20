@@ -505,7 +505,9 @@ fn checkBashHandoff(direct: bool) !void {
             },
             .fenced => {},
         }
-        const ticket = try storage.durableTicket();
+        const set = try storage.durableTicket();
+        try std.testing.expectEqual(@as(u8, 1), set.len);
+        const ticket = set.items[0];
         if (between == .fenced) store_core.fence(&storage, error.CorruptStore) catch {};
         const Launch = struct {
             fn run(launched: *?@import("../../attempt.zig").MessageCutoff, watch: @import("../../attempt.zig").MessageCutoff) !void {
@@ -560,7 +562,7 @@ test "a Message counts as after a Bash launch only when it came after the launch
                 }
             };
             var launched: ?@import("../../attempt.zig").MessageCutoff = null;
-            try storage.withActionLaunchHandoff(input.binding, try storage.durableTicket(), input.runner.bash.watch.?, &launched, Launch.run);
+            try storage.withActionLaunchHandoff(input.binding, try storage.durableTicketFor(&input.binding.session, false), input.runner.bash.watch.?, &launched, Launch.run);
             if (when == .after_launch) try submitTestMessage(&storage, &tmp, "launch-facts-after-input", "launch-facts-after", session, "after");
             try std.testing.expectEqual(when == .after_launch, try storage.messageAfterActionLaunch(input.binding, launched.?.cutoff));
         }
