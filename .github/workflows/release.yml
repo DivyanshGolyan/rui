@@ -121,7 +121,7 @@ jobs:
           } > notes.md
           GH_TOKEN="$RELEASE_TOKEN" python3 -B tests/ci/release.py publish "$VERSION" "$SHA" dist notes.md --npm-output "$GITHUB_OUTPUT"
   npm_publish:
-    # npm: trusted publishing (OIDC) trusts the calling workflow, so each package names promote.yml.
+    # npm: trusted publishing (OIDC) trusts the calling workflow, not this reusable one.
     needs: publish
     if: ${{ inputs.version != '' && needs.publish.result == 'success' }}
     runs-on: ubuntu-24.04
