@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from pathlib import Path
 
@@ -37,3 +38,26 @@ class LedgerTest(unittest.TestCase):
         request['threadId'] = 'agent1'
         request['callId'] = 'r3-call'
         self.assertIn('only agent one', self.adapter.dynamic(request))
+
+
+class CloseTest(unittest.IsolatedAsyncioTestCase):
+    async def test_close_is_per_agent(self):
+        reader = asyncio.StreamReader()
+        reader.feed_data(b'{"type":"close","agent":1}\n{"type":"close","agent":0}\n')
+        reader.feed_eof()
+        adapter = Adapter(None, Path('.'), None)
+        adapter.thread = {0: 'first', 1: 'second'}
+        await adapter.serve(reader, None)
+        self.assertTrue(reader.at_eof())
+
+    async def test_incomplete_or_duplicate_close(self):
+        for extra, error in [(b'', RuntimeError), (b'{"type":"close","agent":1}\n', KeyError)]:
+            with self.subTest(extra=extra):
+                reader = asyncio.StreamReader()
+                reader.feed_data(b'{"type":"close","agent":1}\n' + extra)
+                reader.feed_eof()
+                adapter = Adapter(None, Path('.'), None)
+                adapter.thread = {0: 'first', 1: 'second'}
+                with self.assertRaises(ExceptionGroup) as caught:
+                    await adapter.serve(reader, None)
+                self.assertIsInstance(caught.exception.exceptions[0], error)
