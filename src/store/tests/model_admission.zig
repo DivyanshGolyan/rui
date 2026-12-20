@@ -4000,6 +4000,29 @@ test "store.mysql set admission takes one attempt per lane in one queue take" {
     try std.testing.expect(!storage.isFenced());
 }
 
+test "store.mysql set admission reruns only the lane that lost its connection before COMMIT" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    if (!try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    const two = try openTwoLaneSessions(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    const state_a = store_testing.engineOf(storage.bindTo(&two.ids[0])).mysql.state;
+    const state_b = store_testing.engineOf(storage.bindTo(&two.ids[1])).mysql.state;
+    const before_a = state_a.testing_shape.reconnects;
+    const before_b = state_b.testing_shape.reconnects;
+    state_b.testing_drop = .before_commit;
+    var out: [2]model_admission_domain.AttemptAdmission = undefined;
+    var batch: Store.ModelAdmissions = .{ .out = &out };
+    try std.testing.expectEqual(@as(usize, 2), try admitSetCall(&storage, &batch));
+    try std.testing.expectEqual(@as(usize, 2), batch.items().len);
+    try expectOnePerLane(&two.ids, batch.items());
+    try std.testing.expectEqual(before_b + 1, state_b.testing_shape.reconnects);
+    try std.testing.expectEqual(before_a, state_a.testing_shape.reconnects);
+    try std.testing.expect(!storage.isFenced());
+}
+
 test "store.mysql set admission keeps the other lane when a lane is refused entry" {
     if (store_core.compiled_lanes < 2) return error.SkipZigTest;
     if (!try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
