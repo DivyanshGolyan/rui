@@ -1,6 +1,7 @@
 const std = @import("std");
 const codec_abi = @import("../codec_abi.zig");
 const json = @import("json.zig");
+const clock_read = @import("responses_clock.zig");
 const import_transcript = @import("../import_transcript.zig");
 const Codec = @import("../provider_name.zig").Codec;
 
@@ -2915,7 +2916,7 @@ test "CM-81 a tool gets a leading comma only after a tool in the same tool list"
     }
 }
 
-pub fn frameImport(arena: std.mem.Allocator, writer: *std.Io.Writer, model: []const u8, replies: []const import_transcript.Reply) codec_abi.FrameError!void {
+pub fn frameImport(version: Version, arena: std.mem.Allocator, writer: *std.Io.Writer, model: []const u8, replies: []const import_transcript.Reply) codec_abi.FrameError!void {
     for (replies, 0..) |reply, index| {
         try writer.print("data: {{\"type\":\"response.output_item.done\",\"output_index\":{d},\"item\":", .{index});
         switch (reply) {
@@ -2938,6 +2939,9 @@ pub fn frameImport(arena: std.mem.Allocator, writer: *std.Io.Writer, model: []co
                 try std.json.Stringify.value(call.call_id, .{}, writer);
                 try writer.writeAll(",\"name\":");
                 try std.json.Stringify.value(call.name, .{}, writer);
+                if (version.codec().clientClock() and std.mem.eql(u8, call.name, clock_read.name)) {
+                    try writer.writeAll(",\"namespace\":\"" ++ clock_read.namespace ++ "\"");
+                }
                 try writer.writeAll(",\"arguments\":");
                 try std.json.Stringify.value(call.arguments, .{}, writer);
                 try writer.writeAll("}");

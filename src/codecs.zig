@@ -101,7 +101,9 @@ fn Responses(comptime version: responses.Version) type {
         pub const hostedCall = responses.hostedCall;
         pub const nextHostedTarget = responses.nextHostedTarget;
         pub const finish = responses.finish;
-        pub const frameImport = responses.frameImport;
+        pub fn frameImport(arena: std.mem.Allocator, writer: *std.Io.Writer, model: []const u8, replies: []const import_transcript.Reply) codec_abi.FrameError!void {
+            return responses.frameImport(version, arena, writer, model, replies);
+        }
         pub const compacts = version.compacts();
         pub const summarizes = !version.compacts();
         pub const text_before_calls = responses.text_before_calls;
