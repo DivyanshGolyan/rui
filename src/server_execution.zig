@@ -3185,7 +3185,7 @@ noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
 
 fn reachedAgentsMd(run: *Run, arena: std.mem.Allocator, session: []const u8, named: *const bash_paths.Named) []const store_module.AgentsMdCandidate {
     var out: [bash_paths.max_paths][]const u8 = undefined;
-    const places = bash_paths.Named.list(named, &out);
+    const places = named.list(&out);
     if (places.len == 0 or !run.shared.lifecycle.launchAllowed()) return &.{};
     const io = run.shared.io;
     return (agents_md.unshown(arena, io, run.shared.store, session, places, agents_md.bashLimits(io)) catch null) orelse &.{};
