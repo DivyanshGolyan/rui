@@ -114,23 +114,11 @@ fn memberAnswer(comptime Answer: type, failed: ?anyerror, answer: Answer) Answer
     return if (admitted) |committed| committed else err;
 }
 
-pub fn settleForBash(
-    parts: Parts,
-    binding: store.AttemptBinding,
-    output: *const store.ValidatedOutput,
-    faults: store.Faults,
-    capacity: execution.DispatchCapacity,
-    timeout_ms: u64,
-    labels: Labels,
-    input: *store.ActionExecutionInput,
-    head: ?*store.ArgumentsHead,
-) !?Attempt {
-    const token = parts.custody.reserve() orelse {
-        try parts.store.settleModelSuccess(binding, output, faults);
-        return null;
+pub fn attachSettled(parts: Parts, token: execution.CustodyToken, labels: Labels, settled: anytype) !?Attempt {
+    const admitted = settled catch |err| {
+        parts.custody.releaseUnused(token) catch unreachable;
+        return err;
     };
-    errdefer parts.custody.releaseUnused(token) catch unreachable;
-    const admitted = try parts.store.settleModelSuccessForBash(binding, output, faults, capacity, timeout_ms, input, head);
     return switch (attachResult(parts, token, labels, admitted)) {
         .attempt => |attempt| attempt,
         .declined => null,
