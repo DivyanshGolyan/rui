@@ -4074,10 +4074,6 @@ pub const Lane = struct {
             lane.loss.rewind_pending = true;
             lane.loss.redo_pending = true;
             lane.host.loss().redo.store(true, .release);
-            if (lane.host.lanes().len > 1 and (lane.engine.mysql.rolledBackGroup() or write_batch.outlived(lane.shard.batch))) {
-                lane.loss.lost_group = true;
-                return fence(lane.host, err);
-            }
             return err;
         }
         return fence(lane.host, err);
@@ -4786,6 +4782,7 @@ pub const SurveyPass = struct {
         if (writer_failed) return ready.distrust();
         if (pass.reads.failure) |err| {
             ready.distrust();
+            if (pass.lane.engine.tailDropped()) return;
             @as(anyerror!void, pass.lane.classify(err)) catch {};
             return;
         }

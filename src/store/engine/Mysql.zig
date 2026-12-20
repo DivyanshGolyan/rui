@@ -767,16 +767,13 @@ pub fn finishPass(self: *Mysql) Failure!void {
     }
     const prior = self.state.pass_failure;
     self.state.pass_failure = null;
-    if (self.state.tail == .lost) {
-        try self.settleLostTail();
-        if (prior) |err| return err;
-        return;
-    }
-    self.drain() catch |err| {
-        if (fences(err)) return err;
-        return prior orelse err;
+    if (self.state.tail != .lost) self.drain() catch |err| {
+        if (self.state.tail != .lost) {
+            if (fences(err)) return err;
+            return prior orelse err;
+        }
     };
-    try self.check();
+    if (self.state.tail == .lost) try self.settleLostTail() else try self.check();
     if (prior) |err| return err;
 }
 pub fn discardBatch(self: *Mysql) Failure!void {

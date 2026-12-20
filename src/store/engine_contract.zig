@@ -3655,14 +3655,23 @@ fn sh2_store_mysql_live_a_write_that_loses(converted: bool) !void {
 }
 
 fn sh2_store_mysql_live_a_survey_lost_after(converted: bool) !void {
+    try surveyLostAfter(converted, 1);
+    if (!converted and store_core.compiled_lanes > 1) try surveyLostAfter(false, store_core.compiled_lanes);
+}
+
+fn surveyLostAfter(converted: bool, lanes: u8) !void {
     for ([_]bool{ false, true }, 0..) |grouped, index| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: mt.Store = undefined;
-        try openCrashStore(&storage, &tmp, converted);
+        if (lanes == 1) try openCrashStore(&storage, &tmp, converted) else {
+            if (!try mt.available()) return error.SkipZigTest;
+            try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = lanes });
+        }
         defer storage.close() catch {};
         const state = storage.testingLane().engineOf().mysql.state;
         const id: u64 = 9000700 + index;
+        const multi = storage.lanes().len > 1;
         _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
         if (grouped) {
             const deferral = storage.queue().deferOnThisThread();
@@ -3670,16 +3679,29 @@ fn sh2_store_mysql_live_a_survey_lost_after(converted: bool) !void {
             try storage.queue().write(mt.insertHeld, storage.testingLane(), .{id});
             try std.testing.expect(engineOf(storage.testingLane()).mysql.inTransaction());
             state.testing_drop = .after_commit_answer;
-            try std.testing.expectError(error.StoreFenced, storage.closePass(.idle));
+            if (multi) try storage.closePass(.idle) else try std.testing.expectError(error.StoreFenced, storage.closePass(.idle));
         } else {
             state.testing_drop = .after_commit_answer;
-            if (storage.queue().write(mt.insertHeld, storage.testingLane(), .{id})) |_| return error.TestUnexpectedResult else |_| {}
+            if (multi) {
+                try storage.queue().write(mt.insertHeld, storage.testingLane(), .{id});
+                try storage.closePass(.idle);
+            } else if (storage.queue().write(mt.insertHeld, storage.testingLane(), .{id})) |_| return error.TestUnexpectedResult else |_| {}
         }
-        try std.testing.expect(storage.isFenced());
-        try std.testing.expect(!storage.redoPending());
-        try std.testing.expectEqual(@as(?anyerror, error.FailedAfterCommit), state.failure);
-        try std.testing.expectEqual(@as(u64, 0), state.testing_shape.reconnects);
-        try std.testing.expectEqual(@as(u64, 1), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{id}));
+        if (multi) {
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expect(!storage.redoPending());
+            try std.testing.expectEqual(@as(?anyerror, null), state.failure);
+            try std.testing.expectEqual(@as(u64, 1), state.testing_shape.reconnects);
+            try std.testing.expectEqual(@as(u64, 1), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{id}));
+            try storage.queue().write(mt.insertHeld, storage.testingLane(), .{id + 10});
+            try std.testing.expectEqual(@as(u64, 1), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{id + 10}));
+        } else {
+            try std.testing.expect(storage.isFenced());
+            try std.testing.expect(!storage.redoPending());
+            try std.testing.expectEqual(@as(?anyerror, error.FailedAfterCommit), state.failure);
+            try std.testing.expectEqual(@as(u64, 0), state.testing_shape.reconnects);
+            try std.testing.expectEqual(@as(u64, 1), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{id}));
+        }
     }
 }
 

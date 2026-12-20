@@ -1606,12 +1606,12 @@ const NativeTurn = struct {
     }
 
     pub fn redoLostPass(self: *NativeTurn) bool {
-        releaseSlots(self.run, self.workspace, .redo);
-        self.workspace.turn_state = .{ .capacity_was_full = self.run.custody.capacity() == 0 };
-        self.run.shared.store.finishRedo() catch |err| {
+        const lost = self.run.shared.store.redoLost() catch |err| {
             self.run.shared.lifecycle.fenceDispatch("lost Store connection", err);
             return false;
         };
+        releaseLost(self.run, self.workspace, lost);
+        self.workspace.turn_state = .{ .capacity_was_full = self.run.custody.capacity() == 0 };
         return true;
     }
 
@@ -4733,6 +4733,26 @@ fn releaseSlots(run: *Run, workspace: *Workspace, why: enum { shutdown, redo }) 
         releaseSlot(run, workspace, &entry.slot, release);
     }
     if (dropped != 0) reportDroppedStreams(run, release, dropped);
+}
+
+fn slotHome(run: *Run, slot: *const ExecutionSlot) ?u8 {
+    const binding = slotBinding(slot) orelse return null;
+    return switch (binding) {
+        .model => |model| run.shared.store.homeOf(&model.session),
+        .action => |action| run.shared.store.homeOf(&action.session),
+    };
+}
+
+fn releaseLost(run: *Run, workspace: *Workspace, lost: store_module.LostLanes) void {
+    workspace.model_admission.deinit();
+    var dropped: usize = 0;
+    for (run.slots.entries()) |*entry| {
+        const home = slotHome(run, &entry.slot) orelse continue;
+        if (!lost.isSet(home)) continue;
+        if (slotReleaseFor(&entry.slot, .redo) == .drop_transfer) dropped += 1;
+        releaseSlot(run, workspace, &entry.slot, .redo);
+    }
+    if (dropped != 0) reportDroppedStreams(run, .redo, dropped);
 }
 
 fn reportDroppedStreams(run: *Run, why: Release, dropped: usize) void {
@@ -9396,7 +9416,7 @@ test "pending compound overflow advances round robin while another completion se
 }
 
 test "pending compound overflow cancellation fence and shutdown release partial floor owners" {
-    for ([_]enum { stop_cursor, stop_ready, fence, redo, shutdown }{ .stop_cursor, .stop_ready, .fence, .redo, .shutdown }) |mode| {
+    for ([_]enum { stop_cursor, stop_ready, fence, redo, lost_all, shutdown }{ .stop_cursor, .stop_ready, .fence, .redo, .lost_all, .shutdown }) |mode| {
         const mapped = try pages.Mapped(PendingOverflowFixture).map();
         defer mapped.unmap();
         const fixture = mapped.value;
@@ -9425,6 +9445,7 @@ test "pending compound overflow cancellation fence and shutdown release partial 
                 try std.testing.expect(advancePendingFailure(&fixture.run));
             },
             .redo => releaseSlots(&fixture.run, fixture.work.value, .redo),
+            .lost_all => releaseLost(&fixture.run, fixture.work.value, store_module.LostLanes.full),
             .shutdown => shutdownExecution(&fixture.run, fixture.work.value),
         }
         try fixture.expectReleased();
@@ -9434,6 +9455,23 @@ test "pending compound overflow cancellation fence and shutdown release partial 
         try fixture.expectReleased();
         try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND last_failure_code IS NULL", .{owner.binding.operation_id}));
     }
+}
+
+test "a loss on no lane keeps every slot and its state" {
+    const mapped = try pages.Mapped(PendingOverflowFixture).map();
+    defer mapped.unmap();
+    const fixture = mapped.value;
+    fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    const owner = try fixture.admit(0, "pending-lost-none", true);
+    try fixture.stage(0, owner);
+    const changes = fixture.run.slot_changes;
+    releaseLost(&fixture.run, fixture.work.value, store_module.LostLanes.empty);
+    try std.testing.expectEqual(changes, fixture.run.slot_changes);
+    try std.testing.expectEqual(@as(usize, 1), fixture.run.slots.count(.model_failure_preparing));
+    try std.testing.expect(!fixture.work.value.model_admission.pending());
+    try std.testing.expect(!fixture.storage.isFenced());
 }
 
 test "pending compound overflow sent through immediate failure fences without a history scan" {
