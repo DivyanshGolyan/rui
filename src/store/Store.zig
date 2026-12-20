@@ -129,6 +129,7 @@ pub const TicketSet = struct {
         return set.items[0..set.len];
     }
 };
+pub const LostLanes = std.bit_set.IntegerBitSet(store_slice.max_count);
 pub const TicketTiming = @import("ticket_timing.zig").Publication;
 pub const TicketState = enum {
     durable,
@@ -193,6 +194,10 @@ pub const Store = struct {
     pub fn bindTo(self: *const Store, session: *const change_ring.Id) *Lane {
         const owned_lanes = self.lanes();
         return &owned_lanes[store_slice.home(session, @intCast(owned_lanes.len))];
+    }
+
+    pub fn homeOf(self: *const Store, session: *const change_ring.Id) u8 {
+        return store_slice.home(session, @intCast(self.lanes().len));
     }
 
     pub fn bindToRef(self: *const Store, session: []const u8) *Lane {
@@ -900,18 +905,25 @@ pub const Store = struct {
     }
 
     pub fn finishRedo(self: *Store) error{StoreFenced}!void {
+        _ = try self.redoLost();
+    }
+
+    pub fn redoLost(self: *Store) error{StoreFenced}!LostLanes {
         return self.queue().run(finishRedoHeld, self.bind(), .{});
     }
 
-    fn finishRedoHeld(lane: *Lane) error{StoreFenced}!void {
+    fn finishRedoHeld(lane: *Lane) error{StoreFenced}!LostLanes {
         const self = lane.host;
         for (self.lanes()) |*each| rewindLost(each);
         if (self.isFenced()) return error.StoreFenced;
+        var lost: LostLanes = .empty;
         for (self.lanes()) |*each| {
+            if (each.loss.redo_pending) lost.set(each.index);
             each.loss.lost_group = false;
             each.loss.redo_pending = false;
         }
         self.loss().redo.store(false, .release);
+        return lost;
     }
 
     pub fn notePass(self: *Store, reactor: anytype) void {
@@ -2927,7 +2939,33 @@ pub const Store = struct {
     }
 
     pub fn readServerTasks(self: *Store, after: u64, out: []action_task_domain.Open) !usize {
-        return self.queue().run(readServerTasksHeld, self.bind(), .{ after, out });
+        if (self.lanes().len == 1) return self.queue().run(readServerTasksHeld, self.bind(), .{ after, out });
+        return self.queue().run(readServerTasksAcross, self.bind(), .{ after, out });
+    }
+
+    fn readServerTasksAcross(first: *Lane, after: u64, out: []action_task_domain.Open) !usize {
+        std.debug.assert(out.len > 0 and out.len <= action_task_domain.max_server_page);
+        var scratch: [action_task_domain.max_server_page]action_task_domain.Open = undefined;
+        const page = scratch[0..out.len];
+        var cursor = after;
+        var kept: usize = 0;
+        while (true) {
+            var bound: u64 = std.math.maxInt(u64);
+            var any_full = false;
+            for (first.host.lanes()) |*lane| {
+                const count = try readServerTasksHeld(lane, cursor, page);
+                if (count == out.len) {
+                    any_full = true;
+                    bound = @min(bound, page[count - 1].binding.action_id);
+                }
+                for (page[0..count]) |row| {
+                    if (lane.homes(&row.binding.session)) kept = action_task_domain.keepSmallest(out, kept, row);
+                }
+            }
+            kept = action_task_domain.throughBound(out[0..kept], bound);
+            if (kept == out.len or !any_full) return kept;
+            cursor = bound;
+        }
     }
 
     fn readServerTasksHeld(lane: *Lane, after: u64, out: []action_task_domain.Open) !usize {
@@ -2947,7 +2985,16 @@ pub const Store = struct {
     }
 
     pub fn nextAppCallDue(self: *Store) !?u64 {
-        return self.queue().run(nextAppCallDueHeld, self.bind(), .{});
+        if (self.lanes().len == 1) return self.queue().run(nextAppCallDueHeld, self.bind(), .{});
+        return self.queue().run(nextAppCallDueAcross, self.bind(), .{});
+    }
+
+    fn nextAppCallDueAcross(first: *Lane) !?u64 {
+        var due: ?u64 = null;
+        for (first.host.lanes()) |*lane| {
+            if (try nextAppCallDueHeld(lane)) |next| due = if (due) |earliest| @min(earliest, next) else next;
+        }
+        return due;
     }
 
     fn nextAppCallDueHeld(lane: *Lane) !?u64 {
@@ -2959,7 +3006,16 @@ pub const Store = struct {
     }
 
     pub fn heldAppCall(self: *Store, handle: *const [app_call_domain.handle_bytes]u8) !?app_call_steps.Claimed {
-        return self.queue().run(heldAppCallHeld, self.bind(), .{handle});
+        if (self.lanes().len == 1) return self.queue().run(heldAppCallHeld, self.bind(), .{handle});
+        return self.queue().run(heldAppCallAcross, self.bind(), .{handle});
+    }
+
+    fn heldAppCallAcross(first: *Lane, handle: *const [app_call_domain.handle_bytes]u8) !?app_call_steps.Claimed {
+        for (first.host.lanes()) |*lane| {
+            const claim = (try heldAppCallHeld(lane, handle)) orelse continue;
+            if (lane.homes(&claim.binding.session)) return claim;
+        }
+        return null;
     }
 
     fn heldAppCallHeld(lane: *Lane, handle: *const [app_call_domain.handle_bytes]u8) !?app_call_steps.Claimed {
@@ -4341,10 +4397,6 @@ pub const Lane = struct {
             lane.loss.rewind_pending = true;
             lane.loss.redo_pending = true;
             lane.host.loss().redo.store(true, .release);
-            if (lane.host.lanes().len > 1 and (lane.engine.mysql.rolledBackGroup() or write_batch.outlived(lane.shard.batch))) {
-                lane.loss.lost_group = true;
-                return fence(lane.host, err);
-            }
             return err;
         }
         return fence(lane.host, err);
@@ -5053,6 +5105,7 @@ pub const SurveyPass = struct {
         if (writer_failed) return ready.distrust();
         if (pass.reads.failure) |err| {
             ready.distrust();
+            if (pass.lane.engine.excusesFailure(err)) return;
             @as(anyerror!void, pass.lane.classify(err)) catch {};
             return;
         }

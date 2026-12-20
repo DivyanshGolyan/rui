@@ -17,6 +17,7 @@ pub const Store = store_core.Store;
 pub const QueueMeasurement = @import("store/queue.zig").Measurement;
 pub const Ticket = store_core.Ticket;
 pub const TicketSet = store_core.TicketSet;
+pub const LostLanes = store_core.LostLanes;
 pub const TicketTiming = store_core.TicketTiming;
 pub const TicketState = store_core.TicketState;
 pub const opening = @import("store/opening.zig");
@@ -196,6 +197,7 @@ test {
     _ = @import("store/tests/mail.zig");
     _ = @import("store/mail_upgrade.zig");
     _ = @import("store/tests/mail_upgrade.zig");
+    _ = @import("store/tests/lane_reads.zig");
     _ = @import("store/tests/mcp.zig");
     _ = @import("store/tests/message.zig");
     _ = @import("store/tests/model_admission.zig");

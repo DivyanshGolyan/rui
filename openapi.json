@@ -6354,6 +6354,59 @@
                 "type": "null"
               }
             ]
+          },
+          "decoder_reason": {
+            "enum": [
+              "ContradictoryProviderOutput",
+              "LateProviderOutput",
+              "MissingProviderField",
+              "DuplicateJsonField",
+              "ExpectedJsonString",
+              "ProviderValueTooLong",
+              "InvalidProviderIndex",
+              "TrailingJson",
+              "Overflow",
+              "UnexpectedJsonDelimiter",
+              "UnsupportedEventType",
+              "UnsupportedItemType",
+              "EmptyProviderIdentity",
+              "UnfinishedProviderOutputItem",
+              "UnsupportedResponseStatus",
+              "IncompleteProviderOutput",
+              "ReportedProviderFailure",
+              "UnsupportedItemStatus",
+              "UnsupportedContentBlock",
+              "UnsupportedReasoningBlock",
+              "UnsupportedReasoningText",
+              "UnsupportedProviderOutput",
+              "UnsupportedAsyncCall",
+              "InvalidJsonLiteral",
+              "UnsupportedCallControl",
+              "UnsupportedMessageRole",
+              "UnsupportedMessagePhase",
+              "MalformedProviderOutput",
+              "UnsupportedAnnotation",
+              "UnsupportedCaller",
+              "UnsupportedMetadataAuthority",
+              "UnexpectedJsonEnd",
+              "InvalidJsonString",
+              "InvalidJsonEscape",
+              "InvalidJsonSurrogate",
+              "InvalidJsonUtf8",
+              "InvalidJsonNumber",
+              "InvalidJsonValue",
+              "JsonTooDeep",
+              "EmptySseData",
+              "IncompleteSseEvent",
+              "MissingAssistantAnswer",
+              "MissingCompactionItem",
+              "MissingProviderOutputItems",
+              "MultipleFinalAnswers",
+              "UnsupportedNormalizedLayout",
+              "UnsupportedOutputSchema",
+              "InvalidProviderEnvelope",
+              null
+            ]
           }
         },
         "required": [
@@ -6364,7 +6417,8 @@
           "retry_due_ms",
           "claimed",
           "settled",
-          "evidence"
+          "evidence",
+          "decoder_reason"
         ],
         "additionalProperties": false
       },
@@ -6425,6 +6479,59 @@
                       "type": "null"
                     }
                   ]
+                },
+                "decoder_reason": {
+                  "enum": [
+                    "ContradictoryProviderOutput",
+                    "LateProviderOutput",
+                    "MissingProviderField",
+                    "DuplicateJsonField",
+                    "ExpectedJsonString",
+                    "ProviderValueTooLong",
+                    "InvalidProviderIndex",
+                    "TrailingJson",
+                    "Overflow",
+                    "UnexpectedJsonDelimiter",
+                    "UnsupportedEventType",
+                    "UnsupportedItemType",
+                    "EmptyProviderIdentity",
+                    "UnfinishedProviderOutputItem",
+                    "UnsupportedResponseStatus",
+                    "IncompleteProviderOutput",
+                    "ReportedProviderFailure",
+                    "UnsupportedItemStatus",
+                    "UnsupportedContentBlock",
+                    "UnsupportedReasoningBlock",
+                    "UnsupportedReasoningText",
+                    "UnsupportedProviderOutput",
+                    "UnsupportedAsyncCall",
+                    "InvalidJsonLiteral",
+                    "UnsupportedCallControl",
+                    "UnsupportedMessageRole",
+                    "UnsupportedMessagePhase",
+                    "MalformedProviderOutput",
+                    "UnsupportedAnnotation",
+                    "UnsupportedCaller",
+                    "UnsupportedMetadataAuthority",
+                    "UnexpectedJsonEnd",
+                    "InvalidJsonString",
+                    "InvalidJsonEscape",
+                    "InvalidJsonSurrogate",
+                    "InvalidJsonUtf8",
+                    "InvalidJsonNumber",
+                    "InvalidJsonValue",
+                    "JsonTooDeep",
+                    "EmptySseData",
+                    "IncompleteSseEvent",
+                    "MissingAssistantAnswer",
+                    "MissingCompactionItem",
+                    "MissingProviderOutputItems",
+                    "MultipleFinalAnswers",
+                    "UnsupportedNormalizedLayout",
+                    "UnsupportedOutputSchema",
+                    "InvalidProviderEnvelope",
+                    null
+                  ]
                 }
               },
               "required": [
@@ -6435,7 +6542,8 @@
                 "retry_due_ms",
                 "claimed",
                 "settled",
-                "evidence"
+                "evidence",
+                "decoder_reason"
               ],
               "additionalProperties": false
             },

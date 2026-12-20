@@ -1,0 +1,9 @@
+{"version": 1, "name": "codex-app-server", "wire": "openai-responses",
+ "transport": {"tls": true, "http2": true, "max_streams": 100},
+ "route": "/responses",
+ "tools": {
+  "shell": {"name": "exec_command", "arguments": "{\"cmd\":${command},\"login\":false,\"yield_time_ms\":30000,\"max_output_tokens\":20000}", "result_contains": "Process exited with code 0"},
+  "skill": {"name": "skill", "arguments": "{\"operation\":\"invoke\",\"name\":\"demo\"}", "result_contains": "Synthetic check"},
+  "read_transcript": {"name": "read_transcript", "arguments": "{\"kinds\":[\"received\"],\"limit\":2}", "result_contains": "received"}},
+ "aux": [],
+ "users": "line"}

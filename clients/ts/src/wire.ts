@@ -1552,6 +1552,8 @@ export interface components {
             claimed: boolean;
             settled: boolean;
             evidence: components["schemas"]["DiagnosticEvidence"] | null;
+            /** @enum {unknown} */
+            decoder_reason: "ContradictoryProviderOutput" | "LateProviderOutput" | "MissingProviderField" | "DuplicateJsonField" | "ExpectedJsonString" | "ProviderValueTooLong" | "InvalidProviderIndex" | "TrailingJson" | "Overflow" | "UnexpectedJsonDelimiter" | "UnsupportedEventType" | "UnsupportedItemType" | "EmptyProviderIdentity" | "UnfinishedProviderOutputItem" | "UnsupportedResponseStatus" | "IncompleteProviderOutput" | "ReportedProviderFailure" | "UnsupportedItemStatus" | "UnsupportedContentBlock" | "UnsupportedReasoningBlock" | "UnsupportedReasoningText" | "UnsupportedProviderOutput" | "UnsupportedAsyncCall" | "InvalidJsonLiteral" | "UnsupportedCallControl" | "UnsupportedMessageRole" | "UnsupportedMessagePhase" | "MalformedProviderOutput" | "UnsupportedAnnotation" | "UnsupportedCaller" | "UnsupportedMetadataAuthority" | "UnexpectedJsonEnd" | "InvalidJsonString" | "InvalidJsonEscape" | "InvalidJsonSurrogate" | "InvalidJsonUtf8" | "InvalidJsonNumber" | "InvalidJsonValue" | "JsonTooDeep" | "EmptySseData" | "IncompleteSseEvent" | "MissingAssistantAnswer" | "MissingCompactionItem" | "MissingProviderOutputItems" | "MultipleFinalAnswers" | "UnsupportedNormalizedLayout" | "UnsupportedOutputSchema" | "InvalidProviderEnvelope" | null;
         };
         DiagnosticsReply: {
             version: components["schemas"]["WireVersion"];
@@ -1567,6 +1569,8 @@ export interface components {
                 claimed: boolean;
                 settled: boolean;
                 evidence: components["schemas"]["DiagnosticEvidence"] | null;
+                /** @enum {unknown} */
+                decoder_reason: "ContradictoryProviderOutput" | "LateProviderOutput" | "MissingProviderField" | "DuplicateJsonField" | "ExpectedJsonString" | "ProviderValueTooLong" | "InvalidProviderIndex" | "TrailingJson" | "Overflow" | "UnexpectedJsonDelimiter" | "UnsupportedEventType" | "UnsupportedItemType" | "EmptyProviderIdentity" | "UnfinishedProviderOutputItem" | "UnsupportedResponseStatus" | "IncompleteProviderOutput" | "ReportedProviderFailure" | "UnsupportedItemStatus" | "UnsupportedContentBlock" | "UnsupportedReasoningBlock" | "UnsupportedReasoningText" | "UnsupportedProviderOutput" | "UnsupportedAsyncCall" | "InvalidJsonLiteral" | "UnsupportedCallControl" | "UnsupportedMessageRole" | "UnsupportedMessagePhase" | "MalformedProviderOutput" | "UnsupportedAnnotation" | "UnsupportedCaller" | "UnsupportedMetadataAuthority" | "UnexpectedJsonEnd" | "InvalidJsonString" | "InvalidJsonEscape" | "InvalidJsonSurrogate" | "InvalidJsonUtf8" | "InvalidJsonNumber" | "InvalidJsonValue" | "JsonTooDeep" | "EmptySseData" | "IncompleteSseEvent" | "MissingAssistantAnswer" | "MissingCompactionItem" | "MissingProviderOutputItems" | "MultipleFinalAnswers" | "UnsupportedNormalizedLayout" | "UnsupportedOutputSchema" | "InvalidProviderEnvelope" | null;
             }[];
             next: string | null;
         };

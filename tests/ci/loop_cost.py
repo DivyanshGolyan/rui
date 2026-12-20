@@ -25,6 +25,10 @@ compare prints it beside its target of 0. on_list_cpu_ms_per_call is the server 
 still cost, and commits_per_call counts COMMITs (passes) per call, which batching must keep low. --mysql-sql names a command that reads SQL
 on stdin and prints tab-separated rows, for example `docker exec -i db mysql -uroot -pPW -N`.
 
+Each MySQL run owns a temporary Host interface under /var/tmp. Its scratch I/O may differ from older runs
+that used /tmp. Compare both binaries with the same harness and filesystem. Teardown removes the interface
+after reaping the Host. A hard kill of the benchmark parent can bypass teardown and leave that directory behind.
+
 Use --mysql-metrics-dir only with a matching instrumented binary and a dedicated MySQL server.
 It enables server-wide Performance Schema stage timers. See docs/verification/gates.md.
 The same counters say how wide a batch of chats at one step could be. Each loop pass samples the chats ready for
@@ -165,6 +169,12 @@ def commits(digests: list) -> int:
 def loop_thread(threads: dict) -> tuple[str, float]:
     tid = max(threads, key=lambda t: threads[t])
     return tid, threads[tid]
+
+
+def generator_refusal(verdict: str, reasons: list, timing_claim: bool) -> str | None:
+    if verdict == "valid" or not timing_claim:
+        return None
+    return "load generator was the limit: " + "; ".join(reasons)
 
 
 def per_call(run: dict) -> dict:
@@ -465,7 +475,7 @@ def stop_generator(generator) -> None:
 
 
 def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile="bench", mysql_metrics_dir=None,
-            binary=None):
+            binary=None, timing_claim=True):
     sys.argv = [sys.argv[0], str(rui)]
     import h2_fixture
     import host_process
@@ -534,6 +544,9 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         args = [rui, "host", "serve", "--store", store, "--set", "providers={}",
                 "--set", f"providers.codex.endpoint={listening['url']}",
                 "--set", "providers.codex.unauthenticated=true", "--set", f"network.caFile={listening['ca_file']}"]
+        if mysql is not None:
+            runtime = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="rui-loop-if-", dir="/var/tmp"))
+            args.extend(["--set", f"interface.dir={runtime}"])
         if host_cpus is not None:
             os.sched_setaffinity(0, host_cpus)
         try:
@@ -608,8 +621,10 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         generator.stdin.close()
         generator.wait(120)
         run_json = json.loads((ledger / "run.json").read_text())
-        if finished["health"] != "valid":
-            raise AssertionError("load generator was the limit: " + "; ".join(run_json["health"]["reasons"]))
+        generator_health = {"verdict": finished["health"], "reasons": run_json["health"].get("reasons") or []}
+        refusal = generator_refusal(generator_health["verdict"], generator_health["reasons"], timing_claim)
+        if refusal:
+            raise AssertionError(refusal)
         calls = [json.loads(line) for line in (ledger / "calls.ndjson").read_text().splitlines()]
         if not timed:
             expected = agents * turns * PROFILES[profile].calls_per_turn
@@ -622,7 +637,8 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                "host_cpu_s": sum(used.values()), "loop_tid_rank": sorted(after_threads, key=int).index(tid),
                "request_kb_p50": round(statistics.median(c["request_bytes"] for c in calls) / 1024, 1),
                "request_kb_max": round(max(c["request_bytes"] for c in calls) / 1024, 1),
-               "host_private_dirty_kib": memory.finish(), "generator": run_json["health"]["measured"]}
+               "host_private_dirty_kib": memory.finish(), "generator": run_json["health"]["measured"],
+               "generator_health": generator_health}
         if timed:
             run['turns'] = None
             run['window'] = mixed_workload.reduce(run_json, calls)

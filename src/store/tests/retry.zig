@@ -227,3 +227,46 @@ test "failure facts mark only displaced model attempts and close without a fifth
         }
     }.run);
 }
+
+test "only the final model attempt exposes its public decoder diagnostic" {
+    const api = @import("../../diagnostic_read.zig");
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "decoder-config");
+            try submitTestMessage(&storage, &tmp, "decoder-input", "decoder-message", session.slice(), "retry");
+            const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const last = (try @import("../tests.zig").admitRetryForTesting(&storage)).?.permit.binding;
+            var buffer: [512]u8 = undefined;
+            const rejection: @import("../../output_decode.zig").Rejection = .{ .stage = .event, .byte_offset = 17 };
+            const evidence: @import("../../diagnostic.zig").Evidence = .{ .primary = .{ .cause = .{ .provider = .malformed_output }, .status = 200, .effect = .answered }, .capture = .disabled };
+            try storage.settleModelAttemptFailure(last, .{ .rejected = .{
+                .code = "malformed_provider_output",
+                .diagnostic = rejection.format(error.MissingProviderField, &buffer),
+                .request_id = .{},
+                .report = .ofMessage("PRIVATE"),
+                .evidence = evidence,
+            } }, .ordinary, .{});
+            try store_testing.exec(&storage, "UPDATE failure_fact SET facts_v1=?1 WHERE occurrence=1", .{store_testing.Blob{ .bytes = &evidence.encode() }});
+            var request: api.Request = .{};
+            try request.session.set(session.slice());
+            var page: api.Page = undefined;
+            try storage.readDiagnostics(&request, &page);
+            try std.testing.expectEqual(2, page.count);
+            try std.testing.expectEqual(first.attempt_ordinal, page.rows[0].subject.model.attempt);
+            try std.testing.expectEqualDeep(page.rows[1].evidence, page.rows[0].evidence);
+            try std.testing.expect(page.rows[0].decoder_reason == null);
+            try std.testing.expectEqual(api.DecoderReason.MissingProviderField, page.rows[1].decoder_reason.?);
+            request.selector = .{ .one = page.rows[1].subject };
+            try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT resolution_content_id FROM model_call WHERE operation_id=?1)", .{last.operation_id});
+            try storage.readDiagnostics(&request, &page);
+            try std.testing.expect(page.rows[0].decoder_reason == null);
+            const activity = try store_core.activityPageForTesting(&storage, .{ .session = session, .kinds = .initOne(.turn_ended) });
+            try std.testing.expect(activity.items[0].value.turn_ended.diagnostic.?.decoder_reason == null);
+        }
+    }.run);
+}
