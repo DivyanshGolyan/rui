@@ -3618,10 +3618,25 @@ fn modelLaneBusy(run: *Run, lane: u8) bool {
     return false;
 }
 
+const LaneState = struct {
+    mapped: bool,
+    preparation_busy: bool,
+    settling_armed: bool,
+};
+
+fn laneReclaimable(state: LaneState) bool {
+    return state.mapped and !state.preparation_busy and !state.settling_armed;
+}
+
 fn releaseIdleLanes(run: *Run, workspace: *Workspace) void {
     for (1..store_module.max_lanes) |lane| {
         const index: u8 = @intCast(lane);
-        if (!workspace.extra.mapped(index) or modelLaneBusy(run, index) or workspace.extra.settlingArmed(index)) continue;
+        const state: LaneState = .{
+            .mapped = workspace.extra.mapped(index),
+            .preparation_busy = modelLaneBusy(run, index),
+            .settling_armed = workspace.extra.settlingArmed(index),
+        };
+        if (!laneReclaimable(state)) continue;
         workspace.extra.release(index);
     }
 }
@@ -7408,6 +7423,65 @@ test "lane scratch resolves lane 0 inline and maps each extra lane once" {
     try std.testing.expect(laneScratch(workspace, 2, true) == null);
     try std.testing.expect(laneScratch(workspace, 15, false) != null);
     workspace.extra.release(1);
+    try std.testing.expect(!workspace.extra.mapped(1));
+}
+
+test "lane scratch reclaims an extra lane only when it is mapped, unarmed and free of preparation" {
+    const Row = struct { mapped: bool, busy: bool, armed: bool, want: bool };
+    for ([_]Row{
+        .{ .mapped = false, .busy = false, .armed = false, .want = false },
+        .{ .mapped = false, .busy = false, .armed = true, .want = false },
+        .{ .mapped = false, .busy = true, .armed = false, .want = false },
+        .{ .mapped = false, .busy = true, .armed = true, .want = false },
+        .{ .mapped = true, .busy = false, .armed = false, .want = true },
+        .{ .mapped = true, .busy = false, .armed = true, .want = false },
+        .{ .mapped = true, .busy = true, .armed = false, .want = false },
+        .{ .mapped = true, .busy = true, .armed = true, .want = false },
+    }) |row| try std.testing.expectEqual(row.want, laneReclaimable(.{ .mapped = row.mapped, .preparation_busy = row.busy, .settling_armed = row.armed }));
+}
+
+test "lane scratch keeps an armed settlement's extra lane mapped until settlement closes it on success or failure" {
+    const io = std.testing.io;
+    const mapped = try pages.Mapped(Workspace).map();
+    defer mapped.unmap();
+    const workspace = mapped.value;
+    defer workspace.extra.unmapAll();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_path = root[0..try tmp.dir.realPath(io, &root)];
+    var used: std.atomic.Value(u64) = .init(0);
+    const budget = ScratchBudget{ .used = &used, .limit = 1024 * 1024 };
+    const starting = used.load(.acquire);
+
+    const lane = laneScratch(workspace, 1, false).?;
+    try std.testing.expect(workspace.extra.mapped(1));
+    var retained: ?named_scratch.Owner = null;
+    lane.metadata = try output_format.OutputMetadataWriter.init(io, root_path, "metadata", budget, .{}, &retained);
+    try lane.event_data.init(io, root_path, "data", budget, false, &retained);
+    const record: output_format.OutputMetadataRecord = .{ .tag = .item, .start = 0, .length = 1 };
+    try lane.metadata.append(&record);
+    try lane.event_data.append(false, "{}");
+    const response_bytes: u64 = 64;
+    try std.testing.expect(budget.charge(response_bytes));
+    const response_file = try tmp.dir.createFile(io, "response", .{ .read = true });
+    lane.arm(.{
+        .answered = .{ .run = undefined, .owner = undefined, .request_id = .{} },
+        .http_status = 200,
+        .response = .{ .io = io, .file = response_file, .length = 0, .charged = response_bytes, .budget = budget },
+    });
+    try std.testing.expect(used.load(.acquire) > starting);
+
+    var entries: [store_module.cohort_max + 1]SlotTable.Entry = undefined;
+    var run: Run = .{ .shared = undefined, .settings = .{}, .execution = undefined, .custody = undefined, .slots = testSlots(&entries, &.{}) };
+    releaseIdleLanes(&run, workspace);
+    try std.testing.expect(workspace.extra.mapped(1));
+    try std.testing.expect(workspace.extra.settlingArmed(1));
+
+    lane.closeSettling();
+    try std.testing.expectEqual(starting, used.load(.acquire));
+    try std.testing.expect(!workspace.extra.settlingArmed(1));
+    releaseIdleLanes(&run, workspace);
     try std.testing.expect(!workspace.extra.mapped(1));
 }
 
