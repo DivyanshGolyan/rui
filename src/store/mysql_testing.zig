@@ -1167,6 +1167,110 @@ test "store.mysql applySet commits one per-Session write per lane and reruns onl
     try std.testing.expect(!storage.isFenced());
 }
 
+fn openTwoLaneRequests(storage: *Store, tmp: *std.testing.TmpDir) ![2]store_core.AttemptBinding {
+    try testing.openMysql(storage, tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    const first = try testing.configureTestSessionHomedOn(storage, 0, store_core.compiled_lanes, "page-set-lane-a");
+    const second = try testing.configureTestSessionHomedOn(storage, 1, store_core.compiled_lanes, "page-set-lane-b");
+    try testing.submitTestMessage(storage, tmp, "page-set-message-a", "page-set-message-a", first.slice(), "question");
+    try testing.submitTestMessage(storage, tmp, "page-set-message-b", "page-set-message-b", second.slice(), "question");
+    var found: [2]?store_core.AttemptBinding = .{ null, null };
+    for (0..2) |_| {
+        const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        found[storage.bindTo(&binding.session).index] = binding;
+    }
+    return .{ found[0] orelse return error.TestUnexpectedResult, found[1] orelse return error.TestUnexpectedResult };
+}
+
+test "store.mysql page read set answers a settings page on one lane and an entry page on the other" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    if (!try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    const admitted = try openTwoLaneRequests(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    var settings_page: testing.TestingPage = undefined;
+    settings_page.open(&storage, admitted[0]);
+    defer settings_page.close();
+    var entry_page: testing.TestingPage = undefined;
+    entry_page.open(&storage, admitted[1]);
+    defer entry_page.close();
+    var settings: historical_domain.HistoricalSettings = undefined;
+    try entry_page.settings(&settings);
+    while (!try entry_page.validateOutputsStep()) {}
+    var bytes: usize = 64 * 1024;
+    var items: usize = 1024;
+    try std.testing.expectError(error.PageRead, entry_page.page.nextEntryStep(0, &bytes, &items));
+    try std.testing.expectError(error.PageRead, settings_page.page.settings(&settings));
+    var results = [_]anyerror!void{ undefined, undefined };
+    var pages = [_]*historical_domain.RequestPage{ &settings_page.page, &entry_page.page };
+    storage.readRequestPageSet(&pages, &results);
+    try results[0];
+    try results[1];
+    try settings_page.page.settings(&settings);
+    bytes = 64 * 1024;
+    items = 1024;
+    _ = try entry_page.page.nextEntryStep(0, &bytes, &items);
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "store.mysql page read set answers StoreConnectionLost for a lane whose connection drops and answers the other" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    if (!try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    const admitted = try openTwoLaneRequests(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    var lane_a: testing.TestingPage = undefined;
+    lane_a.open(&storage, admitted[0]);
+    defer lane_a.close();
+    var lane_b: testing.TestingPage = undefined;
+    lane_b.open(&storage, admitted[1]);
+    defer lane_b.close();
+    var settings: historical_domain.HistoricalSettings = undefined;
+    try std.testing.expectError(error.PageRead, lane_a.page.settings(&settings));
+    try std.testing.expectError(error.PageRead, lane_b.page.settings(&settings));
+    engineOf(storage.bindTo(&admitted[1].session)).mysql.state.testing_drop = .next_pass;
+    var results = [_]anyerror!void{ undefined, undefined };
+    var pages = [_]*historical_domain.RequestPage{ &lane_a.page, &lane_b.page };
+    storage.readRequestPageSet(&pages, &results);
+    try results[0];
+    try std.testing.expectError(error.StoreConnectionLost, results[1]);
+    try std.testing.expect(!storage.isFenced());
+    try std.testing.expectError(error.PageRead, lane_b.page.settings(&settings));
+    try lane_b.settings(&settings);
+}
+
+test "store.mysql page read set answers StoreFenced for a lane that refuses entry and answers the other" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    if (!try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    const admitted = try openTwoLaneRequests(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    var lane_a: testing.TestingPage = undefined;
+    lane_a.open(&storage, admitted[0]);
+    defer lane_a.close();
+    var lane_b: testing.TestingPage = undefined;
+    lane_b.open(&storage, admitted[1]);
+    defer lane_b.close();
+    var settings: historical_domain.HistoricalSettings = undefined;
+    try std.testing.expectError(error.PageRead, lane_a.page.settings(&settings));
+    try std.testing.expectError(error.PageRead, lane_b.page.settings(&settings));
+    const lane_b_lane = storage.bindTo(&admitted[1].session);
+    lane_b_lane.loss.rewind_pending = true;
+    var results = [_]anyerror!void{ undefined, undefined };
+    var pages = [_]*historical_domain.RequestPage{ &lane_a.page, &lane_b.page };
+    storage.readRequestPageSet(&pages, &results);
+    lane_b_lane.loss.rewind_pending = false;
+    try results[0];
+    try std.testing.expectError(error.StoreFenced, results[1]);
+    try std.testing.expect(lane_b.page.read != null);
+    try std.testing.expect(lane_b.page.read.?.answer == null);
+}
+
 fn rootU64(comptime fmt: []const u8, args: anytype) !u64 {
     var text: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer text.deinit();
