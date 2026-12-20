@@ -3616,18 +3616,38 @@ fn initModelPreparation(run: *Run, slot: *ExecutionSlot, binding: store_module.A
     run.shared.probes.traceOperation("preparation_started", binding);
 }
 
+const LaneRound = struct {
+    preparation: *model_adapter.Preparation,
+    slot: *ExecutionSlot,
+    owner: ModelPreparingSlot,
+    progress: model_adapter.PreparationProgress,
+};
+
+const LaneBegin = union(enum) { idle, done, advance: LaneRound };
+
 fn advanceModelLanes(run: *Run, reactor: ?*provider.Reactor, workspace: *Workspace, byte_allowance: usize, item_allowance: usize) bool {
     if (run.auth_worker) |worker| {
-        if (advanceCredentialWork(run, reactor.?, worker, &workspace.lane0.model_preparation.request, &workspace.listings)) return true;
+        if (advanceCredentialWork(run, reactor.?, worker, authenticatingRequest(run, workspace), &workspace.listings)) return true;
         if (run.slots.count(.model_authenticating) != 0) return false;
     }
+    var rounds: [store_module.max_lanes]LaneRound = undefined;
+    var round_count: usize = 0;
     var progress = false;
     for (0..run.lane_count) |index| {
         const lane: u8 = @intCast(index);
         if (startedModel(run, lane) == null and oldestLaneModel(run, lane) == null) continue;
         const scratch = laneScratch(workspace, lane, run.shared.probes.fails(.lane_scratch_map)) orelse continue;
-        progress = advanceModelPreparation(run, reactor, lane, &scratch.model_preparation, &workspace.listings, byte_allowance, item_allowance) or progress;
+        switch (beginLaneAdvance(run, lane, &scratch.model_preparation, byte_allowance, item_allowance)) {
+            .idle => {},
+            .done => progress = true,
+            .advance => |round| {
+                rounds[round_count] = round;
+                round_count += 1;
+                progress = true;
+            },
+        }
     }
+    advanceRounds(run, reactor, &workspace.listings, rounds[0..round_count]);
     return progress;
 }
 
@@ -3640,30 +3660,87 @@ fn advanceModelPreparation(
     byte_allowance: usize,
     item_allowance: usize,
 ) bool {
+    var rounds: [1]LaneRound = undefined;
+    switch (beginLaneAdvance(run, lane, preparation, byte_allowance, item_allowance)) {
+        .idle => return false,
+        .done => return true,
+        .advance => |round| rounds[0] = round,
+    }
+    advanceRounds(run, reactor, listings, &rounds);
+    return true;
+}
+
+fn beginLaneAdvance(run: *Run, lane: u8, preparation: *model_adapter.Preparation, byte_allowance: usize, item_allowance: usize) LaneBegin {
     const slot = startedModel(run, lane) orelse {
-        if (oldestLaneModel(run, lane) == null or run.slots.count(.model_authenticating) != 0) return false;
+        if (oldestLaneModel(run, lane) == null or run.slots.count(.model_authenticating) != 0) return .idle;
         startOldestModel(run, lane, preparation);
-        return true;
+        return .done;
     };
-    var owner = slot.model_preparing;
+    const owner = slot.model_preparing;
     if (execution.modelDecision(.{ .preparing = .{ .launch_allowed = run.shared.lifecycle.launchAllowed() } }) == .abandon) {
         preparation.cancel();
         finishCustodyNow(run, slot);
-        return true;
+        return .done;
     }
     run.shared.probes.traceOperation("preparation_advance_started", owner.binding);
-    var progress = preparation.advance(byte_allowance, item_allowance);
-    while (progress == .read) {
-        run.shared.probes.traceOperation("model_page_start", owner.binding);
-        run.shared.store.readRequestPage(&preparation.page) catch |err| {
-            progress = .{ .failed = err };
-            break;
-        };
-        run.shared.probes.traceOperation("model_page_end", owner.binding);
-        progress = preparation.proceed();
+    return .{ .advance = .{
+        .preparation = preparation,
+        .slot = slot,
+        .owner = owner,
+        .progress = preparation.advance(byte_allowance, item_allowance),
+    } };
+}
+
+fn advanceRounds(run: *Run, reactor: ?*provider.Reactor, listings: *listing_slot.ListingArray(ListingWork), rounds: []LaneRound) void {
+    while (pagesNeeded(rounds)) readLanePages(run, rounds);
+    for (rounds) |round| finishLaneAdvance(run, reactor, listings, round);
+}
+
+fn pagesNeeded(rounds: []const LaneRound) bool {
+    for (rounds) |round| {
+        if (std.meta.activeTag(round.progress) == .read) return true;
     }
+    return false;
+}
+
+test "model preparation rounds repeat only while a lane still needs a page" {
+    const Case = struct { progress: []const model_adapter.PreparationProgress, needs_page: bool };
+    const cases = [_]Case{
+        .{ .progress = &.{.pending}, .needs_page = false },
+        .{ .progress = &.{.read}, .needs_page = true },
+        .{ .progress = &.{ .{ .failed = error.ReadFailed }, .pending }, .needs_page = false },
+        .{ .progress = &.{ .pending, .read }, .needs_page = true },
+        .{ .progress = &.{ .read, .pending }, .needs_page = true },
+    };
+    for (cases) |case| {
+        var rounds: [2]LaneRound = undefined;
+        const batch = rounds[0..case.progress.len];
+        for (case.progress, batch) |progress, *round| {
+            round.* = .{ .preparation = undefined, .slot = undefined, .owner = undefined, .progress = progress };
+        }
+        try std.testing.expectEqual(case.needs_page, pagesNeeded(batch));
+    }
+}
+
+fn readLanePages(run: *Run, rounds: []LaneRound) void {
+    for (rounds) |*round| {
+        if (std.meta.activeTag(round.progress) != .read) continue;
+        run.shared.probes.traceOperation("model_page_start", round.owner.binding);
+        run.shared.store.readRequestPage(&round.preparation.page) catch |err| {
+            round.progress = .{ .failed = err };
+            continue;
+        };
+        run.shared.probes.traceOperation("model_page_end", round.owner.binding);
+        round.progress = round.preparation.proceed();
+    }
+}
+
+fn finishLaneAdvance(run: *Run, reactor: ?*provider.Reactor, listings: *listing_slot.ListingArray(ListingWork), round: LaneRound) void {
+    const slot = round.slot;
+    var owner = round.owner;
+    const preparation = round.preparation;
     const stats = preparation.advanceStats();
-    switch (progress) {
+    switch (round.progress) {
         .read => unreachable,
         .pending => {
             run.shared.probes.tracePreparationAdvance("preparation_advance_completed", stats, owner.binding);
@@ -3693,13 +3770,18 @@ fn advanceModelPreparation(
             }
         },
     }
-    return true;
 }
 
 const AuthenticationClaim = struct { slot: *ExecutionSlot, active: *ModelAuthenticatingSlot };
 const RefreshClaim = struct { slot: *ExecutionSlot, active: *ModelRefreshingSlot };
 
-fn advanceCredentialWork(run: *Run, reactor: *provider.Reactor, worker: *AuthWorker, request: *provider.PreparedRequest, listings: *listing_slot.ListingArray(ListingWork)) bool {
+fn authenticatingRequest(run: *Run, workspace: *Workspace) ?*provider.PreparedRequest {
+    var authenticating = run.slots.each(.model_authenticating);
+    const slot = authenticating.next() orelse return null;
+    return &scratchOf(run, workspace, slot.model_authenticating.owner.binding).?.model_preparation.request;
+}
+
+fn advanceCredentialWork(run: *Run, reactor: *provider.Reactor, worker: *AuthWorker, request: ?*provider.PreparedRequest, listings: *listing_slot.ListingArray(ListingWork)) bool {
     var queue: credential_queue.Queue(AuthenticationClaim, RefreshClaim) = .{};
     var authenticating = run.slots.each(.model_authenticating);
     while (authenticating.next()) |slot| {
@@ -3714,12 +3796,12 @@ fn advanceCredentialWork(run: *Run, reactor: *provider.Reactor, worker: *AuthWor
     for (&listings.values, listing_slot.ListingSlot.all) |*work, kind| queue.offerListing(kind, work.auth);
     switch (queue.step(worker.idle())) {
         .wait => return false,
-        .take_authentication => |claim| return advanceAuthentication(run, reactor, claim, request),
+        .take_authentication => |claim| return advanceAuthentication(run, reactor, claim, request.?),
         .take_refresh => |claim| return advanceRefresh(run, reactor, claim),
         .take_listing => |kind| return advanceListingAuthentication(run, reactor, worker, kind, listings.getPtr(kind)),
         .request_sign_in => |claim| {
             claim.active.requested = true;
-            worker.request(run.settings.providers.get(request.provider).?.credential.signIn().?);
+            worker.request(run.settings.providers.get(request.?.provider).?.credential.signIn().?);
         },
         .request_refresh => |claim| {
             claim.active.requested = true;
@@ -3730,7 +3812,7 @@ fn advanceCredentialWork(run: *Run, reactor: *provider.Reactor, worker: *AuthWor
             worker.request(slotConnection(run, kind).?.served.credential.signIn().?);
         },
         .abandon_authentication => |claim| {
-            request.deinit(run.shared.io, run.scratch_budget.?);
+            request.?.deinit(run.shared.io, run.scratch_budget.?);
             finishCustodyNow(run, claim.slot);
         },
         .abandon_refresh => |claim| finishCustodyNow(run, claim.slot),
