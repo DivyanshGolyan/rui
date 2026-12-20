@@ -887,6 +887,12 @@ pub const Store = struct {
         if (lane.redoPending() and self.queue().defers()) return .failed;
         if (self.isFenced()) return if (lane.engine == .mysql) .committed_but_fenced else .failed;
         const ticket = requestDurable(lane, cause, follow) orelse return .failed;
+        const hc = &@import("queue.zig").hostcap;
+        const probe_at: u64 = if (hc.onLoop() and !lane.syncer.durable(ticket.serial)) @intCast(std.Io.Clock.awake.now(self.io).nanoseconds) else 0;
+        defer if (probe_at != 0) {
+            hc.sync_wait_ns[@intFromEnum(cause)] += @as(u64, @intCast(std.Io.Clock.awake.now(self.io).nanoseconds)) - probe_at;
+            hc.sync_waits[@intFromEnum(cause)] += 1;
+        };
         return if (lane.syncer.wait(ticket.serial)) .durable else .failed;
     }
 

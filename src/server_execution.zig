@@ -1383,8 +1383,89 @@ fn withTransport(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, 
     serveTurns(run, workspace, reactor, &mcp_calls, &github_pr_watches, &timers, attempts);
 }
 
+// HOSTCAP PROBE (throwaway): one stderr line per second saying what the loop did and what it waited with.
+pub const CapProbe = struct {
+    last_ns: u64 = 0,
+    passes: u64 = 0,
+    continues: u64 = 0,
+    waits: u64 = 0,
+    again: u64 = 0,
+    wait_ns: u64 = 0,
+    pass_ns: u64 = 0,
+    closes: [8]u64 = @splat(0),
+    close_ns: u64 = 0,
+    completions: u64 = 0,
+    admit_calls: [3][4]u64 = @splat(@splat(0)),
+    admitted_models: u64 = 0,
+    bash_admit: [4]u64 = @splat(0),
+    prep_open_no: u64 = 0,
+    // sums over waits
+    w_model_preparing: u64 = 0,
+    w_queued: u64 = 0,
+    w_provider: u64 = 0,
+    w_provider_parked: u64 = 0,
+    w_bash_preparing: u64 = 0,
+    w_bash_parked: u64 = 0,
+    w_bash: u64 = 0,
+    w_work_cont: u64 = 0,
+    w_work_msg: u64 = 0,
+    w_work_bash: u64 = 0,
+    w_idle_admission: u64 = 0,
+    w_pending_model: u64 = 0,
+    w_nothing_parked: u64 = 0,
+    wait_hist: [8]u64 = @splat(0),
+};
+pub var cap_probe: CapProbe = .{};
+
+fn capProbeWait(run: *Run, workspace: *Workspace) void {
+    const p = &cap_probe;
+    p.w_model_preparing += run.slots.count(.model_preparing);
+    p.w_queued += queuedModels(run);
+    p.w_provider += run.slots.count(.provider);
+    p.w_bash_preparing += run.slots.count(.bash_preparing);
+    p.w_bash += run.slots.count(.bash);
+    var parked: u64 = 0;
+    var walk = run.slots.each(.provider);
+    while (walk.next()) |slot| parked += @intFromBool(slot.provider.awaiting_sync != null);
+    p.w_provider_parked += parked;
+    var bparked: u64 = 0;
+    var bwalk = run.slots.each(.bash_preparing);
+    while (bwalk.next()) |slot| bparked += @intFromBool(slot.bash_preparing.awaiting_sync != null);
+    p.w_bash_parked += bparked;
+    p.w_nothing_parked += @intFromBool(parked == 0 and bparked == 0);
+    if (workspace.turn_state.work) |work| {
+        p.w_work_cont += @intFromBool(work.found.tool_continuation);
+        p.w_work_msg += @intFromBool(work.found.message);
+        p.w_work_bash += @intFromBool(work.found.bash);
+    }
+    p.w_idle_admission += @intFromBool(workspace.turn_state.idle_admission != null);
+    p.w_pending_model += @intFromBool(workspace.model_admission.pending());
+}
+
+fn capProbeFlush(now: u64) void {
+    const p = &cap_probe;
+    if (p.last_ns == 0) p.last_ns = now;
+    if (now - p.last_ns < std.time.ns_per_s) return;
+    stderr.print("HOSTCAP t={d} passes={d} cont={d} waits={d} again={d} wait_ms={d} pass_ms={d} closes={any} close_ms={d} completions={d} admit_calls={any} admitted_models={d} bash_admit={any} prep_closed={d} W: prep={d} queued={d} provider={d} prov_parked={d} bashprep={d} bash_parked={d} bash={d} work_cont={d} work_msg={d} work_bash={d} idle_adm={d} pending_model={d} nothing_parked={d} wait_hist={any}\n", .{
+        now / std.time.ns_per_ms, p.passes, p.continues, p.waits, p.again, p.wait_ns / std.time.ns_per_ms, p.pass_ns / std.time.ns_per_ms, p.closes, p.close_ns / std.time.ns_per_ms, p.completions, p.admit_calls, p.admitted_models, p.bash_admit, p.prep_open_no,
+        p.w_model_preparing, p.w_queued, p.w_provider, p.w_provider_parked, p.w_bash_preparing, p.w_bash_parked, p.w_bash, p.w_work_cont, p.w_work_msg, p.w_work_bash, p.w_idle_admission, p.w_pending_model, p.w_nothing_parked, p.wait_hist,
+    });
+    const hc = &@import("store/queue.zig").hostcap;
+    stderr.print("HOSTCAP2 take_waits={d} take_wait_ms={d} sync_waits={any} sync_wait_us={any}\n", .{ hc.take_waits, hc.take_wait_ns / std.time.ns_per_ms, hc.sync_waits, blk: {
+        var us: [20]u64 = undefined;
+        for (&us, hc.sync_wait_ns) |*out, ns| out.* = ns / 1000;
+        break :blk us;
+    } });
+    hc.take_waits = 0;
+    hc.take_wait_ns = 0;
+    hc.sync_waits = @splat(0);
+    hc.sync_wait_ns = @splat(0);
+    p.* = .{ .last_ns = now };
+}
+
 fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp_calls: *server_mcp.Calls, github_pr_watches: *server_github_pr_watch.Calls, timers: *server_timer.Calls, attempts: action_attempt.Parts) void {
     workspace.turn_state = .{ .capacity_was_full = run.custody.capacity() == 0 };
+    @import("store/queue.zig").hostcap.loop_tid = std.Thread.getCurrentId();
     var measurement: lifecycle_measurement.Measurement = .{};
     var heap_release: HeapRelease = .{};
     var drain: host_drain.Watch = .{};
@@ -1405,7 +1486,14 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp
         run.shared.lifecycle.resetDispatchWake();
         run.shared.store.passAlone(run.slots.occupied <= 1);
         run.shared.store.notePass(reactor);
+        const probe_start = server_host.nowNs(run.shared.io);
+        capProbeFlush(probe_start);
         const outcome = execution_turn.run(&workspace.turn_state, &native);
+        const probe_end = server_host.nowNs(run.shared.io);
+        cap_probe.passes += 1;
+        cap_probe.pass_ns += probe_end - probe_start;
+        if (outcome == .continue_immediately) cap_probe.continues += 1;
+        if (outcome == .wait) capProbeWait(run, workspace);
         const drain_wait_ms = if (watchDrain(run, &drain, workspace, &native, outcome)) |wait| wait else break;
         const corpus_pending = index_corpus and outcome != .terminate and
             catchUpCorpus(run.shared.store, &corpus_through);
@@ -1414,6 +1502,7 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp
             .wait => |kind| switch (waitForWork(run, reactor, mcp_calls, kind, drain_wait_ms, corpus_pending, &heap_release, &measurement)) {
                 .stop => break,
                 .again => {
+                    cap_probe.again += 1;
                     heap_release.worked = true;
                     continue;
                 },
@@ -1454,6 +1543,16 @@ fn waitForWork(run: *Run, reactor: ?*provider.Reactor, mcp_calls: *server_mcp.Ca
     };
     awaitDispatchWake(run, @intCast(@min(drain_wait_ms, kind_ms, relistWaitMs(run))));
     const wait_finished = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
+    {
+        const waited_ns: u64 = @intCast(wait_started.durationTo(wait_finished).raw.nanoseconds);
+        cap_probe.waits += 1;
+        cap_probe.wait_ns += waited_ns;
+        // buckets: <0.1ms, <0.3, <1, <3, <10, <25, <100, more
+        const edges = [_]u64{ 100_000, 300_000, 1_000_000, 3_000_000, 10_000_000, 24_000_000, 99_000_000 };
+        var bucket: usize = 0;
+        while (bucket < edges.len and waited_ns >= edges[bucket]) bucket += 1;
+        cap_probe.wait_hist[bucket] += 1;
+    }
     measurement.waited(wait_started, wait_finished);
     return .waited;
 }
@@ -1620,6 +1719,9 @@ const NativeTurn = struct {
     }
 
     pub fn closePass(self: *NativeTurn, reason: execution_turn.PassEnd) bool {
+        cap_probe.closes[@intFromEnum(reason)] += 1;
+        const close_start = server_host.nowNs(self.run.shared.io);
+        defer cap_probe.close_ns += server_host.nowNs(self.run.shared.io) - close_start;
         self.run.shared.store.closePass(reason) catch |err| {
             if (self.run.shared.store.redoPending()) return true;
             self.run.shared.lifecycle.fenceDispatch("pass group commit", err);
@@ -1649,6 +1751,12 @@ const NativeTurn = struct {
     }
 
     pub fn modelPreparationOpen(self: *const NativeTurn) bool {
+        const open = self.modelPreparationOpenReal();
+        cap_probe.prep_open_no += @intFromBool(!open);
+        return open;
+    }
+
+    fn modelPreparationOpenReal(self: *const NativeTurn) bool {
         return modelRefillOpen(self.run.slots.count(.model_preparing) + self.run.slots.count(.model_authenticating), queuedModels(self.run));
     }
 
@@ -1839,7 +1947,9 @@ const NativeTurn = struct {
             .wait => return .progress,
             .admit => |admitted| admitted,
         };
-        return admitNewAttempt(self.run, kind, &self.workspace.lane0.model_preparation, pending);
+        const result = admitNewAttempt(self.run, kind, &self.workspace.lane0.model_preparation, pending);
+        cap_probe.admit_calls[@intFromEnum(kind)][@intFromEnum(result)] += 1;
+        return result;
     }
 
     pub fn driveTransport(self: *NativeTurn) error{Fence}!void {
@@ -1851,7 +1961,10 @@ const NativeTurn = struct {
     }
 
     pub noinline fn serviceOneCompletion(self: *NativeTurn) bool {
-        if (callServiceOneCompletion(self.run, self.reactor, self.workspace)) return true;
+        if (callServiceOneCompletion(self.run, self.reactor, self.workspace)) {
+            cap_probe.completions += 1;
+            return true;
+        }
         const reactor = self.reactor orelse return false;
         for (listing_slot.ListingSlot.all) |kind| {
             if (reactor.finishedListing(kind) == null) continue;
@@ -3476,6 +3589,7 @@ fn admitNewAttempt(
     };
     if (faults.admission_timing) |sample| for (admissions[0..admitted]) |*admission| run.shared.probes.traceAdmission(admission.permit.binding, sample.*);
     lanes.settle(run, batch.items(), preparation, .prepare);
+    cap_probe.admitted_models += admitted;
     if (admitted == 0) return if (pending.pending()) .progress else .no_work;
     return .admitted;
 }

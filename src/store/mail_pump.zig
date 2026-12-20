@@ -29,7 +29,7 @@ fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Fault
     const self = db.mailState();
     self.mutex.lockUncancelable(db.io);
     defer self.mutex.unlock(db.io);
-    if (db.commitGeneration() != db.settledGeneration()) try db.settle();
+    // HOSTCAP EXPERIMENT: do not block the loop on a WAL sync before every mail poll.
     var remaining: usize = ready.credit;
     var more = false;
     const generation = db.settledGeneration();
@@ -52,7 +52,7 @@ fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Fault
                 const result = try db.queue().write(drainResultHeld, db.bindTo(&target.ref), .{ target, if (captured) |*value| value else prepared, faults });
                 if (result == .admitted) more = true;
             }
-            if (more) try db.settle();
+            // HOSTCAP EXPERIMENT 2: no blocking settle after drained results.
             self.held = if (count < page.len) page.targets[count - 1].ref else page.after;
         }
         if (start) self.generation = generation;
@@ -180,7 +180,6 @@ fn receive(db: *Store, comptime Hook: type, keys: []const ready.Key, hook: *Hook
     };
     var scratch: mail.Scratch = undefined;
     const results = try db.queue().write(Job.receiveMailHeld, db.bindTo(&keys[0].target), .{ Receive.Input{ .keys = keys, .hook = hook, .scratch = &scratch }, hook.*, faults });
-    try db.settle();
     return results;
 }
 
@@ -203,7 +202,6 @@ fn forgetDelivered(db: *Store, tokens: []const mail.DeliveryToken) !void {
         }
         try db.queue().write(forgetMailHeld, lane, .{batch[0..len]});
     }
-    try db.settle();
 }
 
 const Work = struct {
