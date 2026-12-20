@@ -39,13 +39,21 @@ pub const Request = struct {
     }
 };
 
+pub const DecoderReason = @import("output_rejection.zig").Reason;
+
 pub const Row = struct {
+    decoder_reason: ?DecoderReason = null,
     subject: Subject,
     observed_at: u64,
     retry_due_ms: ?u64 = null,
     evidence: ?diagnostic.Evidence,
     claimed: bool = false,
     settled: bool = true,
+
+    pub fn accepts(self: Row, reason: DecoderReason) bool {
+        return self.subject == .model and self.settled and !self.claimed and self.retry_due_ms == null and
+            @import("output_rejection.zig").matches(reason, (self.evidence orelse return false).primary);
+    }
 };
 
 pub const Page = struct {

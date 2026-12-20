@@ -115,19 +115,7 @@ pub const Evidence = struct {
     served_model: protocol.Bounded(protocol.max_model_bytes),
 };
 
-pub const Rejection = struct {
-    stage: codec_abi.Stage = .stream,
-    byte_offset: u64 = 0,
-    output_index: ?u64 = null,
-
-    pub fn format(self: Rejection, err: anyerror, buffer: *[512]u8) []const u8 {
-        return std.fmt.bufPrint(
-            buffer,
-            "{{\"reason\":\"{s}\",\"stage\":\"{s}\",\"byte_offset\":\"{d}\",\"output_index\":{?d}}}",
-            .{ @errorName(err), @tagName(self.stage), self.byte_offset, self.output_index },
-        ) catch unreachable;
-    }
-};
+pub const Rejection = @import("output_rejection.zig").Location;
 
 pub const Validated = struct {
     source: std.Io.File,
@@ -715,7 +703,8 @@ fn appendFragments(event_data: *EventData, limit: u64, source: []const u8, norma
     }
 }
 
-const Failure = struct { code: []const u8, cause: @import("diagnostic.zig").Cause };
+const rejection_facts = @import("output_rejection.zig");
+const Failure = rejection_facts.Failure;
 
 pub fn failureCode(err: anyerror) []const u8 {
     return classifyFailure(err).code;
@@ -733,27 +722,20 @@ fn classifyFailure(err: anyerror) Failure {
         error.ProviderConnectionClosed => .{ .code = "provider_transport_failure", .cause = .{ .transport = .connection } },
         error.EventDataScratchExhausted => .{ .code = "response_data_exhausted", .cause = .{ .storage = .capacity } },
         error.EventDataWriteFailed, error.EventDataMoveFailed, error.EventDataSealFailed, error.EventDataMapFailed => .{ .code = "response_data_failed", .cause = .{ .storage = .unavailable } },
-        error.UnsupportedProviderOutput,
-        error.UnsupportedItemStatus,
-        error.UnsupportedAsyncCall,
-        error.UnsupportedCallControl,
-        error.UnsupportedCaller,
-        error.UnsupportedMetadataAuthority,
-        error.UnsupportedReasoningText,
-        error.UnsupportedReasoningBlock,
-        error.UnsupportedAnnotation,
-        error.UnsupportedItemType,
-        error.UnsupportedMessageRole,
-        error.UnsupportedMessagePhase,
-        error.UnsupportedContentBlock,
-        error.UnsupportedResponseStatus,
-        error.UnsupportedEventType,
-        => .{ .code = "unsupported_provider_output", .cause = .{ .provider = .unsupported_output } },
         error.ContinuationUnavailable => .{ .code = "continuation_unavailable", .cause = .{ .provider = .unknown } },
         error.MetadataScratchExhausted => .{ .code = "response_metadata_exhausted", .cause = .{ .storage = .capacity } },
         error.InjectedMetadataFailure => .{ .code = "response_metadata_failed", .cause = .{ .storage = .unavailable } },
-        else => .{ .code = "malformed_provider_output", .cause = .{ .provider = .malformed_output } },
+        else => rejection_facts.classify(std.meta.stringToEnum(rejection_facts.Reason, @errorName(err)) orelse .MalformedProviderOutput),
     };
+}
+
+test "settled decoder failures agree with diagnostic evidence for every reason" {
+    inline for (comptime std.meta.tags(rejection_facts.Reason)) |reason| {
+        const cause = failureCause(@field(anyerror, @tagName(reason)));
+        try std.testing.expect(rejection_facts.matches(reason, .{ .cause = cause, .effect = .answered, .status = 200 }));
+    }
+    try std.testing.expect(failureCause(error.UnsupportedNormalizedLayout).provider == .malformed_output);
+    try std.testing.expect(failureCause(error.UnsupportedOutputSchema).provider == .unsupported_output);
 }
 
 const Sha256 = std.crypto.hash.sha2.Sha256;

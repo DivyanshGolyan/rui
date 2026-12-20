@@ -604,6 +604,7 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
     const diagnostics = @import("diagnostic.zig");
     const fact: diagnostics.Fact = .{ .cause = .{ .provider = .unsupported_output }, .effect = Worst.tag(diagnostics.Effect), .status = std.math.maxInt(u16), .declaration = std.math.maxInt(u16) };
     const widest_row: @import("diagnostic_read.zig").Row = .{
+        .decoder_reason = Worst.tag(@import("diagnostic_read.zig").DecoderReason),
         .subject = .{ .action = .{ .id = max, .occurrence = max, .edge = Worst.tag(@import("diagnostic_read.zig").ActionEdge) } },
         .observed_at = max,
         .retry_due_ms = max,
