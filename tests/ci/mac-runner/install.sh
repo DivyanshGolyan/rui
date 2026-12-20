@@ -158,7 +158,7 @@ root_install() {
     /bin/chmod -N "$RUNNER_HOME"
     /bin/chmod 755 "$RUNNER_HOME"
     runner_name=$(registration_state "$stage" prepare "$new_install" "$runner_name")
-    # dscl exits 0 for a missing key ("No such key: UniqueID"), so check its output.
+    # dscl: exits 0 for a missing key ("No such key: UniqueID").
     if [[ $(/usr/bin/dscl . -read /Users/ruici UniqueID 2>/dev/null) != 'UniqueID: '* ]]; then
         [[ -f $RUNNER_HOME/.rui-runner-account && ! -L $RUNNER_HOME/.rui-runner-account \
             && $(/usr/bin/stat -f '%u' "$RUNNER_HOME/.rui-runner-account") == 0 ]] \

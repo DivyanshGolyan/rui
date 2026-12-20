@@ -88,11 +88,11 @@ const agent_spec_properties = blk: {
 pub const skill_description = "Invoke an advertised skill by name to read its complete raw SKILL.md and absolute path. Reload rescans this Session's repository and Host-home .agents/skills roots, appending only changed catalog entries. Skills are ordinary conversation content, grant no tools or permissions, and execute nothing on load.";
 pub const skill_schema = "{\"type\":\"object\",\"properties\":{\"operation\":{\"type\":\"string\",\"enum\":[\"invoke\",\"reload\"]},\"name\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":64}},\"required\":[\"operation\"],\"additionalProperties\":false}";
 
-/// Bash receives the command as one `-c` argument. Linux rejects an
-/// argument of 128 KiB including its NUL (MAX_ARG_STRLEN with 4 KiB pages),
-/// and with a small stack rlimit the whole argv+environment shares a 128 KiB
-/// floor; 8 KiB stays for the shell path, environment and pointers.
-pub const bash_max_command_bytes: usize = 120 * 1024;
+// Linux: execve rejects one argument of 128 KiB including its NUL (MAX_ARG_STRLEN
+// with 4 KiB pages), and a small stack rlimit leaves argv plus environment a 128 KiB floor.
+const linux_max_arg_bytes: usize = 128 * 1024;
+const shell_argv_headroom_bytes: usize = 8 * 1024;
+pub const bash_max_command_bytes: usize = linux_max_arg_bytes - shell_argv_headroom_bytes;
 pub const bash_max_stdin_bytes: usize = bash_max_command_bytes;
 
 pub const Owner = enum {

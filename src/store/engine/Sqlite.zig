@@ -21,6 +21,7 @@ const Statement = engine.Statement;
 const Sqlite = @This();
 
 const max_result_columns = 72;
+const expr_depth_and_cursor_limit = 256;
 
 const column_limit = blk: {
     @setEvalBranchQuota(2_000);
@@ -101,8 +102,8 @@ pub noinline fn open(io: std.Io, database_path: []const u8, selector: []const u8
     try sqlite.setLimit(database.?, c.SQLITE_LIMIT_LENGTH, @intCast(content_string.max_bytes + 4096));
     try sqlite.setLimit(database.?, c.SQLITE_LIMIT_SQL_LENGTH, rsql.max_sql_bytes);
     try sqlite.setLimit(database.?, c.SQLITE_LIMIT_COLUMN, column_limit);
-    // Since 3.54, SQLite also counts a statement's cursors against this limit; the Store's widest statement opens about 140.
-    try sqlite.setLimit(database.?, c.SQLITE_LIMIT_EXPR_DEPTH, 256);
+    // SQLite 3.54: SQLITE_LIMIT_EXPR_DEPTH also counts a statement's open cursors.
+    try sqlite.setLimit(database.?, c.SQLITE_LIMIT_EXPR_DEPTH, expr_depth_and_cursor_limit);
     try sqlite.setLimit(database.?, c.SQLITE_LIMIT_COMPOUND_SELECT, rsql.max_compound_terms);
     try sqlite.setLimit(database.?, c.SQLITE_LIMIT_FUNCTION_ARG, 16);
     try sqlite.setLimit(database.?, c.SQLITE_LIMIT_VARIABLE_NUMBER, rsql.max_parameters);
@@ -155,7 +156,7 @@ pub fn abandon(self: *const Sqlite) void {
 pub fn serve(self: *Sqlite, served: *provider_route.Served, gate: *const @import("../../connection_pause.zig").Gate) error{StoreOpenFailed}!void {
     if (c.sqlite3_create_function_v2(self.database, "rui_served", 1, c.SQLITE_UTF8 | c.SQLITE_DETERMINISTIC, served, sqlite.servedFunction, null, null, null) != c.SQLITE_OK)
         return error.StoreOpenFailed;
-    // SQLite: a SQLITE_DETERMINISTIC function may be answered once per statement; a pause changes rui_admits' answer mid-statement.
+    // SQLite: a SQLITE_DETERMINISTIC function may be answered once per statement.
     if (c.sqlite3_create_function_v2(self.database, "rui_admits", 1, c.SQLITE_UTF8, @constCast(gate), sqlite.admitsFunction, null, null, null) != c.SQLITE_OK)
         return error.StoreOpenFailed;
 }
@@ -307,7 +308,7 @@ pub fn readRaw(self: *Sqlite, content_id: u64, offset: u64, destination: []u8) F
     if (c.sqlite3_blob_read(blob.handle, destination.ptr, @intCast(destination.len), @intCast(offset)) != c.SQLITE_OK) return error.ContentReadFailed;
 }
 
-// A database team may delete a content row; SQLite names that case only in its message.
+// SQLite: a blob whose row was deleted is told apart only by the message "no such rowid".
 fn rowGone(self: *Sqlite) bool {
     return std.mem.startsWith(u8, std.mem.span(c.sqlite3_errmsg(self.database)), "no such rowid");
 }
@@ -335,8 +336,7 @@ pub fn syncWal(self: *Sqlite) Failure!void {
     };
 }
 
-/// A descriptor of its own on the WAL file, for syncing it from another thread.
-/// The file keeps its inode while the connection is open in exclusive locking mode.
+// SQLite: in exclusive locking mode the WAL file keeps its inode while the connection is open.
 pub fn openWal(self: *Sqlite) error{WalOpenFailed}!std.posix.fd_t {
     const database_path = c.sqlite3_db_filename(self.database, "main") orelse return error.WalOpenFailed;
     const wal_path = c.sqlite3_filename_wal(database_path) orelse return error.WalOpenFailed;

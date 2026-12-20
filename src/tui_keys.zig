@@ -177,16 +177,19 @@ pub fn sessionInput(name: keymap.Key) session_keys.Input {
 pub fn viewerKey(press: keymap.Press) ?image_viewer.Key {
     return switch (press) {
         .key => |key| switch (key) {
-            .left => .previous,
-            .right => .next,
-            .escape => .close,
+            .left => .left,
+            .right => .right,
+            .up => .up,
+            .down => .down,
+            .escape => .escape,
             else => null,
         },
-        .edit => |edit| switch (edit) {
-            .delete_previous, .delete_next => .remove,
+        .text => |text| if (text.len != 1) null else switch (text[0]) {
+            '+', '=' => .zoom_in,
+            '-' => .zoom_out,
             else => null,
         },
-        .enter, .chord, .control, .text, .none => null,
+        .edit, .enter, .chord, .control, .none => null,
     };
 }
 
@@ -347,14 +350,18 @@ test "every keys reference row names its input including non-table input" {
     try std.testing.expectEqualSlices(keymap.ReferenceInput, &.{ .{ .key = .alt_left }, .{ .key = .alt_right } }, option.keys);
 }
 
-test "the image viewer reads arrows as steps, Backspace and Delete as remove, Escape as close, and nothing else" {
+test "the image viewer reads navigation and zoom and ignores destructive keys" {
     for ([_]struct { keymap.Press, ?image_viewer.Key }{
-        .{ .{ .key = .left }, .previous },
-        .{ .{ .key = .right }, .next },
-        .{ .{ .key = .escape }, .close },
-        .{ .{ .edit = .delete_previous }, .remove },
-        .{ .{ .edit = .delete_next }, .remove },
-        .{ .{ .key = .up }, null },
+        .{ .{ .key = .left }, .left },
+        .{ .{ .key = .right }, .right },
+        .{ .{ .key = .escape }, .escape },
+        .{ .{ .edit = .delete_previous }, null },
+        .{ .{ .edit = .delete_next }, null },
+        .{ .{ .key = .up }, .up },
+        .{ .{ .key = .down }, .down },
+        .{ .{ .text = "+" }, .zoom_in },
+        .{ .{ .text = "=" }, .zoom_in },
+        .{ .{ .text = "-" }, .zoom_out },
         .{ .{ .key = .alt_left }, null },
         .{ .{ .edit = .left }, null },
         .{ .{ .edit = .tab }, null },

@@ -113,7 +113,7 @@ fn lockVerified(io: std.Io, directory: []const u8) LockResult {
         .AGAIN => return .busy,
         else => return .{ .unusable = error.EndpointLockFailed },
     }
-    // flock belongs to an inode: a D replaced since our open proves nothing.
+    // flock: a lock belongs to the inode, not the path.
     if (!namesDirectory(io, directory, dir.handle)) return .busy;
     switch (legacyState(dir.handle)) {
         .absent, .free => {},

@@ -108,7 +108,7 @@ fn mysqlFault(comptime S: type, bound: literal.Bound, plan_rows: *const fn (std.
     return null;
 }
 
-/// MySQL: on tables of a few rows the optimizer may scan where a key serves, so a scan counts only when no key could serve it.
+/// MySQL: on tables of a few rows the optimizer may scan where a key serves.
 pub fn mysqlRowFault(select_type: []const u8, access: ?[]const u8, keyed: bool, extra: []const u8) ?[]const u8 {
     if (std.mem.indexOf(u8, extra, "Using filesort") != null) return "a filesort";
     if (std.mem.startsWith(u8, extra, "Table function: json_table;")) return null;

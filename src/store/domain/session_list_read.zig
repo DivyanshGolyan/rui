@@ -94,10 +94,7 @@ const list_page = rsql.Read(.{
     .cardinality = .each,
 });
 
-// The live tab is active Sessions (the column is NULL, one index range) plus archiving Sessions. An archiving
-// Session is found by one candidate set, so each set is its own page statement: the candidate is the IN
-// list, which MySQL can seek. A single UNION in the IN list makes MySQL scan session instead. Each statement
-// is bounded by created_seq and LIMIT 9; mergeLive merges them in Zig by created_seq and keeps the first page.
+// MySQL: a UNION inside an IN list makes it scan session; one candidate set in the IN list is a seek.
 fn livePageSql(comptime candidate: []const u8) []const u8 {
     return "SELECT s.created_seq,s.session_ref FROM session s WHERE s.session_ref IN (" ++ candidate ++ ") " ++
         "AND s.archive_seq IS NOT NULL AND s.created_seq>?1 AND s.created_seq<=?2 AND (" ++ archive_membership.stateSql("s") ++ ")='archiving' " ++

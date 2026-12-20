@@ -465,6 +465,71 @@ fn settleCalls(
     return null;
 }
 
+pub const SetOutput = struct {
+    source: std.Io.File = undefined,
+    metadata: OutputMetadataWriter = undefined,
+    used: std.atomic.Value(u64) = .init(0),
+    retained: ?named_scratch.Owner = null,
+    output: ValidatedOutput = undefined,
+
+    pub fn openMessage(self: *SetOutput, tmp: *std.testing.TmpDir, name: []const u8, text: []const u8) !void {
+        var bytes: [256]u8 = undefined;
+        const item = try std.fmt.bufPrint(&bytes, "{{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{s}\"}}]}}", .{text});
+        try self.write(tmp, name, item);
+        self.output.answer_item_ordinal = 0;
+        self.output.answer_length = text.len;
+        self.output.answer_digest = protocol.contentDigest(text);
+    }
+
+    pub fn openCall(self: *SetOutput, tmp: *std.testing.TmpDir, name: []const u8, call: TestingCall) !void {
+        var bytes: [512]u8 = undefined;
+        const item = try std.fmt.bufPrint(&bytes, "{{\"type\":\"function_call\",\"id\":\"{s}\",\"name\":\"{s}\",\"call_id\":\"{s}\",\"arguments\":\"{s}\"}}", .{ call.item_id, call.name, call.encoded_call_id, call.encoded_arguments });
+        try self.write(tmp, name, item);
+        self.output.call_count = 1;
+        self.output.answer_length = 0;
+        self.output.answer_digest = protocol.contentDigest("");
+    }
+
+    fn write(self: *SetOutput, tmp: *std.testing.TmpDir, name: []const u8, item: []const u8) !void {
+        self.source = try tmp.dir.createFile(std.testing.io, name, .{ .read = true });
+        errdefer self.source.close(std.testing.io);
+        try self.source.writeStreamingAll(std.testing.io, item);
+        try self.source.sync(std.testing.io);
+        var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+        const root_length = try tmp.dir.realPath(std.testing.io, &root_buffer);
+        var metadata_name: [128]u8 = undefined;
+        const metadata_label = try std.fmt.bufPrint(&metadata_name, "{s}-metadata", .{name});
+        self.metadata = try OutputMetadataWriter.init(
+            std.testing.io,
+            root_buffer[0..root_length],
+            metadata_label,
+            .{ .used = &self.used, .limit = 64 * output_metadata_record_bytes },
+            .{},
+            &self.retained,
+        );
+        errdefer self.metadata.deinit();
+        _ = try output_decode.recordItemForTesting(&self.metadata, self.source, 0, item.len, 0, .assistant_response);
+        try self.metadata.sealForRead();
+        self.output = .{
+            .source = self.source,
+            .source_length = item.len,
+            .metadata = self.metadata.file,
+            .item_count = 1,
+            .call_count = 0,
+            .answer_length = 0,
+            .answer_digest = protocol.contentDigest(""),
+            .response_id = .{},
+            .model_evidence = testing_absent_model_evidence,
+            .request_id = .{},
+        };
+    }
+
+    pub fn close(self: *SetOutput) void {
+        self.metadata.deinit();
+        self.source.close(std.testing.io);
+    }
+};
+
 pub fn settleTwoActionsForTesting(
     storage: *Store,
     tmp: *std.testing.TmpDir,
@@ -494,7 +559,7 @@ pub fn settleTwoActionsForTesting(
 
 pub fn expectContent(storage: *Store, reference: ContentReference, expected: []const u8) !void {
     var reader: ContentReader = undefined;
-    reader.open(try storage.openContent(reference));
+    reader.open(try storage.openContent(storage.bind(), reference));
     defer reader.close();
     var actual: [128]u8 = undefined;
     var offset: usize = 0;

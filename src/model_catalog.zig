@@ -131,8 +131,7 @@ pub const openai_ids = blk: {
     break :blk ids;
 };
 
-// OpenAI: its model list serves gpt-realtime models, which models.dev stopped listing
-// (2026-12-12), so the generated families no longer cover them.
+// OpenAI: its model list serves gpt-realtime models, which models.dev stopped listing (2026-12-12).
 const listed_non_chat_families = [_][]const u8{"gpt-realtime"};
 
 pub fn canChat(id: []const u8) bool {

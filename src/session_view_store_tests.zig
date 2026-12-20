@@ -68,7 +68,7 @@ test "MCP ask approval uses the frozen server after its Session offer changes" {
     try std.testing.expectEqualStrings("docs", tool.server.?.slice());
     const reference = try storage.actionArguments(session.slice(), action);
     var saved_arguments: ContentReader = undefined;
-    saved_arguments.open(try storage.openContent(reference));
+    saved_arguments.open(try storage.openContent(storage.bind(), reference));
     defer saved_arguments.close();
     var arguments: [16]u8 = undefined;
     const count = try saved_arguments.read(0, &arguments);

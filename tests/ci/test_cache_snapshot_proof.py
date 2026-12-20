@@ -14,6 +14,12 @@ import cache_snapshot as snapshot
 import cache_snapshot_proof as proof
 
 
+def rewrite_atomically(path, data):
+    replacement = path.with_suffix(".tmp")
+    replacement.write_bytes(data)
+    replacement.replace(path)
+
+
 class Fixture:
     def __init__(self, base):
         self.local = base / "local"
@@ -120,11 +126,8 @@ class CheckpointTests(unittest.TestCase):
                     (root / "h" / "manifest").write_bytes(b"warm from prior arm")
                     (root / "b" / "builtin.zig").write_bytes(b"rewritten builtin")
                     (root / "new-namespace").mkdir()
-                # Zig: this known direct-hash generated input is rewritten atomically.
                 generated = fixture.mutable / "dependencies.zig"
-                replacement = generated.with_suffix(".tmp")
-                replacement.write_bytes(b"rewritten generated input")
-                replacement.replace(generated)
+                rewrite_atomically(generated, b"rewritten generated input")
                 checkpoint.validate()
                 checkpoint.restore()
                 self.assertEqual((fixture.candidate / "rui-release-safe-check").read_bytes(), fixture.candidate_bytes)

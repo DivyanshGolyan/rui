@@ -217,8 +217,7 @@ runs:
         WORK_OUTCOME: ${{ inputs.work-outcome }}
         JOB_SUCCESS: ${{ job.status == 'success' }}
       run: node .github/actions/setup/caches/save-keys.cjs
-    # A composite has no post hook. Call this same owner with save-only: true
-    # under always() after the bounded compile step, before slow diagnostics.
+    # GitHub: a composite action has no post step.
     - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       if: ${{ always() && inputs.save-only == 'true' && steps.save-keys.outputs.compiler-key != '' }}
       with:

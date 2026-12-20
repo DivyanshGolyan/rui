@@ -217,12 +217,17 @@ class CleanRampTest(unittest.TestCase):
                     self.assertIn(f"{FIXTURE_DESCRIPTORS:,}", result)
                     self.assertEqual(started, [])
 
-        @contextlib.contextmanager
-        def refused(binary, root, store):
-            raise RuntimeError(f"Host exited before ready; stdout=b''; stderr_tail=b'{HOST_REFUSAL}'")
-            yield  # pragma: no cover
+        class Refused:
+            def __init__(self, binary, root, store):
+                pass
 
-        result = quietly(lambda: ramp_runs(Path("rui"), Path("root"), raise_limit=lambda: FIXTURE_DESCRIPTORS, open_ramp=refused))
+            def __enter__(self):
+                raise RuntimeError(f"Host exited before ready; stdout=b''; stderr_tail=b'{HOST_REFUSAL}'")
+
+            def __exit__(self, *exc):
+                return False
+
+        result = quietly(lambda: ramp_runs(Path("rui"), Path("root"), raise_limit=lambda: FIXTURE_DESCRIPTORS, open_ramp=Refused))
         self.assertIsInstance(result, str)
         self.assertIn("rui: Host cannot start: descriptor soft limit 64 is below the minimum intake requirement", result)
         judged = verdict(result)

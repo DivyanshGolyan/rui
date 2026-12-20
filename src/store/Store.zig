@@ -1798,13 +1798,14 @@ pub const Store = struct {
 
     pub fn openActivityContent(self: *Store, request: *const activity_read.ReadActivityContent) !ContentLocation {
         return switch (try self.openActivityBody(request)) {
-            .content => |stored| self.contentAt(stored),
+            .content => |stored| self.contentAt(self.bindToRef(request.session.slice()), stored),
             .tool_set => error.ContentNotFound,
         };
     }
 
-    pub fn contentAt(self: *Store, stored: @FieldType(reads_domain.ActivityBody, "content")) ContentLocation {
-        return .{ .store = self, .content_id = stored.content_id, .reference = stored.reference };
+    pub fn contentAt(self: *Store, lane: *Lane, stored: @FieldType(reads_domain.ActivityBody, "content")) ContentLocation {
+        std.debug.assert(lane.host == self);
+        return .{ .lane = lane, .content_id = stored.content_id, .reference = stored.reference };
     }
 
     pub fn activityTool(self: *Store, request: *const activity_read.ReadActivityContent) !reads_domain.ActivityTool {
@@ -2854,7 +2855,7 @@ pub const Store = struct {
         defer arena.deinit();
         const work = try self.nextCoreWork(.fromFree(1, true)) orelse return error.StaleActionAttemptBinding;
         if (work != .action or work.action.binding.action_id != binding.action_id) return error.StaleActionAttemptBinding;
-        const decoded = try self.decodeAgentMessage(arena.allocator(), work.action.arguments);
+        const decoded = try self.decodeAgentMessage(arena.allocator(), work.action.session.slice(), work.action.arguments);
         return self.postAgentMessage(binding, target, decoded.text, faults);
     }
 
@@ -3496,6 +3497,56 @@ pub const Store = struct {
         _ = try self.settleOutput(binding, output, item, faults, null);
     }
 
+    pub const SettleItem = struct {
+        binding: AttemptBinding,
+        output: *const ValidatedOutput,
+        faults: Faults,
+        bash: ?action_domain.BashReservation = null,
+    };
+
+    pub fn settleModelSuccessSet(self: *Store, items: []const SettleItem, results: []anyerror!?ActionAttemptAdmission) void {
+        const Settle = model_settlement_domain.SettleSuccess;
+        const Slot = struct {
+            run: transition.Run(Settle),
+            t: Settle,
+            scratch: model_settlement_domain.SettlementScratch,
+            input: Settle.Input,
+            at: usize,
+
+            fn stamp(item: *Queue.SetItem) void {
+                const run: *transition.Run(Settle) = @ptrCast(@alignCast(item.run));
+                const input: *const Settle.Input = @ptrCast(@alignCast(item.input));
+                const reserved = input.bash orelse return;
+                const result = run.answer catch return;
+                _ = bashWatchedFrom(@ptrCast(@alignCast(item.context)), reserved.out, result);
+            }
+        };
+        comptime std.debug.assert(@sizeOf(Slot) <= 40 * 1024);
+        std.debug.assert(items.len >= 1 and items.len <= self.lanes().len and results.len == items.len);
+        var slots: [compiled_lanes]Slot = undefined;
+        var set: [compiled_lanes]Queue.SetItem = undefined;
+        var n: usize = 0;
+        for (items, results, 0..) |item, *result, at| {
+            if (item.bash) |reserved| action_domain.validateTimeout(reserved.timeout_ms) catch |err| {
+                result.* = err;
+                continue;
+            };
+            EntryTrace.fromSettlement(item.faults.settlement_trace).mark(.requested);
+            const slot = &slots[n];
+            slot.at = at;
+            slot.input = .{ .io = self.io, .binding = item.binding, .output = item.output, .faults = item.faults, .scratch = &slot.scratch, .bash = item.bash };
+            set[n] = slot.run.setItem(self.bindTo(&item.binding.session), &slot.t, &slot.input, item.faults);
+            set[n].after = &Slot.stamp;
+            n += 1;
+        }
+        if (n == 0) return;
+        self.queue().writeSet(set[0..n], transition.Run(Settle).driveSet);
+        for (slots[0..n], set[0..n]) |*slot, done| {
+            const Answer = transition.Run(Settle).Answer;
+            results[slot.at] = if (done.completion.lost()) Queue.lostAnswer(Answer, slot.run.answer) else slot.run.answer;
+        }
+    }
+
     fn settleOutput(self: *Store, binding: AttemptBinding, output: *const ValidatedOutput, imported: ?model_settlement_domain.ImportedItem, faults: Faults, reservation: ?action_domain.BashReservation) !?ActionAttemptAdmission {
         EntryTrace.fromSettlement(faults.settlement_trace).mark(.requested);
         return self.queue().write(settleModelSuccessWatched, self.bindTo(&binding.session), .{ binding, output, imported, faults, reservation });
@@ -3533,24 +3584,26 @@ pub const Store = struct {
         }, faults);
     }
 
-    pub fn openContent(self: *Store, reference: ContentReference) !ContentLocation {
-        return content_domain.openContentIdentity(self, reference, false);
+    pub fn openContent(self: *Store, lane: *Lane, reference: ContentReference) !ContentLocation {
+        std.debug.assert(lane.host == self);
+        return content_domain.openContentIdentity(lane, reference, false);
     }
 
-    pub fn locate(self: *Store, stored: content_domain.StoredContent) ContentLocation {
-        return .{ .store = self, .content_id = @intCast(stored.content_id), .reference = stored.reference };
+    pub fn locate(self: *Store, lane: *Lane, stored: content_domain.StoredContent) ContentLocation {
+        std.debug.assert(lane.host == self);
+        return .{ .lane = lane, .content_id = @intCast(stored.content_id), .reference = stored.reference };
     }
 
     pub fn readCoreArguments(self: *Store, input: *const CoreActionInput, bytes: []u8) !void {
-        return self.readArguments(input.arguments, bytes);
+        return self.readArguments(input.session.slice(), input.arguments, bytes);
     }
 
     pub const AgentMessage = struct { id: Bounded(session_id.bytes), text: []const u8 };
 
-    pub fn decodeAgentMessage(self: *Store, arena: std.mem.Allocator, arguments: content_domain.StoredContent) !AgentMessage {
+    pub fn decodeAgentMessage(self: *Store, arena: std.mem.Allocator, session: []const u8, arguments: content_domain.StoredContent) !AgentMessage {
         const tools = @import("../core_tools.zig");
         const bytes = try arena.alloc(u8, std.math.cast(usize, arguments.reference.length) orelse return error.CorruptStore);
-        try self.readArguments(arguments, bytes);
+        try self.readArguments(session, arguments, bytes);
         var source: tools.SliceSource = .{ .bytes = bytes };
         var text: std.Io.Writer.Allocating = .init(arena);
         const check = tools.checkMessageAgent(&source, &text.writer) catch |err| switch (err) {
@@ -3561,9 +3614,9 @@ pub const Store = struct {
         return .{ .id = check.accepted.id, .text = text.written() };
     }
 
-    fn readArguments(self: *Store, arguments: content_domain.StoredContent, bytes: []u8) !void {
+    fn readArguments(self: *Store, session: []const u8, arguments: content_domain.StoredContent, bytes: []u8) !void {
         var reader: content_domain.ContentReader = undefined;
-        reader.open(self.locate(arguments));
+        reader.open(self.locate(self.bindToRef(session), arguments));
         defer reader.close();
         var offset: usize = 0;
         while (offset < bytes.len) {

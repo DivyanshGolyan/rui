@@ -2543,7 +2543,7 @@ fn proveScratchNamespaceIsolation(provider_first: bool) !void {
     try std.testing.expectEqual(.accepted, observed.status);
     try std.testing.expectEqual(.queued, observed.kind.message.?.queue.?.state);
     var reader: store.ContentReader = undefined;
-    reader.open(try setup.storage.openContent(observed.kind.message.?.content.value.text));
+    reader.open(try setup.storage.openContent(setup.storage.bind(), observed.kind.message.?.content.value.text));
     defer reader.close();
     var actual: [text.len + 1]u8 = undefined;
     const count = try reader.read(0, &actual);
@@ -5459,7 +5459,7 @@ test "successful reader pages and final stop preserve bytes in provider continua
             const reference = try store.testingContentReference(&setup.storage, result_id);
             const bytes = try arena.alloc(u8, @intCast(reference.length));
             var reader: store.ContentReader = undefined;
-            reader.open(try setup.storage.openContent(reference));
+            reader.open(try setup.storage.openContent(setup.storage.bind(), reference));
             defer reader.close();
             try std.testing.expectEqual(bytes.len, try reader.readRange(0, bytes));
             try std.testing.expectEqualStrings(expected[index], bytes);
@@ -5515,7 +5515,7 @@ test "late completion after stop preserves cancelled bytes in provider continuat
     const reference = try store.testingContentReference(&setup.storage, result_id);
     const bytes = try arena.alloc(u8, @intCast(reference.length));
     var reader: store.ContentReader = undefined;
-    reader.open(try setup.storage.openContent(reference));
+    reader.open(try setup.storage.openContent(setup.storage.bind(), reference));
     defer reader.close();
     try std.testing.expectEqual(bytes.len, try reader.readRange(0, bytes));
     try std.testing.expectEqualStrings(expected, bytes);

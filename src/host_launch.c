@@ -20,7 +20,7 @@ extern char **environ;
 extern int rui_process_generation(int pid, unsigned long long *started);
 
 #if defined(__linux__)
-/* Linux setrlimit refuses any soft limit above the kernel's nr_open. */
+/* Linux: setrlimit refuses any soft limit above fs.nr_open. */
 static int kernel_descriptor_ceiling(rlim_t *ceiling) {
     char text[32];
     int fd = open("/proc/sys/fs/nr_open", O_RDONLY | O_CLOEXEC);
@@ -43,7 +43,7 @@ static int kernel_descriptor_ceiling(rlim_t *ceiling) {
 static int descriptor_ceiling(const struct rlimit *limit, rlim_t *ceiling) {
     rlim_t top = RLIM_INFINITY;
 #if defined(__APPLE__)
-    /* Darwin rejects RLIM_INFINITY and values above its per-process ceiling. */
+    /* Darwin: setrlimit rejects RLIM_INFINITY and values above kern.maxfilesperproc. */
     int kernel;
     size_t size = sizeof(kernel);
     if (sysctlbyname("kern.maxfilesperproc", &kernel, &size, NULL, 0) != 0) return errno;
@@ -409,8 +409,7 @@ static int launch_with_signals(const char *helper_executable, const char *execut
     normal.sa_handler = SIG_DFL;
     sigemptyset(&normal.sa_mask);
     if (sigaction(SIGCHLD, &normal, &previous) != 0) return errno;
-    // The helper must remain waitable even when the caller inherited
-    // SIG_IGN or SA_NOCLDWAIT. Its Host grandchild also inherits SIG_DFL.
+    // POSIX: under SIGCHLD SIG_IGN or SA_NOCLDWAIT, children are reaped without a wait.
     int result = launch_detached(helper_executable, executable, argv, argc, envp, startup_write, output_write, settings_read, launched_pid, launched_started);
     int restore_error = sigaction(SIGCHLD, &previous, NULL) == 0 ? 0 : errno;
     return result != 0 ? result : restore_error;

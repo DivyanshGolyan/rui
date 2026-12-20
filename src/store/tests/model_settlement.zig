@@ -11,7 +11,9 @@ const command_domain = @import("../domain/command.zig");
 const content_domain = @import("../domain/content.zig");
 const model_settlement_domain = @import("../domain/model_settlement.zig");
 const store_testing = @import("../testing.zig");
+const mysql_testing = @import("../mysql_testing.zig");
 const AttemptBinding = store_core.AttemptBinding;
+const action_domain = @import("../domain/action.zig");
 const ContentReader = content_domain.ContentReader;
 const TestingPage = store_testing.TestingPage;
 const ModelFailure = model_settlement_domain.ModelFailure;
@@ -554,7 +556,7 @@ const OversizedItem = struct {
                     try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_item i JOIN content c ON c.content_id=i.message_content_id JOIN content b ON b.content_id=i.extras_content_id " ++
                         "WHERE i.operation_id=?1 AND i.item_ordinal=?2 AND i.part_count=?3 AND c.digest=?4 AND c.byte_length=?5 AND c.private=0 AND b.private=1", .{ operation, ordinal, part_count, store_testing.Blob{ .bytes = &digest }, whole.written().len }));
                     var reader: ContentReader = undefined;
-                    reader.open(try content_domain.openContentIdentity(storage, .{ .digest = digest, .length = whole.written().len }, false));
+                    reader.open(try content_domain.openContentIdentity(storage.bind(), .{ .digest = digest, .length = whole.written().len }, false));
                     defer reader.close();
                     var saved: [4096]u8 = undefined;
                     var length: usize = 0;
@@ -615,7 +617,7 @@ test "an item with more content than a batch holds saves each part's own text, a
                 const text = OversizedItem.text(index, &buffer);
                 const digest = protocol.contentDigest(text);
                 var reader: ContentReader = undefined;
-                reader.open(try content_domain.openContentIdentity(&storage, .{ .digest = digest, .length = text.len }, false));
+                reader.open(try content_domain.openContentIdentity(storage.bind(), .{ .digest = digest, .length = text.len }, false));
                 defer reader.close();
                 var bytes: [16]u8 = undefined;
                 try std.testing.expectEqualStrings(text, bytes[0..try reader.read(0, &bytes)]);
@@ -1028,4 +1030,283 @@ test "model output pages generated extras and decoded text across MySQL queue an
         try @import("content.zig").expectStoredBytes(&storage, text);
         try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM content WHERE private=1 AND byte_length>?1", .{length}));
     }
+}
+
+fn admitMessageBinding(storage: *Store, tmp: *std.testing.TmpDir, name: []const u8) !AttemptBinding {
+    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+    var command = try completeConfiguration(name, "", workspace, "model-a");
+    const reply = try storage.configure(&command, .{});
+    try std.testing.expect(reply == .accepted);
+    try submitTestMessage(storage, tmp, "run-message", "run-message", reply.accepted.session.slice(), "run");
+    return (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+}
+
+fn admitBashBinding(storage: *Store, tmp: *std.testing.TmpDir, name: []const u8) !AttemptBinding {
+    const session = try shared_fixtures.configureTestSessionWithMode(storage, name, "bypass");
+    try submitTestMessage(storage, tmp, "run-message", "run-message", session.slice(), "run");
+    return (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+}
+
+const bash_call: TestingCall = .{ .item_id = "item-1", .name = "bash", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\"}", .decoded_arguments = "{\"description\":\"Run\",\"cmd\":\"true\"}" };
+
+test "a set of one model output settles as the single settlement does" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var single_tmp = std.testing.tmpDir(.{});
+            defer single_tmp.cleanup();
+            var single: Store = undefined;
+            try store_testing.testingStore(case, &single, &single_tmp, std.testing.io);
+            defer single.close() catch unreachable;
+            var set_tmp = std.testing.tmpDir(.{});
+            defer set_tmp.cleanup();
+            var set: Store = undefined;
+            try store_testing.testingStore(case, &set, &set_tmp, std.testing.io);
+            defer set.close() catch unreachable;
+
+            const single_binding = try admitMessageBinding(&single, &single_tmp, "set-one");
+            var single_output: shared_fixtures.SetOutput = .{};
+            try single_output.openMessage(&single_tmp, "single-output", "t0");
+            defer single_output.close();
+            try single.settleModelSuccess(single_binding, &single_output.output, .{});
+
+            const set_binding = try admitMessageBinding(&set, &set_tmp, "set-one");
+            var set_output: shared_fixtures.SetOutput = .{};
+            try set_output.openMessage(&set_tmp, "set-output", "t0");
+            defer set_output.close();
+            const items = [_]Store.SettleItem{.{ .binding = set_binding, .output = &set_output.output, .faults = .{} }};
+            var results: [1]anyerror!?action_domain.ActionAttemptAdmission = undefined;
+            set.settleModelSuccessSet(&items, &results);
+            try std.testing.expect((try results[0]) == null);
+
+            const stored = "SELECT count(*) FROM model_output_item";
+            const single_count = try store_testing.queryU64(&single, stored, .{});
+            try std.testing.expect(single_count >= 1);
+            try std.testing.expectEqual(single_count, try store_testing.queryU64(&set, stored, .{}));
+        }
+    }.run);
+}
+
+test "a set of one Bash output admits its call as the single Bash settlement does" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            const capacity = action_domain.Capacity.fromFree(1, false);
+
+            var single_tmp = std.testing.tmpDir(.{});
+            defer single_tmp.cleanup();
+            var single: Store = undefined;
+            try store_testing.testingStore(case, &single, &single_tmp, std.testing.io);
+            defer single.close() catch unreachable;
+            const single_binding = try admitBashBinding(&single, &single_tmp, "bash-one");
+            var single_output: shared_fixtures.SetOutput = .{};
+            try single_output.openCall(&single_tmp, "single-output", bash_call);
+            defer single_output.close();
+            _ = try single.dispatchWork(false, capacity);
+            var single_input: action_domain.ActionExecutionInput = undefined;
+            var single_head: action_domain.ArgumentsHead = .{};
+            const single_admission = try single.settleModelSuccessForBash(single_binding, &single_output.output, .{}, capacity, 1234, &single_input, &single_head);
+
+            var set_tmp = std.testing.tmpDir(.{});
+            defer set_tmp.cleanup();
+            var set: Store = undefined;
+            try store_testing.testingStore(case, &set, &set_tmp, std.testing.io);
+            defer set.close() catch unreachable;
+            const set_binding = try admitBashBinding(&set, &set_tmp, "bash-one");
+            var set_output: shared_fixtures.SetOutput = .{};
+            try set_output.openCall(&set_tmp, "set-output", bash_call);
+            defer set_output.close();
+            _ = try set.dispatchWork(false, capacity);
+            var set_input: action_domain.ActionExecutionInput = undefined;
+            var set_head: action_domain.ArgumentsHead = .{};
+            const items = [_]Store.SettleItem{.{ .binding = set_binding, .output = &set_output.output, .faults = .{}, .bash = .{ .capacity = capacity, .timeout_ms = 1234, .out = &set_input, .head = &set_head } }};
+            var results: [1]anyerror!?action_domain.ActionAttemptAdmission = undefined;
+            set.settleModelSuccessSet(&items, &results);
+            const set_admission = try results[0];
+
+            try std.testing.expect(single_admission != null);
+            try std.testing.expect(set_admission != null);
+            try std.testing.expectEqual(single_input.timeout_ms, set_input.timeout_ms);
+            const single_watch = single_input.runner.bash.watch orelse return error.TestUnexpectedResult;
+            const set_watch = set_input.runner.bash.watch orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(single_watch.generation, set_watch.generation);
+            try std.testing.expectEqual(single_watch.staged, set_watch.staged);
+            const operations = "SELECT count(*) FROM action_operation";
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&single, operations, .{}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&set, operations, .{}));
+        }
+    }.run);
+}
+
+test "a set item with an invalid Bash timeout is refused before anything settles" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const binding = try admitBashBinding(&storage, &tmp, "bash-invalid");
+            var output: shared_fixtures.SetOutput = .{};
+            try output.openCall(&tmp, "invalid-output", bash_call);
+            defer output.close();
+            const capacity = action_domain.Capacity.fromFree(1, false);
+            _ = try storage.dispatchWork(false, capacity);
+            var input: action_domain.ActionExecutionInput = undefined;
+            var head: action_domain.ArgumentsHead = .{};
+            const items = [_]Store.SettleItem{.{ .binding = binding, .output = &output.output, .faults = .{}, .bash = .{ .capacity = capacity, .timeout_ms = 0, .out = &input, .head = &head } }};
+            var results: [1]anyerror!?action_domain.ActionAttemptAdmission = undefined;
+            storage.settleModelSuccessSet(&items, &results);
+            try std.testing.expectError(error.InvalidActionTimeout, results[0]);
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation", .{}));
+        }
+    }.run);
+}
+
+const TwoLane = struct { a: AttemptBinding, b: AttemptBinding };
+
+fn openTwoLaneStore(storage: *Store, tmp: *std.testing.TmpDir) !TwoLane {
+    try store_testing.openMysql(storage, tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    const first = try store_testing.configureTestSessionHomedOn(storage, 0, store_core.compiled_lanes, "two-lane-a");
+    const second = try store_testing.configureTestSessionHomedOn(storage, 1, store_core.compiled_lanes, "two-lane-b");
+    try submitTestMessage(storage, tmp, "two-lane-message-a", "two-lane-message-a", first.slice(), "run");
+    try submitTestMessage(storage, tmp, "two-lane-message-b", "two-lane-message-b", second.slice(), "run");
+    var found: [2]?AttemptBinding = .{ null, null };
+    for (0..2) |_| {
+        const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        found[storage.bindTo(&binding.session).index] = binding;
+    }
+    return .{ .a = found[0] orelse return error.TestUnexpectedResult, .b = found[1] orelse return error.TestUnexpectedResult };
+}
+
+test "store.mysql settle set takes one model output per lane in one queue take" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    if (!try mysql_testing.available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    const admitted = try openTwoLaneStore(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    var out_a: shared_fixtures.SetOutput = .{};
+    try out_a.openMessage(&tmp, "lane-a-output", "t0");
+    defer out_a.close();
+    var out_b: shared_fixtures.SetOutput = .{};
+    try out_b.openMessage(&tmp, "lane-b-output", "t1");
+    defer out_b.close();
+
+    const items = [_]Store.SettleItem{
+        .{ .binding = admitted.a, .output = &out_a.output, .faults = .{} },
+        .{ .binding = admitted.b, .output = &out_b.output, .faults = .{} },
+    };
+    var results: [2]anyerror!?action_domain.ActionAttemptAdmission = undefined;
+    storage.settleModelSuccessSet(&items, &results);
+    try std.testing.expect((try results[0]) == null);
+    try std.testing.expect((try results[1]) == null);
+    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "store.mysql settle set reruns only the lane that lost its connection before COMMIT" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    if (!try mysql_testing.available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    const admitted = try openTwoLaneStore(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    var out_a: shared_fixtures.SetOutput = .{};
+    try out_a.openMessage(&tmp, "lane-a-output", "t0");
+    defer out_a.close();
+    var out_b: shared_fixtures.SetOutput = .{};
+    try out_b.openMessage(&tmp, "lane-b-output", "t1");
+    defer out_b.close();
+
+    const state_a = store_testing.engineOf(storage.bindTo(&admitted.a.session)).mysql.state;
+    const state_b = store_testing.engineOf(storage.bindTo(&admitted.b.session)).mysql.state;
+    const before_a = state_a.testing_shape.reconnects;
+    const before_b = state_b.testing_shape.reconnects;
+    state_b.testing_drop = .before_commit;
+
+    const items = [_]Store.SettleItem{
+        .{ .binding = admitted.a, .output = &out_a.output, .faults = .{} },
+        .{ .binding = admitted.b, .output = &out_b.output, .faults = .{} },
+    };
+    var results: [2]anyerror!?action_domain.ActionAttemptAdmission = undefined;
+    storage.settleModelSuccessSet(&items, &results);
+    try std.testing.expect((try results[0]) == null);
+    try std.testing.expect((try results[1]) == null);
+    try std.testing.expectEqual(before_b + 1, state_b.testing_shape.reconnects);
+    try std.testing.expectEqual(before_a, state_a.testing_shape.reconnects);
+    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "store.mysql settle set answers StoreFenced for a lane that refuses entry and commits the other" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    if (!try mysql_testing.available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    const admitted = try openTwoLaneStore(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    var out_a: shared_fixtures.SetOutput = .{};
+    try out_a.openMessage(&tmp, "lane-a-output", "t0");
+    defer out_a.close();
+    var out_b: shared_fixtures.SetOutput = .{};
+    try out_b.openMessage(&tmp, "lane-b-output", "t1");
+    defer out_b.close();
+
+    const lane_b = storage.bindTo(&admitted.b.session);
+    lane_b.loss.rewind_pending = true;
+    const items = [_]Store.SettleItem{
+        .{ .binding = admitted.a, .output = &out_a.output, .faults = .{} },
+        .{ .binding = admitted.b, .output = &out_b.output, .faults = .{} },
+    };
+    var results: [2]anyerror!?action_domain.ActionAttemptAdmission = undefined;
+    storage.settleModelSuccessSet(&items, &results);
+    lane_b.loss.rewind_pending = false;
+    try std.testing.expect((try results[0]) == null);
+    try std.testing.expectError(error.StoreFenced, results[1]);
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
+}
+
+test "store.mysql settle set refuses a stale binding on one lane and leaves that lane settleable" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    if (!try mysql_testing.available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    const admitted = try openTwoLaneStore(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    var out_a: shared_fixtures.SetOutput = .{};
+    try out_a.openMessage(&tmp, "lane-a-output", "t0");
+    defer out_a.close();
+    var out_b: shared_fixtures.SetOutput = .{};
+    try out_b.openMessage(&tmp, "lane-b-output", "t1");
+    defer out_b.close();
+    var out_stale: shared_fixtures.SetOutput = .{};
+    try out_stale.openMessage(&tmp, "lane-stale-output", "t2");
+    defer out_stale.close();
+    var out_retry: shared_fixtures.SetOutput = .{};
+    try out_retry.openMessage(&tmp, "lane-retry-output", "t3");
+    defer out_retry.close();
+
+    var stale = admitted.b;
+    stale.attempt_ordinal += 1;
+    const expected: anyerror = if (storage.settleModelSuccess(stale, &out_stale.output, .{})) |_| error.TestUnexpectedResult else |err| err;
+
+    const items = [_]Store.SettleItem{
+        .{ .binding = admitted.a, .output = &out_a.output, .faults = .{} },
+        .{ .binding = stale, .output = &out_b.output, .faults = .{} },
+    };
+    var results: [2]anyerror!?action_domain.ActionAttemptAdmission = undefined;
+    storage.settleModelSuccessSet(&items, &results);
+    try std.testing.expect((try results[0]) == null);
+    if (results[1]) |_| return error.TestUnexpectedResult else |err| try std.testing.expectEqual(expected, err);
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
+
+    try storage.settleModelSuccess(admitted.b, &out_retry.output, .{});
+    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
+    try std.testing.expect(!storage.isFenced());
 }

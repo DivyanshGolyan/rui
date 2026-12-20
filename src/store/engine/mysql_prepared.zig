@@ -5,8 +5,8 @@ const schema = @import("../schema.zig");
 const store_slice = @import("../../store_slice.zig");
 const Connection = @import("../wire/mysql_connection.zig").Connection;
 
-// MySQL: parsing and optimizing a statement costs about its text length, and a small read gains nothing
-// from preparing (experiment 12-14: a 1.2 KB read ran flat, reads of 2 KB and up 35-55% faster).
+// MySQL: parsing and optimizing a statement costs about its text length; preparing leaves a 1.2 KB read
+// flat and makes reads of 2 KB and up 35-55% faster.
 const min_text_bytes = 2048;
 
 pub fn eligible(comptime S: type) bool {

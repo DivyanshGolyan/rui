@@ -81,7 +81,7 @@ pub const State = struct {
     armed: bool = false,
     rerunnable: bool = false,
     replaced: bool = false,
-    // MySQL: a group holds the undo and row locks of everything it wrote until COMMIT, so its bytes are bounded.
+    // MySQL: a transaction holds the undo log and row locks of everything it wrote until COMMIT.
     group_bytes: u64 = 0,
     testing_drop_armed: if (is_test) bool else void = if (is_test) false else {},
     testing_drop: if (is_test) enum { none, before_commit, after_commit, after_commit_answer, next_pass } else void = if (is_test) .none else {},
@@ -225,8 +225,8 @@ pub fn openLane(io: std.Io, options: wire.Options, selector: []const u8, store_o
     return .{ .state = state };
 }
 
-/// std.mem: Allocator.create, destroy and `= undefined` fill memory with 0xAA in safe builds, which would make
-/// every page of the connection's 4 MiB send buffer resident; the raw calls leave untouched pages unbacked.
+/// std.mem: Allocator.create, destroy and `= undefined` fill memory with 0xAA in safe builds, which makes
+/// every page resident; the raw calls leave untouched pages unbacked.
 fn createState(login: ?Login, io: std.Io) error{OutOfMemory}!*State {
     const state: *State = @ptrCast(@alignCast(allocator.rawAlloc(@sizeOf(State), .of(State), @returnAddress()) orelse return error.OutOfMemory));
     const info = @typeInfo(State).@"struct";
@@ -452,7 +452,7 @@ pub const fence_bytes = blk: {
     break :blk n;
 };
 
-// MySQL: FOR SHARE locks from several lanes never wait for each other, but a Host raising the epoch waits for them.
+// MySQL: FOR SHARE locks never wait for each other, but an UPDATE of the locked row waits for them.
 const fence_head = "UPDATE store_lane SET commit_seq=IF(commit_seq=";
 const fence_epoch = " AND (SELECT epoch FROM store WHERE slot=1 FOR SHARE)=";
 const fence_tail = ",commit_seq+1,NULL)";
@@ -460,9 +460,8 @@ const fence_tail = ",commit_seq+1,NULL)";
 // MySQL: under STRICT_ALL_TABLES a NULL into a NOT NULL column fails the UPDATE with error 1048, and the
 // server runs nothing after it in the message.
 const fence_refused: u16 = 1048;
-// MySQL: an UPDATE that matches no row (the store row deleted) is no error, so the COMMIT after it would
-// still run. ROW_COUNT() is the previous statement's count; any count but 1 hands JSON_EXTRACT an empty
-// document, error 3141, and the server runs nothing after it.
+// MySQL: an UPDATE that matches no row is no error. ROW_COUNT() is the previous statement's count, JSON_EXTRACT
+// of an empty document is error 3141, and the server runs nothing after an error in the message.
 const fence_guard = "DO JSON_EXTRACT(IF(ROW_COUNT()=1,'1',''),'$');";
 const guard_refused: u16 = 3141;
 
@@ -470,8 +469,7 @@ fn stepFenceGuard(self: *Mysql) Failure!void {
     _ = try self.stepRowGuard();
 }
 
-// MySQL: the same guard after a write stops the message, COMMIT included, at a row count the Host would
-// refuse, and leaves the transaction open.
+// MySQL: an error stops the rest of the message, COMMIT included, and leaves the transaction open.
 pub fn guardRows(self: *Mysql, comptime relation: []const u8, rows: u64) bool {
     const s = self.state;
     if (s.failure != null or s.long_query) return false;

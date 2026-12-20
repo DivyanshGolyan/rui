@@ -114,7 +114,7 @@ test "Core classifies trustworthy calls atomically without Action-shaped rejecti
         const content_id = try store_testing.sqlite_only.queryU64(&storage, "SELECT rejection_content_id FROM model_output_item WHERE call_ordinal=5", .{});
         const metadata = try testingContentReference(&storage, content_id);
         var reader: ContentReader = undefined;
-        reader.open(try storage.openContent(metadata));
+        reader.open(try storage.openContent(storage.bind(), metadata));
         defer reader.close();
         var result: [192]u8 = undefined;
         const count = try reader.read(0, &result);

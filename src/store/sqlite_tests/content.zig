@@ -62,8 +62,8 @@ test "interleaved large content readers bound repeated SQLite page reads" {
     try importCommittedForTesting(storage.testingLane(), first);
     try importCommittedForTesting(storage.testingLane(), second);
     var readers: [2]ContentReader = undefined;
-    readers[0].openStream(try storage.openContent(.{ .length = length, .digest = protocol.contentDigest(first) }));
-    readers[1].openStream(try storage.openContent(.{ .length = length, .digest = protocol.contentDigest(second) }));
+    readers[0].openStream(try storage.openContent(storage.bind(), .{ .length = length, .digest = protocol.contentDigest(first) }));
+    readers[1].openStream(try storage.openContent(storage.bind(), .{ .length = length, .digest = protocol.contentDigest(second) }));
     defer for (&readers) |*reader| reader.close();
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     readers[0].window.allocator = failing.allocator();
@@ -102,7 +102,7 @@ test "interleaved large content readers bound repeated SQLite page reads" {
         try sqlite.expectDone(corrupt);
     }
     var fresh: ContentReader = undefined;
-    fresh.open(try storage.openContent(readers[0].window.reference));
+    fresh.open(try storage.openContent(storage.bind(), readers[0].window.reference));
     defer fresh.close();
     fresh.window.allocator = std.testing.allocator;
     try std.testing.expectEqual(@as(usize, 1), try readers[0].read(length - 1, buffer[0..1]));
@@ -134,7 +134,7 @@ test "retained readers allow checkpoints between committed windows" {
             break :blk try storage.openActivityContent(&request);
         } else blk: {
             try importCommittedForTesting(storage.testingLane(), text);
-            break :blk try storage.openContent(.{ .length = text.len, .digest = protocol.contentDigest(text) });
+            break :blk try storage.openContent(storage.bind(), .{ .length = text.len, .digest = protocol.contentDigest(text) });
         };
         var reader: ContentReader = undefined;
         reader.open(location);
@@ -233,7 +233,7 @@ test "a corrupt final content window fences a writer already waiting on the Stor
     const bytes = "expected";
     try importCommittedForTesting(storage.testingLane(), bytes);
     var reader: ContentReader = undefined;
-    reader.open(try storage.openContent(.{ .length = bytes.len, .digest = protocol.contentDigest(bytes) }));
+    reader.open(try storage.openContent(storage.bind(), .{ .length = bytes.len, .digest = protocol.contentDigest(bytes) }));
     defer reader.close();
     var result: [bytes.len]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 3), try reader.readRange(0, result[0..3]));
@@ -305,9 +305,9 @@ test "content prefetch follows read intent and strict logical or encoded extent 
     }, 0..) |test_case, index| {
         const bytes = source[0..test_case.length];
         if (index < 3) try importCommittedForTesting(storage.testingLane(), bytes);
-        const location = try storage.openContent(.{ .length = bytes.len, .digest = protocol.contentDigest(bytes) });
+        const location = try storage.openContent(storage.bind(), .{ .length = bytes.len, .digest = protocol.contentDigest(bytes) });
         const start = 17;
-        var read: ContentReader = .{ .store = location.store, .window = .of(location.content_id, location.reference, test_case.intent) };
+        var read: ContentReader = .{ .lane = location.lane, .window = .of(location.content_id, location.reference, test_case.intent) };
         const before = storage.testing_content_work.blob.load(.monotonic);
         const closes = storage.testing_content_work.closes.load(.monotonic);
         var scratch: [16]u8 = undefined;
@@ -333,7 +333,7 @@ test "empty canonical content receives its digest verdict without source reads" 
     const before = storage.testing_content_work.blob.load(.monotonic);
     {
         var reader: ContentReader = undefined;
-        reader.openStream(try storage.openContent(.{ .length = 0, .digest = good }));
+        reader.openStream(try storage.openContent(storage.bind(), .{ .length = 0, .digest = good }));
         defer reader.close();
         try std.testing.expectEqual(@as(usize, 0), try reader.read(0, &.{}));
     }
@@ -346,7 +346,7 @@ test "empty canonical content receives its digest verdict without source reads" 
         try sqlite.expectDone(update);
     }
     var reader: ContentReader = undefined;
-    reader.open(try storage.openContent(.{ .length = 0, .digest = bad }));
+    reader.open(try storage.openContent(storage.bind(), .{ .length = 0, .digest = bad }));
     defer reader.close();
     try std.testing.expectError(error.CorruptStore, reader.read(0, &.{}));
     try std.testing.expect(storage.isFenced());

@@ -1177,7 +1177,7 @@ noinline fn answerQuestion(self: *Store, page: *RequestPage, question: RequestPa
             try @call(.never_inline, Store.recordPrefixSeal, .{ self, page.binding, page.session_head.?, seal });
             break :answer .record_seal;
         },
-        .content => |content| .{ .content = try @call(.never_inline, content_domain.readContent, .{ self, &content.reader.window, content.start, content.destination, content.reader.textWitness() }) },
+        .content => |content| .{ .content = try @call(.never_inline, content_domain.readContent, .{ self.bindTo(&page.binding.session), &content.reader.window, content.start, content.destination, content.reader.textWitness() }) },
         .corrupt => return error.SessionDamaged,
     };
 }
@@ -1605,9 +1605,7 @@ const item_consistent_sql = store_schema.oneOf("owner.resolution_code", &accepte
 
 const entry_consistent_sql = "(e.catalog_content_id IS NULL OR " ++ skills_domain.instructionConsistentSql("e") ++ ") AND (e.entry_kind<>1 OR EXISTS(SELECT 1 FROM admission m WHERE m.admission_id=e.source_admission_id AND m.session_ref=e.session_ref AND m.content_id=e.content_id AND " ++ rules.render(sourced_input.actionConsistent("m")) ++ "))";
 
-/// MySQL: a sorted UNION ALL under LIMIT joins every column of every row past `after` before it sorts, so a page
-/// from the start of a long history reads the whole history. `seek` picks the page's positions first and joins
-/// columns for those rows only; `scan` stays cheaper when few rows follow, as on a read-ahead from the remembered tail.
+/// MySQL: a sorted UNION ALL under LIMIT joins every column of every row past `after` before it sorts.
 const Paging = enum { scan, seek };
 
 const entry_from = "FROM model_call current JOIN conversation_entry e ON e.session_ref=current.session_ref LEFT JOIN model_call owner ON owner.operation_id=e.source_operation_id ";
