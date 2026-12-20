@@ -264,6 +264,46 @@ test "opening derives every damaged head once, across empty, full and partial pa
     }.run);
 }
 
+fn repairHomes(case: *store_testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
+    const count: u8 = @intCast(storage.lanes().len);
+    const idle = @import("../../session_state.zig").detail.idle_text;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var damaged: [store_core.compiled_lanes]protocol.Bounded(protocol.max_session_bytes) = undefined;
+    var intact: [store_core.compiled_lanes]protocol.Bounded(protocol.max_session_bytes) = undefined;
+    for (0..count) |home| {
+        var damaged_prefix: [24]u8 = undefined;
+        var intact_prefix: [24]u8 = undefined;
+        damaged[home] = try store_testing.configureTestSessionHomedOn(&storage, @intCast(home), count, try std.fmt.bufPrint(&damaged_prefix, "repair-a-{d}", .{home}));
+        intact[home] = try store_testing.configureTestSessionHomedOn(&storage, @intCast(home), count, try std.fmt.bufPrint(&intact_prefix, "repair-b-{d}", .{home}));
+        try store_testing.writeHeadForTesting(&storage, damaged[home].slice(), "{\"v\":3}");
+    }
+    try storage.close();
+    for (0..2) |_| {
+        try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
+        try std.testing.expect(!storage.isFenced());
+        for (0..count) |home| {
+            try std.testing.expectEqualSlices(u8, idle, (try store_testing.headForTesting(&storage, arena, damaged[home].slice())).?);
+            try std.testing.expectEqualSlices(u8, idle, (try store_testing.headForTesting(&storage, arena, intact[home].slice())).?);
+        }
+        try storage.close();
+    }
+}
+
+test "L1 T07b opening repairs damaged heads on every home lane once and a second open is stable" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            try repairHomes(case);
+        }
+    }.run);
+}
+
 test "a Lane fences rather than write a Session homed on another lane, and saves nothing for it" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
