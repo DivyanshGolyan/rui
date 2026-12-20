@@ -1479,7 +1479,7 @@ const NativeTurn = struct {
         const generation = store.recordedGeneration();
         var cursor: execution.CustodyPool.WatchCursor = .{};
         while (self.run.custody.nextMessageWatch(&cursor, generation)) |watch| {
-            if (!store.sessionMessaged(&watch.watch.session, watch.checked, generation)) continue;
+            if (!store.sessionMessaged(&watch.watch.session, watch.checked, generation, watch.watch.staged)) continue;
             const interrupt = store.messageAfterActionLaunch(watch.binding, watch.watch.cutoff) catch |err| {
                 self.run.shared.lifecycle.fenceDispatch("Message Action selection", err);
                 break;

@@ -440,7 +440,7 @@ pub fn untouchedForTesting(self: *Sqlite, touched: *const change_ring.Touched) ?
     defer sqlite.resetCached(statement);
     while (c.sqlite3_step(statement) == c.SQLITE_ROW) {
         const changed = c.sqlite3_column_text(statement, 0)[0..@intCast(c.sqlite3_column_bytes(statement, 0))];
-        if (changed.len == change_ring.id_bytes and no_ring.mayHave(changed[0..change_ring.id_bytes], 0, 0, .change, touched)) continue;
+        if (changed.len == change_ring.id_bytes and no_ring.mayHave(changed[0..change_ring.id_bytes], 0, 0, .change, touched, 0)) continue;
         var id: change_ring.Id = @splat('?');
         const length = @min(id.len, changed.len);
         @memcpy(id[0..length], changed[0..length]);

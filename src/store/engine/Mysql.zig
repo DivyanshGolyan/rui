@@ -288,7 +288,7 @@ pub fn untouchedForTesting(self: *Mysql, touched: *const change_ring.Touched) ?c
         .row => {
             var row: Row = undefined;
             row_decoder.decodeRow(Row, &columns, root, &row) catch @panic("touch oracle row failed");
-            if (row.session.len != change_ring.id_bytes or !no_ring.mayHave(row.session.bytes[0..change_ring.id_bytes], 0, 0, .change, touched)) {
+            if (row.session.len != change_ring.id_bytes or !no_ring.mayHave(row.session.bytes[0..change_ring.id_bytes], 0, 0, .change, touched, 0)) {
                 var id: change_ring.Id = @splat('?');
                 @memcpy(id[0..row.session.len], row.session.slice());
                 missing = id;
