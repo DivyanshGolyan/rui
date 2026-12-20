@@ -2126,7 +2126,7 @@ fn homedAppCall(storage: *Store, tmp: *std.testing.TmpDir, home: u8, count: u8, 
     var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
     var key_buffer: [96]u8 = undefined;
     var name_buffer: [96]u8 = undefined;
-    for (0..64) |index| {
+    for (0..store_testing.homeDraws(count)) |index| {
         var create = try completeConfiguration(try std.fmt.bufPrint(&key_buffer, "{s}-{d}-{d}-root", .{ prefix, home, index }), "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
         create.configuration.tools = .{};
         try create.configuration.permission_mode.value.set("bypass");
