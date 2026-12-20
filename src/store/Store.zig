@@ -3496,6 +3496,56 @@ pub const Store = struct {
         _ = try self.settleOutput(binding, output, item, faults, null);
     }
 
+    pub const SettleItem = struct {
+        binding: AttemptBinding,
+        output: *const ValidatedOutput,
+        faults: Faults,
+        bash: ?action_domain.BashReservation = null,
+    };
+
+    pub fn settleModelSuccessSet(self: *Store, items: []const SettleItem, results: []anyerror!?ActionAttemptAdmission) void {
+        const Settle = model_settlement_domain.SettleSuccess;
+        const Slot = struct {
+            run: transition.Run(Settle),
+            t: Settle,
+            scratch: model_settlement_domain.SettlementScratch,
+            input: Settle.Input,
+            at: usize,
+
+            fn stamp(item: *Queue.SetItem) void {
+                const run: *transition.Run(Settle) = @ptrCast(@alignCast(item.run));
+                const input: *const Settle.Input = @ptrCast(@alignCast(item.input));
+                const reserved = input.bash orelse return;
+                const result = run.answer catch return;
+                _ = bashWatchedFrom(@ptrCast(@alignCast(item.context)), reserved.out, result);
+            }
+        };
+        comptime std.debug.assert(@sizeOf(Slot) <= 40 * 1024);
+        std.debug.assert(items.len >= 1 and items.len <= self.lanes().len and results.len == items.len);
+        var slots: [compiled_lanes]Slot = undefined;
+        var set: [compiled_lanes]Queue.SetItem = undefined;
+        var n: usize = 0;
+        for (items, results, 0..) |item, *result, at| {
+            if (item.bash) |reserved| action_domain.validateTimeout(reserved.timeout_ms) catch |err| {
+                result.* = err;
+                continue;
+            };
+            EntryTrace.fromSettlement(item.faults.settlement_trace).mark(.requested);
+            const slot = &slots[n];
+            slot.at = at;
+            slot.input = .{ .io = self.io, .binding = item.binding, .output = item.output, .faults = item.faults, .scratch = &slot.scratch, .bash = item.bash };
+            set[n] = slot.run.setItem(self.bindTo(&item.binding.session), &slot.t, &slot.input, item.faults);
+            set[n].after = &Slot.stamp;
+            n += 1;
+        }
+        if (n == 0) return;
+        self.queue().writeSet(set[0..n], transition.Run(Settle).driveSet);
+        for (slots[0..n], set[0..n]) |*slot, done| {
+            const Answer = transition.Run(Settle).Answer;
+            results[slot.at] = if (done.completion.lost()) Queue.lostAnswer(Answer, slot.run.answer) else slot.run.answer;
+        }
+    }
+
     fn settleOutput(self: *Store, binding: AttemptBinding, output: *const ValidatedOutput, imported: ?model_settlement_domain.ImportedItem, faults: Faults, reservation: ?action_domain.BashReservation) !?ActionAttemptAdmission {
         EntryTrace.fromSettlement(faults.settlement_trace).mark(.requested);
         return self.queue().write(settleModelSuccessWatched, self.bindTo(&binding.session), .{ binding, output, imported, faults, reservation });
