@@ -222,16 +222,24 @@ pub const Block = struct {
 
 pub const capacity = feed.diagram_capacity;
 
-const Visible = struct {
+pub const Demand = struct {
+    visible: usize = 0,
     items: [capacity]Request = undefined,
     count: usize = 0,
 
-    pub fn add(self: *Visible, request: Request) void {
+    pub fn add(self: *Demand, request: Request) void {
+        if (self.visible < self.count) self.items[self.count] = self.items[self.visible];
+        self.items[self.visible] = request;
+        self.visible += 1;
+        self.count += 1;
+    }
+
+    pub fn nearby(self: *Demand, request: Request) void {
         self.items[self.count] = request;
         self.count += 1;
     }
 
-    pub fn requests(self: *const Visible) []const Request {
+    pub fn requests(self: *const Demand) []const Request {
         return self.items[0..self.count];
     }
 };
@@ -239,8 +247,9 @@ const Visible = struct {
 pub const Diagrams = struct {
     staging: Batch = .{},
     viewer: ?*const fn (*anyopaque, Digest) ?@import("vaxis").Image = null,
-    frame: ?*const fn (*anyopaque, *Diagrams, []const Request, ?Viewing, Caps) bool = null,
-    visible: Visible = .{},
+    frame: ?*const fn (*anyopaque, *Diagrams, *const Demand, ?Viewing, Caps) Frame = null,
+    demand: Demand = .{},
+    unavailable: bool = false,
     day_ms: i64 = 0,
     blocks: [capacity]Block = undefined,
     count: usize = 0,
@@ -257,6 +266,7 @@ pub const Diagrams = struct {
     reject_next: usize = 0,
 
     pub const Ticket = struct { sequence: u64, digest: Digest };
+    pub const Frame = enum { stable, repaint, remeasure };
     pub const Outcome = enum { ready, invalid, retry };
 
     pub fn beginRead(self: *Diagrams) *Batch {
@@ -264,20 +274,28 @@ pub const Diagrams = struct {
         return &self.staging;
     }
 
-    pub fn beginFrame(self: *Diagrams, now_ms: ?u64) *Visible {
+    pub fn beginFrame(self: *Diagrams, now_ms: ?u64) *Demand {
         if (now_ms) |ms| self.day_ms = utcDay(ms);
-        self.visible.count = 0;
-        return &self.visible;
+        self.demand = .{};
+        return &self.demand;
     }
 
     pub fn retainedBlocks(self: *Diagrams) []Block {
         return self.blocks[0..self.count];
     }
 
-    pub fn finishFrame(self: *Diagrams, viewing: ?Viewing, caps: Caps, covered: bool) bool {
-        const submit = self.frame orelse return false;
-        const visible: []const Request = if (caps.placesImages() and !covered) self.visible.requests() else &.{};
-        return submit(self.context, self, visible, viewing, caps);
+    pub fn finishFrame(self: *Diagrams, viewing: ?Viewing, caps: Caps, covered: bool) Frame {
+        const submit = self.frame orelse return .stable;
+        const demand: *const Demand = if (caps.placesImages() and !covered) &self.demand else &.{};
+        const before = self.unavailable;
+        self.unavailable = false;
+        const result = submit(self.context, self, demand, viewing, caps);
+        return if (result == .stable and before != self.unavailable) .repaint else result;
+    }
+
+    pub fn invalid(self: *const Diagrams, digest: Digest) bool {
+        for (self.rejected[0..self.rejected_count]) |known| if (std.mem.eql(u8, &digest, &known)) return true;
+        return false;
     }
 
     pub fn reconcile(self: *Diagrams, missing: []const Request) void {
@@ -288,9 +306,9 @@ pub const Diagrams = struct {
             self.cancel(self.context, ticket);
             return;
         }
-        next: for (missing) |request| {
+        for (missing) |request| {
             const digest = request.digest(self.profile);
-            for (self.rejected[0..self.rejected_count]) |known| if (std.mem.eql(u8, &digest, &known)) continue :next;
+            if (self.invalid(digest)) continue;
             self.sequence +%= 1;
             const ticket: Ticket = .{ .sequence = self.sequence, .digest = digest };
             self.running = ticket;

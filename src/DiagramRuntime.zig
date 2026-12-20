@@ -259,63 +259,92 @@ fn viewer(raw: *anyopaque, key: Key) ?vaxis.Image {
     return self.lookup(expanded.key);
 }
 
-fn frame(raw: *anyopaque, d: *Diagrams, visible: []const Request, viewing: ?feed.Viewing, caps: Caps) bool {
+fn contains(keys: []const Key, key: Key) bool {
+    for (keys) |candidate| if (std.mem.eql(u8, &candidate, &key)) return true;
+    return false;
+}
+
+fn held(self: *const Self, key: Key) bool {
+    const pair = self.expanded orelse return false;
+    return std.mem.eql(u8, &pair.view.key, &key) or std.mem.eql(u8, &pair.key, &key);
+}
+
+fn frame(raw: *anyopaque, d: *Diagrams, demand: *const feed.Demand, viewing: ?feed.Viewing, caps: Caps) Diagrams.Frame {
     const self = runtime(raw);
-    if (self.current != d) return false;
-    var redraw = false;
+    if (self.current != d) return .stable;
+    var result: Diagrams.Frame = .stable;
     self.expanded = null;
     if (caps.placesImages()) if (viewing) |view| if (self.find(view.key)) |entry| {
         const request = entry.source.request.expanded(caps, d.day_ms, view.pixels);
         self.expanded = .{ .view = view, .key = request.digest(profile) };
     };
-    var keys: [feed.capacity]Key = undefined;
-    for (visible, 0..) |request, index| keys[index] = request.digest(profile);
+    const requests = demand.requests();
+    var storage: [feed.capacity]Key = undefined;
+    const keys = storage[0..requests.len];
+    for (requests, keys) |request, *key| key.* = request.digest(profile);
+    const visible = keys[0..demand.visible];
     var i = self.count;
     while (i != 0) {
         i -= 1;
         const key = self.live[i].key;
-        const held = if (self.expanded) |pair| std.mem.eql(u8, &pair.view.key, &key) or std.mem.eql(u8, &pair.key, &key) else false;
-        const present = for (keys[0..visible.len]) |candidate| {
-            if (std.mem.eql(u8, &candidate, &key)) break true;
-        } else false;
-        if ((present or held) and self.used() <= terminal_limit) continue;
-        self.release(i);
-        redraw = redraw or present;
+        if (!self.held(key) and !contains(keys, key)) self.release(i);
     }
-    var missing: [feed.capacity + 1]Request = undefined;
+    var reserve: u64 = 0;
+    for (requests[0..visible.len], visible) |request, key| {
+        if (self.find(key) == null and !d.invalid(key)) reserve = @max(reserve, reservation(request));
+    }
+    i = self.count;
+    while (i != 0 and self.used() + reserve > terminal_limit) {
+        i -= 1;
+        const key = self.live[i].key;
+        if (!self.held(key) and !contains(visible, key)) self.release(i);
+    }
+    while (self.count != 0 and self.used() > terminal_limit) {
+        self.release(self.count - 1);
+        result = .repaint;
+    }
+    var missing: [feed.capacity]Request = undefined;
     var n: usize = 0;
     const available = terminal_limit -| self.used();
     if (self.expanded) |pair| if (self.find(pair.view.key)) |entry| {
         const request = entry.source.request.expanded(caps, d.day_ms, pair.view.pixels);
-        if (self.find(pair.key) == null and available >= reservation(request)) {
+        if (self.find(pair.key) == null and !d.invalid(pair.key) and available >= reservation(request)) {
             missing[n] = request;
             n += 1;
         }
     };
-    const priority = n;
-    for (visible, keys[0..visible.len]) |request, key| {
-        if (self.find(key) != null or available < reservation(request)) continue;
-        missing[n] = request;
-        n += 1;
+    var waiting = false;
+    if (n == 0) {
+        for (requests, keys, 0..) |request, key, index| {
+            if (index == visible.len and waiting) break;
+            if (self.find(key) != null or d.invalid(key)) continue;
+            if (index < visible.len) waiting = true;
+            if (available < reservation(request)) continue;
+            missing[n] = request;
+            n += 1;
+        }
     }
-    var attempted: ?Key = null;
     if (self.task.thread != null) {
-        if (d.running != null) d.reconcile(missing[0..if (priority != 0) priority else n]);
-        if (!self.completed()) return redraw;
-        if (d.running != null and !d.cancelled) attempted = self.job.ticket.digest;
+        if (d.running != null) d.reconcile(missing[0..n]);
+        if (!self.completed()) return result;
+        const attempted = d.running != null and !d.cancelled;
+        const previous = self.count;
         self.finish(if (d.running != null) d else null);
-        redraw = true;
+        if (self.count > previous) return .remeasure;
+        result = .repaint;
+        if (attempted) {
+            var pending: usize = 0;
+            for (missing[0..n]) |request| {
+                if (std.mem.eql(u8, &request.digest(profile), &self.job.ticket.digest)) continue;
+                missing[pending] = request;
+                pending += 1;
+            }
+            n = pending;
+        }
     }
-    var pending: usize = 0;
-    for (missing[0..n]) |request| {
-        const digest = request.digest(profile);
-        if (attempted) |key| if (std.mem.eql(u8, &digest, &key)) continue;
-        if (self.find(digest) != null) continue;
-        missing[pending] = request;
-        pending += 1;
-    }
-    d.reconcile(missing[0..pending]);
-    return redraw;
+    d.reconcile(missing[0..n]);
+    d.unavailable = waiting and d.running == null;
+    return result;
 }
 
 test "Mermaid workspaces charge live bytes independently and free after cancellation" {
@@ -463,4 +492,76 @@ test "Mermaid conversion follows identical visible content through row replaceme
     _ = diagrams.beginFrame(0);
     _ = diagrams.finishFrame(null, .{ .images = true }, false);
     try t.expect(diagrams.cancelled);
+}
+
+test "Mermaid visible demand preempts nearby work and reclaims its terminal budget" {
+    if (!enabled) return error.SkipZigTest;
+    const t = std.testing;
+    const Probe = struct {
+        fn startJob(_: *anyopaque, _: Diagrams.Ticket, _: Request) void {}
+    };
+    var bytes = std.Io.Writer.Allocating.init(t.allocator);
+    defer bytes.deinit();
+    var vx: vaxis.Vaxis = undefined;
+    var attachments: @import("composer_thumbnails.zig") = .{};
+    var self: Self = .{ .io = t.io, .terminal = .{ .out = &bytes.writer, .vx = &vx }, .attachments = &attachments };
+    var diagrams: Diagrams = undefined;
+    self.attach(&diagrams);
+    diagrams.start = Probe.startJob;
+    defer self.deinit();
+    const near: Request = .{ .source = "near", .pixels = .{ .width = 1024, .height = 2048 } };
+    var visible = near;
+    visible.source = "visible";
+    const caps: Caps = .{ .images = true };
+    diagrams.beginFrame(0).nearby(near);
+    _ = diagrams.finishFrame(null, caps, false);
+    const speculative = diagrams.running.?;
+    try t.expectEqual(near.digest(profile), speculative.digest);
+    const both = diagrams.beginFrame(0);
+    both.nearby(near);
+    both.add(visible);
+    _ = diagrams.finishFrame(null, caps, false);
+    try t.expect(diagrams.cancelled);
+    try t.expect(!diagrams.settle(speculative, .ready));
+    attachments.entries[0] = .{ .digest = @splat(42), .image = .init(99, 3072, 2048) };
+    self.live[0] = .{ .key = speculative.digest, .image = .init(17, 1024, 2048), .source = undefined };
+    self.live[0].source.set(near);
+    self.count = 1;
+    try t.expectEqual(terminal_limit, self.used());
+    _ = diagrams.finishFrame(null, caps, false);
+    try t.expectEqual(visible.digest(profile), diagrams.running.?.digest);
+    try t.expectEqual(0, self.count);
+    try t.expect(self.used() + reservation(visible) <= terminal_limit);
+    try t.expectEqual(99, attachments.lookup(@splat(42)).?.id);
+    try t.expect(!diagrams.settle(diagrams.running.?, .invalid));
+    _ = diagrams.finishFrame(null, caps, false);
+    try t.expectEqual(speculative.digest, diagrams.running.?.digest);
+    _ = diagrams.finishFrame(null, caps, true);
+    try t.expect(diagrams.cancelled);
+}
+
+test "Mermaid nearby upload failure retries on later visible demand without poisoning the source" {
+    if (!enabled) return error.SkipZigTest;
+    const t = std.testing;
+    const poll = @import("test_poll");
+    const attachments: @import("composer_thumbnails.zig") = .{};
+    var vx: vaxis.Vaxis = undefined;
+    vx.caps.kitty_graphics = false;
+    var self: Self = .{ .io = t.io, .terminal = .{ .vx = &vx, .out = undefined }, .attachments = &attachments };
+    var diagrams: Diagrams = undefined;
+    self.attach(&diagrams);
+    defer self.deinit();
+    const request: Request = .{ .source = "flowchart LR\nA --> B\n", .pixels = .{ .width = 800, .height = 400 } };
+    const caps: Caps = .{ .images = true };
+    diagrams.beginFrame(0).nearby(request);
+    _ = diagrams.finishFrame(null, caps, false);
+    const first = diagrams.running.?;
+    try poll.waitUntil(t.io, poll.after(t.io, .fromSeconds(10)), &self, completed);
+    _ = diagrams.finishFrame(null, caps, false);
+    try t.expect(self.task.thread == null);
+    try t.expect(!diagrams.invalid(first.digest));
+    diagrams.beginFrame(0).add(request);
+    _ = diagrams.finishFrame(null, caps, false);
+    try t.expect(diagrams.running.?.sequence != first.sequence);
+    try t.expectEqual(first.digest, diagrams.running.?.digest);
 }
