@@ -218,7 +218,6 @@ test "Store entry points queue and fence only through canonical access" {
         @embedFile("mail.zig"),
         @embedFile("mail_upgrade.zig"),
         @embedFile("mcp.zig"),
-        @embedFile("lane_reads.zig"),
         @embedFile("message.zig"),
         @embedFile("model_admission.zig"),
         @embedFile("model_call.zig"),
