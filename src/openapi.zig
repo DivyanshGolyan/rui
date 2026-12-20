@@ -1009,7 +1009,7 @@ pub const Document = struct {
         }, &.{});
         const format = try d.record(.{
             .family = family,
-            .dialect = try d.enumeration(connection.Codec, false),
+            .dialect = try d.enumValues(connection.configurable_codecs, false),
             .path = text,
             .web_search = try d.object(.{ .type = Value{ .string = "boolean" } }),
         }, &.{"path"});
@@ -1307,8 +1307,12 @@ pub const Document = struct {
     }
 
     fn enumeration(d: *Document, comptime T: type, comptime allow_null: bool) !Value {
+        return d.enumValues(std.meta.tags(T), allow_null);
+    }
+
+    fn enumValues(d: *Document, comptime tags: anytype, comptime allow_null: bool) !Value {
         var names: std.json.Array = .init(d.arena);
-        inline for (comptime std.meta.tags(T)) |tag| try names.append(.{ .string = @tagName(tag) });
+        inline for (tags) |tag| try names.append(.{ .string = @tagName(tag) });
         if (allow_null) {
             try names.append(.null);
             return d.object(.{ .@"enum" = Value{ .array = names } });
@@ -2093,8 +2097,9 @@ test "Connection schema accepts what the connection parser accepts and refuses e
         const family = comptime @tagName(connection.codecFamily(dialect));
         const format = "{\"family\": \"" ++ family ++ "\", \"dialect\": \"" ++ @tagName(dialect) ++ "\", \"web_search\": false}";
         const text = try std.mem.replaceOwned(u8, document.arena, base, "{\"family\": \"responses\", \"dialect\": \"openai-responses/3\", \"web_search\": false}", format);
-        try std.testing.expect(try connection.parse(document.arena, text, @import("provider.zig").hostField) == .ok);
-        try std.testing.expect(conforms(document.schemas, schema, try std.json.parseFromSliceLeaky(Value, document.arena, text, .{})));
+        const accepted = connection.configurable(dialect);
+        try std.testing.expectEqual(accepted, try connection.parse(document.arena, text, @import("provider.zig").hostField) == .ok);
+        try std.testing.expectEqual(accepted, conforms(document.schemas, schema, try std.json.parseFromSliceLeaky(Value, document.arena, text, .{})));
     }
 }
 

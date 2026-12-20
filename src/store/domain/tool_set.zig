@@ -425,29 +425,31 @@ pub const ToolPrefixes = struct {
 
 fn insertHostToolSet(a: anytype, tool_set: *const tool_record.HostToolSet, digest: *const [32]u8, set_id: u64, detail: ?[]const u8, start: usize, end: usize) void {
     if (start == 0) a.write(insert_set, .{ .id = set_id, .digest = digest.*, .count = tool_set.records.len, .detail = detail });
-    for (tool_set.records[start..end], start..) |*each, ordinal| {
-        const policy = storedPolicy(each);
-        a.writeCount(insert_tool_set_member, .{
-            .set = set_id,
-            .ordinal = ordinal,
-            .name = each.name,
-            .owner = each.owner,
-            .server = each.server,
-            .description = content_string.digest(each.description),
-            .description_bytes = each.description.len,
-            .input_schema = content_string.digest(each.input_schema),
-            .input_schema_bytes = each.input_schema.len,
-            .remote = each.storedRemoteName(),
-            .replay = policy.replay,
-            .restart_limit = policy.restart_limit,
-            .wait_ms = policy.wait_ms,
-        }, 1);
-    }
+    for (tool_set.records[start..end], start..) |*each, ordinal| insertRecordMember(a, set_id, ordinal, each);
+}
+
+fn insertRecordMember(a: anytype, set_id: u64, ordinal: u64, each: *const tool_record.Record) void {
+    const policy = storedPolicy(each);
+    a.writeCount(insert_tool_set_member, .{
+        .set = set_id,
+        .ordinal = ordinal,
+        .name = each.name,
+        .owner = each.owner,
+        .server = each.server,
+        .description = content_string.digest(each.description),
+        .description_bytes = each.description.len,
+        .input_schema = content_string.digest(each.input_schema),
+        .input_schema_bytes = each.input_schema.len,
+        .remote = each.storedRemoteName(),
+        .replay = policy.replay,
+        .restart_limit = policy.restart_limit,
+        .wait_ms = policy.wait_ms,
+    }, 1);
 }
 
 pub const AppSet = struct {
     declaration: ?app_tools.Declaration = null,
-    phase: enum { idle, looking, saving, done } = .idle,
+    phase: enum { idle, required, declaring, looking, saving, done } = .idle,
     digest: [32]u8 = undefined,
     set: lookup_tool_set.Result = null,
     saving: AppSaving = undefined,
@@ -546,8 +548,19 @@ fn absentSql(comptime record: []const u8, comptime saved: []const u8) []const u8
     return "NOT EXISTS(SELECT 1 FROM tool_set_member sm JOIN tool_record st ON st.tool_record_id=sm.tool_record_id WHERE sm.tool_set_id=" ++ saved ++ " AND st.name=" ++ record ++ ".name)";
 }
 
+const retained_defaults = blk: {
+    @setEvalBranchQuota(20_000);
+    var names = defaults.all_default_tools.*;
+    for (std.enums.values(@import("../../provider_name.zig").Codec)) |tag| {
+        if (tool_record.requiredRead(tag)) |record| {
+            if (!names.contains(record.name)) names.insert(record.name) catch unreachable;
+        }
+    }
+    break :blk names;
+};
+
 pub fn effectiveSql(comptime record: []const u8, comptime saved: []const u8, comptime host: []const u8, comptime mode: []const u8) []const u8 {
-    return "((member.tool_set_id=" ++ saved ++ " AND (" ++ mode ++ "=0 OR " ++ record ++ ".owner NOT IN ('rui','provider') OR " ++ record ++ ".name IN " ++ productNames(defaults.all_default_tools) ++ ")) OR " ++
+    return "((member.tool_set_id=" ++ saved ++ " AND (" ++ mode ++ "=0 OR " ++ record ++ ".owner NOT IN ('rui','provider') OR " ++ record ++ ".name IN " ++ productNames(&retained_defaults) ++ ")) OR " ++
         "(member.tool_set_id=" ++ host ++ " AND " ++ mode ++ "=1 AND " ++ record ++ ".owner IN ('rui','provider') AND " ++ record ++ ".name IN " ++ productNames(defaults.unconditional_tools) ++ " AND " ++ absentSql(record, saved) ++ "))";
 }
 
@@ -621,13 +634,6 @@ pub const RequestedHost = struct {
     pub fn checked(self: *const RequestedHost) error{CorruptStore}!*const tool_record.HostToolSet {
         if (self.invalid or (self.checking and self.seen != self.expected)) return error.CorruptStore;
         return &self.view;
-    }
-
-    pub fn withApps(self: *const RequestedHost, apps: []const tool_record.Record, digests: []const [32]u8) !tool_record.HostToolSet {
-        var result = (try self.checked()).*;
-        result.apps = apps;
-        result.app_digests = digests;
-        return result;
     }
 
     pub fn savedSelection(self: *RequestedHost, names: *const command_input.ToolsField) SavedSelection {
@@ -761,13 +767,19 @@ pub fn lookupSelection(a: anytype, selection: *Selection) void {
     a.read(lookup_set, .{ .digest = selection.digest }, &selection.set);
 }
 
-pub fn finishSelection(a: anytype, selection: *const Selection, source_set: u64, app_set: u64) !u64 {
+pub fn finishSelection(a: anytype, selection: *const Selection, source_set: u64, app_set: u64, required: ?*const tool_record.Record) !u64 {
     if (selection.set) |row| return row.tool_set_id.get();
     const set_id = try a.identity(.tool_set_id);
     a.write(insert_set, .{ .id = set_id, .digest = selection.digest, .count = selection.names.count, .detail = selection.detail });
     var names = selection.names.iterator();
     var ordinal: u64 = 0;
-    while (names.next()) |name| : (ordinal += 1) a.writeCount(insert_selected_member, .{ .set = set_id, .ordinal = ordinal, .source = source_set, .name = name, .app = app_set }, 1);
+    while (names.next()) |name| : (ordinal += 1) {
+        if (required) |record| if (std.mem.eql(u8, name, record.name)) {
+            insertRecordMember(a, set_id, ordinal, record);
+            continue;
+        };
+        a.writeCount(insert_selected_member, .{ .set = set_id, .ordinal = ordinal, .source = source_set, .name = name, .app = app_set }, 1);
+    }
     return set_id;
 }
 
@@ -969,7 +981,7 @@ test "Selection finishSelection writes each selected member with the given sourc
     const selection: Selection = .init(&names, @splat(0), &.{ .rui, .rui }, &detail);
     var recorder: SelectedMemberRecorder = .{};
 
-    const set_id = try finishSelection(&recorder, &selection, 17, 23);
+    const set_id = try finishSelection(&recorder, &selection, 17, 23, null);
 
     try std.testing.expectEqual(@as(u64, 41), set_id);
     try std.testing.expectEqual(@as(usize, 2), recorder.count);
@@ -989,7 +1001,7 @@ test "Selection finishSelection writes app set zero for a selection that names n
     const selection: Selection = .init(&names, @splat(0), &.{.rui}, &detail);
     var recorder: SelectedMemberRecorder = .{};
 
-    _ = try finishSelection(&recorder, &selection, 17, 0);
+    _ = try finishSelection(&recorder, &selection, 17, 0, null);
 
     try std.testing.expectEqual(@as(usize, 1), recorder.count);
     try std.testing.expectEqual(@as(u64, 17), recorder.rows[0].source);

@@ -3278,7 +3278,12 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
         const seal_read = try view.prefixSeal();
         try std.testing.expect(seal_read == null);
         _ = replies.keep(seal_read);
-        try meter.stop(.readPrefixSeal);
+        try meter.stop(.readAttemptField);
+        var turn_read: RoundMeter = .{ .storage = storage, .checked = meter.checked };
+        turn_read.start();
+        _ = try view.turnStart();
+        try turn_read.stop(.readAttemptField);
+        if (meter.checked) try std.testing.expectEqual(meter.measured.get(.readAttemptField).?, turn_read.measured.get(.readAttemptField).?);
         const seal: historical_domain.PrefixSeal = .{ .anchor = null, .admission_position = 1, .span_length = 0, .digest = @splat(0), .binding = @splat(0) };
         meter.start();
         try view.recordPrefixSeal(&seal);

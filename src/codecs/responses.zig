@@ -31,6 +31,8 @@ pub const Version = enum {
     two,
     three,
     open,
+    client_clock,
+    plan_clock,
 
     pub fn declaresTools(self: Version) bool {
         return self == .two or self == .three;
@@ -44,6 +46,8 @@ pub const Version = enum {
         return switch (self) {
             .one => .@"openai-responses/1",
             .two => .@"openai-responses/2",
+            .client_clock => .@"openai-client-clock/1",
+            .plan_clock => .@"openai-plan-clock/1",
             .three => .@"openai-responses/3",
             .open => .@"open-responses/1",
         };
@@ -133,6 +137,7 @@ pub const Carry = struct {
 pub fn initial(version: Version, starting_effort: ?codec_abi.Effort) Carry {
     return switch (version) {
         .one, .three, .open => .{ .version = version },
+        .client_clock, .plan_clock => .{ .version = version, .effort = .persistent },
         .two => .{ .version = .two, .effort = effortAtTop(starting_effort) },
     };
 }
@@ -156,6 +161,7 @@ fn effortSwitch(in_force: ?codec_abi.Effort, next: codec_abi.Effort) ?[]const u8
 }
 
 pub const Encoder = struct {
+    offered_clock: bool = false,
     carry: Carry,
     omit_reasoning_text: bool = false,
     array: codec_abi.PartArray = .none,
@@ -174,11 +180,14 @@ pub const Encoder = struct {
                 out.literal(envelope);
                 if (self.carry.version.routesCacheByKey()) out.literal(cache_key);
                 const requested = switch (self.carry.version) {
-                    .one, .three, .open => settings.effort,
+                    .one, .three, .open, .client_clock, .plan_clock => settings.effort,
                     .two => settings.starting_effort,
                 };
                 if (requested == .persistent and !self.carry.version.reasonsPersistently()) return error.Declined;
-                if (effortAtTop(requested)) |effort| out.literal(switch (effort) {
+                if (self.carry.version.codec().clientClock()) {
+                    if (settings.effort != .persistent) return error.Declined;
+                    out.literal(",\"reasoning\":{\"effort\":\"disabled\"}");
+                } else if (effortAtTop(requested)) |effort| out.literal(switch (effort) {
                     inline else => |value| ",\"reasoning\":{\"effort\":\"" ++ @tagName(value) ++ "\"}",
                 });
             },
@@ -318,7 +327,7 @@ pub const Encoder = struct {
             },
             .declared_tool => {
                 if (!self.carry.version.declaresTools()) return error.Declined;
-                self.functionTool(out);
+                self.functionTool(out, false);
             },
             .declare_close => {
                 if (!self.carry.version.declaresTools()) return error.Declined;
@@ -328,11 +337,11 @@ pub const Encoder = struct {
             .history_start => try self.moveInput(out, .open),
             .history_end => {},
             .compaction_trigger => switch (self.carry.version) {
-                .one, .two => {
+                .one, .two, .client_clock => {
                     try self.moveInput(out, .item);
                     out.literal("{\"type\":\"compaction_trigger\"}");
                 },
-                .three => self.compact = true,
+                .three, .plan_clock => self.compact = true,
                 .open => return error.Declined,
             },
             .summary_request => {
@@ -347,9 +356,14 @@ pub const Encoder = struct {
                 self.moveTools(out, .open);
                 out.literal("],\"tools\":[");
             },
+            .required_read => {
+                if (!self.carry.version.codec().clientClock() or self.offered_clock) return error.Declined;
+                self.functionTool(out, true);
+                self.offered_clock = true;
+            },
             .tool => {
                 if (self.carry.version.declaresTools()) return error.Declined;
-                self.functionTool(out);
+                self.functionTool(out, false);
             },
             .web_search => {
                 self.moveTools(out, .tool);
@@ -360,23 +374,33 @@ pub const Encoder = struct {
                 out.content(0, .verbatim);
                 out.literal("}}");
             } else out.literal("],\"text\":{\"verbosity\":\"low\"}"),
-            .request_end => out.literal(if (self.compact) compaction_request ++ "}" else if (self.summarize and self.carry.version.forbidsCallsByChoice()) no_calls ++ "}" else "}"),
+            .request_end => {
+                if (self.carry.version.codec().clientClock() and !self.offered_clock) return error.Declined;
+                out.literal(if (self.compact) compaction_request ++ "}" else if (self.summarize and self.carry.version.forbidsCallsByChoice()) no_calls ++ "}" else "}");
+            },
         }
     }
 
-    fn functionTool(self: *Encoder, out: *Pieces) void {
+    fn functionTool(self: *Encoder, out: *Pieces, clock: bool) void {
         self.moveTools(out, .tool);
-        out.literal("{\"type\":\"function\",\"name\":\"");
+        out.literal(if (clock)
+            "{\"type\":\"namespace\",\"name\":\"clock\",\"description\":\"UTC time\",\"tools\":[{\"type\":\"function\",\"name\":\""
+        else
+            "{\"type\":\"function\",\"name\":\"");
         out.content(0, .json_string_v1);
         out.literal("\",\"description\":\"");
         out.content(1, .json_string_v1);
         out.literal("\",\"strict\":false,\"parameters\":");
         out.content(2, .verbatim);
-        out.literal("}");
+        out.literal(if (clock) "}]}" else "}");
     }
 
     fn operationEffort(self: *Encoder, effort: ?codec_abi.Effort, out: *Pieces) error{Declined}!void {
         const version = self.carry.version;
+        if (version.codec().clientClock()) {
+            if (effort != .persistent) return error.Declined;
+            return;
+        }
         if (!version.reasonsPersistently()) {
             if (effort == .persistent) return error.Declined;
             return;
@@ -742,6 +766,8 @@ const Word = enum {
     reasoning_text,
     summary_text,
     url_citation,
+    clock,
+    curr_time,
 
     fn of(reader: *const json.Reader) ?Word {
         return std.meta.stringToEnum(Word, reader.text() orelse return null);
@@ -786,6 +812,7 @@ fn valueEnd(reader: *const json.Reader, kind: json.Kind) u64 {
 const max_word_bytes = 256;
 
 const Judge = struct {
+    clock_offered: bool = false,
     operation: codec_abi.Operation,
     frames: [max_frames]Frame,
     values: [values_count]Value,
@@ -1032,6 +1059,7 @@ const Judge = struct {
 
     fn reset(self: *Judge, operation: codec_abi.Operation) void {
         self.operation = operation;
+        self.clock_offered = false;
         self.depth = 0;
         self.ignored = 0;
         self.result = .{};
@@ -1245,11 +1273,13 @@ const Judge = struct {
                             .true_value => return error.UnsupportedAsyncCall,
                             else => return error.InvalidJsonLiteral,
                         }
+                        const local = self.clock_offered and (try rules.get(.name)).is(.curr_time);
+                        if (local and !(try rules.get(.namespace)).is(.clock)) return error.UnsupportedCallControl;
                         inline for (.{ .namespace, .encrypted_function_args }) |name| {
                             const value = try rules.get(name);
                             switch (value.shape) {
                                 .absent, .null_value => {},
-                                .string => if (value.length != 0) return error.UnsupportedCallControl,
+                                .string => if (value.length != 0 and !(name == .namespace and local)) return error.UnsupportedCallControl,
                                 else => return error.ExpectedJsonString,
                             }
                         }
@@ -1426,6 +1456,7 @@ fn identity(item_type: *const Named, id: *const Named) Failure!struct { kind: co
 }
 
 pub const Stream = struct {
+    clock_offered: bool = false,
     operation: codec_abi.Operation,
     completed: bool,
     done_marker: bool,
@@ -1433,8 +1464,15 @@ pub const Stream = struct {
     added_active: bool,
 };
 
-pub fn begin(operation: codec_abi.Operation) Stream {
-    return .{ .operation = operation, .completed = false, .done_marker = false, .item_count = 0, .added_active = false };
+pub fn begin(version: Version, operation: codec_abi.Operation) Stream {
+    return .{
+        .operation = operation,
+        .clock_offered = version.codec().clientClock() and operation == .assistant_response,
+        .completed = false,
+        .done_marker = false,
+        .item_count = 0,
+        .added_active = false,
+    };
 }
 
 pub fn finish(stream: *const Stream) ?Reason {
@@ -1593,6 +1631,7 @@ const Verdict = @FieldType(codec_abi.Event, "what");
 
 fn verdict(stream: *Stream, scratch: *InterpretScratch, data: []const u8, at: *codec_abi.At) Failure!Verdict {
     scratch.init(stream.operation);
+    scratch.judge.clock_offered = stream.clock_offered;
     if (std.mem.eql(u8, data, "[DONE]")) {
         if (!stream.completed or stream.done_marker) return error.ContradictoryProviderOutput;
         stream.done_marker = true;
@@ -2077,7 +2116,7 @@ test "every item at its longest fits max_pieces and names only handles it has" {
     const efforts = std.enums.values(codec_abi.Effort).len;
     const outputs = std.enums.values(codec_abi.OutputKind).len * std.enums.values(codec_abi.Phase).len * 2;
     const parts = 2 * std.enums.values(codec_abi.PartKind).len;
-    var cases: [(efforts + 1) * 2 + efforts + std.enums.values(codec_abi.Author).len + outputs + parts + 13]Case = undefined;
+    var cases: [(efforts + 1) * 2 + efforts + std.enums.values(codec_abi.Author).len + outputs + parts + 14]Case = undefined;
     var count: usize = 0;
     for ([_]?codec_abi.Effort{null} ++ std.enums.values(codec_abi.Effort)) |effort| {
         cases[count] = .{ .item = .{ .settings = .{ .effort = effort, .session_affinity = @splat(0xff), .model_length = 0 } }, .handles = &.{0b1} };
@@ -2112,6 +2151,7 @@ test "every item at its longest fits max_pieces and names only handles it has" {
         .{ .item = .compaction_trigger, .handles = &.{0} },
         .{ .item = .tools_start, .handles = &.{0} },
         .{ .item = .tool, .handles = &.{0b111} },
+        .{ .item = .required_read, .handles = &.{0b111} },
         .{ .item = .declare_open, .handles = &.{0} },
         .{ .item = .declared_tool, .handles = &.{0b111} },
         .{ .item = .declare_close, .handles = &.{0} },
@@ -2129,10 +2169,12 @@ test "every item at its longest fits max_pieces and names only handles it has" {
             const header: ItemHeader = .{ .item = case.item, .handles = handles };
             var pieces: Pieces = .{ .len = 0 };
             const declined = switch (case.item) {
-                .settings => |settings| settings.effort == .persistent and !version.reasonsPersistently(),
-                .operation => |value| if (version.reasonsPersistently()) value == null else value == .persistent,
-                .effort_update => |value| value == .persistent and !version.reasonsPersistently(),
+                .settings => |settings| if (version.codec().clientClock()) settings.effort != .persistent else settings.effort == .persistent and !version.reasonsPersistently(),
+                .operation => |value| if (version.codec().clientClock()) value != .persistent else if (version.reasonsPersistently()) value == null else value == .persistent,
+                .effort_update => |value| if (version.codec().clientClock()) value != .persistent else value == .persistent and !version.reasonsPersistently(),
                 .tool => version.declaresTools(),
+                .required_read => !version.codec().clientClock(),
+                .request_end => version.codec().clientClock(),
                 .declare_open, .declared_tool, .declare_close => !version.declaresTools(),
                 .compaction_trigger => !version.compacts(),
                 .tools_start => input == .owed,
@@ -2161,7 +2203,7 @@ test "CM-43 provider effort encoding" {
             const settings: codec_abi.Settings = .{ .effort = effort, .starting_effort = effort, .session_affinity = @splat(0), .model_length = 0 };
             const header: ItemHeader = .{ .item = .{ .settings = settings }, .handles = 0b1 };
             var encoded: Pieces = .{ .len = 0 };
-            if (effort == .persistent and !version.reasonsPersistently()) {
+            if ((effort == .persistent and !version.reasonsPersistently()) or (version.codec().clientClock() and effort != .persistent)) {
                 try std.testing.expectError(error.Declined, encoder.encodeItem(&header, &encoded));
                 continue;
             }
@@ -2174,7 +2216,9 @@ test "CM-43 provider effort encoding" {
                 },
                 else => {},
             };
-            if (effort != null and effort != .persistent) {
+            if (version.codec().clientClock()) {
+                try std.testing.expectEqualStrings(",\"reasoning\":{\"effort\":\"disabled\"}", found orelse return error.MissingReasoning);
+            } else if (effort != null and effort != .persistent) {
                 var buffer: [64]u8 = undefined;
                 const expected = try std.fmt.bufPrint(&buffer, ",\"reasoning\":{{\"effort\":\"{s}\"}}", .{@tagName(effort.?)});
                 try std.testing.expectEqualStrings(expected, found orelse return error.MissingReasoning);
@@ -2343,7 +2387,7 @@ test "classify answers the same with 0xAA or leftover scratch" {
 }
 
 fn describeForTesting(events: []const []const u8, scratch: *InterpretScratch, out: *std.Io.Writer) !void {
-    var stream = begin(.assistant_response);
+    var stream = begin(.two, .assistant_response);
     for (events) |data| {
         const event = interpretEvent(&stream, scratch, data);
         try out.print("at {t} {?d}\n", .{ event.at.stage, event.at.output_index });
@@ -2468,9 +2512,52 @@ test "usage splits input tokens into uncached, cache reads and cache writes" {
         errdefer std.debug.print("usage row {d}\n", .{at});
         var buffer: [256]u8 = undefined;
         const document = try std.fmt.bufPrint(&buffer, "{{\"type\":\"response.completed\",\"response\":{{\"id\":\"r\",\"status\":\"completed\",\"output\":[],\"usage\":{s}}}}}", .{row.usage});
-        var stream = begin(.assistant_response);
+        var stream = begin(.two, .assistant_response);
         const event = interpretEvent(&stream, &testing_scratch, document);
         try std.testing.expectEqual(row.want, event.what.completed.usage.report.counts);
+    }
+}
+
+test "a client clock request needs exactly one verified read" {
+    for ([_]Version{ .client_clock, .plan_clock }) |version| {
+        var encoder: Encoder = .{ .carry = initial(version, .persistent) };
+        var pieces: Pieces = .{ .len = 0 };
+        const read: ItemHeader = .{ .item = .required_read, .handles = 0b111 };
+        const end: ItemHeader = .{ .item = .request_end, .handles = 0 };
+        try encoder.encodeItem(&.{ .item = .tools_start, .handles = 0 }, &pieces);
+        try encoder.encodeItem(&.{ .item = .tool, .handles = 0b111 }, &pieces);
+        try std.testing.expectError(error.Declined, encoder.encodeItem(&end, &pieces));
+        try encoder.encodeItem(&read, &pieces);
+        try std.testing.expectError(error.Declined, encoder.encodeItem(&read, &pieces));
+        try encoder.encodeItem(&end, &pieces);
+    }
+}
+
+test "only a client clock response accepts a clock call and it requires the exact namespace" {
+    const head = "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"c\",\"status\":\"completed\",\"call_id\":\"k\",\"arguments\":\"{}\",\"name\":";
+    const clock = head ++ "\"curr_time\",\"namespace\":\"clock\"}}";
+    const flat = head ++ "\"curr_time\"}}";
+    const invalid = codec_abi.Reason.unsupported_call_control;
+    const Case = struct { version: Version = .client_clock, operation: codec_abi.Operation = .assistant_response, event: []const u8, failure: ?codec_abi.Reason = null };
+    for ([_]Case{
+        .{ .event = clock },
+        .{ .event = clock, .version = .two, .failure = invalid },
+        .{ .event = flat, .version = .two },
+        .{ .event = flat, .failure = invalid },
+        .{ .event = head ++ "\"curr_time\",\"namespace\":\"other\"}}", .failure = invalid },
+        .{ .event = head ++ "\"bash\",\"namespace\":\"clock\"}}", .failure = invalid },
+        .{ .event = head ++ "\"bash\"}}" },
+        .{ .event = clock, .operation = .compaction, .failure = .unsupported_provider_output },
+    }) |case| {
+        var stream = begin(case.version, case.operation);
+        const result = interpretEvent(&stream, &testing_scratch, case.event);
+        if (case.failure) |reason| {
+            try std.testing.expect(result.what == .failed);
+            try std.testing.expectEqual(reason, result.what.failed.reason);
+        } else {
+            try std.testing.expect(result.what == .item);
+            try std.testing.expectEqual(codec_abi.OutputKind.function_call, result.what.item.kind);
+        }
     }
 }
 
@@ -2655,7 +2742,7 @@ test "only the open version names a prompt cache key, the same for every Session
     for (std.enums.values(Version)) |version| {
         var encoder: Encoder = .{ .carry = .{ .version = version } };
         var pieces: Pieces = .{ .len = 0 };
-        try encoder.encodeItem(&.{ .item = .{ .settings = .{ .effort = null, .session_affinity = @splat(7), .model_length = 1 } }, .handles = 0b1 }, &pieces);
+        try encoder.encodeItem(&.{ .item = .{ .settings = .{ .effort = if (version.codec().clientClock()) .persistent else null, .session_affinity = @splat(7), .model_length = 1 } }, .handles = 0b1 }, &pieces);
         var keyed = false;
         for (pieces.items[0..pieces.len]) |piece| switch (piece) {
             .literal => |text| keyed = keyed or std.mem.eql(u8, text, cache_key),
@@ -2674,6 +2761,7 @@ test "a summary request keeps the tool list and forbids calls by tool_choice, or
         try std.testing.expectEqualStrings(if (version.forbidsCallsByChoice()) "\"}]}" else "\"}" ++ no_calls_in_words ++ "]}", pieces.items[pieces.len - 1].literal);
         try encoder.encodeItem(&.{ .item = .tools_start, .handles = 0 }, &pieces);
         try encoder.encodeItem(&.{ .item = .tool, .handles = 0b111 }, &pieces);
+        if (version.codec().clientClock()) try encoder.encodeItem(&.{ .item = .required_read, .handles = 0b111 }, &pieces);
         try std.testing.expect(pieces.len != 0);
         try encoder.encodeItem(&.{ .item = .web_search, .handles = 0 }, &pieces);
         try std.testing.expect(pieces.len != 0);

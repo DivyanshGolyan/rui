@@ -702,7 +702,7 @@ fn offeredNames(detail: []u8) error{CorruptStore}!OfferedNames {
                 },
                 .mcp, .app, .imported => {},
             }
-            if (owner == .rui and std.meta.stringToEnum(tool_record.Tool, name) == null) names.invalid_owner = true;
+            if (owner == .rui and tool_record.activeRow(name) == null) names.invalid_owner = true;
             if (written != start) {
                 detail[written] = ',';
                 written += 1;
@@ -738,6 +738,8 @@ test "offered names come from a tool set's detail as the settle facts read them"
         .{ .detail = "{}" },
         .{ .detail = "{\"rui\":[\"bash\",\"read_action\",\"watch_github_pr\",\"find_tools\"],\"provider\":[],\"mcp\":[],\"app\":[],\"imported\":[]}", .rui = "bash,find_tools" },
         .{ .detail = "{\"rui\":[\"no_such_tool\"]}", .rui = "no_such_tool", .invalid = true },
+        .{ .detail = "{\"rui\":[\"curr_time\"]}", .rui = "curr_time" },
+        .{ .detail = "{\"provider\":[\"curr_time\"]}", .invalid = true },
         .{ .detail = "{\"provider\":[\"not_builtin\"]}", .invalid = true },
         .{ .detail = "{\"provider\":[\"bash\"],\"app\":[\"x\"]}", .app = "x" },
         .{ .detail = "{\"mcp\":[\"a\",\"b\"],\"imported\":[\"c\"]}", .mcp = "a,b", .imported = "c" },
@@ -2037,7 +2039,7 @@ const Settlement = struct {
         s.positions.event(.{ .call_recorded = .{ .operation = s.binding.operation_id, .rejected = call.settled.rejection() != null } });
         const action = call.settled.accepted() orelse return;
         const action_id = try a.identity(.action_id);
-        const runner = call.facts.tool.?.runner();
+        const runner = tool_record.runnerOf(&call.facts.tool.?);
         const offer = if (action.authorized and runner == .bash) s.bash else null;
         if (offer) |bash| {
             const arguments = FieldCertificate.read(&call.field_metadata, @backingInt(tool_proposal.Field.arguments));

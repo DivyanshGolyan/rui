@@ -42,6 +42,7 @@ pub const ItemKind = enum(u8) {
     image_tool_close,
 
     summary_request,
+    required_read,
 
     pub fn resumes(self: ItemKind) bool {
         return switch (self) {
@@ -65,7 +66,7 @@ pub const Phase = enum(u8) { unphased = 0, commentary = 1, final_answer = 2 };
 pub const PartKind = enum(u8) { opaque_block = 0, output_text = 1, refusal = 2, summary_text = 3, reasoning_text = 4 };
 pub const PartArray = enum(u8) { none = 0, content = 1, summary = 2 };
 
-pub const Dialect = enum(u8) { openai_responses, anthropic_messages, openai_chat_completions };
+pub const Dialect = enum(u8) { openai_responses, anthropic_messages, openai_chat_completions, client_clock };
 
 pub const FrameError = std.Io.Writer.Error || error{ ForeignReasoning, OutOfMemory };
 
@@ -100,6 +101,7 @@ pub const Item = union(ItemKind) {
     image_tool_open,
     image_tool_close,
     summary_request,
+    required_read,
 };
 
 pub const ImageMime = enum(u8) { png, jpeg };

@@ -870,7 +870,7 @@ pub const ActionTool = struct {
         if (self.server) |server| {
             if (!protocol.validToolName(server.slice())) return error.InvalidObservation;
             const record: tools.Record = .{ .name = self.name.slice(), .owner = .mcp, .server = server.slice() };
-            return record.runner();
+            return @import("tool_record.zig").runnerOf(&record);
         }
         return @import("tool_record.zig").storedRunner(self.name.slice()) orelse error.InvalidObservation;
     }

@@ -2528,6 +2528,7 @@ noinline fn runNextCoreAction(run: *Run, capacity: DispatchCapacity, attempts: a
             .search_sessions => runCoreRead(run, input, run.shared.store, search_sessions),
             .list_mcp_servers, .configure_mcp_server => run.mcp_tools.admit(attempts, run.shared.allocator, run.shared.io, run.settings.mcp_management, input),
             .list_models => runCoreRead(run, input, run, ListModels),
+            .curr_time => runCoreRead(run, input, run, CurrentTime),
             .start_agent => runStartAgent(run, input),
             .skill => runSkill(run, input),
         },
@@ -2625,6 +2626,27 @@ noinline fn runCoreRead(run: *Run, input: *const store_module.CoreActionInput, c
     };
     return .admitted;
 }
+
+const CurrentTime = struct {
+    fn run(state: *Run, arena: std.mem.Allocator, input: *const store_module.CoreActionInput, faults: store_module.Faults) !void {
+        const storage = state.shared.store;
+        if (input.arguments.reference.length > 256) return invalid(storage, input, faults);
+        const args = try arena.alloc(u8, @intCast(input.arguments.reference.length));
+        try storage.readCoreArguments(input, args);
+        _ = std.json.parseFromSliceLeaky(struct {}, arena, args, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return invalid(storage, input, faults),
+        };
+        var buf: [64]u8 = undefined;
+        const now = std.Io.Clock.real.now(state.shared.io).toSeconds();
+        const result = @import("codecs/responses_clock.zig").answer(now, &buf);
+        _ = try storage.succeedCoreCall(input.binding, result, faults);
+    }
+
+    fn invalid(storage: *store_module.Store, input: *const store_module.CoreActionInput, faults: store_module.Faults) !void {
+        _ = try storage.failCoreCall(input.binding, "Expected an empty object.", faults);
+    }
+};
 
 const ListModels = struct {
     fn run(run_state: *Run, arena: std.mem.Allocator, input: *const store_module.CoreActionInput, faults: store_module.Faults) !void {

@@ -108,7 +108,7 @@ pub const Importer = struct {
         try self.store.inspectSession(session, observation);
         if (!observation.found) return .{ .refused = @tagName(store_module.HistoryImport.Refusal.session_not_found) };
         const provider = observation.provider orelse return .{ .refused = @tagName(Refusal.session_unrouted) };
-        const codec = self.served.codecOf(provider.slice()) orelse return .{ .refused = @tagName(Refusal.session_unrouted) };
+        const codec = self.served.protocols(provider.slice()).configured orelse return .{ .refused = @tagName(Refusal.session_unrouted) };
         return .{ .answered = codec };
     }
 

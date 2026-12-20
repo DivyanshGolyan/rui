@@ -1018,11 +1018,11 @@ test "a connection keeps its own facts under a built-in name, and a built-in ent
     try connected.add(connection.Name.parse("openai").?, .{ .label = "Alpha", .codec = .@"openai-responses/3", .web_search = false }, "https://alpha.example/v1/responses", .{ .key = "sk-alpha-key" }, false);
     try connected.add(connection.Name.parse("beta").?, .{ .label = "Beta", .codec = .@"openai-responses/1", .web_search = true }, "https://beta.example/v1/responses", .{ .key = "sk-beta-key" }, false);
     const served = fromSettings(&settings, &connected).served();
-    try std.testing.expectEqual(provider_name.Codec.@"openai-responses/3", served.codecOf("openai").?);
+    try std.testing.expectEqual(provider_name.Codec.@"openai-responses/3", served.protocols("openai").configured.?);
     try std.testing.expect(!served.runsTool("openai", "web_search"));
-    try std.testing.expectEqual(provider_name.Codec.@"openai-responses/1", served.codecOf("beta").?);
+    try std.testing.expectEqual(provider_name.Codec.@"openai-responses/1", served.protocols("beta").configured.?);
     try std.testing.expect(served.runsTool("beta", "web_search"));
-    try std.testing.expectEqual(Provider.codex.facts().codec, served.codecOf("codex").?);
+    try std.testing.expectEqual(Provider.codex.facts().codec, served.protocols("codex").configured.?);
     try std.testing.expectEqual(Provider.codex.runsTool("web_search"), served.runsTool("codex", "web_search"));
 }
 

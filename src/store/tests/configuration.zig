@@ -1687,6 +1687,47 @@ test "definite rejections retain decisions without retaining payloads for config
     }.run);
 }
 
+test "a child inherits ordinary tools but selects its own Persistent clock" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            var served: protocol.Served = .{};
+            try served.put(protocol.servedEntry(.codex, .chatgpt_device));
+            try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .served = served });
+            defer storage.close() catch unreachable;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+            const model = "gpt-6.3-astra";
+            const efforts = [_][]const u8{ "persistent", "high" };
+            for (efforts) |initial| {
+                var parent = try completeConfiguration(initial, "", workspace, model);
+                parent.configuration.reasoning_effort.state = .value;
+                try parent.configuration.reasoning_effort.value.set(initial);
+                parent.configuration.tools = try .of(&.{"bash"});
+                const created = try storage.configure(&parent, .{});
+                try std.testing.expect(created == .accepted);
+                for (efforts) |effort| {
+                    var command: wire_request.ConfigureCommand = .{};
+                    var key: [48]u8 = undefined;
+                    try command.key.set(try std.fmt.bufPrint(&key, "child-{s}-{s}", .{ initial, effort }));
+                    command.configuration.parent.state = .value;
+                    try command.configuration.parent.value.set(created.accepted.session.slice());
+                    command.configuration.model.state = .value;
+                    try command.configuration.model.value.set(model);
+                    command.configuration.reasoning_effort.state = .value;
+                    try command.configuration.reasoning_effort.value.set(effort);
+                    const child = try storage.configure(&command, .{});
+                    try std.testing.expect(child == .accepted);
+                    const saved = try storage.inspectSessionForTesting(child.accepted.session.slice());
+                    try expectToolSetNames(&storage, saved.tool_set_id, if (std.mem.eql(u8, effort, "persistent")) &.{ "bash", "curr_time" } else &.{"bash"});
+                }
+            }
+        }
+    }.run);
+}
+
 test "parent creation uses inherited provider for omitted compaction across saved provider bindings" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

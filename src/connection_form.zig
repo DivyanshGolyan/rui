@@ -66,7 +66,7 @@ pub const RequestFormat = enum {
     pub fn of(saved: connection.Codec) RequestFormat {
         return switch (saved) {
             .@"open-responses/1" => .open_responses,
-            .@"openai-responses/1", .@"openai-responses/2", .@"openai-responses/3" => .openai_responses,
+            .@"openai-client-clock/1", .@"openai-plan-clock/1", .@"openai-responses/1", .@"openai-responses/2", .@"openai-responses/3" => .openai_responses,
             .@"anthropic-messages/1" => .anthropic_messages,
             .@"openai-chat-completions/1" => .openai_chat_completions,
         };

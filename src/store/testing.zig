@@ -126,6 +126,13 @@ pub const TestingPage = struct {
         };
     }
 
+    pub fn turnStart(self: *TestingPage) !u64 {
+        while (true) return self.page.turnStart() catch |err| {
+            try self.answer(err);
+            continue;
+        };
+    }
+
     pub fn prefixSeal(self: *TestingPage) !?historical_domain.PrefixSeal {
         while (true) return self.page.prefixSeal() catch |err| {
             try self.answer(err);

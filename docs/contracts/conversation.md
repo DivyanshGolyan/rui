@@ -29,8 +29,10 @@ Catalog effort support is source metadata, not account entitlement or live backe
 The pinned `openai-responses/2` codec cannot encode a return to unspecified effort (D165).
 There is no per-Message effort override, automatic downgrade or model substitution.
 A Session can change between adjustable efforts. A session-fixed effort can only be selected at creation. Updates compare the saved effective effort with the merged model and effort, including resets and connection changes.
-`persistent` is session-fixed: `model_catalog.persistent_reasoning_ids` names the models that accept it, and only codecs that carry it (`openai-responses/1` and `/2`; the ChatGPT plan endpoint behind `/3` refuses the item that starts it) admit it.
-On the wire it is never a `reasoning.effort` value: the request's top level carries no effort, and a `configuration_update` input item at the Operation that starts it turns persistent reasoning on with the clock tool; when replaying older histories, an Operation that left it still writes the next effort and removes the clock.
+`persistent` is session-fixed. `model_catalog.persistent_reasoning_ids` names the models that accept it.
+For new Persistent Sessions, the OpenAI API key and both ChatGPT sign-ins use `reasoning.effort` set to `disabled` and a local `clock.curr_time` tool.
+The deadline is 24 hours after the Turn starts. Compaction does not reset it. Replaying a recorded clock call uses the saved answer.
+The Session keeps its original protocol. Older histories retain their hosted clock and `configuration_update` items.
 
 There is no Turn-wide configuration copy, temporary override layer, cross-call lock or historical revision precondition.
 A later message failure does not roll back configuration.

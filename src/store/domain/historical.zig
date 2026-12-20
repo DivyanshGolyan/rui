@@ -282,6 +282,7 @@ pub const RequestPage = struct {
     pub const EntryProgress = union(enum) { pending, ready: ?*const HistoricalEntry };
 
     pub const Question = union(enum) {
+        turn_start,
         settings: *HistoricalSettings,
         outputs_step,
         entry: u64,
@@ -297,6 +298,7 @@ pub const RequestPage = struct {
     };
 
     pub const Answer = union(std.meta.Tag(Question)) {
+        turn_start: u64,
         settings,
         outputs_step: bool,
         entry: EntryProgress,
@@ -433,6 +435,10 @@ pub const RequestPage = struct {
         try self.allocatePage();
         _ = try self.ask(.{ .settings = out });
         if (self.compound_inputs == null) _ = try self.ask(.{ .settings = out });
+    }
+
+    pub fn turnStart(self: *RequestPage) !u64 {
+        return (try self.ask(.turn_start)).turn_start;
     }
 
     pub fn validateOutputsStep(self: *RequestPage) !bool {
@@ -1165,7 +1171,8 @@ noinline fn answerQuestion(self: *Store, page: *RequestPage, question: RequestPa
             try @call(.never_inline, readProviderTool, .{ self, page, out });
             break :answer .provider_tool;
         },
-        .prefix_seal => .{ .prefix_seal = try @call(.never_inline, readPrefixSeal, .{ self, page.binding }) },
+        .prefix_seal => try readAttemptField(self, page.binding, .prefix_seal),
+        .turn_start => try readAttemptField(self, page.binding, .turn_start),
         .record_seal => |*seal| answer: {
             try @call(.never_inline, Store.recordPrefixSeal, .{ self, page.binding, page.session_head.?, seal });
             break :answer .record_seal;
@@ -1199,16 +1206,35 @@ fn validateHistoricalOutputsStepHeld(lane: *store_core.Lane, view: *RequestPage)
     return entry.finishSessionRead(Ordinary.none, checkOutputsStep(&access, view));
 }
 
-fn readPrefixSeal(self: *Store, binding: AttemptBinding) !?PrefixSeal {
-    return self.queue().run(readPrefixSealHeld, self.bindTo(&binding.session), .{binding});
+const turn_start_time = rsql.Read(.{
+    .sql = "SELECT created_at FROM turn WHERE turn_id=?1",
+    .Args = struct { turn_id: u64 },
+    .Row = struct { created_at: u64 },
+    .cardinality = .one,
+});
+
+fn turnStartOf(a: *ReadAccess, binding: AttemptBinding) !u64 {
+    var row: turn_start_time.Row = undefined;
+    a.read(turn_start_time, .{ .turn_id = binding.turn_id }, &row);
+    try store_access.runAs(a, error.CorruptStore);
+    return row.created_at;
 }
 
-fn readPrefixSealHeld(lane: *store_core.Lane, binding: AttemptBinding) !?PrefixSeal {
+const AttemptField = enum { prefix_seal, turn_start };
+
+noinline fn readAttemptField(self: *Store, binding: AttemptBinding, field: AttemptField) !RequestPage.Answer {
+    return self.queue().run(readAttemptFieldHeld, self.bindTo(&binding.session), .{ binding, field });
+}
+
+fn readAttemptFieldHeld(lane: *store_core.Lane, binding: AttemptBinding, field: AttemptField) !RequestPage.Answer {
     const entry = try store_core.enter(lane, .none);
     defer entry.release();
     var access: ReadAccess = .open(&entry);
     defer access.deinit();
-    return entry.finishSessionRead(Ordinary.none, prefixSealOf(&access, binding));
+    return switch (field) {
+        .prefix_seal => .{ .prefix_seal = try entry.finishSessionRead(Ordinary.none, prefixSealOf(&access, binding)) },
+        .turn_start => .{ .turn_start = try entry.finishSessionRead(Ordinary.none, turnStartOf(&access, binding)) },
+    };
 }
 
 const session_prefix_seal = rsql.Read(.{

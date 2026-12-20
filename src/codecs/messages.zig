@@ -288,7 +288,7 @@ pub const Encoder = struct {
                 self.effort = effort;
                 self.effort_seen = true;
             },
-            .declare_open, .declared_tool, .declare_close => return error.Declined,
+            .required_read, .declare_open, .declared_tool, .declare_close => return error.Declined,
             .history_start => {
                 if (self.carry.messages == .unopened) out.literal(",\"messages\":[");
                 self.carry.messages = self.carry.messages.next(.history_start);

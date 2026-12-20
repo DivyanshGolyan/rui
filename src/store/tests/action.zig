@@ -247,7 +247,7 @@ test "the offered-owner SQL agrees with Owner.offered over every owner" {
     }.run);
 }
 
-test "EXR-68 runner SQL agrees with Runner.of over every owner and built-in name" {
+test "EXR-68 runner SQL agrees with runnerOf over every owner and built-in name" {
     try store_testing.forEachEngine(struct {
         const records = @import("../../tool_record.zig");
         const Runner = records.Runner;
@@ -255,7 +255,7 @@ test "EXR-68 runner SQL agrees with Runner.of over every owner and built-in name
         const cases = blk: {
             var names: []const []const u8 = &.{};
             for (std.enums.values(records.Tool)) |tool| names = names ++ .{@tagName(tool)};
-            names = names ++ .{"not_a_built_in_tool"};
+            names = names ++ .{ @import("../../built_in_tool.zig").clock_name, "not_a_built_in_tool" };
             var out: []const Case = &.{};
             for (std.enums.values(records.Owner)) |owner| {
                 for (names) |name| out = out ++ .{Case{ .owner = owner, .name = name }};
@@ -287,7 +287,7 @@ test "EXR-68 runner SQL agrees with Runner.of over every owner and built-in name
                 const record: records.Record = .{ .name = entry.name, .owner = entry.owner };
                 const expected = comptime pinned(entry);
                 errdefer std.debug.print("runner SQL disagrees for owner {s} name {s}\n", .{ @tagName(entry.owner), entry.name });
-                try std.testing.expectEqual(expected, Runner.of(&record));
+                try std.testing.expectEqual(expected, records.runnerOf(&record));
                 const owner = "'" ++ @tagName(entry.owner) ++ "'";
                 const name = "'" ++ entry.name ++ "'";
                 try expectSql(&storage, "(" ++ records.sql.runnerOf(owner, name) ++ ")='" ++ @tagName(expected) ++ "'", 1);
@@ -317,7 +317,7 @@ test "core tool table routes every built-in and promotion excludes the full core
                     else => .core,
                 };
                 try std.testing.expectEqual(expected, row.runner);
-                try std.testing.expectEqual(expected, records.Runner.of(records.record(tool)));
+                try std.testing.expectEqual(expected, records.runnerOf(records.record(tool)));
 
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();

@@ -399,8 +399,8 @@ fn prepareParent(a: anytype, reference: []const u8, reads: *ConfigurationReads, 
         reads.host.borrow(&reads.saved_tools);
         reads.parent_names.tools.host = &reads.host;
     }
-    reads.parent_names.tools.queue(a, .{ .session = reference, .host = reads.host.id });
-    reads.parent_names.loaded.queue(a, .{ .session = reference, .host = reads.host.id, .loaded = true });
+    reads.parent_names.tools.queue(a, .{ .session = reference, .inheriting = true, .host = reads.host.id });
+    reads.parent_names.loaded.queue(a, .{ .session = reference, .inheriting = true, .host = reads.host.id, .loaded = true });
 }
 
 fn preferences(configuration: *const content_custody.Configuration) configuration_defaults.Preferences {
@@ -843,8 +843,9 @@ const selected_names = rsql.Read(.{
             "?3",
             "(CASE WHEN ?2=1 AND s.loaded_tool_set_id IS NOT NULL THEN 0 ELSE " ++ tool_set.modeSql("s") ++ " END)",
         ) ++ " " ++
-        "AND NOT " ++ tool_defs.sql.retired("tool.owner", "tool.name") ++ " ORDER BY tool.name",
-    .Args = struct { session: []const u8, loaded: bool = false, host: u64 },
+        "AND NOT " ++ tool_defs.sql.retired("tool.owner", "tool.name") ++
+        " AND (?4=0 OR NOT " ++ tool_defs.sql.privateRead("tool.owner", "tool.name") ++ ") ORDER BY tool.name",
+    .Args = struct { session: []const u8, loaded: bool = false, host: u64, inheriting: bool = false },
     .Row = struct { name: Bounded(tool_defs.max_name_bytes), available: bool, remote_name: Bounded(tool_defs.max_name_bytes), owner: tool_defs.Owner, server: Bounded(tool_defs.max_server_bytes), replay: Bounded(6), restart_limit: u64, wait_ms: u64, description: ?[32]u8, input_schema: ?[32]u8 },
     .cardinality = .each,
 });
@@ -1000,8 +1001,10 @@ pub fn validateStep(a: anytype, request: *const Request, reads: *ConfigurationRe
         .model => return validateModel(a, request, reads),
         .saved_tools => {
             try savedNames(reads);
-            if (reads.switching) reads.lane_tools = try reads.host.withApps(reads.lane_tools.apps, reads.lane_tools.app_digests);
-            if (reads.switching) if (configuration_admission.toolsRejection(&reads.lane_tools, request.served, connection.Name.parse(reads.configuration.provider.value.slice()).?, &reads.saved_tools)) |rejection| return .{ .rejected = rejection };
+            if (reads.switching) {
+                reads.lane_tools.requested = (try reads.host.checked()).requested;
+                if (configuration_admission.toolsRejection(&reads.lane_tools, request.served, connection.Name.parse(reads.configuration.provider.value.slice()).?, &reads.saved_tools)) |rejection| return .{ .rejected = rejection };
+            }
             if (reads.configuration.loaded_tools.state != .value) return finishValidation(request, reads);
             reads.step.validating.tools = &reads.saved_tools;
             return loadedNames(a, request, reads);
@@ -1146,12 +1149,29 @@ fn validateLane(a: anytype, request: *const Request, reads: *ConfigurationReads)
         .rejected => |rejection| return .{ .rejected = rejection },
         .basis => |basis| basis,
     };
+    if (basis == .created) {
+        next.provider = basis.created;
+        const name = next.provider.slice();
+        const choice = configuration_defaults.requestedEffort(configuration.reasoning_effort, preferences(request.configuration));
+        next.codec = request.served.protocols(name).creation(configuration.model.value.slice(), choice) orelse return .{ .rejected = .connection_unserved };
+    }
     if (request.configuration.app_tools.state == .value) if (try declareAppTools(request, reads)) |code| return .{ .rejected = code };
-    if (reads.apps.declaration) |*declared| if (reads.host.checkDeclaration(a, declared.records)) {
+    var checking: []const tool_defs.Record = if (reads.apps.declaration) |declared| declared.records else &.{};
+    if (tool_defs.requiredRead(next.codec)) |record| {
+        for ([_]*const command_input.ToolsField{ configuration.tools, configuration.loaded_tools }) |field| {
+            var names = field.iterator();
+            while (names.next()) |name| if (codecs.reservedName(next.codec, name)) return .{ .rejected = .model_not_allowed };
+        }
+        for (checking) |app| if (codecs.reservedName(next.codec, app.name)) return .{ .rejected = .app_tool_host_clash };
+        if (creating or checking.len != 0 or configuration.tools.state == .value) {
+            checking = try std.mem.concat(request.declarations, tool_defs.Record, &.{ checking, record[0..1] });
+        }
+    }
+    if (checking.len != 0 and reads.host.checkDeclaration(a, checking)) {
         reads.step = .{ .validating = undefined };
         reads.step.validating.basis = basis;
         return .{ .round = .declaration_host };
-    };
+    }
     return afterDeclaration(a, request, reads, basis);
 }
 
@@ -1182,7 +1202,27 @@ fn afterDeclaration(a: anytype, request: *const Request, reads: *ConfigurationRe
         .can_read_images = @import("../../os/read_image_file.zig").available,
         .web_search = request.served.runsTool(provider.slice(), "web_search"),
     };
-    if (configuration_defaults.selectionToRead(creating, configuration.tools, configuration.model.value.slice(), v.tool_capabilities)) |selected| {
+    var offer = configuration_defaults.selectionToRead(creating, configuration.tools, configuration.model.value.slice(), v.tool_capabilities);
+    if (tool_defs.requiredRead(next.codec)) |record| {
+        const host = &reads.lane_tools;
+        var at: usize = 0;
+        while (at < host.records.len and std.mem.order(u8, host.records[at].name, record.name) == .lt) at += 1;
+        host.records = try std.mem.concat(request.declarations, tool_defs.Record, &.{ host.records[0..at], record[0..1], host.records[at..] });
+        host.digests = try std.mem.concat(request.declarations, [32]u8, &.{ host.digests[0..at], &.{tool_defs.recordDigest(record)}, host.digests[at..] });
+        if (offer) |selected| {
+            const required = try request.declarations.create(command_input.ToolsField);
+            required.* = selected.*;
+            required.insert(record.name) catch return .{ .rejected = .model_not_allowed };
+            offer = required;
+        }
+        if (configuration.loaded_tools.state == .value) {
+            const loaded = try request.declarations.create(command_input.ToolsField);
+            loaded.* = configuration.loaded_tools.*;
+            loaded.insert(record.name) catch return .{ .rejected = .model_not_allowed };
+            configuration.loaded_tools = loaded;
+        }
+    }
+    if (offer) |selected| {
         reads.tools = tool_set.Selection.of(&reads.lane_tools, selected, try request.declarations.create(tool_set.SelectionDetail));
         if (reads.tools) |*tools| tool_set.lookupSelection(a, tools);
     }
@@ -1201,7 +1241,7 @@ fn inheritedLoaded(names: *command_input.ToolsField, allowed: *const command_inp
 }
 
 fn toolResultImages(served: *const provider_route.Served, provider: connection.Name) bool {
-    return codecs.toolResultImages(served.codecOf(provider.slice()) orelse return false);
+    return codecs.toolResultImages(served.protocols(provider.slice()).configured orelse return false);
 }
 
 fn declaredLaneTools(host: *const tool_defs.HostToolSet, declaration: *const app_tools.Declaration) tool_defs.HostToolSet {
@@ -1242,7 +1282,7 @@ fn validateModel(a: anytype, request: *const Request, reads: *ConfigurationReads
     };
     const model = if (configuration.model.state == .value) configuration.model.value.slice() else next.model.slice();
     reads.compaction_choice_before = if (reads.compaction_choice.found == .found) reads.compaction_choice.row.default_derived else null;
-    const codec = if (current_configuration) |saved| saved.codec else request.served.codecOf(provider.slice());
+    const codec = next.codec;
     reads.defaults = configuration_defaults.resolve(v.model.facts(), .{
         .creating = creating,
         .parent = if (reads.inherits_parent) .{ .tools = reads.saved_tools.names.slice(), .apps = reads.parent_apps.slice(), .permission_mode = try permissionMode(reads.inherited.permission_mode) } else null,
@@ -1263,7 +1303,7 @@ fn validateModel(a: anytype, request: *const Request, reads: *ConfigurationReads
         reads.parent_failure = ParentFailure.from(failure);
         return .{ .rejected = reads.parent_failure.?.code };
     }
-    reads.configuration.tools = reads.defaults.tools;
+    reads.configuration.tools = if (reads.tools) |offer| offer.names else reads.defaults.tools;
     reads.configuration.loaded_tools = reads.defaults.loaded_tools;
     reads.configuration.permission_mode = &reads.defaults.permission_mode;
     reads.configuration.reasoning_effort = &reads.defaults.reasoning_effort;
@@ -1273,13 +1313,6 @@ fn validateModel(a: anytype, request: *const Request, reads: *ConfigurationReads
         return .{ .rejected = rejection };
     }
 
-    switch (v.basis) {
-        .created => |provider_value| {
-            next.provider = provider_value;
-            next.codec = request.served.codecOf(provider_value.slice()) orelse return .{ .rejected = .connection_unserved };
-        },
-        .saved => {},
-    }
     v.workspace_matches = switch (configuration_admission.workspaceCheck(creating, reads.inherits_parent, configuration.workspace.state, reads.found.get())) {
         .keep => null,
         .adopt_inherited => inherited: {
@@ -1317,6 +1350,7 @@ fn finishValidation(request: *const Request, reads: *ConfigurationReads) Validat
 
     if (request.session.len == 0) if (request.initial_skills) |captured| if (captured.* == .unavailable) return .{ .rejected = .skills_unavailable };
 
+    if (!request.served.protocols(next.provider.slice()).servesSaved(next.codec)) return .{ .rejected = .connection_wire_differs };
     if (!request.served.allowsModel(next.provider.slice(), next.model.slice())) return .{ .rejected = .model_not_allowed };
 
     reads.validated.content_actions = content_actions;
@@ -1615,6 +1649,11 @@ fn prepareCatalog(a: anytype, request: *const Request, faults: Faults, reads: *C
 
 fn appInsert(a: anytype, request: *const Request, faults: Faults, reads: *ConfigurationReads) !Applying {
     const apps = &reads.apps;
+    if (apps.phase == .required) {
+        try apps.saving.insert(a);
+        apps.phase = .declaring;
+        return applyContent(a, request, faults, reads);
+    }
     apps.set_id = try tool_set.insertAppToolSet(a, apps, request.declarations);
     apps.phase = .done;
     return applyContent(a, request, faults, reads);
@@ -1629,6 +1668,15 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
     const next = &reads.next;
     const content_actions = reads.validated.content_actions;
     if (reads.apps.phase == .idle) {
+        if (creating) if (tool_defs.requiredRead(next.codec)) |record| {
+            reads.apps.phase = .required;
+            reads.apps.saving = .{ .records = record[0..1] };
+            reads.apps.saving.lookup(a);
+            return .{ .round = .app_texts };
+        };
+        reads.apps.phase = .declaring;
+    }
+    if (reads.apps.phase == .declaring) {
         if (reads.apps.declaration) |*declaration| if (declaration.records.len != 0) {
             reads.apps.phase = .looking;
             reads.apps.digest = tool_set.toolSetDigest(&declaration.toolSet());
@@ -1683,10 +1731,10 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
         next.follow_defaults = omitted and (!reads.inherits_parent or reads.inherited.follow_defaults == true);
         next.discover_mcp = omitted and (!reads.inherits_parent or reads.inherited.discover_mcp == true);
         const tools = &(reads.tools orelse return error.CorruptStore);
-        next.tool_set_id = try tool_set.finishSelection(a, tools, request.tools.set_id, writes.app_set);
+        next.tool_set_id = try tool_set.finishSelection(a, tools, request.tools.set_id, writes.app_set, tool_defs.requiredRead(next.codec));
     }
     switch (writes.loaded) {
-        .select => |*loaded| next.loaded_tool_set_id = try tool_set.finishSelection(a, loaded, next.tool_set_id, if (next.follow_defaults == true) request.tools.set_id else writes.app_set),
+        .select => |*loaded| next.loaded_tool_set_id = try tool_set.finishSelection(a, loaded, next.tool_set_id, if (next.follow_defaults == true) request.tools.set_id else writes.app_set, null),
         .clear => next.loaded_tool_set_id = if (next.follow_defaults == true and request.configuration.loaded_tools.state == .value) next.tool_set_id else null,
         .keep => {},
     }
