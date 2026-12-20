@@ -11,6 +11,7 @@ from pathlib import Path
 import h2.connection
 import h2.errors
 import loop_cost
+import mixed_workload
 
 BENCH = loop_cost.PROFILES["bench"]
 
@@ -24,7 +25,7 @@ def run(engine="mysql", loop_s=4.0, server_ms=400.0, calls=100, **extra):
 
 
 def request(agent, outputs):
-    items = [{"role": "user", "content": [{"text": loop_cost.user_text(agent, 0)}]}]
+    items = [{"role": "user", "content": [{"text": mixed_workload.user_text(agent, 0)}]}]
     items += [{"type": "function_call_output", "output": "ok"}] * outputs
     return json.dumps({"input": items}).encode()
 
