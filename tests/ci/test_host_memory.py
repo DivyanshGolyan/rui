@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 
-from host_memory import (BUSY_BUDGET, COMPARABLE, FIXTURE_DESCRIPTORS, HEADLINE_AGENTS, HEADLINE_BUDGET,
+from host_memory import (COMPARABLE, FIXTURE_DESCRIPTORS, HEADLINE_AGENTS, HEADLINE_BUDGET,
                          MIN_RAMP_RUNS, MIXED_ROW, PER_AGENT_BUDGET, RAMP_FROM, RAMP_RUNS, RAMP_TO, RUNS, Ramp, Readings,
                          SCENARIOS, raise_descriptor_limit, ramp_runs, restored_process_state, summary, verdict)
 
@@ -16,7 +16,8 @@ MACHINE = {"image": "ubuntu24 20261101.1", "cpu": "Example CPU @ 2.10GHz", "kern
 BUDGET_KIB = (RAMP_TO - RAMP_FROM) * PER_AGENT_BUDGET // 1024
 BASE = 3_000
 HEADLINE_KIB = HEADLINE_BUDGET // 1024
-BUSY_KIB = BUSY_BUDGET // 1024
+TEST_BUSY_BUDGET = 12_000_000
+BUSY_KIB = TEST_BUSY_BUDGET // 1024
 BUSY_WITHIN = [10_000] * RUNS
 
 HOST_REFUSAL = ("rui: Host cannot start: descriptor soft limit 64 is below the minimum intake requirement 4,311 "
@@ -143,7 +144,7 @@ class BusyVerdictTest(unittest.TestCase):
         )
         for name, ramps, busy_runs, passes, fragment in cases:
             with self.subTest(case=name):
-                judged = verdict(ramps, busy_runs)
+                judged = verdict(ramps, busy_runs, busy_budget=TEST_BUSY_BUDGET)
                 self.assertEqual(judged.within, passes)
                 self.assertIn(fragment, judged.line)
                 self.assertTrue(judged.line.startswith("Host memory gate " + ("passed" if passes else "failed")), judged.line)
