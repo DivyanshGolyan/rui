@@ -392,6 +392,17 @@ pub const Store = struct {
         return transition.apply(lane, model_facts_domain.Save, .{ .entries = entries, .etag = etag }, .{});
     }
 
+    pub fn applySet(self: *Store, comptime T: type, set_lanes: []const *Lane, inputs: []const T.Input, ts: []T, runs: []transition.Run(T), faults: Faults, answers: []transition.Run(T).Answer) void {
+        const n = inputs.len;
+        std.debug.assert(n >= 1 and n <= Queue.set_max and set_lanes.len == n and ts.len == n and runs.len == n and answers.len == n);
+        var set: [Queue.set_max]Queue.SetItem = undefined;
+        for (runs, set_lanes, inputs, ts, set[0..n]) |*run, lane, *input, *t, *slot| slot.* = run.setItem(lane, t, input, faults);
+        self.queue().writeSet(set[0..n], transition.Run(T).driveSet);
+        for (runs, set[0..n], answers) |*run, slot, *answer| {
+            answer.* = if (slot.completion.lost()) Queue.lostAnswer(transition.Run(T).Answer, run.answer) else run.answer;
+        }
+    }
+
     pub fn readModelCatalog(self: *Store, arena: std.mem.Allocator) ![]const model_catalog.Entry {
         return self.queue().run(readModelCatalogHeld, self.bind(), .{arena});
     }
@@ -4807,10 +4818,12 @@ pub fn workspaceDigest(workspace: []const u8) [32]u8 {
 
 pub fn untouchedForTesting(lane: *Lane) ?change_ring.Id {
     if (!@import("builtin").is_test) @compileError("test-only check");
-    if (lane.shard.touched.everything) return null;
+    var touched: change_ring.Touched = .{};
+    for (lane.host.lanes()) |*other| touched.merge(&other.shard.touched);
+    if (touched.everything) return null;
     return switch (lane.engine) {
-        .sqlite => |*s| s.untouchedForTesting(&lane.shard.touched),
-        .mysql => |*m| m.untouchedForTesting(&lane.shard.touched),
+        .sqlite => |*s| s.untouchedForTesting(&touched),
+        .mysql => |*m| m.untouchedForTesting(&touched),
     };
 }
 

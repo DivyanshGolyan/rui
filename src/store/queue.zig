@@ -58,7 +58,7 @@ pub const Queue = struct {
         rejected,
         accepted: ?Settlement,
 
-        fn lost(self: Completion) bool {
+        pub fn lost(self: Completion) bool {
             return self == .rejected or self.accepted == .failed;
         }
     };
@@ -120,6 +120,47 @@ pub const Queue = struct {
         return if (request.job.completion.lost()) lostAnswer(Answer(body), request.answer) else request.answer;
     }
 
+    pub const set_max = 16;
+
+    pub const SetItem = struct {
+        context: *anyopaque,
+        run: *anyopaque,
+        input: *const anyopaque,
+        began: bool = false,
+        begin: *const fn (*SetItem) bool,
+        end: *const fn (*SetItem) void,
+        rerun: *const fn (*SetItem) void,
+        completion: Completion = .rejected,
+    };
+
+    pub noinline fn writeSet(self: *Queue, items: []SetItem, drive: *const fn ([]SetItem) void) void {
+        const began = Measurement.begin(self.io);
+        defer Measurement.end(self.io, began);
+        std.debug.assert(items.len >= 1 and items.len <= set_max);
+        var job: Job = .{ .run = null, .own = true };
+        std.debug.assert(self.take(&job));
+        defer self.release();
+        const owner_only = self.ownerOnly();
+        owner_only.observed = !self.defers();
+        for (items, 0..) |*item, index| {
+            for (items[0..index]) |earlier| std.debug.assert(earlier.context != item.context);
+            self.batch.start(item.context);
+            self.batch.arm(item.context, true);
+            item.began = item.begin(item);
+        }
+        drive(items);
+        for (items) |*item| {
+            item.end(item);
+            item.completion = self.closeBatch(item.context, owner_only.observed, item, rerunItem);
+        }
+        owner_only.observed = false;
+    }
+
+    fn rerunItem(item: *anyopaque) void {
+        const set: *SetItem = @ptrCast(@alignCast(item));
+        set.rerun(set);
+    }
+
     pub noinline fn callHeld(self: *Queue, comptime body: anytype, context: Context(body), args: anytype) Answer(body) {
         const began = Measurement.begin(self.io);
         defer Measurement.end(self.io, began);
@@ -149,6 +190,17 @@ pub const Queue = struct {
 
     pub fn release(self: *Queue) void {
         self.drain(null);
+    }
+
+    fn closeBatch(self: *Queue, context: *anyopaque, observed: bool, replayed: *anyopaque, replay: *const fn (*anyopaque) void) Completion {
+        var ok = self.batch.finish(context, true);
+        self.batch.arm(context, false);
+        if (self.batch.recover(context)) {
+            self.batch.start(context);
+            replay(replayed);
+            ok = self.batch.finish(context, false);
+        }
+        return if (!ok) .rejected else .{ .accepted = if (observed) self.batch.settle(context, null) else null };
     }
 
     noinline fn drain(self: *Queue, own: ?*Job) void {
@@ -185,16 +237,7 @@ pub const Queue = struct {
             };
             if (context) |active| {
                 self.mutex.unlock(self.io);
-                var ok = self.batch.finish(active, true);
-                self.batch.arm(active, false);
-                if (self.batch.recover(active)) {
-                    batched = reversed(batched);
-                    self.batch.start(active);
-                    var at = batched;
-                    while (at) |job| : (at = job.next) job.run.?(job);
-                    ok = self.batch.finish(active, false);
-                }
-                const completion: Completion = if (!ok) .rejected else .{ .accepted = if (owner_only.observed) self.batch.settle(active, null) else null };
+                const completion = self.closeBatch(active, owner_only.observed, @ptrCast(&batched), replayJobs);
                 owner_only.observed = false;
                 answerBatch(self.io, batched, completion);
                 batched = null;
@@ -226,6 +269,13 @@ pub const Queue = struct {
         return result;
     }
 
+    fn replayJobs(list: *anyopaque) void {
+        const jobs: *?*Job = @ptrCast(@alignCast(list));
+        jobs.* = reversed(jobs.*);
+        var at = jobs.*;
+        while (at) |job| : (at = job.next) job.run.?(job);
+    }
+
     fn pop(self: *Queue) void {
         const job = self.head.?;
         self.head = job.next;
@@ -241,7 +291,7 @@ pub const Queue = struct {
         }
     }
 
-    fn lostAnswer(comptime T: type, answer: T) T {
+    pub fn lostAnswer(comptime T: type, answer: T) T {
         return switch (@typeInfo(T)) {
             .error_union => |info| if (answer) |payload|
                 (if (comptime isReply(info.payload)) lostAnswer(info.payload, payload) else error.StoreFenced)

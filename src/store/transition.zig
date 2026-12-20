@@ -11,6 +11,7 @@ const rsql = @import("rsql.zig");
 const metrics = @import("engine/mysql_metrics.zig");
 const engine = @import("engine.zig");
 const creation = @import("domain/creation.zig");
+const Queue = @import("queue.zig").Queue;
 
 pub const Kind = round_order.Kind;
 pub const Path = store_access.Path;
@@ -471,6 +472,7 @@ pub fn Run(comptime T: type) type {
     return struct {
         const Self = @This();
         pub const Error = ErrorsOf(T.step) || T.rounds.Error || store_access.Failure || GuardsOf(T) || Commits || Declines;
+        pub const Answer = (Error || error{ StoreFenced, CanonicalRollbackFailed })!T.Result;
 
         const Window = struct { at: T.rounds.At, content_id: u64, offset: u64, destination: []u8 };
         const Waiting = union(enum) {
@@ -507,6 +509,7 @@ pub fn Run(comptime T: type) type {
         survey: if (T.commit != .none) store_core.SurveyPass else void,
         trips: if (store_core.metrics_enabled) metrics.Sample else void,
         delay: Delay,
+        answer: Answer = undefined,
 
         pub fn start(r: *Self, entry: *const store_core.Entry, t: *T, faults: Faults) void {
             r.* = .{
@@ -557,6 +560,52 @@ pub fn Run(comptime T: type) type {
             if (comptime @hasDecl(T, "deinit")) r.t.deinit();
             r.entry.release();
             return outcome;
+        }
+
+        pub fn setItem(r: *Self, target: *store_core.Lane, t: *T, input: *const T.Input, faults: Faults) Queue.SetItem {
+            t.* = .{ .input = input.* };
+            r.t = t;
+            r.core.faults = faults;
+            const Hooks = struct {
+                fn enter(item: *Queue.SetItem) bool {
+                    const self: *Self = @ptrCast(@alignCast(item.run));
+                    const lane: *store_core.Lane = @ptrCast(@alignCast(item.context));
+                    const item_t = self.t;
+                    const item_faults = self.core.faults;
+                    self.enter(lane, item_t, item_faults) catch |err| {
+                        self.answer = err;
+                        return false;
+                    };
+                    return true;
+                }
+
+                fn end(item: *Queue.SetItem) void {
+                    const self: *Self = @ptrCast(@alignCast(item.run));
+                    if (item.began) self.answer = self.leave(self.outcome);
+                }
+
+                fn rerun(item: *Queue.SetItem) void {
+                    const self: *Self = @ptrCast(@alignCast(item.run));
+                    const lane: *store_core.Lane = @ptrCast(@alignCast(item.context));
+                    const item_input: *const T.Input = @ptrCast(@alignCast(item.input));
+                    const item_faults = self.core.faults;
+                    self.answer = apply(lane, T, item_input.*, item_faults);
+                }
+            };
+            return .{ .context = target, .run = r, .input = input, .begin = &Hooks.enter, .end = &Hooks.end, .rerun = &Hooks.rerun };
+        }
+
+        pub fn driveSet(set: []Queue.SetItem) void {
+            comptime std.debug.assert(Queue.set_max <= engine.max_awaited);
+            var members: [Queue.set_max]engine.Member = undefined;
+            var count: usize = 0;
+            for (set) |slot| {
+                if (!slot.began) continue;
+                const self: *Self = @ptrCast(@alignCast(slot.run));
+                members[count] = self.member();
+                count += 1;
+            }
+            if (count != 0) engine.driveSet(members[0..count]);
         }
 
         pub fn member(r: *Self) engine.Member {

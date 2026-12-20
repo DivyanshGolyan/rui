@@ -1090,6 +1090,85 @@ test "L1 L15 a MySQL Store opens every compiled lane and closes them" {
     try reopened.close();
 }
 
+const session_head = rsql.Read(.{
+    .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ " FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1",
+    .Args = struct { session_ref: []const u8 },
+    .Row = struct { head: rsql.SessionHead },
+    .cardinality = .one,
+});
+
+const session_date = rsql.Write(.{
+    .sql = "UPDATE session SET label=label WHERE session_ref=@session(?1)",
+    .Args = struct { session: rsql.SessionHead },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.SessionDateGuard } },
+});
+
+const SessionDate = struct {
+    pub const rounds = transition.rounds(.{ .head = .{ .always, error.SessionDateRead } });
+    pub const round_budget = 2;
+    pub const commit: transition.Commit = .transaction;
+    pub const begin: ?rounds.At = null;
+    pub const Input = struct { session: []const u8 };
+    pub const Result = void;
+    pub const Ordinary = error{SessionDateGuard};
+    pub const Guards = error{SessionDateGuard};
+    pub const Declined = error{};
+
+    input: Input,
+    loaded: session_head.Result = undefined,
+
+    pub fn owner(t: *const SessionDate) transition.Owner {
+        return transition.ownerOf(t.input.session[0..change_ring.id_bytes]);
+    }
+
+    pub fn step(t: *SessionDate, r: *transition.Round(SessionDate), ran: ?rounds.At) !transition.Next(SessionDate) {
+        if (ran == null) {
+            r.read(session_head, .{ .session_ref = t.input.session }, &t.loaded);
+            return .{ .round = .head };
+        }
+        r.write(session_date, .{ .session = t.loaded.head });
+        return .commit;
+    }
+
+    pub fn committed(_: *const SessionDate) Result {}
+};
+
+test "store.mysql applySet commits one per-Session write per lane and reruns only the lane that lost its connection" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    if (!try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch unreachable;
+    const first = try testing.configureTestSessionHomedOn(&storage, 0, store_core.compiled_lanes, "set-lane-a");
+    const second = try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "set-lane-b");
+    const lane_a = storage.bindToRef(first.slice()[0..change_ring.id_bytes]);
+    const lane_b = storage.bindToRef(second.slice()[0..change_ring.id_bytes]);
+    try std.testing.expect(lane_a.index != lane_b.index);
+
+    const inputs = [_]SessionDate.Input{ .{ .session = first.slice() }, .{ .session = second.slice() } };
+    var dates: [2]SessionDate = undefined;
+    var runs: [2]transition.Run(SessionDate) = undefined;
+    var answers: [2]transition.Run(SessionDate).Answer = undefined;
+    storage.applySet(SessionDate, &.{ lane_a, lane_b }, &inputs, &dates, &runs, .{}, &answers);
+    try answers[0];
+    try answers[1];
+    try std.testing.expect(!storage.isFenced());
+
+    const state_a = engineOf(lane_a).mysql.state;
+    const state_b = engineOf(lane_b).mysql.state;
+    const before_a = state_a.testing_shape.reconnects;
+    const before_b = state_b.testing_shape.reconnects;
+    state_b.testing_drop = .before_commit;
+    storage.applySet(SessionDate, &.{ lane_a, lane_b }, &inputs, &dates, &runs, .{}, &answers);
+    try answers[0];
+    try answers[1];
+    try std.testing.expectEqual(before_b + 1, state_b.testing_shape.reconnects);
+    try std.testing.expectEqual(before_a, state_a.testing_shape.reconnects);
+    try std.testing.expect(!storage.isFenced());
+}
+
 fn rootU64(comptime fmt: []const u8, args: anytype) !u64 {
     var text: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer text.deinit();
