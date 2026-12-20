@@ -7,14 +7,19 @@ pub const Effect = enum { previous, next, close, redraw, none };
 pub const Viewer = struct {
     at: ?usize = null,
 
-    pub fn apply(self: *Viewer, count: usize, effect: Effect) void {
-        const at = self.shown(count) orelse return;
+    pub fn open(at: usize) Viewer {
+        return .{ .at = at };
+    }
+
+    pub fn apply(self: *Viewer, count: usize, effect: Effect) ?usize {
+        const at = self.shown(count) orelse return null;
         self.at = switch (effect) {
             .previous => at -| 1,
             .next => @min(at + 1, count - 1),
             .close => null,
             .redraw, .none => at,
         };
+        return if (self.at != at) self.at else null;
     }
 
     pub fn shown(self: *const Viewer, count: usize) ?usize {
@@ -73,12 +78,16 @@ pub const Viewport = struct {
     drawn: ?Geometry = null,
     drag: ?Point = null,
 
+    pub fn cancelDrag(self: *Viewport) void {
+        self.drag = null;
+    }
+
     pub fn scale(self: Viewport) f64 {
         return @exp2(number(self.ticks) / 8);
     }
 
     pub fn crop(self: *Viewport, g: Geometry) ?struct { x: Extent, y: Extent } {
-        if (!std.meta.eql(self.drawn, @as(?Geometry, g))) self.drag = null;
+        if (!std.meta.eql(self.drawn, @as(?Geometry, g))) self.cancelDrag();
         self.drawn = g;
         if (self.ticks == 0) return null;
         self.move(.{});
@@ -95,7 +104,7 @@ pub const Viewport = struct {
         if (self.drawn == null or self.ticks == ticks) return .none;
         const before = self.scale();
         self.ticks = ticks;
-        self.drag = null;
+        self.cancelDrag();
         const delta = 1 / before - 1 / self.scale();
         self.move(.{ .x = anchor.x * delta, .y = anchor.y * delta });
         return .redraw;
@@ -135,7 +144,7 @@ pub const Viewport = struct {
             self.drag = at;
             return .redraw;
         }
-        self.drag = null;
+        self.cancelDrag();
         if (col < g.x.inset or row < g.y.inset or col >= g.x.inset + g.x.room or row >= g.y.inset + g.y.room) return .none;
         switch (gesture) {
             .zoom_in => return self.zoom(@min(16, self.ticks + 1), at),
@@ -159,20 +168,20 @@ const square: Geometry = .{
 test "image viewer browses drafts at fit and never steps at a pan boundary" {
     var viewer: Viewer = .{ .at = 1 };
     var viewport: Viewport = .{};
-    for (0..3) |_| viewer.apply(3, viewport.key(.draft, .right));
+    for (0..3) |_| _ = viewer.apply(3, viewport.key(.draft, .right));
     try std.testing.expectEqual(2, viewer.shown(3).?);
     try std.testing.expectEqual(.none, viewport.key(.history, .left));
     _ = viewport.crop(square);
     for (0..8) |_| _ = viewport.key(.draft, .zoom_in);
     try std.testing.expectEqual(4.0, viewport.scale());
-    for (0..32) |_| viewer.apply(3, viewport.key(.draft, .left));
+    for (0..32) |_| _ = viewer.apply(3, viewport.key(.draft, .left));
     try std.testing.expectEqual(2, viewer.shown(3).?);
     try std.testing.expectEqual(0, viewport.crop(square).?.x.start);
     try std.testing.expectEqual(.redraw, viewport.key(.draft, .escape));
     try std.testing.expectEqual(1.0, viewport.scale());
-    for (0..4) |_| viewer.apply(3, viewport.key(.draft, .left));
+    for (0..4) |_| _ = viewer.apply(3, viewport.key(.draft, .left));
     try std.testing.expectEqual(0, viewer.shown(3).?);
-    viewer.apply(3, viewport.key(.draft, .escape));
+    _ = viewer.apply(3, viewport.key(.draft, .escape));
     try std.testing.expectEqual(null, viewer.shown(3));
 }
 

@@ -1071,7 +1071,7 @@ fn appCapture(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void
     const self: *Self = @ptrCast(@alignCast(raw));
     if (event == .mouse and event.mouse.type == .press) self.cancelReadingPosition();
     if (event == .focus_out) {
-        self.image_view.viewport.drag = null;
+        if (self.keptViewing()) |viewing| _ = self.image_view.handle(viewing, event);
         if (self.blurDraft()) ctx.redraw = true;
         if (self.cancelSelections(.interaction)) ctx.redraw = true;
         return;
@@ -1617,7 +1617,7 @@ fn imageRemoved(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
 fn removeImage(self: *Self, index: usize) void {
     self.notice.update(.withdraw);
     self.input.dropImage(index);
-    self.viewer.at = null;
+    self.viewer = .{};
 }
 
 fn wantedThumbnails(self: *Self) composer_thumbnails.Holding {
@@ -1688,10 +1688,10 @@ fn openViewer(self: *Self, ctx: *vxfw.EventContext, viewing: Viewing) void {
     switch (viewing) {
         .draft => |index| {
             self.history_viewing = null;
-            self.viewer.at = index;
+            self.viewer = image_viewer.Viewer.open(index);
         },
         .history => |opened| {
-            self.viewer.at = null;
+            self.viewer = .{};
             self.history_viewing = opened;
         },
     }
@@ -1727,22 +1727,10 @@ fn imageCover(raw: *anyopaque) ?vxfw.Widget {
 
 fn viewerEvent(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, viewing: Viewing) void {
     ctx.consumeEvent();
-    const effect = switch (event) {
-        .key_press => |press| blk: {
-            const key = tui_keys.viewerKey(keypress.classify(press)) orelse return;
-            break :blk self.image_view.viewport.key(viewing, key);
-        },
-        .mouse => |mouse| self.image_view.pointer(viewing, mouse),
-        else => return,
-    };
+    const effect = self.image_view.handle(viewing, event);
     if (effect == .none) return;
     switch (viewing) {
-        .draft => |at| {
-            self.viewer.apply(self.input.images().len, effect);
-            if (self.viewer.at) |next| {
-                if (next != at) self.presentDraftImage(next);
-            }
-        },
+        .draft => if (self.viewer.apply(self.input.images().len, effect)) |next| self.presentDraftImage(next),
         .history => if (effect == .close) {
             self.history_viewing = null;
         },
@@ -2678,6 +2666,11 @@ test "image viewer root sends SGR zoom and drag, shortcuts and keys to draft, se
         try Fixture.sgr(&ctx, frame, "\x1b[<0;40;12m");
         try std.testing.expect(viewer.viewport.center.x > before);
         try std.testing.expectEqual(null, viewer.viewport.drag);
+        const panned = viewer.viewport.center;
+        try Fixture.sgr(&ctx, frame, "\x1b[<0;46;12M");
+        try appCapture(&held.self, &ctx, .focus_out);
+        try Fixture.sgr(&ctx, frame, "\x1b[<32;40;12M");
+        try std.testing.expectEqual(panned, viewer.viewport.center);
         try Fixture.sgr(&ctx, frame, "\x1b[<1;40;12M");
         try std.testing.expectEqual(1.0, viewer.viewport.scale());
         try held.keys("+=-\x1b[C");

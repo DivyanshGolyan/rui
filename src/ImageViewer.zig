@@ -32,7 +32,20 @@ pub fn present(self: *Self, props: Props) void {
     }
 }
 
-pub fn pointer(self: *Self, shown: model.Shown, mouse: vaxis.Mouse) model.Effect {
+pub fn handle(self: *Self, shown: model.Shown, event: vxfw.Event) model.Effect {
+    switch (event) {
+        .key_press => |press| {
+            const key = @import("tui_keys.zig").viewerKey(@import("keypress.zig").classify(press)) orelse return .none;
+            return self.viewport.key(shown, key);
+        },
+        .mouse => |mouse| return self.pointer(shown, mouse),
+        .focus_out => self.viewport.cancelDrag(),
+        else => {},
+    }
+    return .none;
+}
+
+fn pointer(self: *Self, shown: model.Shown, mouse: vaxis.Mouse) model.Effect {
     const controls = self.controls orelse return .none;
     if (mouse.type == .press and mouse.button == .left) {
         for (std.enums.values(model.Key)) |key| {
