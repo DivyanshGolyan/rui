@@ -190,7 +190,7 @@ test "persistent reasoning is admitted only for a reviewed model on OpenAI's Res
     };
     for (std.enums.values(provider_name.Codec)) |codec| {
         const responses = switch (codec) {
-            .@"openai-responses/1", .@"openai-responses/2" => true,
+            .@"openai-responses/1", .@"openai-responses/2", .@"openai-client-clock/1", .@"openai-plan-clock/1" => true,
             .@"openai-responses/3", .@"open-responses/1", .@"anthropic-messages/1", .@"openai-chat-completions/1" => false,
         };
         try std.testing.expectEqual(responses, admitsReasoningEffort(facts, codec, "gpt-6.3-astra", .persistent));

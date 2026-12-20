@@ -248,6 +248,10 @@ test "a draft's test request is the codec's own request with one instruction, on
     for (std.enums.values(protocol.Codec)) |codec| {
         var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer out.deinit();
+        if (!connection.configurable(codec)) {
+            try std.testing.expectError(error.Declined, encodeRequest(codec, "model-a", &out.writer));
+            continue;
+        }
         try encodeRequest(codec, "model-a", &out.writer);
         const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{});
         defer parsed.deinit();

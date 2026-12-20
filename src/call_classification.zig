@@ -82,7 +82,7 @@ pub const CallFacts = struct {
 
     pub fn lineSource(self: *const CallFacts) LineSource {
         if (self.tool) |*tool| {
-            const runner = tool.runner();
+            const runner = records.runnerOf(tool);
             if (runner == .imported) return .{ .text = tool.name };
             if (runner.takesForeignArguments()) return if (self.invalid_json_arguments) .{ .text = tool.name } else .{ .description = tool.name };
         }
@@ -136,7 +136,7 @@ pub fn inspectCall(name_source: anytype, name_length: u64, arguments: anytype, o
     const tool = if (complete) offered.function(name[0..length]) else null;
     const removed = tool == null and complete and !provider and offered.wasWithdrawn(name[0..length]);
     var discard: Discard = .{};
-    const runner = if (tool) |*selected| selected.runner() else null;
+    const runner = if (tool) |*selected| records.runnerOf(selected) else null;
     return .{
         .tool = tool,
         .bash = if (named and (runner == null or runner == .bash)) try checkBashArguments(arguments) else null,

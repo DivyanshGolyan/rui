@@ -6,7 +6,13 @@ const transition = @import("../transition.zig");
 const rsql = @import("../rsql.zig");
 const mail = @import("../domain/mail.zig");
 const protocol = @import("../session_mail.zig");
+const wire_protocol = @import("../../protocol.zig");
 const ready = @import("../mail_ready.zig");
+const change_ring = @import("../../change_ring.zig");
+const store_slice = @import("../../store_slice.zig");
+const skills_domain = @import("../domain/skills.zig");
+const content_domain = @import("../domain/content.zig");
+const content_string = @import("../../content_string.zig");
 const Key = ready.Key;
 const count = testing.queryU64;
 const sender: protocol.Birth = .{ .ref = "aaaaaa".*, .id = 41 };
@@ -851,4 +857,121 @@ test "Session mail suspends a fresh Message across queue and packet limits and c
     try hop(&storage, session.slice(), session.slice(), &tree, false);
     try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM admission WHERE source_kind=2", .{}));
     try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
+}
+
+fn peerOnHome(storage: *Store, home: u8, lanes: u8, prefix: []const u8) !wire_protocol.Bounded(wire_protocol.max_session_bytes) {
+    var key: [64]u8 = undefined;
+    for (0..64) |index| {
+        const candidate = try fixtures.configurePeerSender(storage, try std.fmt.bufPrint(&key, "{s}-{d}", .{ prefix, index }));
+        try std.testing.expect(candidate.slice().len >= change_ring.id_bytes);
+        const id: change_ring.Id = candidate.slice()[0..change_ring.id_bytes].*;
+        if (store_slice.home(&id, lanes) == home) return candidate;
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn undelivered(storage: *Store) !u64 {
+    return count(storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{});
+}
+
+fn inboxCount(storage: *Store, ref: []const u8) !u64 {
+    return count(storage, "SELECT count(*) FROM session_inbox WHERE target_ref=?1", .{ref});
+}
+
+fn mailHomes(case: *testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const width: u8 = @intCast(storage.lanes().len);
+    const parent = try peerOnHome(&storage, 0, width, "parent");
+    const child = try testing.configureTestSessionHomedOn(&storage, if (width > 1) 1 else 0, width, "child");
+    try testing.attach(&storage, parent.slice(), child.slice());
+    try testing.answerTestTurn(&storage, &tmp, child.slice(), "answer-task", &.{.{ .encoded = "answer", .decoded = "answer" }});
+    const binding = try fixtures.proposeMessageAgent(&storage, &tmp, parent.slice(), child.slice(), "work");
+    const sent = try storage.sendAgentMessage(binding, child.slice(), .{});
+    try std.testing.expect(sent == .queued);
+    try std.testing.expectEqual(0, try inboxCount(&storage, child.slice()));
+    try std.testing.expectEqual(0, try inboxCount(&storage, parent.slice()));
+    try std.testing.expect(try undelivered(&storage) > 0);
+    try testing.drainPeerMail(&storage);
+    try std.testing.expectEqual(0, try undelivered(&storage));
+    const child_inbox = try inboxCount(&storage, child.slice());
+    const parent_inbox = try inboxCount(&storage, parent.slice());
+    try std.testing.expect(child_inbox + parent_inbox > 0);
+    try testing.drainPeerMail(&storage);
+    try std.testing.expectEqual(0, try undelivered(&storage));
+    try std.testing.expectEqual(child_inbox, try inboxCount(&storage, child.slice()));
+    try std.testing.expectEqual(parent_inbox, try inboxCount(&storage, parent.slice()));
+}
+
+test "L1 T07a mail between chats on different lanes is delivered once" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            try mailHomes(case);
+        }
+    }.run);
+}
+
+const Recorded = struct {
+    var parent: change_ring.Id = undefined;
+    var parent_calls: usize = 0;
+    var stored: usize = 0;
+    var workspace: usize = 0;
+    var reference: ?content_domain.ContentReference = null;
+};
+
+fn recordBinding(_: std.mem.Allocator, _: *Store, target: []const u8, binding: Store.MailBinding) anyerror!?skills_domain.MessageCapture {
+    if (!std.mem.eql(u8, target, &Recorded.parent)) return null;
+    Recorded.parent_calls += 1;
+    switch (binding) {
+        .workspace_only => Recorded.workspace += 1,
+        .stored => |reference| {
+            Recorded.stored += 1;
+            Recorded.reference = reference;
+        },
+    }
+    return null;
+}
+
+fn answerBindings(case: *testing.Case, cross: bool) !void {
+    Recorded.parent_calls = 0;
+    Recorded.stored = 0;
+    Recorded.workspace = 0;
+    Recorded.reference = null;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const width: u8 = @intCast(storage.lanes().len);
+    const parent = try peerOnHome(&storage, 0, width, "parent");
+    const child = try testing.configureTestSessionHomedOn(&storage, if (cross and width > 1) 1 else 0, width, "child");
+    try testing.attach(&storage, parent.slice(), child.slice());
+    try testing.answerTestTurn(&storage, &tmp, child.slice(), "answer-task", &.{.{ .encoded = "answer", .decoded = "answer" }});
+    Recorded.parent = parent.slice()[0..change_ring.id_bytes].*;
+    while (try storage.pollMail(recordBinding, .{})) {}
+    try std.testing.expect(Recorded.parent_calls > 0);
+    try std.testing.expectEqual(0, Recorded.workspace);
+    try std.testing.expectEqual(Recorded.parent_calls, Recorded.stored);
+    const reference = Recorded.reference orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(6, reference.length);
+    try std.testing.expectEqualSlices(u8, &content_string.digest("answer"), &reference.digest);
+}
+
+test "L1 T07a a child's answer on another lane reaches its parent's mail binder as stored content" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            try answerBindings(case, true);
+        }
+    }.run);
+}
+
+test "L1 T07a a child's answer on the same lane reaches its parent's mail binder as stored content" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            try answerBindings(case, false);
+        }
+    }.run);
 }

@@ -126,6 +126,13 @@ pub const TestingPage = struct {
         };
     }
 
+    pub fn turnStart(self: *TestingPage) !u64 {
+        while (true) return self.page.turnStart() catch |err| {
+            try self.answer(err);
+            continue;
+        };
+    }
+
     pub fn prefixSeal(self: *TestingPage) !?historical_domain.PrefixSeal {
         while (true) return self.page.prefixSeal() catch |err| {
             try self.answer(err);
@@ -1778,9 +1785,13 @@ pub fn configureTestSession(
     return reply.accepted.session;
 }
 
+pub fn homeDraws(count: u8) usize {
+    return 64 * @as(usize, count);
+}
+
 pub fn configureTestSessionHomedOn(storage: *Store, home: u8, count: u8, prefix: []const u8) !protocol.Bounded(protocol.max_session_bytes) {
     var key: [64]u8 = undefined;
-    for (0..64) |index| {
+    for (0..homeDraws(count)) |index| {
         const candidate = try configureTestSession(storage, try std.fmt.bufPrint(&key, "{s}-{d}", .{ prefix, index }));
         const id: change_ring.Id = candidate.slice()[0..change_ring.id_bytes].*;
         if (store_slice.home(&id, count) == home) return candidate;
