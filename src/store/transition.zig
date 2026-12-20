@@ -9,6 +9,7 @@ const ContentCopy = @import("domain/content.zig").ContentCopy;
 const Faults = store_core.Faults;
 const rsql = @import("rsql.zig");
 const metrics = @import("engine/mysql_metrics.zig");
+const engine = @import("engine.zig");
 const creation = @import("domain/creation.zig");
 
 pub const Kind = round_order.Kind;
@@ -496,11 +497,12 @@ pub fn Run(comptime T: type) type {
         };
 
         t: *T,
+        entry: store_core.Entry = undefined,
         core: State,
         reader: Reader,
         waiting: Waiting,
         cleanup: if (T.commit != .none) store_access.Abandon else void = undefined,
-        outcome: if (T.commit != .none) Error!T.Result else void = undefined,
+        outcome: Error!T.Result = undefined,
         decline: if (T.commit != .none) ?T.Declined else void = if (T.commit != .none) null else {},
         survey: if (T.commit != .none) store_core.SurveyPass else void,
         trips: if (store_core.metrics_enabled) metrics.Sample else void,
@@ -541,6 +543,55 @@ pub fn Run(comptime T: type) type {
             };
             if (T.commit != .none) r.core.writer.deinit();
             if (has_reader) r.reader.deinit();
+        }
+
+        pub fn enter(r: *Self, lane: *store_core.Lane, t: *T, faults: Faults) error{StoreFenced}!void {
+            const entry = try store_core.enter(lane, .fromControl(faults.control_trace));
+            r.start(&entry, t, faults);
+            r.entry = entry;
+        }
+
+        pub fn leave(r: *Self, result: Error!T.Result) (Error || error{CanonicalRollbackFailed})!T.Result {
+            r.deinit();
+            const outcome = r.entry.finishTransaction(T.Ordinary, r.core.faults, result);
+            if (comptime @hasDecl(T, "deinit")) r.t.deinit();
+            r.entry.release();
+            return outcome;
+        }
+
+        pub fn member(r: *Self) engine.Member {
+            const Adapter = struct {
+                fn advance(context: *anyopaque) bool {
+                    const self: *Self = @ptrCast(@alignCast(context));
+                    switch (self.advance()) {
+                        .pending => {
+                            if (builtin.is_test) Delay.note(Self);
+                            return false;
+                        },
+                        .done => |result| {
+                            self.outcome = result;
+                            return true;
+                        },
+                    }
+                }
+
+                fn answered(context: *anyopaque) bool {
+                    const self: *Self = @ptrCast(@alignCast(context));
+                    return self.answered();
+                }
+
+                fn awaitAnswer(context: *anyopaque) void {
+                    const self: *Self = @ptrCast(@alignCast(context));
+                    self.awaitAnswer();
+                }
+            };
+            return .{
+                .context = r,
+                .advance = &Adapter.advance,
+                .answered = &Adapter.answered,
+                .awaitAnswer = &Adapter.awaitAnswer,
+                .lane = &r.laneOf().engine,
+            };
         }
 
         pub fn advance(r: *Self) Progress(Error!T.Result) {
@@ -730,7 +781,7 @@ pub fn Run(comptime T: type) type {
             return .{ .done = result };
         }
 
-        fn laneOf(r: *Self) *Lane {
+        fn laneOf(r: *const Self) *Lane {
             return if (T.commit != .none) r.core.writer.lane else r.reader.lane;
         }
     };
@@ -748,11 +799,10 @@ fn declinedBy(comptime T: type, err: anyerror) ?T.Declined {
 }
 
 pub fn apply(lane: *store_core.Lane, comptime T: type, input: T.Input, faults: Faults) !T.Result {
-    const entry = try store_core.enter(lane, .fromControl(faults.control_trace));
-    defer entry.release();
     var t: T = .{ .input = input };
-    defer if (comptime @hasDecl(T, "deinit")) t.deinit();
-    return entry.finishTransaction(T.Ordinary, faults, run(&entry, T, &t, faults));
+    var r: Run(T) = undefined;
+    try r.enter(lane, &t, faults);
+    return r.leave(drive(Run(T).Error!T.Result, &r));
 }
 
 pub const cohort_max = @import("build_options").cohort_width;

@@ -266,7 +266,7 @@ test "Store entry points queue and fence only through canonical access" {
         _ = entries.next();
         while (entries.next()) |rest| : (entered += 1) {
             const body = rest[0 .. std.mem.indexOf(u8, rest, "\n    }\n") orelse rest.len];
-            try std.testing.expect(std.mem.indexOf(u8, body, "entry.finish") != null);
+            try std.testing.expect(std.mem.indexOf(u8, body, "entry.finish") != null or std.mem.indexOf(u8, body, ".leave" ++ "(") != null);
         }
     }
     try std.testing.expectEqual(@as(usize, 7), locks);
