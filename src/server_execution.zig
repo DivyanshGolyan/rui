@@ -3627,7 +3627,7 @@ const LaneBegin = union(enum) { idle, done, advance: LaneRound };
 
 fn advanceModelLanes(run: *Run, reactor: ?*provider.Reactor, workspace: *Workspace, byte_allowance: usize, item_allowance: usize) bool {
     if (run.auth_worker) |worker| {
-        if (advanceCredentialWork(run, reactor.?, worker, authenticatingRequest(run, workspace), &workspace.listings)) return true;
+        if (advanceCredentialWork(run, reactor.?, worker, .{ .lanes = workspace }, &workspace.listings)) return true;
         if (run.slots.count(.model_authenticating) != 0) return false;
     }
     var rounds: [store_module.max_lanes]LaneRound = undefined;
@@ -3647,7 +3647,7 @@ fn advanceModelLanes(run: *Run, reactor: ?*provider.Reactor, workspace: *Workspa
             },
         }
     }
-    advanceRounds(run, reactor, &workspace.listings, rounds[0..round_count]);
+    advanceRounds(run, reactor, .{ .lanes = workspace }, &workspace.listings, rounds[0..round_count]);
     return progress;
 }
 
@@ -3666,7 +3666,7 @@ fn advanceModelPreparation(
         .done => return true,
         .advance => |round| rounds[0] = round,
     }
-    advanceRounds(run, reactor, listings, &rounds);
+    advanceRounds(run, reactor, .{ .fixed = &preparation.request }, listings, &rounds);
     return true;
 }
 
@@ -3691,9 +3691,9 @@ fn beginLaneAdvance(run: *Run, lane: u8, preparation: *model_adapter.Preparation
     } };
 }
 
-fn advanceRounds(run: *Run, reactor: ?*provider.Reactor, listings: *listing_slot.ListingArray(ListingWork), rounds: []LaneRound) void {
+fn advanceRounds(run: *Run, reactor: ?*provider.Reactor, requests: Requests, listings: *listing_slot.ListingArray(ListingWork), rounds: []LaneRound) void {
     while (pagesNeeded(rounds)) readLanePages(run, rounds);
-    for (rounds) |round| finishLaneAdvance(run, reactor, listings, round);
+    for (rounds) |round| finishLaneAdvance(run, reactor, requests, listings, round);
 }
 
 fn pagesNeeded(rounds: []const LaneRound) bool {
@@ -3735,7 +3735,7 @@ fn readLanePages(run: *Run, rounds: []LaneRound) void {
     }
 }
 
-fn finishLaneAdvance(run: *Run, reactor: ?*provider.Reactor, listings: *listing_slot.ListingArray(ListingWork), round: LaneRound) void {
+fn finishLaneAdvance(run: *Run, reactor: ?*provider.Reactor, requests: Requests, listings: *listing_slot.ListingArray(ListingWork), round: LaneRound) void {
     const slot = round.slot;
     var owner = round.owner;
     const preparation = round.preparation;
@@ -3763,7 +3763,7 @@ fn finishLaneAdvance(run: *Run, reactor: ?*provider.Reactor, listings: *listing_
                 .authenticate => {
                     run.shared.probes.traceOperation("model_auth_start", owner.binding);
                     moveSlot(run, slot, .model_authenticating, .{ .owner = owner });
-                    _ = advanceCredentialWork(run, reactor.?, run.auth_worker.?, request, listings);
+                    _ = advanceCredentialWork(run, reactor.?, run.auth_worker.?, requests, listings);
                 },
                 .launch => launchPreparedRequest(run, reactor.?, slot, owner, request, null),
                 else => unreachable,
@@ -3775,13 +3775,19 @@ fn finishLaneAdvance(run: *Run, reactor: ?*provider.Reactor, listings: *listing_
 const AuthenticationClaim = struct { slot: *ExecutionSlot, active: *ModelAuthenticatingSlot };
 const RefreshClaim = struct { slot: *ExecutionSlot, active: *ModelRefreshingSlot };
 
-fn authenticatingRequest(run: *Run, workspace: *Workspace) ?*provider.PreparedRequest {
-    var authenticating = run.slots.each(.model_authenticating);
-    const slot = authenticating.next() orelse return null;
-    return &scratchOf(run, workspace, slot.model_authenticating.owner.binding).?.model_preparation.request;
-}
+const Requests = union(enum) {
+    lanes: *Workspace,
+    fixed: *provider.PreparedRequest,
 
-fn advanceCredentialWork(run: *Run, reactor: *provider.Reactor, worker: *AuthWorker, request: ?*provider.PreparedRequest, listings: *listing_slot.ListingArray(ListingWork)) bool {
+    fn of(self: Requests, run: *Run, claim: AuthenticationClaim) *provider.PreparedRequest {
+        return switch (self) {
+            .lanes => |workspace| &scratchOf(run, workspace, claim.active.owner.binding).?.model_preparation.request,
+            .fixed => |request| request,
+        };
+    }
+};
+
+fn advanceCredentialWork(run: *Run, reactor: *provider.Reactor, worker: *AuthWorker, requests: Requests, listings: *listing_slot.ListingArray(ListingWork)) bool {
     var queue: credential_queue.Queue(AuthenticationClaim, RefreshClaim) = .{};
     var authenticating = run.slots.each(.model_authenticating);
     while (authenticating.next()) |slot| {
@@ -3796,12 +3802,12 @@ fn advanceCredentialWork(run: *Run, reactor: *provider.Reactor, worker: *AuthWor
     for (&listings.values, listing_slot.ListingSlot.all) |*work, kind| queue.offerListing(kind, work.auth);
     switch (queue.step(worker.idle())) {
         .wait => return false,
-        .take_authentication => |claim| return advanceAuthentication(run, reactor, claim, request.?),
+        .take_authentication => |claim| return advanceAuthentication(run, reactor, claim, requests.of(run, claim)),
         .take_refresh => |claim| return advanceRefresh(run, reactor, claim),
         .take_listing => |kind| return advanceListingAuthentication(run, reactor, worker, kind, listings.getPtr(kind)),
         .request_sign_in => |claim| {
             claim.active.requested = true;
-            worker.request(run.settings.providers.get(request.?.provider).?.credential.signIn().?);
+            worker.request(run.settings.providers.get(requests.of(run, claim).provider).?.credential.signIn().?);
         },
         .request_refresh => |claim| {
             claim.active.requested = true;
@@ -3812,7 +3818,7 @@ fn advanceCredentialWork(run: *Run, reactor: *provider.Reactor, worker: *AuthWor
             worker.request(slotConnection(run, kind).?.served.credential.signIn().?);
         },
         .abandon_authentication => |claim| {
-            request.?.deinit(run.shared.io, run.scratch_budget.?);
+            requests.of(run, claim).deinit(run.shared.io, run.scratch_budget.?);
             finishCustodyNow(run, claim.slot);
         },
         .abandon_refresh => |claim| finishCustodyNow(run, claim.slot),
@@ -5180,7 +5186,7 @@ test "definite signed-out model authentication and refresh clear usage even afte
                     .headers = .{ .count = 0 },
                 };
                 var listings: listing_slot.ListingArray(ListingWork) = .initFill(.{ .fetch = undefined, .credential = null, .response = null });
-                try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
+                try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
                 const expected: ConnectionUsage.Fact = if (err == error.SignedOut) .{} else before;
                 try std.testing.expectEqualDeep(expected, host.usage.fact(names[0]));
                 recordUsage(&run, names[0], epoch, .of("ada@example.com"), body, &scratch);
@@ -5292,25 +5298,25 @@ test "a leased model list waits behind every model slot, and its lease always go
     startListings(&run, &reactor, &listings, false);
     try std.testing.expectEqual(@as(?u64, initial_generation), work.generation);
     try std.testing.expect(work.auth == .waiting and !reactor.listingPending());
-    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
+    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
     try std.testing.expect(run.slots.at(0).model_authenticating.requested and work.auth == .waiting);
     try std.testing.expectEqual(device_source, worker.state.requested.acquire);
-    try std.testing.expect(!advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
+    try std.testing.expect(!advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
     try std.testing.expect(work.auth == .waiting);
     worker.state = .idle;
     run.slots.set(run.slots.at(0), .free);
-    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
+    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
     try std.testing.expect(work.auth == .requested);
     try std.testing.expectEqual(plan_source, worker.state.requested.acquire);
     run.slots.set(run.slots.at(0), waiting);
-    try std.testing.expect(!advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
+    try std.testing.expect(!advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
     try std.testing.expect(!run.slots.at(0).model_authenticating.requested);
     worker.state = .{ .failed = .{ .err = error.SignedOut } };
     try std.testing.expect(host.model_lists.live.get(chatgpt).? == .pending);
-    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
+    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
     try std.testing.expect(work.auth == .none and worker.state == .idle and !reactor.listingPending());
     try std.testing.expect(host.model_lists.live.get(chatgpt).? == .catalog_fallback);
-    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
+    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
     try std.testing.expect(run.slots.at(0).model_authenticating.requested);
     worker.state = .idle;
     run.slots.set(run.slots.at(0), .free);
@@ -5318,10 +5324,10 @@ test "a leased model list waits behind every model slot, and its lease always go
     _ = host.model_lists.request(chatgpt);
     _ = host.model_lists.takeWork();
     startListings(&run, &reactor, &listings, false);
-    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
+    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
     try credentials.leaseInto(path, &worker.credential, scratch);
     worker.state = .ready;
-    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
+    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
     try std.testing.expect(worker.state == .idle and work.auth == .none);
     try std.testing.expect(reactor.listings.get(kind) != null and work.credential != null);
     try std.testing.expect(host.model_lists.live.get(chatgpt).? == .catalog_fallback);
@@ -5334,10 +5340,10 @@ test "a leased model list waits behind every model slot, and its lease always go
     _ = host.model_lists.request(chatgpt);
     _ = host.model_lists.takeWork();
     startListings(&run, &reactor, &listings, false);
-    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
+    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
     try credentials.leaseInto(path, &worker.credential, scratch);
     worker.state = .ready;
-    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
+    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
     try std.testing.expect(worker.state == .idle and work.auth == .none and !reactor.listingPending());
     try std.testing.expect(work.credential == null and work.response == null);
     try std.testing.expect(host.model_lists.live.get(chatgpt).? == .catalog_fallback);
@@ -5388,11 +5394,11 @@ test "credential work frees a cancelled claim once the worker is idle and routes
     };
     run.slots.set(slot, .{ .model_authenticating = .{ .owner = .{ .token = token, .binding = binding }, .cancelled = true } });
     worker.state = .in_use;
-    try std.testing.expect(!advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
+    try std.testing.expect(!advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
     try std.testing.expect(slot.* == .model_authenticating);
     try std.testing.expectEqual(@as(u64, 4), host.scratch_used.load(.acquire));
     worker.state = .idle;
-    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
+    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
     try std.testing.expect(slot.* == .free and worker.state == .idle);
     try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
@@ -5400,21 +5406,72 @@ test "credential work frees a cancelled claim once the worker is idle and routes
     const refreshing = execution_state.custody.reserve().?;
     const refreshing_binding = try execution_state.custody.attach(refreshing, &permits[1]);
     run.slots.set(slot, .{ .model_refreshing = .{ .owner = .{ .token = refreshing, .binding = refreshing_binding }, .refresh = refresh, .request_id = .{} } });
-    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
+    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
     try std.testing.expect(slot.model_refreshing.requested);
     try std.testing.expectEqualDeep(refresh, worker.state.requested.refresh);
     slot.model_refreshing.cancelled = true;
     worker.state = .{ .refreshed = .{ .changed = true } };
-    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
+    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
     try std.testing.expect(slot.* == .free and worker.state == .idle);
     try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
 
     const abandoned = execution_state.custody.reserve().?;
     const abandoned_binding = try execution_state.custody.attach(abandoned, &permits[2]);
     run.slots.set(slot, .{ .model_refreshing = .{ .owner = .{ .token = abandoned, .binding = abandoned_binding }, .refresh = refresh, .request_id = .{}, .cancelled = true } });
-    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, &request, &listings));
+    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
     try std.testing.expect(slot.* == .free and worker.state == .idle);
     try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
+}
+
+test "each authentication claim signs with its own lane's request" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const mapped = try pages.Mapped(Workspace).map();
+    defer mapped.unmap();
+    const workspace = mapped.value;
+    defer workspace.extra.unmapAll();
+    var records: [2]execution.CustodyRecord = @splat(.{});
+    var host = Fixture{
+        .io = io,
+        .allocator = std.testing.allocator,
+        .lease = undefined,
+        .store = undefined,
+    };
+    var host_parts: TestParts = undefined;
+    host_parts.attach(&host, undefined);
+    var execution_state: execution_owner.Execution = undefined;
+    execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
+    var worker = AuthWorker{ .io = io };
+    var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .custody = &execution_state.custody, .auth_worker = &worker, .lane_count = 2 };
+
+    var lane_sessions: [2]?change_ring.Id = .{ null, null };
+    var counter: u16 = 0;
+    while (lane_sessions[0] == null or lane_sessions[1] == null) : (counter += 1) {
+        const candidate: change_ring.Id = .{ 'a', 'b', 'c', 'd', @truncate(counter >> 8), @truncate(counter) };
+        const lane = store_slice.home(&candidate, 2);
+        lane_sessions[lane] = lane_sessions[lane] orelse candidate;
+    }
+    var permits: [2]store_module.DispatchPermit = .{
+        .{ .binding = .{ .session = lane_sessions[0].?, .turn_id = 7, .operation_id = 19, .attempt_ordinal = 3 } },
+        .{ .binding = .{ .session = lane_sessions[1].?, .turn_id = 7, .operation_id = 19, .attempt_ordinal = 3 } },
+    };
+    const first_token = execution_state.custody.reserve().?;
+    const first = try execution_state.custody.attach(first_token, &permits[0]);
+    const second_token = execution_state.custody.reserve().?;
+    const second = try execution_state.custody.attach(second_token, &permits[1]);
+    var slot_entries: [2]SlotTable.Entry = undefined;
+    run.slots = testSlots(&slot_entries, &.{
+        .{ .model_authenticating = .{ .owner = .{ .token = first_token, .binding = first } } },
+        .{ .model_authenticating = .{ .owner = .{ .token = second_token, .binding = second } } },
+    });
+
+    const requests: Requests = .{ .lanes = workspace };
+    const first_slot = run.slots.at(0);
+    const second_slot = run.slots.at(1);
+    const first_claim: AuthenticationClaim = .{ .slot = first_slot, .active = &first_slot.model_authenticating };
+    const second_claim: AuthenticationClaim = .{ .slot = second_slot, .active = &second_slot.model_authenticating };
+    try std.testing.expect(requests.of(&run, first_claim) == &workspace.lane0.model_preparation.request);
+    try std.testing.expect(requests.of(&run, second_claim) == &laneScratch(workspace, 1, false).?.model_preparation.request);
+    try std.testing.expect(requests.of(&run, second_claim) != &workspace.lane0.model_preparation.request);
 }
 
 test "authentication worker answers each job with that job's result" {
