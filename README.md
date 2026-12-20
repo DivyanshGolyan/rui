@@ -42,7 +42,7 @@ The [TypeScript guide](docs/integrating-rui.md) covers tools, MCP servers and My
 
 pi, the Codex SDK and the Claude Agent SDK run each agent inside your application or start a process per agent.
 Rui runs every agent in one shared process and saves each step, so each agent costs a few kilobytes and a crash loses no work.
-One process on SQLite kept 2,000 agents on schedule in 16 MB; [the memory page](docs/memory.md#past-1000-agents) has the run, and the same one on MySQL.
+With 2,000 agents it takes 16 MB.
 If Rui stops in the middle of a command, it reports that the command may have run and never runs it again by itself.
 
 ## Use it in your terminal
