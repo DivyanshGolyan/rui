@@ -190,6 +190,11 @@ pub const Store = struct {
         return self.bindTo(session[0..change_ring.id_bytes]);
     }
 
+    pub fn bindRoot(self: *const Store, key: []const u8) *Lane {
+        const owned_lanes = self.lanes();
+        return &owned_lanes[store_slice.homeOfKey(key, @intCast(owned_lanes.len))];
+    }
+
     pub fn testingLane(self: *Store) *Lane {
         comptime std.debug.assert(@import("builtin").is_test);
         return self.bind();
@@ -1042,7 +1047,11 @@ pub const Store = struct {
     }
 
     pub fn commandExists(self: *Store, key: []const u8) !bool {
-        return self.queue().run(commandExistsHeld, self.bind(), .{ key, null, null });
+        return self.queue().run(commandExistsHeld, self.bindRoot(key), .{ key, null, null });
+    }
+
+    pub fn commandExistsFor(self: *Store, key: []const u8, session: []const u8) !bool {
+        return self.queue().run(commandExistsHeld, if (session.len == 0) self.bindRoot(key) else self.bindToRef(session), .{ key, null, null });
     }
 
     fn commandExistsHeld(lane: *Lane, key: []const u8, parent: ?[]const u8, workspace: ?*Bounded(workspace_path.max_bytes)) !bool {
@@ -4985,6 +4994,16 @@ test "L1 S7a a ticket set is lost over redone over pending over durable" {
     const order = [_]TicketState{ .durable, .pending, .redone, .lost };
     for (order, 0..) |acc, a| for (order, 0..) |next, b|
         try std.testing.expectEqual(order[@max(a, b)], foldTicketState(acc, next));
+}
+
+test "L1 S7f a root command key and its explicit target bind where creation homes them" {
+    var storage: Store = undefined;
+    try storage.initKindForTesting(std.testing.io, .sqlite);
+    defer storage.deinitKindForTesting();
+    const lanes = storage.lanes();
+    try std.testing.expectEqual(&lanes[store_slice.homeOfKey("root-key", @intCast(lanes.len))], storage.bindRoot("root-key"));
+    const session: change_ring.Id = "s7fone".*;
+    try std.testing.expectEqual(storage.bindTo(&session), storage.bindToRef(&session));
 }
 
 test "L1 W2a eligible answers each request from a trusted and current lane's ready set" {
