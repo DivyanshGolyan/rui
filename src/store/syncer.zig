@@ -24,6 +24,12 @@ pub const Syncer = struct {
     wal: std.posix.fd_t = -1,
     thread: ?std.Thread = null,
     testing_fault: if (builtin.is_test) std.atomic.Value(bool) else void = if (builtin.is_test) .init(false) else {},
+    testing_stall: if (builtin.is_test) ?*Stall else void = if (builtin.is_test) null else {},
+
+    pub const Stall = struct {
+        waiting: std.Io.Event = .unset,
+        open: std.Io.Event = .unset,
+    };
 
     const Shared = struct {
         watched: [cohort_max]Watched = @splat(.{}),
@@ -118,6 +124,7 @@ pub const Syncer = struct {
             if (givenUp(shared, ticket)) return .given_up;
             if (self.durable(ticket)) return .durable;
             if (shared.failed) return .pending;
+            if (builtin.is_test) if (self.testing_stall) |stall| stall.waiting.set(self.io);
             self.shared.wait(self.io, &self.synced);
         }
     }
@@ -212,6 +219,7 @@ pub const Syncer = struct {
                 if (shared.failed or shared.requested == self.done.raw) return;
                 break :blk .{ shared.requested, shared.requested_generation };
             };
+            if (builtin.is_test) if (self.testing_stall) |stall| stall.open.waitUncancelable(self.io);
             const synced = if (builtin.is_test and self.testing_fault.load(.acquire)) error.SyncFailed else os.syncData(self.wal);
             if (synced) {
                 self.land(ticket, generation);
@@ -630,11 +638,8 @@ const Waiter = struct {
 };
 
 fn awaitReturn(returned: *const std.atomic.Value(bool)) bool {
-    for (0..200_000) |_| {
-        if (returned.load(.acquire)) return true;
-        std.Thread.yield() catch {};
-    }
-    return returned.load(.acquire);
+    poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(10)), returned, poll.isSet) catch return false;
+    return true;
 }
 
 test "waitState returns durable once the helper thread lands a ticket a thread is waiting on" {

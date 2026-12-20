@@ -849,9 +849,43 @@ pub const Store = struct {
         _ = try self.durableTicket();
     }
 
+    const SettleAsk = struct {
+        proofs: [Queue.set_max]Queue.Proof = undefined,
+        count: usize = 0,
+    };
+
     pub fn settle(self: *Store) error{StoreFenced}!void {
-        if (!self.queue().owned()) return self.queue().run(settleAllHeld, self.bind(), .{CommitCause.settle});
-        return settleAllHeld(self.bind(), .settle);
+        if (self.queue().owned()) return settleAllHeld(self.bind(), .settle);
+        const asked = self.queue().runBody(requestAllHeld, self.bind(), .{CommitCause.settle});
+        return waitAsked(self, &asked);
+    }
+
+    fn requestAllHeld(first: *Lane, cause: CommitCause) SettleAsk {
+        const self = first.host;
+        var asked: SettleAsk = .{};
+        for (self.lanes()) |*lane| {
+            const proof = requestObservation(lane, cause, null);
+            asked.proofs[asked.count] = proof;
+            asked.count += 1;
+            const fenced = switch (proof) {
+                .settled => |settlement| settlement != .durable,
+                .pending => false,
+            };
+            if (fenced and self.isFenced()) break;
+        }
+        return asked;
+    }
+
+    fn waitAsked(self: *Store, asked: *const SettleAsk) error{StoreFenced}!void {
+        var failure = false;
+        for (asked.proofs[0..asked.count], self.lanes()[0..asked.count]) |proof, *lane| {
+            const settlement = switch (proof) {
+                .settled => |settled| settled,
+                .pending => |serial| waitObservation(lane, serial),
+            };
+            if (settlement != .durable) failure = true;
+        }
+        if (failure) return error.StoreFenced;
     }
 
     fn settleDeferred(lane: *Lane) error{StoreFenced}!void {
@@ -893,6 +927,7 @@ pub const Store = struct {
     }
 
     fn waitObservation(lane: *Lane, serial: Serial) Queue.Settlement {
+        lane.host.queue().noteWait();
         return switch (lane.syncer.waitState(serial)) {
             .durable => .durable,
             .given_up, .pending => .failed,
@@ -915,7 +950,7 @@ pub const Store = struct {
     }
 
     pub fn finishRedo(self: *Store) error{StoreFenced}!void {
-        return self.queue().run(finishRedoHeld, self.bind(), .{});
+        return self.queue().runSettled(finishRedoHeld, self.bind(), .{});
     }
 
     fn finishRedoHeld(lane: *Lane) error{StoreFenced}!void {
@@ -932,7 +967,7 @@ pub const Store = struct {
     pub fn notePass(self: *Store, reactor: anytype) void {
         if (!metrics_enabled or self.kind() != .mysql) return;
         const model_completions = if (reactor) |r| r.finishedModelCount() else 0;
-        self.queue().run(notePassHeld, self.bind(), .{model_completions}) catch {};
+        self.queue().runSettled(notePassHeld, self.bind(), .{model_completions}) catch {};
     }
 
     fn notePassHeld(lane: *Lane, model_completions: usize) error{}!void {
@@ -949,11 +984,11 @@ pub const Store = struct {
     }
 
     pub fn closeGroup(self: *Store) error{StoreFenced}!void {
-        return self.queue().run(closeAllHeld, self.bind(), .{CommitCause.explicit_close});
+        return self.queue().runSettled(closeAllHeld, self.bind(), .{CommitCause.explicit_close});
     }
 
     pub fn closePass(self: *Store, reason: @import("../pass_end.zig").Reason) error{StoreFenced}!void {
-        return self.queue().run(closePassHeld, self.bind(), .{reason});
+        return self.queue().runSettled(closePassHeld, self.bind(), .{reason});
     }
 
     fn closePassHeld(lane: *Lane, reason: @import("../pass_end.zig").Reason) error{StoreFenced}!void {
@@ -1903,7 +1938,7 @@ pub const Store = struct {
     pub const RetryDeadlineRead = struct { generation: u64, next: ?u64 };
 
     pub fn publishRetryCrossings(self: *Store, from: u64, now: u64) !RetryDeadlineRead {
-        return self.queue().run(publishRetryCrossingsHeld, self.bind(), .{ from, now });
+        return self.queue().runSettled(publishRetryCrossingsHeld, self.bind(), .{ from, now });
     }
 
     fn publishRetryCrossingsHeld(lane: *Lane, from: u64, now: u64) !RetryDeadlineRead {
@@ -2105,7 +2140,7 @@ pub const Store = struct {
 
     fn markTurnServed(self: *Store, lane: *Lane) error{StoreFenced}!void {
         if (self.lanes().len == 1) return;
-        return self.queue().run(markTurnServedHeld, lane, .{});
+        return self.queue().runSettled(markTurnServedHeld, lane, .{});
     }
 
     fn markTurnServedHeld(lane: *Lane) error{}!void {
@@ -2770,7 +2805,7 @@ pub const Store = struct {
     }
 
     pub fn dispatchWork(self: *Store, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
-        return self.queue().run(surveyLanesHeld, self.bind(), .{ paused, capacity });
+        return self.queue().runSettled(surveyLanesHeld, self.bind(), .{ paused, capacity });
     }
 
     fn surveyLanesHeld(lane: *Lane, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
@@ -3334,7 +3369,7 @@ pub const Store = struct {
     }
 
     pub fn durableTicketWithTiming(self: *Store, timed: bool) error{StoreFenced}!TicketSet {
-        return self.queue().run(ticketsHeld, self.bind(), .{timed});
+        return self.queue().runSettled(ticketsHeld, self.bind(), .{timed});
     }
 
     fn ticketsHeld(first: *Lane, timed: bool) error{StoreFenced}!TicketSet {
@@ -3353,7 +3388,7 @@ pub const Store = struct {
     }
 
     pub fn durableTicketFor(self: *Store, session: *const change_ring.Id, timed: bool) error{StoreFenced}!Ticket {
-        return self.queue().run(durableTicketHeld, self.bindTo(session), .{timed});
+        return self.queue().runSettled(durableTicketHeld, self.bindTo(session), .{timed});
     }
 
     fn durableTicketHeld(lane: *Lane, timed: bool) error{StoreFenced}!Ticket {

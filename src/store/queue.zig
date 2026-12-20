@@ -38,6 +38,7 @@ pub const Queue = struct {
     deferring: std.atomic.Value(std.Thread.Id) = .init(0),
     owner_only: OwnerOnly = .{},
     batch: Batch,
+    owned_waits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 
     pub const OwnerOnly = struct {
         observed: bool = false,
@@ -109,9 +110,54 @@ pub const Queue = struct {
         defer Measurement.end(self.io, began);
         var job: Job = .{ .context = context, .run = null, .own = true };
         std.debug.assert(self.take(&job));
+        if (self.defers()) {
+            defer self.release();
+            return job.call(body, args);
+        }
+        const handle = job.context.?;
+        const proof = self.batch.request(handle, follow);
+        switch (proof) {
+            .settled => |settlement| if (settlement != .durable) {
+                self.release();
+                return error.StoreFenced;
+            },
+            .pending => {},
+        }
+        const answer = job.call(body, args);
+        self.release();
+        switch (proof) {
+            .settled => return answer,
+            .pending => |serial| {
+                std.debug.assert(!self.owned());
+                if (self.batch.wait(handle, serial) != .durable) return error.StoreFenced;
+                return answer;
+            },
+        }
+    }
+
+    pub noinline fn runSettled(self: *Queue, comptime body: anytype, context: Context(body), args: anytype) ReadAnswer(body) {
+        const began = Measurement.begin(self.io);
+        defer Measurement.end(self.io, began);
+        var job: Job = .{ .context = context, .run = null, .own = true };
+        std.debug.assert(self.take(&job));
         defer self.release();
-        if (!self.defers() and self.settleNow(job.context.?, follow) != .durable) return error.StoreFenced;
+        if (!self.defers() and self.settleNow(job.context.?, null) != .durable) return error.StoreFenced;
         return job.call(body, args);
+    }
+
+    pub noinline fn runBody(self: *Queue, comptime body: anytype, context: Context(body), args: anytype) Answer(body) {
+        const began = Measurement.begin(self.io);
+        defer Measurement.end(self.io, began);
+        var job: Job = .{ .context = context, .run = null, .own = true };
+        std.debug.assert(self.take(&job));
+        defer self.release();
+        return job.call(body, args);
+    }
+
+    pub fn noteWait(self: *Queue) void {
+        if (comptime builtin.is_test) {
+            if (self.owned()) self.owned_waits += 1;
+        }
     }
 
     pub noinline fn write(self: *Queue, comptime body: anytype, context: Context(body), args: anytype) Answer(body) {
@@ -456,6 +502,11 @@ const Probe = struct {
         if (mark == 'x') return error.Refused;
     }
 
+    fn read(self: *Probe, mark: u8) error{Refused}!u8 {
+        self.log[self.len.fetchAdd(1, .monotonic)] = mark;
+        return mark;
+    }
+
     fn other(self: *Probe, queue: *Queue, mark: u8, how: enum { run, write, held }) void {
         switch (how) {
             .run => queue.run(note, self, .{mark}) catch unreachable,
@@ -472,6 +523,10 @@ const Probe = struct {
             .read => queue.run(note, self, .{'q'}),
             .write => queue.write(note, self, .{'e'}),
         };
+    }
+
+    fn attemptRead(self: *Probe, queue: *Queue, answer: *error{ Refused, StoreFenced }!u8) void {
+        answer.* = queue.run(read, self, .{'r'});
     }
 
     fn logged(self: *Probe) []const u8 {
@@ -739,7 +794,7 @@ test "commits settle once someone outside the deferring thread hears them, and a
     const lost_read = try std.Thread.spawn(.{}, Probe.attempt, .{ &probe, &queue, .read, &read_answer });
     lost_read.join();
     try std.testing.expectError(error.StoreFenced, read_answer);
-    try std.testing.expectEqualStrings("aroohjde", probe.logged());
+    try std.testing.expectEqualStrings("aroohjdeq", probe.logged());
 }
 
 test "a committed write keeps its answer when a post-commit read fenced the Store" {
@@ -748,7 +803,7 @@ test "a committed write keeps its answer when a post-commit read fenced the Stor
     var probe: Probe = .{ .batches = .{ .settlement = .committed_but_fenced } };
     try queue.write(Probe.note, &probe, .{'w'});
     try std.testing.expectError(error.StoreFenced, queue.run(Probe.note, &probe, .{'r'}));
-    try std.testing.expectEqualStrings("w", probe.logged());
+    try std.testing.expectEqualStrings("wr", probe.logged());
 }
 
 test "a drain finishes each context before the next and retries only the lost pair" {
@@ -1074,4 +1129,62 @@ test "a writer waiting for its sync does not hold the queue, so a deferring writ
     writer.join();
     try writer_answer;
     try std.testing.expectEqualStrings("ed", probe.logged());
+}
+
+test "a read requests its sync under the queue, runs its body, and waits for the sync after release" {
+    const Row = struct {
+        deferring: bool = false,
+        settled_at_request: ?Queue.Settlement = null,
+        settlement: Queue.Settlement = .durable,
+        requests: u32 = 1,
+        waits: u32 = 1,
+        ran: []const u8 = "r",
+        fenced: bool = false,
+    };
+    const rows = [_]Row{
+        .{},
+        .{ .deferring = true, .requests = 0, .waits = 0 },
+        .{ .settled_at_request = .durable, .waits = 0 },
+        .{ .settled_at_request = .failed, .waits = 0, .ran = "", .fenced = true },
+        .{ .settled_at_request = .committed_but_fenced, .waits = 0, .ran = "", .fenced = true },
+        .{ .settlement = .failed, .fenced = true },
+    };
+    for (rows) |row| {
+        var queue: Queue = .init(std.testing.io, Batches.hooks);
+        queue.opened();
+        var probe: Probe = .{ .batches = .{
+            .queue = &queue,
+            .settled_at_request = row.settled_at_request,
+            .settlement = row.settlement,
+        } };
+        var deferral: ?Queue.Deferral = null;
+        if (row.deferring) deferral = queue.deferOnThisThread();
+        const answer = queue.run(Probe.read, &probe, .{'r'});
+        if (deferral) |held| held.end();
+        if (row.fenced) try std.testing.expectError(error.StoreFenced, answer) else try std.testing.expectEqual('r', try answer);
+        try std.testing.expectEqualStrings(row.ran, probe.logged());
+        try std.testing.expectEqual(row.requests, probe.batches.requests);
+        try std.testing.expectEqual(row.requests, probe.batches.requested_owned);
+        try std.testing.expectEqual(row.waits, probe.batches.waits);
+        try std.testing.expectEqual(row.waits, probe.batches.waited_unowned);
+    }
+}
+
+test "a reader parked in its sync wait does not keep another thread out of the queue" {
+    const io = std.testing.io;
+    var queue: Queue = .init(io, Batches.hooks);
+    queue.opened();
+    var entered: std.Io.Event = .unset;
+    var open: std.Io.Event = .unset;
+    var probe: Probe = .{ .batches = .{ .queue = &queue, .blocked = .{ .entered = &entered, .open = &open } } };
+    var reader_answer: error{ Refused, StoreFenced }!u8 = undefined;
+    const reader = try std.Thread.spawn(.{}, Probe.attemptRead, .{ &probe, &queue, &reader_answer });
+    entered.waitUncancelable(io);
+    const deferral = queue.deferOnThisThread();
+    try queue.write(Probe.note, &probe, .{'d'});
+    deferral.end();
+    open.set(io);
+    reader.join();
+    try std.testing.expectEqual('r', try reader_answer);
+    try std.testing.expectEqualStrings("rd", probe.logged());
 }

@@ -144,3 +144,20 @@ test "SH-68 compound observations project identity and parts listing certifies c
 fn finishPartsCertification(storage: *Store, reader: *public_parts.Reader) !void {
     while ((try storage.readPublicParts(reader)) == .pending) {}
 }
+
+test "settle returns StoreFenced when a WAL sync fails and leaves the Store fenced" {
+    const sqlite = @import("../sqlite.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    try sqlite.exec(storage.sqliteDatabase(), "CREATE TABLE settle_fail(x)");
+    try storage.settle();
+    var fault: store_testing.TestingWalSyncFault = undefined;
+    try fault.arm(&storage);
+    defer fault.disarm();
+    try sqlite.exec(storage.sqliteDatabase(), "INSERT INTO settle_fail VALUES (1)");
+    try std.testing.expectError(error.StoreFenced, storage.settle());
+    try std.testing.expect(storage.isFenced());
+}

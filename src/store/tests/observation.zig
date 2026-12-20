@@ -7,6 +7,7 @@ const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const command_domain = @import("../domain/command.zig");
 const store_testing = @import("../testing.zig");
+const syncer = @import("../syncer.zig");
 const AttemptBinding = store_core.AttemptBinding;
 const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
@@ -412,6 +413,82 @@ test "Current remains full when execution changes without a Session commit" {
                 try std.testing.expectEqualStrings(if (occupied == 0) "0" else "4096", execution.get("scratch_used_bytes").?.string);
                 try std.testing.expectEqual(generation, storage.commit_generation.load(.acquire));
             }
+        }
+    }.run);
+}
+
+fn releaseStall(io: std.Io, stall: *syncer.Syncer.Stall) void {
+    stall.waiting.waitUncancelable(io);
+    stall.open.set(io);
+}
+
+const Probe = enum { read, settle };
+
+fn expectStalledProbe(case: *store_testing.Case, storage: *Store, count: u8, arena: std.mem.Allocator, probe: Probe) !void {
+    var stall: syncer.Syncer.Stall = .{};
+    const releaser = try std.Thread.spawn(.{}, releaseStall, .{ std.testing.io, &stall });
+    defer releaser.join();
+    defer {
+        stall.waiting.set(std.testing.io);
+        stall.open.set(std.testing.io);
+    }
+    const sqlite_engine = case.engine == .sqlite;
+    if (sqlite_engine) {
+        try std.testing.expect(storage.syncerForTesting().thread != null);
+        storage.syncerForTesting().testing_stall = &stall;
+    }
+    defer if (sqlite_engine) {
+        storage.syncerForTesting().testing_stall = null;
+    };
+    const deferral = storage.queue().deferOnThisThread();
+    const prefix = switch (probe) {
+        .read => "unowned-read",
+        .settle => "unowned-settle",
+    };
+    _ = try store_testing.configureTestSessionHomedOn(storage, count - 1, count, prefix);
+    deferral.end();
+    switch (probe) {
+        .read => _ = try storage.readModelCatalog(arena),
+        .settle => try storage.settle(),
+    }
+}
+
+test "unowned writes, reads and settle wait for their syncs off the queue" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const count: u8 = @intCast(storage.lanes().len);
+            _ = try store_testing.configureTestSessionHomedOn(&storage, count - 1, count, "unowned-wait");
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            _ = try storage.readModelCatalog(arena.allocator());
+            try storage.settle();
+            try expectStalledProbe(case, &storage, count, arena.allocator(), .read);
+            try expectStalledProbe(case, &storage, count, arena.allocator(), .settle);
+            try std.testing.expect(!storage.queue().owned());
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expectEqual(@as(usize, 0), storage.queue().owned_waits);
+        }
+    }.run);
+}
+
+test "settle on a fenced Store returns StoreFenced and stays fenced" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const count: u8 = @intCast(storage.lanes().len);
+            _ = try store_testing.configureTestSessionHomedOn(&storage, count - 1, count, "settle-fenced");
+            store_core.fence(&storage, error.CanonicalStorageFull) catch {};
+            try std.testing.expectError(error.StoreFenced, storage.settle());
+            try std.testing.expect(storage.isFenced());
         }
     }.run);
 }
