@@ -1013,9 +1013,41 @@ fn checkSharedPreparation(
     }
 }
 
+const Settling = struct {
+    answered: AnsweredAttempt,
+    http_status: u16,
+    response: provider.SealedResponse,
+
+    fn rejected(self: *const Settling) failed_responses.Source {
+        return .{ .file = self.response.file, .length = self.response.length, .transfer = .complete };
+    }
+};
+
 const LaneScratch = struct {
     model_preparation: model_adapter.Preparation,
     settlement: store_module.ValidatedOutput,
+    metadata: output_format.OutputMetadataWriter,
+    event_data: output_decode.EventData,
+    settling: ?Settling,
+
+    fn idle(self: *LaneScratch) void {
+        self.settling = null;
+    }
+
+    fn settlingArmed(self: *const LaneScratch) bool {
+        return self.settling != null;
+    }
+
+    fn arm(self: *LaneScratch, settling: Settling) void {
+        self.settling = settling;
+    }
+
+    fn closeSettling(self: *LaneScratch) void {
+        self.event_data.deinit();
+        self.metadata.deinit();
+        self.settling.?.response.deinit();
+        self.settling = null;
+    }
 };
 
 const ExtraLanes = struct {
@@ -1027,7 +1059,14 @@ const ExtraLanes = struct {
         if (entry.*) |existing| return existing.value;
         if (map_fails) return null;
         entry.* = pages.Mapped(LaneScratch).map() catch return null;
+        entry.*.?.value.idle();
         return entry.*.?.value;
+    }
+
+    fn settlingArmed(self: *const ExtraLanes, lane: u8) bool {
+        std.debug.assert(lane != 0);
+        const entry = self.maps[lane - 1] orelse return false;
+        return entry.value.settlingArmed();
     }
 
     fn mapped(self: *const ExtraLanes, lane: u8) bool {
@@ -1062,7 +1101,6 @@ const Workspace = struct {
     auth_worker: AuthWorker,
     bash_lanes: BashLaneMemory,
     bash_preparation: bash.Preparation,
-    event_data: output_decode.EventData,
     interpret: output_decode.Interpret,
     interpretation: output_decode.Interpretation,
     provider_failure: output_decode.ProviderFailure,
@@ -3580,10 +3618,25 @@ fn modelLaneBusy(run: *Run, lane: u8) bool {
     return false;
 }
 
+const LaneState = struct {
+    mapped: bool,
+    preparation_busy: bool,
+    settling_armed: bool,
+};
+
+fn laneReclaimable(state: LaneState) bool {
+    return state.mapped and !state.preparation_busy and !state.settling_armed;
+}
+
 fn releaseIdleLanes(run: *Run, workspace: *Workspace) void {
     for (1..store_module.max_lanes) |lane| {
         const index: u8 = @intCast(lane);
-        if (!workspace.extra.mapped(index) or modelLaneBusy(run, index)) continue;
+        const state: LaneState = .{
+            .mapped = workspace.extra.mapped(index),
+            .preparation_busy = modelLaneBusy(run, index),
+            .settling_armed = workspace.extra.settlingArmed(index),
+        };
+        if (!laneReclaimable(state)) continue;
         workspace.extra.release(index);
     }
 }
@@ -4293,7 +4346,19 @@ noinline fn completeRejectedTransfer(run: *Run, workspace: *Workspace, slot: *Ex
     finishCustodyNow(run, slot);
 }
 
+const Interpreted = union(enum) {
+    finished: SuccessfulCompletion,
+    settle_on: u8,
+};
+
 noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active: *ProviderSlot, http_status: u16) SuccessfulCompletion {
+    return switch (interpretCompletion(run, workspace, active, http_status)) {
+        .finished => |completion| completion,
+        .settle_on => |lane| settleCompletion(run, workspace, lane),
+    };
+}
+
+noinline fn interpretCompletion(run: *Run, workspace: *Workspace, active: *ProviderSlot, http_status: u16) Interpreted {
     const owner = active.owner;
     const structured_output = active.transfer.hasStructuredOutput();
     const answered: AnsweredAttempt = .init(run, owner, &active.transfer);
@@ -4305,11 +4370,12 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
     var response = active.transfer.takeResponse();
     active.transfer.deinit();
     var response_owned = true;
+    var armed = false;
     defer if (response_owned) response.deinit();
     const rejected: failed_responses.Source = .{ .file = response.file, .length = response.length, .transfer = .complete };
     if (model_adapter.outputSchemaRejection(structured_output, response.length)) |rejection| {
         rejectOutputSchema(run, rejected, &answered, rejection, http_status);
-        return .{ .model = .none, .next = .cleanup };
+        return .{ .finished = .{ .model = .none, .next = .cleanup } };
     }
 
     var metadata_name_buffer: [96]u8 = undefined;
@@ -4320,7 +4386,12 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
     ) catch unreachable;
     var retained_metadata: ?named_scratch.Owner = null;
     const metadata_budget = run.shared.retention.sharedBudget().narrowed(run.settings.limits.request_scratch_limit_bytes);
-    var metadata = output_format.OutputMetadataWriter.init(
+    var lane = laneOf(run, owner.binding);
+    const scratch = laneScratch(workspace, lane, run.shared.probes.fails(.lane_scratch_map)) orelse fallback: {
+        lane = lane_zero;
+        break :fallback &workspace.lane0;
+    };
+    scratch.metadata = output_format.OutputMetadataWriter.init(
         run.shared.io,
         run.shared.lease.paths.scratch.slice(),
         metadata_name,
@@ -4330,18 +4401,17 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
             .writes = run.shared.probes.fails(.response_metadata),
         },
         &retained_metadata,
-    ) catch |err| return scratchUnavailable(run, &answered, rejected, http_status, retained_metadata, err, .metadata);
-    defer metadata.deinit();
+    ) catch |err| return .{ .finished = scratchUnavailable(run, &answered, rejected, http_status, retained_metadata, err, .metadata) };
+    defer if (!armed) scratch.metadata.deinit();
     var data_name_buffer: [96]u8 = undefined;
     const data_name = named_scratch.NumericName.response.format(&data_name_buffer, owner.binding.operation_id, owner.binding.attempt_ordinal) catch unreachable;
     var retained_data: ?named_scratch.Owner = null;
-    const event_data = &workspace.event_data;
-    event_data.init(run.shared.io, run.shared.lease.paths.scratch.slice(), data_name, metadata_budget, false, &retained_data) catch |err|
-        return scratchUnavailable(run, &answered, rejected, http_status, retained_data, err, .data);
-    defer event_data.deinit();
+    scratch.event_data.init(run.shared.io, run.shared.lease.paths.scratch.slice(), data_name, metadata_budget, false, &retained_data) catch |err|
+        return .{ .finished = scratchUnavailable(run, &answered, rejected, http_status, retained_data, err, .data) };
+    defer if (!armed) scratch.event_data.deinit();
     run.shared.probes.traceOperation("validation_started", owner.binding);
     const operation = owner.decoded;
-    output_decode.interpret(&workspace.interpret, codec, run.shared.io, response.file, response.length, &metadata, event_data, operation, .{
+    output_decode.interpret(&workspace.interpret, codec, run.shared.io, response.file, response.length, &scratch.metadata, &scratch.event_data, operation, .{
         .openai = openai_model.slice(),
         .alternate = x_openai_model.slice(),
     }, &workspace.provider_failure, &workspace.interpretation);
@@ -4349,23 +4419,21 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
         .accepted => |*value| value,
         .rejected => {
             response_owned = false;
-            return .{
+            return .{ .finished = .{
                 .model = modelOutcome(workspace.interpretation.rejected.code),
                 .next = .{ .rejected = .{ .response = response, .request_id = answered.request_id } },
-            };
+            } };
         },
     };
     const validated = &accepted.output;
     run.shared.probes.traceOperation("validation_completed", owner.binding);
     if (comptime test_pause.enabled) reachModel(run, .model_result_ready, owner.binding);
     run.shared.probes.holdAt(.{ .model_result = owner.binding });
-    if (!run.custody.claimTerminalDelivery(owner.token)) return .{ .model = .served, .next = .cleanup };
-    var settlement_trace = SettlementTrace.init(run.shared.probes, owner.binding);
-    const scratch = scratchOf(run, workspace, owner.binding) orelse &workspace.lane0;
+    if (!run.custody.claimTerminalDelivery(owner.token)) return .{ .finished = .{ .model = .served, .next = .cleanup } };
     scratch.settlement = .{
         .source = validated.source,
         .source_length = validated.source_length,
-        .metadata = metadata.file,
+        .metadata = scratch.metadata.file,
         .item_count = validated.item_count,
         .call_count = validated.call_count,
         .answer_item_ordinal = validated.answer_item_ordinal,
@@ -4375,12 +4443,26 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
         .model_evidence = accepted.model_evidence,
         .request_id = answered.request_id,
     };
+    scratch.arm(.{ .answered = answered, .http_status = http_status, .response = response });
+    response_owned = false;
+    armed = true;
+    return .{ .settle_on = lane };
+}
+
+noinline fn settleCompletion(run: *Run, workspace: *Workspace, lane: u8) SuccessfulCompletion {
+    const scratch = laneScratch(workspace, lane, true).?;
+    defer scratch.closeSettling();
+    const settling = &scratch.settling.?;
+    const owner = settling.answered.owner;
+    const answered = &settling.answered;
+    const rejected = settling.rejected();
+    var settlement_trace = SettlementTrace.init(run.shared.probes, owner.binding);
     const bash_attempt = settleValidatedOutput(run, workspace, &scratch.settlement, owner.binding, run.shared.probes.storeFaults(.{ .model_output = settlement_trace.storeTrace() })) catch |err| {
         const failure = execution.SettlementFailure.of(err);
         switch (failure) {
             .superseded => run.shared.probes.traceOperation("model_settlement_superseded", owner.binding),
-            .contradictory => rejectContradictoryOutput(run, rejected, &answered, err, http_status),
-            .ask_again => saveImmediateFailure(run, owner.binding, answered.rejection("summary_called_tool", "the summary called a tool", .empty).withEvidence(answered.outputEvidence(.{ .provider = .unsupported_output }, http_status, .inapplicable)), .{ .retryable = .{ .waits_ms = run.settings.limits.retry_waits_ms } }),
+            .contradictory => rejectContradictoryOutput(run, rejected, answered, err, settling.http_status),
+            .ask_again => saveImmediateFailure(run, owner.binding, answered.rejection("summary_called_tool", "the summary called a tool", .empty).withEvidence(answered.outputEvidence(.{ .provider = .unsupported_output }, settling.http_status, .inapplicable)), .{ .retryable = .{ .waits_ms = run.settings.limits.retry_waits_ms } }),
             .fence => run.shared.lifecycle.fenceDispatch("model output import", err),
         }
         return .{ .model = if (failure.provesModel()) .served else .none, .next = .cleanup };
@@ -7494,6 +7576,65 @@ test "lane scratch resolves lane 0 inline and maps each extra lane once" {
     try std.testing.expect(laneScratch(workspace, 2, true) == null);
     try std.testing.expect(laneScratch(workspace, 15, false) != null);
     workspace.extra.release(1);
+    try std.testing.expect(!workspace.extra.mapped(1));
+}
+
+test "lane scratch reclaims an extra lane only when it is mapped, unarmed and free of preparation" {
+    const Row = struct { mapped: bool, busy: bool, armed: bool, want: bool };
+    for ([_]Row{
+        .{ .mapped = false, .busy = false, .armed = false, .want = false },
+        .{ .mapped = false, .busy = false, .armed = true, .want = false },
+        .{ .mapped = false, .busy = true, .armed = false, .want = false },
+        .{ .mapped = false, .busy = true, .armed = true, .want = false },
+        .{ .mapped = true, .busy = false, .armed = false, .want = true },
+        .{ .mapped = true, .busy = false, .armed = true, .want = false },
+        .{ .mapped = true, .busy = true, .armed = false, .want = false },
+        .{ .mapped = true, .busy = true, .armed = true, .want = false },
+    }) |row| try std.testing.expectEqual(row.want, laneReclaimable(.{ .mapped = row.mapped, .preparation_busy = row.busy, .settling_armed = row.armed }));
+}
+
+test "lane scratch keeps an armed settlement's extra lane mapped until settlement closes it on success or failure" {
+    const io = std.testing.io;
+    const mapped = try pages.Mapped(Workspace).map();
+    defer mapped.unmap();
+    const workspace = mapped.value;
+    defer workspace.extra.unmapAll();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_path = root[0..try tmp.dir.realPath(io, &root)];
+    var used: std.atomic.Value(u64) = .init(0);
+    const budget = ScratchBudget{ .used = &used, .limit = 1024 * 1024 };
+    const starting = used.load(.acquire);
+
+    const lane = laneScratch(workspace, 1, false).?;
+    try std.testing.expect(workspace.extra.mapped(1));
+    var retained: ?named_scratch.Owner = null;
+    lane.metadata = try output_format.OutputMetadataWriter.init(io, root_path, "metadata", budget, .{}, &retained);
+    try lane.event_data.init(io, root_path, "data", budget, false, &retained);
+    const record: output_format.OutputMetadataRecord = .{ .tag = .item, .start = 0, .length = 1 };
+    try lane.metadata.append(&record);
+    try lane.event_data.append(false, "{}");
+    const response_bytes: u64 = 64;
+    try std.testing.expect(budget.charge(response_bytes));
+    const response_file = try tmp.dir.createFile(io, "response", .{ .read = true });
+    lane.arm(.{
+        .answered = .{ .run = undefined, .owner = undefined, .request_id = .{} },
+        .http_status = 200,
+        .response = .{ .io = io, .file = response_file, .length = 0, .charged = response_bytes, .budget = budget },
+    });
+    try std.testing.expect(used.load(.acquire) > starting);
+
+    var entries: [store_module.cohort_max + 1]SlotTable.Entry = undefined;
+    var run: Run = .{ .shared = undefined, .settings = .{}, .execution = undefined, .custody = undefined, .slots = testSlots(&entries, &.{}) };
+    releaseIdleLanes(&run, workspace);
+    try std.testing.expect(workspace.extra.mapped(1));
+    try std.testing.expect(workspace.extra.settlingArmed(1));
+
+    lane.closeSettling();
+    try std.testing.expectEqual(starting, used.load(.acquire));
+    try std.testing.expect(!workspace.extra.settlingArmed(1));
+    releaseIdleLanes(&run, workspace);
     try std.testing.expect(!workspace.extra.mapped(1));
 }
 
