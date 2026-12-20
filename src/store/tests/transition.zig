@@ -47,7 +47,7 @@ test "SH-205 plan formation spends credit in order and never overtakes a conflic
     }
 }
 
-test "a Unit driven by hand commits what apply commits and releases its lane entry" {
+test "a Run entered by hand commits what apply commits and releases its lane entry" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
@@ -59,15 +59,16 @@ test "a Unit driven by hand commits what apply commits and releases its lane ent
             const lane = storage.testingLane();
             const Save = model_facts_domain.Save;
             const by_hand = [_]model_catalog.Entry{.{ .id = "unit-by-hand", .context_window = 100, .efforts = .{}, .openai_listed = true }};
-            var unit: transition.Unit(Save) = undefined;
-            try unit.start(lane, .{ .entries = &by_hand, .etag = "\"hand\"" }, .{});
-            var outcome: transition.Unit(Save).Error!void = undefined;
-            while (true) switch (unit.advance()) {
+            var by_hand_save: Save = .{ .input = .{ .entries = &by_hand, .etag = "\"hand\"" } };
+            var entered: transition.Run(Save) = undefined;
+            try entered.enter(lane, &by_hand_save, .{});
+            var outcome: (transition.Run(Save).Error || error{CanonicalRollbackFailed})!void = undefined;
+            while (true) switch (entered.advance()) {
                 .pending => {
-                    if (!unit.answered()) unit.awaitAnswer();
+                    if (!entered.answered()) entered.awaitAnswer();
                 },
                 .done => |result| {
-                    outcome = result;
+                    outcome = entered.leave(result);
                     break;
                 },
             };
@@ -82,154 +83,6 @@ test "a Unit driven by hand commits what apply commits and releases its lane ent
             try transition.apply(lane, Save, .{ .entries = &by_apply, .etag = "\"apply\"" }, .{});
             try std.testing.expectEqual(@as(u64, 2), (try storage.readModelCatalogSource()).?.generation);
             try std.testing.expectEqual(@as(?u32, 200), (try storage.modelFact("apply-after")).?.context_window);
-        }
-    }.run);
-}
-
-const Fake = struct {
-    pends: u8,
-    lane_of: *store_core.Lane,
-    ready: bool = false,
-    advances: u8 = 0,
-    waits: u8 = 0,
-
-    pub fn advance(f: *Fake) transition.Progress(void) {
-        f.advances += 1;
-        if (f.pends == 0) return .{ .done = {} };
-        f.pends -= 1;
-        return .pending;
-    }
-
-    pub fn answered(f: *const Fake) bool {
-        return f.ready;
-    }
-
-    pub fn awaitAnswer(f: *Fake) void {
-        f.waits += 1;
-        f.ready = true;
-    }
-
-    pub fn lane(f: *const Fake) *store_core.Lane {
-        return f.lane_of;
-    }
-};
-
-const Waits = struct {
-    var calls: usize = 0;
-    var lanes_at_call: usize = 0;
-    var lanes_matched: usize = 0;
-    var answered_at_call: usize = 0;
-    var reply: ?usize = null;
-    var arrive: []const *Fake = &.{};
-
-    fn reset() void {
-        calls = 0;
-        lanes_at_call = 0;
-        lanes_matched = 0;
-        answered_at_call = 0;
-        reply = null;
-        arrive = &.{};
-    }
-
-    fn wait(lanes: []const *store_core.Lane) ?usize {
-        calls += 1;
-        lanes_at_call = lanes.len;
-        for (arrive) |f| {
-            if (std.mem.indexOfScalar(*store_core.Lane, lanes, f.lane_of) != null) lanes_matched += 1;
-            if (f.ready) answered_at_call += 1;
-            f.ready = true;
-        }
-        return reply;
-    }
-};
-
-test "driveSet waits on all unfinished lanes at once only when none has an answer" {
-    Waits.reset();
-    var lane_a: store_core.Lane = undefined;
-    var lane_b: store_core.Lane = undefined;
-    var a = Fake{ .pends = 2, .lane_of = &lane_a };
-    var b = Fake{ .pends = 1, .lane_of = &lane_b };
-    var arrive = [_]*Fake{ &a, &b };
-    Waits.arrive = &arrive;
-    var members = [_]transition.Member{ transition.member(&a), transition.member(&b) };
-    transition.driveSetWith(&members, Waits.wait);
-    try std.testing.expectEqual(@as(usize, 1), Waits.calls);
-    try std.testing.expectEqual(@as(usize, 2), Waits.lanes_at_call);
-    try std.testing.expectEqual(@as(usize, 2), Waits.lanes_matched);
-    try std.testing.expectEqual(@as(usize, 0), Waits.answered_at_call);
-    try std.testing.expectEqual(@as(u8, 3), a.advances);
-    try std.testing.expectEqual(@as(u8, 2), b.advances);
-    try std.testing.expectEqual(@as(u8, 0), a.waits + b.waits);
-}
-
-test "driveSet keeps advancing without waiting while one unfinished member has an answer" {
-    Waits.reset();
-    var lane_a: store_core.Lane = undefined;
-    var lane_b: store_core.Lane = undefined;
-    var a = Fake{ .pends = 1, .lane_of = &lane_a, .ready = true };
-    var b = Fake{ .pends = 1, .lane_of = &lane_b };
-    var members = [_]transition.Member{ transition.member(&a), transition.member(&b) };
-    transition.driveSetWith(&members, Waits.wait);
-    try std.testing.expectEqual(@as(usize, 0), Waits.calls);
-    try std.testing.expectEqual(@as(u8, 2), a.advances);
-    try std.testing.expectEqual(@as(u8, 2), b.advances);
-    try std.testing.expectEqual(@as(u8, 0), a.waits + b.waits);
-}
-
-test "driveSet of one member advances and awaits exactly as drive does" {
-    var lane_a: store_core.Lane = undefined;
-    var twin = Fake{ .pends = 2, .lane_of = &lane_a };
-    transition.drive(void, &twin);
-    var solo = Fake{ .pends = 2, .lane_of = &lane_a };
-    var members = [_]transition.Member{transition.member(&solo)};
-    transition.driveSet(&members);
-    try std.testing.expectEqual(twin.advances, solo.advances);
-    try std.testing.expectEqual(twin.waits, solo.waits);
-    try std.testing.expectEqual(@as(u8, 1), solo.waits);
-}
-
-test "driveSet waits on only the lane the wait reports as failed" {
-    Waits.reset();
-    var lane_a: store_core.Lane = undefined;
-    var lane_b: store_core.Lane = undefined;
-    var a = Fake{ .pends = 1, .lane_of = &lane_a };
-    var b = Fake{ .pends = 1, .lane_of = &lane_b };
-    Waits.reply = 1;
-    var members = [_]transition.Member{ transition.member(&a), transition.member(&b) };
-    transition.driveSetWith(&members, Waits.wait);
-    try std.testing.expectEqual(@as(usize, 1), Waits.calls);
-    try std.testing.expectEqual(@as(u8, 0), a.waits);
-    try std.testing.expectEqual(@as(u8, 1), b.waits);
-}
-
-test "driveSet drives a Unit on a Store lane to the commit apply makes" {
-    try store_testing.forEachEngine(struct {
-        fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: Store = undefined;
-            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-            defer storage.close() catch unreachable;
-            const lane = storage.testingLane();
-            const Save = model_facts_domain.Save;
-            const by_set = [_]model_catalog.Entry{.{ .id = "unit-by-set", .context_window = 100, .efforts = .{}, .openai_listed = true }};
-            var unit: transition.Unit(Save) = undefined;
-            try unit.start(lane, .{ .entries = &by_set, .etag = "\"set\"" }, .{});
-            var members = [_]transition.Member{transition.member(&unit)};
-            transition.driveSet(&members);
-            try unit.outcome;
-            try std.testing.expectEqual(lane, unit.lane());
-            try std.testing.expectEqual(@as(u64, 1), (try storage.readModelCatalogSource()).?.generation);
-            try std.testing.expectEqual(@as(?u32, 100), (try storage.modelFact("unit-by-set")).?.context_window);
-
-            var second = try store_core.enter(lane, .none);
-            second.release();
-
-            const by_apply = [_]model_catalog.Entry{.{ .id = "apply-after-set", .context_window = 200, .efforts = .{}, .openai_listed = true }};
-            try transition.apply(lane, Save, .{ .entries = &by_apply, .etag = "\"apply\"" }, .{});
-            try std.testing.expectEqual(@as(u64, 2), (try storage.readModelCatalogSource()).?.generation);
-            try std.testing.expectEqual(@as(?u32, 200), (try storage.modelFact("apply-after-set")).?.context_window);
         }
     }.run);
 }
