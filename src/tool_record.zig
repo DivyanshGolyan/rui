@@ -133,8 +133,14 @@ pub const max_app_wait_ms: u32 = 3_600_000;
 
 pub const max_server_bytes = tool_name.max_bytes;
 
+pub fn runnerOf(tool: *const Record) Runner {
+    if (ownerRunner(tool.owner)) |by_owner| return by_owner;
+    const active = activeRow(tool.name) orelse return default_runner;
+    return active.runner;
+}
+
 pub fn asksFirst(tool: *const Record) bool {
-    return switch (tool.runner()) {
+    return switch (runnerOf(tool)) {
         .core => builtIn(tool.name) == .configure_mcp_server,
         .imported => false,
         .bash, .read_image, .github_pr_watch, .mcp, .provider, .app, .timer => true,
@@ -152,10 +158,6 @@ pub const Record = struct {
 
     pub fn validMetadata(self: *const Record) bool {
         return tool_name.valid(self.name) and validServer(self) and validRemoteName(self) and (self.owner != .app or self.app.valid());
-    }
-
-    pub fn runner(self: *const Record) Runner {
-        return Runner.of(self);
     }
 
     pub fn remoteName(self: *const Record) []const u8 {
@@ -713,12 +715,6 @@ pub const Runner = enum {
             .provider => unreachable,
         };
     }
-
-    pub fn of(tool: *const Record) Runner {
-        if (ownerRunner(tool.owner)) |runner| return runner;
-        const active = builtIn(tool.name) orelse return default_runner;
-        return built_in_rows.get(active).runner;
-    }
 };
 
 pub const owner_runners = [_]struct { owner: Owner, runner: Runner }{
@@ -733,7 +729,27 @@ pub fn ownerRunner(owner: Owner) ?Runner {
     return null;
 }
 
-const stored_rows = built_in_rows.values ++ [_]BuiltInRow{
+const private_read = @import("codecs/responses_clock.zig");
+const clock_record: Record = .{
+    .name = private_read.name,
+    .owner = .rui,
+    .description = private_read.description,
+    .input_schema = private_read.input_schema,
+};
+
+pub fn requiredRead(codec: @import("provider_name.zig").Codec) ?*const Record {
+    return if (codec.clientClock()) &clock_record else null;
+}
+
+const clock_row: BuiltInRow = .{ .record = &clock_record, .runner = .core };
+const active_rows = built_in_rows.values ++ [_]BuiltInRow{clock_row};
+
+pub fn activeRow(name: []const u8) ?BuiltInRow {
+    if (builtIn(name)) |tool| return built_in_rows.get(tool);
+    return if (std.mem.eql(u8, name, clock_record.name)) clock_row else null;
+}
+
+const stored_rows = active_rows ++ [_]BuiltInRow{
     .{ .record = &.{ .name = built_in_tool.legacy_pr_name, .owner = .rui }, .runner = .github_pr_watch },
 };
 
@@ -755,12 +771,24 @@ pub fn storedRunner(name: []const u8) ?Runner {
 pub const retired_names = [_][]const u8{ "read_action", built_in_tool.legacy_pr_name };
 
 pub const sql = struct {
-    pub fn retired(comptime owner: []const u8, comptime name: []const u8) []const u8 {
+    pub fn privateRead(comptime owner: []const u8, comptime name: []const u8) []const u8 {
+        return "(" ++ owner ++ "='rui' AND " ++ name ++ "='" ++ private_read.name ++ "')";
+    }
+
+    fn quotedNames(comptime words: []const []const u8) []const u8 {
         comptime {
             var list: []const u8 = "";
-            for (retired_names) |retired_name| list = list ++ (if (list.len == 0) "" else ",") ++ "'" ++ retired_name ++ "'";
-            return "(" ++ owner ++ "='rui' AND " ++ name ++ " IN (" ++ list ++ "))";
+            for (words) |word| list = list ++ (if (list.len == 0) "" else ",") ++ "'" ++ word ++ "'";
+            return "(" ++ list ++ ")";
         }
+    }
+
+    pub fn reservedByPrivateRead(comptime name: []const u8) []const u8 {
+        return name ++ " IN " ++ quotedNames(&private_read.reserved_names);
+    }
+
+    pub fn retired(comptime owner: []const u8, comptime name: []const u8) []const u8 {
+        return "(" ++ owner ++ "='rui' AND " ++ name ++ " IN " ++ quotedNames(&retired_names) ++ ")";
     }
 
     pub fn offered(comptime owner: []const u8) []const u8 {
@@ -803,7 +831,7 @@ pub const sql = struct {
         comptime {
             @setEvalBranchQuota(200_000);
             var names: []const u8 = "";
-            for (built_in_rows.values) |row| {
+            for (active_rows) |row| {
                 if (row.runner != runner) continue;
                 names = names ++ (if (names.len == 0) "" else ",") ++ "'" ++ row.record.name ++ "'";
             }
@@ -873,7 +901,7 @@ pub const built_in_rows = std.enums.EnumArray(Tool, BuiltInRow).init(.{
 
 pub const CoreTool = blk: {
     var names: []const []const u8 = &.{};
-    for (built_in_rows.values) |row| {
+    for (active_rows) |row| {
         if (row.runner == .core) names = names ++ .{row.record.name};
     }
     var values: [names.len]u8 = undefined;
@@ -939,7 +967,7 @@ pub const Offered = struct {
 
     pub fn function(self: *const Offered, name: []const u8) ?Record {
         if (member(self.rui, name)) |saved| {
-            const builtin = record(builtIn(saved) orelse return null);
+            const builtin = (activeRow(saved) orelse return null).record;
             if (builtin.owner == .rui) return builtin.*;
         }
         if (member(self.mcp, name)) |saved| return .{ .name = saved, .owner = .mcp };
@@ -988,10 +1016,23 @@ test "a tool set's detail groups names by owner in member order and fits its bou
     try std.testing.expect(setDetail(&bytes, &widest).len <= bytes.len);
 }
 
+test "the clock is a core Action only when present in the frozen Rui offer" {
+    try std.testing.expect(built_in_tool_set.find(clock_record.name) == null);
+    try std.testing.expect(builtIn(clock_record.name) == null);
+    const ordinary: Offered = .{ .rui = "list_models" };
+    try std.testing.expect(ordinary.function(clock_record.name) == null);
+    const offered: Offered = .{ .rui = clock_record.name };
+    const selected = offered.function(clock_record.name).?;
+    try std.testing.expectEqual(Runner.core, runnerOf(&selected));
+    try std.testing.expect(!asksFirst(&selected));
+    const external: Offered = .{ .mcp = clock_record.name };
+    try std.testing.expectEqual(Runner.mcp, runnerOf(&external.function(clock_record.name).?));
+}
+
 test "every built-in runner matches its table row" {
     for (std.enums.values(Tool)) |tool| {
         const row = built_in_rows.get(tool);
-        try std.testing.expectEqual(row.runner, Runner.of(record(tool)));
+        try std.testing.expectEqual(row.runner, runnerOf(record(tool)));
         try std.testing.expectEqual(row.runner == .core, coreTool(row.record.name) != null);
     }
 }

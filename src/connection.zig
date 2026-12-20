@@ -28,9 +28,21 @@ pub const Family = enum {
 
 pub const Codec = provider_name.Codec;
 
+pub fn configurable(codec: Codec) bool {
+    return !codec.clientClock();
+}
+
+pub const configurable_codecs = blk: {
+    var list: []const Codec = &.{};
+    for (std.meta.tags(Codec)) |codec| {
+        if (configurable(codec)) list = list ++ .{codec};
+    }
+    break :blk list;
+};
+
 pub fn codecFamily(codec: Codec) Family {
     return switch (codec) {
-        .@"openai-responses/1", .@"openai-responses/2", .@"openai-responses/3", .@"open-responses/1" => .responses,
+        .@"openai-client-clock/1", .@"openai-plan-clock/1", .@"openai-responses/1", .@"openai-responses/2", .@"openai-responses/3", .@"open-responses/1" => .responses,
         .@"anthropic-messages/1" => .messages,
         .@"openai-chat-completions/1" => .chat_completions,
     };
@@ -298,7 +310,7 @@ pub fn validate(c: *const Connection, host_field: HostField) ?Refusal {
     }
     if (c.formats.len == 0) return refusal(.no_format, "formats");
     for (c.formats, 0..) |endpoint, index| {
-        if (codecFamily(endpoint.dialect) != endpoint.family) return refusal(.dialect_family_mismatch, "dialect");
+        if (!configurable(endpoint.dialect) or codecFamily(endpoint.dialect) != endpoint.family) return refusal(.dialect_family_mismatch, "dialect");
         for (c.formats[0..index]) |earlier| {
             if (earlier.family == endpoint.family) return refusal(.duplicate_format, "formats");
         }

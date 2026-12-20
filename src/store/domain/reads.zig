@@ -396,6 +396,7 @@ pub const SessionObservation = struct {
     session: Bounded(session_id.max_reference_bytes) = .{},
     workspace: Bounded(workspace_path.max_bytes) = .{},
     provider: ?connection.Name = null,
+    codec: ?provider_name.Codec = null,
     model: Bounded(model_capability.max_model_bytes) = .{},
     revision: u64 = 0,
     tool_set_id: u64 = 0,
@@ -438,6 +439,7 @@ pub fn inspectSession(a: *EdgeReadAccess, session_ref: []const u8, observation: 
     try observation.session.set(session_ref);
     observation.workspace = current.workspace;
     observation.provider = current.provider;
+    observation.codec = current.codec;
     observation.model = current.model;
     try observation.permission_mode.set(if (current.permission_mode == 0) "ask" else "bypass");
     const instructions_id = current.instructions_id.?;
