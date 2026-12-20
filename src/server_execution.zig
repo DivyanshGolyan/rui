@@ -4249,14 +4249,29 @@ fn completeTransfer(
     switch (decision) {
         .interpret_output => return interpretTransfer(run, workspace, slot, routed, read.http_status.?, pending),
         .fence_request_source => run.shared.lifecycle.fenceDispatch("request scratch read", error.RequestScratchReadFailed),
-        .fail => |failure| switch (failTransfer(run, workspace, slot, completion.outcome, failure, routed, diagnostic, &answered_response, &code_buffer, evidence)) {
-            .moved_on => return,
-            .retire => {},
+        .fail => |failure| {
+            const failed = settleEarlierFirst(run, workspace, slot, pending);
+            switch (failTransfer(run, workspace, failed, completion.outcome, failure, routed, diagnostic, &answered_response, &code_buffer, evidence)) {
+                .moved_on => return,
+                .retire => {
+                    failed.provider.transfer.deinit();
+                    retireAnsweredResponse(&answered_response);
+                    finishCustodyNow(run, failed);
+                    return;
+                },
+            }
         },
     }
     active.transfer.deinit();
     retireAnsweredResponse(&answered_response);
     finishCustodyNow(run, slot);
+}
+
+fn settleEarlierFirst(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, pending: *SettlePending) *ExecutionSlot {
+    if (pending.len == 0) return slot;
+    const index = run.slots.indexOf(slot);
+    flushSettlements(run, workspace, pending);
+    return run.slots.at(index);
 }
 
 fn observeCompletion(run: *Run, active: *ProviderSlot, completion: provider.Completion) void {
@@ -4285,7 +4300,7 @@ fn readErrorResponse(run: *Run, workspace: *Workspace, active: *ProviderSlot, ou
 
 fn interpretTransfer(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, routed: ?provider.TurnStateKey, http_status: u16, pending: *SettlePending) void {
     switch (interpretCompletion(run, workspace, &slot.provider, http_status)) {
-        .finished => |completed| finishTransfer(run, workspace, slot, routed, completed, http_status),
+        .finished => |completed| finishTransfer(run, workspace, settleEarlierFirst(run, workspace, slot, pending), routed, completed, http_status),
         .settle_on => |lane| pushSettlement(run, workspace, slot, routed, lane, pending),
     }
 }
