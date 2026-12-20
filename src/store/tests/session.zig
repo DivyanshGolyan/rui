@@ -5,6 +5,9 @@ const wire_request = @import("../../wire_request.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const configuration_domain = @import("../domain/configuration.zig");
+const model_facts_domain = @import("../domain/model_facts.zig");
+const model_catalog = @import("../../model_catalog.zig");
+const transition = @import("../transition.zig");
 const store_testing = @import("../testing.zig");
 const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
@@ -332,6 +335,32 @@ test "a Lane fences rather than write a Session homed on another lane, and saves
                 if (std.mem.eql(u8, row[column].?, ref)) seen.* = true;
             };
             try std.testing.expectEqual([2]bool{ true, false }, saved);
+        }
+    }.run);
+}
+
+test "L1 a Host-wide write on a lane other than lane 0 fences the Host and saves nothing" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            if (storage.lanes().len < 2) return;
+            const entries = [_]model_catalog.Entry{.{ .id = "host-wide-lane", .context_window = 1, .efforts = .{}, .openai_listed = true }};
+            const save = struct {
+                fn run(lane: *store_core.Lane, saved: []const model_catalog.Entry) !void {
+                    return transition.apply(lane, model_facts_domain.Save, .{ .entries = saved, .etag = @as(?[]const u8, "\"lane\"") }, .{});
+                }
+            }.run;
+            try std.testing.expectError(error.HostOutsideLane, storage.queue().write(save, &storage.lanes()[1], .{entries[0..]}));
+            try std.testing.expect(storage.isFenced());
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            const rows = try store_testing.tableRows(&storage, arena.allocator(), "model_fact");
+            try std.testing.expectEqual(@as(usize, 0), rows.rows.len);
         }
     }.run);
 }
