@@ -50,6 +50,22 @@ pub fn rerunAfter(ours: Owner, theirs: Owner) bool {
     return settle(ours, theirs) == .not_saved;
 }
 
+pub const Tail = enum {
+    whole,
+    lost,
+    dropped,
+
+    pub const Event = enum { sent, lost_after_answer, proved };
+
+    pub fn on(tail: Tail, event: Event, lanes: u8) Tail {
+        return switch (event) {
+            .sent => .whole,
+            .lost_after_answer => if (tailRecovers(lanes)) .lost else tail,
+            .proved => if (tail == .lost) .dropped else tail,
+        };
+    }
+};
+
 pub fn tailRecovers(lanes: u8) bool {
     return lanes > 1;
 }
@@ -182,6 +198,13 @@ test "SH-203 a lost connection or a group rolled back is given up and redone exa
 }
 
 test "SH-204 a lost tail is recovered only when another lane shares the store" {
-    try std.testing.expect(!tailRecovers(1));
-    try std.testing.expect(tailRecovers(2));
+    for ([_]u8{ 1, 2, 4 }) |lanes| {
+        for ([_]Tail{ .whole, .lost, .dropped }) |tail| {
+            try std.testing.expectEqual(Tail.whole, tail.on(.sent, lanes));
+            const after_loss: Tail = if (lanes > 1) .lost else tail;
+            try std.testing.expectEqual(after_loss, tail.on(.lost_after_answer, lanes));
+            const proved: Tail = if (tail == .lost) .dropped else tail;
+            try std.testing.expectEqual(proved, tail.on(.proved, lanes));
+        }
+    }
 }

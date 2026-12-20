@@ -48,7 +48,7 @@ pub const State = struct {
     commit_seq: u64 = 0,
     changes: i64 = 0,
     failure: ?Failure = null,
-    tail: enum { whole, lost, dropped } = .whole,
+    tail: mysql_commit.Tail = .whole,
     pass_failure: ?Failure = null,
     last_error: ServerErrorText = .{},
     kinds: []row_decoder.Kind = &.{},
@@ -340,7 +340,7 @@ fn lost(self: *Mysql) Failure {
         .connection_lost => error.StoreConnectionLost,
         .commit_outcome_unknown => error.CommitOutcomeUnknown,
         .after_commit => blk: {
-            if (mysql_commit.tailRecovers(s.lanes)) s.tail = .lost;
+            s.tail = s.tail.on(.lost_after_answer, s.lanes);
             break :blk error.FailedAfterCommit;
         },
     };
@@ -661,7 +661,7 @@ fn passFailed(self: *Mysql, err: Failure) Failure!void {
 fn sendMessage(self: *Mysql) Failure!void {
     try self.check();
     self.state.commit_stood = false;
-    self.state.tail = .whole;
+    self.state.tail = self.state.tail.on(.sent, self.state.lanes);
     if (is_test and (self.state.testing_drop == .next_pass or ((self.state.commit_result != 0 or self.state.inline_commit != .none) and
         (self.state.testing_drop == .before_commit or (self.state.testing_drop_armed and self.state.armed)))))
     {
@@ -1042,7 +1042,7 @@ pub fn tailDropped(self: *const Mysql) bool {
 fn settleLostTail(self: *Mysql) Failure!void {
     if (!self.reconnectUnsaved()) return self.state.failure orelse error.FailedAfterCommit;
     self.forgetLostTransaction();
-    self.state.tail = .dropped;
+    self.state.tail = self.state.tail.on(.proved, self.state.lanes);
 }
 
 pub fn keepCommitOut(self: *Mysql) void {
