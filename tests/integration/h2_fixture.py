@@ -11,6 +11,7 @@ import h2.events
 import h2.settings
 
 import control_fixture as control
+import fixture_socket
 import host_process
 import model_fixture as dispatch
 from product_defaults import compaction_trigger
@@ -169,16 +170,17 @@ class StreamHandler(socketserver.BaseRequestHandler):
         with self.server.lock:
             self.server.connections.append(self.client_address)
         while True:
-            try:
-                data = sock.recv(65536)
-            except TimeoutError:
+            read = fixture_socket.read_once(sock)
+            if read.kind == fixture_socket.CLOSED:
+                return
+            if read.kind == fixture_socket.TIMEOUT:
                 if not held_bodies and not held_models and not flow_bodies and not isolation_bodies:
                     return
                 data = None
-            except OSError:
-                return
-            if data == b"":
-                return
+            elif read.kind == fixture_socket.RETRY:
+                data = None
+            else:
+                data = read.data
             for stream_id in held_models[:]:
                 release = listing_release(stream_id)
                 if release is None or release.is_set():
