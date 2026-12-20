@@ -93,7 +93,7 @@ pub const Text = union(enum) {
     field: *const wire_request.ContentField,
     bytes: []const u8,
     parts: @import("InputCapture.zig").Loan,
-    stored: struct { store: *storage.Store, reference: storage.ContentReference },
+    stored: struct { store: *storage.Store, session: []const u8, reference: storage.ContentReference },
 };
 
 pub fn prepareMessage(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, command: *const wire_request.MessageCommand, home: ?[]const u8) !*PreparedMessage {
@@ -252,7 +252,7 @@ fn eachReference(allocator: std.mem.Allocator, io: std.Io, text: Text, visitor: 
         },
         .stored => |stored| {
             var reader: storage.ContentReader = undefined;
-            reader.openStream(try stored.store.openContent(stored.reference));
+            reader.openStream(try stored.store.openContent(stored.store.bindToRef(stored.session), stored.reference));
             defer reader.close();
             const buffer = try allocator.alloc(u8, protocol.content_window_bytes);
             defer allocator.free(buffer);

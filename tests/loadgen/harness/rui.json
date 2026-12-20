@@ -1,0 +1,9 @@
+{"version": 1, "name": "rui", "wire": "openai-responses",
+ "transport": {"tls": true, "http2": true, "max_streams": 100},
+ "route": "/responses",
+ "tools": {
+  "shell": {"name": "bash", "arguments": "{\"cmd\":${command},\"timeout_ms\":null,\"description\":${description}}", "result_contains": "Bash succeeded. Exit code: 0."},
+  "skill": {"name": "skill", "arguments": "{\"operation\":\"invoke\",\"name\":\"demo\"}"},
+  "read_transcript": {"name": "read_transcript", "arguments": "{\"kinds\":[\"received\"],\"limit\":2}"}},
+ "aux": [],
+ "users": "rui"}

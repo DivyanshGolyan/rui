@@ -42,7 +42,7 @@ test "content reader owns the bounded result-delivery window" {
             );
             const reference = (try store_testing.observeCommandForTesting(&storage, "window-message")).kind.message.?.content.value.text;
             var reader: ContentReader = undefined;
-            reader.open(try storage.openContent(reference));
+            reader.open(try storage.openContent(storage.bind(), reference));
             defer reader.close();
 
             var window: [ContentReader.content_window_bytes]u8 = undefined;
@@ -98,7 +98,7 @@ test "external content import follows sealed descriptor custody" {
 
             const observation = try storage.inspectSessionForTesting(created_session_0.slice());
             var reader: ContentReader = undefined;
-            reader.open(try storage.openContent(observation.instructions));
+            reader.open(try storage.openContent(storage.bind(), observation.instructions));
             defer reader.close();
             var bytes: [captured.len]u8 = undefined;
             try std.testing.expectEqual(captured.len, try reader.read(0, &bytes));
@@ -340,7 +340,7 @@ test "sealed Content ranges import original binary bytes once without taking cap
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             open = true;
             var reader: ContentReader = undefined;
-            reader.open(try storage.openContent(.{ .length = jpeg.len, .digest = protocol.contentDigest(jpeg) }));
+            reader.open(try storage.openContent(storage.bind(), .{ .length = jpeg.len, .digest = protocol.contentDigest(jpeg) }));
             defer reader.close();
             var actual: [jpeg.len]u8 = undefined;
             try std.testing.expectEqual(jpeg.len, try reader.read(0, &actual));
@@ -471,7 +471,7 @@ test "sequential Content ranges exceed the small import memo and deduplicate wit
             for (0..8) |index| {
                 const expected = [_]u8{@intCast(index)};
                 var reader: ContentReader = undefined;
-                reader.open(try storage.openContent(.{ .length = 1, .digest = protocol.contentDigest(&expected) }));
+                reader.open(try storage.openContent(storage.bind(), .{ .length = 1, .digest = protocol.contentDigest(&expected) }));
                 defer reader.close();
                 var actual: [1]u8 = undefined;
                 try std.testing.expectEqual(@as(usize, 1), try reader.read(0, &actual));
@@ -558,7 +558,7 @@ fn checkCompoundCorruption(case: *store_testing.Case, wrong_form: bool) !void {
     if (wrong_form) {
         try store_testing.exec(&storage, "UPDATE content SET form=0 WHERE content_id=?1", .{saved.content_id});
         var reader: ContentReader = undefined;
-        reader.open(try storage.openContent(saved.reference.parts));
+        reader.open(try storage.openContent(storage.bind(), saved.reference.parts));
         defer reader.close();
         var buffer: [128]u8 = undefined;
         try std.testing.expectError(error.CorruptStore, reader.read(0, &buffer));
@@ -648,7 +648,7 @@ fn expectPagedPayload(kind: Payload) !void {
 pub fn expectStoredBytes(storage: *Store, text: []const u8) !void {
     const length = text.len;
     var reader: ContentReader = undefined;
-    reader.open(try storage.openContent(.{ .length = length, .digest = protocol.contentDigest(text) }));
+    reader.open(try storage.openContent(storage.bind(), .{ .length = length, .digest = protocol.contentDigest(text) }));
     defer reader.close();
     var window: [ContentReader.content_window_bytes]u8 = undefined;
     var offset: usize = 0;
@@ -686,7 +686,7 @@ fn insertForeignLaneCopy(storage: *Store, content_id: u64, digest: [32]u8, lengt
 }
 
 fn locatedContentId(storage: *Store, reference: ContentReference) !u64 {
-    return @intCast((try storage.openContent(reference)).content_id);
+    return @intCast((try storage.openContent(storage.bind(), reference)).content_id);
 }
 
 test "L1 C1 content interns into its own lane's copy and settlement reads any lane's copy" {

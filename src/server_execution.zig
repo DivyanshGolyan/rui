@@ -2656,7 +2656,7 @@ noinline fn runMessageDecline(run: *Run, action_id: u64, session: []const u8) ex
 fn bindMail(arena: std.mem.Allocator, store: *store_module.Store, target: []const u8, binding: store_module.Store.MailBinding) !?store_module.MessageCapture {
     return session_skills.bindTo(arena, store.io, store, target, switch (binding) {
         .workspace_only => .{ .bytes = "" },
-        .stored => |reference| .{ .stored = .{ .store = store, .reference = reference } },
+        .stored => |reference| .{ .stored = .{ .store = store, .session = target, .reference = reference } },
     });
 }
 
@@ -2664,7 +2664,7 @@ noinline fn runMessageAgent(run: *Run, input: *const store_module.CoreActionInpu
     var arena: std.heap.ArenaAllocator = .init(run.shared.allocator);
     defer arena.deinit();
     const store = run.shared.store;
-    const message = store.decodeAgentMessage(arena.allocator(), input.arguments) catch |err| {
+    const message = store.decodeAgentMessage(arena.allocator(), input.session.slice(), input.arguments) catch |err| {
         if (err != error.OutOfMemory) run.shared.lifecycle.fenceDispatch("core tool input", err);
         return .retry_later;
     };
@@ -3052,7 +3052,7 @@ fn prepareBashAttempt(run: *Run, workspace: *Workspace, slot: *ExecutionSlot) vo
     const head = workspace.bash_lanes.head(active.lane);
     const action_binding = active.attempt.binding;
     run.shared.probes.traceAction("bash_prepare_start", action_binding);
-    const arguments = run.shared.store.locate(input.runner.bash.arguments);
+    const arguments = run.shared.store.locate(run.shared.store.bindToRef(input.session.slice()), input.runner.bash.arguments);
     if (workspace.bash_preparation.start(
         bashScratch(run),
         run.shared.allocator,
@@ -4849,19 +4849,37 @@ test "a redo lets go only of work not yet launched, and a shutdown of everything
 
 fn releaseSlots(run: *Run, workspace: *Workspace, why: enum { shutdown, redo }) void {
     workspace.model_admission.deinit();
-    for (run.slots.entries()) |*entry| releaseSlot(run, workspace, &entry.slot, switch (why) {
+    const release: Release = switch (why) {
         .shutdown => .shutdown,
         .redo => .redo,
-    });
+    };
+    var dropped: usize = 0;
+    for (run.slots.entries()) |*entry| {
+        if (slotReleaseFor(&entry.slot, release) == .drop_transfer) dropped += 1;
+        releaseSlot(run, workspace, &entry.slot, release);
+    }
+    if (dropped != 0) reportDroppedStreams(run, release, dropped);
 }
 
-fn releaseSlot(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, why: Release) void {
-    defer releaseIdleLanes(run, workspace);
+fn reportDroppedStreams(run: *Run, why: Release, dropped: usize) void {
+    if (why == .shutdown) if (run.shared.lifecycle.retainedCause()) |cause| {
+        stderr.print("rui: dropped {d} live model streams on shutdown after {s} failure: {s}\n", .{ dropped, cause.phase.slice(), cause.detail.slice() });
+        return;
+    };
+    stderr.print("rui: dropped {d} live model streams on {s}\n", .{ dropped, @tagName(why) });
+}
+
+fn slotReleaseFor(slot: *const ExecutionSlot, why: Release) SlotRelease {
     const awaiting_sync = switch (slot.*) {
         .provider => |*active| active.awaiting_sync != null,
         else => false,
     };
-    switch (slotRelease(std.meta.activeTag(slot.*), why, awaiting_sync)) {
+    return slotRelease(std.meta.activeTag(slot.*), why, awaiting_sync);
+}
+
+fn releaseSlot(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, why: Release) void {
+    defer releaseIdleLanes(run, workspace);
+    switch (slotReleaseFor(slot, why)) {
         .keep => {},
         .cancel_preparation => {
             if (!slot.model_preparing.queued) scratchOf(run, workspace, slot.model_preparing.binding).?.model_preparation.cancel();
@@ -6505,7 +6523,7 @@ test "Bash leaves continuation to normal admission and releases both spills on l
         run.slots = testSlots(&slot_entries, &.{.{ .bash_preparing = .{ .attempt = try testBashAttempt(testing_parts.sharedOf(&host), &execution_state.custody, token, &admission.permit) } }});
         const slot = run.slots.at(0);
         const binding = slot.bash_preparing.attempt.binding;
-        const arguments_location = try storage.openContent(input.arguments);
+        const arguments_location = try storage.openContent(storage.bindToRef(input.session.slice()), input.arguments);
         const scratch = bashScratch(&run);
         const work = try pages.Mapped(struct { preparation: bash.Preparation, prepared: bash.Prepared }).map();
         defer work.unmap();

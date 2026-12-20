@@ -1,0 +1,205 @@
+package run
+
+import (
+	"context"
+	"net/http"
+	"time"
+
+	"rui/tests/loadgen/clock"
+	"rui/tests/loadgen/codec/responses"
+	"rui/tests/loadgen/core"
+)
+
+func (d *driver) serveCall(w http.ResponseWriter, r *http.Request) {
+	headersNs := clock.Now()
+	if r.Method != http.MethodPost || r.URL.Path != d.prof.Route {
+		d.post(failEvent{f: failure{Phase: "request", Reason: "undeclared call " + r.Method + " " + r.URL.Path}})
+		http.NotFound(w, r)
+		return
+	}
+	ev, err := responses.Scan(r.Body)
+	receivedNs := clock.Now()
+	if err != nil {
+		d.post(failEvent{f: failure{Phase: "request", Reason: "request body: " + err.Error()}})
+		http.Error(w, "bad request body", http.StatusBadRequest)
+		return
+	}
+	answer := make(chan core.Reply, 1)
+	if !d.post(requestEvent{req: core.Request{Ev: coreEvidence(ev), Now: receivedNs}, answer: answer}) {
+		return
+	}
+	var rep core.Reply
+	select {
+	case rep = <-answer:
+	case <-d.stop:
+		return
+	}
+	gotNs := clock.Now()
+
+	sse := responses.NewStream(responses.Reply{
+		ResponseID: rep.ResponseID,
+		Text:       responses.Text(d.plan.Header.ReplyLine, rep.Step.ReplyBytes),
+		ToolName:   rep.ToolName,
+		Arguments:  rep.Arguments,
+	})
+	n := sse.Len()
+	t := timing{
+		RequestBytes: ev.Bytes,
+		HTTP:         r.Proto,
+		HeadersNs:    headersNs,
+		ReceivedNs:   receivedNs,
+		FirstDueNs:   dueAt(receivedNs, rep.Step, n, 0),
+		DueNs:        dueAt(receivedNs, rep.Step, n, n-1),
+	}
+	for _, kv := range responses.Header(rep.ResponseID) {
+		w.Header().Set(kv[0], kv[1])
+	}
+	w.WriteHeader(http.StatusOK)
+	term := d.stream(r.Context(), w, rep.ResponseID, sse, receivedNs, rep.Step, &t)
+	d.post(replyDone{id: rep.ResponseID, t: t, dispatchNs: gotNs - receivedNs, ev: term})
+}
+
+func coreEvidence(e responses.Evidence) core.Evidence {
+	out := core.Evidence{UserText: e.UserText, Bytes: e.Bytes}
+	for _, r := range e.Results {
+		out.Results = append(out.Results, core.Result{CallID: r.CallID, Output: r.Output})
+	}
+	return out
+}
+
+func dueAt(recv int64, s core.Step, n, k int) int64 {
+	switch {
+	case s.HasFinish && n == 1:
+		return recv + s.FinishNs
+	case s.HasFinish:
+		return recv + s.FirstNs + int64(k)*(s.FinishNs-s.FirstNs)/int64(n-1)
+	case s.EventsPerS > 0:
+		return recv + s.FirstNs + int64(float64(k)*1e9/s.EventsPerS)
+	default:
+		return recv + s.FirstNs
+	}
+}
+
+type replyWriter struct {
+	d       *driver
+	ctx     context.Context
+	w       http.ResponseWriter
+	rc      *http.ResponseController
+	timer   *time.Timer
+	id      string
+	sse     responses.Stream
+	n       int
+	recv    int64
+	step    core.Step
+	t       *timing
+	buf     []byte
+	prevEnd int64
+}
+
+func (d *driver) stream(ctx context.Context, w http.ResponseWriter, id string, sse responses.Stream, recv int64, step core.Step, t *timing) core.Event {
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	n := sse.Len()
+	s := &replyWriter{d: d, ctx: ctx, w: w, rc: http.NewResponseController(w), timer: timer, id: id, sse: sse, n: n, recv: recv, step: step, t: t}
+	bodyEnd := max(n-1, 1)
+	for k := 0; k < bodyEnd; {
+		if reason := d.waitUntil(ctx, timer, dueAt(recv, step, n, k)); reason != "" {
+			return core.Lost{ResponseID: id, Reason: reason}
+		}
+		now := clock.Now()
+		end := k + 1
+		for end < bodyEnd && dueAt(recv, step, n, end) <= now {
+			end++
+		}
+		if reason := s.write(k, end); reason != "" {
+			return core.Lost{ResponseID: id, Reason: reason}
+		}
+		k = end
+	}
+	t.SentNs = s.prevEnd
+	if n > 1 {
+		s.writeDone()
+	}
+	return core.Sent{ResponseID: id, Now: t.SentNs}
+}
+
+func (s *replyWriter) writeDone() {
+	last := s.n - 1
+	if s.d.waitUntil(s.ctx, s.timer, dueAt(s.recv, s.step, s.n, last)) != "" {
+		return
+	}
+	if s.write(last, s.n) == "" {
+		s.t.SentNs = s.prevEnd
+	}
+}
+
+func (s *replyWriter) write(lo, hi int) string {
+	s.buf = s.buf[:0]
+	for j := lo; j < hi; j++ {
+		s.buf = s.sse.Append(s.buf, j)
+	}
+	if idx := s.sse.ArgsIndex(); idx >= lo && idx < hi && !s.d.post(core.ArgsWriting{ResponseID: s.id, Now: clock.Now()}) {
+		return "runner stopped"
+	}
+	begin := clock.Now()
+	if lo == 0 {
+		s.t.FirstNs = begin
+	}
+	from := dueAt(s.recv, s.step, s.n, lo)
+	if lo > 0 && s.prevEnd > from {
+		from = s.prevEnd
+	}
+	if late := begin - from; late > s.t.SelfLateNs {
+		s.t.SelfLateNs = late
+	}
+	_, err := s.w.Write(s.buf)
+	if err == nil {
+		s.t.ReplyBytes += len(s.buf)
+		err = s.rc.Flush()
+	}
+	done := clock.Now()
+	s.t.BlockedNs += done - begin
+	s.prevEnd = done
+	if err != nil {
+		return lostReason(s.ctx, err)
+	}
+	return ""
+}
+
+func (d *driver) waitUntil(ctx context.Context, timer *time.Timer, at int64) string {
+	if reason := d.stopReason(ctx); reason != "" {
+		return reason
+	}
+	if wait := at - clock.Now(); wait > 0 {
+		timer.Reset(time.Duration(wait))
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return "stream cancelled by the harness"
+		case <-d.stop:
+			timer.Stop()
+			return "runner stopped"
+		}
+	}
+	return d.stopReason(ctx)
+}
+
+func (d *driver) stopReason(ctx context.Context) string {
+	if ctx.Err() != nil {
+		return "stream cancelled by the harness"
+	}
+	select {
+	case <-d.stop:
+		return "runner stopped"
+	default:
+		return ""
+	}
+}
+
+func lostReason(ctx context.Context, err error) string {
+	if ctx.Err() != nil {
+		return "stream cancelled by the harness"
+	}
+	return err.Error()
+}

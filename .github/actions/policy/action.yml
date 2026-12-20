@@ -4,6 +4,9 @@ inputs:
   skips:
     description: JSON list of policy self-checks whose inputs are unchanged
     required: true
+  loadgen:
+    description: Run the tests/loadgen Go vet and tests when that tree changed (Go is preinstalled on the runner)
+    default: 'false'
   verified-results:
     description: Allow the trusted Promote policy job to reuse verified policy results
     default: 'false'
@@ -35,6 +38,7 @@ runs:
       shell: bash
       env:
         SKIPS: ${{ inputs.skips }}
+        LOADGEN: ${{ inputs.loadgen }}
         RUI_CI_VERIFIED_FORMAL: ${{ inputs.verified-results }}
         RUI_CI_VERIFIED_TYPESCRIPT: ${{ inputs.verified-results }}
         GH_TOKEN: ${{ inputs.verified-results == 'true' && github.token || '' }}

@@ -541,7 +541,7 @@ pub const Replies = struct {
             error.ResultDeleted => return refuse(fd, 409, .result_unavailable, "result_deleted"),
             else => return Replies.refuseRead(self, fd, "result observation", err),
         };
-        const location = self.store.openContent(reference) catch |err| return Replies.refuseRead(self, fd, "result content read", err);
+        const location = self.store.openContent(self.store.bind(), reference) catch |err| return Replies.refuseRead(self, fd, "result content read", err);
         _ = try fd.start(.{ .content = .{ .location = location, .start = 0, .stream = true, .public = false } }, .{});
     }
 
@@ -680,7 +680,7 @@ pub const Replies = struct {
             else => return Replies.refuseRead(self, fd, "activity content", err),
         };
         const tools = switch (body) {
-            .content => |stored| return Replies.deliverPublicContent(self, fd, self.store.contentAt(stored), 0, true),
+            .content => |stored| return Replies.deliverPublicContent(self, fd, self.store.contentAt(self.store.bindToRef(command.session.slice()), stored), 0, true),
             .tool_set => |tools| tools,
         };
         var storage: store_module.SessionReportCapture = undefined;
@@ -777,7 +777,7 @@ pub const Replies = struct {
             error.ContentNotFound => return refuse(fd, 409, .action_unavailable, @errorName(err)),
             else => return Replies.refuseRead(self, fd, phase, err),
         };
-        const location = self.store.openContent(resolved) catch |err| return Replies.refuseRead(self, fd, phase, err);
+        const location = self.store.openContent(self.store.bindToRef(command.session.slice()), resolved) catch |err| return Replies.refuseRead(self, fd, phase, err);
         _ = fd.start(.{ .content = .{ .location = location, .start = 0, .stream = true, .public = false } }, .{}) catch {};
     }
 

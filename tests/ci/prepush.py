@@ -26,6 +26,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -444,6 +445,13 @@ def reach_map(paths, load=fixture_reach.load):
     return reach
 
 
+def loadgen_check(go_path):
+    if go_path:
+        return ["env", "GOFLAGS=-mod=mod", "GOTOOLCHAIN=local", "sh", "-c",
+                "cd tests/loadgen && go vet ./... && go test ./..."]
+    return Skipped("go is not on PATH: PR CI runs it")
+
+
 def checks(paths, available, base, mode="default", mysql=False, reach=None):
     paths = sorted(set(paths))
     if not paths:
@@ -498,6 +506,8 @@ def checks(paths, available, base, mode="default", mysql=False, reach=None):
                 for test in sorted(filters):
                     command.extend(["-k", test])
             yield f"tests/ci: {module}", command
+    if development["loadgen"]:
+        yield "loadgen", loadgen_check(shutil.which("go"))
     python = [path for path in existing if path.endswith(".py")]
     if python:
         yield "undefined Python names", [sys.executable, "-m", "ruff", "check", "--select", "F821", *python]

@@ -5,8 +5,8 @@ import unittest
 from itertools import islice
 from pathlib import Path
 
-from mixed_workload import (DRAIN_S, NS, REPLY_LINE, SECONDS, TIMED, TURN_TIMEOUT_S, WARMUP, Window, action_kind,
-                            outcomes, plan, reduce, schedule, user_text, write_plan)
+from mixed_workload import (DRAIN_S, NS, REPLY_LINE, SECONDS, TIMED, TURN_TIMEOUT_S, WARMUP, action_kind,
+                            outcomes, plan, reduce, schedule, trace_view, user_text, write_plan)
 
 
 def rows_of(agents, profile):
@@ -235,20 +235,38 @@ class ReduceTest(unittest.TestCase):
                                            'r3': 'answer\t-'})
 
 
-class WindowLedgerTest(unittest.TestCase):
-    def test_window_ledger_matches_the_plan_rows_it_was_fed(self):
-        rows = [r for r in rows_of(1, 'mixed')[1] if r['agent'] == 0]
-        window = Window(1)
-        window.start(0)
-        for index, planned in enumerate(rows):
-            call = window.request(0, 0, f'r{index}')
-            window.sent(0, call, 0, 0)
-        self.assertEqual(len(window.ledger), len(rows))
-        for planned, logged in zip(rows, window.ledger):
-            action = planned['action']
-            self.assertEqual((logged['turn'], logged['call']), (planned['turn'], planned['call']))
-            self.assertEqual(logged['kind'], action['kind'] if action else None)
-            self.assertEqual(logged['sleep_ns'], action['sleep_ns'] if action else 0)
+class TraceViewTest(unittest.TestCase):
+    def span(self, begin=10, end=100):
+        return {'begin_ns': ms(begin), 'end_ns': ms(end)}
+
+    def test_flushes_inside_the_window_and_follow_ups_by_position(self):
+        calls = [window_row(0, 0, 0, 'r1', 'shell', 20), window_row(0, 0, 1, 'r2', 'shell', 21.5, sleep=5),
+                 window_row(0, 0, 2, 'r3', None, 28)]
+        view = trace_view(self.span(), calls)
+        self.assertEqual((view.begin, view.end), (10, 100))
+        self.assertEqual(view.all_bash, {'r1', 'r2'})
+        self.assertEqual(view.flushed, {'r1': ('bash', 20, 0), 'r2': ('bash_wait', 21.5, 5)})
+        self.assertEqual(view.followups, {'r1': ('r2', 21.5), 'r2': ('r3', 28)})
+
+    def test_sends_outside_the_window_are_not_flushed_but_follow_ups_still_count(self):
+        calls = [window_row(0, 0, 0, 'r1', 'shell', 5), window_row(0, 0, 1, 'r2', 'shell', 100),
+                 window_row(0, 0, 2, 'r3', None, 101, 100.5)]
+        view = trace_view(self.span(), calls)
+        self.assertEqual(view.all_bash, {'r1', 'r2'})
+        self.assertEqual(view.flushed, {})
+        self.assertEqual(view.followups, {'r1': ('r2', 100), 'r2': ('r3', 100.5)})
+
+    def test_other_tools_are_flushed_but_are_not_bash(self):
+        calls = [window_row(0, 0, 0, 'r1', 'skill', 20), window_row(0, 0, 1, 'r2', None, 21)]
+        view = trace_view(self.span(), calls)
+        self.assertEqual(view.all_bash, set())
+        self.assertEqual(view.flushed, {'r1': ('skill', 20, 0)})
+
+    def test_follow_up_is_the_next_call_of_the_same_turn_only(self):
+        calls = [window_row(0, 0, 0, 'r1', 'shell', 20), window_row(0, 1, 0, 'r2', None, 21),
+                 window_row(1, 0, 0, 'r3', 'shell', 22)]
+        view = trace_view(self.span(), calls)
+        self.assertEqual(view.followups, {})
 
 
 if __name__ == '__main__':

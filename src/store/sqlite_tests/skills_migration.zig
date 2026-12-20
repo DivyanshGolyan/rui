@@ -60,7 +60,7 @@ test "skills schema 56 wire 9 upgrades populated rows to the current Store" {
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM pragma_foreign_key_check", .{}));
         const reference = try testingContentReference(&storage, 5);
         var reader: ContentReader = undefined;
-        reader.open(try storage.openContent(reference));
+        reader.open(try storage.openContent(storage.bind(), reference));
         defer reader.close();
         var answer: ["hello\nworld".len]u8 = undefined;
         try std.testing.expectEqual(answer.len, try reader.read(0, &answer));
@@ -183,7 +183,7 @@ test "skills schema 58 wire 10 upgrades populated archive and refusal rows to th
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM pragma_foreign_key_check", .{}));
         const reference = try testingContentReference(&storage, 5);
         var reader: ContentReader = undefined;
-        reader.open(try storage.openContent(reference));
+        reader.open(try storage.openContent(storage.bind(), reference));
         defer reader.close();
         var answer: ["hello\nworld".len]u8 = undefined;
         try std.testing.expectEqual(answer.len, try reader.read(0, &answer));

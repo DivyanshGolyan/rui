@@ -2039,7 +2039,7 @@ fn sh107_multiwindow_content_import_and_deduplication_preserve_all(case: *store_
     const observation = try storage.inspectSessionForTesting(created_session_0.slice());
     try std.testing.expectEqual(@as(u64, 2), observation.revision);
     var reader: ContentReader = undefined;
-    reader.open(try storage.openContent(observation.instructions));
+    reader.open(try storage.openContent(storage.bind(), observation.instructions));
     defer reader.close();
     var buffer: [protocol.content_window_bytes]u8 = undefined;
     var offset: usize = 0;
@@ -2071,7 +2071,7 @@ fn sh107_large_raw_content_opens_without_materializing_its(case: *store_testing.
     const created_session_0_reply = try storage.configure(&command, .{});
     try std.testing.expect(created_session_0_reply == .accepted);
     var reader: ContentReader = undefined;
-    reader.open(try storage.openContent(reference));
+    reader.open(try storage.openContent(storage.bind(), reference));
     defer reader.close();
     var first: [17]u8 = undefined;
     try std.testing.expectEqual(first.len, try reader.read(0, &first));
@@ -2100,7 +2100,7 @@ fn sh189_a_byte_read_of_deleted_content_answers_not_found(case: *store_testing.C
     };
     try std.testing.expect(try storage.configure(&command, .{}) == .accepted);
     var reader: ContentReader = undefined;
-    reader.open(try storage.openContent(reference));
+    reader.open(try storage.openContent(storage.bind(), reference));
     defer reader.close();
     const id = try store_testing.queryU64(&storage, "SELECT content_id FROM content WHERE byte_length=?1", .{length});
     if (storage.kind() == .mysql) {
@@ -2719,7 +2719,7 @@ fn plainTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repl
     const result = try replies.keep(storage.commandResult("budget-plain-key"));
     try meter.stop(.commandResult);
     meter.start();
-    const location = try replies.keep(storage.openContent(result));
+    const location = try replies.keep(storage.openContent(storage.bind(), result));
     try meter.stop(.openContentIdentity);
     var reader: ContentReader = undefined;
     reader.open(location);

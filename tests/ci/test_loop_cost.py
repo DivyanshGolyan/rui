@@ -1,4 +1,3 @@
-import json
 import os
 import ssl
 import subprocess
@@ -8,12 +7,20 @@ import threading
 import unittest
 from pathlib import Path
 
-import h2.connection
-import h2.errors
 import loop_cost
-import mixed_workload
 
 BENCH = loop_cost.PROFILES["bench"]
+
+GENERATOR_STUB = f"""#!{sys.executable}
+import hashlib, json, sys
+from pathlib import Path
+
+plan = Path(sys.argv[sys.argv.index("--plan") + 1])
+digest = hashlib.sha256((plan / "plan.json").read_bytes() + (plan / "steps.ndjson").read_bytes()).hexdigest()
+print(json.dumps({{"type": "listening", "url": "https://127.0.0.1:9", "ca_file": "/dev/null",
+                  "plan_digest": digest, "harness_digest": "stub"}}), flush=True)
+sys.stdin.read()
+"""
 
 
 def run(engine="mysql", loop_s=4.0, server_ms=400.0, calls=100, **extra):
@@ -24,54 +31,15 @@ def run(engine="mysql", loop_s=4.0, server_ms=400.0, calls=100, **extra):
     return result | extra
 
 
-def request(agent, outputs):
-    items = [{"role": "user", "content": [{"text": mixed_workload.user_text(agent, 0)}]}]
-    items += [{"type": "function_call_output", "output": "ok"}] * outputs
-    return json.dumps({"input": items}).encode()
-
-
-class ModelTest(unittest.TestCase):
-    def test_classify_names_the_agent_and_the_turns_last_call(self):
-        for outputs, last in ((0, False), (BENCH.calls_per_turn - 2, False), (BENCH.calls_per_turn - 1, True)):
-            with self.subTest(outputs=outputs):
-                self.assertEqual(loop_cost.classify(request(417, outputs), BENCH.calls_per_turn), loop_cost.Request(417, last))
-
-    def test_classify_counts_only_tool_results_after_the_latest_user_message(self):
-        earlier = request(3, BENCH.calls_per_turn - 1)[:-2]
-        body = earlier + b"," + request(3, 0)[len(b'{"input": ['):]
-        self.assertEqual(loop_cost.classify(body, BENCH.calls_per_turn), loop_cost.Request(3, False))
-
-    def test_classify_leaves_unknown_requests_unowned(self):
-        self.assertEqual(loop_cost.classify(b'{"input":[]}', BENCH.calls_per_turn), loop_cost.Request(None, False))
-
-    def test_events_wait_for_the_first_token_then_follow_the_token_rate(self):
-        first = loop_cost.FIRST_TOKEN_S
-        self.assertEqual(loop_cost.due_events(10.0, 10.0 + first - 0.01, 50), 0)
-        self.assertEqual(loop_cost.due_events(10.0, 10.0 + first, 50), 1)
-        self.assertEqual(loop_cost.due_events(10.0, 10.0 + first + 1.0, 50), loop_cost.TOKENS_PER_S + 1)
-        self.assertEqual(loop_cost.due_events(10.0, 10.0 + first + 60, 50), 50)
-
-    def test_streamed_reply_ends_with_a_bash_call_unless_last(self):
-        def items(events):
-            done = [json.loads(e[6:]) for e in events if e.startswith(b"data: {")]
-            return [p["item"]["type"] for p in done if p["type"] == "response.output_item.done"]
-
-        self.assertEqual(items(loop_cost.sse_events("r1", True, BENCH)), ["message", "function_call"])
-        self.assertEqual(items(loop_cost.sse_events("r1", False, BENCH)), ["message"])
-        self.assertEqual(loop_cost.sse_events("r1", False, BENCH)[-1], b"data: [DONE]\n\n")
-
+class ProfileTest(unittest.TestCase):
     def test_profiles_size_replies_and_tool_output(self):
-        def done(events, kind):
-            payloads = [json.loads(e[6:]) for e in events if e.startswith(b"data: {")]
-            return next(p["item"] for p in payloads if p["type"] == "response.output_item.done" and p["item"]["type"] == kind)
-
         for name, profile in loop_cost.PROFILES.items():
             with self.subTest(profile=name):
-                events = loop_cost.sse_events("r1", True, profile)
-                self.assertEqual(len(done(events, "message")["content"][0]["text"]), profile.reply_bytes)
-                self.assertEqual(json.loads(done(events, "function_call")["arguments"])["cmd"], profile.command)
+                self.assertGreater(profile.reply_bytes, 0)
+                self.assertIn(f"sleep {loop_cost.TOOL_SLEEP_S};", profile.command)
         real = loop_cost.PROFILES["real"]
         self.assertIn(f"head -c {real.output_bytes}", real.command)
+
 
 class CostTest(unittest.TestCase):
     def test_mysql_latency_splits_elapsed_time_and_replaces_only_the_commit_timer(self):
@@ -164,6 +132,7 @@ class CostTest(unittest.TestCase):
             label = [loop_cost.workload(r) for r in base + head]
             with self.subTest(runs=label), self.assertRaises(ValueError):
                 loop_cost.compare(base, head)
+
 
 class TargetListTest(unittest.TestCase):
     def test_only_plain_target_statements_are_on_the_list(self):
@@ -258,6 +227,42 @@ class HostMemoryTest(unittest.TestCase):
             loop_cost.MemorySampler(gone.pid).start().finish()
 
 
+class LoadgenTest(unittest.TestCase):
+    def test_an_override_names_the_binary_without_building(self):
+        self.assertEqual(loop_cost.loadgen_choice({"RUI_LOADGEN": "/opt/loadgen"}, "/usr/bin/go"),
+                         ("binary", "/opt/loadgen"))
+        self.assertEqual(loop_cost.loadgen_choice({"RUI_LOADGEN": "/opt/loadgen"}, None), ("binary", "/opt/loadgen"))
+
+    def test_without_an_override_the_go_toolchain_builds_it(self):
+        self.assertEqual(loop_cost.loadgen_choice({}, "/usr/bin/go"), ("build", "/usr/bin/go"))
+
+    def test_without_an_override_or_go_the_build_is_refused(self):
+        with self.assertRaisesRegex(SystemExit, "Go toolchain"):
+            loop_cost.loadgen_choice({}, None)
+
+    def test_fixed_plan_gives_every_agent_every_turn_call_without_a_window(self):
+        header, rows = loop_cost.fixed_plan(2, 2, "bench")
+        self.assertEqual({key: header[key] for key in ("mode", "warmup_ns", "window_ns", "cutoff_reply_bytes")},
+                         {"mode": "fixed", "warmup_ns": 0, "window_ns": 0, "cutoff_reply_bytes": 0})
+        self.assertEqual([(r["agent"], r["turn"], r["call"]) for r in rows],
+                         [(a, t, c) for a in (0, 1) for t in (0, 1) for c in range(BENCH.calls_per_turn)])
+        self.assertEqual([(r["agent"], r["turn"]) for r in rows if "prompt" in r],
+                         [(a, t) for a in (0, 1) for t in (0, 1)])
+        self.assertTrue(all(r["call"] == 0 for r in rows if "prompt" in r))
+        self.assertEqual({(r["agent"], r["turn"], r["call"]) for r in rows if "offset_ns" in r}, {(0, 0, 0), (1, 0, 0)})
+        for row in rows:
+            with self.subTest(row=(row["agent"], row["turn"], row["call"])):
+                self.assertEqual((row["first_ns"], row["events_per_s"], row["reply_bytes"]),
+                                 (round(loop_cost.FIRST_TOKEN_S * loop_cost.NS), loop_cost.TOKENS_PER_S, BENCH.reply_bytes))
+                if row["call"] == BENCH.calls_per_turn - 1:
+                    self.assertIsNone(row["action"])
+                else:
+                    self.assertEqual(row["action"]["kind"], "shell")
+                    self.assertEqual(row["action"]["command"], BENCH.command)
+                    self.assertEqual(row["action"]["sleep_ns"], loop_cost.TOOL_SLEEP_S * loop_cost.NS)
+                    self.assertEqual(row["action"]["description"], "Run tests")
+
+
 class FailingMysql:
     url = "mysql://unused/rui_loop_cost_x"
 
@@ -272,6 +277,13 @@ class FailingMysql:
 
 
 class SetupFailureTest(unittest.TestCase):
+    def setUp(self):
+        stub_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        stub = stub_dir / "loadgen"
+        stub.write_text(GENERATOR_STUB)
+        stub.chmod(0o755)
+        self.stub = str(stub)
+
     def measure(self, rui, mysql=None):
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
         every = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
@@ -279,7 +291,8 @@ class SetupFailureTest(unittest.TestCase):
 
         def attempt():
             try:
-                loop_cost.measure(Path(rui), "mysql" if mysql else "sqlite", 1, 1, (every, every), mysql, scratch)
+                loop_cost.measure(Path(rui), "mysql" if mysql else "sqlite", 1, 1, (every, every), mysql, scratch,
+                                  binary=self.stub)
             except RuntimeError as error:
                 refused.append(error)
 
@@ -301,117 +314,6 @@ class SetupFailureTest(unittest.TestCase):
 
 
 class MixedWorkloadTest(unittest.TestCase):
-    def test_isolated_bash_turns_have_no_tool_delay_or_competing_session(self):
-        mixed = loop_cost.mixed_workload
-        with self.assertRaises(ValueError):
-            mixed.Window(2, profile=mixed.ISOLATED)
-        window = mixed.Window(1, profile=mixed.ISOLATED)
-        window.start(0)
-        for i in range(4):
-            now = window.begin + i
-            call = window.request(0, now, str(i))
-            self.assertEqual(call.tool, 'bash' if i % 2 == 0 else None)
-            self.assertEqual(call.delay, 0)
-            window.sent(0, call, now, now + call.duration_s)
-        result = window.result()
-        self.assertEqual(result['responses'], {'bash': 2, 'answer': 2})
-        self.assertEqual(result['turnaround_ms']['bash']['p50'], 750)
-
-    def test_session_plans_are_independent_of_the_order_workers_run(self):
-        mixed = loop_cost.mixed_workload
-        left, right = mixed.Window(2), mixed.Window(2)
-        self.assertEqual(left.offsets, right.offsets)
-        self.assertNotEqual(*left.offsets)
-        left.start(0)
-        right.start(0)
-        seen = set()
-        for i in range(200):
-            a = {k: left.request(k, 4, f'{k}-{i}') for k in [0, 1]}
-            b = {k: right.request(k, 4, f'{k}-{i}') for k in [1, 0]}
-            self.assertEqual(a, b)
-            for call in a.values():
-                self.assertLess(call.first_s, call.duration_s)
-                if call.tool not in seen:
-                    seen.add(call.tool)
-                    events = loop_cost.sse_events('id', call.tool is not None, BENCH, call)
-                    items = json.loads(events[-2][6:])['response']['output']
-                    if call.tool is None:
-                        self.assertEqual(len(items), 1)
-                    else:
-                        self.assertEqual(items[1]['name'], call.tool)
-                        self.assertEqual(json.loads(items[1]['arguments']), call.arguments)
-        self.assertEqual(seen, {None, 'bash', 'skill', 'read_transcript'})
-
-    def test_window_counts_flushes_and_keeps_slow_followups_crossing_cutoff(self):
-        mixed = loop_cost.mixed_workload
-        window = mixed.Window(1)
-        window.start(10)
-        window.plans[0] = iter([mixed.Call(1, 2, 20, None, 0, 0), mixed.Call(1, 2, 20, 'bash', 0, 50)])
-        window.sent(0, window.request(0, 10, 'r1'), 10, 12)
-        window.sent(0, window.request(0, window.end - 3, 'r2'), window.end - 3, window.end - 1)
-        self.assertEqual(window.outstanding(), {'follow_ups': ['r2']})
-        with self.assertRaisesRegex(ValueError, 'r2'):
-            window.result()
-        drain = window.request(0, window.end + 2, 'r3')
-        self.assertEqual(window.outstanding(), {'unreported_replies': 1})
-        self.assertIsNone(drain.tool)
-        window.sent(0, drain, window.end + 2, window.end + 2)
-        result = window.result()
-        self.assertEqual(result['responses'], {'bash': 1})
-        self.assertEqual(result['turnaround_ms']['bash']['p50'], 3000)
-        saved = 'r3\tanswer\t-\nr2\ttool_proposals\tsucceeded\nr1\tanswer\t-\n'
-        window.verify(saved)
-        for invalid in ['', saved.replace('succeeded', 'failed'), saved.replace('r3', 'r2'), saved + saved]:
-            with self.assertRaises(ValueError):
-                window.verify(invalid)
-
-    def test_bash_overhead_subtracts_each_commands_intended_sleep(self):
-        mixed = loop_cost.mixed_workload
-        window = mixed.Window(1)
-        window.start(0)
-        window.plans[0] = iter([mixed.Call(1, 2, 20, 'bash', 25, 50), mixed.Call(1, 2, 20, 'bash', 0, 50),
-                                mixed.Call(1, 2, 20, 'skill', 0, 50), mixed.Call(1, 2, 20, None, 0, 0)])
-        now = window.begin
-        for response_id, gap in (('r1', 25.4), ('r2', 0.6), ('r3', 0.2)):
-            window.sent(0, window.request(0, now, response_id), now, now)
-            now += gap
-        window.sent(0, window.request(0, now, 'r4'), now, now)
-        result = window.result()
-        self.assertAlmostEqual(result['turnaround_ms']['bash_wait']['p50'], 25400)
-        self.assertEqual(result['bash_overhead_ms']['n'], 2)
-        self.assertAlmostEqual(result['bash_overhead_ms']['p50'], 500)
-        self.assertAlmostEqual(result['bash_overhead_ms']['p99'], 600)
-
-    def test_followups_match_their_proposal_even_when_flush_reports_arrive_late(self):
-        mixed = loop_cost.mixed_workload
-        for late in (False, True):
-            for overlap in (False, True):
-                with self.subTest(late=late, overlap=overlap):
-                    window = mixed.Window(1)
-                    window.start(0)
-                    window.plans[0] = iter(mixed.Call(1, 2, 20, name, 0, 50) for name in ('bash', 'skill'))
-                    end = window.end
-                    first = window.request(0, end - 8, 'r1')
-                    sent = end - 4 if overlap else end - 6
-                    if not late:
-                        window.sent(0, first, end - 8, sent)
-                    second = window.request(0, end - 5, 'r2')
-                    if not late:
-                        window.sent(0, second, end - 5, end - 3)
-                    answer = window.request(0, end + 1, 'r3')
-                    self.assertEqual(window.followups, {'r1': ('r2', end - 5), 'r2': ('r3', end + 1)})
-                    window.sent(0, answer, end + 1, end + 1)
-                    if late:
-                        window.sent(0, second, end - 5, end - 3)
-                        window.sent(0, first, end - 8, sent)
-                    result = window.result()
-                    self.assertEqual(result['turnaround_ms']['skill']['p50'], 4000)
-                    self.assertEqual(result['flush_overlaps'], {'bash': 1} if overlap else {})
-                    if overlap:
-                        self.assertNotIn('bash', result['turnaround_ms'])
-                    else:
-                        self.assertEqual(result['turnaround_ms']['bash']['p50'], 1000)
-
     def test_mixed_comparison_reports_window_not_a_latency_or_regression_gate(self):
         sample = run(profile='mixed', turns=None, window={'agents': 25, 'calls_per_s': 15, 'provider_late_ms': {'p95': 4},
                                                       'turnaround_ms': {'bash': {'p50': 30}}, 'bash_overhead_ms': {'p99': 7}})
@@ -438,49 +340,8 @@ class MixedWorkloadTest(unittest.TestCase):
             self.assertLess(70 * speed, offered / mixed.SECONDS)
             self.assertGreater(90 * speed, offered / mixed.SECONDS)
 
-    def test_stream_pacing_and_immediate_drain_reply(self):
-        call = loop_cost.mixed_workload.Call(1, 3, 128, None, 0, 0)
-        self.assertEqual(call.delivery(20, 20, 5), (0, 21))
-        self.assertEqual(call.delivery(20, 21, 5), (1, 21.5))
-        self.assertEqual(call.delivery(20, 22.9, 5), (4, 23))
-        self.assertEqual(call.delivery(20, 23, 5), (5, None))
-        self.assertEqual(call._replace(first_s=0, duration_s=0).delivery(20, 20, 5), (5, None))
 
-
-class FakeSocket:
-    def __init__(self, *chunks):
-        self.chunks = list(chunks)
-        self.sent = b""
-
-    def settimeout(self, seconds):
-        pass
-
-    def recv(self, size):
-        return self.chunks.pop(0) if self.chunks else b""
-
-    def sendall(self, data):
-        self.sent += data
-
-
-def host_chunks(agent, reset=False):
-    client = h2.connection.H2Connection()
-    client.initiate_connection()
-    client.send_headers(1, [(":method", "POST"), (":scheme", "https"), (":authority", "localhost"),
-                            (":path", "/v1/responses")])
-    client.send_data(1, request(agent, 0), end_stream=True)
-    chunks = [client.data_to_send()]
-    if reset:
-        client.reset_stream(1, error_code=h2.errors.ErrorCodes.CANCEL)
-        chunks.append(client.data_to_send())
-    return chunks
-
-
-class LostReplyTest(unittest.TestCase):
-    def model(self):
-        model = loop_cost.Model(None, BENCH)
-        self.addCleanup(model.server_close)
-        return model
-
+class FixtureSocketTest(unittest.TestCase):
     def test_read_once_reports_bytes_timeout_retry_or_closed(self):
         import fixture_socket
 
@@ -510,35 +371,6 @@ class LostReplyTest(unittest.TestCase):
                 if kind == fixture_socket.CLOSED:
                     self.assertTrue(read.reason)
         self.assertIn("ConnectionResetError", fixture_socket.read_once(Socket(ConnectionResetError(104, "x"))).reason)
-
-    def test_fail_keeps_the_first_reason_and_releases_every_waiting_turn(self):
-        model = self.model()
-        waiting = [model.expect(agent) for agent in (1, 2)]
-        model.fail("port 1: first")
-        model.fail("port 2: second")
-        self.assertEqual(model.failure, "port 1: first")
-        self.assertTrue(all(done.is_set() for done in waiting))
-
-    def test_turn_registered_after_a_failure_does_not_wait(self):
-        model = self.model()
-        model.fail("port 1: gone")
-        self.assertTrue(model.expect(3).is_set())
-
-    def test_connection_closed_with_a_reply_in_flight_fails_the_run(self):
-        model = self.model()
-        loop_cost.Stream(FakeSocket(*host_chunks(4)), ("127.0.0.1", 0), model)
-        self.assertIn(f"port {model.server_address[1]}: connection ended with 1 replies in flight", model.failure)
-
-    def test_host_reset_of_a_reply_in_flight_fails_the_run(self):
-        model = self.model()
-        loop_cost.Stream(FakeSocket(*host_chunks(7, reset=True)), ("127.0.0.1", 0), model)
-        self.assertIn("agent 7 stream 1 was reset by the Host", model.failure)
-        self.assertIn("with error code 8", model.failure)
-
-    def test_closed_connection_with_nothing_in_flight_stays_silent(self):
-        model = self.model()
-        loop_cost.Stream(FakeSocket(), ("127.0.0.1", 0), model)
-        self.assertIsNone(model.failure)
 
 
 if __name__ == "__main__":
