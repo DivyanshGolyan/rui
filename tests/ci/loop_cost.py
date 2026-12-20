@@ -167,6 +167,12 @@ def loop_thread(threads: dict) -> tuple[str, float]:
     return tid, threads[tid]
 
 
+def generator_refusal(verdict: str, reasons: list, timing_claim: bool) -> str | None:
+    if verdict == "valid" or not timing_claim:
+        return None
+    return "load generator was the limit: " + "; ".join(reasons)
+
+
 def per_call(run: dict) -> dict:
     calls = run["calls"]
     row = {"calls": calls, "elapsed_s": round(run["elapsed_s"], 1),
@@ -465,7 +471,7 @@ def stop_generator(generator) -> None:
 
 
 def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile="bench", mysql_metrics_dir=None,
-            binary=None):
+            binary=None, timing_claim=True):
     sys.argv = [sys.argv[0], str(rui)]
     import h2_fixture
     import host_process
@@ -608,8 +614,10 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         generator.stdin.close()
         generator.wait(120)
         run_json = json.loads((ledger / "run.json").read_text())
-        if finished["health"] != "valid":
-            raise AssertionError("load generator was the limit: " + "; ".join(run_json["health"]["reasons"]))
+        generator_health = {"verdict": finished["health"], "reasons": run_json["health"].get("reasons") or []}
+        refusal = generator_refusal(generator_health["verdict"], generator_health["reasons"], timing_claim)
+        if refusal:
+            raise AssertionError(refusal)
         calls = [json.loads(line) for line in (ledger / "calls.ndjson").read_text().splitlines()]
         if not timed:
             expected = agents * turns * PROFILES[profile].calls_per_turn
@@ -622,7 +630,8 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                "host_cpu_s": sum(used.values()), "loop_tid_rank": sorted(after_threads, key=int).index(tid),
                "request_kb_p50": round(statistics.median(c["request_bytes"] for c in calls) / 1024, 1),
                "request_kb_max": round(max(c["request_bytes"] for c in calls) / 1024, 1),
-               "host_private_dirty_kib": memory.finish(), "generator": run_json["health"]["measured"]}
+               "host_private_dirty_kib": memory.finish(), "generator": run_json["health"]["measured"],
+               "generator_health": generator_health}
         if timed:
             run['turns'] = None
             run['window'] = mixed_workload.reduce(run_json, calls)

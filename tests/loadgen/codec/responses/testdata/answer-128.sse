@@ -1,4 +1,4 @@
-data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"r7-m"}}
+data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"r7-m","status":"in_progress","role":"assistant","phase":"final_answer","content":[]}}
 
 data: {"type":"response.output_text.delta","sequence_number":0,"output_index":0,"item_id":"r7-m","content_index":0,"delta":"Revi","logprobs":[]}
 

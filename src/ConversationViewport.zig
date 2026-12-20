@@ -820,7 +820,6 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             const mark = self.lineMarker(offset);
             const content_start = if (mark) |value| value.end else self.skipSidenote(offset);
             const kind: Line = if (open_heading) .selected else self.lineKind(offset, mark);
-            const output = kind == .output;
             const plain = kind.style(colour, base, colours);
             if (commit and kind.paintsBand(colour)) {
                 var measuring = window;
@@ -856,7 +855,6 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                 }
                 if (note == null) note = .{ .start = index, .end = index + 1 } else if (note.?.end == index) note.?.end += 1;
             };
-            if (output) single = true;
             const shown = if (note) |range| (if (range.end == end) range.start else end) else end;
             const body = window.child(.{ .x_off = geometry.text.x, .width = geometry.text.width });
             if (single) {
@@ -2376,7 +2374,9 @@ test "one line band owner covers adjacent code, selected tool, its input band, i
     };
     var input: Sink = .{};
     try input.feed("before\n\x1b[40m  abcdefghijkl\n\x1b[0m\x1b[40m\n\x1b[0m");
-    try input.feed(tool_fold.heading_marker ++ "✓ A\n" ++ tool_fold.input_marker ++ "  in\n" ++ tool_fold.output_marker ++ "    out\n" ++ tool_fold.output_marker ++ "    err\n" ++ tool_fold.output_marker ++ "    ┄ 2 more lines\n");
+    const part = "  abcdefghijkl\n";
+    try input.feed(tool_fold.heading_marker ++ "✓ A\n" ++ tool_fold.input_marker ++ part);
+    try input.feed(tool_fold.output_marker ++ "    out\n" ++ tool_fold.output_marker ++ "    err\n" ++ tool_fold.output_marker ++ part);
     try input.feed(tool_fold.heading_marker ++ "✓ B\nafter\n");
     const plain: vaxis.Style = .{ .fg = .{ .index = 255 }, .bg = .{ .index = 19 } };
     const colours: Colours = .{ .band = .{ .index = 61 }, .selection = .{ .index = 62 }, .quiet = .{ .index = 63 }, .well = .{ .index = 64 } };
@@ -2384,9 +2384,10 @@ test "one line band owner covers adjacent code, selected tool, its input band, i
     try prepareAtEverySplit(1024, input.bytes[0..input.length], &view);
     for (8..18) |width_value| {
         const width: u16 = @intCast(width_value);
-        const code_rows = (12 + width_value - 3) / (width_value - 2);
-        const selected = 2 + code_rows;
-        const plain_start = selected + 5;
+        const wrapped = (12 + width_value - 3) / (width_value - 2);
+        const selected = 2 + wrapped;
+        const output_start = selected + 1 + wrapped;
+        const plain_start = output_start + 2 + wrapped;
         for ([_]bool{ false, true }) |colour| {
             var screen: TestScreen = undefined;
             const window = screen.window(width, 14);
@@ -2395,7 +2396,7 @@ test "one line band owner covers adjacent code, selected tool, its input band, i
             for (0..14) |row| for (0..width) |column| {
                 const cell = screen.screen.readCell(@intCast(column), @intCast(row)).?;
                 const band = row > 0 and row < plain_start;
-                const well = row > selected + 1 and row < plain_start;
+                const well = row >= output_start and row < plain_start;
                 const expected = if (!colour or !band) plain.bg else if (row == selected) colours.selection else if (well) colours.well else colours.band;
                 try std.testing.expectEqual(expected, cell.style.bg);
                 if (view.cellOffset(cell) != null) {
@@ -2404,6 +2405,11 @@ test "one line band owner covers adjacent code, selected tool, its input band, i
                 }
             };
             try std.testing.expectEqualStrings("✓", screen.screen.readCell(0, @intCast(selected)).?.char.grapheme);
+            for (0..wrapped) |i| {
+                var in: [32]u8 = undefined;
+                var out: [32]u8 = undefined;
+                try std.testing.expectEqualStrings(screen.row(@intCast(selected + 1 + i), &in), screen.row(@intCast(output_start + 2 + i), &out));
+            }
             try std.testing.expectEqualStrings("✓", screen.screen.readCell(0, @intCast(plain_start)).?.char.grapheme);
         }
     }
