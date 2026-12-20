@@ -125,12 +125,15 @@ pub const Queue = struct {
     pub const SetItem = struct {
         context: *anyopaque,
         run: *anyopaque,
-        input: *const anyopaque,
+        input: ?*const anyopaque = null,
         began: bool = false,
         begin: *const fn (*SetItem) bool,
         end: *const fn (*SetItem) void,
-        rerun: *const fn (*SetItem) void,
+        rerun: ?*const fn (*SetItem) void = null,
         after: ?*const fn (*SetItem) void = null,
+        advance: *const fn (run: *anyopaque) bool,
+        answered: *const fn (run: *anyopaque) bool,
+        awaitAnswer: *const fn (run: *anyopaque) void,
         completion: Completion = .rejected,
     };
 
@@ -138,6 +141,7 @@ pub const Queue = struct {
         const began = Measurement.begin(self.io);
         defer Measurement.end(self.io, began);
         std.debug.assert(items.len >= 1 and items.len <= set_max);
+        for (items) |item| std.debug.assert(item.rerun != null);
         var job: Job = .{ .run = null, .own = true };
         std.debug.assert(self.take(&job));
         defer self.release();
@@ -160,7 +164,7 @@ pub const Queue = struct {
 
     fn rerunItem(item: *anyopaque) void {
         const set: *SetItem = @ptrCast(@alignCast(item));
-        set.rerun(set);
+        set.rerun.?(set);
         if (set.began) if (set.after) |after| after(set);
     }
 
@@ -787,7 +791,7 @@ const SetTrace = struct {
 
     fn note(item: *Queue.SetItem, kind: u8) void {
         const self: *SetTrace = @ptrCast(@alignCast(item.run));
-        const id: *const u8 = @ptrCast(@alignCast(item.input));
+        const id: *const u8 = @ptrCast(@alignCast(item.input.?));
         self.log[self.len] = kind;
         self.log[self.len + 1] = id.*;
         self.len += 2;
@@ -825,6 +829,17 @@ test "writeSet runs each began item's after right after its end, and again after
     var probes: [2]Probe = .{ .{}, .{} };
     probes[0].batches.rerun = 1;
     const ids = [_]u8{ 'a', 'b' };
+    const Idle = struct {
+        fn advance(_: *anyopaque) bool {
+            return true;
+        }
+
+        fn answered(_: *anyopaque) bool {
+            return true;
+        }
+
+        fn awaitAnswer(_: *anyopaque) void {}
+    };
     var items: [2]Queue.SetItem = undefined;
     for (&items, &probes, &ids) |*item, *probe, *id| item.* = .{
         .context = probe,
@@ -834,6 +849,9 @@ test "writeSet runs each began item's after right after its end, and again after
         .end = SetTrace.end,
         .rerun = SetTrace.rerun,
         .after = SetTrace.after,
+        .advance = Idle.advance,
+        .answered = Idle.answered,
+        .awaitAnswer = Idle.awaitAnswer,
     };
     queue.writeSet(&items, driveNothing);
     try std.testing.expectEqualStrings("BaBbEaAaRaAaEbAb", trace.logged());

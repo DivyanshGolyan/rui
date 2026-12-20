@@ -597,60 +597,30 @@ pub fn Run(comptime T: type) type {
                 fn rerun(item: *Queue.SetItem) void {
                     const self: *Self = @ptrCast(@alignCast(item.run));
                     const lane: *store_core.Lane = @ptrCast(@alignCast(item.context));
-                    const item_input: *const T.Input = @ptrCast(@alignCast(item.input));
+                    const item_input: *const T.Input = @ptrCast(@alignCast(item.input.?));
                     const item_faults = self.core.faults;
                     self.answer = apply(lane, T, item_input.*, item_faults);
                 }
             };
-            return .{ .context = target, .run = r, .input = input, .begin = &Hooks.enter, .end = &Hooks.end, .rerun = &Hooks.rerun };
-        }
-
-        pub fn driveSet(set: []Queue.SetItem) void {
-            comptime std.debug.assert(Queue.set_max <= engine.max_awaited);
-            var members: [Queue.set_max]engine.Member = undefined;
-            var count: usize = 0;
-            for (set) |slot| {
-                if (!slot.began) continue;
-                const self: *Self = @ptrCast(@alignCast(slot.run));
-                members[count] = self.member();
-                count += 1;
-            }
-            if (count != 0) engine.driveSet(members[0..count]);
+            const m: engine.Member = .of(Self, r, &target.engine);
+            return .{ .context = target, .run = r, .input = input, .begin = &Hooks.enter, .end = &Hooks.end, .rerun = &Hooks.rerun, .advance = m.advance, .answered = m.answered, .awaitAnswer = m.awaitAnswer };
         }
 
         pub fn member(r: *Self) engine.Member {
-            const Adapter = struct {
-                fn advance(context: *anyopaque) bool {
-                    const self: *Self = @ptrCast(@alignCast(context));
-                    switch (self.advance()) {
-                        .pending => {
-                            if (builtin.is_test) Delay.note(Self);
-                            return false;
-                        },
-                        .done => |result| {
-                            self.outcome = result;
-                            return true;
-                        },
-                    }
-                }
+            return .of(Self, r, &r.laneOf().engine);
+        }
 
-                fn answered(context: *anyopaque) bool {
-                    const self: *Self = @ptrCast(@alignCast(context));
-                    return self.answered();
-                }
-
-                fn awaitAnswer(context: *anyopaque) void {
-                    const self: *Self = @ptrCast(@alignCast(context));
-                    self.awaitAnswer();
-                }
-            };
-            return .{
-                .context = r,
-                .advance = &Adapter.advance,
-                .answered = &Adapter.answered,
-                .awaitAnswer = &Adapter.awaitAnswer,
-                .lane = &r.laneOf().engine,
-            };
+        pub fn settled(r: *Self) bool {
+            switch (r.advance()) {
+                .pending => {
+                    if (builtin.is_test) Delay.note(Self);
+                    return false;
+                },
+                .done => |result| {
+                    r.outcome = result;
+                    return true;
+                },
+            }
         }
 
         pub fn advance(r: *Self) Progress(Error!T.Result) {
