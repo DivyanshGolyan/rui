@@ -50,9 +50,7 @@ pub const Ready = struct {
     start: u8 = 0,
     queues: [lanes.max_count]Queue = @splat(.{}),
     members: std.AutoHashMapUnmanaged(Key, Entry) = .empty,
-    /// Members in state `.queued`, i.e. linked into a lane queue.
     queued: usize = 0,
-    /// Members in state `.blocked`, i.e. parked until a notice arrives.
     blocked: usize = 0,
 
     pub fn init(count: u8) Ready {

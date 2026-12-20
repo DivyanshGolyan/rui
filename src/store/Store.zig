@@ -146,9 +146,7 @@ pub const MailState = struct {
     cursor: ?mail_ready.Key = null,
     held: ?change_ring.Id = null,
     generation: ?u64 = null,
-    /// Set by any notice that may have queued mail work; cleared when a poll starts a sweep.
-    noticed: std.atomic.Value(bool) = .init(true),
-    /// A drained result was not admitted and must be retried after the next commit.
+    notice_pending: std.atomic.Value(bool) = .init(true),
     results_waiting: bool = false,
 };
 
@@ -801,7 +799,7 @@ pub const Store = struct {
     }
 
     fn peerCommitted(self: *Store) void {
-        self.mailState().noticed.store(true, .release);
+        self.mailState().notice_pending.store(true, .release);
         if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
     }
 
@@ -4826,7 +4824,6 @@ pub const Announcement = union(enum) {
     creation: struct { callback: Store.CreationCommitted, session: []const u8 },
 };
 
-/// Tells the mail pump that session mail may have changed without a clean announcement, so its next poll sweeps.
 pub fn noticeMail(lane: *Lane) void {
     lane.host.peerCommitted();
 }

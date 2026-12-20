@@ -31,7 +31,7 @@ fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Fault
     defer self.mutex.unlock(db.io);
     const idle = self.cursor == null and self.held == null;
     const waiting = self.results_waiting or self.pairs.anyBlocked();
-    const start = idle and (self.noticed.swap(false, .acquire) or (waiting and self.generation != db.commitGeneration()));
+    const start = idle and (self.notice_pending.swap(false, .acquire) or (waiting and self.generation != db.commitGeneration()));
     if (!start and idle and !self.pairs.anyQueued()) return false;
     if (db.commitGeneration() != db.settledGeneration()) try db.settle();
     var remaining: usize = ready.credit;
@@ -60,7 +60,7 @@ fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Fault
             self.held = if (count < page.len) page.targets[count - 1].ref else page.after;
         }
         if (start) self.generation = generation;
-        if (self.cursor != null or self.held != null or self.noticed.load(.acquire)) more = true;
+        if (self.cursor != null or self.held != null or self.notice_pending.load(.acquire)) more = true;
     }
     const pass = self.pairs.takeUpTo(remaining);
     if (try deliverPass(db, &self.pairs, &pass, bind, prepared, faults)) more = true;
