@@ -2694,26 +2694,7 @@ pub const Store = struct {
     fn readServerTasksAcross(first: *Lane, after: u64, out: []action_task_domain.Open) !usize {
         std.debug.assert(out.len > 0 and out.len <= action_task_domain.max_server_page);
         var scratch: [action_task_domain.max_server_page]action_task_domain.Open = undefined;
-        const page = scratch[0..out.len];
-        var cursor = after;
-        var kept: usize = 0;
-        while (true) {
-            var bound: u64 = std.math.maxInt(u64);
-            var any_full = false;
-            for (first.host.lanes()) |*lane| {
-                const count = try readServerTasksHeld(lane, cursor, page);
-                if (count == out.len) {
-                    any_full = true;
-                    bound = @min(bound, page[count - 1].binding.action_id);
-                }
-                for (page[0..count]) |row| {
-                    if (lane.homes(&row.binding.session)) kept = action_task_domain.keepSmallest(out, kept, row);
-                }
-            }
-            kept = action_task_domain.throughBound(out[0..kept], bound);
-            if (kept == out.len or !any_full) return kept;
-            cursor = bound;
-        }
+        return action_task_domain.mergeLanePages(first.host.lanes(), readServerTasksHeld, after, out, &scratch);
     }
 
     fn readServerTasksHeld(lane: *Lane, after: u64, out: []action_task_domain.Open) !usize {

@@ -11,6 +11,7 @@ const store_core = @import("../Store.zig");
 const action = @import("action.zig");
 const action_control = @import("action_control.zig");
 const content = @import("content.zig");
+const change_ring = @import("../../change_ring.zig");
 
 pub const max_task_id_bytes = limits.max_task_id_bytes;
 pub const max_server_page = 32;
@@ -105,7 +106,7 @@ const open_tasks = rsql.Read(.{
         "WHERE action.action_id>?1 AND action.task_handed_at IS NOT NULL AND action.resolution_code IS NULL AND " ++ attempted_sql ++ " ORDER BY action.action_id",
     .Args = struct { after: u64 },
     .Row = struct {
-        session_ref: @import("../../change_ring.zig").Id,
+        session_ref: change_ring.Id,
         action_id: rsql.Positive,
         parent_operation_id: rsql.Positive,
         turn_id: rsql.Positive,
@@ -160,4 +161,141 @@ pub fn throughBound(sorted: []const Open, bound: u64) usize {
     var count: usize = 0;
     while (count < sorted.len and sorted[count].binding.action_id <= bound) count += 1;
     return count;
+}
+
+pub fn mergeLanePages(lanes: anytype, comptime read: anytype, after: u64, out: []Open, scratch: []Open) !usize {
+    std.debug.assert(out.len > 0 and scratch.len >= out.len);
+    const page = scratch[0..out.len];
+    var cursor = after;
+    var kept: usize = 0;
+    while (true) {
+        var bound: u64 = std.math.maxInt(u64);
+        var any_full = false;
+        for (lanes) |*lane| {
+            const count = try read(lane, cursor, page);
+            if (count == out.len) {
+                any_full = true;
+                bound = @min(bound, page[count - 1].binding.action_id);
+            }
+            for (page[0..count]) |row| {
+                if (lane.homes(&row.binding.session)) kept = keepSmallest(out, kept, row);
+            }
+        }
+        kept = throughBound(out[0..kept], bound);
+        if (kept == out.len or !any_full) return kept;
+        cursor = bound;
+    }
+}
+
+const Entry = struct { action_id: u64, home: usize };
+
+fn entry(action_id: u64, home: usize) Entry {
+    return .{ .action_id = action_id, .home = home };
+}
+
+fn openOf(e: Entry) Open {
+    var session: change_ring.Id = .{ 0, 0, 0, 0, 0, 0 };
+    session[0] = @intCast(e.home);
+    return .{
+        .binding = .{ .session = session, .turn_id = 1, .parent_operation_id = 1, .action_id = e.action_id },
+        .server = undefined,
+        .task_id = undefined,
+        .ttl_ms = null,
+        .poll_interval_ms = null,
+        .handed_at = 1,
+    };
+}
+
+const ScriptedLane = struct {
+    index: usize,
+    rows: []const Entry,
+
+    fn read(self: *const ScriptedLane, after: u64, page: []Open) !usize {
+        var count: usize = 0;
+        for (self.rows) |e| {
+            if (e.action_id <= after) continue;
+            if (count == page.len) break;
+            page[count] = openOf(e);
+            count += 1;
+        }
+        return count;
+    }
+
+    fn homes(self: *const ScriptedLane, session: *const change_ring.Id) bool {
+        return @as(usize, session[0]) == self.index;
+    }
+};
+
+fn expectMergeAll(lanes: []const []const Entry, want: []const u64, out_len: usize) !void {
+    var out: [max_server_page]Open = undefined;
+    var scratch: [max_server_page]Open = undefined;
+    var got: [max_server_page * 4]u64 = undefined;
+    var got_len: usize = 0;
+    var scripted: [3]ScriptedLane = undefined;
+    for (lanes, 0..) |rows, index| scripted[index] = .{ .index = index, .rows = rows };
+    var after: u64 = 0;
+    while (true) {
+        const n = try mergeLanePages(scripted[0..lanes.len], ScriptedLane.read, after, out[0..out_len], scratch[0..out_len]);
+        if (n == 0) break;
+        for (out[0..n]) |row| {
+            got[got_len] = row.binding.action_id;
+            got_len += 1;
+        }
+        after = out[n - 1].binding.action_id;
+    }
+    try std.testing.expectEqualSlices(u64, want, got[0..got_len]);
+}
+
+const two_lanes_0 = [_]Entry{ entry(1, 0), entry(2, 1), entry(3, 0), entry(6, 0) };
+const two_lanes_1 = [_]Entry{ entry(3, 0), entry(4, 1), entry(5, 1) };
+const three_lanes_0 = [_]Entry{ entry(1, 0), entry(2, 1), entry(5, 2), entry(7, 0) };
+const three_lanes_1 = [_]Entry{ entry(3, 1), entry(6, 2), entry(8, 1) };
+const three_lanes_2 = [_]Entry{ entry(4, 2), entry(6, 2), entry(9, 2) };
+const full_then_partial_0 = [_]Entry{ entry(1, 0), entry(2, 1), entry(4, 0) };
+const full_then_partial_1 = [_]Entry{entry(5, 1)};
+const min_bound_0 = [_]Entry{ entry(1, 0), entry(2, 1), entry(4, 0) };
+const min_bound_1 = [_]Entry{ entry(5, 1), entry(7, 1) };
+const alternating_0 = [_]Entry{ entry(1, 0), entry(3, 0), entry(5, 0), entry(7, 0) };
+const alternating_1 = [_]Entry{ entry(2, 1), entry(4, 1), entry(6, 1), entry(8, 1) };
+const no_rows = [_]Entry{};
+const one_lane_1 = [_]Entry{ entry(1, 1), entry(2, 1), entry(3, 1) };
+const all_stale_0 = [_]Entry{entry(1, 1)};
+const all_stale_1 = [_]Entry{entry(2, 0)};
+
+fn parityLane(comptime lane: usize) [60]Entry {
+    var rows: [60]Entry = undefined;
+    for (&rows, 0..) |*row, i| row.* = entry(2 * i + 2 - lane, lane);
+    return rows;
+}
+
+fn parityWant() [120]u64 {
+    var want: [120]u64 = undefined;
+    for (&want, 0..) |*id, i| id.* = i + 1;
+    return want;
+}
+
+const parity_0 = parityLane(0);
+const parity_1 = parityLane(1);
+const parity_want = parityWant();
+
+const Case = struct { lanes: []const []const Entry, want: []const u64 };
+
+const cases = [_]Case{
+    .{ .lanes = &.{ &two_lanes_0, &two_lanes_1 }, .want = &.{ 1, 3, 4, 5, 6 } },
+    .{ .lanes = &.{ &three_lanes_0, &three_lanes_1, &three_lanes_2 }, .want = &.{ 1, 3, 4, 6, 7, 8, 9 } },
+    .{ .lanes = &.{ &full_then_partial_0, &full_then_partial_1 }, .want = &.{ 1, 4, 5 } },
+    .{ .lanes = &.{ &min_bound_0, &min_bound_1 }, .want = &.{ 1, 4, 5, 7 } },
+    .{ .lanes = &.{ &alternating_0, &alternating_1 }, .want = &.{ 1, 2, 3, 4, 5, 6, 7, 8 } },
+    .{ .lanes = &.{ &no_rows, &no_rows }, .want = &.{} },
+    .{ .lanes = &.{ &no_rows, &one_lane_1 }, .want = &.{ 1, 2, 3 } },
+    .{ .lanes = &.{ &all_stale_0, &all_stale_1 }, .want = &.{} },
+    .{ .lanes = &.{ &parity_0, &parity_1 }, .want = &parity_want },
+};
+
+test "mergeLanePages returns each home row once in ascending order" {
+    for (cases) |case| {
+        for ([_]usize{ 1, 2, max_server_page }) |out_len| {
+            try expectMergeAll(case.lanes, case.want, out_len);
+        }
+    }
 }
