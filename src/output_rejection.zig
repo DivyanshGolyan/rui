@@ -23,10 +23,33 @@ pub const Reason = blk: {
     break :blk @Enum(u8, .exhaustive, &names, &values);
 };
 
+pub const Failure = struct { code: []const u8, cause: @import("diagnostic.zig").Cause };
+
+pub fn classify(reason: Reason) Failure {
+    return switch (reason) {
+        .UnsupportedProviderOutput,
+        .UnsupportedItemStatus,
+        .UnsupportedAsyncCall,
+        .UnsupportedCallControl,
+        .UnsupportedCaller,
+        .UnsupportedMetadataAuthority,
+        .UnsupportedReasoningText,
+        .UnsupportedReasoningBlock,
+        .UnsupportedAnnotation,
+        .UnsupportedItemType,
+        .UnsupportedMessageRole,
+        .UnsupportedMessagePhase,
+        .UnsupportedContentBlock,
+        .UnsupportedResponseStatus,
+        .UnsupportedEventType,
+        => .{ .code = "unsupported_provider_output", .cause = .{ .provider = .unsupported_output } },
+        .UnsupportedOutputSchema => .{ .code = "unsupported_output_schema", .cause = .{ .provider = .unsupported_output } },
+        else => .{ .code = "malformed_provider_output", .cause = .{ .provider = .malformed_output } },
+    };
+}
+
 pub fn matches(reason: Reason, fact: @import("diagnostic.zig").Fact) bool {
-    if (fact.effect != .answered or fact.status != 200 or fact.cause != .provider) return false;
-    const unsupported = reason != .UnsupportedNormalizedLayout and std.mem.startsWith(u8, @tagName(reason), "Unsupported");
-    return if (unsupported) fact.cause.provider == .unsupported_output else fact.cause.provider == .malformed_output;
+    return fact.effect == .answered and fact.status == 200 and fact.cause == .provider and fact.cause.provider == classify(reason).cause.provider;
 }
 
 pub const Location = struct {

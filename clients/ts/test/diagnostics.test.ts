@@ -1,3 +1,4 @@
+import { DECODER_CAUSES, DECODER_REASONS } from "../src/turn-endings.ts";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -33,6 +34,20 @@ const rejected = {
 	...row, claimed: false, decoder_reason: "IncompleteProviderOutput",
 	evidence: { ...evidence, renewal: null, primary: { ...answer, cause: { kind: "provider", detail: "malformed_output", http: null }, status: "200" } },
 };
+
+test("diagnostics validate every generated decoder cause", async () => {
+	assert.equal(DECODER_CAUSES.UnsupportedNormalizedLayout, "malformed_output");
+	assert.equal(DECODER_CAUSES.UnsupportedOutputSchema, "unsupported_output");
+	for (const decoder_reason of DECODER_REASONS) {
+		const primary = rejected.evidence.primary;
+		for (const detail of ["malformed_output", "unsupported_output"]) {
+			const candidate = { ...rejected, decoder_reason, evidence: { ...rejected.evidence, primary: { ...primary, cause: { ...primary.cause, detail } } } };
+			const result = sessionFor({ ...page, rows: [candidate] }).diagnostics(selector);
+			if (detail === DECODER_CAUSES[decoder_reason]) assert.deepEqual((await result).rows, [candidate]);
+			else await assert.rejects(result, RuiRequestError);
+		}
+	}
+});
 
 test("only a final model reply with matching evidence can carry a decoder reason", async () => {
 	const result = await sessionFor({ ...page, rows: [{ ...rejected, raw: "sentinel" }] }).diagnostics(selector);

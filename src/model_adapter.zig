@@ -56,7 +56,7 @@ pub fn outputSchemaRejection(structured: bool, source_length: u64) ?output_decod
     if (!structured) return null;
     return .{
         .reason = error.UnsupportedOutputSchema,
-        .code = "unsupported_output_schema",
+        .code = output_decode.failureCode(error.UnsupportedOutputSchema),
         .location = .{ .stage = .response, .byte_offset = source_length },
     };
 }

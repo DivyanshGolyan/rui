@@ -1660,7 +1660,12 @@ pub fn renderTurnEndings(gpa: std.mem.Allocator) ![]u8 {
     for (std.meta.tags(@import("output_rejection.zig").Reason)) |reason| {
         try out.writer.print("\t\"{s}\",\n", .{@tagName(reason)});
     }
-    try out.writer.writeAll("] as const;\n");
+    try out.writer.writeAll("] as const;\n\nexport const DECODER_CAUSES = {\n");
+    const rejection = @import("output_rejection.zig");
+    for (std.meta.tags(rejection.Reason)) |reason| {
+        try out.writer.print("\t\"{s}\": \"{s}\",\n", .{ @tagName(reason), @tagName(rejection.classify(reason).cause.provider) });
+    }
+    try out.writer.writeAll("} as const;\n");
     return out.toOwnedSlice();
 }
 

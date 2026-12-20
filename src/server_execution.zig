@@ -4640,7 +4640,7 @@ noinline fn rejectOutputSchema(
     var detail: [512]u8 = undefined;
     const diagnostic = rejection.format(&detail);
     const capture = retainFailedResponse(run, rejected, answered.retention(rejection.code, diagnostic, http_status));
-    const record = answered.rejection(rejection.code, diagnostic, .empty).withEvidence(answered.outputEvidence(.{ .provider = .unsupported_output }, http_status, capture));
+    const record = answered.rejection(rejection.code, diagnostic, .empty).withEvidence(answered.outputEvidence(output_decode.failureCause(rejection.reason), http_status, capture));
     settleFailure(run, answered.owner.token, answered.owner.binding, record, .ordinary);
 }
 

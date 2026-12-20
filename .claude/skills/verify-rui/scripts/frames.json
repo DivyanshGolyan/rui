@@ -5747,7 +5747,8 @@
       "expect": [
         "\u00d7 Rui couldn't read the provider's reply",
         "(ExpectedJsonString). HTTP 200.",
-        "\u29c9 \u00b7 ctrl+r retries"
+        "\u29c9 \u00b7",
+        "ctrl+r retries"
       ],
       "expect_viewport": {
         "46x30": {
