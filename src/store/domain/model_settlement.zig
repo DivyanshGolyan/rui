@@ -1556,12 +1556,11 @@ pub const SettleSuccess = struct {
         binding: AttemptBinding,
         output: *const ValidatedOutput,
         faults: Faults,
-        batch: *Batch,
         scratch: *SettlementScratch,
         imported: ?*const ImportedItem = null,
-        bash: ?action_domain.BashOffer = null,
+        bash: ?action_domain.BashReservation = null,
 
-        fn bashOffer(input: *const Input) ?action_domain.BashOffer {
+        fn reservation(input: *const Input) ?action_domain.BashReservation {
             return if (input.output.call_count == 1 and input.imported == null) input.bash else null;
         }
     };
@@ -1578,13 +1577,18 @@ pub const SettleSuccess = struct {
     oversized: Oversized = .{},
     servers: ?*Approval.Servers.Result = null,
     settlement: Settlement = undefined,
+    bash_offered: bool = false,
+
+    fn offer(t: *const SettleSuccess) ?action_domain.BashOffer {
+        return if (t.bash_offered) t.input.bash.?.offer() else null;
+    }
 
     pub fn step(t: *SettleSuccess, r: *transition.Round(SettleSuccess), ran: ?rounds.At) !transition.Next(SettleSuccess) {
         switch (ran orelse return t.queueFacts(r)) {
             .facts => try t.settleFacts(r),
-            .batch => try t.input.batch.checkReads(),
+            .batch => try r.settlementBatch().checkReads(),
         }
-        if (try t.settlement.advance(r, t.input.batch, &t.oversized)) return .{ .round = .batch };
+        if (try t.settlement.advance(r, r.settlementBatch(), &t.oversized)) return .{ .round = .batch };
         return t.finish(r);
     }
 
@@ -1598,12 +1602,13 @@ pub const SettleSuccess = struct {
 
     noinline fn queueFacts(t: *SettleSuccess, r: *transition.Round(SettleSuccess)) !transition.Next(SettleSuccess) {
         r.resetDeclarations();
-        const batch = t.input.batch;
+        const batch: *Batch = r.settlementBatch();
         const operation_id = t.input.binding.operation_id;
         t.input.scratch.* = .{ .workspace = .{} };
         t.facts = batch.settleFacts(&t.input.scratch.workspace);
-        if (t.input.bashOffer()) |offer| {
-            t.facts.workspace = offer.workspace();
+        t.bash_offered = if (t.input.reservation()) |reserved| r.canStartBash(reserved.capacity) else false;
+        if (t.offer()) |bash_offer| {
+            t.facts.workspace = bash_offer.workspace();
             r.readInto(settle_facts_offered, .{ .operation_id = operation_id, .session = &t.input.binding.session }, &t.facts, &t.found);
         } else r.readInto(settle_facts, .{ .operation_id = operation_id, .session = &t.input.binding.session }, &t.facts, &t.found);
         if (t.input.imported) |item| item.step.queueNext(r, item.session, &t.import_next);
@@ -1623,7 +1628,7 @@ pub const SettleSuccess = struct {
         if (!t.found.get()) return error.StaleAttemptBinding;
         try attemptStanding(&t.facts, binding);
         const row = &t.facts;
-        const batch = t.input.batch;
+        const batch: *Batch = r.settlementBatch();
         batch.offered_names = try offeredNames(row.tool_detail.bytes[0..row.tool_detail.len]);
         const offered = batch.offered_names;
         try settlement_rule.admits(.{
@@ -1634,14 +1639,14 @@ pub const SettleSuccess = struct {
         }, if (t.input.imported) |item| .{ .next = t.import_next.fits, .same_session = std.mem.eql(u8, &row.session.ref, item.session) } else null);
         const purpose: ModelOperationKind = if (row.compaction) .compaction else .assistant_response;
         try validateCandidate(io, output, .of(purpose, if (compaction_writer.hostWrote(t.facts.imported_call, t.facts.call_codec, t.facts.compaction_instructions)) .host else .provider));
-        try t.input.batch.checkReads();
+        try batch.checkReads();
 
         const positions = try r.positions(row.session);
         t.input_waiting = positions.claim.inputWaiting() orelse return error.CorruptStore;
         const first_item_position = try positions.take(output.item_count);
         t.input.scratch.* = .{ .output = .{} };
         t.settlement = .{
-            .bash = if (row.turn_open and !row.compaction and !row.imported_call and !row.stopped) t.input.bashOffer() else null,
+            .bash = if (row.turn_open and !row.compaction and !row.imported_call and !row.stopped) t.offer() else null,
             .message_cutoff = row.message_cutoff,
             .pages = &t.input.scratch.output,
             .io = io,
@@ -1690,7 +1695,7 @@ pub const SettleSuccess = struct {
         }
         const last_item = if (output.item_count == 0) row.admission_position.get() else s.first_item_position + output.item_count - 1;
         const context = try settledContext(row, output_fact, usage, last_item, if (output.item_count == 0) null else seenTotals(row, s.positions.history));
-        const batch = t.input.batch;
+        const batch: *Batch = r.settlementBatch();
         batch.context = context.encode();
         s.positions.writeContext(batch.context.slice(), if (context.base) |base| base.position else 0, if (output_fact == .compacted) binding.operation_id else 0);
         const rejected_from = s.first_item_position + output.item_count;

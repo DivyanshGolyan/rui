@@ -3496,17 +3496,9 @@ pub const Store = struct {
         _ = try self.settleOutput(binding, output, item, faults, null);
     }
 
-    const BashReservation = struct { capacity: action_domain.Capacity, timeout_ms: u64, out: *ActionExecutionInput, head: ?*action_domain.ArgumentsHead };
-
-    fn settleOutput(self: *Store, binding: AttemptBinding, output: *const ValidatedOutput, imported: ?model_settlement_domain.ImportedItem, faults: Faults, reservation: ?BashReservation) !?ActionAttemptAdmission {
+    fn settleOutput(self: *Store, binding: AttemptBinding, output: *const ValidatedOutput, imported: ?model_settlement_domain.ImportedItem, faults: Faults, reservation: ?action_domain.BashReservation) !?ActionAttemptAdmission {
         EntryTrace.fromSettlement(faults.settlement_trace).mark(.requested);
         return self.queue().write(settleModelSuccessWatched, self.bindTo(&binding.session), .{ binding, output, imported, faults, reservation });
-    }
-
-    fn bashOffer(lane: *Lane, reserved: BashReservation) ?action_domain.BashOffer {
-        const ready = &lane.ready;
-        if (!ready.canStartBash(lane.current(), reserved.capacity)) return null;
-        return .{ .timeout_ms = reserved.timeout_ms, .out = reserved.out, .head = reserved.head };
     }
 
     fn settleModelSuccessWatched(
@@ -3515,7 +3507,7 @@ pub const Store = struct {
         output: *const ValidatedOutput,
         imported: ?model_settlement_domain.ImportedItem,
         faults: Faults,
-        reservation: ?BashReservation,
+        reservation: ?action_domain.BashReservation,
     ) !?ActionAttemptAdmission {
         const result = try settleModelSuccessHeld(lane, binding, output, imported, faults, reservation);
         return if (reservation) |reserved| bashWatchedFrom(lane, reserved.out, result) else result;
@@ -3527,25 +3519,18 @@ pub const Store = struct {
         output: *const ValidatedOutput,
         imported: ?model_settlement_domain.ImportedItem,
         faults: Faults,
-        reservation: ?BashReservation,
+        reservation: ?action_domain.BashReservation,
     ) !?ActionAttemptAdmission {
-        const self = lane.host;
-        const entry = try enter(lane, .fromSettlement(faults.settlement_trace));
-        defer entry.release();
-        const Settle = model_settlement_domain.SettleSuccess;
         var settlement_scratch: model_settlement_domain.SettlementScratch = undefined;
-        var settlement: Settle = .{ .input = .{
-            .bash = if (reservation) |reserved| bashOffer(lane, reserved) else null,
-            .scratch = &settlement_scratch,
-            .io = self.io,
+        return transition.apply(lane, model_settlement_domain.SettleSuccess, .{
+            .io = lane.host.io,
             .binding = binding,
             .output = output,
             .faults = faults,
-            .batch = lane.settlementBatch(),
+            .scratch = &settlement_scratch,
             .imported = if (imported) |*item| item else null,
-        } };
-        defer settlement.deinit();
-        return entry.finishTransaction(Ordinary.model_success, faults, transition.run(&entry, Settle, &settlement, faults));
+            .bash = reservation,
+        }, faults);
     }
 
     pub fn openContent(self: *Store, reference: ContentReference) !ContentLocation {
@@ -3795,6 +3780,10 @@ pub const Lane = struct {
         _ = lane.host.lockChanges();
         defer lane.host.unlockChanges();
         return lane.ready.current(lane.recorded);
+    }
+
+    pub fn canStartBash(lane: *const Lane, capacity: action_domain.Capacity) bool {
+        return lane.ready.canStartBash(lane.current(), capacity);
     }
 
     pub fn redoPending(lane: *const Lane) bool {
@@ -4210,6 +4199,11 @@ const EntryTrace = union(enum) {
 
     pub fn fromControl(trace: ?ControlTrace) EntryTrace {
         return if (trace) |value| .{ .control = value } else .none;
+    }
+
+    pub fn of(faults: Faults) EntryTrace {
+        std.debug.assert(faults.control_trace == null or faults.settlement_trace == null);
+        return if (faults.settlement_trace) |trace| .{ .settlement = trace } else fromControl(faults.control_trace);
     }
 
     fn fromSettlement(trace: ?SettlementTrace) EntryTrace {
