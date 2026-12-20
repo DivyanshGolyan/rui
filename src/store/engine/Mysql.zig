@@ -181,15 +181,22 @@ pub const insert_chunk = rsql.Write(.{
 });
 
 pub const insert_head = rsql.Write(.{
-    .sql = "INSERT INTO content(content_id,digest,byte_length,private,form,head) VALUES(?1,?2,?3,?4,?5,?6)",
-    .Args = struct { content_id: u64, digest: [32]u8, length: u64, private: bool, form: u8, head: rsql.Bytes },
+    .sql = "INSERT INTO content(content_id,digest,byte_length,private,form,slot,head) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+    .Args = struct { content_id: u64, digest: [32]u8, length: u64, private: bool, form: u8, slot: u8, head: rsql.Bytes },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
+pub const OpenLane = struct { index: u8 = 0, count: u8 = 1, primary: ?*const State = null };
+
 pub fn open(io: std.Io, options: wire.Options, selector: []const u8, store_options: Store.OpenOptions) !Mysql {
+    return openLane(io, options, selector, store_options, .{});
+}
+
+pub fn openLane(io: std.Io, options: wire.Options, selector: []const u8, store_options: Store.OpenOptions, spec: OpenLane) !Mysql {
     const state = try createState(Login.of(options), io);
     errdefer destroyState(state);
     errdefer std.crypto.secureZero(u8, std.mem.asBytes(state));
+    state.lane = spec.index;
     var refusal_buffer: [1024]u8 = undefined;
     var refusal = std.Io.Writer.fixed(&refusal_buffer);
     if (@import("builtin").is_test) {
@@ -199,14 +206,17 @@ pub fn open(io: std.Io, options: wire.Options, selector: []const u8, store_optio
     }
     var connect = options;
     if (metrics.enabled) {
-        const counters = try metrics.Counters.create(io, 0, 1);
+        const counters = try metrics.Counters.create(io, spec.index, spec.count);
         state.counters = counters;
         connect.meter = .{ .round_trips = &counters.round_trips, .sql_bytes = &counters.sql_bytes, .query_ns = &counters.query_ns, .wait_ns = &counters.wait_ns, .io = io };
     }
     errdefer if (metrics.enabled) state.counters.destroy();
     try state.connection.open(connect, &refusal);
     state.generation = prepared.newGeneration();
-    const opened = try @import("mysql_open.zig").open(&state.connection, io, .{ .database = options.database, .found_schema_version = store_options.found_schema_version }, selector);
+    const opened = if (spec.primary) |primary|
+        try mysql_open.join(&state.connection, options.database, spec.index, &primary.store_id, primary.epoch)
+    else
+        try mysql_open.open(&state.connection, io, .{ .database = options.database, .found_schema_version = store_options.found_schema_version, .count = spec.count }, selector);
     state.doublewrite = opened.doublewrite;
     state.store_id = opened.store_id;
     state.epoch = opened.epoch;
@@ -288,7 +298,7 @@ pub fn untouchedForTesting(self: *Mysql, touched: *const change_ring.Touched) ?c
         .row => {
             var row: Row = undefined;
             row_decoder.decodeRow(Row, &columns, root, &row) catch @panic("touch oracle row failed");
-            if (row.session.len != change_ring.id_bytes or !no_ring.mayHave(row.session.bytes[0..change_ring.id_bytes], 0, 0, .change, touched)) {
+            if (row.session.len != change_ring.id_bytes or !no_ring.mayHave(row.session.bytes[0..change_ring.id_bytes], 0, 0, .change, touched, 0)) {
                 var id: change_ring.Id = @splat('?');
                 @memcpy(id[0..row.session.len], row.session.slice());
                 missing = id;
@@ -589,6 +599,21 @@ pub fn startPass(self: *Mysql) Failure!void {
 
 pub fn awaitAnswer(self: *Mysql) Failure!void {
     while (!try self.answered()) self.state.connection.awaitReadable() catch try self.settleFailure(self.lost());
+}
+
+pub const Settled = struct { lane: usize, failure: ?Failure };
+
+pub fn awaitAny(lanes: []const *Mysql) Settled {
+    std.debug.assert(lanes.len > 0 and lanes.len <= wire.Connection.max_awaited);
+    var connections: [wire.Connection.max_awaited]*wire.Connection = undefined;
+    for (lanes, connections[0..lanes.len]) |lane, *connection| connection.* = &lane.state.connection;
+    while (true) {
+        for (lanes, 0..) |lane, index| {
+            const arrived = lane.answered() catch |err| return .{ .lane = index, .failure = err };
+            if (arrived) return .{ .lane = index, .failure = null };
+        }
+        wire.Connection.awaitAnyReadable(connections[0..lanes.len]) catch {};
+    }
 }
 
 pub fn sendPass(self: *Mysql) Failure!void {
@@ -1250,7 +1275,7 @@ pub fn queuePayload(_: *Mysql, id: u64, bytes: []const u8, host: anytype) void {
     if (bytes.len == 0) return;
     const row = host.row(id) orelse return;
     const head = bytes[0..@min(content.chunk_bytes, bytes.len)];
-    if (!host.statement(insert_head, .{ .content_id = id, .digest = row.digest, .length = row.length, .private = row.private, .form = row.form, .head = .{ .bytes = head } })) return;
+    if (!host.statement(insert_head, .{ .content_id = id, .digest = row.digest, .length = row.length, .private = row.private, .form = row.form, .slot = row.slot, .head = .{ .bytes = head } })) return;
     var at: usize = head.len;
     while (at < bytes.len) {
         const n = @min(content.chunk_bytes, bytes.len - at);
@@ -1455,6 +1480,18 @@ test "MySQL content query shape counts causes independently of wire sends" {
     try std.testing.expectEqual(@as(u64, 0), state.testing_shape.controls);
     try std.testing.expectEqual(@as(u64, 0), state.testing_shape.prefix_only);
     try std.testing.expectEqual(@as(u64, 0), state.testing_shape.identity_passes);
+}
+
+test "MySQL awaitAny reports a lane already settled before it reads any other lane" {
+    const settled = try createState(null, std.testing.io);
+    defer destroyState(settled);
+    const waiting = try createState(null, std.testing.io);
+    defer destroyState(waiting);
+    settled.pass_settled = true;
+    var first: Mysql = .{ .state = settled };
+    var second: Mysql = .{ .state = waiting };
+    const settled_lanes = [_]*Mysql{ &first, &second };
+    try std.testing.expectEqual(Settled{ .lane = 0, .failure = null }, awaitAny(&settled_lanes));
 }
 
 test {

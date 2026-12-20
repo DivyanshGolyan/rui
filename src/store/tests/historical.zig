@@ -1101,7 +1101,7 @@ test "an Attempt check reads no Session" {
             const attempt = try TestingAttempt.admit(&storage, &tmp);
             try store_testing.failReadsOf(&storage, "session");
             try std.testing.expectEqual(ModelOperationKind.assistant_response, try storage.modelOperationKind(attempt.binding));
-            try storage.withDispatchHandoff(attempt.binding, null, try storage.durableTicket(), {}, TestingAttempt.handoff);
+            try storage.withDispatchHandoff(attempt.binding, null, try storage.durableTicketFor(&attempt.binding.session, false), {}, TestingAttempt.handoff);
             try std.testing.expect(!storage.isFenced());
         }
     }.run);

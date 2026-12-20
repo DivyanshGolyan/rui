@@ -37,7 +37,7 @@ fn step(pool: *intake.Pool, polls: *std.ArrayList(std.c.pollfd), now_ms: u64) !v
 fn record(ring: *change_ring.Ring, generation: u64, session: []const u8) void {
     var touched: change_ring.Touched = .{};
     touched.add(.{ .session = session[0..6].*, .workspace = 1 });
-    ring.record(generation, &touched);
+    ring.record(generation, &touched, null);
 }
 
 fn wakeIntake(pool: *intake.Pool, ring: *const change_ring.Ring) void {

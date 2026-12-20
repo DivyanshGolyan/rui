@@ -416,7 +416,7 @@ pub const Prepared = struct {
         self.base = null;
     }
 
-    pub fn launch(self: *Prepared, facts: environment.HostFacts, runtime_dir: ?[]const u8, refused: *ArgumentSizes, places: *bash_paths.Places) !Execution {
+    pub fn launch(self: *Prepared, facts: environment.HostFacts, runtime_dir: ?[]const u8, refused: *ArgumentSizes, scan: *bash_paths.Places) !Execution {
         if (self.faults.spawn) return error.BashSpawnFailed;
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
@@ -427,6 +427,9 @@ pub const Prepared = struct {
         const path = arena.dupeSentinel(u8, self.bash_path, 0) catch return error.BashSpawnFailed;
         const cwd = arena.dupeSentinel(u8, self.workspace.slice(), 0) catch return error.BashSpawnFailed;
         const argv = [_:null]?[*:0]const u8{ path, "-c", self.command.?.ptr, "bash" };
+        scan.scan(self.command.?, self.workspace.slice(), environment.childHome(self.base, facts));
+        var named = bash_paths.Named.keep(self.allocator, scan) catch return error.BashSpawnFailed;
+        errdefer named.release(self.allocator);
         var pid: std.c.pid_t = undefined;
         var stdout_fd: c_int = undefined;
         var stderr_fd: c_int = undefined;
@@ -443,7 +446,6 @@ pub const Prepared = struct {
             input.readonly.?.close(self.scratch.io);
             input.readonly = null;
         }
-        places.scan(self.command.?, self.workspace.slice(), environment.childHome(self.base, facts));
         self.releaseLaunchInputs();
         const stdout_capture = self.stdout_capture.?;
         const stderr_capture = self.stderr_capture.?;
@@ -468,6 +470,7 @@ pub const Prepared = struct {
             .faults = self.faults,
             .stdin_capture = stdin_capture,
             .session = self.session,
+            .named = named,
         };
     }
 };
@@ -533,6 +536,7 @@ pub const Execution = struct {
     reported_cutoff: bool = false,
     stdin_capture: ?OwnedFile = null,
     session: protocol.Bounded(protocol.max_session_bytes) = .{},
+    named: bash_paths.Named = .{},
 
     pub const TerminationAttempt = struct {
         attempted: bool,
@@ -709,16 +713,17 @@ pub const Execution = struct {
         return code;
     }
 
-    pub fn reclaim(self: *Execution, scratch: Scratch, retention: *output_retention.Queue) !void {
+    pub fn reclaim(self: *Execution, scratch: Scratch, retention: *output_retention.Queue, allocator: std.mem.Allocator) !void {
         _ = retention;
-        if (self.reclaimCaptures(scratch)) |failure| return failure.err;
+        if (self.reclaimCaptures(scratch, allocator)) |failure| return failure.err;
     }
 
-    pub fn reclaimCaptures(self: *Execution, scratch: Scratch) ?CleanupFailure {
+    pub fn reclaimCaptures(self: *Execution, scratch: Scratch, allocator: std.mem.Allocator) ?CleanupFailure {
         std.debug.assert(self.retired());
         var first = cleanupOwnedFiles(scratch, &.{&self.stdin_capture});
         self.stdout_capture.reclaim(scratch, &first);
         self.stderr_capture.reclaim(scratch, &first);
+        self.named.release(allocator);
         return first;
     }
 
@@ -1799,7 +1804,7 @@ fn launchForTest(root: []const u8, budget: ScratchBudget, retention: *output_ret
     const service = .{ .execution = &execution, .scratch = scratch, .window = &window };
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(30)), service, bash_service.retired);
     try testOutcome(&execution, scratch, retention, out, Results);
-    try execution.reclaim(scratch, retention);
+    try execution.reclaim(scratch, retention, std.testing.allocator);
 }
 
 fn inheritableDevNull(buffer: []u8) ![]const u8 {
@@ -1875,7 +1880,7 @@ test "MySQL Bash preserves a short runtime alias with an overlong canonical targ
         var window: [copy_window_bytes]u8 = undefined;
         const service = .{ .execution = &execution, .scratch = scratch, .window = &window };
         try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(30)), service, bash_service.retired);
-        defer execution.reclaim(scratch, &retention) catch @panic("Bash execution cleanup failed");
+        defer execution.reclaim(scratch, &retention, std.testing.allocator) catch @panic("Bash execution cleanup failed");
         var output: TestOutcome = undefined;
         try testOutcome(&execution, scratch, &retention, &output, @import("tool_result.zig").Results);
         try std.testing.expectEqual(store.ActionResolutionCode.succeeded, output.code);

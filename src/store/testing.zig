@@ -1305,7 +1305,7 @@ pub const ReplyDigest = struct {
                 const commit_counter = comptime isCommitCounter(T);
                 inline for (@typeInfo(T).@"struct".field_names) |field_name| {
                     const field_value = @field(value, field_name);
-                    if (comptime commit_counter and std.mem.eql(u8, field_name, "generation")) continue;
+                    if (comptime commit_counter and (std.mem.eql(u8, field_name, "generation") or std.mem.eql(u8, field_name, "staged"))) continue;
                     if (comptime maskedField(T, field_name)) {
                         self.put(&.{@intFromBool(field_value.len != 0)});
                         continue;

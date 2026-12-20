@@ -4976,7 +4976,7 @@ fn oneRow(comptime sql: []const u8) bool {
 }
 
 test "a read is keyed to one row only when keys pin every table it reads" {
-    try std.testing.expect(comptime oneRow("SELECT content_id FROM content WHERE digest=?1 AND byte_length=?2 AND private=?3"));
+    try std.testing.expect(comptime oneRow("SELECT content_id FROM content WHERE digest=?1 AND byte_length=?2 AND private=?3 AND slot=?4"));
     try std.testing.expect(comptime oneRow("SELECT s.session_ref FROM turn t JOIN session s ON s.session_ref=t.session_ref WHERE t.turn_id=?1 AND (?2 IS NULL OR t.operation_id=?2)"));
     try std.testing.expect(comptime oneRow("SELECT o.turn_id FROM action_operation a JOIN model_call o ON o.operation_id=a.parent_operation_id WHERE a.action_id=?1"));
     try std.testing.expect(comptime oneRow("SELECT a.action_id FROM action_operation a LEFT JOIN turn t ON t.turn_id=?2 WHERE (a.action_id=?1)"));

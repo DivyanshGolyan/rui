@@ -1337,7 +1337,7 @@ test "a Bash cohort member that fails fences the Store and still answers every c
                     } orelse continue;
                     try std.testing.expect(admitted.permit.binding.action_id != actions[corrupt]);
                     try std.testing.expectEqualDeep(admitted.permit.binding, input.binding);
-                    if (input.runner.bash.watch) |watch| try std.testing.expectEqual(storage.recordedGeneration(), watch.generation);
+                    if (input.runner.bash.watch) |watch| try std.testing.expect(watch.generation <= storage.recordedGeneration() and watch.staged != 0);
                     launched += 1;
                 }
                 try std.testing.expectEqual(@as(usize, 1), refused);
@@ -2557,16 +2557,16 @@ test "interrupt regression: person and peer Messages decline approval alongside 
                 const cutoff = watch.cutoff;
                 try std.testing.expectEqualStrings(target.slice(), &watch.session);
                 try std.testing.expect(!try storage.messageAfterActionLaunch(running, cutoff));
-                try std.testing.expect(!storage.sessionMessaged(&watch.session, watch.generation, storage.recordedGeneration()));
+                try std.testing.expect(!storage.sessionMessaged(&watch.session, watch.generation, storage.recordedGeneration(), watch.staged));
                 try submitTestMessage(&storage, &tmp, "other-message", "other-message", sender.slice(), "elsewhere");
-                try std.testing.expect(!storage.sessionMessaged(&watch.session, watch.generation, storage.recordedGeneration()));
+                try std.testing.expect(!storage.sessionMessaged(&watch.session, watch.generation, storage.recordedGeneration(), watch.staged));
                 const before_message = storage.recordedGeneration();
                 if (peer) {
                     try std.testing.expect(try store_testing.sendMessage(&storage, sender_action, target.slice(), null));
                 } else {
                     try submitTestMessage(&storage, &tmp, "person-message", "person-message", target.slice(), "new person message");
                 }
-                try std.testing.expect(storage.sessionMessaged(&watch.session, before_message, storage.recordedGeneration()));
+                try std.testing.expect(storage.sessionMessaged(&watch.session, before_message, storage.recordedGeneration(), watch.staged));
                 try std.testing.expect(try storage.messageAfterActionLaunch(running, cutoff));
                 try std.testing.expect(storage.backgroundAction(.{ .live_action = .{ .session = running.session, .action_id = running.action_id } }, .{}) == .accepted);
                 const work = (try storage.nextCoreWork(.fromFree(2, true))).?;

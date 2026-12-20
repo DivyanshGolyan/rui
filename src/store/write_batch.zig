@@ -21,6 +21,12 @@ pub fn outlived(s: State) bool {
         else => false,
     };
 }
+pub fn confirmed(s: State) bool {
+    return switch (s) {
+        .none, .ready, .saved => true,
+        .first, .open, .lost => false,
+    };
+}
 fn opened(o: Open) State {
     return .{ .open = .{ .savepoint = false, .outlived = o.outlived } };
 }

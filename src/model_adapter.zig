@@ -3193,7 +3193,7 @@ test "request preparation completed request is fenced by later stop before hando
         }
     };
     var calls: usize = 0;
-    try std.testing.expectError(error.SupersededByControl, setup.storage.withDispatchHandoff(binding, null, try setup.storage.durableTicket(), &calls, Launcher.run));
+    try std.testing.expectError(error.SupersededByControl, setup.storage.withDispatchHandoff(binding, null, try setup.storage.durableTicketFor(&binding.session, false), &calls, Launcher.run));
     try std.testing.expectEqual(@as(usize, 0), calls);
     try std.testing.expectEqual(request.length, try request.file.length(std.testing.io));
     try std.testing.expectEqual(baseline + request.charged, used.load(.acquire));

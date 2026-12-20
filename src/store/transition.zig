@@ -161,7 +161,7 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
         }
 
         pub fn noteAppCallWaits(r: *Self) void {
-            r.get().writer.lane.host.noteAppCallWaits();
+            r.get().writer.lane.noteAppCallWaits();
         }
 
         pub fn obligationsChanged(r: *Self, head: rsql.SessionHead) void {
@@ -221,6 +221,16 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
         pub fn writeContent(r: *Self, content_id: u64, bytes: []const u8) void {
             transacts("writes content");
             r.get().writer.writeContent(content_id, bytes);
+        }
+
+        pub fn contentSlot(r: *Self) u8 {
+            const core = r.get();
+            return if (core.inside()) core.writer.contentSlot() else core.reader.contentSlot();
+        }
+
+        pub fn contentCopies(r: *Self) u16 {
+            const core = r.get();
+            return if (core.inside()) core.writer.contentCopies() else core.reader.contentCopies();
         }
 
         pub fn insertedContent(r: *Self, digest: *const [32]u8, length: u64, private: bool) ?u64 {
@@ -985,7 +995,7 @@ pub fn Plan(comptime T: type) type {
                     @field(key, name) = @field(input, name);
                 }
                 keys.add(key);
-                if (lookups.len != 0) T.lookupKeys(&input, &r.lookup_keys);
+                if (lookups.len != 0) T.lookupKeys(&input, r.entry.lane.engine.contentSlot(r.entry.lane.index), &r.lookup_keys);
             }
             if (keys.count == 0) return;
             r.reader.initResumable(r.entry);

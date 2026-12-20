@@ -672,3 +672,63 @@ test "settled Action results page at MySQL queue and packet boundaries" {
 test "imported tool records page at MySQL queue and packet boundaries" {
     try expectPagedPayload(.record);
 }
+
+fn laneCopyCount(storage: *Store, digest: [32]u8, length: u64) !u64 {
+    return store_testing.queryU64(storage, "SELECT count(*) FROM content WHERE digest=?1 AND byte_length=?2", .{ store_testing.Blob{ .bytes = &digest }, length });
+}
+
+fn laneSlotZeroId(storage: *Store, digest: [32]u8, length: u64) !u64 {
+    return store_testing.queryU64(storage, "SELECT content_id FROM content WHERE digest=?1 AND byte_length=?2 AND slot=0", .{ store_testing.Blob{ .bytes = &digest }, length });
+}
+
+fn insertForeignLaneCopy(storage: *Store, content_id: u64, digest: [32]u8, length: u64) !void {
+    try store_testing.exec(storage, "INSERT INTO content(content_id,digest,byte_length,payload,private,form,slot) VALUES(?1,?2,?3,zeroblob(?3),0,0,1)", .{ content_id, store_testing.Blob{ .bytes = &digest }, length });
+}
+
+fn locatedContentId(storage: *Store, reference: ContentReference) !u64 {
+    return @intCast((try storage.openContent(reference)).content_id);
+}
+
+test "L1 C1 content interns into its own lane's copy and settlement reads any lane's copy" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+
+            const text = "lane copy probe";
+            const digest = content_domain.Import.ofBytes(text, false).digest;
+            const length: u64 = text.len;
+            const foreign_id: u64 = 9000101;
+            const foreign_only_text = "lane copy foreign only";
+            const foreign_only_digest = content_domain.Import.ofBytes(foreign_only_text, false).digest;
+            const foreign_only_length: u64 = foreign_only_text.len;
+            const foreign_only_id: u64 = 9000102;
+
+            const session = try configureTestSession(&storage, "configure-lane-copy");
+            if (case.engine == .mysql) {
+                try insertForeignLaneCopy(&storage, foreign_id, digest, length);
+                try insertForeignLaneCopy(&storage, foreign_only_id, foreign_only_digest, foreign_only_length);
+            }
+
+            try submitTestMessage(&storage, &tmp, "lane-copy-source", "lane-copy", session.slice(), text);
+            const reference = (try store_testing.observeCommandForTesting(&storage, "lane-copy")).kind.message.?.content.value.text;
+            const slot_zero = try laneSlotZeroId(&storage, digest, length);
+            try std.testing.expectEqual(slot_zero, try locatedContentId(&storage, reference));
+            const first_count = try laneCopyCount(&storage, digest, length);
+            if (case.engine == .mysql) {
+                try std.testing.expectEqual(@as(u64, 2), first_count);
+                try std.testing.expect(slot_zero != foreign_id);
+                try std.testing.expectEqual(foreign_only_id, try locatedContentId(&storage, .{ .length = foreign_only_length, .digest = foreign_only_digest }));
+            } else {
+                try std.testing.expectEqual(@as(u64, 1), first_count);
+            }
+
+            try submitTestMessage(&storage, &tmp, "lane-copy-again-source", "lane-copy-again", session.slice(), text);
+            try std.testing.expectEqual(first_count, try laneCopyCount(&storage, digest, length));
+            try std.testing.expectEqual(slot_zero, try locatedContentId(&storage, reference));
+        }
+    }.run);
+}

@@ -28,12 +28,12 @@ pub const Value = struct {
     }
 };
 
-pub fn publicIdsOf(comptime digest: []const u8, comptime byte_length: []const u8) []const u8 {
-    return "(SELECT content_id FROM content WHERE digest=" ++ digest ++ " AND byte_length=" ++ byte_length ++ " AND private=0)";
+pub fn publicIdsOf(comptime digest: []const u8, comptime byte_length: []const u8, comptime slot: []const u8) []const u8 {
+    return "(SELECT content_id FROM content WHERE digest=" ++ digest ++ " AND byte_length=" ++ byte_length ++ " AND private=0 AND slot=" ++ slot ++ ")";
 }
 
 pub fn emptyPrivateId(comptime digest: []const u8) []const u8 {
-    return "(SELECT content_id FROM content WHERE digest=" ++ digest ++ " AND byte_length=0 AND private=1 AND form=0)";
+    return "(SELECT MIN(content_id) FROM content WHERE digest=" ++ digest ++ " AND byte_length=0 AND private=1 AND form=0)";
 }
 
 pub fn IdBatch(comptime count: usize) type {
@@ -314,8 +314,8 @@ pub const ContentReader = struct {
 };
 
 pub const lookup_content = rsql.Read(.{
-    .sql = "SELECT content_id FROM content WHERE digest=?1 AND byte_length=?2 AND private=?3",
-    .Args = struct { digest: [32]u8, length: u64, private: bool },
+    .sql = "SELECT content_id FROM content WHERE digest=?1 AND byte_length=?2 AND private=?3 AND slot=?4",
+    .Args = struct { digest: [32]u8, length: u64, private: bool, slot: u8 },
     .Row = struct { content_id: rsql.Positive },
     .cardinality = .optional,
 });
@@ -325,8 +325,8 @@ pub fn byDigestsSql(comptime digests: []const u8) []const u8 {
 }
 
 const insert_content = rsql.Write(.{
-    .sql = "INSERT INTO content(content_id,digest,byte_length,payload,private,form) VALUES(?1,?2,?3,zeroblob(?3),?4,?5)",
-    .Args = struct { content_id: u64, digest: [32]u8, length: u64, private: bool, form: u8 },
+    .sql = "INSERT INTO content(content_id,digest,byte_length,payload,private,form,slot) VALUES(?1,?2,?3,zeroblob(?3),?4,?5,?6)",
+    .Args = struct { content_id: u64, digest: [32]u8, length: u64, private: bool, form: u8, slot: u8 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -358,14 +358,14 @@ pub const empty_content: Import = blk: {
 };
 
 pub noinline fn lookup(a: anytype, value: *Import) void {
-    a.read(lookup_content, .{ .digest = value.digest, .length = value.length, .private = value.private }, &value.found);
+    a.read(lookup_content, .{ .digest = value.digest, .length = value.length, .private = value.private, .slot = a.contentSlot() }, &value.found);
 }
 
 const lookup_pair = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT (SELECT content_id FROM content WHERE digest=?1 AND byte_length=?2 AND private=?3) AS first," ++
-        "(SELECT content_id FROM content WHERE digest=?4 AND byte_length=?5 AND private=?6) AS second",
-    .Args = struct { first_digest: [32]u8, first_length: u64, first_private: bool, second_digest: [32]u8, second_length: u64, second_private: bool },
+    .sql = "SELECT (SELECT content_id FROM content WHERE digest=?1 AND byte_length=?2 AND private=?3 AND slot=?7) AS first," ++
+        "(SELECT content_id FROM content WHERE digest=?4 AND byte_length=?5 AND private=?6 AND slot=?7) AS second",
+    .Args = struct { first_digest: [32]u8, first_length: u64, first_private: bool, second_digest: [32]u8, second_length: u64, second_private: bool, slot: u8 },
     .Row = struct { first: ?rsql.Positive, second: ?rsql.Positive },
     .cardinality = .one,
 });
@@ -380,6 +380,7 @@ pub fn lookupPair(a: anytype, first: *const Import, second: *const Import, rows:
         .second_digest = second.digest,
         .second_length = second.length,
         .second_private = second.private,
+        .slot = a.contentSlot(),
     }, rows);
 }
 
@@ -413,8 +414,8 @@ fn acquireSlot(a: anytype, value: *Import, policy: Policy) !ContentSlot {
 
 pub fn insertRow(a: anytype, value: *const Import) !u64 {
     const id = try a.identity(.content_id);
-    const row: store_access.ContentRow = .{ .content_id = id, .digest = value.digest, .length = value.length, .private = value.private, .form = @backingInt(value.form) };
-    if (!a.pendContentRow(&row)) a.write(insert_content, .{ .content_id = id, .digest = value.digest, .length = value.length, .private = value.private, .form = row.form });
+    const row: store_access.ContentRow = .{ .content_id = id, .digest = value.digest, .length = value.length, .private = value.private, .form = @backingInt(value.form), .slot = a.contentSlot() };
+    if (!a.pendContentRow(&row)) a.write(insert_content, .{ .content_id = id, .digest = value.digest, .length = value.length, .private = value.private, .form = row.form, .slot = row.slot });
     a.recordContentRow(id);
     return id;
 }
@@ -451,8 +452,8 @@ fn writeBytes(a: anytype, value: *Import, bytes: []const u8, policy: Policy) !u6
 pub const plan_keys = 32;
 
 pub const PlanLookup = rsql.Read(.{
-    .sql = "SELECT k.id,k.slot,c.content_id FROM @rows(?1) k JOIN content c ON c.digest=k.digest AND c.byte_length=k.length AND c.private=k.private",
-    .Args = rsql.RowListOf(struct { id: u64, slot: u64, digest: [32]u8, length: u64, private: u64 }, plan_keys),
+    .sql = "SELECT k.id,k.slot,c.content_id FROM @rows(?1) k JOIN content c ON c.digest=k.digest AND c.byte_length=k.length AND c.private=k.private AND c.slot=k.content_slot",
+    .Args = rsql.RowListOf(struct { id: u64, slot: u64, content_slot: u64, digest: [32]u8, length: u64, private: u64 }, plan_keys),
     .Row = struct { id: u64, slot: u64, content_id: rsql.Positive },
     .cardinality = .{ .at_most = plan_keys },
 });
@@ -472,8 +473,8 @@ pub fn Interning(comptime capacity: usize) type {
             return self.len - 1;
         }
 
-        pub fn keys(self: *const Self, id: u64, list: *PlanLookup.Args.Buffer) void {
-            for (self.imports[0..self.len], 0..) |value, slot| list.add(.{ .id = id, .slot = slot, .digest = value.digest, .length = value.length, .private = @intFromBool(value.private) });
+        pub fn keys(self: *const Self, id: u64, content_slot: u8, list: *PlanLookup.Args.Buffer) void {
+            for (self.imports[0..self.len], 0..) |value, slot| list.add(.{ .id = id, .slot = slot, .content_slot = content_slot, .digest = value.digest, .length = value.length, .private = @intFromBool(value.private) });
         }
 
         pub fn found(self: *Self, rows: anytype) error{CorruptStore}!void {
@@ -509,7 +510,7 @@ noinline fn readContentId(entry: *const store_core.Entry, reference: ContentRefe
 }
 
 const lookup_public = rsql.Read(.{
-    .sql = "SELECT content_id,form FROM content WHERE @same(digest,?1) AND @same(byte_length,?2) AND @same(private,?3)",
+    .sql = "SELECT content_id,form FROM content WHERE @same(digest,?1) AND @same(byte_length,?2) AND @same(private,?3) ORDER BY slot",
     .Args = struct { digest: [32]u8, length: u64, private: bool },
     .Row = struct { content_id: rsql.Positive, form: u8 },
     .cardinality = .each,

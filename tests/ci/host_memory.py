@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import contextlib
-import json
 import os
 import re
 from pathlib import Path
@@ -17,6 +16,7 @@ from typing import Callable, Iterator, NamedTuple
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/integration"))
 import host_process
+import loop_cost
 import settings_fixture
 import os_semantics
 
@@ -29,13 +29,13 @@ RUNS = 7
 RAMP_RUNS = 5
 HEADLINE_AGENTS = budget("headline_agents")
 HEADLINE_BUDGET = budget("headline")
+BUSY_BUDGET = budget("busy_headline")
 PER_AGENT_BUDGET = budget("per_agent")
 RAMP_FROM, RAMP_TO = 100, HEADLINE_AGENTS
 SLOPE_AGENTS = RAMP_TO - RAMP_FROM
 MIN_RAMP_RUNS = 3
 PUBLISH_AGENTS = 100
-WORK_TURNS = 5
-WORKED_ROW = f"{PUBLISH_AGENTS:,} agents waiting after {WORK_TURNS} turns of Bash work"
+MIXED_ROW = f"{HEADLINE_AGENTS:,} agents on the mixed workload, peak"
 STEADY_READS = 3
 FIXTURE_DESCRIPTORS = RAMP_TO + 64
 COMPARABLE = ("Numbers are comparable only release to release on the same runner type; "
@@ -45,7 +45,7 @@ COMPARABLE = ("Numbers are comparable only release to release on the same runner
 class Scenario(NamedTuple):
     name: str
     metric: str
-    host: Callable
+    read: Callable
 
 
 class Ramp(NamedTuple):
@@ -68,7 +68,7 @@ class Readings(NamedTuple):
     ramps: list | str
 
 
-def verdict(ramps, budget=PER_AGENT_BUDGET, headline_budget=HEADLINE_BUDGET):
+def verdict(ramps, mixed="not run", budget=PER_AGENT_BUDGET, headline_budget=HEADLINE_BUDGET, busy_budget=BUSY_BUDGET):
     if isinstance(ramps, str):
         return Verdict(None, False, f"Host memory gate failed: per-agent cost not measured: {ramps}")
     if len(ramps) < MIN_RAMP_RUNS:
@@ -83,29 +83,23 @@ def verdict(ramps, budget=PER_AGENT_BUDGET, headline_budget=HEADLINE_BUDGET):
             f"and {HEADLINE_AGENTS:,} waiting agents take {total:,} bytes, "
             f"{'within' if total <= headline_budget else 'past'} the {headline_budget:,}-byte headline budget.")
     within = median * 1024 <= SLOPE_AGENTS * budget and total <= headline_budget
+    if isinstance(mixed, str):
+        cost += f" The peak private memory on the mixed workload was not measured: {mixed}."
+        within = False
+    else:
+        mixed_total = statistics.median_high(mixed) * 1024
+        cost += (f" At {HEADLINE_AGENTS:,} agents on the mixed workload, the Host's peak private memory is "
+                 f"{mixed_total:,} bytes, {'within' if mixed_total <= busy_budget else 'past'} "
+                 f"the {busy_budget:,}-byte busy budget.")
+        within = within and mixed_total <= busy_budget
     return Verdict(per_agent, within, f"Host memory gate {'passed' if within else 'failed'}: {cost}")
-
-
-SCENARIOS = (
-    Scenario("Empty Host", "Private_Dirty", lambda binary, root, store: empty(binary, root, store)),
-    Scenario(WORKED_ROW, "Private_Dirty", lambda binary, root, store: worked(binary, root, store)),
-    Scenario("Model listing held at start", "Anonymous", lambda binary, root, store: model_listing(binary, root, store)),
-    Scenario("MCP tool listing held at start", "Anonymous", lambda binary, root, store: mcp_listing(binary, root, store)),
-)
-
-
-def smaps_rollup(pid, metric):
-    for line in Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines():
-        if line.startswith(metric + ":"):
-            return int(line.split()[1])
-    raise ValueError(f"/proc/{pid}/smaps_rollup has no {metric}")
 
 
 def steady(pid, metric):
     reads = []
 
     def read():
-        reads.append(smaps_rollup(pid, metric))
+        reads.append(loop_cost.smaps_rollup(pid, metric))
         return reads[-1] if reads[-STEADY_READS:] == [reads[-1]] * STEADY_READS else None
 
     return host_process.wait_for(read, f"Host {metric} to stop changing", timeout=10, interval=0.1)
@@ -193,71 +187,6 @@ def ramp(binary, root, store) -> Iterator[Ramp]:
         yield Ramp(at_from, at_to)
 
 
-class Work:
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.answered = 0
-        self.held = 0
-        self.failed = None
-
-    def reached(self, count, field):
-        with self.lock:
-            assert self.failed is None, f"a Bash call did not print 'worked': {self.failed[:200]}"
-            return getattr(self, field) >= count
-
-    def __call__(self, request, stream_id):
-        import model_fixture
-        last = next(item for item in reversed(request["input"]) if item.get("role") != "developer")
-        if last.get("type") == "function_call_output":
-            with self.lock:
-                if last["output"].startswith("Bash succeeded. Exit code: 0.\nstdout:\nworked"):
-                    self.answered += 1
-                else:
-                    self.failed = self.failed or last["output"]
-            return model_fixture.sse_answer(f"answer-{stream_id}", f"reasoning-{stream_id}",
-                                            f"message-{stream_id}", "done")[0]
-        text = last["content"][0]["text"]
-        if text.startswith("wait-"):
-            with self.lock:
-                self.held += 1
-            return None
-        arguments = json.dumps({"cmd": "printf worked", "timeout_ms": None, "description": "Do work"},
-                               separators=(",", ":"))
-        return model_fixture.sse_tool_calls(f"call-{stream_id}", [("bash", f"call-{stream_id}", arguments)])
-
-
-def send_all(ready, store, sessions, label):
-    import h2_fixture
-    for index, session in enumerate(sessions):
-        sent = h2_fixture.closed_host_request(ready["socket"], store, "message", key=f"{label}-{index}", session=session,
-                                              text={"state": "value", "value": f"{label}-{index}"})
-        assert sent["answer"]["status"] == "accepted", sent
-
-
-@contextlib.contextmanager
-def worked(binary, root, store):
-    import h2_fixture
-    work = Work()
-    endpoint = h2_fixture.Endpoint(h2_tls(root), PUBLISH_AGENTS, script=work)
-    threading.Thread(target=endpoint.serve_forever, daemon=True).start()
-    with served(endpoint, codex_args(binary, root, store, endpoint, PUBLISH_AGENTS),
-                required_fields={"execution": "enabled"}) as (host, ready):
-        configuration = {**h2_fixture.codex_wait_configuration(root), "permissionMode": "bypass"}
-        sessions = []
-        for index in range(PUBLISH_AGENTS):
-            configured = h2_fixture.closed_host_request(ready["socket"], store, "configure", key=f"c{index}",
-                                                        session="", configuration=configuration)
-            assert configured["answer"]["status"] == "accepted", configured
-            sessions.append(configured["answer"]["session"])
-        for turn in range(WORK_TURNS):
-            send_all(ready, store, sessions, f"work{turn}")
-            done = (turn + 1) * PUBLISH_AGENTS
-            host_process.wait_for(lambda: work.reached(done, "answered"), f"turn {turn + 1} answered for every agent", timeout=120)
-        send_all(ready, store, sessions, "wait")
-        host_process.wait_for(lambda: work.reached(PUBLISH_AGENTS, "held"), f"{PUBLISH_AGENTS} model requests held open", timeout=120)
-        yield host.pid
-
-
 @contextlib.contextmanager
 def model_listing(binary, root, store):
     endpoint = h2_endpoint(root)
@@ -298,6 +227,36 @@ def mcp_listing(binary, root, store):
         silent.close()
 
 
+def held_scenario(name, metric, open_host):
+    def read(binary, root, index):
+        runs = []
+        for run in range(RUNS):
+            with open_host(binary, root, root / f"store-{index}-{run}") as pid:
+                runs.append(steady(pid, metric))
+        return runs
+
+    return Scenario(name, metric, read)
+
+
+@contextlib.contextmanager
+def restored_process_state():
+    argv, affinity = sys.argv, os.sched_getaffinity(0)
+    try:
+        yield
+    finally:
+        sys.argv = argv
+        os.sched_setaffinity(0, affinity)
+
+
+def mixed(binary, root, index):
+    shortfall = fixture_shortfall(raise_descriptor_limit())
+    if shortfall:
+        raise RuntimeError(shortfall)
+    result = loop_cost.measure(binary, "sqlite", HEADLINE_AGENTS, 1, loop_cost.cpu_halves(), scratch=root,
+                               profile="mixed")
+    return [result["host_private_dirty_kib"]["peak"]]
+
+
 def raise_descriptor_limit(getrlimit=resource.getrlimit, setrlimit=resource.setrlimit):
     soft, hard = getrlimit(resource.RLIMIT_NOFILE)
     if soft != hard:
@@ -335,6 +294,14 @@ def ramp_runs(binary, root, raise_limit=raise_descriptor_limit, open_ramp=ramp):
     return ramps or last
 
 
+SCENARIOS = (
+    held_scenario("Empty Host", "Private_Dirty", empty),
+    Scenario(MIXED_ROW, "Private_Dirty", mixed),
+    held_scenario("Model listing held at start", "Anonymous", model_listing),
+    held_scenario("MCP tool listing held at start", "Anonymous", mcp_listing),
+)
+
+
 def measure(binary: Path) -> Readings:
     # procfs: smaps counts a mapped page that is dirty in the page cache as dirty, so a
     # binary just written or unpacked reads several MiB high until written back.
@@ -352,13 +319,10 @@ def measure(binary: Path) -> Readings:
         (root / "openai.key").write_text("sk-synthetic-openai-key\n")
         (root / "openai.key").chmod(0o600)
         for index, scenario in enumerate(SCENARIOS):
-            runs_read = []
             try:
-                for run in range(RUNS):
-                    with scenario.host(binary, root, root / f"store-{index}-{run}") as pid:
-                        runs_read.append(steady(pid, scenario.metric))
-                rows[scenario.name] = runs_read
-            except Exception as error:
+                with restored_process_state():
+                    rows[scenario.name] = scenario.read(binary, root, index)
+            except (Exception, SystemExit) as error:
                 rows[scenario.name] = reason(error)
         ramps = ramp_runs(binary, root)
     return Readings(rows, ramps)
@@ -425,7 +389,7 @@ def main():
         machine = runner()
         host_process.enter()
         readings = measure(binary)
-        judged = verdict(readings.ramps)
+        judged = verdict(readings.ramps, readings.rows.get(MIXED_ROW, "not run"))
         text = summary(version, machine, readings, judged)
     except (Exception, SystemExit) as error:
         why = reason(error)

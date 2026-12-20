@@ -15,7 +15,6 @@ const content = @import("domain/content.zig");
 const Capture = @import("domain/skills.zig").MessageCapture;
 const Reader = @import("domain/reads.zig").EdgeReadAccess;
 const Id = @import("../change_ring.zig").Id;
-const store_slice = @import("../store_slice.zig");
 const alloc = std.heap.c_allocator;
 const Binder = Store.Binder;
 
@@ -351,8 +350,7 @@ fn Producer(comptime T: type) type {
             if (command.session.len != 0) return db.bindToRef(command.session.slice());
             const configuration = if (T == commands.Configure) &command.configuration else &(command.configuration orelse return db.bind());
             if (configuration.parent.state == .value or command.key.len == 0) return db.bind();
-            const lanes = db.lanes();
-            return &lanes[store_slice.homeOfKey(command.key.slice(), @intCast(lanes.len))];
+            return db.bindRoot(command.key.slice());
         }
 
         fn submit(db: *Store, input: T.Input, faults: core.Faults) !T.Result {

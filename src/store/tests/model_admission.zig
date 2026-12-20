@@ -795,9 +795,9 @@ test "a child model handoff is superseded at stop receipt" {
                 }
             };
             var calls: usize = 0;
-            try storage.withDispatchHandoff(binding, admitted.watch, try storage.durableTicket(), &calls, Launch.run);
+            try storage.withDispatchHandoff(binding, admitted.watch, try storage.durableTicketFor(&binding.session, false), &calls, Launch.run);
             try store_testing.drainPeerMail(&storage);
-            try std.testing.expectError(error.SupersededByControl, storage.withDispatchHandoff(binding, admitted.watch, try storage.durableTicket(), &calls, Launch.run));
+            try std.testing.expectError(error.SupersededByControl, storage.withDispatchHandoff(binding, admitted.watch, try storage.durableTicketFor(&binding.session, false), &calls, Launch.run));
             try std.testing.expectEqual(@as(usize, 1), calls);
         }
     }.run);
@@ -868,7 +868,9 @@ test "a model handoff trusts its admission until a control may have reached its 
                         storage.unlockChanges();
                     },
                 }
-                const ticket = try storage.durableTicket();
+                const set = try storage.durableTicket();
+                try std.testing.expectEqual(@as(u8, 1), set.len);
+                const ticket = set.items[0];
                 if (between == .fenced) store_core.fence(&storage, error.CorruptStore) catch {};
                 const Launch = struct {
                     fn run(calls: *usize) !void {
@@ -3777,7 +3779,7 @@ test "model admission returns exactly the healthy sibling saved by the final run
                         try std.testing.expectEqual(first[1 - bad].operation_id, binding.operation_id);
                     } else {
                         try ModelOracle.checkBinding(&storage, answer);
-                        try std.testing.expectEqual(storage.recordedGeneration(), answer.watch.?.generation);
+                        try std.testing.expect(answer.watch.?.generation <= storage.recordedGeneration() and answer.watch.?.staged != 0);
                     }
                 }
             };

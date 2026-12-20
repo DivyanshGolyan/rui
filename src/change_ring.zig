@@ -4,85 +4,169 @@ pub const capacity = 4096;
 pub const id_bytes = 6;
 pub const Id = [id_bytes]u8;
 
-pub const Touched = struct {
-    pub const max = 16;
+pub fn TouchedOf(comptime max_entries: usize) type {
+    return struct {
+        const Self = @This();
+        pub const max: comptime_int = max_entries;
 
-    entries: [max]Entry = undefined,
-    count: u8 = 0,
-    messaged: std.bit_set.Integer(max) = .empty,
-    controlled: std.bit_set.Integer(max) = .empty,
-    controlled_all: bool = false,
-    everything: bool = false,
+        entries: [max]Entry = undefined,
+        count: std.math.IntFittingRange(0, max) = 0,
+        messaged: std.bit_set.StaticBitSet(max) = .empty,
+        controlled: std.bit_set.StaticBitSet(max) = .empty,
+        controlled_all: bool = false,
+        everything: bool = false,
 
-    pub fn touch(self: *Touched, id: []const u8, workspace: u64) void {
-        if (self.needsEntry(id)) self.add(.{ .session = id[0..id_bytes].*, .workspace = workspace });
-    }
+        pub fn touch(self: *Self, id: []const u8, workspace: u64) void {
+            if (self.needsEntry(id)) self.add(.{ .session = id[0..id_bytes].*, .workspace = workspace });
+        }
 
-    fn needsEntry(self: *Touched, id: []const u8) bool {
-        if (self.everything or self.contains(id)) return false;
-        if (id.len != id_bytes or self.count == max) {
-            self.everything = true;
+        fn needsEntry(self: *Self, id: []const u8) bool {
+            if (self.everything or self.contains(id)) return false;
+            if (id.len != id_bytes or self.count == max) {
+                self.everything = true;
+                return false;
+            }
+            return true;
+        }
+
+        pub fn add(self: *Self, entry: Entry) void {
+            std.debug.assert(self.count < max and !self.contains(&entry.session));
+            self.entries[self.count] = entry;
+            self.count += 1;
+        }
+
+        pub fn listed(self: *const Self) []const Entry {
+            return self.entries[0..self.count];
+        }
+
+        pub fn same(self: *const Self, other: *const Self) bool {
+            if (self.everything != other.everything or self.count != other.count or !self.messaged.eql(other.messaged)) return false;
+            if (self.controlled_all != other.controlled_all or !self.controlled.eql(other.controlled)) return false;
+            for (self.listed(), other.listed()) |a, b| if (!std.meta.eql(a, b)) return false;
+            return true;
+        }
+
+        pub fn merge(dst: *Self, src: anytype) void {
+            if (src.everything) {
+                dst.* = .{ .everything = true, .controlled_all = dst.controlled_all or src.controlled_all };
+                return;
+            }
+            if (src.controlled_all) dst.mark(null, .{ .controlled = true });
+            for (src.entries[0..src.count], 0..) |entry, from| {
+                if (dst.indexOf(&entry.session)) |to| {
+                    dst.entries[to].moved = dst.entries[to].moved or entry.moved;
+                    dst.entries[to].actions = entry.actions;
+                    if (src.messaged.isSet(from)) dst.messaged.set(to);
+                    if (src.controlled.isSet(from)) dst.controlled.set(to);
+                } else if (dst.everything) {
+                    continue;
+                } else if (dst.count < max) {
+                    if (src.messaged.isSet(from)) dst.messaged.set(dst.count);
+                    if (src.controlled.isSet(from)) dst.controlled.set(dst.count);
+                    dst.add(entry);
+                } else {
+                    dst.* = .{ .everything = true, .controlled_all = true };
+                    return;
+                }
+            }
+        }
+
+        fn contains(self: *const Self, id: []const u8) bool {
+            for (self.entries[0..self.count]) |*entry| if (std.mem.eql(u8, &entry.session, id)) return true;
             return false;
         }
-        return true;
-    }
 
-    pub fn add(self: *Touched, entry: Entry) void {
-        std.debug.assert(self.count < max and !self.contains(&entry.session));
-        self.entries[self.count] = entry;
-        self.count += 1;
-    }
+        fn indexOf(self: *const Self, id: []const u8) ?usize {
+            for (self.entries[0..self.count], 0..) |*entry, index| if (std.mem.eql(u8, &entry.session, id)) return index;
+            return null;
+        }
 
-    pub fn listed(self: *const Touched) []const Entry {
-        return self.entries[0..self.count];
-    }
+        pub fn rolledBack(self: *Self) void {
+            self.* = .{ .everything = true };
+        }
 
-    pub fn same(self: *const Touched, other: *const Touched) bool {
-        if (self.everything != other.everything or self.count != other.count or !self.messaged.eql(other.messaged)) return false;
-        if (self.controlled_all != other.controlled_all or !self.controlled.eql(other.controlled)) return false;
-        for (self.listed(), other.listed()) |a, b| if (!std.meta.eql(a, b)) return false;
-        return true;
-    }
+        pub const Marks = struct { actions: ?bool = null, moved: bool = false, messaged: bool = false, controlled: bool = false };
 
-    fn contains(self: *const Touched, id: []const u8) bool {
-        for (self.entries[0..self.count]) |*entry| if (std.mem.eql(u8, &entry.session, id)) return true;
-        return false;
-    }
+        pub fn mark(self: *Self, id: ?*const Id, marks: Marks) void {
+            if (id == null and marks.controlled) self.controlled_all = true;
+            for (self.entries[0..self.count], 0..) |*entry, index| {
+                if (id) |session| if (!std.mem.eql(u8, &entry.session, session)) continue;
+                if (marks.actions) |known| entry.actions = if (known) .some else .none;
+                entry.moved = entry.moved or marks.moved;
+                if (marks.messaged) self.messaged.set(index);
+                if (marks.controlled) self.controlled.set(index);
+            }
+        }
 
-    pub fn rolledBack(self: *Touched) void {
-        self.* = .{ .everything = true };
-    }
+        pub fn markControl(self: *Self, id: *const Id) void {
+            self.mark(if (self.everything or self.contains(id)) id else null, .{ .controlled = true });
+        }
 
-    pub const Marks = struct { actions: ?bool = null, moved: bool = false, messaged: bool = false, controlled: bool = false };
+        fn mayHave(self: *const Self, id: *const Id, hint: Hint) bool {
+            if (self.everything) return true;
+            for (self.entries[0..self.count], 0..) |*entry, index| if (std.mem.eql(u8, &entry.session, id)) return switch (hint) {
+                .change => true,
+                .message => self.messaged.isSet(index),
+                .control => self.controlled_all or self.controlled.isSet(index),
+            };
+            return hint == .control and self.controlled_all;
+        }
 
-    pub fn mark(self: *Touched, id: ?*const Id, marks: Marks) void {
-        if (id == null and marks.controlled) self.controlled_all = true;
-        for (self.entries[0..self.count], 0..) |*entry, index| {
-            if (id) |session| if (!std.mem.eql(u8, &entry.session, session)) continue;
-            if (marks.actions) |known| entry.actions = if (known) .some else .none;
-            entry.moved = entry.moved or marks.moved;
-            if (marks.messaged) self.messaged.set(index);
-            if (marks.controlled) self.controlled.set(index);
+        pub fn actionsOf(self: *const Self, id: *const Id) Actions {
+            for (self.entries[0..self.count]) |*entry| if (std.mem.eql(u8, &entry.session, id)) return entry.actions;
+            return .unknown;
+        }
+    };
+}
+
+pub const Touched = TouchedOf(16);
+
+pub const outbox_max = 256;
+
+pub const Outbox = struct {
+    dirty: bool = false,
+    touched: TouchedOf(outbox_max) = .{},
+    marked_at: [outbox_max]u64 = @splat(0),
+    app_waits: bool = false,
+
+    pub fn stage(self: *Outbox, t: anytype, at: u64) void {
+        self.dirty = true;
+        self.touched.merge(t);
+        for (t.listed()) |*entry| {
+            if (self.touched.indexOf(&entry.session)) |to| self.marked_at[to] = at;
         }
     }
 
-    pub fn markControl(self: *Touched, id: *const Id) void {
-        self.mark(if (self.everything or self.contains(id)) id else null, .{ .controlled = true });
+    pub fn mayHave(self: *const Outbox, id: *const Id, hint: Hint, after: u64) bool {
+        if (!self.dirty) return false;
+        if (self.touched.everything or (hint == .control and self.touched.controlled_all)) return true;
+        const index = self.touched.indexOf(id) orelse return false;
+        return self.touched.mayHave(id, hint) and self.marked_at[index] > after;
     }
 
-    fn mayHave(self: *const Touched, id: *const Id, hint: Hint) bool {
-        if (self.everything) return true;
-        for (self.entries[0..self.count], 0..) |*entry, index| if (std.mem.eql(u8, &entry.session, id)) return switch (hint) {
-            .change => true,
-            .message => self.messaged.isSet(index),
-            .control => self.controlled_all or self.controlled.isSet(index),
-        };
-        return hint == .control and self.controlled_all;
+    pub const HomeOf = *const fn (ref: *const Id, count: u8) u8;
+
+    pub fn pending(self: *const Outbox) ?*const TouchedOf(outbox_max) {
+        return if (self.dirty) &self.touched else null;
     }
 
-    pub fn actionsOf(self: *const Touched, id: *const Id) Actions {
-        for (self.entries[0..self.count]) |*entry| if (std.mem.eql(u8, &entry.session, id)) return entry.actions;
-        return .unknown;
+    pub fn noteAppWaits(self: *Outbox) void {
+        self.app_waits = true;
+    }
+
+    pub fn wakesAppCalls(self: *const Outbox) bool {
+        return self.dirty and self.app_waits;
+    }
+
+    pub fn stamps(self: *const Outbox, index: u8, count: u8, homeOf: HomeOf, out: *[outbox_max]u64) []const u64 {
+        for (self.touched.listed(), out[0..self.touched.count], self.marked_at[0..self.touched.count]) |*entry, *stamp, at| {
+            stamp.* = if (homeOf(&entry.session, count) == index) at else std.math.maxInt(u64);
+        }
+        return out[0..self.touched.count];
+    }
+
+    pub fn discard(self: *Outbox) void {
+        self.* = .{};
     }
 };
 
@@ -100,17 +184,22 @@ pub const Ring = struct {
     moved: [capacity]bool = undefined,
     messaged: [capacity]bool = undefined,
     controlled: [capacity]bool = undefined,
+    staged: [capacity]u64 = undefined,
     next: usize = 0,
     len: usize = 0,
     forgotten_through: u64 = 0,
     controls_forgotten_through: u64 = 0,
     newest: u64 = 0,
 
-    pub fn record(self: *Ring, generation: u64, touched: *const Touched) void {
+    pub fn record(self: *Ring, generation: u64, touched: anytype, marked_at: ?[]const u64) void {
         self.newest = @max(self.newest, generation);
         if (touched.controlled_all) self.controls_forgotten_through = @max(self.controls_forgotten_through, generation);
         if (touched.everything) return self.forget(generation);
-        for (touched.entries[0..touched.count], 0..) |entry, index| self.push(generation, entry, .{ .messaged = touched.messaged.isSet(index), .controlled = touched.controlled.isSet(index) });
+        for (touched.listed(), 0..) |entry, index| self.push(generation, entry, .{
+            .messaged = touched.messaged.isSet(index),
+            .controlled = touched.controlled.isSet(index),
+            .staged = if (marked_at) |stamps| stamps[index] else std.math.maxInt(u64),
+        });
     }
 
     pub const Walk = union(enum) { forgotten, entries: Newer };
@@ -122,11 +211,12 @@ pub const Ring = struct {
         moved: ?*const [capacity]bool,
         messaged: ?*const [capacity]bool,
         controlled: ?*const [capacity]bool,
+        staged: ?*const [capacity]u64,
         after: u64,
         left: usize,
         index: usize,
 
-        pub const Visit = struct { session: Id, generation: u64, actions: Actions, moved: bool, messaged: bool, controlled: bool };
+        pub const Visit = struct { session: Id, generation: u64, actions: Actions, moved: bool, messaged: bool, controlled: bool, staged: u64 };
 
         pub fn next(self: *Newer) ?Visit {
             if (self.left == 0) return null;
@@ -141,17 +231,18 @@ pub const Ring = struct {
             const moved = if (self.moved) |marks| marks[self.index] else true;
             const messaged = if (self.messaged) |marks| marks[self.index] else true;
             const controlled = if (self.controlled) |marks| marks[self.index] else true;
-            return .{ .session = self.sessions[self.index], .generation = generation, .actions = actions, .moved = moved, .messaged = messaged, .controlled = controlled };
+            const staged = if (self.staged) |marks| marks[self.index] else std.math.maxInt(u64);
+            return .{ .session = self.sessions[self.index], .generation = generation, .actions = actions, .moved = moved, .messaged = messaged, .controlled = controlled, .staged = staged };
         }
     };
 
     pub fn walk(self: *const Ring, after: u64) Walk {
-        return walkOf(self, &self.actions, &self.moved, &self.messaged, &self.controlled, after);
+        return walkOf(self, &self.actions, &self.moved, &self.messaged, &self.controlled, &self.staged, after);
     }
 
-    fn walkOf(fields: anytype, actions: ?*const [capacity]Actions, moved: ?*const [capacity]bool, messaged: ?*const [capacity]bool, controlled: ?*const [capacity]bool, after: u64) Walk {
+    fn walkOf(fields: anytype, actions: ?*const [capacity]Actions, moved: ?*const [capacity]bool, messaged: ?*const [capacity]bool, controlled: ?*const [capacity]bool, staged: ?*const [capacity]u64, after: u64) Walk {
         if (after < fields.forgotten_through) return .forgotten;
-        return .{ .entries = .{ .generations = &fields.generations, .sessions = &fields.sessions, .actions = actions, .moved = moved, .messaged = messaged, .controlled = controlled, .after = after, .left = fields.len, .index = fields.next } };
+        return .{ .entries = .{ .generations = &fields.generations, .sessions = &fields.sessions, .actions = actions, .moved = moved, .messaged = messaged, .controlled = controlled, .staged = staged, .after = after, .left = fields.len, .index = fields.next } };
     }
 
     pub const View = struct {
@@ -172,11 +263,11 @@ pub const Ring = struct {
         }
 
         pub fn walk(self: *const View, after: u64) Walk {
-            return walkOf(self, null, null, null, null, after);
+            return walkOf(self, null, null, null, null, null, after);
         }
     };
 
-    const Kept = struct { messaged: bool, controlled: bool };
+    const Kept = struct { messaged: bool, controlled: bool, staged: u64 };
 
     fn push(self: *Ring, generation: u64, entry: Entry, kept: Kept) void {
         if (self.len == capacity) {
@@ -189,6 +280,7 @@ pub const Ring = struct {
         self.moved[self.next] = entry.moved;
         self.messaged[self.next] = kept.messaged;
         self.controlled[self.next] = kept.controlled;
+        self.staged[self.next] = kept.staged;
         self.next = (self.next + 1) % capacity;
     }
 
@@ -197,7 +289,7 @@ pub const Ring = struct {
         self.forgotten_through = @max(self.forgotten_through, generation);
     }
 
-    pub fn mayHave(self: *const Ring, session: *const Id, since: u64, through: u64, hint: Hint, pending: ?*const Touched) bool {
+    pub fn mayHave(self: *const Ring, session: *const Id, since: u64, through: u64, hint: Hint, pending: ?*const Touched, staged_after: u64) bool {
         if (pending) |touched| if (touched.mayHave(session, hint)) return true;
         if (hint == .control and since < self.controls_forgotten_through) return true;
         var entries = switch (self.walk(since)) {
@@ -210,7 +302,7 @@ pub const Ring = struct {
                 .message => visit.messaged,
                 .control => visit.controlled,
             };
-            if (kind and visit.generation <= through and std.mem.eql(u8, &visit.session, session)) return true;
+            if (kind and visit.generation <= through and visit.staged > staged_after and std.mem.eql(u8, &visit.session, session)) return true;
         }
         return false;
     }
@@ -335,13 +427,13 @@ fn touchedOf(workspace: u64, ids: []const []const u8) Touched {
 }
 
 fn recordAll(ring: *Ring, generation: u64, workspace: u64, ids: []const []const u8) void {
-    ring.record(generation, &touchedOf(workspace, ids));
+    ring.record(generation, &touchedOf(workspace, ids), null);
 }
 
 fn recordMessages(ring: *Ring, generation: u64, workspace: u64, ids: []const []const u8) void {
     var touched = touchedOf(workspace, ids);
     for (ids) |id| touched.mark(id[0..id_bytes], .{ .messaged = true });
-    ring.record(generation, &touched);
+    ring.record(generation, &touched, null);
 }
 
 test "a ring names each Session changed since a generation once, in ID order" {
@@ -424,11 +516,11 @@ test "a ring walk carries each entry's open-Action and moved marks, newest first
     var first = touchedOf(1, &.{"000001"});
     first.mark(&"000001".*, .{ .actions = true });
     first.mark(&"000001".*, .{ .moved = true });
-    ring.record(1, &first);
+    ring.record(1, &first, null);
     var second = touchedOf(1, &.{"000001"});
     second.mark(&"000001".*, .{ .actions = false });
     second.mark(&"000002".*, .{ .moved = true });
-    ring.record(2, &second);
+    ring.record(2, &second, null);
     var entries = ring.walk(0).entries;
     const newest = entries.next().?;
     try std.testing.expectEqual(Actions.none, newest.actions);
@@ -478,7 +570,7 @@ test "touching too many Sessions, or a non-Session, touches everything" {
     try std.testing.expectEqual(@as(u8, 1), touchedOf(1, &.{ "k7m2qx", "k7m2qx" }).count);
     var ring: Ring = .{};
     recordAll(&ring, 1, 1, &.{"k7m2qx"});
-    ring.record(5, &many);
+    ring.record(5, &many, null);
     try std.testing.expect(ring.walk(4) == .forgotten and ring.walk(5) != .forgotten);
 }
 
@@ -537,17 +629,17 @@ test "a Session token reuses canonical instance and generation and validates its
 test "Session change hints distinguish sibling changes and covered interval boundaries" {
     var ring: Ring = .{};
     const session: Id = "k7m2qx".*;
-    try std.testing.expect(!ring.mayHave(&session, 0, 0, .change, null));
+    try std.testing.expect(!ring.mayHave(&session, 0, 0, .change, null, 0));
     recordAll(&ring, 1, 1, &.{&session});
     recordAll(&ring, 2, 2, &.{"a00000"});
     recordAll(&ring, 3, 1, &.{ "a00000", &session });
-    try std.testing.expect(ring.mayHave(&session, 0, 1, .change, null));
-    try std.testing.expect(!ring.mayHave(&session, 1, 2, .change, null));
-    try std.testing.expect(ring.mayHave(&session, 2, 3, .change, null));
-    try std.testing.expect(!ring.mayHave(&session, 3, 3, .change, null));
+    try std.testing.expect(ring.mayHave(&session, 0, 1, .change, null, 0));
+    try std.testing.expect(!ring.mayHave(&session, 1, 2, .change, null, 0));
+    try std.testing.expect(ring.mayHave(&session, 2, 3, .change, null, 0));
+    try std.testing.expect(!ring.mayHave(&session, 3, 3, .change, null, 0));
     ring.forget(4);
-    try std.testing.expect(ring.mayHave(&session, 3, 4, .change, null));
-    try std.testing.expect(!ring.mayHave(&session, 4, 4, .change, null));
+    try std.testing.expect(ring.mayHave(&session, 3, 4, .change, null, 0));
+    try std.testing.expect(!ring.mayHave(&session, 4, 4, .change, null, 0));
 }
 
 test "Session change hints walk wrapped entries and conservatively report uncovered history" {
@@ -555,29 +647,29 @@ test "Session change hints walk wrapped entries and conservatively report uncove
     const session: Id = "k7m2qx".*;
     recordAll(&ring, 1, 1, &.{&session});
     for (2..capacity + 2) |generation| recordAll(&ring, generation, 2, &.{"a00000"});
-    try std.testing.expect(ring.mayHave(&session, 0, capacity + 1, .change, null));
-    try std.testing.expect(!ring.mayHave(&session, 1, capacity + 1, .change, null));
+    try std.testing.expect(ring.mayHave(&session, 0, capacity + 1, .change, null, 0));
+    try std.testing.expect(!ring.mayHave(&session, 1, capacity + 1, .change, null, 0));
     recordAll(&ring, capacity + 2, 1, &.{&session});
-    try std.testing.expect(ring.mayHave(&session, capacity, capacity + 2, .change, null));
-    try std.testing.expect(!ring.mayHave(&session, capacity, capacity + 1, .change, null));
-    try std.testing.expect(!ring.mayHave(&session, capacity + 2, capacity + 2, .change, null));
+    try std.testing.expect(ring.mayHave(&session, capacity, capacity + 2, .change, null, 0));
+    try std.testing.expect(!ring.mayHave(&session, capacity, capacity + 1, .change, null, 0));
+    try std.testing.expect(!ring.mayHave(&session, capacity + 2, capacity + 2, .change, null, 0));
 }
 
 test "Session message hints distinguish sibling messages, other changes and covered interval boundaries" {
     var ring: Ring = .{};
     const session: Id = "k7m2qx".*;
-    try std.testing.expect(!ring.mayHave(&session, 0, 0, .message, null));
+    try std.testing.expect(!ring.mayHave(&session, 0, 0, .message, null, 0));
     recordMessages(&ring, 1, 1, &.{&session});
     recordMessages(&ring, 2, 2, &.{"a00000"});
     recordAll(&ring, 3, 1, &.{&session});
     recordMessages(&ring, 4, 1, &.{ "a00000", &session });
-    try std.testing.expect(ring.mayHave(&session, 0, 1, .message, null));
-    try std.testing.expect(!ring.mayHave(&session, 1, 3, .message, null));
-    try std.testing.expect(ring.mayHave(&session, 3, 4, .message, null));
-    try std.testing.expect(!ring.mayHave(&session, 4, 4, .message, null));
+    try std.testing.expect(ring.mayHave(&session, 0, 1, .message, null, 0));
+    try std.testing.expect(!ring.mayHave(&session, 1, 3, .message, null, 0));
+    try std.testing.expect(ring.mayHave(&session, 3, 4, .message, null, 0));
+    try std.testing.expect(!ring.mayHave(&session, 4, 4, .message, null, 0));
     ring.forget(5);
-    try std.testing.expect(ring.mayHave(&session, 4, 5, .message, null));
-    try std.testing.expect(!ring.mayHave(&session, 5, 5, .message, null));
+    try std.testing.expect(ring.mayHave(&session, 4, 5, .message, null, 0));
+    try std.testing.expect(!ring.mayHave(&session, 5, 5, .message, null, 0));
 }
 
 test "Session control hints name marked Sessions, and a stop naming no Session reaches every Session" {
@@ -586,19 +678,19 @@ test "Session control hints name marked Sessions, and a stop naming no Session r
     var marked = touchedOf(1, &.{ &session, "a00000" });
     marked.mark("a00000", .{ .controlled = true });
     try std.testing.expect(marked.mayHave("a00000", .control) and !marked.mayHave(&session, .control));
-    ring.record(1, &marked);
+    ring.record(1, &marked, null);
     recordMessages(&ring, 2, 1, &.{&session});
-    try std.testing.expect(ring.mayHave("a00000", 0, 2, .control, null));
-    try std.testing.expect(!ring.mayHave(&session, 0, 2, .control, null));
+    try std.testing.expect(ring.mayHave("a00000", 0, 2, .control, null, 0));
+    try std.testing.expect(!ring.mayHave(&session, 0, 2, .control, null, 0));
     var unnamed = touchedOf(1, &.{});
     unnamed.mark(null, .{ .controlled = true });
     try std.testing.expect(unnamed.mayHave(&session, .control) and !unnamed.mayHave(&session, .change));
-    ring.record(3, &unnamed);
-    try std.testing.expect(ring.mayHave(&session, 2, 3, .control, null));
-    try std.testing.expect(!ring.mayHave(&session, 2, 3, .change, null));
-    try std.testing.expect(!ring.mayHave(&session, 3, 3, .control, null));
+    ring.record(3, &unnamed, null);
+    try std.testing.expect(ring.mayHave(&session, 2, 3, .control, null, 0));
+    try std.testing.expect(!ring.mayHave(&session, 2, 3, .change, null, 0));
+    try std.testing.expect(!ring.mayHave(&session, 3, 3, .control, null, 0));
     ring.forget(4);
-    try std.testing.expect(ring.mayHave(&session, 3, 4, .control, null));
+    try std.testing.expect(ring.mayHave(&session, 3, 4, .control, null, 0));
 }
 
 test "the open batch's marks answer may-have beside the ring, for its own Sessions, for every Session on an unnamed stop, and for all once it overflowed" {
@@ -608,7 +700,7 @@ test "the open batch's marks answer may-have beside the ring, for its own Sessio
     var ring: Ring = .{};
     var recorded = touchedOf(1, &.{&sibling});
     recorded.mark(&sibling, .{ .messaged = true, .controlled = true });
-    ring.record(1, &recorded);
+    ring.record(1, &recorded, null);
     var pending = touchedOf(1, &.{ &own, &sibling });
     pending.mark(&own, .{ .messaged = true, .controlled = true });
     var unmarked = touchedOf(1, &.{&own});
@@ -637,8 +729,8 @@ test "the open batch's marks answer may-have beside the ring, for its own Sessio
         .{ .session = &absent, .pending = &overflowed, .hint = .message, .may = true },
         .{ .session = &absent, .pending = &overflowed, .hint = .control, .may = true },
     };
-    for (cases) |case| try std.testing.expectEqual(case.may, ring.mayHave(case.session, 0, 1, case.hint, case.pending));
-    try std.testing.expect(!ring.mayHave(&sibling, 1, 1, .control, &unmarked));
+    for (cases) |case| try std.testing.expectEqual(case.may, ring.mayHave(case.session, 0, 1, case.hint, case.pending, 0));
+    try std.testing.expect(!ring.mayHave(&sibling, 1, 1, .control, &unmarked, 0));
 }
 
 test "a row's control mark names its own touched Session, and a Session the batch never touched moves every Session's control" {
@@ -711,11 +803,11 @@ test "controls since a generation name each controlled Session once, and reach e
     var ring: Ring = .{};
     var first = touchedOf(1, &.{ &a, &b });
     first.mark(&a, .{ .controlled = true });
-    ring.record(1, &first);
+    ring.record(1, &first, null);
     var second = touchedOf(1, &.{ &a, &c });
     second.mark(&a, .{ .controlled = true });
     second.mark(&c, .{ .messaged = true });
-    ring.record(2, &second);
+    ring.record(2, &second, null);
     var pending = touchedOf(1, &.{&b});
     pending.mark(&b, .{ .controlled = true });
     var unnamed: Touched = .{};
@@ -723,7 +815,7 @@ test "controls since a generation name each controlled Session once, and reach e
     var overflowed = fullTouches();
     overflowed.touch("extra0", 1);
     var forgetful: Ring = .{};
-    forgetful.record(1, &first);
+    forgetful.record(1, &first, null);
     forgetful.forget(2);
     const Case = struct { ring: *const Ring, since: u64, pending: ?*const Touched, room: usize, every: bool, reached: []const *const Id, unreached: []const *const Id };
     const cases = [_]Case{
@@ -746,8 +838,254 @@ test "controls since a generation name each controlled Session once, and reach e
         for (case.unreached) |id| try std.testing.expect(!found.reaches(id));
     }
     var unnamed_ring: Ring = .{};
-    unnamed_ring.record(1, &unnamed);
+    unnamed_ring.record(1, &unnamed, null);
     var out: [4]Id = undefined;
     try std.testing.expect(unnamed_ring.controls(0, null, &out).every);
     try std.testing.expect(!unnamed_ring.controls(1, null, &out).every);
+}
+
+fn outboxId(i: usize) Id {
+    return [_]u8{ 'a', 0, 0, 0, @intCast(i >> 8), @intCast(i & 0xff) };
+}
+
+fn touchIds(touched: anytype, from: usize, to: usize) void {
+    for (from..to) |i| {
+        const id = outboxId(i);
+        touched.touch(&id, 1);
+    }
+}
+
+test "L1 S3a a Session staged twice in reversed order appears once with its first workspace" {
+    const one = outboxId(1);
+    const two = outboxId(2);
+    var outbox: Outbox = .{};
+    var first: Touched = .{};
+    first.touch(&two, 5);
+    first.touch(&one, 5);
+    var second: Touched = .{};
+    second.touch(&one, 9);
+    second.mark(&one, .{ .moved = true });
+    second.touch(&two, 9);
+    outbox.stage(&first, 1);
+    outbox.stage(&second, 1);
+    try std.testing.expectEqual(@as(u8, 2), outbox.touched.count);
+    try std.testing.expectEqual(@as(u64, 5), outbox.touched.entries[0].workspace);
+    try std.testing.expectEqual(@as(u64, 5), outbox.touched.entries[1].workspace);
+    try std.testing.expect(!outbox.touched.entries[0].moved);
+    try std.testing.expect(outbox.touched.entries[1].moved);
+}
+
+test "L1 S3a messaged and controlled marks from separate stages both survive" {
+    const one = outboxId(1);
+    var outbox: Outbox = .{};
+    var messaged: Touched = .{};
+    messaged.touch(&one, 1);
+    messaged.mark(&one, .{ .messaged = true });
+    var controlled: Touched = .{};
+    controlled.touch(&one, 1);
+    controlled.mark(&one, .{ .controlled = true });
+    outbox.stage(&messaged, 1);
+    outbox.stage(&controlled, 1);
+    try std.testing.expect(outbox.touched.messaged.isSet(0));
+    try std.testing.expect(outbox.touched.controlled.isSet(0));
+}
+
+test "L1 S3a unknown actions after known ones become unknown, and known after unknown become known" {
+    const one = outboxId(1);
+    var outbox: Outbox = .{};
+    var known: Touched = .{};
+    known.touch(&one, 1);
+    known.mark(&one, .{ .actions = true });
+    var unknown: Touched = .{};
+    unknown.touch(&one, 1);
+    outbox.stage(&known, 1);
+    try std.testing.expectEqual(Actions.some, outbox.touched.actionsOf(&one));
+    outbox.stage(&unknown, 1);
+    try std.testing.expectEqual(Actions.unknown, outbox.touched.actionsOf(&one));
+    var later: Touched = .{};
+    later.touch(&one, 1);
+    later.mark(&one, .{ .actions = true });
+    outbox.stage(&later, 1);
+    try std.testing.expectEqual(Actions.some, outbox.touched.actionsOf(&one));
+}
+
+test "L1 S3a an empty write stages the outbox with no Sessions" {
+    var outbox: Outbox = .{};
+    const empty: Touched = .{};
+    outbox.stage(&empty, 1);
+    try std.testing.expect(outbox.dirty);
+    try std.testing.expectEqual(@as(u8, 0), outbox.touched.count);
+    try std.testing.expect(!outbox.touched.everything);
+}
+
+test "L1 S3a seventeen Sessions across stages stay listed in the outbox" {
+    var outbox: Outbox = .{};
+    var first: Touched = .{};
+    touchIds(&first, 0, 10);
+    var second: Touched = .{};
+    touchIds(&second, 10, 17);
+    outbox.stage(&first, 1);
+    outbox.stage(&second, 2);
+    try std.testing.expectEqual(@as(usize, 17), outbox.touched.count);
+    try std.testing.expect(!outbox.touched.everything);
+    try std.testing.expect(!outbox.touched.controlled_all);
+}
+
+test "L1 S3a 257 Sessions across stages overflow the outbox into everything and controlled_all" {
+    var outbox: Outbox = .{};
+    var first: TouchedOf(outbox_max) = .{};
+    touchIds(&first, 0, outbox_max);
+    var second: TouchedOf(outbox_max) = .{};
+    touchIds(&second, outbox_max, outbox_max + 2);
+    outbox.stage(&first, 1);
+    try std.testing.expectEqual(@as(usize, outbox_max), outbox.touched.count);
+    try std.testing.expect(!outbox.touched.everything);
+    outbox.stage(&second, 2);
+    try std.testing.expect(outbox.touched.everything);
+    try std.testing.expect(outbox.touched.controlled_all);
+}
+
+test "L1 S3a everything from a stage propagates to the outbox" {
+    var outbox: Outbox = .{};
+    const every: Touched = .{ .everything = true };
+    outbox.stage(&every, 1);
+    try std.testing.expect(outbox.touched.everything);
+}
+
+test "L1 S3a controlled_all from a stage propagates to the outbox" {
+    var outbox: Outbox = .{};
+    var controls: Touched = .{};
+    controls.mark(null, .{ .controlled = true });
+    outbox.stage(&controls, 1);
+    try std.testing.expect(outbox.touched.controlled_all);
+    try std.testing.expect(!outbox.touched.everything);
+}
+
+test "L1 S3a discard clears everything and the outbox stages again" {
+    var outbox: Outbox = .{};
+    const every: Touched = .{ .everything = true };
+    outbox.stage(&every, 1);
+    outbox.discard();
+    try std.testing.expect(!outbox.dirty);
+    try std.testing.expect(!outbox.touched.everything);
+    const one = outboxId(1);
+    var touched: Touched = .{};
+    touched.touch(&one, 3);
+    outbox.stage(&touched, 1);
+    try std.testing.expect(outbox.dirty);
+    try std.testing.expectEqual(@as(u8, 1), outbox.touched.count);
+    try std.testing.expect(!outbox.touched.everything);
+}
+
+test "L1 U1 a staged Session's marks count for a watch only when its stamp is after the watch's staged_after, for control and message" {
+    var ring: Ring = .{};
+    const session = outboxId(1);
+    var touched: Touched = .{};
+    touched.touch(&session, 1);
+    touched.mark(&session, .{ .controlled = true, .messaged = true });
+    const stamps = [_]u64{7};
+    ring.record(3, &touched, &stamps);
+    try std.testing.expect(ring.mayHave(&session, 0, 3, .control, null, 6));
+    try std.testing.expect(!ring.mayHave(&session, 0, 3, .control, null, 7));
+    try std.testing.expect(!ring.mayHave(&session, 0, 3, .control, null, 8));
+    try std.testing.expect(ring.mayHave(&session, 0, 3, .message, null, 6));
+    try std.testing.expect(!ring.mayHave(&session, 0, 3, .message, null, 7));
+    try std.testing.expect(!ring.mayHave(&session, 0, 3, .message, null, 8));
+    try std.testing.expect(ring.mayHave(&session, 0, 3, .change, null, 6));
+    try std.testing.expect(!ring.mayHave(&session, 0, 3, .change, null, 7));
+}
+
+test "L1 U1 a record without stamps counts at publication, so every watch from before it sees the Session" {
+    var ring: Ring = .{};
+    const session = outboxId(1);
+    var touched: Touched = .{};
+    touched.touch(&session, 1);
+    touched.mark(&session, .{ .messaged = true });
+    ring.record(4, &touched, null);
+    try std.testing.expect(ring.mayHave(&session, 0, 4, .message, null, 0));
+    try std.testing.expect(ring.mayHave(&session, 0, 4, .message, null, 3));
+    try std.testing.expect(!ring.mayHave(&session, 0, 3, .message, null, 0));
+    try std.testing.expect(!ring.mayHave(&session, 4, 4, .message, null, 0));
+    try std.testing.expect(!ring.mayHave(&session, 0, 4, .control, null, 0));
+}
+
+test "L1 U1 an outbox names a Session only when its stamp is after the watch's position, and a plain change stamps too" {
+    const one = outboxId(1);
+    const two = outboxId(2);
+    var outbox: Outbox = .{};
+    var controlled: Touched = .{};
+    controlled.touch(&one, 1);
+    controlled.mark(&one, .{ .controlled = true });
+    outbox.stage(&controlled, 5);
+    try std.testing.expect(outbox.mayHave(&one, .control, 4));
+    try std.testing.expect(!outbox.mayHave(&one, .control, 5));
+    try std.testing.expect(!outbox.mayHave(&one, .control, 6));
+    try std.testing.expect(!outbox.mayHave(&one, .message, 4));
+    try std.testing.expect(!outbox.mayHave(&two, .control, 0));
+    var plain: Touched = .{};
+    plain.touch(&two, 1);
+    outbox.stage(&plain, 8);
+    try std.testing.expect(outbox.mayHave(&two, .change, 7));
+    try std.testing.expect(!outbox.mayHave(&two, .change, 8));
+}
+
+test "L1 U1 a later stage moves a Session's stamp forward and leaves other Sessions' stamps alone" {
+    const one = outboxId(1);
+    const two = outboxId(2);
+    var outbox: Outbox = .{};
+    var controlled: Touched = .{};
+    controlled.touch(&one, 1);
+    controlled.mark(&one, .{ .controlled = true });
+    outbox.stage(&controlled, 5);
+    var other: Touched = .{};
+    other.touch(&two, 1);
+    outbox.stage(&other, 9);
+    try std.testing.expect(!outbox.mayHave(&one, .control, 5));
+    try std.testing.expect(outbox.mayHave(&one, .control, 4));
+    try std.testing.expect(outbox.mayHave(&two, .change, 8));
+    outbox.stage(&controlled, 9);
+    try std.testing.expect(outbox.mayHave(&one, .control, 8));
+    try std.testing.expect(!outbox.mayHave(&one, .control, 9));
+    try std.testing.expect(outbox.mayHave(&two, .change, 8));
+    try std.testing.expect(!outbox.mayHave(&two, .change, 9));
+}
+
+test "L1 U1 an everything or controlled-all touch defeats every watch, pending, staged or published" {
+    const session = outboxId(1);
+    const other = outboxId(2);
+    const every: Touched = .{ .everything = true };
+    var controls: Touched = .{};
+    controls.mark(null, .{ .controlled = true });
+    const maximum = std.math.maxInt(u64);
+    var pending_ring: Ring = .{};
+    try std.testing.expect(pending_ring.mayHave(&session, 0, 0, .change, &every, maximum));
+    try std.testing.expect(pending_ring.mayHave(&other, 0, 0, .control, &controls, maximum));
+    try std.testing.expect(!pending_ring.mayHave(&other, 0, 0, .change, &controls, maximum));
+    var published: Ring = .{};
+    published.record(3, &every, null);
+    try std.testing.expect(published.mayHave(&session, 0, 3, .change, null, maximum));
+    var controlled_ring: Ring = .{};
+    controlled_ring.record(3, &controls, null);
+    try std.testing.expect(controlled_ring.mayHave(&other, 0, 3, .control, null, maximum));
+    try std.testing.expect(!controlled_ring.mayHave(&other, 0, 3, .change, null, 0));
+    var outbox: Outbox = .{};
+    outbox.stage(&every, 5);
+    try std.testing.expect(outbox.mayHave(&other, .change, maximum - 1));
+    var controlled_outbox: Outbox = .{};
+    controlled_outbox.stage(&controls, 5);
+    try std.testing.expect(controlled_outbox.mayHave(&other, .control, maximum - 1));
+    try std.testing.expect(!controlled_outbox.mayHave(&other, .change, 0));
+}
+
+test "L1 U1 discard clears the outbox's stamps along with its Sessions" {
+    const one = outboxId(1);
+    var outbox: Outbox = .{};
+    var touched: Touched = .{};
+    touched.touch(&one, 1);
+    outbox.stage(&touched, 5);
+    try std.testing.expectEqual(@as(u64, 5), outbox.marked_at[0]);
+    outbox.discard();
+    try std.testing.expectEqual(@as(u64, 0), outbox.marked_at[0]);
+    try std.testing.expectEqual(@as(usize, 0), outbox.touched.count);
+    try std.testing.expect(!outbox.mayHave(&one, .change, 0));
 }

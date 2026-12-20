@@ -117,8 +117,8 @@ const insert_selected_member = rsql.Write(.{
 const insert_tool_set_member = rsql.Write(.{
     .loop_debt = true,
     .sql = "INSERT INTO tool_set_member(tool_set_id,ordinal,tool_record_id) SELECT ?1,?2,tool.tool_record_id FROM tool_record tool " ++
-        "WHERE tool.name=?3 AND tool.owner=?4 AND tool.server=?5 AND tool.description_content_id IN " ++ content_domain.publicIdsOf("?6", "?7") ++ " " ++
-        "AND tool.input_schema_content_id IN " ++ content_domain.publicIdsOf("?8", "?9") ++ " AND tool.remote_name=?10 AND tool.replay=?11 AND tool.restart_limit=?12 AND tool.wait_ms=?13",
+        "WHERE tool.name=?3 AND tool.owner=?4 AND tool.server=?5 AND tool.description_content_id IN " ++ content_domain.publicIdsOf("?6", "?7", "?14") ++ " " ++
+        "AND tool.input_schema_content_id IN " ++ content_domain.publicIdsOf("?8", "?9", "?14") ++ " AND tool.remote_name=?10 AND tool.replay=?11 AND tool.restart_limit=?12 AND tool.wait_ms=?13",
     .Args = struct {
         set: u64,
         ordinal: u64,
@@ -133,6 +133,7 @@ const insert_tool_set_member = rsql.Write(.{
         replay: []const u8,
         restart_limit: u64,
         wait_ms: u64,
+        slot: u8,
     },
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
 });
@@ -447,6 +448,7 @@ fn insertRecordMember(a: anytype, set_id: u64, ordinal: u64, each: *const tool_r
         .replay = policy.replay,
         .restart_limit = policy.restart_limit,
         .wait_ms = policy.wait_ms,
+        .slot = a.contentSlot(),
     }, 1);
 }
 
@@ -958,6 +960,11 @@ const SelectedMemberRecorder = struct {
 
     count: usize = 0,
     rows: [4]Row = undefined,
+    written_slot: ?u8 = null,
+
+    pub fn contentSlot(_: *const SelectedMemberRecorder) u8 {
+        return 3;
+    }
 
     pub fn identity(self: *SelectedMemberRecorder, comptime column: anytype) !u64 {
         _ = self;
@@ -972,11 +979,25 @@ const SelectedMemberRecorder = struct {
 
     pub fn writeCount(self: *SelectedMemberRecorder, comptime S: type, args: S.Args, rows: u64) void {
         _ = rows;
+        if (S == insert_tool_set_member) self.written_slot = args.slot;
         if (S != insert_selected_member) return;
         self.rows[self.count] = .{ .set = args.set, .ordinal = args.ordinal, .source = args.source, .name = args.name, .app = args.app };
         self.count += 1;
     }
 };
+
+test "Selection finishSelection writes the required read in the lane's content slot" {
+    const required: tool_record.Record = .{ .name = "required_read", .owner = .rui };
+    const names = try command_input.ToolsField.of(&.{required.name});
+    var detail: SelectionDetail = .{};
+    const selection: Selection = .init(&names, @splat(0), &.{.rui}, &detail);
+    var recorder: SelectedMemberRecorder = .{};
+
+    _ = try finishSelection(&recorder, &selection, 17, 0, &required);
+
+    try std.testing.expectEqual(@as(?u8, 3), recorder.written_slot);
+    try std.testing.expectEqual(@as(usize, 0), recorder.count);
+}
 
 test "Selection finishSelection writes each selected member with the given source set and app set in name order" {
     var names = try command_input.ToolsField.of(&.{ "ask", "read_transcript" });

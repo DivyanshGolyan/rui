@@ -326,10 +326,11 @@ test "a since listing answers only the Sessions changed since its token, or ever
                 defer deferral.end();
                 _ = try Change.configure(&storage, &commands, &ids[0], workspace);
             }
-            const now: protocol.SinceToken = .{ .instance = storage.instance, .generation = storage.commitGeneration() };
-            try std.testing.expect(!storage.notModified(now));
+            const before: protocol.SinceToken = .{ .instance = storage.instance, .generation = storage.commitGeneration() };
             const settled = try TestingListing.read(&storage, &tmp, scope);
-            try std.testing.expectEqualDeep(now, settled.since);
+            const now = settled.since;
+            try std.testing.expect(now.generation >= before.generation);
+            try std.testing.expect(!storage.notModified(before) or now.generation == before.generation);
             try std.testing.expect(storage.notModified(now));
             try std.testing.expectEqual(error.SqliteExecFailed, store_core.fence(&storage, error.SqliteExecFailed));
             try std.testing.expect(!storage.notModified(now));

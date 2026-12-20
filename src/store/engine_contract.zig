@@ -233,8 +233,8 @@ pub const TestingContentPlan = struct {
         return .{input.bodies.len};
     }
 
-    pub fn lookupKeys(input: *const Input, keys: *transition.Plan(@This()).LookupKeys) void {
-        bodies(input).keys(input.id, &keys[0]);
+    pub fn lookupKeys(input: *const Input, content_slot: u8, keys: *transition.Plan(@This()).LookupKeys) void {
+        bodies(input).keys(input.id, content_slot, &keys[0]);
     }
 
     pub fn decide(_: *const Read.Row, input: Input, _: ?rsql.HeadsRead.Found, found: transition.Plan(@This()).Matches) transition.Plan(@This()).Decision {
@@ -824,14 +824,16 @@ fn planHeldRollback(case: *store_testing.Case) !void {
     const deferral = storage.queue().deferOnThisThread();
     defer deferral.end();
     try configureInPass(storage, workspace, 0);
-    const ticket = try storage.durableTicket();
-    try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketState(ticket));
+    const set = try storage.durableTicket();
+    try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketSetState(&set));
     try std.testing.expectError(error.CanonicalRollbackFailed, storage.queue().write(PlanFailure.apply, storage.testingLane(), .{ &fault, &inputs, &answers }));
     try std.testing.expectEqualSlices(usize, &.{2}, fault.widths[0..fault.attempts]);
     for (answers) |answer| try std.testing.expect(answer.verdict == .gone and answer.effect == null);
     try std.testing.expect(storage.redoPending() and !storage.isFenced());
-    try std.testing.expectEqual(store_core.TicketState.redone, storage.ticketState(ticket));
+    try std.testing.expect(storage.testingLane().redoPending());
+    try std.testing.expectEqual(store_core.TicketState.redone, storage.ticketSetState(&set));
     try storage.finishRedo();
+    try std.testing.expect(!storage.testingLane().redoPending());
     try std.testing.expect(!try storage.commandExists("pass-0"));
     try configureInPass(storage, workspace, 0);
     for (0..inputs.len) |i| {
@@ -875,7 +877,7 @@ fn planHeldWritesCarryTheSurvey(case: *store_testing.Case) !void {
     const sent = queries.* - before;
     const kept = try storage.dispatchWork(false, capacity);
     try std.testing.expectEqual(before + sent, queries.*);
-    storage.identities().survey.kept = .none;
+    storage.testingLane().survey.kept = .none;
     try std.testing.expectEqual(try storage.dispatchWork(false, capacity), kept);
     try storage.closeGroup();
     try std.testing.expect(!storage.isFenced());
@@ -2204,7 +2206,7 @@ fn sh3_canonical_step_faults_fence_rather_than_reading(case: *store_testing.Case
                 break :blk switch (route) {
                     .view => openCheckedView(&storage, binding, &view),
                     .purpose => if (storage.modelOperationKind(binding)) |_| {} else |err| err,
-                    .handoff => storage.withDispatchHandoff(binding, null, try storage.durableTicket(), {}, struct {
+                    .handoff => storage.withDispatchHandoff(binding, null, try storage.durableTicketFor(&binding.session, false), {}, struct {
                         fn run(_: void) !void {
                             return error.TestUnexpectedResult;
                         }
@@ -2694,7 +2696,7 @@ fn plainTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repl
     try meter.stop(.supersededSince);
     try std.testing.expect(superseded[0].control == null);
     meter.start();
-    try storage.withDispatchHandoff(binding, null, try storage.durableTicket(), {}, Launch.run);
+    try storage.withDispatchHandoff(binding, null, try storage.durableTicketFor(&binding.session, false), {}, Launch.run);
     try meter.stop(.withDispatchHandoff);
     meter.start();
     _ = try replies.keep(storage.claimModelAuthRefresh(binding));
@@ -3296,7 +3298,7 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     try std.testing.expect(try replies.keep(storage.tryAdmitNextModelRetry(ActiveOperationFilter.empty(), .{}, null)) == null);
     try meter.stop(.admitRetries);
     storage.testingLane().ready.distrust();
-    storage.identities().survey.kept = .none;
+    storage.testingLane().survey.kept = .none;
     meter.start();
     _ = try replies.keep(storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
     try meter.stop(.dispatchWork);
@@ -3636,8 +3638,10 @@ fn sh2_store_mysql_live_a_write_that_loses(converted: bool) !void {
     if (storage.queue().write(Twice.held, storage.testingLane(), .{9000200})) |_| return error.TestUnexpectedResult else |_| {}
     try std.testing.expect(!storage.isFenced());
     try std.testing.expect(storage.redoPending());
+    try std.testing.expect(storage.testingLane().redoPending());
     try std.testing.expectEqual(@as(u64, 1), state.testing_shape.reconnects);
     try storage.finishRedo();
+    try std.testing.expect(!storage.testingLane().redoPending());
     try std.testing.expectEqual(@as(u64, 2), state.testing_shape.reconnects);
     state.testing_drop_armed = false;
     try std.testing.expectEqual(@as(u64, 0), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{@as(u64, 9000200)}));
@@ -4334,13 +4338,15 @@ fn sh201_a_pass_of_accesses_shares_one_transaction(case: *store_testing.Case) !v
                     break :blk .pass_redo;
                 },
                 .durability_ticket => blk: {
-                    const ticket = try storage.durableTicket();
+                    const set = try storage.durableTicket();
+                    try std.testing.expectEqual(@as(u8, 1), set.len);
+                    const ticket = set.items[0];
                     try std.testing.expectEqual(batches, engineOf(storage.testingLane()).inTransaction());
-                    if (batches) try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketState(ticket));
+                    if (batches) try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketSetState(&set));
                     if (batches) try expectGroupCommit(engineOf(storage.testingLane()).mysql.state, null);
                     try storage.closeGroup();
                     if (!batches) try std.testing.expect(storage.syncerForTesting().wait(ticket.serial));
-                    try std.testing.expectEqual(store_core.TicketState.durable, storage.ticketState(ticket));
+                    try std.testing.expectEqual(store_core.TicketState.durable, storage.ticketSetState(&set));
                     break :blk .explicit_close;
                 },
                 .settle => blk: {
@@ -4389,8 +4395,8 @@ fn expectMysqlShutdown(drop: Drop, close_group_first: bool) !void {
         defer deferral.end();
         var root: [protocol.max_store_bytes]u8 = undefined;
         try configureInPass(&storage, root[0..try tmp.dir.realPath(std.testing.io, &root)], 0);
-        const ticket = try storage.durableTicket();
-        try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketState(ticket));
+        const set = try storage.durableTicket();
+        try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketSetState(&set));
         storage.testingLane().engineOf().mysql.state.testing_drop = drop;
         if (close_group_first) {
             try std.testing.expectError(error.StoreFenced, storage.closeGroup());
@@ -4432,7 +4438,7 @@ fn sh202_store_mysql_live_a_lost_group_commit() !void {
         const deferral = storage.queue().deferOnThisThread();
         defer deferral.end();
         var configured: usize = 0;
-        var ticket: ?store_core.Ticket = null;
+        var ticket: ?store_core.TicketSet = null;
         const closed = closed: for (0..sessions) |n| {
             if (loss == .mid_group and n == sessions / 2) state.testing_drop = .next_pass;
             configureInPass(&storage, workspace, n) catch |err| {
@@ -4442,7 +4448,7 @@ fn sh202_store_mysql_live_a_lost_group_commit() !void {
             configured += 1;
             if (n == 0) {
                 ticket = try storage.durableTicket();
-                try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketState(ticket.?));
+                try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketSetState(&ticket.?));
                 try std.testing.expect(engineOf(storage.testingLane()).inTransaction());
             }
         } else {
@@ -4460,7 +4466,7 @@ fn sh202_store_mysql_live_a_lost_group_commit() !void {
             try closed;
             try expectGroupCommit(state, .explicit_close);
             try std.testing.expect(!storage.redoPending());
-            try std.testing.expectEqual(store_core.TicketState.durable, storage.ticketState(ticket.?));
+            try std.testing.expectEqual(store_core.TicketState.durable, storage.ticketSetState(&ticket.?));
             try std.testing.expectEqual(seq + 1, try mt.queryU64(&storage, "SELECT commit_seq FROM store_lane WHERE lane=0", .{}));
             try std.testing.expectEqual(@as(u64, sessions), try mt.queryU64(&storage, "SELECT count(*) AS value FROM session", .{}));
             continue;
@@ -4469,7 +4475,7 @@ fn sh202_store_mysql_live_a_lost_group_commit() !void {
         try expectGroupCommit(state, null);
         try std.testing.expect(configured == @as(usize, if (loss == .mid_group) sessions / 2 else sessions));
         try std.testing.expect(storage.redoPending());
-        try std.testing.expectEqual(store_core.TicketState.redone, storage.ticketState(ticket.?));
+        try std.testing.expectEqual(store_core.TicketState.redone, storage.ticketSetState(&ticket.?));
         try std.testing.expect(!engineOf(storage.testingLane()).inTransaction());
         try std.testing.expectError(error.StoreFenced, storage.durableTicket());
         try std.testing.expectError(error.StoreFenced, storage.commandExists("pass-0"));
@@ -4479,7 +4485,7 @@ fn sh202_store_mysql_live_a_lost_group_commit() !void {
         try std.testing.expectEqual(@as(u64, 0), try mt.queryU64(&storage, "SELECT count(*) AS value FROM session", .{}));
         for (0..sessions) |n| try configureInPass(&storage, workspace, n);
         try storage.closeGroup();
-        try std.testing.expectEqual(store_core.TicketState.redone, storage.ticketState(ticket.?));
+        try std.testing.expectEqual(store_core.TicketState.redone, storage.ticketSetState(&ticket.?));
         try std.testing.expectEqual(@as(u64, sessions), try mt.queryU64(&storage, "SELECT count(*) AS value FROM session", .{}));
         for (0..sessions) |n| {
             var key: [32]u8 = undefined;

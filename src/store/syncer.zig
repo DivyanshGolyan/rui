@@ -66,10 +66,14 @@ pub const Syncer = struct {
         return ticket;
     }
 
-    pub fn askUncommitted(self: *Syncer, generation: u64) Serial {
+    pub fn askHeld(self: *Syncer) Serial {
         std.debug.assert(self.thread == null);
-        if (self.covered(null, generation)) |ticket| return ticket;
-        return self.ask(null, generation);
+        const shared = self.shared.lock(self.io);
+        defer self.shared.unlock(self.io);
+        const open = shared.requested > self.done.raw and shared.requested > shared.sealed and shared.requested > shared.given_up.through;
+        if (!open) shared.requested += 1;
+        self.work.signal(self.io);
+        return shared.requested;
     }
 
     pub const Cut = struct { serial: Serial, generation: u64 };
@@ -345,21 +349,21 @@ test "a pending ticket keeps its first covering publication time across later gr
     var recorder: Recorder = .{};
     var syncer: Syncer = .init(std.testing.io, recorder.landed());
     var ready: ?timing.Publication = null;
-    const first = syncer.askUncommitted(1);
+    const first = syncer.askHeld();
     try std.testing.expectEqual(Syncer.State.pending, syncer.stateWithTiming(first, &ready));
     try std.testing.expectEqual(null, ready);
-    _ = syncer.askUncommitted(2);
+    try std.testing.expectEqual(first, syncer.askHeld());
     syncer.landGroup(syncer.capture(), .{ .other_queries = 17 });
     try std.testing.expectEqual(Syncer.State.durable, syncer.stateWithTiming(first, &ready));
     const stamp = ready.?.ready_ns;
-    const later = syncer.askUncommitted(3);
+    const later = syncer.askHeld();
     syncer.landGroup(syncer.capture(), null);
     try std.testing.expectEqual(Syncer.State.durable, syncer.stateWithTiming(first, &ready));
     try std.testing.expectEqual(stamp, ready.?.ready_ns);
     try std.testing.expectEqual(17, ready.?.group.?.other_queries);
     try std.testing.expectEqual(Syncer.State.durable, syncer.stateWithTiming(later, &ready));
     try std.testing.expectEqual(null, ready);
-    const next = syncer.askUncommitted(4);
+    const next = syncer.askHeld();
     try std.testing.expectEqual(Syncer.State.pending, syncer.stateWithTiming(next, &ready));
     try std.testing.expectEqual(null, ready);
     syncer.giveUpAsked();
@@ -370,10 +374,10 @@ test "every parked ticket keeps the time of the publication that made it durable
     var recorder: Recorder = .{};
     var syncer: Syncer = .init(std.testing.io, recorder.landed());
     var ready: ?timing.Publication = null;
-    const first = syncer.askUncommitted(1);
+    const first = syncer.askHeld();
     try std.testing.expectEqual(Syncer.State.pending, syncer.stateWithTiming(first, &ready));
     syncer.landGroup(syncer.capture(), .{ .other_queries = 1 });
-    const second = syncer.askUncommitted(2);
+    const second = syncer.askHeld();
     try std.testing.expectEqual(Syncer.State.pending, syncer.stateWithTiming(second, &ready));
     syncer.landGroup(syncer.capture(), .{ .other_queries = 2 });
     try std.testing.expectEqual(Syncer.State.durable, syncer.stateWithTiming(second, &ready));
@@ -381,9 +385,10 @@ test "every parked ticket keeps the time of the publication that made it durable
     try std.testing.expectEqual(Syncer.State.durable, syncer.stateWithTiming(first, &ready));
     try std.testing.expectEqual(1, ready.?.group.?.other_queries);
     var parked: [cohort_max]Serial = undefined;
-    for (&parked, 0..) |*ticket, generation| {
-        ticket.* = syncer.askUncommitted(3 + generation);
+    for (&parked) |*ticket| {
+        ticket.* = syncer.askHeld();
         try std.testing.expectEqual(Syncer.State.pending, syncer.stateWithTiming(ticket.*, &ready));
+        _ = syncer.capture();
     }
     syncer.landGroup(syncer.capture(), .{ .other_queries = 3 });
     for (parked) |ticket| {
@@ -395,22 +400,24 @@ test "every parked ticket keeps the time of the publication that made it durable
 test "a ticket asked before its writes commit lands only when they do, and lands with every earlier one" {
     var recorder: Recorder = .{};
     var syncer: Syncer = .init(std.testing.io, recorder.landed());
-    const first = syncer.askUncommitted(3);
-    const second = syncer.askUncommitted(5);
-    try std.testing.expect(first < second);
-    try std.testing.expectEqual(second, syncer.askUncommitted(4));
+    const first = syncer.askHeld();
+    const second = syncer.askHeld();
+    try std.testing.expectEqual(first, second);
+    try std.testing.expectEqual(second, syncer.askHeld());
     try std.testing.expect(!syncer.durable(first) and !syncer.durable(second));
-    syncer.landGroup(syncer.capture(), null);
+    var cut = syncer.capture();
+    cut.generation = 5;
+    syncer.landGroup(cut, null);
     try std.testing.expect(syncer.durable(first) and syncer.durable(second));
     try std.testing.expectEqual(@as(u64, 5), recorder.generations.load(.acquire));
     try std.testing.expectEqual(@as(u32, 1), recorder.landings.load(.acquire));
     syncer.landGroup(syncer.capture(), null);
     try std.testing.expectEqual(@as(u32, 1), recorder.landings.load(.acquire));
-    const lost = syncer.askUncommitted(7);
+    const lost = syncer.askHeld();
     syncer.giveUpAsked();
     try std.testing.expectEqual(Syncer.State.given_up, syncer.state(lost));
     try std.testing.expectEqual(Syncer.State.durable, syncer.state(second));
-    const later = syncer.askUncommitted(9);
+    const later = syncer.askHeld();
     syncer.landGroup(syncer.capture(), null);
     try std.testing.expect(syncer.durable(lost));
     try std.testing.expectEqual(Syncer.State.given_up, syncer.state(lost));
@@ -432,8 +439,8 @@ test "a syncer held by its own group stays pending while an equal serial lands o
     var landed_recorder: Recorder = .{};
     var held: Syncer = .init(std.testing.io, held_recorder.landed());
     var landed: Syncer = .init(std.testing.io, landed_recorder.landed());
-    const held_serial = held.askUncommitted(1);
-    const landed_serial = landed.askUncommitted(1);
+    const held_serial = held.askHeld();
+    const landed_serial = landed.askHeld();
     try std.testing.expectEqual(held_serial, landed_serial);
     landed.landGroup(landed.capture(), null);
     try std.testing.expect(landed.durable(landed_serial));
@@ -450,8 +457,8 @@ test "a syncer that lands first does not make an equal serial on a held syncer d
     var landed_recorder: Recorder = .{};
     var held: Syncer = .init(std.testing.io, held_recorder.landed());
     var landed: Syncer = .init(std.testing.io, landed_recorder.landed());
-    const held_serial = held.askUncommitted(1);
-    const landed_serial = landed.askUncommitted(1);
+    const held_serial = held.askHeld();
+    const landed_serial = landed.askHeld();
     try std.testing.expectEqual(held_serial, landed_serial);
     landed.landGroup(landed.capture(), null);
     try std.testing.expect(!held.durable(held_serial));
@@ -463,10 +470,11 @@ test "a syncer that lands first does not make an equal serial on a held syncer d
 test "a request made after its group is sealed is not covered by that group's landing" {
     var recorder: Recorder = .{};
     var syncer: Syncer = .init(std.testing.io, recorder.landed());
-    const sealed_serial = syncer.askUncommitted(5);
-    const cut = syncer.capture();
+    const sealed_serial = syncer.askHeld();
+    var cut = syncer.capture();
+    cut.generation = 5;
     try std.testing.expectEqual(sealed_serial, cut.serial);
-    const after = syncer.askUncommitted(5);
+    const after = syncer.askHeld();
     try std.testing.expect(after > cut.serial);
     syncer.landGroup(cut, null);
     try std.testing.expect(syncer.durable(cut.serial));
@@ -477,11 +485,11 @@ test "a request made after its group is sealed is not covered by that group's la
 test "a group given up after its commit failed does not block a later successful group" {
     var recorder: Recorder = .{};
     var syncer: Syncer = .init(std.testing.io, recorder.landed());
-    const abandoned = syncer.askUncommitted(1);
+    const abandoned = syncer.askHeld();
     _ = syncer.capture();
     syncer.giveUpAsked();
     try std.testing.expectEqual(Syncer.State.given_up, syncer.state(abandoned));
-    const later = syncer.askUncommitted(2);
+    const later = syncer.askHeld();
     try std.testing.expect(later > abandoned);
     syncer.landGroup(syncer.capture(), null);
     try std.testing.expectEqual(Syncer.State.durable, syncer.state(later));
@@ -507,7 +515,7 @@ test "stop lands what was asked, and a cut captured before stop does not land tw
 test "a cut captured before a failed sync lands nothing" {
     var recorder: Recorder = .{};
     var syncer: Syncer = .init(std.testing.io, recorder.landed());
-    const ticket = syncer.askUncommitted(1);
+    const ticket = syncer.askHeld();
     const cut = syncer.capture();
     syncer.fail(error.SyncFailed);
     syncer.landGroup(cut, null);
@@ -517,4 +525,75 @@ test "a cut captured before a failed sync lands nothing" {
     try std.testing.expectEqual(Syncer.State.given_up, syncer.state(ticket));
     try std.testing.expectEqual(@as(u32, 1), recorder.failures.load(.acquire));
     try std.testing.expectEqual(@as(u32, 0), recorder.landings.load(.acquire));
+}
+
+test "L1 S3b two asks in one open group return the same serial and an ask after capture starts a new one" {
+    var recorder: Recorder = .{};
+    var syncer: Syncer = .init(std.testing.io, recorder.landed());
+    const first = syncer.askHeld();
+    try std.testing.expectEqual(first, syncer.askHeld());
+    _ = syncer.capture();
+    const second = syncer.askHeld();
+    try std.testing.expect(second > first);
+    try std.testing.expectEqual(second, syncer.askHeld());
+}
+
+test "L1 S3b an ask after a landed group starts a new serial, even when the landed generation is 0 or repeats" {
+    var recorder: Recorder = .{};
+    var syncer: Syncer = .init(std.testing.io, recorder.landed());
+    const zero = syncer.askHeld();
+    syncer.landGroup(syncer.capture(), null);
+    try std.testing.expect(syncer.durable(zero));
+    try std.testing.expectEqual(@as(u64, 0), recorder.generations.load(.acquire));
+    const after_zero = syncer.askHeld();
+    try std.testing.expect(after_zero > zero);
+    try std.testing.expect(!syncer.durable(after_zero));
+    var first_five = syncer.capture();
+    first_five.generation = 5;
+    syncer.landGroup(first_five, null);
+    try std.testing.expect(syncer.durable(after_zero));
+    const after_five = syncer.askHeld();
+    try std.testing.expect(after_five > after_zero);
+    try std.testing.expect(!syncer.durable(after_five));
+    var repeated = syncer.capture();
+    repeated.generation = 5;
+    syncer.landGroup(repeated, null);
+    try std.testing.expect(syncer.durable(after_five));
+    try std.testing.expectEqual(@as(u64, 5), recorder.generations.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 3), recorder.landings.load(.acquire));
+}
+
+test "L1 S3b an ask after giving up starts a new serial, and the given-up ticket stays given up after a later landing" {
+    var recorder: Recorder = .{};
+    var syncer: Syncer = .init(std.testing.io, recorder.landed());
+    const abandoned = syncer.askHeld();
+    syncer.giveUpAsked();
+    try std.testing.expectEqual(Syncer.State.given_up, syncer.state(abandoned));
+    const next = syncer.askHeld();
+    try std.testing.expect(next > abandoned);
+    try std.testing.expectEqual(Syncer.State.pending, syncer.state(next));
+    syncer.landGroup(syncer.capture(), null);
+    try std.testing.expectEqual(Syncer.State.durable, syncer.state(next));
+    try std.testing.expectEqual(Syncer.State.given_up, syncer.state(abandoned));
+}
+
+test "L1 S3b a sibling landing its own group between an ask and its landing does not make the ticket durable" {
+    var held_recorder: Recorder = .{};
+    var sibling_recorder: Recorder = .{};
+    var held: Syncer = .init(std.testing.io, held_recorder.landed());
+    var sibling: Syncer = .init(std.testing.io, sibling_recorder.landed());
+    const ticket = held.askHeld();
+    _ = sibling.askHeld();
+    sibling.landGroup(sibling.capture(), null);
+    _ = sibling.askHeld();
+    sibling.landGroup(sibling.capture(), null);
+    try std.testing.expect(!held.durable(ticket));
+    try std.testing.expectEqual(Syncer.State.pending, held.state(ticket));
+    try std.testing.expectEqual(@as(u32, 0), held_recorder.landings.load(.acquire));
+    var cut = held.capture();
+    cut.generation = 7;
+    held.landGroup(cut, null);
+    try std.testing.expect(held.durable(ticket));
+    try std.testing.expectEqual(@as(u64, 7), held_recorder.generations.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), held_recorder.landings.load(.acquire));
 }
