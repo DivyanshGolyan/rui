@@ -2687,7 +2687,33 @@ pub const Store = struct {
     }
 
     pub fn readServerTasks(self: *Store, after: u64, out: []action_task_domain.Open) !usize {
-        return self.queue().run(readServerTasksHeld, self.bind(), .{ after, out });
+        if (self.lanes().len == 1) return self.queue().run(readServerTasksHeld, self.bind(), .{ after, out });
+        return self.queue().run(readServerTasksAcross, self.bind(), .{ after, out });
+    }
+
+    fn readServerTasksAcross(first: *Lane, after: u64, out: []action_task_domain.Open) !usize {
+        std.debug.assert(out.len > 0 and out.len <= action_task_domain.max_server_page);
+        var scratch: [action_task_domain.max_server_page]action_task_domain.Open = undefined;
+        const page = scratch[0..out.len];
+        var cursor = after;
+        var kept: usize = 0;
+        while (true) {
+            var bound: u64 = std.math.maxInt(u64);
+            var any_full = false;
+            for (first.host.lanes()) |*lane| {
+                const count = try readServerTasksHeld(lane, cursor, page);
+                if (count == out.len) {
+                    any_full = true;
+                    bound = @min(bound, page[count - 1].binding.action_id);
+                }
+                for (page[0..count]) |row| {
+                    if (lane.homes(&row.binding.session)) kept = action_task_domain.keepSmallest(out, kept, row);
+                }
+            }
+            kept = action_task_domain.throughBound(out[0..kept], bound);
+            if (kept == out.len or !any_full) return kept;
+            cursor = bound;
+        }
     }
 
     fn readServerTasksHeld(lane: *Lane, after: u64, out: []action_task_domain.Open) !usize {
@@ -2707,7 +2733,16 @@ pub const Store = struct {
     }
 
     pub fn nextAppCallDue(self: *Store) !?u64 {
-        return self.queue().run(nextAppCallDueHeld, self.bind(), .{});
+        if (self.lanes().len == 1) return self.queue().run(nextAppCallDueHeld, self.bind(), .{});
+        return self.queue().run(nextAppCallDueAcross, self.bind(), .{});
+    }
+
+    fn nextAppCallDueAcross(first: *Lane) !?u64 {
+        var due: ?u64 = null;
+        for (first.host.lanes()) |*lane| {
+            if (try nextAppCallDueHeld(lane)) |next| due = if (due) |earliest| @min(earliest, next) else next;
+        }
+        return due;
     }
 
     fn nextAppCallDueHeld(lane: *Lane) !?u64 {
@@ -2719,7 +2754,16 @@ pub const Store = struct {
     }
 
     pub fn heldAppCall(self: *Store, handle: *const [app_call_domain.handle_bytes]u8) !?app_call_steps.Claimed {
-        return self.queue().run(heldAppCallHeld, self.bind(), .{handle});
+        if (self.lanes().len == 1) return self.queue().run(heldAppCallHeld, self.bind(), .{handle});
+        return self.queue().run(heldAppCallAcross, self.bind(), .{handle});
+    }
+
+    fn heldAppCallAcross(first: *Lane, handle: *const [app_call_domain.handle_bytes]u8) !?app_call_steps.Claimed {
+        for (first.host.lanes()) |*lane| {
+            const claim = (try heldAppCallHeld(lane, handle)) orelse continue;
+            if (lane.homes(&claim.binding.session)) return claim;
+        }
+        return null;
     }
 
     fn heldAppCallHeld(lane: *Lane, handle: *const [app_call_domain.handle_bytes]u8) !?app_call_steps.Claimed {

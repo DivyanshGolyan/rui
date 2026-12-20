@@ -155,6 +155,7 @@ test "every function that enters the Store has a round budget" {
         @embedFile("../sqlite_cell.zig"),
         @embedFile("../write_batch.zig"),
         @embedFile("../unit.zig"),
+        @embedFile("lane_reads.zig"),
         @embedFile("../transition.zig"),
     };
     var found: std.EnumSet(EntryPoint) = .empty;
