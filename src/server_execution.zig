@@ -2030,16 +2030,27 @@ const callAdvanceRetainedCleanup = advanceRetainedCleanup;
 
 fn serviceOneCompletion(run: *Run, reactor: ?*provider.Reactor, workspace: *Workspace) bool {
     const active_reactor = reactor orelse return false;
-    const completion = active_reactor.nextCompletion(run.shared.probes.fails(.response_seal)) catch |err| {
-        run.shared.lifecycle.stopDispatch("transport completion", err);
-        return false;
-    } orelse return false;
-    const slot = slotOfTransfer(&run.slots, completion.transfer) orelse {
-        run.shared.lifecycle.stopDispatch("transport completion", error.UnknownTransportCompletion);
-        return false;
-    };
-    completeTransfer(run, workspace, slot, completion);
-    return true;
+    var pending: SettlePending = .{};
+    var serviced = false;
+    while (true) {
+        const completion = active_reactor.nextCompletion(run.shared.probes.fails(.response_seal)) catch |err| {
+            run.shared.lifecycle.stopDispatch("transport completion", err);
+            break;
+        } orelse break;
+        var slot = slotOfTransfer(&run.slots, completion.transfer) orelse {
+            run.shared.lifecycle.stopDispatch("transport completion", error.UnknownTransportCompletion);
+            break;
+        };
+        if (settleConflicts(pending.lanes, laneOf(run, slot.provider.owner.binding))) {
+            const index = run.slots.indexOf(slot);
+            flushSettlements(run, workspace, &pending);
+            slot = run.slots.at(index);
+        }
+        completeTransfer(run, workspace, slot, completion, &pending);
+        serviced = true;
+    }
+    flushSettlements(run, workspace, &pending);
+    return serviced;
 }
 
 fn slotOfTransfer(slots: *SlotTable, transfer: *provider.Transfer) ?*ExecutionSlot {
@@ -2061,6 +2072,13 @@ const HeapRelease = struct {
         return true;
     }
 };
+
+fn completeTransferNow(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, completion: provider.Completion) void {
+    comptime std.debug.assert(@import("builtin").is_test);
+    var pending: SettlePending = .{};
+    completeTransfer(run, workspace, slot, completion, &pending);
+    flushSettlements(run, workspace, &pending);
+}
 
 fn testSlots(entries: []SlotTable.Entry, initial: []const ExecutionSlot) SlotTable {
     comptime std.debug.assert(@import("builtin").is_test);
@@ -4204,6 +4222,7 @@ fn completeTransfer(
     workspace: *Workspace,
     slot: *ExecutionSlot,
     completion: provider.Completion,
+    pending: *SettlePending,
 ) void {
     const active = &slot.provider;
     const owner = active.owner;
@@ -4228,7 +4247,7 @@ fn completeTransfer(
     }
     const routed = active.transfer.routedTurn();
     switch (decision) {
-        .interpret_output => return interpretTransfer(run, workspace, slot, routed, read.http_status.?),
+        .interpret_output => return interpretTransfer(run, workspace, slot, routed, read.http_status.?, pending),
         .fence_request_source => run.shared.lifecycle.fenceDispatch("request scratch read", error.RequestScratchReadFailed),
         .fail => |failure| switch (failTransfer(run, workspace, slot, completion.outcome, failure, routed, diagnostic, &answered_response, &code_buffer, evidence)) {
             .moved_on => return,
@@ -4264,13 +4283,19 @@ fn readErrorResponse(run: *Run, workspace: *Workspace, active: *ProviderSlot, ou
     return .{ .error_response = error_response, .http_status = evidence.http_status };
 }
 
-fn interpretTransfer(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, routed: ?provider.TurnStateKey, http_status: u16) void {
-    const active = &slot.provider;
-    const owner = active.owner;
-    var completed = completeSuccessfulTransfer(run, workspace, active, http_status);
+fn interpretTransfer(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, routed: ?provider.TurnStateKey, http_status: u16, pending: *SettlePending) void {
+    switch (interpretCompletion(run, workspace, &slot.provider, http_status)) {
+        .finished => |completed| finishTransfer(run, workspace, slot, routed, completed, http_status),
+        .settle_on => |lane| pushSettlement(run, workspace, slot, routed, lane, pending),
+    }
+}
+
+fn finishTransfer(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, routed: ?provider.TurnStateKey, completed: SuccessfulCompletion, http_status: u16) void {
+    const owner = slot.provider.owner;
     recordModelOutcome(run.shared, routed, owner.model, completed.model);
     if (routed) |key| run.shared.store.connectionPauses().lift(key.provider.slice());
-    switch (completed.next) {
+    var next = completed.next;
+    switch (next) {
         .cleanup => finishCustodyNow(run, slot),
         .rejected => |*rejected| completeRejectedTransfer(run, workspace, slot, rejected, http_status),
         .named_scratch => |scratch| moveSlot(run, slot, .named_scratch, .{ .token = owner.token, .owner = scratch }),
@@ -4443,13 +4468,6 @@ const Interpreted = union(enum) {
     settle_on: u8,
 };
 
-noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active: *ProviderSlot, http_status: u16) SuccessfulCompletion {
-    return switch (interpretCompletion(run, workspace, active, http_status)) {
-        .finished => |completion| completion,
-        .settle_on => |lane| settleCompletion(run, workspace, lane),
-    };
-}
-
 noinline fn interpretCompletion(run: *Run, workspace: *Workspace, active: *ProviderSlot, http_status: u16) Interpreted {
     const owner = active.owner;
     const structured_output = active.transfer.hasStructuredOutput();
@@ -4541,55 +4559,148 @@ noinline fn interpretCompletion(run: *Run, workspace: *Workspace, active: *Provi
     return .{ .settle_on = lane };
 }
 
-noinline fn settleCompletion(run: *Run, workspace: *Workspace, lane: u8) SuccessfulCompletion {
-    const scratch = laneScratch(workspace, lane, true).?;
-    defer scratch.closeSettling();
-    const settling = &scratch.settling.?;
-    const owner = settling.answered.owner;
-    const answered = &settling.answered;
-    const rejected = settling.rejected();
-    var settlement_trace = SettlementTrace.init(run.shared.probes, owner.binding);
-    const bash_attempt = settleValidatedOutput(run, workspace, &scratch.settlement, owner.binding, run.shared.probes.storeFaults(.{ .model_output = settlement_trace.storeTrace() })) catch |err| {
-        const failure = execution.SettlementFailure.of(err);
-        switch (failure) {
-            .superseded => run.shared.probes.traceOperation("model_settlement_superseded", owner.binding),
-            .contradictory => rejectContradictoryOutput(run, rejected, answered, err, settling.http_status),
-            .ask_again => saveImmediateFailure(run, owner.binding, answered.rejection("summary_called_tool", "the summary called a tool", .empty).withEvidence(answered.outputEvidence(.{ .provider = .unsupported_output }, settling.http_status, .inapplicable)), .{ .retryable = .{ .waits_ms = run.settings.limits.retry_waits_ms } }),
-            .fence => run.shared.lifecycle.fenceDispatch("model output import", err),
-        }
-        return .{ .model = if (failure.provesModel()) .served else .none, .next = .cleanup };
-    };
-    run.shared.probes.traceOperation("model_settlement_committed", owner.binding);
-    if (bash_attempt) |queued| {
-        queueBashAttempt(run, workspace, queued.lane, queued.attempt);
-        startOldestBash(run, workspace);
-    }
-    return .{ .model = .served, .next = .cleanup };
+const SettleEntry = struct {
+    slot: usize,
+    scratch: *LaneScratch,
+    owner: AttemptOwner,
+    routed: ?provider.TurnStateKey,
+    trace: SettlementTrace,
+    bash: ?execution.CustodyToken = null,
+    bash_lane: u8 = 0,
+};
+
+const SettlePending = struct {
+    entries: [store_module.max_lanes]SettleEntry = undefined,
+    len: usize = 0,
+    lanes: std.bit_set.IntegerBitSet(store_module.max_lanes) = .empty,
+};
+
+fn settleConflicts(pending_lanes: std.bit_set.IntegerBitSet(store_module.max_lanes), lane: u8) bool {
+    return pending_lanes.isSet(lane) or pending_lanes.isSet(lane_zero);
 }
 
-const QueuedBash = struct { attempt: action_attempt.Attempt, lane: u8 };
+fn pushSettlement(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, routed: ?provider.TurnStateKey, lane: u8, pending: *SettlePending) void {
+    const owner = slot.provider.owner;
+    std.debug.assert(!pending.lanes.isSet(lane));
+    const slot_entry = &pending.entries[pending.len];
+    slot_entry.* = .{
+        .slot = run.slots.indexOf(slot),
+        .scratch = laneScratch(workspace, lane, true).?,
+        .owner = owner,
+        .routed = routed,
+        .trace = SettlementTrace.init(run.shared.probes, owner.binding),
+    };
+    pending.lanes.set(lane);
+    pending.len += 1;
+}
 
-fn settleValidatedOutput(run: *Run, workspace: *Workspace, output: *store_module.ValidatedOutput, binding: store_module.AttemptBinding, faults: store_module.Faults) !?QueuedBash {
-    const decision = run.settlementBashCapacity(output.call_count);
+fn flushSettlements(run: *Run, workspace: *Workspace, pending: *SettlePending) void {
+    const count = pending.len;
+    if (count == 0) return;
+    var items: [store_module.max_lanes]store_module.Store.SettleItem = undefined;
+    var results: [store_module.max_lanes]store_module.BashAdmissions.Answer = undefined;
+    var offered = false;
+    for (pending.entries[0..count], 0..) |*entry, index| items[index] = settleItemOf(run, workspace, entry, &offered);
+    run.shared.store.settleModelSuccessSet(items[0..count], results[0..count]);
+    for (pending.entries[0..count], results[0..count]) |*entry, result| finishSettled(run, workspace, entry, result);
+    pending.* = .{};
+}
+
+fn settleItemOf(run: *Run, workspace: *Workspace, entry: *SettleEntry, offered: *bool) store_module.Store.SettleItem {
+    return .{
+        .binding = entry.owner.binding,
+        .output = &entry.scratch.settlement,
+        .faults = run.shared.probes.storeFaults(.{ .model_output = entry.trace.storeTrace() }),
+        .bash = bashReservationOf(run, workspace, entry, offered),
+    };
+}
+
+fn claimBashOffer(offered: *bool) bool {
+    if (offered.*) return false;
+    offered.* = true;
+    return true;
+}
+
+fn bashReservationOf(run: *Run, workspace: *Workspace, entry: *SettleEntry, offered: *bool) @FieldType(store_module.Store.SettleItem, "bash") {
     const probes = run.shared.probes;
-    switch (decision) {
-        .offer => |capacity| {
-            var free: [store_module.cohort_max]u8 = undefined;
-            const lanes = reservedBashLanes(run, workspace, 1, &free);
-            if (lanes.len == 0) {
-                probes.traceOperation("bash_lane_unavailable", binding);
-            } else if (coverNextCall(run)) {
-                const parts = run.execution.attempts(run.shared.store, probes, run.settings.background_after_ms);
-                const lane = lanes[0];
-                const attempt = try action_attempt.settleForBash(parts, binding, output, faults, capacity, run.settings.bash_timeout_ms, bash_labels, &workspace.bash_lanes.at(lane).input, workspace.bash_lanes.head(lane));
-                probes.traceOperation(if (attempt != null) "bash_direct" else "bash_offer_declined", binding);
-                return if (attempt) |admitted| .{ .attempt = admitted, .lane = lane } else null;
-            } else probes.traceOperation("bash_cover_failed", binding);
+    const binding = entry.owner.binding;
+    const decision = run.settlementBashCapacity(entry.scratch.settlement.call_count);
+    const capacity = switch (decision) {
+        .offer => |value| value,
+        else => {
+            probes.traceOperation(@tagName(decision), binding);
+            return null;
         },
-        else => probes.traceOperation(@tagName(decision), binding),
+    };
+    if (!claimBashOffer(offered)) {
+        probes.traceOperation("bash_offer_taken_in_set", binding);
+        return null;
     }
-    try run.shared.store.settleModelSuccess(binding, output, faults);
-    return null;
+    var free: [store_module.cohort_max]u8 = undefined;
+    const lanes = reservedBashLanes(run, workspace, 1, &free);
+    if (lanes.len == 0) {
+        probes.traceOperation("bash_lane_unavailable", binding);
+        return null;
+    }
+    if (!coverNextCall(run)) {
+        probes.traceOperation("bash_cover_failed", binding);
+        return null;
+    }
+    const lane = lanes[0];
+    const parts = run.execution.attempts(run.shared.store, probes, run.settings.background_after_ms);
+    entry.bash = parts.custody.reserve() orelse {
+        probes.traceOperation("bash_offer_declined", binding);
+        return null;
+    };
+    entry.bash_lane = lane;
+    return .{
+        .capacity = capacity,
+        .timeout_ms = run.settings.bash_timeout_ms,
+        .out = &workspace.bash_lanes.at(lane).input,
+        .head = workspace.bash_lanes.head(lane),
+    };
+}
+
+fn finishSettled(run: *Run, workspace: *Workspace, entry: *SettleEntry, result: store_module.BashAdmissions.Answer) void {
+    const outcome = settledOutcome(run, workspace, entry, result);
+    entry.scratch.closeSettling();
+    recordModelOutcome(run.shared, entry.routed, entry.owner.model, outcome);
+    if (entry.routed) |key| run.shared.store.connectionPauses().lift(key.provider.slice());
+    finishCustodyNow(run, run.slots.at(entry.slot));
+}
+
+fn settledOutcome(run: *Run, workspace: *Workspace, entry: *SettleEntry, result: store_module.BashAdmissions.Answer) ModelOutcome {
+    const attempt = bashSettled(run, entry, result) catch |err| return settlementFailed(run, entry, err);
+    run.shared.probes.traceOperation("model_settlement_committed", entry.owner.binding);
+    if (attempt) |queued| {
+        queueBashAttempt(run, workspace, entry.bash_lane, queued);
+        startOldestBash(run, workspace);
+    }
+    return .served;
+}
+
+fn bashSettled(run: *Run, entry: *SettleEntry, result: store_module.BashAdmissions.Answer) !?action_attempt.Attempt {
+    const token = entry.bash orelse {
+        _ = try result;
+        return null;
+    };
+    const attempt = try action_attempt.attachSettled(run.execution.attempts(run.shared.store, run.shared.probes, run.settings.background_after_ms), token, bash_labels, result);
+    run.shared.probes.traceOperation(if (attempt != null) "bash_direct" else "bash_offer_declined", entry.owner.binding);
+    return attempt;
+}
+
+fn settlementFailed(run: *Run, entry: *SettleEntry, err: anyerror) ModelOutcome {
+    const settling = &entry.scratch.settling.?;
+    const answered = &settling.answered;
+    const rejected = settling.rejected();
+    const failure = execution.SettlementFailure.of(err);
+    switch (failure) {
+        .superseded => run.shared.probes.traceOperation("model_settlement_superseded", entry.owner.binding),
+        .contradictory => rejectContradictoryOutput(run, rejected, answered, err, settling.http_status),
+        .ask_again => saveImmediateFailure(run, entry.owner.binding, answered.rejection("summary_called_tool", "the summary called a tool", .empty).withEvidence(answered.outputEvidence(.{ .provider = .unsupported_output }, settling.http_status, .inapplicable)), .{ .retryable = .{ .waits_ms = run.settings.limits.retry_waits_ms } }),
+        .fence => run.shared.lifecycle.fenceDispatch("model output import", err),
+    }
+    return if (failure.provesModel()) .served else .none;
 }
 
 const ResponseScratch = enum {
@@ -5881,7 +5992,7 @@ test "HTTP error capture retires before execution custody" {
             const unreadable = model_adapter.interpretErrorResponse(&workspace.value.decode, slot.provider.transfer.codec(), io, response.file, response.length, 400, &.{}, &workspace.value.provider_failure);
             try std.testing.expectEqual(execution.ErrorResponse{ .unreadable = error.ShortSealedRead }, unreadable);
         }
-        completeTransfer(&run, workspace.value, slot, .{
+        completeTransferNow(&run, workspace.value, slot, .{
             .transfer = &slot.provider.transfer,
             .outcome = .{ .transport_finished = .{ .disposition = .permanent_http, .http_status = 400 } },
             .fact = provider_facts.answered(400),
@@ -6070,7 +6181,7 @@ test "forced refresh captures retire before custody publication across Store cla
         Boundary.retirement_observed = false;
         Boundary.observing = true;
         defer Boundary.observing = false;
-        completeTransfer(&fixture.run, &fixture.workspace, slot, .{
+        completeTransferNow(&fixture.run, &fixture.workspace, slot, .{
             .transfer = &slot.provider.transfer,
             .outcome = .{ .transport_finished = .{ .disposition = .permanent_http, .http_status = 401 } },
             .fact = provider_facts.answered(401),
@@ -9358,7 +9469,7 @@ test "pending compound overflow advances round robin while another completion se
     try fixture.run.slots.at(2).provider.transfer.response.file.writePositionalAll(std.testing.io, body, 0);
     try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&fixture.run.slots.at(2).provider.transfer.stream, .{ .body = body.len }));
     try fixture.run.slots.at(2).provider.transfer.response.seal(std.testing.io, false, body.len);
-    completeTransfer(&fixture.run, work, fixture.run.slots.at(2), .{ .transfer = &fixture.run.slots.at(2).provider.transfer, .outcome = .{ .transport_finished = .{ .disposition = .success, .http_status = 200 } }, .fact = provider_facts.answered(200), .queued_after = 0 });
+    completeTransferNow(&fixture.run, work, fixture.run.slots.at(2), .{ .transfer = &fixture.run.slots.at(2).provider.transfer, .outcome = .{ .transport_finished = .{ .disposition = .success, .http_status = 200 } }, .fact = provider_facts.answered(200), .queued_after = 0 });
     try std.testing.expect(fixture.run.slots.at(2).* == .free);
     phase = "normal completion committed its authoritative final output";
     try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code='answer' AND output_item_count=1", .{normal.binding.operation_id}));
@@ -9484,7 +9595,7 @@ test "pending compound overflow from HTTP and SSE retains original failure throu
         const response_fd = slot.provider.transfer.response.file.handle;
         try std.testing.expect(std.c.fcntl(response_fd, std.c.F.GETFD) >= 0);
         phase = "decode provider failure and hand response to pending owner";
-        completeTransfer(&fixture.run, fixture.work.value, slot, .{
+        completeTransferNow(&fixture.run, fixture.work.value, slot, .{
             .transfer = &slot.provider.transfer,
             .outcome = .{ .transport_finished = .{ .disposition = if (transport == .http) .permanent_http else .success, .http_status = status } },
             .fact = provider_facts.answered(status),
@@ -9680,4 +9791,19 @@ test "dispatch recovers deferred MySQL loss and delivers each Message once" {
     try std.testing.expect(host.lifecycle.launchAllowed());
     try std.testing.expectEqual(2, try testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE sender_session_ref=?1", .{caller.slice()}));
     try std.testing.expectEqual(2, try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='succeeded'", .{}));
+}
+
+test "settle batch flushes before a lane already in the batch" {
+    try std.testing.expect(!settleConflicts(.empty, 3));
+    try std.testing.expect(settleConflicts(.{ .mask = 1 << 3 }, 3));
+    try std.testing.expect(!settleConflicts(.{ .mask = 1 << 2 }, 3));
+    try std.testing.expect(settleConflicts(.{ .mask = 1 << lane_zero }, 3));
+    try std.testing.expect(settleConflicts(.{ .mask = 1 << lane_zero }, lane_zero));
+}
+
+test "settle batch offers bash only to its first offer" {
+    var offered = false;
+    try std.testing.expect(claimBashOffer(&offered));
+    try std.testing.expect(!claimBashOffer(&offered));
+    try std.testing.expect(!claimBashOffer(&offered));
 }
