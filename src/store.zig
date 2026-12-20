@@ -63,6 +63,7 @@ pub const ActionExecutionInput = action_domain.ActionExecutionInput;
 pub const ArgumentsHead = action_domain.ArgumentsHead;
 pub const BashAdmissions = store_core.Store.BashAdmissions;
 pub const cohort_max = @import("store/transition.zig").cohort_max;
+pub const max_lanes = @import("store/catalog.zig").max_lanes;
 pub const ReadyAction = action_domain.ReadyAction;
 pub const unavailable_arguments_text = action_domain.unavailable_arguments_text;
 pub const CommandObservation = command_domain.CommandObservation;
