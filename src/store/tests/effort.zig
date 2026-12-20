@@ -91,7 +91,10 @@ test "session-fixed effort can only be selected at creation and survives unrelat
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
-            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            var served: protocol.Served = .{};
+            try served.put(protocol.servedEntry(.codex, .chatgpt_device));
+            try served.put(protocol.servedEntry(.openai, .key_file));
+            try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .served = served });
             defer storage.close() catch unreachable;
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
@@ -142,7 +145,9 @@ test "session-fixed effort can only be selected at creation and survives unrelat
                 const allowed: protocol.ReasoningEffort = if (initial == .high) .max else .persistent;
                 try update.configuration.reasoning_effort.value.set(@tagName(allowed));
                 try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
-                try std.testing.expectEqual(allowed, (try storage.inspectSessionForTesting(session.slice())).reasoning_effort.?);
+                const switched = try storage.inspectSessionForTesting(session.slice());
+                try std.testing.expectEqual(allowed, switched.reasoning_effort.?);
+                try std.testing.expectEqual(before.tool_set_id, switched.tool_set_id);
             }
         }
     }.run);

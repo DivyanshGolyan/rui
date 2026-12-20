@@ -16,6 +16,14 @@ pub fn optionalBinding(provider: ?connection.Name, codec: ?provider_name.Codec, 
     return bindingOf(wireOf(provider orelse return error.CorruptStore, codec orelse return error.CorruptStore), model orelse return error.CorruptStore);
 }
 
+test "client clock and hosted replay differ even for the same connection and model" {
+    const name = connection.Name.parse("personal").?;
+    const hosted = bindingOf(wireOf(name, .@"openai-responses/2"), "gpt-6.3-astra");
+    const local = bindingOf(wireOf(name, .@"openai-client-clock/1"), "gpt-6.3-astra");
+    try std.testing.expect(!hosted.eql(local));
+    try std.testing.expect(!hosted.wire.eql(local.wire));
+}
+
 pub fn operationBindingSql(comptime alias: []const u8) []const u8 {
     return alias ++ ".provider," ++ alias ++ ".codec," ++ alias ++ ".model";
 }

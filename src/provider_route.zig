@@ -35,6 +35,35 @@ pub const Entry = struct {
     policy: ?*const connection.Connection = null,
 };
 
+const catalog = @import("model_catalog.zig");
+const Codec = provider_name.Codec;
+
+pub const Protocols = struct {
+    configured: ?Codec = null,
+    persistent: ?Codec = null,
+
+    fn authenticated(codec: Codec) Protocols {
+        return .{ .configured = codec, .persistent = switch (codec) {
+            .@"openai-responses/1", .@"openai-responses/2" => .@"openai-client-clock/1",
+            .@"openai-responses/3" => .@"openai-plan-clock/1",
+            else => null,
+        } };
+    }
+
+    pub fn ofProvider(provider: Provider) Protocols {
+        return .authenticated(provider.facts().codec);
+    }
+
+    pub fn servesSaved(self: Protocols, codec: Codec) bool {
+        return !codec.clientClock() or self.persistent == codec;
+    }
+
+    pub fn creation(self: Protocols, model: []const u8, effort: ?catalog.ReasoningEffort) ?Codec {
+        if (effort == .persistent and catalog.offersPersistentReasoning(model)) return self.persistent orelse self.configured;
+        return self.configured;
+    }
+};
+
 pub const Served = struct {
     configured: []const connection.Connections.Entry = &.{},
     entries: [max_served]Entry = undefined,
@@ -69,10 +98,12 @@ pub const Served = struct {
         return if (self.of(name)) |entry| entry.route else .unserved;
     }
 
-    pub fn codecOf(self: *const Served, name: []const u8) ?provider_name.Codec {
-        if (self.of(name)) |entry| return entry.codec;
-        const built_in = builtInOf(connection.Name.parse(name) orelse return null) orelse return null;
-        return built_in.facts().codec;
+    pub fn protocols(self: *const Served, name: []const u8) Protocols {
+        if (self.of(name)) |entry| return switch (entry.route) {
+            .key_file, .chatgpt_device, .chatgpt_plan => .authenticated(entry.codec),
+            .endpoint, .unserved => .{ .configured = entry.codec },
+        };
+        return .ofProvider(builtInOf(connection.Name.parse(name) orelse return .{}) orelse return .{});
     }
 
     pub fn runsTool(self: *const Served, name: []const u8, tool: []const u8) bool {
@@ -195,5 +226,28 @@ test "CM-65 connection login lookup returns only built-in commands" {
     }
     for ([_][]const u8{ "alpha", "beta" }) |name| {
         try std.testing.expectEqual(@as(?[]const u8, null), loginOf(connection.Name.parse(name).?));
+    }
+}
+
+test "Persistent protocol follows the served route rather than the connection name" {
+    const model = "gpt-6.3-astra";
+    const Case = struct { route: Route, configured: Codec, selected: Codec };
+    const cases = [_]Case{
+        .{ .route = .chatgpt_device, .configured = .@"openai-responses/2", .selected = .@"openai-client-clock/1" },
+        .{ .route = .key_file, .configured = .@"openai-responses/1", .selected = .@"openai-client-clock/1" },
+        .{ .route = .key_file, .configured = .@"openai-responses/2", .selected = .@"openai-client-clock/1" },
+        .{ .route = .key_file, .configured = .@"openai-responses/3", .selected = .@"openai-plan-clock/1" },
+        .{ .route = .chatgpt_plan, .configured = .@"openai-responses/3", .selected = .@"openai-plan-clock/1" },
+    };
+    for (cases) |case| {
+        var served: Served = .{};
+        try served.put(.{ .name = nameOf(.openai), .label = .{}, .route = case.route, .codec = case.configured, .web_search = false });
+        const protocols = served.protocols("openai");
+        try std.testing.expectEqual(case.selected, protocols.creation(model, .persistent).?);
+        try std.testing.expectEqual(case.configured, protocols.creation(model, .high).?);
+        try std.testing.expectEqual(case.configured, protocols.creation("another-model", .persistent).?);
+        for (cases) |old| try std.testing.expectEqual(old.selected == case.selected, protocols.servesSaved(old.selected));
+        served.entries[0].route = .endpoint;
+        try std.testing.expect(!served.protocols("openai").servesSaved(case.selected));
     }
 }

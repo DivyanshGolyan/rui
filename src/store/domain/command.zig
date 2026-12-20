@@ -1102,7 +1102,7 @@ pub const MessageDelivery = struct {
             r.read(target_session, .{ .session = &target.ref, .birth = target.id }, &self.parent);
             try self.selection.lookup(r, &target.ref);
             self.content = .{ .length = self.request.length, .digest = self.request.digest, .private = false };
-            content_domain.lookup(r, &self.content);
+            content_domain.lookupRetained(r, &self.content, self.request.content_id);
             return .metadata;
         }
         if (ran == .metadata) {

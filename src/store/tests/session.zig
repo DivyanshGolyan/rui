@@ -5,6 +5,9 @@ const wire_request = @import("../../wire_request.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const configuration_domain = @import("../domain/configuration.zig");
+const model_facts_domain = @import("../domain/model_facts.zig");
+const model_catalog = @import("../../model_catalog.zig");
+const transition = @import("../transition.zig");
 const store_testing = @import("../testing.zig");
 const canonicalCwd = store_testing.canonicalCwd;
 const completeConfiguration = store_testing.completeConfiguration;
@@ -264,6 +267,46 @@ test "opening derives every damaged head once, across empty, full and partial pa
     }.run);
 }
 
+fn repairHomes(case: *store_testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
+    const count: u8 = @intCast(storage.lanes().len);
+    const idle = @import("../../session_state.zig").detail.idle_text;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var damaged: [store_core.compiled_lanes]protocol.Bounded(protocol.max_session_bytes) = undefined;
+    var intact: [store_core.compiled_lanes]protocol.Bounded(protocol.max_session_bytes) = undefined;
+    for (0..count) |home| {
+        var damaged_prefix: [24]u8 = undefined;
+        var intact_prefix: [24]u8 = undefined;
+        damaged[home] = try store_testing.configureTestSessionHomedOn(&storage, @intCast(home), count, try std.fmt.bufPrint(&damaged_prefix, "repair-a-{d}", .{home}));
+        intact[home] = try store_testing.configureTestSessionHomedOn(&storage, @intCast(home), count, try std.fmt.bufPrint(&intact_prefix, "repair-b-{d}", .{home}));
+        try store_testing.writeHeadForTesting(&storage, damaged[home].slice(), "{\"v\":3}");
+    }
+    try storage.close();
+    for (0..2) |_| {
+        try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
+        try std.testing.expect(!storage.isFenced());
+        for (0..count) |home| {
+            try std.testing.expectEqualSlices(u8, idle, (try store_testing.headForTesting(&storage, arena, damaged[home].slice())).?);
+            try std.testing.expectEqualSlices(u8, idle, (try store_testing.headForTesting(&storage, arena, intact[home].slice())).?);
+        }
+        try storage.close();
+    }
+}
+
+test "L1 T07b opening repairs damaged heads on every home lane once and a second open is stable" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            try repairHomes(case);
+        }
+    }.run);
+}
+
 test "a Lane fences rather than write a Session homed on another lane, and saves nothing for it" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -292,6 +335,32 @@ test "a Lane fences rather than write a Session homed on another lane, and saves
                 if (std.mem.eql(u8, row[column].?, ref)) seen.* = true;
             };
             try std.testing.expectEqual([2]bool{ true, false }, saved);
+        }
+    }.run);
+}
+
+test "L1 a Host-wide write on a lane other than lane 0 fences the Host and saves nothing" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            if (storage.lanes().len < 2) return;
+            const entries = [_]model_catalog.Entry{.{ .id = "host-wide-lane", .context_window = 1, .efforts = .{}, .openai_listed = true }};
+            const save = struct {
+                fn run(lane: *store_core.Lane, saved: []const model_catalog.Entry) !void {
+                    return transition.apply(lane, model_facts_domain.Save, .{ .entries = saved, .etag = @as(?[]const u8, "\"lane\"") }, .{});
+                }
+            }.run;
+            try std.testing.expectError(error.HostOutsideLane, storage.queue().write(save, &storage.lanes()[1], .{entries[0..]}));
+            try std.testing.expect(storage.isFenced());
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            const rows = try store_testing.tableRows(&storage, arena.allocator(), "model_fact");
+            try std.testing.expectEqual(@as(usize, 0), rows.rows.len);
         }
     }.run);
 }

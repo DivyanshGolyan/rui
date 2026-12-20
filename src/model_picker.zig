@@ -512,7 +512,7 @@ test "effort search follows the chosen connection on a model offered by both" {
     const browser = provider_route.nameOf(.chatgpt);
     const entry: Entry = .{ .id = "gpt-6.3-astra", .known = true, .catalogued = true, .providers = Providers.of(&.{ device, browser }) };
     const query = Query.parse("persistent");
-    try std.testing.expect(query.row(entry, .{ .provider = browser }) == null);
+    try std.testing.expect(query.row(entry, .{ .provider = browser }).?.provider.eql(browser));
     try std.testing.expect(query.row(entry, .{ .provider = device }).?.provider.eql(device));
 }
 

@@ -109,6 +109,6 @@ test "effort choices distinguish new conversations, editable levels and fixed Se
     const fixed = EffortChoices.of(null, model, route.nameOf(.codex), .of(model, .persistent));
     try std.testing.expectEqual(@as(usize, 1), fixed.len);
     try std.testing.expect(fixed.pick(fixed.current.?) == .new_session);
-    const unsupported = EffortChoices.of(.persistent, model, route.nameOf(.chatgpt), null);
-    try std.testing.expectEqual(@as(?usize, null), unsupported.current);
+    const browser = EffortChoices.of(.persistent, model, route.nameOf(.chatgpt), null);
+    try std.testing.expect(browser.pick(browser.current.?).choose == .persistent);
 }

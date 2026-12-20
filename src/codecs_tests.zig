@@ -57,6 +57,7 @@ test "every openai-responses version writes one dialect, and Messages writes its
     for (std.enums.values(Codec)) |codec| {
         const expected: codec_abi.Dialect = switch (codec) {
             .@"openai-responses/1", .@"openai-responses/2", .@"openai-responses/3", .@"open-responses/1" => .openai_responses,
+            .@"openai-client-clock/1", .@"openai-plan-clock/1" => .client_clock,
             .@"anthropic-messages/1" => .anthropic_messages,
             .@"openai-chat-completions/1" => .openai_chat_completions,
         };
@@ -304,7 +305,7 @@ fn expectLegacyImageGolden(codec: Codec, compact: bool, actual: []const u8) !voi
         .@"openai-responses/2" => if (compact) @embedFile("codecs/fixtures/image-input/2-compaction.json") else @embedFile("codecs/fixtures/image-input/2-regular.json"),
         .@"openai-responses/3" => if (compact) @embedFile("codecs/fixtures/image-input/3-compaction.json") else @embedFile("codecs/fixtures/image-input/3-regular.json"),
         .@"open-responses/1" => if (compact) unreachable else @embedFile("codecs/fixtures/image-input/open-regular.json"),
-        .@"anthropic-messages/1", .@"openai-chat-completions/1" => unreachable,
+        .@"openai-client-clock/1", .@"openai-plan-clock/1", .@"anthropic-messages/1", .@"openai-chat-completions/1" => unreachable,
     };
     try std.testing.expectEqualStrings(expected, actual);
 }
@@ -369,7 +370,7 @@ test "additive image inputs use typed parts and preserve whole-element carry" {
             .@"openai-responses/2" => @embedFile("codecs/fixtures/image-input/2-image.json"),
             .@"openai-responses/3" => @embedFile("codecs/fixtures/image-input/3-image.json"),
             .@"open-responses/1" => @embedFile("codecs/fixtures/image-input/open-image.json"),
-            .@"anthropic-messages/1", .@"openai-chat-completions/1" => unreachable,
+            .@"openai-client-clock/1", .@"openai-plan-clock/1", .@"anthropic-messages/1", .@"openai-chat-completions/1" => unreachable,
         };
         try std.testing.expectEqualStrings(expected, out.buffered());
         const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.buffered(), .{});
@@ -496,12 +497,13 @@ test "additive image-only and repeated parts keep MIME framing and order" {
 
 test "a summary request asks for the summary after the history and forbids calls on every codec" {
     for (std.enums.values(Codec)) |codec| {
-        var carry = codecs.initialCarry(codec, .low);
+        const effort: codec_abi.Effort = if (codec.clientClock()) .persistent else .low;
+        var carry = codecs.initialCarry(codec, effort);
         var encoder = codecs.resumeFrom(carry);
         var buffer: [2048]u8 = undefined;
         var out: std.Io.Writer = .fixed(&buffer);
         try encodeForTesting(&encoder, &carry, &.{
-            .{ .item = .{ .settings = .{ .effort = .low, .starting_effort = .low, .session_affinity = @splat(0), .output_limit = 64, .model_length = 1 } }, .handles = &.{"m"} },
+            .{ .item = .{ .settings = .{ .effort = effort, .starting_effort = effort, .session_affinity = @splat(0), .output_limit = 64, .model_length = 1 } }, .handles = &.{"m"} },
             .{ .item = .{ .message = .instruction }, .handles = &.{"i"} },
             .{ .item = .history_start },
             .{ .item = .{ .message = .user }, .handles = &.{"one"} },
@@ -509,9 +511,14 @@ test "a summary request asks for the summary after the history and forbids calls
             .{ .item = .{ .output_part = .{ .array = .content, .kind = .output_text } }, .handles = &.{"done"} },
             .{ .item = .output_close },
             .{ .item = .history_end },
-            .{ .item = .{ .operation = .low } },
+            .{ .item = .{ .operation = effort } },
             .{ .item = .summary_request, .handles = &.{"keep \"the\" ledger"} },
             .{ .item = .tools_start },
+        }, &out);
+        if (codec.clientClock()) try encodeForTesting(&encoder, &carry, &.{
+            .{ .item = .required_read, .handles = &.{ "curr_time", "UTC time", "{}" } },
+        }, &out);
+        try encodeForTesting(&encoder, &carry, &.{
             .{ .item = .text_format },
             .{ .item = .request_end },
         }, &out);
@@ -519,7 +526,7 @@ test "a summary request asks for the summary after the history and forbids calls
         const summary = if (codec == .@"open-responses/1")
             "\"done\"}]},{\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"keep \\\"the\\\" ledger\"},{\"type\":\"input_text\",\"text\":\"Write the summary as text. Do not call any tool.\"}]}]"
         else switch (codecs.dialect(codec)) {
-            .openai_responses => "\"done\"}]},{\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"keep \\\"the\\\" ledger\"}]}]",
+            .openai_responses, .client_clock => "\"done\"}]},{\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"keep \\\"the\\\" ledger\"}]}]",
             .anthropic_messages, .openai_chat_completions => "\"done\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"keep \\\"the\\\" ledger\"},{\"type\":\"text\",\"text\":\"Write the summary as text. Do not call any tool.\"}]}]",
         };
         try std.testing.expect(std.mem.indexOf(u8, bytes, summary) != null);

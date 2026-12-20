@@ -48,12 +48,16 @@ pub const Codec = enum {
     @"anthropic-messages/1",
     @"open-responses/1",
     @"openai-chat-completions/1",
+    @"openai-client-clock/1",
+    @"openai-plan-clock/1",
 
-    // OpenAI: persistent reasoning starts only from a configuration_update input item, which the ChatGPT plan
-    // endpoint behind version three refuses (#1323).
+    pub fn clientClock(self: Codec) bool {
+        return self == .@"openai-client-clock/1" or self == .@"openai-plan-clock/1";
+    }
+
     pub fn reasonsPersistently(self: Codec) bool {
         return switch (self) {
-            .@"openai-responses/1", .@"openai-responses/2" => true,
+            .@"openai-responses/1", .@"openai-responses/2", .@"openai-client-clock/1", .@"openai-plan-clock/1" => true,
             .@"openai-responses/3", .@"anthropic-messages/1", .@"open-responses/1", .@"openai-chat-completions/1" => false,
         };
     }

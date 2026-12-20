@@ -7,10 +7,10 @@ const ReasoningEffort = catalog.ReasoningEffort;
 
 pub fn offered(model: []const u8, name: ?connection.Name) catalog.Efforts {
     const provider = if (name) |value| provider_route.builtInOf(value) else null;
-    const codec = if (provider) |known| known.facts().codec else null;
+    const protocols: provider_route.Protocols = if (provider) |known| .ofProvider(known) else .{};
     var efforts: catalog.Efforts = .empty;
     for (std.enums.values(ReasoningEffort)) |effort| {
-        if (capability.admitsReasoningEffort(catalog.shipped, codec, model, effort)) efforts.insert(effort);
+        if (capability.admitsReasoningEffort(catalog.shipped, protocols.creation(model, effort), model, effort)) efforts.insert(effort);
     }
     return efforts;
 }

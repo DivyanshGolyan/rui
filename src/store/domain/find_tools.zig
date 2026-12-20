@@ -415,11 +415,11 @@ pub const FindTools = struct {
     noinline fn load(t: *FindTools, r: *transition.Round(FindTools)) !transition.Next(FindTools) {
         const found = &t.facts.?;
         const revision = t.answer.revision;
-        const selected_set = try tool_set.finishSelection(r, &t.loaded.selection.selected, t.configured(), t.discoverySet());
+        const selected_set = try tool_set.finishSelection(r, &t.loaded.selection.selected, t.configured(), t.discoverySet(), null);
         const configured_set = switch (t.expansion) {
             .unchanged => t.configured(),
             .same_as_loaded => selected_set,
-            .separate => try tool_set.finishSelection(r, &t.allowed.?.selection.selected, t.configured(), t.discoverySet()),
+            .separate => try tool_set.finishSelection(r, &t.allowed.?.selection.selected, t.configured(), t.discoverySet(), null),
         };
         r.write(update_loaded, .{ .session = found.session, .configured = configured_set, .loaded = if (t.loadedIntent() == null or (t.current.tool_mode == 0 and selected_set == configured_set)) null else selected_set, .revision = revision });
         const applied = try t.input.arena.create(configuration.Applied);
