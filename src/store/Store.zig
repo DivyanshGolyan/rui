@@ -3644,8 +3644,7 @@ pub const Lane = struct {
         return switch (request) {
             .model => lane.ready.modelsReady() != 0,
             .bash => lane.ready.actionsReady(.bash) != 0,
-            .core => lane.ready.actionsReady(.core) != 0,
-            .action => lane.ready.actionsReady(.core) != 0 or lane.ready.actionsReady(.local) != 0 or lane.ready.actionsReady(.mcp) != 0,
+            .core, .action => lane.ready.coreWorkReady(),
             .retry => true,
         };
     }
@@ -4918,8 +4917,9 @@ test "L1 W2a eligible answers each request from a trusted and current lane's rea
         .{ .row = .{ .provider = 0, .message = 1 }, .want = .{ .model = true, .bash = false, .core = false, .action = false, .retry = true } },
         .{ .row = turnRow(.bash), .want = .{ .model = false, .bash = true, .core = false, .action = false, .retry = true } },
         .{ .row = turnRow(.core), .want = .{ .model = false, .bash = false, .core = true, .action = true, .retry = true } },
-        .{ .row = turnRow(.local), .want = .{ .model = false, .bash = false, .core = false, .action = true, .retry = true } },
-        .{ .row = turnRow(.mcp), .want = .{ .model = false, .bash = false, .core = false, .action = true, .retry = true } },
+        .{ .row = turnRow(.local), .want = .{ .model = false, .bash = false, .core = true, .action = true, .retry = true } },
+        .{ .row = turnRow(.mcp), .want = .{ .model = false, .bash = false, .core = true, .action = true, .retry = true } },
+        .{ .row = .{ .provider = 0, .declined = 1 }, .want = .{ .model = false, .bash = false, .core = true, .action = true, .retry = true } },
     };
     for (cases) |case| {
         lane.ready.through = lane.recorded;
