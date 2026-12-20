@@ -3179,6 +3179,10 @@ pub const Store = struct {
         return historical_domain.readPageSet(self, pages, results);
     }
 
+    pub fn runReadSet(self: *Store, set: []Queue.SetItem) void {
+        self.queue().runSet(set, Lane.driveSet);
+    }
+
     pub fn readHistoricalMessagePart(self: *Store, page: *RequestPage) !RequestPage.MessageProgress {
         return self.queue().run(readHistoricalMessagePartHeld, self.bindTo(&page.binding.session), .{page});
     }
@@ -3710,6 +3714,7 @@ pub const SettlementTrace = struct {
 };
 
 pub const AttemptBinding = attempt.AttemptBinding;
+pub const SetItem = Queue.SetItem;
 
 pub const TestingOracle = struct {
     lock: *const fn () void,

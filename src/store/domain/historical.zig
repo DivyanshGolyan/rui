@@ -43,7 +43,6 @@ const store_schema = @import("../schema.zig");
 const AttemptBinding = store_core.AttemptBinding;
 const ContentWindow = content_domain.ContentWindow;
 const Ordinary = store_core.Ordinary;
-const Queue = @import("../queue.zig").Queue;
 const accepted_resolutions = store_schema.accepted_resolutions;
 
 pub const PrefixSeal = prefix_seal.PrefixSeal;
@@ -1163,7 +1162,7 @@ pub noinline fn readPageSet(self: *Store, pages: []const *RequestPage, results: 
     comptime std.debug.assert(@sizeOf(Slot) <= 4096);
     std.debug.assert(results.len == pages.len);
     var slots: [store_core.compiled_lanes]Slot = undefined;
-    var set: [store_core.compiled_lanes]Queue.SetItem = undefined;
+    var set: [store_core.compiled_lanes]store_core.SetItem = undefined;
     var n: usize = 0;
     for (pages, results, 0..) |page, *result, at| {
         const read: *RequestPage.Read = page.read.?;
@@ -1196,7 +1195,7 @@ pub noinline fn readPageSet(self: *Store, pages: []const *RequestPage, results: 
         result.* = readPage(self, page);
     }
     if (n == 0) return;
-    self.queue().runSet(set[0..n], store_core.Lane.driveSet);
+    self.runReadSet(set[0..n]);
     for (slots[0..n], set[0..n]) |*slot, *done| {
         const page: *RequestPage = pages[slot.at];
         const answer: anyerror!RequestPage.Answer = if (done.completion.lost()) error.StoreFenced else switch (slot.unit) {
