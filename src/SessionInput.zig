@@ -133,8 +133,10 @@ pub fn insertionTarget(self: *const Self) ?Insertion {
 pub fn insertQuote(self: *Self, gpa: std.mem.Allocator, target: Insertion, body: []const u8) !Editor.KeyOutcome {
     if (!std.meta.eql(self.insertionTarget(), @as(?Insertion, target)) or body.len == 0) return .none;
     const draft = self.composition();
-    const leading = target.caret != 0 and draft.bytes[target.caret - 1] != '\n';
-    var length: usize = @intFromBool(leading);
+    const prefix = draft.bytes[0..target.caret];
+    const text = std.mem.trimEnd(u8, prefix, " \t\n");
+    const leading: usize = if (text.len == 0) 0 else 2 -| std.mem.countScalar(u8, prefix[text.len..], '\n');
+    var length = leading;
     var lines = std.mem.splitScalar(u8, body, '\n');
     while (lines.next()) |line| {
         if (line.len == 0 and lines.index == null and std.mem.endsWith(u8, body, "\n")) break;
@@ -145,7 +147,7 @@ pub fn insertQuote(self: *Self, gpa: std.mem.Allocator, target: Insertion, body:
     const markdown = try gpa.alloc(u8, length);
     defer gpa.free(markdown);
     var out = std.Io.Writer.fixed(markdown);
-    if (leading) try out.writeByte('\n');
+    try out.splatByteAll('\n', leading);
     lines.reset();
     while (lines.next()) |line| {
         if (line.len == 0 and lines.index == null and std.mem.endsWith(u8, body, "\n")) break;
@@ -1098,6 +1100,32 @@ test "a recall step lands only on the draft it began from, one at a time" {
     };
 }
 
+test "quote insertion fills only missing breaks before each selection" {
+    const gpa = std.testing.allocator;
+    const input = try gpa.create(Self);
+    defer gpa.destroy(input);
+    for ([_]struct { prefix: []const u8, gap: []const u8 }{
+        .{ .prefix = "", .gap = "" },
+        .{ .prefix = "  ", .gap = "" },
+        .{ .prefix = "\n \t", .gap = "" },
+        .{ .prefix = "text  ", .gap = "\n\n" },
+        .{ .prefix = "text\n", .gap = "\n" },
+        .{ .prefix = "text\n  ", .gap = "\n" },
+        .{ .prefix = "text\n \n", .gap = "" },
+        .{ .prefix = "text\n\n\n", .gap = "" },
+    }) |case| {
+        input.init();
+        input.editor().restore(case.prefix, case.prefix.len, null);
+        for ([_][]const u8{ "one", "two" }) |body| {
+            try std.testing.expectEqual(Editor.KeyOutcome.redraw, try input.insertQuote(gpa, input.insertionTarget().?, body));
+        }
+        const expected = try std.mem.concat(gpa, u8, &.{ case.prefix, case.gap, "> one\n\n> two\n" });
+        defer gpa.free(expected);
+        try std.testing.expectEqualStrings(expected, input.composition().bytes);
+        try std.testing.expectEqual(expected.len, input.composition().cursor);
+    }
+}
+
 test "quote insertion preserves draft banks revision and caret ownership" {
     const gpa = std.testing.allocator;
     const self = try gpa.create(Self);
@@ -1109,8 +1137,8 @@ test "quote insertion preserves draft banks revision and caret ownership" {
     const target = self.insertionTarget().?;
     const revision = self.revision;
     try std.testing.expectEqual(Editor.KeyOutcome.redraw, try self.insertQuote(gpa, target, "雪e\u{301}\n\n  indented"));
-    try std.testing.expectEqualStrings("left\n> 雪e\u{301}\n>\n>   indented\nRIGHT", self.composition().bytes);
-    try std.testing.expectEqual(@as(usize, "left\n> 雪e\u{301}\n>\n>   indented\n".len), self.composition().cursor);
+    try std.testing.expectEqualStrings("left\n\n> 雪e\u{301}\n>\n>   indented\nRIGHT", self.composition().bytes);
+    try std.testing.expectEqual(@as(usize, "left\n\n> 雪e\u{301}\n>\n>   indented\n".len), self.composition().cursor);
     try std.testing.expectEqual(revision + 1, self.revision);
     try std.testing.expectEqualStrings("loaned original", try self.message(ticket));
     const after = self.composition();
