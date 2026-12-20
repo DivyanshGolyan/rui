@@ -8,14 +8,16 @@ import sys
 import tempfile
 import unittest
 
-from host_memory import (COMPARABLE, FIXTURE_DESCRIPTORS, HEADLINE_AGENTS, HEADLINE_BUDGET, MIN_RAMP_RUNS, PER_AGENT_BUDGET,
-                         RAMP_FROM, RAMP_RUNS, RAMP_TO, Ramp, Readings, SCENARIOS, Work, raise_descriptor_limit, ramp_runs,
-                         summary, verdict)
+from host_memory import (BUSY_BUDGET, BUSY_ROW, COMPARABLE, FIXTURE_DESCRIPTORS, HEADLINE_AGENTS, HEADLINE_BUDGET,
+                         MIN_RAMP_RUNS, PER_AGENT_BUDGET, RAMP_FROM, RAMP_RUNS, RAMP_TO, RUNS, Ramp, Readings, SCENARIOS,
+                         Work, raise_descriptor_limit, ramp_runs, summary, verdict)
 
 MACHINE = {"image": "ubuntu24 20261101.1", "cpu": "Example CPU @ 2.10GHz", "kernel": "6.8.0", "glibc": "glibc 2.39"}
 BUDGET_KIB = (RAMP_TO - RAMP_FROM) * PER_AGENT_BUDGET // 1024
 BASE = 3_000
 HEADLINE_KIB = HEADLINE_BUDGET // 1024
+BUSY_KIB = BUSY_BUDGET // 1024
+BUSY_WITHIN = [10_000] * RUNS
 
 HOST_REFUSAL = ("rui: Host cannot start: descriptor soft limit 64 is below the minimum intake requirement 4,311 "
                 "(10 ordinary clients). Rui already tried raising it.")
@@ -108,11 +110,47 @@ class PerAgentVerdictTest(unittest.TestCase):
         )
         for name, ramps, passes, per_agent, fragment in cases:
             with self.subTest(case=name):
-                judged = verdict(ramps)
+                judged = verdict(ramps, BUSY_WITHIN)
                 self.assertEqual(judged.within, passes)
                 self.assertEqual(judged.per_agent, per_agent)
                 self.assertIn(fragment, judged.line)
                 self.assertTrue(judged.line.startswith("Host memory gate " + ("passed" if passes else "failed")), judged.line)
+
+
+class BusyVerdictTest(unittest.TestCase):
+    def test_ci_95_busy_verdict_over_its_whole_domain(self):
+        good = runs(3000, 3000, 3000, 3000, 3000)
+        busy_row = f"{BUSY_ROW} take "
+        cases = (
+            ("busy median well within budget", good, [10_000] * RUNS, True,
+             f"{busy_row}10,240,000 bytes, within the 12,000,000-byte busy budget."),
+            ("busy median exactly at budget", good, [BUSY_KIB] * RUNS, True,
+             f"{busy_row}11,999,232 bytes, within the 12,000,000-byte busy budget."),
+            ("busy median 1 KiB over budget fails though the waiting agents pass", good, [BUSY_KIB + 1] * RUNS, False,
+             f"{busy_row}12,000,256 bytes, past the 12,000,000-byte busy budget."),
+            ("one high busy run cannot fail a within median", good, [10_000] * 4 + [12_000] * 3, True,
+             f"{busy_row}10,240,000 bytes, within"),
+            ("one low busy run cannot pass an over-budget median", good, [12_000] * 4 + [1_000] * 3, False,
+             f"{busy_row}12,288,000 bytes, past"),
+            ("busy not measured fails and is quoted", good, "a Bash call did not print 'worked'", False,
+             f"The row for {BUSY_ROW} was not measured: a Bash call did not print 'worked'."),
+            ("busy row absent fails", good, "not run", False, f"was not measured: not run."),
+            ("failed per-agent measure fails whatever busy reads", "the model listing never held", [10_000] * RUNS,
+             False, "per-agent cost not measured: the model listing never held"),
+            ("too few ramp runs fails whatever busy reads", runs(3000), [10_000] * RUNS, False,
+             "1 of 5 ramp runs completed"),
+        )
+        for name, ramps, busy_runs, passes, fragment in cases:
+            with self.subTest(case=name):
+                judged = verdict(ramps, busy_runs)
+                self.assertEqual(judged.within, passes)
+                self.assertIn(fragment, judged.line)
+                self.assertTrue(judged.line.startswith("Host memory gate " + ("passed" if passes else "failed")), judged.line)
+
+        with self.subTest(case="a measured busy row keeps the per-agent figure in the line"):
+            judged = verdict(good, "not run")
+            self.assertIsNotNone(judged.per_agent)
+            self.assertIn(f"an agent waiting on the model costs {judged.per_agent:,} bytes", judged.line)
 
 
 class HeadlineTest(unittest.TestCase):
@@ -155,7 +193,7 @@ class CleanRampTest(unittest.TestCase):
                     self.assertIsNone(judged.per_agent)
                     self.assertIn(f"{counted} of {RAMP_RUNS} ramp runs completed", judged.line)
                 else:
-                    self.assertTrue(verdict(result, budget=10**9).within)
+                    self.assertTrue(verdict(result, BUSY_WITHIN, budget=10**9).within)
 
         shortfall_cases = (
             (FIXTURE_DESCRIPTORS, None),
@@ -201,7 +239,7 @@ class CleanRampTest(unittest.TestCase):
 
 
 class WorkTest(unittest.TestCase):
-    def test_ci_94_worked_row_counts_only_bash_that_printed(self):
+    def test_ci_94_busy_row_counts_only_bash_that_printed(self):
         def request(last):
             return {"input": [{"role": "developer", "content": [{"type": "input_text", "text": "system"}]}, last,
                               {"role": "developer", "content": [{"type": "input_text", "text": "context"}]}]}
@@ -221,7 +259,7 @@ class WorkTest(unittest.TestCase):
         )
         for name, sent, payload, answered, held, failure in cases:
             with self.subTest(case=name):
-                work = Work()
+                work = Work(Path("gate"), Path("started"))
                 answer = work(sent, 1)
                 if payload is None:
                     self.assertIsNone(answer)
@@ -239,17 +277,18 @@ class MemoryTableTest(unittest.TestCase):
     def test_ci_92_memory_table_and_exit_status_over_its_rows(self):
         version = "rui 0.70.0 (abc123)"
         ramps = runs(3000, 3000, 3000, 3000, 3000)
-        judged = verdict(ramps)
+        judged = verdict(ramps, BUSY_WITHIN)
 
         with self.subTest(case="measured ramp with every publish-only row measured"):
             readings = Readings({"Empty Host": [2188, 2184, 2192], "Model listing held at start": [10, 20],
-                                 "MCP tool listing held at start": [30, 40]}, ramps)
+                                 "MCP tool listing held at start": [30, 40], BUSY_ROW: [10000] * 7}, ramps)
             text = summary(version, MACHINE, readings, judged)
             self.assertIn(f"Measured on {version} on ubuntu24 20261101.1, Example CPU @ 2.10GHz, "
                           "kernel 6.8.0, glibc 2.39.", text)
             self.assertIn("| Empty Host | Private_Dirty | 3 | 2188 | 2184-2192 |", text)
             self.assertIn("| 100 agents waiting on the model | Private_Dirty | 5 |", text)
             self.assertIn("| 1,000 agents waiting on the model | Private_Dirty | 5 |", text)
+            self.assertIn(f"| {BUSY_ROW} | Private_Dirty | 7 | 10000 | 10000-10000 |", text)
             self.assertIn("| Model listing held at start | Anonymous | 2 | 15 | 10-20 |", text)
             self.assertIn(f"Per agent ({RAMP_FROM:,} -> {RAMP_TO:,} waiting agents, same Host): {judged.per_agent:,} bytes "
                           "median of 5", text)
@@ -268,6 +307,12 @@ class MemoryTableTest(unittest.TestCase):
             self.assertIn("| Empty Host | Private_Dirty | not measured: timed out / twice | | |", text)
             self.assertTrue(judged.within)
             self.assertTrue(text.endswith(judged.line))
+
+        with self.subTest(case="busy row follows the 1,000 agent row"):
+            self.assertEqual(SCENARIOS[1].name, BUSY_ROW)
+            readings = Readings({}, ramps)
+            text = summary(version, MACHINE, readings, judged)
+            self.assertLess(text.index("| 1,000 agents waiting on the model |"), text.index(f"| {BUSY_ROW} |"))
 
         with self.subTest(case="scenario rows have distinct names and smaps fields"):
             self.assertEqual(len({scenario.name for scenario in SCENARIOS}), len(SCENARIOS))

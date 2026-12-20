@@ -5,6 +5,7 @@ import os
 import re
 from pathlib import Path
 import resource
+import shlex
 import socket
 import ssl
 import statistics
@@ -29,13 +30,13 @@ RUNS = 7
 RAMP_RUNS = 5
 HEADLINE_AGENTS = budget("headline_agents")
 HEADLINE_BUDGET = budget("headline")
+BUSY_BUDGET = budget("busy_headline")
 PER_AGENT_BUDGET = budget("per_agent")
 RAMP_FROM, RAMP_TO = 100, HEADLINE_AGENTS
 SLOPE_AGENTS = RAMP_TO - RAMP_FROM
 MIN_RAMP_RUNS = 3
 PUBLISH_AGENTS = 100
-WORK_TURNS = 5
-WORKED_ROW = f"{PUBLISH_AGENTS:,} agents waiting after {WORK_TURNS} turns of Bash work"
+BUSY_ROW = f"{HEADLINE_AGENTS:,} agents waiting after running Bash at once"
 STEADY_READS = 3
 FIXTURE_DESCRIPTORS = RAMP_TO + 64
 COMPARABLE = ("Numbers are comparable only release to release on the same runner type; "
@@ -68,7 +69,7 @@ class Readings(NamedTuple):
     ramps: list | str
 
 
-def verdict(ramps, budget=PER_AGENT_BUDGET, headline_budget=HEADLINE_BUDGET):
+def verdict(ramps, busy="not run", budget=PER_AGENT_BUDGET, headline_budget=HEADLINE_BUDGET, busy_budget=BUSY_BUDGET):
     if isinstance(ramps, str):
         return Verdict(None, False, f"Host memory gate failed: per-agent cost not measured: {ramps}")
     if len(ramps) < MIN_RAMP_RUNS:
@@ -83,12 +84,20 @@ def verdict(ramps, budget=PER_AGENT_BUDGET, headline_budget=HEADLINE_BUDGET):
             f"and {HEADLINE_AGENTS:,} waiting agents take {total:,} bytes, "
             f"{'within' if total <= headline_budget else 'past'} the {headline_budget:,}-byte headline budget.")
     within = median * 1024 <= SLOPE_AGENTS * budget and total <= headline_budget
+    if isinstance(busy, str):
+        cost += f" The row for {BUSY_ROW} was not measured: {busy}."
+        within = False
+    else:
+        busy_total = statistics.median_high(busy) * 1024
+        cost += (f" {BUSY_ROW} take {busy_total:,} bytes, "
+                 f"{'within' if busy_total <= busy_budget else 'past'} the {busy_budget:,}-byte busy budget.")
+        within = within and busy_total <= busy_budget
     return Verdict(per_agent, within, f"Host memory gate {'passed' if within else 'failed'}: {cost}")
 
 
 SCENARIOS = (
     Scenario("Empty Host", "Private_Dirty", lambda binary, root, store: empty(binary, root, store)),
-    Scenario(WORKED_ROW, "Private_Dirty", lambda binary, root, store: worked(binary, root, store)),
+    Scenario(BUSY_ROW, "Private_Dirty", lambda binary, root, store: busy(binary, root, store)),
     Scenario("Model listing held at start", "Anonymous", lambda binary, root, store: model_listing(binary, root, store)),
     Scenario("MCP tool listing held at start", "Anonymous", lambda binary, root, store: mcp_listing(binary, root, store)),
 )
@@ -194,8 +203,10 @@ def ramp(binary, root, store) -> Iterator[Ramp]:
 
 
 class Work:
-    def __init__(self):
+    def __init__(self, gate, started):
         self.lock = threading.Lock()
+        self.gate = gate
+        self.started = started
         self.answered = 0
         self.held = 0
         self.failed = None
@@ -221,7 +232,9 @@ class Work:
             with self.lock:
                 self.held += 1
             return None
-        arguments = json.dumps({"cmd": "printf worked", "timeout_ms": None, "description": "Do work"},
+        cmd = (f"printf x >> {shlex.quote(str(self.started))}; "
+               f"read -r _ < {shlex.quote(str(self.gate))}; printf worked")
+        arguments = json.dumps({"cmd": cmd, "timeout_ms": None, "description": "Do work"},
                                separators=(",", ":"))
         return model_fixture.sse_tool_calls(f"call-{stream_id}", [("bash", f"call-{stream_id}", arguments)])
 
@@ -235,27 +248,41 @@ def send_all(ready, store, sessions, label):
 
 
 @contextlib.contextmanager
-def worked(binary, root, store):
+def busy(binary, root, store):
     import h2_fixture
-    work = Work()
-    endpoint = h2_fixture.Endpoint(h2_tls(root), PUBLISH_AGENTS, script=work)
-    threading.Thread(target=endpoint.serve_forever, daemon=True).start()
-    with served(endpoint, codex_args(binary, root, store, endpoint, PUBLISH_AGENTS),
-                required_fields={"execution": "enabled"}) as (host, ready):
-        configuration = {**h2_fixture.codex_wait_configuration(root), "permissionMode": "bypass"}
-        sessions = []
-        for index in range(PUBLISH_AGENTS):
-            configured = h2_fixture.closed_host_request(ready["socket"], store, "configure", key=f"c{index}",
-                                                        session="", configuration=configuration)
-            assert configured["answer"]["status"] == "accepted", configured
-            sessions.append(configured["answer"]["session"])
-        for turn in range(WORK_TURNS):
-            send_all(ready, store, sessions, f"work{turn}")
-            done = (turn + 1) * PUBLISH_AGENTS
-            host_process.wait_for(lambda: work.reached(done, "answered"), f"turn {turn + 1} answered for every agent", timeout=120)
-        send_all(ready, store, sessions, "wait")
-        host_process.wait_for(lambda: work.reached(PUBLISH_AGENTS, "held"), f"{PUBLISH_AGENTS} model requests held open", timeout=120)
-        yield host.pid
+    shortfall = fixture_shortfall(raise_descriptor_limit())
+    if shortfall:
+        raise RuntimeError(shortfall)
+    gate, started = root / f"{store.name}.gate", root / f"{store.name}.started"
+    os.mkfifo(gate)
+    writer = os.open(gate, os.O_RDWR)
+    work = Work(gate, started)
+    try:
+        endpoint = h2_fixture.Endpoint(h2_tls(root), HEADLINE_AGENTS, script=work)
+        threading.Thread(target=endpoint.serve_forever, daemon=True).start()
+        with served(endpoint, codex_args(binary, root, store, endpoint, HEADLINE_AGENTS),
+                    required_fields={"execution": "enabled"}) as (host, ready):
+            configuration = {**h2_fixture.codex_wait_configuration(root), "permissionMode": "bypass"}
+            sessions = []
+            for index in range(HEADLINE_AGENTS):
+                configured = h2_fixture.closed_host_request(ready["socket"], store, "configure", key=f"c{index}",
+                                                            session="", configuration=configuration)
+                assert configured["answer"]["status"] == "accepted", configured
+                sessions.append(configured["answer"]["session"])
+            send_all(ready, store, sessions, "work0")
+            host_process.wait_for(lambda: started.exists() and started.stat().st_size >= HEADLINE_AGENTS,
+                                  f"{HEADLINE_AGENTS} Bash calls running at once", timeout=120)
+            os.close(writer)
+            writer = None
+            host_process.wait_for(lambda: work.reached(HEADLINE_AGENTS, "answered"),
+                                  f"{HEADLINE_AGENTS} Bash calls answered", timeout=120)
+            send_all(ready, store, sessions, "wait")
+            host_process.wait_for(lambda: work.reached(HEADLINE_AGENTS, "held"),
+                                  f"{HEADLINE_AGENTS} model requests held open", timeout=120)
+            yield host.pid
+    finally:
+        if writer is not None:
+            os.close(writer)
 
 
 @contextlib.contextmanager
@@ -425,7 +452,7 @@ def main():
         machine = runner()
         host_process.enter()
         readings = measure(binary)
-        judged = verdict(readings.ramps)
+        judged = verdict(readings.ramps, readings.rows.get(BUSY_ROW, "not run"))
         text = summary(version, machine, readings, judged)
     except (Exception, SystemExit) as error:
         why = reason(error)
