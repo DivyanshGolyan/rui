@@ -50,7 +50,7 @@ func TestDueAt(t *testing.T) {
 
 func TestRunFixedPlan(t *testing.T) {
 	dir := t.TempDir()
-	planDir := writePlan(t, dir, 3, 2)
+	planDir := writePlan(t, dir, 3, 2, testSleep)
 	prof := writeProfile(t, dir)
 	out := filepath.Join(dir, "out")
 	s := startSession(t, "--plan", planDir, "--harness", prof, "--out", out, "--cpus", "2")
@@ -103,15 +103,16 @@ func TestRunFixedPlan(t *testing.T) {
 func TestRunFailures(t *testing.T) {
 	cases := []struct {
 		name, fault, reason string
+		toolSleep           time.Duration
 	}{
-		{"wrong-id", "wrong-id", "tool result missing"},
-		{"early", "early", "tool result too early"},
-		{"reject", "reject", "submit rejected"},
+		{"wrong-id", "wrong-id", "tool result missing", testSleep},
+		{"early", "early", "tool result too early", time.Minute},
+		{"reject", "reject", "submit rejected", testSleep},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			planDir := writePlan(t, dir, 3, 1)
+			planDir := writePlan(t, dir, 3, 1, tc.toolSleep)
 			prof := writeProfile(t, dir)
 			out := filepath.Join(dir, "out")
 			s := startSession(t, "--plan", planDir, "--harness", prof, "--out", out, "--cpus", "2")
@@ -133,7 +134,7 @@ func TestRunFailures(t *testing.T) {
 
 func TestRunStdinClosedBeforeSeal(t *testing.T) {
 	dir := t.TempDir()
-	planDir := writePlan(t, dir, 3, 1)
+	planDir := writePlan(t, dir, 3, 1, testSleep)
 	prof := writeProfile(t, dir)
 	out := filepath.Join(dir, "out")
 	s := startSession(t, "--plan", planDir, "--harness", prof, "--out", out, "--cpus", "2")
@@ -149,7 +150,7 @@ func TestRunStdinClosedBeforeSeal(t *testing.T) {
 	}
 }
 
-func writePlan(t *testing.T, dir string, agents, turns int) string {
+func writePlan(t *testing.T, dir string, agents, turns int, toolSleep time.Duration) string {
 	t.Helper()
 	planDir := filepath.Join(dir, "plan")
 	if err := os.MkdirAll(planDir, 0o755); err != nil {
@@ -172,7 +173,7 @@ func writePlan(t *testing.T, dir string, agents, turns int) string {
 					row["prompt"] = fmt.Sprintf("agent %d turn %d", a, turn)
 					row["action"] = map[string]any{
 						"kind": "shell", "command": "sleep 0.01 && printf ok", "description": "d",
-						"sleep_ns": int64(testSleep), "output_bytes": 2,
+						"sleep_ns": int64(toolSleep), "output_bytes": 2,
 					}
 				}
 				if turn == 0 && call == 0 {

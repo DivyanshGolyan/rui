@@ -87,6 +87,9 @@ func readReply(r io.Reader) (*call, error) {
 			if !completed {
 				return nil, errors.New("stream ended without response.completed")
 			}
+			if _, err := io.Copy(io.Discard, r); err != nil {
+				return nil, fmt.Errorf("read stream: %w", err)
+			}
 			return reply, nil
 		}
 		var ev streamEvent

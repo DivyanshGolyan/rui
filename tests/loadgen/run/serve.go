@@ -120,7 +120,7 @@ func (d *driver) stream(ctx context.Context, w http.ResponseWriter, id string, s
 			return core.Lost{ResponseID: id, Reason: lostReason(ctx, err)}
 		}
 		t.ReplyBytes += len(buf)
-		if err := rc.Flush(); err != nil {
+		if err := rc.Flush(); err != nil && end < n {
 			return core.Lost{ResponseID: id, Reason: lostReason(ctx, err)}
 		}
 		done := clock.Now()

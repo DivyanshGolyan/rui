@@ -141,12 +141,14 @@ type agent struct {
 
 type reply struct {
 	id       string
+	seq      int
 	agent    int
 	turn     int
 	call     int
 	isTool   bool
 	tool     Tool
 	sleepNs  int64
+	sentNs   int64
 	argsSeen bool
 	argsAt   int64
 }
@@ -376,7 +378,7 @@ func (m *Machine) startReply(i int, now int64) {
 func (m *Machine) sendReply(i int, s Step, cutoff bool, now int64) {
 	a := &m.agents[i]
 	m.replies++
-	r := &reply{id: fmt.Sprintf("r%d", m.replies), agent: i, turn: a.turn, call: a.call}
+	r := &reply{id: fmt.Sprintf("r%d", m.replies), seq: m.replies, agent: i, turn: a.turn, call: a.call, sentNs: now}
 	eff := Reply{Agent: i, Turn: a.turn, Call: a.call, ResponseID: r.id, Step: s, Cutoff: cutoff}
 	if s.Action != nil {
 		tool, ok := m.tool(s.Action.Kind)
@@ -442,6 +444,7 @@ func (m *Machine) onSent(e Sent) {
 		if a.owedTool == r {
 			m.setState(r.agent, stResultDue, e.Now)
 		}
+		m.checkDrained(e.Now)
 		return
 	}
 	a.answered = true
@@ -491,15 +494,30 @@ func (m *Machine) onTick(e Tick) {
 			return
 		}
 	}
-	if m.hdr.Mode == "timed" && m.open > 0 && e.Now > m.endNs+m.hdr.DrainNs {
-		m.failNone("drain", "drain deadline")
+	if r := m.overdueReply(e.Now); r != nil {
+		m.failReply(r, "deadline", "deadline: reply "+r.id+" not sent")
 		return
 	}
-	m.checkDrained(e.Now)
+	if m.hdr.Mode == "timed" && m.open > 0 && e.Now > m.endNs+m.hdr.DrainNs {
+		m.failNone("drain", "drain deadline")
+	}
+}
+
+func (m *Machine) overdueReply(now int64) *reply {
+	var oldest *reply
+	for _, r := range m.inflight {
+		if m.agents[r.agent].state != stDone || now-r.sentNs <= m.hdr.TurnTimeoutNs {
+			continue
+		}
+		if oldest == nil || r.seq < oldest.seq {
+			oldest = r
+		}
+	}
+	return oldest
 }
 
 func (m *Machine) checkDrained(now int64) {
-	if m.open == 0 && !m.drained {
+	if m.open == 0 && len(m.inflight) == 0 && !m.drained {
 		m.drained = true
 		m.emit(Drained{At: now})
 	}

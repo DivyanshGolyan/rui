@@ -2,11 +2,32 @@ package null
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"strings"
 	"testing"
 
 	"rui/tests/loadgen/codec/responses"
 )
+
+type eofReader struct {
+	r   io.Reader
+	eof bool
+}
+
+func (e *eofReader) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err == io.EOF {
+		e.eof = true
+	}
+	return n, err
+}
+
+type failReader struct{}
+
+func (failReader) Read([]byte) (int, error) {
+	return 0, errors.New("boom")
+}
 
 const (
 	bashCall = `{"type":"function_call","name":"Bash","call_id":"r1-call","arguments":"{\"cmd\":\"true\"}"}`
@@ -61,6 +82,42 @@ func TestReadReply(t *testing.T) {
 			}
 			if (got == nil) != (tc.want == nil) || (got != nil && *got != *tc.want) {
 				t.Fatalf("call %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestReadReplyDrainsBody(t *testing.T) {
+	body := sse(completed(bashCall), doneLine, `data: {"type":"response.output_text.done"}`)
+	r := &eofReader{r: strings.NewReader(body)}
+	got, err := readReply(r)
+	if err != nil {
+		t.Fatalf("error %v", err)
+	}
+	if got == nil || got.CallID != "r1-call" {
+		t.Fatalf("call %+v, want r1-call", got)
+	}
+	if !r.eof {
+		t.Fatal("readReply returned before the body reached EOF")
+	}
+}
+
+func TestReadReplyReadError(t *testing.T) {
+	tests := []struct {
+		name string
+		r    io.Reader
+	}{
+		{name: "after DONE", r: io.MultiReader(strings.NewReader(sse(completed(textItem), doneLine)), failReader{})},
+		{name: "before DONE", r: io.MultiReader(strings.NewReader(sse(completed(textItem))), failReader{})},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := readReply(tc.r)
+			if err == nil || !strings.Contains(err.Error(), "read stream: boom") {
+				t.Fatalf("error %v, want read stream error", err)
+			}
+			if got != nil {
+				t.Fatalf("call %+v returned with error", got)
 			}
 		})
 	}

@@ -134,6 +134,46 @@ func TestMachineFollowUpAfterArgsBeforeSent(t *testing.T) {
 	))
 }
 
+func answerBeforeToolSent() []stepCase {
+	return append(oneAgentStart(),
+		stepCase{"accepted", Accepted{Agent: 0, Turn: 0, Now: 1010}, nil},
+		stepCase{"first request", req("go", 1020), []Effect{firstReply("r1", 0)}},
+		stepCase{"arguments", ArgsWriting{ResponseID: "r1", Now: 1030}, nil},
+		stepCase{"follow-up before tool sent", req("go", 1040, res("r1-call", "Exit code: 0.")), []Effect{
+			Proof{ResponseID: "r1", State: "verified"},
+			Reply{Agent: 0, Turn: 0, Call: 1, ResponseID: "r2", Step: row(0, 0, 1, 0, "", nil)},
+		}},
+		stepCase{"final answer sent first", Sent{ResponseID: "r2", Now: 1050}, nil},
+	)
+}
+
+func TestMachineFinalAnswerBeforeToolReply(t *testing.T) {
+	tests := []struct {
+		name  string
+		steps []stepCase
+	}{
+		{"tool sent later drains", append(answerBeforeToolSent(),
+			stepCase{"tool reply sent", Sent{ResponseID: "r1", Now: 1060}, []Effect{Drained{At: 1060}}},
+			stepCase{"tick", Tick{Now: 1070}, nil},
+		)},
+		{"tool lost fails, never drains", append(answerBeforeToolSent(),
+			stepCase{"tool reply lost", Lost{ResponseID: "r1", Reason: "connection reset"}, failed(Failure{
+				Phase: "reply", Agent: 0, HasAgent: true, ResponseID: "r1", State: "Done", Reason: "reply lost: connection reset"})},
+			stepCase{"later sent", Sent{ResponseID: "r1", Now: 1060}, nil},
+		)},
+		{"tool never sent hits deadline", append(answerBeforeToolSent(),
+			stepCase{"within timeout", Tick{Now: 1520}, nil},
+			stepCase{"past timeout", Tick{Now: 1521}, failed(Failure{
+				Phase: "deadline", Agent: 0, HasAgent: true, ResponseID: "r1", State: "Done", Reason: "deadline: reply r1 not sent"})},
+		)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runScript(t, NewMachine(oneTool(shellAct("ls", 0)), testProfile), tt.steps)
+		})
+	}
+}
+
 func TestMachineAcceptedAfterFirstRequest(t *testing.T) {
 	plan := fixedPlan([]Step{row(0, 0, 0, 0, "go", nil)})
 	m := NewMachine(plan, testProfile)
