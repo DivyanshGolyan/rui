@@ -875,7 +875,7 @@ fn planHeldWritesCarryTheSurvey(case: *store_testing.Case) !void {
     const sent = queries.* - before;
     const kept = try storage.dispatchWork(false, capacity);
     try std.testing.expectEqual(before + sent, queries.*);
-    storage.identities().survey.kept = .none;
+    storage.testingLane().survey.kept = .none;
     try std.testing.expectEqual(try storage.dispatchWork(false, capacity), kept);
     try storage.closeGroup();
     try std.testing.expect(!storage.isFenced());
@@ -3291,7 +3291,7 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     try std.testing.expect(try replies.keep(storage.tryAdmitNextModelRetry(ActiveOperationFilter.empty(), .{}, null)) == null);
     try meter.stop(.admitRetries);
     storage.testingLane().ready.distrust();
-    storage.identities().survey.kept = .none;
+    storage.testingLane().survey.kept = .none;
     meter.start();
     _ = try replies.keep(storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true }));
     try meter.stop(.dispatchWork);

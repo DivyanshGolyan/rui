@@ -1,4 +1,5 @@
 const store_slice = @import("../store_slice.zig");
+const lane_turns = @import("lane_turns.zig");
 const std = @import("std");
 const mail_ready = @import("mail_ready.zig");
 const stderr = @import("../stderr.zig");
@@ -980,7 +981,7 @@ pub const Store = struct {
     }
 
     fn invalidateReadiness(lane: *Lane) void {
-        lane.host.identities().survey.kept = .none;
+        lane.survey.kept = .none;
         lane.shard.forgetEmptyMail();
         lane.ready.distrust();
     }
@@ -1920,22 +1921,75 @@ pub const Store = struct {
         }
         errdefer preparation.deinit();
         if (faults.admission_timing) |timing| timing.requested_ns = Faults.AdmissionTiming.now(self.io);
-        while (true) switch (try self.queue().writeWithCompletion(admitModelsWatched, self.modelLane(work), .{ admission_kind, faults, start, preparation, batch, work }, &completion)) {
-            .done => |n| {
-                if (n != 0 or batch.out.len == 1 or work.select.skip != null or !preparation.pending()) return n;
-                work = .{ .select = .{ .skip = preparation.owner() } };
-            },
-            .next => |next| {
-                if (work == .freeze and self.queue().defers()) try self.settle();
-                work = next;
-            },
-        };
+        while (true) {
+            const lane = try self.modelLane(work);
+            switch (try self.queue().writeWithCompletion(admitModelsWatched, lane, .{ admission_kind, faults, start, preparation, batch, work }, &completion)) {
+                .done => |n| {
+                    if (n != 0) try self.markTurnServed(lane);
+                    if (n != 0 or batch.out.len == 1 or work.select.skip != null or !preparation.pending()) return n;
+                    work = .{ .select = .{ .skip = preparation.owner() } };
+                },
+                .next => |next| {
+                    if (work == .freeze and self.queue().defers()) try self.settle();
+                    work = next;
+                },
+            }
+        }
     }
 
-    fn modelLane(self: *Store, work: model_admission_domain.AdmitModel.Work) *Lane {
+    fn modelLane(self: *Store, work: model_admission_domain.AdmitModel.Work) error{StoreFenced}!*Lane {
         if (work == .freeze) return self.bindTo(&work.freeze.session);
         if (work.select.target) |target| return self.bindTo(&target);
-        return self.bind();
+        return try self.pickTurn(.model);
+    }
+
+    pub const TurnRequest = enum { model, bash, core, action, retry };
+    pub const TurnOrder = struct { lanes: [store_slice.max_count]u8 = undefined, len: u8 = 0 };
+
+    fn turnLane(self: *Store, request: TurnRequest) *Lane {
+        const owned_lanes = self.lanes();
+        if (owned_lanes.len == 1) return self.bind();
+        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
+        var has_work: [store_slice.max_count]bool = undefined;
+        for (owned_lanes, has_work[0..owned_lanes.len]) |*lane, *work| work.* = lane.eligible(request);
+        const index = owned.turns.next(has_work[0..owned_lanes.len]) orelse return self.bind();
+        return &owned_lanes[index];
+    }
+
+    fn turnOrderHeld(lane: *Lane, request: TurnRequest) error{}!TurnOrder {
+        const owned_lanes = lane.host.lanes();
+        const owned: *OutOfLine = @fieldParentPtr("ring", lane.host.changes);
+        var has_work: [store_slice.max_count]bool = undefined;
+        for (owned_lanes, has_work[0..owned_lanes.len]) |*other, *work| work.* = other.eligible(request);
+        var order: TurnOrder = .{};
+        const indices = owned.turns.order(has_work[0..owned_lanes.len], &order.lanes);
+        order.len = @intCast(indices.len);
+        return order;
+    }
+
+    fn turnServed(self: *Store, lane: *Lane) void {
+        const count = self.lanes().len;
+        if (count == 1) return;
+        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
+        owned.turns.served(lane.index, @intCast(count));
+    }
+
+    fn pickTurn(self: *Store, request: TurnRequest) error{StoreFenced}!*Lane {
+        if (self.lanes().len == 1) return self.bind();
+        return self.queue().run(pickTurnHeld, self.bind(), .{request});
+    }
+
+    fn pickTurnHeld(lane: *Lane, request: TurnRequest) error{}!*Lane {
+        return lane.host.turnLane(request);
+    }
+
+    fn markTurnServed(self: *Store, lane: *Lane) error{StoreFenced}!void {
+        if (self.lanes().len == 1) return;
+        return self.queue().run(markTurnServedHeld, lane, .{});
+    }
+
+    fn markTurnServedHeld(lane: *Lane) error{}!void {
+        lane.host.turnServed(lane);
     }
 
     pub fn advancePartsPressure(self: *Store, read: *model_admission_domain.PartsPressure.Read) !bool {
@@ -1983,7 +2037,7 @@ pub const Store = struct {
     pub fn admitModelPassForTesting(self: *Store, admission_kind: ModelAdmissionKind, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
         comptime std.debug.assert(@import("builtin").is_test);
         var batch: ModelAdmissions = .{ .out = out };
-        return self.queue().write(admitModelsWatched, self.modelLane(work), .{ admission_kind, Faults{}, null, preparation, &batch, work });
+        return self.queue().write(admitModelsWatched, try self.modelLane(work), .{ admission_kind, Faults{}, null, preparation, &batch, work });
     }
 
     fn admitModelsHeld(lane: *Lane, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, batch: *ModelAdmissions, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
@@ -2130,9 +2184,15 @@ pub const Store = struct {
         defer admissions.chosen = null;
         while (true) {
             admissions.routed = null;
-            const lane = if (admissions.chosen) |pick| self.bindTo(&pick.session) else self.bind();
+            const lane = if (admissions.chosen) |pick| self.bindTo(&pick.session) else try self.pickTurn(.bash);
             try self.queue().write(admitBashWatched, lane, .{ capacity, timeout_ms, faults, admissions });
-            const next = admissions.routed orelse return;
+            const next = admissions.routed orelse {
+                for (admissions.answered()) |answer| if ((answer catch null) != null) {
+                    try self.markTurnServed(lane);
+                    break;
+                };
+                return;
+            };
             admissions.chosen = next;
         }
     }
@@ -2590,17 +2650,23 @@ pub const Store = struct {
     }
 
     pub fn dispatchWork(self: *Store, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
-        return self.queue().run(dispatchWorkHeld, self.bind(), .{ paused, capacity });
+        return self.queue().run(surveyLanesHeld, self.bind(), .{ paused, capacity });
+    }
+
+    fn surveyLanesHeld(lane: *Lane, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
+        var work = DispatchWork{ .core = false, .mcp = false, .bash = false, .message = false, .tool_continuation = false, .retry = false, .retry_waiting = false };
+        for (lane.host.lanes()) |*each| work = work.merge(try dispatchWorkHeld(each, paused, capacity));
+        return work;
     }
 
     fn dispatchWorkHeld(lane: *Lane, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
         const self = lane.host;
         defer lane.ready.arrive();
-        const survey = self.identities().survey;
+        const survey = lane.survey;
         const asked: @FieldType(Survey, "asked") = if (paused) .paused else .running;
-        self.identities().survey.kept = .none;
-        self.identities().survey.asked = asked;
-        self.identities().survey.capacity = capacity;
+        lane.survey.kept = .none;
+        lane.survey.asked = asked;
+        lane.survey.capacity = capacity;
         if (survey.answers(asked, capacity, self.isFenced())) |work| return work;
         const entry = try enter(lane, .none);
         defer entry.release();
@@ -2654,7 +2720,16 @@ pub const Store = struct {
     }
 
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
-        return self.queue().run(nextCoreWorkHeld, self.bind(), .{capacity});
+        if (self.lanes().len == 1) return self.queue().run(nextCoreWorkHeld, self.bind(), .{capacity});
+        const order = try self.queue().run(turnOrderHeld, self.bind(), .{TurnRequest.core});
+        for (order.lanes[0..order.len]) |index| {
+            const lane = &self.lanes()[index];
+            if (try self.queue().run(nextCoreWorkHeld, lane, .{capacity})) |work| {
+                try self.markTurnServed(lane);
+                return work;
+            }
+        }
+        return null;
     }
 
     fn nextCoreWorkHeld(lane: *Lane, capacity: action_domain.Capacity) !?CoreWork {
@@ -2797,7 +2872,17 @@ pub const Store = struct {
 
     pub fn nextAction(self: *Store, comptime runner: tool_record.Runner, capacity: action_domain.Capacity) !?ReadyAction {
         if (runner != .bash and runner != .mcp and runner != .read_image and runner != .github_pr_watch and runner != .timer) @compileError("only Action runners can select Actions");
-        return self.queue().run(nextActionHeld, self.bind(), .{ runner, capacity });
+        if (self.lanes().len == 1) return self.queue().run(nextActionHeld, self.bind(), .{ runner, capacity });
+        const request: TurnRequest = if (runner == .bash) .bash else .action;
+        const order = try self.queue().run(turnOrderHeld, self.bind(), .{request});
+        for (order.lanes[0..order.len]) |index| {
+            const lane = &self.lanes()[index];
+            if (try self.queue().run(nextActionHeld, lane, .{ runner, capacity })) |selected| {
+                try self.markTurnServed(lane);
+                return selected;
+            }
+        }
+        return null;
     }
     fn nextActionHeld(lane: *Lane, runner: tool_record.Runner, capacity: action_domain.Capacity) !?ReadyAction {
         const entry = try enter(lane, .none);
@@ -3036,6 +3121,10 @@ pub const Store = struct {
 
     pub fn controlGeneration(self: *const Store) u64 {
         return @as(*OutOfLine, @fieldParentPtr("ring", self.changes)).control_generation.load(.acquire);
+    }
+
+    pub fn stagedWrites(self: *const Store) u64 {
+        return @as(*OutOfLine, @fieldParentPtr("ring", self.changes)).staged_writes.load(.acquire);
     }
 
     fn controlCommitted(self: *Store) void {
@@ -3540,6 +3629,7 @@ pub const Lane = struct {
     recorded: u64 = 0,
     loss: LaneLoss = .{},
     outbox: change_ring.Outbox = .{},
+    survey: Survey = .{},
     staged: u64 = 0,
     const batch: Queue.Batch = .{ .start = startBatch, .finish = finishBatch, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .settle = settleBatch };
 
@@ -3547,6 +3637,16 @@ pub const Lane = struct {
         _ = lane.host.lockChanges();
         defer lane.host.unlockChanges();
         return lane.ready.current(lane.recorded);
+    }
+
+    pub fn eligible(lane: *const Lane, request: Store.TurnRequest) bool {
+        if (!lane.ready.trusted() or !lane.current()) return true;
+        return switch (request) {
+            .model => lane.ready.modelsReady() != 0,
+            .bash => lane.ready.actionsReady(.bash) != 0,
+            .core, .action => lane.ready.coreWorkReady(),
+            .retry => true,
+        };
     }
 
     pub fn homes(lane: *const Lane, ref: *const change_ring.Id) bool {
@@ -3790,6 +3890,7 @@ const OutOfLine = struct {
     ids: HostValues,
     tools: HostTools,
     control_generation: std.atomic.Value(u64),
+    staged_writes: std.atomic.Value(u64) = .init(0),
     commit_wake: std.atomic.Value(?*std.Io.Event),
     commit_subscriber: std.atomic.Value(?*const CommitSubscriber),
     settled_generation: std.atomic.Value(u64),
@@ -3798,6 +3899,7 @@ const OutOfLine = struct {
     served: provider_route.Served,
     pauses: connection_pause.Pauses,
     gate: connection_pause.Gate,
+    turns: lane_turns.Cursor = .{},
 };
 
 const HostLoss = struct {
@@ -3873,11 +3975,13 @@ fn createRing() error{OutOfMemory}!*Guarded(change_ring.Ring) {
     owned.pump = .{ .pairs = .init(@intCast(owned.lanes.len)) };
     owned.model_timings = .{};
     owned.control_generation = .init(0);
+    owned.staged_writes = .init(0);
     owned.commit_wake = .init(null);
     owned.commit_subscriber = .init(null);
     owned.settled_generation = .init(0);
     owned.loss = .{};
     owned.served = .{};
+    owned.turns = .{};
     if (@import("builtin").is_test) owned.testing_access_passes = 0;
     owned.ring.mutex = .init;
     const ring: *change_ring.Ring = &owned.ring.under_lock;
@@ -4048,9 +4152,10 @@ pub const Entry = struct {
             if (@import("builtin").is_test) if (untouchedForTesting(self.lane)) |id|
                 std.debug.panic("rows of Session {s} changed, but the entry point that changed them did not touch it", .{&id});
             self.lane.staged += 1;
+            _ = @as(*OutOfLine, @fieldParentPtr("ring", store.changes)).staged_writes.fetchAdd(1, .release);
             self.lane.outbox.stage(&self.lane.shard.touched, self.lane.staged);
             if (metrics_enabled and self.lane.engine == .mysql) self.lane.engine.mysql.noteHomes(&self.lane.shard.touched);
-            store.identities().survey.kept = if (store.identities().survey.kept == .fresh) .ready else .none;
+            self.lane.survey.kept = if (self.lane.survey.kept == .fresh) .ready else .none;
             if (!self.lane.ready.acceptLocal(&self.lane.shard.touched)) self.lane.ready.hold();
             if (write_batch.confirmed(self.lane.shard.batch)) self.lane.publish();
         }
@@ -4367,7 +4472,6 @@ pub const GroupCommit = struct {
     fn receive(closing: *GroupCommit) EngineFailure!void {
         defer closing.survey.deinit();
         const lane = closing.executor.lane;
-        const store = lane.host;
         if (closing.executor.failure == null) lane.engine.receivePass() catch |err| {
             closing.executor.failure = err;
         };
@@ -4379,7 +4483,7 @@ pub const GroupCommit = struct {
         };
         closing.survey.complete(closing.executor.failure != null, closing.executor.follow);
         if (closing.executor.failure) |err| return err;
-        if (store.identities().survey.kept == .fresh) store.identities().survey.kept = .ready;
+        if (lane.survey.kept == .fresh) lane.survey.kept = .ready;
     }
 };
 
@@ -4414,7 +4518,7 @@ pub const SurveyPass = struct {
 
     pub fn prepare(pass: *SurveyPass, lane: *Lane, committed: ?*const rsql.HeadsRead, follow: anytype) void {
         const store = lane.host;
-        const kept = &store.identities().survey;
+        const kept = &lane.survey;
         const surveyed = kept.asked != .never;
         pass.* = .{
             .lane = lane,
@@ -4450,7 +4554,7 @@ pub const SurveyPass = struct {
     pub fn complete(pass: *SurveyPass, writer_failed: bool, follow: anytype) void {
         if (pass.carried != .carried) return;
         const self = pass.lane.host;
-        const kept = &self.identities().survey;
+        const kept = &pass.lane.survey;
         const ready = &pass.lane.ready;
         if (writer_failed) return ready.distrust();
         if (pass.reads.failure) |err| {
@@ -4638,7 +4742,6 @@ pub const HostTools = struct {
 
 const HostValues = struct {
     next: std.EnumArray(Identity, u64),
-    survey: Survey = .{},
     app_call_waits: std.atomic.Value(u64) = .init(1),
 };
 
@@ -4778,6 +4881,87 @@ test "a ticket is decided by its own lane's syncer, so equal serials on two lane
         first.landGroup(first.capture(), null);
         try std.testing.expectEqual(TicketState.durable, ticketStateIn(&syncers, first_ticket, false, null));
         try std.testing.expectEqual(TicketState.redone, ticketStateIn(&syncers, second_ticket, false, null));
+    }
+}
+
+const TurnWant = struct {
+    model: bool,
+    bash: bool,
+    core: bool,
+    action: bool,
+    retry: bool,
+
+    fn expect(want: TurnWant, lane: *const Lane) !void {
+        try std.testing.expectEqual(want.model, lane.eligible(.model));
+        try std.testing.expectEqual(want.bash, lane.eligible(.bash));
+        try std.testing.expectEqual(want.core, lane.eligible(.core));
+        try std.testing.expectEqual(want.action, lane.eligible(.action));
+        try std.testing.expectEqual(want.retry, lane.eligible(.retry));
+    }
+};
+
+fn turnRow(kind: ?ready_set.Lane) ready_set.Readiness {
+    var actions: std.enums.EnumArray(ready_set.Lane, ?ready_set.Action) = .initFill(null);
+    if (kind) |lane| actions.set(lane, .{ .key = 1, .gone = false });
+    return .{ .provider = 0, .actions = actions };
+}
+
+test "L1 W2a eligible answers each request from a trusted and current lane's ready set" {
+    var storage: Store = undefined;
+    try storage.initKindForTesting(std.testing.io, .sqlite);
+    defer storage.deinitKindForTesting();
+    const lane = storage.bind();
+    const session: change_ring.Id = "w2aone".*;
+    const cases = [_]struct { row: ?ready_set.Readiness, want: TurnWant }{
+        .{ .row = null, .want = .{ .model = false, .bash = false, .core = false, .action = false, .retry = true } },
+        .{ .row = .{ .provider = 0, .message = 1 }, .want = .{ .model = true, .bash = false, .core = false, .action = false, .retry = true } },
+        .{ .row = turnRow(.bash), .want = .{ .model = false, .bash = true, .core = false, .action = false, .retry = true } },
+        .{ .row = turnRow(.core), .want = .{ .model = false, .bash = false, .core = true, .action = true, .retry = true } },
+        .{ .row = turnRow(.local), .want = .{ .model = false, .bash = false, .core = true, .action = true, .retry = true } },
+        .{ .row = turnRow(.mcp), .want = .{ .model = false, .bash = false, .core = true, .action = true, .retry = true } },
+        .{ .row = .{ .provider = 0, .declined = 1 }, .want = .{ .model = false, .bash = false, .core = true, .action = true, .retry = true } },
+    };
+    for (cases) |case| {
+        lane.ready.through = lane.recorded;
+        defer lane.ready.deinit();
+        if (case.row) |row| try lane.ready.set.apply(std.testing.allocator, session, row);
+        try case.want.expect(lane);
+    }
+}
+
+test "L1 W2a an untrusted or stale lane is eligible for every request" {
+    var storage: Store = undefined;
+    try storage.initKindForTesting(std.testing.io, .sqlite);
+    defer storage.deinitKindForTesting();
+    const lane = storage.bind();
+    defer lane.ready.deinit();
+    const session: change_ring.Id = "w2atwo".*;
+    const all: TurnWant = .{ .model = true, .bash = true, .core = true, .action = true, .retry = true };
+    try lane.ready.set.apply(std.testing.allocator, session, turnRow(.bash));
+    try all.expect(lane);
+    lane.ready.through = lane.recorded;
+    lane.ready.held = true;
+    try all.expect(lane);
+    lane.ready.held = false;
+    lane.ready.through = lane.recorded + 1;
+    try all.expect(lane);
+}
+
+test "L1 W2a at one lane turnLane is always the bound lane whatever the ready sets hold" {
+    var storage: Store = undefined;
+    try storage.initKindForTesting(std.testing.io, .sqlite);
+    defer storage.deinitKindForTesting();
+    const lane = storage.bind();
+    const session: change_ring.Id = "w2athr".*;
+    const rows = [_]?ready_set.Readiness{ null, turnRow(.bash), turnRow(.core) };
+    for (rows) |row| {
+        lane.ready.through = lane.recorded;
+        defer lane.ready.deinit();
+        if (row) |ready| try lane.ready.set.apply(std.testing.allocator, session, ready);
+        for (std.enums.values(Store.TurnRequest)) |request| {
+            try std.testing.expectEqual(lane, storage.turnLane(request));
+            storage.turnServed(lane);
+        }
     }
 }
 

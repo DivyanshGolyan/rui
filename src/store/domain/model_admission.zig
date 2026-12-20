@@ -2351,7 +2351,36 @@ pub const DispatchWork = struct {
     retry_waiting: bool,
 
     pub const unknown: DispatchWork = .{ .core = true, .mcp = true, .bash = true, .message = true, .tool_continuation = true, .retry = true, .retry_waiting = true };
+
+    pub fn merge(self: DispatchWork, other: DispatchWork) DispatchWork {
+        return .{
+            .core = self.core or other.core,
+            .mcp = self.mcp or other.mcp,
+            .bash = self.bash or other.bash,
+            .message = self.message or other.message,
+            .tool_continuation = self.tool_continuation or other.tool_continuation,
+            .retry = self.retry or other.retry,
+            .retry_waiting = self.retry_waiting or other.retry_waiting,
+        };
+    }
 };
+
+test "L1 S4a dispatch answers merge by ORing each field, and all-false is the identity" {
+    const none: DispatchWork = DispatchWork{ .core = false, .mcp = false, .bash = false, .message = false, .tool_continuation = false, .retry = false, .retry_waiting = false };
+    try std.testing.expectEqual(none, none.merge(none));
+    try std.testing.expectEqual(DispatchWork.unknown, DispatchWork.unknown.merge(none));
+    try std.testing.expectEqual(DispatchWork.unknown, none.merge(DispatchWork.unknown));
+    var folded = none;
+    inline for (@typeInfo(DispatchWork).@"struct".field_names) |field_name| {
+        var single = DispatchWork{ .core = false, .mcp = false, .bash = false, .message = false, .tool_continuation = false, .retry = false, .retry_waiting = false };
+        @field(single, field_name) = true;
+        try std.testing.expectEqual(single, none.merge(single));
+        try std.testing.expectEqual(single, single.merge(none));
+        try std.testing.expectEqual(single, single.merge(single));
+        folded = folded.merge(single);
+    }
+    try std.testing.expectEqual(DispatchWork.unknown, folded);
+}
 
 pub const Kept = struct {
     message: bool,

@@ -148,6 +148,7 @@ test "Store entry points queue and fence only through canonical access" {
     const test_sources = .{
         @embedFile("../history.zig"),
         @embedFile("../loop_plans.zig"),
+        @embedFile("../lane_turns.zig"),
         @embedFile("../migrations.zig"),
         @embedFile("../mysql_dialect_check.zig"),
         @embedFile("../mysql_session_tests.zig"),
