@@ -9,6 +9,7 @@ const ContentCopy = @import("domain/content.zig").ContentCopy;
 const Faults = store_core.Faults;
 const rsql = @import("rsql.zig");
 const metrics = @import("engine/mysql_metrics.zig");
+const engine = @import("engine.zig");
 const creation = @import("domain/creation.zig");
 
 pub const Kind = round_order.Kind;
@@ -387,6 +388,87 @@ pub fn drive(comptime Outcome: type, resumable: anytype) Outcome {
     };
 }
 
+pub const Member = struct {
+    context: *anyopaque,
+    advance: *const fn (*anyopaque) bool,
+    answered: *const fn (*anyopaque) bool,
+    awaitAnswer: *const fn (*anyopaque) void,
+    lane: *Lane,
+};
+
+pub fn member(unit: anytype) Member {
+    const U = std.meta.Child(@TypeOf(unit));
+    const Adapter = struct {
+        fn advance(context: *anyopaque) bool {
+            const u: *U = @ptrCast(@alignCast(context));
+            switch (u.advance()) {
+                .pending => {
+                    if (builtin.is_test) Delay.note(Polled(U));
+                    return false;
+                },
+                .done => return true,
+            }
+        }
+
+        fn answered(context: *anyopaque) bool {
+            const u: *U = @ptrCast(@alignCast(context));
+            return u.answered();
+        }
+
+        fn awaitAnswer(context: *anyopaque) void {
+            const u: *U = @ptrCast(@alignCast(context));
+            u.awaitAnswer();
+        }
+    };
+    return .{
+        .context = unit,
+        .advance = &Adapter.advance,
+        .answered = &Adapter.answered,
+        .awaitAnswer = &Adapter.awaitAnswer,
+        .lane = unit.lane(),
+    };
+}
+
+pub fn driveSet(members: []const Member) void {
+    driveSetWith(members, awaitAnyLane);
+}
+
+pub fn driveSetWith(members: []const Member, wait: *const fn ([]const *Lane) ?usize) void {
+    std.debug.assert(members.len > 0 and members.len <= engine.max_awaited);
+    for (members, 0..) |first, i| for (members[0..i]) |earlier| std.debug.assert(earlier.lane != first.lane);
+    var unfinished: [engine.max_awaited]Member = undefined;
+    @memcpy(unfinished[0..members.len], members);
+    var count = members.len;
+    while (count > 0) {
+        var answered = false;
+        var index: usize = 0;
+        while (index < count) {
+            const m = unfinished[index];
+            if (m.advance(m.context)) {
+                count -= 1;
+                unfinished[index] = unfinished[count];
+            } else {
+                answered = answered or m.answered(m.context);
+                index += 1;
+            }
+        }
+        if (count == 0 or answered) continue;
+        if (count == 1) {
+            unfinished[0].awaitAnswer(unfinished[0].context);
+            continue;
+        }
+        var lanes: [engine.max_awaited]*Lane = undefined;
+        for (unfinished[0..count], lanes[0..count]) |m, *slot| slot.* = m.lane;
+        if (wait(lanes[0..count])) |failed| unfinished[failed].awaitAnswer(unfinished[failed].context);
+    }
+}
+
+fn awaitAnyLane(lanes: []const *Lane) ?usize {
+    var engines: [engine.max_awaited]*engine.Engine = undefined;
+    for (lanes, engines[0..lanes.len]) |lane, *slot| slot.* = &lane.engine;
+    return engine.awaitAnyFailure(engines[0..lanes.len]);
+}
+
 fn Polled(comptime Driver: type) type {
     return if (@hasField(Driver, "run")) @FieldType(Driver, "run") else Driver;
 }
@@ -724,7 +806,7 @@ pub fn Run(comptime T: type) type {
             return .{ .done = result };
         }
 
-        fn laneOf(r: *Self) *Lane {
+        fn laneOf(r: *const Self) *Lane {
             return if (T.commit != .none) r.core.writer.lane else r.reader.lane;
         }
     };
@@ -750,9 +832,10 @@ pub fn Unit(comptime T: type) type {
         t: T,
         run: Run(T),
         faults: Faults,
+        outcome: Error!T.Result,
 
-        pub fn start(u: *Self, lane: *store_core.Lane, input: T.Input, faults: Faults) error{StoreFenced}!void {
-            u.entry = try store_core.enter(lane, .fromControl(faults.control_trace));
+        pub fn start(u: *Self, start_lane: *store_core.Lane, input: T.Input, faults: Faults) error{StoreFenced}!void {
+            u.entry = try store_core.enter(start_lane, .fromControl(faults.control_trace));
             u.t = .{ .input = input };
             u.faults = faults;
             u.run.start(&u.entry, &u.t, faults);
@@ -761,12 +844,19 @@ pub fn Unit(comptime T: type) type {
         pub fn advance(u: *Self) Progress(Error!T.Result) {
             return switch (u.run.advance()) {
                 .pending => .pending,
-                .done => |result| .{ .done = u.finish(result) },
+                .done => |result| {
+                    u.outcome = u.finish(result);
+                    return .{ .done = u.outcome };
+                },
             };
         }
 
         pub fn answered(u: *Self) bool {
             return u.run.answered();
+        }
+
+        pub fn lane(u: *const Self) *Lane {
+            return u.run.laneOf();
         }
 
         pub fn awaitAnswer(u: *Self) void {

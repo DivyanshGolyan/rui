@@ -6,6 +6,9 @@ const schema = @import("schema.zig");
 const rsql = @import("rsql.zig");
 const isBounded = @import("../bounded.zig").isBounded;
 pub const Mysql = @import("engine/Mysql.zig");
+const wire = @import("wire/mysql_connection.zig");
+
+pub const max_awaited = wire.Connection.max_awaited;
 
 pub const Kind = @import("../store_target.zig").Kind;
 
@@ -487,6 +490,16 @@ pub const Engine = union(Kind) {
         };
     }
 };
+
+pub fn awaitAnyFailure(lanes: []const *Engine) ?usize {
+    var mysql: [max_awaited]*Mysql = undefined;
+    for (lanes, mysql[0..lanes.len]) |lane, *slot| slot.* = switch (lane.*) {
+        .mysql => |*s| s,
+        .sqlite => unreachable,
+    };
+    const settled = Mysql.awaitAny(mysql[0..lanes.len]);
+    return if (settled.failure != null) settled.lane else null;
+}
 
 pub const ContentSink = union(Kind) {
     sqlite: Sqlite.ContentSink,
