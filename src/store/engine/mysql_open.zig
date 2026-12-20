@@ -14,6 +14,7 @@ const lane_owner_sql = "SELECT s.epoch,l.commit_seq FROM store s JOIN store_lane
 pub const Options = struct {
     database: []const u8,
     found_schema_version: ?*u32 = null,
+    count: u8 = 1,
 };
 pub const State = struct {
     epoch: u64,
@@ -42,18 +43,7 @@ const session_settings = schema.mysql_session ++ ";";
 pub fn open(conn: *wire.Connection, io: std.Io, options: Options, selector: []const u8) !State {
     errdefer closeOwned(conn);
     if (policy.namesRefusal(options.database, selector)) |failure| return failure;
-    conn.useSettings(session_settings);
-    const w = conn.batch();
-    try w.writeAll(facts_sql ++ ";SELECT GET_LOCK(");
-    try lockName(w, options.database, 0);
-    try w.writeAll(",0)");
-    try conn.sendBatch();
-    const facts = try one(FactsRow, conn);
-    const lock = try one(struct { acquired: ?u64 }, conn);
-    if (!facts.database.eql(options.database)) return error.WrongStoreIdentity;
-    if (policy.lockRefusal(lock.acquired)) |failure| return failure;
-    conn.limitBatch(facts.max_allowed_packet);
-    if (refusal(&facts)) |failure| return failure;
+    const facts = try admit(conn, options.database, 0);
 
     try conn.query("SELECT CAST(format AS CHAR),store_id,store_selector FROM store WHERE slot=1;" ++ comptime schema.catalogSql("DATABASE()"));
     const StoreRow = struct { format: Bounded(20), store_id: Bounded(store_path.max_bytes), store_selector: Bounded(store_path.max_bytes) };
@@ -81,17 +71,21 @@ pub fn open(conn: *wire.Connection, io: std.Io, options: Options, selector: []co
     }
     if (!schema.catalogAdmits(digest)) return error.StoreCatalogMismatch;
 
+    const extra_lanes = options.count > 1;
     const batch = conn.batch();
     try batch.writeAll("START TRANSACTION;");
     if (!found_row) {
         store_id = schema.drawStoreId(io);
         try schema.writeStoreRow(batch, &store_id, selector);
     }
-    try batch.writeAll("UPDATE store SET epoch=epoch+1 WHERE slot=1;UPDATE action_operation SET sender_handle=NULL WHERE sender_handle IS NOT NULL;" ++ lane_owner_sql ++ "0 WHERE s.slot=1;COMMIT");
+    try batch.writeAll("UPDATE store SET epoch=epoch+1 WHERE slot=1;");
+    if (extra_lanes) try schema.writeExtraLanes(batch, options.count);
+    try batch.writeAll("UPDATE action_operation SET sender_handle=NULL WHERE sender_handle IS NOT NULL;" ++ lane_owner_sql ++ "0 WHERE s.slot=1;COMMIT");
     try conn.sendBatch();
     try expectOk(conn);
     if (!found_row) for (0..3) |_| try expectOk(conn);
     const updated = try expectOkCount(conn);
+    if (extra_lanes) try expectOk(conn);
     if (updated != 1) return error.OwnershipLost;
     try expectOk(conn);
     const owner = try one(struct { epoch: u64, commit_seq: u64 }, conn);
@@ -99,6 +93,35 @@ pub fn open(conn: *wire.Connection, io: std.Io, options: Options, selector: []co
     expectOk(conn) catch return error.CommitOutcomeUnknown;
     if (!conn.isReady()) return error.ProtocolViolation;
     return .{ .epoch = owner.epoch, .commit_seq = owner.commit_seq, .connection_id = facts.connection_id, .doublewrite = facts.doublewrite, .store_id = store_id };
+}
+
+pub fn join(conn: *wire.Connection, database: []const u8, lane: Lane, store_id: *const [2 * schema.store_id_bytes]u8, epoch: u64) !State {
+    errdefer closeOwned(conn);
+    const facts = try admit(conn, database, lane);
+    const w = conn.batch();
+    try w.print("SELECT s.store_id,s.epoch,l.commit_seq FROM store s JOIN store_lane l ON l.lane={d} WHERE s.slot=1", .{lane});
+    try conn.sendBatch();
+    const owner = try one(struct { store_id: Bounded(2 * schema.store_id_bytes), epoch: u64, commit_seq: u64 }, conn);
+    if (!std.mem.eql(u8, owner.store_id.slice(), store_id)) return error.WrongStoreIdentity;
+    if (owner.epoch != epoch) return error.OwnershipLost;
+    if (!conn.isReady()) return error.ProtocolViolation;
+    return .{ .epoch = epoch, .commit_seq = owner.commit_seq, .connection_id = facts.connection_id, .doublewrite = facts.doublewrite, .store_id = store_id.* };
+}
+
+fn admit(conn: *wire.Connection, database: []const u8, lane: Lane) !FactsRow {
+    conn.useSettings(session_settings);
+    const w = conn.batch();
+    try w.writeAll(facts_sql ++ ";SELECT GET_LOCK(");
+    try lockName(w, database, lane);
+    try w.writeAll(",0)");
+    try conn.sendBatch();
+    const facts = try one(FactsRow, conn);
+    const lock = try one(struct { acquired: ?u64 }, conn);
+    if (!facts.database.eql(database)) return error.WrongStoreIdentity;
+    if (policy.lockRefusal(lock.acquired)) |failure| return failure;
+    conn.limitBatch(facts.max_allowed_packet);
+    if (refusal(&facts)) |failure| return failure;
+    return facts;
 }
 
 fn olderFormat(conn: *wire.Connection, options: Options) anyerror {
@@ -255,4 +278,14 @@ test "store.mysql open access denials keep the login refusal" {
     try std.testing.expectEqual(error.CanonicalStorageFull, serverError(1021));
     try std.testing.expectEqual(error.StoreSchemaMissing, serverError(1146));
     try std.testing.expectEqual(error.StatementFailed, serverError(9999));
+}
+
+test "L1 L10 lane lock names differ between lane 0 and lane 1" {
+    var first: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer first.deinit();
+    var second: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer second.deinit();
+    try lockName(&first.writer, "rui_test", 0);
+    try lockName(&second.writer, "rui_test", 1);
+    try std.testing.expect(!std.mem.eql(u8, first.written(), second.written()));
 }

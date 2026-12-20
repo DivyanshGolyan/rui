@@ -7,6 +7,7 @@ const schema = @import("schema.zig");
 const validStoreId = @import("../store_id.zig").valid;
 const sqlite = @import("sqlite.zig");
 const wire = @import("wire/mysql_connection.zig");
+const mysql_open = @import("engine/mysql_open.zig");
 const literal = @import("mysql_literal.zig");
 const rows = @import("mysql_row.zig");
 const Bounded = @import("../bounded.zig").Bounded;
@@ -871,6 +872,158 @@ test "store.mysql live store row repair rolls back with a refused ownership upda
     var reopened = try admitMetadata(name, name);
     defer reopened.close() catch unreachable;
     try std.testing.expectEqualStrings(&repaired_id, &reopened.state.store_id);
+}
+
+var lanes_connection: wire.Connection = undefined;
+
+fn openLanes(name: []const u8, selector: []const u8, count: u8) !void {
+    const config = (try dialect.rootConfig()).?;
+    var refusal: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer refusal.deinit();
+    try lanes_connection.open(.{
+        .address = .{ .unix_socket = config.socket },
+        .user = config.conformance_user,
+        .password = "rui_conformance",
+        .database = name,
+    }, &refusal.writer);
+    _ = try mysql_open.open(&lanes_connection, std.testing.io, .{ .database = name, .count = count }, selector);
+    mysql_open.closeOwned(&lanes_connection);
+}
+
+fn laneSql(comptime lane: u8, comptime commit_seq: u64, comptime marks_from: u64, comptime marks_step: u64) []const u8 {
+    comptime var sql: []const u8 = std.fmt.comptimePrint("SELECT count(*) FROM store_lane WHERE lane={d} AND commit_seq={d}", .{ lane, commit_seq });
+    inline for (schema.issued_identities, 0..) |issued, index| sql = sql ++ std.fmt.comptimePrint(" AND {s}={d}", .{ issued.mark(), marks_from + index * marks_step });
+    return sql;
+}
+
+test "L1 L09 live open with two lanes keeps lane 0 and adds zero lane 1, and reopening leaves both untouched" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try openLive(&storage, &tmp);
+    const name_buffer = engineOf(storage.testingLane()).mysql.state.testing_database;
+    const name = std.mem.sliceTo(&name_buffer, 0);
+    var selector_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const selector = selector_buffer[0..try tmp.dir.realPath(std.testing.io, &selector_buffer)];
+    try storage.close();
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    var buffer: [128]u8 = undefined;
+    try run(try std.fmt.bufPrint(&buffer, "USE {s}", .{name}));
+    try run("UPDATE store_lane SET commit_seq=41 WHERE lane=0");
+    inline for (schema.issued_identities, 0..) |issued, index| {
+        try run(comptime std.fmt.comptimePrint("UPDATE store_lane SET {s}={d} WHERE lane=0", .{ issued.mark(), 100 + index }));
+    }
+    try openLanes(name, selector, 2);
+    try root.query(comptime laneSql(0, 41, 100, 1));
+    try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
+    try root.query(comptime laneSql(1, 0, 0, 0));
+    try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
+    try root.query("SELECT count(*) FROM store_lane");
+    try std.testing.expectEqual(@as(u64, 2), try readU64(&root));
+    try run("UPDATE store_lane SET commit_seq=7 WHERE lane=1");
+    try openLanes(name, selector, 2);
+    try root.query(comptime laneSql(0, 41, 100, 1));
+    try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
+    try root.query(comptime laneSql(1, 7, 0, 0));
+    try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
+    try root.query("SELECT count(*) FROM store_lane");
+    try std.testing.expectEqual(@as(u64, 2), try readU64(&root));
+}
+
+var primary_connection: wire.Connection = undefined;
+var follower_connection: wire.Connection = undefined;
+var second_follower_connection: wire.Connection = undefined;
+
+fn connectLane(lane_connection: *wire.Connection, name: []const u8) !void {
+    const config = (try dialect.rootConfig()).?;
+    var refusal: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer refusal.deinit();
+    try lane_connection.open(.{
+        .address = .{ .unix_socket = config.socket },
+        .user = config.conformance_user,
+        .password = "rui_conformance",
+        .database = name,
+    }, &refusal.writer);
+}
+
+fn openPrimary(name: []const u8, selector: []const u8) !mysql_open.State {
+    try connectLane(&primary_connection, name);
+    return mysql_open.open(&primary_connection, std.testing.io, .{ .database = name, .count = 2 }, selector);
+}
+
+fn setLaneSeq(lane: u8, commit_seq: u64) !void {
+    var buffer: [128]u8 = undefined;
+    try run(try std.fmt.bufPrint(&buffer, "UPDATE store_lane SET commit_seq={d} WHERE lane={d}", .{ commit_seq, lane }));
+}
+
+fn expectFollowerLaneFree(name: []const u8) !void {
+    var buffer: [160]u8 = undefined;
+    try root.query(try std.fmt.bufPrint(&buffer, "SELECT IS_USED_LOCK(SHA2(CONCAT('{s}','#1'),224)) IS NULL", .{name}));
+    try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
+}
+
+test "L1 L10 live join returns lane 1's commit seq and leaves the primary holding lane 0" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try openLive(&storage, &tmp);
+    const name_buffer = engineOf(storage.testingLane()).mysql.state.testing_database;
+    const name = std.mem.sliceTo(&name_buffer, 0);
+    var selector_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const selector = selector_buffer[0..try tmp.dir.realPath(std.testing.io, &selector_buffer)];
+    try storage.close();
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    var buffer: [160]u8 = undefined;
+    try run(try std.fmt.bufPrint(&buffer, "USE {s}", .{name}));
+    const primary = try openPrimary(name, selector);
+    defer mysql_open.closeOwned(&primary_connection);
+    try setLaneSeq(1, 7);
+    try connectLane(&follower_connection, name);
+    const follower = try mysql_open.join(&follower_connection, name, 1, &primary.store_id, primary.epoch);
+    defer mysql_open.closeOwned(&follower_connection);
+    try std.testing.expectEqual(@as(u64, 7), follower.commit_seq);
+    try root.query(try std.fmt.bufPrint(&buffer, "SELECT IS_USED_LOCK('{s}')", .{name}));
+    try std.testing.expectEqual(primary.connection_id, try readU64(&root));
+    try root.query(try std.fmt.bufPrint(&buffer, "SELECT IS_USED_LOCK(SHA2(CONCAT('{s}','#1'),224))", .{name}));
+    try std.testing.expectEqual(follower.connection_id, try readU64(&root));
+    try primary_connection.query("SELECT CONNECTION_ID()");
+    try std.testing.expectEqual(primary.connection_id, try readU64(&primary_connection));
+}
+
+test "L1 L10 live join refuses a busy lane, a wrong store id, a changed epoch and a missing lane row" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try openLive(&storage, &tmp);
+    const name_buffer = engineOf(storage.testingLane()).mysql.state.testing_database;
+    const name = std.mem.sliceTo(&name_buffer, 0);
+    var selector_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const selector = selector_buffer[0..try tmp.dir.realPath(std.testing.io, &selector_buffer)];
+    try storage.close();
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    var buffer: [160]u8 = undefined;
+    try run(try std.fmt.bufPrint(&buffer, "USE {s}", .{name}));
+    const primary = try openPrimary(name, selector);
+    defer mysql_open.closeOwned(&primary_connection);
+    {
+        try connectLane(&follower_connection, name);
+        _ = try mysql_open.join(&follower_connection, name, 1, &primary.store_id, primary.epoch);
+        defer mysql_open.closeOwned(&follower_connection);
+        try connectLane(&second_follower_connection, name);
+        try std.testing.expectError(error.StoreLocked, mysql_open.join(&second_follower_connection, name, 1, &primary.store_id, primary.epoch));
+    }
+    var wrong_id = primary.store_id;
+    wrong_id[0] = if (wrong_id[0] == '0') '1' else '0';
+    try connectLane(&follower_connection, name);
+    try std.testing.expectError(error.WrongStoreIdentity, mysql_open.join(&follower_connection, name, 1, &wrong_id, primary.epoch));
+    try connectLane(&follower_connection, name);
+    try std.testing.expectError(error.OwnershipLost, mysql_open.join(&follower_connection, name, 1, &primary.store_id, primary.epoch + 1));
+    try connectLane(&follower_connection, name);
+    try std.testing.expectError(error.CorruptStore, mysql_open.join(&follower_connection, name, 3, &primary.store_id, primary.epoch));
+    try expectFollowerLaneFree(name);
 }
 
 test "store.mysql live admission checks the index plan domain without pinning unforced key names" {
