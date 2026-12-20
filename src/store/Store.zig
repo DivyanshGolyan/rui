@@ -1944,6 +1944,7 @@ pub const Store = struct {
     }
 
     pub const TurnRequest = enum { model, bash, core, action, retry };
+    pub const TurnOrder = struct { lanes: [store_slice.max_count]u8 = undefined, len: u8 = 0 };
 
     fn turnLane(self: *Store, request: TurnRequest) *Lane {
         const owned_lanes = self.lanes();
@@ -1953,6 +1954,17 @@ pub const Store = struct {
         for (owned_lanes, has_work[0..owned_lanes.len]) |*lane, *work| work.* = lane.eligible(request);
         const index = owned.turns.next(has_work[0..owned_lanes.len]) orelse return self.bind();
         return &owned_lanes[index];
+    }
+
+    fn turnOrderHeld(lane: *Lane, request: TurnRequest) error{}!TurnOrder {
+        const owned_lanes = lane.host.lanes();
+        const owned: *OutOfLine = @fieldParentPtr("ring", lane.host.changes);
+        var has_work: [store_slice.max_count]bool = undefined;
+        for (owned_lanes, has_work[0..owned_lanes.len]) |*other, *work| work.* = other.eligible(request);
+        var order: TurnOrder = .{};
+        const indices = owned.turns.order(has_work[0..owned_lanes.len], &order.lanes);
+        order.len = @intCast(indices.len);
+        return order;
     }
 
     fn turnServed(self: *Store, lane: *Lane) void {
@@ -2708,7 +2720,16 @@ pub const Store = struct {
     }
 
     pub fn nextCoreWork(self: *Store, capacity: action_domain.Capacity) !?CoreWork {
-        return self.queue().run(nextCoreWorkHeld, self.bind(), .{capacity});
+        if (self.lanes().len == 1) return self.queue().run(nextCoreWorkHeld, self.bind(), .{capacity});
+        const order = try self.queue().run(turnOrderHeld, self.bind(), .{TurnRequest.core});
+        for (order.lanes[0..order.len]) |index| {
+            const lane = &self.lanes()[index];
+            if (try self.queue().run(nextCoreWorkHeld, lane, .{capacity})) |work| {
+                try self.markTurnServed(lane);
+                return work;
+            }
+        }
+        return null;
     }
 
     fn nextCoreWorkHeld(lane: *Lane, capacity: action_domain.Capacity) !?CoreWork {
@@ -2851,7 +2872,17 @@ pub const Store = struct {
 
     pub fn nextAction(self: *Store, comptime runner: tool_record.Runner, capacity: action_domain.Capacity) !?ReadyAction {
         if (runner != .bash and runner != .mcp and runner != .read_image and runner != .github_pr_watch and runner != .timer) @compileError("only Action runners can select Actions");
-        return self.queue().run(nextActionHeld, self.bind(), .{ runner, capacity });
+        if (self.lanes().len == 1) return self.queue().run(nextActionHeld, self.bind(), .{ runner, capacity });
+        const request: TurnRequest = if (runner == .bash) .bash else .action;
+        const order = try self.queue().run(turnOrderHeld, self.bind(), .{request});
+        for (order.lanes[0..order.len]) |index| {
+            const lane = &self.lanes()[index];
+            if (try self.queue().run(nextActionHeld, lane, .{ runner, capacity })) |selected| {
+                try self.markTurnServed(lane);
+                return selected;
+            }
+        }
+        return null;
     }
     fn nextActionHeld(lane: *Lane, runner: tool_record.Runner, capacity: action_domain.Capacity) !?ReadyAction {
         const entry = try enter(lane, .none);

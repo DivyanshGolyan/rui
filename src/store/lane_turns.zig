@@ -17,6 +17,21 @@ pub const Cursor = struct {
     pub fn served(cursor: *Cursor, index: u8, count: u8) void {
         cursor.at = @intCast((@as(usize, index) + 1) % count);
     }
+
+    pub fn order(cursor: Cursor, has_work: []const bool, out: []u8) []u8 {
+        const len = has_work.len;
+        if (len == 0) return out[0..0];
+        const start = cursor.at % len;
+        var count: usize = 0;
+        var offset: usize = 0;
+        while (offset < len) : (offset += 1) {
+            const index = (start + offset) % len;
+            if (!has_work[index]) continue;
+            out[count] = @intCast(index);
+            count += 1;
+        }
+        return out[0..count];
+    }
 };
 
 test "L1 W1 a single lane returns its index only while it has work" {
@@ -69,4 +84,32 @@ test "L1 W1 no lane with work returns null from any cursor position" {
     const cursor: Cursor = .{ .at = 2 };
     const idle = [_]bool{ false, false, false, false };
     try std.testing.expectEqual(@as(?u8, null), cursor.next(&idle));
+}
+
+test "L1 W2d order starts at the cursor and rotates through every busy lane" {
+    var out: [4]u8 = undefined;
+    const cursor: Cursor = .{ .at = 1 };
+    const has_work = [_]bool{ true, true, true };
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 0 }, cursor.order(&has_work, &out));
+}
+
+test "L1 W2d order skips idle lanes" {
+    var out: [4]u8 = undefined;
+    const has_work = [_]bool{ true, false, true, false };
+    try std.testing.expectEqualSlices(u8, &.{ 0, 2 }, (Cursor{}).order(&has_work, &out));
+    try std.testing.expectEqualSlices(u8, &.{ 2, 0 }, (Cursor{ .at = 2 }).order(&has_work, &out));
+}
+
+test "L1 W2d order wraps past the last lane back to the first" {
+    var out: [4]u8 = undefined;
+    const cursor: Cursor = .{ .at = 3 };
+    const has_work = [_]bool{ true, false, false, true };
+    try std.testing.expectEqualSlices(u8, &.{ 3, 0 }, cursor.order(&has_work, &out));
+}
+
+test "L1 W2d order is empty when no lane has work" {
+    var out: [4]u8 = undefined;
+    const cursor: Cursor = .{ .at = 2 };
+    const idle = [_]bool{ false, false, false, false };
+    try std.testing.expectEqual(@as(usize, 0), cursor.order(&idle, &out).len);
 }
