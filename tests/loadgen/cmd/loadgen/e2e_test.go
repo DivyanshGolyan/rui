@@ -529,16 +529,6 @@ func TestTimedCase(t *testing.T) {
 	r := readRunFile(t, s.out)
 	checkHealth(t, r.Health.Verdict, r.Health.Reasons)
 
-	calls := readRows[callRow](t, filepath.Join(s.out, "calls.ndjson"))
-	cut := 0
-	for _, c := range calls {
-		if c.Cutoff {
-			cut++
-		}
-	}
-	if cut == 0 {
-		t.Error("no calls row has cutoff true")
-	}
 	for _, u := range readRows[userRow](t, filepath.Join(s.out, "users.ndjson")) {
 		if u.DueNs >= end {
 			t.Errorf("users row agent %d turn %d due at %d, at or after end_ns %d", u.Agent, u.Turn, u.DueNs, end)
@@ -547,6 +537,45 @@ func TestTimedCase(t *testing.T) {
 	t.Run("reducer", func(t *testing.T) {
 		reduceWithPython(t, filepath.Join(s.out, "run.json"), filepath.Join(s.out, "calls.ndjson"))
 	})
+}
+
+func TestCutoffCase(t *testing.T) {
+	skipUnlessE2E(t)
+	planDir := writePlan(t, cutoffSpec())
+	s := startSession(t, planDir, "")
+	end := s.started.num("end_ns")
+	fin := s.finishOK(t)
+	if fin.str("status") != "ok" {
+		t.Errorf("finished status %q, want ok", fin.str("status"))
+	}
+
+	r := readRunFile(t, s.out)
+	checkHealth(t, r.Health.Verdict, r.Health.Reasons)
+
+	calls := readRows[callRow](t, filepath.Join(s.out, "calls.ndjson"))
+	var follow *callRow
+	for i := range calls {
+		if calls[i].Agent == 0 && calls[i].Turn == 0 && calls[i].Call == 1 {
+			follow = &calls[i]
+		}
+	}
+	if follow == nil {
+		t.Fatal("no calls row for agent 0 turn 0 call 1")
+	}
+	if follow.ReceivedNs < end {
+		t.Fatalf("follow-up received at %d, before end_ns %d; the tool sleep must outlast the window", follow.ReceivedNs, end)
+	}
+	if !follow.Cutoff {
+		t.Error("follow-up call row has cutoff false, want true")
+	}
+}
+
+func cutoffSpec() planSpec {
+	spec := timedSpec(1, 1)
+	shell := spec.steps[0]["action"].(map[string]any)
+	shell["command"] = "sleep 1 && printf '%016d' 0"
+	shell["sleep_ns"] = 1000 * ms
+	return spec
 }
 
 func reduceWithPython(t *testing.T, runPath, callsPath string) {

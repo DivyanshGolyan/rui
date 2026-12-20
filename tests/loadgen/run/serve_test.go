@@ -14,6 +14,8 @@ import (
 
 var errFlush = errors.New("flush failed")
 
+const cancelled = "stream cancelled by the harness"
+
 type flakyFlusher struct {
 	header    http.Header
 	body      bytes.Buffer
@@ -21,6 +23,8 @@ type flakyFlusher struct {
 	flushes   int
 	failWrite func(p []byte) bool
 	failFlush func(pending []byte, flush int) bool
+	cancelOn  []byte
+	cancel    context.CancelFunc
 }
 
 func (w *flakyFlusher) Header() http.Header { return w.header }
@@ -39,6 +43,9 @@ func (w *flakyFlusher) FlushError() error {
 	w.flushes++
 	pending := w.pending
 	w.pending = nil
+	if w.cancelOn != nil && bytes.Contains(pending, w.cancelOn) {
+		w.cancel()
+	}
 	if w.failFlush != nil && w.failFlush(pending, w.flushes) {
 		return errFlush
 	}
@@ -49,26 +56,44 @@ func TestStreamFlushError(t *testing.T) {
 	done := []byte("data: [DONE]")
 	completed := []byte("response.completed")
 	paced := core.Step{EventsPerS: 1000}
+	contains := func(part []byte) func([]byte, int) bool {
+		return func(pending []byte, _ int) bool { return bytes.Contains(pending, part) }
+	}
+	firstFlush := func(_ []byte, flush int) bool { return flush == 1 }
 	cases := []struct {
-		name      string
-		step      core.Step
-		failWrite func(p []byte) bool
-		failFlush func(pending []byte, flush int) bool
-		wantSent  bool
+		name       string
+		step       core.Step
+		preCancel  bool
+		cancelOn   []byte
+		failWrite  func(p []byte) bool
+		failFlush  func(pending []byte, flush int) bool
+		wantSent   bool
+		wantDone   bool
+		wantReason string
 	}{
-		{"completed batch flush", paced, nil, func(pending []byte, _ int) bool { return bytes.Contains(pending, completed) }, false},
-		{"done batch flush", paced, nil, func(pending []byte, _ int) bool { return bytes.Contains(pending, done) }, true},
-		{"done batch write", paced, func(p []byte) bool { return bytes.Contains(p, done) }, nil, true},
-		{"first batch flush", paced, nil, func(_ []byte, flush int) bool { return flush == 1 }, false},
-		{"whole small reply due at once", core.Step{}, nil, func(_ []byte, flush int) bool { return flush == 1 }, false},
+		{name: "completed batch flush", step: paced, failFlush: contains(completed), wantReason: errFlush.Error()},
+		{name: "done batch flush", step: paced, failFlush: contains(done), wantSent: true, wantDone: true},
+		{name: "done batch write", step: paced, failWrite: func(p []byte) bool { return bytes.Contains(p, done) }, wantSent: true},
+		{name: "first batch flush", step: paced, failFlush: firstFlush, wantReason: errFlush.Error()},
+		{name: "whole small reply due at once", failFlush: firstFlush, wantReason: errFlush.Error()},
+		{name: "cancelled after completed batch", step: paced, cancelOn: completed, wantSent: true},
+		{name: "cancelled before completed batch", step: paced, preCancel: true, wantReason: cancelled},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.preCancel {
+				cancel()
+			}
 			d := &driver{stop: make(chan struct{})}
-			w := &flakyFlusher{header: http.Header{}, failWrite: tc.failWrite, failFlush: tc.failFlush}
+			w := &flakyFlusher{header: http.Header{}, failWrite: tc.failWrite, failFlush: tc.failFlush, cancelOn: tc.cancelOn, cancel: cancel}
 			sse := responses.NewStream(responses.Reply{ResponseID: "resp-1", Text: responses.Text("abc ", 200)})
 			var tm timing
-			got := d.stream(context.Background(), w, "resp-1", sse, clock.Now(), tc.step, &tm)
+			got := d.stream(ctx, w, "resp-1", sse, clock.Now(), tc.step, &tm)
+			if bytes.Contains(w.body.Bytes(), done) != tc.wantDone {
+				t.Fatalf("[DONE] delivered = %t, want %t", !tc.wantDone, tc.wantDone)
+			}
 			if tc.wantSent {
 				sent, ok := got.(core.Sent)
 				if !ok {
@@ -86,11 +111,8 @@ func TestStreamFlushError(t *testing.T) {
 			if !ok {
 				t.Fatalf("stream = %#v, want core.Lost", got)
 			}
-			if lost.Reason != errFlush.Error() {
-				t.Fatalf("Lost reason = %q, want %q", lost.Reason, errFlush.Error())
-			}
-			if bytes.Contains(w.body.Bytes(), done) {
-				t.Fatalf("flush failure before [DONE] still wrote the [DONE] event")
+			if lost.Reason != tc.wantReason {
+				t.Fatalf("Lost reason = %q, want %q", lost.Reason, tc.wantReason)
 			}
 		})
 	}

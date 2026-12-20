@@ -80,65 +80,96 @@ func dueAt(recv int64, s core.Step, n, k int) int64 {
 	}
 }
 
+type replyWriter struct {
+	d       *driver
+	ctx     context.Context
+	w       http.ResponseWriter
+	rc      *http.ResponseController
+	timer   *time.Timer
+	id      string
+	sse     responses.Stream
+	n       int
+	recv    int64
+	step    core.Step
+	t       *timing
+	buf     []byte
+	prevEnd int64
+}
+
 func (d *driver) stream(ctx context.Context, w http.ResponseWriter, id string, sse responses.Stream, recv int64, step core.Step, t *timing) core.Event {
-	rc := http.NewResponseController(w)
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	n := sse.Len()
-	last := n - 1
-	argsIdx := sse.ArgsIndex()
-	var buf []byte
-	var prevEnd int64
-	for k := 0; k < n; {
-		due := dueAt(recv, step, n, k)
-		if reason := d.waitUntil(ctx, timer, due); reason != "" {
+	s := &replyWriter{d: d, ctx: ctx, w: w, rc: http.NewResponseController(w), timer: timer, id: id, sse: sse, n: n, recv: recv, step: step, t: t}
+	bodyEnd := max(n-1, 1)
+	for k := 0; k < bodyEnd; {
+		if reason := d.waitUntil(ctx, timer, dueAt(recv, step, n, k)); reason != "" {
 			return core.Lost{ResponseID: id, Reason: reason}
 		}
 		now := clock.Now()
 		end := k + 1
-		for end < n && dueAt(recv, step, n, end) <= now {
+		for end < bodyEnd && dueAt(recv, step, n, end) <= now {
 			end++
 		}
-		if end > last && k < last {
-			end = last
+		if reason := s.write(k, end); reason != "" {
+			return core.Lost{ResponseID: id, Reason: reason}
 		}
-		doneBatch := k > 0 && k == last
-		buf = buf[:0]
-		for j := k; j < end; j++ {
-			buf = sse.Append(buf, j)
-		}
-		if argsIdx >= k && argsIdx < end && !d.post(core.ArgsWriting{ResponseID: id, Now: clock.Now()}) {
-			return core.Lost{ResponseID: id, Reason: "runner stopped"}
-		}
-		begin := clock.Now()
-		if k == 0 {
-			t.FirstNs = begin
-		}
-		from := due
-		if k > 0 && prevEnd > from {
-			from = prevEnd
-		}
-		if late := begin - from; late > t.SelfLateNs {
-			t.SelfLateNs = late
-		}
-		_, err := w.Write(buf)
-		if err == nil {
-			t.ReplyBytes += len(buf)
-			err = rc.Flush()
-		}
-		if err != nil && !doneBatch {
-			return core.Lost{ResponseID: id, Reason: lostReason(ctx, err)}
-		}
-		done := clock.Now()
-		t.BlockedNs += done - begin
-		prevEnd = done
 		k = end
 	}
-	t.SentNs = prevEnd
-	return core.Sent{ResponseID: id, Now: prevEnd}
+	t.SentNs = s.prevEnd
+	if n > 1 {
+		s.writeDone()
+	}
+	return core.Sent{ResponseID: id, Now: t.SentNs}
+}
+
+func (s *replyWriter) writeDone() {
+	last := s.n - 1
+	if s.d.waitUntil(s.ctx, s.timer, dueAt(s.recv, s.step, s.n, last)) != "" {
+		return
+	}
+	if s.write(last, s.n) == "" {
+		s.t.SentNs = s.prevEnd
+	}
+}
+
+func (s *replyWriter) write(lo, hi int) string {
+	s.buf = s.buf[:0]
+	for j := lo; j < hi; j++ {
+		s.buf = s.sse.Append(s.buf, j)
+	}
+	if idx := s.sse.ArgsIndex(); idx >= lo && idx < hi && !s.d.post(core.ArgsWriting{ResponseID: s.id, Now: clock.Now()}) {
+		return "runner stopped"
+	}
+	begin := clock.Now()
+	if lo == 0 {
+		s.t.FirstNs = begin
+	}
+	from := dueAt(s.recv, s.step, s.n, lo)
+	if lo > 0 && s.prevEnd > from {
+		from = s.prevEnd
+	}
+	if late := begin - from; late > s.t.SelfLateNs {
+		s.t.SelfLateNs = late
+	}
+	_, err := s.w.Write(s.buf)
+	if err == nil {
+		s.t.ReplyBytes += len(s.buf)
+		err = s.rc.Flush()
+	}
+	done := clock.Now()
+	s.t.BlockedNs += done - begin
+	s.prevEnd = done
+	if err != nil {
+		return lostReason(s.ctx, err)
+	}
+	return ""
 }
 
 func (d *driver) waitUntil(ctx context.Context, timer *time.Timer, at int64) string {
+	if reason := d.stopReason(ctx); reason != "" {
+		return reason
+	}
 	if wait := at - clock.Now(); wait > 0 {
 		timer.Reset(time.Duration(wait))
 		select {
@@ -151,6 +182,10 @@ func (d *driver) waitUntil(ctx context.Context, timer *time.Timer, at int64) str
 			return "runner stopped"
 		}
 	}
+	return d.stopReason(ctx)
+}
+
+func (d *driver) stopReason(ctx context.Context) string {
 	if ctx.Err() != nil {
 		return "stream cancelled by the harness"
 	}
