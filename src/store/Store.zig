@@ -2650,16 +2650,16 @@ pub const Store = struct {
     }
 
     pub fn dispatchWork(self: *Store, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
-        return self.queue().run(dispatchWorkHeld, self.bind(), .{ paused, capacity });
+        return self.queue().run(surveyLanesHeld, self.bind(), .{ paused, capacity });
     }
 
-    fn dispatchWorkHeld(lane: *Lane, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
+    fn surveyLanesHeld(lane: *Lane, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
         var work = DispatchWork{ .core = false, .mcp = false, .bash = false, .message = false, .tool_continuation = false, .retry = false, .retry_waiting = false };
-        for (lane.host.lanes()) |*each| work = work.merge(try surveyLane(each, paused, capacity));
+        for (lane.host.lanes()) |*each| work = work.merge(try dispatchWorkHeld(each, paused, capacity));
         return work;
     }
 
-    fn surveyLane(lane: *Lane, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
+    fn dispatchWorkHeld(lane: *Lane, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
         const self = lane.host;
         defer lane.ready.arrive();
         const survey = lane.survey;
