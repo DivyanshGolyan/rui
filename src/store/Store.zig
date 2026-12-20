@@ -190,6 +190,11 @@ pub const Store = struct {
         return self.bindTo(session[0..change_ring.id_bytes]);
     }
 
+    pub fn bindRoot(self: *const Store, key: []const u8) *Lane {
+        const owned_lanes = self.lanes();
+        return &owned_lanes[commandHome(key, "", @intCast(owned_lanes.len))];
+    }
+
     pub fn testingLane(self: *Store) *Lane {
         comptime std.debug.assert(@import("builtin").is_test);
         return self.bind();
@@ -1042,7 +1047,12 @@ pub const Store = struct {
     }
 
     pub fn commandExists(self: *Store, key: []const u8) !bool {
-        return self.queue().run(commandExistsHeld, self.bind(), .{ key, null, null });
+        return self.queue().run(commandExistsHeld, self.bindRoot(key), .{ key, null, null });
+    }
+
+    pub fn commandExistsFor(self: *Store, key: []const u8, session: []const u8) !bool {
+        const owned_lanes = self.lanes();
+        return self.queue().run(commandExistsHeld, &owned_lanes[commandHome(key, session, @intCast(owned_lanes.len))], .{ key, null, null });
     }
 
     fn commandExistsHeld(lane: *Lane, key: []const u8, parent: ?[]const u8, workspace: ?*Bounded(workspace_path.max_bytes)) !bool {
@@ -3177,24 +3187,40 @@ pub const Store = struct {
     }
 
     pub fn supersededSince(self: *Store, since: u64, models: []model_settlement_domain.SupersededModel, bashes: []model_settlement_domain.SupersededBash) !u64 {
-        return self.queue().run(supersededSinceHeld, self.bind(), .{ since, models, bashes });
+        return self.queue().run(supersededLanesHeld, self.bind(), .{ since, models, bashes });
     }
 
-    fn supersededSinceHeld(lane: *Lane, since: u64, models: []model_settlement_domain.SupersededModel, bashes: []model_settlement_domain.SupersededBash) !u64 {
+    fn supersededLanesHeld(lane: *Lane, since: u64, models: []model_settlement_domain.SupersededModel, bashes: []model_settlement_domain.SupersededBash) !u64 {
         const self = lane.host;
         var named: [model_settlement_domain.superseded_sessions]change_ring.Id = undefined;
+        if (self.lanes().len == 1) {
+            const controls = controls: {
+                const changes = self.lockChanges();
+                defer self.unlockChanges();
+                break :controls changes.controls(since, &lane.shard.touched, &named);
+            };
+            try supersededSinceHeld(lane, &controls, models, bashes, null);
+            return controls.through;
+        }
         const controls = controls: {
             const changes = self.lockChanges();
             defer self.unlockChanges();
-            break :controls changes.controls(since, &lane.shard.touched, &named);
+            break :controls changes.controls(since, null, &named);
         };
-        if (!model_settlement_domain.reached(&controls, models, bashes)) return controls.through;
+        for (self.lanes(), 0..) |*each, index| {
+            const home: model_settlement_domain.Home = .{ .index = @intCast(index), .count = @intCast(self.lanes().len) };
+            try supersededSinceHeld(each, &controls, models, bashes, home);
+        }
+        return controls.through;
+    }
+
+    fn supersededSinceHeld(lane: *Lane, controls: *const change_ring.Controls, models: []model_settlement_domain.SupersededModel, bashes: []model_settlement_domain.SupersededBash, home: ?model_settlement_domain.Home) !void {
+        if (!model_settlement_domain.reached(controls, models, bashes, home)) return;
         const entry = try enter(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        try entry.finish(Ordinary.none, model_settlement_domain.scan(&access, &controls, models, bashes));
-        return controls.through;
+        try entry.finish(Ordinary.none, model_settlement_domain.scan(&access, controls, models, bashes, home));
     }
 
     fn operationSupersededByControlHeld(lane: *Lane, binding: AttemptBinding) !?SupersedingControl {
@@ -3506,6 +3532,12 @@ pub const Store = struct {
         }
     }
 };
+
+fn commandHome(key: []const u8, session: []const u8, count: u8) u8 {
+    if (session.len == 0) return store_slice.homeOfKey(key, count);
+    if (session.len != change_ring.id_bytes) return 0;
+    return store_slice.home(session[0..change_ring.id_bytes], count);
+}
 
 fn foldTicketState(acc: TicketState, next: TicketState) TicketState {
     const rank = struct {
@@ -4985,6 +5017,28 @@ test "L1 S7a a ticket set is lost over redone over pending over durable" {
     const order = [_]TicketState{ .durable, .pending, .redone, .lost };
     for (order, 0..) |acc, a| for (order, 0..) |next, b|
         try std.testing.expectEqual(order[@max(a, b)], foldTicketState(acc, next));
+}
+
+test "L1 S7f a command lookup goes to the lane that homes its creation: the key for a root, the target for an explicit Session" {
+    const keys = [_][]const u8{ "root-a", "root-b", "k7", "" };
+    const sessions = [_]change_ring.Id{ "s7f000".*, "s7f001".*, "s7f002".*, "s7f003".* };
+    var routes_differ = false;
+    for ([_]u8{ 1, 2, 4, 16 }) |count| {
+        for (keys) |key| {
+            const root_home = commandHome(key, "", count);
+            try std.testing.expectEqual(store_slice.homeOfKey(key, count), root_home);
+            try std.testing.expect(root_home < count);
+            try std.testing.expectEqual(0, commandHome(key, "short", count));
+            for (&sessions) |*session| {
+                const session_home = store_slice.home(session, count);
+                try std.testing.expectEqual(session_home, commandHome(key, session, count));
+                try std.testing.expect(commandHome(key, session, count) < count);
+                if (count == 1) try std.testing.expectEqual(0, commandHome(key, session, count));
+                if (count == 4 and root_home != session_home) routes_differ = true;
+            }
+        }
+    }
+    try std.testing.expect(routes_differ);
 }
 
 test "L1 W2a eligible answers each request from a trusted and current lane's ready set" {

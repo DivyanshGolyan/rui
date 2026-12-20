@@ -293,7 +293,7 @@ pub const Replies = struct {
     noinline fn configureCapturedSkills(self: *Replies, command: *const wire_request.ConfigureCommand, preset: ?*const store_module.PresetDecision, receipt: ?*@import("creation_receipt.zig").Configuration) error{OutOfMemory}!store_module.ConfigureReply {
         var memory: std.heap.ArenaAllocator = .init(self.allocator);
         defer memory.deinit();
-        const reload_capture: ?store_module.CapturedSkill = if (command.reload_skills and !(self.store.commandExists(command.key.slice()) catch return .infrastructure_failure))
+        const reload_capture: ?store_module.CapturedSkill = if (command.reload_skills and !(self.store.commandExistsFor(command.key.slice(), command.session.slice()) catch return .infrastructure_failure))
             @import("session_skills.zig").capture(memory.allocator(), self.allocator, self.io, self.store, command.session.slice(), &.{ .operation = .reload }, self.bash_home) catch |err| return Replies.configureFailure(self, err)
         else
             null;

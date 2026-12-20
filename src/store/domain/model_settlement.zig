@@ -6,6 +6,7 @@ const session_id = @import("../../session_id.zig");
 const compaction_writer = @import("compaction_writer.zig");
 const std = @import("std");
 const change_ring = @import("../../change_ring.zig");
+const store_slice = @import("../../store_slice.zig");
 const history_totals = @import("../../history_totals.zig");
 const session_state = @import("../../session_state.zig");
 const model_attempt = @import("model_attempt.zig");
@@ -2662,30 +2663,37 @@ pub const SupersededBash = struct {
     control: ?SupersedingControl = null,
 };
 
-pub fn reached(controls: *const change_ring.Controls, models: []const SupersededModel, bashes: []const SupersededBash) bool {
-    for (models) |*model| if (reaches(controls, model)) return true;
-    for (bashes) |*bash| if (reaches(controls, bash)) return true;
+pub const Home = struct { index: u8, count: u8 };
+
+pub fn reached(controls: *const change_ring.Controls, models: []const SupersededModel, bashes: []const SupersededBash, home: ?Home) bool {
+    for (models) |*model| if (homed(home, model) and reaches(controls, model)) return true;
+    for (bashes) |*bash| if (homed(home, bash) and reaches(controls, bash)) return true;
     return false;
+}
+
+fn homed(home: ?Home, candidate: anytype) bool {
+    const at = home orelse return true;
+    return store_slice.home(&candidate.binding.session, at.count) == at.index;
 }
 
 fn reaches(controls: *const change_ring.Controls, candidate: anytype) bool {
     return controls.reaches(if (candidate.session) |*session| session else null);
 }
 
-pub fn scan(a: anytype, controls: *const change_ring.Controls, models: []SupersededModel, bashes: []SupersededBash) !void {
+pub fn scan(a: anytype, controls: *const change_ring.Controls, models: []SupersededModel, bashes: []SupersededBash, home: ?Home) !void {
     var model_next: usize = 0;
     var bash_next: usize = 0;
     while (model_next < models.len or bash_next < bashes.len) {
         var model_keys: SupersedingControls.Args.Buffer = .{};
         var model_found: Found(SupersedingControls.Row, SupersededModel) = .{ .candidates = models };
-        model_next = gather(controls, models, model_next, &model_keys, struct {
+        model_next = gather(controls, models, model_next, &model_keys, home, struct {
             fn key(id: usize, model: *const SupersededModel) SupersedingControls.Args.Row {
                 return .{ .id = id, .session = model.binding.session, .operation_id = model.binding.operation_id };
             }
         }.key);
         var bash_keys: action_domain.SupersedingStops.Args.Buffer = .{};
         var bash_found: Found(action_domain.SupersedingStops.Row, SupersededBash) = .{ .candidates = bashes };
-        bash_next = gather(controls, bashes, bash_next, &bash_keys, struct {
+        bash_next = gather(controls, bashes, bash_next, &bash_keys, home, struct {
             fn key(id: usize, bash: *const SupersededBash) action_domain.SupersedingStops.Args.Row {
                 return .{ .id = id, .session = bash.binding.session, .action_id = bash.binding.action_id, .parent_operation_id = bash.binding.parent_operation_id };
             }
@@ -2698,10 +2706,10 @@ pub fn scan(a: anytype, controls: *const change_ring.Controls, models: []Superse
     }
 }
 
-fn gather(controls: *const change_ring.Controls, candidates: anytype, from: usize, keys: anytype, comptime key: anytype) usize {
+fn gather(controls: *const change_ring.Controls, candidates: anytype, from: usize, keys: anytype, home: ?Home, comptime key: anytype) usize {
     var next = from;
     while (next < candidates.len and keys.count < action_domain.superseded_keys) : (next += 1) {
-        if (reaches(controls, &candidates[next])) keys.add(key(next, &candidates[next]));
+        if (homed(home, &candidates[next]) and reaches(controls, &candidates[next])) keys.add(key(next, &candidates[next]));
     }
     return next;
 }
@@ -2721,4 +2729,28 @@ fn Found(comptime Row: type, comptime Candidate: type) type {
             return true;
         }
     };
+}
+
+test "L1 S7e reached counts a candidate only on the lane that homes its session" {
+    var sessions: [2]change_ring.Id = undefined;
+    var found = [_]bool{ false, false };
+    for ([_]change_ring.Id{ "s7e000".*, "s7e001".*, "s7e002".*, "s7e003".*, "s7e004".*, "s7e005".*, "s7e006".*, "s7e007".*, "s7e008".*, "s7e009".* }) |id| {
+        const lane = store_slice.home(&id, 2);
+        if (!found[lane]) {
+            found[lane] = true;
+            sessions[lane] = id;
+        }
+    }
+    try std.testing.expect(found[0] and found[1]);
+    const lane_zero: SupersededModel = .{ .binding = .{ .session = sessions[0], .turn_id = 1, .operation_id = 1, .attempt_ordinal = 1 }, .session = null };
+    const lane_one: SupersededModel = .{ .binding = .{ .session = sessions[1], .turn_id = 1, .operation_id = 2, .attempt_ordinal = 1 }, .session = null };
+    const controls: change_ring.Controls = .{ .through = 1, .every = true };
+    const no_bashes = [_]SupersededBash{};
+    const both = [_]SupersededModel{ lane_zero, lane_one };
+    try std.testing.expect(reached(&controls, &both, &no_bashes, .{ .index = 0, .count = 2 }));
+    try std.testing.expect(reached(&controls, &both, &no_bashes, .{ .index = 1, .count = 2 }));
+    const zero_only = [_]SupersededModel{lane_zero};
+    try std.testing.expect(reached(&controls, &zero_only, &no_bashes, .{ .index = 0, .count = 2 }));
+    try std.testing.expect(!reached(&controls, &zero_only, &no_bashes, .{ .index = 1, .count = 2 }));
+    try std.testing.expect(reached(&controls, &zero_only, &no_bashes, null));
 }
