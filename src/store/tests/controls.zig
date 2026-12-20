@@ -561,12 +561,12 @@ test "dispatch handoff refuses a stopped Attempt without invoking the launch cal
                 }
             };
             var calls: usize = 0;
-            try storage.withDispatchHandoff(binding, watch, try storage.durableTicket(), &calls, Launch.run);
+            try storage.withDispatchHandoff(binding, watch, try storage.durableTicketFor(&binding.session, false), &calls, Launch.run);
             try std.testing.expectEqual(@as(usize, 1), calls);
 
             var stop = try completeSessionStop("handoff-stop", session.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
-            try std.testing.expectError(error.SupersededByControl, storage.withDispatchHandoff(binding, watch, try storage.durableTicket(), &calls, Launch.run));
+            try std.testing.expectError(error.SupersededByControl, storage.withDispatchHandoff(binding, watch, try storage.durableTicketFor(&binding.session, false), &calls, Launch.run));
             try std.testing.expectEqual(@as(usize, 1), calls);
         }
     }.run);
