@@ -133,6 +133,7 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
         cache_execution=p['cache_execution_checks'],
         typecheck_macos=p['typecheck_macos'],
         policy_skips=p['policy_skips'],
+        loadgen=p.get('loadgen', False),
         compile_only=compile_only,
     )
     return Plan(outputs, p)

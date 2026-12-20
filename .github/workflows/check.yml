@@ -376,6 +376,7 @@ jobs:
       linux_split: ${{ steps.select.outputs.linux_split }}
       macos_matrix: ${{ steps.select.outputs.macos_matrix }}
       policy_skips: ${{ steps.select.outputs.policy_skips }}
+      loadgen: ${{ steps.select.outputs.loadgen }}
       pr_job: ${{ steps.select.outputs.pr_job }}
       pr_fused: ${{ steps.select.outputs.pr_fused }}
       pr_mysql_migration: ${{ steps.select.outputs.pr_mysql_migration }}
@@ -528,6 +529,7 @@ jobs:
         id: policy
         with:
           skips: ${{ needs.plan.outputs.policy_skips }}
+          loadgen: ${{ needs.plan.outputs.loadgen }}
           verified-results: ${{ inputs.promotion && github.ref == 'refs/heads/main' && github.run_attempt == 1 && 'true' || 'false' }}
       - name: Publish freshly verified formal results
         if: ${{ steps.policy.outputs.formal-artifact != '' }}
