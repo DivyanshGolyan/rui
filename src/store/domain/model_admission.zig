@@ -2322,22 +2322,30 @@ pub const AdmitModel = struct {
                 },
                 else => {},
             };
-            var failure: ?@FieldType(@FieldType(Group.Answer, "verdict"), "failed") = null;
-            for (selected.slice()) |i| switch (answers[i].verdict) {
-                .committed => |admission| batch.add(admission),
-                .failed => |err| if (failure == null) {
-                    failure = err;
-                },
-                .gone, .declined => {
-                    stale.indices.indices[stale.indices.len] = i;
-                    stale.indices.len += 1;
-                    if (answers[i].verdict == .declined) stale.stopped.set(i);
-                },
-                .deferred => {},
-            };
-            if (failure) |err| return err;
-            return .{ .done = batch.len };
+            return .{ .done = try gather(&answers, selected, batch, stale) };
         }
+    }
+
+    pub fn gather(answers: []const Group.Answer, selected: transition.Selection, batch: *Admissions, stale: *Stale) !usize {
+        var failure: ?@FieldType(@FieldType(Group.Answer, "verdict"), "failed") = null;
+        for (selected.slice()) |i| switch (answers[i].verdict) {
+            .committed => |admission| batch.add(admission),
+            .failed => |err| if (failure == null) {
+                failure = err;
+            },
+            .gone, .declined => {
+                stale.indices.indices[stale.indices.len] = i;
+                stale.indices.len += 1;
+                if (answers[i].verdict == .declined) stale.stopped.set(i);
+            },
+            .deferred => {},
+        };
+        if (failure) |err| return err;
+        return batch.len;
+    }
+
+    pub fn oldestDeferred(answers: []const Group.Answer, selected: transition.Selection) bool {
+        return std.mem.indexOfScalar(usize, selected.slice(), 0) != null and answers[0].verdict == .deferred;
     }
 };
 

@@ -2011,8 +2011,15 @@ pub const Store = struct {
         var completion: Queue.Completion = .rejected;
         errdefer if (completion == .rejected) discardAdmissions(batch, start);
         if (batch.out.len == 0) return 0;
-        const Work = model_admission_domain.AdmitModel.Work;
-        var work: Work = .{ .select = .{} };
+        const selected = switch (try self.admissionSelect(admission_kind, preparation, batch.out.len)) {
+            .done => return 0,
+            .work => |work| work,
+        };
+        return self.admitModelsFrom(null, admission_kind, faults, start, preparation, batch, selected, &completion);
+    }
+
+    fn admissionSelect(self: *Store, admission_kind: ModelAdmissionKind, preparation: *model_admission_domain.AdmissionPreparation, width: usize) !union(enum) { done, work: model_admission_domain.AdmitModel.Work } {
+        var work: model_admission_domain.AdmitModel.Work = .{ .select = .{} };
         if (preparation.pending()) {
             const owner = preparation.owner();
             if (preparation.kind != admission_kind) {
@@ -2020,15 +2027,22 @@ pub const Store = struct {
             } else if (!try self.advanceModelAdmissionReads(preparation)) {
                 work.select.target = owner;
             } else {
-                if (batch.out.len == 1) return 0;
+                if (width == 1) return .done;
                 work.select.skip = owner;
             }
         }
+        return .{ .work = work };
+    }
+
+    fn admitModelsFrom(self: *Store, first: ?*Lane, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, batch: *ModelAdmissions, first_work: model_admission_domain.AdmitModel.Work, completion: *Queue.Completion) !usize {
         errdefer preparation.deinit();
         if (faults.admission_timing) |timing| timing.requested_ns = Faults.AdmissionTiming.now(self.io);
+        var work = first_work;
+        var pinned: ?*Lane = if (work == .select and work.select.target == null) first else null;
         while (true) {
-            const lane = try self.modelLane(work);
-            switch (try self.queue().writeWithCompletion(admitModelsWatched, lane, .{ admission_kind, faults, start, preparation, batch, work }, &completion)) {
+            const lane = if (pinned) |chosen| chosen else try self.modelLane(work);
+            pinned = null;
+            switch (try self.queue().writeWithCompletion(admitModelsWatched, lane, .{ admission_kind, faults, start, preparation, batch, work }, completion)) {
                 .done => |n| {
                     if (n != 0) try self.markTurnServed(lane);
                     if (n != 0 or batch.out.len == 1 or work.select.skip != null or !preparation.pending()) return n;
@@ -2197,11 +2211,9 @@ pub const Store = struct {
                 inputs[0].offer = work.select.offer;
                 break :width 1;
             } else width: {
-                const gate = entry.lane.admissionGate();
-                const run = ready.oldestModels(gate, admission_kind, picks[0..@min(batch.out.len, picks.len)]);
+                const run = entry.lane.oldestAdmissionPicks(admission_kind, work.select.skip, picks[0..@min(batch.out.len, picks.len)]);
                 var count: usize = 0;
                 for (run) |pick| {
-                    if (work.select.skip) |owner| if (std.mem.eql(u8, &pick.session, &owner)) continue;
                     const slot = if (count == 0 and work.select.skip == null) preparation else null;
                     inputs[count] = T.input(entry.lane, admission_kind, pick.session, count, slot, &contexts[count]);
                     count += 1;
@@ -3861,6 +3873,17 @@ pub const Lane = struct {
             .core, .action => lane.ready.coreWorkReady(),
             .retry => true,
         };
+    }
+
+    pub fn oldestAdmissionPicks(lane: *Lane, kind: ModelAdmissionKind, skip: ?change_ring.Id, picks: []ready_set.Pick) []ready_set.Pick {
+        const run = lane.ready.oldestModels(lane.admissionGate(), kind, picks);
+        var count: usize = 0;
+        for (run) |pick| {
+            if (skip) |owner| if (std.mem.eql(u8, &pick.session, &owner)) continue;
+            picks[count] = pick;
+            count += 1;
+        }
+        return picks[0..count];
     }
 
     pub fn homes(lane: *const Lane, ref: *const change_ring.Id) bool {
