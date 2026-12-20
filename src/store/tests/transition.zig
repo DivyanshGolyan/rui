@@ -47,7 +47,7 @@ test "SH-205 plan formation spends credit in order and never overtakes a conflic
     }
 }
 
-test "a Unit driven by hand commits what apply commits and releases its lane entry" {
+test "a Run entered by hand commits what apply commits and releases its lane entry" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
@@ -59,15 +59,16 @@ test "a Unit driven by hand commits what apply commits and releases its lane ent
             const lane = storage.testingLane();
             const Save = model_facts_domain.Save;
             const by_hand = [_]model_catalog.Entry{.{ .id = "unit-by-hand", .context_window = 100, .efforts = .{}, .openai_listed = true }};
-            var unit: transition.Unit(Save) = undefined;
-            try unit.start(lane, .{ .entries = &by_hand, .etag = "\"hand\"" }, .{});
-            var outcome: transition.Unit(Save).Error!void = undefined;
-            while (true) switch (unit.advance()) {
+            var by_hand_save: Save = .{ .input = .{ .entries = &by_hand, .etag = "\"hand\"" } };
+            var entered: transition.Run(Save) = undefined;
+            try entered.enter(lane, &by_hand_save, .{});
+            var outcome: (transition.Run(Save).Error || error{CanonicalRollbackFailed})!void = undefined;
+            while (true) switch (entered.advance()) {
                 .pending => {
-                    if (!unit.answered()) unit.awaitAnswer();
+                    if (!entered.answered()) entered.awaitAnswer();
                 },
                 .done => |result| {
-                    outcome = result;
+                    outcome = entered.leave(result);
                     break;
                 },
             };
