@@ -1156,18 +1156,15 @@ fn validateLane(a: anytype, request: *const Request, reads: *ConfigurationReads)
         next.codec = request.served.protocols(name).creation(configuration.model.value.slice(), choice) orelse return .{ .rejected = .connection_unserved };
     }
     if (request.configuration.app_tools.state == .value) if (try declareAppTools(request, reads)) |code| return .{ .rejected = code };
-    var checking: []const tool_defs.Record = if (reads.apps.declaration) |declared| declared.records else &.{};
-    if (tool_defs.requiredRead(next.codec)) |record| {
+    const declared_apps: []const tool_defs.Record = if (reads.apps.declaration) |declared| declared.records else &.{};
+    if (tool_defs.requiredRead(next.codec) != null) {
         for ([_]*const command_input.ToolsField{ configuration.tools, configuration.loaded_tools }) |field| {
             var names = field.iterator();
             while (names.next()) |name| if (codecs.reservedName(next.codec, name)) return .{ .rejected = .model_not_allowed };
         }
-        for (checking) |app| if (codecs.reservedName(next.codec, app.name)) return .{ .rejected = .app_tool_host_clash };
-        if (creating or checking.len != 0 or configuration.tools.state == .value) {
-            checking = try std.mem.concat(request.declarations, tool_defs.Record, &.{ checking, record[0..1] });
-        }
+        for (declared_apps) |app| if (codecs.reservedName(next.codec, app.name)) return .{ .rejected = .app_tool_host_clash };
     }
-    if (checking.len != 0 and reads.host.checkDeclaration(a, checking)) {
+    if (declared_apps.len != 0 and reads.host.checkDeclaration(a, declared_apps)) {
         reads.step = .{ .validating = undefined };
         reads.step.validating.basis = basis;
         return .{ .round = .declaration_host };

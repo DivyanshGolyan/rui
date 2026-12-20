@@ -1869,6 +1869,78 @@ test "SH-164 an attached child that names no tools offers every app tool its lan
     }.run);
 }
 
+test "MCP discovery respects the saved protocol before and after a Host refresh" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            const records = comptime testingHostToolRecords(&.{
+                .{ .name = "clock", .owner = .mcp, .server = "notes", .description = "Chronometer", .input_schema = "{\"type\":\"object\"}" },
+                .{ .name = "curr_time", .owner = .mcp, .server = "notes", .description = "Chronometer", .input_schema = "{\"type\":\"object\"}" },
+                .{ .name = "other", .owner = .mcp, .server = "notes", .description = "Chronometer", .input_schema = "{\"type\":\"object\"}" },
+            });
+            var digests: [records.len][32]u8 = undefined;
+            for (&records, &digests) |*record, *digest| digest.* = tool_defs.recordDigest(record);
+            const host: tool_defs.HostToolSet = .{ .records = &records, .digests = &digests };
+            var served: protocol.Served = .{};
+            try served.put(protocol.servedEntry(.codex, .chatgpt_device));
+            for ([_]bool{ true, false }) |refresh| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .served = served });
+                defer storage.close() catch unreachable;
+                if (!refresh) try opening.saveHostToolSet(&storage, &host);
+                var path: [protocol.max_workspace_bytes]u8 = undefined;
+                const efforts = [_][]const u8{ "high", "persistent" };
+                var sessions: [2]protocol.Bounded(protocol.max_session_bytes) = .{ .{}, .{} };
+                for (efforts, &sessions) |effort, *session| {
+                    var create = try completeConfiguration(effort, "", try canonicalCwd(std.testing.io, &path), "gpt-6.3-astra");
+                    create.configuration.tools = .{};
+                    create.configuration.reasoning_effort.state = .value;
+                    try create.configuration.reasoning_effort.value.set(effort);
+                    const result = try storage.configure(&create, .{});
+                    try std.testing.expect(result == .accepted);
+                    try session.set(result.accepted.session.slice());
+                }
+                if (refresh) try opening.saveHostToolSet(&storage, &host);
+                for (efforts, &sessions) |effort, *session| {
+                    const first = try admitMessage(&storage, &tmp, session.slice(), session.slice());
+                    try settleCallsForTesting(&storage, &tmp, first, effort, &.{.{
+                        .item_id = "find",
+                        .name = "find_tools",
+                        .encoded_call_id = "find",
+                        .decoded_call_id = "find",
+                        .encoded_arguments = "{\\\"words\\\":\\\"chronometer\\\"}",
+                        .decoded_arguments = "{\"words\":\"chronometer\"}",
+                    }});
+                    const find = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+                    try std.testing.expect(find.tool == .find_tools);
+                    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+                    defer arena.deinit();
+                    var words: @import("../../find_tools_words.zig").FindTools = .{ .count = 1 };
+                    words.words[0] = "chronometer";
+                    try std.testing.expect(try storage.findTools(find.binding, arena.allocator(), &words, null, .{}));
+                    const persistent = std.mem.eql(u8, effort, "persistent");
+                    const saved = (try store_core.readSessionForTesting(&storage, session.slice())).?;
+                    for ([_]u64{ saved.tool_set_id, saved.loaded_tool_set_id orelse saved.tool_set_id }) |set| {
+                        const external = try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_set_member m JOIN tool_record t ON t.tool_record_id=m.tool_record_id WHERE m.tool_set_id=?1 AND t.owner='mcp'", .{set});
+                        try std.testing.expectEqual(@as(u64, if (persistent) 1 else 3), external);
+                    }
+                    var offer: Offered = undefined;
+                    try offerOf(&storage, (try storage.admitNextModelAttempt(.{})).?.permit.binding, &offer);
+                    try std.testing.expectEqual(tool_record.Owner.mcp, offer.owner("other").?);
+                    if (persistent) {
+                        try std.testing.expect(offer.owner("clock") == null);
+                        try std.testing.expectEqual(tool_record.Owner.rui, offer.owner("curr_time").?);
+                    } else {
+                        try std.testing.expectEqual(tool_record.Owner.mcp, offer.owner("clock").?);
+                        try std.testing.expectEqual(tool_record.Owner.mcp, offer.owner("curr_time").?);
+                    }
+                }
+            }
+        }
+    }.run);
+}
+
 test "a child's effective app offer respects the saved protocol at creation and after lane updates" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

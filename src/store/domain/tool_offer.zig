@@ -21,6 +21,7 @@ const projected = rsql.Read(.{
         content.Field.join("description", "tool.description_content_id") ++ content.Field.join("input_schema", "tool.input_schema_content_id") ++
         "WHERE member.tool_set_id IN (?1,?4,host.host_tool_set_id) AND (" ++ tool_set.effectiveSql("intended", "?1", "host.host_tool_set_id", "?5") ++
         " OR " ++ tool_set.discoveredSql("intended", "?4") ++ ") AND intended.owner<>'app' AND " ++ tools.sql.offered("intended.owner") ++ " AND NOT " ++ tools.sql.retired("intended.owner", "intended.name") ++ " " ++
+        "AND (tool.owner<>'mcp' OR " ++ eligibleExternalSql("?1", "tool") ++ ") " ++
         "UNION ALL SELECT tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms,input_schema.digest AS input_schema," ++
         content.Field.textColumns("description", "tool.description_content_id") ++ ",member.tool_set_id AS source,1 AS loaded " ++
         "FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
@@ -96,11 +97,15 @@ fn appNamesSql(comptime set: []const u8) []const u8 {
         "WHERE an_member.tool_set_id=" ++ set ++ " AND an_tool.owner='app'";
 }
 
-fn eligibleAppSql(comptime allowed: []const u8, comptime tool: []const u8) []const u8 {
+fn eligibleExternalSql(comptime allowed: []const u8, comptime tool: []const u8) []const u8 {
     const private_read = "EXISTS(SELECT 1 FROM tool_set_member pm JOIN tool_record pt ON pt.tool_record_id=pm.tool_record_id " ++
         "WHERE pm.tool_set_id=" ++ allowed ++ " AND " ++ tools.sql.privateRead("pt.owner", "pt.name") ++ ")";
+    return "NOT (" ++ tools.sql.reservedByPrivateRead(tool ++ ".name") ++ " AND " ++ private_read ++ ")";
+}
+
+fn eligibleAppSql(comptime allowed: []const u8, comptime tool: []const u8) []const u8 {
     return "(NOT EXISTS(" ++ appNamesSql(allowed) ++ ") OR " ++ tool ++ ".name IN (" ++ appNamesSql(allowed) ++ ")) AND NOT " ++ tool_set.hostShadowsSql(tool) ++
-        " AND NOT (" ++ tools.sql.reservedByPrivateRead(tool ++ ".name") ++ " AND " ++ private_read ++ ")";
+        " AND " ++ eligibleExternalSql(allowed, tool);
 }
 
 pub const lane_join_sql = " LEFT JOIN session offer_lane ON offer_lane.session_ref=s.app_lane ";
