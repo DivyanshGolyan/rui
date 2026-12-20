@@ -1609,10 +1609,9 @@ while True:
         self.assertEqual(states["stopped"]["steps"], [{"wait": "▪ Stopped"}])
         self.assertEqual(states["stopped"]["expect"], ["▪ Stopped"])
         failed = states["chat-failed"]
-        cause = "× Rui couldn't read the provider's reply."
-        self.assertEqual(failed["steps"], [{"wait": cause}])
-        self.assertEqual(failed["expect"], [cause, "HTTP 200. The provider answered the model",
-                                            "request. ⧉ · ctrl+r retries"])
+        self.assertEqual(failed["steps"], [{"wait": "(ExpectedJsonString)."}])
+        self.assertEqual(failed["expect"], ["× Rui couldn't read the provider's reply",
+                                            "(ExpectedJsonString). HTTP 200.", "⧉ · ctrl+r retries"])
         self.assertEqual(states["tools-running"]["expect"],
                          ["◝ Run the slow tests", "\u25aa stop"])
 

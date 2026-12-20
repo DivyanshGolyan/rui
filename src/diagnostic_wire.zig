@@ -335,3 +335,37 @@ test "diagnostics page fits a full set of populated evidence rows" {
     const decoded = try parsePage(out.buffered(), "store", &.{});
     try std.testing.expectEqualDeep(page.rows, decoded.rows);
 }
+
+test "decoder reasons require an answered HTTP 200 on a settled model attempt" {
+    var page: read.Page = .{ .count = read.Page.capacity };
+    for (&page.rows, 1..) |*row, operation| row.* = .{
+        .subject = .{ .model = .{ .operation = operation, .attempt = 1 } },
+        .observed_at = std.math.maxInt(i64),
+        .decoder_reason = .UnsupportedMetadataAuthority,
+        .evidence = .{ .primary = .{ .cause = .{ .provider = .unsupported_output }, .effect = .answered, .status = 200 } },
+    };
+    var bytes: [max_bytes]u8 = undefined;
+    var out = std.Io.Writer.fixed(&bytes);
+    try writePage(&out, "store", &page);
+    const parsed = try parsePage(out.buffered(), "store", &.{});
+    try std.testing.expectEqualDeep(page.rows, parsed.rows);
+    page.count = 1;
+    for (0..8) |i| {
+        const row = &page.rows[0];
+        row.* = parsed.rows[0];
+        switch (i) {
+            0 => row.retry_due_ms = 10,
+            1 => row.claimed = true,
+            2 => row.subject = .{ .action = .{ .id = 1, .occurrence = 1, .edge = .attempted } },
+            3 => row.evidence = null,
+            4 => row.evidence.?.primary.status = 503,
+            5 => row.evidence.?.primary.status = null,
+            6 => row.evidence.?.primary.cause = .{ .provider = .malformed_output },
+            7 => row.evidence.?.primary = .{ .cause = .{ .provider = .unsupported_output }, .effect = .possible },
+            else => unreachable,
+        }
+        out.end = 0;
+        try writePage(&out, "store", &page);
+        try std.testing.expectError(error.InvalidResponse, parsePage(out.buffered(), "store", &.{}));
+    }
+}
