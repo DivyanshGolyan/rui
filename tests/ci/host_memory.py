@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import contextlib
+import json
 import os
 import re
 from pathlib import Path
@@ -16,6 +17,7 @@ from typing import Callable, Iterator, NamedTuple
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/integration"))
 import host_process
+import host_history
 import loop_cost
 import settings_fixture
 import os_semantics
@@ -66,6 +68,7 @@ class Verdict(NamedTuple):
 class Readings(NamedTuple):
     rows: dict
     ramps: list | str
+    history: list | str | None = None
 
 
 def verdict(ramps, mixed="not run", budget=PER_AGENT_BUDGET, headline_budget=HEADLINE_BUDGET, busy_budget=BUSY_BUDGET):
@@ -325,7 +328,19 @@ def measure(binary: Path) -> Readings:
             except (Exception, SystemExit) as error:
                 rows[scenario.name] = reason(error)
         ramps = ramp_runs(binary, root)
-    return Readings(rows, ramps)
+    return Readings(rows, ramps, history_runs(binary))
+
+
+def history_runs(binary):
+    trials = []
+    for _ in range(3):
+        try:
+            output = subprocess.check_output([sys.executable, "-B", Path(__file__).with_name("busy_host.py"), binary],
+                                             timeout=180, text=True)
+            trials.append(host_history.metrics(json.loads(output)))
+        except (Exception, SystemExit) as error:
+            return reason(error)
+    return trials
 
 
 def reason(error):
@@ -360,6 +375,16 @@ def summary(version, machine, readings, judged):
                        ramps if isinstance(ramps, str) else [ramp.at_to for ramp in ramps])]
     for scenario in SCENARIOS[1:]:
         lines.append(table_row(scenario.name, scenario.metric, readings.rows.get(scenario.name, "not run")))
+    if readings.history is not None:
+        lines.extend(["", "**Long-lived Host, seven model calls held until drain** (diagnostic, KiB). "
+                      "Each run follows one Host. Growth is paired within a run. The transfer peak is sampled "
+                      "separately from the quiet readings. Swapped or pressure-affected trials are invalid.", "",
+                      "| Stage | Metric | Runs | Median | Range |", "| --- | --- | --- | --- | --- |"])
+        if isinstance(readings.history, str):
+            lines.append(table_row("Long-lived Host", "Private_Dirty", readings.history))
+        else:
+            for name in readings.history[0]:
+                lines.append(table_row(name, "Private_Dirty", [trial[name] for trial in readings.history]))
     lines.append("")
     if verdict_measured(judged):
         deltas = [ramp.delta * 1024 // SLOPE_AGENTS for ramp in ramps]
