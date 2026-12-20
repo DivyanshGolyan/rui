@@ -54,8 +54,7 @@ download() {
     local destination=$2
     local started=$SECONDS status=0
     printf 'Downloading %s (overall limit: 90s)\n' "$url"
-    # curl's retry budget does not interrupt an in-flight attempt; timeout bounds
-    # the whole transfer, including redirects, retries and retry delays.
+    # curl: --retry-max-time does not interrupt an in-flight attempt.
     timeout --kill-after=5s 90s curl \
         --fail --location --silent --show-error \
         --connect-timeout 10 --max-time 60 \
@@ -172,18 +171,15 @@ persist_path
 export PATH="$local_bin:$PATH"
 export ZIG_GLOBAL_CACHE_DIR="$HOME/.cache/zig"
 mkdir -p "$ZIG_GLOBAL_CACHE_DIR/tmp"
-# Zig 0.17 compiles its build runner from source on the first zig fetch or zig
-# build: about 80s on one core of a two-vCPU orb. Compile it in the background so
-# the next downloads overlap it; later zig commands wait on the cache lock and
-# reuse it. The missing build file fails only after the compile, as expected.
+# Zig 0.17: the first zig fetch or zig build compiles the build runner from source,
+# even for a missing build file; later zig commands wait on its cache lock.
 zig build --build-file "$(mktemp -u)/build.zig" --help >/dev/null 2>&1 &
 runner_pid=$!
 trap 'kill "$runner_pid" 2>/dev/null || true' EXIT
 
 step 'Fetching pinned Zig dependencies'
 started=$SECONDS
-# Orbs authenticate gh without exporting GH_TOKEN. With a token, fetch_dependencies.sh
-# downloads GitHub-hosted archives through the API, which anonymous load shedding spares.
+# GitHub: anonymous load shedding spares API downloads, and an orb's gh login exports no GH_TOKEN.
 GH_TOKEN="${GH_TOKEN:-$(gh auth token 2>/dev/null || true)}" bash "$repo_root/src/fetch_dependencies.sh"
 bash "$repo_root/src/fetch_screen_dependencies.sh"
 wait "$runner_pid" || true

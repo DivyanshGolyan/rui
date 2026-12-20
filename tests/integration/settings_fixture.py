@@ -49,10 +49,8 @@ def offered_tool_names(store):
             "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id")}
 
 
+# POSIX: a Unix socket file appears at bind, and a connect before listen is refused.
 def wait_for_host(path, store, process):
-    """A launched Host is ready once it answers Host info, as managed launch
-    observes it. Its socket file appears at bind, before the Host listens, so
-    a connect in between is refused."""
     def ready():
         assert process.poll() is None, "the Host exited before it answered Host info"
         try:

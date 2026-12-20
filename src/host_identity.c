@@ -22,8 +22,7 @@
 #include <sys/proc_info.h>
 #include <sys/sysctl.h>
 #include <sys/un.h>
-/* XNU bsd/sys/codesign.h and osfmk/kern/cs_blobs.h; these stable
- * syscall constants are not exposed by every public SDK. */
+/* XNU bsd/sys/codesign.h: csops and its constants are missing from some public SDKs. */
 extern int csops(pid_t, unsigned int, void *, size_t);
 enum { rui_cs_ops_status = 0, rui_cs_restrict = 0x00000800 };
 #endif
@@ -103,9 +102,8 @@ static int read_proc(int directory, const char *name, unsigned char *data, size_
     return error;
 }
 
-/* Reads starttime (field 22) and the state char (field 3) of /proc/<pid>/stat.
- * comm may contain spaces, newlines and ')' characters; only the last ')'
- * precedes the numeric fields. */
+/* procfs: in /proc/<pid>/stat, comm may contain spaces, newlines and ')';
+ * only the last ')' precedes the numeric fields (state is field 3, starttime 22). */
 static int read_stat(int directory, unsigned long long *started, char *state) {
     unsigned char bytes[4096];
     size_t length;
@@ -137,9 +135,7 @@ static int observe_generation(int pid, int directory, unsigned long long *starte
     int error = read_stat(directory, started, &state);
     if (error) return error;
 
-    /* The proc directory's owner may be root for a nondumpable task. Check
-     * effective uid explicitly too, never use root's privilege to inspect a
-     * different user's environment. */
+    /* procfs: a nondumpable task's /proc directory is owned by root. */
     unsigned char bytes[4096];
     size_t length;
     error = read_proc(directory, "status", bytes, sizeof(bytes) - 1, &length);
@@ -190,8 +186,7 @@ static int observe_generation(int pid, int directory, unsigned long long *starte
     (void)directory;
     struct proc_bsdinfo info;
     errno = 0;
-    /* XNU only searches its zombie list for this flavor when arg is nonzero.
-     * An unreaped exit still has the exact start time needed for retirement. */
+    /* XNU: PROC_PIDTBSDINFO searches the zombie list only when arg is nonzero. */
     int count = proc_pidinfo(pid, PROC_PIDTBSDINFO, 1, &info, sizeof(info));
     if (count != sizeof(info)) return errno ? errno : ESRCH;
     if (info.pbi_pid != (uint32_t)pid || info.pbi_uid != geteuid()) return EPERM;
@@ -219,7 +214,7 @@ static int arguments(int pid, int directory, unsigned char *data, size_t cap,
                      size_t *length, size_t *argc, size_t *env_offset) {
     (void)directory;
     int mib[] = { CTL_KERN, KERN_PROCARGS2, pid };
-    /* KERN_PROCARGS2 rejects a requested size above kern.argmax. */
+    /* XNU: KERN_PROCARGS2 rejects a requested size above kern.argmax. */
     int argmax_mib[] = { CTL_KERN, KERN_ARGMAX };
     int argmax = 0;
     size_t argmax_size = sizeof(argmax);
@@ -227,7 +222,7 @@ static int arguments(int pid, int directory, unsigned char *data, size_t cap,
     if (argmax_size != sizeof(argmax) || argmax <= 0) return EINVAL;
     size_t kernel_cap = (size_t)argmax + sizeof(int);
     size_t used = cap < kernel_cap ? cap : kernel_cap;
-    /* Small buffers trigger legacy silent truncation in XNU, not ENOMEM. */
+    /* XNU: KERN_PROCARGS2 silently truncates into a small buffer instead of failing with ENOMEM. */
     size_t required = 0;
     if (sysctl(mib, 3, NULL, &required, NULL, 0) != 0) return errno;
     if (required > used) return E2BIG;
@@ -250,8 +245,8 @@ static int arguments(int pid, int directory, unsigned char *data, size_t cap,
     }
     *argc = (size_t)count;
     *env_offset = cursor - start;
-    /* Darwin appends padding and Apple auxiliary strings after the empty
-     * environment terminator. Those bytes are not environment entries. */
+    /* Darwin: KERN_PROCARGS2 appends padding and Apple auxiliary strings after
+     * the environment's empty terminator. */
     size_t last = cursor;
     while (cursor < used && data[cursor]) {
         end = memchr(data + cursor, 0, used - cursor);
@@ -304,9 +299,8 @@ int rui_process_retired(int pid, unsigned long long started, int *retired) {
         *retired = 1;
         return 0;
     }
-    /* No owner check: stat is world-readable, and a live process that became
-     * nondumpable (or exec'd a setuid binary) has a root-owned /proc entry while
-     * it still runs. Start time and state alone decide retirement. */
+    /* procfs: stat is world-readable, and a live nondumpable or setuid process
+     * has a root-owned /proc entry. */
     int error = 0;
     unsigned long long current = 0;
     char state = 0;
@@ -315,7 +309,7 @@ int rui_process_retired(int pid, unsigned long long started, int *retired) {
         error = 0;
         *retired = 1;
     } else if (!error) {
-        /* A zombie keeps its /proc entry until it is reaped; it has exited. */
+        /* procfs: a zombie keeps its /proc entry until it is reaped. */
         *retired = current != started || state == 'Z' || state == 'X';
     }
     close(directory);
@@ -323,7 +317,7 @@ int rui_process_retired(int pid, unsigned long long started, int *retired) {
 #elif defined(__APPLE__)
     struct proc_bsdinfo info;
     errno = 0;
-    /* arg 1 lets XNU find an unreaped zombie, which still reports its start time and status. */
+    /* XNU: PROC_PIDTBSDINFO finds an unreaped zombie only when arg is nonzero. */
     int count = proc_pidinfo(pid, PROC_PIDTBSDINFO, 1, &info, sizeof(info));
     if (count != sizeof(info)) {
         int error = errno ? errno : ESRCH;
@@ -332,7 +326,7 @@ int rui_process_retired(int pid, unsigned long long started, int *retired) {
         return 0;
     }
     unsigned long long current = (unsigned long long)info.pbi_start_tvsec * 1000000ULL + info.pbi_start_tvusec;
-    /* No uid check: a live process can change its uid (setuid exec) and still be the same Host process. */
+    /* POSIX: a setuid exec changes a live process's uid. */
     *retired = current != started || info.pbi_status == SZOMB;
     return 0;
 #else
@@ -413,14 +407,13 @@ int rui_process_children(int pid, int *pids, size_t cap, size_t *count) {
     *count = 0;
     if (pid <= 0) return EINVAL;
 #if defined(__APPLE__)
-    /* macOS releases disagree on whether the answer counts bytes or pids,
-     * so count the filled slots of a zeroed buffer instead. */
+    /* macOS: releases disagree on whether proc_listchildpids returns bytes or pids. */
     memset(pids, 0, cap * sizeof(int));
     if (proc_listchildpids(pid, pids, (int)(cap * sizeof(int))) < 0) return errno ? errno : ESRCH;
     while (*count < cap && pids[*count] > 0) (*count)++;
     return 0;
 #elif defined(__linux__)
-    /* Each thread lists the children it forked. */
+    /* procfs: task/<tid>/children lists only the children that thread forked. */
     char path[64];
     int length = snprintf(path, sizeof(path), "/proc/%d/task", pid);
     if (length <= 0 || (size_t)length >= sizeof(path)) return EINVAL;

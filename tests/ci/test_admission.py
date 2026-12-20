@@ -1332,7 +1332,7 @@ class ReleaseFlowTest(unittest.TestCase):
         text = PROMOTE.read_text()
         on = text.split('\npermissions:', 1)[0]
         self.assertRegex(on, r'(?m)^      slot:\n        description: .*\n        type: boolean\n        required: false\n        default: false$')
-        self.assertRegex(text, r"(?m)^concurrency:\n  # .*\n  # .*\n  group: \$\{\{ inputs.bisect-step != '' && 'promote-bisect' \|\| 'promote' \}\}\n  cancel-in-progress: false$")
+        self.assertRegex(text, r"(?m)^concurrency:\n  group: \$\{\{ inputs.bisect-step != '' && 'promote-bisect' \|\| 'promote' \}\}\n  cancel-in-progress: false$")
         batch = job(text, 'batch')
         self.assertIn("github.ref == 'refs/heads/main'", batch)
         self.assertNotIn('github.event_name', text)

@@ -71,7 +71,7 @@ permissions:
   actions: read
   checks: read
 
-# Read-only: R2, unlike Actions cache, cannot keep a PR's writes away from main.
+# actions/cache: a PR's saves stay out of main's scope; R2 has no such scoping.
 env:
   R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
   R2_ACCESS_KEY_ID: ${{ secrets.R2_READ_ACCESS_KEY_ID }}
@@ -417,7 +417,7 @@ jobs:
         id: select
         env:
           CANDIDATE_REF: ${{ steps.fresh.outputs.ref || github.sha }}
-          # A PR's base.sha can trail the main its merge commit was built on.
+          # GitHub: a PR's base.sha can trail the main its merge commit was built on.
           BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || inputs.base }}
           DRAFT: ${{ github.event.pull_request.draft || false }}
           EVENT_NAME: ${{ github.event_name }}

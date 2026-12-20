@@ -122,12 +122,9 @@ class ChildInputTest(unittest.TestCase):
 TMP_DIR = re.compile(r"\b(?:var|const)\s+(\w+)\s*=\s*std\.testing\.tmpDir\(\s*\.\{([^}]*)\}\s*\)")
 
 
+# Zig 0.17 std.testing.tmpDir: without .iterate = true, Linux opens it O_PATH,
+# and fchmod or a listing of that handle fails (#1040).
 def path_only_handle_uses(source):
-    """Lines where a test chmods or lists a `std.testing.tmpDir` opened without `.iterate = true`.
-
-    Without it Linux opens the directory O_PATH, and fchmod or a listing of
-    that handle fails with an unexpected errno (#1040's observation fixture).
-    """
     found = []
     for match in TMP_DIR.finditer(source):
         if re.search(r"\.iterate\s*=\s*true", match[2]):
