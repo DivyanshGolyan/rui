@@ -107,8 +107,11 @@ pub const Importer = struct {
     fn routeOf(self: *Importer, session: []const u8, observation: *store_module.SessionObservation) !Answer(protocol.Codec) {
         try self.store.inspectSession(session, observation);
         if (!observation.found) return .{ .refused = @tagName(store_module.HistoryImport.Refusal.session_not_found) };
-        const provider = observation.provider orelse return .{ .refused = @tagName(Refusal.session_unrouted) };
-        const codec = self.served.protocols(provider.slice()).configured orelse return .{ .refused = @tagName(Refusal.session_unrouted) };
+        const unrouted: Answer(protocol.Codec) = .{ .refused = @tagName(Refusal.session_unrouted) };
+        const provider = observation.provider orelse return unrouted;
+        const codec = observation.codec orelse return unrouted;
+        const protocols = self.served.protocols(provider.slice());
+        if (protocols.configured == null or !protocols.servesSaved(codec)) return unrouted;
         return .{ .answered = codec };
     }
 
@@ -523,4 +526,65 @@ test "an imported part list is captured as the ordered input a live one is, and 
     capture.close();
     try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
     try std.testing.expect(retained == null);
+}
+
+test "history import keeps reasoning only in the saved Session dialect on both Persistent routes" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: [protocol.max_store_bytes]u8 = undefined;
+    const scratch = root[0..try tmp.dir.realPath(io, &root)];
+    var served: protocol.Served = .{};
+    try served.put(protocol.servedEntry(.codex, .chatgpt_device));
+    try served.put(protocol.servedEntry(.chatgpt, .chatgpt_plan));
+    var storage: store_module.Store = undefined;
+    try store_module.testingStoreWith(&.{ .engine = .sqlite }, &storage, &tmp, io, .{ .served = served });
+    defer storage.close() catch unreachable;
+    var used: std.atomic.Value(u64) = .init(0);
+    var retained: ?named_scratch.Owner = null;
+    var importer: Importer = .{
+        .io = io,
+        .allocator = std.testing.allocator,
+        .store = &storage,
+        .scratch_path = scratch,
+        .budget = .{ .used = &used, .limit = 1 << 24 },
+        .retained_scratch = &retained,
+        .served = &served,
+        .request_number = 1,
+    };
+    const model = "gpt-6.3-astra";
+    const reasoning = "{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"opaque\"}";
+    for (served.items()) |entry| {
+        for ([_][]const u8{ "persistent", "high" }) |effort| {
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            const alloc = arena.allocator();
+            const key = try std.fmt.allocPrint(alloc, "{s}-{s}", .{ entry.name.slice(), effort });
+            var create = try store_module.testingCompleteConfiguration(key, "", scratch, model);
+            try create.configuration.provider.value.set(entry.name.slice());
+            create.configuration.reasoning_effort.state = .value;
+            try create.configuration.reasoning_effort.value.set(effort);
+            create.configuration.tools = try .of(&.{});
+            const created = try storage.configure(&create, .{});
+            try std.testing.expect(created == .accepted);
+            const session = created.accepted.session.slice();
+            const begun = try storage.beginHistoryImport(session, .{ .system = "test", .version = "1", .id = key }, import_transcript.version, .{});
+            var step: Step = .{ .import_id = begun.begun.import_id, .ordinal = 0 };
+            for ([_][]const u8{ "client_clock", "openai_responses" }) |dialect| {
+                try std.testing.expect(try importer.landUser(alloc, session, step, &.{.{ .text = "question" }}) == .answered);
+                step.ordinal += 1;
+                const answer = try importer.landAssistant(alloc, session, step, &.{
+                    .model = model,
+                    .dialect = dialect,
+                    .replies = &.{ .{ .reasoning = reasoning }, .{ .text = "answer" } },
+                });
+                try std.testing.expect(answer == .answered);
+                const matches = std.mem.eql(u8, effort, "persistent") == std.mem.eql(u8, dialect, "client_clock");
+                try std.testing.expectEqual(@as(u64, @intFromBool(!matches)), answer.answered.dropped_reasoning);
+                step.ordinal += 1;
+            }
+            try std.testing.expect(try importer.landHead(alloc, session, step, &.{ .first_kept = 2, .summary = "first exchange" }) == .answered);
+            try std.testing.expect(try storage.sealHistoryImport(step.import_id, step.ordinal + 1, .{}) == .sealed);
+        }
+    }
 }
