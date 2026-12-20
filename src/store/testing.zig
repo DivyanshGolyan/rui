@@ -488,11 +488,19 @@ pub fn testingStore(case: *const Case, storage: *Store, tmp: *std.testing.TmpDir
     return testingStoreWith(case, storage, tmp, io, .{});
 }
 
+pub fn testingStoreLanes(case: *const Case, storage: *Store, tmp: *std.testing.TmpDir, io: std.Io) !void {
+    return testingStoreWith(case, storage, tmp, io, .{ .lanes = switch (case.engine) {
+        .mysql => store_core.compiled_lanes,
+        .sqlite => 1,
+    } });
+}
+
 pub const TestingStoreOptions = struct {
     fail_after: ?store_core.OpenOptions.Acquisition = null,
     host_tool_set: *const tool_defs.HostToolSet = &tool_defs.built_in_tool_set,
     identity: ?[]const u8 = null,
     served: protocol.Served = protocol.servedBuiltIns(.endpoint),
+    lanes: u8 = 1,
 };
 
 pub const openLiveMysql = mysql_testing.openLive;
@@ -521,14 +529,14 @@ pub fn openMysqlDatabase(storage: *Store, io: std.Io, name: []const u8, selector
 }
 
 pub fn openMysqlTarget(storage: *Store, io: std.Io, target: store_core.Target, selector: []const u8, options: TestingStoreOptions) !void {
-    return opening.openTarget(storage, io, target, selector, .{ .served = options.served, .host_tool_set = options.host_tool_set, .testing_fail_after = options.fail_after, .testing_oracle = mysql_testing.touchOracle() });
+    return opening.openTarget(storage, io, target, selector, .{ .served = options.served, .host_tool_set = options.host_tool_set, .testing_fail_after = options.fail_after, .testing_oracle = mysql_testing.touchOracle(), .lanes = options.lanes });
 }
 
 pub fn testingStoreWith(case: *const Case, storage: *Store, tmp: *std.testing.TmpDir, io: std.Io, options: TestingStoreOptions) !void {
     switch (case.engine) {
         .mysql => {
             try openMysql(storage, tmp, io, options);
-            engineOf(storage.testingLane()).mysql.state.testing_drop_armed = case.rerun;
+            for (storage.lanes()) |*lane| engineOf(lane).mysql.state.testing_drop_armed = case.rerun;
         },
         .sqlite => return openSqlite(storage, tmp, io, options),
     }
@@ -545,7 +553,7 @@ pub const StoreFork = struct {
                 const selector = root[0..try source_tmp.dir.realPath(std.testing.io, &root)];
                 const name = try mysql_testing.forkCurrent(source, tmp, std.testing.io);
                 try openMysqlDatabase(dest, std.testing.io, std.mem.sliceTo(&name, 0), selector, .{});
-                engineOf(dest.testingLane()).mysql.state.testing_drop_armed = case.rerun;
+                for (dest.lanes()) |*lane| engineOf(lane).mysql.state.testing_drop_armed = case.rerun;
             },
         }
     }
@@ -585,7 +593,7 @@ pub const StoreFork = struct {
                 try mysql_testing.installBuiltFixture(io, name);
                 const selector = root[0..try source_tmp.dir.realPath(io, &root)];
                 try openMysqlDatabase(dest, io, name, selector, .{});
-                engineOf(dest.testingLane()).mysql.state.testing_drop_armed = case.rerun;
+                for (dest.lanes()) |*lane| engineOf(lane).mysql.state.testing_drop_armed = case.rerun;
                 return fork;
             },
         }
@@ -688,7 +696,7 @@ pub fn exec(storage: *Store, comptime sql: [:0]const u8, args: anytype) !void {
     if (comptime editsEffort(sql)) try forgetEffort(storage);
     if (comptime !std.mem.startsWith(u8, sql, "SELECT")) {
         storage.mailState().generation = null;
-        storage.testingLane().forgetEmptyMail();
+        for (storage.lanes()) |*lane| lane.forgetEmptyMail();
         try rederiveHeads(storage);
     }
 }
@@ -770,7 +778,7 @@ pub fn headForTesting(storage: *Store, arena: std.mem.Allocator, session: []cons
 }
 
 pub fn reloadIdentities(storage: *Store) !void {
-    try store_core.reloadIdentitiesForTesting(storage.testingLane());
+    for (storage.lanes()) |*lane| try store_core.reloadIdentitiesForTesting(lane);
     try forgetEffort(storage);
     try rederiveHeads(storage);
 }
@@ -797,10 +805,15 @@ const base_operation_backfill = "UPDATE session_state SET context_base_operation
 
 fn rederiveHeads(storage: *Store) !void {
     if (storage.queue().owned() or storage.isFenced()) return;
-    const edits = &storage.testingLane().hand_edits;
-    const seen = edits.seen;
-    defer edits.seen = seen;
-    edits.left(engineOf(storage.testingLane()).totalChanges());
+    const active = storage.lanes();
+    var seen: [store_core.compiled_lanes]i64 = undefined;
+    for (active, seen[0..active.len]) |*lane, *saved| {
+        saved.* = lane.hand_edits.seen;
+        lane.hand_edits.left(engineOf(lane).totalChanges());
+    }
+    defer for (active, seen[0..active.len]) |*lane, saved| {
+        lane.hand_edits.seen = saved;
+    };
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

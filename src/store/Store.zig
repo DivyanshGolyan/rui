@@ -1,4 +1,13 @@
 const store_slice = @import("../store_slice.zig");
+const K = @import("build_options").store_lanes;
+comptime {
+    std.debug.assert(K >= 1 and K <= store_slice.max_count);
+}
+pub const compiled_lanes: u8 = K;
+
+pub fn hostLanes(mysql: bool) u8 {
+    return if (mysql) K else 1;
+}
 const lane_turns = @import("lane_turns.zig");
 const std = @import("std");
 const mail_ready = @import("mail_ready.zig");
@@ -173,7 +182,7 @@ pub const Store = struct {
 
     pub fn lanes(self: *const Store) []Lane {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        return &owned.lanes;
+        return owned.lanes[0..owned.active];
     }
 
     pub fn bind(self: *const Store) *Lane {
@@ -202,7 +211,7 @@ pub const Store = struct {
 
     pub fn initKindForTesting(self: *Store, io: std.Io, tag: Kind) !void {
         comptime std.debug.assert(@import("builtin").is_test);
-        self.* = .{ .mail = undefined, .io = io, .selector = .{}, .changes = try createRing() };
+        self.* = .{ .mail = undefined, .io = io, .selector = .{}, .changes = try createRing(1) };
         const lane = self.testingLane();
         lane.* = .{ .host = self, .index = 0, .engine = switch (tag) {
             .mysql => .{ .mysql = undefined },
@@ -308,38 +317,63 @@ pub const Store = struct {
         mail: @FieldType(Store, "mail"),
     ) !void {
         errdefer self.* = undefined;
-        const lane = transfer: {
+        const count = options.lanes;
+        defer if (count > 1) switch (target) {
+            .sqlite => {},
+            .mysql => |connection| if (connection.password_to_wipe) |bytes| std.crypto.secureZero(u8, bytes),
+        };
+        if (count == 0 or count > K) return error.UnsupportedStoreLanes;
+        if (count > 1 and std.meta.activeTag(target) == .sqlite) return error.UnsupportedStoreLanes;
+        const opened_engine = transfer: {
             var opened: Engine = switch (target) {
                 .sqlite => |path| .{ .sqlite = try Sqlite.open(io, path, selector, options) },
-                .mysql => |connection| .{ .mysql = try Mysql.open(io, connection, selector, options) },
+                .mysql => |connection| .{ .mysql = try Mysql.openLane(io, if (count > 1) initialLogin(connection) else connection, selector, options, .{ .index = 0, .count = count }) },
             };
             errdefer opened.close() catch {};
             try options.acquired(.engine);
             var stored_selector: Bounded(store_path.max_bytes) = .{};
             try stored_selector.set(opened.publicSelector(selector));
-            self.* = .{ .mail = mail, .io = io, .selector = stored_selector, .changes = try createRing() };
-            const first = self.bind();
-            first.* = .{ .host = self, .index = 0, .engine = opened, .syncer = laneSyncer(first, io) };
-            break :transfer first;
+            self.* = .{ .mail = mail, .io = io, .selector = stored_selector, .changes = try createRing(count) };
+            break :transfer opened;
         };
         errdefer destroyRing(self.changes);
+        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
+        owned.ids = .{ .next = .initFill(0) };
+        owned.served = options.served;
+        self.queue().* = .init(io, Lane.batch);
+        owned.pauses = .{};
+        owned.gate = .of(&owned.served, &owned.pauses);
+        if (options.instance) |instance| self.instance = instance else io.random(&self.instance);
+        var completed: u8 = 0;
+        errdefer stopAndClose(owned.lanes[0..completed]) catch {};
+        try self.initLane(0, count, opened_engine, options);
+        completed = 1;
+        while (completed < count) : (completed += 1) {
+            const primary = owned.lanes[0].engine.mysql.state;
+            try self.initLane(completed, count, .{ .mysql = try Mysql.openLane(io, initialLogin(target.mysql), selector, options, .{ .index = completed, .count = count, .primary = primary }) }, options);
+        }
+    }
+
+    fn initialLogin(options: mysql_connection.Options) mysql_connection.Options {
+        var copy = options;
+        copy.password_to_wipe = null;
+        return copy;
+    }
+
+    fn initLane(self: *Store, index: u8, count: u8, engine: Engine, options: OpenOptions) !void {
+        const lane = &self.lanes()[index];
+        lane.* = .{ .host = self, .index = index, .count = count, .engine = engine, .syncer = laneSyncer(lane, self.io) };
         errdefer lane.close() catch {};
         try options.acquired(.lane);
         lane.resetDeclarations();
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        owned.ids = .{ .next = undefined };
-        owned.served = options.served;
-        self.queue().* = .init(io, Lane.batch);
         errdefer lane.syncer.stop();
         try options.acquired(.syncer);
-        owned.pauses = .{};
-        owned.gate = .of(&owned.served, &owned.pauses);
         try lane.engine.serve(self.servedSet(), &owned.gate);
         try options.acquired(.served);
-        if (options.instance) |instance| self.instance = instance else io.random(&self.instance);
         try lane.engine.prepareRollback();
         try options.acquired(.rollback);
-        try BatchExecutor.loadIdentities(lane);
+        if (index == 0) try BatchExecutor.loadIdentities(lane) else lane.engine.trackIssued(&self.identities().next.values);
         try options.acquired(.identities);
     }
 
@@ -741,9 +775,7 @@ pub const Store = struct {
         self.queue().closing();
         var lost_group = false;
         for (self.lanes()) |*lane| lost_group = lost_group or lane.loss.lost_group;
-        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        for (&owned.lanes) |*lane| lane.syncer.stop();
-        for (&owned.lanes) |*lane| lane.close() catch |err| {
+        stopAndClose(self.lanes()) catch |err| {
             if (failure == null) failure = err;
         };
         destroyRing(self.changes);
@@ -777,16 +809,16 @@ pub const Store = struct {
 
     fn recordCommit(lane: *Lane, touched: anytype, marked_at: ?[]const u64) Recorded {
         const self = lane.host;
-        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
+        const active = self.lanes();
         const changes = self.lockChanges();
         const generation = self.commit_generation.fetchAdd(1, .release) + 1;
         changes.record(generation, touched, marked_at);
         lane.proof.written = @max(lane.proof.written, generation);
         const previous = lane.recorded;
-        var stamps: [owned.lanes.len]u64 = undefined;
-        for (&owned.lanes, &stamps) |*candidate, *stamp| stamp.* = candidate.recorded;
-        advanceRecorded(&stamps, lane.index, touched, generation);
-        for (&owned.lanes, stamps) |*candidate, stamp| candidate.recorded = stamp;
+        var stamps: [K]u64 = undefined;
+        for (active, stamps[0..active.len]) |*candidate, *stamp| stamp.* = candidate.recorded;
+        advanceRecorded(stamps[0..active.len], lane.index, touched, generation);
+        for (active, stamps[0..active.len]) |*candidate, stamp| candidate.recorded = stamp;
         self.unlockChanges();
         if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
         return .{ .generation = generation, .previous = previous };
@@ -958,6 +990,19 @@ pub const Store = struct {
         return .init(io, .{ .context = lane, .durable = landedDurable, .failed = landedFailed, .woken = landedWoken });
     }
 
+    fn stopAndClose(slots: []Lane) !void {
+        for (slots) |*lane| lane.syncer.stop();
+        var failure: ?error{StoreCloseFailed} = null;
+        var at = slots.len;
+        while (at > 0) {
+            at -= 1;
+            slots[at].close() catch |err| {
+                if (failure == null) failure = err;
+            };
+        }
+        if (failure) |err| return err;
+    }
+
     fn ticketOf(lane: *Lane, serial: Serial) Ticket {
         return .{ .lane = lane.index, .serial = serial };
     }
@@ -968,9 +1013,10 @@ pub const Store = struct {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         const changes = self.lockChanges();
         lane.proof.covered = @max(lane.proof.covered, generation);
-        var proofs: [owned.lanes.len]Proof = undefined;
-        for (&owned.lanes, &proofs) |*candidate, *proof| proof.* = candidate.proof;
-        const prefix = provenPrefix(changes.newest, &proofs);
+        const active = self.lanes();
+        var proofs: [K]Proof = undefined;
+        for (active, proofs[0..active.len]) |*candidate, *proof| proof.* = candidate.proof;
+        const prefix = provenPrefix(changes.newest, proofs[0..active.len]);
         const moved = prefix > owned.settled_generation.raw;
         if (moved) owned.settled_generation.store(prefix, .release);
         self.unlockChanges();
@@ -3301,10 +3347,10 @@ pub const Store = struct {
     }
 
     pub fn ticketStateWithTiming(self: *Store, ticket: Ticket, publication: ?*?TicketTiming) TicketState {
-        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
+        const active = self.lanes();
         var syncers: [store_slice.max_count]*Syncer = undefined;
-        for (&owned.lanes, 0..) |*lane, index| syncers[index] = &lane.syncer;
-        return ticketStateIn(syncers[0..owned.lanes.len], ticket, self.isFenced(), publication);
+        for (active, 0..) |*lane, index| syncers[index] = &lane.syncer;
+        return ticketStateIn(syncers[0..active.len], ticket, self.isFenced(), publication);
     }
 
     pub fn claimModelAuthRefresh(self: *Store, binding: AttemptBinding) !bool {
@@ -3626,6 +3672,7 @@ pub const OpenOptions = struct {
     testing_fail_after: if (@import("builtin").is_test) ?Acquisition else void = if (@import("builtin").is_test) null else {},
 
     served: provider_route.Served = provider_route.builtIns(.endpoint),
+    lanes: u8 = 1,
     instance: ?[16]u8 = null,
     cache_spill: bool = true,
     cache_kib: u32 = 1024,
@@ -3708,8 +3755,11 @@ fn advanceRecorded(stamps: []u64, origin: usize, touched: anytype, generation: u
     for (touched.listed()) |*entry| stamps[store_slice.home(&entry.session, @intCast(stamps.len))] = generation;
 }
 
-fn reloadedNext(current: u64, read: u64, lanes: usize) u64 {
-    return if (lanes == 1) read else @max(current, read);
+fn mergeReloaded(current: std.EnumArray(Identity, u64), read: std.EnumArray(Identity, u64), lanes_active: usize) std.EnumArray(Identity, u64) {
+    if (lanes_active <= 1) return read;
+    var merged = read;
+    for (std.enums.values(Identity)) |column| merged.set(column, @max(current.get(column), read.get(column)));
+    return merged;
 }
 
 pub const Lane = struct {
@@ -3979,17 +4029,15 @@ pub const Lane = struct {
 
     pub fn resetDeclarations(lane: *Lane) void {
         const owned: *OutOfLine = @fieldParentPtr("ring", lane.host.changes);
-        const index = for (&owned.lanes, 0..) |*candidate, at| {
-            if (candidate == lane) break at;
-        } else unreachable;
-        lane.shard.declarations = .init(&owned.declaration_bytes[index]);
+        lane.shard.declarations = .init(&owned.declaration_bytes[lane.index]);
     }
 };
 
 const OutOfLine = struct {
     pump: MailState,
-    lanes: [1]Lane,
-    declaration_bytes: [1][@import("../tool_record.zig").app_tools.arena_bytes]u8,
+    lanes: [K]Lane,
+    active: u8 = 1,
+    declaration_bytes: [K][@import("../tool_record.zig").app_tools.arena_bytes]u8,
     model_timings: @import("../model_timing.zig").Source,
     ring: Guarded(change_ring.Ring),
     queue: Queue,
@@ -4076,10 +4124,11 @@ comptime {
     if (@sizeOf(model_settlement_domain.Batch) - 4888 > accepted_settlement_growth) @compileError("the settlement batch outgrew what the owner accepted");
 }
 
-fn createRing() error{OutOfMemory}!*Guarded(change_ring.Ring) {
+fn createRing(count: u8) error{OutOfMemory}!*Guarded(change_ring.Ring) {
     const bytes = std.heap.page_allocator.rawAlloc(@sizeOf(OutOfLine), .of(OutOfLine), @returnAddress()) orelse return error.OutOfMemory;
     const owned: *OutOfLine = @ptrCast(@alignCast(bytes));
-    owned.pump = .{ .pairs = .init(@intCast(owned.lanes.len)) };
+    owned.active = count;
+    owned.pump = .{ .pairs = .init(count) };
     owned.model_timings = .{};
     owned.control_generation = .init(0);
     owned.staged_writes = .init(0);
@@ -4458,6 +4507,7 @@ pub const BatchExecutor = struct {
         if (columns.count() == 0) return;
         if (lane.engine.batches()) try lane.engine.receivePass();
         errdefer lane.engine.finishPass() catch {};
+        var read = lane.host.identities().next;
         inline for (comptime std.enums.values(Identity)) |column| if (columns.contains(column)) {
             const Ceiling = IdentityCeiling(column);
             const statement = try lane.engine.statementFor(Ceiling, false);
@@ -4466,11 +4516,11 @@ pub const BatchExecutor = struct {
             var row: Ceiling.Row = undefined;
             try lane.engine.decodeRow(Ceiling.Row, statement, &row, null);
             const reserved = if (column == .birth_id) row.reserved else 0;
-            const read = @max(row.mark orelse return error.IdentityReadFailed, row.ceiling, reserved) + 1;
-            const next = &lane.host.identities().next;
-            next.set(column, reloadedNext(next.get(column), read, @typeInfo(@FieldType(OutOfLine, "lanes")).array.len));
+            read.set(column, @max(row.mark orelse return error.IdentityReadFailed, row.ceiling, reserved) + 1);
         };
         try lane.engine.finishPass();
+        const next = &lane.host.identities().next;
+        next.* = mergeReloaded(next.*, read, lane.host.lanes().len);
         lane.shard.transaction.clearTaken();
         lane.engine.trackIssued(&lane.host.identities().next.values);
     }
@@ -4914,15 +4964,27 @@ test "the published prefix stops at the oldest unproven lane write" {
     for (cases) |case| try std.testing.expectEqual(case.want, provenPrefix(case.newest, case.proofs));
 }
 
-test "an identity reload restores the exact mark on one lane and never lowers it across lanes" {
-    const cases = [_]struct { current: u64, read: u64, lanes: usize, want: u64 }{
-        .{ .current = 10, .read = 7, .lanes = 1, .want = 7 },
-        .{ .current = 10, .read = 12, .lanes = 1, .want = 12 },
-        .{ .current = 10, .read = 7, .lanes = 2, .want = 10 },
-        .{ .current = 10, .read = 12, .lanes = 2, .want = 12 },
-        .{ .current = 0, .read = 1, .lanes = 3, .want = 1 },
+test "L1 L06 identity reload takes the read mark on one lane and the max per column across lanes" {
+    const Next = std.EnumArray(Identity, u64);
+    var current: Next = .initFill(10);
+    current.set(.turn_id, 3);
+    current.set(.birth_id, 20);
+    var read: Next = .initFill(7);
+    read.set(.birth_id, 12);
+    read.set(.operation_id, 15);
+    var max_all: Next = .initFill(10);
+    max_all.set(.turn_id, 7);
+    max_all.set(.birth_id, 20);
+    max_all.set(.operation_id, 15);
+    const cases = [_]struct { lanes: usize, want: Next }{
+        .{ .lanes = 1, .want = read },
+        .{ .lanes = 2, .want = max_all },
+        .{ .lanes = 3, .want = max_all },
     };
-    for (cases) |case| try std.testing.expectEqual(case.want, reloadedNext(case.current, case.read, case.lanes));
+    for (cases) |case| {
+        const got = mergeReloaded(current, read, case.lanes);
+        try std.testing.expectEqualSlices(u64, &case.want.values, &got.values);
+    }
 }
 
 test "a commit advances only the lanes whose chats it touched" {
@@ -4939,6 +5001,19 @@ test "a commit advances only the lanes whose chats it touched" {
     one.touch(&id, 1);
     advanceRecorded(&stamps, 0, &one, 7);
     for (stamps, 0..) |stamp, i| try std.testing.expectEqual(if (i == 0 or i == home) @as(u64, 7) else 6, stamp);
+}
+
+test "L1 L13b a Host opens every compiled lane on MySQL and one on SQLite" {
+    try std.testing.expectEqual(K, hostLanes(true));
+    try std.testing.expectEqual(@as(u8, 1), hostLanes(false));
+}
+
+test "L1 L14 lanes returns the active lanes only" {
+    var storage: Store = undefined;
+    try storage.initKindForTesting(std.testing.io, .sqlite);
+    defer storage.deinitKindForTesting();
+    try std.testing.expectEqual(1, storage.lanes().len);
+    try std.testing.expectEqual(K, @typeInfo(@FieldType(OutOfLine, "lanes")).array.len);
 }
 
 test "a ticket is decided by its own lane's syncer, so equal serials on two lanes never answer for each other" {
@@ -5098,6 +5173,36 @@ test "L1 W2a at one lane turnLane is always the bound lane whatever the ready se
             storage.turnServed(lane);
         }
     }
+}
+
+test "L1 L13b a SQLite Store refuses more than one lane and creates no database file" {
+    const opening = @import("opening.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var root_buffer: [store_path.max_bytes]u8 = undefined;
+    const root_length = try tmp.dir.realPath(io, &root_buffer);
+    const root = root_buffer[0..root_length];
+    var database_buffer: [store_path.max_bytes + 32]u8 = undefined;
+    const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root});
+    var storage: Store = undefined;
+    try std.testing.expectError(error.UnsupportedStoreLanes, opening.openTarget(&storage, io, .{ .sqlite = database }, root, .{ .lanes = 2 }));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "store.sqlite3", .{}));
+}
+
+test "L1 L13b zero lanes is refused before a SQLite Store opens or creates its database file" {
+    const opening = @import("opening.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var root_buffer: [store_path.max_bytes]u8 = undefined;
+    const root_length = try tmp.dir.realPath(io, &root_buffer);
+    const root = root_buffer[0..root_length];
+    var database_buffer: [store_path.max_bytes + 32]u8 = undefined;
+    const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root});
+    var storage: Store = undefined;
+    try std.testing.expectError(error.UnsupportedStoreLanes, opening.openTarget(&storage, io, .{ .sqlite = database }, root, .{ .lanes = 0 }));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "store.sqlite3", .{}));
 }
 
 test "a savepoint rollback leaves another executor's second, identities, touched Sessions and announcements intact" {
