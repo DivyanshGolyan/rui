@@ -186,10 +186,17 @@ pub const insert_head = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
+pub const OpenLane = struct { index: u8 = 0, count: u8 = 1, primary: ?*const State = null };
+
 pub fn open(io: std.Io, options: wire.Options, selector: []const u8, store_options: Store.OpenOptions) !Mysql {
+    return openLane(io, options, selector, store_options, .{});
+}
+
+pub fn openLane(io: std.Io, options: wire.Options, selector: []const u8, store_options: Store.OpenOptions, spec: OpenLane) !Mysql {
     const state = try createState(Login.of(options), io);
     errdefer destroyState(state);
     errdefer std.crypto.secureZero(u8, std.mem.asBytes(state));
+    state.lane = spec.index;
     var refusal_buffer: [1024]u8 = undefined;
     var refusal = std.Io.Writer.fixed(&refusal_buffer);
     if (@import("builtin").is_test) {
@@ -199,14 +206,17 @@ pub fn open(io: std.Io, options: wire.Options, selector: []const u8, store_optio
     }
     var connect = options;
     if (metrics.enabled) {
-        const counters = try metrics.Counters.create(io, 0, 1);
+        const counters = try metrics.Counters.create(io, spec.index, spec.count);
         state.counters = counters;
         connect.meter = .{ .round_trips = &counters.round_trips, .sql_bytes = &counters.sql_bytes, .query_ns = &counters.query_ns, .wait_ns = &counters.wait_ns, .io = io };
     }
     errdefer if (metrics.enabled) state.counters.destroy();
     try state.connection.open(connect, &refusal);
     state.generation = prepared.newGeneration();
-    const opened = try @import("mysql_open.zig").open(&state.connection, io, .{ .database = options.database, .found_schema_version = store_options.found_schema_version }, selector);
+    const opened = if (spec.primary) |primary|
+        try mysql_open.join(&state.connection, options.database, spec.index, &primary.store_id, primary.epoch)
+    else
+        try mysql_open.open(&state.connection, io, .{ .database = options.database, .found_schema_version = store_options.found_schema_version, .count = spec.count }, selector);
     state.doublewrite = opened.doublewrite;
     state.store_id = opened.store_id;
     state.epoch = opened.epoch;

@@ -255,6 +255,11 @@ const lane_columns = blk: {
     for (issued_identities) |issued| columns = columns ++ "," ++ issued.mark();
     break :blk columns;
 };
+const zero_marks = blk: {
+    var marks: []const u8 = "";
+    for (issued_identities) |_| marks = marks ++ ",0";
+    break :blk marks;
+};
 
 pub const marks_at_rows = blk: {
     var values: []const u8 = "";
@@ -275,6 +280,41 @@ pub fn writeStoreRow(w: *std.Io.Writer, id: *const [2 * store_id_bytes]u8, selec
     try @import("mysql_literal.zig").writeHex(w, selector);
     try w.writeAll("' COLLATE utf8mb4_0900_bin,0;" ++ upsert_lane_zero ++ "INSERT INTO session_publication(slot,last_seq) SELECT * FROM (SELECT 1 AS slot,coalesce(max(created_seq),0) AS last_seq FROM session) AS fresh " ++
         "ON DUPLICATE KEY UPDATE last_seq=GREATEST(session_publication.last_seq,fresh.last_seq);");
+}
+
+pub fn writeExtraLanes(w: *std.Io.Writer, count: u8) !void {
+    if (count <= 1) return;
+    try w.writeAll("INSERT INTO store_lane(" ++ lane_columns ++ ") VALUES");
+    for (1..count) |lane| {
+        if (lane > 1) try w.writeByte(',');
+        try w.print("({d},0" ++ zero_marks ++ ")", .{lane});
+    }
+    try w.writeAll(" ON DUPLICATE KEY UPDATE lane=lane;");
+}
+
+test "L1 L09 extra store_lane rows insert lanes 1 to count-1 with zero marks" {
+    {
+        var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer out.deinit();
+        try writeExtraLanes(&out.writer, 1);
+        try std.testing.expectEqualStrings("", out.written());
+    }
+    {
+        var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer out.deinit();
+        try writeExtraLanes(&out.writer, 2);
+        try std.testing.expectEqualStrings("INSERT INTO store_lane(" ++ lane_columns ++ ") VALUES(1,0" ++ zero_marks ++ ") ON DUPLICATE KEY UPDATE lane=lane;", out.written());
+    }
+    {
+        var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer out.deinit();
+        try writeExtraLanes(&out.writer, 16);
+        const text = out.written();
+        try std.testing.expect(std.mem.startsWith(u8, text, "INSERT INTO store_lane(" ++ lane_columns ++ ") VALUES(1,0"));
+        try std.testing.expect(std.mem.indexOf(u8, text, ",(15,0" ++ zero_marks ++ ")") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "(16,") == null);
+        try std.testing.expectEqual(@as(usize, 14), std.mem.count(u8, text, "),("));
+    }
 }
 
 pub const content_chunk_bytes = catalog.content_chunk_bytes;
@@ -833,9 +873,7 @@ const format_text = std.fmt.comptimePrint("{d}", .{schema_version});
 pub const store_row_sql: [:0]const u8 = std.fmt.comptimePrint("INSERT INTO store({s},corpus_generation,corpus_indexed,corpus_initial,corpus_field,corpus_byte_offset,corpus_chunk,corpus_skipping) " ++
     "VALUES(1,{s},lower(hex(randomblob({d}))),?1,0,lower(hex(randomblob(16))),0,0,0,0,0,0)", .{ seeded_columns, format_text, store_id_bytes });
 const store_lane_row_sql: [:0]const u8 = blk: {
-    var marks: []const u8 = "";
-    for (issued_identities) |_| marks = marks ++ ",0";
-    break :blk "INSERT INTO store_lane(" ++ lane_columns ++ ") VALUES(0,0" ++ marks ++ ")";
+    break :blk "INSERT INTO store_lane(" ++ lane_columns ++ ") VALUES(0,0" ++ zero_marks ++ ")";
 };
 pub const store_id_bytes = 16;
 const publication_row_sql = "INSERT INTO session_publication(slot,last_seq) VALUES(1,0)";
