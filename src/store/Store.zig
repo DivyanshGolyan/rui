@@ -76,6 +76,7 @@ const ReadAccess = reads_domain.ReadAccess;
 const EdgeReadAccess = reads_domain.EdgeReadAccess;
 const Engine = @import("engine.zig").Engine;
 const EngineFailure = @import("engine.zig").Failure;
+const engine_api = @import("engine.zig");
 const Sqlite = @import("engine/Sqlite.zig");
 const Kind = @import("../store_target.zig").Kind;
 const Mysql = @import("engine/Mysql.zig");
@@ -397,7 +398,7 @@ pub const Store = struct {
         std.debug.assert(n >= 1 and n <= Queue.set_max and set_lanes.len == n and ts.len == n and runs.len == n and answers.len == n);
         var set: [Queue.set_max]Queue.SetItem = undefined;
         for (runs, set_lanes, inputs, ts, set[0..n]) |*run, lane, *input, *t, *slot| slot.* = run.setItem(lane, t, input, faults);
-        self.queue().writeSet(set[0..n], transition.Run(T).driveSet);
+        self.queue().writeSet(set[0..n], Lane.driveSet);
         for (runs, set[0..n], answers) |*run, slot, *answer| {
             answer.* = if (slot.completion.lost()) Queue.lostAnswer(transition.Run(T).Answer, run.answer) else run.answer;
         }
@@ -3515,7 +3516,7 @@ pub const Store = struct {
 
             fn stamp(item: *Queue.SetItem) void {
                 const run: *transition.Run(Settle) = @ptrCast(@alignCast(item.run));
-                const input: *const Settle.Input = @ptrCast(@alignCast(item.input));
+                const input: *const Settle.Input = @ptrCast(@alignCast(item.input.?));
                 const reserved = input.bash orelse return;
                 const result = run.answer catch return;
                 _ = bashWatchedFrom(@ptrCast(@alignCast(item.context)), reserved.out, result);
@@ -3540,7 +3541,7 @@ pub const Store = struct {
             n += 1;
         }
         if (n == 0) return;
-        self.queue().writeSet(set[0..n], transition.Run(Settle).driveSet);
+        self.queue().writeSet(set[0..n], Lane.driveSet);
         for (slots[0..n], set[0..n]) |*slot, done| {
             const Answer = transition.Run(Settle).Answer;
             results[slot.at] = if (done.completion.lost()) Queue.lostAnswer(Answer, slot.run.answer) else slot.run.answer;
@@ -3935,6 +3936,24 @@ pub const Lane = struct {
     fn settleBatch(context: *anyopaque, follow: ?*anyopaque) Queue.Settlement {
         const lane = fromContext(context);
         return Store.settleForObservation(lane, .queue_observation, @ptrCast(@alignCast(follow)));
+    }
+
+    pub fn driveSet(set: []Queue.SetItem) void {
+        comptime std.debug.assert(Queue.set_max <= engine_api.max_awaited);
+        var members: [Queue.set_max]engine_api.Member = undefined;
+        var count: usize = 0;
+        for (set) |item| {
+            if (!item.began) continue;
+            members[count] = .{
+                .context = item.run,
+                .advance = item.advance,
+                .answered = item.answered,
+                .awaitAnswer = item.awaitAnswer,
+                .lane = &fromContext(item.context).engine,
+            };
+            count += 1;
+        }
+        if (count != 0) engine_api.driveSet(members[0..count]);
     }
 
     pub fn forgetEmptyMail(lane: *Lane) void {

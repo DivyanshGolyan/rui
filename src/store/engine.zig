@@ -515,6 +515,32 @@ pub const Member = struct {
     answered: *const fn (*anyopaque) bool,
     awaitAnswer: *const fn (*anyopaque) void,
     lane: *Engine,
+
+    pub fn of(comptime R: type, resumable: *R, lane: *Engine) Member {
+        const Adapter = struct {
+            fn advance(context: *anyopaque) bool {
+                const self: *R = @ptrCast(@alignCast(context));
+                return self.settled();
+            }
+
+            fn answered(context: *anyopaque) bool {
+                const self: *R = @ptrCast(@alignCast(context));
+                return self.answered();
+            }
+
+            fn awaitAnswer(context: *anyopaque) void {
+                const self: *R = @ptrCast(@alignCast(context));
+                self.awaitAnswer();
+            }
+        };
+        return .{
+            .context = resumable,
+            .advance = &Adapter.advance,
+            .answered = &Adapter.answered,
+            .awaitAnswer = &Adapter.awaitAnswer,
+            .lane = lane,
+        };
+    }
 };
 
 pub fn driveSet(members: []const Member) void {
