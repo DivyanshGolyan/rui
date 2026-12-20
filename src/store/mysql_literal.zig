@@ -58,8 +58,7 @@ pub fn writeHex(w: *std.Io.Writer, bytes: []const u8) std.Io.Writer.Error!void {
     }
 }
 
-// MySQL: a prepared statement's `?` compares with the column's collation and type, so a placeholder names the
-// collation of the text literal it replaces and keeps a hex literal's binary string.
+// MySQL: a prepared statement's `?` compares with the column's collation and type, not the literal's.
 pub const Placeholder = enum {
     plain,
     text,
