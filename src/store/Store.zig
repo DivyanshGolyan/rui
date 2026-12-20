@@ -392,12 +392,14 @@ pub const Store = struct {
         return transition.apply(lane, model_facts_domain.Save, .{ .entries = entries, .etag = etag }, .{});
     }
 
-    pub fn applySet(self: *Store, items: anytype) void {
+    pub fn applySet(self: *Store, comptime T: type, set_lanes: []const *Lane, ts: []T, runs: []transition.Run(T), faults: Faults, answers: []transition.Run(T).Answer) void {
+        const n = ts.len;
+        std.debug.assert(n >= 1 and n <= Queue.set_max and set_lanes.len == n and runs.len == n and answers.len == n);
         var set: [Queue.set_max]Queue.SetItem = undefined;
-        for (items, set[0..items.len]) |*item, *slot| slot.* = item.item();
-        self.queue().writeSet(set[0..items.len], @TypeOf(items[0]).drive);
-        for (items, set[0..items.len]) |*item, slot| {
-            if (slot.completion.lost()) item.answer = Queue.lostAnswer(@TypeOf(item.answer), item.answer);
+        for (runs, set_lanes, ts, set[0..n]) |*run, lane, *t, *slot| slot.* = run.setItem(lane, t, faults);
+        self.queue().writeSet(set[0..n], transition.Run(T).driveSet);
+        for (runs, set[0..n], answers) |*run, slot, *answer| {
+            answer.* = if (slot.completion.lost()) Queue.lostAnswer(transition.Run(T).Answer, run.answer) else run.answer;
         }
     }
 
@@ -4358,6 +4360,7 @@ pub fn enter(lane: *Lane, trace: EntryTrace) error{StoreFenced}!Entry {
     lane.shard.touched = .{};
     lane.ready.entering();
     if (@import("builtin").is_test) {
+        for (self.lanes()) |*other| other.shard.touched = .{};
         lane.hand_edits.entering(lane.engine.totalChanges(), &lane.ready);
         clearTouchOracleForTesting(lane);
     }
@@ -4816,10 +4819,12 @@ pub fn workspaceDigest(workspace: []const u8) [32]u8 {
 
 pub fn untouchedForTesting(lane: *Lane) ?change_ring.Id {
     if (!@import("builtin").is_test) @compileError("test-only check");
-    if (lane.shard.touched.everything) return null;
+    var touched: change_ring.Touched = .{};
+    for (lane.host.lanes()) |*other| touched.merge(&other.shard.touched);
+    if (touched.everything) return null;
     return switch (lane.engine) {
-        .sqlite => |*s| s.untouchedForTesting(&lane.shard.touched),
-        .mysql => |*m| m.untouchedForTesting(&lane.shard.touched),
+        .sqlite => |*s| s.untouchedForTesting(&touched),
+        .mysql => |*m| m.untouchedForTesting(&touched),
     };
 }
 

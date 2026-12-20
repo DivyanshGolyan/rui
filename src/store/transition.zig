@@ -469,9 +469,11 @@ pub fn Run(comptime T: type) type {
     const Writer = @FieldType(State, "writer");
     const Declines = if (T.commit != .none and @typeInfo(T.Declined).error_set.error_names.?.len != 0) ErrorsOf(T.declined) else error{};
     const Commits = if (T.commit != .none) ErrorsOf(T.committed) else error{};
+    const Input = if (@hasDecl(T, "Input")) T.Input else void;
     return struct {
         const Self = @This();
         pub const Error = ErrorsOf(T.step) || T.rounds.Error || store_access.Failure || GuardsOf(T) || Commits || Declines;
+        pub const Answer = (Error || error{ StoreFenced, CanonicalRollbackFailed })!T.Result;
 
         const Window = struct { at: T.rounds.At, content_id: u64, offset: u64, destination: []u8 };
         const Waiting = union(enum) {
@@ -508,6 +510,8 @@ pub fn Run(comptime T: type) type {
         survey: if (T.commit != .none) store_core.SurveyPass else void,
         trips: if (store_core.metrics_enabled) metrics.Sample else void,
         delay: Delay,
+        input: Input = undefined,
+        answer: Answer = undefined,
 
         pub fn start(r: *Self, entry: *const store_core.Entry, t: *T, faults: Faults) void {
             r.* = .{
@@ -518,6 +522,7 @@ pub fn Run(comptime T: type) type {
                 .survey = undefined,
                 .trips = if (comptime store_core.metrics_enabled) entry.lane.metricSample() else {},
                 .delay = .{},
+                .input = r.input,
             };
             r.core.faults = faults;
             r.core.last = null;
@@ -558,6 +563,51 @@ pub fn Run(comptime T: type) type {
             if (comptime @hasDecl(T, "deinit")) r.t.deinit();
             r.entry.release();
             return outcome;
+        }
+
+        pub fn setItem(r: *Self, target: *store_core.Lane, t: *T, faults: Faults) Queue.SetItem {
+            r.t = t;
+            r.input = t.input;
+            r.core.faults = faults;
+            const Hooks = struct {
+                fn enter(item: *Queue.SetItem) bool {
+                    const self: *Self = @ptrCast(@alignCast(item.run));
+                    const lane: *store_core.Lane = @ptrCast(@alignCast(item.context));
+                    const item_t = self.t;
+                    const item_faults = self.core.faults;
+                    self.enter(lane, item_t, item_faults) catch |err| {
+                        self.answer = err;
+                        return false;
+                    };
+                    return true;
+                }
+
+                fn end(item: *Queue.SetItem) void {
+                    const self: *Self = @ptrCast(@alignCast(item.run));
+                    if (item.began) self.answer = self.leave(self.outcome);
+                }
+
+                fn rerun(item: *Queue.SetItem) void {
+                    const self: *Self = @ptrCast(@alignCast(item.run));
+                    const lane: *store_core.Lane = @ptrCast(@alignCast(item.context));
+                    const item_faults = self.core.faults;
+                    self.answer = apply(lane, T, self.input, item_faults);
+                }
+            };
+            return .{ .context = target, .run = r, .begin = &Hooks.enter, .end = &Hooks.end, .rerun = &Hooks.rerun };
+        }
+
+        pub fn driveSet(set: []Queue.SetItem) void {
+            comptime std.debug.assert(Queue.set_max <= engine.max_awaited);
+            var members: [Queue.set_max]engine.Member = undefined;
+            var count: usize = 0;
+            for (set) |slot| {
+                if (!slot.began) continue;
+                const self: *Self = @ptrCast(@alignCast(slot.run));
+                members[count] = self.member();
+                count += 1;
+            }
+            if (count != 0) engine.driveSet(members[0..count]);
         }
 
         pub fn member(r: *Self) engine.Member {
@@ -804,59 +854,6 @@ pub fn apply(lane: *store_core.Lane, comptime T: type, input: T.Input, faults: F
     var r: Run(T) = undefined;
     try r.enter(lane, &t, faults);
     return r.leave(drive(Run(T).Error!T.Result, &r));
-}
-
-pub fn ApplySet(comptime T: type) type {
-    comptime std.debug.assert(Queue.set_max <= engine.max_awaited);
-    return struct {
-        const Self = @This();
-
-        lane: *Lane,
-        input: T.Input,
-        faults: Faults,
-        t: T = undefined,
-        run: Run(T) = undefined,
-        begun: bool = false,
-        answer: (Run(T).Error || error{ StoreFenced, CanonicalRollbackFailed })!T.Result = undefined,
-
-        pub fn item(self: *Self) Queue.SetItem {
-            return .{ .context = self.lane, .run = self, .begin = &enter, .end = &end, .rerun = &rerun };
-        }
-
-        fn enter(context: *anyopaque) void {
-            const self: *Self = @ptrCast(@alignCast(context));
-            const lane = self.lane;
-            self.t = .{ .input = self.input };
-            self.begun = false;
-            self.run.enter(lane, &self.t, self.faults) catch |err| {
-                self.answer = err;
-                return;
-            };
-            self.begun = true;
-        }
-
-        fn end(context: *anyopaque) void {
-            const self: *Self = @ptrCast(@alignCast(context));
-            if (self.begun) self.answer = self.run.leave(self.run.outcome);
-        }
-
-        fn rerun(context: *anyopaque) void {
-            const self: *Self = @ptrCast(@alignCast(context));
-            self.answer = apply(self.lane, T, self.input, self.faults);
-        }
-
-        pub fn drive(set: []Queue.SetItem) void {
-            var members: [Queue.set_max]engine.Member = undefined;
-            var count: usize = 0;
-            for (set) |slot| {
-                const self: *Self = @ptrCast(@alignCast(slot.run));
-                if (!self.begun) continue;
-                members[count] = self.run.member();
-                count += 1;
-            }
-            if (count != 0) engine.driveSet(members[0..count]);
-        }
-    };
 }
 
 pub const cohort_max = @import("build_options").cohort_width;

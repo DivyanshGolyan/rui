@@ -125,9 +125,10 @@ pub const Queue = struct {
     pub const SetItem = struct {
         context: *anyopaque,
         run: *anyopaque,
-        begin: *const fn (*anyopaque) void,
-        end: *const fn (*anyopaque) void,
-        rerun: *const fn (*anyopaque) void,
+        began: bool = false,
+        begin: *const fn (*SetItem) bool,
+        end: *const fn (*SetItem) void,
+        rerun: *const fn (*SetItem) void,
         completion: Completion = .rejected,
     };
 
@@ -140,20 +141,20 @@ pub const Queue = struct {
         defer self.release();
         const owner_only = self.ownerOnly();
         owner_only.observed = !self.defers();
-        for (items, 0..) |item, index| {
+        for (items, 0..) |*item, index| {
             for (items[0..index]) |earlier| std.debug.assert(earlier.context != item.context);
             self.batch.start(item.context);
             self.batch.arm(item.context, true);
-            item.begin(item.run);
+            item.began = item.begin(item);
         }
         drive(items);
         for (items) |*item| {
-            item.end(item.run);
+            item.end(item);
             var ok = self.batch.finish(item.context, true);
             self.batch.arm(item.context, false);
             if (self.batch.recover(item.context)) {
                 self.batch.start(item.context);
-                item.rerun(item.run);
+                item.rerun(item);
                 ok = self.batch.finish(item.context, false);
             }
             item.completion = if (!ok) .rejected else .{ .accepted = if (owner_only.observed) self.batch.settle(item.context, null) else null };

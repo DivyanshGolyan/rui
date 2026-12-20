@@ -100,9 +100,11 @@ test "applySet with one item commits what apply commits" {
             const lane = storage.testingLane();
             const Save = model_facts_domain.Save;
             const by_set = [_]model_catalog.Entry{.{ .id = "unit-by-set", .context_window = 300, .efforts = .{}, .openai_listed = true }};
-            var items = [_]transition.ApplySet(Save){.{ .lane = lane, .input = .{ .entries = &by_set, .etag = "\"set\"" }, .faults = .{} }};
-            storage.applySet(items[0..]);
-            try items[0].answer;
+            var saves = [_]Save{.{ .input = .{ .entries = &by_set, .etag = "\"set\"" } }};
+            var runs: [1]transition.Run(Save) = undefined;
+            var answers: [1]transition.Run(Save).Answer = undefined;
+            storage.applySet(Save, &.{lane}, &saves, &runs, .{}, &answers);
+            try answers[0];
             try std.testing.expectEqual(@as(u64, 1), (try storage.readModelCatalogSource()).?.generation);
             try std.testing.expectEqual(@as(?u32, 300), (try storage.modelFact("unit-by-set")).?.context_window);
 
