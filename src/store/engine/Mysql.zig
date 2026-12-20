@@ -181,8 +181,8 @@ pub const insert_chunk = rsql.Write(.{
 });
 
 pub const insert_head = rsql.Write(.{
-    .sql = "INSERT INTO content(content_id,digest,byte_length,private,form,head) VALUES(?1,?2,?3,?4,?5,?6)",
-    .Args = struct { content_id: u64, digest: [32]u8, length: u64, private: bool, form: u8, head: rsql.Bytes },
+    .sql = "INSERT INTO content(content_id,digest,byte_length,private,form,slot,head) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+    .Args = struct { content_id: u64, digest: [32]u8, length: u64, private: bool, form: u8, slot: u8, head: rsql.Bytes },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
@@ -1250,7 +1250,7 @@ pub fn queuePayload(_: *Mysql, id: u64, bytes: []const u8, host: anytype) void {
     if (bytes.len == 0) return;
     const row = host.row(id) orelse return;
     const head = bytes[0..@min(content.chunk_bytes, bytes.len)];
-    if (!host.statement(insert_head, .{ .content_id = id, .digest = row.digest, .length = row.length, .private = row.private, .form = row.form, .head = .{ .bytes = head } })) return;
+    if (!host.statement(insert_head, .{ .content_id = id, .digest = row.digest, .length = row.length, .private = row.private, .form = row.form, .slot = row.slot, .head = .{ .bytes = head } })) return;
     var at: usize = head.len;
     while (at < bytes.len) {
         const n = @min(content.chunk_bytes, bytes.len - at);

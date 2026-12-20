@@ -3255,4 +3255,15 @@ pub const steps = [_]Step{
             "CREATE INDEX session_inbox_updated_at ON session_inbox(updated_at)",
         },
     },
+    .{
+        .sqlite = &.{
+            "ALTER TABLE content RENAME TO content_177",
+            "CREATE TABLE content(\n content_id INTEGER PRIMARY KEY NOT NULL,\n slot INTEGER NOT NULL DEFAULT 0 CHECK(slot BETWEEN 0 AND 15),\n digest BLOB NOT NULL CHECK(length(digest)=32),\n byte_length INTEGER NOT NULL CHECK(byte_length>=0 AND byte_length<=1073737728),\n private INTEGER NOT NULL CHECK(private IN (0,1)),\n payload BLOB NOT NULL CHECK(length(payload)=byte_length), form INTEGER NOT NULL DEFAULT 0 CHECK(form IN (0,1) AND (form=0 OR private=0)),\n UNIQUE(digest,byte_length,private,slot)\n) STRICT",
+            "INSERT INTO content(content_id,slot,digest,byte_length,private,payload,form) SELECT content_id,0,digest,byte_length,private,payload,form FROM content_177",
+            "DROP TABLE content_177",
+        },
+        .mysql = &.{
+            "ALTER TABLE content ADD COLUMN slot BIGINT NOT NULL DEFAULT 0 AFTER content_id, DROP INDEX digest, ADD UNIQUE(digest,byte_length,private,slot)",
+        },
+    },
 };

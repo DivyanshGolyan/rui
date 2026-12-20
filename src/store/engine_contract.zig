@@ -233,8 +233,8 @@ pub const TestingContentPlan = struct {
         return .{input.bodies.len};
     }
 
-    pub fn lookupKeys(input: *const Input, keys: *transition.Plan(@This()).LookupKeys) void {
-        bodies(input).keys(input.id, &keys[0]);
+    pub fn lookupKeys(input: *const Input, content_slot: u8, keys: *transition.Plan(@This()).LookupKeys) void {
+        bodies(input).keys(input.id, content_slot, &keys[0]);
     }
 
     pub fn decide(_: *const Read.Row, input: Input, _: ?rsql.HeadsRead.Found, found: transition.Plan(@This()).Matches) transition.Plan(@This()).Decision {

@@ -1002,6 +1002,14 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             _ = a.queueStatement(S, args, runWrite(S, .host), target);
         }
 
+        pub fn contentSlot(a: *const Self) u8 {
+            return a.lane.engine.contentSlot(a.lane.index);
+        }
+
+        pub fn contentCopies(a: *const Self) u16 {
+            return @intCast(a.lane.host.lanes().len);
+        }
+
         pub fn insertedContent(a: *const Self, digest: *const [32]u8, length: u64, private: bool) ?u64 {
             for (a.inserted[0..a.inserted_count]) |row| {
                 if (row.length == length and row.private == private and std.mem.eql(u8, &row.digest, digest)) return row.content_id;
