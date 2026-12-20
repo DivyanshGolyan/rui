@@ -1060,6 +1060,36 @@ test "L1 L11 live openLane opens a follower lane under a primary with its own co
     try primary.close();
 }
 
+test "L1 L15 a MySQL Store opens every compiled lane and closes them" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    if (!try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    const lanes = storage.lanes();
+    try std.testing.expectEqual(@as(usize, store_core.compiled_lanes), lanes.len);
+    var ids: [store_core.compiled_lanes]u64 = undefined;
+    for (lanes, 0..) |*lane, index| {
+        try std.testing.expectEqual(@as(u8, @intCast(index)), lane.index);
+        const state = engineOf(lane).mysql.state;
+        try std.testing.expectEqual(@as(u8, @intCast(index)), state.lane);
+        ids[index] = state.connection_id;
+        for (ids[0..index]) |earlier| try std.testing.expect(earlier != state.connection_id);
+    }
+    const name_buffer = engineOf(storage.testingLane()).mysql.state.testing_database;
+    var selector_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const selector = selector_buffer[0..try tmp.dir.realPath(std.testing.io, &selector_buffer)];
+    const count = try queryU64(&storage, "SELECT count(*) FROM store_lane", .{});
+    try std.testing.expect(count >= store_core.compiled_lanes);
+    try storage.close();
+    var reopened: Store = undefined;
+    try testing.openMysqlDatabase(&reopened, std.testing.io, std.mem.sliceTo(&name_buffer, 0), selector, .{ .lanes = store_core.compiled_lanes });
+    try std.testing.expectEqual(@as(usize, store_core.compiled_lanes), reopened.lanes().len);
+    try std.testing.expectEqual(count, try queryU64(&reopened, "SELECT count(*) FROM store_lane", .{}));
+    try reopened.close();
+}
+
 test "store.mysql live admission checks the index plan domain without pinning unforced key names" {
     const Alter = struct {
         fn index(name: []const u8, comptime table: []const u8, comptime alteration: []const u8) !void {
