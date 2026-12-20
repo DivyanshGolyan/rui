@@ -919,6 +919,7 @@ DIAGNOSTIC_INTEGRATIONS = (
 
 
 QUALIFICATION_ROOT = "tests/qualification/"
+LOADGEN_ROOT = "tests/loadgen/"
 
 
 def select(paths, phase, available, graph=None, contents=None, fixture_literals=None, reach=None):
@@ -1128,6 +1129,7 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
             "linux_memory_checks": linux_memory_checks, "manual_checks": sorted(manual_checks),
             "policy_skips": [unit for unit, inputs in POLICY_SELF_CHECKS
                              if not any(matches(path, inputs) for path in paths)],
+            "loadgen": any(path.startswith(LOADGEN_ROOT) for path in changed),
             "reasons": sorted(reasons)}
 
 

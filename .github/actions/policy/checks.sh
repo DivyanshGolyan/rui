@@ -60,5 +60,8 @@ check "Run tests/ci, less self-checks whose inputs are unchanged" python3 -B tes
 check "Reject undefined fixture names before native builds" python3 -m ruff check --select F821 tests
 check "Check the TypeScript client's generated wire types and type-check it" python3 -B tests/ci/typescript_policy.py
 check "Validate workflows with pinned-linter compatibility exceptions" workflows
+if [ "${LOADGEN:-}" = true ]; then
+  check "Run tests/loadgen go vet and go test" env GOFLAGS=-mod=mod GOTOOLCHAIN=local bash -c 'cd tests/loadgen && go vet ./... && go test ./...'
+fi
 
 report

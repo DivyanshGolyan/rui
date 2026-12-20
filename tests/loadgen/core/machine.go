@@ -1,0 +1,590 @@
+package core
+
+import (
+	"fmt"
+	"strings"
+)
+
+type Evidence struct {
+	UserText string
+	Results  []Result
+	Bytes    int
+}
+
+type Result struct {
+	CallID, Output string
+}
+
+type Event interface{ isEvent() }
+
+type (
+	Start struct{ Now int64 }
+	Due   struct {
+		Agent int
+		Now   int64
+	}
+	Accepted struct {
+		Agent, Turn int
+		Now         int64
+	}
+	Rejected struct {
+		Agent, Turn int
+		Reason      string
+	}
+	Request struct {
+		Ev  Evidence
+		Now int64
+	}
+	ArgsWriting struct {
+		ResponseID string
+		Now        int64
+	}
+	Sent struct {
+		ResponseID string
+		Now        int64
+	}
+	Lost struct {
+		ResponseID, Reason string
+	}
+	Tick struct{ Now int64 }
+)
+
+func (Start) isEvent()       {}
+func (Due) isEvent()         {}
+func (Accepted) isEvent()    {}
+func (Rejected) isEvent()    {}
+func (Request) isEvent()     {}
+func (ArgsWriting) isEvent() {}
+func (Sent) isEvent()        {}
+func (Lost) isEvent()        {}
+func (Tick) isEvent()        {}
+
+type Effect interface{ isEffect() }
+
+type (
+	SubmitAt struct {
+		Agent int
+		At    int64
+	}
+	Submit struct {
+		Agent, Turn int
+		Text        string
+		DueNs       int64
+	}
+	Reply struct {
+		Agent, Turn, Call int
+		ResponseID        string
+		Step              Step
+		Cutoff            bool
+		ToolName          string
+		Arguments         string
+	}
+	Proof struct {
+		ResponseID string
+		State      string
+	}
+	Drained struct{ At int64 }
+	Fail    struct{ Failure }
+)
+
+func (SubmitAt) isEffect() {}
+func (Submit) isEffect()   {}
+func (Reply) isEffect()    {}
+func (Proof) isEffect()    {}
+func (Drained) isEffect()  {}
+func (Fail) isEffect()     {}
+
+type Failure struct {
+	Phase      string
+	Agent      int
+	Turn       int
+	Call       int
+	HasAgent   bool
+	ResponseID string
+	State      string
+	Reason     string
+}
+
+type Cursor struct {
+	Agent, Turn int
+	State, Owed string
+}
+
+type agentState int
+
+const (
+	stOffset agentState = iota
+	stSubmit
+	stStreaming
+	stResultDue
+	stDone
+)
+
+var stateNames = [...]string{"Offset", "Submit", "Streaming", "ResultDue", "Done"}
+
+func (s agentState) String() string { return stateNames[s] }
+
+type agent struct {
+	rows       []Step
+	next       int
+	state      agentState
+	since      int64
+	turn, call int
+	prompt     string
+	accepted   bool
+	answered   bool
+	streaming  *reply
+	owedTool   *reply
+	lastID     string
+	lastCall   int
+}
+
+type reply struct {
+	id       string
+	seq      int
+	agent    int
+	turn     int
+	call     int
+	isTool   bool
+	tool     Tool
+	sleepNs  int64
+	sentNs   int64
+	argsSeen bool
+	argsAt   int64
+}
+
+type Machine struct {
+	hdr      Header
+	profile  *Profile
+	agents   []agent
+	owed     map[string]int
+	inflight map[string]*reply
+	replies  int
+	open     int
+	started  bool
+	failed   bool
+	drained  bool
+	startNs  int64
+	beginNs  int64
+	endNs    int64
+	out      []Effect
+}
+
+func NewMachine(plan *Plan, profile *Profile) *Machine {
+	m := &Machine{
+		hdr:      plan.Header,
+		profile:  profile,
+		agents:   make([]agent, len(plan.Agents)),
+		owed:     map[string]int{},
+		inflight: map[string]*reply{},
+		open:     len(plan.Agents),
+	}
+	for i, rows := range plan.Agents {
+		m.agents[i].rows = rows
+	}
+	return m
+}
+
+func (m *Machine) Step(ev Event) []Effect {
+	if m.failed {
+		return nil
+	}
+	m.out = nil
+	if _, ok := ev.(Start); !ok && !m.started {
+		m.failNone("internal", "internal: event before start")
+		return m.out
+	}
+	switch e := ev.(type) {
+	case Start:
+		m.onStart(e.Now)
+	case Due:
+		m.onDue(e)
+	case Accepted:
+		m.onAccepted(e)
+	case Rejected:
+		m.onRejected(e)
+	case Request:
+		m.onRequest(e)
+	case ArgsWriting:
+		m.onArgsWriting(e)
+	case Sent:
+		m.onSent(e)
+	case Lost:
+		m.onLost(e)
+	case Tick:
+		m.onTick(e)
+	default:
+		m.failNone("internal", "internal: unknown event")
+	}
+	return m.out
+}
+
+func (m *Machine) Times() (start, begin, end int64) {
+	return m.startNs, m.beginNs, m.endNs
+}
+
+func (m *Machine) Cursors(limit int) (list []Cursor, total int) {
+	for i := range m.agents {
+		a := &m.agents[i]
+		if a.state == stDone {
+			continue
+		}
+		total++
+		if len(list) < limit {
+			list = append(list, Cursor{Agent: i, Turn: a.turn, State: a.state.String(), Owed: a.owedText()})
+		}
+	}
+	return list, total
+}
+
+func (m *Machine) onStart(now int64) {
+	if m.started {
+		m.failNone("internal", "internal: start twice")
+		return
+	}
+	m.started = true
+	m.startNs = now
+	m.beginNs = now + m.hdr.WarmupNs
+	m.endNs = m.beginNs + m.hdr.WindowNs
+	for i := range m.agents {
+		at := now + m.agents[i].rows[0].OffsetNs
+		if m.hdr.Mode == "timed" && at >= m.endNs {
+			m.setState(i, stDone, now)
+			continue
+		}
+		m.emit(SubmitAt{Agent: i, At: at})
+	}
+	m.checkDrained(now)
+}
+
+func (m *Machine) onDue(e Due) {
+	if !m.valid(e.Agent) {
+		return
+	}
+	a := &m.agents[e.Agent]
+	if a.state != stOffset {
+		m.failAgent(e.Agent, "internal", "internal: due while "+a.state.String())
+		return
+	}
+	m.owe(e.Agent, m.startNs+a.rows[0].OffsetNs, e.Now)
+}
+
+func (m *Machine) owe(i int, dueNs, now int64) {
+	a := &m.agents[i]
+	a.prompt = a.rows[a.next].Prompt
+	m.owed[a.prompt] = i
+	m.setState(i, stSubmit, now)
+	m.emit(Submit{Agent: i, Turn: a.turn, Text: a.prompt, DueNs: dueNs})
+}
+
+func (m *Machine) onAccepted(e Accepted) {
+	if !m.valid(e.Agent) {
+		return
+	}
+	a := &m.agents[e.Agent]
+	if !m.submitting(e.Agent, e.Turn) {
+		m.failAgent(e.Agent, "internal", fmt.Sprintf("internal: accepted turn %d is not being submitted", e.Turn))
+		return
+	}
+	if a.accepted {
+		m.failAgent(e.Agent, "internal", "internal: turn accepted twice")
+		return
+	}
+	a.accepted = true
+	if a.answered {
+		m.finishTurn(e.Agent, e.Now)
+	}
+}
+
+func (m *Machine) onRejected(e Rejected) {
+	if !m.valid(e.Agent) {
+		return
+	}
+	if !m.submitting(e.Agent, e.Turn) || m.agents[e.Agent].accepted {
+		m.failAgent(e.Agent, "internal", fmt.Sprintf("internal: rejected turn %d is not awaiting acceptance", e.Turn))
+		return
+	}
+	m.failAgent(e.Agent, "submit", "submit rejected: "+e.Reason)
+}
+
+func (m *Machine) submitting(i, turn int) bool {
+	a := &m.agents[i]
+	return a.state != stOffset && a.state != stDone && a.turn == turn
+}
+
+func (m *Machine) onRequest(e Request) {
+	i, ok := m.owed[e.Ev.UserText]
+	if !ok {
+		m.failNone("request", "unknown request")
+		return
+	}
+	a := &m.agents[i]
+	if a.owedTool != nil {
+		m.onFollowUp(i, e)
+		return
+	}
+	if a.call > 0 || len(e.Ev.Results) > 0 {
+		m.failAgent(i, "request", "unexpected request")
+		return
+	}
+	m.startReply(i, e.Now)
+}
+
+func (m *Machine) onFollowUp(i int, e Request) {
+	a := &m.agents[i]
+	r := a.owedTool
+	if !r.argsSeen {
+		m.failAgent(i, "request", "unexpected request")
+		return
+	}
+	res := e.Ev.Results
+	if len(res) == 0 || len(res) != a.call || res[len(res)-1].CallID != r.id+"-call" {
+		m.failAgent(i, "request", "tool result missing")
+		return
+	}
+	proof := "unproven"
+	if r.tool.ResultContains != "" {
+		if !strings.Contains(res[len(res)-1].Output, r.tool.ResultContains) {
+			m.failAgent(i, "request", "tool result failed proof")
+			return
+		}
+		proof = "verified"
+	}
+	if e.Now < r.argsAt+r.sleepNs {
+		m.failAgent(i, "request", "tool result too early")
+		return
+	}
+	a.owedTool = nil
+	m.emit(Proof{ResponseID: r.id, State: proof})
+	m.startReply(i, e.Now)
+}
+
+func (m *Machine) startReply(i int, now int64) {
+	a := &m.agents[i]
+	if m.hdr.Mode == "timed" && now >= m.endNs {
+		cutoff := Step{Agent: i, Turn: a.turn, Call: a.call, HasFinish: true, ReplyBytes: m.hdr.CutoffReplyBytes}
+		m.sendReply(i, cutoff, true, now)
+		return
+	}
+	if a.next >= len(a.rows) {
+		m.failAgent(i, "plan", "plan exhausted")
+		return
+	}
+	row := a.rows[a.next]
+	a.next++
+	m.sendReply(i, row, false, now)
+}
+
+func (m *Machine) sendReply(i int, s Step, cutoff bool, now int64) {
+	a := &m.agents[i]
+	m.replies++
+	r := &reply{id: fmt.Sprintf("r%d", m.replies), seq: m.replies, agent: i, turn: a.turn, call: a.call, sentNs: now}
+	eff := Reply{Agent: i, Turn: a.turn, Call: a.call, ResponseID: r.id, Step: s, Cutoff: cutoff}
+	if s.Action != nil {
+		tool, ok := m.tool(s.Action.Kind)
+		if !ok {
+			m.failAgent(i, "internal", fmt.Sprintf("internal: no profile tool for kind %q", s.Action.Kind))
+			return
+		}
+		args, err := tool.Render(s.Action)
+		if err != nil {
+			m.failAgent(i, "internal", "internal: "+err.Error())
+			return
+		}
+		r.isTool, r.tool, r.sleepNs = true, tool, s.Action.SleepNs
+		eff.ToolName, eff.Arguments = tool.Name, args
+		a.owedTool = r
+	}
+	a.call++
+	a.lastID, a.lastCall = r.id, eff.Call
+	a.streaming = r
+	m.inflight[r.id] = r
+	m.emit(eff)
+	m.setState(i, stStreaming, now)
+}
+
+func (m *Machine) tool(kind string) (Tool, bool) {
+	if m.profile == nil {
+		return Tool{}, false
+	}
+	t, ok := m.profile.Tools[kind]
+	return t, ok
+}
+
+func (m *Machine) onArgsWriting(e ArgsWriting) {
+	r, ok := m.inflight[e.ResponseID]
+	if !ok {
+		m.failNone("internal", "internal: arguments for unknown response "+e.ResponseID)
+		return
+	}
+	if !r.isTool || r.argsSeen {
+		m.failReply(r, "internal", "internal: arguments written for "+e.ResponseID+" out of turn")
+		return
+	}
+	r.argsSeen = true
+	r.argsAt = e.Now
+}
+
+func (m *Machine) onSent(e Sent) {
+	r, ok := m.inflight[e.ResponseID]
+	if !ok {
+		m.failNone("internal", "internal: sent for unknown response "+e.ResponseID)
+		return
+	}
+	delete(m.inflight, e.ResponseID)
+	a := &m.agents[r.agent]
+	if a.streaming == r {
+		a.streaming = nil
+	}
+	if r.isTool {
+		if !r.argsSeen {
+			m.failReply(r, "internal", "internal: tool reply sent before its arguments")
+			return
+		}
+		if a.owedTool == r {
+			m.setState(r.agent, stResultDue, e.Now)
+		}
+		m.checkDrained(e.Now)
+		return
+	}
+	a.answered = true
+	m.setState(r.agent, stSubmit, e.Now)
+	if a.accepted {
+		m.finishTurn(r.agent, e.Now)
+	}
+}
+
+func (m *Machine) onLost(e Lost) {
+	r, ok := m.inflight[e.ResponseID]
+	if !ok {
+		m.failNone("internal", "internal: lost unknown response "+e.ResponseID)
+		return
+	}
+	m.failReply(r, "reply", "reply lost: "+e.Reason)
+}
+
+func (m *Machine) finishTurn(i int, now int64) {
+	a := &m.agents[i]
+	delete(m.owed, a.prompt)
+	more := a.next < len(a.rows)
+	if m.hdr.Mode == "timed" && now < m.endNs && !more {
+		m.failAgent(i, "plan", "plan exhausted")
+		return
+	}
+	if more && (m.hdr.Mode == "fixed" || now < m.endNs) {
+		a.turn++
+		a.call = 0
+		a.accepted, a.answered = false, false
+		a.lastID, a.lastCall = "", 0
+		m.owe(i, now, now)
+		return
+	}
+	m.setState(i, stDone, now)
+	m.checkDrained(now)
+}
+
+func (m *Machine) onTick(e Tick) {
+	for i := range m.agents {
+		a := &m.agents[i]
+		if a.state == stOffset || a.state == stDone {
+			continue
+		}
+		if e.Now-a.since > m.hdr.TurnTimeoutNs {
+			m.failAgent(i, "deadline", "deadline: "+a.state.String())
+			return
+		}
+	}
+	if r := m.overdueReply(e.Now); r != nil {
+		m.failReply(r, "deadline", "deadline: reply "+r.id+" not sent")
+		return
+	}
+	if m.hdr.Mode == "timed" && m.open > 0 && e.Now > m.endNs+m.hdr.DrainNs {
+		m.failNone("drain", "drain deadline")
+	}
+}
+
+func (m *Machine) overdueReply(now int64) *reply {
+	var oldest *reply
+	for _, r := range m.inflight {
+		if m.agents[r.agent].state != stDone || now-r.sentNs <= m.hdr.TurnTimeoutNs {
+			continue
+		}
+		if oldest == nil || r.seq < oldest.seq {
+			oldest = r
+		}
+	}
+	return oldest
+}
+
+func (m *Machine) checkDrained(now int64) {
+	if m.open == 0 && len(m.inflight) == 0 && !m.drained {
+		m.drained = true
+		m.emit(Drained{At: now})
+	}
+}
+
+func (m *Machine) setState(i int, st agentState, now int64) {
+	a := &m.agents[i]
+	if st == stDone && a.state != stDone {
+		m.open--
+	}
+	a.state = st
+	a.since = now
+}
+
+func (m *Machine) valid(i int) bool {
+	if i < 0 || i >= len(m.agents) {
+		m.failNone("internal", fmt.Sprintf("internal: agent %d is not in the plan", i))
+		return false
+	}
+	return true
+}
+
+func (m *Machine) emit(e Effect) {
+	if !m.failed {
+		m.out = append(m.out, e)
+	}
+}
+
+func (m *Machine) fail(f Failure) {
+	if m.failed {
+		return
+	}
+	m.failed = true
+	m.out = []Effect{Fail{f}}
+}
+
+func (m *Machine) failNone(phase, reason string) {
+	m.fail(Failure{Phase: phase, Reason: reason})
+}
+
+func (m *Machine) failAgent(i int, phase, reason string) {
+	a := &m.agents[i]
+	m.fail(Failure{Phase: phase, Agent: i, Turn: a.turn, Call: a.lastCall, HasAgent: true,
+		ResponseID: a.lastID, State: a.state.String(), Reason: reason})
+}
+
+func (m *Machine) failReply(r *reply, phase, reason string) {
+	m.fail(Failure{Phase: phase, Agent: r.agent, Turn: r.turn, Call: r.call, HasAgent: true,
+		ResponseID: r.id, State: m.agents[r.agent].state.String(), Reason: reason})
+}
+
+func (a *agent) owedText() string {
+	if a.state == stOffset {
+		return "first message"
+	}
+	var parts []string
+	if a.call == 0 {
+		parts = append(parts, "first request")
+	}
+	if !a.accepted {
+		parts = append(parts, "acknowledgement")
+	}
+	if a.streaming != nil {
+		parts = append(parts, "reply "+a.streaming.id+" sent")
+	}
+	if a.owedTool != nil {
+		parts = append(parts, "tool result for "+a.owedTool.id+"-call")
+	}
+	return strings.Join(parts, ", ")
+}
