@@ -3776,9 +3776,12 @@ test "L1 a core call's arguments read through readCoreArguments and decodeAgentM
             if (storage.lanes().len < 2) return;
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
-            const expected = "{\"id\":\"k7m2qx\",\"text\":\"hello\"}";
-            const reference: content_domain.ContentReference = .{ .length = expected.len, .digest = @import("../../content_string.zig").digest(expected) };
-            for (0..2) |home| {
+            for ([_]u8{ 1, 0 }) |home| {
+                var text_buffer: [16]u8 = undefined;
+                const text = try std.fmt.bufPrint(&text_buffer, "hello-{d}", .{home});
+                var expected_buffer: [48]u8 = undefined;
+                const expected = try std.fmt.bufPrint(&expected_buffer, "{{\"id\":\"k7m2qx\",\"text\":\"{s}\"}}", .{text});
+                const reference: content_domain.ContentReference = .{ .length = expected.len, .digest = @import("../../content_string.zig").digest(expected) };
                 var sender: protocol.Bounded(protocol.max_session_bytes) = undefined;
                 var key_buffer: [48]u8 = undefined;
                 for (0..64) |index| {
@@ -3789,7 +3792,7 @@ test "L1 a core call's arguments read through readCoreArguments and decodeAgentM
                 const name = try std.fmt.bufPrint(&name_buffer, "send-task-{d}", .{home});
                 try submitTestMessage(&storage, &tmp, name, name, sender.slice(), "Send the message.");
                 const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                const call = try shared_fixtures.messageCall(arena.allocator(), "a", .{ .id = "k7m2qx", .text = "hello" });
+                const call = try shared_fixtures.messageCall(arena.allocator(), "a", .{ .id = "k7m2qx", .text = text });
                 var input: action_domain.CoreActionInput = undefined;
                 input.session = sender;
                 {
@@ -3799,20 +3802,20 @@ test "L1 a core call's arguments read through readCoreArguments and decodeAgentM
                     try settleCallsForTesting(&storage, &tmp, model, try std.fmt.bufPrint(&calls_buffer, "calls-{d}", .{home}), &.{call});
                     const location = try storage.openContent(storage.bindToRef(sender.slice()), reference);
                     input.arguments = .{ .content_id = @intCast(location.content_id), .reference = reference };
-                    try expectCoreArguments(&storage, arena.allocator(), &input, expected);
+                    try expectCoreArguments(&storage, arena.allocator(), &input, expected, text);
                     try storage.closeGroup();
                 }
-                try expectCoreArguments(&storage, arena.allocator(), &input, expected);
+                try expectCoreArguments(&storage, arena.allocator(), &input, expected, text);
             }
         }
 
-        fn expectCoreArguments(storage: *Store, arena: std.mem.Allocator, input: *const action_domain.CoreActionInput, expected: []const u8) !void {
+        fn expectCoreArguments(storage: *Store, arena: std.mem.Allocator, input: *const action_domain.CoreActionInput, expected: []const u8, text: []const u8) !void {
             var bytes: [64]u8 = undefined;
             try storage.readCoreArguments(input, bytes[0..expected.len]);
             try std.testing.expectEqualStrings(expected, bytes[0..expected.len]);
             const message = try storage.decodeAgentMessage(arena, input.session.slice(), input.arguments);
             try std.testing.expectEqualStrings("k7m2qx", message.id.slice());
-            try std.testing.expectEqualStrings("hello", message.text);
+            try std.testing.expectEqualStrings(text, message.text);
         }
     }.run);
 }
