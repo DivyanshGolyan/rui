@@ -1084,8 +1084,8 @@ const Identity = struct {
 
 const LookupVisitor = struct {
     batch: *Batch,
-    limit: u8,
-    rows: u8 = 0,
+    limit: u16,
+    rows: u16 = 0,
     overflow: bool = false,
 
     pub fn visit(visitor: *LookupVisitor, row: *const LookupRow) bool {
@@ -1304,9 +1304,10 @@ pub const Batch = struct {
                 if (!seen) distinct += 1;
             }
             const visitor = &batch.lookups[batch.lookup_count];
-            visitor.* = .{ .batch = batch, .limit = 2 * distinct };
+            const copies = a.contentCopies();
+            visitor.* = .{ .batch = batch, .limit = 2 * copies * distinct };
             batch.lookup_count += 1;
-            const limit = 2 * @as(u64, distinct) + 1;
+            const limit = 2 * @as(u64, copies) * distinct + 1;
             if (count <= narrow_width) {
                 if (first + narrow_width <= batch_identities) {
                     a.readEachFrom(content_batch, digestArgs(content_batch, narrow_width, batch.identity_digests[first..][0..narrow_width], count), limit, visitor);

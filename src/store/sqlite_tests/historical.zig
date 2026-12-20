@@ -713,7 +713,7 @@ test "Attempt checks keep main cost and prefix seals include one frontier reconc
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     const attempt = try TestingAttempt.admit(&storage, &tmp);
-    const main_work = [_][2]i64{ .{ 2, 24 }, .{ 7, 921 }, .{ 3, 32 }, .{ 2, 24 }, .{ 1, 14 } };
+    const main_work = [_][2]i64{ .{ 2, 24 }, .{ 7, 921 }, .{ 3, 32 }, .{ 2, 24 }, .{ 1, 15 } };
     for (0..2) |call| {
         var work: [main_work.len][2]i64 = undefined;
         var view: TestingPage = undefined;

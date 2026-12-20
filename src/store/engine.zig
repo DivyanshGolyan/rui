@@ -50,7 +50,7 @@ pub const Failure = error{
     FailedAfterCommit,
 };
 
-pub const ContentRow = struct { content_id: u64, digest: [32]u8, length: u64, private: bool, form: u8 };
+pub const ContentRow = struct { content_id: u64, digest: [32]u8, length: u64, private: bool, form: u8, slot: u8 = 0 };
 
 pub const ContentHost = struct {
     context: *anyopaque,
@@ -110,6 +110,13 @@ pub const Engine = union(Kind) {
         return switch (e.*) {
             .sqlite => false,
             .mysql => true,
+        };
+    }
+
+    pub inline fn contentSlot(e: *const Engine, index: u8) u8 {
+        return switch (e.*) {
+            .sqlite => 0,
+            .mysql => index,
         };
     }
 

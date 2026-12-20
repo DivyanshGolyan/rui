@@ -19,18 +19,18 @@ pub const Observer = struct {
 pub const insert_prefix = "INSERT INTO content_chunk(content_id,chunk_index,created_at,updated_at,bytes) VALUES({d},{d},{d},{d},X'";
 pub const insert_suffix = "');";
 
-const head_prefix = "INSERT INTO content(content_id,digest,byte_length,private,form,created_at,updated_at,head) VALUES({d},X'";
-const head_middle = "',{d},{d},{d},{d},{d},X'";
+const head_prefix = "INSERT INTO content(content_id,digest,byte_length,private,form,slot,created_at,updated_at,head) VALUES({d},X'";
+const head_middle = "',{d},{d},{d},{d},{d},{d},X'";
 
 pub fn writeHeadPrefix(w: *std.Io.Writer, row: *const ContentRow, now: i64) std.Io.Writer.Error!void {
     try w.print(head_prefix, .{row.content_id});
     try literal.writeHex(w, &row.digest);
-    try w.print(head_middle, .{ row.length, @intFromBool(row.private), row.form, now, now });
+    try w.print(head_middle, .{ row.length, @intFromBool(row.private), row.form, row.slot, now, now });
 }
 
 pub fn chunkStatementBytes(id: u64, index: u64, n: usize, now: i64) usize {
     const prefix = if (index == 0)
-        std.fmt.count(head_prefix, .{id}) + 64 + std.fmt.count(head_middle, .{ std.math.maxInt(u64), 1, std.math.maxInt(u8), now, now })
+        std.fmt.count(head_prefix, .{id}) + 64 + std.fmt.count(head_middle, .{ std.math.maxInt(u64), 1, std.math.maxInt(u8), std.math.maxInt(u8), now, now })
     else
         std.fmt.count(insert_prefix, .{ id, index, now, now });
     return prefix + 2 * n + insert_suffix.len;
@@ -314,7 +314,7 @@ test "a closed sink pads its unfinished head into the content row's whole text" 
     const sink = openSink(&state, 7, 3, test_host.host());
     try sink.write("a", 0);
     sink.close();
-    try std.testing.expectEqualStrings("INSERT INTO content(content_id,digest,byte_length,private,form,created_at,updated_at,head) VALUES(7,X'abababababababababababababababababababababababababababababababab',3,0,0,9,9,X'610000');", test_host.writer.buffered());
+    try std.testing.expectEqualStrings("INSERT INTO content(content_id,digest,byte_length,private,form,slot,created_at,updated_at,head) VALUES(7,X'abababababababababababababababababababababababababababababababab',3,0,0,0,9,9,X'610000');", test_host.writer.buffered());
     try std.testing.expect(test_host.writer.buffered().len <= chunkStatementBytes(7, 0, 3, 9));
 }
 

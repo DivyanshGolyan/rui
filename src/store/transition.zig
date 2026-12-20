@@ -224,6 +224,16 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             r.get().writer.writeContent(content_id, bytes);
         }
 
+        pub fn contentSlot(r: *Self) u8 {
+            const core = r.get();
+            return if (core.inside()) core.writer.contentSlot() else core.reader.contentSlot();
+        }
+
+        pub fn contentCopies(r: *Self) u16 {
+            const core = r.get();
+            return if (core.inside()) core.writer.contentCopies() else core.reader.contentCopies();
+        }
+
         pub fn insertedContent(r: *Self, digest: *const [32]u8, length: u64, private: bool) ?u64 {
             transacts("inserts content");
             return r.get().writer.insertedContent(digest, length, private);
@@ -1035,7 +1045,7 @@ pub fn Plan(comptime T: type) type {
                     @field(key, name) = @field(input, name);
                 }
                 keys.add(key);
-                if (lookups.len != 0) T.lookupKeys(&input, &r.lookup_keys);
+                if (lookups.len != 0) T.lookupKeys(&input, r.entry.lane.engine.contentSlot(r.entry.lane.index), &r.lookup_keys);
             }
             if (keys.count == 0) return;
             r.reader.initResumable(r.entry);

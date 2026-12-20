@@ -114,8 +114,8 @@ const insert_selected_member = rsql.Write(.{
 const insert_tool_set_member = rsql.Write(.{
     .loop_debt = true,
     .sql = "INSERT INTO tool_set_member(tool_set_id,ordinal,tool_record_id) SELECT ?1,?2,tool.tool_record_id FROM tool_record tool " ++
-        "WHERE tool.name=?3 AND tool.owner=?4 AND tool.server=?5 AND tool.description_content_id IN " ++ content_domain.publicIdsOf("?6", "?7") ++ " " ++
-        "AND tool.input_schema_content_id IN " ++ content_domain.publicIdsOf("?8", "?9") ++ " AND tool.remote_name=?10 AND tool.replay=?11 AND tool.restart_limit=?12 AND tool.wait_ms=?13",
+        "WHERE tool.name=?3 AND tool.owner=?4 AND tool.server=?5 AND tool.description_content_id IN " ++ content_domain.publicIdsOf("?6", "?7", "?14") ++ " " ++
+        "AND tool.input_schema_content_id IN " ++ content_domain.publicIdsOf("?8", "?9", "?14") ++ " AND tool.remote_name=?10 AND tool.replay=?11 AND tool.restart_limit=?12 AND tool.wait_ms=?13",
     .Args = struct {
         set: u64,
         ordinal: u64,
@@ -130,6 +130,7 @@ const insert_tool_set_member = rsql.Write(.{
         replay: []const u8,
         restart_limit: u64,
         wait_ms: u64,
+        slot: u8,
     },
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
 });
@@ -441,6 +442,7 @@ fn insertHostToolSet(a: anytype, tool_set: *const tool_record.HostToolSet, diges
             .replay = policy.replay,
             .restart_limit = policy.restart_limit,
             .wait_ms = policy.wait_ms,
+            .slot = a.contentSlot(),
         }, 1);
     }
 }
