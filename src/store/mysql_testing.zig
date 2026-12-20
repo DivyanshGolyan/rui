@@ -1090,6 +1090,64 @@ test "L1 L15 a MySQL Store opens every compiled lane and closes them" {
     try reopened.close();
 }
 
+test "store.mysql applySet commits one write per lane and reruns only the lane that lost its connection" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    if (!try available()) return error.SkipZigTest;
+    const Save = @import("domain/model_facts.zig").Save;
+    const model_catalog = @import("../model_catalog.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch unreachable;
+    var first: change_ring.Id = "000001".*;
+    const lane_a = storage.bindTo(&first);
+    var second: change_ring.Id = undefined;
+    const lane_b = for (2..64) |n| {
+        _ = try std.fmt.bufPrint(&second, "{d:0>6}", .{n});
+        const candidate = storage.bindTo(&second);
+        if (candidate.index != lane_a.index) break candidate;
+    } else return error.NoSecondLane;
+    try std.testing.expect(lane_a.index != lane_b.index);
+
+    const Fact = struct {
+        fn expect(storage_ref: *Store, comptime id: []const u8, comptime window: u32) !void {
+            try std.testing.expectEqual(@as(u64, 1), try queryU64(storage_ref, comptime std.fmt.comptimePrint("SELECT count(*) FROM model_fact WHERE model_id='{s}' AND context_window={d}", .{ id, window }), .{}));
+        }
+    };
+
+    const entries_a = [_]model_catalog.Entry{.{ .id = "unit-set-lane-a", .context_window = 500, .efforts = .{}, .openai_listed = true }};
+    const entries_b = [_]model_catalog.Entry{.{ .id = "unit-set-lane-b", .context_window = 600, .efforts = .{}, .openai_listed = true }};
+    var items = [_]transition.ApplySet(Save){
+        .{ .lane = lane_a, .input = .{ .entries = &entries_a, .etag = null }, .faults = .{} },
+        .{ .lane = lane_b, .input = .{ .entries = &entries_b, .etag = null }, .faults = .{} },
+    };
+    storage.applySet(items[0..]);
+    try items[0].answer;
+    try items[1].answer;
+    try Fact.expect(&storage, "unit-set-lane-a", 500);
+    try Fact.expect(&storage, "unit-set-lane-b", 600);
+
+    const state_a = engineOf(lane_a).mysql.state;
+    const state_b = engineOf(lane_b).mysql.state;
+    const before_a = state_a.testing_shape.reconnects;
+    const before_b = state_b.testing_shape.reconnects;
+    state_b.testing_drop = .before_commit;
+    const again_a = [_]model_catalog.Entry{.{ .id = "unit-set-lane-a-2", .context_window = 700, .efforts = .{}, .openai_listed = true }};
+    const again_b = [_]model_catalog.Entry{.{ .id = "unit-set-lane-b-2", .context_window = 800, .efforts = .{}, .openai_listed = true }};
+    var again = [_]transition.ApplySet(Save){
+        .{ .lane = lane_a, .input = .{ .entries = &again_a, .etag = null }, .faults = .{} },
+        .{ .lane = lane_b, .input = .{ .entries = &again_b, .etag = null }, .faults = .{} },
+    };
+    storage.applySet(again[0..]);
+    try again[0].answer;
+    try again[1].answer;
+    try std.testing.expectEqual(before_b + 1, state_b.testing_shape.reconnects);
+    try std.testing.expectEqual(before_a, state_a.testing_shape.reconnects);
+    try Fact.expect(&storage, "unit-set-lane-a-2", 700);
+    try Fact.expect(&storage, "unit-set-lane-b-2", 800);
+}
+
 test "store.mysql live admission checks the index plan domain without pinning unforced key names" {
     const Alter = struct {
         fn index(name: []const u8, comptime table: []const u8, comptime alteration: []const u8) !void {

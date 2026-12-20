@@ -392,6 +392,15 @@ pub const Store = struct {
         return transition.apply(lane, model_facts_domain.Save, .{ .entries = entries, .etag = etag }, .{});
     }
 
+    pub fn applySet(self: *Store, items: anytype) void {
+        var set: [Queue.set_max]Queue.SetItem = undefined;
+        for (items, set[0..items.len]) |*item, *slot| slot.* = item.item();
+        self.queue().writeSet(set[0..items.len], @TypeOf(items[0]).drive);
+        for (items, set[0..items.len]) |*item, slot| {
+            if (slot.completion.lost()) item.answer = Queue.lostAnswer(@TypeOf(item.answer), item.answer);
+        }
+    }
+
     pub fn readModelCatalog(self: *Store, arena: std.mem.Allocator) ![]const model_catalog.Entry {
         return self.queue().run(readModelCatalogHeld, self.bind(), .{arena});
     }

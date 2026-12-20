@@ -11,6 +11,7 @@ const rsql = @import("rsql.zig");
 const metrics = @import("engine/mysql_metrics.zig");
 const engine = @import("engine.zig");
 const creation = @import("domain/creation.zig");
+const Queue = @import("queue.zig").Queue;
 
 pub const Kind = round_order.Kind;
 pub const Path = store_access.Path;
@@ -803,6 +804,59 @@ pub fn apply(lane: *store_core.Lane, comptime T: type, input: T.Input, faults: F
     var r: Run(T) = undefined;
     try r.enter(lane, &t, faults);
     return r.leave(drive(Run(T).Error!T.Result, &r));
+}
+
+pub fn ApplySet(comptime T: type) type {
+    comptime std.debug.assert(Queue.set_max <= engine.max_awaited);
+    return struct {
+        const Self = @This();
+
+        lane: *Lane,
+        input: T.Input,
+        faults: Faults,
+        t: T = undefined,
+        run: Run(T) = undefined,
+        begun: bool = false,
+        answer: (Run(T).Error || error{ StoreFenced, CanonicalRollbackFailed })!T.Result = undefined,
+
+        pub fn item(self: *Self) Queue.SetItem {
+            return .{ .context = self.lane, .run = self, .begin = &enter, .end = &end, .rerun = &rerun };
+        }
+
+        fn enter(context: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(context));
+            const lane = self.lane;
+            self.t = .{ .input = self.input };
+            self.begun = false;
+            self.run.enter(lane, &self.t, self.faults) catch |err| {
+                self.answer = err;
+                return;
+            };
+            self.begun = true;
+        }
+
+        fn end(context: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(context));
+            if (self.begun) self.answer = self.run.leave(self.run.outcome);
+        }
+
+        fn rerun(context: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(context));
+            self.answer = apply(self.lane, T, self.input, self.faults);
+        }
+
+        pub fn drive(set: []Queue.SetItem) void {
+            var members: [Queue.set_max]engine.Member = undefined;
+            var count: usize = 0;
+            for (set) |slot| {
+                const self: *Self = @ptrCast(@alignCast(slot.run));
+                if (!self.begun) continue;
+                members[count] = self.run.member();
+                count += 1;
+            }
+            if (count != 0) engine.driveSet(members[0..count]);
+        }
+    };
 }
 
 pub const cohort_max = @import("build_options").cohort_width;

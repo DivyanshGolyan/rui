@@ -58,7 +58,7 @@ pub const Queue = struct {
         rejected,
         accepted: ?Settlement,
 
-        fn lost(self: Completion) bool {
+        pub fn lost(self: Completion) bool {
             return self == .rejected or self.accepted == .failed;
         }
     };
@@ -118,6 +118,47 @@ pub const Queue = struct {
         if (self.take(&request.job)) self.drain(&request.job);
         if (completion) |dest| dest.* = request.job.completion;
         return if (request.job.completion.lost()) lostAnswer(Answer(body), request.answer) else request.answer;
+    }
+
+    pub const set_max = 16;
+
+    pub const SetItem = struct {
+        context: *anyopaque,
+        run: *anyopaque,
+        begin: *const fn (*anyopaque) void,
+        end: *const fn (*anyopaque) void,
+        rerun: *const fn (*anyopaque) void,
+        completion: Completion = .rejected,
+    };
+
+    pub noinline fn writeSet(self: *Queue, items: []SetItem, drive: *const fn ([]SetItem) void) void {
+        const began = Measurement.begin(self.io);
+        defer Measurement.end(self.io, began);
+        std.debug.assert(items.len >= 1 and items.len <= set_max);
+        var job: Job = .{ .run = null, .own = true };
+        std.debug.assert(self.take(&job));
+        defer self.release();
+        const owner_only = self.ownerOnly();
+        owner_only.observed = !self.defers();
+        for (items, 0..) |item, index| {
+            for (items[0..index]) |earlier| std.debug.assert(earlier.context != item.context);
+            self.batch.start(item.context);
+            self.batch.arm(item.context, true);
+            item.begin(item.run);
+        }
+        drive(items);
+        for (items) |*item| {
+            item.end(item.run);
+            var ok = self.batch.finish(item.context, true);
+            self.batch.arm(item.context, false);
+            if (self.batch.recover(item.context)) {
+                self.batch.start(item.context);
+                item.rerun(item.run);
+                ok = self.batch.finish(item.context, false);
+            }
+            item.completion = if (!ok) .rejected else .{ .accepted = if (owner_only.observed) self.batch.settle(item.context, null) else null };
+        }
+        owner_only.observed = false;
     }
 
     pub noinline fn callHeld(self: *Queue, comptime body: anytype, context: Context(body), args: anytype) Answer(body) {
@@ -241,7 +282,7 @@ pub const Queue = struct {
         }
     }
 
-    fn lostAnswer(comptime T: type, answer: T) T {
+    pub fn lostAnswer(comptime T: type, answer: T) T {
         return switch (@typeInfo(T)) {
             .error_union => |info| if (answer) |payload|
                 (if (comptime isReply(info.payload)) lostAnswer(info.payload, payload) else error.StoreFenced)

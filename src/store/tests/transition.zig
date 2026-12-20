@@ -88,6 +88,32 @@ test "a Run entered by hand commits what apply commits and releases its lane ent
     }.run);
 }
 
+test "applySet with one item commits what apply commits" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const lane = storage.testingLane();
+            const Save = model_facts_domain.Save;
+            const by_set = [_]model_catalog.Entry{.{ .id = "unit-by-set", .context_window = 300, .efforts = .{}, .openai_listed = true }};
+            var items = [_]transition.ApplySet(Save){.{ .lane = lane, .input = .{ .entries = &by_set, .etag = "\"set\"" }, .faults = .{} }};
+            storage.applySet(items[0..]);
+            try items[0].answer;
+            try std.testing.expectEqual(@as(u64, 1), (try storage.readModelCatalogSource()).?.generation);
+            try std.testing.expectEqual(@as(?u32, 300), (try storage.modelFact("unit-by-set")).?.context_window);
+
+            const by_apply = [_]model_catalog.Entry{.{ .id = "apply-after-set", .context_window = 400, .efforts = .{}, .openai_listed = true }};
+            try transition.apply(lane, Save, .{ .entries = &by_apply, .etag = "\"apply\"" }, .{});
+            try std.testing.expectEqual(@as(u64, 2), (try storage.readModelCatalogSource()).?.generation);
+            try std.testing.expectEqual(@as(?u32, 400), (try storage.modelFact("apply-after-set")).?.context_window);
+        }
+    }.run);
+}
+
 const Fake = struct {
     pends: u8,
     lane_of: *engine.Engine,
