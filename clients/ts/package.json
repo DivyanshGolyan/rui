@@ -2,7 +2,7 @@
   "name": "ruicode",
   "version": "0.0.0",
   "private": true,
-  "description": "Run hundreds of agents from your app in one small process. Work survives crashes. The TypeScript client for Rui.",
+  "description": "Run hundreds of agents from your app in one small process. The TypeScript client for Rui.",
   "type": "module",
   "engines": {
     "node": ">=22.6"
