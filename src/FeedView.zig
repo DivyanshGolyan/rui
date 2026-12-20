@@ -715,10 +715,9 @@ fn drawnDiagrams(self: *Self, diagrams: *diagram_feed.Diagrams, measured: []cons
         demand.add(request);
         const digest = diagram.digest;
         if (diagram.preview == null) {
-            if (diagrams.invalid(digest)) continue;
             requests[count] = request;
             count += 1;
-            if (diagrams.unavailable) continue;
+            if (demand.showSource(digest)) continue;
         }
         const column = head.box.text;
         const top = first_row + from - hidden;

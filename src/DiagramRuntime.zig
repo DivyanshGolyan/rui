@@ -269,9 +269,9 @@ fn held(self: *const Self, key: Key) bool {
     return std.mem.eql(u8, &pair.view.key, &key) or std.mem.eql(u8, &pair.key, &key);
 }
 
-fn frame(raw: *anyopaque, d: *Diagrams, demand: *const feed.Demand, viewing: ?feed.Viewing, caps: Caps) Diagrams.Frame {
+fn frame(raw: *anyopaque, d: *Diagrams, demand: *const feed.Demand, viewing: ?feed.Viewing, caps: Caps) Diagrams.Submission {
     const self = runtime(raw);
-    if (self.current != d) return .stable;
+    if (self.current != d) return .{};
     var result: Diagrams.Frame = .stable;
     self.expanded = null;
     if (caps.placesImages()) if (viewing) |view| if (self.find(view.key)) |entry| {
@@ -291,7 +291,7 @@ fn frame(raw: *anyopaque, d: *Diagrams, demand: *const feed.Demand, viewing: ?fe
     }
     var reserve: u64 = 0;
     for (requests[0..visible.len], visible) |request, key| {
-        if (self.find(key) == null and !d.invalid(key)) reserve = @max(reserve, reservation(request));
+        if (self.find(key) == null and !demand.invalid(key)) reserve = @max(reserve, reservation(request));
     }
     i = self.count;
     while (i != 0 and self.used() + reserve > terminal_limit) {
@@ -308,7 +308,7 @@ fn frame(raw: *anyopaque, d: *Diagrams, demand: *const feed.Demand, viewing: ?fe
     const available = terminal_limit -| self.used();
     if (self.expanded) |pair| if (self.find(pair.view.key)) |entry| {
         const request = entry.source.request.expanded(caps, d.day_ms, pair.view.pixels);
-        if (self.find(pair.key) == null and !d.invalid(pair.key) and available >= reservation(request)) {
+        if (self.find(pair.key) == null and !demand.invalid(pair.key) and available >= reservation(request)) {
             missing[n] = request;
             n += 1;
         }
@@ -317,7 +317,7 @@ fn frame(raw: *anyopaque, d: *Diagrams, demand: *const feed.Demand, viewing: ?fe
     if (n == 0) {
         for (requests, keys, 0..) |request, key, index| {
             if (index == visible.len and waiting) break;
-            if (self.find(key) != null or d.invalid(key)) continue;
+            if (self.find(key) != null or demand.invalid(key)) continue;
             if (index < visible.len) waiting = true;
             if (available < reservation(request)) continue;
             missing[n] = request;
@@ -326,11 +326,11 @@ fn frame(raw: *anyopaque, d: *Diagrams, demand: *const feed.Demand, viewing: ?fe
     }
     if (self.task.thread != null) {
         if (d.running != null) d.reconcile(missing[0..n]);
-        if (!self.completed()) return result;
+        if (!self.completed()) return .{ .action = result };
         const attempted = d.running != null and !d.cancelled;
         const previous = self.count;
         self.finish(if (d.running != null) d else null);
-        if (self.count > previous) return .remeasure;
+        if (self.count > previous) return .{ .action = .remeasure };
         result = .repaint;
         if (attempted) {
             var pending: usize = 0;
@@ -343,8 +343,7 @@ fn frame(raw: *anyopaque, d: *Diagrams, demand: *const feed.Demand, viewing: ?fe
         }
     }
     d.reconcile(missing[0..n]);
-    d.unavailable = waiting and d.running == null;
-    return result;
+    return .{ .action = result, .unavailable = waiting and d.running == null };
 }
 
 test "Mermaid workspaces charge live bytes independently and free after cancellation" {
@@ -559,7 +558,7 @@ test "Mermaid nearby upload failure retries on later visible demand without pois
     try poll.waitUntil(t.io, poll.after(t.io, .fromSeconds(10)), &self, completed);
     _ = diagrams.finishFrame(null, caps, false);
     try t.expect(self.task.thread == null);
-    try t.expect(!diagrams.invalid(first.digest));
+    try t.expect(!diagrams.demand.invalid(first.digest));
     diagrams.beginFrame(0).add(request);
     _ = diagrams.finishFrame(null, caps, false);
     try t.expect(diagrams.running.?.sequence != first.sequence);

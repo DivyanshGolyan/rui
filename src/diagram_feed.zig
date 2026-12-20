@@ -226,6 +226,30 @@ pub const Demand = struct {
     visible: usize = 0,
     items: [capacity]Request = undefined,
     count: usize = 0,
+    unavailable: bool = false,
+    rejected: [capacity]Digest = undefined,
+    rejected_count: usize = 0,
+    reject_next: usize = 0,
+
+    pub fn invalid(self: *const Demand, digest: Digest) bool {
+        for (self.rejected[0..self.rejected_count]) |known| if (std.mem.eql(u8, &digest, &known)) return true;
+        return false;
+    }
+
+    fn reject(self: *Demand, digest: Digest) void {
+        self.rejected[self.reject_next] = digest;
+        self.reject_next = (self.reject_next + 1) % capacity;
+        self.rejected_count = @min(capacity, self.rejected_count + 1);
+    }
+
+    fn clearRequests(self: *Demand) void {
+        self.visible = 0;
+        self.count = 0;
+    }
+
+    pub fn showSource(self: *const Demand, digest: Digest) bool {
+        return self.unavailable or self.invalid(digest);
+    }
 
     pub fn add(self: *Demand, request: Request) void {
         if (self.visible < self.count) self.items[self.count] = self.items[self.visible];
@@ -247,9 +271,8 @@ pub const Demand = struct {
 pub const Diagrams = struct {
     staging: Batch = .{},
     viewer: ?*const fn (*anyopaque, Digest) ?@import("vaxis").Image = null,
-    frame: ?*const fn (*anyopaque, *Diagrams, *const Demand, ?Viewing, Caps) Frame = null,
+    frame: ?*const fn (*anyopaque, *Diagrams, *const Demand, ?Viewing, Caps) Submission = null,
     demand: Demand = .{},
-    unavailable: bool = false,
     day_ms: i64 = 0,
     blocks: [capacity]Block = undefined,
     count: usize = 0,
@@ -261,11 +284,9 @@ pub const Diagrams = struct {
     running: ?Ticket = null,
     cancelled: bool = false,
     sequence: u64 = 0,
-    rejected: [capacity]Digest = undefined,
-    rejected_count: usize = 0,
-    reject_next: usize = 0,
 
     pub const Ticket = struct { sequence: u64, digest: Digest };
+    pub const Submission = struct { action: Frame = .stable, unavailable: bool = false };
     pub const Frame = enum { stable, repaint, remeasure };
     pub const Outcome = enum { ready, invalid, retry };
 
@@ -276,7 +297,7 @@ pub const Diagrams = struct {
 
     pub fn beginFrame(self: *Diagrams, now_ms: ?u64) *Demand {
         if (now_ms) |ms| self.day_ms = utcDay(ms);
-        self.demand = .{};
+        self.demand.clearRequests();
         return &self.demand;
     }
 
@@ -286,16 +307,11 @@ pub const Diagrams = struct {
 
     pub fn finishFrame(self: *Diagrams, viewing: ?Viewing, caps: Caps, covered: bool) Frame {
         const submit = self.frame orelse return .stable;
-        const demand: *const Demand = if (caps.placesImages() and !covered) &self.demand else &.{};
-        const before = self.unavailable;
-        self.unavailable = false;
-        const result = submit(self.context, self, demand, viewing, caps);
-        return if (result == .stable and before != self.unavailable) .repaint else result;
-    }
-
-    pub fn invalid(self: *const Diagrams, digest: Digest) bool {
-        for (self.rejected[0..self.rejected_count]) |known| if (std.mem.eql(u8, &digest, &known)) return true;
-        return false;
+        if (!caps.placesImages() or covered) self.demand.clearRequests();
+        const result = submit(self.context, self, &self.demand, viewing, caps);
+        const changed = self.demand.unavailable != result.unavailable;
+        self.demand.unavailable = result.unavailable;
+        return if (result.action == .stable and changed) .repaint else result.action;
     }
 
     pub fn reconcile(self: *Diagrams, missing: []const Request) void {
@@ -308,7 +324,7 @@ pub const Diagrams = struct {
         }
         for (missing) |request| {
             const digest = request.digest(self.profile);
-            if (self.invalid(digest)) continue;
+            if (self.demand.invalid(digest)) continue;
             self.sequence +%= 1;
             const ticket: Ticket = .{ .sequence = self.sequence, .digest = digest };
             self.running = ticket;
@@ -324,11 +340,7 @@ pub const Diagrams = struct {
             self.cancelled = false;
             return false;
         }
-        if (outcome == .invalid) {
-            self.rejected[self.reject_next] = ticket.digest;
-            self.reject_next = (self.reject_next + 1) % capacity;
-            self.rejected_count = @min(capacity, self.rejected_count + 1);
-        }
+        if (outcome == .invalid) self.demand.reject(ticket.digest);
         return outcome == .ready;
     }
 
