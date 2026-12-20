@@ -6,7 +6,9 @@ pub const mysql = @import("mysql.zig");
 pub const tls = @import("tls.zig");
 
 // InnoDB: innodb_lock_wait_timeout defaults to 50 s.
-pub const round_deadline_ms: u32 = 60_000;
+const innodb_lock_wait_ms: u32 = 50_000;
+const lock_wait_margin_ms: u32 = 10_000;
+pub const round_deadline_ms: u32 = innodb_lock_wait_ms + lock_wait_margin_ms;
 
 pub const batch_bytes = 4 * 1024 * 1024;
 const max_answer_bytes = 32 * 1024 * 1024;

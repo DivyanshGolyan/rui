@@ -21,6 +21,7 @@ const Statement = engine.Statement;
 const Sqlite = @This();
 
 const max_result_columns = 72;
+const expr_depth_and_cursor_limit = 256;
 
 const column_limit = blk: {
     @setEvalBranchQuota(2_000);
@@ -102,7 +103,7 @@ pub noinline fn open(io: std.Io, database_path: []const u8, selector: []const u8
     try sqlite.setLimit(database.?, c.SQLITE_LIMIT_SQL_LENGTH, rsql.max_sql_bytes);
     try sqlite.setLimit(database.?, c.SQLITE_LIMIT_COLUMN, column_limit);
     // SQLite 3.54: SQLITE_LIMIT_EXPR_DEPTH also counts a statement's open cursors.
-    try sqlite.setLimit(database.?, c.SQLITE_LIMIT_EXPR_DEPTH, 256);
+    try sqlite.setLimit(database.?, c.SQLITE_LIMIT_EXPR_DEPTH, expr_depth_and_cursor_limit);
     try sqlite.setLimit(database.?, c.SQLITE_LIMIT_COMPOUND_SELECT, rsql.max_compound_terms);
     try sqlite.setLimit(database.?, c.SQLITE_LIMIT_FUNCTION_ARG, 16);
     try sqlite.setLimit(database.?, c.SQLITE_LIMIT_VARIABLE_NUMBER, rsql.max_parameters);

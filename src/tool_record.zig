@@ -90,7 +90,9 @@ pub const skill_schema = "{\"type\":\"object\",\"properties\":{\"operation\":{\"
 
 // Linux: execve rejects one argument of 128 KiB including its NUL (MAX_ARG_STRLEN
 // with 4 KiB pages), and a small stack rlimit leaves argv plus environment a 128 KiB floor.
-pub const bash_max_command_bytes: usize = 120 * 1024;
+const linux_max_arg_bytes: usize = 128 * 1024;
+const shell_argv_headroom_bytes: usize = 8 * 1024;
+pub const bash_max_command_bytes: usize = linux_max_arg_bytes - shell_argv_headroom_bytes;
 pub const bash_max_stdin_bytes: usize = bash_max_command_bytes;
 
 pub const Owner = enum {

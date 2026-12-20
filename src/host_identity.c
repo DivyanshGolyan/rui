@@ -25,6 +25,11 @@
 /* XNU bsd/sys/codesign.h: csops and its constants are missing from some public SDKs. */
 extern int csops(pid_t, unsigned int, void *, size_t);
 enum { rui_cs_ops_status = 0, rui_cs_restrict = 0x00000800 };
+
+/* XNU: PROC_PIDTBSDINFO searches the zombie list only when arg is nonzero. */
+static int bsdinfo_including_zombies(int pid, struct proc_bsdinfo *info) {
+    return proc_pidinfo(pid, PROC_PIDTBSDINFO, 1, info, sizeof(*info));
+}
 #endif
 
 static void wipe(void *bytes, size_t length) {
@@ -186,8 +191,7 @@ static int observe_generation(int pid, int directory, unsigned long long *starte
     (void)directory;
     struct proc_bsdinfo info;
     errno = 0;
-    /* XNU: PROC_PIDTBSDINFO searches the zombie list only when arg is nonzero. */
-    int count = proc_pidinfo(pid, PROC_PIDTBSDINFO, 1, &info, sizeof(info));
+    int count = bsdinfo_including_zombies(pid, &info);
     if (count != sizeof(info)) return errno ? errno : ESRCH;
     if (info.pbi_pid != (uint32_t)pid || info.pbi_uid != geteuid()) return EPERM;
     if (info.pbi_start_tvsec > ULLONG_MAX / 1000000 || info.pbi_start_tvusec >= 1000000 ||
@@ -317,8 +321,7 @@ int rui_process_retired(int pid, unsigned long long started, int *retired) {
 #elif defined(__APPLE__)
     struct proc_bsdinfo info;
     errno = 0;
-    /* XNU: PROC_PIDTBSDINFO finds an unreaped zombie only when arg is nonzero. */
-    int count = proc_pidinfo(pid, PROC_PIDTBSDINFO, 1, &info, sizeof(info));
+    int count = bsdinfo_including_zombies(pid, &info);
     if (count != sizeof(info)) {
         int error = errno ? errno : ESRCH;
         if (error != ESRCH) return error;
