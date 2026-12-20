@@ -130,6 +130,7 @@ pub const Queue = struct {
         begin: *const fn (*SetItem) bool,
         end: *const fn (*SetItem) void,
         rerun: *const fn (*SetItem) void,
+        after: ?*const fn (*SetItem) void = null,
         completion: Completion = .rejected,
     };
 
@@ -151,6 +152,7 @@ pub const Queue = struct {
         drive(items);
         for (items) |*item| {
             item.end(item);
+            if (item.began) if (item.after) |after| after(item);
             item.completion = self.closeBatch(item.context, owner_only.observed, item, rerunItem);
         }
         owner_only.observed = false;
@@ -159,6 +161,7 @@ pub const Queue = struct {
     fn rerunItem(item: *anyopaque) void {
         const set: *SetItem = @ptrCast(@alignCast(item));
         set.rerun(set);
+        if (set.began) if (set.after) |after| after(set);
     }
 
     pub noinline fn callHeld(self: *Queue, comptime body: anytype, context: Context(body), args: anytype) Answer(body) {
@@ -776,4 +779,62 @@ test "a batch completion reaches the drain owner and queued writer after the fin
         if (!reject) try std.testing.expect(c.outcome.accepted == .failed);
         try std.testing.expectError(if (mark == 'x') error.Refused else error.StoreFenced, c.result);
     };
+}
+
+const SetTrace = struct {
+    log: [32]u8 = undefined,
+    len: usize = 0,
+
+    fn note(item: *Queue.SetItem, kind: u8) void {
+        const self: *SetTrace = @ptrCast(@alignCast(item.run));
+        const id: *const u8 = @ptrCast(@alignCast(item.input));
+        self.log[self.len] = kind;
+        self.log[self.len + 1] = id.*;
+        self.len += 2;
+    }
+
+    fn begin(item: *Queue.SetItem) bool {
+        note(item, 'B');
+        return true;
+    }
+
+    fn end(item: *Queue.SetItem) void {
+        note(item, 'E');
+    }
+
+    fn rerun(item: *Queue.SetItem) void {
+        note(item, 'R');
+    }
+
+    fn after(item: *Queue.SetItem) void {
+        note(item, 'A');
+    }
+
+    fn logged(self: *const SetTrace) []const u8 {
+        return self.log[0..self.len];
+    }
+};
+
+fn driveNothing(_: []Queue.SetItem) void {}
+
+test "writeSet runs each began item's after right after its end, and again after a rerun" {
+    const io = std.testing.io;
+    var queue: Queue = .init(io, Batches.hooks);
+    queue.opened();
+    var trace: SetTrace = .{};
+    var probes: [2]Probe = .{ .{}, .{} };
+    probes[0].batches.rerun = 1;
+    const ids = [_]u8{ 'a', 'b' };
+    var items: [2]Queue.SetItem = undefined;
+    for (&items, &probes, &ids) |*item, *probe, *id| item.* = .{
+        .context = probe,
+        .run = &trace,
+        .input = id,
+        .begin = SetTrace.begin,
+        .end = SetTrace.end,
+        .rerun = SetTrace.rerun,
+        .after = SetTrace.after,
+    };
+    queue.writeSet(&items, driveNothing);
+    try std.testing.expectEqualStrings("BaBbEaAaRaAaEbAb", trace.logged());
 }
