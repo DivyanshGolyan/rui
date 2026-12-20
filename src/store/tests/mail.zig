@@ -559,7 +559,7 @@ fn sendNext(storage: *Store) !u64 {
     const input = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const message = try storage.decodeAgentMessage(arena.allocator(), input.arguments);
+    const message = try storage.decodeAgentMessage(arena.allocator(), input.session.slice(), input.arguments);
     return sendBody(storage, input.binding, message.id.slice(), message.text);
 }
 

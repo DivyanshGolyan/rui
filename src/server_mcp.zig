@@ -246,19 +246,19 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
     active.profile = @import("tool_record.zig").Runner.mcp.resultProfile(input.runner.mcp.bash_offered);
     const config = servers.find(input.runner.mcp.server.slice()) orelse return settle(active, .spawn_failed, try NotRun.text(.unavailable, arena, input.runner.mcp.server.slice()));
     active.target = config.pin();
-    const arguments = try readContent(active.store, arena, input.arguments);
+    const arguments = try readContent(active.store, input.session.slice(), arena, input.arguments);
     var turn: std.Io.Writer.Allocating = .init(arena);
     try protocol.writeShape(&turn.writer, .{protocol.Hole.decimal}, .{active.attempt.binding.turn_id});
     const call: post.Call = .{
         .name = @import("tools.zig").remoteNameOf(input.runner.mcp.name.slice(), input.runner.mcp.remote_name.slice()),
-        .input_schema = if (input.runner.mcp.input_schema) |schema| try readContent(active.store, arena, schema) else @import("tool_record.zig").unavailable(.mcp, .input_schema),
+        .input_schema = if (input.runner.mcp.input_schema) |schema| try readContent(active.store, input.session.slice(), arena, schema) else @import("tool_record.zig").unavailable(.mcp, .input_schema),
         .arguments = arguments,
         .caller = .{
             .session_id = input.session.slice(),
             .parent_session_id = if (input.runner.mcp.parent) |*parent| parent.slice() else null,
             .root_session_id = input.runner.mcp.root.slice(),
             .turn_id = turn.written(),
-            .metadata = if (input.runner.mcp.metadata) |metadata| try readContent(active.store, arena, metadata) else null,
+            .metadata = if (input.runner.mcp.metadata) |metadata| try readContent(active.store, input.session.slice(), arena, metadata) else null,
         },
     };
     const target: Running.Target = switch (config.link()) {
@@ -296,10 +296,10 @@ fn begin(context: anytype) !void {
     try context.active.running.?.start(context.results.allocator, context.input, nowMs(context.results.io));
 }
 
-fn readContent(canonical: *store.Store, allocator: std.mem.Allocator, reference: store.ContentReference) ![]const u8 {
+fn readContent(canonical: *store.Store, session: []const u8, allocator: std.mem.Allocator, reference: store.ContentReference) ![]const u8 {
     const bytes = try allocator.alloc(u8, std.math.cast(usize, reference.length) orelse return error.OutOfMemory);
     var reader: store.ContentReader = undefined;
-    reader.openStream(try canonical.openContent(reference));
+    reader.openStream(try canonical.openContent(canonical.bindToRef(session), reference));
     defer reader.close();
     var offset: usize = 0;
     while (offset < bytes.len) {

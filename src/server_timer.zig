@@ -169,7 +169,7 @@ fn readArguments(storage: *store.Store, reference: store.ContentReference) !argu
     if (reference.length > bytes.len) return error.CorruptStore;
     const length: usize = @intCast(reference.length);
     var reader: store.ContentReader = undefined;
-    reader.open(try storage.openContent(reference));
+    reader.open(try storage.openContent(storage.bind(), reference));
     defer reader.close();
     var offset: usize = 0;
     while (offset < length) {

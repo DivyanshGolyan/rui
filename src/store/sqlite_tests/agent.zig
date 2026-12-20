@@ -151,7 +151,7 @@ test "a message_agent call of the longest escaped text is read back past one con
     try store_testing.drainPeerMail(&storage);
     const text_id = try store_testing.sqlite_only.queryU64(&storage, "SELECT content_id FROM admission WHERE session_ref=?1", .{receiver.slice()});
     var reader: content_domain.ContentReader = undefined;
-    reader.open(try storage.openContent(try testingContentReference(&storage, text_id)));
+    reader.open(try storage.openContent(storage.bind(), try testingContentReference(&storage, text_id)));
     defer reader.close();
     const delivered = try gpa.alloc(u8, text.len + 1);
     defer gpa.free(delivered);

@@ -453,7 +453,10 @@ pub const Lifecycle = struct {
     }
 
     pub fn fenceDispatch(self: *Lifecycle, phase: []const u8, err: anyerror) void {
-        if (self.redoing()) return;
+        if (self.redoing()) {
+            stderr.print("rui: {s} failure during Store redo ignored: {s}\n", .{ phase, @errorName(err) });
+            return;
+        }
         self.stopDispatch(phase, err);
     }
 

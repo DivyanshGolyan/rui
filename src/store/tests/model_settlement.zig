@@ -554,7 +554,7 @@ const OversizedItem = struct {
                     try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM model_output_item i JOIN content c ON c.content_id=i.message_content_id JOIN content b ON b.content_id=i.extras_content_id " ++
                         "WHERE i.operation_id=?1 AND i.item_ordinal=?2 AND i.part_count=?3 AND c.digest=?4 AND c.byte_length=?5 AND c.private=0 AND b.private=1", .{ operation, ordinal, part_count, store_testing.Blob{ .bytes = &digest }, whole.written().len }));
                     var reader: ContentReader = undefined;
-                    reader.open(try content_domain.openContentIdentity(storage, .{ .digest = digest, .length = whole.written().len }, false));
+                    reader.open(try content_domain.openContentIdentity(storage.bind(), .{ .digest = digest, .length = whole.written().len }, false));
                     defer reader.close();
                     var saved: [4096]u8 = undefined;
                     var length: usize = 0;
@@ -615,7 +615,7 @@ test "an item with more content than a batch holds saves each part's own text, a
                 const text = OversizedItem.text(index, &buffer);
                 const digest = protocol.contentDigest(text);
                 var reader: ContentReader = undefined;
-                reader.open(try content_domain.openContentIdentity(&storage, .{ .digest = digest, .length = text.len }, false));
+                reader.open(try content_domain.openContentIdentity(storage.bind(), .{ .digest = digest, .length = text.len }, false));
                 defer reader.close();
                 var bytes: [16]u8 = undefined;
                 try std.testing.expectEqualStrings(text, bytes[0..try reader.read(0, &bytes)]);

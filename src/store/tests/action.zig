@@ -3763,3 +3763,40 @@ test "a picked core call's arguments are read from the content the pick names, i
         }
     }.run);
 }
+
+test "L1 a core call's arguments written on lane 1 inside its open group read back through lane 1" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun or case.engine != .mysql) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            if (storage.lanes().len < 2) return;
+            var sender: protocol.Bounded(protocol.max_session_bytes) = undefined;
+            var key_buffer: [48]u8 = undefined;
+            for (0..64) |index| {
+                sender = try shared_fixtures.configurePeerSender(&storage, try std.fmt.bufPrint(&key_buffer, "core-arguments-lane-1-{d}", .{index}));
+                if (storage.bindToRef(sender.slice()) == &storage.lanes()[1]) break;
+            } else return error.TestUnexpectedResult;
+            try submitTestMessage(&storage, &tmp, "send-task", "send-task", sender.slice(), "Send the message.");
+            const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            const call = try shared_fixtures.messageCall(arena.allocator(), "a", .{ .id = "k7m2qx", .text = "hello" });
+            const deferral = storage.queue().deferOnThisThread();
+            defer deferral.end();
+            try settleCallsForTesting(&storage, &tmp, model, "send-calls", &.{call});
+            const expected = "{\"id\":\"k7m2qx\",\"text\":\"hello\"}";
+            const reference: content_domain.ContentReference = .{ .length = expected.len, .digest = @import("../../content_string.zig").digest(expected) };
+            var reader: ContentReader = undefined;
+            reader.open(try storage.openContent(storage.bindToRef(sender.slice()), reference));
+            defer reader.close();
+            var bytes: [expected.len]u8 = undefined;
+            try std.testing.expectEqual(expected.len, try reader.read(0, &bytes));
+            try std.testing.expectEqualStrings(expected, &bytes);
+            try storage.closeGroup();
+        }
+    }.run);
+}
