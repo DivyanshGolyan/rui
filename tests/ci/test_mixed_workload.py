@@ -3,6 +3,7 @@ import json
 import tempfile
 import unittest
 from itertools import islice
+from pathlib import Path
 
 from mixed_workload import NS, SECONDS, WARMUP, Window, action_kind, outcomes, plan, reduce, schedule, write_plan
 
@@ -142,8 +143,8 @@ class WritePlanTest(unittest.TestCase):
     def test_digest_is_sha256_of_plan_then_steps_bytes(self):
         with tempfile.TemporaryDirectory() as directory:
             digest = self.write(directory)
-            plan_bytes = open(f'{directory}/plan.json', 'rb').read()
-            steps_bytes = open(f'{directory}/steps.ndjson', 'rb').read()
+            plan_bytes = Path(directory, 'plan.json').read_bytes()
+            steps_bytes = Path(directory, 'steps.ndjson').read_bytes()
         self.assertEqual(digest, hashlib.sha256(plan_bytes + steps_bytes).hexdigest())
 
     def test_files_read_back_as_the_planned_header_and_rows(self):
