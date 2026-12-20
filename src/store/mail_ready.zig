@@ -50,6 +50,10 @@ pub const Ready = struct {
     start: u8 = 0,
     queues: [lanes.max_count]Queue = @splat(.{}),
     members: std.AutoHashMapUnmanaged(Key, Entry) = .empty,
+    /// Members in state `.queued`, i.e. linked into a lane queue.
+    queued: usize = 0,
+    /// Members in state `.blocked`, i.e. parked until a notice arrives.
+    blocked: usize = 0,
 
     pub fn init(count: u8) Ready {
         std.debug.assert(count > 0 and count <= lanes.max_count);
@@ -60,6 +64,14 @@ pub const Ready = struct {
         self.members.deinit(allocator);
     }
 
+    pub fn anyQueued(self: *const Ready) bool {
+        return self.queued != 0;
+    }
+
+    pub fn anyBlocked(self: *const Ready) bool {
+        return self.blocked != 0;
+    }
+
     pub fn notice(self: *Ready, allocator: std.mem.Allocator, key: Key) !void {
         const member = try self.members.getOrPut(allocator, key);
         if (member.found_existing) switch (member.value_ptr.state) {
@@ -68,14 +80,20 @@ pub const Ready = struct {
                 member.value_ptr.state = .changed;
                 return;
             },
-            .blocked => {},
+            .blocked => self.blocked -= 1,
         };
         self.enqueue(key);
     }
 
     fn enqueue(self: *Ready, key: Key) void {
-        const queue = &self.queues[lanes.home(&key.target, self.count)];
         self.members.getPtr(key).?.* = .{};
+        self.queued += 1;
+        self.link(key);
+    }
+
+    fn link(self: *Ready, key: Key) void {
+        const queue = &self.queues[lanes.home(&key.target, self.count)];
+        self.members.getPtr(key).?.next = null;
         if (queue.last) |tail| self.members.getPtr(tail).?.next = key else queue.first = key;
         queue.last = key;
     }
@@ -89,11 +107,12 @@ pub const Ready = struct {
             queue.first = entry.next;
             if (queue.first == null) queue.last = null;
             if (batch.containsTarget(key.target)) {
-                self.enqueue(key);
+                self.link(key);
                 if (std.meta.eql(last, key)) break;
                 continue;
             }
             entry.* = .{ .state = .serving };
+            self.queued -= 1;
             batch.keys[batch.len] = key;
             batch.len += 1;
             return true;
@@ -126,7 +145,10 @@ pub const Ready = struct {
         if (entry.state == .changed) return self.enqueue(key);
         switch (outcome) {
             .cleaned, .retry => self.enqueue(key),
-            .blocked => entry.state = .blocked,
+            .blocked => {
+                entry.state = .blocked;
+                self.blocked += 1;
+            },
             .empty => std.debug.assert(self.members.remove(key)),
         }
     }
@@ -170,19 +192,32 @@ test "Session mail parks a blocked pair, rotates senders and retains notices dur
         const a = keyFor(0);
         const b: Key = .{ .sender = "other0".*, .target = a.target };
         const c = keyFor(1);
+        try std.testing.expect(!ready.anyBlocked());
         for ([_]Key{ a, b, c }) |key| try ready.notice(std.testing.allocator, key);
+        try std.testing.expect(ready.anyQueued());
         const first = ready.poll();
         try std.testing.expectEqualSlices(Key, &.{ a, c }, first.by_lane[0].slice());
+        try std.testing.expect(ready.anyQueued());
         ready.finish(c, .empty);
         ready.finish(a, .blocked);
+        try std.testing.expect(ready.anyBlocked());
         const second = ready.poll();
         try std.testing.expectEqualSlices(Key, &.{b}, second.by_lane[0].slice());
+        try std.testing.expect(!ready.anyQueued());
+        try std.testing.expect(ready.anyBlocked());
         try ready.notice(std.testing.allocator, b);
+        try std.testing.expect(!ready.anyQueued());
         ready.finish(b, stale);
+        try std.testing.expect(ready.anyQueued());
         try std.testing.expectEqual(1, ready.poll().count);
         ready.finish(b, .empty);
         try std.testing.expectEqual(0, ready.poll().count);
+        try std.testing.expect(!ready.anyQueued());
+        try std.testing.expect(ready.anyBlocked());
         try ready.notice(std.testing.allocator, a);
+        try std.testing.expect(!ready.anyBlocked());
+        try std.testing.expect(ready.anyQueued());
         try std.testing.expectEqual(a, ready.poll().by_lane[0].keys[0]);
+        try std.testing.expect(!ready.anyQueued());
     }
 }

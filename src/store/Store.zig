@@ -146,6 +146,10 @@ pub const MailState = struct {
     cursor: ?mail_ready.Key = null,
     held: ?change_ring.Id = null,
     generation: ?u64 = null,
+    /// Set by any notice that may have queued mail work; cleared when a poll starts a sweep.
+    noticed: std.atomic.Value(bool) = .init(true),
+    /// A drained result was not admitted and must be retried after the next commit.
+    results_waiting: bool = false,
 };
 
 pub const Store = struct {
@@ -797,6 +801,7 @@ pub const Store = struct {
     }
 
     fn peerCommitted(self: *Store) void {
+        self.mailState().noticed.store(true, .release);
         if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
     }
 
@@ -1080,7 +1085,7 @@ pub const Store = struct {
 
     fn invalidateReadiness(lane: *Lane) void {
         lane.survey.kept = .none;
-        lane.shard.forgetEmptyMail();
+        lane.forgetEmptyMail();
         lane.ready.distrust();
     }
 
@@ -3939,6 +3944,7 @@ pub const Lane = struct {
 
     pub fn forgetEmptyMail(lane: *Lane) void {
         lane.shard.forgetEmptyMail();
+        noticeMail(lane);
     }
 
     pub fn emptyMail(lane: *Lane) ?*std.EnumSet(Shard.MailIndex) {
@@ -4641,6 +4647,7 @@ pub const BatchExecutor = struct {
 
     pub fn finishFailure(executor: *BatchExecutor, err: anyerror) void {
         const lane = executor.lane;
+        noticeMail(lane);
         const rolled_back = lane.engine == .mysql and lane.engine.mysql.rolledBackGroup();
         _ = @errorName(lane.classify(err));
         if (rolled_back) return;
@@ -4818,6 +4825,11 @@ pub const Announcement = union(enum) {
     message: struct { callback: Store.MessageCommitted, admission: Store.MessageAdmission },
     creation: struct { callback: Store.CreationCommitted, session: []const u8 },
 };
+
+/// Tells the mail pump that session mail may have changed without a clean announcement, so its next poll sweeps.
+pub fn noticeMail(lane: *Lane) void {
+    lane.host.peerCommitted();
+}
 
 pub fn announce(lane: *Lane, announcement: Announcement) void {
     const values = &lane.shard.transaction;
