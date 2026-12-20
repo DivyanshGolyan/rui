@@ -3764,7 +3764,7 @@ test "a picked core call's arguments are read from the content the pick names, i
     }.run);
 }
 
-test "L1 a core call's arguments written on lane 1 inside its open group read back through lane 1" {
+test "L1 a core call's arguments read through readCoreArguments and decodeAgentMessage on each home lane, inside its open group and after commit" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             if (case.rerun or case.engine != .mysql) return;
@@ -3774,29 +3774,45 @@ test "L1 a core call's arguments written on lane 1 inside its open group read ba
             try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             if (storage.lanes().len < 2) return;
-            var sender: protocol.Bounded(protocol.max_session_bytes) = undefined;
-            var key_buffer: [48]u8 = undefined;
-            for (0..64) |index| {
-                sender = try shared_fixtures.configurePeerSender(&storage, try std.fmt.bufPrint(&key_buffer, "core-arguments-lane-1-{d}", .{index}));
-                if (storage.bindToRef(sender.slice()) == &storage.lanes()[1]) break;
-            } else return error.TestUnexpectedResult;
-            try submitTestMessage(&storage, &tmp, "send-task", "send-task", sender.slice(), "Send the message.");
-            const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
-            const call = try shared_fixtures.messageCall(arena.allocator(), "a", .{ .id = "k7m2qx", .text = "hello" });
-            const deferral = storage.queue().deferOnThisThread();
-            defer deferral.end();
-            try settleCallsForTesting(&storage, &tmp, model, "send-calls", &.{call});
             const expected = "{\"id\":\"k7m2qx\",\"text\":\"hello\"}";
             const reference: content_domain.ContentReference = .{ .length = expected.len, .digest = @import("../../content_string.zig").digest(expected) };
-            var reader: ContentReader = undefined;
-            reader.open(try storage.openContent(storage.bindToRef(sender.slice()), reference));
-            defer reader.close();
-            var bytes: [expected.len]u8 = undefined;
-            try std.testing.expectEqual(expected.len, try reader.read(0, &bytes));
-            try std.testing.expectEqualStrings(expected, &bytes);
-            try storage.closeGroup();
+            for (0..2) |home| {
+                var sender: protocol.Bounded(protocol.max_session_bytes) = undefined;
+                var key_buffer: [48]u8 = undefined;
+                for (0..64) |index| {
+                    sender = try shared_fixtures.configurePeerSender(&storage, try std.fmt.bufPrint(&key_buffer, "core-arguments-{d}-{d}", .{ home, index }));
+                    if (storage.bindToRef(sender.slice()) == &storage.lanes()[home]) break;
+                } else return error.TestUnexpectedResult;
+                var name_buffer: [24]u8 = undefined;
+                const name = try std.fmt.bufPrint(&name_buffer, "send-task-{d}", .{home});
+                try submitTestMessage(&storage, &tmp, name, name, sender.slice(), "Send the message.");
+                const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                const call = try shared_fixtures.messageCall(arena.allocator(), "a", .{ .id = "k7m2qx", .text = "hello" });
+                var input: action_domain.CoreActionInput = undefined;
+                input.session = sender;
+                {
+                    const deferral = storage.queue().deferOnThisThread();
+                    defer deferral.end();
+                    var calls_buffer: [24]u8 = undefined;
+                    try settleCallsForTesting(&storage, &tmp, model, try std.fmt.bufPrint(&calls_buffer, "calls-{d}", .{home}), &.{call});
+                    const location = try storage.openContent(storage.bindToRef(sender.slice()), reference);
+                    input.arguments = .{ .content_id = @intCast(location.content_id), .reference = reference };
+                    try expectCoreArguments(&storage, arena.allocator(), &input, expected);
+                    try storage.closeGroup();
+                }
+                try expectCoreArguments(&storage, arena.allocator(), &input, expected);
+            }
+        }
+
+        fn expectCoreArguments(storage: *Store, arena: std.mem.Allocator, input: *const action_domain.CoreActionInput, expected: []const u8) !void {
+            var bytes: [64]u8 = undefined;
+            try storage.readCoreArguments(input, bytes[0..expected.len]);
+            try std.testing.expectEqualStrings(expected, bytes[0..expected.len]);
+            const message = try storage.decodeAgentMessage(arena, input.session.slice(), input.arguments);
+            try std.testing.expectEqualStrings("k7m2qx", message.id.slice());
+            try std.testing.expectEqualStrings("hello", message.text);
         }
     }.run);
 }
