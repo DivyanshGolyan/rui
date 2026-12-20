@@ -192,7 +192,7 @@ pub const Store = struct {
 
     pub fn bindRoot(self: *const Store, key: []const u8) *Lane {
         const owned_lanes = self.lanes();
-        return &owned_lanes[store_slice.homeOfKey(key, @intCast(owned_lanes.len))];
+        return &owned_lanes[commandHome(key, "", @intCast(owned_lanes.len))];
     }
 
     pub fn testingLane(self: *Store) *Lane {
@@ -1051,7 +1051,8 @@ pub const Store = struct {
     }
 
     pub fn commandExistsFor(self: *Store, key: []const u8, session: []const u8) !bool {
-        return self.queue().run(commandExistsHeld, if (session.len == 0) self.bindRoot(key) else self.bindToRef(session), .{ key, null, null });
+        const owned_lanes = self.lanes();
+        return self.queue().run(commandExistsHeld, &owned_lanes[commandHome(key, session, @intCast(owned_lanes.len))], .{ key, null, null });
     }
 
     fn commandExistsHeld(lane: *Lane, key: []const u8, parent: ?[]const u8, workspace: ?*Bounded(workspace_path.max_bytes)) !bool {
@@ -3532,6 +3533,12 @@ pub const Store = struct {
     }
 };
 
+fn commandHome(key: []const u8, session: []const u8, count: u8) u8 {
+    if (session.len == 0) return store_slice.homeOfKey(key, count);
+    if (session.len != change_ring.id_bytes) return 0;
+    return store_slice.home(session[0..change_ring.id_bytes], count);
+}
+
 fn foldTicketState(acc: TicketState, next: TicketState) TicketState {
     const rank = struct {
         fn of(state: TicketState) u2 {
@@ -5012,14 +5019,26 @@ test "L1 S7a a ticket set is lost over redone over pending over durable" {
         try std.testing.expectEqual(order[@max(a, b)], foldTicketState(acc, next));
 }
 
-test "L1 S7f a root command key and its explicit target bind where creation homes them" {
-    var storage: Store = undefined;
-    try storage.initKindForTesting(std.testing.io, .sqlite);
-    defer storage.deinitKindForTesting();
-    const lanes = storage.lanes();
-    try std.testing.expectEqual(&lanes[store_slice.homeOfKey("root-key", @intCast(lanes.len))], storage.bindRoot("root-key"));
-    const session: change_ring.Id = "s7fone".*;
-    try std.testing.expectEqual(storage.bindTo(&session), storage.bindToRef(&session));
+test "L1 S7f a command lookup goes to the lane that homes its creation: the key for a root, the target for an explicit Session" {
+    const keys = [_][]const u8{ "root-a", "root-b", "k7", "" };
+    const sessions = [_]change_ring.Id{ "s7f000".*, "s7f001".*, "s7f002".*, "s7f003".* };
+    var routes_differ = false;
+    for ([_]u8{ 1, 2, 4, 16 }) |count| {
+        for (keys) |key| {
+            const root_home = commandHome(key, "", count);
+            try std.testing.expectEqual(store_slice.homeOfKey(key, count), root_home);
+            try std.testing.expect(root_home < count);
+            try std.testing.expectEqual(0, commandHome(key, "short", count));
+            for (&sessions) |*session| {
+                const session_home = store_slice.home(session, count);
+                try std.testing.expectEqual(session_home, commandHome(key, session, count));
+                try std.testing.expect(commandHome(key, session, count) < count);
+                if (count == 1) try std.testing.expectEqual(0, commandHome(key, session, count));
+                if (count == 4 and root_home != session_home) routes_differ = true;
+            }
+        }
+    }
+    try std.testing.expect(routes_differ);
 }
 
 test "L1 W2a eligible answers each request from a trusted and current lane's ready set" {
