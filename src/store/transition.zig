@@ -295,6 +295,16 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             return r.get().writer.lane.configuring();
         }
 
+        pub fn settlementBatch(r: *Self) @typeInfo(@TypeOf(Lane.settlementBatch)).@"fn".return_type.? {
+            transacts("leases the settlement scratch");
+            return r.get().writer.lane.settlementBatch();
+        }
+
+        pub fn canStartBash(r: *Self, capacity: @typeInfo(@TypeOf(Lane.canStartBash)).@"fn".param_types[1].?) bool {
+            transacts("offers Bash");
+            return r.get().writer.lane.canStartBash(capacity);
+        }
+
         pub fn attemptTimings(r: *Self, operation: u64) @import("../model_timing.zig").Values {
             writes("ends no Attempt");
             return r.get().writer.attemptTimings(operation);
@@ -549,7 +559,7 @@ pub fn Run(comptime T: type) type {
         }
 
         pub fn enter(r: *Self, lane: *store_core.Lane, t: *T, faults: Faults) error{StoreFenced}!void {
-            const entry = try store_core.enter(lane, .fromControl(faults.control_trace));
+            const entry = try store_core.enter(lane, .of(faults));
             r.start(&entry, t, faults);
             r.entry = entry;
         }

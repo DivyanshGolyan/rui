@@ -718,6 +718,17 @@ test "a Bash action launch requires bytes and preserves the certified arguments 
 
 pub const ArgumentsHead = @import("output_fields.zig").ArgumentsHead;
 
+pub const BashReservation = struct {
+    capacity: Capacity,
+    timeout_ms: u64,
+    out: *ActionExecutionInput,
+    head: ?*ArgumentsHead = null,
+
+    pub fn offer(reserved: BashReservation) BashOffer {
+        return .{ .timeout_ms = reserved.timeout_ms, .out = reserved.out, .head = reserved.head };
+    }
+};
+
 pub const BashOffer = struct {
     timeout_ms: u64,
     out: *ActionExecutionInput,
