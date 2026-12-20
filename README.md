@@ -1,9 +1,22 @@
 # Rui
 
+Rui is an agent harness.
 Run 1,000 agents from your app in 13 MB.
-Work picks up where it left off when Rui restarts after a crash.
 
 [What that number measures](docs/memory.md).
+
+## Beside other harnesses
+
+Private memory in MB with 100 agents, each holding a model call open, on one 4-core Linux machine on 3 December 2026.
+
+| Harness | Memory |
+| --- | ---: |
+| Rui | 5.2 |
+| pi SDK, all agents in one Node process | 111.7 |
+| Codex app-server | 164.5 |
+| OpenCode | 1,300.2 |
+
+[How this was measured](docs/memory.md#comparison-on-linux).
 
 ## Start an agent from TypeScript
 
@@ -38,14 +51,22 @@ await rui.close();
 
 The [TypeScript guide](docs/integrating-rui.md) covers tools, MCP servers and MySQL.
 
-## How Rui differs
+## How it works
 
-pi, the Codex SDK and the Claude Agent SDK run each agent inside your application or start a process per agent.
-Rui runs every agent in one shared process and saves each step, so each agent costs a few kilobytes and a crash loses no work.
-With 2,000 agents it takes 16 MB.
-If Rui stops in the middle of a command, it reports that the command may have run and never runs it again by itself.
+Rui has a server and clients.
+The Host is the server.
+The clients are a TypeScript library, a CLI and a terminal UI.
+The database is MySQL or SQLite.
 
-## Use it in your terminal
+Agents are data.
+The Host runs one event loop that handles events from every agent.
+An agent uses memory only while a model call or a tool is running.
+Rui keeps only what is strictly necessary in memory and puts the rest in the database.
+That helps memory and durability: after a crash, work picks up where it left off, and Rui never runs a command a second time by itself.
+Everything that can stream straight to disk does.
+I wrote my own HTTP/2 library for that.
+
+## Try it in your terminal
 
 <a id="install"></a>
 
