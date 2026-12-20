@@ -380,11 +380,15 @@ pub noinline fn run(entry: *const store_core.Entry, comptime T: type, t: *T, fau
 pub fn drive(comptime Outcome: type, resumable: anytype) Outcome {
     while (true) switch (resumable.advance()) {
         .pending => {
-            if (builtin.is_test) Delay.note(@TypeOf(resumable.*));
+            if (builtin.is_test) Delay.note(Polled(@TypeOf(resumable.*)));
             if (!resumable.answered()) resumable.awaitAnswer();
         },
         .done => |result| return result,
     };
+}
+
+fn Polled(comptime Driver: type) type {
+    return if (@hasField(Driver, "run")) @FieldType(Driver, "run") else Driver;
 }
 
 pub const Delay = if (builtin.is_test) struct {
@@ -737,12 +741,52 @@ fn declinedBy(comptime T: type, err: anyerror) ?T.Declined {
     return null;
 }
 
+pub fn Unit(comptime T: type) type {
+    return struct {
+        const Self = @This();
+        pub const Error = Run(T).Error || error{CanonicalRollbackFailed};
+
+        entry: store_core.Entry,
+        t: T,
+        run: Run(T),
+        faults: Faults,
+
+        pub fn start(u: *Self, lane: *store_core.Lane, input: T.Input, faults: Faults) error{StoreFenced}!void {
+            u.entry = try store_core.enter(lane, .fromControl(faults.control_trace));
+            u.t = .{ .input = input };
+            u.faults = faults;
+            u.run.start(&u.entry, &u.t, faults);
+        }
+
+        pub fn advance(u: *Self) Progress(Error!T.Result) {
+            return switch (u.run.advance()) {
+                .pending => .pending,
+                .done => |result| .{ .done = u.finish(result) },
+            };
+        }
+
+        pub fn answered(u: *Self) bool {
+            return u.run.answered();
+        }
+
+        pub fn awaitAnswer(u: *Self) void {
+            u.run.awaitAnswer();
+        }
+
+        fn finish(u: *Self, result: Run(T).Error!T.Result) Error!T.Result {
+            u.run.deinit();
+            const outcome = u.entry.finishTransaction(T.Ordinary, u.faults, result);
+            if (comptime @hasDecl(T, "deinit")) u.t.deinit();
+            u.entry.release();
+            return outcome;
+        }
+    };
+}
+
 pub fn apply(lane: *store_core.Lane, comptime T: type, input: T.Input, faults: Faults) !T.Result {
-    const entry = try store_core.enter(lane, .fromControl(faults.control_trace));
-    defer entry.release();
-    var t: T = .{ .input = input };
-    defer if (comptime @hasDecl(T, "deinit")) t.deinit();
-    return entry.finishTransaction(T.Ordinary, faults, run(&entry, T, &t, faults));
+    var unit: Unit(T) = undefined;
+    try unit.start(lane, input, faults);
+    return drive(Unit(T).Error!T.Result, &unit);
 }
 
 pub const cohort_max = @import("build_options").cohort_width;
