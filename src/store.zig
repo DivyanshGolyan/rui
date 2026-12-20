@@ -170,6 +170,7 @@ test {
     _ = @import("store/domain/compaction_writer.zig");
     _ = @import("store/domain/history_floor.zig");
     _ = @import("store/domain/model_admission.zig");
+    _ = @import("store/domain/replay_wire.zig");
     _ = @import("store/domain/session_list_read.zig");
     _ = @import("store/domain/reads.zig");
     _ = @import("store/domain/tool_fulfillment.zig");

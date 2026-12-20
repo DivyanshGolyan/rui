@@ -104,6 +104,15 @@ pub const Resolved = struct {
     compaction_default_derived: ?bool,
 };
 
+pub fn requestedEffort(field: *const Choice, prefs: Preferences) ?catalog.ReasoningEffort {
+    const text = switch (field.state) {
+        .explicit_null => return null,
+        .value => field.value.slice(),
+        .omitted => prefs.reasoning_effort orelse return null,
+    };
+    return std.meta.stringToEnum(catalog.ReasoningEffort, text);
+}
+
 pub fn resolve(facts: []const catalog.Entry, request: Request) Resolved {
     var out: Resolved = .{
         .parent_refusal = null,
@@ -134,10 +143,7 @@ pub fn resolve(facts: []const catalog.Entry, request: Request) Resolved {
         if (request.parent) |parent| out.parent_refusal = checkParent(parent, out.tools, &out.permission_mode);
     }
     if (request.reasoning_effort.state == .explicit_null or (request.creating and request.reasoning_effort.state == .omitted)) {
-        const saved_effort = if (request.creating and request.reasoning_effort.state == .omitted)
-            if (request.preferences.reasoning_effort) |saved| std.meta.stringToEnum(catalog.ReasoningEffort, saved) else null
-        else
-            null;
+        const saved_effort = requestedEffort(request.reasoning_effort, request.preferences);
         const effort_or_default = capability.startEffort(facts, request.codec, saved_effort, request.model) orelse startEffort(facts, request.model);
         if (effort_or_default) |effort| {
             out.reasoning_effort.state = .value;

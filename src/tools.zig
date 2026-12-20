@@ -24,6 +24,7 @@ pub const read_transcript_record = @import("tool_record.zig").read_transcript_re
 pub const skill_record = @import("tool_record.zig").skill_record;
 pub const start_agent_record = @import("tool_record.zig").start_agent_record;
 pub const web_search_record = @import("tool_record.zig").web_search_record;
+const runnerOf = @import("tool_record.zig").runnerOf;
 pub const Runner = @import("tool_record.zig").Runner;
 pub const record = @import("tool_record.zig").record;
 pub const built_in_tool_set = @import("tool_record.zig").built_in_tool_set;
@@ -86,7 +87,7 @@ test "read_transcript descriptions stream IDs and never reject runtime arguments
         try std.testing.expectEqualStrings(case.note, writer.buffered());
         try std.testing.expect(facts.label() == null);
     }
-    try std.testing.expectEqual(Runner.core, Runner.of(&read_transcript_record));
+    try std.testing.expectEqual(Runner.core, runnerOf(&read_transcript_record));
 }
 
 test "a call is checked against the offered records before its arguments" {
@@ -333,8 +334,8 @@ test "MCP calls check only one JSON object and derive their runner" {
     };
     const records = [_]Record{.{ .name = "fetch_page", .owner = .mcp, .server = "docs" }};
     const offered: Offered = .{ .rui = "bash", .mcp = "fetch_page" };
-    try std.testing.expectEqual(Runner.mcp, records[0].runner());
-    try std.testing.expectEqual(Runner.bash, record(.bash).runner());
+    try std.testing.expectEqual(Runner.mcp, runnerOf(&records[0]));
+    try std.testing.expectEqual(Runner.bash, runnerOf(record(.bash)));
     const Case = struct { arguments: []const u8, valid: bool };
     for ([_]Case{
         .{ .arguments = "{}", .valid = true },
@@ -377,7 +378,7 @@ test "find_tools is a core tool and settlement defers its words check" {
         const offered = Offered{ .rui = "find_tools" };
         const facts = try inspectCall(&name, "find_tools".len, &arguments, &offered);
         try std.testing.expectEqualStrings(find_tools_record.name, facts.tool.?.name);
-        try std.testing.expectEqual(Runner.core, facts.tool.?.runner());
+        try std.testing.expectEqual(Runner.core, runnerOf(&facts.tool.?));
         try std.testing.expect(facts.find_tools and facts.bash == null and facts.message_agent == null);
         try std.testing.expect(facts.label() == null and facts.subject() == null);
         name = .{};
@@ -386,7 +387,7 @@ test "find_tools is a core tool and settlement defers its words check" {
         const unknown = try inspectCall(&name, "find_tools".len, &arguments, &hidden);
         try std.testing.expect(unknown.tool == null and unknown.find_tools);
     }
-    try std.testing.expectEqual(Runner.core, Runner.of(&find_tools_record));
+    try std.testing.expectEqual(Runner.core, runnerOf(&find_tools_record));
 }
 
 test "stop_action honors the offered core record and defers argument checks" {
@@ -396,7 +397,7 @@ test "stop_action honors the offered core record and defers argument checks" {
         const offered: Offered = .{ .rui = "stop_action" };
         const facts = try inspectCall(&name, "stop_action".len, &arguments, &offered);
         try std.testing.expectEqual(@as(?protocol.ProposalRejection, null), classifyCall(&facts));
-        try std.testing.expectEqual(Runner.core, facts.tool.?.runner());
+        try std.testing.expectEqual(Runner.core, runnerOf(&facts.tool.?));
         try std.testing.expect(facts.label() == null and facts.subject() == null);
         name = .{ .bytes = "stop_action" };
         arguments = .{ .bytes = text };
@@ -431,7 +432,7 @@ test "read_image classification uses offered built-in records and typed path arg
         const facts = try inspectCall(&name, read_image_record.name.len, &arguments, &offered);
         try std.testing.expectEqual(case.rejection, classifyCall(&facts));
         if (case.rejection == null) {
-            try std.testing.expectEqual(Runner.read_image, facts.tool.?.runner());
+            try std.testing.expectEqual(Runner.read_image, runnerOf(&facts.tool.?));
             try std.testing.expect(facts.label() == null and facts.subject() == null);
         }
     }
@@ -456,7 +457,7 @@ test "PRW-13 watcher classification honors the frozen offer and strict arguments
         const facts = try inspectCall(&name, name_text.len, &arguments, &offered);
         try std.testing.expectEqual(case.rejected, classifyCall(&facts));
         if (case.rejected == null) {
-            try std.testing.expectEqual(Runner.github_pr_watch, facts.tool.?.runner());
+            try std.testing.expectEqual(Runner.github_pr_watch, runnerOf(&facts.tool.?));
             try std.testing.expect(facts.label() == null and facts.subject() == null);
         }
     }

@@ -7,12 +7,16 @@ const chat_completions = @import("codecs/chat_completions.zig");
 const messages = @import("codecs/messages.zig");
 const responses = @import("codecs/responses.zig");
 
+const private_read = @import("codecs/responses_clock.zig");
+
 pub const anthropic_version = messages.anthropic_version;
 
 fn module(comptime codec: Codec) type {
     return switch (codec) {
         .@"openai-responses/1" => Responses(.one),
         .@"openai-responses/2" => Responses(.two),
+        .@"openai-client-clock/1" => Responses(.client_clock),
+        .@"openai-plan-clock/1" => Responses(.plan_clock),
         .@"openai-responses/3" => Responses(.three),
         .@"open-responses/1" => Responses(.open),
         .@"anthropic-messages/1" => Messages,
@@ -78,7 +82,7 @@ const ChatCompletions = struct {
 
 fn Responses(comptime version: responses.Version) type {
     return struct {
-        pub const dialect = responses.dialect;
+        pub const dialect: codec_abi.Dialect = if (version.codec().clientClock()) .client_clock else responses.dialect;
         pub const manifest = responses.manifest;
         pub const RequestHeader = responses.RequestHeader;
         pub const requestHeaders = responses.requestHeaders;
@@ -88,14 +92,18 @@ fn Responses(comptime version: responses.Version) type {
         pub const classify = responses.classify;
         pub const Stream = responses.Stream;
         pub const InterpretScratch = responses.InterpretScratch;
-        pub const begin = responses.begin;
+        pub fn begin(operation: codec_abi.Operation) responses.Stream {
+            return responses.begin(version, operation);
+        }
         pub const normalize = responses.normalize;
         pub const interpretEvent = responses.interpretEvent;
         pub const nextMember = responses.nextMember;
         pub const hostedCall = responses.hostedCall;
         pub const nextHostedTarget = responses.nextHostedTarget;
         pub const finish = responses.finish;
-        pub const frameImport = responses.frameImport;
+        pub fn frameImport(arena: std.mem.Allocator, writer: *std.Io.Writer, model: []const u8, replies: []const import_transcript.Reply) codec_abi.FrameError!void {
+            return responses.frameImport(version, arena, writer, model, replies);
+        }
         pub const compacts = version.compacts();
         pub const summarizes = !version.compacts();
         pub const text_before_calls = responses.text_before_calls;
@@ -113,6 +121,15 @@ fn Responses(comptime version: responses.Version) type {
             return version.carriesEffort() and responses.effortChangeRefused(scratch, status, body);
         }
     };
+}
+
+pub fn reservedName(codec: Codec, name: []const u8) bool {
+    return codec.clientClock() and private_read.reserved(name);
+}
+
+pub fn turnGuidance(codec: Codec, start: u64, buffer: []u8) error{CodecDeclined}![]const u8 {
+    if (!codec.clientClock()) return error.CodecDeclined;
+    return private_read.guidance(start, buffer);
 }
 
 pub fn dialect(codec: Codec) codec_abi.Dialect {

@@ -18401,7 +18401,8 @@
                   "timer",
                   "watch_github",
                   "web_search",
-                  "watch_github_pr"
+                  "watch_github_pr",
+                  "curr_time"
                 ]
               },
               "presentation": {
@@ -18992,7 +18993,8 @@
                   "timer",
                   "watch_github",
                   "web_search",
-                  "watch_github_pr"
+                  "watch_github_pr",
+                  "curr_time"
                 ]
               },
               "permission_revision": {

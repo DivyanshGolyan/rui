@@ -136,6 +136,24 @@ test "an imported assistant item decodes through each codec as the answer and ca
     }
 }
 
+test "imported Responses calls round trip ordinary and clock names in the saved protocol" {
+    for ([_]Codec{ .@"openai-responses/1", .@"openai-responses/2", .@"openai-responses/3", .@"open-responses/1", .@"openai-client-clock/1", .@"openai-plan-clock/1" }) |codec| {
+        for ([_][]const u8{ "read_file", "curr_time" }) |name| {
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            const framed = try frame(arena.allocator(), codec, "model-a", &.{
+                .dialect = @tagName(codecs.dialect(codec)),
+                .model = "model-a",
+                .replies = &.{.{ .call = .{ .call_id = "call_1", .name = name, .arguments = "{}", .outcome = .succeeded, .parts = &.{} } }},
+            });
+            const decoded = try decodeForTest(codec, framed.bytes);
+            try std.testing.expectEqual(@as(u64, 1), decoded.calls);
+            try std.testing.expectEqual(@as(usize, 3), decoded.field_count);
+            try std.testing.expectEqual(digest(name), decoded.fields[0]);
+        }
+    }
+}
+
 test "an imported item keeps its reasoning only for the provider and model that wrote it" {
     const responses_bag = "{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"opaque\"}";
     const cases = [_]struct { codec: Codec, dialect: []const u8, model: []const u8, bag: []const u8, dropped: u64 }{

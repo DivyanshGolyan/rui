@@ -81,7 +81,9 @@ pub const SavedConnection = struct { provider: connection.Name, codec: provider_
 
 fn switchRejection(saved: SavedConnection, requested: connection.Name, served: *const provider_route.Served) ?Rejection {
     if (requested.eql(saved.provider)) return null;
-    const codec = served.codecOf(requested.slice()) orelse return .connection_unserved;
+    const protocols = served.protocols(requested.slice());
+    const codec = protocols.configured orelse return .connection_unserved;
+    if (saved.codec.clientClock()) return if (protocols.servesSaved(saved.codec)) null else .connection_wire_differs;
     return if (codec == saved.codec) null else .connection_wire_differs;
 }
 
@@ -133,7 +135,7 @@ pub fn connectionBasis(creation: Creation, served: *const provider_route.Served)
         connection.Name.parse(creation.provider.value.slice()) orelse return .{ .rejected = .unknown_connection }
     else
         null;
-    if (explicit) |name| if (served.codecOf(name.slice()) == null) return .{ .rejected = .connection_unserved };
+    if (explicit) |name| if (served.protocols(name.slice()).configured == null) return .{ .rejected = .connection_unserved };
     return switch (required_settings.check(.{
         .model = creation.model,
         .workspace = creation.workspace,
@@ -335,9 +337,9 @@ test "a Session switches only to a served connection of its own wire format, ove
     try served.put(.{ .name = connection.Name.parse("work").?, .label = .{}, .route = .key_file, .codec = .@"openai-responses/3", .web_search = true });
     const names = [_][]const u8{ "codex", "chatgpt", "openai", "work", "ghost" };
     for (names) |from| for (names) |to| {
-        const from_codec = served.codecOf(from) orelse continue;
+        const from_codec = served.protocols(from).configured orelse continue;
         const saved: SavedConnection = .{ .provider = connection.Name.parse(from).?, .codec = from_codec };
-        const expected: ?Rejection = if (std.mem.eql(u8, from, to)) null else if (served.codecOf(to)) |codec|
+        const expected: ?Rejection = if (std.mem.eql(u8, from, to)) null else if (served.protocols(to).configured) |codec|
             (if (codec == from_codec) null else .connection_wire_differs)
         else
             .connection_unserved;

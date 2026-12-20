@@ -514,7 +514,7 @@ pub fn preparationEvidence(err: anyerror, preparation: ?*const Preparation) diag
         error.RequestSealFailed, error.InjectedRequestWriteFailure, error.InjectedRequestSealFailure => .{ .storage = .unavailable },
         error.CodecDeclined => if (preparation) |p| decline: {
             const next: u64 = switch (p.item.item) {
-                .tool => p.page.next_tool,
+                .tool, .required_read => p.page.next_tool,
                 .declared_tool => if (p.state.declaration) |d| d.next_ordinal else 0,
                 .web_search => break :decline .{ .codec = .web_search },
                 else => 0,
@@ -533,6 +533,7 @@ pub fn preparationFailureCode(err: anyerror) []const u8 {
         error.ModelImageUnsupported => "model_image_input_unsupported",
         error.ResourceExceeded => "resource_exceeded",
         error.ContinuationUnavailable => "continuation_unavailable",
+        error.IncompatibleConnection => "incompatible_saved_connection",
         error.UnsupportedOutputSchemaRoute => "unsupported_output_schema_route",
         error.CodecDeclined => "provider_codec_failed",
         error.InjectedFirstPreparationFailure => "request_preparation_failed",
@@ -1133,6 +1134,9 @@ pub const Preparation = struct {
         if (self.settings.output_schema != null and !providers.acceptsOutputSchema(self.state.routes.route(self.settings.provider.slice())))
             return error.UnsupportedOutputSchemaRoute;
         const codec = self.settings.codec;
+        const routes = &self.state.routes;
+        const name = self.settings.provider.slice();
+        if (!routes.protocols(name).servesSaved(codec) or (codec.clientClock() and !routes.allowsModel(name, self.settings.model.slice()))) return error.IncompatibleConnection;
         self.page.expectTools(if (codecs.declaresTools(codec)) .declared else .all);
         self.carry = codecs.initialCarry(codec, effortOf(self.settings.starting_effort));
         self.encoder = codecs.resumeFrom(self.carry);
@@ -1310,6 +1314,11 @@ pub const Preparation = struct {
     }
 
     fn currentOperationItem(self: *Preparation) !Next {
+        if (@import("tool_record.zig").requiredRead(self.settings.codec) != null) {
+            self.handles[0] = .{ .text = try codecs.turnGuidance(self.settings.codec, try self.page.turnStart(), &self.memo_window) };
+            self.state.stage = .compaction_trigger;
+            return self.loadItemHeader(.{ .message = .instruction }, 1);
+        }
         self.state.stage = .compaction_trigger;
         if (codecs.declaresTools(self.settings.codec)) if (self.page.currentDeclaration()) |declaration| self.declare(declaration, .compaction_trigger);
         return self.loadItemHeader(if (self.settings.effort_update)
@@ -1351,6 +1360,14 @@ pub const Preparation = struct {
                     self.handles[0] = .{ .text = self.tool.name.slice() };
                     self.handles[1] = .{ .content = self.tool.description };
                     self.handles[2] = .{ .content = self.tool.input_schema };
+                    if (@import("tool_record.zig").requiredRead(self.settings.codec)) |record| {
+                        if (self.tool.name.eql(record.name)) {
+                            const digest = @import("content_string.zig").digest;
+                            if (self.tool.owner != .rui or !std.mem.eql(u8, &self.tool.description.digest, &digest(record.description)) or
+                                !std.mem.eql(u8, &self.tool.input_schema.digest, &digest(record.input_schema))) return error.CodecDeclined;
+                            return self.loadItemHeader(.required_read, 0b111);
+                        } else if (codecs.reservedName(self.settings.codec, self.tool.name.slice())) return error.CodecDeclined;
+                    }
                     return self.loadItemHeader(.tool, 0b111);
                 },
                 .provider => return self.loadProviderTool(),
@@ -3848,7 +3865,7 @@ test "every replayed output item parses equal to the item the provider sent" {
     try std.testing.expectEqualStrings("function_call_output", input[cases.len + 2].object.get("type").?.string);
 }
 
-fn settleStreamForTesting(setup: *PreparationTestSetup, binding: store.AttemptBinding, name: []const u8, sse: []const u8, operation: output_format.ModelOperationKind) !void {
+fn settleStreamForTesting(setup: *PreparationTestSetup, binding: store.AttemptBinding, name: []const u8, sse: []const u8, codec: protocol.Codec, operation: output_format.ModelOperationKind) !void {
     const source = try setup.tmp.dir.createFile(std.testing.io, name, .{ .read = true });
     defer source.close(std.testing.io);
     try source.writeStreamingAll(std.testing.io, sse);
@@ -3861,7 +3878,7 @@ fn settleStreamForTesting(setup: *PreparationTestSetup, binding: store.AttemptBi
     try event_data.init(std.testing.io, setup.root, "stream-event-data", .{ .used = &used, .limit = 1 << 20 }, false, &retained);
     defer event_data.deinit();
     var interpreted: output_decode.Interpretation = undefined;
-    output_decode.interpret(output_decode.testingInterpret(), .@"openai-responses/1", std.testing.io, source, sse.len, &metadata, &event_data, operation, .{}, output_decode.testingProviderFailure(), &interpreted);
+    output_decode.interpret(output_decode.testingInterpret(), codec, std.testing.io, source, sse.len, &metadata, &event_data, operation, .{}, output_decode.testingProviderFailure(), &interpreted);
     const accepted = switch (interpreted) {
         .accepted => |*value| value,
         .rejected => |*rejected| return rejected.reason,
@@ -3921,7 +3938,7 @@ test "a persistent reasoning turn replays every item OpenAI sent, in order" {
     const session = try setup.configure("persistent-turn-config");
     try setup.submit("persistent-turn-input", "persistent-turn-input", session.slice(), "What time is it, and what is the current directory?");
     const source = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
-    try settleStreamForTesting(&setup, source, "persistent-turn-sse", sse, .assistant_response);
+    try settleStreamForTesting(&setup, source, "persistent-turn-sse", sse, .@"openai-responses/1", .assistant_response);
     const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
     const request = try prepareMemoForTesting(&setup, binding, null, .{});
     defer std.testing.allocator.free(request.bytes);
@@ -3950,7 +3967,7 @@ test "a persistent reasoning compaction replays the items after its last anchor,
     var compact = (try setup.storage.admitNextModelAttempt(.{})).?;
     const binding = try compact.permit.consume();
     try std.testing.expectEqual(output_format.ModelOperationKind.compaction, try setup.storage.modelOperationKind(binding));
-    try settleStreamForTesting(&setup, binding, "persistent-compact-sse", sse, .compaction);
+    try settleStreamForTesting(&setup, binding, "persistent-compact-sse", sse, .@"openai-responses/1", .compaction);
     try setup.submit("persistent-compact-later", "persistent-compact-later", session.slice(), "later host input");
     var successor = (try setup.storage.admitNextModelAttempt(.{})).?;
     const next = try successor.permit.consume();
@@ -4445,7 +4462,7 @@ fn prepareMemoWithAllowanceForTesting(setup: *PreparationTestSetup, binding: sto
     var retained: ?named_scratch.Owner = null;
     var preparation: Preparation = undefined;
     preparation.page.open(binding);
-    try preparation.init(std.testing.io, setup.root, .{ .used = &used, .limit = 1024 * 1024 }, protocol.servedBuiltIns(.endpoint), memos, faults, &retained);
+    try preparation.init(std.testing.io, setup.root, .{ .used = &used, .limit = 1024 * 1024 }, setup.storage.servedSet().*, memos, faults, &retained);
     defer if (preparation.state.active) preparation.cancel();
     var steps: usize = 0;
     const request = while (true) : (steps += 1) {
@@ -4788,6 +4805,76 @@ test "Operation effort emission and refused restoration agree after a compaction
         defer std.testing.allocator.free(request.bytes);
         try std.testing.expectStringStartsWith(request.bytes, previous.?);
         try std.testing.expectEqual(@as(?protocol.ReasoningEffort, expected), (try setup.storage.inspectSessionForTesting(session.slice())).reasoning_effort);
+    }
+}
+
+test "Persistent keeps the same local clock through two compactions on every OpenAI route" {
+    const Case = struct { provider: protocol.Provider, route: protocol.Route };
+    for ([_]Case{
+        .{ .provider = .openai, .route = .key_file },
+        .{ .provider = .codex, .route = .chatgpt_device },
+        .{ .provider = .chatgpt, .route = .chatgpt_plan },
+    }) |case| {
+        var setup: PreparationTestSetup = undefined;
+        try setup.init();
+        defer setup.close();
+        const served = setup.storage.servedSet();
+        served.* = .{};
+        try served.put(protocol.servedEntry(case.provider, case.route));
+        var command = try store.testing.completeConfiguration("fixed", "", setup.workspace, "gpt-6.3-astra");
+        try command.configuration.provider.value.set(@tagName(case.provider));
+        command.configuration.reasoning_effort.state = .value;
+        try command.configuration.reasoning_effort.value.set("persistent");
+        command.configuration.tools = try .of(&.{});
+        try command.configuration.compaction_trigger.value.set("1000");
+        const configured = try setup.storage.configure(&command, .{});
+        try std.testing.expect(configured == .accepted);
+        try setup.submit("begin", "begin", configured.accepted.session.slice(), "do the work");
+        const codec = served.protocols(@tagName(case.provider)).creation("gpt-6.3-astra", .persistent).?;
+        var deadline: ?[]const u8 = null;
+        defer if (deadline) |text| std.testing.allocator.free(text);
+        for (0..5) |index| {
+            const compact = index % 2 == 1;
+            const attempt = try setup.storage.admitNextModelAttempt(.{}) orelse return error.MissingContinuation;
+            const binding = attempt.permit.binding;
+            try std.testing.expectEqual(compact, try setup.storage.modelOperationKind(binding) == .compaction);
+            const request = try prepareMemoForTesting(&setup, binding, null, .{});
+            defer std.testing.allocator.free(request.bytes);
+            const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, request.bytes, .{});
+            defer parsed.deinit();
+            const body = parsed.value.object;
+            try std.testing.expectEqualStrings("disabled", body.get("reasoning").?.object.get("effort").?.string);
+            const offered = body.get("tools").?.array.items;
+            try std.testing.expectEqual(1, offered.len);
+            try std.testing.expectEqualStrings("clock", offered[0].object.get("name").?.string);
+            try std.testing.expectEqualStrings("curr_time", offered[0].object.get("tools").?.array.items[0].object.get("name").?.string);
+            const explicit = compact and case.provider != .chatgpt;
+            try std.testing.expectEqual(compact and !explicit, body.contains("context_management"));
+            const items = requestHistory(parsed.value);
+            try std.testing.expectEqual(explicit, items[items.len - 1].object.contains("type") and std.mem.eql(u8, items[items.len - 1].object.get("type").?.string, "compaction_trigger"));
+            const guide = items[items.len - 1 - @as(usize, @intFromBool(explicit))].object.get("content").?.array.items[0].object.get("text").?.string;
+            try std.testing.expect(std.mem.indexOf(u8, guide, "clock.curr_time") != null);
+            if (deadline) |original| try std.testing.expectEqualStrings(original, guide) else deadline = try std.testing.allocator.dupe(u8, guide);
+            try std.testing.expect(std.mem.indexOf(u8, request.bytes, "configuration_update") == null);
+            var anchors: usize = 0;
+            for (items) |item| if (item.object.get("type")) |kind| {
+                if (std.mem.eql(u8, kind.string, "compaction")) anchors += 1;
+            };
+            try std.testing.expectEqual(@as(usize, @intFromBool(index >= 2)), anchors);
+            if (compact) {
+                try store.settleCompactionForTesting(&setup.storage, &setup.tmp, binding, &.{ .compaction, .reasoning });
+            } else if (index < 4) {
+                const pressure = struct {
+                    fn event(comptime id: []const u8) []const u8 {
+                        return "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_" ++ id ++ "\",\"call_id\":\"call_" ++ id ++ "\",\"namespace\":\"clock\",\"name\":\"curr_time\",\"arguments\":\"{}\"}}\n\n" ++
+                            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_" ++ id ++ "\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":20000,\"output_tokens\":5}}}\n\n";
+                    }
+                };
+                try settleStreamForTesting(&setup, binding, "clock-pressure", if (index == 0) pressure.event("a") else pressure.event("b"), codec, .assistant_response);
+                const work = try setup.storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = false }) orelse return error.MissingClockAction;
+                try std.testing.expect(try setup.storage.succeedCoreCall(work.action.binding, "UTC Unix seconds 1797725879", .{}));
+            }
+        }
     }
 }
 

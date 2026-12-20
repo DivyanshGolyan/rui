@@ -13,6 +13,7 @@ pub const Description = Bounded(max_bytes);
 
 pub const Call = union(enum) {
     bash: []const u8,
+    curr_time,
     find_tools,
     configure_mcp_server,
     list_mcp_servers,
@@ -52,6 +53,7 @@ pub fn of(facts: Facts) tool_presentation.Line.Error!?tool_presentation.Line {
     const words = saved_label.callWords(facts.label orelse "");
     const call: Call = switch (tool orelse .web_search) {
         .bash => .{ .bash = words.slice() },
+        .curr_time => if (facts.label) |label| return tool_presentation.Line.ofSaved(label) else .curr_time,
         .find_tools => .find_tools,
         .configure_mcp_server => .configure_mcp_server,
         .list_mcp_servers => .list_mcp_servers,
@@ -80,7 +82,7 @@ fn served(tool: ?std.meta.Tag(Call), facts: Facts) bool {
         .bash => facts.label != null or !rejected,
         .message_agent => facts.subject != null or !rejected,
         .find_tools, .read_transcript, .skill => true,
-        .configure_mcp_server, .list_mcp_servers, .list_models, .start_agent, .stop_action => facts.rejection != .unknown_tool,
+        .curr_time, .configure_mcp_server, .list_mcp_servers, .list_models, .start_agent, .stop_action => facts.rejection != .unknown_tool,
         .read_image, .watch_github, .watch_github_pr, .timer => !rejected,
     };
 }
@@ -90,6 +92,7 @@ fn lineOf(call: Call) tool_presentation.Line.Error!tool_presentation.Line {
     return switch (call) {
         .bash, .search_sessions => |label| Line.plain(label),
         .message_agent => |id| if (id.len == 0) Line.plain("Message an agent") else Line.linked("Message ", id, ""),
+        .curr_time => Line.plain("Read UTC time"),
         .find_tools => Line.plain("Find tools"),
         .configure_mcp_server => Line.plain("Configure an MCP server"),
         .list_mcp_servers => Line.plain("List MCP servers"),
@@ -253,6 +256,9 @@ test "TPR-4 a saved call's line is derived from its tool, label and subject, and
         .{ .facts = .{ .name = "bash", .label = &long_label }, .plain = &long_label },
         .{ .facts = .{ .name = "bash" }, .plain = saved_label.fallback_words },
         .{ .facts = .{ .name = "bash", .label = " \n" }, .plain = saved_label.fallback_words },
+        .{ .facts = .{ .name = "curr_time" }, .plain = "Read UTC time" },
+        .{ .facts = .{ .name = "curr_time", .label = "Check office hours" }, .plain = "Check office hours" },
+        .{ .facts = .{ .name = "curr_time", .rejection = .unknown_tool }, .plain = null },
         .{ .facts = .{ .name = "find_tools" }, .plain = "Find tools" },
         .{ .facts = .{ .name = "find_tools", .label = "ignored", .subject = "abc123" }, .plain = "Find tools" },
         .{ .facts = .{ .name = "message_agent", .subject = "abc123" }, .plain = "Message abc123", .peer = "abc123" },
@@ -332,6 +338,7 @@ test "TPR-4 every tool decides over its whole domain whether a saved call serves
     };
     const rules = [_]struct { name: []const u8, rule: Rule }{
         .{ .name = "bash", .rule = .with_a_label_or_no_rejection },
+        .{ .name = "curr_time", .rule = .unless_the_tool_was_unknown },
         .{ .name = "find_tools", .rule = .always },
         .{ .name = "configure_mcp_server", .rule = .unless_the_tool_was_unknown },
         .{ .name = "list_mcp_servers", .rule = .unless_the_tool_was_unknown },
