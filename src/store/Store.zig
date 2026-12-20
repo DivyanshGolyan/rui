@@ -326,7 +326,7 @@ pub const Store = struct {
         };
         errdefer destroyRing(self.changes);
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        owned.ids = .{ .next = undefined };
+        owned.ids = .{ .next = .initFill(0) };
         owned.served = options.served;
         self.queue().* = .init(io, Lane.batch);
         owned.pauses = .{};
@@ -348,7 +348,7 @@ pub const Store = struct {
         try options.acquired(.served);
         try lane.engine.prepareRollback();
         try options.acquired(.rollback);
-        try BatchExecutor.loadIdentities(lane);
+        if (index == 0) try BatchExecutor.loadIdentities(lane) else lane.engine.trackIssued(&self.identities().next.values);
         try options.acquired(.identities);
     }
 
@@ -3729,8 +3729,11 @@ fn advanceRecorded(stamps: []u64, origin: usize, touched: anytype, generation: u
     for (touched.listed()) |*entry| stamps[store_slice.home(&entry.session, @intCast(stamps.len))] = generation;
 }
 
-fn reloadedNext(current: u64, read: u64, lanes: usize) u64 {
-    return if (lanes == 1) read else @max(current, read);
+fn mergeReloaded(current: std.EnumArray(Identity, u64), read: std.EnumArray(Identity, u64), lanes_active: usize) std.EnumArray(Identity, u64) {
+    if (lanes_active <= 1) return read;
+    var merged = read;
+    for (std.enums.values(Identity)) |column| merged.set(column, @max(current.get(column), read.get(column)));
+    return merged;
 }
 
 pub const Lane = struct {
@@ -4478,6 +4481,7 @@ pub const BatchExecutor = struct {
         if (columns.count() == 0) return;
         if (lane.engine.batches()) try lane.engine.receivePass();
         errdefer lane.engine.finishPass() catch {};
+        var read = lane.host.identities().next;
         inline for (comptime std.enums.values(Identity)) |column| if (columns.contains(column)) {
             const Ceiling = IdentityCeiling(column);
             const statement = try lane.engine.statementFor(Ceiling, false);
@@ -4486,11 +4490,11 @@ pub const BatchExecutor = struct {
             var row: Ceiling.Row = undefined;
             try lane.engine.decodeRow(Ceiling.Row, statement, &row, null);
             const reserved = if (column == .birth_id) row.reserved else 0;
-            const read = @max(row.mark orelse return error.IdentityReadFailed, row.ceiling, reserved) + 1;
-            const next = &lane.host.identities().next;
-            next.set(column, reloadedNext(next.get(column), read, @typeInfo(@FieldType(OutOfLine, "lanes")).array.len));
+            read.set(column, @max(row.mark orelse return error.IdentityReadFailed, row.ceiling, reserved) + 1);
         };
         try lane.engine.finishPass();
+        const next = &lane.host.identities().next;
+        next.* = mergeReloaded(next.*, read, lane.host.lanes().len);
         lane.shard.transaction.clearTaken();
         lane.engine.trackIssued(&lane.host.identities().next.values);
     }
@@ -4934,15 +4938,27 @@ test "the published prefix stops at the oldest unproven lane write" {
     for (cases) |case| try std.testing.expectEqual(case.want, provenPrefix(case.newest, case.proofs));
 }
 
-test "an identity reload restores the exact mark on one lane and never lowers it across lanes" {
-    const cases = [_]struct { current: u64, read: u64, lanes: usize, want: u64 }{
-        .{ .current = 10, .read = 7, .lanes = 1, .want = 7 },
-        .{ .current = 10, .read = 12, .lanes = 1, .want = 12 },
-        .{ .current = 10, .read = 7, .lanes = 2, .want = 10 },
-        .{ .current = 10, .read = 12, .lanes = 2, .want = 12 },
-        .{ .current = 0, .read = 1, .lanes = 3, .want = 1 },
+test "L1 L06 identity reload takes the read mark on one lane and the max per column across lanes" {
+    const Next = std.EnumArray(Identity, u64);
+    var current: Next = .initFill(10);
+    current.set(.turn_id, 3);
+    current.set(.birth_id, 20);
+    var read: Next = .initFill(7);
+    read.set(.birth_id, 12);
+    read.set(.operation_id, 15);
+    var max_all: Next = .initFill(10);
+    max_all.set(.turn_id, 7);
+    max_all.set(.birth_id, 20);
+    max_all.set(.operation_id, 15);
+    const cases = [_]struct { lanes: usize, want: Next }{
+        .{ .lanes = 1, .want = read },
+        .{ .lanes = 2, .want = max_all },
+        .{ .lanes = 3, .want = max_all },
     };
-    for (cases) |case| try std.testing.expectEqual(case.want, reloadedNext(case.current, case.read, case.lanes));
+    for (cases) |case| {
+        const got = mergeReloaded(current, read, case.lanes);
+        try std.testing.expectEqualSlices(u64, &case.want.values, &got.values);
+    }
 }
 
 test "a commit advances only the lanes whose chats it touched" {
