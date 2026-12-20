@@ -1,4 +1,5 @@
 const store_slice = @import("../store_slice.zig");
+const lane_turns = @import("lane_turns.zig");
 const std = @import("std");
 const mail_ready = @import("mail_ready.zig");
 const stderr = @import("../stderr.zig");
@@ -3810,6 +3811,7 @@ const OutOfLine = struct {
     served: provider_route.Served,
     pauses: connection_pause.Pauses,
     gate: connection_pause.Gate,
+    turns: lane_turns.Cursor = .{},
 };
 
 const HostLoss = struct {
@@ -3891,6 +3893,7 @@ fn createRing() error{OutOfMemory}!*Guarded(change_ring.Ring) {
     owned.settled_generation = .init(0);
     owned.loss = .{};
     owned.served = .{};
+    owned.turns = .{};
     if (@import("builtin").is_test) owned.testing_access_passes = 0;
     owned.ring.mutex = .init;
     const ring: *change_ring.Ring = &owned.ring.under_lock;

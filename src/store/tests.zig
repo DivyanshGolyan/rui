@@ -116,6 +116,7 @@ test {
     _ = @import("domain/session_inbox.zig");
     _ = @import("domain/readiness.zig");
     _ = @import("domain/head_derivation.zig");
+    _ = @import("lane_turns.zig");
     _ = @import("rsql.zig");
     _ = @import("column_rules_tests.zig");
     _ = @import("rule_probe_tests.zig");
