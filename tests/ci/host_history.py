@@ -1,5 +1,3 @@
-"""Validate and summarize measurements from the long-lived Linux Host fixture."""
-
 import itertools
 import statistics
 from dataclasses import dataclass
@@ -16,7 +14,6 @@ class Checkpoints:
         echo, lifetime, stamp, _, display, swap, dirty, dispatch = profile
         if echo != 1 or not lifetime or (self.lifetime and lifetime != self.lifetime) or stamp <= self.sampled_ns:
             raise ValueError("missing, repeated or restarted Host profile")
-        # Occupancy occupies bits 0–29. Listing and indexing must both be clear.
         if dispatch & 0xFFFFFFFF != occupied or (occupied and dispatch >> 32):
             raise ValueError("wrong occupancy, background activity or heap release")
         if swap or display != dirty or dirty <= 0 or dirty % 1024:

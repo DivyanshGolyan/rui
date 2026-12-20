@@ -1,5 +1,3 @@
-"""Seven model calls stay open across catalog, tool and client work on one Linux Host."""
-
 import contextlib
 import json
 import os
@@ -79,6 +77,8 @@ def catalog(generation):
 
 
 def terminal(binary, work, store, session):
+    from terminal_screen import SETTLED_PREFIX, fence_key
+
     master, slave = pty.openpty()
     with contextlib.ExitStack() as cleanup:
         cleanup.callback(os.close, master)
@@ -87,25 +87,29 @@ def terminal(binary, work, store, session):
         child = subprocess.Popen(
             ["setsid", "-c", binary, "session", "resume", "--store", store, session],
             cwd=work,
+            env=dict(os.environ, RUI_TEST_SETTLE="1", RUI_TEST_UPGRADE_RELEASES_URL=""),
             stdin=slave,
             stdout=slave,
             stderr=subprocess.DEVNULL,
         )
         try:
-            for keys, marker in [
-                (b"", b"synthetic-"),
-                (b"\x1b[5~" * 8, None),
-                (b"\x1b[<0;33;1M\x1b[<0;33;1m", "✕".encode()),
-            ]:
-                if keys:
-                    os.write(master, keys)
-                end = time.monotonic() + (5 if marker else 0.3)
-                buf = b""
-                while time.monotonic() < end and select.select([master], [], [], max(0, end - time.monotonic()))[0]:
-                    buf += os.read(master, 65536)
-                    if marker and marker in buf:
-                        break
-                assert child.poll() is None and (not marker or marker in buf), marker
+            def receive(marker):
+                output = bytearray()
+
+                def arrived():
+                    assert child.poll() is None
+                    if select.select([master], [], [], 0.1)[0]:
+                        output.extend(os.read(master, 65536))
+                    return marker in output
+
+                memory.host_process.wait_for(arrived, "terminal response", timeout=10, interval=0.001)
+                return output
+
+            receive(b"synthetic-")
+            for fence, keys in enumerate([b"\x1b[5~" * 8, b"\x1b[<0;33;1M\x1b[<0;33;1m"], start=1):
+                os.write(master, keys + fence_key(fence))
+                output = receive(SETTLED_PREFIX + str(fence).encode() + b"\x1b\\")
+            assert "✕".encode() in output
         finally:
             child.terminate()
             try:
@@ -159,7 +163,7 @@ def exercise(binary, root, host_env=None):
     endpoint.held_bytes = 16
     endpoint.max_streams = HELD + WORKERS + 2
     endpoint.script_headers = [("x-codex-turn-state", STATE)]
-    endpoint.catalog = catalog(0)
+    initial = catalog(0)
     threading.Thread(target=endpoint.serve_forever, daemon=True).start()
     args = memory.codex_args(binary, root, store, endpoint, HELD + WORKERS)
     args[-1] = "network.caFile=" + str(root / "roots.pem")
@@ -183,10 +187,10 @@ def exercise(binary, root, host_env=None):
 
     def refresh(changed):
         for status in ["200", "304"] if changed else ["304"]:
-            start = len(endpoint.catalog_responses)
+            start = 0 if status == "200" else len(endpoint.catalog_responses)
 
             def seen(status=status, start=start):
-                ask("model_list")
+                assert "connections" in ask("model_list")
                 return any(
                     row["status"] == status and row["etag"] == endpoint.catalog_etag
                     for row in endpoint.catalog_responses[start:]
@@ -209,11 +213,17 @@ def exercise(binary, root, host_env=None):
 
     def steady(occupied=HELD):
         values = []
-        for _ in range(3):
-            time.sleep(0.31)
+        started = time.monotonic()
+
+        def observe():
+            if time.monotonic() - started < (0.31 if occupied else 1):
+                return False
             profile = []
             ask("inspect_session", session=sessions[0], profile=profile)
             values.append(checkpoints.observe(profile, sample(host.pid), occupied))
+            return len(values) == 3
+
+        memory.host_process.wait_for(observe, "three fresh Host readings", interval=0.31)
         return plateau(values)
 
     start_pressure = pressure()
@@ -236,6 +246,9 @@ def exercise(binary, root, host_env=None):
         assert endpoint.held.wait(30) and len(endpoint.held_prefixes) == HELD
         endpoint.sse = False
         rows = {"cold": steady()}
+        with endpoint.lock:
+            endpoint.catalog = initial
+            endpoint.catalog_etag = '"version-1"'
         refresh(True)
         turns = Turns(endpoint, sessions, send, result)
         turns.batch(TOOLS)
@@ -255,7 +268,6 @@ def exercise(binary, root, host_env=None):
         endpoint.release.set()
         for i in range(HELD):
             result(f"hold{i}", f"answer-hold{i}")
-        time.sleep(1)
         rows["drain"] = steady(0)
         echoed = [h[b"x-codex-turn-state"] for h in endpoint.request_headers if b"x-codex-turn-state" in h]
         assert echoed == [STATE.encode()] * turns.count and not endpoint.resets
@@ -263,7 +275,9 @@ def exercise(binary, root, host_env=None):
     if pressure() != start_pressure:
         raise ValueError("memory pressure during trial")
     with contextlib.closing(sqlite3.connect((store / "rui.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
-        assert db.execute("select count(*),sum(openai_listed) from model_fact").fetchone() == (4339, 41)
+        assert db.execute(
+            "select count(*),sum(openai_listed),sum(context_window=1000001) from model_fact"
+        ).fetchone() == (4339, 41, 174)
     return rows
 
 
