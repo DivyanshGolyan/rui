@@ -1283,7 +1283,8 @@ test "an answer on one of two connections wakes the wait, and the other keeps wa
 test "a lost connection fails only its lane in the wait" {
     const query = mysql.cached_tcp.chunks[3][1];
     var release: std.Io.Event = .unset;
-    const closing_steps = cached_login ++ [_]Peer.Step{ .{ .expect = query }, .close };
+    var close_now: std.Io.Event = .unset;
+    const closing_steps = cached_login ++ [_]Peer.Step{ .{ .expect = query }, .{ .hold = &close_now }, .close };
     const holding_steps = cached_login ++ [_]Peer.Step{ .{ .expect = query }, .{ .hold = &release }, .close };
     var closing_tmp = std.testing.tmpDir(.{});
     defer closing_tmp.cleanup();
@@ -1303,6 +1304,7 @@ test "a lost connection fails only its lane in the wait" {
     defer std.testing.allocator.destroy(holding);
     const driven: anyerror!void = drive: {
         defer release.set(std.testing.io);
+        defer close_now.set(std.testing.io);
         openCached(closing, closing_path, 10_000) catch |err| break :drive err;
         defer closing.close();
         openCached(holding, holding_path, 10_000) catch |err| break :drive err;
@@ -1312,6 +1314,7 @@ test "a lost connection fails only its lane in the wait" {
         var lanes = [_]*Connection{ closing, holding };
         std.testing.expect(!(closing.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         std.testing.expect(!(holding.arrived() catch |err| break :drive err)) catch |err| break :drive err;
+        close_now.set(std.testing.io);
         Connection.awaitAnyReadable(&lanes) catch |err| break :drive err;
         std.testing.expectError(error.ConnectionLost, closing.arrived()) catch |err| break :drive err;
         std.testing.expect(!(holding.arrived() catch |err| break :drive err)) catch |err| break :drive err;
