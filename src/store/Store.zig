@@ -3186,24 +3186,40 @@ pub const Store = struct {
     }
 
     pub fn supersededSince(self: *Store, since: u64, models: []model_settlement_domain.SupersededModel, bashes: []model_settlement_domain.SupersededBash) !u64 {
-        return self.queue().run(supersededSinceHeld, self.bind(), .{ since, models, bashes });
+        return self.queue().run(supersededLanesHeld, self.bind(), .{ since, models, bashes });
     }
 
-    fn supersededSinceHeld(lane: *Lane, since: u64, models: []model_settlement_domain.SupersededModel, bashes: []model_settlement_domain.SupersededBash) !u64 {
+    fn supersededLanesHeld(lane: *Lane, since: u64, models: []model_settlement_domain.SupersededModel, bashes: []model_settlement_domain.SupersededBash) !u64 {
         const self = lane.host;
         var named: [model_settlement_domain.superseded_sessions]change_ring.Id = undefined;
+        if (self.lanes().len == 1) {
+            const controls = controls: {
+                const changes = self.lockChanges();
+                defer self.unlockChanges();
+                break :controls changes.controls(since, &lane.shard.touched, &named);
+            };
+            try supersededSinceHeld(lane, &controls, models, bashes, null);
+            return controls.through;
+        }
         const controls = controls: {
             const changes = self.lockChanges();
             defer self.unlockChanges();
-            break :controls changes.controls(since, &lane.shard.touched, &named);
+            break :controls changes.controls(since, null, &named);
         };
-        if (!model_settlement_domain.reached(&controls, models, bashes)) return controls.through;
+        for (self.lanes(), 0..) |*each, index| {
+            const home: model_settlement_domain.Home = .{ .index = @intCast(index), .count = @intCast(self.lanes().len) };
+            try supersededSinceHeld(each, &controls, models, bashes, home);
+        }
+        return controls.through;
+    }
+
+    fn supersededSinceHeld(lane: *Lane, controls: *const change_ring.Controls, models: []model_settlement_domain.SupersededModel, bashes: []model_settlement_domain.SupersededBash, home: ?model_settlement_domain.Home) !void {
+        if (!model_settlement_domain.reached(controls, models, bashes, home)) return;
         const entry = try enter(lane, .none);
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        try entry.finish(Ordinary.none, model_settlement_domain.scan(&access, &controls, models, bashes));
-        return controls.through;
+        try entry.finish(Ordinary.none, model_settlement_domain.scan(&access, controls, models, bashes, home));
     }
 
     fn operationSupersededByControlHeld(lane: *Lane, binding: AttemptBinding) !?SupersedingControl {
