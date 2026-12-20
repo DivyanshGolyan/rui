@@ -13,29 +13,35 @@ func argsFor(cmd string) string {
 	return string(b)
 }
 
-func TestSleepFor(t *testing.T) {
+func TestShellFor(t *testing.T) {
 	tests := []struct {
-		name    string
-		args    string
-		want    time.Duration
-		wantErr bool
+		name       string
+		args       string
+		wantSleep  time.Duration
+		wantOutput int
+		wantErr    bool
 	}{
-		{name: "sleep then work", args: argsFor("sleep 0.05 && printf x"), want: 50 * time.Millisecond},
-		{name: "whole seconds", args: argsFor("sleep 2"), want: 2 * time.Second},
-		{name: "sleep not at the start", args: argsFor("echo sleep 3"), want: 0},
-		{name: "no sleep", args: argsFor("ls"), want: 0},
-		{name: "no cmd", args: `{}`, want: 0},
-		{name: "cmd not a string", args: `{"cmd":3}`, want: 0},
+		{name: "sleep then work", args: argsFor("sleep 0.05 && printf x"), wantSleep: 50 * time.Millisecond},
+		{name: "whole seconds", args: argsFor("sleep 2"), wantSleep: 2 * time.Second},
+		{name: "sleep not at the start", args: argsFor("echo sleep 3")},
+		{name: "no sleep", args: argsFor("ls")},
+		{name: "no cmd", args: `{}`},
+		{name: "cmd not a string", args: `{"cmd":3}`},
+		{name: "output only", args: argsFor("printf '%01024d' 0"), wantOutput: 1024},
+		{name: "sleep and output", args: argsFor("sleep 5.0 && printf '%016384d' 0"), wantSleep: 5 * time.Second, wantOutput: 16384},
+		{name: "fractional sleep and output", args: argsFor("sleep 12.5 && printf '%0256d' 0"), wantSleep: 12500 * time.Millisecond, wantOutput: 256},
+		{name: "output not at the start", args: argsFor("echo printf '%01024d' 0")},
+		{name: "zero width is not a size", args: argsFor("printf '%00d' 0")},
 		{name: "not JSON", args: `{`, wantErr: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := sleepFor(tc.args)
+			sleep, output, err := shellFor(tc.args)
 			if (err != nil) != tc.wantErr {
-				t.Fatalf("sleepFor(%s) error %v, want error %v", tc.args, err, tc.wantErr)
+				t.Fatalf("shellFor(%s) error %v, want error %v", tc.args, err, tc.wantErr)
 			}
-			if got != tc.want {
-				t.Fatalf("sleepFor(%s) = %v, want %v", tc.args, got, tc.want)
+			if sleep != tc.wantSleep || output != tc.wantOutput {
+				t.Fatalf("shellFor(%s) = %v, %d, want %v, %d", tc.args, sleep, output, tc.wantSleep, tc.wantOutput)
 			}
 		})
 	}

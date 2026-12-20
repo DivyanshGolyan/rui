@@ -36,7 +36,7 @@ type functionOutputItem struct {
 	Output string `json:"output"`
 }
 
-func buildRequest(preamble, text string, calls []call, skipResult bool) ([]byte, error) {
+func buildRequest(preamble, text string, calls []call, outputs []string, skipResult bool) ([]byte, error) {
 	input := []any{
 		message{Role: "developer", Content: []inputText{{Type: "input_text", Text: preamble}}},
 		message{Role: "user", Content: []inputText{{Type: "input_text", Text: text}}},
@@ -47,9 +47,16 @@ func buildRequest(preamble, text string, calls []call, skipResult bool) ([]byte,
 		if skipResult && i == len(calls)-1 {
 			callID = "wrong"
 		}
-		input = append(input, functionOutputItem{Type: "function_call_output", CallID: callID, Output: bashOutput})
+		input = append(input, functionOutputItem{Type: "function_call_output", CallID: callID, Output: outputs[i]})
 	}
 	return json.Marshal(requestBody{Model: modelName, Stream: true, Input: input})
+}
+
+func outputFor(size int) string {
+	if size == 0 {
+		return bashOutput
+	}
+	return bashOutput + fillerText(size)
 }
 
 func fillerText(n int) string {

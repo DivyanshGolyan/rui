@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"strconv"
 	"sync/atomic"
 	"time"
 )
@@ -30,9 +31,10 @@ func (s *session) runTurn(a *agent, turn int, text string) {
 
 func (s *session) play(a *agent, text string) error {
 	var calls []call
+	var outputs []string
 	for {
 		id := a.id
-		body, err := buildRequest(s.cfg.preamble, text, calls, s.cfg.fault.on("skip-result-id", id))
+		body, err := buildRequest(s.cfg.preamble, text, calls, outputs, s.cfg.fault.on("skip-result-id", id))
 		if err != nil {
 			return err
 		}
@@ -48,32 +50,48 @@ func (s *session) play(a *agent, text string) error {
 		if c == nil {
 			return nil
 		}
+		sleep, size, err := shellFor(c.Arguments)
+		if err != nil {
+			return err
+		}
 		if !s.cfg.fault.on("early-result", id) {
-			d, err := sleepFor(c.Arguments)
-			if err != nil {
-				return err
-			}
-			if err := sleepCtx(a.ctx, d); err != nil {
+			if err := sleepCtx(a.ctx, sleep); err != nil {
 				return err
 			}
 		}
 		calls = append(calls, *c)
+		outputs = append(outputs, outputFor(size))
 	}
 }
 
-var sleepRE = regexp.MustCompile(`^sleep ([0-9]+(?:\.[0-9]+)?)`)
+var (
+	sleepRE  = regexp.MustCompile(`^sleep ([0-9]+(?:\.[0-9]+)?)`)
+	outputRE = regexp.MustCompile(`(?:^|&& )printf '%0([1-9][0-9]*)d' 0`)
+)
 
-func sleepFor(arguments string) (time.Duration, error) {
+func shellFor(arguments string) (time.Duration, int, error) {
 	var args map[string]any
 	if err := json.Unmarshal([]byte(arguments), &args); err != nil {
-		return 0, fmt.Errorf("tool arguments: %w", err)
+		return 0, 0, fmt.Errorf("tool arguments: %w", err)
 	}
 	cmd, _ := args["cmd"].(string)
-	m := sleepRE.FindStringSubmatch(cmd)
-	if m == nil {
-		return 0, nil
+	var sleep time.Duration
+	if m := sleepRE.FindStringSubmatch(cmd); m != nil {
+		d, err := time.ParseDuration(m[1] + "s")
+		if err != nil {
+			return 0, 0, err
+		}
+		sleep = d
 	}
-	return time.ParseDuration(m[1] + "s")
+	var size int
+	if m := outputRE.FindStringSubmatch(cmd); m != nil {
+		n, err := strconv.Atoi(m[1])
+		if err != nil {
+			return 0, 0, err
+		}
+		size = n
+	}
+	return sleep, size, nil
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {

@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 type Header struct {
@@ -142,6 +143,8 @@ func (h Header) check() error {
 		return errors.New("agents must be at least 1")
 	case h.ReplyLine == "":
 		return errors.New("reply_line is empty")
+	case strings.ContainsFunc(h.ReplyLine, func(r rune) bool { return r < ' ' || r > '~' }):
+		return errors.New("reply_line must be printable ASCII: text deltas are cut every 4 bytes, which would split a multibyte character")
 	case h.TurnTimeoutNs <= 0:
 		return errors.New("turn_timeout_ns must be positive")
 	case h.WarmupNs < 0 || h.WindowNs < 0 || h.DrainNs < 0 || h.CutoffReplyBytes < 0:

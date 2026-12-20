@@ -2,6 +2,7 @@ package null
 
 import (
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -75,7 +76,7 @@ func TestBuildRequest(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			body, err := buildRequest(preamble, "agent 0", tc.calls, tc.skipResult)
+			body, err := buildRequest(preamble, "agent 0", tc.calls, slices.Repeat([]string{bashOutput}, len(tc.calls)), tc.skipResult)
 			if err != nil {
 				t.Fatalf("buildRequest: error %v", err)
 			}
@@ -110,6 +111,41 @@ func TestBuildRequest(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestBuildRequestSizes(t *testing.T) {
+	sizes := []int{0, 256, 1024, 16384}
+	var calls []call
+	var outputs []string
+	prev := 0
+	for i, size := range sizes {
+		calls = append(calls, call{Name: "Bash", CallID: fmt.Sprintf("r%d-call", i+1), Arguments: `{"cmd":"true"}`})
+		outputs = append(outputs, outputFor(size))
+		body, err := buildRequest("preamble", "agent 0", calls, outputs, false)
+		if err != nil {
+			t.Fatalf("buildRequest with %d calls: error %v", len(calls), err)
+		}
+		var got decodedRequest
+		if err := json.Unmarshal(body, &got); err != nil {
+			t.Fatalf("request is not JSON: %v", err)
+		}
+		var sent []string
+		for _, item := range got.Input {
+			if item.Type == "function_call_output" {
+				sent = append(sent, item.Output)
+			}
+		}
+		if !slices.Equal(sent, outputs) {
+			t.Fatalf("with %d calls outputs sent %d, want %d matching the sizes", len(calls), len(sent), len(outputs))
+		}
+		if want := len(bashOutput) + size; len(outputs[i]) != want {
+			t.Fatalf("output %d has %d bytes, want %d", i, len(outputs[i]), want)
+		}
+		if i > 0 && len(body)-prev < len(outputs[i]) {
+			t.Fatalf("request with %d calls grew by %d bytes, want at least the %d-byte output", len(calls), len(body)-prev, len(outputs[i]))
+		}
+		prev = len(body)
 	}
 }
 
