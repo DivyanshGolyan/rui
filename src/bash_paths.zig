@@ -363,9 +363,9 @@ const named_rows = [_][]const u8{
 test "bash path named places round-trip the scan and release twice" {
     for (named_rows) |command| {
         const places = scan(command, "/w", "/h");
-        const allocator = if (places.count == 0) std.testing.failing_allocator else std.testing.allocator;
-        var named = try Named.keep(allocator, places);
+        var named = try Named.keep(std.testing.allocator, places);
         defer named.release(std.testing.allocator);
+        try std.testing.expectEqual(places.count == 0, named.bytes.len == 0);
         var want: [max_paths][]const u8 = undefined;
         var got: [max_paths][]const u8 = undefined;
         const expected = places.list(&want);
