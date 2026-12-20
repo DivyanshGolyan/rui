@@ -591,6 +591,21 @@ pub fn awaitAnswer(self: *Mysql) Failure!void {
     while (!try self.answered()) self.state.connection.awaitReadable() catch try self.settleFailure(self.lost());
 }
 
+pub const Settled = struct { lane: usize, failure: ?Failure };
+
+pub fn awaitAny(lanes: []const *Mysql) Settled {
+    std.debug.assert(lanes.len > 0 and lanes.len <= wire.Connection.max_awaited);
+    var connections: [wire.Connection.max_awaited]*wire.Connection = undefined;
+    for (lanes, connections[0..lanes.len]) |lane, *connection| connection.* = &lane.state.connection;
+    while (true) {
+        for (lanes, 0..) |lane, index| {
+            const arrived = lane.answered() catch |err| return .{ .lane = index, .failure = err };
+            if (arrived) return .{ .lane = index, .failure = null };
+        }
+        wire.Connection.awaitAnyReadable(connections[0..lanes.len]) catch {};
+    }
+}
+
 pub fn sendPass(self: *Mysql) Failure!void {
     self.sendMessage() catch |err| try self.settleFailure(err);
 }
@@ -1455,6 +1470,18 @@ test "MySQL content query shape counts causes independently of wire sends" {
     try std.testing.expectEqual(@as(u64, 0), state.testing_shape.controls);
     try std.testing.expectEqual(@as(u64, 0), state.testing_shape.prefix_only);
     try std.testing.expectEqual(@as(u64, 0), state.testing_shape.identity_passes);
+}
+
+test "MySQL awaitAny reports a lane already settled before it reads any other lane" {
+    const settled = try createState(null, std.testing.io);
+    defer destroyState(settled);
+    const waiting = try createState(null, std.testing.io);
+    defer destroyState(waiting);
+    settled.pass_settled = true;
+    var first: Mysql = .{ .state = settled };
+    var second: Mysql = .{ .state = waiting };
+    const settled_lanes = [_]*Mysql{ &first, &second };
+    try std.testing.expectEqual(Settled{ .lane = 0, .failure = null }, awaitAny(&settled_lanes));
 }
 
 test {
