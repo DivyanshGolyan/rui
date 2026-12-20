@@ -1,5 +1,6 @@
 import json
 import os
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -7,6 +8,8 @@ import threading
 import unittest
 from pathlib import Path
 
+import h2.connection
+import h2.errors
 import loop_cost
 
 BENCH = loop_cost.PROFILES["bench"]
@@ -441,6 +444,100 @@ class MixedWorkloadTest(unittest.TestCase):
         self.assertEqual(call.delivery(20, 22.9, 5), (4, 23))
         self.assertEqual(call.delivery(20, 23, 5), (5, None))
         self.assertEqual(call._replace(first_s=0, duration_s=0).delivery(20, 20, 5), (5, None))
+
+
+class FakeSocket:
+    def __init__(self, *chunks):
+        self.chunks = list(chunks)
+        self.sent = b""
+
+    def settimeout(self, seconds):
+        pass
+
+    def recv(self, size):
+        return self.chunks.pop(0) if self.chunks else b""
+
+    def sendall(self, data):
+        self.sent += data
+
+
+def host_chunks(agent, reset=False):
+    client = h2.connection.H2Connection()
+    client.initiate_connection()
+    client.send_headers(1, [(":method", "POST"), (":scheme", "https"), (":authority", "localhost"),
+                            (":path", "/v1/responses")])
+    client.send_data(1, request(agent, 0), end_stream=True)
+    chunks = [client.data_to_send()]
+    if reset:
+        client.reset_stream(1, error_code=h2.errors.ErrorCodes.CANCEL)
+        chunks.append(client.data_to_send())
+    return chunks
+
+
+class LostReplyTest(unittest.TestCase):
+    def model(self):
+        model = loop_cost.Model(None, BENCH)
+        self.addCleanup(model.server_close)
+        return model
+
+    def test_read_once_reports_bytes_timeout_retry_or_closed(self):
+        import fixture_socket
+
+        class Socket:
+            def __init__(self, outcome):
+                self.outcome = outcome
+
+            def recv(self, size):
+                if isinstance(self.outcome, Exception):
+                    raise self.outcome
+                return self.outcome
+
+        cases = (
+            (b"abc", fixture_socket.BYTES),
+            (b"", fixture_socket.CLOSED),
+            (TimeoutError(), fixture_socket.TIMEOUT),
+            (ssl.SSLWantReadError(), fixture_socket.RETRY),
+            (ssl.SSLWantWriteError(), fixture_socket.RETRY),
+            (ConnectionResetError(104, "reset by peer"), fixture_socket.CLOSED),
+        )
+        for outcome, kind in cases:
+            with self.subTest(outcome=repr(outcome)):
+                read = fixture_socket.read_once(Socket(outcome))
+                self.assertEqual(read.kind, kind)
+                if kind == fixture_socket.BYTES:
+                    self.assertEqual(read.data, b"abc")
+                if kind == fixture_socket.CLOSED:
+                    self.assertTrue(read.reason)
+        self.assertIn("ConnectionResetError", fixture_socket.read_once(Socket(ConnectionResetError(104, "x"))).reason)
+
+    def test_fail_keeps_the_first_reason_and_releases_every_waiting_turn(self):
+        model = self.model()
+        waiting = [model.expect(agent) for agent in (1, 2)]
+        model.fail("port 1: first")
+        model.fail("port 2: second")
+        self.assertEqual(model.failure, "port 1: first")
+        self.assertTrue(all(done.is_set() for done in waiting))
+
+    def test_turn_registered_after_a_failure_does_not_wait(self):
+        model = self.model()
+        model.fail("port 1: gone")
+        self.assertTrue(model.expect(3).is_set())
+
+    def test_connection_closed_with_a_reply_in_flight_fails_the_run(self):
+        model = self.model()
+        loop_cost.Stream(FakeSocket(*host_chunks(4)), ("127.0.0.1", 0), model)
+        self.assertIn(f"port {model.server_address[1]}: connection ended with 1 replies in flight", model.failure)
+
+    def test_host_reset_of_a_reply_in_flight_fails_the_run(self):
+        model = self.model()
+        loop_cost.Stream(FakeSocket(*host_chunks(7, reset=True)), ("127.0.0.1", 0), model)
+        self.assertIn("agent 7 stream 1 was reset by the Host", model.failure)
+        self.assertIn("with error code 8", model.failure)
+
+    def test_closed_connection_with_nothing_in_flight_stays_silent(self):
+        model = self.model()
+        loop_cost.Stream(FakeSocket(), ("127.0.0.1", 0), model)
+        self.assertIsNone(model.failure)
 
 
 if __name__ == "__main__":
