@@ -61,8 +61,9 @@ The database is MySQL or SQLite.
 Agents are data.
 The Host runs one event loop that handles events from every agent.
 An agent uses memory only while a model call or a tool is running.
-Rui keeps only what is strictly necessary in memory and puts the rest in the database.
-That helps memory and durability.
+In memory Rui keeps which agent it is, what it is waiting for and where its answer should go.
+That is under 4 KB.
+Everything else sits on disk until the answer arrives.
 Everything that can stream straight to disk does.
 I wrote my own HTTP/2 library for that.
 
