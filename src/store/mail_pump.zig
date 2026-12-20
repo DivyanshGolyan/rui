@@ -33,6 +33,7 @@ fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Fault
     const waiting = self.results_waiting or self.pairs.anyBlocked();
     const start = idle and (self.notice_pending.swap(false, .acquire) or (waiting and self.generation != db.commitGeneration()));
     if (!start and idle and !self.pairs.anyQueued()) return false;
+    errdefer if (start) self.notice_pending.store(true, .release);
     if (db.commitGeneration() != db.settledGeneration()) try db.settle();
     var remaining: usize = ready.credit;
     var more = false;
